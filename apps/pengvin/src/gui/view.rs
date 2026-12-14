@@ -113,6 +113,17 @@ impl Snapshot {
         self.loaded.as_ref().ok()?.entries.iter().find(|entry| entry.key == key)
     }
 
+    pub fn reset(&self, group: &str) -> Vec<String> {
+        let own = self.own();
+        self.loaded
+            .iter()
+            .filter(|_| group == "Graphics")
+            .flat_map(|loaded| loaded.resolved.entries())
+            .filter(|entry| entry.source == own && self::group(entry) == group)
+            .map(|entry| entry.key)
+            .collect()
+    }
+
     pub fn groups(&self, diagnostics: bool) -> Vec<&'static str> {
         let mut groups = Vec::new();
         for entry in self.loaded.iter().flat_map(|loaded| &loaded.entries) {
@@ -133,6 +144,23 @@ impl Snapshot {
     }
 }
 
+fn group(entry: &Entry) -> &'static str {
+    match entry.key.as_str() {
+        "audio.controller_speaker" => "Input",
+        "audio.speakers" | "audio.mute" => "General",
+        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
+        "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
+        | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
+        | "display.xefg" | "display.apex_nr" | "display.fsr4_model"
+        | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
+        | "display.texture_detail" | "display.load_ray_tracing"
+        | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
+        | "display.ray_traced_shadows" | "display.detail_distance" | "display.grass_distance" | "display.small_objects" => "Graphics",
+        _ if matches!(entry.group, "Run" | "Title" | "Driver") => "System",
+        _ => entry.group,
+    }
+}
+
 fn entries(resolved: &Resolved) -> Vec<Entry> {
     let mut entries = resolved.entries();
     use pengvin_gpu::vk::dlssg::Mode;
@@ -148,19 +176,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     let fsr = display.fidelityfx().preset().is_some();
     let fsr_path = resolved.settings.paths.fsr4();
     for entry in &mut entries {
-        entry.group = match entry.key.as_str() {
-            "audio.controller_speaker" => "Input",
-            "audio.speakers" => "General",
-            "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
-            "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
-            | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
-            | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
-            | "display.texture_detail" | "display.load_ray_tracing"
-            | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
-            | "display.ray_traced_shadows" | "display.detail_distance" | "display.grass_distance" | "display.small_objects" => "Graphics",
-            _ if matches!(entry.group, "Run" | "Title" | "Driver") => "System",
-            _ => entry.group,
-        };
+        entry.group = group(entry);
         match entry.key.as_str() {
             "input.key_binds" => {
                 entry.help = match &resolved.settings.input.key_binds {
@@ -168,10 +184,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                     _ => "",
                 };
             }
-            "audio.mute" => {
-                entry.group = "General";
-                entry.title = "Mute audio".to_owned();
-            }
+            "audio.mute" => entry.title = "Mute audio".to_owned(),
             "display.render_scale" => entry.help = "Custom scale for built-in TAAU (0.5 to 1.0).",
             "game" => entry.help = "",
             "run.precompile" => entry.title = "Before launch".to_owned(),

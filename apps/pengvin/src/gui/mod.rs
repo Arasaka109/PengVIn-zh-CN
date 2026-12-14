@@ -315,6 +315,7 @@ impl App {
             groups.first().copied().unwrap_or_default().to_owned()
         };
         let own = snapshot.own();
+        app.set_group_reset(!snapshot.reset(&group).is_empty());
         let diagnostics = state.diagnostics;
         let entries = snapshot.loaded.iter().flat_map(|loaded| &loaded.entries).filter(|entry| diagnostics || !entry.diagnostic);
         let (monitors, monitor_rates, current_monitor) = self.ui.window().with_winit_window(|window| {
@@ -1117,6 +1118,22 @@ impl App {
             }
             _ => settings::write(&file, profile.as_deref(), key, value),
         };
+        self.wrote(result);
+    }
+
+    fn reset_group(&self) {
+        let (file, profile, keys) = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
+                return;
+            };
+            (snapshot.file(), snapshot.profile.clone(), snapshot.reset(&state.group))
+        };
+        let changes: Vec<(&str, Option<&toml::Value>)> = keys.iter().map(|key| (key.as_str(), None)).collect();
+        self.wrote(settings::write_all(&file, profile.as_deref(), &changes));
+    }
+
+    fn wrote(&self, result: Result<(), Failure>) {
         match result {
             Ok(()) => {
                 self.app().set_message(s(""));
@@ -1512,6 +1529,8 @@ impl App {
         app.on_choose(move |key, index| me.choose(&key, usize::try_from(index).unwrap_or(usize::MAX)));
         let me = self.clone();
         app.on_clear(move |key| me.write(&key, None));
+        let me = self.clone();
+        app.on_reset_group(move || me.reset_group());
         let me = self.clone();
         app.on_edit_setting(move |key| me.edit_setting(&key));
         let me = self.clone();

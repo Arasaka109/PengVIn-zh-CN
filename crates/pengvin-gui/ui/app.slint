@@ -190,6 +190,8 @@ export global App {
     callback set-text(string, string);
     callback choose(string, int);
     callback clear(string);
+    in property <bool> group-reset;
+    callback reset-group();
     callback choose-path(string);
     callback select-group(string);
     callback toggle-diagnostics(bool);
@@ -939,6 +941,9 @@ component SettingsPage inherits Rectangle {
     // The launcher's own Appearance section, not a group of config.toml.
     property <bool> appearance;
     property <bool> show-error;
+    property <bool> resetting;
+    property <string> group: App.group;
+    changed group => { root.resetting = false; }
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
@@ -1041,6 +1046,16 @@ component SettingsPage inherits Rectangle {
                                 spacing: Ink.space-3;
                                 SectionTitle { text: s.section; horizontal-stretch: 1; vertical-alignment: center; }
                                 if s.section-note != "": Caption { text: s.section-note; vertical-alignment: center; }
+                                if i == 0 && App.group-reset && !App.settings-searching && !root.resetting: TextLink {
+                                    label: (App.default-profile ? "Reset " : "Inherit ") + App.group; enabled: App.free;
+                                    activate => { root.resetting = true; }
+                                }
+                                if i == 0 && App.group-reset && !App.settings-searching && root.resetting: HorizontalLayout {
+                                    spacing: Ink.space-3;
+                                    Caption { text: (App.default-profile ? "Reset every " : "Inherit every ") + App.group + " setting?"; color: Ink.text; vertical-alignment: center; }
+                                    TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.resetting = false; App.reset-group(); } }
+                                    TextLink { label: "Cancel"; activate => { root.resetting = false; } }
+                                }
                             }
                             SettingRow {
                                 item: s;
