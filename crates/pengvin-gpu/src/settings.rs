@@ -40,6 +40,7 @@ pub struct Settings {
     pub discard: Discard,
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
+    pub fast_shaders: bool,
     /// `dev.mip_bias`: levels added to the LOD bias of every sampler the title makes in its heaps.
     pub mip_bias: MipBias,
     /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
@@ -270,6 +271,7 @@ impl Settings {
             linear_readback: false,
             discard: Discard::default(),
             marks: false,
+            fast_shaders: true,
             mip_bias: MipBias::default(),
             fg_capture: None,
         }

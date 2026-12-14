@@ -15,6 +15,9 @@ enum Architecture {
 
 impl Architecture {
     fn of(target: &Target) -> Option<Self> {
+        if !target.fast_shaders {
+            return None;
+        }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
             (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {

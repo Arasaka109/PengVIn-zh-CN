@@ -183,6 +183,9 @@ pengvin_core::section! {
         #[title = "Heat haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
+        #[title = "Fast shaders"]
+        #[help = "Use native re-written shaders."]
+        pub fast_shaders: bool = true,
         #[title = "MangoHud"]
         pub hud: bool = false,
         #[title = "MangoHud config"]
@@ -1685,6 +1688,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             tally: s.dev.discard_tally,
         },
         marks: s.dev.marks,
+        fast_shaders: s.display.fast_shaders,
     }
 }
 

@@ -85,7 +85,7 @@ TSharpPair loadTSharp(uint base, uint off) {
 }
 
 uvec4 fixVSharp(uint w0, uint w1, uint w2, uint w3) {
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX11)
     return uvec4(w0, w1 & 0xffffu, w2 * max(1u, bitfieldExtract(w1, 16, 14)), 0x30016facu);
 #else
     return uvec4(w0, w1 & 0xffffu, w2 * max(1u, bitfieldExtract(w1, 16, 14)), 0x31016facu);

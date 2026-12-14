@@ -9,6 +9,7 @@ export { ShaderWindow } from "shaders.slint";
 
 export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
+export struct PreviousBuild { id: string, short: string, date: string, subject: string }
 export enum UpdateStage { sync, verify, build, install }
 export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
 export enum Mark { ok, problem, note }
@@ -89,6 +90,7 @@ export global App {
     in property <bool> notify-updates;
     in property <bool> unstable-updates;
     in property <string> update-offer;
+    in property <[PreviousBuild]> previous-builds;
     in property <UpdateProgress> update-progress;
     in property <string> update-elapsed;
     in property <string> update-error;
@@ -174,6 +176,7 @@ export global App {
     callback force-stop();
     callback setup(Component);
     callback update();
+    callback restore-build(int);
     callback check-updates();
     callback remove-shortcut();
     callback restart();
@@ -1345,6 +1348,31 @@ component UpdateBuilds inherits HorizontalLayout {
     }
 }
 
+component PreviousBuilds inherits Card {
+    in-out property <int> selected: -1;
+    VerticalLayout {
+        padding: Ink.space-5; spacing: Ink.space-3;
+        SectionTitle { text: "Previous builds"; }
+        ListView { vertical-stretch: 1;
+            for build[i] in App.previous-builds: Pressable {
+                height: Ink.row-height; enabled: App.free;
+                accessible-role: list-item; accessible-item-selected: root.selected == i; accessible-label: build.date + " " + build.subject + " " + build.short;
+                activate => { root.selected = root.selected == i ? -1 : i; }
+                Rectangle { background: root.selected == i ? Ink.accent.transparentize(90%) : transparent; border-radius: Ink.control-radius; }
+                HorizontalLayout {
+                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-4;
+                    VerticalLayout { width: Ink.icon-size; alignment: center;
+                        Glyph { name: root.selected == i ? "check" : "undo"; colour: root.selected == i ? Ink.link : Ink.muted; }
+                    }
+                    Caption { text: build.date; width: 96px; vertical-alignment: center; }
+                    Text { text: build.subject; color: Ink.text; font-size: Ink.body-size; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    MonoText { text: build.short; color: Ink.muted; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}
+
 component UpdatesPage inherits Rectangle {
     property <bool> busy: App.activity == Activity.updating;
     property <bool> has-log: App.output-name == "pengvin update" && App.output != "";
@@ -1352,21 +1380,27 @@ component UpdatesPage inherits Rectangle {
     property <bool> show-log: root.has-log && !root.hide-log;
     property <string> error: App.update-error != "" ? App.update-error : App.check-error;
     property <bool> failed: root.error != "";
+    property <int> selected: -1;
+    property <bool> restoring: root.history && root.selected >= 0 && root.selected < App.previous-builds.length;
+    changed history => { if !root.history { root.selected = -1; } }
     property <bool> current: App.up-to-date && !App.restart-offered;
-    property <string> title: root.busy ? (App.stopping ? "Cancelling update" : App.job)
+    property <string> title: root.restoring ? "Restore build " + App.previous-builds[root.selected].short + "?"
+        : root.busy ? (App.stopping ? "Cancelling update" : App.job)
         : App.update-message != "" ? App.update-message : App.restart-offered ? "Restart to use the installed build"
         : !App.has-install ? "PengVIn is not installed" : App.update-offer != "" ? "Update available"
         : root.failed ? "Couldn’t check for updates" : App.checking ? "Checking for updates"
         : root.current ? "PengVIn is up to date" : "PengVIn";
-    property <string> detail: root.busy ? App.update-progress.detail : root.failed ? root.error : !App.has-install ? App.running : "";
+    property <string> detail: root.restoring ? "Older builds may not support channel switching."
+        : root.busy ? App.update-progress.detail : root.failed ? root.error : !App.has-install ? App.running : "";
     property <int> step: App.update-progress.stage == UpdateStage.sync ? 0 : App.update-progress.stage == UpdateStage.verify ? 1
         : App.update-progress.stage == UpdateStage.build ? 2 : 3;
-    property <color> tone: root.failed ? Ink.warn-text : root.current ? Ink.ok : Ink.link;
-    property <string> icon: root.failed ? "alert" : root.current ? "check" : App.restart-offered ? "refresh"
+    property <color> tone: root.restoring ? Ink.link : root.failed ? Ink.warn-text : root.current ? Ink.ok : Ink.link;
+    property <string> icon: root.restoring ? "undo" : root.failed ? "alert" : root.current ? "check" : App.restart-offered ? "refresh"
         : root.busy && App.update-progress.stage == UpdateStage.build ? "cpu"
         : root.busy && App.update-progress.stage == UpdateStage.verify ? "file-code"
         : root.busy && App.update-progress.stage == UpdateStage.install ? "box" : "download";
-    property <bool> recheck: root.current || App.check-error != "";
+    property <bool> recheck: root.current || (root.failed && App.has-install);
+    property <bool> history: App.has-install && !App.restart-offered && !root.busy && !root.show-log && !App.checking;
     changed busy => { if root.busy { root.hide-log = false; } }
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
@@ -1398,7 +1432,14 @@ component UpdatesPage inherits Rectangle {
                     VerticalLayout { alignment: center;
                         if root.busy && App.update-progress.stage != UpdateStage.install: StopAction {}
                         if !root.busy && App.restart-offered: Action { label: "Restart PengVIn"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
-                        if !root.busy && !App.restart-offered && !App.checking: Action {
+                        if root.restoring: HorizontalLayout {
+                            spacing: Ink.space-3;
+                            Action { label: "Cancel"; activate => { root.selected = -1; } }
+                            Action { label: "Restore and restart"; icon: "undo"; kind: ActionKind.primary; enabled: App.free;
+                                activate => { App.restore-build(root.selected); }
+                            }
+                        }
+                        if !root.restoring && !root.busy && !App.restart-offered && !App.checking: Action {
                             label: root.failed ? "Try again" : root.recheck ? "Check again" : App.has-install ? "Update and restart" : "Install PengVIn";
                             icon: root.recheck ? "refresh" : "download";
                             kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
@@ -1436,7 +1477,13 @@ component UpdatesPage inherits Rectangle {
                     Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
             }
         }
-        if !root.show-log: Rectangle { vertical-stretch: 1; }
+        if root.history && App.previous-builds.length > 0: PreviousBuilds { vertical-stretch: 1; selected <=> root.selected; }
+        if root.history && App.previous-builds.length == 0 && !root.failed: HorizontalLayout {
+            alignment: start;
+            if root.current || App.update-offer != "": Caption { text: "No previous builds available"; }
+            if !root.current && App.update-offer == "": Action { label: "Show previous builds"; icon: "undo"; enabled: App.free; activate => { App.check-updates(); } }
+        }
+        if !root.show-log && (!root.history || App.previous-builds.length == 0): Rectangle { vertical-stretch: 1; }
     }
 }
 

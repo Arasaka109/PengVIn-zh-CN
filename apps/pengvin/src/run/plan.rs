@@ -242,7 +242,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> 
     if settings.dev.shadow_batch {
         field(b"shadow_batch");
     }
-    if let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash() {
+    if settings.display.fast_shaders
+        && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash()
+    {
         field(hash.as_bytes());
     }
     for name in std::iter::once(SHADERS).chain(pengvin_gpu::d3d12x::precompile::EMBEDDED) {

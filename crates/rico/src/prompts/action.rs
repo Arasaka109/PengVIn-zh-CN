@@ -131,6 +131,13 @@ pub(crate) fn log_asked(code: u32, a: u8, b: u8, number: i32, asked: Option<(u32
     );
 }
 
+fn pictured(code: u32, a: u8, b: u8) -> (u32, u8, u8) {
+    match code {
+        0x3010..=0x3013 if (a | b) & 1 != 0 => (code, a & 1, 1),
+        _ => (code, 0, 0),
+    }
+}
+
 /// Each pad source a prompt asked for while the keyboard was in use, and the action of the last
 /// prompt made with it: (code, a, b, id, object).
 static SOURCE_ACTIONS: Mutex<Vec<(u32, u8, u8, u32, usize)>> = Mutex::new(Vec::new());
@@ -138,6 +145,7 @@ static SOURCE_ACTIONS: Mutex<Vec<(u32, u8, u8, u32, usize)>> = Mutex::new(Vec::n
 /// A prompt of action `(id, object)` asked for pad source (code, a, b) with the keyboard in use:
 /// its action's first binding is the pad's, though it may have a key of its own.
 pub(crate) fn note_source(code: u32, a: u8, b: u8, id: u32, action: usize) {
+    let (code, a, b) = pictured(code, a, b);
     let mut kept = SOURCE_ACTIONS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(k) = kept.iter_mut().find(|k| (k.0, k.1, k.2) == (code, a, b)) {
         (k.3, k.4) = (id, action);
@@ -146,10 +154,15 @@ pub(crate) fn note_source(code: u32, a: u8, b: u8, id: u32, action: usize) {
     }
 }
 
-/// The action of the last prompt made with pad source (code, a, b), if its object still has that id.
+/// The action of the last prompt made with pad source (code, a, b), while it is active and its
+/// object still has that id.
 pub(crate) fn source_action(code: u32, a: u8, b: u8) -> Option<u32> {
+    let (code, a, b) = pictured(code, a, b);
     let kept = SOURCE_ACTIONS.lock().unwrap_or_else(|p| p.into_inner());
     let &(_, _, _, id, action) = kept.iter().find(|k| (k.0, k.1, k.2) == (code, a, b))?;
     // SAFETY: an action of the title's array, read only.
-    (action != 0 && unsafe { std::ptr::read_volatile((action + 0x128) as *const u32) } == id).then_some(id)
+    (action != 0
+        && unsafe { std::ptr::read_volatile((action + 0x128) as *const u32) } == id
+        && crate::keyboard_events::action_active(action))
+    .then_some(id)
 }

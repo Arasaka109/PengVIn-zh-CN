@@ -400,9 +400,12 @@ pub(crate) fn key_for_pad_source(code: u32, negative: Option<bool>) -> Option<u3
         .find_map(|(id, _)| key_for_action(base, id, code, negative))
 }
 
-/// The key of action `id` in the binds file (its first written), or a deep key bound to it.
-pub(crate) fn own_key_of(id: u32) -> Option<u32> {
-    own_key(id)
+pub(crate) fn key_of_action(id: u32, code: u32, negative: Option<bool>) -> Option<u32> {
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 {
+        return own_key(id);
+    }
+    key_for_action(base, id, code, negative)
 }
 
 fn own_key(id: u32) -> Option<u32> {
@@ -771,7 +774,7 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     *cached
 }
 
-fn action_active(action: usize) -> bool {
+pub(crate) fn action_active(action: usize) -> bool {
     action != 0 && read32(action + 0x158) & 2 != 0
 }
 
@@ -2804,7 +2807,7 @@ fn key_drives(vk: u32, id: u32) -> bool {
         .find(|(a, _)| *a == id)
         .map(|(_, keys)| keys.clone())
         .unwrap_or_default();
-    keys.into_iter().any(|k| real_key(k) == vk)
+    keys.into_iter().any(|k| real_key(k) == vk) || HOMED.lock().unwrap_or_else(|p| p.into_inner()).contains(&(id, vk))
 }
 
 /// Whether key `vk` does something now: an action the binds give it is active, through a line whose

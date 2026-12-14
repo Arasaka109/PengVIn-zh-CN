@@ -3873,6 +3873,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     };
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
+        fast_shaders: crate::settings::settings().fast_shaders,
         ..target
     };
     pengvin_shader::Target {

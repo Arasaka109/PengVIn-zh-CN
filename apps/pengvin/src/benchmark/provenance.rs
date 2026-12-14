@@ -395,6 +395,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.vignette"
         | "display.heat_haze"
         | "display.depth_of_field"
+        | "display.fast_shaders"
         | "display.hud"
         | "display.hdr"
         | "display.load_ray_tracing"

@@ -779,6 +779,7 @@ impl App {
                 return;
             }
             state.notices.check = Check::Checking;
+            self.app().set_previous_builds(Default::default());
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
             state.notices.check_id += 1;
@@ -793,8 +794,20 @@ impl App {
                     return;
                 }
                 state.notices.check = match found {
-                    Ok(Some(commit)) => Check::Available(commit),
-                    Ok(None) => Check::Current,
+                    Ok(releases) => {
+                        let builds = releases
+                            .previous
+                            .into_iter()
+                            .map(|build| pengvin_gui::PreviousBuild {
+                                id: s(&build.commit),
+                                short: s(install::short(&build.commit)),
+                                date: s(build.date),
+                                subject: s(build.subject),
+                            })
+                            .collect();
+                        app.app().set_previous_builds(view::model(builds));
+                        releases.offer.map_or(Check::Current, Check::Available)
+                    }
                     Err(failure) => {
                         eprintln!("pengvin: {failure}");
                         let reason = failure.message().lines().next_back().unwrap_or("No release information received.");
@@ -808,6 +821,10 @@ impl App {
     }
 
     fn start(&self, activity: Activity) {
+        self.start_job(activity, None);
+    }
+
+    fn start_job(&self, activity: Activity, restore: Option<String>) {
         let profile = {
             let mut state = self.state.borrow_mut();
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
@@ -841,7 +858,8 @@ impl App {
         let app = self.app();
         app.set_message(s(""));
         if activity == Activity::Updating {
-            self.start_update();
+            app.set_previous_builds(Default::default());
+            self.start_update(restore.as_deref());
         }
         app.set_output(s(""));
         // A new job's output: the panes drop a selection made in the last one's.
@@ -877,7 +895,7 @@ impl App {
                 let channel = self.state.borrow().notices.channel;
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter, channel))
+                    Done::Updated(install::update(&reporter, channel, restore.as_deref()))
                 });
             }
             Activity::Benchmarking => {
@@ -1350,6 +1368,7 @@ impl App {
         }
         drop(state);
         if switched {
+            self.app().set_previous_builds(Default::default());
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
         }
@@ -1438,6 +1457,12 @@ impl App {
         });
         let me = self.clone();
         app.on_update(move || me.start(Activity::Updating));
+        let me = self.clone();
+        app.on_restore_build(move |index| {
+            if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
+                me.start_job(Activity::Updating, Some(build.id.to_string()));
+            }
+        });
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(true));
         let me = self.clone();

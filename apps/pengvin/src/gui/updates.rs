@@ -9,10 +9,11 @@ use super::view::s;
 use crate::run::failure::Failure;
 
 impl App {
-    pub(super) fn start_update(&self) {
+    pub(super) fn start_update(&self, restore: Option<&str>) {
         let app = self.app();
         app.set_update_progress(UpdateProgress {
-            detail: s("Looking for the latest signed release"),
+            detail: s("Checking the signed release"),
+            target: s(restore.map_or("", crate::install::short)),
             ..Default::default()
         });
         app.set_update_message(s(""));

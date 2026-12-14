@@ -308,7 +308,7 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
     // The prompt's own action's key, when its maker named an action with one; else the key of
     // the source's first active action that has one, which may drive another action.
     let vk = action::source_action(code, a, b)
-        .and_then(crate::keyboard_events::own_key_of)
+        .and_then(|id| crate::keyboard_events::key_of_action(id, code, negative))
         .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative));
     let Some(vk) = vk else {
         // The mouse is the right stick: a right-stick prompt no key drives shows the mouse.

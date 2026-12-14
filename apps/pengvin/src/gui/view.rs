@@ -154,7 +154,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
             "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
             | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
-            | "display.vignette" | "display.depth_of_field" | "display.heat_haze"
+            | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
             | "display.texture_detail" | "display.load_ray_tracing"
             | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
             | "display.ray_traced_shadows" | "display.detail_distance" | "display.grass_distance" | "display.small_objects" => "Graphics",
@@ -618,7 +618,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale"]),
+    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
     ("Graphics", "Detail", &["display.texture_detail", "display.detail_distance", "display.grass_distance", "display.small_objects"]),
     (
         "Graphics",

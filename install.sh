@@ -88,13 +88,30 @@ fetch_release() {
   stop "No PengVIn seed is reachable. Check your connections with 'rad node status' and try again." 20
 }
 
+repository() {
+  [[ $(git -C "$1" rev-parse --is-inside-work-tree --show-prefix 2>/dev/null) == true ]]
+}
+
+sound() {
+  local depth=--connectivity-only
+  [[ $mode == --check ]] || depth=--full
+  repository "$src" && git -C "$src" fsck "$depth" --no-dangling --no-progress >/dev/null 2>&1
+}
+
 sync_release() {
   command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
   rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
-  local fresh=false
-  if [[ $mode != --check && ! -e $src ]]; then
-    fetch_release clone --timeout 30s --signed-refs-feature-level parent "rad:$rid" "$src"
-    fresh=true
+  local fresh=false kept
+  if [[ $mode != --check ]]; then
+    if [[ -e $src || -L $src ]] && ! sound; then
+      kept=$src.$(date +%Y%m%d-%H%M%S)
+      mv -T "$src" "$kept" || stop "Cannot move $src out of the way." 30
+      printf 'Downloading the source again, because the copy on disk is damaged. The old one is in %s\n' "$kept" >&2
+    fi
+    if [[ ! -e $src ]]; then
+      fetch_release clone --timeout 30s --signed-refs-feature-level parent "rad:$rid" "$src"
+      fresh=true
+    fi
   fi
   if [[ $fresh == false || $mode != install || -e $data/current ]]; then
     fetch_release sync --fetch --replicas 1 --timeout 30s --signed-refs-feature-level parent "rad:$rid"
@@ -118,14 +135,15 @@ fetch_commit() {
 }
 
 fetch_source() {
-  progress verify "${release:0:12}"
+  local target=${restore:-$release}
+  progress verify "${target:0:12}"
   fetch_commit "$remote" "$release"
   local head previous other
-  head=$(git -C "$src" rev-parse --verify -q HEAD) || return 0
   previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch") || previous=
   if [[ -n $previous ]]; then
     git -C "$src" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
   fi
+  head=$(installed_commit) || return 0
   if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
     return
   fi
@@ -133,39 +151,62 @@ fetch_source() {
     if ! other=$(git -C "$src" rev-parse --verify -q refs/pengvin/main); then
       other=$(revision "rad://$rid" main)
       fetch_commit "rad://$rid" "$other"
-      git -C "$src" merge-base --is-ancestor "$head" "$other" || stop "Your checkout has changes outside the stable history." 30
+      git -C "$src" merge-base --is-ancestor "$head" "$other" || stop "The installed build is not in the stable history." 30
       other=$head
     fi
   else
     other=$(git -C "$src" rev-parse --verify -q refs/pengvin/unstable) || other=
   fi
-  [[ $head == "$other" ]] || stop "The release would replace your source history." 30
+  if [[ $head != "$other" ]]; then
+    local restored
+    restored=$(git -C "$src" rev-parse --verify -q refs/pengvin/restored) || restored=
+    [[ $head == "$restored" && -n $other ]] && git -C "$src" merge-base --is-ancestor "$head" "$other" ||
+      stop "The release does not follow the installed build." 30
+  fi
   git -C "$src" merge-base "$head" "$release" >/dev/null || stop "The channels have no shared history." 30
 }
 
 save_revision() {
-  git -C "$src" update-ref "refs/pengvin/$branch" "$release" || stop "Cannot save the $branch revision." 30
+  local action="delete refs/pengvin/restored"
+  if [[ -n $restore ]]; then action="update refs/pengvin/restored $restore"; fi
+  git -C "$src" update-ref --stdin <<EOF || stop "Cannot save the $branch revision." 30
+update refs/pengvin/$branch $tip
+$action
+EOF
+}
+
+check_out() {
+  repository "$build" && git -C "$build" checkout -q -f --detach "$release" 2>/dev/null &&
+    git -C "$build" clean -qfdx
 }
 
 build_release() {
   require_build_tools
-  local changes
-  changes=$(git -C "$src" status --porcelain --untracked-files=normal) || stop "Cannot inspect $src" 30
-  [[ -z $changes ]] || stop "Save your changes in $src before updating." 30
-  git -C "$src" checkout -q --no-overwrite-ignore --detach "$release" || stop "Cannot check out the signed source." 30
+  if ! check_out; then
+    rm -rf "$build"
+    git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
+  fi
   save_revision
   progress build
   step "Building PengVIn"
-  (cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
-  "$src/target/release/pengvin" install || stop "Installation failed." 40
+  "$data/target/release/pengvin" install || stop "Installation failed." 40
+}
+
+installed_commit() {
+  local current
+  current=$(readlink -f "$data/current") || return 1
+  current=${current##*/}
+  current=${current%%-*}
+  [[ $current =~ ^[a-f0-9]{12}$ ]] && git -C "$src" rev-parse --verify -q "$current^{commit}"
 }
 
 installed() {
   local current
   current=$(readlink -f "$data/current") || return 1
-  [[ -x $pengvin && ${current##*/} == "${release:0:12}-"* ]] &&
-    [[ $(git -C "$src" rev-parse --verify -q HEAD) == "$release" ]]
+  [[ -x $pengvin && ${current##*/} == "${release:0:12}-"* ]]
 }
 
 main() {
@@ -174,12 +215,17 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src pengvin=$data/current/pengvin mode=${1:-install} report= tool release
-  local branch=main remote=rad://$rid option
+  local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=${1:-install} report= tool release
+  local branch=main remote=rad://$rid option tip stable restore= history=false known=false
   for option in "${@:2}"; do
     case $option in
       --unstable) branch=unstable; remote=rad://$rid/$delegate ;;
       --progress) report=--progress ;;
+      --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
+      --restore=*)
+        restore=${option#*=}
+        [[ $mode == --update && $restore =~ ^[a-f0-9]{40}$ ]] || stop "Invalid build ID." 30
+        ;;
       *) stop "Unknown update option: $option" ;;
     esac
   done
@@ -191,17 +237,32 @@ main() {
   if [[ $mode != --check ]]; then
     exec 9>>"$data/update.lock"
     flock -n 9 || stop "Another update is running." 14
+    if [[ -d $src/target && ! -L $src/target && ! -e $data/target ]]; then
+      mv -T "$src/target" "$data/target" 2>/dev/null || :
+    fi
   fi
   sync_release
   if [[ $mode == --check ]]; then
-    if [[ -d $src/.git ]]; then fetch_source; fi
+    if sound; then
+      known=true
+      fetch_source
+    fi
     echo "$release"
+    if [[ $history == true && $known == true ]]; then
+      git -C "$src" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
+        stop "Cannot read the $branch history." 30
+    fi
     return
   fi
-  [[ -d $src/.git ]] || stop "Not a Git checkout: $src" 30
   fetch_source
-  if [[ $branch == unstable ]] && ! git -C "$src" show-ref --verify --quiet refs/pengvin/main; then
-    git -C "$src" update-ref refs/pengvin/main HEAD || stop "Cannot save the stable revision." 30
+  tip=$release
+  if [[ -n $restore ]]; then
+    git -C "$src" rev-list --first-parent --skip=1 "$tip" -- | grep -Fx "$restore" >/dev/null ||
+      stop "That build is not in the $branch history." 30
+    release=$restore
+  fi
+  if [[ $branch == unstable ]] && ! git -C "$src" show-ref --verify --quiet refs/pengvin/main && stable=$(installed_commit); then
+    git -C "$src" update-ref refs/pengvin/main "$stable" || stop "Cannot save the stable revision." 30
   fi
   if installed; then
     save_revision

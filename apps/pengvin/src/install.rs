@@ -39,7 +39,7 @@ pub fn runs_installed() -> bool {
     running.is_some() && running == installed().map(|installed| installed.exe)
 }
 
-fn short(commit: &str) -> &str {
+pub(crate) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
@@ -158,19 +158,58 @@ fn installer(mode: &str, channel: Channel) -> Command {
     command
 }
 
-pub fn available(channel: Channel) -> Result<Option<String>, Failure> {
-    let Some(current) = installed() else { return Ok(None) };
-    let output = installer("--check", channel).output().at("update check")?;
+pub struct Build {
+    pub commit: String,
+    pub date: String,
+    pub subject: String,
+}
+
+pub struct Releases {
+    pub offer: Option<String>,
+    pub previous: Vec<Build>,
+}
+
+pub fn available(channel: Channel) -> Result<Releases, Failure> {
+    let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
+    let output = installer("--check", channel)
+        .arg("--history")
+        .output()
+        .at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if output.status.code() == Some(12) { Failure::Requirement(why) } else { Failure::Fetch(why) });
+        return Err(if output.status.code() == Some(12) {
+            Failure::Requirement(why)
+        } else {
+            Failure::Fetch(why)
+        });
     }
-    let commit = String::from_utf8_lossy(&output.stdout);
-    let newest = commit.trim();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let newest = lines.next().unwrap_or_default();
     if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Failure::Fetch("Invalid signed release ID".into()));
     }
-    Ok((current.commit != short(newest)).then(|| short(newest).to_owned()))
+    let previous = lines
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let commit = fields.next()?;
+            if commit.len() != 40
+                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || short(commit) == current.commit
+            {
+                return None;
+            }
+            Some(Build {
+                commit: commit.to_owned(),
+                date: fields.next()?.to_owned(),
+                subject: fields.next()?.to_owned(),
+            })
+        })
+        .collect();
+    Ok(Releases {
+        offer: (current.commit != short(newest)).then(|| short(newest).to_owned()),
+        previous,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,10 +218,17 @@ pub enum Updated {
     To(String),
 }
 
-pub fn update(reporter: &Reporter, channel: Channel) -> Result<Updated, Failure> {
+pub fn update(
+    reporter: &Reporter,
+    channel: Channel,
+    restore: Option<&str>,
+) -> Result<Updated, Failure> {
     let previous = installed();
     reporter.note("update: syncing with Radicle");
     let mut command = installer("--update", channel);
+    if let Some(commit) = restore {
+        command.arg(format!("--restore={commit}"));
+    }
     if reporter.listens() {
         command
             .arg("--progress")
@@ -202,6 +248,11 @@ pub fn update(reporter: &Reporter, channel: Channel) -> Result<Updated, Failure>
         });
     }
     let current = installed().ok_or_else(|| Failure::Build("No installed build found".into()))?;
+    if restore.is_some_and(|commit| short(commit) != current.commit) {
+        return Err(Failure::Build(
+            "The installed build does not match the selected commit".into(),
+        ));
+    }
     Ok(if previous.as_ref() == Some(&current) {
         Updated::Already(current.commit)
     } else {

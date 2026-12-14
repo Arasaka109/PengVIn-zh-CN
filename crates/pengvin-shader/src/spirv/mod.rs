@@ -461,6 +461,7 @@ impl std::hash::Hash for ShaderOptions {
             f2i_sat: _,
             abs_as_select: _,
             quad_mask_word,
+            fast_shaders,
         } = target;
         std::hash::Hash::hash(stage, state);
         std::hash::Hash::hash(compute_derivative_groups, state);
@@ -532,6 +533,9 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_abs_as_select(state);
         if *quad_mask_word && *stage == ShaderStage::Pixel {
             state.write(b"pengvin-quad-mask-word-v1");
+        }
+        if !*fast_shaders {
+            state.write(b"pengvin-fast-shaders-off-v1");
         }
         if let Some(va) = rq_null_tlas_counter {
             state.write(b"pengvin-rq-null-tlas-v1");

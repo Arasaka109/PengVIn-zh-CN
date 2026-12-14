@@ -266,7 +266,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }))),
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
-                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel()))
+                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel(), None))
                 .map(|updated| match updated {
                     install::Updated::To(commit) => println!("update: commit {commit} is installed"),
                     install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
