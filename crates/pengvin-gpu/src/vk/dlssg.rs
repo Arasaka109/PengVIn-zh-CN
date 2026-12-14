@@ -15,17 +15,23 @@
 //! evaluation each, at k/N of the way). The first is presented at once; a pacing thread presents the others and
 //! then the real frame, each 1/N of the title's frame interval after the one before.
 
+pub mod apex;
+pub mod capture;
+pub mod replay;
 pub mod xefg;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use pengvin_probe::{Condvar, Mutex};
 
+use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
 
@@ -48,6 +54,8 @@ pub enum Mode {
     Full,
     #[serde(skip)]
     Xefg,
+    #[serde(skip)]
+    Apex,
 }
 
 pengvin_core::choices!(Mode {
@@ -124,7 +132,8 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let choice = match mode {
         Mode::Off => if amd { 2 } else { 1 },
-        Mode::Xefg => 0x32,
+        Mode::Xefg => 0x30 | shown.get() as usize,
+        Mode::Apex => 0x40 | shown.get() as usize,
         Mode::Lite => 0x10 | shown.get() as usize,
         Mode::Full => 0x20 | shown.get() as usize,
     };
@@ -153,7 +162,9 @@ pub(crate) fn apply_switch() -> bool {
 fn mode() -> Option<Mode> {
     match LIVE.load(Ordering::Acquire) {
         0 if crate::settings::settings().xefg.as_ref().is_some_and(|a| a.enabled) => Some(Mode::Xefg),
-        0x32 => Some(Mode::Xefg),
+        0x32..=0x36 => Some(Mode::Xefg),
+        0 if crate::settings::settings().apex_nr.as_ref().is_some_and(|a| a.mode == Mode::Apex) => Some(Mode::Apex),
+        0x42..=0x46 => Some(Mode::Apex),
         0 => crate::settings::settings().dlssg.as_ref().map(|a| a.mode).filter(|m| *m != Mode::Off),
         0x12..=0x16 => Some(Mode::Lite),
         0x22..=0x26 => Some(Mode::Full),
@@ -174,6 +185,7 @@ static DEVICE_READY: AtomicBool = AtomicBool::new(false);
 pub fn wanted() -> bool {
     match mode() {
         Some(Mode::Xefg) => xefg::available(),
+        Some(Mode::Apex) => apex::available(),
         Some(_) => !GAVE_UP.load(Ordering::Acquire),
         None => false,
     }
@@ -181,6 +193,7 @@ pub fn wanted() -> bool {
 
 pub(crate) fn give_up(why: &str) {
     if mode() == Some(Mode::Xefg) { return xefg::failed(why); }
+    if mode() == Some(Mode::Apex) { return apex::failed(why); }
     nv_unavailable(why);
 }
 
@@ -221,7 +234,7 @@ pub fn current() -> Option<(Mode, usize)> {
 }
 
 fn active() -> bool {
-    wanted() && (mode() == Some(Mode::Xefg) || DEVICE_READY.load(Ordering::Acquire))
+    wanted() && (matches!(mode(), Some(Mode::Xefg | Mode::Apex)) || DEVICE_READY.load(Ordering::Acquire))
 }
 
 /// Generating frames: asked for, the device made for it, and not given up on.
@@ -293,9 +306,14 @@ pub(crate) fn device_made(extensions_enabled: bool) {
 
 /// Generated frames a title frame as asked for; the generator may give fewer ([`Generator::frames`]).
 pub(crate) fn requested_frames() -> usize {
-    if mode() == Some(Mode::Xefg) { return 1; }
     match LIVE.load(Ordering::Acquire) {
-        0 => crate::settings::settings().dlssg.as_ref().map_or(1, |a| a.shown.get() as usize - 1),
+        0 if mode() == Some(Mode::Apex) => crate::settings::settings().apex_nr.as_ref().map_or(1, |a| a.shown.get() as usize - 1),
+        0 => {
+            let settings = crate::settings::settings();
+            let shown = settings.xefg.as_ref().filter(|a| a.enabled).map(|a| a.shown)
+                .or_else(|| settings.dlssg.as_ref().map(|a| a.shown)).unwrap_or_default();
+            shown.get() as usize - 1
+        }
         1 | 2 => 1,
         choice => (choice & 15) - 1,
     }
@@ -566,7 +584,6 @@ type ReleaseFeature = unsafe extern "C" fn(*mut c_void) -> u32;
 type SetUuid = unsafe extern "C" fn(*const u8);
 
 struct Library {
-    populate: Populate,
     create: CreateFeature,
     evaluate: EvaluateFeature,
     release: ReleaseFeature,
@@ -665,11 +682,11 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     let path = library_in(folder).ok_or_else(|| format!("no libnvidia-ngx-dlssg.so in {}", folder.display()))?;
     let lib = open(&path)?;
     // SAFETY: the library's exports, by their C signatures (`nvsdk_ngx_vk.h`).
-    let (init, mut library) = unsafe {
+    let (init, populate, mut library) = unsafe {
         (
             symbol::<InitExt2>(lib, c"NVSDK_NGX_VULKAN_Init_Ext2")?,
+            symbol::<Populate>(lib, c"NVSDK_NGX_VULKAN_PopulateParameters_Impl")?,
             Library {
-                populate: symbol(lib, c"NVSDK_NGX_VULKAN_PopulateParameters_Impl")?,
                 create: symbol(lib, c"NVSDK_NGX_VULKAN_CreateFeature1")?,
                 evaluate: symbol(lib, c"NVSDK_NGX_VULKAN_EvaluateFeature")?,
                 release: symbol(lib, c"NVSDK_NGX_VULKAN_ReleaseFeature")?,
@@ -702,7 +719,7 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     }
     let mut caps = Params::new();
     // SAFETY: the library fills our parameter object.
-    let r = unsafe { (library.populate)(caps.as_ptr()) };
+    let r = unsafe { populate(caps.as_ptr()) };
     library.multi_frame_max = caps.get(c"DLSSG.MultiFrameCountMax").and_then(Value::as_u64).map(|v| v.min(u64::from(u32::MAX)) as u32);
     let wanted_caps = ["DLSSG.MultiFrameCountMax", "FrameGeneration.Available", "FrameGeneration.NeedsUpdatedDriver"];
     let caps: Vec<_> = caps.numbers().into_iter().filter(|(k, _)| wanted_caps.contains(&k.as_str())).collect();
@@ -989,7 +1006,7 @@ struct Prepared<T> {
     values: Prepare,
 }
 
-const RING: usize = 3;
+const RING: usize = 6;
 
 /// The images the upscalings' inputs are copied into, a few title frames' worth, and the frames prepared and not
 /// yet presented. A slot is written again only when nothing else names it: a frame whose present has not taken its
@@ -1077,9 +1094,55 @@ impl<T> Ring<T> {
     }
 }
 
+const RETIRE_AFTER: u64 = 8;
+
+struct Retired<T> {
+    entries: Vec<(u64, Arc<T>)>,
+}
+
+impl<T> Retired<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn push(&mut self, at: u64, inputs: Arc<T>) {
+        self.entries.push((at, inputs));
+    }
+
+    fn take_ready(&mut self, now: u64) -> Vec<(u64, Arc<T>)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let (gone, kept) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|(at, inputs)| now >= at.saturating_add(RETIRE_AFTER) && Arc::strong_count(inputs) == 1);
+        self.entries = kept;
+        gone
+    }
+
+    fn take_all(&mut self) -> Vec<(u64, Arc<T>)> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static RING_STATE: Mutex<Ring<Inputs>> = Mutex::new(Ring::new());
+static RETIRED: Mutex<Retired<Inputs>> = Mutex::new(Retired::new());
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
+
+fn retire(inputs: Arc<Inputs>) {
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(crate::frame::current(), inputs);
+}
+
+fn free_retired(now: u64) {
+    let gone = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).take_ready(now);
+    drop(gone);
+}
+
+fn drain_retired() {
+    let old = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+    drop(old);
+}
 
 fn release_inputs() {
     let old = {
@@ -1087,7 +1150,9 @@ fn release_inputs() {
         RECORDING.store(false, Ordering::Release);
         std::mem::replace(&mut *ring, Ring::new())
     };
-    drop(old);
+    for inputs in old.slots.into_iter().flatten() {
+        retire(inputs);
+    }
 }
 
 /// Copies the depth and motion vectors the title gave its upscaler into images of ours, in the title's command
@@ -1108,6 +1173,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
     let depth_size = [depth.description[2], depth.description[3]];
     let motion_size = [motion.description[2], motion.description[3]];
     let title_frame = crate::frame::current();
+    free_retired(title_frame);
     let turn = crate::d3d12x::sync::turn(cmd);
     if turn == 0 {
         return;
@@ -1128,7 +1194,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
             tracing::debug!(?depth_size, depth_format, ?motion_size, motion_format, "Frame generation: copies of the upscaler's depth and motion vectors are made");
             Ok(Inputs { depth, motion })
         },
-        drop,
+        retire,
     );
     if ring.lost > lost {
         let lost = ring.lost;
@@ -1214,7 +1280,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
     r
 }
 
-fn invert(m: &M4) -> Option<M4> {
+pub(crate) fn invert(m: &M4) -> Option<M4> {
     let mut a = [[0.0f64; 8]; 4];
     for i in 0..4 {
         for j in 0..4 {
@@ -1248,7 +1314,7 @@ fn invert(m: &M4) -> Option<M4> {
 }
 
 /// D3D's left-handed perspective (view x right, y up, z forward; depth 0 near 1 far, or 1 near 0 far inverted).
-fn view_to_clip(fov_y: f32, aspect: f32, near: f32, far: f32, inverted: bool, infinite: bool) -> M4 {
+pub(crate) fn view_to_clip(fov_y: f32, aspect: f32, near: f32, far: f32, inverted: bool, infinite: bool) -> M4 {
     let ys = 1.0 / (fov_y * 0.5).tan();
     let xs = ys / aspect;
     let infinite = infinite || !far.is_finite() || far <= near;
@@ -1264,7 +1330,7 @@ fn view_to_clip(fov_y: f32, aspect: f32, near: f32, far: f32, inverted: bool, in
 /// Camera to world from the title's camera (position, up, right, forward), with the position left out: only the
 /// camera's motion between two frames matters, and leaving the world origin out keeps f32 precision (as
 /// Streamline's `calcCameraToPrevCamera` does).
-fn view_to_world(camera: &[[f32; 3]; 4], origin: [f32; 3]) -> M4 {
+pub(crate) fn view_to_world(camera: &[[f32; 3]; 4], origin: [f32; 3]) -> M4 {
     let [pos, up, right, fwd] = *camera;
     let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
     [row(right, 0.0), row(up, 0.0), row(fwd, 0.0), [pos[0] - origin[0], pos[1] - origin[1], pos[2] - origin[2], 1.0]]
@@ -1308,6 +1374,7 @@ fn camera_matrices(now: &Prepare, before: Option<&Prepare>, aspect: f32) -> Came
 // ---------------------------------------------------------------------------------------------- the feature
 
 struct Feature {
+    mode: Mode,
     library: &'static Library,
     handle: *mut c_void,
     size: [u32; 2],
@@ -1318,7 +1385,7 @@ struct Feature {
 
 impl Feature {
     fn create(ctx: &'static VkContext, library: &'static Library, mode: Mode, size: [u32; 2], format: VkFormat, render: [u32; 2]) -> Result<Self, String> {
-        let mut params = Params::new();
+        let mut params = if mode == Mode::Apex { apex::params() } else { Params::new() };
         params.u32(c"CreationNodeMask", 1);
         params.u32(c"VisibilityNodeMask", 1);
         params.u32(c"DLSSG.Width", size[0]);
@@ -1326,6 +1393,15 @@ impl Feature {
         params.u32(c"DLSSG.BackbufferFormat", format as u32);
         params.u32(c"DLSSG.RenderWidth", render[0]);
         params.u32(c"DLSSG.RenderHeight", render[1]);
+        if mode == Mode::Apex {
+            params.u32(c"Width", size[0]);
+            params.u32(c"Height", size[1]);
+            params.u32(c"DLSSG.InternalWidth", render[0]);
+            params.u32(c"DLSSG.InternalHeight", render[1]);
+            params.u32(c"DLSSG.DynamicResolution", 0);
+            params.u32(c"DLSSG.BackbufferSubrectWidth", size[0]);
+            params.u32(c"DLSSG.BackbufferSubrectHeight", size[1]);
+        }
         if mode == Mode::Lite {
             // DLSS-G runs Lite only with UI recomposition off at creation; with it on it silently runs the full
             // model (measured by dlssg-amd on captured frames). The title's HUD is generated with the scene.
@@ -1347,12 +1423,16 @@ impl Feature {
             return Err(format!("NVSDK_NGX_VULKAN_CreateFeature1 failed ({code:#x})"));
         }
         tracing::info!(?size, format, ?render, ?mode, ms = started.elapsed().as_millis() as u64,
-            "NVIDIA frame generation: the feature is made");
-        Ok(Self { library, handle, size, format, render, params })
+            "Frame generation: the feature is made");
+        Ok(Self { mode, library, handle, size, format, render, params })
     }
 
     fn fits(&self, size: [u32; 2], format: VkFormat, render: [u32; 2]) -> bool {
-        self.size == size && self.format == format && render[0] <= self.render[0] && render[1] <= self.render[1]
+        self.size == size && self.format == format && if self.mode == Mode::Apex {
+            render == self.render
+        } else {
+            render[0] <= self.render[0] && render[1] <= self.render[1]
+        }
     }
 }
 
@@ -1360,7 +1440,7 @@ impl Drop for Feature {
     fn drop(&mut self) {
         // SAFETY: our handle, after the queue that ran its evaluations went idle (see where features are dropped).
         let r = unsafe { (self.library.release)(self.handle) };
-        tracing::info!(code = format_args!("{r:#x}"), "NVIDIA frame generation: the feature is released");
+        tracing::info!(code = format_args!("{r:#x}"), "Frame generation: the feature is released");
     }
 }
 
@@ -1375,20 +1455,39 @@ struct Pending {
     swapchain: VkSwapchainKHR,
     index: u32,
     wait: VkSemaphore,
+    /// When `Some((sem, val))`, the GPU batch producing this frame has not been observed complete yet;
+    /// `delay` is added to the batch base time once `sem >= val` to compute `due`.
+    ready: Option<(VkSemaphore, u64)>,
+    delay: Duration,
+    /// Pacing step for this frame's batch; carried across batch boundaries as the minimum gap after this frame.
+    step: Duration,
     due: Instant,
+}
+
+struct PacerState {
+    /// In presentation order: a title frame's later generated frames, then its real frame.
+    queue: std::collections::VecDeque<Pending>,
+    /// Earliest instant the next paced frame should be presented, carrying the pacing deadline across
+    /// batch boundaries.
+    next_due: Option<Instant>,
+    /// First Vulkan error returned by `vkWaitSemaphores` on the pacing thread, surfaced to the presenter.
+    wait_error: Option<VkError>,
 }
 
 struct Pacer {
     /// `None` only in tests: nothing is presented.
     ctx: Option<&'static VkContext>,
-    /// In presentation order: a title frame's later generated frames, then its real frame.
-    pending: Mutex<std::collections::VecDeque<Pending>>,
+    state: Mutex<PacerState>,
     wake: Condvar,
     /// A paced present came back out of date or suboptimal: the swapchain is made again at the next present.
     stale: AtomicBool,
     #[cfg(test)]
     flushed: AtomicU64,
-    /// Set (under `pending`) when the generator goes: the thread presents what is pending and ends.
+    #[cfg(test)]
+    test_result: AtomicI32,
+    #[cfg(test)]
+    presented: Mutex<Vec<(u32, Instant)>>,
+    /// Set (under `state`) when the generator goes: the thread presents what is pending and ends.
     stop: AtomicBool,
 }
 
@@ -1396,11 +1495,19 @@ impl Pacer {
     fn start(ctx: Option<&'static VkContext>) -> Result<(Arc<Self>, std::thread::JoinHandle<()>), String> {
         let pacer = Arc::new(Self {
             ctx,
-            pending: Mutex::new(std::collections::VecDeque::new()),
+            state: Mutex::new(PacerState {
+                queue: std::collections::VecDeque::new(),
+                next_due: None,
+                wait_error: None,
+            }),
             wake: Condvar::new(),
             stale: AtomicBool::new(false),
             #[cfg(test)]
             flushed: AtomicU64::new(0),
+            #[cfg(test)]
+            test_result: AtomicI32::new(VK_SUCCESS),
+            #[cfg(test)]
+            presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
         let run = Arc::clone(&pacer);
@@ -1414,39 +1521,190 @@ impl Pacer {
     /// Ends the pacing thread, after it presented what was pending, and waits for it.
     fn stop(&self, thread: std::thread::JoinHandle<()>) {
         {
-            let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             self.stop.store(true, Ordering::Release);
         }
         self.wake.notify_all();
         let _ = thread.join();
     }
 
-    fn run(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                self.present_all_now(&mut pending);
-                return;
-            }
-            let due = pending.front().map(|p| p.due);
-            match due {
-                None => pending = self.wake.wait(pending).unwrap_or_else(|e| e.into_inner()),
-                Some(due) => {
-                    let now = Instant::now();
-                    if now < due {
-                        pending = self.wake.wait_timeout(pending, due - now).unwrap_or_else(|e| e.into_inner()).0;
-                    } else if let Some(p) = pending.pop_front() {
-                        self.present(&p);
-                    }
-                }
+    /// Schedules all queued frames belonging to `ready` once its GPU batch has completed at `now`,
+    /// preserving `state.next_due` across batch boundaries.
+    fn schedule_ready(state: &mut PacerState, ready: (VkSemaphore, u64), now: Instant) {
+        let Some(front_delay) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| p.delay) else {
+            return;
+        };
+        let earliest = now + front_delay;
+        let front_due = state.next_due.map_or(earliest, |next| earliest.max(next));
+        for p in state.queue.iter_mut() {
+            if p.ready == Some(ready) {
+                p.ready = None;
+                p.due = front_due + p.delay.saturating_sub(front_delay);
             }
         }
     }
 
-    /// Presents `p` on the graphics queue. Callers hold `pending`, so presents keep their order.
+    /// Records a timeline-wait failure so the presenter surfaces it, and flushes pending frames immediately
+    /// (their per-image binary render-done semaphores still guard GPU completion).
+    fn handle_wait_error(&self, state: &mut PacerState, err: VkError) {
+        once!(warn, ?err, "Frame generation: waiting on batch completion timeline failed; flushing pending frames");
+        if state.wait_error.is_none() {
+            state.wait_error = Some(err);
+        }
+        self.present_all_now(state);
+    }
+
+    fn take_wait_error(&self) -> Result<(), VkError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.wait_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn reserve(&self, acquirable: usize, frames: usize) -> bool {
+        let keep = acquirable.saturating_sub(frames);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.queue.len() > keep {
+            if let Some(frame) = state.queue.pop_front() {
+                self.present(&frame);
+                state.next_due = Some(Instant::now() + frame.step);
+            }
+        }
+        if keep == 0 {
+            state.next_due = None;
+        }
+        self.stale.swap(false, Ordering::AcqRel)
+    }
+
+    fn enqueue(
+        &self,
+        swapchain: VkSwapchainKHR,
+        generated: &[(u32, VkSemaphore)],
+        made: usize,
+        real: (u32, VkSemaphore),
+        timing: Option<u64>,
+        batch_done: Option<(VkSemaphore, u64)>,
+        step: Duration,
+        now: Instant,
+    ) -> VkResult {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if generated.is_empty() {
+            self.present_all_now(&mut state);
+            let pres = self.present(&Pending {
+                timing,
+                generated: false,
+                swapchain,
+                index: real.0,
+                wait: real.1,
+                ready: None,
+                delay: Duration::ZERO,
+                step: Duration::ZERO,
+                due: now,
+            });
+            return if self.stale.swap(false, Ordering::AcqRel) && pres == VK_SUCCESS {
+                VK_SUBOPTIMAL_KHR
+            } else {
+                pres
+            };
+        }
+        let immediate = state.queue.is_empty() && state.next_due.is_none_or(|d| now >= d);
+        let mut r = if self.stale.swap(false, Ordering::AcqRel) {
+            VK_SUBOPTIMAL_KHR
+        } else {
+            VK_SUCCESS
+        };
+        let base = state.next_due.map_or(now, |d| now.max(d));
+        for (k, &(index, wait)) in generated.iter().enumerate() {
+            let delay = step * k as u32;
+            let p = Pending {
+                timing,
+                generated: k < made,
+                swapchain,
+                index,
+                wait,
+                ready: batch_done,
+                delay,
+                step,
+                due: base + delay,
+            };
+            if k == 0 && immediate {
+                let pres = self.present(&p);
+                state.next_due = Some(now + step);
+                if pres != VK_SUCCESS {
+                    r = pres;
+                }
+            } else {
+                state.queue.push_back(p);
+            }
+        }
+        let real_delay = step * generated.len() as u32;
+        state.queue.push_back(Pending {
+            timing,
+            generated: false,
+            swapchain,
+            index: real.0,
+            wait: real.1,
+            ready: batch_done,
+            delay: real_delay,
+            step,
+            due: base + real_delay,
+        });
+        drop(state);
+        self.wake.notify_one();
+        r
+    }
+
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                self.present_all_now(&mut state);
+                return;
+            }
+            let Some(front) = state.queue.front() else {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            if let Some((sem, val)) = front.ready
+                && let Some(ctx) = self.ctx
+            {
+                // Wait outside `state` so the presenter thread is never blocked on GPU completion.
+                drop(state);
+                let wait_res = ctx.wait_timeline(sem, val, 10_000_000);
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match wait_res {
+                    Ok(true) => Self::schedule_ready(&mut state, (sem, val), Instant::now()),
+                    Ok(false) => {}
+                    Err(err) => self.handle_wait_error(&mut state, err),
+                }
+                continue;
+            }
+            let due = state.next_due.map_or(front.due, |next| front.due.max(next));
+            let now = Instant::now();
+            if now < due {
+                state = self.wake.wait_timeout(state, due - now).unwrap_or_else(|e| e.into_inner()).0;
+            } else if let Some(p) = state.queue.pop_front() {
+                self.present(&p);
+                state.next_due = Some(Instant::now() + p.step);
+            }
+        }
+    }
+
+    /// Presents `p` on the graphics queue. Callers hold `state`, so presents keep their order.
     fn present(&self, p: &Pending) -> VkResult {
         #[cfg(test)]
-        self.flushed.fetch_add(1, Ordering::Relaxed);
+        {
+            self.flushed.fetch_add(1, Ordering::Relaxed);
+            self.presented.lock().unwrap_or_else(|e| e.into_inner()).push((p.index, Instant::now()));
+            if self.ctx.is_none() {
+                let r = self.test_result.load(Ordering::Acquire);
+                if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR {
+                    self.stale.store(true, Ordering::Release);
+                }
+                return r;
+            }
+        }
         let guard = super::shown::presenting();
         let timed = p.timing.is_some() && super::shown::may_time(p.swapchain);
         let timing = super::swapchain::present_timing(None, p.timing.unwrap_or_default(), |_| None);
@@ -1493,10 +1751,11 @@ impl Pacer {
 
     /// Presents everything still pending at once, in order. An acquired image is given back only by presenting
     /// it, so a late generated frame is shown (briefly) rather than dropped.
-    fn present_all_now(&self, pending: &mut std::collections::VecDeque<Pending>) {
-        while let Some(p) = pending.pop_front() {
+    fn present_all_now(&self, state: &mut PacerState) {
+        while let Some(p) = state.queue.pop_front() {
             self.present(&p);
         }
+        state.next_due = None;
     }
 }
 
@@ -1505,6 +1764,7 @@ impl Pacer {
 /// What one present generates from: the title frame's prepared inputs and the images it needs.
 pub(crate) struct Generation {
     pub(crate) ready: (VkSemaphore, u64),
+    title_frame: u64,
     inputs: Arc<Inputs>,
     pub(crate) values: Prepare,
     camera: Camera,
@@ -1521,6 +1781,10 @@ pub(crate) struct Generator {
     output: Option<OwnImage>,
     /// Acquire semaphores, [`requested_frames`] per presenter slot.
     acquire: Vec<VkSemaphore>,
+    /// Signaled on `graphics_queue` when each recorded batch completes so the pacing thread can time presents
+    /// off GPU completion without stalling the presenter thread.
+    done_timeline: VkSemaphore,
+    done_value: u64,
     /// Generated frames a title frame: the request, within the library's `MultiFrameCountMax`.
     frames: usize,
     in_flight: Vec<Option<Arc<Inputs>>>,
@@ -1533,6 +1797,7 @@ pub(crate) struct Generator {
     last_present: Option<Instant>,
     /// The title's frame interval, smoothed (seconds).
     interval: f64,
+    capture: Option<capture::Recorder>,
 }
 
 // SAFETY: used by the presenter alone.
@@ -1547,6 +1812,14 @@ impl Generator {
         let mode = mode().filter(|_| active())?;
         let library = if mode == Mode::Xefg {
             None
+        } else if mode == Mode::Apex {
+            match apex::library(ctx) {
+                Ok(l) => Some(l),
+                Err(why) => {
+                    apex::failed(&why);
+                    return None;
+                }
+            }
         } else {
             let asked = crate::settings::settings().dlssg.as_ref()?;
             match LIBRARY.get_or_init(|| load(ctx, &asked.folder)) {
@@ -1558,8 +1831,10 @@ impl Generator {
             }
         };
         let requested = requested_frames();
-        let max = library.and_then(|l| l.multi_frame_max);
-        let frames = requested.min(max.map_or(1, |m| m.max(1) as usize));
+        let frames = match library {
+            Some(l) => requested.min(l.multi_frame_max.unwrap_or(1).max(1) as usize),
+            None => requested,
+        };
         tracing::info!(?mode, requested, generated = frames, "Frame generation enabled");
         let mut acquire = Vec::with_capacity(slots * frames);
         for _ in 0..slots * frames {
@@ -1572,10 +1847,19 @@ impl Generator {
                 }
             }
         }
+        let done_timeline = match ctx.create_timeline_semaphore(0) {
+            Ok(s) => s,
+            Err(why) => {
+                acquire.into_iter().for_each(|s| ctx.destroy_semaphore(s));
+                give_up(&format!("a timeline semaphore could not be made: {why}"));
+                return None;
+            }
+        };
         // Started last: nothing after it can fail, so the thread is always ended by `destroy` or `Drop`.
         let (pacer, pacing) = match Pacer::start(Some(ctx)) {
             Ok(started) => started,
             Err(why) => {
+                ctx.destroy_semaphore(done_timeline);
                 acquire.into_iter().for_each(|s| ctx.destroy_semaphore(s));
                 give_up(&why);
                 return None;
@@ -1590,6 +1874,8 @@ impl Generator {
             backbuffer: None,
             output: None,
             acquire,
+            done_timeline,
+            done_value: 0,
             frames,
             in_flight: (0..slots).map(|_| None).collect(),
             pacer,
@@ -1599,6 +1885,7 @@ impl Generator {
             displayed: 0,
             last_present: None,
             interval: 1.0 / 60.0,
+            capture: capture::Recorder::from_settings(ctx, slots),
         })
     }
 
@@ -1607,14 +1894,11 @@ impl Generator {
     }
 
     pub(crate) fn reserve(&self, acquirable: usize) -> bool {
-        let keep = acquirable.saturating_sub(self.frames);
-        let mut pending = self.pacer.pending.lock().unwrap_or_else(|e| e.into_inner());
-        while pending.len() > keep {
-            if let Some(frame) = pending.pop_front() {
-                self.pacer.present(&frame);
-            }
-        }
-        self.pacer.stale.swap(false, Ordering::AcqRel)
+        self.pacer.reserve(acquirable, self.frames)
+    }
+
+    pub(crate) fn take_wait_error(&self) -> Result<(), VkError> {
+        self.pacer.take_wait_error()
     }
 
     pub(crate) fn displayed(&mut self, swapchain: VkSwapchainKHR) -> Option<u64> {
@@ -1623,7 +1907,7 @@ impl Generator {
     }
 
     pub(crate) fn warming_up(&self, g: &Generation) -> bool {
-        self.mode == Mode::Xefg && g.reset
+        matches!(self.mode, Mode::Xefg | Mode::Apex) && g.reset
     }
 
     pub(crate) fn frames(&self) -> usize {
@@ -1631,7 +1915,12 @@ impl Generator {
     }
 
     pub(crate) fn extra_swapchain_images(&self) -> u32 {
-        (2 * self.frames as u32 - 1).max(2)
+        (2 * self.frames as u32 + 1).max(4)
+    }
+
+    pub(crate) fn next_signal(&mut self) -> (VkSemaphore, u64) {
+        self.done_value += 1;
+        (self.done_timeline, self.done_value)
     }
 
     /// The semaphore generated frame `k` (from 0) of presenter slot `slot` acquires its swapchain image with.
@@ -1643,7 +1932,11 @@ impl Generator {
     /// [`prepare`] keyed its inputs), when that frame was prepared, after the feature and our images were made for
     /// the swapchain's size and format. `slot`'s last frame has finished.
     pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, swapchain_format: VkFormat) -> Option<Generation> {
+        if let Some(cap) = &mut self.capture {
+            cap.collect(slot);
+        }
         self.in_flight[slot] = None;
+        free_retired(title_frame);
         if !active() || crate::frame::samples_presents() {
             self.last = None;
             return None;
@@ -1673,7 +1966,7 @@ impl Generator {
         let before = previous.as_ref().filter(|(f, _)| f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
         let reset = before.is_none();
         let camera = if self.mode == Mode::Xefg { IDENTITY_CAMERA } else { camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32) };
-        Some(Generation { ready, inputs, values, camera, reset })
+        Some(Generation { ready, title_frame, inputs, values, camera, reset })
     }
 
     pub(crate) fn recorded(&mut self, frame: u64, values: Option<(Prepare, usize)>) {
@@ -1690,10 +1983,11 @@ impl Generator {
         }
         self.last = None;
         // Never smaller than before: dynamic resolution moves the render size up and down.
-        let render = self.feature.as_ref().map_or(render, |f| [render[0].max(f.render[0]), render[1].max(f.render[1])]);
+        let render = self.feature.as_ref().filter(|f| f.mode != Mode::Apex).map_or(render, |f| [render[0].max(f.render[0]), render[1].max(f.render[1])]);
         // Whatever the presenter's earlier frames recorded with the old ones has finished.
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         self.feature = None;
+        drain_retired();
         if !images_fit {
             self.backbuffer = None;
             self.output = None;
@@ -1734,6 +2028,9 @@ impl Generator {
         barrier(ctx, cmd, &first);
         blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
         barrier(ctx, cmd, &[]);
+        if let Some(cap) = &mut self.capture {
+            cap.record(cmd, slot, back, &g.inputs, g.values, g.title_frame);
+        }
 
         let emit = |k: usize, image: VkImage, made: bool| {
             barrier(ctx, cmd, &[]);
@@ -1746,19 +2043,17 @@ impl Generator {
             barrier(ctx, cmd, &[]);
         };
         let made = if let Some(xe) = &mut self.xe {
-            if let Some(&image) = generated.first() {
-                let made = match xe.generate(cmd, &g, back, out) {
-                    Ok(()) => true,
-                    Err(why) => {
-                        xefg::failed(&why);
-                        false
-                    }
-                };
-                emit(0, image, made);
-                usize::from(made)
-            } else {
-                0
+            let mut made = 0;
+            if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
+                emit(made, generated[made], true);
+                made += 1;
+            }) {
+                xefg::failed(&why);
+                for (k, &image) in generated.iter().enumerate().skip(made) {
+                    emit(k, image, false);
+                }
             }
+            made
         } else if let Some(feature) = &mut self.feature {
             Self::evaluate(feature, cmd, &g, back, out, generated, emit)
         } else {
@@ -1796,7 +2091,8 @@ impl Generator {
         p.ptr(c"DLSSG.Depth", &depth_res);
         p.ptr(c"DLSSG.MVecs", &motion_res);
         p.ptr(c"DLSSG.OutputInterpolated", &out_res);
-        p.u32(c"DLSSG.MultiFrameCount", generated.len() as u32);
+        let count = generated.len().max(1);
+        p.u32(c"DLSSG.MultiFrameCount", count as u32);
         p.u32(c"DLSSG.Reset", u32::from(g.reset));
         p.ptr(c"DLSSG.CameraViewToClip", g.camera.view_to_clip.as_ptr());
         p.ptr(c"DLSSG.ClipToCameraView", g.camera.clip_to_view.as_ptr());
@@ -1804,9 +2100,14 @@ impl Generator {
         p.ptr(c"DLSSG.ClipToLensClip", lens.as_ptr());
         p.ptr(c"DLSSG.ClipToPrevClip", g.camera.clip_to_prev_clip.as_ptr());
         p.ptr(c"DLSSG.PrevClipToClip", g.camera.prev_clip_to_clip.as_ptr());
-        // FidelityFX scales motion vectors to pixels; DLSS-G wants them in [-1, 1] of the image.
-        p.f32(c"DLSSG.MvecScaleX", v.motion_scale[0] / mv_size[0].max(1) as f32);
-        p.f32(c"DLSSG.MvecScaleY", v.motion_scale[1] / mv_size[1].max(1) as f32);
+        let apex = feature.mode == Mode::Apex;
+        let scale = if apex {
+            v.motion_scale
+        } else {
+            std::array::from_fn(|i| v.motion_scale[i] / mv_size[i].max(1) as f32)
+        };
+        p.f32(c"DLSSG.MvecScaleX", scale[0]);
+        p.f32(c"DLSSG.MvecScaleY", scale[1]);
         p.f32(c"DLSSG.JitterOffsetX", v.jitter[0]);
         p.f32(c"DLSSG.JitterOffsetY", v.jitter[1]);
         p.u32(c"DLSSG.MvecJittered", u32::from(flags & FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0));
@@ -1843,26 +2144,43 @@ impl Generator {
                 }
             }
         }
-        let mut made = generated.len();
-        for (k, &image) in generated.iter().enumerate() {
+        if apex {
+            apex::transition(cmd, back, &g.inputs, true);
+        }
+        let mut made = count;
+        for k in 0..count {
             if k < made {
                 p.u32(c"DLSSG.MultiFrameIndex", k as u32 + 1);
                 let code = unsafe { (feature.library.evaluate)(cmd, feature.handle, params_ptr, std::ptr::null()) };
+                if apex && (!ngx_ok(code) || k + 1 == count) {
+                    apex::transition(cmd, back, &g.inputs, false);
+                }
                 if !ngx_ok(code) {
                     made = k;
-                    nv_unavailable(&format!("NVSDK_NGX_VULKAN_EvaluateFeature failed ({code:#x})"));
+                    give_up(&format!("NVSDK_NGX_VULKAN_EvaluateFeature failed ({code:#x})"));
                 } else if g.reset && k == 0 {
-                    tracing::info!(values = ?g.values, camera = ?g.camera, frames = generated.len(), "NVIDIA frame generation: an evaluation from a reset (first, or after a frame without one)");
+                    tracing::info!(values = ?g.values, camera = ?g.camera, frames = generated.len(), "Frame generation: an evaluation from a reset (first, or after a frame without one)");
                 }
             }
-            emit(k, image, k < made);
+            if let Some(&image) = generated.get(k) {
+                emit(k, image, k < made);
+            }
         }
-        made
+        made.min(generated.len())
     }
 
-    /// Presents the first generated frame now and hands the others and then the real one to the pacing thread, at
-    /// even steps over the title's frame interval. Returns the first generated frame's present result.
-    pub(crate) fn present(&mut self, swapchain: VkSwapchainKHR, generated: &[(u32, VkSemaphore)], made: usize, real: (u32, VkSemaphore), timing: Option<u64>) -> VkResult {
+    /// Presents the first generated frame now (when nothing earlier is still being paced) and hands the others and
+    /// then the real one to the pacing thread, at even steps over the title's frame interval once the GPU batch
+    /// finishes. Returns the first generated frame's present result.
+    pub(crate) fn present(
+        &mut self,
+        swapchain: VkSwapchainKHR,
+        generated: &[(u32, VkSemaphore)],
+        made: usize,
+        real: (u32, VkSemaphore),
+        timing: Option<u64>,
+        batch_done: Option<(VkSemaphore, u64)>,
+    ) -> VkResult {
         let now = Instant::now();
         if let Some(last) = self.last_present.replace(now) {
             let dt = now.duration_since(last).as_secs_f64();
@@ -1873,30 +2191,13 @@ impl Generator {
         }
         // Shown frames are evenly spaced over the title's frame interval.
         self.batches += 1;
-        if self.batches == 1 + u64::from(self.mode == Mode::Xefg) {
+        if self.batches == 1 + u64::from(matches!(self.mode, Mode::Xefg | Mode::Apex)) {
             tracing::info!(mode = ?self.mode, multiplier = generated.len() + 1, "Frame generation: first paced batch");
         } else if self.batches == 30 {
             tracing::info!(multiplier = generated.len() + 1, "Frame generation: 30th paced batch");
         }
         let step = Duration::from_secs_f64((self.interval / (generated.len() + 1) as f64).clamp(0.0, 0.05));
-        let mut pending = self.pacer.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.pacer.present_all_now(&mut pending);
-        if generated.is_empty() {
-            return self.pacer.present(&Pending { timing, generated: false, swapchain, index: real.0, wait: real.1, due: now });
-        }
-        let mut r = VK_SUCCESS;
-        for (k, &(index, wait)) in generated.iter().enumerate() {
-            let p = Pending { timing, generated: k < made, swapchain, index, wait, due: now + step * k as u32 };
-            if k == 0 {
-                r = self.pacer.present(&p);
-            } else {
-                pending.push_back(p);
-            }
-        }
-        pending.push_back(Pending { timing, generated: false, swapchain, index: real.0, wait: real.1, due: now + step * generated.len() as u32 });
-        drop(pending);
-        self.pacer.wake.notify_one();
-        r
+        self.pacer.enqueue(swapchain, generated, made, real, timing, batch_done, step, now)
     }
 
     /// Presents what the pacing thread holds, ends it and waits for it.
@@ -1910,11 +2211,16 @@ impl Generator {
     pub(crate) fn destroy(mut self) {
         self.stop_pacing();
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+        if let Some(cap) = &mut self.capture {
+            cap.finish();
+        }
         self.feature = None;
         self.in_flight.clear();
+        drain_retired();
         for s in self.acquire.drain(..) {
             self.ctx.destroy_semaphore(s);
         }
+        self.ctx.destroy_semaphore(self.done_timeline);
     }
 }
 
@@ -2066,20 +2372,246 @@ mod tests {
         assert_eq!(made, RING as u32 + 1);
     }
 
+    #[test]
+    fn retired_inputs_wait_for_age_and_unique_ownership_before_dropping() {
+        let mut retired = Retired::new();
+        let solo = Arc::new(Written(AtomicU64::new(10)));
+        let held = Arc::new(Written(AtomicU64::new(11)));
+        let external = Arc::clone(&held);
+
+        retired.push(10, solo);
+        retired.push(10, held);
+
+        // Before RETIRE_AFTER frames have elapsed, nothing is freed.
+        assert!(retired.take_ready(10 + RETIRE_AFTER - 1).is_empty());
+        assert_eq!(retired.entries.len(), 2);
+
+        // At RETIRE_AFTER frames, only the uniquely owned entry is freed; the held one stays.
+        let freed = retired.take_ready(10 + RETIRE_AFTER);
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0].1.0.load(Ordering::Relaxed), 10);
+        assert_eq!(retired.entries.len(), 1);
+
+        // Once the external reference is dropped, the remaining entry is freed on the next check.
+        drop(external);
+        let freed = retired.take_ready(10 + RETIRE_AFTER);
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0].1.0.load(Ordering::Relaxed), 11);
+        assert!(retired.entries.is_empty());
+
+        // `take_all` drains entries regardless of age (used after GPU wait_idle).
+        retired.push(100, Arc::new(Written(AtomicU64::new(100))));
+        assert_eq!(retired.take_all().len(), 1);
+        assert!(retired.entries.is_empty());
+    }
+
     /// The pacing thread ends when told, presenting first what it holds (even a frame due far later), and is joined.
     #[test]
     fn the_pacing_thread_ends_when_its_generator_goes() {
         let (pacer, thread) = Pacer::start(None).unwrap();
         let later = Instant::now() + Duration::from_secs(3600);
-        pacer.pending.lock().unwrap().push_back(Pending { timing: None, generated: false, swapchain: 0, index: 0, wait: 0, due: later });
+        pacer.state.lock().unwrap().queue.push_back(Pending {
+            timing: None,
+            generated: false,
+            swapchain: 0,
+            index: 0,
+            wait: 0,
+            ready: None,
+            delay: Duration::ZERO,
+            step: Duration::ZERO,
+            due: later,
+        });
         pacer.wake.notify_one();
         let (done, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             pacer.stop(thread);
-            let _ = done.send((pacer.pending.lock().unwrap().len(), pacer.flushed.load(Ordering::Relaxed)));
+            let _ = done.send((pacer.state.lock().unwrap().queue.len(), pacer.flushed.load(Ordering::Relaxed)));
         });
         let (left, late_real) = ended.recv_timeout(Duration::from_secs(10)).expect("the pacing thread ends and is joined");
         assert_eq!((left, late_real), (0, 1), "the pending real frame is presented before the thread ends");
+    }
+
+    #[test]
+    fn batch_boundary_carries_pacing_deadline_for_ready_and_late_batches() {
+        let pacer = Pacer {
+            ctx: None,
+            state: Mutex::new(PacerState {
+                queue: std::collections::VecDeque::new(),
+                next_due: None,
+                wait_error: None,
+            }),
+            wake: Condvar::new(),
+            stale: AtomicBool::new(false),
+            flushed: AtomicU64::new(0),
+            test_result: AtomicI32::new(VK_SUCCESS),
+            presented: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let step = Duration::from_millis(8);
+
+        // Batch A submitted at 0 ms (immediate A.gen[0], queued A.real with delay 8 ms).
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, Some((1, 1)), step, ms(0)), VK_SUCCESS);
+        // Batch B submitted at 16 ms while A.real is still pending.
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, Some((1, 2)), step, ms(16)), VK_SUCCESS);
+
+        let mut state = pacer.state.lock().unwrap();
+        // A completes on GPU at 25 ms -> A.real is due at 33 ms.
+        Pacer::schedule_ready(&mut state, (1, 1), ms(25));
+        assert_eq!(state.queue[0].index, 1);
+        assert_eq!(state.queue[0].ready, None);
+        assert_eq!(state.queue[0].due, ms(33));
+
+        // Present A.real at 33 ms -> carries next_due = 41 ms across the batch boundary.
+        let a_real = state.queue.pop_front().unwrap();
+        state.next_due = Some(ms(33) + a_real.step);
+
+        // Already-ready Batch B (completed at 31 ms, observed at 33 ms): must pace at 41 ms and 49 ms, not 33 ms.
+        Pacer::schedule_ready(&mut state, (1, 2), ms(33));
+        assert_eq!(state.queue[0].index, 2);
+        assert_eq!(state.queue[0].ready, None);
+        assert_eq!(state.queue[0].due, ms(41));
+        assert_eq!(state.queue[1].index, 3);
+        assert_eq!(state.queue[1].ready, None);
+        assert_eq!(state.queue[1].due, ms(49));
+
+        // Drain B at 41 ms and 49 ms -> next_due = 57 ms.
+        let _b_gen = state.queue.pop_front().unwrap();
+        let b_real = state.queue.pop_front().unwrap();
+        state.next_due = Some(ms(49) + b_real.step);
+        drop(state);
+
+        // Batch C submitted at 50 ms while queue is empty but now < next_due (57 ms): must NOT present immediately.
+        assert_eq!(pacer.enqueue(0, &[(4, 0)], 1, (5, 0), None, Some((1, 3)), step, ms(50)), VK_SUCCESS);
+        let mut state = pacer.state.lock().unwrap();
+        assert_eq!(state.queue.len(), 2, "C.gen[0] must queue behind next_due instead of presenting immediately");
+
+        // Late Batch C completes at 61 ms (> 57 ms): schedules immediately at 61 ms and 69 ms with no extra wait.
+        Pacer::schedule_ready(&mut state, (1, 3), ms(61));
+        assert_eq!(state.queue[0].due, ms(61));
+        assert_eq!(state.queue[1].due, ms(69));
+    }
+
+    #[test]
+    fn queued_batches_on_pacer_thread_do_not_collapse_across_boundaries() {
+        let (pacer, thread) = Pacer::start(None).unwrap();
+        let step = Duration::from_millis(20);
+        let now = Instant::now();
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, now), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, now), VK_SUCCESS);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if pacer.flushed.load(Ordering::Acquire) >= 4 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for both batches to present");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pacer.stop(thread);
+
+        let presented = pacer.presented.lock().unwrap();
+        let indices: Vec<u32> = presented.iter().map(|&(i, _)| i).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+        let boundary_gap = presented[2].1.saturating_duration_since(presented[1].1);
+        assert!(
+            boundary_gap >= Duration::from_millis(12),
+            "expected paced gap across batch boundary (step=20ms), got {boundary_gap:?}"
+        );
+    }
+
+    #[test]
+    fn image_pressure_reserve_flushes_immediately_without_waiting() {
+        let (pacer, thread) = Pacer::start(None).unwrap();
+        let step = Duration::from_secs(60);
+        let now = Instant::now();
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, now), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, now), VK_SUCCESS);
+        // Queue holds [1, 2, 3]; reserving with acquirable=3, frames=1 keeps 2 and flushes frame 1 immediately.
+        assert!(!pacer.reserve(3, 1));
+        assert_eq!(pacer.state.lock().unwrap().queue.len(), 2);
+        assert_eq!(pacer.flushed.load(Ordering::Acquire), 2);
+        // Full flush (reserve 0) drains everything and clears next_due.
+        assert!(!pacer.reserve(0, 1));
+        let state = pacer.state.lock().unwrap();
+        assert!(state.queue.is_empty());
+        assert!(state.next_due.is_none());
+        drop(state);
+        pacer.stop(thread);
+    }
+
+    #[test]
+    fn immediate_present_preserves_stale_without_masking_new_errors() {
+        let (pacer, thread) = Pacer::start(None).unwrap();
+        let step = Duration::from_millis(8);
+
+        // Stale flag set before an immediate present that returns VK_SUCCESS must still return VK_SUBOPTIMAL_KHR.
+        pacer.stale.store(true, Ordering::Release);
+        pacer.test_result.store(VK_SUCCESS, Ordering::Release);
+        let r = pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, Instant::now());
+        assert_eq!(r, VK_SUBOPTIMAL_KHR);
+        assert!(!pacer.stale.load(Ordering::Acquire));
+
+        // Clear queue for the next immediate check.
+        let _ = pacer.reserve(0, 1);
+
+        // Stale flag set before an immediate present that fails must NOT mask the new error.
+        pacer.stale.store(true, Ordering::Release);
+        pacer.test_result.store(VK_ERROR_DEVICE_LOST, Ordering::Release);
+        let r = pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, Instant::now());
+        assert_eq!(r, VK_ERROR_DEVICE_LOST);
+
+        // Stale flag set on the non-immediate path must return VK_SUBOPTIMAL_KHR.
+        pacer.stale.store(true, Ordering::Release);
+        pacer.test_result.store(VK_SUCCESS, Ordering::Release);
+        let r = pacer.enqueue(0, &[(4, 0)], 1, (5, 0), None, None, step, Instant::now());
+        assert_eq!(r, VK_SUBOPTIMAL_KHR);
+
+        // Stale flag on the empty-generated (warmup) path must also propagate on VK_SUCCESS.
+        pacer.stale.store(true, Ordering::Release);
+        let r = pacer.enqueue(0, &[], 0, (6, 0), None, None, step, Instant::now());
+        assert_eq!(r, VK_SUBOPTIMAL_KHR);
+
+        pacer.stop(thread);
+    }
+
+    #[test]
+    fn timeline_wait_error_flushes_and_surfaces_to_presenter() {
+        let (pacer, thread) = Pacer::start(None).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        {
+            let mut state = pacer.state.lock().unwrap();
+            state.queue.push_back(Pending {
+                timing: None,
+                generated: true,
+                swapchain: 0,
+                index: 10,
+                wait: 0,
+                ready: Some((1, 1)),
+                delay: Duration::ZERO,
+                step: Duration::from_millis(8),
+                due: later,
+            });
+            state.queue.push_back(Pending {
+                timing: None,
+                generated: false,
+                swapchain: 0,
+                index: 11,
+                wait: 0,
+                ready: Some((1, 1)),
+                delay: Duration::from_millis(8),
+                step: Duration::from_millis(8),
+                due: later,
+            });
+            pacer.handle_wait_error(&mut state, VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST));
+            assert!(state.queue.is_empty());
+            assert!(state.next_due.is_none());
+        }
+        assert_eq!(pacer.flushed.load(Ordering::Acquire), 2);
+        assert_eq!(pacer.take_wait_error(), Err(VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST)));
+        assert_eq!(pacer.take_wait_error(), Ok(()));
+        pacer.stop(thread);
     }
 
     #[test]
@@ -2295,7 +2827,7 @@ mod tests {
                             bytes[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
                         }
                     }
-                    let generation = Generation { ready: (0, 0), inputs: Arc::clone(&inputs), values, camera: IDENTITY_CAMERA, reset: frame == 0 };
+                    let generation = Generation { ready: (0, 0), title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values, camera: IDENTITY_CAMERA, reset: frame == 0 };
                     let real_from = if first_record { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
                     first_record = false;
                     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {

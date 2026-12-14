@@ -190,11 +190,13 @@ impl Snapshot {
         let mut graphics: std::collections::BTreeMap<_, _> = self.settings.into_iter()
             .filter(|(key, setting)| {
                 key.starts_with("display.") || key == "title.console" || key == "title.menu"
+                    || key == "run.warm_objects"
                     || (key == "dev.mip_bias" && setting.value.as_f64().is_some_and(|v| v != 0.0))
                     || (matches!(key.as_str(), "dev.lod_scale" | "dev.fsr_sharpness") && !setting.value.is_null())
-                    || (matches!(key.as_str(), "dev.lighting_first" | "dev.shadow_batch" | "dev.pager_vram") && setting.value == true)
+                    || (matches!(key.as_str(), "dev.lighting_first" | "dev.shadow_batch" | "dev.pager_vram" | "dev.slot2_demand" | "dev.shared_tables" | "dev.linear_readback") && setting.value == true)
                     || (key == "dev.recording_threads" && setting.value.as_u64().is_some_and(|n| n > 5))
                     || (key == "dev.recording_async_compute" && setting.value == false)
+                    || key.starts_with("graphics.")
             })
             .map(|(key, setting)| (key, setting.value))
             .collect();

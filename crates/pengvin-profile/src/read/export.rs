@@ -248,7 +248,8 @@ fn card(recording: &Recording, trace: &mut Trace<'_>, from: u64, to: u64) -> io:
                 Some(&track) => track,
                 None => {
                     queues.insert(command.queue, next);
-                    let name = card.queues.get(&command.queue).map_or_else(|| "card".to_owned(), |queue| format!("card, {queue}"));
+                    let prefix = if recording.query_stamps() { "card (queries)" } else { "card" };
+                    let name = card.queues.get(&command.queue).map_or_else(|| prefix.to_owned(), |queue| format!("{prefix}, {queue}"));
                     trace.track(next, Some(FRAMES), &name, |_| {})?;
                     next
                 }

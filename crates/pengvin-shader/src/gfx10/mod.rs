@@ -16,9 +16,10 @@ pub(crate) mod sp3;
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 pub(crate) use fields::BVH_A16_HALVES;
 
-use std::collections::BTreeMap;
-
 use crate::ShaderError;
+use smallvec::SmallVec;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -44,12 +45,14 @@ pub enum Encoding {
     Scratch,
 }
 
+pub type Words = SmallVec<[u32; 5]>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     pub offset: usize,
     pub encoding: Encoding,
     pub opcode: u16,
-    pub words: Vec<u32>,
+    pub words: Words,
     name: Option<&'static str>,
 }
 
@@ -59,7 +62,7 @@ impl Instruction {
             offset,
             encoding,
             opcode,
-            words,
+            words: SmallVec::from_vec(words),
             name: name(encoding, opcode),
         }
     }
@@ -104,16 +107,37 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
-    let mut found = BTreeMap::new();
+    let mut seen = vec![0u8; code.len().div_ceil(8)];
+    let mut list = Vec::<Instruction>::new();
+    let mut ordered = true;
+    let mut positions = OnceCell::<BTreeMap<usize, usize>>::new();
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while !found.contains_key(&offset) {
+        loop {
+            let bit = 1 << (offset % 8);
+            if seen.get(offset / 8).is_some_and(|b| b & bit != 0) {
+                break;
+            }
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
-                found.range(..at).next_back().map(|(_, i)| i)
+                if ordered {
+                    return list.iter().rev().find(|i| i.offset < at);
+                }
+                let index = positions.get_or_init(|| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(i, inst)| (inst.offset, i))
+                        .collect()
+                });
+                index.range(..at).next_back().map(|(_, &i)| &list[i])
             })?;
-            found.insert(offset, inst);
+            if let Some(index) = positions.get_mut() {
+                index.insert(offset, list.len());
+            }
+            seen[offset / 8] |= bit;
+            ordered &= list.last().is_none_or(|i| i.offset < offset);
+            list.push(inst);
             match flow {
                 Flow::Next => offset = next,
                 Flow::Stop => break,
@@ -125,7 +149,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
             }
         }
     }
-    let list: Vec<Instruction> = found.into_values().collect();
+    if !ordered {
+        list.sort_unstable_by_key(|i| i.offset);
+    }
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
@@ -312,48 +338,69 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         }
     };
     let opcode = opcode as u16;
+    let mut words = SmallVec::new();
+    words.push(w);
+    for i in 1..len {
+        words.push(word(i)?);
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
         name: name(encoding, opcode),
     })
 }
 
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
-    use opcodes as t;
+    const fn index<const N: usize>(pairs: &[(u16, &'static str)]) -> [Option<&'static str>; N] {
+        let mut names = [None; N];
+        let mut i = 0;
+        while i < pairs.len() {
+            let (op, name) = pairs[i];
+            assert!(names[op as usize].is_none());
+            names[op as usize] = Some(name);
+            i += 1;
+        }
+        names
+    }
+
+    macro_rules! names {
+        ($group:ident) => {{
+            const PAIRS: &[(u16, &str)] = opcodes::$group;
+            const N: usize = PAIRS[PAIRS.len() - 1].0 as usize + 1;
+            static TABLE: [Option<&str>; N] = index(PAIRS);
+            TABLE.as_slice()
+        }};
+    }
     let (table, op) = match encoding {
-        Encoding::Sop2 => (t::SOP2, opcode),
-        Encoding::Sopk => (t::SOPK, opcode),
-        Encoding::Sop1 => (t::SOP1, opcode),
-        Encoding::Sopc => (t::SOPC, opcode),
-        Encoding::Sopp => (t::SOPP, opcode),
-        Encoding::Smem => (t::SMEM, opcode),
-        Encoding::Vop2 => (t::VOP2, opcode),
-        Encoding::Vop1 => (t::VOP1, opcode),
-        Encoding::Vopc => (t::VOPC, opcode),
+        Encoding::Sop2 => (names!(SOP2), opcode),
+        Encoding::Sopk => (names!(SOPK), opcode),
+        Encoding::Sop1 => (names!(SOP1), opcode),
+        Encoding::Sopc => (names!(SOPC), opcode),
+        Encoding::Sopp => (names!(SOPP), opcode),
+        Encoding::Smem => (names!(SMEM), opcode),
+        Encoding::Vop2 => (names!(VOP2), opcode),
+        Encoding::Vop1 => (names!(VOP1), opcode),
+        Encoding::Vopc => (names!(VOPC), opcode),
         Encoding::Vop3 => match opcode {
-            0x000..0x100 => (t::VOPC, opcode),
-            0x100..0x140 => (t::VOP2, opcode - 0x100),
-            0x180..0x200 => (t::VOP1, opcode - 0x180),
-            _ => (t::VOP3, opcode),
+            0x000..0x100 => (names!(VOPC), opcode),
+            0x100..0x140 => (names!(VOP2), opcode - 0x100),
+            0x180..0x200 => (names!(VOP1), opcode - 0x180),
+            _ => (names!(VOP3), opcode),
         },
-        Encoding::Vop3p => (t::VOP3P, opcode),
-        Encoding::Vintrp => (t::VINTRP, opcode),
-        Encoding::Ds => (t::DS, opcode),
-        Encoding::Mubuf => (t::MUBUF, opcode),
-        Encoding::Mtbuf => (t::MTBUF, opcode),
-        Encoding::Mimg => (t::MIMG, opcode),
+        Encoding::Vop3p => (names!(VOP3P), opcode),
+        Encoding::Vintrp => (names!(VINTRP), opcode),
+        Encoding::Ds => (names!(DS), opcode),
+        Encoding::Mubuf => (names!(MUBUF), opcode),
+        Encoding::Mtbuf => (names!(MTBUF), opcode),
+        Encoding::Mimg => (names!(MIMG), opcode),
         Encoding::Exp => return Some("exp"),
-        Encoding::Flat => (t::FLAT, opcode),
-        Encoding::Global => (t::GLOBAL, opcode),
-        Encoding::Scratch => (t::SCRATCH, opcode),
+        Encoding::Flat => (names!(FLAT), opcode),
+        Encoding::Global => (names!(GLOBAL), opcode),
+        Encoding::Scratch => (names!(SCRATCH), opcode),
     };
-    table
-        .binary_search_by_key(&op, |&(o, _)| o)
-        .ok()
-        .map(|i| table[i].1)
+    table.get(op as usize).copied().flatten()
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {

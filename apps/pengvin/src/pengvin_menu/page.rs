@@ -1,17 +1,20 @@
 #![allow(unsafe_code, non_snake_case)]
 
 use super::config::{self, draft, draft::ids::*};
+use super::graphics::{self, FIRST_SID, MenuRow};
 use super::gpu_caps::{self, UpscalerBackend};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image};
 use super::shared;
 use super::sys;
 use pengvin_hle::{SettingsAcceptPress, SettingsAcceptTarget};
 use pengvin_loader::script_hook::{BenchmarkAvailability, benchmark_availability};
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
+use crate::graphics_ui::{GROUPS, KEYS};
 use crate::revision::{BRANCH as GIT_BRANCH, COUNT as GIT_COUNT, DATE as COMMIT_DATE, SHORT as GIT_HASH};
 
 const VT_SETTINGS_APP_RVA: usize = 0x61b31e0;
@@ -29,6 +32,8 @@ const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
 const FN_POPULATE_TABS_RVA: usize = 0x23a5590;
 const FN_POPULATE_FOR_TAB_RVA: usize = 0x239d470;
 const FN_SELECT_TAB_RVA: usize = 0x239d1b0;
+// Reads the focused row's title, description and grey-out reason into the panel; the title calls it on each focus move.
+const FN_REFRESH_INFO_RVA: usize = 0x239b480;
 const FN_RESTORE_FOCUSED_RVA: usize = 0x23a70b0;
 const FN_RESTORE_ALL_UI_RVA: usize = 0x23ad1c0;
 const FN_RESTORE_TAB_UI_RVA: usize = 0x23accd0;
@@ -89,6 +94,9 @@ const TAB_LAYOUT_LIST: u32 = 0xe4df46d5;
 const TAB_RESET_PROP_HASH: u32 = 0xb565da65;
 const SETTINGS_PAGE_HEADER_HASH: u32 = 0x7021d371;
 
+/// The title sorts a section's rows by priority, descending.
+const FIRST_PRIORITY: u32 = 1000;
+
 const TPL_BOOL: u32 = 0x21fd55a2;
 const TPL_FLOAT: u32 = 0x80f3187a;
 const TPL_INT: u32 = 0xe87016bd;
@@ -106,6 +114,15 @@ const PROP_MAX_MINUS_MIN: u32 = 0x3790f4f2;
 const TAB_DISPLAY_ID: u32 = 0x5056_1001;
 const TAB_GRAPHICS_ID: u32 = 0x5056_1003;
 const TAB_ADVANCED_ID: u32 = 0x5056_1005;
+
+/// The tab of each group of `GROUPS` after the first, which sits on the Graphics tab: this plus its index.
+const TAB_GROUP_BASE: u32 = 0x5056_1100;
+// Graphics strings, each base plus an index: the group of a tab and section title, the row of a title and description.
+const H_GFX_GROUP: u32 = 0x5058_0000;
+const H_GFX_TITLE: u32 = 0x5059_0000;
+const H_GFX_DESC: u32 = 0x505a_0000;
+const _: () = assert!(KEYS.len() <= 0x100);
+const GFX_MAX_CHOICES: u32 = 16;
 
 const H_TAB_DISPLAY: u32 = 0x5056_0001;
 const H_TAB_GRAPHICS: u32 = 0x5056_0003;
@@ -159,6 +176,8 @@ const H_OPT_UPS_QUAL: u32 = 0x5056_0303;
 const H_DESC_UPS_QUAL: u32 = 0x5056_0304;
 const H_OPT_DLSS_PRESET: u32 = 0x5056_0305;
 const H_DESC_DLSS_PRESET: u32 = 0x5056_0306;
+const H_OPT_FSR4_MODEL: u32 = 0x5056_0309;
+const H_DESC_FSR4_MODEL: u32 = 0x5056_030a;
 const H_OPT_SHARPNESS: u32 = 0x5056_0307;
 const H_DESC_SHARPNESS: u32 = 0x5056_0308;
 
@@ -197,12 +216,24 @@ const H_OPT_PROMPTS: u32 = 0x5056_0411;
 const H_DESC_PROMPTS: u32 = 0x5056_0412;
 const H_OPT_INV_Y: u32 = 0x5056_0413;
 const H_DESC_INV_Y: u32 = 0x5056_0414;
+const H_OPT_RAY_TRACING: u32 = 0x5056_0430;
+const H_DESC_RAY_TRACING: u32 = 0x5056_0431;
+const H_OPT_RT_REFLECTIONS: u32 = 0x5056_0432;
+const H_DESC_RT_REFLECTIONS: u32 = 0x5056_0433;
+const H_OPT_RT_LIGHTING: u32 = 0x5056_0434;
+const H_DESC_RT_LIGHTING: u32 = 0x5056_0435;
+const H_OPT_RT_SHADOWS: u32 = 0x5056_0436;
+const H_DESC_RT_SHADOWS: u32 = 0x5056_0437;
+/// Detail Distance, Grass Distance, Small Objects: title and description hashes, in `shared::GEOMETRY`'s order.
+const H_GEOMETRY: [(u32, u32); 3] = [(0x5056_0438, 0x5056_0439), (0x5056_043a, 0x5056_043b), (0x5056_043c, 0x5056_043d)];
 const H_OPT_VIEW_DIST: u32 = 0x5056_0419;
 const H_DESC_VIEW_DIST: u32 = 0x5056_041A;
 const H_OPT_HEAT_HAZE: u32 = 0x5056_041B;
 const H_DESC_HEAT_HAZE: u32 = 0x5056_041C;
 const H_OPT_ADAPTIVE_TRIGGERS: u32 = 0x5056_0461;
 const H_DESC_ADAPTIVE_TRIGGERS: u32 = 0x5056_0462;
+const H_OPT_CONTROLLER_SPEAKER: u32 = 0x5056_0463;
+const H_DESC_CONTROLLER_SPEAKER: u32 = 0x5056_0464;
 
 const H_OPT_RED_BG: u32 = 0x5056_0501;
 const H_DESC_RED_BG: u32 = 0x5056_0502;
@@ -240,6 +271,8 @@ const H_OPT_RUN_BENCHMARK: u32 = 0x5056_060b;
 const H_DESC_RUN_BENCHMARK: u32 = 0x5056_060c;
 const H_DIS_BENCHMARK: u32 = 0x5056_070e;
 const H_DIS_FRAME_GEN: u32 = 0x5056_070f;
+const H_DIS_RT_NOT_LOADED: u32 = 0x5056_0710;
+const H_DIS_NEED_RT_CUSTOM: u32 = 0x5056_0711;
 
 const H_DIS_NEED_DLSS_ACTIVE: u32 = 0x5056_0704;
 const H_DIS_XESS_NO_SHARP: u32 = 0x5056_0705;
@@ -252,6 +285,11 @@ const H_DIS_UPS_OFF: u32 = 0x5056_070c;
 const H_DIS_UPS_ACTIVE_AA: u32 = 0x5056_070d;
 const H_DIS_PERF_HUD_OFF: u32 = 0x5056_0712;
 const H_DIS_PERF_HUD_NO_PANEL: u32 = 0x5056_0713;
+const H_HELD_VIEW_DIST: u32 = 0x5056_0714;
+const H_HELD_MBLUR_SCALE: u32 = 0x5056_0715;
+const H_DIS_PINNED: u32 = 0x5056_0716;
+const H_DIS_HELD: u32 = 0x5056_0717;
+const H_DIS_NEED_FSR4: u32 = 0x5056_0718;
 
 pub const ACT_SAVE_NOW: u32 = 0x5056_a001;
 pub const ACT_RESET_DEFAULTS: u32 = 0x5056_a002;
@@ -278,6 +316,9 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (0x5056_0802, b"Are you sure you want to exit the game?\0"),
     (0x5056_0803, b"CONFIRM\0"),
     (0x5056_0804, b"CANCEL\0"),
+    (0x5056_0805, b"RESOLUTION\0"),
+    (0x5056_0806, b"Apply this resolution?\0"),
+    (0x5056_0807, b"This resolution takes effect on the next launch. Save it?\0"),
 
     (H_SEC_DISPLAY, b"DISPLAY & WINDOW\0"),
     (H_SEC_CAMERA_HUD, b"CAMERA & HUD\0"),
@@ -302,6 +343,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_PERF_BACKGROUND, b"The panel behind the figures. Not applied with frame generation.\0"),
     (H_DIS_PERF_HUD_OFF, b"Requires the performance overlay.\0"),
     (H_DIS_PERF_HUD_NO_PANEL, b"Mini has no background.\0"),
+    (H_DIS_PINNED, b"Set by a launch option.\0"),
+    (H_DIS_HELD, b"Set by the graphics settings.\0"),
     (H_SEC_CONTROLLER, b"CONTROLLER\0"),
     (H_OPT_RUN_BENCHMARK, b"Run benchmark\0"),
     (H_DESC_RUN_BENCHMARK, b"\0"),
@@ -330,8 +373,10 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_UPS_ACTIVE, b"\0"),
     (H_OPT_UPS_QUAL, b"Upscaler Quality\0"),
     (H_DESC_UPS_QUAL, b"Lower settings improve performance at the cost of image quality.\0"),
+    (H_OPT_FSR4_MODEL, b"FSR 4 Model\0"),
+    (H_DESC_FSR4_MODEL, b"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8.\0"),
     (H_OPT_DLSS_PRESET, b"DLSS Model Preset\0"),
-    (H_DESC_DLSS_PRESET, b"\0"),
+    (H_DESC_DLSS_PRESET, b"Installed models only. Ray Reconstruction is experimental.\0"),
     (H_OPT_SHARPNESS, b"Upscaler Sharpness\0"),
     (H_DESC_SHARPNESS, b"Sharpens the upscaled image.\0"),
 
@@ -348,12 +393,12 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
 
     (H_OPT_TAA, b"Anti-Aliasing\0"),
     (H_DESC_TAA, b"Reduces shimmering along edges.\0"),
-    (H_OPT_MBLUR, b"Motion Blur\0"),
-    (H_DESC_MBLUR, b"Adds blur to moving objects and camera movement.\0"),
-    (H_OPT_VIEW_DIST, b"View Distance\0"),
-    (H_DESC_VIEW_DIST, b"How far buildings and objects keep their detailed models. Lower values apply when you close this menu. Higher values apply on the next launch.\0"),
-    (H_OPT_MBLUR_SCALE, b"Motion Blur Intensity\0"),
-    (H_DESC_MBLUR_SCALE, b"\0"),
+    (H_OPT_MBLUR, b"Motion Blur (Live)\0"),
+    (H_DESC_MBLUR, b"Adds blur to moving objects and camera movement. Changes at once; a Motion Blur set on the Image and Performance tab replaces it at the next launch.\0"),
+    (H_OPT_VIEW_DIST, b"View Distance (Live)\0"),
+    (H_DESC_VIEW_DIST, b"How far buildings and objects keep their detailed models. A lower value takes effect at once, a higher one at the next launch. A Level of Detail set on the World tab replaces it at the next launch.\0"),
+    (H_OPT_MBLUR_SCALE, b"Motion Blur Intensity (Live)\0"),
+    (H_DESC_MBLUR_SCALE, b"Changes at once; a Motion Blur Strength set on the Image and Performance tab replaces it at the next launch.\0"),
     (H_OPT_VIGNETTE, b"Vignette\0"),
     (H_DESC_VIGNETTE, b"Also controls the screen colour gradient.\0"),
     (H_OPT_DOF, b"Depth of Field\0"),
@@ -362,6 +407,20 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_HEAT_HAZE, b"Controls the atmospheric distortion caused by hot air.\0"),
     (H_OPT_TEX_DETAIL, b"Texture Detail\0"),
     (H_DESC_TEX_DETAIL, b"Lower settings use less video memory.\0"),
+    (H_OPT_RAY_TRACING, b"Ray Tracing\0"),
+    (H_DESC_RAY_TRACING, b"Ray-traced lighting, shadows and reflections. Off frees video memory. Custom picks the parts below.\0"),
+    (H_OPT_RT_REFLECTIONS, b"Ray-Traced Reflections\0"),
+    (H_DESC_RT_REFLECTIONS, b"Reflections in glass, water and shiny surfaces.\0"),
+    (H_OPT_RT_LIGHTING, b"Ray-Traced Lighting\0"),
+    (H_DESC_RT_LIGHTING, b"Light bouncing off nearby surfaces.\0"),
+    (H_OPT_RT_SHADOWS, b"Ray-Traced Shadows\0"),
+    (H_DESC_RT_SHADOWS, b"Ray-traced shadows from the sun and lights.\0"),
+    (H_GEOMETRY[0].0, b"Detail Distance\0"),
+    (H_GEOMETRY[0].1, b"How far away objects keep their detailed models. Lower settings improve performance and use less video memory.\0"),
+    (H_GEOMETRY[1].0, b"Grass Distance\0"),
+    (H_GEOMETRY[1].1, b"How far away grass is drawn in detail.\0"),
+    (H_GEOMETRY[2].0, b"Small Objects\0"),
+    (H_GEOMETRY[2].1, b"Fewer and Fewest leave out more small objects.\0"),
     (H_OPT_HDR_MODE, b"HDR Output\0"),
     (H_DESC_HDR_MODE, b"Restart required.\0"),
     (H_OPT_HDR_TM, b"HDR Tonemapper\0"),
@@ -376,6 +435,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_INV_Y, b"\0"),
     (H_OPT_ADAPTIVE_TRIGGERS, b"Adaptive Triggers\0"),
     (H_DESC_ADAPTIVE_TRIGGERS, b"DualSense trigger resistance and vibration.\0"),
+    (H_OPT_CONTROLLER_SPEAKER, b"DualSense Speaker\0"),
+    (H_DESC_CONTROLLER_SPEAKER, b"Route controller audio to the DualSense speaker (wired only). Off sends it to the main audio output.\0"),
 
     (H_OPT_RED_BG, b"Red Background Filter\0"),
     (H_DESC_RED_BG, b"Applies only to PengVIn settings.\0"),
@@ -414,9 +475,59 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_FG_OFF, b"Requires Frame Generation.\0"),
     (H_DIS_FSR3_2X_ONLY, b"This provider adds one frame per rendered frame.\0"),
     (H_DIS_UPS_OFF, b"Requires upscaling.\0"),
+    (H_DIS_NEED_FSR4, b"Requires AMD FSR 4.\0"),
     (H_DIS_FRAME_GEN, b"Choose FSR, DLSS or XeSS upscaling.\0"),
     (H_DIS_UPS_ACTIVE_AA, b"Controlled by the upscaler.\0"),
+    (H_DIS_RT_NOT_LOADED, b"Requires Load Ray Tracing in the PengVIn launcher.\0"),
+    (H_DIS_NEED_RT_CUSTOM, b"Requires Ray Tracing set to Custom.\0"),
 ];
+
+/// The strings the title keeps a pointer to beyond the static table: one copy of each text, never moved or freed.
+static TEXTS: Mutex<BTreeSet<&'static [u8]>> = Mutex::new(BTreeSet::new());
+
+fn intern(text: &str) -> &'static [u8] {
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = [text.as_bytes(), b"\0"].concat();
+    if let Some(&kept) = texts.get(bytes.as_slice()) {
+        return kept;
+    }
+    let kept: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    texts.insert(kept);
+    kept
+}
+
+/// A graphics row's description hash: the row in the low byte, its value above, so a new value is a new hash.
+fn graphics_desc(sid: u32, selected: usize) -> u32 {
+    H_GFX_DESC | (selected as u32 & 0xff) << 8 | (sid - FIRST_SID)
+}
+
+/// The base of a graphics string hash and the group or row it names; none for a description of no list entry.
+fn graphics_hash(hash: u32) -> Option<(u32, u32)> {
+    let (base, low) = (hash & 0xffff_0000, hash & 0xffff);
+    match base {
+        H_GFX_DESC => (low >> 8 < GFX_MAX_CHOICES).then_some((base, low & 0xff)),
+        _ => Some((base, low)),
+    }
+}
+
+fn graphics_text(hash: u32) -> Option<&'static [u8]> {
+    let (base, index) = graphics_hash(hash)?;
+    let text = match base {
+        H_GFX_GROUP => GROUPS.get(index as usize)?.title.to_uppercase(),
+        H_GFX_TITLE => graphics::row(FIRST_SID + index)?.title,
+        H_GFX_DESC => graphics::row(FIRST_SID + index)?.help,
+        _ => return None,
+    };
+    Some(intern(&text))
+}
+
+/// The text of one of the page's own title or static description hashes.
+fn own_text(hash: u32) -> Option<&'static [u8]> {
+    if hash & 0xffff_0000 != 0x5056_0000 {
+        return graphics_text(hash);
+    }
+    PENGVIN_STRINGS.iter().find(|&&(k, _)| k == hash).map(|&(_, text)| text)
+}
 
 struct AboutStrings {
     ver_desc: &'static [u8],
@@ -480,18 +591,12 @@ fn quality_labels() -> &'static [&'static [u8]] {
     &labels[usize::from(draft::upscaler_backend() == UpscalerBackend::BuiltIn as i32)]
 }
 
-static LBL_DLSS_PRESET: [&[u8]; 11] = [
+static LBL_FSR4_MODEL: [&[u8]; 5] = [
     b"Auto   1\0",
-    b"Preset A   2\0",
-    b"Preset B   3\0",
-    b"Preset C   4\0",
-    b"Preset D   5\0",
-    b"Preset E   6\0",
-    b"Preset F   7\0",
-    b"Preset J   8\0",
-    b"Preset K   9\0",
-    b"Preset L   10\0",
-    b"Preset M   11\0",
+    b"FP8   2\0",
+    b"INT8   3\0",
+    b"INT8 (RDNA 2)   4\0",
+    b"Lite   5\0",
 ];
 static LBL_FG_MODE: [&[u8]; 5] = [
     b"2x   1\0",
@@ -516,9 +621,25 @@ static LBL_TAA: [&[u8]; 3] = [
     b"TAA 2   3\0",
 ];
 static LBL_TEX_DETAIL: [&[u8]; 3] = [
-    b"Full   1\0",
-    b"-1 Level   2\0",
-    b"-2 Levels   3\0",
+    b"100%   1\0",
+    b"50%   2\0",
+    b"25%   3\0",
+];
+static LBL_DISTANCE: [&[u8]; 4] = [
+    b"100%   1\0",
+    b"75%   2\0",
+    b"50%   3\0",
+    b"25%   4\0",
+];
+static LBL_SMALL_OBJECTS: [&[u8]; 3] = [
+    b"Default   1\0",
+    b"Fewer   2\0",
+    b"Fewest   3\0",
+];
+static LBL_RAY_TRACING: [&[u8]; 3] = [
+    b"On   1\0",
+    b"Off   2\0",
+    b"Custom   3\0",
 ];
 static LBL_HDR_MODE: [&[u8]; 3] = [
     b"Auto   1\0",
@@ -626,9 +747,11 @@ static SETTINGS_ACCEPT_APP: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_ACTION: Mutex<Option<SettingsAcceptTarget>> = Mutex::new(None);
 static ACTIVE_TAB_ID: AtomicU32 = AtomicU32::new(0);
 static PENDING_UI_REFRESH: AtomicBool = AtomicBool::new(false);
-static REPOLL_PENDING: AtomicBool = AtomicBool::new(false);
-static REPOLL_AFTER_TITLES: AtomicU32 = AtomicU32::new(0);
-static REPOLL_SECOND_PASS: AtomicU32 = AtomicU32::new(0);
+static PENDING_INFO_REFRESH: AtomicBool = AtomicBool::new(false);
+/// Updates left until the steppers are pushed again, restarted by every new row binding; 0 when none is due.
+static REPOLL_IN: AtomicU32 = AtomicU32::new(0);
+// A bound row's value is labelled only once its title is read and its widget laid out: push it again, then once more.
+const REPOLL_PASS_UPDATES: u32 = 4;
 static PAGE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
 static BENCHMARK_ACCEPT_ROW_TRACED: AtomicBool = AtomicBool::new(false);
 
@@ -661,6 +784,11 @@ static ROW_SID_MAP: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
 /// `(title_fwuiText_node, sid)` pairs: Scaleform calls `ApplyText` on row titles before layout sizes the containers, so `ROW_SID_MAP` resolves from these later.
 static ROW_TITLE_NODES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+/// Stepper numerators met on graphics rows, each with the "/" and total nodes hidden beside it.
+static COUNTERS: Mutex<Vec<(usize, Option<[usize; 2]>)>> = Mutex::new(Vec::new());
+
+/// The rows of the tab on screen, as `title_row` reads them.
+static TAB_TITLES: Mutex<Vec<(&[u8], Option<u32>)>> = Mutex::new(Vec::new());
 
 static mut VT_BASE_08: [usize; 5] = [0; 5];
 static mut VT_BASE_10: [usize; 8] = [0; 8];
@@ -822,15 +950,21 @@ pub fn is_active() -> bool {
     PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Back on the page asks before it leaves while a picked resolution waits for its confirm, and not while the
+/// question is up (its own Back cancels it).
+fn back_asks_first() -> bool {
+    is_active() && config::output_unconfirmed() && !super::menu::resolution_confirm_open()
+}
+
 pub fn enter_pengvin_page() {
     SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
     let opens = PAGE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     config::reload_if_changed_on_disk();
     draft::begin();
+    graphics::reload();
     PENGVIN_PAGE_ACTIVE.store(true, Ordering::SeqCst);
     pengvin_hle::capture_settings_accept(Some(capture_focused_action));
-    REPOLL_PENDING.store(true, Ordering::Release);
-    REPOLL_AFTER_TITLES.store(0, Ordering::Release);
+    pengvin_hle::capture_settings_back(Some(back_asks_first));
     super::theme::sync_background_tint(true);
     super::log(&format!(
         "[PengVIn] Entering PengVIn page (open #{opens}; {})",
@@ -838,37 +972,35 @@ pub fn enter_pengvin_page() {
     ));
 }
 
-/// The setting of a row by its title: the stepper rows, whose values get labels, and the Frame Rate Limit slider,
-/// whose top end does.
-fn title_to_stepper_sid(s: &str) -> Option<u32> {
-    match s {
-        "Window Mode" => Some(SID_WIN_MODE),
-        "Aspect Ratio" => Some(SID_ASPECT_RATIO),
-        "Output Resolution" => Some(SID_OUT_RES),
-        "Frame Rate Limit" => Some(SID_FPS_CAP),
-        "Upscaling Method" => Some(SID_UPS_ACTIVE),
-        "Upscaler Quality" => Some(SID_UPS_QUAL),
-        "DLSS Model Preset" => Some(SID_DLSS_PRESET),
-        "Multiplier" => Some(SID_FG_MODE),
-        "Frame Generation" => Some(SID_FG_BACKEND),
-        "NVIDIA Reflex Low Latency" => Some(SID_REFLEX),
-        "Low Latency" => Some(SID_FRAME_START),
-        "Anti-Aliasing" | "Anti-Aliasing (TAA)" => Some(SID_TAA),
-        "Texture Detail" => Some(SID_TEX_DETAIL),
-        "HDR Output" => Some(SID_HDR_MODE),
-        "HDR Tonemapper" => Some(SID_HDR_TM),
-        "Input Method" => Some(SID_INPUT),
-        "Button Prompt Icons" => Some(SID_PROMPTS),
-        "Icon Color Tint" => Some(SID_ICON_COLOR),
-        "Icon Size Preset" => Some(SID_ICON_SIZE),
-        "Performance Overlay" => Some(SID_PERF_HUD),
-        "Overlay Corner" => Some(SID_PERF_CORNER),
-        _ => None,
+/// The row of the tab on screen titled `s`, with its setting if `override_choice_text` rewrites its values.
+fn title_row(rows: &[(&[u8], Option<u32>)], s: &str) -> Option<Option<u32>> {
+    rows.iter()
+        .find(|(title, _)| title.strip_suffix(b"\0") == Some(s.as_bytes()))
+        .map(|&(_, sid)| sid)
+}
+
+/// Records the setting of the row a node shows; widgets are recycled, so a node showing a row without one forgets it.
+fn note_row(map: &mut Vec<(usize, u32)>, node: usize, sid: Option<u32>) {
+    match (map.iter().position(|e| e.0 == node), sid) {
+        (Some(at), Some(sid)) => map[at].1 = sid,
+        (Some(at), None) => {
+            map.remove(at);
+        }
+        (None, Some(sid)) => {
+            if map.len() >= 128 {
+                map.drain(0..32);
+            }
+            map.push((node, sid));
+        }
+        (None, None) => {}
     }
 }
 
 fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     let idx = num_1based.checked_sub(1)?;
+    if sid >= FIRST_SID {
+        return graphics::row(sid)?.labels.into_iter().nth(idx).map(|label| intern(&label));
+    }
     if sid == SID_UPS_ACTIVE {
         return compact_choices().upscaler_labels.get(idx).copied();
     }
@@ -882,12 +1014,16 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
         SID_WIN_MODE => &LBL_WIN_MODE,
         SID_ASPECT_RATIO => &LBL_ASPECT_RATIO,
         SID_UPS_QUAL => quality_labels(),
-        SID_DLSS_PRESET => &LBL_DLSS_PRESET,
+        SID_DLSS_PRESET => return config::dlss_label(idx as i32),
+        SID_FSR4_MODEL => &LBL_FSR4_MODEL,
         SID_FG_MODE => &LBL_FG_MODE,
         SID_REFLEX => &LBL_REFLEX,
         SID_FRAME_START => &LBL_FRAME_START,
         SID_TAA => &LBL_TAA,
         SID_TEX_DETAIL => &LBL_TEX_DETAIL,
+        SID_RAY_TRACING => &LBL_RAY_TRACING,
+        SID_DETAIL_DISTANCE | SID_GRASS_DISTANCE => &LBL_DISTANCE,
+        SID_SMALL_OBJECTS => &LBL_SMALL_OBJECTS,
         SID_HDR_MODE => &LBL_HDR_MODE,
         SID_HDR_TM => &LBL_HDR_TM,
         SID_INPUT => &LBL_INPUT,
@@ -919,6 +1055,65 @@ fn is_stepper_numerator(node: usize) -> bool {
     let vt1 = read64(c1).and_then(rva_if_image).unwrap_or(0);
     let vt2 = read64(c2).and_then(rva_if_image).unwrap_or(0);
     vt1 == VT_FWUI_TEXT_RVA && vt2 == VT_FWUI_TEXT_RVA
+}
+
+fn note_counter(counters: &mut Vec<(usize, Option<[usize; 2]>)>, node: usize) {
+    if !counters.iter().any(|counter| counter.0 == node) {
+        counters.push((node, None));
+    }
+}
+
+/// Hides the total of each numerator on a graphics row and shows it again once its widget is on another row.
+/// `look_up` gives whether it is on one and its total's nodes, or None for a node that is no numerator any more.
+fn update_counters(
+    counters: &mut Vec<(usize, Option<[usize; 2]>)>,
+    look_up: impl Fn(usize) -> Option<(bool, [usize; 2])>,
+    mut set_visible: impl FnMut(usize, bool),
+) {
+    counters.retain_mut(|(numerator, hidden)| {
+        let found = look_up(*numerator);
+        let hide = found.and_then(|(graphics, total)| graphics.then_some(total));
+        // Shown by the nodes remembered from hiding them: a numerator that fails the lookup no longer leads there.
+        if *hidden != hide {
+            (*hidden).into_iter().flatten().for_each(|node| set_visible(node, true));
+        }
+        hide.into_iter().flatten().for_each(|node| set_visible(node, false));
+        *hidden = hide;
+        found.is_some()
+    });
+}
+
+/// Judged by the exact row alone, so a counter outside any row, like the list's own, is never hidden.
+fn counter_on_graphics_row(node: usize) -> Option<(bool, [usize; 2])> {
+    if read64(node).and_then(rva_if_image) != Some(VT_FWUI_TEXT_RVA) || !is_stepper_numerator(node) {
+        return None;
+    }
+    let children = read64(node + 0x70).and_then(|parent| read64(parent + 0x170))?;
+    let total = [read64(children + 8)?, read64(children + 16)?];
+    let row = find_exact_row_node(node);
+    let map = ROW_SID_MAP.lock().ok()?;
+    Some((map.iter().any(|&(of, sid)| Some(of) == row && sid >= FIRST_SID), total))
+}
+
+/// Shows or hides a counter's "/" or total; the arrows step the item, which this leaves alone.
+fn set_total_node_visible(node: usize, visible: bool) {
+    // A remembered address may since hold something else.
+    if read64(node).and_then(rva_if_image) == Some(VT_FWUI_TEXT_RVA) {
+        super::menu::set_node_visible(node, visible);
+    }
+}
+
+/// Brings every noted total in line with its row; `hide` false shows them all.
+fn sync_totals(hide: bool) {
+    // Taken out of the lock: showing a node runs title code, which may draw a text and note a counter.
+    let Ok(mut counters) = COUNTERS.lock().map(|mut counters| std::mem::take(&mut *counters)) else { return };
+    let look_up = |node| counter_on_graphics_row(node).map(|(graphics, total)| (graphics && hide, total));
+    update_counters(&mut counters, look_up, set_total_node_visible);
+    if let Ok(mut kept) = COUNTERS.lock() {
+        for (node, _) in std::mem::replace(&mut *kept, counters) {
+            note_counter(&mut kept, node);
+        }
+    }
 }
 
 /// Stops before the shared `SettingsList` (`h > 220`) so two rows never share a key in `ROW_SID_MAP`.
@@ -992,14 +1187,7 @@ fn resolve_pending_title_rows() {
     for (tnode, sid) in titles {
         if let Some(row) = find_exact_row_node(tnode)
             && let Ok(mut map) = ROW_SID_MAP.lock() {
-                if let Some(e) = map.iter_mut().find(|e| e.0 == row) {
-                    e.1 = sid;
-                } else {
-                    if map.len() >= 128 {
-                        map.drain(0..32);
-                    }
-                    map.push((row, sid));
-                }
+                note_row(&mut map, row, Some(sid));
             }
     }
 }
@@ -1064,31 +1252,15 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         super::menu::trace_row_accept_behavior(row);
     }
 
-    if let Some(sid) = title_to_stepper_sid(s) {
+    let titled = TAB_TITLES.lock().ok().and_then(|rows| title_row(&rows, s));
+    if let Some(sid) = titled {
         if let Ok(mut titles) = ROW_TITLE_NODES.lock() {
-            if let Some(e) = titles.iter_mut().find(|e| e.0 == node) {
-                e.1 = sid;
-            } else {
-                if titles.len() >= 128 {
-                    titles.drain(0..32);
-                }
-                titles.push((node, sid));
-            }
+            note_row(&mut titles, node, sid);
         }
         if let Some(row) = find_exact_row_node(node)
             && let Ok(mut map) = ROW_SID_MAP.lock() {
-                if let Some(e) = map.iter_mut().find(|e| e.0 == row) {
-                    e.1 = sid;
-                } else {
-                    if map.len() >= 128 {
-                        map.drain(0..32);
-                    }
-                    map.push((row, sid));
-                }
+                note_row(&mut map, row, sid);
             }
-        if REPOLL_PENDING.load(Ordering::Acquire) {
-            REPOLL_AFTER_TITLES.store(1, Ordering::Release);
-        }
         return None;
     }
 
@@ -1105,7 +1277,13 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     if !(1..=16).contains(&num) || !is_stepper_numerator(node) {
         return None;
     }
-    lookup_stepper_label(row_sid(node)?, num)
+    let sid = row_sid(node)?;
+    if sid >= FIRST_SID
+        && let Ok(mut counters) = COUNTERS.lock()
+    {
+        note_counter(&mut counters, node);
+    }
+    lookup_stepper_label(sid, num)
 }
 
 /// The setting of the row `node` is in, from the row titles seen so far.
@@ -1129,6 +1307,8 @@ fn benchmark_state() -> BenchmarkAvailability {
         "Restart after changing View Distance before benchmarking."
     } else if draft::upscaling_changed() {
         "Restore the original upscaler and quality before benchmarking."
+    } else if draft::graphics_changed() {
+        "Restore the original graphics settings and resolution before benchmarking."
     } else if draft::display_changed() {
         "Restore window mode, VSync, frame rate and low latency before benchmarking."
     } else {
@@ -1242,12 +1422,64 @@ unsafe extern "win64" fn dtor_action(this: *mut PengActionItem, flags: u32) -> *
     this
 }
 
+/// Where a value row keeps the widget path it pushes to; action rows push none.
+unsafe fn binding<'a>(ptr: usize, kind: ItemKind) -> Option<(&'a mut u8, &'a mut FwuiPath)> {
+    unsafe {
+        match kind {
+            ItemKind::Bool => {
+                let item = &mut *(ptr as *mut PengBoolItem);
+                Some((&mut item.has_path, &mut item.saved_path))
+            }
+            ItemKind::Float => {
+                let item = &mut *(ptr as *mut PengFloatItem);
+                Some((&mut item.has_path, &mut item.saved_path))
+            }
+            ItemKind::Int => {
+                let item = &mut *(ptr as *mut PengIntItem);
+                Some((&mut item.has_path, &mut item.saved_path))
+            }
+            ItemKind::Action => None,
+        }
+    }
+}
+
+/// Widgets are recycled, so a binding takes its path from any other row, which then pushes nothing; true when new.
+unsafe fn claim_path(items: &[(u32, usize, ItemKind)], owner: usize, kind: ItemKind, src: usize) -> bool {
+    unsafe {
+        let Some((has_path, path)) = binding(owner, kind) else { return false };
+        let before = (*has_path != 0).then_some((path.data, path.len));
+        if !copy_fwui_path(src, path) {
+            return false;
+        }
+        *has_path = 1;
+        if before == Some((path.data, path.len)) {
+            return false;
+        }
+        for &(_, other, kind) in items {
+            if other != owner
+                && path.len > 0
+                && let Some((has_other, taken)) = binding(other, kind)
+                && *has_other != 0
+                && (taken.data, taken.len) == (path.data, path.len)
+            {
+                *has_other = 0;
+            }
+        }
+        true
+    }
+}
+
+unsafe fn bind_row(owner: usize, kind: ItemKind, path: usize) {
+    let items = ACTIVE_TAB_ITEMS.lock().map(|v| v.clone()).unwrap_or_default();
+    if unsafe { claim_path(&items, owner, kind, path) } {
+        REPOLL_IN.store(2 * REPOLL_PASS_UPDATES, Ordering::Release);
+    }
+}
+
 unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize) {
     unsafe {
+        bind_row(this as usize, ItemKind::Bool, path);
         let item = &mut *this;
-        if copy_fwui_path(path, &mut item.saved_path) {
-            item.has_path = 1;
-        }
         let val = match item.setting_id {
             SID_VSYNC => u8::from(draft::vsync_enabled()),
             SID_MBLUR => u8::from(draft::motion_blur()),
@@ -1256,9 +1488,11 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
             SID_HEAT_HAZE => u8::from(draft::heat_haze()),
             SID_INV_Y => u8::from(draft::mouse_invert_y()),
             SID_ADAPTIVE_TRIGGERS => u8::from(draft::adaptive_triggers()),
+            SID_CONTROLLER_SPEAKER => u8::from(draft::controller_speaker()),
             SID_RED_BG => u8::from(draft::red_background_tint()),
             SID_SOLID_ICON => u8::from(draft::solid_unfocused_icon()),
             SID_VERBOSE => u8::from(draft::verbose_logging()),
+            SID_RT_REFLECTIONS..=SID_RT_SHADOWS => u8::from(rt_part_shown(sid_part(item.setting_id))),
             _ => item.value,
         };
         let en = u8::from(item.hdr.state != 1);
@@ -1274,10 +1508,8 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
 
 unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usize) {
     unsafe {
+        bind_row(this as usize, ItemKind::Float, path);
         let item = &mut *this;
-        if copy_fwui_path(path, &mut item.saved_path) {
-            item.has_path = 1;
-        }
         let val = match item.setting_id {
             SID_GAMMA => draft::gamma(),
             SID_FOV => draft::fov_scale(),
@@ -1307,18 +1539,21 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
 
 unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
     unsafe {
+        bind_row(this as usize, ItemKind::Int, path);
         let item = &mut *this;
-        if copy_fwui_path(path, &mut item.saved_path) {
-            item.has_path = 1;
-        }
         let val = match item.setting_id {
+            sid if sid >= FIRST_SID => graphics::row(sid).map_or(item.value, |row| row.selected as i32),
             SID_WIN_MODE => draft::window_mode(),
-            SID_ASPECT_RATIO => draft::aspect_ratio(),
+            SID_ASPECT_RATIO => config::aspect_ratio(),
             SID_MINIMAP_ZOOM => draft::minimap_zoom(),
-            SID_OUT_RES => draft::output_res_preset(),
+            SID_OUT_RES => {
+                item.max = config::output_res_last();
+                config::output_res_preset()
+            }
             SID_UPS_ACTIVE => upscaler_compact_idx(draft::upscaler_backend()),
             SID_UPS_QUAL => draft::quality(),
             SID_DLSS_PRESET => draft::dlss_preset(),
+            SID_FSR4_MODEL => draft::fsr4_model(),
             SID_FG_MODE => draft::multiplier(),
             SID_FG_BACKEND => fg_backend_compact_idx(draft::generation()),
             SID_REFLEX => draft::reflex_mode(),
@@ -1333,6 +1568,8 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
             SID_ICON_SIZE => draft::icon_size_preset(),
             SID_PERF_HUD => draft::perf_hud(),
             SID_PERF_CORNER => draft::perf_hud_corner(),
+            SID_RAY_TRACING => ray_tracing_shown(),
+            SID_DETAIL_DISTANCE..=SID_SMALL_OBJECTS => draft::geometry((item.setting_id - SID_DETAIL_DISTANCE) as usize),
             _ => item.value,
         };
         let val = val.clamp(item.min, item.max);
@@ -1380,9 +1617,14 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         SID_HEAT_HAZE => { draft::set_heat_haze(v); "Heat Haze" }
         SID_INV_Y => { draft::set_mouse_invert_y(v); "Mouse Invert Y" }
         SID_ADAPTIVE_TRIGGERS => { draft::set_adaptive_triggers(v); "Adaptive Triggers" }
+        SID_CONTROLLER_SPEAKER => { draft::set_controller_speaker(v); "DualSense Speaker" }
         SID_RED_BG => { draft::set_red_background_tint(v); "Red Background Filter" }
         SID_SOLID_ICON => { draft::set_solid_unfocused_icon(v); "Solid Unfocused Icon" }
         SID_VERBOSE => { draft::set_verbose_logging(v); "Verbose Event Logging" }
+        SID_RT_REFLECTIONS..=SID_RT_SHADOWS => {
+            draft::set_ray_traced(sid_part(item.setting_id), v);
+            ["Ray-Traced Reflections", "Ray-Traced Lighting", "Ray-Traced Shadows"][sid_part(item.setting_id)]
+        }
         _ => "Toggle",
     };
     super::log(&format!("[PengVIn] Setting changed: {name} = {}", if v { "ON" } else { "OFF" }));
@@ -1440,12 +1682,20 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
     }
 
     match item.setting_id {
+        sid if sid >= FIRST_SID => {
+            edit_row(sid, || graphics::choose(sid, v as usize));
+            if let Some(row) = graphics::row(sid) {
+                let label = row.labels.get(row.selected).map_or("", String::as_str);
+                super::log(&format!("[PengVIn] Setting changed: {} = {label}", row.title));
+            }
+        }
         SID_WIN_MODE => {
             draft::set_window_mode(v);
             super::log(&format!("[PengVIn] Setting changed: Window Mode = {}", super::display::mode_name(v)));
         }
         SID_ASPECT_RATIO => {
-            draft::set_aspect_ratio(v);
+            config::set_aspect_ratio(v);
+            sync_dependent_rows_in_place();
             super::log(&format!("[PengVIn] Setting changed: Aspect Ratio = {}", config::aspect_ratio_name(v)));
         }
         SID_MINIMAP_ZOOM => {
@@ -1454,7 +1704,7 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         }
         SID_OUT_RES => {
             if config::output_res_value(v).is_some() {
-                draft::set_output_res_preset(v);
+                config::set_output_res_preset(v);
             } else {
                 draft::reset_single(SID_OUT_RES);
             }
@@ -1470,6 +1720,11 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         SID_UPS_QUAL => {
             draft::set_upscaler_quality(v);
             super::log(&format!("[PengVIn] Setting changed: Upscaler Quality = {}", config::quality_name(draft::upscaler_backend(), v)));
+        }
+        SID_FSR4_MODEL => {
+            draft::set_fsr4_model(v);
+            let model = usize::try_from(draft::fsr4_model()).ok().and_then(|row| pengvin_hle::modules::fidelityfx::models::Fsr4Model::ALL.get(row));
+            super::log(&format!("[PengVIn] Setting changed: FSR 4 Model = {model:?}"));
         }
         SID_DLSS_PRESET => {
             draft::set_dlss_preset(v);
@@ -1501,6 +1756,17 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         SID_TEX_DETAIL => {
             draft::set_texture_detail(v);
             super::log(&format!("[PengVIn] Setting changed: Texture Detail = {v}"));
+        }
+        SID_RAY_TRACING => {
+            draft::set_ray_tracing(v);
+            sync_dependent_rows_in_place();
+            super::log(&format!("[PengVIn] Setting changed: Ray Tracing = {:?}", crate::settings::RayTracing::ALL[draft::ray_tracing() as usize]));
+        }
+        SID_DETAIL_DISTANCE..=SID_SMALL_OBJECTS => {
+            let row = (item.setting_id - SID_DETAIL_DISTANCE) as usize;
+            draft::set_geometry(row, v);
+            let name = ["Detail Distance", "Grass Distance", "Small Objects"][row];
+            super::log(&format!("[PengVIn] Setting changed: {name} = {v}"));
         }
         SID_HDR_MODE => {
             draft::set_hdr_mode(v);
@@ -1544,7 +1810,6 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
 #[allow(clippy::too_many_arguments)]
 fn make_header(
     vt0: *const usize,
-    priority: u32,
     title_hash: u32,
     desc_hash: u32,
     preview_hash: u32,
@@ -1557,7 +1822,7 @@ fn make_header(
         vt0,
         vt08: (&raw const VT_BASE_08) as *const usize,
         vt10: (&raw const VT_BASE_10) as *const usize,
-        priority,
+        priority: 0,
         title_hash,
         desc_hash,
         preview_hash,
@@ -1576,7 +1841,6 @@ fn make_header(
 }
 
 fn new_bool_item(
-    priority: u32,
     title: u32,
     desc: u32,
     sid: u32,
@@ -1588,7 +1852,7 @@ fn new_bool_item(
     let b = Box::new(PengBoolItem {
         hdr: make_header(
             (&raw const VT_BOOL_MAIN) as *const usize,
-            priority, title, desc, 0, disabled_reason, TPL_BOOL, FMT_BOOL_ON_OFF, disabled,
+            title, desc, 0, disabled_reason, TPL_BOOL, FMT_BOOL_ON_OFF, disabled,
         ),
         vt60: (&raw const VT_BOOL_OBS) as *const usize,
         value: v, min: 0, max: 1, step: 1, val_minus_min: v, max_minus_min: 1,
@@ -1600,7 +1864,6 @@ fn new_bool_item(
 
 #[allow(clippy::too_many_arguments)]
 fn new_float_item(
-    priority: u32,
     title: u32,
     desc: u32,
     sid: u32,
@@ -1614,7 +1877,7 @@ fn new_float_item(
     let b = Box::new(PengFloatItem {
         hdr: make_header(
             (&raw const VT_FLOAT_MAIN) as *const usize,
-            priority, title, desc, 0, disabled_reason, TPL_FLOAT, FMT_FLOAT_STD, disabled,
+            title, desc, 0, disabled_reason, TPL_FLOAT, FMT_FLOAT_STD, disabled,
         ),
         vt60: (&raw const VT_FLOAT_OBS) as *const usize,
         value: val, min, max, step,
@@ -1627,7 +1890,6 @@ fn new_float_item(
 
 #[allow(clippy::too_many_arguments)]
 fn new_int_item(
-    priority: u32,
     title: u32,
     desc: u32,
     sid: u32,
@@ -1641,7 +1903,7 @@ fn new_int_item(
     let b = Box::new(PengIntItem {
         hdr: make_header(
             (&raw const VT_INT_MAIN) as *const usize,
-            priority, title, desc, 0, disabled_reason, TPL_INT, 0, disabled,
+            title, desc, 0, disabled_reason, TPL_INT, 0, disabled,
         ),
         vt60: (&raw const VT_INT_OBS) as *const usize,
         value: val, min, max, step,
@@ -1653,7 +1915,6 @@ fn new_int_item(
 }
 
 fn new_action_item(
-    priority: u32,
     title: u32,
     desc: u32,
     action_hash: u32,
@@ -1666,7 +1927,6 @@ fn new_action_item(
     };
     let mut hdr = make_header(
         (&raw const VT_ACTION_MAIN) as *const usize,
-        priority,
         title,
         desc,
         preview_hash,
@@ -1711,7 +1971,6 @@ fn new_benchmark_item(availability: BenchmarkAvailability) -> *mut u8 {
         BenchmarkAvailability::Unavailable(why) => (Some(benchmark_reason_hash(why.clone())), Some(why)),
     };
     let item = new_action_item(
-        1000,
         H_OPT_RUN_BENCHMARK,
         disabled_reason.unwrap_or(H_DESC_RUN_BENCHMARK),
         ACT_RUN_BENCHMARK,
@@ -1731,6 +1990,42 @@ fn new_benchmark_item(availability: BenchmarkAvailability) -> *mut u8 {
     item
 }
 
+/// The settings of group `group` of `GROUPS`.
+fn group_sids(group: usize) -> std::ops::Range<u32> {
+    let before: usize = GROUPS[..group].iter().map(|group| group.keys.len()).sum();
+    let first = FIRST_SID + before as u32;
+    first..first + GROUPS[group].keys.len() as u32
+}
+
+/// A graphics row is a stepper over its list; one a `--set` pins is greyed out, the footer naming why.
+fn new_graphics_item(sid: u32, row: &MenuRow) -> *mut u8 {
+    let index = sid - FIRST_SID;
+    let last = row.labels.len() as i32 - 1;
+    let desc = graphics_desc(sid, row.selected);
+    new_int_item(H_GFX_TITLE + index, desc, sid, row.selected as i32, 0, last, 1, row.pinned, H_DIS_PINNED)
+}
+
+fn graphics_loaded() -> bool {
+    graphics::row(FIRST_SID).is_some()
+}
+
+/// The rows of group `group` as one section of the tab.
+unsafe fn push_graphics_group(base: usize, items: usize, group: usize, sort_order: u32) {
+    if !graphics_loaded() {
+        return;
+    }
+    unsafe {
+        let get_sec: extern "win64" fn(usize, *const SectionKey) -> *mut SectionVec =
+            std::mem::transmute(base + FN_GET_OR_CREATE_SEC_RVA);
+        let section = get_sec(items, &SectionKey { hash: H_GFX_GROUP + group as u32, sort_order });
+        for sid in group_sids(group) {
+            if let Some(row) = graphics::row(sid) {
+                push_item_to_section(base, section, new_graphics_item(sid, &row));
+            }
+        }
+    }
+}
+
 unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8) {
     unsafe {
         if !item.is_null() {
@@ -1747,6 +2042,12 @@ unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8)
             if let Ok(mut list) = ACTIVE_TAB_ITEMS.lock() {
                 list.push((sid, item as usize, kind));
             }
+            if let Some(title) = own_text(hdr.title_hash)
+                && let Ok(mut rows) = TAB_TITLES.lock() {
+                    rows.push((title, (kind == ItemKind::Int || sid == SID_FPS_CAP).then_some(sid)));
+                }
+            // Push order is display order, which the focused row index into `ACTIVE_TAB_ITEMS` relies on.
+            (*item.cast::<PengItemHeader>()).priority = FIRST_PRIORITY - (*sec).count;
         }
         let s = &mut *sec;
         if s.count >= s.cap {
@@ -1769,14 +2070,19 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     if was_pengvin {
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);
+        pengvin_hle::capture_settings_back(None);
+        config::finish_output(false);
         if let Ok(mut pending) = NATIVE_ACTION.lock() {
             pending.take();
         }
         ACTIVE_TAB_ID.store(0, Ordering::Release);
         PENDING_UI_REFRESH.store(false, Ordering::Release);
-        REPOLL_PENDING.store(false, Ordering::Release);
-        REPOLL_AFTER_TITLES.store(0, Ordering::Release);
-        REPOLL_SECOND_PASS.store(0, Ordering::Release);
+        PENDING_INFO_REFRESH.store(false, Ordering::Release);
+        REPOLL_IN.store(0, Ordering::Release);
+        if let Ok(mut rows) = TAB_TITLES.lock() {
+            rows.clear();
+            rows.shrink_to_fit();
+        }
         if let Ok(mut map) = ROW_SID_MAP.lock() {
             map.clear();
             map.shrink_to_fit();
@@ -1788,6 +2094,12 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
         if let Ok(mut items) = ACTIVE_TAB_ITEMS.lock() {
             items.clear();
             items.shrink_to_fit();
+        }
+        // The totals too while the nodes are still there: a pooled widget must not reach the stock menu without one.
+        sync_totals(false);
+        if let Ok(mut counters) = COUNTERS.lock() {
+            counters.clear();
+            counters.shrink_to_fit();
         }
         // Reset theme tracking before `orig(app)` frees the Settings page nodes, so freed `fwuiNode` pointers are never touched.
         super::theme::on_settings_exit();
@@ -1806,6 +2118,65 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     }
 }
 
+/// Runs `edit` on row `sid`; a graphics row's new value or help is read again, the tab staying as it is.
+fn edit_row<T>(sid: u32, edit: impl FnOnce() -> T) -> T {
+    let shown = || (sid >= FIRST_SID).then(|| graphics::row(sid)).flatten();
+    let before = shown();
+    let out = edit();
+    if let Some((before, row)) = before.zip(shown())
+        && let Ok(items) = ACTIVE_TAB_ITEMS.lock()
+        && let Some(&(_, ptr, _)) = items.iter().find(|item| item.0 == sid)
+        && describe_value(unsafe { &mut *(ptr as *mut PengItemHeader) }, sid, &before.help, &row)
+    {
+        PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+    }
+    out
+}
+
+/// Points a graphics row's description at what it shows now; true when the panel has to read it again.
+fn describe_value(hdr: &mut PengItemHeader, sid: u32, help_before: &str, row: &MenuRow) -> bool {
+    let mut desc = graphics_desc(sid, row.selected);
+    // The panel skips a hash it holds: new help under the same value takes the last one, which no list reaches.
+    if row.help != help_before && desc == hdr.desc_hash {
+        desc = graphics_desc(sid, GFX_MAX_CHOICES as usize - 1);
+    }
+    std::mem::replace(&mut hdr.desc_hash, desc) != desc
+}
+
+fn sid_part(sid: u32) -> usize {
+    (sid - SID_RT_REFLECTIONS) as usize
+}
+
+/// What the Ray Tracing row shows: Off for the whole run while the structures were not loaded.
+fn ray_tracing_shown() -> i32 {
+    if pengvin_gpu::host_rt::ray_tracing_loaded() { draft::ray_tracing() } else { 1 }
+}
+
+/// What a part's row shows: whether its rays are traced now, so On and Off show every part on and off.
+fn rt_part_shown(part: usize) -> bool {
+    match ray_tracing_shown() {
+        0 => true,
+        2 => draft::ray_traced(part),
+        _ => false,
+    }
+}
+
+/// A part's row is switchable only in Custom, and says why not otherwise.
+fn rt_part_lock() -> (bool, u32) {
+    if !pengvin_gpu::host_rt::ray_tracing_loaded() {
+        (true, H_DIS_RT_NOT_LOADED)
+    } else if draft::ray_tracing() != 2 {
+        (true, H_DIS_NEED_RT_CUSTOM)
+    } else {
+        (false, 0)
+    }
+}
+
+/// The FSR 4 Model row takes changes only while AMD FSR 4 upscales.
+fn fsr4_model_open(backend: i32) -> bool {
+    backend == UpscalerBackend::Fsr4 as i32
+}
+
 fn sync_dependent_rows_in_place() {
     let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
         .lock()
@@ -1813,7 +2184,6 @@ fn sync_dependent_rows_in_place() {
         .unwrap_or_default();
     let ups = draft::upscaler_backend();
     let fg_model = draft::generation();
-    let mblur = draft::motion_blur();
 
     for (sid, ptr, kind) in snapshot {
         if ptr < 0x10000 {
@@ -1821,12 +2191,28 @@ fn sync_dependent_rows_in_place() {
         }
         unsafe {
             match (sid, kind) {
+                (SID_OUT_RES, ItemKind::Int) => {
+                    let item = &mut *(ptr as *mut PengIntItem);
+                    item.max = config::output_res_last();
+                    if item.has_path != 0 {
+                        item.value = config::output_res_preset().wrapping_add(1);
+                        item.val_minus_min = item.value;
+                        push_item_in_place(ptr, kind);
+                    }
+                }
                 (SID_UPS_QUAL, ItemKind::Int) => {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let disabled = ups == UpscalerBackend::Native as i32;
                     item.max = draft::quality_last();
                     item.hdr.state = u8::from(disabled);
                     item.hdr.disabled_hash = if disabled { H_DIS_UPS_OFF } else { 0 };
+                    push_item_in_place(ptr, kind);
+                }
+                (SID_FSR4_MODEL, ItemKind::Int) => {
+                    let item = &mut *(ptr as *mut PengIntItem);
+                    let disabled = !fsr4_model_open(ups);
+                    item.hdr.state = u8::from(disabled);
+                    item.hdr.disabled_hash = if disabled { H_DIS_NEED_FSR4 } else { 0 };
                     push_item_in_place(ptr, kind);
                 }
                 (SID_TAA, ItemKind::Int) => {
@@ -1861,7 +2247,7 @@ fn sync_dependent_rows_in_place() {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let (disabled, reason, new_max) = match fg_model {
                         0 => (true, H_DIS_FG_OFF, 2),
-                        1 | 4 => (true, H_DIS_FSR3_2X_ONLY, 0),
+                        1 => (true, H_DIS_FSR3_2X_ONLY, 0),
                         _ => (false, 0, 4),
                     };
                     item.hdr.state = u8::from(disabled);
@@ -1874,11 +2260,19 @@ fn sync_dependent_rows_in_place() {
                     item.max_minus_min = new_max.wrapping_add(1);
                     push_item_in_place(ptr, kind);
                 }
+                (SID_RT_REFLECTIONS..=SID_RT_SHADOWS, ItemKind::Bool) => {
+                    let item = &mut *(ptr as *mut PengBoolItem);
+                    let (disabled, reason) = rt_part_lock();
+                    item.hdr.state = u8::from(disabled);
+                    item.hdr.disabled_hash = reason;
+                    push_item_in_place(ptr, kind);
+                }
                 (SID_MBLUR_SCALE, ItemKind::Float) => {
                     let item = &mut *(ptr as *mut PengFloatItem);
-                    let disabled = !mblur;
-                    item.hdr.state = u8::from(disabled);
-                    item.hdr.disabled_hash = if disabled { H_DIS_NEED_MBLUR } else { 0 };
+                    let (desc, reason) = live_slider(sid);
+                    item.hdr.desc_hash = desc;
+                    item.hdr.state = u8::from(reason != 0);
+                    item.hdr.disabled_hash = reason;
                     push_item_in_place(ptr, kind);
                 }
                 (SID_PERF_CORNER, ItemKind::Int) => {
@@ -1899,33 +2293,6 @@ fn sync_dependent_rows_in_place() {
             }
         }
     }
-}
-
-fn active_tab_steppers_ready() -> bool {
-    resolve_pending_title_rows();
-    let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
-        .lock()
-        .map(|v| v.clone())
-        .unwrap_or_default();
-    let mut expected = 0usize;
-    for (_sid, ptr, kind) in snapshot {
-        if kind != ItemKind::Int || ptr < 0x10000 {
-            continue;
-        }
-        expected += 1;
-        let bound = unsafe { (*(ptr as *const PengIntItem)).has_path != 0 };
-        if !bound {
-            return false;
-        }
-    }
-    if expected == 0 {
-        return true;
-    }
-    // The Frame Rate Limit row is mapped too, but it is a slider, not one of the steppers this waits for.
-    let steppers = |rows: &Vec<(usize, u32)>| rows.iter().filter(|e| e.1 != SID_FPS_CAP).count();
-    let mapped = ROW_SID_MAP.lock().map(|m| steppers(&m)).unwrap_or(0);
-    let titles = ROW_TITLE_NODES.lock().map(|t| steppers(&t)).unwrap_or(0);
-    mapped >= expected || titles >= expected
 }
 
 unsafe fn repoll_active_tab_steppers() {
@@ -1952,12 +2319,14 @@ unsafe fn repoll_active_tab_steppers() {
             }
         }
     }
-    let mapped = ROW_SID_MAP.lock().map(|m| m.len()).unwrap_or(0);
-    let titles = ROW_TITLE_NODES.lock().map(|t| t.len()).unwrap_or(0);
-    super::log(&format!(
-        "[PengVIn] repolled {repolled} stepper(s) on tab={:#x} (titles={titles}, rows={mapped})",
-        ACTIVE_TAB_ID.load(Ordering::Relaxed)
-    ));
+    if repolled > 0 {
+        let mapped = ROW_SID_MAP.lock().map(|m| m.len()).unwrap_or(0);
+        let titles = ROW_TITLE_NODES.lock().map(|t| t.len()).unwrap_or(0);
+        super::log(&format!(
+            "[PengVIn] repolled {repolled} stepper(s) on tab={:#x} (titles={titles}, rows={mapped})",
+            ACTIVE_TAB_ID.load(Ordering::Relaxed)
+        ));
+    }
 }
 
 /// Focus has no callback we hook, so this samples it four times a second while the page is open and logs only moves.
@@ -1995,11 +2364,20 @@ fn probe_focused_row(app: usize) {
 static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 
 fn live_state() -> u32 {
+    let vsync = pengvin_gpu::vk::swapchain::vsync_advice_context();
+    let fixed_hz = match vsync.refresh {
+        pengvin_gpu::vk::swapchain::RefreshSupport::Fixed(Some(hz)) => hz.min(0xFFFF),
+        pengvin_gpu::vk::swapchain::RefreshSupport::Fixed(None) => 0xFFFF,
+        pengvin_gpu::vk::swapchain::RefreshSupport::Unknown
+        | pengvin_gpu::vk::swapchain::RefreshSupport::Variable => 0,
+    };
     1 | ((draft::window_mode() as u32) << 1)
         | (u32::from(pengvin_gpu::light::capturing()) << 5)
         | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
         | (u32::from(config::frame_generation()) << 3)
         | (u32::from(draft::display_changed() || draft::picked_view_distance()) << 4)
+        | (u32::from(vsync.wayland_mailbox) << 6)
+        | (fixed_hz << 7)
 }
 
 unsafe extern "win64" fn hk_settings_update(app: usize) {
@@ -2019,6 +2397,9 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         );
     }
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
+        if pengvin_hle::take_settings_back_press() {
+            super::menu::push_resolution_confirm_modal();
+        }
         if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
             probe_focused_row(app);
         }
@@ -2027,40 +2408,25 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         if previous != 0 && previous != live {
             PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
         }
+        let reread = PENDING_INFO_REFRESH.swap(false, Ordering::SeqCst);
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let select_tab: extern "win64" fn(usize) =
                 unsafe { std::mem::transmute(base + FN_SELECT_TAB_RVA) };
             select_tab(app + 0x80);
-            REPOLL_PENDING.store(true, Ordering::Release);
-            REPOLL_AFTER_TITLES.store(0, Ordering::Release);
             super::log("[PengVIn] Refreshed active PengVIn tab");
-        } else if REPOLL_PENDING.load(Ordering::Acquire) {
-            let left = REPOLL_AFTER_TITLES.load(Ordering::Acquire);
-            if left > 0
-                && active_tab_steppers_ready() {
-                    let next = left - 1;
-                    REPOLL_AFTER_TITLES.store(next, Ordering::Release);
-                    if next == 0 {
-                        REPOLL_PENDING.store(false, Ordering::Release);
-                        unsafe { repoll_active_tab_steppers() };
-                        let mapped = ROW_SID_MAP.lock().map(|m| m.len()).unwrap_or(0);
-                        let titles = ROW_TITLE_NODES.lock().map(|t| t.len()).unwrap_or(0);
-                        if mapped < titles {
-                            REPOLL_SECOND_PASS.store(4, Ordering::Release);
-                        }
-                    }
-                }
-        } else {
-            let sec = REPOLL_SECOND_PASS.load(Ordering::Acquire);
-            if sec > 0 {
-                let next = sec - 1;
-                REPOLL_SECOND_PASS.store(next, Ordering::Release);
-                if next == 0 {
-                    unsafe { repoll_active_tab_steppers() };
-                }
-            }
+        } else if let Ok(left) = REPOLL_IN.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            && (left - 1).is_multiple_of(REPOLL_PASS_UPDATES)
+        {
+            unsafe { repoll_active_tab_steppers() };
         }
+        if reread {
+            let base = GAME_BASE.load(Ordering::Relaxed);
+            let refresh_info: extern "win64" fn(usize) =
+                unsafe { std::mem::transmute(base + FN_REFRESH_INFO_RVA) };
+            refresh_info(app + SETTINGS_VM);
+        }
+        sync_totals(true);
     }
 }
 
@@ -2185,34 +2551,49 @@ unsafe fn push_item_in_place(ptr: usize, kind: ItemKind) {
         return;
     }
     unsafe {
+        let Some((has_path, path)) = binding(ptr, kind) else { return };
+        if *has_path == 0 {
+            return;
+        }
+        path.ptr = path.data.as_ptr();
+        let path_ptr = (path as *const FwuiPath) as usize;
         match kind {
-            ItemKind::Bool => {
-                let item = &mut *(ptr as *mut PengBoolItem);
-                if item.has_path != 0 {
-                    item.saved_path.ptr = item.saved_path.data.as_ptr();
-                    let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
-                    push_binding_bool(ptr as *mut PengBoolItem, path_ptr);
-                }
-            }
-            ItemKind::Float => {
-                let item = &mut *(ptr as *mut PengFloatItem);
-                if item.has_path != 0 {
-                    item.saved_path.ptr = item.saved_path.data.as_ptr();
-                    let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
-                    push_binding_float(ptr as *mut PengFloatItem, path_ptr);
-                }
-            }
-            ItemKind::Int => {
-                let item = &mut *(ptr as *mut PengIntItem);
-                if item.has_path != 0 {
-                    item.saved_path.ptr = item.saved_path.data.as_ptr();
-                    let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
-                    push_binding_int(ptr as *mut PengIntItem, path_ptr);
-                }
-            }
+            ItemKind::Bool => push_binding_bool(ptr as *mut PengBoolItem, path_ptr),
+            ItemKind::Float => push_binding_float(ptr as *mut PengFloatItem, path_ptr),
+            ItemKind::Int => push_binding_int(ptr as *mut PengIntItem, path_ptr),
             ItemKind::Action => {}
         }
     }
+}
+
+/// A live slider's description and grey-out reason, 0 when usable; a value the graphics settings hold is not changed here.
+fn live_slider_hashes(sid: u32, held: bool, blur: bool) -> (u32, u32) {
+    let (desc, hold) = match sid {
+        SID_VIEW_DIST => (H_DESC_VIEW_DIST, H_HELD_VIEW_DIST),
+        _ => (H_DESC_MBLUR_SCALE, H_HELD_MBLUR_SCALE),
+    };
+    match held {
+        true => (hold, H_DIS_HELD),
+        false if sid == SID_MBLUR_SCALE && !blur => (desc, H_DIS_NEED_MBLUR),
+        false => (desc, 0),
+    }
+}
+
+fn live_slider(sid: u32) -> (u32, u32) {
+    live_slider_hashes(sid, config::held_slider_value(sid).is_some(), draft::motion_blur())
+}
+
+/// What a held slider says: the value the title runs with and the row that sets it.
+fn held_note(hash: u32) -> Option<&'static [u8]> {
+    let (sid, name, tab) = match hash {
+        H_HELD_VIEW_DIST => (SID_VIEW_DIST, "Level of Detail", "World"),
+        H_HELD_MBLUR_SCALE => (SID_MBLUR_SCALE, "Motion Blur Strength", "Image and Performance"),
+        _ => return None,
+    };
+    let value = config::held_slider_value(sid)?;
+    Some(intern(&format!(
+        "Held at {value} by the graphics settings. Change {name} on the {tab} tab; it applies at the next launch."
+    )))
 }
 
 /// Whether a performance overlay look row is greyed out, and the reason it shows: every look row needs the
@@ -2234,8 +2615,9 @@ fn restore_focused_item(vm: usize, tag: &str) {
         .ok()
         .and_then(|v| v.get(focused_idx).copied());
     if let Some((sid, ptr, kind)) = entry
-        && sid != 0 {
-            draft::reset_single(sid);
+        && sid != 0
+        && config::held_slider_value(sid).is_none() {
+            edit_row(sid, || draft::reset_single(sid));
             unsafe { push_item_in_place(ptr, kind) };
             sync_dependent_rows_in_place();
             super::log(&format!(
@@ -2255,8 +2637,8 @@ fn restore_current_tab_items(tag: &str) {
         .unwrap_or_default();
     let mut reset_cnt = 0usize;
     for (sid, ptr, kind) in snapshot {
-        if sid != 0 {
-            draft::reset_single(sid);
+        if sid != 0 && config::held_slider_value(sid).is_none() {
+            edit_row(sid, || draft::reset_single(sid));
             unsafe { push_item_in_place(ptr, kind) };
             reset_cnt += 1;
         }
@@ -2337,13 +2719,6 @@ unsafe extern "win64" fn hk_restore_single(vm: usize) {
     orig(vm);
 }
 
-static DYN_DESC: Mutex<std::collections::BTreeMap<u32, Vec<u8>>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The size the title started at, as a note names it.
-fn boot_size(st: &super::BootAppliedState) -> String {
-    if st.sized { format!("{}x{}", st.rx, st.ry) } else { "Default".to_owned() }
-}
-
 /// The note a row's description gets when the value chosen now waits for the next launch.
 fn boot_note(hash: u32) -> Option<String> {
     let st = super::boot_state()?;
@@ -2353,6 +2728,9 @@ fn boot_note(hash: u32) -> Option<String> {
             let cur = draft::upscaler_backend();
             if st.fsr_missing && matches!(UpscalerBackend::from_i32(cur), UpscalerBackend::Fsr3 | UpscalerBackend::Fsr4) {
                 return Some("FSR files missing. Install them in Setup.".to_owned());
+            }
+            if super::ultrawide::picked_upscaler_swaps_live(cur, draft::quality()) {
+                return None;
             }
             if pengvin_hle::modules::fidelityfx::switching() {
                 use pengvin_gpu::upscaler::{self, Provider};
@@ -2372,8 +2750,7 @@ fn boot_note(hash: u32) -> Option<String> {
             (cur != booted).then(|| UpscalerBackend::from_i32(booted).name().to_owned())
         }
         H_DESC_UPS_QUAL => {
-            if pengvin_hle::modules::fidelityfx::switching()
-                && !matches!(UpscalerBackend::from_i32(draft::upscaler_backend()), UpscalerBackend::Native | UpscalerBackend::BuiltIn)
+            if super::ultrawide::picked_upscaler_swaps_live(draft::upscaler_backend(), draft::quality())
             {
                 return None;
             }
@@ -2383,7 +2760,7 @@ fn boot_note(hash: u32) -> Option<String> {
             (st.upscaler != UpscalerBackend::Native as i32 && draft::quality() != st.quality)
                 .then(|| config::quality_name(st.upscaler, st.quality).to_owned())
         }
-        H_DESC_ASPECT => (draft::aspect_ratio() != st.aspect).then(|| config::aspect_ratio_name(st.aspect).to_owned()),
+        H_DESC_ASPECT => (config::aspect_ratio() != st.aspect).then(|| config::aspect_ratio_name(st.aspect).to_owned()),
         H_DESC_FPS_CAP => {
             let booted = crate::settings::get().display.frame_interval;
             let cur = draft::frame_rate_interval();
@@ -2405,8 +2782,10 @@ fn boot_note(hash: u32) -> Option<String> {
             let active = crate::title::depth_of_field_active();
             (draft::depth_of_field() != active).then(|| if active { "On" } else { "Off" }.to_owned())
         }
-        H_DESC_OUT_RES => (draft::output_res_preset() != st.res_preset)
-            .then(|| boot_size(&st)),
+        H_DESC_OUT_RES => (!config::picked_output_changes_live()).then(|| {
+            let (w, h) = config::live_output();
+            format!("{w}x{h}")
+        }),
         _ => None,
     }?;
     Some(format!("Restart required. Current: {current}."))
@@ -2421,13 +2800,20 @@ fn shared_key(hash: u32) -> Option<&'static str> {
         H_DESC_VSYNC => Some(shared::VSYNC),
         H_DESC_UPS_ACTIVE => Some(shared::UPSCALER),
         H_DESC_UPS_QUAL => Some(shared::UPSCALER_QUALITY),
+        H_DESC_FSR4_MODEL => Some(shared::FSR4_MODEL),
+        H_DESC_DLSS_PRESET => Some(shared::DLSS_PRESET),
         H_DESC_FRAME_GEN | H_DESC_FG_BACKEND => Some(shared::FRAME_GENERATION),
         H_DESC_FG_MODE => Some(shared::MULTIPLIER),
         H_DESC_FRAME_START => Some(shared::FRAME_START),
         H_DESC_VIGNETTE => Some(shared::VIGNETTE),
         H_DESC_DOF => Some(shared::DEPTH_OF_FIELD),
         H_DESC_HEAT_HAZE => Some(shared::HEAT_HAZE),
-        _ => None,
+        H_DESC_TEX_DETAIL => Some(shared::TEXTURE_DETAIL),
+        H_DESC_RAY_TRACING => Some(shared::RAY_TRACING),
+        H_DESC_RT_REFLECTIONS => Some(shared::RAY_TRACED[0]),
+        H_DESC_RT_LIGHTING => Some(shared::RAY_TRACED[1]),
+        H_DESC_RT_SHADOWS => Some(shared::RAY_TRACED[2]),
+        _ => H_GEOMETRY.iter().position(|&(_, desc)| hash == desc).map(|i| shared::GEOMETRY[i]),
     }
 }
 
@@ -2435,28 +2821,23 @@ fn shared_key(hash: u32) -> Option<&'static str> {
 fn pinned_note(hash: u32) -> Option<&'static str> {
     let key = shared_key(hash)?;
     let pinned = config::pinned(key)
-        || (hash == H_DESC_FG_BACKEND && (config::pinned(shared::DLSS_GENERATION) || config::pinned(shared::XEFG)))
+        || (hash == H_DESC_FG_BACKEND && (config::pinned(shared::DLSS_GENERATION) || config::pinned(shared::XEFG) || config::pinned(shared::APEX_NR)))
+        || (hash == H_DESC_DLSS_PRESET && config::pinned(shared::RECONSTRUCTION))
         || (hash == H_DESC_UPS_ACTIVE && config::pinned(shared::DLSS));
     pinned.then_some("Launch options override saved settings.")
 }
 
+fn live_note(hash: u32) -> Option<String> {
+    match hash {
+        H_DESC_VSYNC => shared::VsyncAdvice::from_context(pengvin_gpu::vk::swapchain::vsync_advice_context())
+            .map(shared::VsyncAdvice::description),
+        _ => None,
+    }
+}
+
 fn dynamic_desc(hash: u32) -> Option<*const u8> {
-    let boot = boot_note(hash);
-    let pinned = pinned_note(hash);
-    if boot.is_none() && pinned.is_none() {
-        return None;
-    }
-    let mut descs = DYN_DESC.lock().ok()?;
-    let buf = descs.entry(hash).or_default();
-    buf.clear();
-    for note in [boot.as_deref(), pinned].into_iter().flatten() {
-        if !buf.is_empty() {
-            buf.push(b'\n');
-        }
-        buf.extend_from_slice(note.as_bytes());
-    }
-    buf.push(0);
-    Some(buf.as_ptr())
+    let notes: Vec<String> = boot_note(hash).into_iter().chain(live_note(hash)).chain(pinned_note(hash).map(str::to_owned)).collect();
+    (!notes.is_empty()).then(|| intern(&notes.join("\n")).as_ptr())
 }
 
 unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *const u8 {
@@ -2471,19 +2852,16 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
             H_DESC_ABOUT_BUILD => return about_strings().build_desc.as_ptr(),
             H_DESC_ABOUT_TITLE => return about_strings().title_desc.as_ptr(),
             H_DESC_ABOUT_GPU => return about_strings().gpu_desc.as_ptr(),
-            H_DESC_UPS_ACTIVE | H_DESC_UPS_QUAL | H_DESC_ASPECT | H_DESC_OUT_RES | H_DESC_WIN_MODE | H_DESC_FPS_CAP
-            | H_DESC_VSYNC | H_DESC_FG_BACKEND | H_DESC_FG_MODE | H_DESC_FRAME_GEN | H_DESC_FRAME_START | H_DESC_VIGNETTE | H_DESC_DOF | H_DESC_HEAT_HAZE | H_DESC_HUD => {
+            _ if matches!(hash, H_DESC_ASPECT | H_DESC_HUD) || shared_key(hash).is_some() => {
                 if let Some(p) = dynamic_desc(hash) {
                     return p;
                 }
             }
             _ => {}
         }
-        for &(k, v) in PENGVIN_STRINGS {
-            if k == hash {
-                return v.as_ptr();
-            }
-        }
+    }
+    if let Some(text) = held_note(hash).or_else(|| own_text(hash)) {
+        return text.as_ptr();
     }
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) && hash == SETTINGS_PAGE_HEADER_HASH {
         return PENGVIN_HEADER_CSTR.as_ptr();
@@ -2517,6 +2895,15 @@ unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -
     result
 }
 
+/// Each tab's id and title; the graphics groups' tabs only exist when config.toml gave rows.
+fn menu_tabs(graphics: bool, diagnostics: bool) -> impl Iterator<Item = (u32, u32)> {
+    let groups = if graphics { GROUPS.len() as u32 } else { 1 };
+    [(TAB_DISPLAY_ID, H_TAB_DISPLAY), (TAB_GRAPHICS_ID, H_TAB_GRAPHICS)]
+        .into_iter()
+        .chain((1..groups).map(|group| (TAB_GROUP_BASE + group, H_GFX_GROUP + group)))
+        .chain(diagnostics.then_some((TAB_ADVANCED_ID, H_TAB_ADVANCED)))
+}
+
 unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
     if !PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
         let orig: extern "win64" fn(usize) =
@@ -2542,14 +2929,7 @@ unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
 
         let add_tab: extern "win64" fn(usize, *const u32, u32, u32, u32) =
             std::mem::transmute(base + FN_ADD_TAB_RVA);
-        for &(tab_id, title_hash) in &[
-            (TAB_DISPLAY_ID, H_TAB_DISPLAY),
-            (TAB_GRAPHICS_ID, H_TAB_GRAPHICS),
-            (TAB_ADVANCED_ID, H_TAB_ADVANCED),
-        ] {
-            if tab_id == TAB_ADVANCED_ID && !crate::settings::get().dev.menu_diagnostics {
-                continue;
-            }
+        for (tab_id, title_hash) in menu_tabs(graphics_loaded(), crate::settings::get().dev.menu_diagnostics) {
             add_tab(vm, &tab_id, title_hash, title_hash, TAB_LAYOUT_LIST);
         }
     }
@@ -2574,6 +2954,11 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
     if let Ok(mut items_vec) = ACTIVE_TAB_ITEMS.lock() {
         items_vec.clear();
     }
+    if let Ok(mut rows) = TAB_TITLES.lock() {
+        rows.clear();
+    }
+    // Before the next tab's rows take these widgets; the ones that stay graphics rows are hidden again.
+    sync_totals(false);
     let zero: u32 = 0;
     orig(items, &zero);
     if tab_id == 0 {
@@ -2589,8 +2974,6 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
             titles.clear();
         }
     }
-    REPOLL_PENDING.store(true, Ordering::Release);
-    REPOLL_AFTER_TITLES.store(0, Ordering::Release);
 
     let base = GAME_BASE.load(Ordering::Relaxed);
     let cc = compact_choices();
@@ -2610,74 +2993,103 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, benchmark, new_benchmark_item(benchmark_state()));
                 let win_val = draft::window_mode().min(1);
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_DISPLAY, sort_order: 100 });
-                push_item_to_section(base, s1, new_int_item(1000, H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(995, H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, draft::aspect_ratio(), 0, config::LAST_ASPECT, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(990, H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, draft::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
-                push_item_to_section(base, s1, new_float_item(980, H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
-                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, draft::vsync_enabled(), false, 0));
-                push_item_to_section(base, s1, new_int_item(965, H_OPT_FRAME_START, H_DESC_FRAME_START, SID_FRAME_START, draft::frame_start(), 0, config::frame_start_last(), 1, false, 0));
-                push_item_to_section(base, s1, new_float_item(960, H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, draft::gamma(), 0.0, 30.0, 1.0, false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, config::aspect_ratio(), 0, config::LAST_ASPECT, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, config::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
+                push_item_to_section(base, s1, new_float_item(H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
+                push_item_to_section(base, s1, new_bool_item(H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, draft::vsync_enabled(), false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_FRAME_START, H_DESC_FRAME_START, SID_FRAME_START, draft::frame_start(), 0, config::frame_start_last(), 1, false, 0));
+                push_item_to_section(base, s1, new_float_item(H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, draft::gamma(), 0.0, 30.0, 1.0, false, 0));
 
                 let s2 = get_sec(items, &SectionKey { hash: H_SEC_CAMERA_HUD, sort_order: 90 });
-                push_item_to_section(base, s2, new_float_item(1000, H_OPT_FOV, H_DESC_FOV, SID_FOV, draft::fov_scale(), 0.5, 2.0, 0.05, false, 0));
-                push_item_to_section(base, s2, new_float_item(990, H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
+                push_item_to_section(base, s2, new_float_item(H_OPT_FOV, H_DESC_FOV, SID_FOV, draft::fov_scale(), 0.5, 2.0, 0.05, false, 0));
+                push_item_to_section(base, s2, new_float_item(H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
                 if super::hook::minimap_zoom_available() {
-                    push_item_to_section(base, s2, new_int_item(980, H_OPT_MINIMAP_ZOOM, H_DESC_MINIMAP_ZOOM, SID_MINIMAP_ZOOM, draft::minimap_zoom(), 1, 10, 1, false, 0));
+                    push_item_to_section(base, s2, new_int_item(H_OPT_MINIMAP_ZOOM, H_DESC_MINIMAP_ZOOM, SID_MINIMAP_ZOOM, draft::minimap_zoom(), 1, 10, 1, false, 0));
                 }
 
                 let s3 = get_sec(items, &SectionKey { hash: H_SEC_PERF_HUD, sort_order: 85 });
                 let off = !draft::perf_hud_shown();
                 let off_why = if off { H_DIS_PERF_HUD_OFF } else { 0 };
-                push_item_to_section(base, s3, new_int_item(1000, H_OPT_PERF_HUD, H_DESC_PERF_HUD, SID_PERF_HUD, draft::perf_hud(), 0, LBL_PERF_HUD.len() as i32 - 1, 1, false, 0));
-                push_item_to_section(base, s3, new_int_item(990, H_OPT_PERF_CORNER, H_DESC_PERF_CORNER, SID_PERF_CORNER, draft::perf_hud_corner(), 0, LBL_PERF_CORNER.len() as i32 - 1, 1, off, off_why));
-                push_item_to_section(base, s3, new_float_item(980, H_OPT_PERF_SCALE, H_DESC_PERF_SCALE, SID_PERF_SCALE, draft::perf_hud_scale(), 0.5, 2.0, 0.1, off, off_why));
-                push_item_to_section(base, s3, new_float_item(970, H_OPT_PERF_ALPHA, H_DESC_PERF_ALPHA, SID_PERF_ALPHA, draft::opacity(), 0.1, 1.0, 0.05, off, off_why));
+                push_item_to_section(base, s3, new_int_item(H_OPT_PERF_HUD, H_DESC_PERF_HUD, SID_PERF_HUD, draft::perf_hud(), 0, LBL_PERF_HUD.len() as i32 - 1, 1, false, 0));
+                push_item_to_section(base, s3, new_int_item(H_OPT_PERF_CORNER, H_DESC_PERF_CORNER, SID_PERF_CORNER, draft::perf_hud_corner(), 0, LBL_PERF_CORNER.len() as i32 - 1, 1, off, off_why));
+                push_item_to_section(base, s3, new_float_item(H_OPT_PERF_SCALE, H_DESC_PERF_SCALE, SID_PERF_SCALE, draft::perf_hud_scale(), 0.5, 2.0, 0.1, off, off_why));
+                push_item_to_section(base, s3, new_float_item(H_OPT_PERF_ALPHA, H_DESC_PERF_ALPHA, SID_PERF_ALPHA, draft::opacity(), 0.1, 1.0, 0.05, off, off_why));
                 let (no_background, why) = perf_hud_row_disabled(SID_PERF_BACKGROUND);
-                push_item_to_section(base, s3, new_float_item(960, H_OPT_PERF_BACKGROUND, H_DESC_PERF_BACKGROUND, SID_PERF_BACKGROUND, draft::perf_hud_background(), 0.0, 1.0, 0.05, no_background, why));
+                push_item_to_section(base, s3, new_float_item(H_OPT_PERF_BACKGROUND, H_DESC_PERF_BACKGROUND, SID_PERF_BACKGROUND, draft::perf_hud_background(), 0.0, 1.0, 0.05, no_background, why));
                 let controller = get_sec(items, &SectionKey { hash: H_SEC_CONTROLLER, sort_order: 80 });
-                push_item_to_section(base, controller, new_bool_item(1000, H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, draft::adaptive_triggers(), false, 0));
+                push_item_to_section(base, controller, new_bool_item(H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, draft::adaptive_triggers(), false, 0));
+                push_item_to_section(base, controller, new_bool_item(H_OPT_CONTROLLER_SPEAKER, H_DESC_CONTROLLER_SPEAKER, SID_CONTROLLER_SPEAKER, draft::controller_speaker(), false, 0));
             }
             TAB_GRAPHICS_ID => {
+                push_graphics_group(base, items, 0, 110);
+
                 let active_ups = draft::upscaler_backend();
                 let ups_is_off = active_ups == UpscalerBackend::Native as i32;
                 let ups_max = (cc.upscalers.len().saturating_sub(1)) as i32;
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_UPSCALER, sort_order: 100 });
-                push_item_to_section(base, s1, new_int_item(1000, H_OPT_UPS_ACTIVE, H_DESC_UPS_ACTIVE, SID_UPS_ACTIVE, upscaler_compact_idx(active_ups), 0, ups_max, 1, false, 0));
-                push_item_to_section(base, s1, new_int_item(990, H_OPT_UPS_QUAL, H_DESC_UPS_QUAL, SID_UPS_QUAL, draft::quality(), 0, draft::quality_last(), 1, ups_is_off, H_DIS_UPS_OFF));
+                push_item_to_section(base, s1, new_int_item(H_OPT_UPS_ACTIVE, H_DESC_UPS_ACTIVE, SID_UPS_ACTIVE, upscaler_compact_idx(active_ups), 0, ups_max, 1, false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_UPS_QUAL, H_DESC_UPS_QUAL, SID_UPS_QUAL, draft::quality(), 0, draft::quality_last(), 1, ups_is_off, H_DIS_UPS_OFF));
+                // With the upscaler off at launch AMD's DLL loads at its first use, so the row stands on FidelityFX serving.
+                if pengvin_hle::modules::fidelityfx::models::hooked() || pengvin_hle::modules::fidelityfx::serving() {
+                    push_item_to_section(base, s1, new_int_item(H_OPT_FSR4_MODEL, H_DESC_FSR4_MODEL, SID_FSR4_MODEL, draft::fsr4_model(),
+                        0, LBL_FSR4_MODEL.len() as i32 - 1, 1, !fsr4_model_open(active_ups), H_DIS_NEED_FSR4));
+                }
+                if cc.upscalers.contains(&UpscalerBackend::Dlss) && config::dlss_last() > 0 {
+                    push_item_to_section(base, s1, new_int_item(H_OPT_DLSS_PRESET, H_DESC_DLSS_PRESET, SID_DLSS_PRESET,
+                        draft::dlss_preset(), 0, config::dlss_last(), 1, active_ups != UpscalerBackend::Dlss as i32, H_DIS_NEED_DLSS_ACTIVE));
+                }
                 let fg = draft::generation();
                 let disabled = ups_is_off || active_ups == UpscalerBackend::BuiltIn as i32;
-                push_item_to_section(base, s1, new_int_item(988, H_OPT_FG_BACKEND, H_DESC_FG_BACKEND, SID_FG_BACKEND,
+                push_item_to_section(base, s1, new_int_item(H_OPT_FG_BACKEND, H_DESC_FG_BACKEND, SID_FG_BACKEND,
                     fg_backend_compact_idx(fg), 0, cc.fg_backends.len() as i32 - 1, 1, disabled, H_DIS_FRAME_GEN));
-                push_item_to_section(base, s1, new_int_item(987, H_OPT_FG_MODE, H_DESC_FG_MODE, SID_FG_MODE,
-                    draft::multiplier(), 0, if matches!(fg, 2 | 3) { 4 } else { 0 }, 1, !matches!(fg, 2 | 3),
-                    if matches!(fg, 1 | 4) { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
-                push_item_to_section(base, s1, new_int_item(985, H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
+                push_item_to_section(base, s1, new_int_item(H_OPT_FG_MODE, H_DESC_FG_MODE, SID_FG_MODE,
+                    draft::multiplier(), 0, if config::variable_multiplier(fg) { 4 } else { 0 }, 1, !config::variable_multiplier(fg),
+                    if fg == 1 { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
+                push_item_to_section(base, s1, new_int_item(H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_POSTFX, sort_order: 90 });
-                push_item_to_section(base, s1, new_bool_item(990, H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, draft::motion_blur(), false, 0));
-                push_item_to_section(base, s1, new_float_item(1000, H_OPT_VIEW_DIST, H_DESC_VIEW_DIST, SID_VIEW_DIST, draft::view_distance(), 1.0, 3.0, 0.25, false, 0));
-                push_item_to_section(base, s1, new_float_item(980, H_OPT_MBLUR_SCALE, H_DESC_MBLUR_SCALE, SID_MBLUR_SCALE, draft::motion_blur_scale(), 0.25, 2.0, 0.25, !draft::motion_blur(), H_DIS_NEED_MBLUR));
-                push_item_to_section(base, s1, new_bool_item(970, H_OPT_VIGNETTE, H_DESC_VIGNETTE, SID_VIGNETTE, draft::vignette(), false, 0));
-                push_item_to_section(base, s1, new_bool_item(960, H_OPT_DOF, H_DESC_DOF, SID_DOF, draft::depth_of_field(), false, 0));
+                push_item_to_section(base, s1, new_int_item(H_OPT_TEX_DETAIL, H_DESC_TEX_DETAIL, SID_TEX_DETAIL, draft::texture_detail(), 0, 2, 1, false, 0));
+                let loaded = pengvin_gpu::host_rt::ray_tracing_loaded();
+                push_item_to_section(base, s1, new_int_item(H_OPT_RAY_TRACING, H_DESC_RAY_TRACING, SID_RAY_TRACING, ray_tracing_shown(), 0, 2, 1, !loaded, H_DIS_RT_NOT_LOADED));
+                let (part_locked, part_reason) = rt_part_lock();
+                for (k, (title, desc)) in [(H_OPT_RT_REFLECTIONS, H_DESC_RT_REFLECTIONS), (H_OPT_RT_LIGHTING, H_DESC_RT_LIGHTING), (H_OPT_RT_SHADOWS, H_DESC_RT_SHADOWS)].into_iter().enumerate() {
+                    push_item_to_section(base, s1, new_bool_item(title, desc, SID_RT_REFLECTIONS + k as u32, rt_part_shown(k), part_locked, part_reason));
+                }
+                for (row, (title, desc)) in H_GEOMETRY.into_iter().enumerate() {
+                    push_item_to_section(base, s1, new_int_item(title, desc, SID_DETAIL_DISTANCE + row as u32, draft::geometry(row), 0, config::geometry_last(row), 1, false, 0));
+                }
+                let (desc, reason) = live_slider(SID_VIEW_DIST);
+                push_item_to_section(base, s1, new_float_item(H_OPT_VIEW_DIST, desc, SID_VIEW_DIST, draft::view_distance(), 1.0, 3.0, 0.25, reason != 0, reason));
+                push_item_to_section(base, s1, new_bool_item(H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, draft::motion_blur(), false, 0));
+                let (desc, reason) = live_slider(SID_MBLUR_SCALE);
+                push_item_to_section(base, s1, new_float_item(H_OPT_MBLUR_SCALE, desc, SID_MBLUR_SCALE, draft::motion_blur_scale(), 0.25, 2.0, 0.25, reason != 0, reason));
+                push_item_to_section(base, s1, new_bool_item(H_OPT_VIGNETTE, H_DESC_VIGNETTE, SID_VIGNETTE, draft::vignette(), false, 0));
+                push_item_to_section(base, s1, new_bool_item(H_OPT_DOF, H_DESC_DOF, SID_DOF, draft::depth_of_field(), false, 0));
                 if crate::heat_haze::available() {
-                    push_item_to_section(base, s1, new_bool_item(950, H_OPT_HEAT_HAZE, H_DESC_HEAT_HAZE, SID_HEAT_HAZE, draft::heat_haze(), false, 0));
+                    push_item_to_section(base, s1, new_bool_item(H_OPT_HEAT_HAZE, H_DESC_HEAT_HAZE, SID_HEAT_HAZE, draft::heat_haze(), false, 0));
                 }
             }
             TAB_ADVANCED_ID => {
                 let diagnostics = get_sec(items, &SectionKey { hash: H_SEC_RUNTIME, sort_order: 100 });
-                push_item_to_section(base, diagnostics, new_bool_item(1000, H_OPT_VERBOSE, H_DESC_VERBOSE, SID_VERBOSE, draft::verbose_logging(), false, 0));
-                push_item_to_section(base, diagnostics, new_action_item(990, H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None));
+                push_item_to_section(base, diagnostics, new_bool_item(H_OPT_VERBOSE, H_DESC_VERBOSE, SID_VERBOSE, draft::verbose_logging(), false, 0));
+                push_item_to_section(base, diagnostics, new_action_item(H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None));
                 if pengvin_gpu::light::available() {
                     let title = if pengvin_gpu::light::capturing() { H_END_CAPTURE } else { H_OPT_CAPTURE };
-                    push_item_to_section(base, diagnostics, new_action_item(980, title, H_DESC_CAPTURE, ACT_CAPTURE, None));
+                    push_item_to_section(base, diagnostics, new_action_item(title, H_DESC_CAPTURE, ACT_CAPTURE, None));
                 }
                 let about = get_sec(items, &SectionKey { hash: H_SEC_ABOUT, sort_order: 90 });
-                for (index, (title, desc)) in ABOUT.into_iter().enumerate() {
-                    push_item_to_section(base, about, new_action_item(1000 - 10 * index as u32, title, desc, 0, Some(desc)));
+                for (title, desc) in ABOUT {
+                    push_item_to_section(base, about, new_action_item(title, desc, 0, Some(desc)));
                 }
             }
-            _ => {}
+            tab => {
+                let group = tab.checked_sub(TAB_GROUP_BASE).map(|group| group as usize);
+                if let Some(group) = group.filter(|group| (1..GROUPS.len()).contains(group)) {
+                    push_graphics_group(base, items, group, 100);
+                }
+            }
         }
 
         let finalize: extern "win64" fn(usize, *mut u32) -> u32 =
@@ -2804,11 +3216,215 @@ mod tests {
         SettingsAcceptTarget { page: 1, tab: TAB_ADVANCED_ID, row: 0, action: ACT_LOG_DIAG };
 
     #[test]
+    fn rows_sort_in_the_order_they_are_pushed() {
+        let mut slots = [std::ptr::null_mut(); 2];
+        let mut section = SectionVec {
+            cap: 2,
+            count: 0,
+            items: slots.as_mut_ptr(),
+            title_hash: 0,
+            sort_order: 0,
+            has_visible: 0,
+            _pad: [0; 7],
+        };
+        for item in [
+            new_bool_item(H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, false, false, 0),
+            new_bool_item(H_OPT_DOF, H_DESC_DOF, SID_DOF, false, false, 0),
+        ] {
+            unsafe { push_item_to_section(0, &raw mut section, item) };
+        }
+
+        let priorities = slots.map(|item| unsafe { Box::from_raw(item.cast::<PengBoolItem>()) }.hdr.priority);
+        assert!(priorities[0] > priorities[1], "the title sorts by priority, descending: {priorities:?}");
+    }
+
+    #[test]
+    fn no_graphics_row_shares_its_title_with_a_menu_row() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").expect("config");
+        let resolved = crate::settings::resolve(Some(&file), None, &[]).expect("resolves");
+        for row in crate::graphics_ui::rows(&resolved).expect("rows") {
+            let shared = PENGVIN_STRINGS
+                .iter()
+                .find(|(_, text)| text.strip_suffix(b"\0") == Some(row.entry.title.as_bytes()));
+            assert!(shared.is_none(), "{} is also the title of another menu row", row.entry.title);
+        }
+    }
+
+    #[test]
+    fn every_graphics_list_leaves_the_last_description_hash_free() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").expect("config");
+        let resolved = crate::settings::resolve(Some(&file), None, &[]).expect("resolves");
+        for row in crate::graphics_ui::rows(&resolved).expect("rows") {
+            let listed = row.options().0.len() as u32;
+            // Room for the two values a config can add to a list: its own and the base's.
+            assert!(listed + 2 < GFX_MAX_CHOICES, "{} lists {listed}", row.entry.key);
+        }
+    }
+
+    #[test]
+    fn a_total_is_hidden_only_while_its_widget_shows_a_graphics_row() {
+        let mut counters = Vec::new();
+        note_counter(&mut counters, 0x1000);
+        note_counter(&mut counters, 0x1000);
+        let total = [0x2000, 0x3000];
+        // On a graphics row, still there, recycled onto another row, still there, back again, then lost to the lookup.
+        let steps = [
+            (Some(true), Some(false)),
+            (Some(true), Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), None),
+            (Some(true), Some(false)),
+            (None, Some(true)),
+        ];
+        for (step, (on_graphics_row, want)) in steps.into_iter().enumerate() {
+            let mut set = Vec::new();
+            let look_up = |_| on_graphics_row.map(|graphics| (graphics, total));
+            update_counters(&mut counters, look_up, |node, visible| set.push((node, visible)));
+            let want = want.map_or_else(Vec::new, |visible| total.map(|node| (node, visible)).to_vec());
+            assert_eq!(set, want, "step {step}: visibility set on the total");
+        }
+        assert!(counters.is_empty(), "a node that is no numerator any more is forgotten");
+    }
+
+    #[test]
+    fn a_recycled_widget_takes_the_setting_of_the_row_it_shows_now() {
+        let rows: [(&[u8], Option<u32>); 2] = [(b"Lighting Quality\0", Some(100)), (b"VSync\0", None)];
+        assert_eq!(title_row(&rows, "Lighting"), None, "not a row title");
+        let mut map = Vec::new();
+        note_row(&mut map, 0x1000, title_row(&rows, "Lighting Quality").unwrap());
+        assert_eq!(map, [(0x1000, 100)]);
+        note_row(&mut map, 0x1000, title_row(&rows, "VSync").unwrap());
+        assert_eq!(map, [], "a row without a stepper labels nothing");
+    }
+
+    #[test]
+    fn a_binding_takes_the_widget_from_the_row_that_had_it() {
+        let int = |sid| new_int_item(H_OPT_TAA, H_DESC_TAA, sid, 0, 0, 1, 1, false, 0) as usize;
+        let items = [(1, int(1), ItemKind::Int), (2, int(2), ItemKind::Int)];
+        let path = |row: u32| {
+            let mut path = FwuiPath { len: 2, ..FwuiPath::default() };
+            path.data[..2].copy_from_slice(&[7, row]);
+            path.ptr = path.data.as_ptr();
+            path
+        };
+        let claim = |owner: usize, path: &FwuiPath| unsafe {
+            claim_path(&items, items[owner].1, ItemKind::Int, (path as *const FwuiPath) as usize)
+        };
+        let bound = |owner: usize| unsafe { (*(items[owner].1 as *const PengIntItem)).has_path != 0 };
+
+        assert!(claim(0, &path(3)), "a first binding is new");
+        assert!(!claim(0, &path(3)), "the same widget again is not");
+        assert!(claim(1, &path(3)), "a recycled widget");
+        assert_eq!((bound(0), bound(1)), (false, true), "nothing pushes into it for the row scrolled out");
+        assert!(claim(0, &path(4)), "scrolled back in on another widget");
+        assert_eq!((bound(0), bound(1)), (true, true));
+        for (_, item, _) in items {
+            drop(unsafe { Box::from_raw(item as *mut PengIntItem) });
+        }
+    }
+
+    #[test]
+    fn a_text_the_title_points_at_stays_where_it_is() {
+        let first = intern("Preset default");
+        for i in 0..64 {
+            intern(&format!("Preset default   {i}"));
+        }
+        assert_eq!(intern("Preset default").as_ptr(), first.as_ptr());
+        assert_eq!(first, b"Preset default\0");
+    }
+
+    #[test]
+    fn every_graphics_setting_has_one_row_on_a_menu_tab() {
+        let sids: Vec<u32> = (0..GROUPS.len()).flat_map(group_sids).collect();
+        let keys = crate::graphics_ui::KEYS.len() as u32;
+        assert_eq!(sids, (FIRST_SID..FIRST_SID + keys).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn graphics_tabs_exist_only_with_the_rows_of_a_loaded_config() {
+        let ids = |loaded, diagnostics| menu_tabs(loaded, diagnostics).map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(false, false), [TAB_DISPLAY_ID, TAB_GRAPHICS_ID]);
+        assert_eq!(ids(false, true), [TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_ADVANCED_ID]);
+        let loaded = ids(true, false);
+        assert_eq!(loaded.len(), 2 + GROUPS.len() - 1, "the first group sits on the Graphics tab");
+    }
+
+    #[test]
+    fn a_graphics_row_gets_a_new_description_hash_for_a_new_value_or_new_help() {
+        let row = |selected, help: &str| MenuRow {
+            title: "Preset".into(),
+            help: help.into(),
+            labels: ["Console", "PS5 Pro", "Series X"].map(String::from).to_vec(),
+            selected,
+            pinned: false,
+        };
+        let sid = FIRST_SID + 3;
+        let (set, inherited) = ("Set here.", "From the base config.");
+        let built = new_graphics_item(sid, &row(1, set));
+        let mut item = unsafe { Box::from_raw(built.cast::<PengIntItem>()) };
+        // Restoring to a base of the same value rewords the help without moving the row, as does setting it again.
+        let steps = [
+            ("nothing changed", set, row(1, set), false),
+            ("restored to the same value", set, row(1, inherited), true),
+            ("set again", inherited, row(1, set), true),
+            ("another value", set, row(2, set), true),
+        ];
+        for (step, help_before, now, read_again) in steps {
+            let held = item.hdr.desc_hash;
+            assert_eq!(describe_value(&mut item.hdr, sid, help_before, &now), read_again, "{step}");
+            assert_eq!(item.hdr.desc_hash != held, read_again, "{step}: a hash the panel does not hold");
+            assert_eq!(graphics_hash(item.hdr.desc_hash), Some((H_GFX_DESC, 3)), "{step}");
+        }
+        let last = GFX_MAX_CHOICES as usize - 1;
+        assert_eq!(graphics_hash(graphics_desc(sid, last)), Some((H_GFX_DESC, 3)));
+        assert_eq!(graphics_hash(graphics_desc(sid, last + 1)), None);
+        assert_eq!(graphics_hash(H_GFX_DESC | 0xff03), None);
+    }
+
+    #[test]
+    fn a_slider_the_graphics_settings_hold_is_greyed_out_whatever_else_applies() {
+        let cases = [
+            (SID_VIEW_DIST, false, true, (H_DESC_VIEW_DIST, 0)),
+            (SID_VIEW_DIST, true, true, (H_HELD_VIEW_DIST, H_DIS_HELD)),
+            (SID_MBLUR_SCALE, false, true, (H_DESC_MBLUR_SCALE, 0)),
+            (SID_MBLUR_SCALE, false, false, (H_DESC_MBLUR_SCALE, H_DIS_NEED_MBLUR)),
+            (SID_MBLUR_SCALE, true, false, (H_HELD_MBLUR_SCALE, H_DIS_HELD)),
+        ];
+        for (sid, held, blur, want) in cases {
+            assert_eq!(live_slider_hashes(sid, held, blur), want, "sid {sid} held {held} blur {blur}");
+        }
+    }
+
+    #[test]
+    fn a_graphics_row_steps_its_list_and_a_pinned_one_is_greyed_out() {
+        for pinned in [false, true] {
+            let row = MenuRow {
+                title: "Lighting Quality".into(),
+                help: String::new(),
+                labels: ["Preset default", "Low", "High"].map(String::from).to_vec(),
+                selected: 2,
+                pinned,
+            };
+            let item = unsafe { Box::from_raw(new_graphics_item(FIRST_SID, &row).cast::<PengIntItem>()) };
+            assert_eq!((item.value, item.min, item.max), (2, 0, 2));
+            assert_eq!(item.hdr.state == 1, pinned);
+            // The footer has room for one line; the description, with the whole help, stays in its own panel.
+            let footer = own_text(item.hdr.disabled_hash).map(|text| String::from_utf8_lossy(text).into_owned());
+            assert_eq!(footer.as_deref(), pinned.then_some("Set by a launch option.\0"));
+            assert_ne!(item.hdr.disabled_hash, item.hdr.desc_hash);
+        }
+    }
+
+    #[test]
     fn focused_action_rows_dispatch_a_matching_accept() {
         let benchmark = new_benchmark_item(BenchmarkAvailability::Available);
         let rows = [
             (benchmark, ACT_RUN_BENCHMARK),
-            (new_action_item(990, H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None), ACT_LOG_DIAG),
+            (new_action_item(H_OPT_DIAG, H_DESC_DIAG, ACT_LOG_DIAG, None), ACT_LOG_DIAG),
         ];
 
         for (row, expected) in rows {
@@ -2844,7 +3460,7 @@ mod tests {
         let rows: Vec<_> = actions
             .iter()
             .map(|&(title, desc, action)| {
-                let item = new_action_item(1000, title, desc, action, None);
+                let item = new_action_item(title, desc, action, None);
                 unsafe { Box::from_raw(item.cast::<PengActionItem>()) }
             })
             .collect();
@@ -2863,7 +3479,7 @@ mod tests {
     #[test]
     fn accept_drops_when_the_page_or_focused_row_no_longer_matches() {
         let disabled = new_benchmark_item(BenchmarkAvailability::Unavailable("unavailable".into()));
-        let toggle = new_bool_item(1000, H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, false, false, 0);
+        let toggle = new_bool_item(H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, false, false, 0);
         let disabled = unsafe { Box::from_raw(disabled.cast::<PengActionItem>()) };
         let toggle = unsafe { Box::from_raw(toggle.cast::<PengBoolItem>()) };
 

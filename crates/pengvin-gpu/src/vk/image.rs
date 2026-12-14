@@ -1,3 +1,4 @@
+mod shadow;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -921,9 +922,9 @@ fn prefer_4k_alignment(desc: &NativeImageDesc, info: FormatInfo, usage: VkFlags)
 /// `dev.targets_on_card`: an image of ours (held, not aliased) used as a render target or depth goes to card-only
 /// memory. Images used only as storage or sampled (the depth twins, FSR 4's own output, textures) stay in title
 /// memory: those are the ones copies, retiles and the title's descriptors reach by their bytes.
-fn targets_on_card(desc: &NativeImageDesc, params: &CreateParams) -> bool {
+fn targets_on_card(ctx: &'static super::VkContext, desc: &NativeImageDesc, params: &CreateParams) -> bool {
     use super::memory::ImageUse;
-    crate::settings::settings().targets_on_card != crate::settings::TargetsOnCard::Off
+    super::memory::targets_on_card_mode(ctx) != crate::settings::TargetsOnCard::Off
         && params.flags & VK_IMAGE_CREATE_ALIAS_BIT == 0
         && matches!(spill_use(desc, params), ImageUse::Target | ImageUse::Depth)
 }
@@ -1432,7 +1433,7 @@ impl NativeImage {
             return Ok(made);
         }
 
-        let card_only = targets_on_card(&desc, &params)
+        let card_only = targets_on_card(ctx, &desc, &params)
             .then(|| super::memory::allocate_card_only(ctx, &reqs, spill_use(&desc, &params)))
             .flatten();
         let allocated = match card_only {
@@ -1912,6 +1913,13 @@ impl NativeImage {
 
     pub fn owns_memory(&self) -> bool {
         self.allocation.is_some() || self.paged.is_some()
+    }
+
+    /// The title let go of the image (`on`), or took it up again: see [`super::memory::Allocation::set_returning`].
+    pub(crate) fn set_returning(&self, on: bool) {
+        if let Some(allocation) = &self.allocation {
+            allocation.set_returning(on);
+        }
     }
 
     /// Whether the image's memory is a card-only type (`dev.targets_on_card`), where GFX12 compresses it.

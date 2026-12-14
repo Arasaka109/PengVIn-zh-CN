@@ -271,7 +271,12 @@ fn route_motion(minigame: &mut Option<(f32, f32)>, dx: f32, dy: f32) {
         && (!pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
             || pengvin_loader::keyboard_events::IN_FREE_MOVE.load(Relaxed))
     {
-        pengvin_loader::turn::feed(dx, dy);
+        pengvin_loader::turn::feed(
+            dx,
+            dy,
+            sensitivity(),
+            crate::settings::settings().mouse_aim_sensitivity.get(),
+        );
     }
 }
 

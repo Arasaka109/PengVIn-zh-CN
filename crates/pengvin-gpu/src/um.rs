@@ -696,13 +696,69 @@ pub(crate) fn disown(at: usize) {
     unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
 }
 
+/// The least of the card's own memory the CPU must reach (resizable BAR) for title memory to live on the card.
+/// The launcher warns below it too, so the two agree on what "resizable BAR off" means.
+pub const CARD_REACH_MIN: u64 = 4 << 30;
+
+static CARD_UNREACHED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the CPU reached too little of the card's memory, so title memory stays in RAM.
+pub fn card_unreached() -> bool {
+    CARD_UNREACHED.load(Ordering::Relaxed)
+}
+
+/// Whether the card holds memory the CPU does not reach past `reached`: a small BAR on a discrete card,
+/// never an integrated one whose whole carve-out the CPU reaches.
+fn unreached(reached: u64, memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProperties) -> bool {
+    let local = memory.memoryHeaps[..memory.memoryHeapCount as usize]
+        .iter()
+        .filter(|heap| heap.flags & crate::vk::ffi::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+        .map(|heap| heap.size)
+        .max()
+        .unwrap_or(0);
+    local > reached
+}
+
+#[cfg(test)]
+mod unreached_tests {
+    use crate::vk::ffi::{VK_MEMORY_HEAP_DEVICE_LOCAL_BIT, VkPhysicalDeviceMemoryProperties};
+
+    const MB: u64 = 1 << 20;
+
+    /// Heaps as RADV lists them: `(size, device_local)`.
+    fn heaps(list: &[(u64, bool)]) -> VkPhysicalDeviceMemoryProperties {
+        // SAFETY: a plain C struct of integers, all-zero is a valid value.
+        let mut memory: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+        memory.memoryHeapCount = list.len() as u32;
+        for (heap, &(size, local)) in memory.memoryHeaps.iter_mut().zip(list) {
+            heap.size = size;
+            heap.flags = if local { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT } else { 0 };
+        }
+        memory
+    }
+
+    #[test]
+    fn a_discrete_card_with_a_small_bar_is_unreached_and_an_apu_carve_out_is_not() {
+        // RX 7700 XT, resizable BAR off: 12 GB card-only heap, 8 GB system heap, 256 MB visible heap.
+        let off = heaps(&[(12016 * MB, true), (7949 * MB, false), (256 * MB, true)]);
+        assert!(super::unreached(256 * MB, &off));
+        // An APU's 512 MB carve-out, all of which the CPU reaches.
+        let apu = heaps(&[(512 * MB, true), (7949 * MB, false)]);
+        assert!(!super::unreached(512 * MB, &apu));
+        // A system heap larger than the visible one does not count: it is not the card's.
+        let system_only = heaps(&[(256 * MB, true), (15898 * MB, false)]);
+        assert!(!super::unreached(256 * MB, &system_only));
+    }
+}
+
 fn card_memory_vk(memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProperties) -> Option<u32> {
     let kinds = &memory.memoryTypes[..memory.memoryTypeCount as usize];
     let kind = kinds
         .iter()
         .position(|k| k.propertyFlags == DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)?;
     let reached = memory.memoryHeaps[kinds[kind].heapIndex as usize].size;
-    if reached < 4 << 30 {
+    if reached < CARD_REACH_MIN {
+        CARD_UNREACHED.store(unreached(reached, memory), Ordering::Relaxed);
         tracing::warn!(
             mb = reached >> 20,
             "unified memory: the CPU reaches too little of the card's own memory (resizable BAR off); title memory stays in RAM"
@@ -1205,7 +1261,6 @@ impl Um {
         address: *mut c_void,
         alias_size: u64,
         protection: u32,
-        unmap: bool,
     ) -> Result<*mut c_void, crate::vk::ffi::VkResult> {
         request_with(|out| {
             let request = crate::vk::ffi::VkUmTagRADV {
@@ -1214,7 +1269,7 @@ impl Um {
                 pAddress: address,
                 aliasSize: alias_size,
                 protection,
-                unmap: u32::from(unmap),
+                unmap: 0,
                 ppData: out,
             };
             unsafe { self.door.request(memory, &request) }
@@ -1370,7 +1425,7 @@ impl Um {
     }
 
     fn declare(&self, at: usize, len: usize, protection: u32) -> bool {
-        self.request(self.anchor, 0, len as u64, at as *mut c_void, 0, protection, false).is_ok()
+        self.request(self.anchor, 0, len as u64, at as *mut c_void, 0, protection).is_ok()
     }
 
     fn hide(&self, at: usize, len: usize) -> bool {
@@ -1578,7 +1633,7 @@ pub fn store_of(id: u32) -> Option<pengvin_linux::mem::Store> {
 }
 
 pub fn pool_gone(id: u32) {
-    let Some(um) = get() else {
+    let Some(um) = initialized() else {
         return;
     };
     let mut state = um.state();
@@ -1671,6 +1726,7 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32, defer: bool
     map_timed(id, offset, len, at, protection, true, true, defer)
 }
 
+#[expect(clippy::too_many_arguments, reason = "the view's place and how it is accounted, all plain values")]
 fn map_timed(id: u32, offset: u64, len: usize, at: usize, protection: u32, title: bool, counted: bool, defer: bool) -> bool {
     assert!(
         protection & READ_WRITE == 0 || !crate::gpu_only::touches(at, len),
@@ -2374,7 +2430,8 @@ pub(crate) fn keep_cpu_buffer(memory: u64, bytes: u64, usage: u32) -> Option<u64
         pNext: std::ptr::null(),
         handleTypes: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
     };
-    let info = crate::vk::context::buffer_create_info(bytes, usage, &[], (&raw const external).cast());
+    // Pager copies and descriptor uploads can run on either graphics or compute.
+    let info = crate::vk::context::buffer_create_info(bytes, usage, &ctx.shared_families, (&raw const external).cast());
     let mut buffer = VK_NULL_HANDLE;
     if unsafe { (ctx.dev.create_buffer)(ctx.device, &info, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
         return None;
@@ -2588,9 +2645,9 @@ pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
     if !um.pages_gone(window as usize, grains.clone()) {
         return false;
     }
-    if um.request(um.anchor, offset, len, window, 0, GIVE, false).is_err() {
+    if um.request(um.anchor, offset, len, window, 0, GIVE).is_err() {
         // Refused before anything closed, or stopped part way: the second leaves pages without a buffer that we count as held, so they are made again.
-        if um.request(um.anchor, offset, len, window, 0, TAKE | if want_card { ON_CARD } else { 0 }, false).is_err() {
+        if um.request(um.anchor, offset, len, window, 0, TAKE | if want_card { ON_CARD } else { 0 }).is_err() {
             tracing::warn!(id, offset, len, "unified memory: pages of a pool neither given back nor made again");
         }
         um.pages_back(window as usize, grains);
@@ -2664,7 +2721,7 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
         return true;
     }
     let window = pool.window as *mut c_void;
-    if um.request(um.anchor, offset, len, window, 0, TAKE | if card { ON_CARD } else { 0 }, false).is_err() {
+    if um.request(um.anchor, offset, len, window, 0, TAKE | if card { ON_CARD } else { 0 }).is_err() {
         return false;
     }
     um.pages_back(window as usize, pages.clone());
@@ -2707,16 +2764,8 @@ pub(crate) fn addressed_buffer(ctx: &crate::vk::VkContext, size: u64) -> Option<
         usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
             | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     }
-    let info = VkBufferCreateInfo {
-        sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        size,
-        usage,
-        sharingMode: VK_SHARING_MODE_EXCLUSIVE,
-        queueFamilyIndexCount: 0,
-        pQueueFamilyIndices: std::ptr::null(),
-    };
+    // Title draws and compute read the same addresses that a prologue or a copy writes.
+    let info = crate::vk::context::buffer_create_info(size, usage, &ctx.shared_families, std::ptr::null());
     let mut buffer = VK_NULL_HANDLE;
     let made = unsafe { (ctx.dev.create_buffer)(ctx.device, &info, std::ptr::null(), &mut buffer) };
     (made == VK_SUCCESS).then_some(buffer)
@@ -2840,6 +2889,8 @@ pub(crate) fn identity_buffer_at(at: u64, len: u64) -> Option<(u64, u64)> {
 pub(crate) enum Keep {
     Card,
     Host,
+    LinearReadback,
+    SharedTable,
 }
 
 /// Each mark's address, length and where it is kept, by id.
@@ -2967,6 +3018,7 @@ fn account_page(a: &mut Account, origin: Origin, page: &Page, bytes: u64, in_dri
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "each is one fact the pool's bytes are sorted by")]
 fn account_pool(
     a: &mut Account,
     origin: Origin,
@@ -3242,6 +3294,7 @@ enum Reach {
     Shown,
     Host,
     Card,
+    LinearReadback,
     Kept,
 }
 
@@ -3418,9 +3471,52 @@ fn used_pages(views: &ViewMap, runs: &[(usize, usize)]) -> Vec<(u32, u64, u64)> 
     hits
 }
 
-fn reached_as(here: &[Reached], reach: Reach) -> &[Reached] {
-    let (from, to) = (here.partition_point(|r| r.0 < reach), here.partition_point(|r| r.0 <= reach));
-    &here[from..to]
+#[derive(Clone, Copy, Default)]
+struct PageReach {
+    head: usize,
+    marked: u64,
+    kept: bool,
+    readback: bool,
+    shown: bool,
+    full: bool,
+}
+
+impl PageReach {
+    fn class(
+        self,
+        want_card: bool,
+        span: (u64, u64),
+        spans: &[(usize, Reached)],
+        here: &mut Vec<Reached>,
+        union: &mut Vec<(u64, u64)>,
+    ) -> u8 {
+        if self.full {
+            return 2;
+        }
+        if !want_card && self.marked < span.1 - span.0 {
+            return 0;
+        }
+        if self.marked == 0 || (want_card && !self.shown) {
+            return u8::from(self.shown);
+        }
+        here.clear();
+        let mut next = self.head;
+        while next != 0 {
+            let (prev, part) = spans[next - 1];
+            here.push(part);
+            next = prev;
+        }
+        here.sort_unstable();
+        if !want_card {
+            return 2 * u8::from(within_reached([span], here, union));
+        }
+        let (shown, host) = here.split_at(here.partition_point(|r| r.0 == Reach::Shown));
+        u8::from(!within_reached(
+            shown.iter().map(|r| (r.1, r.2)),
+            host,
+            union,
+        ))
+    }
 }
 
 fn within_reached(parts: impl IntoIterator<Item = (u64, u64)>, by: &[Reached], union: &mut Vec<(u64, u64)>) -> bool {
@@ -3505,38 +3601,79 @@ fn pick_moves(
             total += pages.len();
         }
     }
-    let mut heads = vec![0; total];
-    let mut spans = Vec::with_capacity(snapshot.views.len() + marks.len());
-    let mut add = |id: u32, page: u32, reach, lo, hi| {
-        if !live(id).is_some_and(|p| (page as usize) < p.3.len()) {
+    let mut coverage = vec![PageReach::default(); total];
+    let mut spans = Vec::with_capacity(marks.len());
+    let mut add = |id: u32, page: u32, reach: Reach, lo: u64, hi: u64| {
+        let Some((want_card, bytes, _, pages, origin)) = live(id) else {
+            return;
+        };
+        if page as usize >= pages.len() || pages[page as usize].gone {
             return;
         }
-        let head = &mut heads[starts[id as usize] + page as usize];
-        spans.push((*head, (reach, lo, hi)));
-        *head = spans.len();
+        let index = starts[id as usize] + page as usize;
+        let c = &mut coverage[index];
+        if reach == Reach::Kept {
+            c.kept = true;
+            return;
+        }
+        let reach = if reach == Reach::LinearReadback {
+            c.readback |= *want_card && *origin == Origin::TitleCommitted;
+            Reach::Card
+        } else {
+            reach
+        };
+        if c.full {
+            return;
+        }
+        match reach {
+            Reach::Card
+                if *want_card
+                    || (lo == u64::from(page) * GRAIN && hi == (lo + GRAIN).min(*bytes)) =>
+            {
+                c.full = true;
+                return;
+            }
+            Reach::Host if !*want_card => return,
+            Reach::Shown => {
+                c.shown = true;
+                if c.marked == 0 {
+                    return;
+                }
+            }
+            _ => c.marked = c.marked.saturating_add(hi - lo),
+        }
+        spans.push((c.head, (reach, lo, hi)));
+        c.head = spans.len();
     };
+    for &(at, len, keep) in marks {
+        let reach = match keep {
+            Keep::LinearReadback if len as u64 <= GRAIN => Reach::LinearReadback,
+            Keep::Card | Keep::LinearReadback => Reach::Card,
+            Keep::Host => Reach::Host,
+            Keep::SharedTable => {
+                pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
+                    if let Some((false, bytes, _, _, Origin::TitlePages)) = live(id)
+                        && lo == u64::from(page) * GRAIN
+                        && hi == (lo + GRAIN).min(*bytes)
+                    {
+                        add(id, page, Reach::Kept, lo, hi);
+                    }
+                });
+                continue;
+            }
+        };
+        pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
+            add(id, page, reach, lo, hi)
+        });
+    }
     for &(len, id, offset) in snapshot.views.values() {
         if live(id).is_some_and(|p| p.0) {
             each_page(offset, len as u64, |page, lo, hi| add(id, page, Reach::Shown, lo, hi));
         }
     }
-    for &(at, len, keep) in marks {
-        pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
-            let Some(pool) = live(id) else {
-                return;
-            };
-            match keep {
-                Keep::Card => add(id, page, Reach::Card, lo, hi),
-                Keep::Host if pool.0 => add(id, page, Reach::Host, lo, hi),
-                Keep::Host => {}
-            }
-        });
-    }
     for &(at, len) in snapshot.kept.iter().chain(&snapshot.owned) {
         pages_under(&snapshot.views, at, len, |id, page, _, _| {
-            if live(id).is_some() {
-                add(id, page, Reach::Kept, 0, 0);
-            }
+            add(id, page, Reach::Kept, 0, 0)
         });
     }
     let mut here = Vec::<Reached>::new();
@@ -3550,28 +3687,20 @@ fn pick_moves(
             continue;
         };
         let id = id as u32;
+        // A pool that asked for the card gets its pages back once the card has room again, seen in use or not.
+        // The title's committed buffers are read by passes whose use is not noted: sent to RAM in a shortage
+        // they looked idle and stayed there after it ended, at about half the frame rate (#2534).
+        let home = *want_card && !tight;
         for (i, page) in pages.iter().enumerate() {
             if page.gone {
                 continue;
             }
-            let mut next = heads[starts[id as usize] + i];
-            if next == 0 && !page.card {
+            let reach = coverage[starts[id as usize] + i];
+            let span = (i as u64 * GRAIN, (i as u64 * GRAIN + GRAIN).min(*bytes));
+            let class = reach.class(*want_card, span, &spans, &mut here, &mut union);
+            if !page.card && class == 0 && !home {
                 continue;
             }
-            here.clear();
-            while next != 0 {
-                let (prev, part) = spans[next - 1];
-                next = prev;
-                here.push(part);
-            }
-            here.sort_unstable();
-            let span = (i as u64 * GRAIN, (i as u64 * GRAIN + GRAIN).min(*bytes));
-            let (shown, host, card) = (reached_as(&here, Reach::Shown), reached_as(&here, Reach::Host), reached_as(&here, Reach::Card));
-            let class = if !card.is_empty() && (*want_card || within_reached([span], card, &mut union)) {
-                2
-            } else {
-                u8::from(*want_card && !shown.is_empty() && !within_reached(shown.iter().map(|r| (r.1, r.2)), host, &mut union))
-            };
             let priority = page.activity.priority(tick, page.last);
             let pick = Pick {
                 class,
@@ -3581,8 +3710,8 @@ fn pick_moves(
                 page: i as u32,
                 bytes: span.1 - span.0,
             };
-            let would_want = class == 2 || (class == 1 && tick.wrapping_sub(page.last) <= RECENT_TICKS);
-            if !reached_as(&here, Reach::Kept).is_empty() {
+            let would_want = home || class == 2 || (class == 1 && tick.wrapping_sub(page.last) <= RECENT_TICKS);
+            if reach.kept {
                 if !page.card {
                     if would_want {
                         picked.refused.push(pick);
@@ -3593,6 +3722,12 @@ fn pick_moves(
                     picked.kept_down.push(pick);
                     continue;
                 }
+            }
+            if reach.readback && !reach.kept {
+                if page.card {
+                    picked.kept_down.push(pick);
+                }
+                continue;
             }
             picked.left_out |= !page.card && class != 0;
             if page.card {
@@ -3650,8 +3785,11 @@ fn pick_moves(
         let available = grow;
         let mut short = c.bytes as i64 - grow.max(0);
         while short > 0 {
+            // A page going home takes free room only: it has no use to show against a page on the card.
+            let earned = c.class == 2 || tick.wrapping_sub(c.last) <= RECENT_TICKS;
             let yields = |p: &Pick| {
-                moved + p.bytes + c.bytes <= step
+                earned
+                    && moved + p.bytes + c.bytes <= step
                     && (p.class < c.class || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS))
             };
             let Some(p) = next.next_if(yields) else {
@@ -3918,7 +4056,7 @@ impl Um {
             }
             let at = run.window as *mut c_void;
             let place = PLACE | if run.card { ON_CARD } else { 0 };
-            if self.request(self.anchor, run.offset, run.len, at, 0, place, false).is_err() {
+            if self.request(self.anchor, run.offset, run.len, at, 0, place).is_err() {
                 pengvin_probe::tally!("title memory residency: bytes the driver would not move", run.len);
                 failed.set(true);
                 continue;
@@ -3933,7 +4071,7 @@ impl Um {
                     run.len
                 ),
                 (false, true) => pengvin_probe::tally!(
-                    "title memory residency: bytes asked back to RAM for a redirect",
+                    "title memory residency: bytes asked back to RAM for CPU access",
                     run.len
                 ),
             }
@@ -5815,6 +5953,33 @@ mod residency_tests {
         assert_eq!(runs.len(), 1);
         assert!(!runs[0].card && runs[0].kept);
         assert_eq!((runs[0].id, runs[0].offset, runs[0].len, runs[0].window), (0, 0, GRAIN, 0x10_0000_0000));
+    }
+
+    /// Pools of one page each that asked for the card, as the title's committed buffers do, with no view and no mark.
+    fn committed(card: &[bool]) -> Snapshot {
+        let pools = card.iter().enumerate().map(|(i, &c)| Some((true, GRAIN, 0x10_0000_0000 + i * GRAIN as usize, pages_of(GRAIN, c), Origin::TitleCommitted))).collect();
+        Snapshot { pools, views: ViewMap::new(), kept: Vec::new(), owned: Vec::new() }
+    }
+
+    #[test]
+    fn a_page_sent_to_ram_in_a_shortage_goes_home_when_the_card_has_room() {
+        // Long after its last noted use, with room past the reserve: it goes back.
+        let roomy = pick_moves(&committed(&[false, true]), &[], 10_000, 8 * GIB, GIB, 0, false);
+        assert_eq!(ids(&roomy.up), [0]);
+        assert!(roomy.down.is_empty());
+
+        // The card still short: it waits, and so does a page when the room is another process's dip.
+        let short = pick_moves(&committed(&[false, true]), &[], 10_000, GIB + RESIDENCY_STEP - 1, GIB, 0, false);
+        assert!(short.up.is_empty() && short.down.is_empty());
+        let held = pick_moves(&committed(&[false, true]), &[], 10_000, 2 * GIB, GIB, GIB, false);
+        assert!(held.up.is_empty() && held.down.is_empty());
+    }
+
+    #[test]
+    fn going_home_keeps_to_the_step() {
+        let pools = (RESIDENCY_STEP / GRAIN) as usize + 3;
+        let picked = pick_moves(&committed(&vec![false; pools]), &[], 10_000, 8 * GIB, GIB, 0, false);
+        assert_eq!(picked.up.len() as u64 * GRAIN, RESIDENCY_STEP);
     }
 
     #[test]

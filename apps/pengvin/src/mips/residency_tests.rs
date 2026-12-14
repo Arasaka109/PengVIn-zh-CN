@@ -563,7 +563,7 @@ fn the_cpu_readers_texture_is_known_by_its_name_hash_until_its_release() {
     let handle = hand_out_whole(&s.t, s.texinfo, class, 2, 0x1_0000, hash, &mut counter);
     assert_eq!(counter, 0, "a large range is the title's count");
     assert!(locked(&s.t.state.cpu_read).contains(&handle));
-    assert_eq!(release_whole(&s.t, handle, 0x1_0000), None);
+    assert_eq!(release_whole(&s.t, handle, 0x1_0000, None), None);
     assert!(locked(&s.t.state.cpu_read).is_empty());
 }
 
@@ -593,7 +593,7 @@ fn small_hand_outs_with_the_layer_out_of_indices_and_their_releases_leave_the_co
         "nor is one the CPU reader's"
     );
     for (handle, size) in given {
-        if let Some(bytes) = release_whole(&s.t, handle, size) {
+        if let Some(bytes) = release_whole(&s.t, handle, size, None) {
             counter -= bytes as i32;
         }
     }
@@ -611,7 +611,7 @@ fn small_hand_outs_with_the_layer_out_of_indices_and_their_releases_leave_the_co
         [streamed::HANDLE | 1],
         "a placeholder names no record"
     );
-    release_in_place(&s.t, streamed::HANDLE);
+    release_in_place(&s.t, streamed::HANDLE, None);
     assert_eq!(fake::said().len(), 5, "four hand-outs, one release: nothing more");
 }
 
@@ -717,4 +717,47 @@ fn the_cpu_readers_texture_is_handed_out_unnamed() {
         fake::layer(|l| !l.contents.contains_key(&handle)),
         "the store keeps no texture the title reads back"
     );
+}
+
+#[test]
+fn the_top_detail_is_the_titles_less_the_levels_texture_detail_drops() {
+    let mut memory = Memory::new();
+    let t = fake::at_over(fake::mips(&mut memory));
+    let (row, index) = (0x12u32, 0x345u32);
+    let texinfos = memory.alloc(8 * (index as usize + 1));
+    // (entries in d1, a key at or over 0x1000_0000 adds one, the request's group, drop, the code)
+    let cases: [(u32, bool, u32, u8, u32); 16] = [
+        (4, false, 5, 0, 3),
+        (4, false, 5, 1, 2),
+        (4, false, 5, 2, 1),
+        (6, false, 5, 0, 3),
+        (6, false, 5, 1, 2),
+        (3, true, 5, 0, 3),
+        (2, false, 5, 0, 1),
+        (2, false, 5, 1, 0),
+        (2, false, 5, 2, 0),
+        (1, false, 5, 2, 0),
+        (0, false, 5, 0, 3),
+        (0, false, 5, 1, 2),
+        (4, false, 0, 2, 3),
+        (4, false, 4, 1, 3),
+        (2, false, 1, 2, 1),
+        (4, false, 7, 2, 3),
+    ];
+    for (entries, big, group, drop, want) in cases {
+        // Bits 23..29 are the request's own state, 29..32 its group: the title's lookup reads only bits 0..23.
+        let request = group << 29 | 0x0C80_0000 | row << 15 | index;
+        let key = if big { 0x1000_0005 } else { 0x0000_0005 };
+        // SAFETY: the tests' title memory: the request rows, the texinfo, its class entry.
+        unsafe {
+            put::<usize>(t.m.globals.request_rows + 8 * row as usize, texinfos);
+            put::<u32>(texinfos + 8 * index as usize, key);
+            let class = t.m.globals.classes + 56 * 5;
+            put::<u32>(class, key);
+            put::<u32>(class + 4, 0x0300_0000 | entries);
+        }
+        set_texture_detail(drop);
+        assert_eq!(top_detail_with(&t, request), want, "entries {entries} big {big} group {group} drop {drop}");
+    }
+    set_texture_detail(0);
 }

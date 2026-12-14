@@ -55,21 +55,21 @@ fn run(text: &str, take: u32, shoot: Shoot) -> (End, Vec<String>, Vec<PathBuf>) 
     let world = Fake::default();
     let mut scene = Scene::new(parse(text).unwrap(), Path::new("/shots"), asks, now, never_over);
     let mut shots = Vec::new();
-    let mut pending: Option<(PathBuf, u32)> = None;
+    let mut pending: Option<(u64, PathBuf, u32)> = None;
     for frame in 0..10_000 {
         NOW_MS.with(|c| c.set(c.get() + 100));
         if let Some(end) = scene.tick(frame, true, &world) {
             return (end, world.did.take(), shots);
         }
-        if let Some(path) = asks.wanted() {
+        if let Some((turn, path)) = asks.wanted() {
             world.did.borrow_mut().push(format!("shot {}", path.display()));
             shots.push(path.clone());
-            pending = Some((path, 0));
+            pending = Some((turn, path, 0));
         }
-        if let Some((path, waited)) = &mut pending {
+        if let Some((turn, path, waited)) = &mut pending {
             *waited += 1;
             if *waited >= take {
-                asks.taken(shoot(path));
+                asks.taken(*turn, shoot(path));
                 pending = None;
             }
         }
@@ -104,12 +104,12 @@ fn a_step_after_a_shot_waits_for_the_file() {
     let world = Fake::default();
     let mut scene = Scene::new(parse("shot a\nclock 6:00").unwrap(), Path::new("/s"), asks, now, never_over);
     let mut frame = 0;
-    let path = loop {
+    let (turn, path) = loop {
         frame += 1;
         assert!(frame < 1_000, "no shot asked");
         assert_eq!(scene.tick(frame, true, &world), None);
-        if let Some(path) = asks.wanted() {
-            break path;
+        if let Some(shot) = asks.wanted() {
+            break shot;
         }
     };
     assert_eq!(asks.wanted(), None, "a shot is handed to the presenter once");
@@ -118,7 +118,7 @@ fn a_step_after_a_shot_waits_for_the_file() {
         assert_eq!(scene.tick(frame, true, &world), None);
     }
     assert!(world.did.borrow().is_empty(), "a step ran before the shot was written: {:?}", world.did.borrow());
-    asks.taken(Ok(path));
+    asks.taken(turn, Ok(path));
     assert_eq!(scene.tick(frame + 1, true, &world), Some(End::Done));
     assert_eq!(*world.did.borrow(), ["clock 6:0"]);
 }
@@ -158,7 +158,7 @@ fn the_scene_waits_for_the_world_and_holds_while_the_ped_is_gone() {
 
 #[test]
 fn parse_reads_each_step_and_names_the_line_it_refuses() {
-    let steps = parse("# a comment\n\ngo dock 1 2 air:50 -  # trailing\nclock 9\nwait 0.25\nweather AM_Fog\nshot dock.1").unwrap();
+    let steps = parse("# a comment\n\ngo dock 1 2 air:50 -  # trailing\nclock 9\nwait 0.25\nweather AM_Fog\nshot dock.1\nfreeze\nfreeze off\nempty\nempty off\nplayer hide\nplayer show").unwrap();
     assert_eq!(
         steps,
         [
@@ -167,6 +167,12 @@ fn parse_reads_each_step_and_names_the_line_it_refuses() {
             Step::Wait(250),
             Step::Weather("am_fog".into()),
             Step::Shot("dock.1".into()),
+            Step::Freeze(true),
+            Step::Freeze(false),
+            Step::Empty(true),
+            Step::Empty(false),
+            Step::HidePlayer(true),
+            Step::HidePlayer(false),
         ]
     );
     let refused = [
@@ -182,6 +188,10 @@ fn parse_reads_each_step_and_names_the_line_it_refuses() {
         ("shot", 1),
         ("shot a\nshot a", 2),
         ("jump 3", 1),
+        ("freeze now", 1),
+        ("empty yes", 1),
+        ("freeze pause", 1),
+        ("player", 1),
     ];
     for (text, line) in refused {
         let why = parse(text).expect_err(text);
@@ -197,4 +207,71 @@ fn each_built_in_scene_parses_and_takes_a_shot() {
         let steps = parse(text).unwrap_or_else(|why| panic!("built-in:{name}: {why}"));
         assert!(steps.iter().any(|s| matches!(s, Step::Shot(_))), "built-in:{name} takes no shot");
     }
+}
+
+/// The presenter's side of a shot on another thread: takes what is asked and answers `with`.
+fn present(asks: &'static Shots, with: Result<PathBuf, String>) -> std::thread::JoinHandle<PathBuf> {
+    std::thread::spawn(move || {
+        let (turn, path) = loop {
+            match asks.wanted() {
+                Some(shot) => break shot,
+                None => std::thread::yield_now(),
+            }
+        };
+        asks.taken(turn, with);
+        path
+    })
+}
+
+#[test]
+fn an_asker_that_waits_is_answered_with_what_the_presenter_made_of_its_shot() {
+    let cases = [("written", Ok(PathBuf::from("/photos/a.png"))), ("lost", Err("the frame was not read".to_string()))];
+    for (name, with) in cases {
+        let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
+        let presenter = present(asks, with.clone());
+        let answer = asks.ask_and_wait(PathBuf::from("/photos/a.png"), Duration::from_secs(60));
+        assert_eq!(answer, with, "case {name}");
+        assert_eq!(presenter.join().unwrap(), Path::new("/photos/a.png"), "case {name}");
+    }
+}
+
+#[test]
+fn a_shot_given_up_answers_nobody_when_it_ends_late() {
+    let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
+    // Nothing presents: the wait runs out with the shot still wanted.
+    assert!(asks.ask_and_wait(PathBuf::from("/photos/late.png"), Duration::ZERO).is_err());
+    assert_eq!(asks.wanted(), None, "a shot given up is not taken later");
+    asks.taken(0, Ok(PathBuf::from("/photos/late.png")));
+    let presenter = present(asks, Ok(PathBuf::from("/photos/next.png")));
+    let next = asks.ask_and_wait(PathBuf::from("/photos/next.png"), Duration::from_secs(60));
+    assert_eq!(next, Ok(PathBuf::from("/photos/next.png")), "the next shot gets its own answer, not the late one");
+    presenter.join().unwrap();
+}
+
+#[test]
+fn a_shot_given_up_while_it_is_taken_does_not_answer_the_next_one() {
+    let asks: &'static Shots = Box::leak(Box::new(Shots::new()));
+    // The presenter takes the first shot and is slow to write it; its asker gives up meanwhile.
+    let gives_up = std::thread::spawn(move || asks.ask_and_wait(PathBuf::from("/photos/first.png"), Duration::from_millis(200)));
+    let (first, _) = loop {
+        match asks.wanted() {
+            Some(shot) => break shot,
+            None => {
+                assert!(!gives_up.is_finished(), "the first shot was given up before the presenter took it");
+                std::thread::yield_now();
+            }
+        }
+    };
+    assert!(gives_up.join().unwrap().is_err());
+    // The second shot is in the presenter's hands when the first one ends.
+    let asker = std::thread::spawn(move || asks.ask_and_wait(PathBuf::from("/photos/second.png"), Duration::from_secs(60)));
+    let (second, path) = loop {
+        match asks.wanted() {
+            Some(shot) => break shot,
+            None => std::thread::yield_now(),
+        }
+    };
+    asks.taken(first, Ok(PathBuf::from("/photos/first.png")));
+    asks.taken(second, Ok(path));
+    assert_eq!(asker.join().unwrap(), Ok(PathBuf::from("/photos/second.png")), "the second shot gets its own answer");
 }

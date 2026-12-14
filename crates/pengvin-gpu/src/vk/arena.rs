@@ -715,10 +715,11 @@ impl Table {
             let bytes = CHUNK.div_ceil(self.page) * self.page;
             match card.memory(bytes) {
                 Ok(memory) => self.stock(memory, bytes),
+                Err(VK_ERROR_DEVICE_LOST) => return Err(VK_ERROR_DEVICE_LOST),
                 Err(result) => {
                     while self.free.is_empty() {
                         let leaving_at = self.oldest_leaving().ok_or(result)?;
-                        let reached = card.wait_for(leaving_at).ok().ok_or(result)?;
+                        let reached = card.wait_for(leaving_at)?;
                         self.settle(reached);
                     }
                 }
@@ -1359,7 +1360,7 @@ impl VkCard {
         if begun != VK_SUCCESS {
             return Err(begun);
         }
-        crate::vk::probe::began(cmd, 0);
+        crate::vk::probe::began(cmd, 0, begin.flags);
         for copy in copies {
             let Some(&dst) = self.chunks.get(&copy.to.memory) else {
                 return Err(VK_ERROR_MEMORY_MAP_FAILED);
@@ -2205,6 +2206,7 @@ pub(super) mod tests {
         pub freed: Vec<VkDeviceMemory>,
         pub waited_for: Vec<u64>,
         pub reached: u64,
+        pub refuse_wait: Option<VkResult>,
         pub refuse_memory: Option<VkResult>,
         pub refuse_copy: Option<VkResult>,
         pub refuse: Option<VkResult>,
@@ -2238,6 +2240,9 @@ pub(super) mod tests {
         fn wait_for(&mut self, value: u64) -> Result<u64, VkResult> {
             let mut card = self.0.lock().unwrap();
             if let Some(result) = card.lost {
+                return Err(result);
+            }
+            if let Some(result) = card.refuse_wait {
                 return Err(result);
             }
             card.waited_for.push(value);
@@ -3260,8 +3265,15 @@ pub(super) mod tests {
         assert_eq!(arena.flush(&[], &no_lanes), Ok(2));
         assert_eq!(arena.counts(), ((CHUNK / PAGE) as usize - 1, 0, 1));
 
-        card.0.lock().unwrap().refuse_memory = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         arena.map(CHUNK, PAGE);
+        card.0.lock().unwrap().refuse_memory = Some(VK_ERROR_DEVICE_LOST);
+        assert_eq!(arena.flush(&[(CHUNK, PAGE)], &no_lanes), Err(VK_ERROR_DEVICE_LOST));
+
+        card.0.lock().unwrap().refuse_memory = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        card.0.lock().unwrap().refuse_wait = Some(VK_ERROR_DEVICE_LOST);
+        assert_eq!(arena.flush(&[(CHUNK, PAGE)], &no_lanes), Err(VK_ERROR_DEVICE_LOST));
+
+        card.0.lock().unwrap().refuse_wait = None;
         assert_eq!(arena.flush(&[(CHUNK, PAGE)], &no_lanes), Ok(3));
         assert_eq!(card.0.lock().unwrap().waited_for, vec![2]);
         assert_eq!(card.0.lock().unwrap().chunks, 1);

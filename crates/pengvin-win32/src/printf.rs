@@ -976,18 +976,157 @@ pub(crate) unsafe extern "win64" fn __stdio_common_vswscanf(
     scan(&bytes, Some(&units), &format, Args(args), true, options)
 }
 
+// Aligning trampolines for the printf-family exports. Guest callers
+// reached through fiber switches have been observed entering these
+// exports with the stack off by 8 (rsp ≡ 0 at entry instead of the
+// ABI's 8); the Rust implementations' aligned SSE spills then fault
+// (#GP on vmovaps). Each trampoline snapshots the stack arguments
+// into registers, aligns rsp, rebuilds the argument slots in its
+// own frame (slots land only on its own dead copy slots, never on
+// the saved rbp or the return address), and calls the implementation
+// through a slot filled by `resolve`. Register arguments pass
+// through untouched; the third stack slot is copied unconditionally
+// (garbage-tolerant for the 5/6-argument exports).
+macro_rules! align_trampoline {
+    ($label:literal, $slot:literal) => {
+        std::arch::global_asm!(concat!(
+            ".text\n",
+            ".globl ", $label, "\n",
+            $label, ":\n",
+            "push rbp\n",
+            "mov rbp, rsp\n",
+            "mov r10, qword ptr [rbp + 0x30]\n",
+            "mov r11, qword ptr [rbp + 0x38]\n",
+            "mov rax, qword ptr [rbp + 0x40]\n",
+            "push rax\n",
+            "push r11\n",
+            "push r10\n",
+            "and rsp, -16\n",
+            "sub rsp, 0x20\n",
+            "mov qword ptr [rsp + 0x20], r10\n",
+            "mov qword ptr [rsp + 0x28], r11\n",
+            "mov qword ptr [rsp + 0x30], rax\n",
+            "mov rax, qword ptr [rip + ", $slot, "]\n",
+            "call rax\n",
+            "mov rsp, rbp\n",
+            "pop rbp\n",
+            "ret\n",
+        ));
+    };
+}
+
+std::arch::global_asm!(
+    ".data\n",
+    ".balign 8\n",
+    ".globl pengvin_vsprintf_impl_slot\npengvin_vsprintf_impl_slot: .quad 0\n",
+    ".globl pengvin_vsprintf_s_impl_slot\npengvin_vsprintf_s_impl_slot: .quad 0\n",
+    ".globl pengvin_vsnprintf_s_impl_slot\npengvin_vsnprintf_s_impl_slot: .quad 0\n",
+    ".globl pengvin_vswprintf_impl_slot\npengvin_vswprintf_impl_slot: .quad 0\n",
+    ".globl pengvin_vswprintf_s_impl_slot\npengvin_vswprintf_s_impl_slot: .quad 0\n",
+    ".globl pengvin_vsnwprintf_s_impl_slot\npengvin_vsnwprintf_s_impl_slot: .quad 0\n",
+    ".globl pengvin_vfprintf_impl_slot\npengvin_vfprintf_impl_slot: .quad 0\n",
+    ".globl pengvin_vfwprintf_impl_slot\npengvin_vfwprintf_impl_slot: .quad 0\n",
+    ".globl pengvin_vsscanf_impl_slot\npengvin_vsscanf_impl_slot: .quad 0\n",
+    ".globl pengvin_vswscanf_impl_slot\npengvin_vswscanf_impl_slot: .quad 0\n",
+);
+
+align_trampoline!("pengvin_vsprintf_align", "pengvin_vsprintf_impl_slot");
+align_trampoline!("pengvin_vsprintf_s_align", "pengvin_vsprintf_s_impl_slot");
+align_trampoline!("pengvin_vsnprintf_s_align", "pengvin_vsnprintf_s_impl_slot");
+align_trampoline!("pengvin_vswprintf_align", "pengvin_vswprintf_impl_slot");
+align_trampoline!("pengvin_vswprintf_s_align", "pengvin_vswprintf_s_impl_slot");
+align_trampoline!("pengvin_vsnwprintf_s_align", "pengvin_vsnwprintf_s_impl_slot");
+align_trampoline!("pengvin_vfprintf_align", "pengvin_vfprintf_impl_slot");
+align_trampoline!("pengvin_vfwprintf_align", "pengvin_vfwprintf_impl_slot");
+align_trampoline!("pengvin_vsscanf_align", "pengvin_vsscanf_impl_slot");
+align_trampoline!("pengvin_vswscanf_align", "pengvin_vswscanf_impl_slot");
+
+unsafe extern "C" {
+    fn pengvin_vsprintf_align();
+    fn pengvin_vsprintf_s_align();
+    fn pengvin_vsnprintf_s_align();
+    fn pengvin_vswprintf_align();
+    fn pengvin_vswprintf_s_align();
+    fn pengvin_vsnwprintf_s_align();
+    fn pengvin_vfprintf_align();
+    fn pengvin_vfwprintf_align();
+    fn pengvin_vsscanf_align();
+    fn pengvin_vswscanf_align();
+    static mut pengvin_vsprintf_impl_slot: usize;
+    static mut pengvin_vsprintf_s_impl_slot: usize;
+    static mut pengvin_vsnprintf_s_impl_slot: usize;
+    static mut pengvin_vswprintf_impl_slot: usize;
+    static mut pengvin_vswprintf_s_impl_slot: usize;
+    static mut pengvin_vsnwprintf_s_impl_slot: usize;
+    static mut pengvin_vfprintf_impl_slot: usize;
+    static mut pengvin_vfwprintf_impl_slot: usize;
+    static mut pengvin_vsscanf_impl_slot: usize;
+    static mut pengvin_vswscanf_impl_slot: usize;
+}
+
+/// Publish `imp` in the trampoline's slot and export the trampoline.
+fn aligned_export(slot: *mut usize, imp: usize, trampoline: usize) -> usize {
+    // SAFETY: the slot is this module's own .data quad, written before
+    // the trampoline address is handed to any guest binding.
+    unsafe { *slot = imp };
+    trampoline
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
+    // SAFETY: slots and trampolines are defined above; each store
+    // publishes the matching Rust implementation before its trampoline
+    // address can reach a guest.
     let addr = match name {
-        "__stdio_common_vsprintf" => __stdio_common_vsprintf as *const () as usize,
-        "__stdio_common_vsprintf_s" => __stdio_common_vsprintf_s as *const () as usize,
-        "__stdio_common_vsnprintf_s" => __stdio_common_vsnprintf_s as *const () as usize,
-        "__stdio_common_vswprintf" => __stdio_common_vswprintf as *const () as usize,
-        "__stdio_common_vswprintf_s" => __stdio_common_vswprintf_s as *const () as usize,
-        "__stdio_common_vsnwprintf_s" => __stdio_common_vsnwprintf_s as *const () as usize,
-        "__stdio_common_vfprintf" => __stdio_common_vfprintf as *const () as usize,
-        "__stdio_common_vfwprintf" => __stdio_common_vfwprintf as *const () as usize,
-        "__stdio_common_vsscanf" => __stdio_common_vsscanf as *const () as usize,
-        "__stdio_common_vswscanf" => __stdio_common_vswscanf as *const () as usize,
+        "__stdio_common_vsprintf" => aligned_export(
+            &raw mut pengvin_vsprintf_impl_slot,
+            __stdio_common_vsprintf as *const () as usize,
+            pengvin_vsprintf_align as *const () as usize,
+        ),
+        "__stdio_common_vsprintf_s" => aligned_export(
+            &raw mut pengvin_vsprintf_s_impl_slot,
+            __stdio_common_vsprintf_s as *const () as usize,
+            pengvin_vsprintf_s_align as *const () as usize,
+        ),
+        "__stdio_common_vsnprintf_s" => aligned_export(
+            &raw mut pengvin_vsnprintf_s_impl_slot,
+            __stdio_common_vsnprintf_s as *const () as usize,
+            pengvin_vsnprintf_s_align as *const () as usize,
+        ),
+        "__stdio_common_vswprintf" => aligned_export(
+            &raw mut pengvin_vswprintf_impl_slot,
+            __stdio_common_vswprintf as *const () as usize,
+            pengvin_vswprintf_align as *const () as usize,
+        ),
+        "__stdio_common_vswprintf_s" => aligned_export(
+            &raw mut pengvin_vswprintf_s_impl_slot,
+            __stdio_common_vswprintf_s as *const () as usize,
+            pengvin_vswprintf_s_align as *const () as usize,
+        ),
+        "__stdio_common_vsnwprintf_s" => aligned_export(
+            &raw mut pengvin_vsnwprintf_s_impl_slot,
+            __stdio_common_vsnwprintf_s as *const () as usize,
+            pengvin_vsnwprintf_s_align as *const () as usize,
+        ),
+        "__stdio_common_vfprintf" => aligned_export(
+            &raw mut pengvin_vfprintf_impl_slot,
+            __stdio_common_vfprintf as *const () as usize,
+            pengvin_vfprintf_align as *const () as usize,
+        ),
+        "__stdio_common_vfwprintf" => aligned_export(
+            &raw mut pengvin_vfwprintf_impl_slot,
+            __stdio_common_vfwprintf as *const () as usize,
+            pengvin_vfwprintf_align as *const () as usize,
+        ),
+        "__stdio_common_vsscanf" => aligned_export(
+            &raw mut pengvin_vsscanf_impl_slot,
+            __stdio_common_vsscanf as *const () as usize,
+            pengvin_vsscanf_align as *const () as usize,
+        ),
+        "__stdio_common_vswscanf" => aligned_export(
+            &raw mut pengvin_vswscanf_impl_slot,
+            __stdio_common_vswscanf as *const () as usize,
+            pengvin_vswscanf_align as *const () as usize,
+        ),
         _ => return crate::stdio::resolve(_dll, name),
     };
     Some(addr)
@@ -1064,5 +1203,44 @@ mod tests {
             __stdio_common_vsprintf(0, std::ptr::null_mut(), 0, c"%ls".as_ptr(), std::ptr::null_mut(), args.as_ptr())
         };
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn vsprintf_trampoline_survives_a_misaligned_caller() {
+        // Guests reached through fiber switches have been observed
+        // entering with rsp off by 8; the implementation's aligned
+        // SSE spills then fault (#GP on vmovaps). Enter the exported
+        // trampoline deliberately misaligned by 8 and require the
+        // formatted output anyway.
+        let trampoline = resolve("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf")
+            .expect("vsprintf resolves to its trampoline");
+        let mut buf = [0u8; 32];
+        let args = [42u64];
+        let mut n: i32 = -1;
+        // SAFETY: the format is a literal; buffer/args outlive the call;
+        // the manual sub/add keeps rsp balanced around the call. The
+        // stack slots are written at the offsets the misaligned call
+        // frame implies (arg5/arg6 after the extra 8).
+        unsafe {
+            std::arch::asm!(
+                "sub rsp, 8",
+                "mov qword ptr [rsp + 32], {locale}",
+                "mov qword ptr [rsp + 40], {args}",
+                "call {f}",
+                "add rsp, 8",
+                f = in(reg) trampoline,
+                locale = in(reg) 0usize,
+                args = in(reg) args.as_ptr(),
+                inout("rcx") 0u64 => _,
+                inout("rdx") buf.as_mut_ptr() => _,
+                inout("r8") buf.len() => _,
+                inout("r9") c"%d".as_ptr() => _,
+                out("rax") n,
+                out("r10") _,
+                out("r11") _,
+            );
+        }
+        assert_eq!(n, 2);
+        assert_eq!(&buf[..2], b"42");
     }
 }

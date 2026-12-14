@@ -226,6 +226,8 @@ def_vk_thunks! {
     vkGetPhysicalDeviceFormatProperties2(phys: usize, format: u32, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceImageFormatProperties(phys: usize, format: u32, ty: u32, tiling: u32, usage: u32, flags: u32, pProps: *mut c_void) -> i32;
     vkGetPhysicalDeviceImageFormatProperties2(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> i32;
+    vkGetPhysicalDeviceExternalBufferProperties(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> ();
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys: usize, pInfo: *const c_void, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties2(phys: usize, pProps: *mut c_void) -> ();
     vkGetPhysicalDeviceMemoryProperties2KHR(phys: usize, pProps: *mut c_void) -> ();
@@ -238,6 +240,8 @@ def_vk_thunks! {
     vkDestroyDevice(device: usize, pAllocator: Allocator) -> ();
 
     vkGetDeviceQueue(device: usize, family: u32, index: u32, pQueue: *mut usize) -> ();
+    vkGetDeviceQueue2(device: usize, pInfo: *const c_void, pQueue: *mut usize) -> ();
+    vkGetDeviceGroupPeerMemoryFeatures(device: usize, heap: u32, local: u32, remote: u32, pFeatures: *mut u32) -> ();
     vkQueueSubmit(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueSubmit2(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueWaitIdle(queue: usize) -> i32;
@@ -330,6 +334,8 @@ def_vk_thunks! {
     vkCmdBindVertexBuffers(cmd: usize, first: u32, count: u32, pBufs: *const u64, pOffsets: *const u64) -> ();
     vkCmdDraw(cmd: usize, vertCount: u32, instCount: u32, firstVert: u32, firstInst: u32) -> ();
     vkCmdDrawIndexed(cmd: usize, idxCount: u32, instCount: u32, firstIdx: u32, vertOff: i32, firstInst: u32) -> ();
+    vkCmdDrawIndirectCount(cmd: usize, buffer: u64, offset: u64, counts: u64, countOffset: u64, max: u32, stride: u32) -> ();
+    vkCmdDrawIndexedIndirectCount(cmd: usize, buffer: u64, offset: u64, counts: u64, countOffset: u64, max: u32, stride: u32) -> ();
     vkCmdDrawIndirect(cmd: usize, buf: u64, offset: u64, drawCount: u32, stride: u32) -> ();
     vkCmdDrawIndexedIndirect(cmd: usize, buf: u64, offset: u64, drawCount: u32, stride: u32) -> ();
     vkCmdDispatch(cmd: usize, x: u32, y: u32, z: u32) -> ();
@@ -350,6 +356,7 @@ def_vk_thunks! {
     vkCmdPipelineBarrier2KHR(cmd: usize, pDepInfo: *const c_void) -> ();
     vkCmdBeginQuery(cmd: usize, pool: u64, query: u32, flags: u32) -> ();
     vkCmdEndQuery(cmd: usize, pool: u64, query: u32) -> ();
+    vkResetQueryPool(device: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdResetQueryPool(cmd: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdWriteTimestamp(cmd: usize, stage: u32, pool: u64, query: u32) -> ();
     vkCmdWriteTimestamp2(cmd: usize, stage: u64, pool: u64, query: u32) -> ();

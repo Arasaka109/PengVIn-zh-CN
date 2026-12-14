@@ -86,6 +86,9 @@ pub struct Card {
     pub pass_index: Quick<(u64, u64), Vec<(u32, u32, u64)>>,
     pub origins: bool,
     pub unrun: u64,
+    pub reusable: u64,
+    pub pending_queries: u64,
+    pub failed_queries: u64,
     pub unstamped: u64,
     pub calibrated: bool,
     pub jobs: Vec<(String, u64, u64, u64, u64)>,
@@ -104,6 +107,16 @@ fn to_ns(calibrations: &[Calibration], ticks: u64) -> u64 {
     let Some(calibration) = calibrations.get(at.saturating_sub(1)) else {
         return 0;
     };
+    // A new calibration can move host time backwards relative to the nominal period.
+    // Interpolate between samples and use the recorded period outside that range.
+    if at > 0
+        && let Some(next) = calibrations.get(at)
+        && next.at >= calibration.at
+    {
+        let elapsed = u128::from(ticks - calibration.ticks) * u128::from(next.at - calibration.at);
+        let span = u128::from(next.ticks - calibration.ticks);
+        return calibration.at + (elapsed / span) as u64;
+    }
     let delta = ticks as i128 - calibration.ticks as i128;
     (calibration.at as i128 + delta * calibration.period_fs as i128 / 1_000_000).max(0) as u64
 }
@@ -156,9 +169,11 @@ impl Card {
         for i in 0..submits.len() {
             let (queue, frame) = (column(recording, "submits", &submits, "queue")[i], column(recording, "submits", &submits, "frame")[i]);
             for &list in submits.list(i) {
-                if let Some(known) = card.lists.get_mut(&list) {
+                if let Some(known) = card.lists.get_mut(&list)
+                    && known.submitted.is_none_or(|(_, at)| submits.t[i] < at)
+                {
                     known.queue = queue;
-                    known.submitted.get_or_insert((frame, submits.t[i]));
+                    known.submitted = Some((frame, submits.t[i]));
                 }
             }
         }
@@ -252,6 +267,9 @@ impl Card {
             ranges.sort_unstable();
         }
         card.unrun = recording.counter_total("card: lists closed and never run");
+        card.reusable = recording.counter_total("card: reusable recordings without timestamp queries");
+        card.pending_queries = recording.counter_total("card: timestamp lists still pending at deadline");
+        card.failed_queries = recording.counter_total("card: timestamp lists unreadable at retirement");
         let jobs = table("card jobs");
         for i in 0..jobs.len() {
             let get = |name: &str| column(recording, "card jobs", &jobs, name)[i];
@@ -434,5 +452,34 @@ impl Card {
         let at = ranges.partition_point(|&(first, ..)| first <= command.call).checked_sub(1)?;
         let (_, end, id) = ranges[at];
         (command.call < end).then(|| self.passes.get(&id).map(|pass| (id, pass))).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Calibration, to_ns};
+
+    #[test]
+    fn a_short_command_keeps_its_duration_across_a_clock_sample() {
+        // At 10 ns per tick, the middle sample is 6 µs earlier than predicted.
+        let clocks = [
+            Calibration { ticks: 1_000_000, at: 20_000_000, period_fs: 10_000_000 },
+            Calibration { ticks: 26_000_000, at: 269_994_000, period_fs: 10_000_000 },
+            Calibration { ticks: 51_000_000, at: 520_000_000, period_fs: 10_000_000 },
+        ];
+
+        let began = to_ns(&clocks, 25_999_960);
+        let ended = to_ns(&clocks, 26_000_072);
+
+        assert_eq!(ended.checked_sub(began), Some(1_120));
+        let cases = [
+            ("before the first sample", 500_000, 15_000_000),
+            ("losing time", 13_500_000, 144_997_000),
+            ("gaining time", 38_500_000, 394_997_000),
+            ("after the last sample", 51_500_000, 525_000_000),
+        ];
+        for (case, ticks, expected) in cases {
+            assert_eq!(to_ns(&clocks, ticks), expected, "{case}");
+        }
     }
 }

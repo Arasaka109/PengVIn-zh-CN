@@ -339,6 +339,7 @@ fn element(buffer: &[u32], at: u64, bytes: u32) -> String {
     (0..u64::from(bytes)).rev().map(|k| format!("{:02x}", byte(k))).collect()
 }
 
+#[expect(clippy::too_many_arguments, reason = "each is one column of the cases")]
 fn check_load(
     case: &Case,
     form: &str,

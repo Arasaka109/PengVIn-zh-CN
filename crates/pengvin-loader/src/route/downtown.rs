@@ -101,7 +101,7 @@ pub fn camera_nudge() -> bool {
     !DONE.load(Ordering::Acquire)
         && START
             .get()
-            .is_some_and(|t| t.elapsed().as_millis() % 10_000 < 200)
+            .is_some_and(|t| super::camera_nudge_due(t.elapsed().as_millis()))
 }
 
 fn presents() -> u64 {
@@ -198,7 +198,7 @@ fn coords(n: &Natives<'_>, e: Entity) -> Step<(f32, f32, f32)> {
     ))
 }
 
-fn ground_z(n: &Natives<'_>, x: f32, y: f32) -> Step<Option<f32>> {
+pub(crate) fn ground_z(n: &Natives<'_>, x: f32, y: f32) -> Step<Option<f32>> {
     let mut z = 0f32;
     #[repr(align(16))]
     struct Normal([f32; 4]);

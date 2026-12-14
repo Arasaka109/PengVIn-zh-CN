@@ -4,7 +4,10 @@
 
 Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's
 script-thread election and vehicle spawn implementation
-(<https://github.com/0x000NULL/vicehook>, MIT).
+(<https://github.com/0x000NULL/vicehook>, MIT). ViceHook itself is not
+shipped or redistributed by PengVIn: users supply their own core and
+plugins, and the entry below covers only the downtown route code adapted
+here.
 
 MIT License
 
@@ -46,6 +49,29 @@ the autosave native identified by VISE,
 weather IDs and an airport waypoint documented by [Kerosene](https://github.com/ACDevkit/Kerosene),
 and the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
+
+## VISE native catalog and ASI host ABI header
+
+`crates/pengvin-loader/src/asi_natives.rs` is generated from VISE's
+`profiles/natives.1.0.2.1.json` at commit
+`f0e28445c64387e5fc266a31fc62cb4092ddb3ea`
+(<https://github.com/letilav0/VISE>, MIT), pinned by SHA-256
+`3b6db1b775748ce3fd73008fefb1fd9264aeb4512bc00c2547292ecc4c1f18df`
+(verified by `scripts/gen-asi-natives.py`). Regenerate and check with:
+
+```sh
+curl -fsSL -o /tmp/natives.1.0.2.1.json \
+  https://raw.githubusercontent.com/letilav0/VISE/f0e28445c64387e5fc266a31fc62cb4092ddb3ea/profiles/natives.1.0.2.1.json
+python3 scripts/gen-asi-natives.py /tmp/natives.1.0.2.1.json
+git diff --exit-code crates/pengvin-loader/src/asi_natives.rs
+```
+
+`examples/asi-godmode/vise.h` is VISE's public SDK header
+(`sdk/include/vise.h`, MIT), vendored so example mods build without a
+VISE checkout; `crates/pengvin-loader/src/asi.rs` mirrors the same ABI
+structs in Rust. Copyright (c) 2026 letilav0. The MIT permission notice
+reproduced above applies to this work with letilav0 as the copyright
+holder in place of the holder named there.
 
 ## Vignette and depth of field
 
@@ -452,6 +478,29 @@ translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
 `spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
 is copied. Used with Hufflez's permission.
 
+## PS5 Pro graphics preset (Hufflez's Linux build)
+
+From the same archives, with the title's bytes, globals and parser tables found there (no code copied):
+
+- `crates/pengvin-loader/src/console_preset.rs` takes the preset key and its site from
+  `patches/graphics.preset-select.toml`;
+- the PS5 Pro pool 2 (3,840 MiB) and transient (896 MiB) sizes in `crates/pengvin-loader/src/pool_sizes.rs`
+  follow its `graphics.gpu_heap` (demand_slot2) and RT pool sizes, and the transient page array's length its
+  `graphics.dlss-rt-pool-readers`;
+- the member names and setting titles in `crates/pengvin-loader/src/graphics_settings.rs` come from its
+  `hashes/pkg-harvested.txt` and `host/app/src/graphics_menu_text.inc`, and the way of writing them over the
+  deserialized preset from its `host/app/src/preset_overrides.{h,cpp}`; the member slots were read from the
+  title's own parser tables.
+
+## RT local light shadows (Hufflez's Linux build)
+
+From the same archives: the hook sites and globals in `crates/pengvin-loader/src/rt_local_shadows.rs`
+(graphics.rt-local-shadows-unpack / -bind / -resolve), the unpack and composite in
+`crates/pengvin-gpu/src/rt_shadow_unpack.rs` and `crates/pengvin-gpu/src/rt_shadow_composite/` (ports of its
+`rt_local_shadow_unpack.comp`, `rt_local_shadow_tile_scan.comp` and `rt_local_shadow_resolve.comp`), and the
+denoisers' missing 1/9 in `crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` (its
+`patch_rt_local_shadow_denoise_div9_spirv`, applied here to the console code instead).
+
 ## Inter
 
 `crates/pengvin-gpu/src/hud/font.bin` holds glyphs of Inter rasterised as 8-bit
@@ -467,6 +516,9 @@ Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 (<https://github.com/JetBrains/JetBrainsMono>, release 2.304), both under the SIL Open Font License 1.1. Their
 licence texts are next to the fonts, in `crates/pengvin-gui/assets/fonts/inter/OFL.txt` and
 `crates/pengvin-gui/assets/fonts/jetbrains-mono/OFL.txt`.
+`pengvin-win32` reuses `crates/pengvin-gui/assets/fonts/inter/Inter-SemiBold.ttf` and
+`crates/pengvin-gui/assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf` for its
+DirectWrite slice.
 
 ## SDL game controller mappings
 
@@ -482,3 +534,17 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 `src/joystick/linux/SDL_sysjoystick.c`.
 
 Copyright (C) Valve Corporation
+
+## Clean-room mod host ABIs (VISE, ViceHook, ScriptHook-VI)
+
+PengVIn's native mod host in `crates/pengvin-loader/src/mods/` implements clean-room Rust host
+bridges for three community plugin ABIs; no upstream source code or binaries are vendored:
+
+- **VISE SDK ABI 1.1–1.5** (`vise.rs`, `vise_win64.rs`, `vise/ui.rs`): struct layouts, status
+  codes, and `vise_luau_ui_bridge_v1` callback signatures follow the MIT-licensed VISE SDK
+  (<https://github.com/letilav0/VISE>, `sdk/include/vise/vise.h`, `plugins/luau/src/ui_bridge.hpp`).
+- **ViceHook C ABI** (`vicehook.rs`, `vicehook_win64.rs`): exported function names, callback
+  signatures, and `VhHostApi` slot order follow the public ViceHook SDK header
+  (<https://github.com/0x000NULL/vicehook>, MIT).
+- **ScriptHook-VI ABI 1.0–1.14** (`shvi.rs`, `shvi_win64.rs`): `ShviApi` table layout and error
+  codes follow the public ScriptHook-VI SDK header (`shvi.h`).

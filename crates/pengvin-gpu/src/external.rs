@@ -93,6 +93,69 @@ pub struct Image {
     pub description: [u32; 8],
 }
 
+pub use pengvin_loader::mods::session::{PreUpscaleFrame, PreUpscaleHookFn};
+
+struct PreUpscaleEntry {
+    handle: u64,
+    callback: PreUpscaleHookFn,
+    user: usize,
+}
+
+static HAS_PRE_UPSCALE_HOOKS: AtomicBool = AtomicBool::new(false);
+static NEXT_PRE_UPSCALE_HANDLE: AtomicU64 = AtomicU64::new(1);
+static PRE_UPSCALE_HOOKS: std::sync::LazyLock<Mutex<Vec<PreUpscaleEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_pre_upscale_hook(callback: PreUpscaleHookFn, user: usize) -> u64 {
+    let handle = NEXT_PRE_UPSCALE_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let mut hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    hooks.push(PreUpscaleEntry { handle, callback, user });
+    HAS_PRE_UPSCALE_HOOKS.store(true, Ordering::Release);
+    handle
+}
+
+pub fn unregister_pre_upscale_hook(handle: u64) -> bool {
+    let mut hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = hooks.len();
+    hooks.retain(|e| e.handle != handle);
+    HAS_PRE_UPSCALE_HOOKS.store(!hooks.is_empty(), Ordering::Release);
+    hooks.len() != before
+}
+
+pub fn clear_pre_upscale_hooks() {
+    let mut hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    hooks.clear();
+    HAS_PRE_UPSCALE_HOOKS.store(false, Ordering::Release);
+}
+
+fn run_pre_upscale_hooks(args: &Upscale) {
+    if !HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(dev) = device() else { return };
+    let frame = PreUpscaleFrame {
+        size: size_of::<PreUpscaleFrame>() as u32,
+        device: dev.device,
+        physical_device: dev.physical_device,
+        get_device_proc_addr: Some(dev.get_device_proc_addr),
+        cmd: args.cmd,
+        color_image: args.color.image,
+        color_width: args.color.description[2],
+        color_height: args.color.description[3],
+        depth_image: args.depth.image,
+        motion_image: args.motion.image,
+        output_image: args.output.image,
+    };
+    let entries: Vec<(PreUpscaleHookFn, usize)> = {
+        let hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.iter().map(|e| (e.callback, e.user)).collect()
+    };
+    for (cb, user) in entries {
+        // SAFETY: command buffer is recording and Vulkan handles stay live for this pass.
+        unsafe { cb(user, &frame) };
+    }
+}
+
 pub struct Upscale {
     pub cmd: VkCommandBuffer,
     pub color: Image,
@@ -102,6 +165,7 @@ pub struct Upscale {
     pub reactive: Option<Image>,
     pub transparency: Option<Image>,
     pub output: Image,
+    input_addresses: [u64; 3],
     output_view: VkImageView,
 }
 
@@ -119,13 +183,13 @@ fn image(img: &NativeImageHandle, ffx_format: u32, usage: u32) -> Image {
     }
 }
 
-fn input(resource: *const c_void, name: &str, formats: &[(u32, u32)]) -> Result<Image, String> {
-    let (_, _, img) = texture(resource).map_err(|e| format!("{name}: {e}"))?;
+fn input(resource: *const c_void, name: &str, formats: &[(u32, u32)]) -> Result<(u64, Image), String> {
+    let (va, _, img) = texture(resource).map_err(|e| format!("{name}: {e}"))?;
     let &(_, ffx) = formats
         .iter()
         .find(|(vk, _)| *vk == img.format)
         .ok_or_else(|| format!("{name}: VkFormat {} is not one the library reads", img.format))?;
-    Ok(image(&img, ffx, 0))
+    Ok((va, image(&img, ffx, 0)))
 }
 
 static OWN: Mutex<Vec<Arc<NativeImage>>> = Mutex::new(Vec::new());
@@ -204,6 +268,7 @@ pub fn upscale(
     list: *const c_void,
     [color, depth, motion, output]: [*const c_void; 4],
     [exposure, reactive, transparency]: [*const c_void; 3],
+    provider: crate::upscaler::Provider,
     run: impl FnOnce(&Upscale) -> bool,
     after: impl FnOnce(&Upscale),
 ) -> Result<bool, String> {
@@ -220,7 +285,7 @@ pub fn upscale(
             tracing::info!(exposure = ?at(exposure), "FidelityFX: the title's exposure image, by address");
         });
     }
-    let color = input(
+    let (color_va, color) = input(
         color,
         "colour",
         &[
@@ -229,9 +294,9 @@ pub fn upscale(
             (VK_E5B9G9R9_UFLOAT, FFX_R9G9B9E5_SHAREDEXP),
         ],
     )?;
-    let depth = {
+    let (depth_va, depth) = {
         let (va, _, img) = texture(depth).map_err(|e| format!("depth: {e}"))?;
-        match img.format {
+        let depth = match img.format {
             VK_R32_SFLOAT => image(&img, FFX_R32_FLOAT, 0),
             // AMD's DLL reads a depth image through its depth aspect when the usage says depth (and stencil).
             VK_D32_SFLOAT => image(&img, FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET),
@@ -240,11 +305,12 @@ pub fn upscale(
                 Some(twin) if twin.format == VK_R32_SFLOAT => image(&twin, FFX_R32_FLOAT, 0),
                 _ => return Err(format!("depth: VkFormat {other}, with no R32 twin")),
             },
-        }
+        };
+        (va, depth)
     };
-    let motion = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
+    let (motion_va, motion) = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
     let optional = |resource: *const c_void, name, formats: &[(u32, u32)]| {
-        (!resource.is_null()).then(|| input(resource, name, formats)).transpose()
+        (!resource.is_null()).then(|| input(resource, name, formats).map(|(_, image)| image)).transpose()
     };
     let exposure = optional(
         exposure,
@@ -266,6 +332,12 @@ pub fn upscale(
     let (written, ffx, output_view) = match out_img.format {
         VK_R16G16B16A16_SFLOAT => (out_img, FFX_R16G16B16A16_FLOAT, VK_NULL_HANDLE),
         VK_B10G11R11_UFLOAT => (out_img, FFX_R11G11B10_FLOAT, VK_NULL_HANDLE),
+        // A mutable image may support storage only through a different view format.
+        // FSR 4 creates its own view, so check that the native format is writable.
+        VK_E5B9G9R9_UFLOAT
+            if provider == crate::upscaler::Provider::Fsr4
+                && textures::native_at(out_va, out_img.image).is_some_and(|(img, _)| img.typed_storage_view().is_ok()) =>
+            (out_img, FFX_R9G9B9E5_SHAREDEXP, VK_NULL_HANDLE),
         _ => {
             let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the output, blitted into the title's after")
                 .ok_or("output: no image of our own to write it to")?;
@@ -283,8 +355,10 @@ pub fn upscale(
             reactive,
             transparency,
             output,
+            input_addresses: [color_va, motion_va, depth_va],
             output_view,
         };
+        run_pre_upscale_hooks(&args);
         let ran = run(&args);
         if ran && written.image != out_img.image {
             blit(cmd, &written, &out_img);
@@ -311,5 +385,35 @@ pub fn finish_submitted() {
         if let Err(why) = q.wait_idle(ctx) {
             tracing::warn!(%why, "a queue could not be waited for");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn noop_hook(_user: usize, _frame: *const PreUpscaleFrame) {}
+
+    #[test]
+    fn pre_upscale_hook_registry_tracks_handles_and_resets_fast_path() {
+        clear_pre_upscale_hooks();
+        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
+
+        let h1 = register_pre_upscale_hook(noop_hook, 1);
+        let h2 = register_pre_upscale_hook(noop_hook, 2);
+        assert_ne!(h1, 0);
+        assert_ne!(h2, h1);
+        assert!(HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
+
+        assert!(unregister_pre_upscale_hook(h1));
+        assert!(!unregister_pre_upscale_hook(h1));
+        assert!(HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
+
+        assert!(unregister_pre_upscale_hook(h2));
+        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
+
+        let _h3 = register_pre_upscale_hook(noop_hook, 3);
+        clear_pre_upscale_hooks();
+        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
     }
 }

@@ -389,7 +389,7 @@ impl<V: Views> ProviderBacking<V> {
         if len == 0 || card_len != len {
             return Err("empty or unequal windows");
         }
-        if (cpu.start | card.start | len) % PAGE != 0 {
+        if !(cpu.start | card.start | len).is_multiple_of(PAGE) {
             return Err("window base or size is not pager-page aligned");
         }
         if cpu != card && cpu.start < card.end && card.start < cpu.end {
@@ -418,12 +418,22 @@ impl<V: Views> ProviderBacking<V> {
     pub(crate) fn counts(&self) -> BackingCounts {
         let mut counts = BackingCounts {
             live: self.live.len() as u64,
-            live_bytes: self.live.values().map(|m| m.len as u64).sum(),
-            reserved_mapped_pages: self.live.values().map(|m| m.mapped.len() as u64).sum(),
             sealed: self.rollback_failed,
             cap: self.cap as u64,
             ..self.counts
         };
+        // What the blocks hold: reserved pages mapped in each block (those holding any), and the
+        // rest by use, for the stats line's footprint.
+        let mut reserved: BTreeMap<usize, u32> = BTreeMap::new();
+        if counts.reserved_commits != 0 {
+            for (&start, mapping) in self.live.iter().filter(|(_, m)| m.reserved) {
+                counts.reserved_mapped_pages += mapping.mapped.len() as u64;
+                for &index in &mapping.mapped {
+                    let at = start + index as usize * PAGE;
+                    *reserved.entry(self.blocks_of(at, PAGE).start).or_default() += 1;
+                }
+            }
+        }
         for (&index, block) in &self.blocks {
             let bytes = self.block_range(index).len() as u64;
             counts.backed_blocks += 1;
@@ -434,18 +444,6 @@ impl<V: Views> ProviderBacking<V> {
             counts.stuck += u64::from(block.stuck);
             counts.kinds[block.kind.class()] += 1;
             counts.vram_blocks += u64::from(block.vram);
-        }
-        // What the blocks hold: reserved pages mapped in each block (those holding any), and the
-        // rest by use, for the stats line's footprint.
-        let mut reserved: BTreeMap<usize, u32> = BTreeMap::new();
-        for (&start, mapping) in self.live.iter().filter(|(_, m)| m.reserved) {
-            for &index in &mapping.mapped {
-                let at = start + index as usize * PAGE;
-                *reserved.entry(self.blocks_of(at, PAGE).start).or_default() += 1;
-            }
-        }
-        for (&index, block) in &self.blocks {
-            let bytes = self.block_range(index).len() as u64;
             match reserved.get(&index) {
                 Some(&pages) => {
                     let bucket = (32 - pages.max(1).leading_zeros() as usize - 1).min(5);
@@ -1261,7 +1259,7 @@ impl<V: Views> ProviderBacking<V> {
         match retire(&mut self.views, detached) {
             Ok(()) => true,
             Err(detached) => {
-                self.reattach(detached);
+                self.reattach(*detached);
                 false
             }
         }
@@ -1285,11 +1283,11 @@ pub(crate) struct Detached {
 /// thread waits behind a hide. Its addresses stop retiring once hidden. A view that would not go
 /// hands the pool back, for [`ProviderBacking::reattach`] under the owner's lock (its addresses
 /// stay retiring, marked failed, until then).
-pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Detached> {
+pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Box<Detached>> {
     for &(at, len) in &detached.views {
         if !views.hide(at, len) {
             detached.retiring.fail(&detached.range);
-            return Err(detached);
+            return Err(Box::new(detached));
         }
     }
     views.discard(detached.pool);
@@ -1583,7 +1581,7 @@ impl<V: Views> Host for ProviderBacking<V> {
     fn commit(&mut self, at: usize, len: usize, kind: Kind) -> bool {
         if self.rollback_failed
             || len == 0
-            || (at | len) % PAGE != 0
+            || !(at | len).is_multiple_of(PAGE)
             || at < self.cpu.start
             || at.checked_add(len).is_none_or(|end| end > self.cpu.end)
             || self
@@ -1607,6 +1605,7 @@ impl<V: Views> Host for ProviderBacking<V> {
             }
             self.reserve_next = false;
             self.counts.reserved_commits += 1;
+            self.counts.live_bytes += len as u64;
             self.live.insert(
                 at,
                 Mapping {
@@ -1620,6 +1619,7 @@ impl<V: Views> Host for ProviderBacking<V> {
         if !self.back(at, len, kind) {
             return false;
         }
+        self.counts.live_bytes += len as u64;
         self.live.insert(
             at,
             Mapping {
@@ -1636,6 +1636,7 @@ impl<V: Views> Host for ProviderBacking<V> {
             return false;
         }
         let mapping = self.live.remove(&at).unwrap();
+        self.counts.live_bytes -= len as u64;
         if mapping.reserved {
             for page in mapping.mapped {
                 self.let_page_go(at + page as usize * PAGE);
@@ -2077,7 +2078,7 @@ mod tests {
         assert_eq!(host.pages.len(), 2);
         assert_eq!(host.views.pools, [1, 2, 3]);
         assert_eq!(host.blocks[&1].live, 1);
-        assert_eq!(host.blocks[&1].shown, 0b11 << 0);
+        assert_eq!(host.blocks[&1].shown, 0b11);
         // A dense run of it (8 pages): through the block.
         assert_eq!(host.map_pages(block(1) + 16 * PAGE, 8 * PAGE, true), 8);
         assert_eq!(host.views.pools.len(), 3);
@@ -2122,7 +2123,7 @@ mod tests {
             !host.retiring.wait(block(0), PAGE),
             "failed: nothing shown there"
         );
-        host.reattach(detached);
+        host.reattach(*detached);
         let counts = host.counts();
         assert_eq!(
             (counts.stuck, counts.evicted, counts.backed_bytes),

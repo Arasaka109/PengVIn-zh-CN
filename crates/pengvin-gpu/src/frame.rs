@@ -806,6 +806,10 @@ enum TitleQuerySource {
 }
 
 impl TitleQuery {
+    #[cfg_attr(
+        not(test),
+        expect(clippy::infallible_destructuring_match, reason = "the test build has a second source")
+    )]
     fn read(&self) -> Result<Option<TickSpan>, ()> {
         let query = match &self.query {
             TitleQuerySource::Device(query) => query,
@@ -1061,6 +1065,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "each is one measurement of the present that ends")]
     fn finish(
         &mut self,
         present_id: u64,
@@ -1196,7 +1201,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
     fn drain(&mut self, now_ns: u64, force: bool) -> PresentSamples {
         self.resolve_queries(now_ns, force);
         PresentSamples {
-            samples: self.samples.drain(..).collect(),
+            samples: self.samples.split_off(0),
             hud_samples: std::mem::take(&mut self.hud_samples),
             hud_sampler_incomplete: force && self.hud_in_flight != 0,
             newly_lost_events: std::mem::take(&mut self.lost),

@@ -7,6 +7,7 @@ pub use blocks::{note_backing, note_free};
 pub mod bvh_cache;
 pub mod instance_filter;
 pub mod kernels;
+pub mod parts;
 pub mod pool;
 pub mod types;
 pub mod console_blas;
@@ -128,6 +129,7 @@ pub struct HostRtStatsSnapshot {
     pub vk_blas_calls: u64,
     pub quant24_dispatches: u64,
     pub meshlet_dispatches: u64,
+    pub refits_skipped: u64,
     pub transform_copies: u64,
     pub postbuild_queries: u64,
     pub failures: u64,
@@ -250,6 +252,7 @@ struct Stats {
     vk_blas_calls: Count,
     quant24_dispatches: Count,
     meshlet_dispatches: Count,
+    refits_skipped: Count,
     transform_copies: Count,
     postbuild_queries: Count,
     failures: AtomicU64,
@@ -521,6 +524,59 @@ pub(crate) fn check_update_source(
     }
 }
 
+/// `display.ray_tracing` as the menu last set it; [`UNSET`] until then, which reads the launch setting.
+static RAY_TRACING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNSET);
+const UNSET: u8 = 2;
+
+/// Rays see the scene (on) or nothing (off) from the next TLAS build.
+pub fn set_ray_tracing(on: bool) {
+    RAY_TRACING.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// `display.load_ray_tracing` at launch: off, rehydrations are skipped and rays stay off whatever the menu says.
+pub fn ray_tracing_loaded() -> bool {
+    crate::settings::settings().load_ray_tracing
+}
+
+fn ray_tracing() -> bool {
+    if !ray_tracing_loaded() {
+        return false;
+    }
+    match RAY_TRACING.load(Ordering::Relaxed) {
+        UNSET => crate::settings::settings().ray_tracing,
+        v => v != 0,
+    }
+}
+
+fn skips_refit(rays: bool, wants_update: bool, source_va: u64, dest_va: u64, updatable: bool) -> bool {
+    !rays && wants_update && updatable && (source_va == 0 || source_va == dest_va)
+}
+
+/// An update keeps the source's instance count, so only a source built with the same `ray_tracing()` (or not yet seen) can be updated.
+fn tlas_updates_from(built: &HashMap<u64, bool>, src_key: u64, rays: bool) -> bool {
+    built.get(&src_key).is_none_or(|&was| was == rays)
+}
+
+/// How much of the pooled structures one TLAS build moves between the card and system memory.
+const MOVE_STEP: u64 = 64 << 20;
+
+/// The pooled structures `(va, bytes, in_ram)` to move next: off to system memory with ray tracing off, back to the card with it on.
+/// At least one moves, so one larger than `step` still goes.
+fn to_move(pooled: impl IntoIterator<Item = (u64, u64, bool)>, rays: bool, step: u64) -> Vec<u64> {
+    let (mut picked, mut bytes) = (Vec::new(), 0);
+    for (va, size, in_ram) in pooled {
+        if in_ram != rays {
+            continue;
+        }
+        if !picked.is_empty() && bytes + size > step {
+            break;
+        }
+        bytes += size;
+        picked.push(va);
+    }
+    picked
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GeometryLayout {
     Triangles {
@@ -563,6 +619,9 @@ pub struct HostRtEngine {
     position_fetch: bool,
     pipelines: HostRtPipelines,
     as_pool: AsSlabPool,
+    /// Where pooled structures wait while ray tracing is off.
+    as_pool_ram: AsSlabPool,
+    settled_rays: Option<bool>,
     scratch: DeviceRing,
     staging: DeviceRing,
     decode_tables: DeviceRing,
@@ -574,6 +633,8 @@ pub struct HostRtEngine {
     /// Structures whose host BDA differs from their title VA, in order: a build in place asks which start inside it.
     redirects: BTreeMap<u64, u64>,
     tlas_table: TlasTable,
+    /// Each TLAS address's `ray_tracing()` when it was last built.
+    tlas_rays: HashMap<u64, bool>,
     /// Set 0's rows for structures in `dev.portable`; separate from `tlas_table`, whose buffer moves when it grows.
     slot_rows: rows::SlotRows,
     prebuild: Arc<PrebuildContext>,
@@ -623,6 +684,8 @@ impl HostRtEngine {
             position_fetch,
             pipelines,
             as_pool: AsSlabPool::new(ctx),
+            as_pool_ram: AsSlabPool::in_ram(ctx),
+            settled_rays: Some(true),
             scratch: make_scratch_ring(ctx),
             staging: make_staging_ring(ctx),
             decode_tables: DeviceRing::decode_tables(ctx),
@@ -632,6 +695,7 @@ impl HostRtEngine {
             in_place_blases: BTreeMap::new(),
             redirects: BTreeMap::new(),
             tlas_table,
+            tlas_rays: HashMap::new(),
             slot_rows: rows::SlotRows::new(),
             prebuild: Arc::new(PrebuildContext { ctx, scratch_align, position_fetch, budgets, calls: Count::default() }),
             compact_sources: HashMap::new(),
@@ -696,6 +760,7 @@ impl HostRtEngine {
             vk_blas_calls: self.stats.vk_blas_calls.get(),
             quant24_dispatches: self.stats.quant24_dispatches.get(),
             meshlet_dispatches: self.stats.meshlet_dispatches.get(),
+            refits_skipped: self.stats.refits_skipped.get(),
             transform_copies: self.stats.transform_copies.get(),
             postbuild_queries: self.stats.postbuild_queries.get(),
             failures: self.stats.failures.load(Ordering::Relaxed),
@@ -750,8 +815,11 @@ impl HostRtEngine {
             self.unplaced_said = true;
             tracing::warn!(rows = unplaced, "host_rt: a TLAS's address table had no room for some structures; instances on them count as missing");
         }
-        let (read, tables) = ledger.collect_with_tables(&RunCard);
+        let (read, tables, dead) = ledger.collect_with_tables(&RunCard);
         drop(ledger);
+        if !dead.is_empty() {
+            crate::d3d12x::sync::retire_submitted(dead);
+        }
         for table in tables {
             self.remap_pool.retire(table);
         }
@@ -851,7 +919,8 @@ impl HostRtEngine {
         };
         let stat = match blocks::place(is_rehydrate, self.in_place_mode, found) {
             blocks::Placement::Pool => {
-                let made = create_as_in_pool(self.ctx, &self.as_pool, as_type, alloc_size)?;
+                let pool = if ray_tracing() { &self.as_pool } else { &self.as_pool_ram };
+                let made = create_as_in_pool(self.ctx, pool, as_type, alloc_size)?;
                 self.stats.placed_pool.add(1);
                 return Ok(made);
             }
@@ -998,6 +1067,9 @@ impl HostRtEngine {
             self.redirects.remove(&console_va);
         }
         // Command lists still referencing the replaced `OwnedAs` hold their own `Arc`, so no retire lag is needed.
+        if !left && let Some(in_ram) = as_obj.in_ram() && self.settled_rays == Some(in_ram) {
+            self.settled_rays = None;
+        }
         let replaced = self.blases.insert(
             console_va,
             BlasEntry {
@@ -1074,6 +1146,10 @@ impl HostRtEngine {
         }
         take_range(&mut self.redirects, start, len);
         let removed_tlas = self.tlas_table.remove_in_range(start, len);
+        if removed_tlas != 0 {
+            let freed = start..start.saturating_add(len);
+            self.tlas_rays.retain(|va, _| !freed.contains(va));
+        }
         self.slot_rows.release_range(start, len);
         gone.len() + removed_tlas
     }
@@ -1406,6 +1482,7 @@ impl HostRtEngine {
                     Err(_) => {
                         self.stats.failures.fetch_add(1, Ordering::Relaxed);
                         self.tlas_table.remove_in_range(build.dest_va, 1);
+                        self.tlas_rays.remove(&build.dest_va);
                     }
                 }
                 continue;
@@ -1632,6 +1709,9 @@ impl HostRtEngine {
                     return Err(msg);
                 }
             };
+            let src_rays = self.tlas_rays.get(&src_va).copied()
+                .ok_or_else(|| format!("missing build state for TLAS {src_va:#x}"))?;
+            self.tlas_table.reserve(self.ctx, dest_va)?;
             let dst_as = self.create_as_for_va(
                 dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
@@ -1668,6 +1748,7 @@ impl HostRtEngine {
                 &mut pinned,
                 &mut self.retirement,
             )?;
+            self.tlas_rays.insert(dest_va, src_rays);
             self.slot_rows.publish(self.ctx, cmd, dest_va, &dst_as, sub, &mut pinned);
             // `publish` emits only the table barrier; reader ordering for the copied TLAS stays on the title's barriers.
             self.stats.copies.add(1);
@@ -1726,6 +1807,24 @@ impl HostRtEngine {
         pinned: &mut PinnedResources,
         decode: &mut DecodeBatch,
     ) -> Result<Option<PreparedBlas<'a>>, String> {
+        let loaded = ray_tracing_loaded();
+        if build.is_rehydrate && !loaded {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("host_rt: Load ray tracing is off: the title's prebuilt structures are not loaded"));
+            return Ok(None);
+        }
+        if !loaded && build.postbuild.is_empty()
+            && skips_refit(
+                loaded,
+                build.flags & D3D12_BUILD_FLAG_PERFORM_UPDATE != 0,
+                build.source_va,
+                build.dest_va,
+                self.blases.get(&build.dest_va).is_some_and(|e| e.vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR != 0),
+            )
+        {
+            self.stats.refits_skipped.add(1);
+            return Ok(None);
+        }
         let get_sizes = self
             .ctx
             .dev
@@ -2578,6 +2677,73 @@ impl HostRtEngine {
         }
     }
 
+    /// Clones the next `MOVE_STEP` of pooled structures to where `rays` wants them; `insert_blas` repoints the TLAS remap at each clone.
+    fn move_pooled(&mut self, cmd: VkCommandBuffer, rays: bool, pinned: &mut PinnedResources) {
+        if self.settled_rays == Some(rays) {
+            return;
+        }
+        let Some(cmd_copy) = self.ctx.dev.cmd_copy_acceleration_structure_khr else {
+            return;
+        };
+        let pooled = self
+            .blases
+            .iter()
+            .filter(|(_, e)| !e.left)
+            .filter_map(|(&va, e)| e.as_obj.in_ram().map(|ram| (va, e.as_obj.size, ram)));
+        let vas = to_move(pooled, rays, MOVE_STEP);
+        if vas.is_empty() {
+            self.settled_rays = Some(rays);
+            return;
+        }
+        self.settled_rays = None;
+        let order = |cmd| {
+            barrier2(
+                self.ctx,
+                cmd,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            )
+        };
+        order(cmd);
+        let (mut count, mut bytes) = (0usize, 0u64);
+        for va in vas {
+            let Some(e) = self.blases.get(&va) else { continue };
+            let (src, flags, slot, history) = (Arc::clone(&e.as_obj), e.vk_flags, e.compacted_slot.clone(), e.history.clone());
+            let pool = if rays { &self.as_pool } else { &self.as_pool_ram };
+            let dst = match create_as_in_pool(self.ctx, pool, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, src.size) {
+                Ok(made) => made.with_layout(src.layout.clone()),
+                Err(why) => {
+                    tracing::warn!("host_rt: BLAS {va:#x} stays where it is: {why}");
+                    break;
+                }
+            };
+            let info = VkCopyAccelerationStructureInfoKHR {
+                sType: VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+                pNext: std::ptr::null(),
+                src: src.handle,
+                dst: dst.handle,
+                mode: VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+            };
+            unsafe { cmd_copy(cmd, &info) };
+            (count, bytes) = (count + 1, bytes + src.size);
+            pinned.push_as(src);
+            pinned.push_as(Arc::clone(&dst));
+            self.insert_blas((cmd, sync::turn(cmd)), va, dst, flags, slot, history);
+        }
+        order(cmd);
+        let mib = |pool: &AsSlabPool| pool.stats().1 >> 20;
+        tracing::info!(
+            to = if rays { "card" } else { "ram" },
+            count,
+            mib = bytes >> 20,
+            card_slab_mib = mib(&self.as_pool),
+            ram_slab_mib = mib(&self.as_pool_ram),
+            "host_rt: moved pooled BLAS"
+        );
+    }
+
     /// Everything that can fail comes first and records nothing, so a failed build leaves no instance pass or table.
     fn record_tlas(
         &mut self,
@@ -2598,7 +2764,10 @@ impl HostRtEngine {
             .ok_or("missing vkCmdBuildAccelerationStructuresKHR")?;
 
         let (vk_flags, wants_update) = vk_build_flags(build.flags, false, false);
-        let num_inst = build.num_descs;
+        // `display.ray_tracing` off: an empty TLAS, so every ray the title casts misses.
+        let rays = ray_tracing();
+        let num_inst = if rays { build.num_descs } else { 0 };
+        self.move_pooled(cmd, rays, pinned);
 
         let src_key = if build.source_va != 0 {
             build.source_va
@@ -2613,7 +2782,9 @@ impl HostRtEngine {
             vk_flags,
             source,
             |old| matches!(old, UpdateLayout::Tlas(n) if *n == num_inst),
-        )?;
+        )?
+            // A source built before the last switch has the other instance count: built in full instead.
+            && tlas_updates_from(&self.tlas_rays, src_key, rays);
         let scratch = if wants_update && !can_update { 0 } else { build.scratch_va };
         let refit = src_slot.filter(|_| can_update);
         let src_tlas_opt = refit.and_then(|s| s.as_obj.clone());
@@ -2698,10 +2869,10 @@ impl HostRtEngine {
             return Err(why);
         }
 
-        let in_place = wants_update
-            && validate_update_placement(true, build.dest_va, src_key, source.unwrap().0.size, needed_as)?;
-        let tlas = if in_place && can_update {
-            Arc::clone(src_tlas_opt.as_ref().unwrap())
+        let tlas = if let Some(src) = &src_tlas_opt
+            && validate_update_placement(true, build.dest_va, src_key, src.size, needed_as)?
+        {
+            Arc::clone(src)
         } else {
             self.create_as_for_va(
                 build.dest_va,
@@ -2869,6 +3040,7 @@ impl HostRtEngine {
             self.remap.lock().tlas(cmd, turn, build.dest_va, table);
         }
         published?;
+        self.tlas_rays.insert(build.dest_va, rays);
         Ok(tlas)
     }
 }
@@ -2898,6 +3070,7 @@ fn log_stats(s: &HostRtStatsSnapshot) {
         vk_blas_calls = s.vk_blas_calls,
         quant24 = s.quant24_dispatches,
         meshlet = s.meshlet_dispatches,
+        refits_skipped = s.refits_skipped,
         xfm_copies = s.transform_copies,
         postbuild_q = s.postbuild_queries,
         failures = s.failures,
@@ -3543,6 +3716,7 @@ pub fn report() {
     engine.collect_remap_stats();
     let pressed = crate::um::pressed();
     engine.as_pool.trim();
+    engine.as_pool_ram.trim();
     engine.scratch.trim(pressed);
     engine.staging.trim(pressed);
     engine.decode_tables.trim(pressed);
@@ -3591,9 +3765,7 @@ pub fn prebuild_info_runtime(inputs: *const XboxBuildInputs) -> Option<XboxPrebu
     if !active() {
         return None;
     }
-    let Some(inp) = read_inputs(inputs) else {
-        return None;
-    };
+    let inp = read_inputs(inputs)?;
     let geometries = read_geometries(&inp);
     runtime()?.prebuild.prebuild_info(&inp, &geometries).ok()
 }
@@ -3940,6 +4112,59 @@ mod tests {
                 Some(expected) => assert_eq!(result, Ok(expected), "{dest:#x} + {needed}"),
                 None => assert!(result.unwrap_err().contains("VUID-03668"), "{dest:#x} + {needed}"),
             }
+        }
+    }
+
+    #[test]
+    fn pooled_structures_move_toward_the_ray_tracing_switch_a_step_at_a_time() {
+        // (va, bytes, in_ram)
+        let pooled = [(1, 30, false), (2, 30, true), (3, 30, false), (4, 30, false), (5, 100, false)];
+        let cases: [(bool, u64, &[u64]); 5] = [
+            (false, 64, &[1, 3]),
+            (false, 1000, &[1, 3, 4, 5]),
+            (true, 64, &[2]),
+            (false, 10, &[1]),
+            (true, 0, &[2]),
+        ];
+        for (rays, step, want) in cases {
+            assert_eq!(to_move(pooled, rays, step), want, "rays={rays} step={step}");
+        }
+        assert!(to_move([(9, 30, true)], false, 64).is_empty(), "already in RAM with rays off");
+    }
+
+    #[test]
+    fn a_tlas_built_before_the_ray_tracing_switch_is_built_in_full_not_updated() {
+        // Arrange: one TLAS built with rays on, one with rays off.
+        let built = HashMap::from([(0x10_0000, true), (0x20_0000, false)]);
+        // (source, rays now, may update)
+        let cases = [
+            (0x10_0000, true, true),
+            (0x10_0000, false, false),
+            (0x20_0000, false, true),
+            (0x20_0000, true, false),
+            (0x30_0000, true, true),
+            (0x30_0000, false, true),
+        ];
+        for (src, rays, want) in cases {
+            // Act + Assert
+            assert_eq!(tlas_updates_from(&built, src, rays), want, "source {src:#x} rays {rays}");
+        }
+    }
+
+    #[test]
+    fn only_an_in_place_refit_of_an_updatable_blas_is_left_out_while_rays_are_off() {
+        // (rays, wants update, source, dest, updatable, skipped)
+        let cases = [
+            (false, true, 0, 0x10, true, true),
+            (false, true, 0x10, 0x10, true, true),
+            (true, true, 0x10, 0x10, true, false),
+            (false, false, 0, 0x10, true, false),
+            (false, true, 0x20, 0x10, true, false),
+            (false, true, 0x10, 0x10, false, false),
+        ];
+        for (rays, update, src, dest, updatable, want) in cases {
+            // Act + Assert
+            assert_eq!(skips_refit(rays, update, src, dest, updatable), want, "rays {rays} update {update} {src:#x}->{dest:#x} updatable {updatable}");
         }
     }
 }

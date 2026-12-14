@@ -143,9 +143,13 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         RouteSelection::Manual,
     );
     let mut asked = cli.config.asked(None, cli.precompile)?;
+    if manual.is_none() {
+        refuse_ineligible(&asked)?;
+    }
     let mut layer = SettingsLayer::default();
     layer.display.frame_generation = Some(false);
     layer.display.xefg = Some(false);
+    layer.display.apex_nr = Some(false);
     layer.display.dlss_frame_generation = Some(pengvin_gpu::vk::dlssg::Mode::Off);
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
@@ -165,6 +169,11 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         Ok(session) => session,
         Err(failures) => return Ok(run::refused(reporter, &failures)),
     };
+    if manual.is_none()
+        && let Some(why) = blocker(&session.plan.settings)
+    {
+        return Err(Failure::Config(why.to_owned()));
+    }
 
     let session_id = new_run_id()?.0;
     let logs = &session.plan.settings.paths.logs;
@@ -189,6 +198,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         Some(&unit),
         reporter,
         Some(&log),
+        true,
     );
     let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
     host.set_presentation(if cli.results {
@@ -605,6 +615,15 @@ pub(crate) fn report(evidence: Evidence, status: Status) -> Result<(Report, Stat
     ))
 }
 
+/// Stops a run of the embedded route before shaders compile when its export could only say `no`, as the launcher
+/// and the pause menu do. `--route` runs are ineligible diagnostics anyway, so they go ahead.
+fn refuse_ineligible(asked: &run::Asked) -> Result<(), Failure> {
+    match blocker(&asked.resolve()?.settings) {
+        Some(why) => Err(Failure::Config(why.into())),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
     if cfg!(feature = "diagnostics") || pengvin_probe::ON {
         Some("Benchmarks require a build without instrumentation.")
@@ -625,6 +644,7 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && !settings.dev.marks
         && settings.dev.present_limit.is_none()
         && settings.dev.mod_menu.is_none()
+        && settings.dev.asi.is_none()
         && settings.dev.script.geometry_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()
@@ -731,6 +751,24 @@ mod tests {
     use crate::run::spec::Spec;
 
     const BUILD: &str = "pe-00000001-00000002-fixture";
+
+    #[test]
+    fn a_command_line_benchmark_with_an_instrument_on_stops_before_it_starts() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        for set in ["display.hud=true", "driver.env.MANGOHUD=1"] {
+            let cli = Cli::try_parse_from(["pengvin benchmark", "--config", config.to_str().unwrap(), "--set", set])
+                .unwrap();
+            let settings = cli.config.asked(None, None).unwrap().resolve().unwrap().settings;
+            let why = blocker(&settings).expect(set);
+
+            let refused = launch(&cli, &Reporter::new(false)).unwrap_err();
+
+            assert_eq!(refused, Failure::Config(why.into()), "{set}");
+            assert_eq!(refused.code(), 2, "{set}");
+        }
+    }
 
     #[test]
     fn the_gui_can_benchmark_a_profile_with_a_leading_hyphen() {
@@ -1248,5 +1286,23 @@ wait
         assert!(ran.said.contains(&Message::Checkpoint), "{:?}", ran.said);
         drop(lock);
         assert!(take_run_lock(state.path(), "pengvin benchmark", None).is_ok());
+    }
+
+    #[test]
+    fn blocker_refuses_hud_and_allows_clean_settings() {
+        let mut settings = Settings::default();
+        if cfg!(feature = "diagnostics") || pengvin_probe::ON {
+            assert_eq!(
+                blocker(&settings),
+                Some("Benchmarks require a build without instrumentation.")
+            );
+            return;
+        }
+        assert_eq!(blocker(&settings), None);
+        settings.display.hud = true;
+        assert_eq!(
+            blocker(&settings),
+            Some("Turn off MangoHud to run a benchmark.")
+        );
     }
 }

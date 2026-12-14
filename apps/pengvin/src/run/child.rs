@@ -448,7 +448,7 @@ done < /proc/self/status
         let _serial = serial();
         let _reset = Reset;
         // Arrange: a real child in its own process group while a cancel is already recorded.
-        let child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .process_group(0)
             .spawn()
@@ -461,21 +461,18 @@ done < /proc/self/status
         let tracked = track(pid);
 
         // Assert: the late cancel reached the group, so a non-blocking wait reaps the child.
-        let mut status = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            assert!(waited >= 0, "waitpid: {}", std::io::Error::last_os_error());
-            if waited == pid {
-                break;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
             }
             assert!(
                 Instant::now() < deadline,
                 "the tracked child was never signalled"
             );
-        }
+        };
         assert_eq!(
-            std::process::ExitStatus::from_raw(status).signal(),
+            status.signal(),
             Some(libc::SIGTERM),
             "the late cancel must reach the new child group"
         );

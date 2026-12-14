@@ -39,6 +39,16 @@ pub(crate) enum MenuGraphics {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heat_haze: Option<bool>,
         depth_of_field: bool,
+        /// The live graphics rows (Texture Detail, Ray Tracing with its parts off, the geometry rows); exports from
+        /// before them have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        texture_detail: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ray_tracing: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ray_tracing_parts_off: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<[i32; 3]>,
     },
 }
 
@@ -57,11 +67,15 @@ impl MenuGraphics {
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
             taa: (fields & config::TAA != 0).then(config::taa_mode),
             motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
-            view_distance: (config::view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::view_distance),
-            blur_scale: (fields & config::BLUR_SCALE != 0).then(config::motion_blur_scale),
+            view_distance: (config::running_view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::running_view_distance),
+            blur_scale: (fields & config::BLUR_SCALE != 0).then(config::running_motion_blur_scale),
             vignette: config::vignette(),
             heat_haze: crate::heat_haze::available().then(crate::heat_haze::enabled),
             depth_of_field: crate::title::depth_of_field_active(),
+            texture_detail: Some(config::texture_detail()),
+            ray_tracing: Some(config::ray_tracing()),
+            ray_tracing_parts_off: Some(crate::settings::parts_off(config::ray_tracing_mode(), [0, 1, 2].map(config::ray_traced))),
+            geometry: Some([0, 1, 2].map(config::geometry)),
         }
     }
 }
@@ -207,6 +221,9 @@ pub(crate) fn sanitize_snapshot(
         }
     }
     for entry in settings {
+        if entry.value.is_none() && entry.key.starts_with("graphics.") {
+            continue;
+        }
         if let Some(value) = setting_rule(&entry.key).and_then(|rule| rule.setting(entry.value)) {
             result.settings.insert(
                 entry.key,
@@ -230,6 +247,7 @@ enum Rule {
     Number,
     OptionalNumber,
     Choice(&'static [&'static str]),
+    Graphic(fn(&Value) -> bool),
     Flags(&'static [&'static str]),
     Interval,
     Output,
@@ -293,6 +311,7 @@ impl Rule {
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
             Self::Choice(allowed) => choice(allowed),
+            Self::Graphic(check) => (value.is_string() || value.is_boolean() || value.is_number()) && check(value),
             Self::Flags(allowed) => value.as_array().is_some_and(|flags| {
                 !flags.is_empty()
                     && flags.len() <= allowed.len()
@@ -365,8 +384,9 @@ const QUALITIES: [&str; 6] = ["native", "ultra_quality", "quality", "balanced", 
 fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
-        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "dev.mod_menu"
+        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "dev.mod_menu" | "dev.asi"
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
+        "graphics.rt_local_shadow_fix" => Rule::Bool,
         "title.splash"
         | "title.menu"
         | "display.fullscreen"
@@ -377,14 +397,22 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.depth_of_field"
         | "display.hud"
         | "display.hdr"
+        | "display.load_ray_tracing"
+        | "display.ray_traced_reflections"
+        | "display.ray_traced_lighting"
+        | "display.ray_traced_shadows"
         | "audio.mute"
         | "run.rest"
+        | "run.warm_objects"
         | "profiling.ops"
         | "dev.arena"
+        | "dev.shared_tables"
+        | "dev.linear_readback"
         | "dev.marks"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"
+        | "dev.slot2_demand"
         | "dev.recording_async_compute"
         | "dev.hold_watchdog"
         | "dev.dump_shared" => Rule::Bool,
@@ -393,16 +421,16 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "profiling.deep_slow_ms"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
-        "dev.mip_bias"
-        | "display.hdr_peak"
-        | "display.hdr_paper_white"
-        | "display.perf_hud_scale"
-        | "display.perf_hud_background" => Rule::Number,
-        "display.render_scale" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
+        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" => Rule::Number,
+        // Exports from before HDR10 passed through carry this key; they stay readable.
+        "display.hdr_paper_white" => Rule::Number,
+        "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" => Rule::Bool,
+        "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
+        "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
+        "display.xefg" | "display.apex_nr" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" => Rule::Unsigned,
         "dev.dlss_frame_generation_camera" => Rule::Bool,
@@ -413,6 +441,11 @@ fn setting_rule(key: &str) -> Option<Rule> {
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
         "display.upscaler_quality" => Rule::Choice(&QUALITIES),
+        "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
+        "display.ray_tracing" => Rule::Choice(&["on", "off", "custom"]),
+        "display.texture_detail" => Rule::Choice(&["full", "half", "quarter"]),
+        "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
+        "display.small_objects" => Rule::Choice(&["default", "fewer", "fewest"]),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
             "off",
@@ -429,7 +462,10 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "run.precompile" => Rule::Choice(&["first", "all", "off"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
-        _ => return None,
+        "graphics.preset" => Rule::Graphic(|value| {
+            <pengvin_loader::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
+        }),
+        _ => Rule::Graphic(pengvin_loader::graphics_settings::Graphics::member_check(key.strip_prefix("graphics.")?)?),
     })
 }
 
@@ -454,7 +490,7 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
         shader_object_cache: None,
         render_extent_px: render_extent(settings, output),
         output_extent_px: output,
-        upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(settings.display.upscaler, None)),
+        upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(&settings.display, None)),
         frame_generation: Some(frame_generation(settings)),
     })
 }
@@ -748,13 +784,13 @@ pub(crate) fn rendered(settings: &Settings, output: (u32, u32), fidelityfx: Opti
     };
     let scale = fidelityfx.map_or_else(own, Fsr4Preset::scale);
     let (width, height) = pengvin_loader::resolution::render_size(output, scale);
-    ([width, height], upscaler_name(display.upscaler, fidelityfx))
+    ([width, height], upscaler_name(display, fidelityfx))
 }
 
 /// `fsr4:<quality>` or `fsr3:<quality>` when FidelityFX runs, `off` with no upscaler, `title` for the title's own.
-fn upscaler_name(upscaler: Upscaler, fidelityfx: Option<Fsr4Preset>) -> String {
-    match (fidelityfx, upscaler) {
-        (Some(preset), Upscaler::Dlss) => format!("dlss:{}", preset.name()),
+fn upscaler_name(display: &crate::settings::Display, fidelityfx: Option<Fsr4Preset>) -> String {
+    match (fidelityfx, display.upscaler) {
+        (Some(preset), Upscaler::Dlss) => format!("{}:{}", display.ray_reconstruction.active().unwrap_or_else(|| display.dlss_preset.active()).tag(), preset.name()),
         (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
         (Some(preset), Upscaler::Fsr3) => format!("fsr3:{}", preset.name()),
         (Some(preset), _) => format!("fsr4:{}", preset.name()),
@@ -766,6 +802,9 @@ fn upscaler_name(upscaler: Upscaler, fidelityfx: Option<Fsr4Preset>) -> String {
 pub(crate) fn frame_generation(settings: &Settings) -> bool {
     if settings.display.fidelityfx().preset().is_none() {
         return false;
+    }
+    if settings.display.apex_nr {
+        return crate::setup::Step::ApexNr.installed(settings);
     }
     if settings.display.xefg {
         return crate::setup::Step::Xefg.installed(settings);
@@ -987,24 +1026,23 @@ mod tests {
     }
 
     #[test]
-    fn an_older_snapshot_naming_the_fsr4_preset_stays_shareable() {
-        for (value, shareable) in [("quality", true), ("off", true), ("fsr4", false)] {
+    fn an_older_snapshot_with_a_retired_key_stays_shareable() {
+        let cases = [
+            ("display.fsr4", serde_json::json!("quality"), true),
+            ("display.fsr4", serde_json::json!("off"), true),
+            ("display.fsr4", serde_json::json!("fsr4"), false),
+            ("dev.anti_lag", serde_json::json!(true), true),
+            ("dev.anti_lag", serde_json::json!(false), true),
+            ("dev.anti_lag", serde_json::json!("on"), false),
+            ("display.hdr_paper_white", serde_json::json!(203.0), true),
+            ("display.hdr_paper_white", serde_json::json!("bright"), false),
+        ];
+        for (key, value, shareable) in cases {
             let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);
             let mut json = serde_json::to_value(snapshot).unwrap();
-            json["settings"]["display.fsr4"] = serde_json::json!({"value": value, "origin": "file"});
+            json["settings"][key] = serde_json::json!({"value": value, "origin": "file"});
             let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
-            assert_eq!(read.is_shareable(), shareable, "case {value}");
-        }
-    }
-
-    #[test]
-    fn an_older_snapshot_with_dev_anti_lag_stays_shareable() {
-        for (value, shareable) in [(serde_json::json!(true), true), (serde_json::json!(false), true), (serde_json::json!("on"), false)] {
-            let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);
-            let mut json = serde_json::to_value(snapshot).unwrap();
-            json["settings"]["dev.anti_lag"] = serde_json::json!({"value": value, "origin": "default"});
-            let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
-            assert_eq!(read.is_shareable(), shareable, "case {value}");
+            assert_eq!(read.is_shareable(), shareable, "case {key} = {value}");
         }
     }
 
@@ -1017,6 +1055,26 @@ mod tests {
         )]);
         assert!(snapshot.is_shareable());
         assert_eq!(serde_json::to_value(snapshot).unwrap()["settings"]["display.perf_hud"]["value"], "ultra");
+    }
+
+    #[test]
+    fn the_graphics_settings_are_kept_in_the_snapshot() {
+        let text = |v: &str| Some(toml::Value::String(v.into()));
+        let cases = [
+            ("dev.slot2_demand", Some(toml::Value::Boolean(true)), serde_json::json!(true)),
+            ("display.texture_detail", text("quarter"), serde_json::json!("quarter")),
+            ("display.detail_distance", text("three_quarters"), serde_json::json!("three_quarters")),
+            ("display.grass_distance", text("quarter"), serde_json::json!("quarter")),
+            ("display.small_objects", text("fewest"), serde_json::json!("fewest")),
+            ("display.ray_tracing", text("custom"), serde_json::json!("custom")),
+            ("display.load_ray_tracing", Some(toml::Value::Boolean(false)), serde_json::json!(false)),
+            ("display.ray_traced_shadows", Some(toml::Value::Boolean(false)), serde_json::json!(false)),
+        ];
+        for (key, value, want) in cases {
+            let snapshot = sanitize_snapshot(RunId("fixture".into()), [], [entry(key, value, Source::File)]);
+            assert!(snapshot.is_shareable(), "{key}");
+            assert_eq!(serde_json::to_value(snapshot).unwrap()["settings"][key]["value"], want, "{key}");
+        }
     }
 
     #[test]

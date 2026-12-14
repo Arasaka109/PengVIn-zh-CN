@@ -469,7 +469,7 @@ export component TextField inherits Rectangle {
     // The text the player settled on: Enter, or leaving the field after changing it. Settings save on this rather
     // than on every keystroke.
     callback committed(string);
-    property <bool> dirty;
+    out property <bool> dirty;
     property <bool> active: root.focused || field.has-focus;
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }
@@ -540,7 +540,7 @@ export component Icon inherits Rectangle {
         width: 18px; height: 18px;
         commands: root.name == "check" ? "M 3 9 L 7 13 L 15 4"
             : root.name == "cross" ? "M 4 4 L 14 14 M 14 4 L 4 14"
-            : root.name == "warning" ? "M 9 2 L 17 16 L 1 16 Z"
+            : root.name == "warning" ? "M 9 2 L 17 16 L 1 16 Z M 9 7.5 L 9 10.5 M 9 13.25 L 9 13.3"
             : root.name == "chevron" ? "M 5 7 L 9 11 L 13 7"
             : "";
         stroke: root.colour; stroke-width: 2px; fill: transparent; stroke-line-cap: round; stroke-line-join: round;

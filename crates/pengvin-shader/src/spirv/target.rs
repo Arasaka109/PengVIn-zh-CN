@@ -106,6 +106,11 @@ pub struct Target {
     pub log2: bool,
     /// `shaderDenormFlushToZeroFloat32`; where it is missing or not settable for f32 alone, the translation flushes itself.
     pub flushes_f32_denormals: bool,
+    /// Startup-probed host hardware FTZ for f32 arithmetic/comparison/transcendental outputs when
+    /// `shaderDenormFlushToZeroFloat32` is false: dirty f32 inputs still flush via `fp_clean` (so
+    /// preserving ops and any driver constant-folding to algebraic identities never forward a
+    /// subnormal), while software output settles are elided.
+    pub partial_hw_f32_flush: bool,
     pub keeps_f32_denormals: bool,
     /// `denormBehaviorIndependence`: f32 flushes while halves and doubles keep denormals, as the console does.
     pub denorm_independence: DenormIndependence,
@@ -118,6 +123,10 @@ pub struct Target {
     pub split_utof: bool,
     /// RADV's saturating f32 to integer conversions (`RADV.alu`), defined for every source so no NIR pass folds them to poison.
     pub f2i_sat: bool,
+    /// Integer absolute values as `x < 0 ? -x : x` instead of GLSL `SAbs`: on Ada with driver 620.85.02, NVIDIA's
+    /// compiler leaves an all-zero instruction in the place of one `SAbs` of `TAA2`'s resolve (`7b1e86f0`), and the
+    /// card stops on it with Xid 13 "Illegal Instruction Encoding". Hashed only when set.
+    pub abs_as_select: bool,
     /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
@@ -148,11 +157,13 @@ impl Default for Target {
             turns: true,
             log2: true,
             flushes_f32_denormals: true,
+            partial_hw_f32_flush: false,
             keeps_f32_denormals: true,
             denorm_independence: DenormIndependence::Bits32Only,
             keeps_nan_payloads: true,
             split_utof: false,
             f2i_sat: false,
+            abs_as_select: false,
             quad_mask_word: false,
         }
     }
@@ -185,6 +196,10 @@ impl Target {
         self.flushes_f32_denormals && self.denorm_independence != DenormIndependence::None
     }
 
+    pub fn elides_arithmetic_f32_flush(&self) -> bool {
+        self.declares_f32_flush() || self.partial_hw_f32_flush
+    }
+
     pub(super) fn hash_seams<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.native() {
             return;
@@ -213,9 +228,21 @@ impl Target {
         }
     }
 
+    pub(super) fn hash_abs_as_select<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.abs_as_select {
+            state.write(b"pengvin-target-abs-as-select-v1");
+        }
+    }
+
     pub(super) fn hash_nvidia_shapes<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.nvidia_shapes {
             state.write(b"pengvin-target-nvidia-shapes-v1");
+        }
+    }
+
+    pub(super) fn hash_partial_hw_f32_flush<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.partial_hw_f32_flush {
+            state.write(b"pengvin-target-partial-hw-f32-flush-v1");
         }
     }
 
@@ -465,6 +492,7 @@ mod tests {
                 slot: 6,
             }]),
             rq_null_tlas_counter: None,
+            rq_part_off: None,
             variants: None,
             pixel_reads: HashedPixelReads(None),
         }

@@ -724,3 +724,18 @@ fn a_named_handle_released_and_handed_out_again_takes_the_kept_texture() {
     assert_eq!(off.front.stats().kept, None);
     off.front.release(h);
 }
+
+#[test]
+fn kept_bytes_excludes_zero_unwritten_and_classifies_spilled_textures() {
+    use crate::d3d12x::streamed_textures::kept::Keep;
+    let cases = [
+        ("plain", 4096, false, false, Some(Keep::Card(4096))),
+        ("zero_bytes", 0, false, false, None),
+        ("unwritten", 4096, true, false, None),
+        ("spilled", 4096, false, true, Some(Keep::Spilled(4096))),
+        ("unwritten_and_spilled", 4096, true, true, None),
+    ];
+    for (name, bytes, unwritten, spilled, want) in cases {
+        assert_eq!(kept_bytes_of(bytes, unwritten, spilled), want, "case {name}");
+    }
+}

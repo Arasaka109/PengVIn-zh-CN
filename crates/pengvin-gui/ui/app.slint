@@ -2,8 +2,10 @@
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
+import { ShaderCard } from "shaders.slint";
 export { Ink, Theme, Locale, RunStat, RunFact, FrameBand }
 export { AskWindow } from "ask.slint";
+export { ShaderWindow } from "shaders.slint";
 
 export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
@@ -12,13 +14,15 @@ export struct UpdateProgress { stage: UpdateStage, detail: string, count: string
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4, dlss, dlssg, xess, xefg }
+export enum Component { mesa, fsr4, dlss, dlssg, xess, xefg, apex-nr }
 export enum SettingKind { toggle, choice, text, path, bindings }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
-export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction }
+// One of the things a check row sums up, shown when the row is opened.
+export struct CheckPart { title: string, detail: string, mark: Mark }
+export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart] }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
-export struct SettingItem { key: string, section: string, title: string, help: string, kind: SettingKind, on: bool, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool }
+export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
@@ -83,6 +87,7 @@ export global App {
     in property <bool> force-available;
     in property <string> update-message;
     in property <bool> notify-updates;
+    in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <UpdateProgress> update-progress;
     in property <string> update-elapsed;
@@ -149,10 +154,16 @@ export global App {
     in property <int> log-level;
     in-out property <string> log-query;
     in-out property <string> new-profile-name;
+    // A new profile keeps its saves (and the in-game settings beside them) apart unless this is turned off.
+    in-out property <bool> new-profile-own-saves: true;
     // The setting a Profiles pencil opened, picked out on Settings.
     in property <string> focus-key;
     callback navigate(Page);
     callback select-profile(int);
+    // The cards Play can run on, best first, and the one it will use: the last one played on, else the best.
+    in property <[string]> gpus;
+    in property <int> gpu;
+    callback select-gpu(int);
     callback create-profile(string);
     callback play();
     callback benchmark();
@@ -167,6 +178,7 @@ export global App {
     callback remove-shortcut();
     callback restart();
     callback set-update-notice(bool);
+    callback set-unstable-updates(bool);
     callback dismiss-update-notice();
     callback refresh();
     callback open(string);
@@ -219,6 +231,52 @@ component StopAction inherits Action {
     kind: ActionKind.danger;
     enabled: !App.stopping || App.force-available;
     activate => { if App.force-available { App.force-stop(); } else { App.stop(); } }
+}
+
+// Which card Play runs the title on; shown beside Play only when there is more than one.
+component GpuPicker inherits Pressable {
+    height: Ink.hero-height;
+    min-width: 160px; preferred-width: min(name.preferred-width + Ink.space-8 + Ink.space-8, 260px); max-width: 260px; horizontal-stretch: 0;
+    feedback-radius: Ink.control-radius;
+    enabled: App.free;
+    accessible-role: combobox; accessible-label: "Graphics card " + App.gpus[App.gpu];
+    activate => { menu.show(); }
+    Rectangle {
+        border-radius: Ink.control-radius; background: parent.hovered ? Ink.control-hover : Ink.control;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        HorizontalLayout {
+            padding-left: Ink.space-4; padding-right: Ink.space-3; spacing: Ink.space-2;
+            VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
+            name := Text { text: App.gpus[App.gpu]; color: App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; } }
+        }
+    }
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        x: 0; y: parent.height + Ink.space-2;
+        width: max(parent.width, 220px);
+        Rectangle {
+            background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
+            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+            VerticalLayout {
+                padding: Ink.space-1 + 2px; spacing: 2px;
+                HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Graphics card"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
+                for g[i] in App.gpus: Pressable {
+                    height: 40px;
+                    accessible-role: AccessibleRole.list-item; accessible-label: g; accessible-item-selected: i == App.gpu;
+                    activate => { menu.close(); App.select-gpu(i); }
+                    Rectangle {
+                        border-radius: Ink.control-radius - 2px; background: i == App.gpu ? Ink.selected : transparent;
+                        HorizontalLayout {
+                            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+                            Text { text: g; color: Ink.text; font-size: Ink.label-size; font-weight: i == App.gpu ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                            if i == App.gpu: VerticalLayout { alignment: center; Glyph { name: "check"; colour: Ink.accent; } }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 component ProfileSwitcher inherits Pressable {
@@ -333,9 +391,15 @@ component Header inherits Rectangle {
     }
 }
 
-component StatusRow inherits Rectangle {
+// A check: its mark, what it found, and its fix where there is one. A row with parts opens to them anywhere on it.
+component StatusRow inherits Pressable {
     in property <CheckItem> item;
     in property <bool> divider: true;
+    property <bool> opens: root.item.parts.length > 0;
+    property <bool> open;
+    enabled: root.opens;
+    feedback: root.opens;
+    activate => { root.open = !root.open; }
     min-height: Ink.row-height;
     HorizontalLayout {
         padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
@@ -344,7 +408,19 @@ component StatusRow inherits Rectangle {
         VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
             Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
             Text { text: root.item.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
+            if root.open: VerticalLayout {
+                padding-top: Ink.space-2; spacing: Ink.space-2;
+                for part in root.item.parts: HorizontalLayout {
+                    spacing: Ink.space-2;
+                    VerticalLayout { alignment: start; Icon { name: part.mark == Mark.ok ? "check" : "warning"; colour: part.mark == Mark.ok ? Ink.ok : Ink.warn; } }
+                    VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                        Text { text: part.title; color: Ink.text; font-size: Ink.caption-size; font-weight: Ink.semibold; }
+                        Text { text: part.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
+                    }
+                }
+            }
         }
+        if root.opens: VerticalLayout { alignment: start; padding-top: Ink.space-1; Glyph { name: root.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
         if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.edit-setting("input.key_binds"); } } }
         if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.navigate(Page.settings); } } }
         if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open Setup"; enabled: App.free; activate => { App.navigate(Page.setup); } } }
@@ -450,42 +526,19 @@ component Rise inherits Rectangle {
     content := Rectangle { y: (1 - root.t) * Motion.page-shift; width: parent.width; height: parent.height; @children }
 }
 
-component ShaderProgress inherits Card {
+component ShaderProgress inherits ShaderCard {
     in property <bool> controls;
-    VerticalLayout {
-        padding: Ink.space-5; spacing: Ink.space-4;
-        HorizontalLayout {
-            spacing: Ink.space-3;
-            SectionTitle { text: App.stopping ? "Stopping…" : App.shader-stage; vertical-alignment: center; horizontal-stretch: 1; }
-            if App.shader-percent != "": PageTitle { text: App.shader-percent; horizontal-alignment: right; }
-        }
-        Rectangle {
-            horizontal-stretch: 1; height: Ink.space-2; border-radius: self.height / 2; background: Ink.line; clip: true;
-            accessible-role: progress-indicator;
-            accessible-label: App.shader-stage;
-            accessible-value: App.shader-percent;
-            if App.shader-percent != "": Rectangle {
-                property <float> fraction: App.job-progress;
-                animate fraction { duration: Motion.quick; easing: linear; enabled: Ink.motion; }
-                x: 0; width: parent.width * self.fraction; height: parent.height; border-radius: self.height / 2; background: Ink.accent;
-            }
-            if App.shader-percent == "": Rectangle {
-                property <float> phase: Ink.motion && !App.stopping ? mod(animation-tick(), 2s) / 1s : 0.0;
-                x: (parent.width - self.width) * (1 - abs(1 - self.phase)); width: parent.width * 0.25; height: parent.height;
-                border-radius: self.height / 2; background: Ink.accent;
-            }
-        }
-        if App.shader-count != "": HorizontalLayout {
-            spacing: Ink.space-2;
-            BodyText { text: App.shader-count; horizontal-stretch: 1; }
-            Caption { text: App.shader-time; vertical-alignment: center; horizontal-alignment: right; }
-        }
-        if root.controls: HorizontalLayout {
-            spacing: Ink.space-4;
-            TextLink { label: "View log"; activate => { App.navigate(Page.logs); } }
-            Rectangle { horizontal-stretch: 1; }
-            StopAction {}
-        }
+    stage: App.shader-stage;
+    percent: App.shader-percent;
+    count: App.shader-count;
+    time: App.shader-time;
+    fraction: App.job-progress;
+    stopping: App.stopping;
+    if root.controls: HorizontalLayout {
+        spacing: Ink.space-4;
+        TextLink { label: "View log"; activate => { App.navigate(Page.logs); } }
+        Rectangle { horizontal-stretch: 1; }
+        StopAction {}
     }
 }
 
@@ -613,6 +666,7 @@ component HomePage inherits Rectangle {
                                 spacing: Ink.space-3; alignment: start;
                                 if App.activity != Activity.playing: PrimaryButton { label: "Play"; icon: "play"; enabled: App.ready && App.free; activate => { App.play(); } }
                                 if App.activity == Activity.playing: StopAction { verb: "Stop"; target-height: Ink.hero-height; }
+                                if App.activity != Activity.playing && App.gpus.length > 1: GpuPicker {}
                                 IconButton { icon: "sliders"; size: Ink.hero-height; accessible-label: "Settings"; activate => { App.navigate(Page.settings); } }
                             }
                             if App.has-last && App.activity != Activity.playing: VerticalLayout {
@@ -679,8 +733,15 @@ component ProfilesPage inherits Rectangle {
                         padding: Ink.space-2; padding-bottom: Ink.space-3; spacing: Ink.space-2;
                         TextField { text <=> App.new-profile-name; label: "New profile name"; placeholder: "Profile name"; enabled: App.free;
                             accepted(text) => { if text != "" { App.create-profile(text); } } }
+                        HorizontalLayout { spacing: Ink.space-3; height: Ink.row-height;
+                            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                Text { text: "Own saves"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                                Text { text: App.new-profile-own-saves ? "Separate from other profiles" : "Shares the default saves"; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+                            }
+                            VerticalLayout { alignment: center; Toggle { checked: App.new-profile-own-saves; label: "Own saves"; enabled: App.free; toggled(on) => { App.new-profile-own-saves = on; } } }
+                        }
                         HorizontalLayout { spacing: Ink.space-2;
-                            Action { label: "Cancel"; kind: ActionKind.quiet; horizontal-stretch: 1; activate => { App.new-profile-name = ""; root.adding = false; } }
+                            Action { label: "Cancel"; kind: ActionKind.quiet; horizontal-stretch: 1; activate => { App.new-profile-name = ""; App.new-profile-own-saves = true; root.adding = false; } }
                             Action { label: "Add"; kind: ActionKind.primary; horizontal-stretch: 1; enabled: App.new-profile-name != "" && App.free; activate => { App.create-profile(App.new-profile-name); } }
                         }
                     }
@@ -746,6 +807,14 @@ component ProfilesPage inherits Rectangle {
     }
 }
 
+// A text field over a stored setting.
+component SavedField inherits TextField {
+    in property <string> saved;
+    text: root.saved;
+    // Typing ends the binding above, so a later save by anyone else is taken over here unless a draft is open.
+    changed saved => { if !root.dirty { root.text = root.saved; } }
+}
+
 // One setting: title with its layer, one help line, and the control in the fixed right-hand column. The row grows
 // for a custom value or a wide path field.
 component SettingRow inherits Rectangle {
@@ -773,12 +842,13 @@ component SettingRow inherits Rectangle {
             HorizontalLayout {
                 spacing: Ink.space-2; alignment: start;
                 Text {
-                    text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
+                    text: root.item.title; color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
                     Tooltip { text: @markdown("`\{root.item.key}`"); }
                 }
                 if root.item.here: TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.custom = false; App.clear(root.item.key); } }
             }
-            if root.item.help != "": Text { text: root.item.help; color: root.item.unavailable && root.item.kind == SettingKind.bindings ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            if root.item.help != "": Text { text: root.item.help; color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            if root.item.problem != "": Text { text: root.item.problem; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
       }
     }
     controls := VerticalLayout {
@@ -804,8 +874,8 @@ component SettingRow inherits Rectangle {
                 }
             }
             if root.custom: HorizontalLayout { spacing: Ink.space-2;
-                typed := TextField {
-                    text: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable;
+                typed := SavedField {
+                    saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable;
                     horizontal-stretch: 1;
                     accepted(value) => { App.set-text(root.item.key, value); }
                 }
@@ -814,9 +884,9 @@ component SettingRow inherits Rectangle {
                 IconButton { icon: "x"; quiet: true; accessible-label: "Cancel"; activate => { root.custom = false; } }
             }
             if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.item.on; label: root.item.title; enabled: root.editable; toggled(on) => { App.set-switch(root.item.key, on); } } }
-            if root.item.kind == SettingKind.text: TextField { text: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable; committed(value) => { App.set-text(root.item.key, value); } }
+            if root.item.kind == SettingKind.text: SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable; committed(value) => { App.set-text(root.item.key, value); } }
             if root.item.kind == SettingKind.path: HorizontalLayout { spacing: Ink.space-2;
-                TextField { text: root.item.text; placeholder: root.item.placeholder; label: root.item.title; mono: true; enabled: root.editable; horizontal-stretch: 1; committed(value) => { App.set-text(root.item.key, value); } }
+                SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; mono: true; enabled: root.editable; horizontal-stretch: 1; committed(value) => { App.set-text(root.item.key, value); } }
                 IconButton { icon: "folder"; enabled: root.editable; accessible-label: "Choose " + root.item.title; activate => { App.choose-path(root.item.key); } } }
     }
 }
@@ -963,9 +1033,11 @@ component SettingsPage inherits Rectangle {
                             }
                         }
                         for s[i] in App.settings: VerticalLayout {
-                            if i == 0 || s.section != App.settings[i - 1].section: VerticalLayout {
+                            if i == 0 || s.section != App.settings[i - 1].section: HorizontalLayout {
                                 padding-top: i == 0 ? Ink.space-2 : Ink.space-6; padding-bottom: Ink.space-1;
-                                SectionTitle { text: s.section; }
+                                spacing: Ink.space-3;
+                                SectionTitle { text: s.section; horizontal-stretch: 1; vertical-alignment: center; }
+                                if s.section-note != "": Caption { text: s.section-note; vertical-alignment: center; }
                             }
                             SettingRow {
                                 item: s;
@@ -1349,10 +1421,18 @@ component UpdatesPage inherits Rectangle {
             }
         }
         if root.show-log: LogPane { vertical-stretch: 1; name: "Update log"; text: App.output; source: App.output-source; }
-        if App.has-install && !App.restart-offered: Card {
+        if !App.restart-offered: Card {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
-                Row { title: "Update notifications"; control-width: 44px; divider: false;
+                Row { title: "Update channel"; divider: App.has-install;
+                    help: "Unstable gets more frequent updates and may introduce bugs or regressions.";
+                    Segmented {
+                        label: "Update channel"; model: ["Stable", "Unstable"];
+                        current: App.unstable-updates ? 1 : 0; enabled: App.free;
+                        picked(index) => { App.set-unstable-updates(index == 1); }
+                    }
+                }
+                if App.has-install: Row { title: "Update notifications"; control-width: 44px; divider: false;
                     Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
             }
         }
@@ -1579,7 +1659,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
         if App.notify-updates && App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
-            icon: "download"; tone: Ink.accent; title: "Update available"; detail: "Build " + App.update-offer;
+            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Unstable update available" : "Update available"; detail: "Build " + App.update-offer;
             VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismiss-update-notice(); } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
         }

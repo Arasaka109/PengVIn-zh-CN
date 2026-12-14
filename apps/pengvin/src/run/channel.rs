@@ -696,7 +696,7 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             _ if !confirmed => String::new(),
             Provider::Fsr3 => format!("fsr3:{quality}"),
             Provider::Fsr4 => format!("fsr4:{quality}"),
-            Provider::Dlss => format!("dlss_m:{quality}"),
+            Provider::Dlss => format!("{}:{quality}", active.dlss().tag()),
             Provider::Xess => format!("xess:{quality}"),
             Provider::Unknown => String::new(),
         };

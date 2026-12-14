@@ -7,7 +7,26 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub struct Settings {
     pub fullscreen: bool,
     pub monitor: Option<Monitor>,
+    pub window_system: WindowSystem,
 }
+
+/// `display.window_system`: the display server the title's window goes to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSystem {
+    /// Wayland where there is one, but X11 under gamescope: gamescope offers HDR10 only to X11 windows (through its
+    /// WSI layer) and no color management to Wayland ones.
+    #[default]
+    Auto,
+    Wayland,
+    X11,
+}
+
+pengvin_core::choices!(WindowSystem {
+    WindowSystem::Auto => "Auto",
+    WindowSystem::Wayland => "Wayland",
+    WindowSystem::X11 => "X11",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]

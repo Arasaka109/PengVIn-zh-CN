@@ -4,14 +4,16 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use super::bus::Bus;
 use super::driver::{Driver, Gpu};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
-use crate::settings::{Resolved, Settings};
+use crate::settings::{Family, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 const SHADERS: &str = "shaders.rpf";
 const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
+const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +59,7 @@ impl GameDir {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     digest: String,
-    nvidia: bool,
+    pub(super) nvidia: bool,
 }
 
 impl Stamp {
@@ -83,12 +85,28 @@ pub enum Note {
     Hud,
     Memory,
     Settings(String),
+    /// Resizable BAR is off on the card the run lands on.
+    Rebar(String),
 }
 
 impl Note {
+    /// The card's bus, with resizable BAR off.
+    pub fn rebar(bus: &Bus) -> Self {
+        let cost = if bus.runs_out() {
+            "where it runs out and the GPU is lost within seconds of play"
+        } else {
+            "which costs frame rate"
+        };
+        Self::Rebar(format!(
+            "resizable BAR is off: the CPU reaches {} MB of the card's memory, so the title's memory stays in system RAM, \
+             {cost}. Turn on Above 4G Decoding and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off",
+            bus.window >> 20
+        ))
+    }
+
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text) | Self::Graphics(_, text) | Self::Settings(text) => text,
+            Self::Mesa(text) | Self::Graphics(_, text) | Self::Settings(text) | Self::Rebar(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd-run here, so the title runs without a memory limit",
         }
@@ -100,6 +118,8 @@ pub struct Plan {
     pub exe: PathBuf,
     pub game: GameDir,
     pub gpus: Vec<Gpu>,
+    /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
+    pub bus: Option<Bus>,
     pub driver: Driver,
     pub scope: bool,
     pub memory_max_mib: u64,
@@ -160,7 +180,14 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
     };
     set("SDL_JOYSTICK_DISABLE_UDEV", "1");
     set("DISABLE_LSFGVK", "1");
-    set("GLIBC_TUNABLES", if title { TITLE_TUNABLES } else { STEP_TUNABLES });
+    let tunables = if !title {
+        STEP_TUNABLES
+    } else if settings.dev.asi.is_some() {
+        TITLE_MODS_TUNABLES
+    } else {
+        TITLE_TUNABLES
+    };
+    set("GLIBC_TUNABLES", tunables);
     set("PULSE_PROP_OVERRIDE", "application.name=PengVIn");
     if title && settings.display.hud {
         set("MANGOHUD", "1");
@@ -212,32 +239,51 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> 
     };
     field(env!("PENGVIN_SHADER_INPUTS").as_bytes());
     field(pengvin_shader::SOURCE_HASH.as_bytes());
-    let shaders = game.path().join(SHADERS);
-    let archive = std::fs::metadata(&shaders).at(shaders.display())?;
-    let modified = archive
-        .modified()
-        .at(shaders.display())?
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    field(format!("{} {}", archive.len(), modified.as_nanos()).as_bytes());
+    if settings.dev.shadow_batch {
+        field(b"shadow_batch");
+    }
+    if let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash() {
+        field(hash.as_bytes());
+    }
+    for name in std::iter::once(SHADERS).chain(pengvin_gpu::d3d12x::precompile::EMBEDDED) {
+        let path = game.path().join(name);
+        let metadata = match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name.ends_with(".dll") => continue,
+            result => result.at(path.display())?,
+        };
+        let modified = metadata
+            .modified()
+            .at(path.display())?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        field(name.as_bytes());
+        field(format!("{} {}", metadata.len(), modified.as_nanos()).as_bytes());
+    }
     field(driver.identity(gpus).at("the Vulkan driver's library")?.as_bytes());
     for gpu in gpus {
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
     for (key, value) in env(settings, driver, false) {
+        if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
+            continue;
+        }
         if driver_variable(&key) && key != "MESA_SHADER_CACHE_MAX_SIZE" {
             field(format!("{key}={value}").as_bytes());
         }
     }
-    let roots = pengvin_gpu::d3d12x::precompile::roots_journal(&settings.paths.cache);
-    if let Ok(bytes) = std::fs::read(&roots) {
-        field(blake3::hash(&bytes).as_bytes());
+    if let Some(hash) = pengvin_gpu::d3d12x::precompile::roots_stamp(&settings.paths.cache) {
+        field(hash.as_bytes());
     }
     Ok(Stamp { digest: hasher.finalize().to_hex().to_string(), nvidia: driver.family == crate::settings::Family::Nvidia })
 }
 
 impl Plan {
-    pub fn inspect(settings: &Settings, file: &Path, driver: &Driver) -> Result<(GameDir, Vec<Note>), Vec<Failure>> {
+    pub fn inspect(
+        settings: &Settings,
+        file: &Path,
+        driver: &Driver,
+        bus: Option<&Bus>,
+    ) -> Result<(GameDir, Vec<Note>), Vec<Failure>> {
         let mut problems = Vec::new();
         let game = GameDir::check(settings, file).map_err(|failure| problems.push(failure)).ok();
         if let Some(problem) = driver.problem(settings) {
@@ -271,13 +317,19 @@ impl Plan {
         if !on_path("systemd-run") {
             notes.push(Note::Memory);
         }
+        if let Some(bus) = bus
+            && bus.rebar() == Some(false)
+        {
+            notes.push(Note::rebar(bus));
+        }
         Ok((game, notes))
     }
 
     pub fn new(resolved: &mut Resolved) -> Result<Self, Vec<Failure>> {
         let gpus = super::driver::gpus();
         let driver = Driver::for_run(resolved, &gpus);
-        let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver)?;
+        let bus = Bus::of(&gpus);
+        let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         if matches!(resolved.origins.of("dev.lighting_first"), pengvin_core::config::Source::Default) {
             let dev = &mut resolved.settings.dev;
             dev.lighting_first = matches!(dev.recording_threads, None | Some(5))
@@ -295,6 +347,7 @@ impl Plan {
             exe,
             game,
             gpus,
+            bus,
             driver,
             scope,
             memory_max_mib,
@@ -328,6 +381,75 @@ mod tests {
     use pengvin_core::paths::Place;
     use pengvin_gpu::vk::dlssg::Mode;
 
+    #[test]
+    fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {
+        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, env, stamp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let driver = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path().join("old"));
+        let original = stamp(&game, &driver, &[], &settings).unwrap();
+
+        settings.paths.cache = Place::new(temp.path().join("new"));
+        let vars = env(&settings, &driver, false);
+        assert_eq!(vars["__GL_SHADER_DISK_CACHE_PATH"], settings.paths.cache.join("nvidia").to_string_lossy());
+        assert_eq!(stamp(&game, &driver, &[], &settings).unwrap(), original);
+
+        settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE = "0""#).unwrap();
+        assert_ne!(stamp(&game, &driver, &[], &settings).unwrap(), original);
+
+        let mesa = Driver { family: Family::Mesa, ..driver };
+        settings.driver.env.clear();
+        let before = stamp(&game, &mesa, &[], &settings).unwrap();
+        settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE_PATH = "other""#).unwrap();
+        assert_ne!(stamp(&game, &mesa, &[], &settings).unwrap(), before);
+    }
+
+    #[test]
+    fn enabling_shadow_batches_invalidates_the_plain_draw_precompile() {
+        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path());
+        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        settings.dev.shadow_batch = false;
+        let plain = stamp(&game, &driver, &[], &settings).unwrap();
+
+        settings.dev.shadow_batch = true;
+        assert_ne!(stamp(&game, &driver, &[], &settings).unwrap(), plain);
+    }
+
+    #[test]
+    fn creating_a_roots_journal_keeps_the_stamp_but_truncating_it_invalidates_it() {
+        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path());
+        let driver = Driver { family: Family::Mesa, icd: None, reason: String::new() };
+        let current = || stamp(&game, &driver, &[], &settings).unwrap();
+        let shaders = temp.path().join("shaders");
+        std::fs::create_dir(&shaders).unwrap();
+        let roots = shaders.join("native-roots.bin");
+
+        let absent = current();
+        std::fs::write(&roots, b"PVROOT01").unwrap();
+        assert_eq!(current(), absent);
+        std::fs::write(&roots, []).unwrap();
+        assert_ne!(current(), absent);
+    }
+
     /// The title finds the nvxrt layer first on the loader's layer path, keeping folders already there; Lite also
     /// turns off the layer's launch groups; off sets nothing.
     #[test]
@@ -360,5 +482,24 @@ mod tests {
     fn a_budget_never_falls_under_2_gib() {
         assert_eq!(budget(4096, 8192), 2048);
         assert_eq!(budget(9000, 8192), 2048);
+    }
+
+    #[test]
+    fn title_env_reserves_optional_static_tls_only_when_dev_asi_is_set() {
+        use super::{Driver, Family, STEP_TUNABLES, TITLE_MODS_TUNABLES, TITLE_TUNABLES, env};
+
+        let driver = Driver { family: Family::Mesa, icd: None, reason: String::new() };
+        let cases = [
+            (false, None, STEP_TUNABLES),
+            (false, Some("/mods"), STEP_TUNABLES),
+            (true, None, TITLE_TUNABLES),
+            (true, Some("/mods"), TITLE_MODS_TUNABLES),
+        ];
+        for (title, asi, expected) in cases {
+            let mut settings = Settings::default();
+            settings.dev.asi = asi.map(Place::new);
+            let vars = env(&settings, &driver, title);
+            assert_eq!(vars["GLIBC_TUNABLES"], expected, "title={title} asi={asi:?}");
+        }
     }
 }

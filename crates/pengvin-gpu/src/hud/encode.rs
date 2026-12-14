@@ -5,24 +5,20 @@ use crate::vk::ffi::{
     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VkFormat,
 };
 
-/// What white is drawn at on an HDR10 picture, in nits (BT.2408's reference white).
-const UI_WHITE_NITS: f32 = 203.0;
-
-/// A texel's four bytes for each sRGB colour; `None` for a format the HUD is not drawn on.
-pub(crate) fn encoder(format: VkFormat, pq: bool) -> Option<fn([u8; 3]) -> u32> {
-    match (format, pq) {
-        (VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB, false) => {
-            Some(|[r, g, b]| u32::from_le_bytes([b, g, r, 255]))
-        }
-        (VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SRGB, false) => {
-            Some(|[r, g, b]| u32::from_le_bytes([r, g, b, 255]))
-        }
-        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, false) => Some(|c| pack10(c.map(widen), false)),
-        (VK_FORMAT_A2R10G10B10_UNORM_PACK32, false) => Some(|c| pack10(c.map(widen), true)),
-        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, true) => Some(|c| pack10(pq10(c), false)),
-        (VK_FORMAT_A2R10G10B10_UNORM_PACK32, true) => Some(|c| pack10(pq10(c), true)),
-        _ => None,
-    }
+/// A texel's four bytes for each sRGB colour: on an HDR10 picture ST 2084 with white at `hdr10_white` nits, on any
+/// other (`None`) the colour as it is. `None` for a format the HUD is not drawn on.
+pub(crate) fn encoder(format: VkFormat, hdr10_white: Option<f32>) -> Option<impl Fn([u8; 3]) -> u32 + Copy> {
+    let texel: fn([u8; 3], f32) -> u32 = match (format, hdr10_white.is_some()) {
+        (VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB, false) => |[r, g, b], _| u32::from_le_bytes([b, g, r, 255]),
+        (VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SRGB, false) => |[r, g, b], _| u32::from_le_bytes([r, g, b, 255]),
+        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, false) => |c, _| pack10(c.map(widen), false),
+        (VK_FORMAT_A2R10G10B10_UNORM_PACK32, false) => |c, _| pack10(c.map(widen), true),
+        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, true) => |c, white| pack10(pq10(c, white), false),
+        (VK_FORMAT_A2R10G10B10_UNORM_PACK32, true) => |c, white| pack10(pq10(c, white), true),
+        _ => return None,
+    };
+    let white = hdr10_white.unwrap_or_default();
+    Some(move |colour| texel(colour, white))
 }
 
 fn widen(c: u8) -> u32 {
@@ -34,10 +30,14 @@ fn pack10([r, g, b]: [u32; 3], blue_low: bool) -> u32 {
     3 << 30 | high << 20 | g << 10 | low
 }
 
-/// sRGB (BT.709) to 10-bit ST 2084 with BT.2020 primaries.
-fn pq10(c: [u8; 3]) -> [u32; 3] {
+/// sRGB (BT.709) to 10-bit ST 2084 with BT.2020 primaries, white at `white` nits.
+pub(crate) fn pq10(c: [u8; 3], white: f32) -> [u32; 3] {
+    pq(c.map(|v| f32::from(v) / 255.0), white).map(|e| (e * 1023.0).round() as u32)
+}
+
+/// An sRGB (BT.709) colour, 0 to 1, as ST 2084 code values (0 to 1) with BT.2020 primaries, white at `white` nits.
+pub(crate) fn pq(c: [f32; 3], white: f32) -> [f32; 3] {
     let [r, g, b] = c.map(|v| {
-        let v = f32::from(v) / 255.0;
         if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     });
     [
@@ -46,9 +46,8 @@ fn pq10(c: [u8; 3]) -> [u32; 3] {
         0.016_391 * r + 0.088_013 * g + 0.895_595 * b,
     ]
     .map(|linear| {
-        let y = (linear * UI_WHITE_NITS / 10_000.0).powf(0.159_301_76);
-        let e = ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.687_5 * y)).powf(78.843_75);
-        (e * 1023.0).round() as u32
+        let y = (linear * white / 10_000.0).powf(0.159_301_76);
+        ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.687_5 * y)).powf(78.843_75)
     })
 }
 
@@ -99,17 +98,30 @@ mod tests {
 
     #[test]
     fn eight_bit_formats_put_the_channels_where_the_format_names_them() {
-        let bgra = encoder(VK_FORMAT_B8G8R8A8_UNORM, false).unwrap();
+        let bgra = encoder(VK_FORMAT_B8G8R8A8_UNORM, None).unwrap();
         assert_eq!(bgra([1, 2, 3]).to_le_bytes(), [3, 2, 1, 255]);
-        let rgba = encoder(VK_FORMAT_R8G8B8A8_UNORM, false).unwrap();
+        let rgba = encoder(VK_FORMAT_R8G8B8A8_UNORM, None).unwrap();
         assert_eq!(rgba([1, 2, 3]).to_le_bytes(), [1, 2, 3, 255]);
     }
 
+    /// White is at the UI white's ST 2084 code: 0.5807 (594 of 1023) at BT.2408's 203 nits, 0.6413 (656) at a
+    /// desktop's own 360.
     #[test]
-    fn ui_white_on_hdr10_is_203_nits() {
-        let white = encoder(VK_FORMAT_A2B10G10R10_UNORM_PACK32, true).unwrap()([255; 3]);
-        // ST 2084 of 203 nits is 0.5807.
-        assert_eq!([white & 0x3ff, white >> 10 & 0x3ff, white >> 20 & 0x3ff], [594; 3]);
+    fn hdr10_formats_take_st2084_at_the_ui_white_with_red_where_the_format_names_it() {
+        let channels = |texel: u32| [texel & 0x3ff, texel >> 10 & 0x3ff, texel >> 20 & 0x3ff, texel >> 30];
+        let red = pq10([255, 0, 0], 203.0);
+        assert!(red[0] > red[1] && red[1] > red[2], "BT.709 red in BT.2020: {red:?}");
+        let cases = [
+            ("A2B10G10R10, red low", VK_FORMAT_A2B10G10R10_UNORM_PACK32, [red[0], red[1], red[2], 3]),
+            ("A2R10G10B10, blue low", VK_FORMAT_A2R10G10B10_UNORM_PACK32, [red[2], red[1], red[0], 3]),
+        ];
+        for (name, format, want) in cases {
+            let encode = encoder(format, Some(203.0)).unwrap();
+            assert_eq!(channels(encode([255; 3])), [594, 594, 594, 3], "case {name}: white");
+            assert_eq!(channels(encode([255, 0, 0])), want, "case {name}: red");
+            let brighter = encoder(format, Some(360.0)).unwrap();
+            assert_eq!(channels(brighter([255; 3])), [656, 656, 656, 3], "case {name}: white at 360 nits");
+        }
     }
 
     #[test]
@@ -162,6 +174,6 @@ mod tests {
 
     #[test]
     fn no_encoder_for_a_format_it_does_not_know() {
-        assert!(encoder(0, false).is_none());
+        assert!(encoder(0, None).is_none());
     }
 }

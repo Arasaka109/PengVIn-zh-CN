@@ -8,8 +8,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod downtown;
 pub(crate) mod flight;
+pub(crate) mod hold;
 pub mod scene;
 pub(crate) mod tour;
+
+// A scripted heading alone leaves the player idle. Brief right-stick input
+// keeps the title from taking the camera for a cinematic shot.
+fn camera_nudge_due(elapsed_ms: u128) -> bool {
+    elapsed_ms % 10_000 < 200
+}
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
 

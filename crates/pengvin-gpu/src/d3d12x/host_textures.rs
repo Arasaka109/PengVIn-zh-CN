@@ -376,6 +376,13 @@ impl HostTexture {
             .map_or(0, |p| p.heap_image.requirements.size)
     }
 
+    pub fn spilled(&self) -> bool {
+        self.placed
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|p| p.heap_image.spilled)
+    }
+
     pub fn shown(&self) -> Shown {
         // Acquire: a show said submitted after its submission is seen after it.
         match self.shown.load(Acquire) {

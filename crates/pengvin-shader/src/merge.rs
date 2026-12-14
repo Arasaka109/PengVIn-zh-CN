@@ -28,7 +28,7 @@ fn uses_pc(inst: &Instruction) -> bool {
 }
 
 /// An instruction's words with a branch's offset cleared.
-fn key(inst: &Instruction) -> Vec<u32> {
+fn key(inst: &Instruction) -> gfx10::Words {
     let mut w = inst.words.clone();
     if is_branch(inst) {
         w[0] &= 0xFFFF_0000;
@@ -280,8 +280,8 @@ pub fn merge(programs: &[&[u8]]) -> Result<Merged, String> {
         })
         .collect();
     for (v, list) in lists.iter().enumerate().skip(1) {
-        let ks: Vec<Vec<u32>> = slots.iter().map(|s| key(&s.inst)).collect();
-        let kp: Vec<Vec<u32>> = list.iter().map(key).collect();
+        let ks: Vec<_> = slots.iter().map(|s| key(&s.inst)).collect();
+        let kp: Vec<_> = list.iter().map(key).collect();
         let limit = edit_limit(ks.len().max(kp.len()));
         let steps = align(&ks, &kp, limit).ok_or_else(|| format!("program {v} differs in more than {limit} instructions"))?;
         let mut old: Vec<Option<Slot>> = slots.into_iter().map(Some).collect();
@@ -339,7 +339,7 @@ pub fn merge(programs: &[&[u8]]) -> Result<Merged, String> {
         moved[v].insert(code.len(), end);
     }
     let masks: Vec<u32> = slots.iter().map(|s| s.mask).collect();
-    let mut words: Vec<Vec<u32>> = slots.iter().map(|s| s.inst.words.clone()).collect();
+    let mut words: Vec<_> = slots.iter().map(|s| s.inst.words.clone()).collect();
     for (k, s) in slots.iter().enumerate() {
         if !is_branch(&s.inst) {
             continue;
@@ -651,9 +651,21 @@ mod tests {
             // Assert: each program reads back as its own instructions, and the merge adds at most what was edited.
             let insts = gfx10::decode(&merged.code).unwrap();
             for (v, code) in codes.iter().enumerate() {
-                let mine: Vec<Vec<u32>> =
-                    insts.iter().filter(|i| merged.variants.mask(i.offset).is_none_or(|m| m & 1 << v != 0)).map(|i| i.words.clone()).collect();
-                let want: Vec<Vec<u32>> = gfx10::decode(code).unwrap().into_iter().map(|i| i.words).collect();
+                let mine: Vec<_> = insts
+                    .iter()
+                    .filter(|i| {
+                        merged
+                            .variants
+                            .mask(i.offset)
+                            .is_none_or(|m| m & 1 << v != 0)
+                    })
+                    .map(|i| i.words.clone())
+                    .collect();
+                let want: Vec<_> = gfx10::decode(code)
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| i.words)
+                    .collect();
                 assert_eq!(mine, want, "seed {seed}: program {v}");
             }
             assert!(insts.len() <= base.len() + 1 + 2 * edits, "seed {seed}: {} instructions for {edits} edits", insts.len());

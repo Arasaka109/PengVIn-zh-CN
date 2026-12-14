@@ -123,6 +123,19 @@ impl<C: Card<Texture = HostTexture>> ShowSeam for &HandleViews<C> {
     ) {
         self.show(handle, first, texture, order, pending);
     }
+
+    fn shows_batch(&mut self, shows: &[crate::d3d12x::host_textures::send::Show], pending: bool) {
+        if shows.len() <= 1 {
+            for s in shows {
+                self.show(s.handle, s.first, &s.texture, s.order, pending);
+            }
+            return;
+        }
+        self.show_batch(
+            shows.iter().map(|s| (s.handle, s.first, &s.texture, s.order)),
+            pending,
+        );
+    }
 }
 
 pub(super) fn sampled_view(

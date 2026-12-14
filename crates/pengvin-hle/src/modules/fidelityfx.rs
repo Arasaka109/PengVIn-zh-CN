@@ -1,6 +1,5 @@
 //! Served by AMD's `amd_fidelityfx_upscaler_vk.dll` (FidelityFX SDK v2.4.0, MIT) when the `fsr4` folder of `paths.deps` holds it, else by the title's console DLL.
 //! Creation, queries and dispatch name PengVIn's Vulkan device and images in place of the console's. Only the upscaler is served.
-//! With `display.dlss = "m"` each upscaling is recorded by DLSS preset M (`pengvin_gpu::external::dlss`) instead of AMD's dispatch.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 
@@ -16,6 +15,9 @@ use pengvin_probe::Mutex;
 
 use crate::{HleModule, hle_export};
 
+mod apex;
+pub mod models;
+mod win;
 pub mod xess;
 
 pub const DLL: &str = "amd_fidelityfx_upscaler_vk.dll";
@@ -127,8 +129,10 @@ struct Host {
 
 static HOST: OnceLock<Host> = OnceLock::new();
 
+type Models = (dlss::Preset, dlss::Reconstruction);
+
 struct Selection {
-    requested: Mutex<(Upscaler, Fsr4Preset)>,
+    requested: Mutex<(Upscaler, Fsr4Preset, Models)>,
     dlss: dlss::Files,
 }
 
@@ -148,21 +152,21 @@ pub fn enable_switching(
     } else if upscaler == Upscaler::Xess {
         return Err("XeSS requires libxess.dll from Intel XeSS SDK 3.0.2".into());
     }
-    SELECTION.set(Selection { requested: Mutex::new((upscaler, quality)), dlss })
-        .map_err(|_| "Upscaler already configured".to_owned())
+    SELECTION.set(Selection { requested: Mutex::new((upscaler, quality, (dlss.preset, dlss.reconstruction))), dlss })
+        .map_err(|_selection| "Upscaler already configured".to_owned())
 }
 
 pub fn switching() -> bool {
     SELECTION.get().is_some()
 }
 
-pub fn switch(upscaler: Upscaler, quality: Fsr4Preset) {
+pub fn switch(upscaler: Upscaler, quality: Fsr4Preset, models: Models) {
     if let Some(selection) = SELECTION.get() && upscaler.fidelityfx(quality).preset().is_some() {
-        *selection.requested.lock().unwrap_or_else(|e| e.into_inner()) = (upscaler, quality);
+        *selection.requested.lock().unwrap_or_else(|e| e.into_inner()) = (upscaler, quality, models);
     }
 }
 
-fn selected() -> (Upscaler, Fsr4Preset) {
+fn selected() -> (Upscaler, Fsr4Preset, Models) {
     if let Some(selection) = SELECTION.get() {
         return *selection.requested.lock().unwrap_or_else(|e| e.into_inner());
     }
@@ -173,13 +177,18 @@ fn selected() -> (Upscaler, Fsr4Preset) {
     } else {
         Upscaler::Fsr4
     };
-    (backend, Fsr4Preset::asked().unwrap_or(Fsr4Preset::Quality))
+    let models = crate::settings::settings().dlss.as_ref().map(|f| (f.preset, f.reconstruction)).unwrap_or_default();
+    (backend, Fsr4Preset::asked().unwrap_or(Fsr4Preset::Quality), models)
 }
 
 struct Amd {
     handle: usize,
     name: String,
     model: &'static str,
+    /// `models::generation` when this context was made.
+    generation: u32,
+    /// Held by every command buffer that records a dispatch on this context, until the GPU has run it.
+    lifetime: Arc<()>,
     chain: (Box<CreateUpscale>, Box<VkBackend>, Box<UpscaleVersion>, Box<OverrideVersion>),
 }
 
@@ -204,10 +213,17 @@ struct Context {
 struct Session {
     base: Amd,
     other: Option<Amd>,
+    /// FSR 4 made again after the network was chosen anew in the menu (the title's own handle stays `base`).
+    remade: Option<Amd>,
+    /// Contexts replaced by `remade`, destroyed once no command buffer holds them.
+    retired: Vec<Amd>,
+    /// The network choice the FSR 4 in use was last checked against.
+    checked: u32,
     dlss: Option<dlss::Upscaler>,
     intel: Option<xess::Context>,
     retiring: Vec<xess::Context>,
     last: Option<Upscaler>,
+    models: Models,
     fsr: pengvin_gpu::upscaler::Provider,
 }
 
@@ -278,6 +294,9 @@ pub fn attach() -> Result<Option<String>, String> {
     let Some(dir) = DIR.get() else {
         return Ok(None);
     };
+    if DEFERRED.load(AtomicOrdering::Acquire) {
+        return Ok(None);
+    }
     let mut what = if xess::requested() && !switching() { xess::attach()? } else { serve_from(dir)? };
     if switching() && xess::requested() {
         match xess::attach() {
@@ -293,12 +312,42 @@ pub fn attach() -> Result<Option<String>, String> {
             Err(why) => tracing::warn!(%why, "XeFG unavailable for this run"),
         }
     }
+    if let Some(fg) = &pengvin_gpu::settings::settings().apex_nr {
+        match apex::attach(&fg.folder) {
+            Ok(()) => what.push_str(", Apex NR available on Vulkan"),
+            Err(why) if fg.mode == pengvin_gpu::vk::dlssg::Mode::Apex => return Err(why),
+            Err(why) => tracing::warn!(%why, "Apex NR unavailable for this run"),
+        }
+    }
     serve_framegen(dir, &mut what)?;
     Ok(Some(what))
 }
 
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+pub fn defer_attach() {
+    DEFERRED.store(true, AtomicOrdering::Release);
+}
+
+fn host() -> Option<&'static Host> {
+    if HOST.get().is_none() && DEFERRED.load(AtomicOrdering::Acquire) {
+        static LOADING: std::sync::Once = std::sync::Once::new();
+        LOADING.call_once(|| {
+            if let Some(dir) = DIR.get() && let Err(why) = serve_from(dir) {
+                tracing::error!(%why, "FidelityFX: AMD's DLL did not load");
+            }
+        });
+    }
+    HOST.get()
+}
+
 fn serve_from(dir: &Path) -> Result<String, String> {
-    let (host, version) = load(dir, DLL)?;
+    let (host, version, base) = load(dir, DLL)?;
+    // SAFETY: the DLL was just mapped and attached; no context exists yet.
+    match unsafe { models::hook(base) } {
+        Ok(()) => tracing::info!(chosen = models::chosen().short(), "FidelityFX: FSR 4's network is PengVIn's to choose"),
+        Err(why) => tracing::warn!(%why, "FidelityFX: AMD's upscaler DLL chooses FSR 4's network itself; display.fsr4_model has no effect"),
+    }
     let without_device = offered(host.query, null_mut())?;
     if without_device.is_empty() {
         return Err(format!("{DLL} offers no upscaler"));
@@ -314,7 +363,7 @@ fn serve_framegen(dir: &Path, what: &mut String) -> Result<(), String> {
     if dir.join(FRAMEGEN_DLL).is_file() {
         pengvin_loader::counter_polls::pace(FRAMEGEN_DLL);
         match load(dir, FRAMEGEN_DLL) {
-            Ok((fg, version)) => {
+            Ok((fg, version, _)) => {
                 pengvin_gpu::vk::framegen::serve(pengvin_gpu::vk::framegen::Fns {
                     create: fg.create,
                     destroy: fg.destroy,
@@ -331,7 +380,7 @@ fn serve_framegen(dir: &Path, what: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn serving() -> bool {
+pub fn serving() -> bool {
     DIR.get().is_some()
 }
 
@@ -345,7 +394,7 @@ pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), Stri
     let version = std::fs::read(&path).ok().and_then(|file| pengvin_win32::version::file_version(&file));
     let resolver = crate::HleResolver::new(crate::HostPolicy::none());
     // SAFETY: the caller's contract; the runtime DLLs are bound by name.
-    let (base, late) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver) }
+    let (base, late) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver, false) }
         .map_err(|e| format!("cannot load {dll}: {e:#}"))?
         .ok_or_else(|| format!("no {dll} in {}", dir.display()))?;
     let missing: Vec<&String> = late.iter().flat_map(|l| &l.bound.missing).collect();
@@ -357,7 +406,7 @@ pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), Stri
     Ok((base, version))
 }
 
-fn load(dir: &Path, dll: &str) -> Result<(Host, String), String> {
+fn load(dir: &Path, dll: &str) -> Result<(Host, String, usize), String> {
     // SAFETY: `attach`'s caller is after `finish`, on a thread with a TEB, the title's runtime
     // DLLs attached.
     let (base, version) = unsafe { map(dir, dll) }?;
@@ -374,7 +423,7 @@ fn load(dir: &Path, dll: &str) -> Result<(Host, String), String> {
             dispatch: std::mem::transmute::<usize, Call>(export("ffxDispatch")?),
             query: std::mem::transmute::<usize, Call>(export("ffxQuery")?),
         };
-        Ok((host, version))
+        Ok((host, version, base))
     }
 }
 
@@ -458,7 +507,7 @@ fn gdpa_for_dll(d: &pengvin_gpu::external::Device) -> usize {
 }
 
 extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, _memory: *const c_void) -> u32 {
-    let Some(host) = HOST.get() else {
+    let Some(host) = host() else {
         return NO_PROVIDER;
     };
     if context.is_null() || desc.is_null() {
@@ -479,7 +528,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         at = h.next;
     }
     title.header.next = null_mut();
-    let (backend, quality) = selected();
+    let (backend, quality, _) = selected();
     let base = match make_amd(host, title, backend == Upscaler::Fsr3, dropped) {
         Ok(base) => base,
         Err(code) => return code,
@@ -492,13 +541,18 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            base, other: None, dlss: None, intel: None, retiring: Vec::new(), last: None, fsr,
+            checked: base.generation, base, other: None, remade: None, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr,
         })),
     }));
     OK
 }
 
 fn make_amd(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<String>) -> Result<Amd, u32> {
+    models::making(|| make_amd_now(host, title, fsr3, dropped))
+}
+
+/// `make_amd` under the choice of FSR 4 network `models::making` holds.
+fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<String>) -> Result<Amd, u32> {
     let mut handle = null_mut();
     let context = &mut handle as *mut *mut c_void;
     let Some(device) = pengvin_gpu::external::device() else {
@@ -558,7 +612,11 @@ fn make_amd(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<String>)
         .filter(|s| !s.is_empty())
         .unwrap_or(name.as_str())
         .to_string();
-    let model = upscale_model(&resolved_version, device.fp8);
+    let (generation, seen) = models::made();
+    let model = match seen {
+        Some(seen) if fsr4 => seen.short(),
+        _ => upscale_model(&resolved_version, device.fp8),
+    };
     tracing::info!(
         provider = provider_name.as_deref().unwrap_or("?"),
         model,
@@ -574,6 +632,8 @@ fn make_amd(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<String>)
         handle: handle as usize,
         name: resolved_version,
         model,
+        generation,
+        lifetime: Arc::new(()),
         chain: (upscale, backend, api_version, version),
     })
 }
@@ -654,7 +714,7 @@ fn device_context() -> *mut c_void {
 }
 
 extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    let Some(host) = HOST.get() else {
+    let Some(host) = host() else {
         return NO_PROVIDER;
     };
     // A version or memory query names the console device: the DLL gets PengVIn's `VkDeviceContext` for the call.
@@ -706,7 +766,42 @@ fn sharpened(word: u32, on: bool) -> u32 {
 }
 
 impl Session {
-    fn select(&mut self, host: &Host, ctx: &Context, backend: Upscaler, render: [u32; 2]) {
+    /// Makes FSR 4 again when the network was chosen anew since the context in use was made; true when it did.
+    fn remake(&mut self, host: &Host, ctx: &Context) -> bool {
+        let current = models::generation();
+        if self.checked == current {
+            return false;
+        }
+        self.checked = current;
+        let in_use = self.remade.as_ref()
+            .or(self.other.as_ref().filter(|other| other.name.starts_with("4.")))
+            .unwrap_or(&self.base);
+        if in_use.generation == current {
+            return false;
+        }
+        match make_amd(host, ctx.description, false, Vec::new()) {
+            Ok(fresh) if fresh.name.starts_with("4.") => {
+                tracing::info!(model = fresh.model, "FidelityFX: FSR 4 made again with the network chosen in the menu");
+                // The FSR 4 it replaces may be in command buffers not yet run: it goes once they let it go.
+                self.retired.extend(self.remade.take());
+                if self.other.as_ref().is_some_and(|other| other.name.starts_with("4.")) {
+                    self.retired.extend(self.other.take());
+                }
+                self.remade = Some(fresh);
+                true
+            }
+            Ok(fresh) => {
+                tracing::warn!(version = fresh.name, "FidelityFX: the chosen network does not run on this device; FSR 4 keeps its network");
+                false
+            }
+            Err(code) => {
+                tracing::error!(code, "FidelityFX: FSR 4 could not be made with the chosen network");
+                false
+            }
+        }
+    }
+
+    fn select(&mut self, host: &Host, ctx: &Context, backend: Upscaler, render: [u32; 2], models: Models) {
         if let Some(old) = self.intel.take() {
             self.retiring.push(old);
         }
@@ -724,11 +819,13 @@ impl Session {
         }
         if backend != Upscaler::Dlss {
             self.dlss = None;
-        } else if self.dlss.is_none()
-            && let Some(files) = SELECTION.get().map(|s| &s.dlss).or(crate::settings::settings().dlss.as_ref())
+        } else if let Some(files) = SELECTION.get().map(|s| &s.dlss).or(crate::settings::settings().dlss.as_ref())
         {
-            match dlss::Upscaler::new(files, description.flags, render, description.max_output) {
+            self.models = models;
+            let files = dlss::Files::new(files.folder(), models.0, models.1);
+            match dlss::Upscaler::new(&files, description.flags, render, description.max_output) {
                 Ok(engine) => self.dlss = Some(engine),
+                Err(why) if self.dlss.is_some() => tracing::warn!(%why, "DLSS model unavailable, keeping the previous model"),
                 Err(why) => tracing::error!(%why, "DLSS unavailable, using FidelityFX"),
             }
         }
@@ -763,15 +860,16 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
     let Some(session) = live.as_mut() else { return PARAMETER };
     let mut title = unsafe { desc.cast::<DispatchUpscale>().read() };
-    let (requested, quality) = selected();
+    let (requested, quality, models) = selected();
     let backend = if quality == ctx.quality { requested } else { session.last.unwrap_or(requested) };
-    let changed = session.last != Some(backend);
+    let changed = session.last != Some(backend) || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models);
     session.retiring.retain(|ctx| Arc::strong_count(&ctx.lifetime) != 1);
+    session.retired.retain(|amd| Arc::strong_count(&amd.lifetime) != 1);
     if changed {
         if session.last.is_some() {
             title.settings[4] |= 1;
         }
-        session.select(host, &ctx, backend, title.render_size);
+        session.select(host, &ctx, backend, title.render_size, models);
     }
     if let Some(intel) = &mut session.intel {
         match intel.record(&title) {
@@ -783,15 +881,20 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             }
         }
     }
-    let amd = session.other.as_ref().filter(|other| match backend {
+    let remade = backend == Upscaler::Fsr4 && session.remake(host, &ctx);
+    if remade {
+        title.settings[4] |= 1;
+    }
+    let amd = session.remade.as_ref().filter(|_| backend == Upscaler::Fsr4).or(session.other.as_ref().filter(|other| match backend {
         Upscaler::Fsr3 => other.name.starts_with("3."),
         Upscaler::Fsr4 => other.name.starts_with("4."),
         _ => false,
-    }).unwrap_or(&session.base);
-    if changed || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
+    })).unwrap_or(&session.base);
+    if changed || remade || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
         session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality));
     }
     let mut amd_handle = amd.handle as *mut c_void;
+    let amd_lifetime = Arc::clone(&amd.lifetime);
     let fsr = session.fsr;
     pengvin_gpu::d3d12x::discard_zero::upscaling(title.render_size, title.upscale_size);
     let r = |i: usize| title.resources[i].resource.cast_const();
@@ -838,22 +941,28 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         jitter: title.jitter,
         motion_scale: title.motion_scale,
         reset,
+        pre_exposure: f(3),
+        frame_ms: f(2),
+        camera: dlss.as_ref().filter(|upscaler| upscaler.needs_camera()).and_then(|_| pengvin_loader::script_hook::camera()),
+        near: f(5),
+        far: f(6),
+        fov: f(7),
     };
     let done = pengvin_gpu::external::upscale(
         title.list.cast_const(),
         [r(0), r(1), r(2), r(6)],
         [r(3), r(4), r(5)],
+        if dlss.is_some() { pengvin_gpu::upscaler::Provider::Dlss } else { fsr },
         |u| {
             if let Some(upscaler) = dlss.as_mut() {
                 match upscaler.record(u, &frame) {
-                    Ok(()) => {
-                        pengvin_gpu::upscaler::dispatched(pengvin_gpu::upscaler::Provider::Dlss);
-                        once!(info, render = ?title.render_size, output = ?title.upscale_size, "DLSS: preset M ran the upscaling");
+                    Ok(active) => {
+                        pengvin_gpu::upscaler::dlss(active);
                         code = OK;
                         return true;
                     }
                     Err(why) => {
-                        tracing::error!(why, n, "DLSS: preset M could not record an upscaling; AMD's upscaler runs this context from here on");
+                        tracing::error!(why, n, "DLSS: could not record an upscaling; AMD's upscaler runs this context from here on");
                         *dlss = None;
                     }
                 }
@@ -878,12 +987,16 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 ],
                 ..title
             };
+            if backend == Upscaler::Dlss && pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Dlss {
+                dispatch.settings[4] |= 1;
+            }
             dispatch.settings[3] = pre_exposure.to_bits();
             if let Some(strength) = crate::settings::settings().fsr_sharpness {
                 dispatch.settings[0] = sharpened(dispatch.settings[0], strength.get() > 0.0);
                 dispatch.settings[1] = strength.get().to_bits();
             }
             dispatch.header.next = null_mut();
+            pengvin_gpu::external::hold_upscaler(u.cmd, &amd_lifetime);
             // SAFETY: the library's dispatch on PengVIn's images and command buffer; the context is live and held.
             code = unsafe { (host.dispatch)(&mut amd_handle, &raw mut dispatch.header) };
             once!(info, code, images = ?dispatch.resources.iter().map(|r| (r.resource, r.description)).collect::<Vec<_>>(),

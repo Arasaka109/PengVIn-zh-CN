@@ -49,6 +49,10 @@ pub(crate) trait Card: Sized + Send + Sync + 'static {
     fn unregister(&self, handle: u64, view: Self::View);
     fn begin(&self, _handle: u64) {}
     fn end(&self, _handle: u64, _gone: &mut Gone<Self>) {}
+    fn drain_once(&self) {}
+    fn begin_drained(&self, handle: u64) {
+        self.begin(handle);
+    }
     fn pinned_handles(&self) -> Vec<u64> {
         Vec::new()
     }
@@ -236,13 +240,21 @@ impl<C: Card> HandleViews<C> {
     }
 
     pub(crate) fn release(&self, handle: u64) {
+        self.release_one(handle, false);
+    }
+
+    fn release_one(&self, handle: u64, drained: bool) {
         let mut gone = self.gone(0);
         if let Some(entry) = self.locked(handle).remove(&handle) {
             if entry.shown.is_none() && !entry.views.is_empty() {
                 self.count(RELEASED_UNSHOWN, 1);
             }
             gone.since = entry.since;
-            self.card.begin(handle);
+            if drained {
+                self.card.begin_drained(handle);
+            } else {
+                self.card.begin(handle);
+            }
             for (_, view) in entry.views {
                 self.card.unregister(handle, view);
                 gone.views.push(view);
@@ -254,6 +266,16 @@ impl<C: Card> HandleViews<C> {
             self.card.released(handle);
         }
         self.let_go(gone);
+    }
+
+    pub(crate) fn release_batch(&self, handles: &[u64]) {
+        let drained = handles.len() > 1;
+        if drained {
+            self.card.drain_once();
+        }
+        for &handle in handles {
+            self.release_one(handle, drained);
+        }
     }
 
     pub(crate) fn retry_pins(&self) {
@@ -413,6 +435,18 @@ impl<C: Card> HandleViews<C> {
         order: u64,
         pending: bool,
     ) {
+        self.show_one(handle, first, texture, order, pending, false);
+    }
+
+    fn show_one(
+        &self,
+        handle: u64,
+        first: u32,
+        texture: &Arc<C::Texture>,
+        order: u64,
+        pending: bool,
+        drained: bool,
+    ) {
         let mut gone = self.gone(0);
         {
             let mut handles = self.locked(handle);
@@ -436,7 +470,11 @@ impl<C: Card> HandleViews<C> {
             gone.since = std::mem::replace(&mut entry.since, (self.clock)());
             let mut repointed = 0;
             let old_texture = entry.shown.as_ref().map(|(_, t)| t);
-            self.card.begin(handle);
+            if drained {
+                self.card.begin_drained(handle);
+            } else {
+                self.card.begin(handle);
+            }
             entry.views.retain_mut(|(key, view)| {
                 let old = *view;
                 gone.views.push(old);
@@ -464,6 +502,19 @@ impl<C: Card> HandleViews<C> {
             entry.waiting = None;
         }
         self.let_go(gone);
+    }
+
+    pub(crate) fn show_batch<'a>(
+        &self,
+        shows: impl IntoIterator<Item = (u64, u32, &'a Arc<C::Texture>, u64)>,
+        pending: bool,
+    ) where
+        C::Texture: 'a,
+    {
+        self.card.drain_once();
+        for (handle, first, texture, order) in shows {
+            self.show_one(handle, first, texture, order, pending, true);
+        }
     }
 }
 

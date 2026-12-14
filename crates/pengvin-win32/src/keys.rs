@@ -213,3 +213,10 @@ pub fn held_evdev(evdev_codes: impl IntoIterator<Item = u32>) -> Vec<u8> {
     down.dedup();
     down
 }
+
+/// Whether `vk` is in the held set `held` would return, without building it.
+pub fn held_contains(keymap: &[u8; 32], vk: u8) -> bool {
+    (0..=255u8).any(|code| {
+        keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0 && virtual_key(code) == Some(vk)
+    })
+}

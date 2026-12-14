@@ -21,17 +21,18 @@ impl<'a> LoweringCtx<'a> {
         self.b.add_extension("SPV_KHR_ray_tracing_position_fetch");
     }
 
-    fn rq_var(&mut self, qidx: usize) -> u32 {
-        if self.rq_vars.len() <= qidx {
-            self.rq_vars.resize(qidx + 1, None);
+    fn rq_var(&mut self, query: usize) -> u32 {
+        let stack = self.rq.query_slot(query);
+        if self.rq_vars.len() <= stack {
+            self.rq_vars.resize(stack + 1, None);
         }
-        if let Some(id) = self.rq_vars[qidx] {
+        if let Some(id) = self.rq_vars[stack] {
             return id;
         }
         self.rq_enable_ray_query();
         let rq_ty = self.b.ty_ray_query();
         let var = self.b.local_var(rq_ty);
-        self.rq_vars[qidx] = Some(var);
+        self.rq_vars[stack] = Some(var);
         var
     }
 
@@ -61,6 +62,41 @@ impl<'a> LoweringCtx<'a> {
         let var = self.b.local_var_init(u32_ty, zero);
         self.rq_merge_sel_vars[midx] = Some(var);
         var
+    }
+
+    /// Where walk `qidx` leaves the committed `kind` for the merged loads that may pick it.
+    fn rq_merged_attr_vars(&mut self, qidx: usize, kind: AttrKind) -> [u32; 4] {
+        if let Some(&vars) = self.rq_merged_attr_vars.get(&(qidx, kind)) {
+            return vars;
+        }
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        let vars = [(); 4].map(|()| self.b.local_var_init(u32_ty, c0));
+        self.rq_merged_attr_vars.insert((qidx, kind), vars);
+        vars
+    }
+
+    /// Copies what the merged loads over this walk read, so that they never read the
+    /// query itself and the walk's RayQuery variable is free for later walks.
+    fn rq_copy_merged_attrs(&mut self, qidx: usize) {
+        let mut kinds: Vec<AttrKind> = Vec::new();
+        for al in self.rq.attr_loads.values() {
+            if let AttrSource::Merged(m) = al.source
+                && !matches!(al.kind, AttrKind::ConstU32(_))
+                && self.rq.merged_queries[m].queries.contains(&qidx)
+                && !kinds.contains(&al.kind)
+            {
+                kinds.push(al.kind);
+            }
+        }
+        let c0 = self.b.const_u32(0);
+        for kind in kinds {
+            let vars = self.rq_merged_attr_vars(qidx, kind);
+            for &v in &vars {
+                self.b.store(v, c0);
+            }
+            self.emit_rq_attr_from_handle(qidx, false, kind, &vars);
+        }
     }
 
     fn rq_read_reg(&mut self, reg: Reg) -> u32 {
@@ -351,6 +387,19 @@ impl<'a> LoweringCtx<'a> {
             self.b.label(after_cnt);
             self.invalidate_cache();
         }
+        // After the null count: a part switched off is not a title fault.
+        let has_valid_tlas = match self.opts.rq_part_off {
+            Some((word_va, bit)) => {
+                let at = self.b.const_u64(word_va);
+                let word = self.title_word(at);
+                let off = self.b.load_aligned(u32_ty, word, 4);
+                let mask = self.b.const_u32(bit);
+                let masked = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[off, mask]);
+                let on = self.b.emit_res(OP_I_EQUAL, bool_ty, &[masked, c0]);
+                self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[has_valid_tlas, on])
+            }
+            None => has_valid_tlas,
+        };
         let can_trace = self
             .b
             .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, has_valid_tlas]);
@@ -980,6 +1029,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.branch(after_lo);
         self.b.label(after_lo);
         self.invalidate_cache();
+        self.rq_copy_merged_attrs(qidx);
         let _ = c1;
         Ok(())
     }
@@ -1406,7 +1456,11 @@ impl<'a> LoweringCtx<'a> {
                 for (i, &qidx) in queries.iter().enumerate() {
                     self.b.label(case_lbls[i]);
                     self.invalidate_cache();
-                    self.emit_rq_attr_from_handle(qidx, al.candidate, al.kind, &out_vars);
+                    let copies = self.rq_merged_attr_vars(qidx, al.kind);
+                    for (&dst, &src) in out_vars.iter().zip(&copies) {
+                        let v = self.b.load(u32_ty, src);
+                        self.b.store(dst, v);
+                    }
                     self.b.branch(sw_merge);
                 }
                 self.b.label(def_lbl);

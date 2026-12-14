@@ -2,6 +2,7 @@
 //! The hook replaces `script_call`'s first 14 bytes with `jmp [rip+0]; dq stub`; the stub ticks only on a new frame, and an outermost call, so no frame of ours is on the stack while title code runs.
 //! A native that faults ends the run: only natives whose handlers were read are called.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -60,6 +61,8 @@ pub(crate) enum Native {
     GetWeather,
     GetHeading,
     GetWaterHeight,
+    IsWaypointActive,
+    GetWaypointCoords,
     RequestScriptSave,
     GetWantedLevel,
     ClearWantedLevel,
@@ -76,13 +79,28 @@ pub(crate) enum Native {
     SetVehiclePetrolTankHealth,
     GetLeftHeadlightDamaged,
     GetRightHeadlightDamaged,
+    SetEntityVelocity,
+    SetEntityHasGravity,
     SetCamActive,
     DoesCamExist,
     SetCamCoord,
     SetCamRot,
     SetCamFov,
+    IsScreenFadedIn,
+    GetIsLoadingScreenActive,
+    IsLoadSceneActive,
     GetFinalRenderedCamCoord,
     GetFinalRenderedCamRot,
+    SetTimeScale,
+    SetWindSpeed,
+    SetEntityVisible,
+    IsEntityVisible,
+    SetPedDensityThisFrame,
+    SetScenarioPedDensityThisFrame,
+    SetVehicleDensityThisFrame,
+    SetRandomVehicleDensityThisFrame,
+    SetParkedVehicleDensityThisFrame,
+    ClearArea,
     ProbeRay,
     ProbeSweep,
     ProbeResult,
@@ -238,7 +256,9 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
         0x3E9_20D0,
     ),
 ];
-const MENU_NATIVES: [(Native, &str, u64, usize); 19] = [
+const MENU_NATIVES: [(Native, &str, u64, usize); 23] = [
+    (Native::IsWaypointActive, "IS_WAYPOINT_ACTIVE", 0x3954_A11B_DFD4_E440, 0x44C_0DE0),
+    (Native::GetWaypointCoords, "_GET_WAYPOINT_COORDS", 0x3C08_78C4_D64C_F2F8, 0x44B_E440),
     (Native::GetWeather, "GET_NEXT_WEATHER_TYPE_HASH_NAME", 0x09D5_557C_AEFD_E2C9, 0x3E8_6810),
     (Native::GetHeading, "GET_ENTITY_HEADING", 0x91D0_AAF8_3DCF_226A, 0x3C0_9ED0),
     (Native::GetWaterHeight, "GET_WATER_HEIGHT_NO_WAVES", 0x5D9D_3FC0_230C_96F5, 0x4A8_7930),
@@ -333,13 +353,19 @@ const MENU_NATIVES: [(Native, &str, u64, usize); 19] = [
         0xBC956B2BF73179A5,
         0x4A83900,
     ),
+    // Noclip's vehicle flight: ids and handlers as ScriptHook VI's NativeDB has them for 1.0.2.1.
+    (Native::SetEntityVelocity, "SET_ENTITY_VELOCITY", 0x9169_2E90_E366_4484, 0x3C1_4F10),
+    (Native::SetEntityHasGravity, "SET_ENTITY_HAS_GRAVITY", 0x5EF7_C058_F312_48D7, 0x3C1_3B20),
 ];
-const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
+const FLIGHT_NATIVES: [(Native, &str, u64, usize); 8] = [
     (Native::SetCamActive, "SET_CAM_ACTIVE", 0x9EC7_FF37_78D6_A435, 0x3CD_64A0),
     (Native::DoesCamExist, "DOES_CAM_EXIST", 0x89B0_28FB_EAC5_2BA8, 0x3CD_0250),
     (Native::SetCamCoord, "SET_CAM_COORD", 0x611B_6219_0611_82BE, 0x3CD_6540),
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
+    (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
+    (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
+    (Native::IsLoadSceneActive, "IS_LOAD_SCENE_ACTIVE", 0x3888_A0D5_30BA_20AF, 0x445_FA10),
 ];
 // The camera frame generation is given (`display.frame_generation`): ids and handlers as ScriptHook VI's NativeDB has
 // them for 1.0.2.1 ("corroborated"), each `mov rcx, id` found once in the executable, in its handler.
@@ -347,11 +373,43 @@ const CAMERA_NATIVES: [(Native, &str, u64, usize); 2] = [
     (Native::GetFinalRenderedCamCoord, "GET_FINAL_RENDERED_CAM_COORD", 0x13D4_BE90_ACAD_1FDA, 0x3CD_2F10),
     (Native::GetFinalRenderedCamRot, "GET_FINAL_RENDERED_CAM_ROT", 0x7A22_D935_9FD9_7A42, 0x3CD_3090),
 ];
+// The world hold (`route/hold.rs`): ids and handlers as ScriptHook VI's NativeDB has them for 1.0.2.1, all
+// "corroborated" but SET_PED_DENSITY_MULTIPLIER_THIS_FRAME ("inferred-medium"); CLEAR_AREA's flag is the one
+// the NativeDB saw remove vehicles in game. SET_WIND_SPEED's handler (+0x3e950c0) drops the override for a
+// negative speed.
+const WORLD_NATIVES: [(Native, &str, u64, usize); 10] = [
+    (Native::SetTimeScale, "SET_TIME_SCALE", 0xAF7A_B7A9_697D_509F, 0x3E9_1720),
+    (Native::SetWindSpeed, "SET_WIND_SPEED", 0x23FB_5660_2FF3_D27D, 0x3E9_21A0),
+    (Native::SetEntityVisible, "SET_ENTITY_VISIBLE", 0x37B2_7ED0_E86B_4B03, 0x3C1_4F80),
+    (Native::IsEntityVisible, "IS_ENTITY_VISIBLE", 0x805B_FB35_0036_9134, 0x3C0_E7D0),
+    (Native::SetPedDensityThisFrame, "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x20E1_0293_D13A_DD21, 0x4BD_8960),
+    (
+        Native::SetScenarioPedDensityThisFrame,
+        "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+        0x5E3F_C767_85AA_9EBC,
+        0x4BD_B5E0,
+    ),
+    (Native::SetVehicleDensityThisFrame, "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x03D8_4ECC_9F9C_8B14, 0x4A9_2990),
+    (
+        Native::SetRandomVehicleDensityThisFrame,
+        "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+        0x6F1E_15F3_E06E_2BBB,
+        0x4A9_0FD0,
+    ),
+    (
+        Native::SetParkedVehicleDensityThisFrame,
+        "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+        0xC729_E2B5_0120_5689,
+        0x4A9_08C0,
+    ),
+    (Native::ClearArea, "CLEAR_AREA", 0x1588_2A4E_C477_D569, 0x3E8_2F40),
+];
 const TOTAL_NATIVES: usize = NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
     + CAMERA_NATIVES.len()
+    + WORLD_NATIVES.len()
     + CANDIDATES.len();
 
 fn native_name(index: usize) -> &'static str {
@@ -361,6 +419,7 @@ fn native_name(index: usize) -> &'static str {
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
         .chain(&CAMERA_NATIVES)
+        .chain(&WORLD_NATIVES)
         .chain(&CANDIDATES)
         .nth(index)
         .map_or("?", |e| e.1)
@@ -412,9 +471,58 @@ pub(crate) fn find_handlers(
         .collect()
 }
 
+/// Every verified `(id, handler_rva)` in `.text` whose `48 B9 <id>` (`mov rcx, id`)
+/// appears once and sits inside a `.pdata` function with the native handler prologue.
+pub(crate) fn discover_all_handlers(
+    image: &[u8],
+    text: std::ops::Range<usize>,
+    functions: &[(u32, u32)],
+) -> std::collections::HashMap<u64, usize> {
+    let text_start = text.start;
+    let Some(code) = image.get(text) else {
+        return std::collections::HashMap::new();
+    };
+    let mut sites: std::collections::HashMap<u64, Option<usize>> =
+        std::collections::HashMap::new();
+    let mut i = 0;
+    while i + 10 <= code.len() {
+        match code[i..code.len() - 9].iter().position(|&b| b == 0x48) {
+            None => break,
+            Some(k) => i += k,
+        }
+        if code[i + 1] == 0xB9 {
+            let id = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
+            if id != 0 {
+                let site = text_start + i;
+                sites
+                    .entry(id)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(site));
+            }
+        }
+        i += 1;
+    }
+    let mut handlers = std::collections::HashMap::new();
+    for (id, site) in sites {
+        let Some(site) = site else { continue };
+        let at = functions.partition_point(|&(begin, _)| begin as usize <= site);
+        let Some(&(begin, end)) = at.checked_sub(1).and_then(|k| functions.get(k)) else {
+            continue;
+        };
+        if site >= end as usize {
+            continue;
+        }
+        let start = begin as usize;
+        if handler_shape(image, start, site) {
+            handlers.insert(id, start);
+        }
+    }
+    handlers
+}
+
 /// `mov r, rcx` (`48 89 C8+r`) is absent in STOP_PLAYER_TELEPORT; the `js` goes to the `mov rax, [r]` (`48 8B`) 3 bytes before `site`.
 fn handler_shape(image: &[u8], start: usize, site: usize) -> bool {
-    let Some(head) = image.get(start..start + 40) else {
+    let Some(head) = start.checked_add(40).and_then(|end| image.get(start..end)) else {
         return false;
     };
     (0..24).any(|k| {
@@ -434,11 +542,11 @@ fn handler_shape(image: &[u8], start: usize, site: usize) -> bool {
             }
             _ => return false,
         };
-        target + 3 == site && image.get(target..target + 2) == Some(&[0x48, 0x8B][..])
+        target.checked_add(3) == Some(site) && image.get(target..target + 2) == Some(&[0x48, 0x8B][..])
     })
 }
 
-fn functions(base: usize, pdata: &pengvin_pe::SectionInfo) -> Vec<(u32, u32)> {
+pub(crate) fn functions(base: usize, pdata: &pengvin_pe::SectionInfo) -> Vec<(u32, u32)> {
     let count = pdata.virtual_size as usize / 12;
     // SAFETY: `.pdata` is part of the mapped image, `count` entries of 12 bytes.
     let words =
@@ -604,6 +712,7 @@ struct Hook {
     handlers: [usize; TOTAL_NATIVES],
     downtown: bool,
     menu: bool,
+    asi: bool,
     flight: bool,
     /// The camera natives are bound: each tick gives frame generation the rendered camera.
     camera: bool,
@@ -751,11 +860,11 @@ pub(crate) fn chain() -> String {
 }
 
 #[repr(C)]
-struct Context {
-    args: *mut u64,
-    ret: *mut u64,
-    argc: i32,
-    retc: u32,
+pub(crate) struct Context {
+    pub(crate) args: *mut u64,
+    pub(crate) ret: *mut u64,
+    pub(crate) argc: i32,
+    pub(crate) retc: u32,
 }
 
 #[repr(C, align(16))]
@@ -854,6 +963,106 @@ pub fn observe_landing_gameplay(armed: fn() -> bool, pending: fn() -> bool, obse
     let _ = LANDING_GAMEPLAY.set(LandingGameplayObserver { armed, pending, observe });
 }
 
+pub const MOD_ELECT_FRAMES: u32 = 60;
+pub const MOD_LOST_FRAMES: u32 = 90;
+
+/// Single-thread election for `mods::tick`, mirroring `route::downtown`'s election rules:
+/// observe candidate script threads for [`MOD_ELECT_FRAMES`] frames to pick the most consistent
+/// thread, stick to it across frames, and fail over to a fresh election if it goes idle for
+/// [`MOD_LOST_FRAMES`] frames.
+#[derive(Debug, Default)]
+pub struct ModThreadElection {
+    chosen: Option<(u32, u32)>,
+    election: Option<(u32, Vec<(u32, u32, u32)>)>,
+}
+
+impl ModThreadElection {
+    pub const fn new() -> Self {
+        Self {
+            chosen: None,
+            election: None,
+        }
+    }
+
+    pub fn elected(&self) -> Option<u32> {
+        self.chosen.map(|(id, _)| id)
+    }
+
+    /// Observes `thread_id` running on `frame`. Returns `true` iff `thread_id` is the elected
+    /// script thread that owns mod ticking.
+    pub fn observe(&mut self, frame: u32, thread_id: u32) -> bool {
+        if let Some((chosen_id, last_seen)) = self.chosen {
+            if thread_id == chosen_id {
+                self.chosen = Some((chosen_id, frame));
+                return true;
+            }
+            if frame.wrapping_sub(last_seen) < MOD_LOST_FRAMES {
+                return false;
+            }
+            tracing::info!(
+                thread = chosen_id,
+                frame,
+                last_seen,
+                "script hook: elected mod script thread went idle; electing another"
+            );
+            self.chosen = None;
+        }
+        let (start, seen) = self.election.get_or_insert_with(|| (frame, Vec::new()));
+        match seen.iter_mut().find(|entry| entry.0 == thread_id) {
+            Some(entry) if entry.2 != frame => {
+                entry.1 += 1;
+                entry.2 = frame;
+            }
+            Some(_) => {}
+            None => seen.push((thread_id, 1, frame)),
+        }
+        if frame.wrapping_sub(*start) < MOD_ELECT_FRAMES {
+            return false;
+        }
+        let best = seen
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|entry| (entry.0, entry.1));
+        let span = frame.wrapping_sub(*start);
+        let candidates = seen.len();
+        self.election = None;
+        let Some((winner, frames)) = best else {
+            return false;
+        };
+        self.chosen = Some((winner, frame));
+        tracing::info!(
+            thread = winner,
+            frames,
+            of = span,
+            candidates,
+            "script hook: elected mod script thread"
+        );
+        winner == thread_id
+    }
+}
+
+static MOD_ELECTION: pengvin_probe::Mutex<ModThreadElection> =
+    pengvin_probe::Mutex::new(ModThreadElection::new());
+
+thread_local! {
+    static CURRENT_SCRIPT_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn current_script_thread() -> usize {
+    CURRENT_SCRIPT_THREAD.get()
+}
+
+pub(crate) fn with_current_script_thread<R>(thread: usize, run: impl FnOnce() -> R) -> R {
+    struct Guard(usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT_SCRIPT_THREAD.set(self.0);
+        }
+    }
+    let _guard = Guard(CURRENT_SCRIPT_THREAD.replace(thread));
+    run()
+}
+
 fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExit> {
     // SAFETY: reads of the title's globals (in `.data`) and of this thread's block.
     unsafe {
@@ -864,7 +1073,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let running = |t: usize| t != 0 && ((t + THREAD_CALLS) as *const u32).read() != 0;
         let eligible = if thread == 0 || ((block + TLS_VM_READY) as *const u8).read() == 0 {
             false
-        } else if hook.downtown || hook.menu {
+        } else if hook.downtown || hook.menu || hook.asi {
             // Do not enter from recursive interpreter calls.
             was == thread && ((thread + THREAD_CALLS) as *const u32).read() == 1
         } else {
@@ -905,20 +1114,37 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let natives = Natives(hook, thread);
         if hook.downtown {
             if id_was != thread_id || !crate::route::downtown::owns_tick(&natives, frame, thread_id) {
-                if crate::route::downtown::finished() {
+                if crate::route::downtown::finished() && !crate::mods::ticking() {
                     hook.stub.hold();
                 }
                 return None;
             }
-        } else if !hook.menu {
+        } else if !hook.menu && !hook.asi {
             current.write(thread);
             id.write(thread_id);
         }
         TICK_SINCE.store(process_ms() as u64 + 1, Ordering::Relaxed);
         static WORLD_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
+        static MOD_TICK_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
         let tick_world = WORLD_FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if !hook.menu {
+        let mods_ticking = crate::mods::ticking();
+        let mod_owns = if hook.downtown {
+            tick_world
+        } else if mods_ticking {
+            MOD_ELECTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(frame, thread_id)
+        } else {
+            false
+        };
+        if !hook.menu && (!mods_ticking || mod_owns) {
             hook.stub.last_frame().store(frame, Ordering::Relaxed);
+        }
+        if mods_ticking && mod_owns && MOD_TICK_FRAME.swap(frame, Ordering::Relaxed) != frame {
+            with_current_script_thread(thread, || {
+                crate::mods::tick(frame, ped != 0);
+            });
         }
         if tick_world && !hook.downtown && crate::route::tour::wants_chain() {
             let chain: Vec<String> = title_chain(hook.base, hook.size, 10)
@@ -929,12 +1155,12 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 *c = chain.join("<");
             }
         }
-        if hook.camera {
+        if hook.camera && (!mods_ticking || tick_world) {
             *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = rendered_camera(&natives);
         }
         if hook.downtown {
             crate::route::downtown::tick(&natives);
-            if crate::route::downtown::finished() {
+            if crate::route::downtown::finished() && !crate::mods::ticking() {
                 hook.stub.hold();
             }
         } else {
@@ -963,7 +1189,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                     hook.stub.last_frame().store(frame, Ordering::Relaxed);
                     return exit;
                 }
-                if hook.holdable && tick_world {
+                if hook.holdable && tick_world && !crate::mods::ticking() {
                     hold_again(hook);
                 }
             }
@@ -1019,7 +1245,9 @@ pub fn camera() -> Option<[[f32; 3]; 4]> {
 /// The rendered camera: its coordinates, and its rotation in rotation order 2 (pitch, roll, heading; radians, as
 /// SET_CAM_ROT takes them in this title), turned into its axes. `None` when a value is not finite.
 fn rendered_camera(n: &Natives<'_>) -> Option<[[f32; 3]; 4]> {
-    let v3 = |c: Cells| [f32::from_bits(c.0[0] as u32), f32::from_bits((c.0[0] >> 32) as u32), f32::from_bits(c.0[1] as u32)];
+    let v3 = |c: Cells| {
+        [f32::from_bits(c.0[0] as u32), f32::from_bits((c.0[0] >> 32) as u32), f32::from_bits(c.0[1] as u32)]
+    };
     let at = v3(n.call(Native::GetFinalRenderedCamCoord, &mut crate::route::tour::cells(&[]), 0, 2));
     let rot = v3(n.call(Native::GetFinalRenderedCamRot, &mut crate::route::tour::cells(&[2]), 1, 2));
     once_rot(rot);
@@ -1030,7 +1258,9 @@ fn rendered_camera(n: &Natives<'_>) -> Option<[[f32; 3]; 4]> {
 
 fn once_rot(rot: [f32; 3]) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| tracing::info!(?rot, "frame generation: the title's first rendered camera rotation"));
+    ONCE.call_once(|| {
+        tracing::info!(?rot, "frame generation: the title's first rendered camera rotation")
+    });
 }
 
 /// Up, right and forward of a camera turned by (pitch, roll, heading) in rotation order 2: heading about z, then
@@ -1064,17 +1294,25 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
         .then(crate::route::scene::asked)
         .flatten();
     let menu = (!downtown && flight.is_none()).then(crate::mod_menu::requested).flatten();
+    let asi = if !downtown && flight.is_none() {
+        settings.asi.as_ref()
+    } else {
+        None
+    };
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
     // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
-    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !camera;
-    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && !session && !camera {
+    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && asi.is_none()
+        && !camera;
+    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && asi.is_none()
+        && !session && !camera {
         return;
     }
     let route_natives = |flight: bool| {
         downtown
             || flight
             || menu.is_some()
+            || asi.is_some()
             || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
             // A scene's weather step calls SET_WEATHER_TYPE, one of these.
             || scene.is_some()
@@ -1084,12 +1322,15 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
         install(
             base,
             info,
-            downtown,
-            route_natives(flight.is_some() || session),
-            menu.is_some(),
-            flight.is_some() || session,
+            Modes {
+                downtown,
+                route_natives: route_natives(flight.is_some() || session),
+            menu: menu.is_some(),
+                asi: asi.is_some(),
+                flight: flight.is_some() || session,
             camera,
             held,
+            },
             probe,
         )
     };
@@ -1103,7 +1344,14 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
         benchmark = false;
         // SAFETY: the caller's promise; a refused install leaves at most the StopRendering guard, which passes calls through.
         installed = unsafe {
-            install(base, info, downtown, route_natives(false), menu.is_some(), false, camera, false, None)
+            install(base, info,
+                Modes {
+                    downtown,
+                    route_natives: route_natives(false), menu: menu.is_some(),
+                    asi: asi.is_some(),
+                    flight: false, camera,
+                    held: false,
+                }, None)
         };
     }
     if benchmark && installed.is_ok() {
@@ -1126,7 +1374,9 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
                 crate::mod_menu::start(dir);
             }
         }
-        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu.is_some()) {
+        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu.is_some(),
+            asi.is_some(),
+        ) {
             InstallLoss::Flight => {
                 tracing::error!("camera flight: off: script hook not installed: {why:#}");
                 crate::route::lost(format_args!("script hook not installed: {why:#}"));
@@ -1148,6 +1398,9 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             InstallLoss::Menu => {
                 tracing::error!("mod menu: off: script hook not installed: {why:#}")
             }
+            InstallLoss::Asi => {
+                tracing::error!("asi: off: script hook not installed: {why:#}")
+            }
             InstallLoss::Camera => {
                 tracing::warn!("frame generation: no camera for AMD: script hook not installed: {why:#}")
             }
@@ -1162,13 +1415,15 @@ enum InstallLoss {
     Tour,
     Session,
     Menu,
+    Asi,
     Camera,
 }
 
 /// Which failure a refused install reports, and for a flight or tour marks the run lost. A tour
 /// comes before the mod menu and the benchmark session, both of which can be on at the same time:
 /// a tour that lost its hook is lost whatever else was asked for.
-fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: bool) -> InstallLoss {
+fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: bool,
+    asi: bool) -> InstallLoss {
     if flight {
         InstallLoss::Flight
     } else if downtown {
@@ -1179,22 +1434,39 @@ fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: b
         InstallLoss::Session
     } else if menu {
         InstallLoss::Menu
+    } else if asi {
+        InstallLoss::Asi
     } else {
         InstallLoss::Camera
     }
 }
 
-unsafe fn install(
-    base: usize,
-    info: &pengvin_pe::ImageInfo,
+/// Which route features the one script-hook install arms.
+struct Modes {
     downtown: bool,
     route_natives: bool,
     menu: bool,
+    asi: bool,
     flight: bool,
     camera: bool,
     held: bool,
+}
+
+unsafe fn install(
+    base: usize,
+    info: &pengvin_pe::ImageInfo,
+    modes: Modes,
     probe: Option<Probe>,
 ) -> Result<()> {
+    let Modes {
+        downtown,
+        route_natives,
+        menu,
+        asi,
+        flight,
+        camera,
+        held,
+    } = modes;
     if info.timestamp != TIMESTAMP {
         bail!(
             "the title's PE timestamp is {}, the hook knows {TIMESTAMP} (1.0.2.1) only",
@@ -1211,7 +1483,7 @@ unsafe fn install(
         bail!("the mapped header's timestamp is {mapped}, not {TIMESTAMP}");
     }
     let size = info.size_of_image as usize;
-    let (site, expected): (usize, &[u8]) = if downtown || menu {
+    let (site, expected): (usize, &[u8]) = if downtown || menu || asi {
         (SCRIPT_INTERPRET, &SCRIPT_INTERPRET_HEAD)
     } else {
         (SCRIPT_CALL, &SCRIPT_CALL_HEAD)
@@ -1244,7 +1516,9 @@ unsafe fn install(
         )
         .chain(MENU_NATIVES.iter().take(if menu { MENU_NATIVES.len() } else { 0 }))
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
-        .chain(CAMERA_NATIVES.iter().take(if camera { CAMERA_NATIVES.len() } else { 0 }));
+        .chain(CAMERA_NATIVES.iter().take(if camera { CAMERA_NATIVES.len() } else { 0 }))
+        // The scene and the mod menu hold the world (`route/hold.rs`).
+        .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let flight_restore = MENU_NATIVES.iter().filter(|native| {
         flight && !menu && matches!(native.0, Native::GetHeading | Native::GetWeather)
     });
@@ -1347,6 +1621,7 @@ unsafe fn install(
         handlers,
         downtown,
         menu,
+        asi,
         flight,
         camera,
         holdable: held,
@@ -1357,6 +1632,209 @@ unsafe fn install(
     tracing::info!(held, "script hook: installed at title+{site:#x} (stub at {at:#x})");
     watch(base);
     Ok(())
+}
+
+/// Reuse the benchmark/menu hook if present, including one parked between runs.
+///
+/// # Safety
+/// The title image is mapped and no title thread has started.
+pub(crate) unsafe fn ensure_mod_tick(base: usize, info: &pengvin_pe::ImageInfo) -> Result<()> {
+    if HOOK.get().is_none() {
+        // SAFETY: caller's contract.
+        unsafe {
+            install(
+                base,
+                info,
+                Modes {
+                    downtown: false,
+                    route_natives: false,
+                    menu: false,
+                    asi: true,
+                    flight: false,
+                    camera: false,
+                    held: false,
+                },
+                None,
+            )?;
+        }
+    }
+    release_held();
+    Ok(())
+}
+
+pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)> {
+    NATIVES
+        .iter()
+        .chain(&DOWNTOWN_NATIVES)
+        .chain(&MENU_NATIVES)
+        .chain(&FLIGHT_NATIVES)
+        .chain(&CAMERA_NATIVES)
+        .map(|&(_, name, hash, rva)| (name, hash, rva))
+}
+
+/// Faults allowed on the same native hash before it is automatically quarantined.
+pub const NATIVE_FAULT_CUTOFF: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFault {
+    /// The native handler raised a synchronous fault signal (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`).
+    Signal(u32),
+    /// The native hash reached [`NATIVE_FAULT_CUTOFF`] faults and is quarantined for the session.
+    Quarantined,
+}
+
+/// Tracks per-native fault counts and quarantines hashes that repeatedly fault.
+#[derive(Default)]
+pub struct NativeFaultTracker {
+    counts: std::sync::Mutex<std::collections::HashMap<u64, u32>>,
+}
+
+impl NativeFaultTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fault_count(&self, hash: u64) -> u32 {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hash)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn is_quarantined(&self, hash: u64) -> bool {
+        hash != 0 && self.fault_count(hash) >= NATIVE_FAULT_CUTOFF
+    }
+
+    /// Records a fault on `hash`, returning `(new_count, newly_quarantined)`.
+    pub fn record_fault(&self, hash: u64) -> (u32, bool) {
+        if hash == 0 {
+            return (0, false);
+        }
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(hash).or_insert(0);
+        *entry = entry.saturating_add(1);
+        let count = *entry;
+        (count, count == NATIVE_FAULT_CUTOFF)
+    }
+}
+
+static NATIVE_FAULTS: OnceLock<NativeFaultTracker> = OnceLock::new();
+
+fn native_faults() -> &'static NativeFaultTracker {
+    NATIVE_FAULTS.get_or_init(NativeFaultTracker::new)
+}
+
+pub fn is_native_quarantined(hash: u64) -> bool {
+    native_faults().is_quarantined(hash)
+}
+
+unsafe fn invoke_native_16_guarded(
+    address: usize,
+    arguments: &[u64],
+) -> std::result::Result<[u64; 16], u32> {
+    #[repr(align(32))]
+    struct Scratch<const N: usize>([u64; N]);
+    let mut args = Scratch([0; 32]);
+    args.0[..arguments.len()].copy_from_slice(arguments);
+    // Some handlers write full vector or structure results past the four ABI cells.
+    let mut ret = Scratch([0; 16]);
+    let mut context = Context {
+        args: args.0.as_mut_ptr(),
+        ret: ret.0.as_mut_ptr(),
+        argc: arguments.len() as i32,
+        retc: 4,
+    };
+    let call_args = [&raw mut context as u64, 0, 0, 0, 0, 0, 0, 0];
+    // SAFETY: caller guarantees `address` is a verified Win64 native handler taking `*mut Context`
+    // in `rcx`; `call_win64_guarded` recovers from synchronous hardware faults cleanly.
+    unsafe { crate::title_read::call_win64_guarded(address, &call_args)? };
+    Ok(ret.0)
+}
+
+unsafe fn mod_call_16_guarded_with(
+    tracker: &NativeFaultTracker,
+    hash: u64,
+    address: usize,
+    arguments: &[u64],
+) -> std::result::Result<[u64; 16], NativeFault> {
+    if tracker.is_quarantined(hash) {
+        return Err(NativeFault::Quarantined);
+    }
+    // SAFETY: forwarded under caller's contract.
+    match unsafe { invoke_native_16_guarded(address, arguments) } {
+        Ok(ret) => Ok(ret),
+        Err(sig) => {
+            let (count, newly_quarantined) = tracker.record_fault(hash);
+            if newly_quarantined {
+                tracing::error!(
+                    hash = format_args!("{hash:#018x}"),
+                    sig,
+                    faults = count,
+                    "script hook: native quarantined after repeated faults"
+                );
+            } else {
+                tracing::warn!(
+                    hash = format_args!("{hash:#018x}"),
+                    sig,
+                    faults = count,
+                    "script hook: native call faulted and was recovered"
+                );
+            }
+            Err(NativeFault::Signal(sig))
+        }
+    }
+}
+
+/// Fault-guarded 16-cell native call with per-hash quarantine after [`NATIVE_FAULT_CUTOFF`] faults.
+///
+/// # Safety
+/// `address` is a verified native handler matching `arguments`, invoked with a live script context.
+pub unsafe fn mod_call_16_guarded(
+    hash: u64,
+    address: usize,
+    arguments: &[u64],
+) -> std::result::Result<[u64; 16], NativeFault> {
+    // SAFETY: forwarded under the caller's contract against the session fault tracker.
+    unsafe { mod_call_16_guarded_with(native_faults(), hash, address, arguments) }
+}
+
+/// Fault-guarded 4-cell native call with per-hash quarantine after [`NATIVE_FAULT_CUTOFF`] faults.
+///
+/// # Safety
+/// `address` is a verified native handler matching `arguments`, invoked with a live script context.
+pub unsafe fn mod_call_guarded(
+    hash: u64,
+    address: usize,
+    arguments: &[u64],
+) -> std::result::Result<[u64; 4], NativeFault> {
+    // SAFETY: forwarded under the caller's contract.
+    let ret = unsafe { mod_call_16_guarded(hash, address, arguments)? };
+    Ok(std::array::from_fn(|i| ret[i]))
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn mod_call_16(address: usize, arguments: &[u64]) -> [u64; 16] {
+    // SAFETY: forwarded under the caller's contract with fault recovery.
+    match unsafe { invoke_native_16_guarded(address, arguments) } {
+        Ok(ret) => ret,
+        Err(sig) => {
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                sig,
+                "script hook: mod_call_16 faulted and was recovered"
+            );
+            [0; 16]
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn mod_call(address: usize, arguments: &[u64]) -> [u64; 4] {
+    // SAFETY: forwarded under the caller's contract.
+    let ret = unsafe { mod_call_16(address, arguments) };
+    std::array::from_fn(|i| ret[i])
 }
 
 #[cfg(test)]
@@ -1386,20 +1864,233 @@ mod tests {
         use InstallLoss::*;
 
         let cases = [
-            ("a camera flight", false, true, true, false, false, Flight),
-            ("the bench route", true, false, true, false, false, Downtown),
-            ("a tour with the mod menu on", false, false, true, false, true, Tour),
-            ("a tour with a benchmark session", false, false, true, true, false, Tour),
-            ("a benchmark session alone", false, false, false, true, false, Session),
-            ("nothing but the mod menu", false, false, false, false, true, Menu),
+            ("a camera flight", false, true, true, false, false,
+                false,
+                Flight),
+            ("the bench route", true, false, true,
+                false, false, false, Downtown),
+            ("a tour with the mod menu on", false, false, true, false, true,
+                false,
+                Tour),
+            ("a tour with a benchmark session", false, false, true, true,
+                false, false, Tour),
+            ("a benchmark session alone", false, false, false, true, false,
+                false,
+                Session),
+            ("nothing but the mod menu", false, false, false, false, true,
+                false,
+                Menu,
+            ),
+            (
+                "the mod menu with asi mods",
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                Menu,
+            ),
+            (
+                "nothing but asi mods",
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                Asi,
+            ),
         ];
-        for (case, downtown, flight, tour, session, menu, want) in cases {
+        for (case, downtown, flight, tour, session, menu, asi, want) in cases {
             assert_eq!(
-                install_loss(downtown, flight, tour, session, menu),
+                install_loss(downtown, flight, tour, session, menu, asi),
                 want,
                 "case {case}"
             );
         }
+    }
+
+    #[test]
+    fn mod_native_calls_use_the_win64_context_and_aligned_result_scratch() {
+        extern "win64" fn handler(raw: *mut Context) {
+            // SAFETY: mod_call supplies 32 argument cells and 16 result cells.
+            unsafe {
+                let ctx = &mut *raw;
+                let result = ctx.ret;
+                result.write(ctx.argc as u64);
+                result.add(1).write(*ctx.args.add(31));
+                result.add(2).write((ctx.args as u64 | ctx.ret as u64) & 31);
+                result.add(3).write(*ctx.args);
+                result.add(15).write(0xff);
+            }
+        }
+        let args: [u64; 32] = std::array::from_fn(|i| 50 + i as u64);
+        let result = unsafe { mod_call(handler as *const () as usize, &args) };
+        assert_eq!(result, [32, 81, 0, 50]);
+    }
+
+    #[test]
+    fn mod_call_16_preserves_all_sixteen_result_cells() {
+        extern "win64" fn handler(raw: *mut Context) {
+            // SAFETY: mod_call_16 supplies 32 aligned argument cells and 16 aligned result cells.
+            unsafe {
+                let ctx = &mut *raw;
+                let align_bits = (ctx.args as u64 | ctx.ret as u64) & 31;
+                assert_eq!(align_bits, 0);
+                for i in 0..16 {
+                    let arg = *ctx.args.add(i * 2);
+                    ctx.ret
+                        .add(i)
+                        .write(((ctx.argc as u64) << 32) | ((i as u64) << 16) | arg);
+                }
+            }
+        }
+        let args: [u64; 32] = std::array::from_fn(|i| 100 + i as u64);
+        let result = unsafe { mod_call_16(handler as *const () as usize, &args) };
+        let want: [u64; 16] =
+            std::array::from_fn(|i| (32u64 << 32) | ((i as u64) << 16) | (100 + (i * 2) as u64));
+        assert_eq!(result, want);
+    }
+
+    #[test]
+    fn mod_call_sets_retc_to_four_and_quarantines_after_three_faults() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+
+        extern "win64" fn check_retc(raw: *mut Context) {
+            // SAFETY: `mod_call_16_guarded_with` provides a valid `Context`.
+            unsafe {
+                let ctx = &mut *raw;
+                ctx.ret.write(u64::from(ctx.retc));
+                ctx.ret.add(1).write(ctx.argc as u64);
+            }
+        }
+
+        extern "win64" fn faulting_native(_raw: *mut Context) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: intentional null dereference inside guarded native test.
+            unsafe {
+                let _ = std::ptr::read_volatile(std::ptr::null::<u64>());
+            }
+        }
+
+        let tracker = NativeFaultTracker::new();
+        let good_hash = 0x1111_2222_3333_4444u64;
+        let bad_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+
+        // SAFETY: `check_retc` is a valid Win64 native handler.
+        let ok = unsafe {
+            mod_call_16_guarded_with(&tracker, good_hash, check_retc as *const () as usize, &[7, 8])
+        };
+        assert_eq!(ok.unwrap()[..2], [4, 2]);
+        assert!(!tracker.is_quarantined(good_hash));
+
+        CALLS.store(0, Ordering::Relaxed);
+        for attempt in 1..=NATIVE_FAULT_CUTOFF {
+            // SAFETY: `faulting_native` fault is caught by `call_win64_guarded`.
+            let res = unsafe {
+                mod_call_16_guarded_with(
+                    &tracker,
+                    bad_hash,
+                    faulting_native as *const () as usize,
+                    &[],
+                )
+            };
+            assert_eq!(
+                res,
+                Err(NativeFault::Signal(libc::SIGSEGV as u32)),
+                "attempt {attempt}"
+            );
+            assert_eq!(tracker.fault_count(bad_hash), attempt);
+        }
+        assert!(tracker.is_quarantined(bad_hash));
+        assert_eq!(CALLS.load(Ordering::Relaxed), NATIVE_FAULT_CUTOFF);
+
+        // SAFETY: handler must not even be entered once quarantined.
+        let blocked = unsafe {
+            mod_call_16_guarded_with(
+                &tracker,
+                bad_hash,
+                faulting_native as *const () as usize,
+                &[],
+            )
+        };
+        assert_eq!(blocked, Err(NativeFault::Quarantined));
+        assert_eq!(CALLS.load(Ordering::Relaxed), NATIVE_FAULT_CUTOFF);
+
+        // SAFETY: valid and intentionally faulting handlers tested under recovery.
+        unsafe {
+            assert_eq!(
+                mod_call_16_guarded_with(&tracker, good_hash, check_retc as *const () as usize, &[])
+                    .unwrap()[0],
+                4
+            );
+            assert_eq!(mod_call(faulting_native as *const () as usize, &[]), [0; 4]);
+        }
+    }
+
+    #[test]
+    fn mod_thread_election_confirms_after_60_frames_sticks_and_fails_over_after_90() {
+        let mut election = ModThreadElection::new();
+        for f in 100..100 + MOD_ELECT_FRAMES {
+            assert!(!election.observe(f, 10), "frame {f} still confirming");
+            assert!(!election.observe(f, 10), "duplicate hit on frame {f}");
+            if f % 3 == 0 {
+                assert!(!election.observe(f, 20));
+                assert!(!election.observe(f, 20));
+            }
+            assert_eq!(election.elected(), None);
+        }
+        let confirm_frame = 100 + MOD_ELECT_FRAMES;
+        assert!(election.observe(confirm_frame, 10));
+        assert_eq!(election.elected(), Some(10));
+
+        let sticky_cases = [
+            ("rival immediately after election", confirm_frame + 1, 20, false, Some(10)),
+            ("elected thread refreshes last_seen", confirm_frame + 5, 10, true, Some(10)),
+            ("rival at 89 idle frames still blocked", confirm_frame + 5 + MOD_LOST_FRAMES - 1, 20, false, Some(10)),
+            ("rival at 90 idle frames triggers failover", confirm_frame + 5 + MOD_LOST_FRAMES, 20, false, None),
+        ];
+        for (name, frame, tid, want_owns, want_elected) in sticky_cases {
+            assert_eq!(election.observe(frame, tid), want_owns, "case {name}");
+            assert_eq!(election.elected(), want_elected, "elected after {name}");
+        }
+
+        let failover_frame = confirm_frame + 5 + MOD_LOST_FRAMES;
+        for f in (failover_frame + 1)..(failover_frame + MOD_ELECT_FRAMES) {
+            assert!(!election.observe(f, 20));
+        }
+        assert!(election.observe(failover_frame + MOD_ELECT_FRAMES, 20));
+        assert_eq!(election.elected(), Some(20));
+
+        let mut tie = ModThreadElection::new();
+        for f in 0..MOD_ELECT_FRAMES {
+            assert!(!tie.observe(f, 30));
+            if f > 0 {
+                assert!(!tie.observe(f, 50));
+            }
+        }
+        assert!(!tie.observe(MOD_ELECT_FRAMES, 50));
+        assert_eq!(tie.elected(), Some(30));
+        assert!(tie.observe(MOD_ELECT_FRAMES, 30));
+    }
+
+    #[test]
+    fn current_script_thread_tracks_active_scope_and_restores_on_unwind() {
+        assert_eq!(current_script_thread(), 0);
+        with_current_script_thread(0x7000_1111, || {
+            assert_eq!(current_script_thread(), 0x7000_1111);
+            assert_eq!(std::thread::spawn(current_script_thread).join().unwrap(), 0);
+            let nested = std::panic::catch_unwind(|| {
+                with_current_script_thread(0x7000_2222, || {
+                    assert_eq!(current_script_thread(), 0x7000_2222);
+                    panic!("unwind tick");
+                });
+            });
+            assert!(nested.is_err());
+            assert_eq!(current_script_thread(), 0x7000_1111);
+        });
+        assert_eq!(current_script_thread(), 0);
     }
 
     fn handler(id: u64, short_js: bool) -> Vec<u8> {

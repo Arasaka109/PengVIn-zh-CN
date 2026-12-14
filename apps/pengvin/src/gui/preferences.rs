@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use pengvin_gui::Theme;
 use serde::{Deserialize, Serialize};
 
+use crate::install::Channel;
 use crate::run::failure::{At, Failure};
 
 #[derive(Serialize, Deserialize)]
@@ -11,17 +12,24 @@ struct Stored {
     #[serde(default = "yes")]
     notify_updates: bool,
     #[serde(default)]
+    update_channel: Channel,
+    #[serde(default)]
     theme: String,
     #[serde(default)]
     profile: Option<String>,
+    /// The card Play last ran on, as `vendor:device` in hex.
+    #[serde(default)]
+    gpu: Option<String>,
 }
 
 impl Default for Stored {
     fn default() -> Self {
         Self {
             notify_updates: true,
+            update_channel: Channel::Stable,
             theme: String::new(),
             profile: None,
+            gpu: None,
         }
     }
 }
@@ -66,8 +74,24 @@ impl Preferences {
         self.update(|stored| stored.profile = profile)
     }
 
+    pub fn gpu(&self) -> Option<String> {
+        self.stored.gpu.clone()
+    }
+
+    pub fn set_gpu(&mut self, gpu: String) -> Result<(), Failure> {
+        self.update(|stored| stored.gpu = Some(gpu))
+    }
+
     pub fn notify_updates(&self) -> bool {
         self.stored.notify_updates
+    }
+
+    pub fn update_channel(&self) -> Channel {
+        self.stored.update_channel
+    }
+
+    pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
+        self.update(|stored| stored.update_channel = channel)
     }
 
     pub fn theme(&self) -> Theme {

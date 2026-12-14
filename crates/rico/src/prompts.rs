@@ -232,6 +232,13 @@ const NINTENDO_BASE: u32 = 500;
 static NINTENDO_DRAWN: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 pub(crate) const LIVE_BASE: u32 = 1000;
 
+/// What a trigger's prompt shows while the typing test is on: the key to press next, as any key
+/// prompt does (the word itself is on the HUD's panel).
+pub(crate) fn typing_picture() -> Option<i32> {
+    let left = crate::keyboard_events::typing_left()?;
+    Some(key_cap_number(left.get(..1)?)).filter(|&cap| cap >= 0)
+}
+
 static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
 fn live_prompts_on() -> bool {
@@ -311,11 +318,17 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
     (cap >= 0).then_some(cap)
 }
 
-/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn.
+/// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn. With the radio menu
+/// open (held open by a key, or opened by X) the scroll wheel is the stick's up / down (its tabs): the
+/// wheel's cap (the mouse with its wheel lit; the title draws the arrows). Asked only while held, a
+/// radio opened by X showed the plain mouse, as if the mouse moved the tabs.
 fn mouse_cap_for(code: u32) -> Option<i32> {
-    matches!(code, 0x3012 | 0x3013)
-        .then(|| key_cap_number("<MOUSE>"))
-        .filter(|&cap| cap >= 0)
+    let token = match code {
+        0x3013 if crate::keyboard_events::radio_wheel_open() => "<MMB>",
+        0x3012 | 0x3013 => "<MOUSE>",
+        _ => return None,
+    };
+    Some(key_cap_number(token)).filter(|&cap| cap >= 0)
 }
 
 /// picture `number` stands for, as its icon function takes them: the inverse of its tables
@@ -455,6 +468,7 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "Num .",
     "Num /",
     "?",
+    "<WHEELUD>",
 ];
 
 fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
@@ -619,6 +633,7 @@ fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
         b,
         number,
         in_wheel = crate::keyboard_events::IN_WHEEL.load(std::sync::atomic::Ordering::Relaxed),
+        vehicle_wheel = crate::keyboard_events::vehicle_wheel_up(),
         "prompts: a prompt asks its picture"
     );
 }
@@ -626,6 +641,16 @@ fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
 fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
     if !ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return icon_number_for_code(code);
+    }
+    // The right stick's up / down as a whole (the title's own picture 27, the mouse moved up / down)
+    // scrolls lists: the radio menu's tabs (asked as it opens), the phone's messages. Its cap is the
+    // scroll wheel, except in a minigame, where the mouse moved is the stick.
+    let minigame = crate::keyboard_events::IN_MINIGAME.load(std::sync::atomic::Ordering::Relaxed);
+    if code == 0x3013 && (a | b) & 1 == 0 && (crate::keyboard_events::vehicle_wheel_up() || !minigame) {
+        let cap = key_cap_number("<WHEELUD>");
+        if cap >= 0 {
+            return cap;
+        }
     }
     let vk = code >> 16;
     if vk != 0 && code & 0xffff == 0x30ff {
@@ -660,10 +685,52 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
         0x3010..=0x3013 if (a | b) & 1 == 0 => [19, 18, 28, 27][(code - 0x3010) as usize],
         0x3000..=0x3013 => match unbound_cap() {
             -1 => title_icon(code, a, b).unwrap_or(-1),
-            cap => cap,
+            cap => {
+                log_unbound("icon", cap, code, a, b);
+                cap
+            }
         },
         _ => -1,
     }
+}
+
+/// Logs a prompt that fell back to the unbound cap ("?"), once per source, picture and action,
+/// while `dev.rico.listen` (or the diagnostics feature) is on. The action and the source's
+/// active actions name the binding the prompt is missing.
+pub(crate) fn log_unbound(at: &'static str, number: i32, code: u32, a: u8, b: u8) {
+    if !crate::settings::settings().rico.listen && !cfg!(feature = "diagnostics") {
+        return;
+    }
+    let asked = action::source_action(code, a, b).or_else(|| action::asking().map(|(id, _)| id));
+    let id = asked.unwrap_or(0);
+    static SEEN: pengvin_probe::Mutex<Vec<(u32, u8, u8, i32, u32)>> =
+        pengvin_probe::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= 512 || seen.contains(&(code, a, b, number, id)) {
+            return;
+        }
+        seen.push((code, a, b, number, id));
+    }
+    let actions: Vec<String> = crate::keyboard_events::audit_source(code)
+        .iter()
+        .map(|&(id, vk, own)| match vk {
+            Some(vk) => format!("{id:08x}={vk:#x}{}", if own { "!" } else { "" }),
+            None => format!("{id:08x}=-"),
+        })
+        .collect();
+    tracing::warn!(
+        target: "prompts",
+        at,
+        code = format_args!("{code:#x}"),
+        a,
+        b,
+        number,
+        action = ?asked.map(|id| format!("{id:08x}")),
+        actions = %actions.join(" "),
+        pad_in_use = crate::keyboard_events::pad_first(),
+        "prompts: a prompt is the unbound cap (?); its source's actions name the binding it lacks"
+    );
 }
 
 pub(crate) fn lock_on_cap() -> Option<i32> {

@@ -291,7 +291,9 @@ extern "win64" fn seen(kind: usize, saved: *const Saved) {
         image: IMAGE.load(Relaxed),
     };
     let outcome = span.outcome(&regs, &read);
-    count(kind, outcome);
+    if kind >= GLASS_INITIAL {
+        count(kind, outcome);
+    }
     if let Outcome::Told(at, len) = outcome {
         #[cfg(test)]
         TOLD.with_borrow_mut(|told| told.push((at, len)));

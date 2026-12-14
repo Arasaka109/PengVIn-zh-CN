@@ -168,7 +168,6 @@ impl Runtime {
             let why = "dev.pager_vram: the card copies placed chunks from window A";
             pengvin_gpu::um::cpu_only_gone(a, size, why);
             super::ledger::set_context(self.streamed, a..a + size, b);
-            super::vram::start(vram_blocks);
         }
         super::stats::start(stats_sample);
         start_trimmer();
@@ -231,15 +230,21 @@ fn load_stock(runtime: &Runtime) -> usize {
         };
         owner.pager.host().backed()
     };
-    let [pages, blocks] = super::backing::STOCK_TARGET;
-    let base = pages * super::PAGE + blocks * super::backing::GRAIN;
     let available = crate::run::plan::available_ram_mib()
         .saturating_sub(crate::settings::get().run.keep_free.mib());
-    let spare = ((available as usize) << 20).saturating_sub(base);
-    let (footprint, room) = if super::ledger::on() {
+    extra_stock_blocks(backed, cap, (available as usize) << 20, super::ledger::on())
+}
+
+/// Blocks to make past [`super::backing::STOCK_TARGET`] at load; `available` excludes `keep_free`.
+fn extra_stock_blocks(backed: usize, cap: usize, available: usize, ledger: bool) -> usize {
+    let [pages, blocks] = super::backing::STOCK_TARGET;
+    let base = pages * super::PAGE + blocks * super::backing::GRAIN;
+    let spare = available.saturating_sub(base);
+    // 4.25 GiB: a 5 GiB ceiling left over 650 ready blocks unused at the end of the benchmark.
+    let (footprint, room) = if ledger {
         ((cap / 2).min(4 << 30), spare / 4)
     } else {
-        ((cap / 3 * 2).min(5 << 30), spare - spare / 4)
+        ((cap / 3 * 2).min(17 << 28), spare - spare / 4)
     };
     let held = backed + blocks * super::backing::GRAIN;
     footprint.saturating_sub(held).min(room) / super::backing::GRAIN
@@ -410,7 +415,7 @@ fn start_trimmer() {
                         if let Err(detached) = retired {
                             let mut owner = super::held::hold(Holder::Trim, &runtime.owner);
                             if let Some(owner) = owner.as_mut() {
-                                owner.pager.host_mut().reattach(detached);
+                                owner.pager.host_mut().reattach(*detached);
                             }
                         }
                     }
@@ -420,23 +425,6 @@ fn start_trimmer() {
     if let Err(why) = spawned {
         tracing::warn!(%why, "NV05: the backing trimmer's thread could not start");
     }
-}
-
-/// What the `stats: pager_vram` line reads of the owner, under its own lock only.
-fn vram_blocks() -> super::vram::Blocks {
-    let Some(runtime) = RUNTIME.get() else {
-        return Default::default();
-    };
-    let owner = super::held::hold(Holder::Stats, &runtime.owner);
-    owner.as_ref().map_or_else(Default::default, |o| {
-        let census = o.census();
-        super::vram::Blocks {
-            backing: o.pager.host().counts(),
-            reuse_waits: census.reuse_waits,
-            fenced: census.fenced,
-            regions: census.regions,
-        }
-    })
 }
 
 /// The reuse fence of a placed chunk given back now (`dev.pager_vram`): passed once the
@@ -681,7 +669,7 @@ fn tell_refused_release(
         returned = report.map_or(0, |r| r.returned),
         chunks = %chunks.join(" "),
         left = %if report.is_some() { left.join("; ") } else { "the map could not be read".to_owned() },
-        handouts = owner.census().handouts,
+        handouts = owner.live.len(),
         "NV05: a resource release named chunks the owner does not hold as given; those are left with the owner"
     );
 }
@@ -1261,11 +1249,11 @@ pub(crate) unsafe fn install(
 // A normal return ends the process. Keep its mappings until process teardown
 // so pending storage and GPU work can finish without losing backing.
 pub(crate) fn seal_for_exit() {
-    if let Some(runtime) = RUNTIME.get() {
-        if let Some(owner) = runtime.owner.lock().unwrap().as_mut() {
-            owner.seal();
-            tracing::info!("NV05 pager closed writer admission for process exit");
-        }
+    if let Some(runtime) = RUNTIME.get()
+        && let Some(owner) = runtime.owner.lock().unwrap().as_mut()
+    {
+        owner.seal();
+        tracing::info!("NV05 pager closed writer admission for process exit");
     }
 }
 
@@ -1415,5 +1403,28 @@ mod tests {
             image.0[at + 1..at + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         }
         assert!(plan(hash, &image, base, true).is_err());
+    }
+
+    #[test]
+    fn load_stock_respects_ram_and_counts_ready_blocks_once() {
+        const MIB: usize = 1 << 20;
+        const PLENTY: usize = 20_000 * MIB;
+        const CAP: usize = 7795 * MIB;
+        let cases = [
+            ("observed pregrowth", 2560 * MIB, CAP, PLENTY, 768),
+            ("grain + 1", 2560 * MIB + 1, CAP, PLENTY, 767),
+            ("grain - 1", 2560 * MIB - 1, CAP, PLENTY, 768),
+            ("low RAM", 2560 * MIB, CAP, 784 * MIB, 150),
+            ("low RAM rounds down", 2560 * MIB, CAP, 785 * MIB, 150),
+            ("RAM below the steady stock", 2560 * MIB, CAP, 383 * MIB, 0),
+            ("cap limit", 2560 * MIB, 6000 * MIB, PLENTY, 592),
+            ("one block under the ceiling", 4094 * MIB, CAP, PLENTY, 1),
+            ("at ceiling", 4096 * MIB, CAP, PLENTY, 0),
+            ("backing past the ceiling", 5000 * MIB, CAP, PLENTY, 0),
+        ];
+        for (name, backed, cap, available, want) in cases {
+            let got = extra_stock_blocks(backed, cap, available, false);
+            assert_eq!(got, want, "case {name}");
+        }
     }
 }

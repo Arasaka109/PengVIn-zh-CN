@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::{Root, Site, track};
+use super::{Root, Site, Start, track};
 use crate::gfx10::exec::{EXEC, Host, Machine, Program, Trap, Wave};
 use crate::gfx10::{Encoding, Instruction, decode};
 use crate::spirv::cfg::Cfg;
@@ -337,8 +337,7 @@ impl Gen {
                             | ctrl << 8
                             | (self.rng.below(2) as u32) << 18
                             | (self.rng.below(2) as u32) << 19
-                            | (self.rng.below(16) as u32) << 24
-                            | (self.rng.below(16) as u32) << 28;
+                            | if self.rng.chance(50) { 0xFF << 24 } else { (self.rng.word() & 0xFF) << 24 };
                         vec![w0 | 0xFA, ext]
                     }
                     22..=25 => {
@@ -673,7 +672,11 @@ impl Gen {
         for i in w {
             self.push(i);
         }
-        self.push(Self::asm("v_mov_b32", Some(V(13)), &[Code(128)]));
+        if self.rng.chance(40) {
+            self.push(Self::asm("v_ashrrev_i32", Some(V(13)), &[Code(159), V(12)]));
+        } else {
+            self.push(Self::asm("v_mov_b32", Some(V(13)), &[Code(128)]));
+        }
         self.push(Self::vop3("v_add_co_u32", 8, 106, [u32::from(pair), 256 + 12, 128]));
         self.push(Self::asm("v_add_co_ci_u32", Some(V(9)), &[S(pair + 1), V(13)]));
         let (op, last) = self.rng.pick(&[(12u32, 1u8), (12, 1), (13, 2), (14, 4)]);
@@ -1173,6 +1176,84 @@ impl Gen {
         }
     }
 
+    /// A turn for each value of a VGPR: a load by it, or a pointer left in the turn's lanes.
+    fn waterfall(&mut self) {
+        use crate::harness::asm::Arg::{Code, Lit, S, V};
+        use crate::harness::asm::{Mods, assemble};
+        let b = if self.wave64 { "b64" } else { "b32" };
+        let pair = self.rng.pick(&[self.pc, self.pc, 92]);
+        if self.rng.chance(70) {
+            let mask = self.rng.pick(&[0x3u32, 0x7, 0xF]);
+            self.push(Self::asm("v_and_b32", Some(V(3)), &[Lit(mask), V(3)]));
+        }
+        let head = self.items.len();
+        let saved = self.rng.pick(&[20u8, 20, 20, 12]);
+        self.push(Self::asm(&format!("s_mov_{b}"), Some(S(20)), &[S(126)]));
+        self.push(Self::asm("v_readfirstlane_b32", Some(S(6)), &[V(3)]));
+        let with = self.rng.pick(&[3u8, 3, 3, 0]);
+        let name = self.rng.pick(&["v_cmpx_eq_u32", "v_cmpx_eq_u32", "v_cmpx_ne_u32"]);
+        self.push(assemble(name, None, &[S(6), V(with)], Mods::default()).unwrap());
+        self.push(Self::asm("s_lshl_b32", Some(S(6)), &[S(6), Code(130)]));
+        self.push(Self::asm("s_add_u32", Some(S(94)), &[S(pair), S(6)]));
+        self.push(Self::asm("s_addc_u32", Some(S(95)), &[S(pair + 1), Code(128)]));
+        let vector = self.rng.chance(60);
+        if vector {
+            self.push(Self::asm("v_mov_b32", Some(V(8)), &[S(94)]));
+            self.push(Self::asm("v_mov_b32", Some(V(9)), &[S(95)]));
+        } else {
+            self.push(vec![0xF400_0780 | 94 >> 1, 0xFA00_0000]); // s_load_dword s30, s[94:95], 0
+            self.push(Self::asm("v_mov_b32", Some(V(1)), &[S(30)]));
+        }
+        if self.rng.chance(20) {
+            self.exec_op();
+        }
+        self.push(Self::asm(&format!("s_andn2_wrexec_{b}"), Some(S(22)), &[S(saved)]));
+        self.items.push(Item::Branch { op: 0xBF89_0000, to: head });
+        let after = self.rng.pick(&[S(12), S(20), Code(193)]);
+        self.push(Self::asm(&format!("s_mov_{b}"), Some(S(126)), &[after]));
+        self.lanes_read(vector);
+    }
+
+    /// Writes v1 per lane, loaded from v[8:9] first if `load`.
+    fn lanes_read(&mut self, load: bool) {
+        use crate::harness::asm::Arg::{Code, Lit, V};
+        if load {
+            self.push(vec![0xDC30_8000, 0x017D_0008]); // global_load_dword v1, v[8:9], off
+        }
+        self.push(Self::vop3("v_mbcnt_lo_u32_b32", 13, 0, [193, 128, 0]));
+        self.push(Self::vop3("v_mbcnt_hi_u32_b32", 13, 0, [193, 256 + 13, 0]));
+        self.push(Self::asm("v_lshlrev_b32", Some(V(13)), &[Code(130), V(13)]));
+        self.push(Self::asm("v_and_b32", Some(V(13)), &[Lit(0xFC), V(13)]));
+        self.push(Self::asm("ds_write_b32", None, &[V(13), V(1)]));
+    }
+
+    /// A pointer written in the launched lanes or in their whole quads, and read in one of the two.
+    fn quads(&mut self) {
+        use crate::harness::asm::Arg::{S, V};
+        let b = if self.wave64 { "b64" } else { "b32" };
+        let wqm = |g: &mut Self| g.push(Self::asm(&format!("s_wqm_{b}"), Some(S(126)), &[S(126)]));
+        let point = |g: &mut Self| {
+            g.push(Self::asm("v_mov_b32", Some(V(8)), &[S(g.pc)]));
+            g.push(Self::asm("v_mov_b32", Some(V(9)), &[S(g.pc + 1)]));
+        };
+        if self.rng.chance(50) {
+            point(self);
+        }
+        wqm(self);
+        if self.rng.chance(60) {
+            point(self);
+        }
+        if self.rng.chance(20) {
+            self.exec_op();
+        }
+        if self.rng.chance(60) {
+            let launched = S(self.rng.pick(&[14u8, 14, 14, 20]));
+            let (x, y) = if self.rng.chance(50) { (S(126), launched) } else { (launched, S(126)) };
+            self.push(Self::asm(&format!("s_and_{b}"), Some(S(126)), &[x, y]));
+        }
+        self.lanes_read(true);
+    }
+
     fn counted_table_loop(&mut self) {
         use crate::harness::asm::Arg::{Code, Lit, S, V};
         let c = 102u8;
@@ -1288,6 +1369,14 @@ impl Gen {
                     self.flat_saddr_load();
                     k += 1;
                 }
+                45 | 46 => {
+                    self.waterfall();
+                    k += 1;
+                }
+                47 => {
+                    self.quads();
+                    k += 1;
+                }
                 _ => {
                     if let Some(i) = self.random_inst() {
                         self.push(i);
@@ -1311,6 +1400,13 @@ impl Gen {
         if self.rng.chance(40) {
             self.push(Self::asm("v_mov_b32", Some(V(8)), &[S(pc)]));
             self.push(Self::asm("v_mov_b32", Some(V(9)), &[S(pc + 1)]));
+        }
+        let b = if self.wave64 { "b64" } else { "b32" };
+        for s in [12, 14] {
+            self.push(Self::asm(&format!("s_mov_{b}"), Some(S(s)), &[S(126)]));
+        }
+        if self.rng.chance(15) {
+            self.quads();
         }
         let n = 4 + self.rng.below(30) as usize;
         self.body(n, 0);
@@ -1419,7 +1515,10 @@ struct Seen {
 
 type Loads = Vec<(usize, u64, Option<u64>)>;
 
-fn run(case: &Case, program: &Program, base: u64) -> Result<(Seen, Loads, Vec<u8>), Trap> {
+type CodeOnly = std::collections::HashSet<usize>;
+
+/// One run of `case` at `base`. The loads in `code_only` read the program and 0 beside it.
+fn run(case: &Case, program: &Program, base: u64, code_only: &CodeOnly) -> Result<(Seen, Loads, Vec<u8>), Trap> {
     let mut g = Gen::new(case.seed ^ 0xA5A5, case.wave64);
     let mut wave = g.wave();
     wave.s[usize::from(EXEC)] = case.exec as u32;
@@ -1427,6 +1526,7 @@ fn run(case: &Case, program: &Program, base: u64) -> Result<(Seen, Loads, Vec<u8
     let mut host = Hashed;
     let mut m = Machine::new(program, wave, &mut host);
     m.code_base = base;
+    m.code_only.clone_from(code_only);
     m.limit = LIMIT;
     m.run()?;
     let lanes = if case.wave64 { 64 } else { 32 };
@@ -1462,6 +1562,23 @@ pub(super) struct Ran {
     kept: u64,
     varied: u64,
     indexed: u64,
+    unbounded: u64,
+    outside: u64,
+}
+
+type RunOf = (Seen, Loads, Vec<u8>);
+
+/// `case` at both bases, or why it does not run at them.
+fn at_both_bases(case: &Case, program: &Program, code_only: &CodeOnly) -> Result<(RunOf, RunOf), &'static str> {
+    match (run(case, program, BASE_A, code_only), run(case, program, BASE, code_only)) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(t), _) | (_, Err(t)) => Err(match t {
+            Trap::Limit { .. } => "step limit",
+            Trap::Fault { .. } => "fault",
+            Trap::Unsupported { .. } => "not interpreted",
+            Trap::Jump { .. } => "jump outside the code",
+        }),
+    }
 }
 
 pub(super) fn check(seed: u64) -> Outcome {
@@ -1481,17 +1598,9 @@ pub(super) fn check_case(case: &Case) -> Outcome {
         return Outcome::Skipped("a vector instruction the interpreter does not model");
     }
     let program = program.with_vgprs(case.vgprs);
-    let runs = (run(case, &program, BASE_A), run(case, &program, BASE));
-    let ((a, la, lds_a), (b, lb, lds_b)) = match runs {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(t), _) | (_, Err(t)) => {
-            return Outcome::Skipped(match t {
-                Trap::Limit { .. } => "step limit",
-                Trap::Fault { .. } => "fault",
-                Trap::Unsupported { .. } => "not interpreted",
-                Trap::Jump { .. } => "jump outside the code",
-            });
-        }
+    let ((a, la, lds_a), (b, lb, lds_b)) = match at_both_bases(case, &program, &CodeOnly::new()) {
+        Ok(runs) => runs,
+        Err(why) => return Outcome::Skipped(why),
     };
     let fixed = |x: &[(usize, u64, Option<u64>)], y: &[(usize, u64, Option<u64>)]| {
         let elsewhere: std::collections::HashSet<(usize, u64)> = y.iter().map(|&(at, addr, _)| (at, addr)).collect();
@@ -1502,9 +1611,14 @@ pub(super) fn check_case(case: &Case) -> Outcome {
     }
     let shared_from = if case.wave64 { case.vgprs } else { 256 };
     let roots = [(Root::ProgramCounter, Some(case.code.len()))];
-    let analysis = track(&cfg, &case.code, case.wave64, case.full, shared_from, &[], &roots);
+    let start = match case.full {
+        true => Start::Every,
+        false if case.exec != 0 && case.seed.is_multiple_of(2) => Start::Some,
+        false => Start::Any,
+    };
+    let analysis = track(&cfg, &case.code, case.wave64, start, shared_from, &[], &roots);
     let differs = a != b || lds_a != lds_b;
-    let report = |why: &str, analysis: &str| {
+    let report = |why: &str, analysis: &str, a: &Seen, b: &Seen| {
         format!(
             "seed {} ({why}): wave64={} full={} vgprs={} exec={:#x}\nanalysis: {analysis}\n{}\nbase {BASE_A:#x}: {a:x?}\nbase {BASE:#x}: {b:x?}",
             case.seed,
@@ -1520,18 +1634,40 @@ pub(super) fn check_case(case: &Case) -> Outcome {
         Ok(s) => s,
     };
     let accepted = || format!("accepted, sites {:?}", sites.iter().map(|(at, s)| (*at, s.lowest)).collect::<BTreeMap<_, _>>());
+    // Beside the program the console has what the title's memory has, and the translation 0. Up to
+    // the first load there the two runs load from the same places; from it on they are run again as
+    // the translation has them, with 0 beside the program, and checked like any other.
+    let unbounded: CodeOnly = sites.iter().filter(|(_, s)| s.unbounded).map(|(&at, _)| at).collect();
+    let beside = |loads: &Loads| loads.iter().position(|(at, _, c)| c.is_none() && unbounded.contains(at));
+    let outside = beside(&la).into_iter().chain(beside(&lb)).min();
+    if let Some(n) = outside {
+        let place = |loads: &Loads, base: u64| loads.get(n).map(|&(at, addr, _)| (at, addr.wrapping_sub(base)));
+        if place(&la, BASE_A) != place(&lb, BASE) {
+            return Outcome::Violation(report("an unbounded load's place in the program differs between the code bases", &accepted(), &a, &b));
+        }
+    }
+    let ((a, la, lds_a), (b, lb, lds_b)) = match outside {
+        None => ((a, la, lds_a), (b, lb, lds_b)),
+        Some(_) => match at_both_bases(case, &program, &unbounded) {
+            Ok(runs) => runs,
+            Err(why) => return Outcome::Skipped(why),
+        },
+    };
+    let differs = a != b || lds_a != lds_b;
     if differs {
         let why = match lds_a.iter().zip(&lds_b).position(|(a, b)| a != b) {
             Some(i) => format!("LDS at {i:#x}: {:#x} vs {:#x}", lds_a[i], lds_b[i]),
             None => "what is seen differs between the code bases".into(),
         };
-        return Outcome::Violation(report(&why, &accepted()));
+        return Outcome::Violation(report(&why, &accepted(), &a, &b));
     }
     for (base, loads) in [(BASE_A, &la), (BASE, &lb)] {
-        if let Some(&(at, addr, _)) = loads.iter().find(|&&(at, _, c)| c.is_none() && sites.contains_key(&at)) {
+        if let Some(&(at, addr, _)) = loads.iter().find(|&&(at, _, c)| c.is_none() && sites.contains_key(&at) && !unbounded.contains(&at)) {
             return Outcome::Violation(report(
                 &format!("accepted, and the load at {at:#x} kept as a load of the code reads {addr:#x} (base {base:#x}), outside the code"),
                 &accepted(),
+                &a,
+                &b,
             ));
         }
     }
@@ -1542,12 +1678,16 @@ pub(super) fn check_case(case: &Case) -> Outcome {
                     return Outcome::Violation(report(
                         &format!("accepted, and the load at {at:#x} reads the code at {offset:#x} (base {base:#x}), at no site the analysis keeps"),
                         &accepted(),
+                        &a,
+                        &b,
                     ));
                 }
                 Some(s) if (offset as usize) < s.lowest & !3 => {
                     return Outcome::Violation(report(
                         &format!("accepted, and the load at {at:#x} reads the code at {offset:#x} (base {base:#x}), below the floor {:#x}", s.lowest & !3),
                         &accepted(),
+                        &a,
+                        &b,
                     ));
                 }
                 _ => {}
@@ -1563,6 +1703,8 @@ pub(super) fn check_case(case: &Case) -> Outcome {
         kept: ran.len() as u64,
         varied: read.values().filter(|o| o.len() > 1).count() as u64,
         indexed: ran.iter().filter(|at| case.indexed.contains(at)).count() as u64,
+        unbounded: ran.iter().filter(|at| sites[at].unbounded).count() as u64,
+        outside: u64::from(outside.is_some()),
     };
     Outcome::Passed { refused: false, differs, ran }
 }
@@ -1591,6 +1733,8 @@ pub(super) struct Tally {
     pub kept_programs: u64,
     pub varied: u64,
     pub indexed: u64,
+    pub unbounded: u64,
+    pub outside: u64,
     pub undecodable: u64,
     pub skipped: BTreeMap<&'static str, u64>,
     pub violations: Vec<String>,
@@ -1610,6 +1754,8 @@ impl Tally {
                 self.kept_programs += u64::from(ran.kept > 0);
                 self.varied += ran.varied;
                 self.indexed += ran.indexed;
+                self.unbounded += ran.unbounded;
+                self.outside += ran.outside;
             }
             Outcome::Violation(v) => {
                 self.executed += 1;
@@ -1627,6 +1773,8 @@ impl Tally {
         self.kept_programs += o.kept_programs;
         self.varied += o.varied;
         self.indexed += o.indexed;
+        self.unbounded += o.unbounded;
+        self.outside += o.outside;
         self.undecodable += o.undecodable;
         for (k, v) in o.skipped {
             *self.skipped.entry(k).or_default() += v;
@@ -1636,7 +1784,7 @@ impl Tally {
 
     fn summary(&self, secs: f64) -> String {
         format!(
-            "{} seeds in {secs:.1} s ({:.0} programs/s): {} executed at both bases ({:.1}%), {} refused, {} differing between the bases; {} kept sites ran a load, in {} programs, {} of them at more than one offset, {} through a generated bounded index; {} undecodable; skipped {:?}; {} violations",
+            "{} seeds in {secs:.1} s ({:.0} programs/s): {} executed at both bases ({:.1}%), {} refused, {} differing between the bases; {} kept sites ran a load, in {} programs, {} of them at more than one offset, {} through a generated bounded index, {} with nothing to bound them, {} programs loading beside the code through one; {} undecodable; skipped {:?}; {} violations",
             self.seeds,
             self.seeds as f64 / secs.max(1e-9),
             self.executed,
@@ -1647,6 +1795,8 @@ impl Tally {
             self.kept_programs,
             self.varied,
             self.indexed,
+            self.unbounded,
+            self.outside,
             self.undecodable,
             self.skipped,
             self.violations.len()
@@ -1717,7 +1867,7 @@ fn env_u64(name: &str) -> Option<u64> {
 
 #[test]
 fn generated_programs_whose_output_depends_on_the_pc_are_refused() {
-    sweep_refuses_pc_dependence(1000);
+    sweep_refuses_pc_dependence(env_u64("PCREL_FUZZ_SEEDS").unwrap_or(1000));
 }
 
 fn sweep_refuses_pc_dependence(seeds: u64) {
@@ -1735,6 +1885,9 @@ fn sweep_refuses_pc_dependence(seeds: u64) {
     eprintln!("pcrel fuzz: {}", tally.summary(secs));
     assert!(tally.violations.is_empty(), "{}", tally.violations.join("\n\n"));
     assert!(3 * tally.executed >= tally.seeds, "too few programs execute at both bases: {}", tally.summary(secs));
+    if seeds >= 1000 {
+        assert!(tally.unbounded > 0 && tally.outside > 0, "no load with nothing to bound it ran, inside the code and beside it: {}", tally.summary(secs));
+    }
 }
 
 fn case_of(words: &[u32]) -> Case {
@@ -2213,6 +2366,339 @@ fn a_global_load_with_saddr_exec_hi_is_refused() {
     assert_eq!(name_at(&flat, 12), "flat_load_dword");
     assert_eq!(analysis_of(&flat), Ok(BTreeMap::from([(12, 4)])));
     assert!(kept(&flat) && kept(&wave64_of(flat)));
+}
+
+fn asm(name: &str, dst: crate::harness::asm::Arg, src: &[crate::harness::asm::Arg]) -> Vec<u32> {
+    Gen::asm(name, Some(dst), src)
+}
+
+fn cmpx(name: &str, than: u16, v: u8) -> Vec<u32> {
+    use crate::harness::asm::{Arg, Mods, assemble};
+    assemble(name, None, &[Arg::Code(than), Arg::V(v)], Mods::default()).unwrap()
+}
+
+/// s[0:1] at the data, 32 bytes in, then `ops`.
+fn at_the_data(ops: &[Vec<u32>]) -> Case {
+    use crate::harness::asm::Arg::{Code, Lit, S};
+    let mut w = vec![GETPC_S0];
+    w.extend(asm("s_add_u32", S(0), &[S(0), Lit(0)]));
+    let lit = w.len() - 1;
+    w.extend(asm("s_addc_u32", S(1), &[S(1), Code(128)]));
+    w.extend(ops.iter().flatten());
+    w[lit] = (4 * (w.len() + 1) + 32 - 4) as u32;
+    case_of(&w)
+}
+
+fn loaded(load: [u32; 2]) -> Vec<Vec<u32>> {
+    let mut w = load.to_vec();
+    seen_vector(&mut w, 1);
+    vec![w]
+}
+
+const GLOBAL_LOAD_V8: [u32; 2] = [0xDC30_8000, 0x017D_0008]; // global_load_dword v1, v[8:9], off
+
+/// Not kept, and the output is not the same wherever the program is.
+fn depends_on_the_pc(case: &Case) {
+    match check_case(case) {
+        Outcome::Passed { refused: true, differs: true, .. } => {}
+        o => panic!("{o:?}\n{}", listing(case)),
+    }
+}
+
+/// v[12:13] = -32..=28, signed, which no rule bounds from below.
+fn signed_index() -> Vec<Vec<u32>> {
+    use crate::harness::asm::Arg::{Code, V};
+    vec![
+        Gen::vop3("v_bfe_i32", 12, 0, [256 + 5, 128, 132]),
+        asm("v_ashrrev_i32", V(13), &[Code(159), V(12)]),
+        asm("v_lshlrev_b64", V(12), &[Code(130), V(12)]),
+    ]
+}
+
+#[test]
+fn a_load_by_an_index_nothing_bounds_keeps_the_whole_program() {
+    use crate::harness::asm::Arg::{S, V};
+    let add = Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 12, 0]);
+    let high = asm("v_add_co_ci_u32", V(9), &[S(1), V(13)]);
+    let load = loaded(GLOBAL_LOAD_V8);
+    let case = at_the_data(&[signed_index(), vec![add.clone(), high.clone()], load.clone()].concat());
+    let sites = analysis_of(&case).unwrap();
+    assert_eq!(sites.values().copied().collect::<Vec<_>>(), [0], "{sites:?}");
+    match check_case(&case) {
+        Outcome::Passed { refused: false, ran, .. } => assert_eq!((ran.unbounded, ran.varied), (1, 1)),
+        o => panic!("{o:?}\n{}", listing(&case)),
+    }
+    // The carry, or its register, lost before the high word takes it.
+    for lost in [
+        vec![add.clone(), asm("v_add_nc_u32", V(9), &[S(1), V(13)])],
+        vec![add.clone(), asm("s_mov_b32", S(106), &[crate::harness::asm::Arg::Code(128)]), high.clone()],
+        vec![Gen::vop3("v_sub_co_u32", 8, 106, [0, 256 + 12, 0]), high.clone()],
+        vec![add.clone(), high, Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 5, 0])],
+    ] {
+        let case = at_the_data(&[signed_index(), lost, load.clone()].concat());
+        let why = analysis_of(&case).unwrap_err();
+        assert!(why.contains("no proven lowest address"), "{why}");
+    }
+}
+
+#[test]
+fn a_load_beside_the_code_by_an_index_nothing_bounds_is_checked_with_0_there() {
+    use crate::harness::asm::Arg::{Code, S, V};
+    // v[12:13] = -16..=15 times 2^20, which leaves the program wherever it is not 0.
+    let mut far = signed_index();
+    far[2] = asm("v_lshlrev_b64", V(12), &[Code(148), V(12)]);
+    let pair = vec![Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 12, 0]), asm("v_add_co_ci_u32", V(9), &[S(1), V(13)])];
+    let case = at_the_data(&[far, pair, loaded(GLOBAL_LOAD_V8)].concat());
+    match check_case(&case) {
+        Outcome::Passed { refused: false, differs: false, ran } => assert_eq!((ran.unbounded, ran.outside), (1, 1)),
+        o => panic!("{o:?}\n{}", listing(&case)),
+    }
+}
+
+#[test]
+fn the_two_words_of_an_unbounded_address_are_one_address_only_under_the_same_lanes() {
+    use crate::harness::asm::Arg::{S, V};
+    let low = Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 12, 0]);
+    let high = asm("v_add_co_ci_u32", V(9), &[S(1), V(13)]);
+    let save = asm("s_mov_b32", S(20), &[S(126)]);
+    let back = asm("s_mov_b32", S(126), &[S(20)]);
+    let fewer = cmpx("v_cmpx_ne_u32", 128, 3);
+    let cases = [
+        ("the high word under fewer lanes than the load", vec![save.clone(), low.clone(), fewer.clone(), high.clone(), back.clone()], false),
+        ("the low word under fewer lanes than the high", vec![save, fewer.clone(), low.clone(), back, high.clone()], false),
+        ("both words and the load under the same fewer lanes", vec![fewer.clone(), low.clone(), high.clone()], true),
+        ("the high word and the load under the same fewer lanes", vec![low, fewer, high], true),
+    ];
+    for (how, words, one) in cases {
+        let case = launched(&[signed_index(), words, loaded(GLOBAL_LOAD_V8)].concat(), 0xFFFF_FFFF);
+        let outcome = check_case(&case);
+        assert!(!matches!(outcome, Outcome::Violation(_)), "{how}: {outcome:?}");
+        assert_eq!(analysis_of(&case).is_ok(), one, "{how}\n{}", listing(&case));
+    }
+}
+
+/// Two ways to the rest of the program, picked by s5.
+fn either(one: &[Vec<u32>], two: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    use crate::harness::asm::Arg::{Code, S};
+    let (one, two) = (one.concat(), two.concat());
+    vec![
+        Gen::asm("s_cmp_eq_u32", None, &[S(5), Code(128)]),
+        vec![0xBF85_0000 | (one.len() as u32 + 1)], // s_cbranch_scc1
+        one,
+        vec![0xBF82_0000 | two.len() as u32], // s_branch
+        two,
+    ]
+}
+
+#[test]
+fn an_address_nothing_bounds_stays_unbounded_where_it_is_moved() {
+    use crate::harness::asm::Arg::{Code, S, V};
+    let add = Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 12, 0]);
+    let signed = asm("v_add_co_ci_u32", V(9), &[S(1), V(13)]);
+    let unsigned = asm("v_add_co_ci_u32", V(9), &[S(1), V(11)]);
+    let index = [signed_index(), vec![asm("v_mov_b32", V(11), &[Code(128)]), add]].concat();
+    let vector = loaded(GLOBAL_LOAD_V8);
+    let moved = [
+        (
+            "by a constant",
+            [vec![signed.clone(), Gen::vop3("v_add_co_u32", 8, 106, [132, 256 + 8, 0]), asm("v_add_co_ci_u32", V(9), &[Code(128), V(9)])], vector.clone()],
+        ),
+        (
+            "to SGPRs",
+            [vec![signed.clone(), asm("v_readfirstlane_b32", S(8), &[V(8)]), asm("v_readfirstlane_b32", S(9), &[V(9)])], loaded_s30()],
+        ),
+        ("past a path that adds no high word", [either(std::slice::from_ref(&signed), std::slice::from_ref(&unsigned)), vector.clone()]),
+        ("past the same paths the other way round", [either(&[unsigned], &[signed]), vector]),
+    ];
+    for (how, ops) in moved {
+        let sites = analysis_of(&at_the_data(&[index.clone(), ops.concat()].concat()));
+        assert_eq!(sites.as_ref().map(|s| s.values().copied().collect()), Ok(vec![0]), "{how}: {sites:?}");
+    }
+}
+
+#[test]
+fn a_path_that_narrows_exec_leaves_no_lane_between_on_the_path_that_does_not() {
+    use crate::harness::asm::Arg::{S, V};
+    let save = asm("s_mov_b32", S(20), &[S(126)]);
+    let narrows = [point().concat(), cmpx("v_cmpx_ne_u32", 128, 3)];
+    let rest = [vec![point().concat(), asm("s_mov_b32", S(126), &[S(20)])], per_lane()].concat();
+    let other = [asm("v_mov_b32", V(7), &[V(6)])];
+    for paths in [either(&narrows, &other), either(&other, &narrows), either(&[], &narrows)] {
+        assert!(kept(&at_the_data(&[vec![save.clone()], paths, rest.clone()].concat())));
+    }
+    let bare = either(&[cmpx("v_cmpx_ne_u32", 128, 3)], &[]);
+    assert!(!kept(&at_the_data(&[vec![save], bare, rest].concat())), "the lanes the path turned off have no pointer");
+}
+
+#[test]
+fn an_index_nothing_bounds_does_not_excuse_a_borrow_dropped_before_it() {
+    use crate::harness::asm::Arg::{Code, S, V};
+    let mut w = vec![GETPC_S0];
+    w.extend(asm("s_sub_u32", S(0), &[S(0), Code(136)]));
+    for i in signed_index() {
+        w.extend(i);
+    }
+    w.extend(Gen::vop3("v_add_co_u32", 8, 106, [0, 256 + 12, 0]));
+    w.extend(asm("v_add_co_ci_u32", V(9), &[S(1), V(13)]));
+    for i in loaded(GLOBAL_LOAD_V8) {
+        w.extend(i);
+    }
+    depends_on_the_pc(&case_of(&w));
+}
+
+fn point() -> [Vec<u32>; 2] {
+    use crate::harness::asm::Arg::{S, V};
+    [asm("v_mov_b32", V(8), &[S(0)]), asm("v_mov_b32", V(9), &[S(1)])]
+}
+
+/// Some lanes of a wave that has at least one.
+fn launched(ops: &[Vec<u32>], exec: u64) -> Case {
+    let mut case = at_the_data(ops);
+    (case.full, case.exec, case.seed) = (false, exec, 8);
+    case
+}
+
+/// Each lane's v1 at the lane's own place.
+fn per_lane() -> Vec<Vec<u32>> {
+    let mut g = Gen::new(0, false);
+    g.lanes_read(true);
+    g.items.into_iter().map(|i| if let Item::Inst(w) = i { w } else { unreachable!() }).collect()
+}
+
+#[test]
+fn a_pointer_each_turn_of_a_waterfall_leaves_is_in_every_lane_after_it() {
+    use crate::harness::asm::Arg::{Code, Lit, S, V};
+    let program = |from: u8, after: crate::harness::asm::Arg| {
+        let turn = [
+            asm("s_mov_b32", S(20), &[S(126)]),
+            asm("v_readfirstlane_b32", S(6), &[V(3)]),
+            crate::harness::asm::assemble("v_cmpx_eq_u32", None, &[S(6), V(3)], Default::default()).unwrap(),
+            point().concat(),
+            asm("s_andn2_wrexec_b32", S(22), &[S(from)]),
+        ]
+        .concat();
+        let back = 0xBF89_0000 | u32::from((-(turn.len() as i16) - 1) as u16);
+        let before = vec![asm("s_mov_b32", S(12), &[S(126)]), asm("v_and_b32", V(3), &[Lit(3), V(3)])];
+        launched(&[before, vec![turn, vec![back], asm("s_mov_b32", S(126), &[after])], per_lane()].concat(), 0x0FF0)
+    };
+    assert!(kept(&program(20, S(12))));
+    // The lanes that were never on have no pointer, so their loads are not of the program.
+    let every = program(20, Code(193));
+    assert!(analysis_of_some(&every).is_err(), "{}", listing(&every));
+}
+
+fn analysis_of_some(case: &Case) -> Result<(), String> {
+    let cfg = Cfg::build(&case.code, case.wave64, 0).unwrap();
+    let roots = [(Root::ProgramCounter, Some(case.code.len()))];
+    track(&cfg, &case.code, case.wave64, Start::Some, 256, &[], &roots).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A pointer written where EXEC is, and read from the first lane on.
+fn first_lane_pointer() -> Vec<Vec<u32>> {
+    use crate::harness::asm::Arg::{S, V};
+    [
+        point().to_vec(),
+        vec![asm("v_readfirstlane_b32", S(8), &[V(8)]), asm("v_readfirstlane_b32", S(9), &[V(9)])],
+        loaded_s30(),
+    ]
+    .concat()
+}
+
+fn loaded_s30() -> Vec<Vec<u32>> {
+    let mut w = vec![0xF400_0784, 0xFA00_0000]; // s_load_dword s30, s[8:9], 0
+    seen_scalar(&mut w, 30);
+    vec![w]
+}
+
+#[test]
+fn a_wave_with_a_lane_on_reads_its_first_lane_s_pointer() {
+    let mut case = launched(&first_lane_pointer(), 0x40);
+    assert!(kept(&case));
+    case.seed = 7;
+    assert!(!kept(&case), "a wave that may have no lane on reads lane 0, which may have no pointer");
+}
+
+#[test]
+fn whole_quads_and_the_launched_lanes_out_of_them_have_a_lane_on() {
+    use crate::harness::asm::Arg::S;
+    let save = asm("s_mov_b32", S(14), &[S(126)]);
+    let wqm = asm("s_wqm_b32", S(126), &[S(126)]);
+    let program = |ops: &[Vec<u32>]| launched(&[vec![save.clone()], ops.to_vec(), first_lane_pointer()].concat(), 0x0250);
+    assert!(kept(&program(std::slice::from_ref(&wqm))));
+    for and in [[S(126), S(14)], [S(14), S(126)]] {
+        assert!(kept(&program(&[wqm.clone(), asm("s_and_b32", S(126), &and)])));
+    }
+    // Any other mask may leave no lane on.
+    assert!(!kept(&program(&[wqm.clone(), asm("s_and_b32", S(126), &[S(126), S(20)])])));
+    let narrowed = [cmpx("v_cmpx_ne_u32", 128, 3), asm("s_mov_b32", S(16), &[S(126)])].concat();
+    assert!(!kept(&program(&[narrowed.clone(), wqm.clone()])), "the quads of a mask that may be 0");
+    assert!(!kept(&program(&[narrowed, wqm.clone(), asm("s_and_b32", S(126), &[S(126), S(16)])])));
+    // Of the quads of fewer lanes, and of every lane's mask, the launched lanes are not all there.
+    let all = |ops: &[Vec<u32>], last: u16| {
+        let end = vec![point().concat(), asm("s_mov_b32", S(126), &[if last == 193 { crate::harness::asm::Arg::Code(193) } else { S(14) }])];
+        launched(&[vec![save.clone()], ops.to_vec(), end, per_lane()].concat(), 0x0250)
+    };
+    let and = |m: u8| asm("s_and_b32", S(126), &[S(126), S(m)]);
+    assert!(analysis_of_some(&all(&[wqm.clone(), and(14)], 14)).is_ok());
+    let fewer = [cmpx("v_cmpx_ne_u32", 128, 3), vec![0xBF89_0001, S_ENDPGM], wqm.clone(), and(14)]; // s_cbranch_execnz past the end
+    assert!(analysis_of_some(&all(&fewer, 14)).is_err());
+    let every = [
+        wqm.clone(),
+        asm("s_mov_b32", S(18), &[S(126)]),
+        asm("s_mov_b32", S(126), &[crate::harness::asm::Arg::Code(193)]),
+        asm("s_mov_b32", S(16), &[S(126)]),
+        asm("s_mov_b32", S(126), &[S(18)]),
+        and(16),
+    ];
+    assert!(analysis_of_some(&all(&every, 193)).is_err());
+    // The helper lanes have no pointer written before they were on.
+    let before = launched(&[vec![point().concat(), wqm], per_lane()].concat(), 0x0250);
+    assert!(!kept(&before));
+}
+
+#[test]
+fn a_dpp_write_replaces_every_lane_only_when_none_may_be_skipped() {
+    let full = 0xFF << 24 | 1 << 19 | 0x111 << 8 | 2; // v2 row_shr:1 bound_ctrl row_mask:0xf bank_mask:0xf
+    let program = |control: u32, ext: u32| {
+        let mut w = vec![GETPC_S0];
+        w.extend(point().concat());
+        w.extend([0x7E10_0200 | control, ext]); // v_mov_b32 v8, v2 dpp
+        w.extend(asm("v_mov_b32", crate::harness::asm::Arg::V(1), &[crate::harness::asm::Arg::V(8)]));
+        for i in &per_lane()[1..] {
+            w.extend(i);
+        }
+        case_of(&w)
+    };
+    let accepted = |case: &Case| matches!(check_case(case), Outcome::Passed { refused: false, differs: false, .. });
+    assert!(accepted(&program(0xFA, full)));
+    assert!(accepted(&program(0xE9, 2 | 0xFAC688 << 8)), "v2 dpp8");
+    for skips in [full & !(1 << 19), full & !(1 << 28), full & !(1 << 24)] {
+        depends_on_the_pc(&program(0xFA, skips));
+    }
+}
+
+#[test]
+fn a_register_that_holds_exec_on_both_paths_holds_it_where_they_meet() {
+    use crate::harness::asm::Arg::{Code, S, V};
+    let path = |compare: &str, late: bool| {
+        let save = asm("s_mov_b32", S(20), &[S(126)]);
+        let narrow = cmpx(compare, 160, 3);
+        if late { [narrow, save].concat() } else { [save, narrow].concat() }
+    };
+    let program = |late: bool| {
+        let (one, two) = (path("v_cmpx_ne_u32", late), path("v_cmpx_lt_u32", true));
+        let ops = [
+            vec![Gen::asm("s_cmp_eq_u32", None, &[S(5), Code(128)])],
+            vec![vec![0xBF85_0000 | (one.len() as u32 + 1)], one, vec![0xBF82_0000 | two.len() as u32], two],
+            vec![point().concat(), asm("s_mov_b32", S(126), &[Code(193)]), asm("v_mov_b32", V(7), &[V(6)])],
+            vec![asm("s_mov_b32", S(126), &[S(20)])],
+            per_lane(),
+        ]
+        .concat();
+        at_the_data(&ops)
+    };
+    assert!(kept(&program(true)));
+    assert!(analysis_of(&program(false)).is_err(), "one path saves the lanes before it narrows them");
 }
 
 /// A code load at the pc plus 4 * j, j = cvt_i32(0.5 * x + c), with x's range set only by float

@@ -8,6 +8,7 @@ pub mod first_person;
 pub mod replace;
 pub mod frame_rate;
 pub mod haptics;
+pub mod hdr_calibration;
 mod near;
 mod title_tls;
 pub mod title_read;
@@ -43,6 +44,8 @@ pub mod ultrawide;
 pub mod resolve;
 pub mod script_heap;
 pub mod route;
+mod asi_natives;
+pub mod mods;
 pub mod script_hook;
 pub mod settings;
 pub mod gate_store;
@@ -55,13 +58,17 @@ pub use route::tour::{TourPad, tour_pad, tour_stick};
 pub mod pool_sizes;
 pub mod table_copies;
 pub mod title_frees;
+pub mod at_pool;
 pub mod vehicle_pool;
 pub mod watchdog;
+pub mod console_preset;
+pub mod graphics_settings;
+pub mod rt_local_shadows;
 pub mod weather;
 mod x86_decode;
 
 mod native_loader;
-mod teb_peb;
+pub mod teb_peb;
 mod seh;
 pub use seh::dispatch::title_callers;
 mod iat_resolver;
@@ -70,12 +77,13 @@ pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, Site, function_ends, search};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use native_loader::{
-    LateDll, MappedDlls, NativeLoadedImage, NativeTitle, NativeTitleDlls, load_late, map_native_title, module_at,
-    proc_address, system_module, system_module_name,
+    LateDll, MappedDlls, NativeLoadedImage, NativeTitle, NativeTitleDlls, image_range, load_late,
+    map_native_title, module_at, proc_address, system_module, system_module_name,
 };
 pub use teb_peb::{
-    DLL_PROCESS_ATTACH, DLL_THREAD_ATTACH, TebPeb, module_attached, notify_thread, quiet_thread_calls,
-    run_module_tls_callbacks, set_up_process, tls_summary,
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, TebPeb, forget_image,
+    module_attached, notify_thread, quiet_thread_calls, run_module_tls_callbacks, set_up_process,
+    tls_summary,
 };
 pub use seh::fault::install_signal_handlers;
 
@@ -86,7 +94,7 @@ pub use seh::table::{FunctionCallback, add_function_table, delete_function_table
 pub use seh::RuntimeFunction;
 pub use seh::offline::Frames as TitleFrames;
 pub use seh::vectored::{HostHandler, add_host_exception_handler};
-pub use iat_resolver::{NativeBindReport, resolve_imports};
+pub use iat_resolver::{NativeBindReport, resolve_imports, slice_export};
 pub use title_tls::remember as remember_title_tls;
 pub use title_tls::index as title_tls_index;
 pub use title_tls::title_block as title_tls_block;

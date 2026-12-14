@@ -110,6 +110,7 @@ pub struct PoolPolicy {
     pub most_spare: u64,
     pub drop_spares_under_pressure: bool,
     pub spill_types: SpillTypes,
+    pub spill_textures_on_budget: bool,
     pub heap_headroom: [u64; 16],
 }
 
@@ -131,6 +132,7 @@ impl PoolPolicy {
             host_visible_cached: 0,
             system_only: 0,
         },
+        spill_textures_on_budget: false,
         heap_headroom: [0; 16],
     };
 
@@ -151,6 +153,7 @@ impl PoolPolicy {
             host_visible_cached: 0,
             system_only: 0,
         },
+        spill_textures_on_budget: false,
         heap_headroom: [0; 16],
     };
 
@@ -178,6 +181,7 @@ impl PoolPolicy {
             }
         };
         policy.spill_types = SpillTypes::from_flags(memory_type_flags, nvidia_proprietary);
+        policy.spill_textures_on_budget = driver_id != VK_DRIVER_ID_MESA_RADV;
         for (slot, &size) in policy.heap_headroom.iter_mut().zip(heap_sizes.iter().take(16)) {
             *slot = headroom_rule.bytes_for(size);
         }
@@ -596,14 +600,17 @@ impl CompilePolicy {
             // up to 5,618 MiB RSS: compute 2685 on an RTX 4060 Ti (driver 620.85.02); 182 at
             // 4,844-4,849 MiB on two rigs (#1562). Rounded up to 6 GiB.
             precompile_heavy_build_bytes: 6 << 30,
-            // The same programs, real SPIR-V words to that peak (#1562): 3,189,299 -> 4,844 MiB;
-            // 2,753,817 -> 4,145; 2,389,173 -> 5,618; 2,265,062 -> 5,361; 2,242,510 -> 4,960;
-            // 1,698,795 -> 3,683; 643,764 -> 1,382; 545,791 -> 1,187. At most 2.36 KiB a word
-            // (2,265,062 words): 2.5 KiB. Below 545,791 words nothing was measured, and the line
-            // through zero is an extrapolation there: the RSS read at each admission and the
-            // checkpoint are what bound its error.
-            precompile_heavy_bytes_per_word: 2560,
-            // A stage of 16,384 words, heavy by its size alone, is 40 MiB at that rate. 64 MiB
+            // Incremental peak RSS per real SPIR-V word measured alone (`pengvin shaders alone`,
+            // cold driver cache) on NVIDIA driver 620.85.02 across 389K-2.04M word compute
+            // stages (#1548/#1562): 388,999 -> +281 MiB (757 B/word); 776,190 -> +739 MiB (998);
+            // 941,195 -> +1,025 MiB (1,142); 993,295 -> +1,129 MiB (1,192); 1,340,273 -> +1,852
+            // MiB (1,449); 1,474,756 -> +1,896 MiB (1,348); 1,561,232 -> +2,189 MiB (1,470);
+            // 2,036,072 -> +1,838 MiB (947). `heavy_room` already adds process baseline `base`
+            // separately, so charging incremental bytes per word at 1,664 B/word (1.625 KiB/word)
+            // keeps +13% headroom above the 1,470 B/word worst case while the live RSS read and
+            // checkpoint bound any remaining variance.
+            precompile_heavy_bytes_per_word: 1664,
+            // A stage of 16,384 words, heavy by its size alone, is 26 MiB at that rate. 64 MiB
             // counts the compiler's own working set for the smallest stages of a heavy job and
             // still lets a worker's worth of them run beside the large ones: 32 are 2 GiB.
             precompile_heavy_min_bytes: 64 << 20,
@@ -986,9 +993,11 @@ pub struct ShaderFacts {
     pub flushes_f32_denormals: bool,
     pub keeps_f32_denormals: bool,
     pub denorm_independence: pengvin_shader::spirv::DenormIndependence,
+    pub partial_hw_f32_flush: bool,
     pub keeps_nan_payloads: bool,
     pub split_utof: bool,
     pub log2: bool,
+    pub abs_as_select: bool,
 }
 
 impl ShaderFacts {
@@ -1021,6 +1030,7 @@ impl ShaderFacts {
             flushes_f32_denormals: f32_denormals.flush_to_zero,
             keeps_f32_denormals: f32_denormals.preserve,
             denorm_independence: f32_denormals.independence(),
+            partial_hw_f32_flush: false,
             // No property reports it either: RADV's conversions are the card's own and keep a
             // NaN's sign and payload; NVIDIA's give a canonical NaN.
             keeps_nan_payloads: radv,
@@ -1029,6 +1039,7 @@ impl ShaderFacts {
             // the `v_log_f32` row of pengvin-shader's `harness/instructions.rs` on the card, so
             // everywhere else the translation works the logarithm out itself.
             log2: radv,
+            abs_as_select: nvidia_proprietary,
         }
     }
 
@@ -1044,9 +1055,11 @@ impl ShaderFacts {
         target.flushes_f32_denormals = self.flushes_f32_denormals;
         target.keeps_f32_denormals = self.keeps_f32_denormals;
         target.denorm_independence = self.denorm_independence;
+        target.partial_hw_f32_flush = self.partial_hw_f32_flush;
         target.keeps_nan_payloads = self.keeps_nan_payloads;
         target.split_utof = self.split_utof;
         target.log2 = self.log2;
+        target.abs_as_select = self.abs_as_select;
     }
 
     pub fn target(self, gfx: HostGfx) -> pengvin_shader::Target {
@@ -1261,6 +1274,21 @@ impl Host {
             .as_deref()
             .filter(|_| properties.vendorID == MenuFacts::VENDOR_AMD)
             .and_then(pengvin_linux::drm::amdgpu_device_info_at_pci);
+        let mut shader_facts = ShaderFacts::resolve(
+            ctx.driver_id,
+            ctx.extensions.shader_stencil_export,
+            ctx.shader_rounding_mode_rtz_f16,
+            ctx.f32_denormals,
+            ctx.max_compute_lds,
+            ctx.max_mesh_lds,
+            ctx.max_task_lds,
+        );
+        if ctx.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && !ctx.f32_denormals.flush_to_zero
+            && !ctx.f32_denormals.preserve
+        {
+            shader_facts.partial_hw_f32_flush = super::ftz_probe::probe_partial_hw_f32_flush(ctx);
+        }
         Self {
             card: Card {
                 vendor: properties.vendorID,
@@ -1271,15 +1299,7 @@ impl Host {
             pci_pdev,
             amdgpu_info,
             native_mix_f16: caps.native_mix_f16,
-            shader_facts: ShaderFacts::resolve(
-                ctx.driver_id,
-                ctx.extensions.shader_stencil_export,
-                ctx.shader_rounding_mode_rtz_f16,
-                ctx.f32_denormals,
-                ctx.max_compute_lds,
-                ctx.max_mesh_lds,
-                ctx.max_task_lds,
-            ),
+            shader_facts,
             target_caps,
             formats: ctx.format_support,
             compile: CompilePolicy::for_driver(ctx.driver_id),
@@ -1299,6 +1319,15 @@ impl Host {
         }
     }
 
+    pub(super) fn local_vram_mib(memory: &VkPhysicalDeviceMemoryProperties) -> u64 {
+        (0..memory.memoryHeapCount as usize)
+            .filter(|&h| memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+            .map(|h| memory.memoryHeaps[h].size)
+            .max()
+            .unwrap_or(0)
+            >> 20
+    }
+
     pub(super) fn preference(
         properties: &VkPhysicalDeviceProperties,
         memory: &VkPhysicalDeviceMemoryProperties,
@@ -1309,16 +1338,16 @@ impl Host {
             VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
             _ => 0,
         };
-        let local = (0..memory.memoryHeapCount as usize)
-            .filter(|&h| memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
-            .map(|h| memory.memoryHeaps[h].size)
-            .max()
-            .unwrap_or(0);
-        ((kind as u64) << 48) | (local >> 20).min((1 << 48) - 1)
+        let local_mib = Self::local_vram_mib(memory);
+        ((kind as u64) << 48) | local_mib.min((1 << 48) - 1)
     }
 
     pub fn unified_memory(&self) -> bool {
         self.unified.is_some()
+    }
+
+    pub fn compresses_card_only(&self) -> bool {
+        self.unified.is_some_and(|f| f.gfx_version >= 0x0c00)
     }
 
     pub fn title_memory(&self) -> TitleMemory {
@@ -1590,6 +1619,7 @@ mod tests {
         assert_eq!(radv.denorm_independence, defaults.denorm_independence);
         assert_eq!(radv.keeps_nan_payloads, defaults.keeps_nan_payloads);
         assert_eq!(radv.log2, defaults.log2);
+        assert_eq!(radv.abs_as_select, defaults.abs_as_select);
 
         let nv = ShaderFacts::resolve(
             VK_DRIVER_ID_NVIDIA_PROPRIETARY,
@@ -1620,6 +1650,7 @@ mod tests {
         assert_eq!(nv.denorm_independence, pengvin_shader::spirv::DenormIndependence::All);
         assert!(!nv.keeps_nan_payloads);
         assert!(!nv.log2);
+        assert!(nv.abs_as_select);
         let mut target = pengvin_shader::Target::default();
         nv.apply(&mut target);
         assert!(!target.declares_f32_flush());
@@ -1809,6 +1840,29 @@ mod tests {
             }),
             (ShaderDescriptors::Indexed, Addresses::Rebased, Wave64::Paired, RayNodes::Lowered)
         );
+    }
+
+    #[test]
+    fn nvidia_heavy_compile_policy_calibrates_bytes_per_word_without_affecting_other_drivers() {
+        // Arrange / Act / Assert: calibrated 1,664 B/word applies only to NVIDIA's bounded policy.
+        let cases = [
+            ("nvidia", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 1664, true),
+            ("radv", VK_DRIVER_ID_MESA_RADV, 0, false),
+            ("other", 0, 0, false),
+        ];
+        for (label, driver_id, want_bpw, want_bounded) in cases {
+            let policy = CompilePolicy::for_driver(driver_id);
+            assert_eq!(policy.precompile_heavy_bytes_per_word, want_bpw, "{label}");
+            assert_eq!(policy.precompile_buckets.is_some(), want_bounded, "{label}");
+            assert_eq!(policy.precompile_rss_limit.is_some(), want_bounded, "{label}");
+        }
+        let nv = CompilePolicy::for_driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+        let buckets = nv.precompile_buckets.unwrap();
+        // At 1,664 B/word, ~1.0M words (1,576 MiB) and ~1.56M words (2,478 MiB, which would land
+        // in bucket 2 at 2,560 B/word) both fit in bucket 1; 2.04M words (3,231 MiB) stays in 2.
+        assert_eq!(buckets.bucket_for_words(993_295, nv.precompile_heavy_bytes_per_word), 1);
+        assert_eq!(buckets.bucket_for_words(1_561_232, nv.precompile_heavy_bytes_per_word), 1);
+        assert_eq!(buckets.bucket_for_words(2_036_072, nv.precompile_heavy_bytes_per_word), 2);
     }
 
 }

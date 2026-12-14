@@ -228,13 +228,14 @@ fn the_group_replaces_each_function_at_its_entry_with_ours() {
     assert_eq!(at.len(), group.entries.len(), "one replacement a function");
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 24] = [
     "mips.residency_update",
     "mips.release_levels",
     "mips.release_ready",
     "mips.drop_ready",
     "mips.swap_in",
     "mips.slot_free_memory",
+    "mips.top_detail",
     "mips.gpu_address",
     "mips.write_view",
     "mips.rewrite_view",

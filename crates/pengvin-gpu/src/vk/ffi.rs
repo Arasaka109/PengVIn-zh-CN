@@ -340,10 +340,15 @@ pub const VK_SHADER_CODE_TYPE_SPIRV_EXT: u32 = 1;
 pub const VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT: VkStructureType = 1_000_225_001;
 
 pub const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x0000_0001;
+pub const VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: VkFlags = 0x0000_0002;
+pub const VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: VkFlags = 0x0000_0004;
+pub const VK_SHADER_STAGE_GEOMETRY_BIT: VkFlags = 0x0000_0008;
 pub const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x0000_0010;
 pub const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 pub const VK_SHADER_STAGE_ALL_GRAPHICS: VkFlags = 0x0000_001F;
 pub const VK_SHADER_STAGE_ALL: VkFlags = 0x7FFF_FFFF;
+pub const VK_SHADER_STAGE_TASK_BIT_EXT: VkFlags = 0x0000_0040;
+pub const VK_SHADER_STAGE_MESH_BIT_EXT: VkFlags = 0x0000_0080;
 
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -413,6 +418,7 @@ pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: u32 = 1_0
 pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR: u32 = 1_000_386_001;
 pub const VK_QUERY_RESULT_64_BIT: VkFlags = 0x0000_0001;
 pub const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x0000_0002;
+pub const VK_QUERY_RESULT_WITH_AVAILABILITY_BIT: VkFlags = 0x0000_0004;
 
 pub const VK_PIPELINE_STAGE_2_NONE: VkFlags64 = 0;
 pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkFlags64 = 0x0000_0001;
@@ -3220,9 +3226,24 @@ unsafe extern "system" fn counted_device_proc_addr(device: VkDevice, name: *cons
     // SAFETY: a C string the caller passes.
     let text = unsafe { CStr::from_ptr(name) }.to_string_lossy();
     let shown = format!("vk.{}", text.strip_prefix("vk").unwrap_or(&text));
-    let wrapped = pengvin_probe::wrap(pengvin_probe::Boundary::Vulkan, &shown, found as usize);
+    static UNSTAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: as above, with a name only PengVIn's RADV knows.
+    let unstamped = *UNSTAMPED.get_or_init(|| unsafe { real(device, c"vkCmdBeginStampsPENGVIN".as_ptr()) }.is_none());
+    let found = if unstamped { crate::vk::probe::stamping(&text, found as usize) } else { found as usize };
+    let wrapped = pengvin_probe::wrap(pengvin_probe::Boundary::Vulkan, &shown, found);
     // SAFETY: the driver's function or a thunk that calls it with the same arguments.
     Some(unsafe { std::mem::transmute::<usize, PFN_vkVoidFunction>(wrapped) })
+}
+
+pub(crate) fn driver_proc_addr(device: VkDevice, name: &CStr) -> Option<PFN_vkVoidFunction> {
+    let real = DEVICE_PROC_ADDR.load(std::sync::atomic::Ordering::Acquire);
+    if real == 0 {
+        return None;
+    }
+    // SAFETY: stored by `probed_device_proc_addr` from the driver's `vkGetDeviceProcAddr`.
+    let real: PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute(real) };
+    // SAFETY: a C string, as `vkGetDeviceProcAddr` takes it.
+    unsafe { real(device, name.as_ptr()) }
 }
 
 fn probed_device_proc_addr(real: PFN_vkGetDeviceProcAddr) -> PFN_vkGetDeviceProcAddr {

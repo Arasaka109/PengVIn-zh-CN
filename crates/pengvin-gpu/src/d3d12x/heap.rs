@@ -168,14 +168,14 @@ pub(crate) extern "win64" fn copy(
             std::slice::from_raw_parts(src_starts, src_ranges as usize),
         )
     };
-    let sizes = |ptr: *const u32, n: usize| -> Vec<u32> {
-        if ptr.is_null() {
-            vec![1; n]
-        } else {
-            unsafe { std::slice::from_raw_parts(ptr, n) }.to_vec()
-        }
+    let sizes = |ptr: *const u32, n: usize| {
+        (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(ptr, n) })
     };
-    let dst_sizes = sizes(dst_sizes, dst_starts.len());
-    let src_sizes = sizes(src_sizes, src_starts.len());
-    slot::copy_slot_ranges(dst_starts, &dst_sizes, src_starts, &src_sizes, kind);
+    slot::copy_slot_ranges(
+        dst_starts,
+        sizes(dst_sizes, dst_starts.len()),
+        src_starts,
+        sizes(src_sizes, src_starts.len()),
+        kind,
+    );
 }

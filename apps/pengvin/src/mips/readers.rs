@@ -270,10 +270,11 @@ fn ramp_address_with(t: &At, memory: u64, resource: u64) -> Done<u64> {
             reader: Reader::Ramp,
         });
     }
-    let image = locked(&t.state.ramp)
-        .entry(handle)
-        .or_insert_with(|| Arc::from(plain))
-        .clone();
+    let mut cache = locked(&t.state.ramp);
+    if !t.is_loaded(handle) {
+        return Ok(held(Arc::from(plain)));
+    }
+    let image = cache.entry(handle).or_insert_with(|| Arc::from(plain)).clone();
     Ok(held(image))
 }
 

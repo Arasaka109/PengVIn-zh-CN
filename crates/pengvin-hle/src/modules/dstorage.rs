@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use pengvin_formats::bcpack::{self, Tables};
@@ -13,6 +14,10 @@ use pengvin_formats::bcpack::{self, Tables};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
+#[cfg(not(test))]
+use pengvin_gpu::vk::feed::written_unseen;
+#[cfg(test)]
+use tests::written_unseen;
 
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -26,6 +31,7 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
+mod blocks;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
 pub(crate) mod read_buffers;
@@ -125,12 +131,19 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
         return win32_hresult(code);
     }
     let kept = name.clone();
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
     let Some(file) = pengvin_win32::fs::take_std_file(handle) else {
         return E_INVALIDARG;
     };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            files,
+            raw_path: name,
+            normalized_path: std::sync::OnceLock::new(),
+        },
+    );
     OPENED_FILES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -245,16 +258,172 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    raw_path: String,
+    normalized_path: std::sync::OnceLock<String>,
+}
+
+static HAS_MOD_OVERRIDES: AtomicBool = AtomicBool::new(false);
+static MOD_OVERRIDES: Mutex<OverrideRegistry> = Mutex::new(OverrideRegistry::new());
+
+/// Virtual read override spliced over DirectStorage file reads without modifying disk files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOverride {
+    pub path_suffix: String,
+    pub file_offset: u64,
+    pub data: Arc<[u8]>,
+}
+
+struct OverrideRegistry {
+    next_handle: u64,
+    entries: Vec<(u64, ReadOverride)>,
+}
+
+impl OverrideRegistry {
+    const fn new() -> Self {
+        Self {
+            next_handle: 1,
+            entries: Vec::new(),
+        }
+    }
+
+    fn register(&mut self, path_suffix: &str, file_offset: u64, data: Vec<u8>) -> u64 {
+        let normalized = normalize_override_path(path_suffix);
+        if normalized.is_empty() {
+            return 0;
+        }
+        let handle = loop {
+            let candidate = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1).max(1);
+            if !self.entries.iter().any(|(h, _)| *h == candidate) {
+                break candidate;
+            }
+        };
+        self.entries.push((
+            handle,
+            ReadOverride {
+                path_suffix: normalized,
+                file_offset,
+                data: Arc::from(data),
+            },
+        ));
+        handle
+    }
+
+    fn unregister(&mut self, handle: u64) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let Some(idx) = self.entries.iter().position(|(h, _)| *h == handle) else {
+            return false;
+        };
+        self.entries.remove(idx);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn matching_overlaps(
+        &self,
+        normalized_path: &str,
+        req_offset: u64,
+        req_len: usize,
+    ) -> Vec<ReadOverride> {
+        let Some(req_end) = req_offset.checked_add(req_len as u64) else {
+            return Vec::new();
+        };
+        if req_len == 0 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|(_, ov)| {
+                if ov.data.is_empty() || !path_matches_suffix(normalized_path, &ov.path_suffix) {
+                    return false;
+                }
+                let ov_end = ov.file_offset.saturating_add(ov.data.len() as u64);
+                ov.file_offset < req_end && req_offset < ov_end
+            })
+            .map(|(_, ov)| ov.clone())
+            .collect()
+    }
+}
+
+fn normalize_override_path(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
+}
+
+fn path_matches_suffix(normalized_path: &str, normalized_suffix: &str) -> bool {
+    if normalized_suffix.is_empty() || !normalized_path.ends_with(normalized_suffix) {
+        return false;
+    }
+    if normalized_suffix.starts_with('/') || normalized_path.len() == normalized_suffix.len() {
+        return true;
+    }
+    matches!(
+        normalized_path.as_bytes()[normalized_path.len() - normalized_suffix.len() - 1],
+        b'/' | b':'
+    )
+}
+
+fn splice_override(ov: &ReadOverride, req_offset: u64, out: &mut [u8]) {
+    let Some(req_end) = req_offset.checked_add(out.len() as u64) else {
+        return;
+    };
+    let ov_start = ov.file_offset;
+    let ov_end = ov_start.saturating_add(ov.data.len() as u64);
+    let lo = req_offset.max(ov_start);
+    let hi = req_end.min(ov_end);
+    if lo < hi {
+        let dst_start = (lo - req_offset) as usize;
+        let src_start = (lo - ov_start) as usize;
+        let len = (hi - lo) as usize;
+        out[dst_start..dst_start + len].copy_from_slice(&ov.data[src_start..src_start + len]);
+    }
+}
+
+/// Registers a virtual byte-range override for DirectStorage file reads whose normalized path
+/// ends with `path_suffix`. Returns a nonzero handle, or `0` if `path_suffix` is empty.
+pub fn register_mod_override(path_suffix: &str, file_offset: u64, data: Vec<u8>) -> u64 {
+    let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = reg.register(path_suffix, file_offset, data);
+    if handle != 0 {
+        HAS_MOD_OVERRIDES.store(true, Ordering::Release);
+    }
+    handle
+}
+
+/// Removes a previously registered read override by handle.
+pub fn unregister_mod_override(handle: u64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = reg.unregister(handle);
+    if removed {
+        HAS_MOD_OVERRIDES.store(!reg.entries.is_empty(), Ordering::Release);
+    }
+    removed
+}
+
+/// Clears all registered DirectStorage read overrides and restores the zero-cost fast path.
+pub fn clear_mod_overrides() {
+    let mut reg = MOD_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    reg.clear();
+    HAS_MOD_OVERRIDES.store(false, Ordering::Release);
 }
 
 /// `FileExt::read_at` is `pread(2)`, which every worker runs at once on the one descriptor.
 struct Files {
-    first: std::fs::File,
+    first: Arc<std::fs::File>,
 }
 
 impl Files {
     fn new(first: std::fs::File) -> Files {
-        Files { first }
+        Files {
+            first: Arc::new(first),
+        }
     }
 
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -332,6 +501,8 @@ struct Lanes {
     staged: u64,
     staging: u64,
     starved: bool,
+    during_simulation: usize,
+    deferred: Option<u64>,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
     clock: [u64; 3],
     now: u64,
@@ -346,6 +517,7 @@ struct Lane {
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
+    limited_frame: Option<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
     waiting: bool,
@@ -356,8 +528,49 @@ struct Lane {
 // references atomically.
 unsafe impl Send for Lane {}
 
+struct ReadAhead {
+    file: Arc<std::fs::File>,
+    offset: i64,
+    len: i64,
+}
+
+impl ReadAhead {
+    fn for_read(read: &Read) -> Option<Self> {
+        let file = read.file.as_ref()?;
+        let request = &read.request;
+        if request.source_size < PAGE as u32
+            || request.options & (ZLIB | BCPACK) == 0
+            || request.destination.is_null()
+            || matches!(read.into, Destination::Refused)
+        {
+            return None;
+        }
+        let offset = i64::try_from(request.offset).ok()?;
+        let len = i64::from(request.source_size).min((STAGING / WORKERS as u64) as i64);
+        offset.checked_add(len)?;
+        let files = &unsafe { &*file.file }.state.files;
+        Some(Self {
+            file: Arc::clone(&files.first),
+            offset,
+            len,
+        })
+    }
+
+    fn issue(self) {
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                self.offset,
+                self.len,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+}
+
 struct Job {
     lane: u64,
+    ahead: Option<ReadAhead>,
     seq: u64,
     request: Request,
     file: Option<FileRef>,
@@ -369,6 +582,17 @@ struct Job {
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// A burst of compressed requests can occupy the whole CPU while the
+/// title is simulating. Give one queue half the physical core count on
+/// shared CPUs, at least two workers. Use the full pool when it has its own partition.
+fn simulation_width() -> usize {
+    if pengvin_gpu::topology::worker_cpus().is_some() {
+        return WORKERS;
+    }
+    let (topology, placement) = pengvin_linux::cpu::host();
+    topology.cores_in(&placement.all()).div_ceil(2).clamp(2, WORKERS)
+}
 
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
@@ -383,6 +607,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    during_simulation: simulation_width(),
+                    deferred: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -401,7 +627,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     pengvin_linux::thread::Class::Io,
                     &format!("dstorage {i}"),
                     0,
-                    move || work(scheduler),
+                    move || work(scheduler, i),
                 )
                 .is_ok()
             })
@@ -438,11 +664,18 @@ impl Scheduler {
 
 static OPENED_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
-fn work(scheduler: &'static Scheduler) {
+// Keep worker 0 at default nice so real-time/high-priority requests and `wait_for_lane`
+// always make forward progress under full CPU saturation, while burst workers yield to title threads.
+const WORKER_NICE: i32 = 10;
+
+fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
+    if index > 0 {
+        pengvin_linux::thread::lower_current(WORKER_NICE);
+    }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
             lanes = scheduler
                 .work
                 .wait(lanes)
@@ -452,6 +685,9 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let asked = pengvin_probe::now();
         let reading = pengvin_probe::span!("streaming: a request");
+        if let Some(ahead) = job.ahead.take() {
+            ahead.issue();
+        }
         let result = run(&job.request, &job.into);
         reading.end();
         if pengvin_probe::attached() && result.is_ok() {
@@ -474,7 +710,7 @@ fn work(scheduler: &'static Scheduler) {
         if lanes.finish(&job, result) {
             scheduler.finished.notify_all();
         }
-        if std::mem::take(&mut lanes.starved) {
+        if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
             scheduler.work.notify_all();
         }
         if let Some(destination) = job.destination.take() {
@@ -486,18 +722,35 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    fn start(&mut self) -> Option<Job> {
+    // A worker finishing a request can normally take the next one itself.
+    // When the simulation ends, let its sleeping peers join it again.
+    fn resume(&mut self, frame: Option<u64>) -> bool {
+        if std::mem::take(&mut self.starved) || (self.deferred.is_some() && self.deferred != frame) {
+            self.deferred = None;
+            return true;
+        }
+        false
+    }
+
+    fn start(&mut self, frame: Option<u64>) -> Option<Job> {
         let (_, class, _, _, id) = self
             .lanes
-            .iter()
+            .iter_mut()
             .filter_map(|(&id, l)| {
-                Some((
-                    self.clock[l.class],
-                    l.class,
-                    l.clock,
-                    l.reads.front()?.0,
-                    id,
-                ))
+                let (seq, read) = l.reads.front()?;
+                // Only limit a burst for its first busy frame. If the
+                // queue is still backed up next frame, let it catch up.
+                // Keep FIFO within the lane and leave other lanes eligible.
+                if let Some(frame) = frame
+                    && l.running.len() >= self.during_simulation
+                    && !l.waiting
+                    && read.request.options & (ZLIB | BCPACK) != 0
+                    && *l.limited_frame.get_or_insert(frame) == frame
+                {
+                    self.deferred = Some(frame);
+                    return None;
+                }
+                Some((self.clock[l.class], l.class, l.clock, *seq, id))
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
@@ -517,14 +770,22 @@ impl Lanes {
             },
         ) = lane.reads.pop_front()?;
         lane.running.insert(seq);
+        if lane.reads.is_empty() {
+            lane.limited_frame = None;
+        }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        let ahead = lane
+            .reads
+            .get(WORKERS - 1)
+            .and_then(|(_, read)| ReadAhead::for_read(read));
         Some(Job {
             lane: id,
+            ahead,
             seq,
             request,
             file,
@@ -590,6 +851,7 @@ impl Lane {
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
+            limited_frame: None,
             failures: BTreeMap::new(),
             closed: false,
             waiting: false,
@@ -655,8 +917,13 @@ fn close_lane(id: u64) {
         lanes = scheduler.wait_for_lane(lanes, id);
     }
     lanes.lanes.remove(&id);
+    let last = lanes.lanes.is_empty();
     scheduler.finished.notify_all();
     drop(lanes);
+    if last {
+        buffers::clear();
+        blocks::clear();
+    }
     drop(dropped);
 }
 
@@ -966,7 +1233,7 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_target(request, target, size, |out| {
+        return into_target(request, target, size, None, |out| {
             read_into(request, out).map(|()| size)
         })
         .map_err(|hr| fail(hr, "copying"));
@@ -993,27 +1260,25 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
             } else {
                 source
             };
-            into_target(request, target, size, |out| {
-                let n = match tables {
-                    Some(tables) => {
+            let zlib = (options == ZLIB).then_some(source);
+            into_target(request, target, size, zlib, |out| {
+                if let Some(tables) = tables {
+                    let decode = |out: &mut [u8]| {
                         let _decoding = pengvin_probe::tally!("streaming: BCPack decodes");
                         bcpack::decode(bc, source, out, tables)
-                            .map(|()| out.len())
-                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))?
+                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                    };
+                    blocks::decode(bc, !memory, source, out, decode)?;
+                } else {
+                    let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
+                    if n < out.len() {
+                        return Err(fail(
+                            INVALID_DATA,
+                            "zlib: the stream ended before the destination was full",
+                        ));
                     }
-                    None => {
-                        let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
-                        // It did not give the title the bytes it asked for: the rest of the destination would be whatever was there.
-                        if n < out.len() {
-                            return Err(fail(
-                                INVALID_DATA,
-                                "zlib: the stream ended before the destination was full",
-                            ));
-                        }
-                        n
-                    }
-                };
-                Ok(n)
+                }
+                Ok(out.len())
             })
         })
     })?;
@@ -1091,12 +1356,77 @@ fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HR
 }
 
 /// Each worker's buffers are kept from one request to the next and not zeroed again: bytes past what a request writes are an earlier request's, and nothing lands them.
-/// Over `CAP` they are allocated per request: the knee of the faults left against what the kept buffers hold (8 workers × 3 × `CAP`).
 mod buffers {
     use std::cell::RefCell;
     use std::thread::LocalKey;
 
     pub(super) const CAP: usize = 4 << 20;
+    pub(super) const MAX_REUSED: usize = 3 * CAP;
+
+    struct Large {
+        bytes: Vec<u8>,
+        zlib: Option<(usize, usize)>,
+    }
+
+    const SLOTS: usize = 3;
+
+    struct Pool {
+        idle: Vec<Large>,
+        active: usize,
+    }
+
+    static LARGE: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
+        idle: Vec::new(),
+        active: 0,
+    });
+
+    pub(super) fn clear() {
+        let retired = std::mem::take(&mut LARGE.lock().unwrap_or_else(|e| e.into_inner()).idle);
+        drop(retired);
+    }
+
+    pub(super) fn shared<E>(
+        len: usize,
+        zlib: Option<&[u8]>,
+        land: impl FnOnce(&mut [u8], bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let zlib = zlib.filter(|src| src.len() <= MAX_REUSED - len);
+        let key = zlib.map(|src| (len, src.len()));
+        let spare = {
+            let mut pool = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+            let full = pool.active + pool.idle.len() >= SLOTS;
+            let index = pool
+                .idle
+                .iter()
+                .position(|b| b.zlib == key)
+                .or_else(|| pool.idle.iter().position(|b| b.zlib.is_none()))
+                .or_else(|| ((full || key.is_none()) && !pool.idle.is_empty()).then_some(0));
+            pool.active += 1;
+            index.map(|i| pool.idle.remove(i))
+        };
+        let mut buf = spare.unwrap_or_else(|| Large {
+            bytes: super::zeroed_staging(MAX_REUSED),
+            zlib: None,
+        });
+        let (data, packed) = buf.bytes.split_at_mut(len);
+        let hit = zlib.is_some_and(|src| buf.zlib == key && packed.starts_with(src));
+        let result = land(data, hit);
+        buf.zlib = None;
+        if let Some(src) = zlib
+            && result.is_ok()
+        {
+            if !hit {
+                packed[..src.len()].copy_from_slice(src);
+            }
+            buf.zlib = key;
+        }
+        let mut pool = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+        pool.active -= 1;
+        if pool.idle.len() < SLOTS {
+            pool.idle.push(buf);
+        }
+        result
+    }
 
     thread_local! {
         pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1137,21 +1467,38 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         });
         return Ok(());
     }
-    if request.offset.checked_add(out.len() as u64).is_none() {
+    let Some(req_end) = request.offset.checked_add(out.len() as u64) else {
         return Err(END_OF_FILE);
-    }
+    };
     // SAFETY: a file object we created; the request holds a reference.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let overrides = if HAS_MOD_OVERRIDES.load(Ordering::Relaxed) {
+        let normalized = file
+            .normalized_path
+            .get_or_init(|| normalize_override_path(&file.raw_path));
+        MOD_OVERRIDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .matching_overlaps(normalized, request.offset, out.len())
+    } else {
+        Vec::new()
+    };
+    if let Some(last) = overrides.last()
+        && last.file_offset <= request.offset
+        && last.file_offset.saturating_add(last.data.len() as u64) >= req_end
+    {
+        splice_override(last, request.offset, out);
+        return Ok(());
+    }
+    let files = &file.files;
     let _reading = pengvin_probe::tally!("streaming: a file is read");
     let mut done = 0;
     loop {
         if done == out.len() {
-            break Ok(());
+            break;
         }
         match files.read_at(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
+            Ok(0) => return Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => {
                 tracing::warn!(
@@ -1161,20 +1508,25 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
                     done,
                     "dstorage: a read of the file failed"
                 );
-                break Err(from_win32(&error));
+                return Err(from_win32(&error));
             }
         }
     }
+    for ov in &overrides {
+        splice_override(ov, request.offset, out);
+    }
+    Ok(())
 }
 
 fn into_target(
     request: &Request,
     target: Target,
     len: usize,
+    zlib: Option<&[u8]>,
     fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     match target {
-        Target::Title => into_destination(request, len, fill),
+        Target::Title => into_destination(request, len, zlib, fill),
         Target::Buffer(at, room) => into_buffer(at, room, len, fill),
     }
 }
@@ -1203,8 +1555,14 @@ fn into_buffer(
 fn into_destination(
     request: &Request,
     len: usize,
-    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    zlib: Option<&[u8]>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if len > buffers::CAP && len <= buffers::MAX_REUSED {
+        return buffers::shared(len, zlib, |data, hit| {
+            land(request, len, data, |out| if hit { Ok(len) } else { fill(out) })
+        });
+    }
     buffers::with(&buffers::STAGING, len, |data| land(request, len, data, fill))
 }
 
@@ -1287,6 +1645,11 @@ fn into_pages(
             held = super::xmem::PhysicalWrite::resolve(pages, offset, n);
         }
         written = held.as_ref().is_some_and(|hold| hold.copy(data));
+    }
+    if written && let Some(hold) = &held {
+        for (store, at, bytes) in hold.stored() {
+            written_unseen(store, at, bytes);
+        }
     }
     // A failed copy may already have written an earlier run. Hold it through
     // the end of landing as well.
@@ -1723,6 +2086,8 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            during_simulation: WORKERS,
+            deferred: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1814,13 +2179,72 @@ mod tests {
             lanes.lanes.insert(0, lane);
             lanes.submit(0);
 
-            let job = lanes.start().unwrap();
+            let job = lanes.start(None).unwrap();
             assert!(destinations::destination_in_flight(at, 4096));
             lanes.finish(&job, result);
             assert!(destinations::destination_in_flight(at, 4096), "{result:?}");
             drop(job);
             assert!(!destinations::destination_in_flight(at, 4096), "{result:?}");
         }
+    }
+
+    #[test]
+    fn a_decode_burst_yields_for_one_simulation_and_can_catch_up_afterwards() {
+        let mut l = lanes(STAGING);
+        l.during_simulation = 2;
+        l.lanes.insert(0, Lane::new(0, 64));
+        for n in 1..=5 {
+            read(&mut l, 0, ZLIB, n * 4096);
+        }
+        l.submit(0);
+        let first = l.start(Some(7)).unwrap();
+        let _second = l.start(Some(7)).unwrap();
+
+        // The next compressed read waits, but a worker finishing a read can
+        // take its place immediately. No peer needs waking just yet.
+        assert!(l.start(Some(7)).is_none());
+        l.finish(&first, Ok(()));
+        assert!(!l.resume(Some(7)));
+        let third = l.start(Some(7)).unwrap();
+        assert_eq!(third.request.destination_size, 3 * 4096);
+        assert!(l.start(Some(7)).is_none());
+
+        // The queue is still busy. A finish outside simulation wakes the
+        // pool once and the old backlog stays eligible in the next frame.
+        assert!(l.resume(None));
+        assert!(!l.resume(None));
+        let fourth = l.start(None).unwrap();
+        let fifth = l.start(Some(8)).unwrap();
+        assert_eq!((fourth.seq, fifth.seq), (first.seq + 3, first.seq + 4));
+
+        // A fresh burst on the same lane yields again.
+        read(&mut l, 0, ZLIB, 1024);
+        l.submit(0);
+        assert!(l.start(Some(8)).is_none());
+        assert!(l.resume(Some(9)));
+        assert_eq!(l.start(Some(9)).unwrap().request.destination_size, 1024);
+    }
+
+    #[test]
+    fn a_deferred_texture_does_not_block_another_lane_or_get_overtaken() {
+        let mut l = lanes(STAGING);
+        l.during_simulation = 2;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(-1, 64));
+        for _ in 0..3 {
+            read(&mut l, 0, 7 << 1, 4096);
+        }
+        read(&mut l, 0, 0, 1024);
+        read(&mut l, 1, 0, 1024);
+        l.submit(0);
+        let _first = l.start(Some(1)).unwrap();
+        let _second = l.start(Some(1)).unwrap();
+        l.submit(1);
+
+        assert_eq!(l.start(Some(1)).unwrap().lane, 1);
+        assert!(l.start(Some(1)).is_none());
+        assert_eq!(l.start(None).unwrap().request.options, 7 << 1);
+        assert_eq!(l.start(Some(1)).unwrap().request.options, 0);
     }
 
     #[test]
@@ -1845,7 +2269,7 @@ mod tests {
             entry.store(E_PENDING, Ordering::Release);
         }
         l.submit(0);
-        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        let jobs: Vec<Job> = (0..3).map(|_| l.start(None).unwrap()).collect();
         l.finish(&jobs[2], Ok(()));
         l.finish(&jobs[0], Ok(()));
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
@@ -2046,12 +2470,72 @@ mod tests {
         assert_eq!(out, plain);
     }
 
+    use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU8;
+
+    use pengvin_linux::mem::Store;
 
     use read_buffers::{Held, ReadBuffers};
 
     static LANDED_IN_TITLE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        /// Each store a test writes through, by the address of its window.
+        static WINDOWS: RefCell<Vec<(Store, usize)>> = const { RefCell::new(Vec::new()) };
+        /// What the feed was told, with the store's bytes there when it was told.
+        static MARKS: RefCell<Vec<(Store, u64, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn written_unseen(store: Store, at: u64, len: u64) {
+        let window = WINDOWS.with(|windows| {
+            windows.borrow().iter().find(|&&(of, _)| of == store).map(|&(_, window)| window)
+        });
+        let window = window.expect("a store the test writes through");
+        let from = (window + at as usize) as *const u8;
+        // SAFETY: the test keeps the window alive while it lands, and `at + len` is inside it.
+        let bytes = unsafe { std::slice::from_raw_parts(from, len as usize) };
+        MARKS.with(|marks| marks.borrow_mut().push((store, at, bytes.to_vec())));
+    }
+
+    #[test]
+    fn a_landing_by_page_list_tells_the_feed_exactly_the_store_bytes_it_wrote_once_written() {
+        let mut first = vec![0u8; 2 * PAGE];
+        let mut second = vec![0u8; PAGE];
+        let stores = [2 * PAGE, PAGE].map(|bytes| pengvin_linux::mem::ram(bytes, false).unwrap());
+        let windows = [first.as_ptr() as usize, second.as_ptr() as usize];
+        WINDOWS.with(|w| w.borrow_mut().extend(stores.into_iter().zip(windows)));
+        let mut pages = crate::modules::xmem::pages_over(&mut first, stores[0]);
+        pages.extend(crate::modules::xmem::pages_over(&mut second, stores[1]));
+        type Landing = (usize, usize, Vec<(Store, u64, u64)>);
+        let cases: [Landing; 3] = [
+            (2 * PAGE - 3, 8, vec![(stores[0], 2 * PAGE as u64 - 3, 3), (stores[1], 0, 5)]),
+            (PAGE + 100, 50, vec![(stores[0], PAGE as u64 + 100, 50)]),
+            (10, 0, vec![(stores[0], 10, 0)]),
+        ];
+        let mut backing = Vec::new();
+        for (k, &(offset, len, ref told)) in cases.iter().enumerate() {
+            let data: Vec<u8> = (0..len).map(|i| (1 + k * 50 + i) as u8).collect();
+            into_pages(&pages, offset, &data, &mut backing).unwrap();
+            let mut from = 0;
+            let expected: Vec<(Store, u64, Vec<u8>)> = told
+                .iter()
+                .map(|&(store, at, n)| {
+                    from += n as usize;
+                    (store, at, data[from - n as usize..from].to_vec())
+                })
+                .collect();
+            let marks = MARKS.with(|marks| std::mem::take(&mut *marks.borrow_mut()));
+            assert_eq!(marks, expected, "landing {len} bytes at {offset}");
+        }
+        assert_eq!(crate::modules::xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_eq!(backing[0].stored(), cases[0].2);
+        drop(backing);
+        WINDOWS.with(|w| w.borrow_mut().clear());
+        for store in stores {
+            pengvin_linux::mem::close(store).unwrap();
+        }
+    }
 
     pub(super) fn landed_in_title(at: usize, n: usize) {
         LANDED_IN_TITLE
@@ -2501,5 +2985,174 @@ mod tests {
             "a page destination is never asked"
         );
         assert!(!asked.iter().any(|&(a, _)| a == 0), "nor a null address");
+    }
+
+    static OVERRIDE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn override_path_matching_normalizes_separators_case_and_boundaries() {
+        let cases = [
+            ("exact filename", "data/audio.rpf", "audio.rpf", true),
+            (
+                "windows backslash and uppercase",
+                r"C:\Title\X64\Audio\Sfx.rpf",
+                r"x64\AUDIO\sfx.RPF",
+                true,
+            ),
+            (
+                "leading slash suffix",
+                "/mnt/title/update/common.rpf",
+                "/update/common.rpf",
+                true,
+            ),
+            (
+                "exact full path match",
+                "common.rpf",
+                "COMMON.RPF",
+                true,
+            ),
+            (
+                "rejects partial filename boundary collision",
+                "/mnt/title/sfx_audio.rpf",
+                "audio.rpf",
+                false,
+            ),
+            (
+                "rejects empty suffix",
+                "/mnt/title/audio.rpf",
+                "",
+                false,
+            ),
+        ];
+        for (name, path, suffix, want) in cases {
+            let norm_path = normalize_override_path(path);
+            let norm_suffix = normalize_override_path(suffix);
+            assert_eq!(
+                path_matches_suffix(&norm_path, &norm_suffix),
+                want,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mod_overrides_fast_path_exact_partial_splice_and_lifecycle() {
+        let _serial = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_mod_overrides();
+            }
+        }
+        let _guard = ClearOnDrop;
+        clear_mod_overrides();
+
+        // Fast-path flag is off when registry is empty, and empty suffixes are rejected.
+        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+        assert_eq!(register_mod_override("", 0, vec![1, 2, 3]), 0);
+        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+        assert!(!unregister_mod_override(0));
+        assert!(!unregister_mod_override(999));
+
+        // Create a real file in a nested directory so suffix matching tests separators & case.
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("SubDir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let disk_bytes: Vec<u8> = (0u8..64).collect();
+        let file_path = subdir.join("OverridePack.bin");
+        std::fs::write(&file_path, &disk_bytes).unwrap();
+        let file = open(&file_path);
+
+        // Exact full-request replacement via Windows-style uppercase backslash suffix.
+        let h_exact = register_mod_override(r"SUBDIR\OVERRIDEPACK.BIN", 16, vec![0xAA; 16]);
+        assert_ne!(h_exact, 0);
+        assert!(HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+
+        let mut out = vec![0u8; 16];
+        let req_exact = request(0, out.as_mut_ptr().cast(), 16, file, 16, 16);
+        assert_eq!(execute(&req_exact), Ok(()));
+        assert_eq!(out, vec![0xAA; 16]);
+
+        // Table of partial overlaps (inside, leading edge, trailing edge, disjoint) over [10..30].
+        clear_mod_overrides();
+        let splice_cases: &[(&str, u64, &[u8], u64, usize, Vec<u8>)] = &[
+            (
+                "interior slice",
+                14,
+                &[0xF1, 0xF2, 0xF3, 0xF4],
+                10,
+                12,
+                vec![10, 11, 12, 13, 0xF1, 0xF2, 0xF3, 0xF4, 18, 19, 20, 21],
+            ),
+            (
+                "leading edge overlap",
+                6,
+                &[0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5],
+                10,
+                6,
+                vec![0xB4, 0xB5, 12, 13, 14, 15],
+            ),
+            (
+                "trailing edge overlap",
+                14,
+                &[0xC0, 0xC1, 0xC2, 0xC3],
+                10,
+                6,
+                vec![10, 11, 12, 13, 0xC0, 0xC1],
+            ),
+            (
+                "disjoint override leaves disk bytes untouched",
+                40,
+                &[0xDD; 8],
+                10,
+                6,
+                vec![10, 11, 12, 13, 14, 15],
+            ),
+        ];
+        for (name, ov_off, ov_data, req_off, req_len, want) in splice_cases {
+            let h = register_mod_override("subdir/overridepack.bin", *ov_off, ov_data.to_vec());
+            let mut buf = vec![0u8; *req_len];
+            let req = request(0, buf.as_mut_ptr().cast(), *req_len, file, *req_off, *req_len);
+            assert_eq!(execute(&req), Ok(()), "case {name}");
+            assert_eq!(buf, *want, "case {name}");
+            assert!(unregister_mod_override(h), "unregister case {name}");
+            assert!(
+                !HAS_MOD_OVERRIDES.load(Ordering::Relaxed),
+                "fast path restored after unregistering last override ({name})"
+            );
+        }
+
+        // End-to-end queue EnqueueRequest + Submit splice, verifying disk file stays untouched.
+        let h_q = register_mod_override(r"SubDir\overridepack.bin", 4, vec![0xE1, 0xE2, 0xE3, 0xE4]);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut qout = vec![0u8; 12];
+        enqueue(queue, &request(0, qout.as_mut_ptr().cast(), 12, file, 0, 12));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(qout, vec![0, 1, 2, 3, 0xE1, 0xE2, 0xE3, 0xE4, 8, 9, 10, 11]);
+        void(queue, 0x40);
+
+        // Disk contents must never be mutated.
+        assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
+
+        // Double unregister returns false; clear disables fast path cleanly.
+        assert!(unregister_mod_override(h_q));
+        assert!(!unregister_mod_override(h_q));
+        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+
+        let _h1 = register_mod_override("overridepack.bin", 0, vec![0x99; 4]);
+        let _h2 = register_mod_override("other.bin", 0, vec![0x88; 4]);
+        assert!(HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+        clear_mod_overrides();
+        assert!(!HAS_MOD_OVERRIDES.load(Ordering::Relaxed));
+
+        // After clearing, original disk bytes are read again.
+        let mut restored = vec![0u8; 8];
+        let req_after = request(0, restored.as_mut_ptr().cast(), 8, file, 0, 8);
+        assert_eq!(execute(&req_after), Ok(()));
+        assert_eq!(restored, disk_bytes[..8]);
     }
 }

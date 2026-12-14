@@ -360,6 +360,9 @@ pub(super) fn start(sample: fn() -> Option<Sample>) {
                 let Some(mut now) = sample() else {
                     return;
                 };
+                let window_ms = since.elapsed().as_millis() as u64;
+                since = Instant::now();
+                super::vram::report(&now, window_ms);
                 now.fds = open_fds();
                 let mut maps_top = String::new();
                 match map_census(&now.windows) {
@@ -370,8 +373,6 @@ pub(super) fn start(sample: fn() -> Option<Sample>) {
                     }
                     None => now.maps = map_count(),
                 }
-                let window_ms = since.elapsed().as_millis() as u64;
-                since = Instant::now();
                 tracing::info!(
                     "{} maps_top={maps_top}",
                     line(&now, &before, &limits, window_ms)

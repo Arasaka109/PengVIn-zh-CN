@@ -1,6 +1,7 @@
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -328,6 +329,21 @@ fn steam_client(hid: &Path, dev: &Path) -> Option<PathBuf> {
     clients.next().is_none().then_some(node)
 }
 
+/// The touchpad click in a Sony pad's input report (as hid-playstation reads them): the second bit of the
+/// third button byte, which follows the four stick bytes on a DualShock 4 and on a DualSense's short report,
+/// and the sticks, triggers and a sequence byte on a DualSense's full report. Bluetooth reports carry one
+/// (DualSense 0x31) or two (DualShock 4 0x11) bytes more before them. None for any other report.
+fn touchpad_click(kind: Kind, report: &[u8]) -> Option<bool> {
+    let at = match (kind, report.first()?) {
+        (Kind::DualSense | Kind::DualSenseEdge, 0x01) if report.len() >= 64 => 10,
+        (Kind::DualSense | Kind::DualSenseEdge, 0x31) => 11,
+        (Kind::DualSense | Kind::DualSenseEdge | Kind::DualShock4, 0x01) => 7,
+        (Kind::DualShock4, 0x11) => 9,
+        _ => return None,
+    };
+    report.get(at).map(|buttons| buttons & 0x02 != 0)
+}
+
 fn hidraw_node(hid: &Path, dev: &Path) -> Option<PathBuf> {
     fs::read_dir(hid.join("hidraw"))
         .ok()?
@@ -356,6 +372,7 @@ pub fn access_problem(found: &Found) -> Option<String> {
             let Ok(path) = std::ffi::CString::new(node.as_os_str().as_encoded_bytes()) else {
                 return false;
             };
+            // SAFETY: `path` is NUL-terminated and outlives the call.
             unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
         });
         return (!available).then(|| {
@@ -382,6 +399,9 @@ pub struct Pad {
     event: File,
     hid: Option<File>,
     touchpad: Option<File>,
+    /// The pad's hidraw node, read for the touchpad click when the touchpad's own node cannot be opened.
+    raw_touchpad: Option<File>,
+    raw_clicked: Cell<bool>,
     sent: Option<Output>,
     seq: u8,
     effect: Option<i16>,
@@ -404,6 +424,8 @@ impl Pad {
             event,
             hid,
             touchpad: None,
+            raw_touchpad: None,
+            raw_clicked: Cell::new(false),
             sent: None,
             seq: 0,
             effect: None,
@@ -433,11 +455,26 @@ impl Pad {
                 .open(node)
                 .ok()
         });
+        // Without read access to the touchpad's node, the hidraw node (the one the pad's outputs go to,
+        // which udev rules for these pads commonly open to the user) carries the click in its reports.
+        let raw_touchpad = found
+            .hidraw
+            .as_ref()
+            .filter(|_| touchpad.is_none() && found.kind.has_sony_outputs())
+            .and_then(|node| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(node)
+                    .ok()
+            });
         Ok(Pad {
             found,
             event,
             hid: None,
             touchpad,
+            raw_touchpad,
+            raw_clicked: Cell::new(false),
             sent: None,
             seq: 0,
             effect: None,
@@ -470,10 +507,16 @@ impl Pad {
         Ok(bits)
     }
 
+    /// Whether the touchpad's click can be read, from its own node or from the pad's hidraw reports, so it
+    /// can stand for View.
+    pub fn has_touchpad(&self) -> bool {
+        self.touchpad.is_some() || self.raw_touchpad.is_some()
+    }
+
     /// Whether the touchpad is clicked down now (false without one, or when it cannot be read).
     pub fn touchpad_clicked(&self) -> bool {
         let Some(touchpad) = &self.touchpad else {
-            return false;
+            return self.raw_touchpad_clicked();
         };
         let mut keys = [0u8; KEY_BYTES];
         // SAFETY: `keys` has room for `KEY_BYTES`, matching `EVIOCGKEY`.
@@ -481,6 +524,20 @@ impl Pad {
             return false;
         }
         keys.get(usize::from(BTN_LEFT / 8)).is_some_and(|b| b & (1 << (BTN_LEFT % 8)) != 0)
+    }
+
+    /// The touchpad click from the newest of the hidraw reports waiting, or the last one seen when none is.
+    fn raw_touchpad_clicked(&self) -> bool {
+        let Some(mut raw) = self.raw_touchpad.as_ref() else {
+            return false;
+        };
+        let mut report = [0u8; 128];
+        while let Ok(n @ 1..) = raw.read(&mut report) {
+            if let Some(clicked) = touchpad_click(self.found.kind, &report[..n]) {
+                self.raw_clicked.set(clicked);
+            }
+        }
+        self.raw_clicked.get()
     }
 
     pub fn read_keys(&self, keys: &mut [u8; KEY_BYTES]) -> io::Result<()> {
@@ -578,6 +635,30 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touchpad_click_in_sony_reports() {
+        let report = |id: u8, len: usize, at: usize, byte: u8| {
+            let mut r = vec![0u8; len];
+            r[0] = id;
+            r[at] = byte;
+            r
+        };
+        // DualSense over USB: the full report, touchpad with the PS button (bit 0) beside it.
+        assert_eq!(touchpad_click(Kind::DualSense, &report(0x01, 64, 10, 0x03)), Some(true));
+        assert_eq!(touchpad_click(Kind::DualSense, &report(0x01, 64, 10, 0x01)), Some(false));
+        // DualSense over Bluetooth, the full report and the short one before the driver asks for it.
+        assert_eq!(touchpad_click(Kind::DualSenseEdge, &report(0x31, 78, 11, 0x02)), Some(true));
+        assert_eq!(touchpad_click(Kind::DualSense, &report(0x01, 10, 7, 0x02)), Some(true));
+        // DualShock 4 over USB and over Bluetooth.
+        assert_eq!(touchpad_click(Kind::DualShock4, &report(0x01, 64, 7, 0x02)), Some(true));
+        assert_eq!(touchpad_click(Kind::DualShock4, &report(0x11, 78, 9, 0x02)), Some(true));
+        assert_eq!(touchpad_click(Kind::DualShock4, &report(0x11, 78, 9, 0x00)), Some(false));
+        // Reports with no buttons in them, and pads that are not Sony's.
+        assert_eq!(touchpad_click(Kind::DualSense, &report(0x05, 41, 10, 0x02)), None);
+        assert_eq!(touchpad_click(Kind::DualSense, &[0x01]), None);
+        assert_eq!(touchpad_click(Kind::Other, &report(0x01, 64, 10, 0x02)), None);
+    }
 
     #[test]
     fn ioctl_numbers_match_the_kernel_headers() {

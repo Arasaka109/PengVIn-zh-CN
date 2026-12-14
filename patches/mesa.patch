@@ -2668,10 +2668,10 @@ index da2a20c..e085368 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  radv_GetMemoryFdPropertiesKHR(VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType, int fd,
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
-index dcc1717..30628c7 100644
+index dcc1717..b0f4d90 100644
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
-@@ -13,8 +13,11 @@
+@@ -13,8 +13,12 @@
  #include "tools/radv_rmv.h"
  #include "radv_android.h"
  #include "radv_buffer.h"
@@ -2679,11 +2679,12 @@ index dcc1717..30628c7 100644
  #include "radv_entrypoints.h"
  #include "radv_image.h"
 +#include "radv_um.h"
++#include "../addrlib/inc/addrtypes.h"
 +#include "radv_pengvin_probe.h"
  
  #include "vk_debug_utils.h"
  #include "vk_log.h"
-@@ -132,6 +135,23 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
+@@ -132,6 +136,23 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
        result = radv_bo_from_ptr(device, mem->vk.host_ptr, pAllocateInfo->allocationSize, priority, mem);
        if (result != VK_SUCCESS)
           goto fail;
@@ -2707,7 +2708,7 @@ index dcc1717..30628c7 100644
     } else {
        const struct radv_physical_device *pdev = radv_device_physical(device);
        uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
-@@ -275,6 +295,239 @@ radv_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbac
+@@ -275,6 +296,303 @@ radv_FreeMemory(VkDevice _device, VkDeviceMemory _mem, const VkAllocationCallbac
     radv_free_memory(device, pAllocator, mem);
  }
  
@@ -2865,6 +2866,69 @@ index dcc1717..30628c7 100644
 +
 +/* The named calls are found here, before the device's dispatch table: they are no Vulkan commands, and the
 + * loader hands names it does not know to the driver. */
++/* Private contract: single-level D16 attachment and R16 storage view, both in GENERAL.
++ * Bind at exactly the same memory and offset. A memory dependency must separate uses of
++ * the two images. Vulkan's alias bit alone does not promise identical layout across formats.
++ */
++static VKAPI_ATTR VkResult VKAPI_CALL
++radv_CreateShadowPairPENGVIN(VkDevice _device, const VkImageCreateInfo *infos, VkImage *pair)
++{
++   VK_FROM_HANDLE(radv_device, device, _device);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   const VkImageCreateFlags allowed_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
++                                            VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++   const bool gfx12 = pdev->info.gfx_level >= GFX12;
++   const uint8_t swizzle = gfx12 ? ADDR3_64KB_2D : ADDR_SW_64KB_Z_X;
++   if (!radv_um_gfx_version(pdev->info.gfx_level) || infos[0].format != VK_FORMAT_D16_UNORM ||
++       infos[1].format != VK_FORMAT_R16_UNORM || !(infos[0].usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
++       !(infos[1].usage & VK_IMAGE_USAGE_STORAGE_BIT))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   for (unsigned i = 0; i < 2; i++) {
++      const VkImageCreateInfo *info = &infos[i];
++      if (info->samples != VK_SAMPLE_COUNT_1_BIT || info->imageType != VK_IMAGE_TYPE_2D || info->mipLevels != 1 ||
++          info->tiling != VK_IMAGE_TILING_OPTIMAL || !(info->flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
++          (info->flags & ~allowed_flags) || info->arrayLayers != infos[0].arrayLayers ||
++          info->extent.width != infos[0].extent.width || info->extent.height != infos[0].extent.height ||
++          info->extent.depth != 1)
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   }
++
++   const struct radeon_surf *first = NULL;
++   struct radv_image *depth = NULL;
++   for (unsigned i = 0; i < 2; i++) {
++      const struct radv_image_create_info ci = {
++         .vk_info = &infos[i],
++         .no_metadata_planes = true,
++         .shadow_swizzle = swizzle,
++      };
++      VkResult result = radv_image_create(_device, &ci, NULL, &pair[i], false);
++      if (result != VK_SUCCESS) {
++         if (i)
++            radv_DestroyImage(_device, pair[0], NULL);
++         return result;
++      }
++
++      VK_FROM_HANDLE(radv_image, image, pair[i]);
++      const struct radeon_surf *surf = &image->planes[0].surface;
++      if (surf->u.gfx9.swizzle_mode != swizzle || surf->u.gfx9.surf_offset || surf->tile_swizzle ||
++          surf->bpe != 2 || surf->blk_w != 1 || surf->blk_h != 1 ||
++          (gfx12 && (surf->u.gfx9.gfx12_enable_dcc || radv_image_has_hiz(image))) ||
++          radv_image_has_htile(image) || radv_image_has_dcc(image) || radv_image_has_cmask(image) ||
++          (i && (image->size != depth->size || surf->u.gfx9.resource_type != first->u.gfx9.resource_type ||
++                 surf->u.gfx9.pitch[0] != first->u.gfx9.pitch[0] || surf->u.gfx9.surf_pitch != first->u.gfx9.surf_pitch ||
++                 surf->u.gfx9.surf_slice_size != first->u.gfx9.surf_slice_size))) {
++         radv_DestroyImage(_device, pair[i], NULL);
++         if (i)
++            radv_DestroyImage(_device, pair[0], NULL);
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      }
++      first = surf;
++      depth = image;
++   }
++   return VK_SUCCESS;
++}
++
 +VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 +radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
 +{
@@ -2873,6 +2937,7 @@ index dcc1717..30628c7 100644
 +      const char *name;
 +      PFN_vkVoidFunction fn;
 +   } named[] = {
++      {"vkCreateShadowPairPENGVIN", (PFN_vkVoidFunction)radv_CreateShadowPairPENGVIN},
 +      {"vkGetUnifiedMemoryFactsPENGVIN", (PFN_vkVoidFunction)radv_GetUnifiedMemoryFactsPENGVIN},
 +      {"vkMakeUnifiedMemoryPagesPENGVIN", (PFN_vkVoidFunction)radv_MakeUnifiedMemoryPagesPENGVIN},
 +      {"vkGetUnifiedMemoryPagesPENGVIN", (PFN_vkVoidFunction)radv_GetUnifiedMemoryPagesPENGVIN},
@@ -2947,7 +3012,7 @@ index dcc1717..30628c7 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  radv_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **ppData)
  {
-@@ -335,7 +588,7 @@ VKAPI_ATTR uint64_t VKAPI_CALL
+@@ -335,7 +653,7 @@ VKAPI_ATTR uint64_t VKAPI_CALL
  radv_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
  {
     VK_FROM_HANDLE(radv_device_memory, mem, pInfo->memory);
@@ -2969,10 +3034,23 @@ index d1ff127..725b102 100644
  };
  
 diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
-index 91eaeec..f6fc79f 100644
+index 91eaeec..df49e56 100644
 --- a/src/amd/vulkan/radv_image.c
 +++ b/src/amd/vulkan/radv_image.c
-@@ -1862,6 +1862,17 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
+@@ -1190,6 +1190,12 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
+          image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
+       }
+
++      if (create_info.shadow_swizzle) {
++         image->planes[plane].surface.flags &= ~RADEON_SURF_TC_COMPATIBLE_HTILE;
++         image->planes[plane].surface.flags |= RADEON_SURF_FORCE_SWIZZLE_MODE;
++         image->planes[plane].surface.u.gfx9.swizzle_mode = create_info.shadow_swizzle;
++      }
++
+       radv_surface_init(pdev, &info, &image->planes[plane].surface);
+
+       if (plane == 0) {
+@@ -1862,6 +1868,17 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
  
        radv_GetImageMemoryRequirements2(_device, &info, &reqs);
  
@@ -2990,6 +3068,18 @@ index 91eaeec..f6fc79f 100644
        if (mem->alloc_size) {
           if (offset + reqs.memoryRequirements.size > mem->alloc_size) {
              if (status)
+diff --git a/src/amd/vulkan/radv_image.h b/src/amd/vulkan/radv_image.h
+index 3cbf6c0..8655559 100644
+--- a/src/amd/vulkan/radv_image.h
++++ b/src/amd/vulkan/radv_image.h
+@@ -416,6 +416,7 @@ struct radv_image_create_info {
+    bool scanout;
+    bool no_metadata_planes;
+    bool prime_blit_src;
++   uint8_t shadow_swizzle;
+    const struct radeon_bo_metadata *bo_metadata;
+ };
+
 diff --git a/src/amd/vulkan/radv_pengvin_probe.c b/src/amd/vulkan/radv_pengvin_probe.c
 new file mode 100644
 index 0000000..d33239f
@@ -8877,10 +8967,10 @@ index fbb8d69..f7cf7a1 100644
                               nir_rounding_mode_undef);
     }
 diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
-index 3adfaf8..ced4117 100644
+index 3adfaf8..fd07109 100644
 --- a/src/compiler/spirv/vtn_amd.c
 +++ b/src/compiler/spirv/vtn_amd.c
-@@ -215,3 +215,711 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+@@ -215,3 +215,714 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
  
     return true;
  }
@@ -9369,9 +9459,12 @@ index 3adfaf8..ced4117 100644
 +      nir_def *sample = dim == GLSL_SAMPLER_DIM_MS ? sample_or_lod : zero;
 +      nir_def *lod = (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_BUF) ? zero : sample_or_lod;
 +
++      /* Only the runtime T# knows how to interpret a full register. A float type lets
++       * nir_opt_16bit_tex_image turn 0x3f800000 into 0x3c00 even on an R32_UINT view
++       * used by a later unsigned atomic min. Keep the data untyped unless already d16. */
 +      nir_bindless_image_store(&b->nb, t_sharp, coords, sample, data, lod, .image_dim = dim,
 +                               .image_array = is_array, .format = PIPE_FORMAT_NONE, .access = access,
-+                               .src_type = image_type);
++                               .src_type = image_d16 ? image_type : nir_type_invalid);
 +      return true;
 +   }
 +
@@ -9694,3 +9787,55 @@ index 657582f..eb83720 100644
     struct list_head outstanding_list;
  };
  
+diff --git a/src/vulkan/runtime/vk_frame_pacer.c b/src/vulkan/runtime/vk_frame_pacer.c
+index f116e85..605eab2 100644
+--- a/src/vulkan/runtime/vk_frame_pacer.c
++++ b/src/vulkan/runtime/vk_frame_pacer.c
+@@ -115,10 +115,13 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+    uint64_t gpu_start_time = UINT64_MAX;
+    uint64_t gpu_end_time = 0;
+    int64_t min_delay = INT64_MAX;
++   /* The busiest queue's GPU time: a queue runs its submissions in order, so their spans add up without overlap. */
++   uint64_t busy_max = 0;
+
+    /* For each queue, retrieve timestamp query results. */
+    hash_table_foreach(&frame_pacer->queues, entry) {
+       queue_context *queue_ctx = entry->data;
++      uint64_t busy = 0;
+
+       /* As this function must be externally synchronized and is the only place where queries are
+        * free'd, we don't need to lock the query ringbuffer here in order to read the first entry.
+@@ -139,6 +142,7 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+          cpu_start_time = MIN2(cpu_start_time, query_begin->submit_ts);
+
+          for (unsigned i = 0; i < num_timestamps; i += 2) {
++            const uint64_t begin_ts = query_begin->gpu_ts;
+             /* Calibrate GPU begin timestamp. */
+             uint64_t begin_gpu_ts =
+                frame_pacer->calibration.base_host_ts +
+@@ -155,6 +159,8 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+
+             /* Take the maximum of all GPU end timestamps. */
+             gpu_end_time = MAX2(gpu_end_time, query_end->gpu_ts);
++            if (query_end->gpu_ts > begin_ts)
++               busy += query_end->gpu_ts - begin_ts;
+          }
+
+          /* Reset Query Pool. */
+@@ -180,11 +186,15 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+          num_timestamps = queue_ctx->num_submits[frame_idx] * 2;
+       }
+       assert(queue_ctx->num_submits[frame_idx] == 0);
++      busy_max = MAX2(busy_max, busy);
+    }
+
+    /* Populate vk_frame_time_info. */
+    if (gpu_end_time) {
+-      frame->frame_time = (double)(gpu_end_time - gpu_start_time) *
++      /* The span from the first submission's start to the last one's end also counts the GPU idle between them,
++       * waiting on the CPU's next submission, and pacing to it holds the CPU back further every frame.
++       */
++      frame->frame_time = (double)MIN2(busy_max, gpu_end_time - gpu_start_time) *
+                           (double)frame_pacer->calibration.timestamp_period;
+       /* Cap the measured frame time at 10 FPS, in order to keep the application
+        * usable if anything went wrong.

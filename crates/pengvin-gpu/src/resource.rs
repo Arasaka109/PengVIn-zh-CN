@@ -78,7 +78,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResourceDesc {
     pub(crate) dimension: u32,
     pub(crate) alignment: u64,
@@ -153,15 +153,42 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture
         flags: desc.flags,
     };
     let key = (resource, crate::console::current().pipes());
-    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return known.clone();
+    let local_idx = {
+        let h = u64::from(resource.width)
+            ^ (u64::from(resource.height) << 16)
+            ^ (u64::from(resource.format) << 32)
+            ^ (u64::from(resource.mips) << 44)
+            ^ (u64::from(resource.depth_or_array) << 52)
+            ^ u64::from(resource.flags);
+        ((h.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) as usize) & 63
+    };
+    type LocalLayoutEntry = Option<((Resource, texture::Pipes), Option<Arc<texture::Texture>>)>;
+    thread_local! {
+        static LOCAL_LAYOUTS: std::cell::RefCell<[LocalLayoutEntry; 64]> =
+            const { std::cell::RefCell::new([const { None }; 64]) };
     }
-    let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
-    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
-    if layouts.len() >= LAYOUTS_KEPT {
-        layouts.clear();
+    if let Some(hit) = LOCAL_LAYOUTS.with_borrow(|cache| {
+        cache[local_idx]
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
     }
-    layouts.entry(key).or_insert(made).clone()
+    let result = if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        known.clone()
+    } else {
+        let made = texture::Texture::of(&key.0, key.1).ok().map(Arc::new);
+        let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+        if layouts.len() >= LAYOUTS_KEPT {
+            layouts.clear();
+        }
+        layouts.entry(key).or_insert(made).clone()
+    };
+    LOCAL_LAYOUTS.with_borrow_mut(|cache| {
+        cache[local_idx] = Some((key, result.clone()));
+    });
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -772,6 +799,7 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Made {
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,

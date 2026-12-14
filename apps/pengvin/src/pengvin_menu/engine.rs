@@ -4,7 +4,7 @@ use super::config;
 use super::hook::hook_vtable_slot;
 use super::shared;
 use pengvin_loader::frame_rate::Interval;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const VT_SETTINGS_MGR_RVA: usize = 0x6194cc0;
 const SLOT_NEEDS_UPDATE: usize = 4; // +0x20
@@ -26,6 +26,10 @@ const OFF_OUT_WIDTH: usize = 0x654;
 const OFF_OUT_HEIGHT: usize = 0x658;
 const OFF_FRAME_RATE: usize = 0x660;
 const OFF_SYNC_INTERVAL: usize = 0x664;
+/// The title's detail distance (its lodScale), grass distance and small-object size (f32), in `shared::GEOMETRY`'s order.
+const OFF_GEOMETRY: [usize; 3] = [OFF_LOD_SCALE, 0x518, 0x55C];
+/// The title's global illumination quality (i32): 0 has no ray-traced lighting.
+const OFF_GI: usize = 0x4A8;
 
 static ORIG_NEEDS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicU32 = AtomicU32::new(0);
@@ -34,6 +38,14 @@ static BOOT_OUT_W: AtomicU32 = AtomicU32::new(0);
 static BOOT_OUT_H: AtomicU32 = AtomicU32::new(0);
 static BOOT_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
 static BOOT_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(1);
+/// The title's own `OFF_GEOMETRY` values at boot (f32 bits): the menu's rows multiply these.
+static BOOT_GEOMETRY: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// The title's own `OFF_GI` at boot, which ray-traced lighting back on restores.
+static BOOT_GI: AtomicU32 = AtomicU32::new(0);
+/// An output size confirmed in the menu for the title to change to (`w << 32 | h`; 0 for none).
+static OUTPUT_ASK: AtomicU64 = AtomicU64::new(0);
+/// `PENDING_APPLY`'s bit for `OUTPUT_ASK`, beside `config`'s fields.
+const OUTPUT_FIELD: u32 = 1 << 31;
 
 /// The frame rate and VSync picked in the menu this run, on our frame clock and the swapchain. Until one is
 /// picked, both run as the config asked at boot.
@@ -52,9 +64,16 @@ pub fn sync_gpu_pacing() {
     }
 }
 
-/// Never writes `OFF_SCALING_MODE` or `OFF_OUT_WIDTH/HEIGHT` mid-game (unpause crashes / freezes).
 pub fn mark_engine_dirty(fields: u32) {
     PENDING_APPLY.fetch_or(fields, Ordering::Release);
+}
+
+/// The title changes its output to `w`x`h` on the next settings write: its own `set` sees the size change,
+/// keeps the block as pending and asks for a device reset, whose callbacks recompute the render sizes, re-pick
+/// the upscaler and rebuild the targets.
+pub fn request_output(w: u32, h: u32) {
+    OUTPUT_ASK.store(u64::from(w) << 32 | u64::from(h), Ordering::Release);
+    mark_engine_dirty(OUTPUT_FIELD);
 }
 
 pub fn boot_output_size() -> (u32, u32) {
@@ -76,19 +95,34 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
                 BOOT_OUT_H.store(bh, Ordering::Relaxed);
                 BOOT_FRAME_RATE.store(fps, Ordering::Relaxed);
                 BOOT_SYNC_INTERVAL.store(sync, Ordering::Relaxed);
+                for (boot, off) in BOOT_GEOMETRY.iter().zip(OFF_GEOMETRY) {
+                    boot.store((cur.add(off) as *const u32).read_unaligned(), Ordering::Relaxed);
+                }
+                BOOT_GI.store((cur.add(OFF_GI) as *const u32).read_unaligned(), Ordering::Relaxed);
+                if config::geometry_scales() != [1.0; 3] {
+                    mark_engine_dirty(config::GEOMETRY_FIELDS);
+                }
+                if config::title_gi_off() {
+                    mark_engine_dirty(config::GI);
+                }
                 super::log(&format!(
                     "engine: SettingsManager observed @{manager:#x} boot_res={bw}x{bh} fps={fps} sync={sync} taa={taa} gamma={gam}"
                 ));
             }
         }
 
+        super::ultrawide::flush_upscaler();
+
         // Flush SettingsManager::set only once PengVIn Settings has closed (or at boot): avoids hitching while cycling AA
         // and the title's "Save Settings?" modal on exit.
         if PENDING_APPLY.load(Ordering::Acquire) != 0 && !super::page::is_active() {
-            let busy = unsafe {
-                *((manager + OFF_PENDING_FLAG) as *const u8) != 0
-                    || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
-            };
+            // A block held for the renderer's listeners is busy too: its flag drops for a moment inside each update,
+            // and a set then would put the current block over the held profile.
+            let busy = pengvin_loader::hdr_calibration::holding()
+                || unsafe {
+                    *((manager + OFF_PENDING_FLAG) as *const u8) != 0
+                        || *((manager + OFF_RESTART_FLAG) as *const u8) != 0
+                };
             if !busy {
                 let fields = PENDING_APPLY.swap(0, Ordering::AcqRel);
                 apply_block_now(manager, fields);
@@ -124,6 +158,25 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_SYNC_INTERVAL) as *mut u32).write_unaligned(sync.max(1));
         }
 
+        if has_boot {
+            // The lodScale is Detail Distance's share of the title's own times View Distance; a `dev.lod_scale` holds it.
+            let lod = (fields & (config::GEOMETRY_FIELDS | config::VIEW_DISTANCE) != 0
+                && crate::settings::get().dev.lod_scale.is_none())
+            .then(config::view_distance);
+            let views = [lod, (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0), (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0)];
+            for (((boot, off), scale), view) in BOOT_GEOMETRY.iter().zip(OFF_GEOMETRY).zip(config::geometry_scales()).zip(views) {
+                let own = f32::from_bits(boot.load(Ordering::Relaxed));
+                // A value the title never set stays as it is: 0 would mean no detail at all.
+                if let Some(view) = view && own.is_finite() && own > 0.0 {
+                    (blk.add(off) as *mut f32).write_unaligned(own * scale * view);
+                }
+            }
+            if fields & config::GI != 0 {
+                let gi = if config::title_gi_off() { 0 } else { BOOT_GI.load(Ordering::Relaxed) };
+                (blk.add(OFF_GI) as *mut u32).write_unaligned(gi);
+            }
+        }
+
         let gamma = (config::gamma().round() as i32).clamp(0, 30) as u32;
         if fields & config::GAMMA != 0 {
             (blk.add(OFF_GAMMA) as *mut u32).write_unaligned(gamma);
@@ -143,20 +196,29 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_MOTION_BLUR_SCALE) as *mut f32).write_unaligned(mb_scale);
         }
 
-        if fields & config::VIEW_DISTANCE != 0 && crate::settings::get().dev.lod_scale.is_none() {
-            (blk.add(OFF_LOD_SCALE) as *mut f32).write_unaligned(config::view_distance());
+        let ask = OUTPUT_ASK.swap(0, Ordering::AcqRel);
+        if ask != 0 {
+            let (w, h) = ((ask >> 32) as u32, ask as u32);
+            let was = ((blk.add(OFF_OUT_WIDTH) as *const u32).read_unaligned(), (blk.add(OFF_OUT_HEIGHT) as *const u32).read_unaligned());
+            if super::apply_live_output(w, h) {
+                (blk.add(OFF_OUT_WIDTH) as *mut u32).write_unaligned(w);
+                (blk.add(OFF_OUT_HEIGHT) as *mut u32).write_unaligned(h);
+                config::output_applied(w, h);
+                super::log(&format!("engine: output {}x{} -> {w}x{h}", was.0, was.1));
+            } else {
+                super::log(&format!("engine: output {w}x{h} applies on the next launch"));
+            }
         }
-
-        // NOTE: Do NOT write OFF_SCALING_MODE (+0x594) or OFF_OUT_WIDTH/HEIGHT (+0x654/+0x658)
-        // into SettingsManager mid-game: mutating them corrupts render targets on unpause (crash +0x4dac5bf).
 
         let vtable = *(manager as *const usize);
         let set_fn: extern "win64" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + SLOT_SET_OFFSET) as *const usize));
         let changed = set_fn(manager, blk as usize);
         super::log(&format!(
-            "engine: SettingsManager::set -> changed={} fields={fields:#x}",
-            changed & 1
+            "engine: SettingsManager::set -> changed={} fields={fields:#x} geometry={:?} gi_off={}",
+            changed & 1,
+            config::geometry_scales(),
+            config::title_gi_off()
         ));
     }
 }

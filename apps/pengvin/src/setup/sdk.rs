@@ -277,3 +277,36 @@ impl Sdk {
         Ok(())
     }
 }
+
+pub fn apex_installed(settings: &Settings) -> bool {
+    use pengvin_gpu::vk::dlssg::apex;
+    let dir = settings.paths.apex_nr();
+    apex::has_models(&dir) && verified(&dir.join(apex::DLL), apex::SHA)
+}
+
+pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
+    use pengvin_gpu::vk::dlssg::apex;
+    const ADDON: &str = "https://github.com/apex-compute/ANR/releases/download/FG-V.B20/anr-fg-V.B20-addon.zip";
+    const DIGEST: &str = "750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae";
+    if apex_installed(settings) {
+        return Ok(());
+    }
+    let to = settings.paths.apex_package();
+    if to.exists() {
+        return Err(Failure::Config(format!("Incomplete Apex NR installation. Move {} aside and run pengvin setup apex-nr again.", to.display())));
+    }
+    tool::require("Apex NR", &UNZIP)?;
+    let parent = to.parent().unwrap();
+    std::fs::create_dir_all(parent).at(parent.display())?;
+    let staging = tempfile::tempdir_in(parent).at(parent.display())?;
+    let zip = staging.path().join("addon.zip");
+    let package = staging.path().join("package");
+    reporter.installing("Downloading Apex NR FG Beta from Apex Compute…");
+    fetch(ADDON, DIGEST, &zip, reporter)?;
+    tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
+    let dir = package.join(apex::PROVIDER);
+    if !apex::has_models(&dir) || !verified(&dir.join(apex::DLL), apex::SHA) {
+        return Err(Failure::Fetch("Apex NR provider verification failed".into()));
+    }
+    std::fs::rename(&package, &to).at(to.display())
+}

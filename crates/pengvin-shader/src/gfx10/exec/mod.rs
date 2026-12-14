@@ -452,6 +452,10 @@ pub struct Machine<'a> {
     pub fx: Effects,
     pub code_base: u64,
     pub limit: u64,
+    /// The loads, by instruction offset, that read the program and 0 beside it, as the translation
+    /// has a load of the code whose address nothing bounds. No memory is beside the program for
+    /// them, so what they read is the same wherever the program is.
+    pub code_only: std::collections::HashSet<usize>,
     pub host: &'a mut dyn Host,
     pub counts: Vec<Count>,
     ahead: bool,
@@ -481,6 +485,7 @@ impl<'a> Machine<'a> {
             },
             code_base: 0,
             limit: 1 << 20,
+            code_only: std::collections::HashSet::new(),
             host,
             counts: Vec::new(),
             ahead,
@@ -704,6 +709,13 @@ impl<'a> Machine<'a> {
         if let Some(rel) = code_at {
             let at = rel as usize;
             out.copy_from_slice(&code[at..at + out.len()]);
+            return Ok(0);
+        }
+        if self.code_only.contains(&inst.offset) {
+            for (k, byte) in out.iter_mut().enumerate() {
+                let rel = addr.wrapping_add(k as u64).wrapping_sub(self.code_base);
+                *byte = usize::try_from(rel).ok().and_then(|at| code.get(at)).copied().unwrap_or(0);
+            }
             return Ok(0);
         }
         if !self.host.read(addr, out) {

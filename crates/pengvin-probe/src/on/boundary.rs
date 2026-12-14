@@ -87,8 +87,8 @@ pub(crate) fn start(expand: Vec<String>) -> Result<(), String> {
         if write == sys::MAP_FAILED || exec == sys::MAP_FAILED {
             return Err(sys::error("mapping the thunk memory"));
         }
-        let tls = i32::try_from(pvprobe_tls_offset()).map_err(|_| "the probe's thread slot is out of reach".to_owned())?;
-        let origin = i32::try_from(pvprobe_where_offset()).map_err(|_| "the probe's thread slot is out of reach".to_owned())?;
+        let tls = i32::try_from(pvprobe_tls_offset()).map_err(|_too_far| "the probe's thread slot is out of reach".to_owned())?;
+        let origin = i32::try_from(pvprobe_where_offset()).map_err(|_too_far| "the probe's thread slot is out of reach".to_owned())?;
         let mut start = [0u8; 16];
         start[..8].copy_from_slice(&(exec as u64).to_le_bytes());
         start[8..].copy_from_slice(&(POOL as u64).to_le_bytes());

@@ -423,7 +423,7 @@ impl CommandList {
             && self.queries.occlusion_open.is_none()
             && !self.predicate.open
             && self.predicate.value == 0
-            && !super::bound::sampling()
+            && !super::bound::full_frame()
     }
 
     pub(super) fn reserve_mesh_grid(&mut self, first_address: u64, address: u64) -> Option<MeshGrid> {
@@ -823,7 +823,6 @@ impl CommandList {
         self.pause_rendering();
         self.quiesce();
         self.seg_work = true;
-        self.gates.push((self.cmd, None));
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
         self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages });
@@ -1891,7 +1890,7 @@ mod clock_query_tests {
                 VK_SUCCESS
             );
             queue
-                .submit2(&vk.ctx, std::slice::from_ref(&submit), fence.1)
+                .submit2(vk.ctx, std::slice::from_ref(&submit), fence.1)
                 .expect("in-pass timestamp query submission");
             assert_eq!(
                 unsafe {

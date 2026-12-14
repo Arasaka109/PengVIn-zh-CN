@@ -129,6 +129,7 @@ impl Composer {
             Composition::Scene,
             hdr,
             None,
+            None,
             false,
         );
     }
@@ -139,6 +140,7 @@ impl Composer {
         extent: VkExtent2D,
         over: &Over,
         hud: Option<PerfHud>,
+        layered: Option<PerfHud<'_>>,
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
         let onto = usize::from(self.output == Output::Hdr10);
@@ -151,7 +153,11 @@ impl Composer {
         for (plane, placed) in &over.planes {
             self.draw_plane(cmd, onto, true, plane, placed);
         }
-        let cost = hud.map(|hud| self.draw_perf_hud(cmd, onto, extent, hud));
+        let mut cost = hud.map(|hud| self.draw_perf_hud(cmd, onto, extent, hud));
+        if let Some(layered) = layered {
+            let layered_cost = self.draw_perf_hud(cmd, onto, extent, layered);
+            cost = Some(cost.map_or(layered_cost, |c| c + layered_cost));
+        }
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         self.barrier(cmd, None, &[transition(layer.image, DRAWN, SAMPLED)]);
         cost
@@ -164,6 +170,7 @@ impl Composer {
         output: (VkImage, VkImageView, VkImageLayout),
         extent: VkExtent2D,
         over: &Over,
+        layered: Option<PerfHud<'_>>,
     ) {
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
@@ -176,6 +183,9 @@ impl Composer {
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
         for (plane, placed) in &over.planes {
             self.draw_plane(cmd, 0, true, plane, placed);
+        }
+        if let Some(layered) = layered {
+            self.draw_perf_hud(cmd, 0, extent, layered);
         }
         self.finish_frame(cmd, image, layout, extent);
     }
@@ -224,7 +234,7 @@ impl Composer {
         layout: VkImageLayout,
         extent: VkExtent2D,
     ) {
-        crate::menu_overlay::draw(self.ctx, cmd, extent);
+        crate::menu_overlay::draw(self.ctx, cmd, extent, self.output == Output::Hdr10);
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         let shown = transition(
             image,

@@ -96,6 +96,8 @@ pub struct VkExtensions {
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
     pub dlss_dot2: bool,
+    pub dlss_basic: bool,
+    pub dlss_matrix: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
@@ -302,6 +304,8 @@ pub struct VkContext {
     pub graphics_timestamp_valid_bits: u32,
     pub compute_timestamp_valid_bits: u32,
     pub host_query_reset: bool,
+    pub(super) stamp_families: [u32; 3],
+    pub(super) probe_clock: Option<&'static std::ffi::CStr>,
     pub max_sampler_lod_bias: f32,
     pub storage_int16: bool,
     pub geometry_shader: bool,
@@ -761,17 +765,15 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
             ..Default::default()
         };
-        if crate::settings::settings().dlss == crate::external::dlss::Dlss::M
-            && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product")
-        {
+        let dlss = crate::settings::settings().dlss == crate::external::dlss::Dlss::M;
+        if dlss && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product") {
             chain!(q_dot2);
         }
-        let fp8_exts = crate::external::fp8_wanted()
-            && avail_dev_exts.contains("VK_KHR_cooperative_matrix") && avail_dev_exts.contains("VK_EXT_shader_float8");
-        if fp8_exts {
-            chain!(q_coop);
-            chain!(q_float8);
-        }
+        let fp8_exts = crate::external::fp8_wanted() && avail_dev_exts.contains("VK_EXT_shader_float8")
+            && avail_dev_exts.contains("VK_KHR_cooperative_matrix");
+        let coop_ext = fp8_exts || (dlss && avail_dev_exts.contains("VK_KHR_cooperative_matrix"));
+        if coop_ext { chain!(q_coop); }
+        if fp8_exts { chain!(q_float8); }
         if want_as {
             chain!(q_as);
         }
@@ -794,7 +796,7 @@ impl VkContext {
             chain!(q_present_id);
             chain!(q_present_wait);
         }
-        let calibrated_timestamps = [
+        let time_domains = [
             (
                 "VK_KHR_calibrated_timestamps",
                 c"VK_KHR_calibrated_timestamps",
@@ -807,11 +809,15 @@ impl VkContext {
             ),
         ]
         .into_iter()
-        .find(|&(extension, _, query)| {
-            avail_dev_exts.contains(extension)
-                && supports_device_time_domain(&lib, instance, physical_device, query)
-        })
-        .map(|(_, extension, _)| extension);
+        .find_map(|(extension, name, query)| {
+            if !avail_dev_exts.contains(extension) {
+                return None;
+            }
+            let domains = time_domains_of(&lib, instance, physical_device, query)?;
+            domains.contains(&VK_TIME_DOMAIN_DEVICE_KHR).then_some((name, domains))
+        });
+        let calibrated_timestamps = time_domains.as_ref().map(|&(name, _)| name);
+        let probe_clock = time_domains.and_then(|(name, domains)| probe_clock_for(name, &domains));
         let present_timing_exts = present_wait_exts
             && surface_capabilities2
             && avail_dev_exts.contains("VK_KHR_present_id2")
@@ -942,13 +948,11 @@ impl VkContext {
         en_vk11.storageInputOutput16 = q_vk11.storageInputOutput16;
         en_vk11.shaderDrawParameters = q_vk11.shaderDrawParameters;
         en_vk11.multiview = q_vk11.multiview;
-        let fp8 = fp8_exts
-            && q_coop.enabled != 0
-            && q_float8.enabled != 0
-            && q_float8.second != 0
+        let matrix = coop_ext && q_coop.enabled != 0
             && q_vk11.variablePointers != 0
             && q_vk11.variablePointersStorageBuffer != 0;
-        if fp8 {
+        let fp8 = matrix && fp8_exts && q_float8.enabled != 0 && q_float8.second != 0;
+        if matrix {
             en_vk11.variablePointersStorageBuffer = VK_TRUE;
             en_vk11.variablePointers = VK_TRUE;
         }
@@ -1262,11 +1266,17 @@ impl VkContext {
             chain_en!(en_dot2);
             exts.dlss_dot2 = true;
         }
-        if fp8 {
+        exts.dlss_basic = en_vk12.shaderFloat16 != 0 && en_features.shaderInt16 != 0 && en_features.shaderInt64 != 0
+            && en_vk11.storageBuffer16BitAccess != 0 && en_features.shaderStorageImageExtendedFormats != 0;
+        if matrix {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
+            chain_en!(en_coop);
+            exts.dlss_matrix = exts.dlss_basic && en_vk12.vulkanMemoryModel != 0
+                && en_vk12.storageBuffer8BitAccess != 0 && (!fp8 || en_vk12.shaderInt8 != 0);
+        }
+        if fp8 {
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
             exts.fp8_cooperative_matrix = true;
-            chain_en!(en_coop);
             chain_en!(en_float8);
         }
         if want_as && q_as.accelerationStructure != 0 {
@@ -1694,6 +1704,8 @@ impl VkContext {
             graphics_timestamp_valid_bits: queue_plan.graphics_timestamp_valid_bits,
             compute_timestamp_valid_bits: queue_plan.compute_timestamp_valid_bits,
             host_query_reset: en_vk12.hostQueryReset != 0,
+            stamp_families: [queue_plan.graphics.0, queue_plan.compute.0, queue_plan.transfer.0],
+            probe_clock,
             max_sampler_lod_bias,
             storage_int16: en_features.shaderInt16 != 0 && en_vk11.storageBuffer16BitAccess != 0,
             geometry_shader: en_features.geometryShader != 0,
@@ -1893,6 +1905,10 @@ impl VkContext {
         self.host().pool.headroom(heap)
     }
 
+    pub fn local_vram_mib(&self) -> u64 {
+        super::host::Host::local_vram_mib(&self.memory_properties)
+    }
+
     pub fn device_local_fits(&self, memory_type: u32, bytes: u64) -> bool {
         let types = &self.memory_properties.memoryTypes;
         let Some(kind) = types.get(memory_type as usize) else {
@@ -1939,7 +1955,7 @@ impl VkContext {
         memory_props: VkFlags,
         bda: bool,
     ) -> Result<VkBufferAlloc, VkError> {
-        self.create_buffer_families(size, usage, memory_props, bda, &[])
+        self.create_buffer_families(size, usage, memory_props, bda, &[], u32::MAX)
     }
 
     #[allow(dead_code)] // Wired in U34 Part 2.
@@ -1951,7 +1967,19 @@ impl VkContext {
         memory_props: VkFlags,
         bda: bool,
     ) -> Result<VkBufferAlloc, VkError> {
-        self.create_buffer_families(size, usage, memory_props, bda, &self.shared_families)
+        self.create_shared_buffer_in(size, usage, memory_props, bda, u32::MAX)
+    }
+
+    #[track_caller]
+    pub(crate) fn create_shared_buffer_in(
+        &self,
+        size: u64,
+        usage: VkFlags,
+        memory_props: VkFlags,
+        bda: bool,
+        allowed_types: u32,
+    ) -> Result<VkBufferAlloc, VkError> {
+        self.create_buffer_families(size, usage, memory_props, bda, &self.shared_families, allowed_types)
     }
 
     #[track_caller]
@@ -1962,6 +1990,7 @@ impl VkContext {
         memory_props: VkFlags,
         bda: bool,
         families: &[u32],
+        allowed_types: u32,
     ) -> Result<VkBufferAlloc, VkError> {
         let full_usage = if bda {
             usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
@@ -1978,7 +2007,7 @@ impl VkContext {
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.dev.get_buffer_memory_requirements)(self.device, buffer, &mut reqs) };
 
-        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits, memory_props, 0) else {
+        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, 0) else {
             unsafe { (self.dev.destroy_buffer)(self.device, buffer, std::ptr::null()) };
             return Err(VkError::Unsupported(format!(
                 "no Vulkan memory type matching bits={:#x} props={:#x}",
@@ -2601,24 +2630,39 @@ fn max_buffer_size(inst: &VkInstanceFns, physical: VkPhysicalDevice) -> u64 {
     maintenance4.maxBufferSize
 }
 
-fn supports_device_time_domain(
+fn probe_clock_for(extension: &'static std::ffi::CStr, domains: &[i32]) -> Option<&'static std::ffi::CStr> {
+    if !domains.contains(&VK_TIME_DOMAIN_DEVICE_KHR)
+        || !domains.contains(&VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR)
+    {
+        return None;
+    }
+    if extension == c"VK_KHR_calibrated_timestamps" {
+        Some(c"vkGetCalibratedTimestampsKHR")
+    } else if extension == c"VK_EXT_calibrated_timestamps" {
+        Some(c"vkGetCalibratedTimestampsEXT")
+    } else {
+        None
+    }
+}
+
+fn time_domains_of(
     lib: &VulkanLibrary,
     instance: VkInstance,
     physical: VkPhysicalDevice,
     name: &std::ffi::CStr,
-) -> bool {
+) -> Option<Vec<i32>> {
     type Domains = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut i32) -> VkResult;
-    const DEVICE_TIME_DOMAIN: i32 = 0;
-    let Some(domains) = (unsafe { lib.load_instance_fn::<Domains>(instance, name) }) else {
-        return false;
-    };
+    let domains = unsafe { lib.load_instance_fn::<Domains>(instance, name) }?;
     let mut count = 0;
-    if unsafe { domains(physical, &mut count, std::ptr::null_mut()) } != VK_SUCCESS {
-        return false;
+    if unsafe { domains(physical, &mut count, std::ptr::null_mut()) } != VK_SUCCESS || count == 0 {
+        return None;
     }
     let mut values = vec![-1; count as usize];
-    let result = unsafe { domains(physical, &mut count, values.as_mut_ptr()) };
-    result == VK_SUCCESS && values[..count as usize].contains(&DEVICE_TIME_DOMAIN)
+    if unsafe { domains(physical, &mut count, values.as_mut_ptr()) } != VK_SUCCESS {
+        return None;
+    }
+    values.truncate(count as usize);
+    Some(values)
 }
 
 fn plan_queues(
@@ -2832,6 +2876,98 @@ fn enumerate_device_extensions(
         .collect())
 }
 
+/// Names the one card a run plays on, as `vendor:device` in hex (`1002:744c`).
+pub const GPU_ENV: &str = "PENGVIN_GPU";
+
+/// `vendor:device` in hex, as `GPU_ENV` holds it.
+pub fn parse_gpu(text: &str) -> Option<(u32, u32)> {
+    let (vendor, device) = text.trim().split_once(':')?;
+    let hex = |part: &str| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok();
+    Some((hex(vendor)?, hex(device)?))
+}
+
+/// A card Vulkan can play on, for the launcher's picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adapter {
+    pub vendor: u32,
+    pub device: u32,
+    pub name: String,
+    pub integrated: bool,
+    pub local_vram_mib: u64,
+    /// The engine's own preference: a discrete card over an integrated one, then the most card memory.
+    pub preference: u64,
+}
+
+/// Every Vulkan 1.3 card the system driver shows, best first by the same preference a run uses when none is named.
+/// shortcut: two cards of one model share `vendor:device`, so only the first of them can be picked; add the PCI
+/// bus address (VK_EXT_pci_bus_info) when someone has two.
+pub fn adapters() -> Vec<Adapter> {
+    let Ok(lib) = VulkanLibrary::load() else { return Vec::new() };
+    let Some(create_instance) = (unsafe { lib.load_instance_fn::<PFN_vkCreateInstance>(0, c"vkCreateInstance") }) else {
+        return Vec::new();
+    };
+    let app_info = VkApplicationInfo {
+        sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        pNext: std::ptr::null(),
+        pApplicationName: c"PengVIn launcher".as_ptr(),
+        applicationVersion: 1,
+        pEngineName: c"pengvin-gpu".as_ptr(),
+        engineVersion: 1,
+        apiVersion: VK_API_VERSION_1_3,
+    };
+    let info = VkInstanceCreateInfo {
+        sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        pApplicationInfo: &app_info,
+        enabledLayerCount: 0,
+        ppEnabledLayerNames: std::ptr::null(),
+        enabledExtensionCount: 0,
+        ppEnabledExtensionNames: std::ptr::null(),
+    };
+    let mut instance: VkInstance = 0;
+    if unsafe { create_instance(&info, std::ptr::null(), &mut instance) } != VK_SUCCESS {
+        return Vec::new();
+    }
+    let Ok(inst) = VkInstanceFns::load(&lib, instance) else { return Vec::new() };
+    let mut count = 0u32;
+    unsafe { (inst.enumerate_physical_devices)(instance, &mut count, std::ptr::null_mut()) };
+    let mut devices = vec![0usize; count as usize];
+    unsafe { (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr()) };
+    devices.truncate(count as usize);
+    let mut found: Vec<Adapter> = Vec::new();
+    for phys in devices {
+        let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+        unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
+        let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+        unsafe { (inst.get_physical_device_memory_properties)(phys, &mut mem) };
+        let kind_ok = matches!(p.deviceType, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        if p.apiVersion < VK_API_VERSION_1_3 || !kind_ok || found.iter().any(|a| (a.vendor, a.device) == (p.vendorID, p.deviceID)) {
+            continue;
+        }
+        found.push(Adapter {
+            vendor: p.vendorID,
+            device: p.deviceID,
+            name: c_bytes_to_string(&p.deviceName),
+            integrated: p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+            local_vram_mib: super::host::Host::local_vram_mib(&mem),
+            preference: super::host::Host::preference(&p, &mem),
+        });
+    }
+    unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
+    found.sort_by(|a, b| b.preference.cmp(&a.preference));
+    found
+}
+
+/// The adapter matching `PENGVIN_GPU` (if set), else the best-ranked adapter by `Adapter::preference`.
+pub fn selected_adapter() -> Option<Adapter> {
+    let wanted = std::env::var(GPU_ENV).ok().and_then(|t| parse_gpu(&t));
+    adapters()
+        .into_iter()
+        .filter(|adapter| wanted.is_none_or(|ids| ids == (adapter.vendor, adapter.device)))
+        .max_by_key(|adapter| adapter.preference)
+}
+
 fn select_physical_device(
     instance: VkInstance,
     inst: &VkInstanceFns,
@@ -2848,11 +2984,13 @@ fn select_physical_device(
         (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr())
     })?;
 
+    // The launcher's GPU picker names one card as `vendor:device` in hex; the rest are passed over.
+    let wanted = std::env::var(GPU_ENV).ok().and_then(|text| parse_gpu(&text));
     let mut best: Option<(u64, VkPhysicalDevice, VkPhysicalDeviceProperties)> = None;
     for &phys in &devices {
         let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
-        if p.apiVersion < VK_API_VERSION_1_3 {
+        if p.apiVersion < VK_API_VERSION_1_3 || wanted.is_some_and(|ids| ids != (p.vendorID, p.deviceID)) {
             continue;
         }
         let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
@@ -3153,5 +3291,45 @@ mod um_caps_tests {
         let answer = UnifiedMemoryFacts::OtherAbi { driver: VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN + 1 };
         assert!(um_caps_for(answer, false).is_err(), "a foreign ABI still fails without the ask");
         assert_eq!(um_caps_for(answer, true).unwrap().abi, None);
+    }
+
+    #[test]
+    fn probe_clock_requires_both_device_and_monotonic_raw_domains() {
+        let cases = [
+            (
+                "khr with device and raw",
+                c"VK_KHR_calibrated_timestamps",
+                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
+                Some(c"vkGetCalibratedTimestampsKHR"),
+            ),
+            (
+                "ext with device and raw",
+                c"VK_EXT_calibrated_timestamps",
+                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
+                Some(c"vkGetCalibratedTimestampsEXT"),
+            ),
+            (
+                "khr missing raw",
+                c"VK_KHR_calibrated_timestamps",
+                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR][..],
+                None,
+            ),
+            (
+                "ext missing raw",
+                c"VK_EXT_calibrated_timestamps",
+                &[VK_TIME_DOMAIN_DEVICE_KHR][..],
+                None,
+            ),
+            (
+                "khr missing device",
+                c"VK_KHR_calibrated_timestamps",
+                &[VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
+                None,
+            ),
+            ("empty domains", c"VK_KHR_calibrated_timestamps", &[][..], None),
+        ];
+        for (name, ext, domains, want) in cases {
+            assert_eq!(probe_clock_for(ext, domains), want, "case {name}");
+        }
     }
 }

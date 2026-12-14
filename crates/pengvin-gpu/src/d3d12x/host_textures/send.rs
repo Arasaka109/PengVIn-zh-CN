@@ -29,6 +29,12 @@ pub trait ShowSeam {
         order: u64,
         pending: bool,
     );
+
+    fn shows_batch(&mut self, shows: &[Show], pending: bool) {
+        for show in shows {
+            self.shows(show.handle, show.first, &show.texture, show.order, pending);
+        }
+    }
 }
 
 pub struct Show {
@@ -63,9 +69,7 @@ impl Shows {
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
         owner.count(SHOWS, self.shows.len() as u64);
-        for show in &self.shows {
-            seam.shows(show.handle, show.first, &show.texture, show.order, pending);
-        }
+        seam.shows_batch(&self.shows, pending);
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
             Shown::Submitted,

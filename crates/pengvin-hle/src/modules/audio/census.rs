@@ -44,6 +44,7 @@ static DSP: [[[AtomicU64; 3]; DSP_KINDS]; DSP_OUTCOMES.len()] =
     [const { [const { [const { AtomicU64::new(0) }; 3] }; DSP_KINDS] }; DSP_OUTCOMES.len()];
 static DSP_OPTIONS: [AtomicU32; DSP_KINDS] = [const { AtomicU32::new(0) }; DSP_KINDS];
 static DSP_BLOCKS_UNDONE: AtomicU64 = AtomicU64::new(0);
+static DSP_OVERRUNS: AtomicU64 = AtomicU64::new(0);
 static SHAPE_DONE: [AtomicU64; SHAPE] = [const { AtomicU64::new(0) }; SHAPE];
 static SHAPE_ACKED: [AtomicU64; SHAPE] = [const { AtomicU64::new(0) }; SHAPE];
 static FORMAT_KEYS: [AtomicU64; FORMATS] = [const { AtomicU64::new(0) }; FORMATS];
@@ -92,6 +93,13 @@ pub(crate) fn dsp_block_undone() {
         return;
     }
     DSP_BLOCKS_UNDONE.fetch_add(1, R);
+}
+
+pub(crate) fn dsp_overrun() {
+    if !ON {
+        return;
+    }
+    DSP_OVERRUNS.fetch_add(1, R);
 }
 
 pub(crate) fn shape(command: u32, done: bool) {
@@ -157,6 +165,7 @@ struct Counts {
     dsp: [[[u64; 3]; DSP_KINDS]; DSP_OUTCOMES.len()],
     dsp_options: [u32; DSP_KINDS],
     dsp_blocks_undone: u64,
+    dsp_overruns: u64,
     shape_done: Vec<u64>,
     shape_acked: Vec<u64>,
     formats: Vec<(u64, u64)>,
@@ -179,6 +188,7 @@ fn counts() -> Counts {
         dsp: std::array::from_fn(|o| std::array::from_fn(|k| load(&DSP[o][k]))),
         dsp_options: std::array::from_fn(|k| DSP_OPTIONS[k].load(R)),
         dsp_blocks_undone: DSP_BLOCKS_UNDONE.load(R),
+        dsp_overruns: DSP_OVERRUNS.load(R),
         shape_done: load(&SHAPE_DONE).to_vec(),
         shape_acked: load(&SHAPE_ACKED).to_vec(),
         formats: (0..FORMATS)
@@ -273,13 +283,14 @@ fn line(presents: u64, c: &Counts) -> String {
     );
     let _ = write!(
         s,
-        " dsp_done={} dsp_pass={} dsp_silent={} dsp_refused={} dsp_options={} dsp_blocks_undone={}",
+        " dsp_done={} dsp_pass={} dsp_silent={} dsp_refused={} dsp_options={} dsp_blocks_undone={} dsp_overruns={}",
         dsp(&c.dsp[DSP_DONE]),
         dsp(&c.dsp[DSP_PASS]),
         dsp(&c.dsp[DSP_SILENT]),
         dsp(&c.dsp[DSP_REFUSED]),
         options,
-        c.dsp_blocks_undone
+        c.dsp_blocks_undone,
+        c.dsp_overruns
     );
     let _ = write!(
         s,

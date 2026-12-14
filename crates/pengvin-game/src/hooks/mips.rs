@@ -20,6 +20,10 @@ pub struct Mips {
     /// `tex_rows_u32_read_from_memory_q(object)`: the rows of dwords an
     /// archetype extension object keeps, read from a texture's memory.
     pub rows_from_memory: Function,
+    /// `tex_request_top_detail_q(request dword) -> code` 0x4DE7DA0: the most
+    /// detail a texture's request may ask for, `min(entries - 1, 3)` of the
+    /// class its request row names; a code asks for code + 1 levels.
+    pub top_detail: Function,
     /// The two calls inside `tex_colour_ramp_sample_cpu_q` that name texture
     /// memory, made to call ours (the function itself stands): of
     /// `tex_cpu_address_of_q(memory, resource)` and of
@@ -201,6 +205,10 @@ pub struct MipsGlobals {
     /// the file's texinfos, 8 bytes each; +36 the hash of the file's path),
     /// an array of pointers indexed by a texinfo's byte +4.
     pub files: usize,
+    /// The streamed textures' request rows: 256 pointers, each to 8-byte
+    /// texinfos; a request dword names its row by bits 15..23 and its
+    /// texinfo by bits 0..15.
+    pub request_rows: usize,
 }
 
 impl Checks for Mips {
@@ -222,6 +230,7 @@ impl Checks for Mips {
             bc_level0,
             wind_levels,
             rows_from_memory,
+            top_detail,
             ramp_address,
             ramp_layout,
             calls: _,
@@ -251,6 +260,7 @@ impl Checks for Mips {
         bc_level0.push(group, "bc_level0", out);
         wind_levels.push(group, "wind_levels", out);
         rows_from_memory.push(group, "rows_from_memory", out);
+        top_detail.push(group, "top_detail", out);
         ramp_address.push(group, "ramp_address", out);
         ramp_layout.push(group, "ramp_layout", out);
     }

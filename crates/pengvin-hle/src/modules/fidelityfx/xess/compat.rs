@@ -1,3 +1,4 @@
+use super::super::win::{heap_alloc, heap_free, module_a, process_heap, vprotect};
 use crate::HleResolver;
 use pengvin_loader::{ImportResolver, Provenance, Resolution};
 use pengvin_pe::ImportSymbol;
@@ -67,40 +68,6 @@ impl ImportResolver for Compat {
         }
     }
 }
-unsafe extern "win64" fn module_a(flags: u32, name: *const c_char, out: *mut *mut c_void) -> i32 {
-    if flags & 4 != 0 || name.is_null() {
-        return unsafe { win::loader::GetModuleHandleExW(flags, name.cast(), out) };
-    }
-    let w: Vec<_> = unsafe { CStr::from_ptr(name) }
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    unsafe { win::loader::GetModuleHandleExW(flags, w.as_ptr(), out) }
-}
-extern "win64" fn process_heap() -> usize {
-    static ID: u64 = 0;
-    &ID as *const _ as usize
-}
-unsafe extern "win64" fn heap_alloc(h: usize, f: u32, n: usize) -> *mut c_void {
-    if h != process_heap() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        if f & 8 != 0 {
-            libc::calloc(1, n)
-        } else {
-            libc::malloc(n)
-        }
-    }
-}
-unsafe extern "win64" fn heap_free(h: usize, _: u32, p: *mut c_void) -> i32 {
-    if h != process_heap() {
-        return 0;
-    }
-    unsafe { libc::free(p) };
-    1
-}
 extern "win64" fn env_get(_: usize) -> usize {
     0
 }
@@ -159,9 +126,6 @@ unsafe extern "win64" fn vquery(
     n: usize,
 ) -> usize {
     unsafe { win::winmem::VirtualQuery(addr, out, n) }
-}
-unsafe extern "win64" fn vprotect(addr: *const c_void, n: usize, flags: u32, out: *mut u32) -> i32 {
-    unsafe { win::winmem::VirtualProtect(addr, n, flags, out) }
 }
 unsafe extern "win64" fn split_path(
     s: *const c_char,

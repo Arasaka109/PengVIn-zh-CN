@@ -58,6 +58,7 @@ impl Controller {
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(node)?;
         let mut id = [0u16; 4];
+        // SAFETY: HIDIOCGRAWINFO writes the 8 bytes `id` holds.
         if unsafe { libc::ioctl(input.as_raw_fd(), HIDIOCGRAWINFO, id.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -133,6 +134,7 @@ fn drive(mut output: File, changed: Receiver<()>, motors: &AtomicU32) {
     loop {
         let now = Instant::now();
         if now >= refresh {
+            // SAFETY: HIDIOCSFEATURE_64 takes a 64-byte report, which `gamepad` is.
             if unsafe { libc::ioctl(output.as_raw_fd(), HIDIOCSFEATURE_64, gamepad.as_ptr()) } != 64
             {
                 return;

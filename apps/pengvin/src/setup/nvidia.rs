@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use pengvin_gpu::external::dlss::ENGINE;
+use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 
@@ -43,39 +43,119 @@ fn binary(path: &Path) -> bool {
         && header[16..] == [3, 0, 62, 0]
 }
 
-fn model(dir: &Path) -> bool {
-    let Some(manifest) = fs::read(dir.join("model.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    else {
+fn validated(dir: &Path, manifest: &serde_json::Value, required: &[&str]) -> bool {
+    let Some(files) = manifest.as_object() else {
         return false;
     };
-    let Some(files) = manifest["files"].as_object() else {
-        return false;
-    };
-    manifest["preset"] == "M"
-        && manifest["format"] == "D4RM0007"
-        && [
-            "offsets.bin",
-            "weights16.bin",
-            "weights8.bin",
-            "enc0_m.spv",
-            "dec0_m.spv",
-        ]
-        .iter()
-        .all(|key| files.contains_key(*key))
+    required.iter().all(|key| files.contains_key(*key))
         && files.iter().all(|(file, hash)| {
-            Path::new(file).components().all(|c| matches!(c, Component::Normal(_)))
-                && hash.as_str().is_some_and(|sha| verified(&dir.join(file), sha))
+            !file.is_empty()
+                && Path::new(file)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+                && hash
+                    .as_str()
+                    .is_some_and(|sha| verified(&dir.join(file), sha))
         })
 }
 
-fn models(dir: &Path) -> bool {
-    model(&dir.join("m")) && model(&dir.join("m-ldr"))
+fn model(dir: &Path, preset: Active) -> bool {
+    let json = |name: &str| {
+        fs::read(dir.join(name))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .unwrap_or_default()
+    };
+    let manifest = json("model.json");
+    match preset {
+        Active::M | Active::L => {
+            let (letter, format, enc, dec) = if preset == Active::M {
+                ("M", "D4RM0007", "enc0_m.spv", "dec0_m.spv")
+            } else {
+                ("L", "D4RL0002", "enc0_l.spv", "dec0_l.spv")
+            };
+            manifest["preset"] == letter
+                && manifest["format"] == format
+                && validated(
+                    dir,
+                    &manifest["files"],
+                    &["offsets.bin", "weights16.bin", "weights8.bin", enc, dec],
+                )
+        }
+        Active::J | Active::K => {
+            let weights = if preset == Active::J {
+                "2de1e7f19207d363fa4ec54fa5671b4c16f05415890fe09ca2ec4fcd887fe17e"
+            } else {
+                "c6aa97a451627f6667f626e3ac71d1c2b4ca3fdea2babb6bb64aabb442472387"
+            };
+            manifest["format"] == "d4r-k"
+                && manifest["sha256"]["weights.bin"] == weights
+                && manifest["variant"] == (if dir.ends_with("k-ldr") || dir.ends_with("j-ldr") { "ldr" } else { "hdr" })
+                && validated(
+                    dir,
+                    &manifest["sha256"],
+                    &["weights.bin", "lut.bin", "input_k.spv", "dec0.spv"],
+                )
+        }
+        _ => {
+            let (index, version, required): (_, _, &[&str]) = match preset {
+                Active::E | Active::F => (
+                    "e.txt",
+                    "D4RE0002",
+                    &["e.txt", "weights.bin", "enc0.spv", "exposure_e0.spv"],
+                ),
+                Active::RayA | Active::RayB | Active::RayC => (
+                    "rr.txt",
+                    "D4RR0003",
+                    &["rr.txt", "input.spv", "weights-cnn.bin", "output.spv"],
+                ),
+                Active::RayF => (
+                    "rr.txt",
+                    "D4RR0002",
+                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv"],
+                ),
+                _ => (
+                    "rr.txt",
+                    "D4RR0001",
+                    &["rr.txt", "enc0_m.spv", "weights-enc0m.bin", "hkpn.spv"],
+                ),
+            };
+            let Ok(text) = fs::read_to_string(dir.join(index)) else {
+                return false;
+            };
+            text.starts_with(&format!("{version}\npreset {}\n", preset as u8 % 100))
+                && (!preset.ray()
+                    || text.lines().any(|s| s == "arithmetic gfx11")
+                        == dir
+                            .file_name()
+                            .is_some_and(|n| n.as_encoded_bytes().ends_with(b"-gfx11")))
+                && validated(dir, &json("files.sha256.json"), required)
+        }
+    }
 }
 
-pub fn dlss_ready(dir: &Path) -> bool {
-    binary(&dir.join(ENGINE)) && models(dir) && receipt_matches(dir)
+fn models(dir: &Path, preset: Active) -> bool {
+    preset
+        .variants()
+        .iter()
+        .all(|name| model(&dir.join(name), preset))
+}
+
+fn engine(dir: &Path, preset: Active) -> bool {
+    binary(&dir.join(ENGINE))
+        || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
+}
+
+pub(super) fn installed_models(dir: &Path) -> Vec<Active> {
+    if !receipt_matches(dir) {
+        return Vec::new();
+    }
+    Active::ALL.into_iter().rev().filter(|&p| engine(dir, p) && models(dir, p)).collect()
+}
+
+pub fn dlss_ready(files: &Files) -> bool {
+    let dir = files.folder();
+    files.requested().all(|p| engine(dir, p) && models(dir, p)) && receipt_matches(dir)
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -244,16 +324,22 @@ fn unpack(work: &Path, url: &str, sha: &str, name: &str, reporter: &Reporter) ->
     Ok(dir)
 }
 
-fn requirements() -> Result<(), Failure> {
-    tool::require("DLSS", &[tool("unzip", "unzip", "unzip", "unzip")])?;
-    let cache = std::env::var_os("D4R_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("XDG_CACHE_HOME")
+fn requirements(sr: bool) -> Result<(), Failure> {
+    if sr {
+        tool::require("DLSS", &[tool("unzip", "unzip", "unzip", "unzip")])?;
+        let cache = std::env::var_os("D4R_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| pengvin_core::paths::home().join(".cache"))
-            .join("d4r")
-    });
-    if !cache.join("nvidia/_nvngx.dll").is_file() && !["7zz", "7za"].into_iter().any(crate::run::plan::on_path) {
-        tool::require("DLSS", &[tool("7z", "7zip", "7zip", "7zip")])?;
+            .unwrap_or_else(|| {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| pengvin_core::paths::home().join(".cache"))
+                    .join("d4r")
+            });
+        if !cache.join("nvidia/_nvngx.dll").is_file()
+            && !["7zz", "7za"].into_iter().any(crate::run::plan::on_path)
+        {
+            tool::require("DLSS", &[tool("7z", "7zip", "7zip", "7zip")])?;
+        }
     }
     if !Command::new("python3")
         .args(["-c", "import numpy"])
@@ -268,7 +354,12 @@ fn requirements() -> Result<(), Failure> {
     Ok(())
 }
 
-fn build_models(work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Failure> {
+fn build_models(
+    work: &Path,
+    stage: &Path,
+    preset: Active,
+    reporter: &Reporter,
+) -> Result<(), Failure> {
     reporter.installing("Downloading the DLSS model builder…");
     let zip = work.join("kit.zip");
     fetch(
@@ -277,7 +368,10 @@ fn build_models(work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fa
         &zip,
         reporter,
     )?;
-    run(Command::new("unzip").arg("-q").arg(zip).current_dir(work), reporter)?;
+    run(
+        Command::new("unzip").arg("-q").arg(zip).current_dir(work),
+        reporter,
+    )?;
     let src = work.join("source");
     let mut probe = Command::new("bash");
     probe
@@ -316,7 +410,7 @@ fn build_models(work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fa
     for dll in ["d3d12.dll", "d3d12core.dll"] {
         fs::rename(work.join(dll), app.join(dll)).at(dll)?;
     }
-    reporter.installing("Preparing DLSS Preset M…");
+    reporter.installing("Preparing the DLSS model…");
     let model_tools = src.join("packaging/model_tools.py");
     let windows = |path: &Path| format!("Z:{}", path.to_string_lossy().replace('/', "\\"));
     let steam = proton
@@ -345,8 +439,15 @@ fn build_models(work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fa
             .env("WINEDLLOVERRIDES", "d3d12=n,b;d3d12core=n,b;d4r12core=n,b")
             .env("D4R_ENGINE", "0")
             .env("D4R_SHIM_GPU_INPUT_WAIT", "0")
-            .env("D4R_DLSS_PRESET", "13")
-            .env("D4R_HARNESS_CREATE_FLAGS", "0x4B")
+            .env("D4R_DLSS_PRESET", (preset as u8).to_string())
+            .env(
+                "D4R_HARNESS_CREATE_FLAGS",
+                if matches!(preset, Active::E | Active::F) {
+                    "0xa"
+                } else {
+                    "0x4B"
+                },
+            )
             .env("D4R_SHIM_LOG", windows(&capture.join("shim.log")))
             .env("D4R_CUDA_TRACE", windows(&capture.join("cuda.log")))
             .env("D4R_CUDA_VERBOSE", "1")
@@ -359,40 +460,236 @@ fn build_models(work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fa
             .arg(&model_tools)
             .arg("capture")
             .arg(&capture)
-            .arg("m"),
+            .arg(if preset.pwin() { "k" } else { preset.folder() }),
         reporter,
     )?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
         .map_err(|e| Failure::Build(e.to_string()))?;
-    for (name, phase) in [("m", "Building DLSS for HDR…"), ("m-ldr", "Building DLSS for SDR…")] {
-        reporter.installing(phase);
-        let mut compile = Command::new("python3");
-        compile
-            .arg(src.join("engine/compile_m.py"))
-            .arg(&capture)
-            .arg(stage.join(name))
-            .env("PATH", &path);
-        if name == "m-ldr" {
+    reporter.installing("Building DLSS Super Resolution…");
+    let script = |name: &str| {
+        let mut cmd = Command::new("python3");
+        cmd.arg(src.join("engine").join(name)).env("PATH", &path);
+        cmd
+    };
+    if preset.pwin() {
+        run(
+            script("extract_k.py")
+                .arg(capture.join("replay"))
+                .arg(capture.join("model")),
+            reporter,
+        )?;
+        run(
+            script("prepare_k.py")
+                .arg(&capture)
+                .arg(capture.join("case"))
+                .arg("--lut-only"),
+            reporter,
+        )?;
+    }
+    for name in preset.variants() {
+        let mut compile = match preset {
+            Active::E | Active::F => {
+                let mut cmd = script("compile_sr_e.py");
+                cmd.arg(capture.join("replay"))
+                    .arg(work.join("d4r/nvngx_dlss.dll"))
+                    .arg(stage.join(&name))
+                    .arg("--preset")
+                    .arg(name.to_uppercase());
+                cmd
+            }
+            Active::J | Active::K => {
+                let mut cmd = script("compile_k.py");
+                cmd.arg(capture.join("model"))
+                    .arg(capture.join("case/lut.bin"))
+                    .arg(stage.join(&name));
+                cmd
+            }
+            _ => {
+                let mut cmd = script("compile_m.py");
+                cmd.arg(&capture).arg(stage.join(&name));
+                cmd
+            }
+        };
+        if name.ends_with("-ldr") {
             compile.arg("--ldr");
         }
         run(&mut compile, reporter)?;
-    }
-    if !models(stage) {
-        return Err(Failure::Build("DLSS Preset M verification failed".into()));
+        if matches!(preset, Active::E | Active::F) {
+            manifest(&src, &stage.join(name), reporter)?;
+        }
     }
     Ok(())
 }
 
-pub fn dlss(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
-    if dlss_ready(dir) {
+fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    run(
+        Command::new("python3")
+            .arg(src.join("packaging/model_tools.py"))
+            .arg("manifest")
+            .arg(dir),
+        reporter,
+    )
+}
+
+fn build_ray(
+    work: &Path,
+    stage: &Path,
+    preset: Active,
+    reporter: &Reporter,
+) -> Result<(), Failure> {
+    let (revision, digest) = if preset.legacy_ray() {
+        ("a8ed84e2d1cc1efa7bef63fb9394be6cb06c0d74", "e43fdcead51c388390fd74211dcc4ee8c218e7650d4f7ce3e8ca9d899db7f33a")
+    } else {
+        ("374959484e79a640feaba44c93ac8cfb0a03f5b5", "4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80")
+    };
+    let cached = pengvin_core::paths::home().join(".cache/d4r/nvidia/nvngx_dlssd.dll");
+    let dll = work.join("nvngx_dlssd.dll");
+    if verified(&cached, digest) {
+        fs::copy(&cached, &dll).at(cached.display())?;
+    } else {
+        let url = format!("https://raw.githubusercontent.com/NVIDIA/DLSS/{revision}/lib/Windows_x86_64/rel/nvngx_dlssd.dll");
+        fetch(&url, digest, &dll, reporter)?;
+    }
+    let src = work.join("source");
+    if preset.legacy_ray() {
+        let out = stage.join(preset.folder());
+        run(Command::new("python3").arg(src.join("engine/compile_rr_cnn.py"))
+            .arg(&dll).arg(preset.folder().trim_start_matches("rr-").to_ascii_uppercase()).arg(&out), reporter)?;
+        return manifest(&src, &out, reporter);
+    }
+    let ptx = work.join("ptx");
+    if preset == Active::RayF {
+        run(
+            Command::new("python3")
+                .arg(src.join("kernels/tools/extract_dlss_ptx.py"))
+                .arg(&dll)
+                .arg(&ptx),
+            reporter,
+        )?;
+    }
+    reporter.installing("Building DLSS Ray Reconstruction…");
+    for name in preset.variants() {
+        let out = work.join(&name);
+        let mut cmd = if preset == Active::RayF {
+            let mut cmd = Command::new("python3");
+            cmd.arg(src.join("engine/compile_rr2.py"))
+                .arg("--dll")
+                .arg(&dll)
+                .arg(&out)
+                .arg("--ptx-dir")
+                .arg(&ptx);
+            cmd
+        } else {
+            let mut cmd = Command::new("bash");
+            cmd.arg(src.join("engine/rr/build_native_model.sh"))
+                .arg("--dll")
+                .arg(&dll)
+                .arg(if preset == Active::RayD { "D" } else { "E" })
+                .arg(&out);
+            cmd
+        };
+        run(
+            cmd.env(
+                "D4R_RR_GFX11",
+                if name.ends_with("-gfx11") { "1" } else { "0" },
+            ),
+            reporter,
+        )?;
+        let dest = stage.join(name);
+        fs::create_dir(&dest).at(dest.display())?;
+        for item in fs::read_dir(&out).at(out.display())? {
+            let file = item.at(out.display())?.path();
+            if file.is_file()
+                && matches!(
+                    file.extension().and_then(|e| e.to_str()),
+                    Some("spv" | "args" | "txt" | "bin")
+                )
+            {
+                fs::rename(&file, dest.join(file.file_name().unwrap())).at(file.display())?;
+            }
+        }
+        manifest(&src, &dest, reporter)?;
+    }
+    Ok(())
+}
+
+fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    let header = src.join("engine/runtime.h");
+    let mut code = fs::read_to_string(&header).at(header.display())?;
+    for ty in ["FrameImages", "RFrameImages"] {
+        let key = format!("struct {ty} {{");
+        code = code.replace(&key, &format!("{key}\n    bool operator==(const {ty}&) const = default;"));
+    }
+    fs::write(&header, code).at(header.display())?;
+    for file in ["runtime_e.inc", "runtime_rr.inc", "runtime_rr2.inc", "runtime_rr_cnn.inc"] {
+        let path = src.join("engine").join(file);
+        let code = fs::read_to_string(&path).at(path.display())?;
+        let comparison = "!std::memcmp(&b.images, &images, sizeof(images))";
+        if !code.contains(comparison) {
+            return Err(Failure::Build(format!("Unexpected descriptor cache in {file}")));
+        }
+        fs::write(&path, code.replace(comparison, "b.images == images")).at(path.display())?;
+    }
+    run(Command::new("python3").current_dir(src).args(["scripts/build_vkhip_donor.py", "build/vkhip"]), reporter)?;
+    for (name, bytes) in [
+        ("dlss.cpp", include_str!("dlss.cpp")),
+        ("guides.h", include_str!("guides.h")),
+        ("guides.comp", include_str!("guides.comp")),
+    ] {
+        fs::write(src.join(name), bytes).at(name)?;
+    }
+    run(
+        Command::new("glslangValidator").current_dir(src).args([
+            "-V",
+            "--target-env",
+            "vulkan1.3",
+            "--vn",
+            "unpack_spv",
+            "guides.comp",
+            "-o",
+            "unpack.h",
+        ]),
+        reporter,
+    )?;
+    run(
+        Command::new("g++")
+            .current_dir(src)
+            .args([
+                "-std=c++20",
+                "-O3",
+                "-Iengine",
+                "-Ibuild/vkhip",
+                "-fPIC",
+                "-shared",
+                "dlss.cpp",
+                "engine/vkhip/vkhip.cpp",
+                "engine/runtime.cpp",
+                "engine/k_frame.cpp",
+                "engine/game.cpp",
+                "engine/game_m.cpp",
+                "engine/game_rr.cpp",
+                "engine/game_e.cpp",
+                "engine/capi.cpp",
+                "-Wl,-z,defs",
+                "-lvulkan",
+                "-o",
+            ])
+            .arg(stage.join(ENGINE)),
+        reporter,
+    )
+}
+
+pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
+    if dlss_ready(files) {
         reporter.note("DLSS is up to date.");
         return Ok(());
     }
     tool::require("DLSS", BUILD)?;
-    let needs_models = !models(dir);
-    if needs_models {
-        requirements()?;
+    let dir = files.folder();
+    let needed: Vec<_> = files.requested().filter(|&p| !models(dir, p)).collect();
+    if !needed.is_empty() {
+        requirements(needed.iter().any(|p| !p.ray()))?;
     }
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
@@ -406,13 +703,22 @@ pub fn dlss(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         "source",
         reporter,
     )?;
-    run(Command::new("bash").arg("engine/build.sh").current_dir(&src), reporter)?;
-    fs::rename(src.join("build/native-engine").join(ENGINE), stage.join(ENGINE)).at(ENGINE)?;
+    build_engine(&src, &stage, reporter)?;
     if !binary(&stage.join(ENGINE)) {
         return Err(Failure::Build("DLSS engine verification failed".into()));
     }
-    if needs_models {
-        build_models(&work, &stage, reporter)?;
+    for preset in needed {
+        if preset.ray() {
+            build_ray(&work, &stage, preset, reporter)?;
+        } else {
+            build_models(&work, &stage, preset, reporter)?;
+        }
+        if !models(&stage, preset) {
+            return Err(Failure::Build(format!(
+                "{} verification failed",
+                preset.name()
+            )));
+        }
     }
     publish(&stage, dir)
 }

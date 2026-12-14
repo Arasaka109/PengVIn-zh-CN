@@ -403,22 +403,19 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
     )
 }
 
-/// Starts the `stats: pager_vram` line, every 5 s (`blocks` reads the backing's blocks).
-pub(crate) fn start(blocks: fn() -> Blocks) {
-    let spawned = std::thread::Builder::new().name("pengvin-pager-vram".into()).spawn(move || {
-        let mut since = std::time::Instant::now();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            let now = std::time::Instant::now();
-            let (tally, unplaced) = ledger::ledger(|l| (l.tally, l.unplaced_after(now)));
-            let s = sample(&tally, unplaced, blocks());
-            tracing::info!("{}", line(&s, since.elapsed().as_millis() as u64));
-            since = std::time::Instant::now();
-        }
-    });
-    if let Err(why) = spawned {
-        tracing::warn!(%why, "pager vram: the stats line's thread could not start");
+pub(super) fn report(stats: &super::stats::Sample, window_ms: u64) {
+    if !ledger::on() {
+        return;
     }
+    let blocks = Blocks {
+        backing: stats.backing,
+        reuse_waits: stats.census.reuse_waits,
+        fenced: stats.census.fenced,
+        regions: stats.census.regions,
+    };
+    let now = std::time::Instant::now();
+    let (tally, unplaced) = ledger::ledger(|l| (l.tally, l.unplaced_after(now)));
+    tracing::info!("{}", line(&sample(&tally, unplaced, blocks), window_ms));
 }
 
 #[cfg(test)]

@@ -763,6 +763,7 @@ impl Session {
 }
 
 impl<'a> BenchmarkHost<'a> {
+    #[expect(clippy::too_many_arguments, reason = "each is one part of the session the host is opened for")]
     fn open(
         session_id: String,
         link: Arc<BenchmarkLink>,

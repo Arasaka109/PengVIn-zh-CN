@@ -1,10 +1,13 @@
 #![allow(non_snake_case)]
 
-use std::ffi::{CStr, OsStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::OnceLock;
-use pengvin_probe::Mutex;
+use pengvin_probe::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{CStr, OsString, c_char, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
+use crate::settings::WindowSystem;
 use crate::wayland;
 use crate::x11::{self, Pointer};
 
@@ -137,26 +140,59 @@ enum DisplayServer {
     X11(x11::Display),
 }
 
-fn prefer_wayland(wayland_display: Option<&OsStr>, wayland_socket: Option<&OsStr>) -> bool {
-    wayland_display.is_some_and(|v| !v.is_empty()) || wayland_socket.is_some_and(|v| !v.is_empty())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Server {
+    Wayland,
+    X11,
+}
+
+/// The display server to open first, from `display.window_system` and the environment (`var` reads a variable,
+/// empty counting as unset). Under gamescope (`GAMESCOPE_WAYLAND_DISPLAY`) with its Xwayland there, `auto` takes X11:
+/// gamescope offers HDR10 to X11 windows only, so a Wayland window there is held to SDR. A `WAYLAND_SOCKET` a parent
+/// handed over stays Wayland.
+fn server(system: WindowSystem, var: impl Fn(&str) -> Option<OsString>) -> Server {
+    let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
+    match system {
+        WindowSystem::X11 => Server::X11,
+        WindowSystem::Wayland => Server::Wayland,
+        WindowSystem::Auto if set("WAYLAND_SOCKET") => Server::Wayland,
+        WindowSystem::Auto if !set("WAYLAND_DISPLAY") => Server::X11,
+        WindowSystem::Auto if set("GAMESCOPE_WAYLAND_DISPLAY") && set("DISPLAY") => Server::X11,
+        WindowSystem::Auto => Server::Wayland,
+    }
 }
 
 impl DisplayServer {
+    /// `wayland` and `x11` open only that server; `auto` falls back to the other one when its pick will not open.
     fn open() -> Result<Self, String> {
-        let wl_display = std::env::var_os("WAYLAND_DISPLAY");
-        let wl_socket = std::env::var_os("WAYLAND_SOCKET");
-        if prefer_wayland(wl_display.as_deref(), wl_socket.as_deref()) {
-            match wayland::Display::open() {
-                Ok(d) => return Ok(Self::Wayland(d)),
-                Err(wl_err) => {
-                    tracing::warn!(error = %wl_err, "Wayland unavailable; falling back to X11");
-                    return x11::Display::open()
-                        .map(Self::X11)
-                        .map_err(|x11_err| format!("Wayland: {wl_err}; X11 fallback: {x11_err}"));
+        let system = crate::settings::settings().window_system;
+        let wayland_there = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let first = server(system, |name| std::env::var_os(name));
+        let opened = match first {
+            Server::Wayland => wayland::Display::open().map(Self::Wayland),
+            Server::X11 => x11::Display::open().map(Self::X11),
+        };
+        let err = match opened {
+            Ok(d) => {
+                if system == WindowSystem::Auto && first == Server::X11 && wayland_there("WAYLAND_DISPLAY") {
+                    tracing::info!("under gamescope: the window is on its Xwayland, where gamescope offers HDR10");
                 }
+                return Ok(d);
             }
+            Err(e) if system != WindowSystem::Auto => return Err(e),
+            Err(e) => e,
+        };
+        match first {
+            Server::Wayland => {
+                tracing::warn!(error = %err, "Wayland unavailable; falling back to X11");
+                x11::Display::open().map(Self::X11).map_err(|x| format!("Wayland: {err}; X11 fallback: {x}"))
+            }
+            Server::X11 if wayland_there("WAYLAND_DISPLAY") => {
+                tracing::warn!(error = %err, "gamescope's Xwayland unavailable; falling back to Wayland, without HDR10");
+                wayland::Display::open().map(Self::Wayland).map_err(|w| format!("X11: {err}; Wayland fallback: {w}"))
+            }
+            Server::X11 => Err(err),
         }
-        x11::Display::open().map(Self::X11)
     }
 
     fn screen_size(&self) -> (u16, u16) {
@@ -174,9 +210,11 @@ impl DisplayServer {
         fullscreen: bool,
     ) -> Result<WindowHandle, String> {
         match self {
-            Self::Wayland(d) => d
-                .create_window(width, height, name, fullscreen)
-                .map(|surface| WindowHandle::Wayland(surface as usize)),
+            Self::Wayland(d) => {
+                crate::steam_focus::start();
+                d.create_window(width, height, name, fullscreen)
+                    .map(|surface| WindowHandle::Wayland(surface as usize))
+            }
             Self::X11(d) => d
                 .create_window(width, height, name, fullscreen)
                 .map(WindowHandle::X11),
@@ -230,6 +268,15 @@ pub fn with_probe_surface<R>(f: impl FnOnce(NativeWindow) -> R) -> Option<R> {
     made.map_err(|error| tracing::warn!(%error, "no probe surface")).ok()
 }
 
+/// The luminances of each output the title may be shown on, with that output: one once its window is on an output
+/// or certain to open on one, else every output there is. Wayland only: X11 (gamescope's included) reports none.
+pub fn display_luminances() -> Result<Vec<(crate::wayland::Luminance, String)>, String> {
+    match display()? {
+        DisplayServer::Wayland(d) => d.output_luminances(),
+        DisplayServer::X11(_) => Err("X11 reports no display luminance".into()),
+    }
+}
+
 pub fn screen_size() -> Option<(u32, u32)> {
     let (w, h) = display().ok()?.screen_size();
     (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)))
@@ -279,14 +326,42 @@ pub fn focused() -> bool {
 }
 
 pub fn keys_down() -> Vec<u8> {
-    match display().ok() {
+    let mut down = match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.keys_down(),
         Some(DisplayServer::X11(d)) => d
             .keymap()
             .map(|keymap| crate::keys::held(&keymap))
             .unwrap_or_default(),
         None => Vec::new(),
-    }
+    };
+    down.extend(
+        INJECTED_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied(),
+    );
+    down.sort_unstable();
+    down.dedup();
+    down
+}
+
+/// Whether `vk` is currently down — `keys_down().contains(vk)` without
+/// building, sorting and deduping the set per call (plugin input polls call
+/// GetAsyncKeyState hundreds of times per frame).
+pub fn key_down(vk: u8) -> bool {
+    let down = match display().ok() {
+        Some(DisplayServer::Wayland(d)) => d.key_down(vk),
+        Some(DisplayServer::X11(d)) => d
+            .keymap()
+            .map(|keymap| crate::keys::held_contains(&keymap, vk))
+            .unwrap_or(false),
+        None => false,
+    };
+    down || INJECTED_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&vk)
 }
 
 pub fn pointer() -> Option<Pointer> {
@@ -391,7 +466,8 @@ pub unsafe extern "win64" fn RegisterClassExA(class: *const WNDCLASSEXA) -> u16 
 
 fn register(name: String, procedure: usize) -> u16 {
     let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
-    if classes.iter().any(|c| c.name == name) {
+    if classes.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+        crate::thread::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
         return 0;
     }
     // Registered classes take atoms from 0xC000 up, as on Windows.
@@ -515,7 +591,8 @@ fn icon_cardinals_from(ico: &[u8]) -> Vec<u32> {
         // Little-endian BGRA bytes are ARGB words.
         for row in pixels.chunks_exact(width * 4).rev() {
             out.extend(
-                row.as_chunks::<4>().0.iter()
+                row.as_chunks::<4>().0
+                    .iter()
                     .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
             );
         }
@@ -663,9 +740,8 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                 if !return_down && last_return_release_time != Some(time) {
                                     return_down = true;
                                     if (state & x11::MOD1_MASK) != 0 {
-                                        let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| {
-                                            display.set_fullscreen(xid, fullscreen)
-                                        });
+                                        let fullscreen = change_mode(&FULLSCREEN, ModeChange::Toggle, |fullscreen| display.set_fullscreen(xid, fullscreen),
+                                        );
                                         tracing::info!(?fullscreen, "native X11 window toggled fullscreen");
                                     }
                                 }
@@ -702,6 +778,25 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
 }
 
 pub extern "win64" fn ShowWindow(hwnd: usize, show: i32) -> i32 {
+    if virtual_present(hwnd) {
+        let previous = with_virtual(hwnd, |window| {
+            let was = window.visible;
+            let now = show != 0;
+            window.visible = now;
+            if was != now && window.layered.is_some() {
+                LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            was
+        })
+        .unwrap_or(false);
+        // Only activating commands take the foreground; SW_SHOWNOACTIVATE (4)
+        // and SW_SHOWNA (8) display without activating — layered overlays
+        // rely on staying non-foreground while shown.
+        if matches!(show, 1 | 2 | 3 | 5 | 9 | 10) {
+            FOREGROUND_WINDOW.store(hwnd, Ordering::Relaxed);
+        }
+        return i32::from(previous);
+    }
     let window = *WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let Some(window) = window.filter(|w| w.hwnd == hwnd) else {
         return 0;
@@ -715,35 +810,38 @@ pub extern "win64" fn ShowWindow(hwnd: usize, show: i32) -> i32 {
     i32::from(SHOWN.swap(true, Ordering::Relaxed))
 }
 
-pub extern "win64" fn PeekMessageA(
-    _msg: *mut c_void,
-    _hwnd: usize,
-    _min: u32,
-    _max: u32,
-    _remove: u32,
+/// # Safety
+/// `msg` is null or a writable 48-byte `MSG`.
+pub unsafe extern "win64" fn PeekMessageA(
+    msg: *mut c_void,
+    hwnd: usize,
+    min: u32,
+    max: u32,
+    remove: u32,
 ) -> i32 {
-    static TOLD: std::sync::Once = std::sync::Once::new();
-    TOLD.call_once(|| tracing::info!("PeekMessageA: the native queue is always empty"));
-    0
+    peek_message_inner(msg, hwnd, min, max, remove, true)
 }
 
 pub extern "win64" fn TranslateMessage(_msg: *const c_void) -> i32 {
     0
 }
 
-pub extern "win64" fn DispatchMessageA(_msg: *const c_void) -> isize {
-    0
+/// # Safety
+/// `msg` is null or a readable 48-byte `MSG`.
+pub unsafe extern "win64" fn DispatchMessageA(msg: *const c_void) -> isize {
+    dispatch_message_inner(msg, true)
 }
 
-/// Never reached by the title while the queue is empty; `WM_NCCREATE` says
-/// yes, as on Windows, everything else 0.
-pub extern "win64" fn DefWindowProcA(
-    _hwnd: usize,
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn DefWindowProcA(
+    hwnd: usize,
     msg: u32,
-    _wparam: usize,
-    _lparam: isize,
+    wparam: usize,
+    lparam: isize,
 ) -> isize {
-    isize::from(msg == WM_NCCREATE)
+    // SAFETY: forwarded with identical contract.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 #[repr(C)]
@@ -798,16 +896,39 @@ pub unsafe extern "win64" fn EnumWindows(callback: Option<unsafe extern "win64" 
     let Some(callback) = callback else {
         return 0;
     };
-    if title(TITLE_HWND).is_none() {
-        return 1;
+    let mut windows: Vec<usize> = Vec::new();
+    if title(TITLE_HWND).is_some() {
+        windows.push(TITLE_HWND);
     }
-    // SAFETY: the caller's callback, called as `EnumWindows` does.
-    i32::from(unsafe { callback(TITLE_HWND, param) } != 0)
+    let order = VIRTUAL_ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for hwnd in order {
+        let top_level = with_virtual(hwnd, |window| window.parent == 0).unwrap_or(false);
+        if top_level && !windows.contains(&hwnd) {
+            windows.push(hwnd);
+        }
+    }
+    for hwnd in windows {
+        // SAFETY: the caller's callback, called as `EnumWindows` does.
+        if unsafe { callback(hwnd, param) } == 0 {
+            return 0;
+        }
+    }
+    1
 }
 
 /// # Safety
 /// `process` is null or writable.
 pub unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: usize, process: *mut u32) -> u32 {
+    if let Some(tid) = with_virtual(hwnd, |window| window.owner_tid) {
+        if !process.is_null() {
+            // SAFETY: the caller's contract.
+            unsafe { *process = crate::thread::GetCurrentProcessId() };
+        }
+        return tid;
+    }
     let Some(window) = title(hwnd) else {
         return 0;
     };
@@ -819,15 +940,37 @@ pub unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: usize, process: *mut
 }
 
 pub extern "win64" fn IsWindowVisible(hwnd: usize) -> i32 {
+    if let Some(visible) = with_virtual(hwnd, |window| window.visible) {
+        return i32::from(visible);
+    }
     i32::from(title(hwnd).is_some() && SHOWN.load(Ordering::Relaxed))
 }
 
 /// # Safety
 /// `rect` is null or writable.
 pub unsafe extern "win64" fn GetClientRect(hwnd: usize, rect: *mut RECT) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    if let Some([_, _, w, h]) = with_virtual(hwnd, |window| window.rect) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            *rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            }
+        };
+        return 1;
+    }
     let size = title(hwnd).and_then(|w| match (display().ok()?, w.handle) {
-        (DisplayServer::X11(d), WindowHandle::X11(xid)) => d.size(xid).map(|(w, h)| (i32::from(w), i32::from(h))),
-        (DisplayServer::Wayland(d), WindowHandle::Wayland(_)) => d.client_size().map(|(w, h)| (w as i32, h as i32)),
+        (DisplayServer::X11(d), WindowHandle::X11(xid)) => {
+            d.size(xid).map(|(w, h)| (i32::from(w), i32::from(h)))
+        }
+        (DisplayServer::Wayland(d), WindowHandle::Wayland(_)) => {
+            d.client_size().map(|(w, h)| (w as i32, h as i32))
+        }
         _ => None,
     });
     let Some((right, bottom)) = size.filter(|_| !rect.is_null()) else {
@@ -841,6 +984,15 @@ pub unsafe extern "win64" fn GetClientRect(hwnd: usize, rect: *mut RECT) -> i32 
 /// # Safety
 /// `point` is null or a writable `POINT`.
 pub unsafe extern "win64" fn ClientToScreen(hwnd: usize, point: *mut [i32; 2]) -> i32 {
+    if let Some([x, y, _, _]) = with_virtual(hwnd, |window| window.rect) {
+        // SAFETY: the caller's contract.
+        let Some(point) = (unsafe { point.as_mut() }) else {
+            return 0;
+        };
+        point[0] += x;
+        point[1] += y;
+        return 1;
+    }
     let Some((d, xid)) = x11_window(hwnd, "ClientToScreen") else {
         return 0;
     };
@@ -886,6 +1038,9 @@ fn monitors(call: &'static str, d: &x11::Display) -> Option<Vec<x11::Monitor>> {
 }
 
 pub extern "win64" fn MonitorFromWindow(hwnd: usize, flags: u32) -> usize {
+    if virtual_present(hwnd) {
+        return MONITOR_TAG;
+    }
     const CALL: &str = "MonitorFromWindow";
     let Some((d, xid)) = x11_window(hwnd, CALL) else {
         return 0;
@@ -905,19 +1060,48 @@ pub unsafe extern "win64" fn GetMonitorInfoW(monitor: usize, info: *mut MONITORI
     let Some(info) = (unsafe { info.as_mut() }) else {
         return 0;
     };
-    if info.cbSize != size_of::<MONITORINFO>() as u32 {
-        if info.cbSize == size_of::<MONITORINFO>() as u32 + 64 {
-            unanswered(CALL, "a monitor's Windows device name");
-        }
+    if info.cbSize < size_of::<MONITORINFO>() as u32 {
         return 0;
     }
     if (monitor & !0xffff_ffff) != MONITOR_TAG {
         return 0;
     }
+    if monitor & 0xffff_ffff == 0 {
+        // The one virtual primary monitor (virtual windows, Wayland).
+        let (w, h) = client_size().map_or((1920, 1080), |(w, h)| (w as i32, h as i32));
+        info.rcMonitor = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        info.rcWork = info.rcMonitor;
+        info.dwFlags = MONITORINFOF_PRIMARY;
+        if info.cbSize >= 104 {
+            let name: Vec<u16> = "DISPLAY1".encode_utf16().chain([0]).collect();
+            // SAFETY: cbSize >= 104 guarantees the device-name space at offset 40.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (info as *mut MONITORINFO).cast::<u8>().add(40) as *mut u16,
+                    name.len(),
+                )
+            };
+        }
+        return 1;
+    }
+    // The real-monitor path only fills MONITORINFO; keep the pre-extension
+    // refusal for a 104-byte MONITORINFOEXW instead of returning success
+    // without writing szDevice.
+    if info.cbSize != size_of::<MONITORINFO>() as u32 {
+        return 0;
+    }
     let Ok(DisplayServer::X11(d)) = display() else {
         return 0;
     };
-    let Some(m) = monitors(CALL, d).and_then(|all| all.into_iter().find(|m| m.name as usize == (monitor & 0xffff_ffff))) else {
+    let Some(m) = monitors(CALL, d).and_then(|all| {
+        all.into_iter().find(|m| m.name as usize == (monitor & 0xffff_ffff))
+    }) else {
         return 0;
     };
     let Some([x, y, w, h]) = d.work_area() else {
@@ -953,6 +1137,1396 @@ pub unsafe extern "win64" fn EqualRect(a: *const RECT, b: *const RECT) -> i32 {
     unsafe { i32::from(a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| a == b)) }
 }
 
+/// A presented layered-window surface (BGRA pixels), captured for the
+/// host compositor. Produced by `UpdateLayeredWindow`.
+#[derive(Clone)]
+pub struct LayeredFrame {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub bgra: Vec<u8>,
+    pub generation: u64,
+}
+
+static LAYERED_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Whether any layered surface has ever been published. Monotonic on
+/// purpose: the present path polls it to skip the layered scan entirely
+/// in the overwhelmingly common case (no overlay mod loaded), and once
+/// an overlay exists the scan cost is already paid for by the overlay.
+static LAYERED_EVER_PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+pub fn layered_ever_published() -> bool {
+    LAYERED_EVER_PUBLISHED.load(Ordering::Relaxed)
+}
+
+/// Publication generation counter bumped on every layered publish so the
+/// presenter skips per-present scans while nothing new was published.
+pub fn layered_generation() -> u64 {
+    LAYERED_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Every visible virtual window's latest layered surface, with the offset
+/// that rebases it into title-client coordinates (negative parent origin
+/// for owned overlays). Cheap to poll: frames are `Arc`s.
+pub fn layered_surfaces() -> Vec<(Arc<LayeredFrame>, i32, i32)> {
+    let order = VIRTUAL_ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut out = Vec::new();
+    for hwnd in order {
+        let Some((frame, parent)) =
+            with_virtual(hwnd, |window| (window.layered.clone(), window.parent))
+        else {
+            continue;
+        };
+        let Some(frame) = frame else {
+            continue;
+        };
+        if !with_virtual(hwnd, |window| window.visible).unwrap_or(false) {
+            continue;
+        }
+        let (mut dx, mut dy) = (0, 0);
+        if parent != 0
+            && parent != TITLE_HWND
+            && let Some([px, py, _, _]) = with_virtual(parent, |window| window.rect)
+        {
+            dx = -px;
+            dy = -py;
+        }
+        out.push((frame, dx, dy));
+    }
+    out
+}
+
+struct VirtualWindow {
+    class_name: String,
+    rect: [i32; 4],
+    visible: bool,
+    procedure: usize,
+    user_data: isize,
+    style: u32,
+    exstyle: u32,
+    instance: usize,
+    id: usize,
+    parent: usize,
+    owner_tid: u32,
+    layered: Option<Arc<LayeredFrame>>,
+}
+
+static VIRTUAL_WINDOWS: LazyLock<Mutex<HashMap<usize, Box<VirtualWindow>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static VIRTUAL_ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+struct VirtualMessage {
+    target_tid: u32,
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: [i32; 2],
+}
+
+static MESSAGE_QUEUE: Mutex<VecDeque<VirtualMessage>> = Mutex::new(VecDeque::new());
+static QUEUED_MESSAGES: AtomicUsize = AtomicUsize::new(0);
+static MESSAGE_READY: Condvar = Condvar::new();
+static CLIPBOARD_TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static CLIPBOARD_OPEN: AtomicUsize = AtomicUsize::new(0);
+static FOREGROUND_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static INJECTED_KEYS: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+thread_local! {
+    static KEY_PREV_DOWN: std::cell::RefCell<HashSet<u8>> = std::cell::RefCell::new(HashSet::new());
+}
+
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_CHAR: u32 = 0x0102;
+const WM_DEADCHAR: u32 = 0x0103;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_SYSDEADCHAR: u32 = 0x0107;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1412;
+
+fn virtual_present(hwnd: usize) -> bool {
+    VIRTUAL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&hwnd)
+}
+
+fn with_virtual<R>(hwnd: usize, f: impl FnOnce(&mut VirtualWindow) -> R) -> Option<R> {
+    let mut windows = VIRTUAL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    windows.get_mut(&hwnd).map(|boxed| f(boxed))
+}
+
+fn wide_name(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract: NUL-terminated UTF-16.
+    let len = unsafe { crate::crt::wcslen(ptr) };
+    // SAFETY: as above.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn virtual_class_procedure(class: *const u16) -> Option<(String, usize)> {
+    let classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    if (class as usize) <= 0xFFFF {
+        return classes
+            .iter()
+            .find(|c| usize::from(c.atom) == class as usize)
+            .map(|c| (c.name.clone(), c.procedure));
+    }
+    // SAFETY: the caller's contract.
+    let name = wide_name(class)?;
+    classes
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&name))
+        .map(|c| (c.name.clone(), c.procedure))
+}
+
+fn call_virtual_proc(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    let procedure = with_virtual(hwnd, |window| window.procedure)?;
+    if procedure == 0 {
+        return Some(0);
+    }
+    type WndProc = unsafe extern "win64" fn(usize, u32, usize, isize) -> isize;
+    // SAFETY: the class procedure registered for this window.
+    let proc: WndProc = unsafe { std::mem::transmute(procedure) };
+    Some(unsafe { proc(hwnd, message, wparam, lparam) })
+}
+
+/// # Safety
+/// `class` is null or a `WNDCLASSW` whose class name is a NUL-terminated
+/// UTF-16 string and whose procedure points at readable code.
+pub unsafe extern "win64" fn RegisterClassW(class: *const u16) -> u16 {
+    if class.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's contract; x64 WNDCLASSW layout: proc at 8, name at 64.
+    let (procedure, name_ptr) = unsafe {
+        (
+            (class.cast::<u8>().add(8) as *const usize).read_unaligned(),
+            (class.cast::<u8>().add(64) as *const *const u16).read_unaligned(),
+        )
+    };
+    if procedure == 0 {
+        return 0;
+    }
+    // SAFETY: as above.
+    let Some(name) = wide_name(name_ptr) else {
+        return 0;
+    };
+    register(name, procedure)
+}
+
+/// # Safety
+/// `class` is a `WNDCLASSEXW` (80 bytes) with a UTF-16 class name.
+pub unsafe extern "win64" fn RegisterClassExW(class: *const u16) -> u16 {
+    if class.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's contract; WNDCLASSEXW layout: cbSize 0, proc 8, name 64.
+    let (cb_size, procedure, name_ptr) = unsafe {
+        (
+            (class.cast::<u8>() as *const u32).read_unaligned(),
+            (class.cast::<u8>().add(8) as *const usize).read_unaligned(),
+            (class.cast::<u8>().add(64) as *const *const u16).read_unaligned(),
+        )
+    };
+    if cb_size != 80 || procedure == 0 {
+        return 0;
+    }
+    // SAFETY: as above.
+    let Some(name) = wide_name(name_ptr) else {
+        return 0;
+    };
+    register(name, procedure)
+}
+
+/// # Safety
+/// `name` is an atom or a NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn UnregisterClassExW(name: *const u16, instance: usize) -> i32 {
+    unsafe { UnregisterClassW(name, instance) }
+}
+
+/// # Safety
+/// `name` is null, an atom, or a NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn UnregisterClassW(name: *const u16, _instance: usize) -> i32 {
+    let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = if (name as usize) <= 0xFFFF {
+        let atom = name as u16;
+        let before = classes.len();
+        classes.retain(|c| c.atom != atom);
+        classes.len() != before
+    } else {
+        // SAFETY: the caller's contract.
+        match wide_name(name) {
+            Some(name) => {
+                let before = classes.len();
+                classes.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                classes.len() != before
+            }
+            None => false,
+        }
+    };
+    if removed {
+        1
+    } else {
+        crate::thread::set_last_error(ERROR_CLASS_DOES_NOT_EXIST);
+        0
+    }
+}
+
+/// # Safety
+/// `class` is an atom or NUL-terminated UTF-16; the class procedure points
+/// at readable code (the plugin's own window procedure).
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateWindowExW(
+    exstyle: u32,
+    class: *const u16,
+    name: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: usize,
+    menu: usize,
+    instance: usize,
+    param: *const c_void,
+) -> usize {
+    // SAFETY: the caller's contract.
+    let Some((class_name, procedure)) = virtual_class_procedure(class) else {
+        crate::thread::set_last_error(ERROR_CLASS_DOES_NOT_EXIST);
+        return 0;
+    };
+    let defaulted = |value: i32, fallback: i32| {
+        if value == i32::MIN { fallback } else { value }
+    };
+    let state = Box::new(VirtualWindow {
+        class_name,
+        rect: [
+            defaulted(x, 0),
+            defaulted(y, 0),
+            defaulted(width, 800).max(0),
+            defaulted(height, 600).max(0),
+        ],
+        visible: style & WS_VISIBLE != 0,
+        procedure,
+        user_data: 0,
+        style,
+        exstyle,
+        instance,
+        id: if parent == 0 { menu } else { 0 },
+        parent,
+        owner_tid: crate::thread::GetCurrentThreadId(),
+        layered: None,
+    });
+    let hwnd = &*state as *const VirtualWindow as usize;
+    VIRTUAL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hwnd, state);
+    VIRTUAL_ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hwnd);
+    // CREATESTRUCTW (80 bytes on x64): params, instance, menu, parent,
+    // cy/cx/y/x, style, name, class, background.
+    let mut create = [0u8; 80];
+    create[0..8].copy_from_slice(&(param as u64).to_ne_bytes());
+    create[8..16].copy_from_slice(&(instance as u64).to_ne_bytes());
+    create[16..24].copy_from_slice(&(menu as u64).to_ne_bytes());
+    create[24..32].copy_from_slice(&(parent as u64).to_ne_bytes());
+    create[32..36].copy_from_slice(&state_rect(hwnd, 3).to_ne_bytes());
+    create[36..40].copy_from_slice(&state_rect(hwnd, 2).to_ne_bytes());
+    create[40..44].copy_from_slice(&state_rect(hwnd, 1).to_ne_bytes());
+    create[44..48].copy_from_slice(&state_rect(hwnd, 0).to_ne_bytes());
+    create[48..52].copy_from_slice(&style.to_ne_bytes());
+    create[56..64].copy_from_slice(&(name as u64).to_ne_bytes());
+    create[64..72].copy_from_slice(&(class as u64).to_ne_bytes());
+    create[72..76].copy_from_slice(&exstyle.to_ne_bytes());
+    let create_ptr = create.as_ptr() as isize;
+    if call_virtual_proc(hwnd, WM_NCCREATE, 0, create_ptr) == Some(0) {
+        destroy_virtual(hwnd);
+        return 0;
+    }
+    if call_virtual_proc(hwnd, WM_CREATE, 0, create_ptr) == Some(-1) {
+        destroy_virtual(hwnd);
+        return 0;
+    }
+    let shown = with_virtual(hwnd, |window| window.visible).unwrap_or(false);
+    if shown {
+        FOREGROUND_WINDOW.store(hwnd, Ordering::Relaxed);
+    }
+    hwnd
+}
+
+fn state_rect(hwnd: usize, index: usize) -> i32 {
+    with_virtual(hwnd, |window| window.rect[index]).unwrap_or(0)
+}
+
+fn destroy_virtual(hwnd: usize) -> bool {
+    // Claim the entry first so a concurrent or reentrant destroy cannot
+    // fire WM_DESTROY twice; the state allocation outlives the callbacks.
+    let claimed = VIRTUAL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&hwnd);
+    let Some(claimed) = claimed else {
+        return hwnd == TITLE_HWND;
+    };
+    let bump_layered = claimed.visible && claimed.layered.is_some();
+    if claimed.procedure != 0 {
+        type WndProc = unsafe extern "win64" fn(usize, u32, usize, isize) -> isize;
+        // SAFETY: the class procedure registered for this window.
+        let proc_: WndProc = unsafe { std::mem::transmute(claimed.procedure) };
+        unsafe {
+            proc_(hwnd, WM_DESTROY, 0, 0);
+            proc_(hwnd, WM_NCDESTROY, 0, 0);
+        }
+    }
+    drop(claimed);
+    VIRTUAL_ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|candidate| *candidate != hwnd);
+    if FOREGROUND_WINDOW.load(Ordering::Relaxed) == hwnd {
+        FOREGROUND_WINDOW.store(0, Ordering::Relaxed);
+    }
+    if bump_layered {
+        LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    MESSAGE_READY.notify_all();
+    true
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn DestroyWindow(hwnd: usize) -> i32 {
+    if destroy_virtual(hwnd) {
+        1
+    } else {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn DefWindowProcW(
+    hwnd: usize,
+    message: u32,
+    _wparam: usize,
+    _lparam: isize,
+) -> isize {
+    match message {
+        WM_NCCREATE => 1,
+        WM_CLOSE => {
+            destroy_virtual(hwnd);
+            0
+        }
+        _ => 0,
+    }
+}
+
+/// The latest layered surface presented for a virtual window, for the host
+/// compositor. `None` when nothing was presented.
+pub fn layered_surface(hwnd: usize) -> Option<Arc<LayeredFrame>> {
+    with_virtual(hwnd, |window| window.layered.clone()).flatten()
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn IsIconic(_hwnd: usize) -> i32 {
+    0
+}
+
+/// # Safety
+/// `out` is writable; `a`/`b` are readable RECTs.
+pub unsafe extern "win64" fn IntersectRect(out: *mut RECT, a: *const RECT, b: *const RECT) -> i32 {
+    if out.is_null() || a.is_null() || b.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    let (a, b) = unsafe { (*a, *b) };
+    let rect = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    let nonempty = rect.right > rect.left && rect.bottom > rect.top;
+    // SAFETY: as above.
+    unsafe {
+        *out = if nonempty {
+            rect
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        }
+    };
+    i32::from(nonempty)
+}
+
+/// # Safety
+/// `rect` is null or writable.
+pub unsafe extern "win64" fn GetWindowRect(hwnd: usize, rect: *mut RECT) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    if let Some([x, y, w, h]) = with_virtual(hwnd, |window| window.rect) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            *rect = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            }
+        };
+        return 1;
+    }
+    if hwnd == TITLE_HWND && title(hwnd).is_some() {
+        // SAFETY: forwarded with the caller's contract.
+        return unsafe { GetClientRect(hwnd, rect) };
+    }
+    crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn IsWindow(hwnd: usize) -> i32 {
+    i32::from(virtual_present(hwnd) || title(hwnd).is_some())
+}
+
+const GW_HWNDFIRST: u32 = 0;
+const GW_HWNDLAST: u32 = 1;
+const GW_HWNDNEXT: u32 = 2;
+const GW_HWNDPREV: u32 = 3;
+const GW_OWNER: u32 = 4;
+const GW_CHILD: u32 = 5;
+
+fn ordered_virtual() -> Vec<usize> {
+    VIRTUAL_ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetTopWindow(parent: usize) -> usize {
+    if parent != 0 {
+        return ordered_virtual()
+            .into_iter()
+            .find(|&hwnd| with_virtual(hwnd, |w| w.parent == parent).unwrap_or(false))
+            .unwrap_or(0);
+    }
+    ordered_virtual()
+        .into_iter()
+        .find(|&hwnd| with_virtual(hwnd, |w| w.parent == 0).unwrap_or(false))
+        .unwrap_or(if title(TITLE_HWND).is_some() {
+            TITLE_HWND
+        } else {
+            0
+        })
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetWindow(hwnd: usize, command: u32) -> usize {
+    let exists = virtual_present(hwnd) || title(hwnd).is_some();
+    if !exists {
+        return 0;
+    }
+    let order = ordered_virtual();
+    let at = order.iter().position(|candidate| *candidate == hwnd);
+    match command {
+        GW_HWNDNEXT => at
+            .and_then(|index| order.get(index + 1))
+            .copied()
+            .unwrap_or(0),
+        GW_HWNDPREV => at
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| order.get(index))
+            .copied()
+            .unwrap_or(0),
+        GW_HWNDFIRST => order.first().copied().unwrap_or(0),
+        GW_HWNDLAST => order.last().copied().unwrap_or(0),
+        GW_OWNER => with_virtual(hwnd, |window| window.parent).unwrap_or(0),
+        GW_CHILD => order
+            .iter()
+            .copied()
+            .find(|&child| with_virtual(child, |w| w.parent == hwnd).unwrap_or(false))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+const GWLP_USERDATA: i32 = -21;
+const GWLP_HINSTANCE: i32 = -6;
+const GWLP_WNDPROC: i32 = -4;
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+const GWLP_ID: i32 = -12;
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetWindowLongPtrW(hwnd: usize, index: i32) -> isize {
+    if let Some(value) = with_virtual(hwnd, |window| match index {
+        GWLP_USERDATA => window.user_data,
+        GWLP_HINSTANCE => window.instance as isize,
+        GWLP_WNDPROC => window.procedure as isize,
+        GWLP_ID => window.id as isize,
+        GWL_STYLE => window.style as i32 as isize,
+        GWL_EXSTYLE => window.exstyle as i32 as isize,
+        _ => 0,
+    }) {
+        return value;
+    }
+    if hwnd == TITLE_HWND && index == GWLP_WNDPROC {
+        return DefWindowProcA as *const () as isize;
+    }
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SetWindowLongPtrW(hwnd: usize, index: i32, value: isize) -> isize {
+    let Some(previous) = with_virtual(hwnd, |window| {
+        let previous = match index {
+            GWLP_USERDATA => window.user_data,
+            GWLP_WNDPROC => window.procedure as isize,
+            GWL_STYLE => window.style as i32 as isize,
+            GWL_EXSTYLE => window.exstyle as i32 as isize,
+            GWLP_ID => window.id as isize,
+            _ => return 0,
+        };
+        match index {
+            GWLP_USERDATA => window.user_data = value,
+            GWLP_WNDPROC => window.procedure = value as usize,
+            GWL_STYLE => window.style = value as u32,
+            GWL_EXSTYLE => window.exstyle = value as u32,
+            GWLP_ID => window.id = value as usize,
+            _ => {}
+        }
+        previous
+    }) else {
+        return 0;
+    };
+    previous
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetWindowLongW(hwnd: usize, index: i32) -> i32 {
+    (unsafe { GetWindowLongPtrW(hwnd, index) }) as i32
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SetWindowLongW(hwnd: usize, index: i32, value: i32) -> i32 {
+    (unsafe { SetWindowLongPtrW(hwnd, index, value as isize) }) as i32
+}
+
+/// # Safety
+/// `buffer` holds `max_count` UTF-16 units when non-null.
+pub unsafe extern "win64" fn GetClassNameW(hwnd: usize, buffer: *mut u16, max_count: i32) -> i32 {
+    let Some(name) = with_virtual(hwnd, |window| window.class_name.clone()) else {
+        return 0;
+    };
+    if buffer.is_null() || max_count <= 0 {
+        return 0;
+    }
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let count = ((max_count as usize).saturating_sub(1)).min(units.len());
+    // SAFETY: the caller's contract.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as i32
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetForegroundWindow() -> usize {
+    let hwnd = FOREGROUND_WINDOW.load(Ordering::Relaxed);
+    if hwnd != 0 && with_virtual(hwnd, |window| window.visible).unwrap_or(false) {
+        return hwnd;
+    }
+    // The title window is the foreground window while shown; overlay and
+    // focus gates key off this comparison.
+    if title(TITLE_HWND).is_some() && SHOWN.load(Ordering::Relaxed) {
+        return TITLE_HWND;
+    }
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn SetWindowPos(
+    hwnd: usize,
+    _after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32 {
+    let Some(ok) = with_virtual(hwnd, |window| {
+        if flags & 0x2 == 0 {
+            window.rect[0] = x;
+            window.rect[1] = y;
+        }
+        if flags & 0x1 == 0 {
+            window.rect[2] = cx.max(0);
+            window.rect[3] = cy.max(0);
+        }
+        true
+    }) else {
+        return 0;
+    };
+    i32::from(ok)
+}
+
+fn write_message(out: *mut c_void, message: &VirtualMessage) {
+    // SAFETY: the caller guarantees a 48-byte MSG at `out`.
+    unsafe {
+        let base = out.cast::<u8>();
+        (base as *mut usize).write_unaligned(message.hwnd);
+        (base.add(8) as *mut u32).write_unaligned(message.message);
+        (base.add(16) as *mut usize).write_unaligned(message.wparam);
+        (base.add(24) as *mut isize).write_unaligned(message.lparam);
+        (base.add(32) as *mut u32).write_unaligned(message.time);
+        (base.add(36) as *mut i32).write_unaligned(message.pt[0]);
+        (base.add(40) as *mut i32).write_unaligned(message.pt[1]);
+    }
+}
+
+fn utf16_wparam_to_ansi(message: u32, wparam: usize) -> usize {
+    if !matches!(
+        message,
+        WM_CHAR | WM_DEADCHAR | WM_SYSCHAR | WM_SYSDEADCHAR
+    ) {
+        return wparam;
+    }
+    if wparam <= 0xFF {
+        return wparam;
+    }
+    match wparam as u32 {
+        0x20AC => 0x80,
+        0x201A => 0x82,
+        0x0192 => 0x83,
+        0x201E => 0x84,
+        0x2026 => 0x85,
+        0x2020 => 0x86,
+        0x2021 => 0x87,
+        0x02C6 => 0x88,
+        0x2030 => 0x89,
+        0x0160 => 0x8A,
+        0x2039 => 0x8B,
+        0x0152 => 0x8C,
+        0x017D => 0x8E,
+        0x2018 => 0x91,
+        0x2019 => 0x92,
+        0x201C => 0x93,
+        0x201D => 0x94,
+        0x2022 => 0x95,
+        0x2013 => 0x96,
+        0x2014 => 0x97,
+        0x02DC => 0x98,
+        0x2122 => 0x99,
+        0x0161 => 0x9A,
+        0x203A => 0x9B,
+        0x0153 => 0x9C,
+        0x017E => 0x9E,
+        0x0178 => 0x9F,
+        _ => b'?' as usize,
+    }
+}
+
+fn find_queued_message(
+    queue: &VecDeque<VirtualMessage>,
+    tid: u32,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+) -> Option<usize> {
+    queue.iter().position(|candidate| {
+        candidate.target_tid == tid
+            && (hwnd == 0 || candidate.hwnd == hwnd || candidate.message == WM_QUIT)
+            && (min_message == 0 && max_message == 0
+                || (candidate.message >= min_message && candidate.message <= max_message))
+    })
+}
+
+fn peek_message_inner(
+    msg: *mut c_void,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+    remove: u32,
+    ansi: bool,
+) -> i32 {
+    if msg.is_null() || QUEUED_MESSAGES.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let tid = crate::thread::GetCurrentThreadId();
+    let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = find_queued_message(&queue, tid, hwnd, min_message, max_message) else {
+        return 0;
+    };
+    let mut message = if remove & 1 != 0 {
+        let removed = queue.remove(at).expect("found by position");
+        QUEUED_MESSAGES.store(queue.len(), Ordering::Release);
+        removed
+    } else {
+        queue[at].clone_message()
+    };
+    drop(queue);
+    if ansi {
+        message.wparam = utf16_wparam_to_ansi(message.message, message.wparam);
+    }
+    write_message(msg, &message);
+    1
+}
+
+fn get_message_inner(
+    msg: *mut c_void,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+    ansi: bool,
+) -> i32 {
+    if msg.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    let tid = crate::thread::GetCurrentThreadId();
+    loop {
+        if hwnd != 0 && !virtual_present(hwnd) && title(hwnd).is_none() {
+            crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return -1;
+        }
+        let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = find_queued_message(&queue, tid, hwnd, min_message, max_message) {
+            let mut message = queue.remove(at).expect("found by position");
+            QUEUED_MESSAGES.store(queue.len(), Ordering::Release);
+            drop(queue);
+            if ansi {
+                message.wparam = utf16_wparam_to_ansi(message.message, message.wparam);
+            }
+            write_message(msg, &message);
+            return i32::from(message.message != WM_QUIT);
+        }
+        let _guard = MESSAGE_READY
+            .wait(queue)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn dispatch_message_inner(msg: *const c_void, ansi: bool) -> isize {
+    if msg.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    let (hwnd, message, raw_wparam, lparam) = unsafe {
+        let base = msg.cast::<u8>();
+        (
+            (base as *const usize).read_unaligned(),
+            (base.add(8) as *const u32).read_unaligned(),
+            (base.add(16) as *const usize).read_unaligned(),
+            (base.add(24) as *const isize).read_unaligned(),
+        )
+    };
+    let wparam = if ansi {
+        utf16_wparam_to_ansi(message, raw_wparam)
+    } else {
+        raw_wparam
+    };
+    call_virtual_proc(hwnd, message, wparam, lparam).unwrap_or_else(|| {
+        // SAFETY: no virtual procedure; default handling.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    })
+}
+
+fn send_message_inner(
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    ansi: bool,
+) -> isize {
+    if hwnd == 0 {
+        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    let wparam = if ansi {
+        utf16_wparam_to_ansi(message, wparam)
+    } else {
+        wparam
+    };
+    if let Some(result) = call_virtual_proc(hwnd, message, wparam, lparam) {
+        return result;
+    }
+    if title(hwnd).is_some() {
+        // SAFETY: default handling for the title window.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    0
+}
+
+/// # Safety
+/// `msg` is null or a writable 48-byte `MSG`.
+pub unsafe extern "win64" fn PeekMessageW(
+    msg: *mut c_void,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+    remove: u32,
+) -> i32 {
+    peek_message_inner(msg, hwnd, min_message, max_message, remove, false)
+}
+
+/// # Safety
+/// `msg` is null or a writable 48-byte `MSG`.
+pub unsafe extern "win64" fn GetMessageW(
+    msg: *mut c_void,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+) -> i32 {
+    get_message_inner(msg, hwnd, min_message, max_message, false)
+}
+
+/// # Safety
+/// `msg` is null or a writable 48-byte `MSG`.
+pub unsafe extern "win64" fn GetMessageA(
+    msg: *mut c_void,
+    hwnd: usize,
+    min_message: u32,
+    max_message: u32,
+) -> i32 {
+    get_message_inner(msg, hwnd, min_message, max_message, true)
+}
+
+impl VirtualMessage {
+    fn clone_message(&self) -> VirtualMessage {
+        VirtualMessage {
+            target_tid: self.target_tid,
+            hwnd: self.hwnd,
+            message: self.message,
+            wparam: self.wparam,
+            lparam: self.lparam,
+            time: self.time,
+            pt: self.pt,
+        }
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn PostMessageW(
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> i32 {
+    let target_tid = if hwnd == 0 {
+        crate::thread::GetCurrentThreadId()
+    } else if let Some(tid) = with_virtual(hwnd, |window| window.owner_tid) {
+        tid
+    } else if title(hwnd).is_some() {
+        crate::thread::GetCurrentThreadId()
+    } else {
+        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= 4096 {
+        crate::thread::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    queue.push_back(VirtualMessage {
+        target_tid,
+        hwnd,
+        message,
+        wparam,
+        lparam,
+        time: 0,
+        pt: [0, 0],
+    });
+    QUEUED_MESSAGES.store(queue.len(), Ordering::Release);
+    drop(queue);
+    MESSAGE_READY.notify_all();
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn PostMessageA(
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> i32 {
+    // SAFETY: forwarded with identical contract.
+    unsafe { PostMessageW(hwnd, message, wparam, lparam) }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SendMessageW(
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    send_message_inner(hwnd, message, wparam, lparam, false)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SendMessageA(
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    send_message_inner(hwnd, message, wparam, lparam, true)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn PostQuitMessage(exit_code: i32) {
+    let mut queue = MESSAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push_back(VirtualMessage {
+        target_tid: crate::thread::GetCurrentThreadId(),
+        hwnd: 0,
+        message: WM_QUIT,
+        wparam: exit_code as usize,
+        lparam: 0,
+        time: 0,
+        pt: [0, 0],
+    });
+    QUEUED_MESSAGES.store(queue.len(), Ordering::Release);
+    drop(queue);
+    MESSAGE_READY.notify_all();
+}
+
+/// # Safety
+/// `msg` is a readable 48-byte `MSG`.
+pub unsafe extern "win64" fn DispatchMessageW(msg: *const c_void) -> isize {
+    dispatch_message_inner(msg, false)
+}
+
+/// # Safety
+/// `msg` is readable; always 0 (no character translation is synthesized).
+pub unsafe extern "win64" fn TranslateMessageW(_msg: *const c_void) -> i32 {
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetAsyncKeyState(vkey: i32) -> i16 {
+    if !(0..=0xFF).contains(&vkey) {
+        return 0;
+    }
+    let vk = vkey as u8;
+    let down = key_down(vk);
+    let was_down = KEY_PREV_DOWN.with(|previous| {
+        let mut previous = previous.borrow_mut();
+        let was = previous.contains(&vk);
+        if down {
+            previous.insert(vk);
+        } else {
+            previous.remove(&vk);
+        }
+        was
+    });
+    i16::from(down) << 15 | i16::from(down && !was_down)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn MapVirtualKeyW(code: u32, map_type: u32) -> u32 {
+    match map_type {
+        0 => {
+            if code > 0xFF {
+                0
+            } else {
+                crate::keys::scan_code(code as u8)
+            }
+        }
+        1 | 3 => (1u32..=0xFF)
+            .find(|&vk| crate::keys::scan_code(vk as u8) == code)
+            .unwrap_or(0),
+        2 => {
+            if code > 0xFF {
+                0
+            } else {
+                char_for(code as u8, false).map_or(0, |c| c as u32)
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn char_for(vk: u8, shift: bool) -> Option<char> {
+    match vk {
+        0x41..=0x5A => {
+            let letter = vk as char;
+            Some(if shift {
+                letter
+            } else {
+                letter.to_ascii_lowercase()
+            })
+        }
+        0x30..=0x39 => Some(if shift {
+            match vk {
+                0x30 => ')',
+                0x31 => '!',
+                0x32 => '@',
+                0x33 => '#',
+                0x34 => '$',
+                0x35 => '%',
+                0x36 => '^',
+                0x37 => '&',
+                0x38 => '*',
+                _ => '(',
+            }
+        } else {
+            vk as char
+        }),
+        0x60..=0x69 => Some((vk - 0x60 + b'0') as char),
+        0x20 => Some(' '),
+        0xBA => Some(if shift { ':' } else { ';' }),
+        0xBB => Some(if shift { '+' } else { '=' }),
+        0xBC => Some(if shift { '<' } else { ',' }),
+        0xBD => Some(if shift { '_' } else { '-' }),
+        0xBE => Some(if shift { '>' } else { '.' }),
+        0xBF => Some(if shift { '?' } else { '/' }),
+        0xC0 => Some(if shift { '~' } else { '`' }),
+        0xDB => Some(if shift { '{' } else { '[' }),
+        0xDC => Some(if shift { '|' } else { '\\' }),
+        0xDD => Some(if shift { '}' } else { ']' }),
+        0xDE => Some(if shift { '"' } else { '\'' }),
+        0x6A => Some('*'),
+        0x6B => Some('+'),
+        0x6D => Some('-'),
+        0x6E => Some('.'),
+        0x6F => Some('/'),
+        _ => None,
+    }
+}
+
+/// # Safety
+/// `state` is null or a 256-byte keyboard-state array; `buffer` follows the
+/// `ToUnicode` contract when non-null.
+pub unsafe extern "win64" fn ToUnicode(
+    vk: u32,
+    _scan: u32,
+    state: *const u8,
+    buffer: *mut u16,
+    buf_size: i32,
+    _flags: u32,
+) -> i32 {
+    if vk > 0xFF {
+        return 0;
+    }
+    let shift = if state.is_null() {
+        keys_down()
+            .iter()
+            .any(|&key| matches!(key, 0x10 | 0xA0 | 0xA1))
+    } else {
+        // SAFETY: the caller's contract (256-byte state array).
+        unsafe {
+            *state.add(0x10) & 0x80 != 0
+                || *state.add(0xA0) & 0x80 != 0
+                || *state.add(0xA1) & 0x80 != 0
+        }
+    };
+    let Some(character) = char_for(vk as u8, shift) else {
+        return 0;
+    };
+    if buffer.is_null() || buf_size < 1 {
+        return -1;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { *buffer = character as u16 };
+    1
+}
+
+const CF_UNICODETEXT: u32 = 13;
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn OpenClipboard(window: usize) -> i32 {
+    let token = window | 1;
+    if CLIPBOARD_OPEN
+        .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::thread::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn CloseClipboard() -> i32 {
+    i32::from(CLIPBOARD_OPEN.swap(0, Ordering::AcqRel) != 0)
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn EmptyClipboard() -> i32 {
+    CLIPBOARD_TEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
+    i32::from(
+        format == CF_UNICODETEXT
+            && !CLIPBOARD_TEXT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+    )
+}
+
+/// # Safety
+/// The returned handle's wide buffer lives until the next clipboard write.
+pub unsafe extern "win64" fn GetClipboardData(format: u32) -> *mut c_void {
+    if format != CF_UNICODETEXT {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let text = CLIPBOARD_TEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if text.is_empty() {
+        return std::ptr::null_mut();
+    }
+    // A leaked copy: the caller may hold this across clipboard writes from
+    // other threads, which must not invalidate it.
+    Box::leak(text.into_boxed_slice()).as_mut_ptr() as *mut c_void
+}
+
+/// # Safety
+/// `handle` is a NUL-terminated wide string for `CF_UNICODETEXT`.
+pub unsafe extern "win64" fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void {
+    if format != CF_UNICODETEXT || handle.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller's contract.
+    let len = unsafe { crate::crt::wcslen(handle.cast::<u16>()) };
+    // SAFETY: as above.
+    let slice = unsafe { std::slice::from_raw_parts(handle.cast::<u16>(), len + 1) };
+    *CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = slice.to_vec();
+    handle
+}
+
+/// # Safety
+/// `hwnd` is null (screen DC) or a known window.
+pub unsafe extern "win64" fn GetDC(hwnd: usize) -> *mut c_void {
+    if hwnd != 0 && !virtual_present(hwnd) && title(hwnd).is_none() {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    crate::stubs::create_dc_for_window(hwnd) as *mut c_void
+}
+
+/// # Safety
+/// `dc` came from `GetDC`/`CreateCompatibleDC`.
+pub unsafe extern "win64" fn ReleaseDC(_hwnd: usize, dc: *mut c_void) -> i32 {
+    i32::from(crate::stubs::delete_dc(dc as usize))
+}
+
+/// # Safety
+/// `dc` is a DC from this slice; the layered surface is copied when present.
+pub unsafe extern "win64" fn PrintWindow(hwnd: usize, dc: *mut c_void, _flags: u32) -> i32 {
+    if !virtual_present(hwnd) && title(hwnd).is_none() {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if let Some(frame) = layered_surface(hwnd) {
+        return i32::from(crate::stubs::blit_to_dc(
+            dc as usize,
+            &frame.bgra,
+            frame.width,
+            frame.height,
+        ));
+    }
+    1
+}
+
+/// # Safety
+/// `inputs` holds `count` INPUT records of `size` bytes each.
+pub unsafe extern "win64" fn SendInput(count: u32, inputs: *const u8, size: i32) -> u32 {
+    if inputs.is_null() || size < 24 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let stride = size as usize;
+    let mut injected = INJECTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut processed = 0u32;
+    for index in 0..count as usize {
+        // SAFETY: the caller's contract (count records of `size` bytes).
+        let base = unsafe { inputs.add(index * stride) };
+        // SAFETY: as above; INPUT.keyboard reads at fixed offsets.
+        let (kind, vk, flags) = unsafe {
+            (
+                (base as *const u32).read_unaligned(),
+                (base.add(8) as *const u16).read_unaligned(),
+                (base.add(12) as *const u32).read_unaligned(),
+            )
+        };
+        // Only keyboard input is synthesized; mouse/unicode records are
+        // counted as not inserted (the real API reports inserted count).
+        if kind == 1 && vk <= 0xFF {
+            if flags & 0x0002 != 0 {
+                injected.remove(&(vk as u8));
+            } else {
+                injected.insert(vk as u8);
+            }
+            processed += 1;
+        }
+    }
+    processed
+}
+
+/// # Safety
+/// `affinity` is null or writable.
+pub unsafe extern "win64" fn GetWindowDisplayAffinity(hwnd: usize, affinity: *mut u32) -> i32 {
+    if affinity.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !virtual_present(hwnd) && title(hwnd).is_none() {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { *affinity = 0 };
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SetWindowDisplayAffinity(hwnd: usize, _affinity: u32) -> i32 {
+    if virtual_present(hwnd) || title(hwnd).is_some() {
+        1
+    } else {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+}
+
+/// # Safety
+/// `src_dc` is a DC with a selected DIB; point/size pointers follow the
+/// `UpdateLayeredWindow` contract when non-null.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn UpdateLayeredWindow(
+    hwnd: usize,
+    _dst_dc: *mut c_void,
+    dst_point: *const [i32; 2],
+    size: *const [i32; 2],
+    src_dc: *mut c_void,
+    src_point: *const [i32; 2],
+    _opacity: u8,
+    _blend: *const u8,
+    _flags: u32,
+) -> i32 {
+    if !virtual_present(hwnd) {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let Some((pixels, bitmap_w, bitmap_h)) = crate::stubs::dc_pixels(src_dc as usize) else {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    // SAFETY: the caller's contract for both optional structs.
+    let (src_x, src_y) = if src_point.is_null() {
+        (0, 0)
+    } else {
+        unsafe { ((*src_point)[0], (*src_point)[1]) }
+    };
+    let (want_w, want_h) = if size.is_null() {
+        (bitmap_w, bitmap_h)
+    } else {
+        // SAFETY: as above.
+        unsafe { ((*size)[0], (*size)[1]) }
+    };
+    let (dst_x, dst_y) = if dst_point.is_null() {
+        (state_rect(hwnd, 0), state_rect(hwnd, 1))
+    } else {
+        // SAFETY: as above.
+        unsafe { ((*dst_point)[0], (*dst_point)[1]) }
+    };
+    let width = want_w.max(0).min(bitmap_w - src_x.max(0)).max(0);
+    let height = want_h.max(0).min(bitmap_h - src_y.max(0)).max(0);
+    if width == 0 || height == 0 {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut frame = vec![0u8; (width * height * 4) as usize];
+    for row in 0..height {
+        let src_row = (src_y.max(0) + row) as usize * bitmap_w.max(0) as usize * 4;
+        let dst_row = row as usize * width as usize * 4;
+        let src_at = src_row + src_x.max(0) as usize * 4;
+        frame[dst_row..dst_row + width as usize * 4]
+            .copy_from_slice(&pixels[src_at..src_at + width as usize * 4]);
+    }
+    let stored = with_virtual(hwnd, |window| {
+        window.layered = Some(Arc::new(LayeredFrame {
+            x: dst_x,
+            y: dst_y,
+            width,
+            height,
+            bgra: frame,
+            generation: LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed),
+        }));
+        true
+    });
+    let stored = stored.unwrap_or(false);
+    if stored {
+        LAYERED_EVER_PUBLISHED.store(true, Ordering::Relaxed);
+    }
+    i32::from(stored)
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "EnumWindows" => EnumWindows as *const () as usize,
@@ -966,11 +2540,81 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "EqualRect" => EqualRect as *const () as usize,
         "RegisterClassExA" => RegisterClassExA as *const () as usize,
         "CreateWindowExA" => CreateWindowExA as *const () as usize,
-        "ShowWindow" => ShowWindow as *const () as usize,
+        "ShowWindow" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_showwindow_impl_slot,
+            ShowWindow as *const () as usize,
+            crate::stubs::pengvin_win_showwindow_align as *const () as usize,
+        ),
         "PeekMessageA" => PeekMessageA as *const () as usize,
+        "GetMessageA" => GetMessageA as *const () as usize,
+        "PostMessageA" => PostMessageA as *const () as usize,
+        "SendMessageA" => SendMessageA as *const () as usize,
         "TranslateMessage" => TranslateMessage as *const () as usize,
         "DispatchMessageA" => DispatchMessageA as *const () as usize,
         "DefWindowProcA" => DefWindowProcA as *const () as usize,
+        "RegisterClassW" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_registerclassw_impl_slot,
+            RegisterClassW as *const () as usize,
+            crate::stubs::pengvin_win_registerclassw_align as *const () as usize,
+        ),
+        "RegisterClassExW" => RegisterClassExW as *const () as usize,
+        "UnregisterClassExW" => UnregisterClassExW as *const () as usize,
+        "UnregisterClassW" => UnregisterClassW as *const () as usize,
+        "CreateWindowExW" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_createwindowexw_impl_slot,
+            CreateWindowExW as *const () as usize,
+            crate::stubs::pengvin_win_createwindowexw_align as *const () as usize,
+        ),
+        "DestroyWindow" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_destroywindow_impl_slot,
+            DestroyWindow as *const () as usize,
+            crate::stubs::pengvin_win_destroywindow_align as *const () as usize,
+        ),
+        "DefWindowProcW" => DefWindowProcW as *const () as usize,
+        "GetWindowRect" => GetWindowRect as *const () as usize,
+        "IsIconic" => IsIconic as *const () as usize,
+        "IntersectRect" => IntersectRect as *const () as usize,
+        "IsWindow" => IsWindow as *const () as usize,
+        "GetWindow" => GetWindow as *const () as usize,
+        "GetTopWindow" => GetTopWindow as *const () as usize,
+        "GetWindowLongPtrW" => GetWindowLongPtrW as *const () as usize,
+        "SetWindowLongPtrW" => SetWindowLongPtrW as *const () as usize,
+        "GetWindowLongW" => GetWindowLongW as *const () as usize,
+        "SetWindowLongW" => SetWindowLongW as *const () as usize,
+        "GetClassNameW" => GetClassNameW as *const () as usize,
+        "GetForegroundWindow" => GetForegroundWindow as *const () as usize,
+        "SetWindowPos" => SetWindowPos as *const () as usize,
+        "PeekMessageW" => PeekMessageW as *const () as usize,
+        "GetMessageW" => GetMessageW as *const () as usize,
+        "PostMessageW" => PostMessageW as *const () as usize,
+        "SendMessageW" => SendMessageW as *const () as usize,
+        "PostQuitMessage" => PostQuitMessage as *const () as usize,
+        "DispatchMessageW" => DispatchMessageW as *const () as usize,
+        "TranslateMessageW" => TranslateMessageW as *const () as usize,
+        "GetAsyncKeyState" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_getasynckeystate_impl_slot,
+            GetAsyncKeyState as *const () as usize,
+            crate::stubs::pengvin_win_getasynckeystate_align as *const () as usize,
+        ),
+        "MapVirtualKeyW" => MapVirtualKeyW as *const () as usize,
+        "ToUnicode" => ToUnicode as *const () as usize,
+        "OpenClipboard" => OpenClipboard as *const () as usize,
+        "CloseClipboard" => CloseClipboard as *const () as usize,
+        "EmptyClipboard" => EmptyClipboard as *const () as usize,
+        "IsClipboardFormatAvailable" => IsClipboardFormatAvailable as *const () as usize,
+        "GetClipboardData" => GetClipboardData as *const () as usize,
+        "SetClipboardData" => SetClipboardData as *const () as usize,
+        "GetDC" => GetDC as *const () as usize,
+        "ReleaseDC" => ReleaseDC as *const () as usize,
+        "PrintWindow" => PrintWindow as *const () as usize,
+        "SendInput" => SendInput as *const () as usize,
+        "GetWindowDisplayAffinity" => GetWindowDisplayAffinity as *const () as usize,
+        "SetWindowDisplayAffinity" => SetWindowDisplayAffinity as *const () as usize,
+        "UpdateLayeredWindow" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_updatelayeredwindow_impl_slot,
+            UpdateLayeredWindow as *const () as usize,
+            crate::stubs::pengvin_win_updatelayeredwindow_align as *const () as usize,
+        ),
         _ => return None,
     };
     Some(addr)
@@ -979,6 +2623,30 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_takes_wayland_except_under_gamescope_with_its_xwayland() {
+        let gamescope = [("WAYLAND_DISPLAY", "gamescope-0"), ("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0"), ("DISPLAY", ":1")];
+        let cases: &[(WindowSystem, &[(&str, &str)], Server)] = &[
+            (WindowSystem::Auto, &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")], Server::Wayland),
+            (WindowSystem::Auto, &[("WAYLAND_SOCKET", "5")], Server::Wayland),
+            // A socket a parent handed over is Wayland, gamescope's variables or not.
+            (WindowSystem::Auto, &[("WAYLAND_SOCKET", "5"), ("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0"), ("DISPLAY", ":1")], Server::Wayland),
+            (WindowSystem::Auto, &[("WAYLAND_DISPLAY", ""), ("DISPLAY", ":0")], Server::X11),
+            (WindowSystem::Auto, &[("DISPLAY", ":0")], Server::X11),
+            // gamescope --expose-wayland: its Wayland socket, its Xwayland, and the WSI layer's variable.
+            (WindowSystem::Auto, &gamescope, Server::X11),
+            // No X server to go to: Wayland is the only window there is.
+            (WindowSystem::Auto, &gamescope[..2], Server::Wayland),
+            (WindowSystem::Auto, &[gamescope[0], ("GAMESCOPE_WAYLAND_DISPLAY", ""), gamescope[2]], Server::Wayland),
+            (WindowSystem::Wayland, &gamescope, Server::Wayland),
+            (WindowSystem::X11, &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")], Server::X11),
+        ];
+        for &(system, vars, want) in cases {
+            let got = server(system, |name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)));
+            assert_eq!(got, want, "{system:?} with {vars:?}");
+        }
+    }
 
     fn opened(fullscreen: bool) -> Mutex<FullscreenMode> {
         let mode = Mutex::new(FullscreenMode { boot: None, now: None });
@@ -995,7 +2663,9 @@ mod tests {
 
         // Act
         let mut sent = None;
-        change_mode(&mode, ModeChange::Toggle, |fullscreen| sent = Some(fullscreen));
+        change_mode(&mode, ModeChange::Toggle, |fullscreen| {
+            sent = Some(fullscreen)
+        });
 
         // Assert: Alt+Enter goes back to fullscreen, which is the boot mode again.
         assert!(left_boot, "windowed after a fullscreen boot is a change");
@@ -1015,11 +2685,500 @@ mod tests {
             toggle_could_run = Some(mode.try_lock().is_ok());
             sent.push(fullscreen);
         });
-        change_mode(&mode, ModeChange::Toggle, |fullscreen| sent.push(fullscreen));
+        change_mode(&mode, ModeChange::Toggle, |fullscreen| {
+            sent.push(fullscreen)
+        });
 
         // Assert: Alt+Enter waits for the send, so the recorded mode is the last one sent.
         assert_eq!(toggle_could_run, Some(false), "the record and its send are one step");
         assert_eq!(sent, [false, true]);
         assert_eq!(mode.lock().unwrap().now, sent.last().copied());
+    }
+
+    #[test]
+    fn get_monitor_info_refuses_exinfo_on_the_real_monitor_path() {
+        // SAFETY: each buffer is at least 104 bytes, enough for MONITORINFOEXW.
+        unsafe {
+            let mut ex = [0u8; 104];
+            ex[0..4].copy_from_slice(&104u32.to_ne_bytes());
+            let info = ex.as_mut_ptr().cast::<MONITORINFO>();
+            assert_eq!(GetMonitorInfoW(MONITOR_TAG, info), 1);
+            let name: Vec<u16> = (0..8)
+                .map(|i| u16::from_ne_bytes(ex[40 + i * 2..42 + i * 2].try_into().unwrap()))
+                .collect();
+            assert_eq!(String::from_utf16_lossy(&name), "DISPLAY1");
+
+            // A real-monitor request for MONITORINFOEXW is refused before the
+            // X11 lookup and leaves the caller's buffer untouched.
+            let mut real_ex = [0u8; 104];
+            real_ex[0..4].copy_from_slice(&104u32.to_ne_bytes());
+            let real_info = real_ex.as_mut_ptr().cast::<MONITORINFO>();
+            assert_eq!(GetMonitorInfoW(MONITOR_TAG | 1, real_info), 0);
+            assert!(real_ex[4..].iter().all(|&b| b == 0));
+
+            // The 40-byte MONITORINFO call still works and leaves the EX
+            // device-name area untouched.
+            let mut plain = [0u8; 104];
+            plain[0..4].copy_from_slice(&40u32.to_ne_bytes());
+            let info = plain.as_mut_ptr().cast::<MONITORINFO>();
+            assert_eq!(GetMonitorInfoW(MONITOR_TAG, info), 1);
+            assert!(plain[40..].iter().all(|&b| b == 0));
+        }
+    }
+
+    static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TEST_MSGS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn test_wndproc(_hwnd: usize, msg: u32, _w: usize, _l: isize) -> isize {
+        TEST_MSGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+        if msg == WM_NCCREATE { 1 } else { 0 }
+    }
+
+    #[test]
+    fn virtual_window_lifecycle_messages_and_clipboard() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let class_name: Vec<u16> = "AsiTestClass".encode_utf16().chain([0]).collect();
+        // x64 WNDCLASSW (72 bytes): style@0, lpfnWndProc@8, cbClsExtra@16,
+        // cbWndExtra@20, hInstance@24, hIcon@32, hCursor@40, hbrBackground@48,
+        // lpszMenuName@56, lpszClassName@64.
+        let mut class_buf = [0u8; 72];
+        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
+        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
+        let atom = unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) };
+        assert_ne!(atom, 0);
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_VISIBLE,
+                10,
+                20,
+                300,
+                200,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        let msgs = TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let create_order: Vec<u32> = msgs
+            .iter()
+            .copied()
+            .filter(|m| *m == WM_NCCREATE || *m == WM_CREATE)
+            .collect();
+        assert_eq!(
+            create_order,
+            [WM_NCCREATE, WM_CREATE],
+            "create messages in order: {msgs:?}"
+        );
+
+        let mut rect = RECT::default();
+        assert_eq!(unsafe { GetWindowRect(hwnd, &mut rect) }, 1);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (10, 20, 310, 220)
+        );
+
+        let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 4242) };
+        assert_eq!(previous, 0);
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 4242);
+
+        let mut name_buf = vec![0u16; 32];
+        let copied = unsafe { GetClassNameW(hwnd, name_buf.as_mut_ptr(), 32) };
+        assert_eq!(
+            String::from_utf16_lossy(&name_buf[..copied as usize]),
+            "AsiTestClass"
+        );
+
+        assert_eq!(unsafe { PostMessageW(hwnd, 0x8001, 7, 8) }, 1);
+        let mut msg_buf = [0u8; 48];
+        assert_eq!(
+            unsafe { PeekMessageW(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0, 1) },
+            1
+        );
+        let seen = unsafe { (msg_buf.as_ptr().add(8) as *const u32).read_unaligned() };
+        assert_eq!(seen, 0x8001);
+        assert_eq!(
+            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
+            7
+        );
+        assert_eq!(
+            unsafe { (msg_buf.as_ptr().add(24) as *const isize).read_unaligned() },
+            8
+        );
+        assert_eq!(unsafe { DispatchMessageW(msg_buf.as_ptr().cast()) }, 0);
+        let msgs = TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(msgs.contains(&0x8001), "dispatched: {msgs:?}");
+
+        assert_eq!(unsafe { OpenClipboard(0) }, 1);
+        let text: Vec<u16> = "hi".encode_utf16().chain([0]).collect();
+        let stored = unsafe { SetClipboardData(CF_UNICODETEXT, text.as_ptr() as *mut c_void) };
+        assert!(!stored.is_null());
+        let fetched = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        assert!(!fetched.is_null());
+        assert_eq!(unsafe { crate::crt::wcslen(fetched.cast::<u16>()) }, 2);
+        let units = unsafe { std::slice::from_raw_parts(fetched.cast::<u16>(), 2) };
+        assert_eq!(units, ['h' as u16, 'i' as u16]);
+        assert_eq!(unsafe { CloseClipboard() }, 1);
+
+        // A no-activate show must not steal the foreground (layered overlays
+        // are shown this way and test GetForegroundWindow against their owner).
+        let other = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(other, 0);
+        assert_eq!(unsafe { GetForegroundWindow() }, other);
+        assert_eq!(ShowWindow(hwnd, 4), 1); // SW_SHOWNOACTIVATE
+        assert_eq!(unsafe { GetForegroundWindow() }, other);
+        let generation = layered_generation();
+        assert_eq!(ShowWindow(other, 0), 1);
+        assert_eq!(
+            layered_generation(),
+            generation,
+            "hiding a window without a layered frame does not bump the generation"
+        );
+        assert_eq!(unsafe { DestroyWindow(other) }, 1);
+
+        // Publishing a layered surface flips the present path's skip flag
+        // and makes the frame visible to the compositor scan.
+        let src_dc = unsafe { crate::stubs::CreateCompatibleDC(std::ptr::null_mut()) };
+        assert!(!src_dc.is_null());
+        let mut info = [0u8; 40];
+        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        info[4..8].copy_from_slice(&2i32.to_ne_bytes());
+        info[8..12].copy_from_slice(&2i32.to_ne_bytes());
+        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = unsafe {
+            crate::stubs::CreateDIBSection(src_dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0)
+        };
+        assert!(!bmp.is_null() && !bits.is_null());
+        unsafe { crate::stubs::SelectObject(src_dc, bmp) };
+        assert_eq!(
+            unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    src_dc,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            1
+        );
+        assert!(layered_ever_published());
+        assert!(
+            layered_surfaces().iter().any(|(f, _, _)| f.width == 2 && f.height == 2),
+            "published frame is visible to the compositor scan"
+        );
+        let has_frame = || {
+            layered_surfaces()
+                .iter()
+                .any(|(f, _, _)| f.width == 2 && f.height == 2)
+        };
+        let generation = layered_generation();
+        assert_eq!(ShowWindow(hwnd, 0), 1);
+        assert!(
+            layered_generation() > generation,
+            "hiding a layered window bumps the generation"
+        );
+        assert!(
+            !has_frame(),
+            "hidden layered frame is not in the compositor scan"
+        );
+        let generation = layered_generation();
+        assert_eq!(ShowWindow(hwnd, 4), 0);
+        assert!(
+            layered_generation() > generation,
+            "showing a layered window bumps the generation"
+        );
+        assert!(
+            has_frame(),
+            "shown layered frame is back in the compositor scan"
+        );
+        let generation = layered_generation();
+        assert_eq!(ShowWindow(hwnd, 4), 1);
+        assert_eq!(
+            layered_generation(),
+            generation,
+            "a no-op ShowWindow does not bump the generation"
+        );
+
+        let generation = layered_generation();
+        assert_eq!(unsafe { DestroyWindow(hwnd) }, 1);
+        assert!(
+            layered_generation() > generation,
+            "destroying a layered window bumps the generation"
+        );
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
+    }
+
+    static ANSI_LOG: Mutex<Vec<(u32, usize, isize)>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn ansi_test_wndproc(
+        hwnd: usize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        ANSI_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((msg, wparam, lparam));
+        match msg {
+            0x8010 => (wparam as isize) + lparam,
+            _ => unsafe { DefWindowProcA(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    #[test]
+    fn ansi_message_queue_roundtrips_with_virtual_windows() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ANSI_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MESSAGE_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        QUEUED_MESSAGES.store(0, Ordering::Release);
+
+        let class_name: Vec<u16> = "AnsiQueueTestClass".encode_utf16().chain([0]).collect();
+        let mut class_buf = [0u8; 72];
+        class_buf[8..16].copy_from_slice(&(ansi_test_wndproc as *const () as usize).to_ne_bytes());
+        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
+        assert_ne!(
+            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
+            0
+        );
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                100,
+                100,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+
+        // PostMessageA -> PeekMessageA -> DispatchMessageA round-trip.
+        assert_eq!(unsafe { PostMessageA(hwnd, 0x8010, 12, 30) }, 1);
+        let mut msg_buf = [0u8; 48];
+        assert_eq!(
+            unsafe { PeekMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0, 1) },
+            1
+        );
+        assert_eq!(
+            unsafe { DispatchMessageA(msg_buf.as_ptr().cast()) },
+            42
+        );
+
+        // WM_CHAR / WM_SYSCHAR / WM_DEADCHAR UTF-16 -> ANSI single-byte conversion on PeekMessageA.
+        let char_cases = [
+            ("ascii", WM_CHAR, 'A' as usize, b'A' as usize),
+            ("latin1", WM_SYSCHAR, 0x00E9, 0xE9),
+            ("cp1252_euro", WM_CHAR, 0x20AC, 0x80),
+            ("non_latin_fallback", WM_DEADCHAR, 0x4E2D, b'?' as usize),
+        ];
+        for (name, msg_id, wide_wparam, want_ansi) in char_cases {
+            assert_eq!(
+                unsafe { PostMessageW(hwnd, msg_id, wide_wparam, 1) },
+                1,
+                "post {name}"
+            );
+            assert_eq!(
+                unsafe { PeekMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0, 1) },
+                1,
+                "peek {name}"
+            );
+            let got_wparam = unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() };
+            assert_eq!(got_wparam, want_ansi, "char conversion {name}");
+            unsafe { DispatchMessageA(msg_buf.as_ptr().cast()) };
+        }
+
+        // SendMessageA invokes wndproc synchronously without queuing.
+        assert_eq!(unsafe { SendMessageA(hwnd, 0x8010, 100, 23) }, 123);
+        assert_eq!(
+            unsafe { PeekMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0, 1) },
+            0
+        );
+
+        // GetMessageA returns 1 for normal messages and 0 for WM_QUIT.
+        assert_eq!(unsafe { PostMessageA(hwnd, WM_CHAR, 0x4E2D, 0) }, 1);
+        unsafe { PostQuitMessage(7) };
+        assert_eq!(
+            unsafe { GetMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0) },
+            1
+        );
+        assert_eq!(
+            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
+            b'?' as usize
+        );
+        assert_eq!(
+            unsafe { GetMessageA(msg_buf.as_mut_ptr().cast(), hwnd, 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { (msg_buf.as_ptr().add(8) as *const u32).read_unaligned() },
+            WM_QUIT
+        );
+        assert_eq!(
+            unsafe { (msg_buf.as_ptr().add(16) as *const usize).read_unaligned() },
+            7
+        );
+
+        // DefWindowProcA handles WM_CLOSE by destroying the virtual window.
+        assert_eq!(unsafe { SendMessageA(hwnd, WM_CLOSE, 0, 0) }, 0);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
+
+        let log = ANSI_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(log.contains(&(0x8010, 12, 30)));
+        assert!(log.contains(&(WM_CHAR, b'A' as usize, 1)));
+        assert!(log.contains(&(WM_DEADCHAR, b'?' as usize, 1)));
+        assert!(log.contains(&(0x8010, 100, 23)));
+
+        for name in [
+            "PeekMessageA",
+            "PeekMessageW",
+            "GetMessageA",
+            "GetMessageW",
+            "PostMessageA",
+            "PostMessageW",
+            "SendMessageA",
+            "SendMessageW",
+            "DispatchMessageA",
+            "DispatchMessageW",
+            "DefWindowProcA",
+            "DefWindowProcW",
+        ] {
+            assert!(
+                resolve("user32.dll", name).is_some(),
+                "resolve user32!{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn char_and_key_mapping_basics() {
+        assert_eq!(char_for(0x41, false), Some('a'));
+        assert_eq!(char_for(0x41, true), Some('A'));
+        assert_eq!(char_for(0x31, true), Some('!'));
+        assert_eq!(char_for(0x20, false), Some(' '));
+        assert_eq!(unsafe { MapVirtualKeyW(0x41, 0) }, 0x1E);
+        assert_eq!(unsafe { MapVirtualKeyW(0x41, 2) }, u32::from('a'));
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 10,
+            bottom: 10,
+        };
+        let other = RECT {
+            left: 5,
+            top: 5,
+            right: 20,
+            bottom: 20,
+        };
+        assert_eq!(unsafe { IntersectRect(&mut rect, &rect, &other) }, 1);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (5, 5, 10, 10)
+        );
+    }
+
+    #[test]
+    fn message_queue_isolates_wm_quit_and_window_messages_per_thread() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MESSAGE_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        QUEUED_MESSAGES.store(0, Ordering::Release);
+
+        let worker_hwnd = std::thread::spawn(|| {
+            let class_name: Vec<u16> = "WorkerThreadClass".encode_utf16().chain([0]).collect();
+            let mut class_buf = [0u8; 72];
+            class_buf[8..16]
+                .copy_from_slice(&(DefWindowProcW as *const () as usize).to_ne_bytes());
+            class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
+            assert_ne!(
+                unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
+                0
+            );
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    64,
+                    64,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(hwnd, 0);
+            assert_eq!(unsafe { PostMessageW(hwnd, 0x8020, 1, 2) }, 1);
+            unsafe { PostQuitMessage(42) };
+
+            // Worker sees its own messages.
+            let mut buf = [0u8; 48];
+            assert_eq!(unsafe { PeekMessageW(buf.as_mut_ptr().cast(), 0, 0, 0, 0) }, 1);
+            hwnd
+        })
+        .join()
+        .unwrap();
+
+        // Main thread's PeekMessageA(hwnd=0) must NOT dequeue worker's window message or WM_QUIT.
+        let mut msg_buf = [0u8; 48];
+        assert_eq!(
+            unsafe { PeekMessageA(msg_buf.as_mut_ptr().cast(), 0, 0, 0, 1) },
+            0
+        );
+
+        assert_eq!(unsafe { DestroyWindow(worker_hwnd) }, 1);
+        MESSAGE_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        QUEUED_MESSAGES.store(0, Ordering::Release);
     }
 }

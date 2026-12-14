@@ -240,6 +240,7 @@ pub(super) fn mips(memory: &mut Memory) -> Mips {
         layout_vtable: memory.alloc(64),
         default_view: memory.alloc(8),
         files: memory.alloc(8 * 4),
+        request_rows: memory.alloc(8 * 256),
     };
     let getter = getter as *const () as usize;
     let fill = |i: usize, memory: &mut Memory| ViewFill {
@@ -281,6 +282,7 @@ pub(super) fn mips(memory: &mut Memory) -> Mips {
         bc_level0: function(0x56E_1990),
         wind_levels: function(0x97_82F0),
         rows_from_memory: function(0x404_D770),
+        top_detail: function(0x4DE_7DA0),
         ramp_address: CallSite {
             rva: 0x77_A75D,
             bytes: &[0xE8, 1, 2, 3, 4],
@@ -500,6 +502,12 @@ fn row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
     say(Said::RowPrefix(handle, len));
     layer(|l| l.prefixes.get(&handle).cloned())
 }
+fn release_batch(handles: &[u64]) {
+    for &h in handles {
+        release(h);
+    }
+}
+
 fn note(what: Note) {
     say(Said::Note(what));
 }
@@ -515,6 +523,7 @@ const LAYER_CALLS: Layer = Layer {
     shown,
     kind,
     release,
+    release_batch,
     can_hold,
     hand_out_loaded,
     level,

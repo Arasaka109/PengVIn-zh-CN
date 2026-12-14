@@ -53,7 +53,7 @@ impl Canvas {
         }
     }
 
-    fn blend(&mut self, at: usize, c: Colour, coverage: u32) {
+    pub(super) fn blend(&mut self, at: usize, c: Colour, coverage: u32) {
         let a = u32::from(c.3) * coverage / 255;
         let under = &mut self.pixels[at];
         for (under, over) in under.iter_mut().zip([c.0, c.1, c.2]) {
@@ -228,6 +228,24 @@ impl Canvas {
             pen += g.advance_64 + tracking_64;
         }
         width
+    }
+
+    pub(crate) fn text_row_bounds(&self, baseline: i32, font: Font, s: &str) -> (usize, usize) {
+        let mut top = self.height as i32;
+        let mut bottom = 0i32;
+        for ch in s.chars() {
+            let g = self.atlas.glyph(font, ch);
+            if g.h == 0 {
+                continue;
+            }
+            let y0 = baseline + i32::from(g.top);
+            let y1 = y0 + i32::from(g.h);
+            top = top.min(y0);
+            bottom = bottom.max(y1);
+        }
+        let y0 = top.clamp(0, self.height as i32) as usize;
+        let y1 = bottom.clamp(0, self.height as i32) as usize;
+        if y0 >= y1 { (0, 0) } else { (y0, y1) }
     }
 }
 

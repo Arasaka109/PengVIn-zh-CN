@@ -658,8 +658,7 @@ fn shared_counts(
         return None;
     }
     let mut defined = false;
-    for id in start..transfer.header {
-        let block = &cfg.blocks[id];
+    for (id, block) in (start..).zip(cfg.blocks.get(start..transfer.header)?) {
         let forward = |to| id < to && to <= transfer.header;
         match block.term {
             Terminator::Jump(to) if forward(to) => (),
@@ -761,10 +760,7 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
                 | Fields::Buffer { cache, .. }
                 | Fields::Image { cache, .. }
                     if *cache == Default::default()
-                        && (name.contains("_load") || name == "image_sample_lz") =>
-                {
-                    ()
-                }
+                        && (name.contains("_load") || name == "image_sample_lz") => {}
                 _ => return None,
             }
             if inst_writes_any_vgpr(i, true, &lane) {
@@ -1087,10 +1083,7 @@ impl HeaderState {
                             | "s_lshr_b32"
                             | "s_add_u32"
                             | "s_pack_ll_b32_b16"
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Fields::Valu(_)
                     if matches!(
                         name,
@@ -1098,10 +1091,7 @@ impl HeaderState {
                             | "v_mbcnt_hi_u32_b32"
                             | "v_mov_b32"
                             | "v_readfirstlane_b32"
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 _ => return None,
             }
             if let Some((origin, start, ..)) = descriptor
@@ -1492,10 +1482,7 @@ impl super::lower::LoweringCtx<'_> {
                 }
                 Fields::Sopp { .. } if name == "s_waitcnt" => (),
                 Fields::Valu(v)
-                    if matches!(name, "v_cvt_u32_f32" | "v_readfirstlane_b32") && plain(v) =>
-                {
-                    ()
-                }
+                    if matches!(name, "v_cvt_u32_f32" | "v_readfirstlane_b32") && plain(v) => {}
                 Fields::Smem {
                     data: Some(d),
                     cache,
@@ -1561,10 +1548,7 @@ impl super::lower::LoweringCtx<'_> {
                     Fields::Valu(v)
                         if matches!(name, "v_fma_f32" | "v_fmac_f32" | "v_mul_f32")
                             && plain(&v)
-                            && matches!(v.dst, Some(Operand::Vector { .. })) =>
-                    {
-                        ()
-                    }
+                            && matches!(v.dst, Some(Operand::Vector { .. })) => {}
                     _ => return None,
                 }
             }

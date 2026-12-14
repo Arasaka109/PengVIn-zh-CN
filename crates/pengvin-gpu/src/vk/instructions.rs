@@ -363,7 +363,13 @@ fn the_translation_follows_the_models_on_the_card() {
         denormals.flush_to_zero,
         denormals.preserve,
         denormals.independence,
-        if card.target.declares_f32_flush() { "declares DenormFlushToZero" } else { "flushes them itself" },
+        if card.target.declares_f32_flush() {
+            "declares DenormFlushToZero"
+        } else if card.target.partial_hw_f32_flush {
+            "uses probed partial hardware FTZ"
+        } else {
+            "flushes them itself"
+        },
     );
     let targets = require_targets(&card);
     let mut all_failures = Vec::new();
@@ -468,6 +474,43 @@ fn the_models_follow_the_cards_own_instructions() {
 
 #[test]
 #[ignore = "hardware: AMD RDNA compute on the patched Mesa (VK_DRIVER_FILES)"]
+fn raw_image_store_preserves_float_bits_in_an_integer_view() {
+    use pengvin_shader::spirv::Descriptors;
+
+    let card = card();
+    assert_eq!(card.target.descriptors, Descriptors::Raw);
+    // A 32x1 R32_UINT storage image (DXGI 42), addressed through its own T# as the title's would be.
+    let image = card.runner.written(super::NativeImageDesc::tex2d(42, 32, 1, 1), &[0; 4 * 32]).expect("image");
+    let view = image.storage_view(0, 0).expect("storage view");
+    let tsharp = card.runner.context().descriptors().storage_image_tsharp(view, super::ffi::VK_IMAGE_LAYOUT_GENERAL);
+    let mut push = [0; 64];
+    push[..8].copy_from_slice(&card.target.gfx.title_tsharp(tsharp));
+    let options = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: card.target,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        user_sgpr_count: 8,
+        ..ShaderOptions::default()
+    };
+    // The title initializes the water bounds to 1.0 before image_atomic_umin (#2244); a store
+    // narrowed to half precision leaves 0x3c00 in the integer texel.
+    let code = program(&[
+        vec![0x7e02_0280],              // v_mov_b32 v1, 0
+        vec![0x7e08_02f2],              // v_mov_b32 v4, 1.0
+        vec![0xf020_1108, 0x0000_0400], // image_store v4, v[0:1], s[0:7] dmask:1
+    ]);
+    let shader = translate_gfx10_to_spirv(&code, &options).unwrap();
+    let pipeline = card.runner.pipeline_for_target(&shader.words, false, &card.target).unwrap();
+    card.runner.dispatch_title(pipeline, &push, [1, 1, 1]).unwrap();
+    card.runner.destroy(pipeline);
+
+    let texels: Vec<u32> = card.runner.read_image(&image).expect("read back").as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    assert_eq!(texels, [1.0f32.to_bits(); 32]);
+}
+
+#[test]
+#[ignore = "hardware: AMD RDNA compute on the patched Mesa (VK_DRIVER_FILES)"]
 fn scalar_buffer_loads_end_where_the_console_bounds_them() {
     let mut card = card();
     let base = card.trash.device_address;
@@ -526,4 +569,273 @@ fn scalar_buffer_loads_end_where_the_console_bounds_them() {
         }
     }
     assert!(wrong.is_empty(), "{} dwords leave the console's bounds:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+#[ignore = "hardware: Vulkan compute with supported wave targets"]
+fn literal_identity_f32_ops_flush_denormals_on_the_card() {
+    let mut card = card();
+    let targets = require_targets(&card);
+    let ctx = card.runner.context();
+    if ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY
+        && !ctx.f32_denormals.flush_to_zero
+        && !ctx.f32_denormals.preserve
+    {
+        assert!(
+            targets.iter().all(|t| t.partial_hw_f32_flush),
+            "expected partial_hw_f32_flush to be enabled on NVIDIA host targets"
+        );
+    }
+
+    let mut lanes = [0u32; 64];
+    lanes[0] = 0x0000_0001; // +denorm
+    lanes[1] = 0x8000_0001; // -denorm
+    lanes[2] = 0x007f_ffff; // +max_denorm
+    lanes[3] = 0x807f_ffff; // -max_denorm
+    lanes[4] = 0x0080_0000; // +min_norm
+    lanes[5] = 0x8080_0000; // -min_norm
+    lanes[6] = 0x0000_0000; // +0.0
+    lanes[7] = 0x8000_0000; // -0.0
+    let mut dyn_v3 = [0u32; 64];
+    for (i, slot) in dyn_v3.iter_mut().enumerate() {
+        *slot = 0x3f80_0000u32.wrapping_add((i as u32) * 0x0010_0001);
+    }
+    let start = Start {
+        s: vec![(2, 0), (106, u32::MAX)],
+        v: vec![(1, lanes), (3, dyn_v3)],
+        ..Start::default()
+    };
+
+    let cases: Vec<(&str, Vec<Vec<u32>>)> = vec![
+        // Inline and literal +1.0 / -1.0 on mul and mul_legacy
+        ("v_mul_f32(v1, inline +1.0)", vec![assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(242)], Mods::default()).unwrap()]),
+        ("v_mul_f32(inline +1.0, v1)", vec![assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::Code(242), Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_mul_f32(v1, inline -1.0)", vec![assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(243)], Mods::default()).unwrap()]),
+        ("v_mul_f32(v1, lit +1.0)", vec![assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Lit(0x3f80_0000)], Mods::default()).unwrap()]),
+        ("v_mul_f32(v1, mov +1.0)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_legacy_f32(v1, inline +1.0)", vec![assemble("v_mul_legacy_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(242)], Mods::default()).unwrap()]),
+        // Inline, literal, and reg-mov +0.0 / -0.0 on add / sub / subrev
+        ("v_add_f32(v1, inline +0.0)", vec![assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(128)], Mods::default()).unwrap()]),
+        ("v_add_f32(v1, lit -0.0)", vec![assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Lit(0x8000_0000)], Mods::default()).unwrap()]),
+        ("v_sub_f32(v1, inline +0.0)", vec![assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(128)], Mods::default()).unwrap()]),
+        ("v_sub_f32(v1, lit +0.0)", vec![assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Lit(0x0000_0000)], Mods::default()).unwrap()]),
+        ("v_sub_f32(v1, mov +0.0)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_subrev_f32(inline +0.0, v1)", vec![assemble("v_subrev_f32", Some(Arg::V(0)), &[Arg::Code(128), Arg::V(1)], Mods::default()).unwrap()]),
+        // FMA and MAD identity forms
+        ("v_fma_f32(v1, +1.0, +0.0)", vec![assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(242), Arg::Code(128)], Mods::default()).unwrap()]),
+        ("v_fma_f32(v1, +0.0, v1)", vec![assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(128), Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_mad_f32(v1, +1.0, +0.0)", vec![assemble("v_mad_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(242), Arg::Code(128)], Mods::default()).unwrap()]),
+        ("v_mad_f32(v1, +0.0, v1)", vec![assemble("v_mad_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::Code(128), Arg::V(1)], Mods::default()).unwrap()]),
+        // Uniform OpSelect constants feeding mul / add / sub / fma (driver unswitch trap)
+        ("v_mul_f32(v1, s_cselect(u, +1.0, +2.0))", vec![
+            assemble("s_cmp_eq_u32", None, &[Arg::S(2), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("s_cselect_b32", Some(Arg::S(3)), &[Arg::Code(242), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::S(3)], Mods::default()).unwrap(),
+        ]),
+        ("v_add_f32(v1, s_cselect(u, +0.0, +2.0))", vec![
+            assemble("s_cmp_eq_u32", None, &[Arg::S(2), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("s_cselect_b32", Some(Arg::S(3)), &[Arg::Code(128), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::S(3)], Mods::default()).unwrap(),
+        ]),
+        ("v_sub_f32(v1, s_cselect(u, +0.0, +2.0))", vec![
+            assemble("s_cmp_eq_u32", None, &[Arg::S(2), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("s_cselect_b32", Some(Arg::S(3)), &[Arg::Code(128), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::S(3)], Mods::default()).unwrap(),
+        ]),
+        ("v_fma_f32(v1, s_cselect(u, +1.0, +2.0), s_cselect(u, +0.0, +2.0))", vec![
+            assemble("s_cmp_eq_u32", None, &[Arg::S(2), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("s_cselect_b32", Some(Arg::S(3)), &[Arg::Code(242), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("s_cselect_b32", Some(Arg::S(4)), &[Arg::Code(128), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::S(3), Arg::S(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v1, v_cndmask(vcc, +2.0, +1.0))", vec![
+            assemble("v_cndmask_b32", Some(Arg::V(2)), &[Arg::Code(244), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_add_f32(v1, v_cndmask(vcc, +2.0, +0.0))", vec![
+            assemble("v_cndmask_b32", Some(Arg::V(2)), &[Arg::Code(244), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        // Multi-instruction expressions that fold to 1.0 or 0.0 only inside the driver
+        ("v_mul_f32(v1, 0.5 + 0.5)", vec![
+            assemble("v_add_f32", Some(Arg::V(2)), &[Arg::Code(240), Arg::Code(240)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v1, 2.0 - 1.0)", vec![
+            assemble("v_sub_f32", Some(Arg::V(2)), &[Arg::Code(244), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v1, s_add_u32 -> 1.0f)", vec![
+            assemble("s_mov_b32", Some(Arg::S(3)), &[Arg::Lit(0x3f00_0000)], Mods::default()).unwrap(),
+            assemble("s_add_u32", Some(Arg::S(4)), &[Arg::S(3), Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::S(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_add_f32(v1, 1.0 - 1.0)", vec![
+            assemble("v_sub_f32", Some(Arg::V(2)), &[Arg::Code(242), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_sub_f32(v1, 1.0 - 1.0)", vec![
+            assemble("v_sub_f32", Some(Arg::V(2)), &[Arg::Code(242), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_add_f32(v1, v3 ^ v3)", vec![
+            assemble("v_xor_b32", Some(Arg::V(2)), &[Arg::V(3), Arg::V(3)], Mods::default()).unwrap(),
+            assemble("v_add_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        ("v_fma_f32(v1, 0.5 + 0.5, 1.0 - 1.0)", vec![
+            assemble("v_add_f32", Some(Arg::V(2)), &[Arg::Code(240), Arg::Code(240)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(4)), &[Arg::Code(242), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v_mul_f32(v1, 2.0), 0.5)", vec![
+            assemble("v_mul_f32", Some(Arg::V(2)), &[Arg::V(1), Arg::Code(244)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::Code(240)], Mods::default()).unwrap(),
+        ]),
+        ("v_sub_f32(v_add_f32(v1, 1.0), 1.0)", vec![
+            assemble("v_add_f32", Some(Arg::V(2)), &[Arg::V(1), Arg::Code(242)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::Code(242)], Mods::default()).unwrap(),
+        ]),
+        // Compile-time constant underflow (checks whether driver constant-folding flushes subnormals)
+        ("v_mul_f32(lit min_norm, lit 0.5)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::Code(240)], Mods::default()).unwrap(),
+        ]),
+        ("v_sub_f32(lit min_norm+1ulp, lit min_norm)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x0080_0001)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_sub_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v_add_f32(lit min_norm, 0.0), 0.5)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_add_f32", Some(Arg::V(4)), &[Arg::V(2), Arg::Code(128)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(4), Arg::Code(240)], Mods::default()).unwrap(),
+        ]),
+        ("v_fma_f32(lit min_norm, lit 0.5, lit 0.0)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::Code(240), Arg::Code(128)], Mods::default()).unwrap(),
+        ]),
+        // Pre-rounding FTZ boundary (exact = 2^-126 - 2^-150, rounds to FLT_MIN) and legacy zero
+        ("v_mul_f32(lit 0x3f7fffff, lit min_norm)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3f7f_ffff)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(lit -0x3f7fffff, lit min_norm)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0xbf7f_ffff)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_fma_f32(lit 0x3f7fffff, lit min_norm, +0.0)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3f7f_ffff)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_fma_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4), Arg::Code(128)], Mods::default()).unwrap(),
+        ]),
+        ("v_mad_f32(lit 0x3f7fffff, lit min_norm, lit min_norm)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3f7f_ffff)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0x0080_0000)], Mods::default()).unwrap(),
+            assemble("v_mad_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4), Arg::V(4)], Mods::default()).unwrap(),
+        ]),
+        ("v_mad_legacy_f32(+0.0, -1.0, -0.0)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x0000_0000)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Lit(0xbf80_0000)], Mods::default()).unwrap(),
+            assemble("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit(0x8000_0000)], Mods::default()).unwrap(),
+            assemble("v_mad_legacy_f32", Some(Arg::V(0)), &[Arg::V(2), Arg::V(4), Arg::V(5)], Mods::default()).unwrap(),
+        ]),
+        ("v_mul_f32(v1_min_norm, dyn 0x3f7fffff)", vec![
+            assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3f7f_ffff)], Mods::default()).unwrap(),
+            assemble("v_mul_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2)], Mods::default()).unwrap(),
+        ]),
+        // Preserving ops
+        ("v_min_f32(v1, v1)", vec![assemble("v_min_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_max_f32(v1, v1)", vec![assemble("v_max_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_floor_f32(v1)", vec![assemble("v_floor_f32", Some(Arg::V(0)), &[Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_ceil_f32(v1)", vec![assemble("v_ceil_f32", Some(Arg::V(0)), &[Arg::V(1)], Mods::default()).unwrap()]),
+        ("v_fract_f32(v1)", vec![assemble("v_fract_f32", Some(Arg::V(0)), &[Arg::V(1)], Mods::default()).unwrap()]),
+    ];
+
+    struct Nothing;
+    impl pengvin_shader::gfx10::exec::Host for Nothing {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+    }
+    let mut wrong = Vec::new();
+    for target in targets {
+        card.set_target(target);
+        for (label, insns) in &cases {
+            let code = program(insns);
+            let prog = Program::new(&code, false).unwrap().with_vgprs(16);
+            let mut wave = Wave::new(0);
+            wave.float_mode = start.float_mode;
+            wave.s[usize::from(pengvin_shader::gfx10::exec::EXEC)] = u32::MAX;
+            for &(reg, val) in &start.s {
+                wave.s[usize::from(reg)] = val;
+            }
+            wave.v[1][..32].copy_from_slice(&lanes[..32]);
+            wave.v[3][..32].copy_from_slice(&dyn_v3[..32]);
+            let mut host = Nothing;
+            let mut machine = pengvin_shader::gfx10::exec::Machine::new(&prog, wave, &mut host);
+            machine.run().expect("interpreter runs");
+            let end = card.wave(&code, &start, false).expect("card runs");
+            for lane in 0..8 {
+                let want = machine.wave.v[0][lane];
+                let got = end.v[0][lane];
+                if got != want {
+                    wrong.push(format!(
+                        "[{}] {label} lane {lane} (in={:#010x}): got {got:#010x}, want {want:#010x}",
+                        describe_target(&target),
+                        lanes[lane]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "literal-identity FTZ mismatches:\n{}", wrong.join("\n"));
+}
+
+#[test]
+#[ignore = "hardware: Vulkan compute with supported wave targets"]
+fn a_load_of_the_code_by_an_index_nothing_bounds_reads_the_program_and_0_beside_it() {
+    use Arg::{Code, S, V};
+    let op = |name: &str, dst, src: &[Arg]| assemble(name, Some(dst), src, Mods::default()).unwrap();
+    let code = program(&[
+        vec![0xBE80_1F00], // s_getpc_b64 s[0:1]
+        op("v_ashrrev_i32", V(3), &[Code(159), V(2)]),
+        op("v_lshlrev_b64", V(4), &[Code(130), V(2)]),
+        vec![0xD70F_6A04, 0x0002_0800], // v_add_co_u32 v4, vcc_lo, s0, v4
+        op("v_add_co_ci_u32", V(5), &[S(1), V(5)]),
+        vec![0xDC30_8000, 0x067D_0004], // global_load_dword v6, v[4:5], off
+        vec![0xDC20_8001, 0x077D_0004], // global_load_ubyte v7, v[4:5], off offset:1
+        vec![0xBF80_0000; 20],
+    ]);
+    let end = code.len() as i64 / 4;
+    let indices: Vec<i32> = (-4..end as i32 + 4).chain([1 << 30, -(1 << 30), i32::MAX, i32::MIN, (1 << 30) + 3]).collect();
+    let at = |i: i32| 1 + i64::from(i); // the pc is the second dword
+    let want = |i: i32| match at(i) {
+        d if (0..end).contains(&d) => u32::from_le_bytes(std::array::from_fn(|k| code[4 * d as usize + k])),
+        _ => 0,
+    };
+    assert!(indices.iter().filter(|&&i| want(i) != 0).count() > 20);
+    let mut card = card();
+    let mut wrong = Vec::new();
+    for target in require_targets(&card) {
+        card.set_target(target);
+        for some in indices.chunks(32) {
+            let lanes = std::array::from_fn(|k| some[k % 32 % some.len()] as u32);
+            let got = card.wave(&code, &Start { v: vec![(2, lanes)], ..Start::default() }, false).expect("runs");
+            for (lane, &i) in some.iter().enumerate() {
+                let (dword, byte) = (got.v[6][lane], got.v[7][lane]);
+                if (dword, byte) != (want(i), want(i) >> 8 & 0xFF) {
+                    wrong.push(format!("[{}] dword {}: {dword:#x}, byte 1 {byte:#x}, the program's {:#x}", describe_target(&target), at(i), want(i)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

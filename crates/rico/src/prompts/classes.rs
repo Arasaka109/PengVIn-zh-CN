@@ -18,9 +18,24 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 type Lookup = unsafe extern "win64" fn(usize, usize, usize, *const u8, usize) -> usize;
 
+/// The title's pictures of the two triggers.
+const TRIGGERS: [i32; 2] = [35, 37];
+
+/// Whether `number` is a trigger's prompt: its picture, or the cap of a mouse button that is its
+/// key (`caps`; -1: not drawn).
+fn is_trigger(number: i32, caps: [i32; 2]) -> bool {
+    TRIGGERS.contains(&number) || (number >= 0 && caps.contains(&number))
+}
+
 fn shown_as(number: i32) -> i32 {
     if let Some(picture) = super::controller_picture(number) {
         return picture;
+    }
+    if is_trigger(number, [-1; 2]) && crate::keyboard_events::typing_screen_up() {
+        crate::keyboard_events::note_trigger_prompt();
+        if let Some(typing) = super::typing_picture() {
+            return typing;
+        }
     }
     if matches!(number, 27 | 28)
         && let Some(cap) = super::lock_on_cap()
@@ -36,10 +51,13 @@ fn shown_as(number: i32) -> i32 {
     if let Some((code, a, b)) = super::pad_source_of_picture(number) {
         // No key does it here: "?", so a missing binding shows.
         let unbound = super::unbound_cap();
-        return super::live_key_cap(code, a, b).unwrap_or(if unbound >= 0 {
-            unbound
-        } else {
-            number
+        return super::live_key_cap(code, a, b).unwrap_or_else(|| {
+            if unbound >= 0 {
+                super::log_unbound("class", number, code, a, b);
+                unbound
+            } else {
+                number
+            }
         });
     }
     number
@@ -63,6 +81,19 @@ fn minigame_lately() -> bool {
 fn live_shown(number: i32) -> i32 {
     type Kept = Vec<(i32, u8, std::time::Instant, i32)>;
     static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
+    // The typing test's letters change with every key: not kept. A trigger's prompt is its
+    // picture, or the cap of the mouse button that is its key.
+    if crate::keyboard_events::typing_screen_up()
+        && is_trigger(number, [super::key_cap_number("<RMB>"), super::key_cap_number("<LMB>")])
+    {
+        // The test is on only while this prompt is drawn: the screen's actions outlast it.
+        crate::keyboard_events::note_trigger_prompt();
+        if crate::keyboard_events::typing_on()
+            && let Some(typing) = super::typing_picture()
+        {
+            return typing;
+        }
+    }
     let pad = if !crate::keyboard_events::pad_first() {
         0u8
     } else if crate::keyboard_events::playstation() {
@@ -215,4 +246,17 @@ pub(super) unsafe fn install(base: usize) -> bool {
         ORIGINAL.store(original, Ordering::Relaxed);
     }
     placed.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_trigger;
+
+    #[test]
+    fn a_triggers_prompt_is_its_picture_or_its_mouse_buttons_cap() {
+        assert!(is_trigger(35, [-1; 2]) && is_trigger(37, [-1; 2]));
+        assert!(is_trigger(110, [110, 109]) && is_trigger(109, [110, 109]));
+        assert!(!is_trigger(30, [110, 109]));
+        assert!(!is_trigger(-1, [-1; 2]), "a cap not drawn is no prompt");
+    }
 }

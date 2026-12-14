@@ -1097,8 +1097,8 @@ fn eight_threads_register_land_and_complete_their_own_reads() {
 
 const CONTENT: kept::Content = kept::Content { name_hash: 0x94 };
 
-fn tex_bytes(t: &Tex) -> Option<u64> {
-    Some(t.0 << 20)
+fn tex_bytes(t: &Tex) -> Option<kept::Keep> {
+    Some(kept::Keep::Card(t.0 << 20))
 }
 
 fn kept_model(cap_mb: u64) -> Model {

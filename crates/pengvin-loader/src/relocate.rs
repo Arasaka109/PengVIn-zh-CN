@@ -310,7 +310,7 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     let total: usize = moved.iter().map(span).sum();
     let reach = (base + lowest as usize)..(base + highest as usize).max(base + lowest as usize + 1);
     let block = pengvin_linux::mem::near(reach, total)
-        .map_err(|_| MoveError::NoRoom(total))?
+        .map_err(|_no_room| MoveError::NoRoom(total))?
         .as_ptr() as usize;
     let mut homes = Vec::with_capacity(moved.len());
     let mut next = block;
@@ -326,7 +326,7 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
             let old = unsafe { ((base + s.field as usize) as *const i32).read_unaligned() };
             i32::try_from(old as i64 + delta)
                 .map(|new| (s.field, new))
-                .map_err(|_| MoveError::Reach(s.field))
+                .map_err(|_too_far| MoveError::Reach(s.field))
         })
         .collect::<Result<_, _>>()?;
 
@@ -349,7 +349,7 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
                     bytes[off..off + 4].copy_from_slice(&new.to_le_bytes());
                 }
             })
-            .map_err(|_| MoveError::Protect(section.start))?;
+            .map_err(|_refused| MoveError::Protect(section.start))?;
         }
     }
     tracing::debug!(

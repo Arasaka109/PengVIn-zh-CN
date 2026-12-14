@@ -1488,6 +1488,7 @@ pub(crate) struct SpirvTranslateOptions {
     pub table_cbvs: Vec<pengvin_shader::UsedResource>,
     pub variants: Option<pengvin_shader::Variants>,
     pub pixel_reads: Option<[u64; 4]>,
+    pub(super) native_override: Option<super::native::Module>,
 }
 
 impl Default for SpirvTranslateOptions {
@@ -1527,6 +1528,7 @@ impl Default for SpirvTranslateOptions {
             table_cbvs: Vec::new(),
             variants: None,
             pixel_reads: None,
+            native_override: None,
         }
     }
 }
@@ -1898,6 +1900,7 @@ static SUBMISSION_QUERIES: [Mutex<SubmissionQueries>; super::sync::LANES] = [con
 #[derive(Clone, Copy)]
 struct TitleBatch {
     index: usize,
+    prefix_cmds: usize,
     completion: Option<(VkSemaphore, u64)>,
     /// The sampled run and present boundary the batch was enqueued under, not the ones current
     /// when it is sent.
@@ -1912,6 +1915,7 @@ impl TitleBatch {
     ) -> Self {
         Self {
             index: usize::from(inline_prologue),
+            prefix_cmds: 0,
             completion: signals.last().copied(),
             mark,
         }
@@ -1930,7 +1934,6 @@ impl TitleBatch {
             device_mask: 0,
         };
         let mut commands = Vec::with_capacity(batch.command_buffer_info_count as usize + 2);
-        commands.push(marker(start));
         if batch.command_buffer_info_count != 0 {
             // The caller keeps the original title command slice alive through the submit.
             commands.extend_from_slice(unsafe {
@@ -1940,6 +1943,7 @@ impl TitleBatch {
                 )
             });
         }
+        commands.insert(self.prefix_cmds, marker(start));
         commands.push(marker(end));
         commands
     }
@@ -2333,12 +2337,20 @@ pub(crate) fn initialized() -> Option<&'static VkBackend> {
 }
 
 impl VkBackend {
+    pub(crate) fn object_store_root(&self) -> &std::path::Path {
+        self.object_store.root()
+    }
+
     pub(super) fn shader_object_cache(&self) -> Option<pengvin_core::bench_stats::ShaderObjectCache> {
         self.object_store.cache_observation()
     }
 
     pub(crate) fn stored_object(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         self.object_store.load(key)
+    }
+
+    pub(crate) fn warm_object_binary(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        self.object_store.load_binary(key, false)
     }
 
     pub(crate) fn stored_object_by_spirv(&self, spirv_key: &[u8; 32]) -> Option<Vec<u8>> {
@@ -2624,7 +2636,7 @@ impl VkBackend {
         };
         let begun = unsafe { (self.fns.begin_command_buffer)(cmd, &info) == VK_SUCCESS };
         if begun {
-            crate::vk::probe::began(cmd, owner);
+            crate::vk::probe::began(cmd, owner, info.flags);
         }
         begun
     }
@@ -2775,6 +2787,51 @@ impl VkBackend {
         self.queue_submit_batches(lane, cmds, waits, signals, card_waits, ordered_completion, title, mark)
     }
 
+    fn merge_inline_prologue() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("PENGVIN_INLINE_PROLOGUE_MERGE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn merge_prologue_submission(
+        prologue_cmds: &[VkCommandBuffer],
+        prologue_waits: &[(VkSemaphore, u64)],
+        prologue_signals: &[(VkSemaphore, u64)],
+        cmds: &[VkCommandBuffer],
+        waits: &[(VkSemaphore, u64)],
+        signals: &[(VkSemaphore, u64)],
+    ) -> (
+        SmallVec<[VkCommandBuffer; 8]>,
+        SmallVec<[(VkSemaphore, u64); 8]>,
+        SmallVec<[(VkSemaphore, u64); 4]>,
+    ) {
+        let mut merged_cmds =
+            SmallVec::<[VkCommandBuffer; 8]>::with_capacity(prologue_cmds.len() + cmds.len());
+        merged_cmds.extend_from_slice(prologue_cmds);
+        merged_cmds.extend_from_slice(cmds);
+
+        let mut merged_waits =
+            SmallVec::<[(VkSemaphore, u64); 8]>::with_capacity(prologue_waits.len() + waits.len());
+        for &(sem, val) in prologue_waits.iter().chain(waits.iter()) {
+            if let Some(existing) = merged_waits.iter_mut().find(|(s, _)| *s == sem) {
+                existing.1 = existing.1.max(val);
+            } else {
+                merged_waits.push((sem, val));
+            }
+        }
+
+        let mut merged_signals = SmallVec::<[(VkSemaphore, u64); 4]>::with_capacity(
+            prologue_signals.len() + signals.len(),
+        );
+        merged_signals.extend_from_slice(prologue_signals);
+        merged_signals.extend_from_slice(signals);
+
+        (merged_cmds, merged_waits, merged_signals)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_submit2_with_prologue(
         &self,
@@ -2790,10 +2847,26 @@ impl VkBackend {
         title: bool,
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
+        if Self::merge_inline_prologue() && !super::queue::card_waits_running() {
+            let (merged_cmds, merged_waits, merged_signals) = Self::merge_prologue_submission(
+                prologue_cmds,
+                prologue_waits,
+                prologue_signals,
+                cmds,
+                waits,
+                signals,
+            );
+            let main = SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits);
+            let timing = title.then(|| TitleBatch {
+                prefix_cmds: prologue_cmds.len(),
+                ..TitleBatch::new(false, &merged_signals, mark)
+            });
+            return self.send_batches_inner(lane, None, &main, ordered_completion, timing, true);
+        }
         let prologue = SubmitBatch::new(prologue_cmds, prologue_waits, prologue_signals, card_waits);
         let main = SubmitBatch::new(cmds, waits, signals, card_waits);
         let timing = title.then(|| TitleBatch::new(true, signals, mark));
-        self.send_batches(lane, Some(&prologue), &main, ordered_completion, timing)
+        self.send_batches_inner(lane, Some(&prologue), &main, ordered_completion, timing, true)
     }
 
     fn queue_submit_batches(
@@ -2810,16 +2883,17 @@ impl VkBackend {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
         let main = SubmitBatch::new(cmds, waits, signals, card_waits);
         let timing = title.then(|| TitleBatch::new(false, signals, mark));
-        self.send_batches(lane, None, &main, ordered_completion, timing)
+        self.send_batches_inner(lane, None, &main, ordered_completion, timing, false)
     }
 
-    fn send_batches(
+    fn send_batches_inner(
         &self,
         lane: usize,
         prologue: Option<&SubmitBatch>,
         main: &SubmitBatch,
         ordered_completion: bool,
         timing: Option<TitleBatch>,
+        inline_prologue: bool,
     ) -> Result<(), VkResult> {
         let (signals, completion) = if ordered_completion {
             let Some((last, rest)) = main.signals.split_last() else {
@@ -2843,7 +2917,7 @@ impl VkBackend {
         let batches = [first, submit, after];
         let from = usize::from(prologue.is_none());
         let to = 2 + usize::from(ordered_completion);
-        self.submit_raw(lane, &batches[from..to], prologue.is_some(), timing)
+        self.submit_raw(lane, &batches[from..to], inline_prologue, timing)
     }
 
     fn submission_markers(
@@ -3111,7 +3185,10 @@ impl VkBackend {
                 given_to_the_compiler("stage object");
                 in_driver(create)
             }
-            ShaderCode::Binary(_) => create(),
+            ShaderCode::Binary(_) => {
+                let _in_driver = pengvin_probe::span!("driver: a shader is made from a binary");
+                create()
+            }
         };
         if res == VK_SUCCESS && shader != VK_NULL_HANDLE {
             Ok(shader)
@@ -3371,6 +3448,31 @@ impl VkBackend {
             targets_on_card::note(desc, image, reason);
         }
         made
+    }
+
+    pub(super) fn bound_shadow_pair(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        storage: &crate::resource::ResourceDesc,
+        place: Option<(u64, u64)>,
+    ) -> Option<[crate::vk::NativeImage; 2]> {
+        let (at, room) = bound_image_placement(self.ctx.host().provider, place).ok()?;
+        // Like other shared depth aliases, the pair can stay at the title's address
+        // even with targets_on_card = all. Never trade local depth for writes over PCIe.
+        if !crate::um::mapped(at as usize, room as usize)
+            || crate::um::placed(at as usize, room as usize).card != room
+        {
+            return None;
+        }
+        let (memory, offset, kind) = crate::um::identity_memory_at(at, room)?;
+        let images = [Self::native_image_desc(desc)?, Self::native_image_desc(storage)?];
+        let pair = crate::vk::NativeImage::shadow_pair(self.ctx, images, memory, offset, room, kind)?;
+        static FIRST_PAIR: std::sync::Once = std::sync::Once::new();
+        FIRST_PAIR.call_once(|| tracing::debug!("D16 shadows and R16 storage share title memory"));
+        tracing::trace!(width = desc.width, height = desc.height, layers = desc.depth_or_array_size,
+            bytes = pair[0].memory_size, "bound D16/R16 shadow pair");
+        note_target_place(desc, &pair[0], "bound");
+        Some(pair)
     }
 
     fn create_native_image_placed(
@@ -3644,7 +3746,13 @@ fn translate_unpatched(
     if code.is_empty() {
         return Err("empty GFX10 shader binary".into());
     }
-    let spirv_opts = shader_options(opts, strip_custom_ext_for_validation);
+    let spirv_opts = shader_options(code, opts, strip_custom_ext_for_validation);
+    if let Some(module) = opts
+        .native_override
+        .or_else(|| super::native::select(code, &spirv_opts))
+    {
+        return Ok(module.compile(&spirv_opts));
+    }
     pengvin_shader::spirv::translate_gfx10_to_spirv(code, &spirv_opts).map_err(|e| e.to_string())
 }
 
@@ -3774,11 +3882,13 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
 }
 
 pub(crate) fn shader_options(
+    code: &[u8],
     opts: &SpirvTranslateOptions,
     strip_custom_ext_for_validation: bool,
 ) -> pengvin_shader::ShaderOptions {
     let target = shader_target();
     let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
+    let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, pengvin_shader::spirv::program_id(code));
     pengvin_shader::ShaderOptions {
         strip_custom_ext_for_validation,
         stage: pengvin_shader::ShaderStage::from(opts.stage),
@@ -3826,6 +3936,7 @@ pub(crate) fn shader_options(
         card_missed: crate::d3d12x::card_formats::missed(),
         table_cbvs: opts.table_cbvs.clone().into(),
         rq_null_tlas_counter,
+        rq_part_off,
         variants: opts.variants.clone(),
         pixel_reads: pengvin_shader::spirv::HashedPixelReads(opts.pixel_reads),
         ..pengvin_shader::ShaderOptions::default()
@@ -3979,8 +4090,8 @@ pub(crate) fn present_planes(
         {
             crate::splash::probe(ui, point.as_slice());
         }
-        if let Some((path, planes)) = shot {
-            crate::shot::take(path, &planes, ready.as_ref().ok().map(Option::as_slice));
+        if let Some((asks, turn, path, planes)) = shot {
+            crate::shot::take(asks, turn, path, &planes, ready.as_ref().ok().map(Option::as_slice));
         }
         clock.mark("splash");
         let emptied = crate::d3d12x::sync::submit(crate::d3d12x::sync::GRAPHICS, &[], &[], &[]).is_ok();
@@ -4314,10 +4425,19 @@ mod targets_on_card {
     use crate::vk::NativeImage;
     use crate::vk::ffi::{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_STORAGE_BIT};
 
+    fn effective_mode() -> TargetsOnCard {
+        crate::vk::VkContext::global()
+            .map(crate::vk::memory::targets_on_card_mode)
+            .unwrap_or_else(|_| match crate::settings::settings().targets_on_card {
+                TargetsOnCard::All => TargetsOnCard::All,
+                TargetsOnCard::Auto | TargetsOnCard::Off => TargetsOnCard::Off,
+            })
+    }
+
     /// With `all`: a render target or depth buffer is held (at an address of ours) instead of bound at the title's
     /// address, unless the console lays it out linear (the title's CPU reads those) or it is a shared depth alias.
     pub(super) fn kept_off_title_address(desc: &crate::resource::ResourceDesc) -> bool {
-        crate::settings::settings().targets_on_card == TargetsOnCard::All
+        effective_mode() == TargetsOnCard::All
             && desc.dimension >= 2
             && desc.flags & 0x3 != 0
             && crate::resource::console_linear_row_pitch(desc).is_none()
@@ -4345,7 +4465,7 @@ mod targets_on_card {
         } else {
             return;
         };
-        let mode = crate::settings::settings().targets_on_card;
+        let mode = effective_mode();
         if mode == TargetsOnCard::Off {
             return;
         }
@@ -4700,6 +4820,37 @@ mod tests {
                 "case {name}"
             );
         }
+    }
+
+    #[test]
+    fn merged_inline_prologue_orders_cmds_dedups_waits_and_keeps_lane_signal_last() {
+        let (cmds, waits, signals) = VkBackend::merge_prologue_submission(
+            &[0x10],
+            &[(0xA, 5), (0xB, 2)],
+            &[(0xF0, 7)],
+            &[0x20, 0x30],
+            &[(0xA, 3), (0xB, 9), (0xC, 1)],
+            &[(0xE0, 4), (0xFF, 12)],
+        );
+        assert_eq!(cmds.as_slice(), &[0x10, 0x20, 0x30]);
+        assert_eq!(waits.as_slice(), &[(0xA, 5), (0xB, 9), (0xC, 1)]);
+        assert_eq!(signals.as_slice(), &[(0xF0, 7), (0xE0, 4), (0xFF, 12)]);
+
+        // With ordered_completion, lane_sem (last) splits into an empty trailing batch,
+        // which RADV still coalesces into a single CS.
+        let batches = [
+            crate::d3d12x::sends::Batch {
+                cmds: cmds.len() as u32,
+                waits: waits.len() as u32,
+                signals: (signals.len() - 1) as u32,
+            },
+            crate::d3d12x::sends::Batch {
+                cmds: 0,
+                waits: 0,
+                signals: 1,
+            },
+        ];
+        assert_eq!(crate::d3d12x::sends::predicted_cs(&batches), 1);
     }
 
 }

@@ -33,7 +33,7 @@ pub(crate) trait World {
         (0, 0)
     }
     fn set_clock(&self, _h: u32, _m: u32) {}
-    fn cam_relative(&self, _heading: f32, _pitch: f32) {}
+    fn cam_relative(&self, _heading: f32, _pitch: f32, _rate: f32) {}
     fn set_weather(&self, _name: u32) {}
     fn collision_loaded(&self) -> bool {
         true
@@ -42,6 +42,20 @@ pub(crate) trait World {
     fn unshown(&self) -> Option<u64> {
         None
     }
+    /// The simulation's speed: 1 is normal, 0 stands it still.
+    fn time_scale(&self, _scale: f32) {}
+    /// The wind's speed; a negative one hands the wind back to the title.
+    fn wind_speed(&self, _speed: f32) {}
+    /// For a ped, the title keeps one hiding per script that asked (+0x3c259a0 keys it by the calling
+    /// script), and the tick runs on whichever script calls first in a frame.
+    fn player_visible(&self, _ped: Ped, _on: bool) {}
+    fn player_shown(&self, _ped: Ped) -> bool {
+        true
+    }
+    /// No new pedestrians or traffic this frame; the title asks again every frame.
+    fn no_population(&self) {}
+    /// Removes what the title may remove (its own pedestrians and traffic) within `radius` of `at`.
+    fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
 }
 
 pub(crate) fn vector(at: [f32; 3]) -> [u64; 2] {
@@ -169,10 +183,42 @@ impl World for Natives<'_> {
     fn unshown(&self) -> Option<u64> {
         super::unshown()
     }
-    fn cam_relative(&self, heading: f32, pitch: f32) {
+    fn time_scale(&self, scale: f32) {
+        self.call(Native::SetTimeScale, &mut cells(&[u64::from(scale.to_bits())]), 1, 0);
+    }
+    fn wind_speed(&self, speed: f32) {
+        self.call(Native::SetWindSpeed, &mut cells(&[u64::from(speed.to_bits())]), 1, 0);
+    }
+    fn player_visible(&self, ped: Ped, on: bool) {
+        self.call(Native::SetEntityVisible, &mut cells(&[ped[0], ped[1], u64::from(on)]), 3, 0);
+    }
+    fn player_shown(&self, ped: Ped) -> bool {
+        self.call(Native::IsEntityVisible, &mut cells(&ped), 2, 1).0[0] & 0xFF != 0
+    }
+    fn no_population(&self) {
+        for native in [
+            Native::SetPedDensityThisFrame,
+            Native::SetScenarioPedDensityThisFrame,
+            Native::SetVehicleDensityThisFrame,
+            Native::SetRandomVehicleDensityThisFrame,
+            Native::SetParkedVehicleDensityThisFrame,
+        ] {
+            self.call(native, &mut cells(&[u64::from(0f32.to_bits())]), 1, 0);
+        }
+    }
+    /// The vector in two cells, then the radius and the flag (`0x0B5C0583`, the one seen to clear vehicles).
+    fn clear_area(&self, at: [f32; 3], radius: f32) {
+        let v = vector(at);
+        self.call(Native::ClearArea, &mut cells(&[v[0], v[1], u64::from(radius.to_bits()), 0x0B5C_0583]), 4, 0);
+    }
+    fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
         self.call(
             Native::SetCamRelative,
-            &mut cells(&[u64::from(heading.to_bits()), u64::from(pitch.to_bits()), 0]),
+            &mut cells(&[
+                u64::from(heading.to_bits()),
+                u64::from(pitch.to_bits()),
+                u64::from(rate.to_bits()),
+            ]),
             3,
             0,
         );
@@ -1234,7 +1280,7 @@ impl Machine {
                     self.set_clock_once(frame, world);
                     self.cost = Cost::default();
                     if self.pans() {
-                        self.timed(|| world.cam_relative(0.0, AIM_PITCH));
+                        self.timed(|| world.cam_relative(0.0, AIM_PITCH, 0.0));
                     }
                     let unshown = self.timed(|| world.unshown());
                     self.load = Some(Load::new(now, unshown));
@@ -1348,7 +1394,7 @@ impl Machine {
                         RIGHT_TRIGGER.store(0f32.to_bits(), Ordering::Relaxed);
                         if !self.looked_down {
                             self.looked_down = true;
-                            world.cam_relative(0.0, LOOK_DOWN_PITCH);
+                            world.cam_relative(0.0, LOOK_DOWN_PITCH, 0.0);
                             tracing::info!("{} looks at the ground for {look_ms} ms, {}", self.label(i), stamp(frame));
                         }
                     } else if e < wheel_ms + look_all {
@@ -1359,18 +1405,25 @@ impl Machine {
                         let due = (e - wheel_ms - look_ms) / RELEVEL_EVERY_MS + 1;
                         if self.relevels < due {
                             self.relevels = due;
-                            world.cam_relative(0.0, AIM_PITCH);
+                            world.cam_relative(0.0, AIM_PITCH, 0.0);
                         }
                     } else if pans {
                         LEFT_SHOULDER.store(false, Ordering::Relaxed);
                         STICK_Y.store(0f32.to_bits(), Ordering::Relaxed);
-                        STICK.store(0f32.to_bits(), Ordering::Relaxed);
                         let now = (self.us)();
                         let (stick, spin) = (self.sw.stick, self.sw.spin);
                         let pan = self.pan.get_or_insert_with(|| Pan::new(stick, spin, now));
+                        let elapsed_ms = u128::from(now.saturating_sub(pan.started_us) / 1000);
+                        let nudge = if stick != 0.0 && super::camera_nudge_due(elapsed_ms) {
+                            0.5 * stick.signum()
+                        } else {
+                            0.0
+                        };
+                        STICK.store(nudge.to_bits(), Ordering::Relaxed);
                         let heading = pan.step(now);
                         let spin_ms = pan.as_ms();
-                        self.timed(|| world.cam_relative(heading, AIM_PITCH));
+                        // As on the downtown sweep, rate zero would cut every frame and reset upscaling history.
+                        self.timed(|| world.cam_relative(heading, AIM_PITCH, 1.0));
                         self.advance_spin_turns(i, frame, spin_ms);
                     } else {
                         LEFT_SHOULDER.store(false, Ordering::Relaxed);
@@ -1381,7 +1434,7 @@ impl Machine {
                         if self.sw.aim != Aim::Off {
                             if !self.leveled {
                                 self.leveled = true;
-                                world.cam_relative(0.0, AIM_PITCH);
+                                world.cam_relative(0.0, AIM_PITCH, 0.0);
                                 tracing::info!("{} levels the camera before aiming, {}", self.label(i), stamp(frame));
                             }
                             let aimed = e - wheel_ms - look_all;
@@ -1425,7 +1478,7 @@ impl Machine {
                     }
                     if self.looked_down && !self.leveled {
                         self.leveled = true;
-                        world.cam_relative(0.0, AIM_PITCH);
+                        world.cam_relative(0.0, AIM_PITCH, 0.0);
                         tracing::info!("{} looks straight again, {}", self.label(i), stamp(frame));
                     }
                     release_pad();
@@ -1613,7 +1666,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        cams: RefCell<Vec<(u64, f32, f32)>>,
+        cams: RefCell<Vec<(u64, f32, f32, f32)>>,
         collision: Cell<bool>,
         unshown: Cell<u64>,
     }
@@ -1629,10 +1682,10 @@ mod tests {
         fn request_collision(&self, _at: [f32; 3]) {}
         fn max_wanted_level(&self, _level: i32) {}
         fn invincible(&self, _ped: Ped, _on: bool) {}
-        fn cam_relative(&self, heading: f32, pitch: f32) {
+        fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
             self.cams
                 .borrow_mut()
-                .push((TOUR_US.with(Cell::get), heading, pitch));
+                .push((TOUR_US.with(Cell::get), heading, pitch, rate));
         }
         fn collision_loaded(&self) -> bool {
             self.collision.get()
@@ -1668,12 +1721,14 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_waits_for_loading_then_pans_once_around_without_the_stick() {
+    fn a_stop_waits_for_loading_then_pans_once_around_with_brief_stick_nudges() {
         let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
         TOUR_US.with(|c| c.set(0));
         let world = Fake::default();
         let mut m = here(Aim::Off);
         let mut loaded_at = None;
+        let mut nudges = 0;
+        let mut held = false;
         let mut frame = 0;
         while m.phase != Phase::Done {
             frame += 1;
@@ -1691,24 +1746,31 @@ mod tests {
                 loaded_at = Some(now);
             }
             m.tick(frame, true, &world);
-            if matches!(m.phase, Phase::Dwell { .. }) {
-                assert_eq!(
-                    STICK.load(Ordering::Relaxed),
-                    0f32.to_bits(),
-                    "the stick was held"
-                );
+            let active = f32::from_bits(STICK.load(Ordering::Relaxed)) > 0.0;
+            if active && !held {
+                assert!(m.pan.is_some(), "input before the pan");
+                nudges += 1;
             }
+            held = active;
             // One stall of 1.5 s in the middle of the spin.
             let stall = m.pan.is_some_and(|p| p.frames == 150);
             TOUR_US.with(|c| c.set(now + if stall { 1_500_000 } else { FRAME_US }));
         }
         let loaded_at = loaded_at.expect("never loaded");
+        assert_eq!(nudges, 2, "one turn needs an initial and a later nudge");
+        assert!(!held, "the route left the stick held");
         let cams = world.cams.borrow();
-        let (before, during): (Vec<&(u64, f32, f32)>, Vec<_>) =
-            cams.iter().partition(|c| c.0 < loaded_at);
+        let (before, during) = cams.split_at(cams.partition_point(|c| c.0 < loaded_at));
         // Before the spin: only the one level of the camera at arrival.
         assert_eq!(before.len(), 1, "{before:?}");
-        assert_eq!((before[0].1, before[0].2), (0.0, AIM_PITCH));
+        assert_eq!(
+            (before[0].1, before[0].2, before[0].3),
+            (0.0, AIM_PITCH, 0.0)
+        );
+        assert!(
+            during.iter().all(|c| c.3 > 0.0),
+            "the pan requested a camera cut"
+        );
         // The wait: at least the quiet window after 4 s of streaming, before any pan.
         assert!(loaded_at >= 5_000_000, "loaded at {loaded_at} us");
         let mut turned = 0.0;

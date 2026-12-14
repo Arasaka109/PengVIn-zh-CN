@@ -50,6 +50,7 @@ fn render(
             extent,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             mode,
+            None,
         );
     })
 }
@@ -357,6 +358,7 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
                 (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
                 extent,
                 &over,
+                None,
             );
         });
         unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
@@ -405,6 +407,33 @@ fn a_pq_plane_on_an_sdr_output_reads_as_the_srgb_it_shows_beside_sdr_planes() {
     }
 }
 
+#[test]
+fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
+    let ctx = VkContext::global().unwrap();
+    let image = NativeImage::create(ctx, NativeImageDesc::tex2d(24, 16, 16, 1)).unwrap();
+    let shape = Shape { width: 16, height: 16, source: None, placement: None };
+    let aligned = place(&[shape], VkExtent2D { width: 16, height: 16 })[0].unwrap();
+    let mut shifted = aligned;
+    shifted.viewport.x = 0.5;
+    let mut lower = aligned;
+    lower.viewport.y = 0.5;
+    let scaled = place(&[shape], VkExtent2D { width: 32, height: 32 })[0].unwrap();
+
+    for (placed, reads) in [(aligned, 1), (shifted, 4), (lower, 4), (scaled, 4)] {
+        let index = plane_filter(true, &image, &placed);
+        let filter = plane_filters(true).nth(index).unwrap();
+        let shader = fragment_spirv(false, false, filter, Transfer::DecodePq);
+        let mut words = &shader[5..];
+        let mut fetches = 0;
+        while let Some(&instruction) = words.first() {
+            assert_ne!(instruction >> 16, 0);
+            fetches += usize::from(instruction as u16 == op::IMAGE_FETCH);
+            words = &words[(instruction >> 16) as usize..];
+        }
+        assert_eq!(fetches, reads, "{placed:?}");
+    }
+}
+
 /// The splash over an HDR title: SDR planes alone compose in HDR10 at UI white, and a PQ plane keyed with an sRGB
 /// colour is keyed by what it shows as SDR.
 #[test]
@@ -416,7 +445,14 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     let compose = |planes: &[Plane]| {
         render_with(ctx, &composer, 24, |cmd, output, view, extent| {
             let composition = composer.prepare_hdr10(planes, extent).expect("an HDR10 composition");
-            composer.record_prepared_hdr10(cmd, &composition, output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            composer.record_prepared_hdr10(
+                cmd,
+                &composition,
+                output,
+                view,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                None,
+            );
         })
     };
     let near = |got: [u32; 3], want: u32| got.iter().all(|c| c.abs_diff(want) <= 3);
@@ -444,4 +480,357 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     let (keyed, kept) = (rgb10(&shown, W / 4), rgb10(&shown, W * 3 / 4));
     assert!(near(keyed, 0), "PQ SDR white keyed out by an sRGB white key: {keyed:?}");
     assert!(near(kept, 520), "PQ 100 nits kept: {kept:?}");
+}
+
+#[test]
+fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer =
+        Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    let fill = |rgba: [u8; 4]| {
+        upload(
+            ctx,
+            &runner,
+            NativeImageDesc::tex2d(28, W, H, 1),
+            &rgba.repeat((W * H) as usize),
+        )
+    };
+    let black = fill([0, 0, 0, 255]);
+    let white = fill([255, 255, 255, 255]);
+    let overlay = PerfHud {
+        plane: Plane {
+            image: &white,
+            space: Space::Srgb,
+            source: None,
+            placement: Some([0.25, 0.25, 0.75, 0.75]),
+            key: None,
+        },
+        query: None,
+    };
+    let near = |got: [u32; 3], want: u32| got.iter().all(|c| c.abs_diff(want) <= 3);
+    let black_plane = Plane {
+        image: &black,
+        space: Space::Srgb,
+        source: None,
+        placement: None,
+        key: None,
+    };
+    let grid = render_with(ctx, &composer, 24, |cmd, output, view, extent| {
+        let composition = composer
+            .prepare_hdr10(&[black_plane], extent)
+            .expect("an HDR10 grid composition");
+        composer.record_prepared_hdr10(
+            cmd,
+            &composition,
+            output,
+            view,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            Some(overlay),
+        );
+    });
+    let got = rgb10(&grid, W / 2);
+    assert!(
+        near(got, 594),
+        "SDR white overlay on an HDR10 grid is 203 nits (PQ 594): {got:?}"
+    );
+    let edge = rgb10(&grid, W / 8);
+    assert!(
+        near(edge, 0),
+        "outside the overlay placement stays black: {edge:?}"
+    );
+
+    let scene = pq_columns(ctx, &runner, |_| [520; 3]);
+    let scene_plane = Plane {
+        image: &scene,
+        space: Space::Pq,
+        source: None,
+        placement: None,
+        key: None,
+    };
+    let unchanged = render_with(ctx, &composer, 24, |cmd, output, view, extent| {
+        let composition = HdrComposition {
+            planes: vec![scene_plane],
+            extent,
+            hdr: Hdr::Unchanged,
+        };
+        composer.record_prepared_hdr10(
+            cmd,
+            &composition,
+            output,
+            view,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            Some(overlay),
+        );
+    });
+    let got = rgb10(&unchanged, W / 2);
+    assert!(
+        near(got, 594),
+        "layered overlay promotes Hdr::Unchanged to the grid: {got:?}"
+    );
+    let edge = rgb10(&unchanged, W / 8);
+    assert!(
+        near(edge, 520),
+        "outside the overlay keeps the 100-nit PQ scene (PQ 520): {edge:?}"
+    );
+}
+
+#[test]
+fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let black = upload(
+        ctx,
+        &runner,
+        NativeImageDesc::tex2d(28, W, H, 1),
+        &[0, 0, 0, 255].repeat((W * H) as usize),
+    );
+    let overlay = upload(
+        ctx,
+        &runner,
+        NativeImageDesc::tex2d(28, W, H, 1),
+        &[128, 128, 128, 128].repeat((W * H) as usize),
+    );
+    let extent = VkExtent2D { width: W, height: H };
+    let scene_plane = Plane {
+        image: &black,
+        space: Space::Srgb,
+        source: None,
+        placement: None,
+        key: None,
+    };
+    let layered = PerfHud {
+        plane: Plane {
+            image: &overlay,
+            space: Space::Srgb,
+            source: None,
+            placement: Some([0.0, 0.0, 1.0, 1.0]),
+            key: None,
+        },
+        query: None,
+    };
+    let once = [128u8, 128, 128, 255];
+    let near_once = |bytes: &[u8], what: &str| {
+        let got = pixel(bytes, W / 2, H / 2);
+        assert!(
+            got.iter().zip(once).all(|(&a, b)| a.abs_diff(b) <= 2),
+            "{what}: {got:?}, want ~{once:?}"
+        );
+    };
+
+    let mut over = composer
+        .split(&[scene_plane], extent, true)
+        .expect("full-screen SDR scene splits");
+    composer
+        .cache_layer(&mut over, extent, false)
+        .expect("an SDR cached layer");
+    let (frame, frame_view) = target(ctx, &composer, 87);
+    let combined = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+        composer.record_scene(
+            cmd,
+            &[scene_plane],
+            frame.image,
+            frame_view,
+            extent,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        );
+        composer
+            .record_layer(cmd, extent, &over, None, Some(layered))
+            .expect("cached layer");
+        composer.combine_layer(
+            cmd,
+            (frame_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            extent,
+            &over,
+        );
+    });
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
+    near_once(&combined, "combine_layer");
+
+    let (frame, frame_view) = target(ctx, &composer, 87);
+    let direct_over = composer
+        .split(&[scene_plane], extent, true)
+        .expect("full-screen SDR scene splits");
+    let shown = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+        composer.record_scene(
+            cmd,
+            &[scene_plane],
+            frame.image,
+            frame_view,
+            extent,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        );
+        composer.record_shown(
+            cmd,
+            (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            extent,
+            &direct_over,
+            Some(layered),
+        );
+    });
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
+    near_once(&shown, "record_shown direct");
+}
+
+#[test]
+fn a_layered_overlay_with_a_clipped_source_matches_the_normal_plane_render() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let scene = upload(
+        ctx,
+        &runner,
+        NativeImageDesc::tex2d(28, W, H, 1),
+        &[0, 0, 0, 255].repeat((W * H) as usize),
+    );
+    let mut overlay_bytes = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..4 {
+        for _ in 0..2 {
+            overlay_bytes.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        for _ in 0..2 {
+            overlay_bytes.extend_from_slice(&[0, 0, 255, 255]);
+        }
+    }
+    let overlay = upload(
+        ctx,
+        &runner,
+        NativeImageDesc::tex2d(28, 4, 4, 1),
+        &overlay_bytes,
+    );
+    let scene_plane = Plane {
+        image: &scene,
+        space: Space::Srgb,
+        source: None,
+        placement: None,
+        key: None,
+    };
+    let overlay_plane = Plane {
+        image: &overlay,
+        space: Space::Srgb,
+        source: Some([2, 0, 4, 4]),
+        placement: Some([0.0, 0.0, 0.5, 1.0]),
+        key: None,
+    };
+    let layered = PerfHud {
+        plane: overlay_plane,
+        query: None,
+    };
+    let whole = render(
+        ctx,
+        &composer,
+        &[scene_plane, overlay_plane],
+        Composition::PreserveNativeSdr,
+        87,
+    );
+    let cropped = render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+        composer.record(
+            cmd,
+            &[scene_plane],
+            output,
+            view,
+            extent,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            true,
+            Some(layered),
+        );
+    });
+    assert_eq!(
+        cropped, whole,
+        "clipped-source overlay must crop, not squeeze"
+    );
+}
+
+#[test]
+fn three_to_two_preserves_both_phases_of_linear_light_coverage() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    // In every group of three, the middle texel straddles the output boundary.
+    let stripes: Vec<u8> = (0..HUD_H)
+        .flat_map(|y| {
+            (0..HUD_W).flat_map(move |x| {
+                [
+                    if x % 3 == 0 { 255 } else { 0 },
+                    if x % 3 == 1 { 255 } else { 0 },
+                    if y % 3 == 2 { 255 } else { 0 },
+                    255,
+                ]
+            })
+        })
+        .collect();
+    let image = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &stripes);
+    let plane = Plane { image: &image, space: Space::Srgb, source: None, placement: None, key: None };
+
+    let pixels = render(ctx, &composer, &[plane], Composition::Direct, 28);
+
+    // One third and two thirds of white in linear light encode to 156 and 213.
+    for y in 0..H {
+        for x in 0..W {
+            let want = [if x % 2 == 0 { 213 } else { 0 }, 156, if y % 2 == 1 { 213 } else { 0 }, 255];
+            let got = pixel(&pixels, x, y);
+            assert!(got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{x},{y}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn fractional_origin_can_span_three_texels_even_at_three_to_two() {
+    let ctx = VkContext::global().unwrap();
+    let image = NativeImage::create(ctx, NativeImageDesc::tex2d(28, 3, 3, 1)).unwrap();
+    let placed = Placed {
+        viewport: VkViewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0, minDepth: 0.0, maxDepth: 1.0 },
+        uv: [0.0, 0.0, 1.0, 1.0],
+        footprint: [1.5, 1.5],
+    };
+    for hdr in [false, true] {
+        let selected = |p: &Placed| plane_filters(hdr).nth(plane_filter(hdr, &image, p)).unwrap();
+        assert_eq!(selected(&placed), Filter::ThreeToTwo);
+        let mut shifted = placed;
+        shifted.viewport.x = 0.125;
+        assert_eq!(selected(&shifted), Filter::Area(3));
+    }
+}
+
+#[test]
+fn three_to_two_places_translucent_hud_details_over_a_native_scene() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    let blue = [0, 0, 255, 255].repeat((W * H) as usize);
+    let mut marks = vec![0; (HUD_W * HUD_H * 4) as usize];
+    for (x, y) in [(0, 0), (HUD_W / 2 + 1, HUD_H / 2 + 1), (HUD_W - 1, HUD_H - 1)] {
+        let start = ((y * HUD_W + x) * 4) as usize;
+        marks[start..start + 4].copy_from_slice(&[135, 0, 0, 135]);
+    }
+    // A green glow with no alpha still adds light at the top right.
+    let glow = ((HUD_W - 1) * 4) as usize;
+    marks[glow + 1] = 135;
+    let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &blue);
+    let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &marks);
+    let planes = [&scene, &hud].map(|image| Plane {
+        image, space: Space::Srgb, source: None, placement: None, key: None,
+    });
+
+    let pixels = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 28);
+
+    // Each corner covers 4/9 of one pixel. The middle mark covers 1/9 of each of four.
+    for y in 0..H {
+        for x in 0..W {
+            let red = if (x, y) == (0, 0) || (x, y) == (W - 1, H - 1) {
+                60
+            } else if (W / 2..W / 2 + 2).contains(&x) && (H / 2..H / 2 + 2).contains(&y) {
+                15
+            } else {
+                0
+            };
+            let got = pixel(&pixels, x, y);
+            let green = if (x, y) == (W - 1, 0) { 60 } else { 0 };
+            let want = [red, green, 255 - red, 255];
+            assert!(got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{x},{y}: {got:?}");
+        }
+    }
 }

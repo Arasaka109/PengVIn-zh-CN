@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 
@@ -173,14 +173,36 @@ fn frame_statistics_tell_the_origin_and_the_present_once_it_happened_as_the_mask
 fn a_flip_wait_waits_until_every_present_authorised_before_it_is_settled_on_the_screen() {
     let (policy, _) = policy_at(1_000 * MS);
     let token = policy.origin(0, POLL, || 5);
-    policy.present_done(token, true, None);
+    policy.present_done(token, true, Some((1, 2)));
+    let no_point = policy.origin(0, POLL, || 6);
+    policy.present_done(no_point, true, None);
     policy.authorize(0);
     let (told, ended) = std::sync::mpsc::channel();
+    let short = [("zero timeout", 0, 0), ("poll flag", INFINITE, POLL), ("short timeout", 1, 0)];
+    let reached = AtomicBool::new(false);
     std::thread::scope(|s| {
-        s.spawn(|| told.send(policy.flip(token, INFINITE, 0, |_, _| true)).unwrap());
+        s.spawn(|| {
+            for (_, ms, flags) in short {
+                let res = policy.flip(token, ms, flags, |_, _| {
+                    reached.store(true, Ordering::Relaxed);
+                    true
+                });
+                told.send(res).unwrap();
+            }
+        });
+        for (case, _, _) in short {
+            assert_eq!(ended.recv_timeout(std::time::Duration::from_millis(200)), Ok(TIMEOUT), "{case}");
+        }
+        assert!(!reached.load(Ordering::Relaxed), "unsettled timeout does not query the card");
+        for (wait_token, ms) in [(no_point, INFINITE), (token, 1_000)] {
+            let (policy, told) = (&policy, &told);
+            s.spawn(move || told.send(policy.flip(wait_token, ms, 0, |_, _| true)).unwrap());
+        }
         assert!(ended.recv_timeout(std::time::Duration::from_millis(5)).is_err(), "a present authorised is not settled yet");
         policy.settled();
-        assert_eq!(ended.recv_timeout(std::time::Duration::from_millis(200)), Ok(S_OK), "settled: it ends, not at its cap");
+        for _ in 0..2 {
+            assert_eq!(ended.recv_timeout(std::time::Duration::from_millis(200)), Ok(S_OK), "settled: it ends, not at its cap");
+        }
     });
 }
 
@@ -258,4 +280,26 @@ fn the_menu_s_choice_is_the_one_frame_beginnings_follow_from_then_on() {
         policy.set_live_start(start);
         assert_eq!(policy.frame_start(), start, "{start:?}");
     }
+}
+
+#[test]
+fn fixed_refresh_hz_tracks_display_changes_and_empirical_vrr() {
+    const R: u64 = 16_666_666;
+    let (policy, _) = policy_at(0);
+    assert_eq!(policy.fixed_refresh_hz(), None, "unknown before any display is reported");
+    policy.set_display(Display { refresh: R, variable: false, surface: 1 });
+    assert_eq!(policy.fixed_refresh_hz(), Some(60));
+    policy.set_display(Display { refresh: R, variable: true, surface: 1 });
+    assert_eq!(policy.fixed_refresh_hz(), None, "explicit VRR clears fixed refresh");
+    policy.set_display(Display { refresh: R, variable: false, surface: 2 });
+    assert_eq!(policy.fixed_refresh_hz(), Some(60));
+    let off = R / 8 + 1;
+    policy.aimed(1, &Plan::default());
+    policy.scanned_out(1, MS);
+    for k in 0..64u64 {
+        let id = k + 2;
+        policy.aimed(id, &Plan::default());
+        policy.scanned_out(id, MS + (k + 1) * 4 * R + if k % 4 == 0 { off } else { 0 });
+    }
+    assert_eq!(policy.fixed_refresh_hz(), None, "off-grid scanout clears fixed refresh");
 }

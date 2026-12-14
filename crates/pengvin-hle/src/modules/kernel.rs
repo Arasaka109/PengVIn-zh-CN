@@ -39,11 +39,20 @@ pub(crate) extern "win64" fn GetModuleFileNameW(
     out: *mut u16,
     size: u32,
 ) -> u32 {
-    let Some(path) = title_path(module) else {
-        return host::get_module_file_name_w(module, out, size);
+    let written = match title_path(module) {
+        Some(path) => {
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            copy_truncated(&wide, title_buffer(out, size))
+        }
+        None => host::get_module_file_name_w(module, out, size),
     };
-    let wide: Vec<u16> = path.encode_utf16().collect();
-    copy_truncated(&wide, title_buffer(out, size))
+    if written == 0 && !out.is_null() && size > 0 {
+        // Leave an empty string rather than untouched garbage for callers
+        // that ignore the return value (Windows leaves it undefined).
+        // SAFETY: the caller's buffer holds `size` elements.
+        unsafe { *out = 0 };
+    }
+    written
 }
 
 pub(crate) extern "win64" fn GetModuleFileNameA(
@@ -51,10 +60,15 @@ pub(crate) extern "win64" fn GetModuleFileNameA(
     out: *mut u8,
     size: u32,
 ) -> u32 {
-    let Some(path) = title_path(module) else {
-        return host::get_module_file_name_a(module, out, size);
+    let written = match title_path(module) {
+        Some(path) => copy_truncated(path.as_bytes(), title_buffer(out, size)),
+        None => host::get_module_file_name_a(module, out, size),
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    if written == 0 && !out.is_null() && size > 0 {
+        // SAFETY: the caller's buffer holds `size` bytes; see W above.
+        unsafe { *out = 0 };
+    }
+    written
 }
 
 fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
@@ -71,7 +85,9 @@ fn title_path(module: *mut c_void) -> Option<String> {
     } else {
         module as usize
     };
-    Some(pengvin_win32::fs::host_to_win_path(&runtime::image_path(base)?))
+    let path = runtime::image_path(base)
+        .or_else(|| pengvin_win32::loader::module_path(base))?;
+    Some(pengvin_win32::fs::host_to_win_path(&path))
 }
 
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
@@ -283,7 +299,8 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     let host_dll = HostPolicy::default().allows(&file)
-        || (file.eq_ignore_ascii_case("vulkan-1.dll") && super::fidelityfx::xess::requested());
+        || (file.eq_ignore_ascii_case("vulkan-1.dll")
+            && (super::fidelityfx::xess::requested() || pengvin_gpu::vk::dlssg::apex::available()));
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -1188,6 +1205,38 @@ mod tests {
             error_of(|| LoadLibraryA(std::ptr::null())),
             (std::ptr::null_mut(), ERROR_INVALID_PARAMETER)
         );
+    }
+
+    #[test]
+    fn a_late_module_path_answers_and_a_failed_lookup_nuls_the_buffer() {
+        let base = 0x7400_0000_0000usize;
+        pengvin_win32::loader::register_module_path(
+            base,
+            std::path::PathBuf::from("/title/late/Late.dll"),
+        );
+        let mut wide = [0xFFFFu16; 64];
+        let n = GetModuleFileNameW(base as *mut c_void, wide.as_mut_ptr(), wide.len() as u32);
+        assert_eq!(
+            String::from_utf16_lossy(&wide[..n as usize]),
+            r"Z:\title\late\Late.dll"
+        );
+        assert_eq!(wide[n as usize], 0);
+        let mut narrow = [0xFFu8; 64];
+        let n = GetModuleFileNameA(
+            base as *mut c_void,
+            narrow.as_mut_ptr(),
+            narrow.len() as u32,
+        );
+        assert_eq!(&narrow[..n as usize], br"Z:\title\late\Late.dll");
+        pengvin_win32::loader::forget_module_path(base);
+
+        let unknown = 0x7400_1000_0000usize as *mut c_void;
+        let mut wide = [0xFFFFu16; 8];
+        assert_eq!(GetModuleFileNameW(unknown, wide.as_mut_ptr(), 8), 0);
+        assert_eq!(wide[0], 0, "failure must leave an empty string");
+        let mut narrow = [0xFFu8; 8];
+        assert_eq!(GetModuleFileNameA(unknown, narrow.as_mut_ptr(), 8), 0);
+        assert_eq!(narrow[0], 0, "failure must leave an empty string");
     }
 
     #[test]

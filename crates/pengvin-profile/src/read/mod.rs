@@ -759,6 +759,18 @@ impl Recording {
         self.deep_frames().contains_key(&frame)
     }
 
+    fn query_stamps(&self) -> bool {
+        self.facts.get("query stamps").is_some_and(|def| self.rows_in(def.code) > 0)
+    }
+
+    pub fn no_deep_frame(&self) -> String {
+        if self.query_stamps() {
+            "timestamp queries cover single-use lists only; deep frames require the RADV of deps/mesa".to_owned()
+        } else {
+            "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
+        }
+    }
+
     pub fn space(&self) -> &'static str {
         if self.summary.get("sampler").is_some_and(|sampler| sampler.starts_with("user and kernel")) { "" } else { " in user space" }
     }

@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const F3: u8 = 0x72;
+const F9: u8 = 0x78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +62,8 @@ crate::choices!(Corner {
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Off as u8);
 static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static FG_CAPTURE_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static FG_CAPTURE_TOGGLES: AtomicU8 = AtomicU8::new(0);
 static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
 
 struct Flight {
@@ -128,14 +131,24 @@ pub fn on_press(keep: fn(Level)) {
     let _ = ON_PRESS.set(keep);
 }
 
+pub fn fg_capture_toggles() -> u8 {
+    FG_CAPTURE_TOGGLES.load(Ordering::Relaxed)
+}
+
 pub fn poll_keys(down: &[u8]) {
     poll(down, ON_PRESS.get().copied());
 }
 
 fn poll(down: &[u8], keep: Option<fn(Level)>) {
+    let shift = down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1));
+    let fg_down = shift && down.contains(&F9);
+    if !FG_CAPTURE_WAS_DOWN.swap(fg_down, Ordering::Relaxed) && fg_down {
+        let n = FG_CAPTURE_TOGGLES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        tracing::info!(toggles = n, "Frame generation capture hotkey (Shift+F9)");
+    }
     let is_down = down.contains(&F3);
     if !WAS_DOWN.swap(is_down, Ordering::Relaxed) && is_down {
-        if down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1))
+        if shift
             && let Some(capture) = ON_CAPTURE.get()
         {
             capture();

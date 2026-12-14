@@ -1025,10 +1025,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn shipped_roots(data: &[u8]) -> HashMap<[u8; 32], Option<u32>> {
+    use_body(data, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)).collect()
+}
+
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    let shipped = use_body(SHIPPED_ROOTS, ROOTS_MAGIC).as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r));
-    shipped.chain(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r))).collect()
+    let mut roots = shipped_roots(SHIPPED_ROOTS);
+    roots.extend(kept.as_chunks::<ROOT_RECORD>().0.iter().map(|r| parse_root(r)));
+    roots
+}
+
+pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
+    roots_stamp_with(local, SHIPPED_ROOTS)
+}
+
+fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
+    // The build already stamps shipped roots. Check every local row, even overrides later undone.
+    if let Some(body) = local.strip_prefix(ROOTS_MAGIC)
+        && let (rows, []) = body.as_chunks::<ROOT_RECORD>()
+    {
+        let shipped = shipped_roots(shipped);
+        if rows.iter().all(|row| {
+            let (source, flags) = parse_root(row);
+            shipped.get(&source) == Some(&flags)
+        }) {
+            return None;
+        }
+    }
+    Some(blake3::hash(local))
 }
 
 pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
@@ -1046,13 +1071,45 @@ mod tests {
     use crate::d3d12x::precompile;
 
     #[test]
+    fn only_complete_repeats_of_shipped_roots_leave_the_stamp_unchanged() {
+        let journal = |rows: &[(u8, Option<u32>)]| {
+            let mut bytes = ROOTS_MAGIC.to_vec();
+            for &(source, flags) in rows {
+                bytes.extend([source; 32]);
+                bytes.push(u8::from(flags.is_some()));
+                bytes.extend(flags.unwrap_or_default().to_le_bytes());
+            }
+            bytes
+        };
+        let shipped = journal(&[(1, Some(7)), (2, None), (1, Some(0))]);
+        let stamp = |local: &[u8]| roots_stamp_with(local, &shipped);
+        for local in [journal(&[(1, Some(0))]), journal(&[(2, None), (1, Some(0)), (2, None)])] {
+            assert_eq!(stamp(&local), None, "{local:?}");
+        }
+
+        let mut torn = journal(&[(2, None)]);
+        torn.push(0);
+        for local in [
+            journal(&[(3, None)]),
+            journal(&[(1, None)]),
+            journal(&[(2, Some(0))]),
+            journal(&[(1, Some(0)), (1, Some(7))]),
+            journal(&[(1, Some(7)), (1, Some(0))]),
+            b"badmagic".to_vec(),
+            torn,
+        ] {
+            assert_eq!(stamp(&local), Some(blake3::hash(&local)), "{local:?}");
+        }
+    }
+
+    #[test]
     fn precompile_skips_only_while_the_store_will_survive_opening() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path();
         let dir = object_store::shaders_in(cache);
         let objects = object_store::objects_in(cache);
         let literals = dir.join("literal-samplers.bin");
-        let seed = *blake3::hash(b"pass").as_bytes();
+        let seed = precompile::Inputs::new("pass", None).seed;
         let check = |first, all| {
             let left = precompile::left(cache, precompile::Inputs::new("pass", None));
             assert_eq!((left.first_uses, left.all), (first, all));

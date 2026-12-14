@@ -1,7 +1,10 @@
 mod arena;
 mod benchmark;
 mod census;
+mod fg_replay;
 mod frame_trace;
+mod glass_scene;
+mod graphics_ui;
 mod gui;
 mod heat_haze;
 mod input;
@@ -64,6 +67,8 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Profiling(profiling::Cli),
     #[command(about = "Read a .pvlight capture, or list local captures.")]
     Light(light::Cli),
+    /// Offline deterministic A/B replay of captured frame generation inputs across FG backends.
+    FgReplay(fg_replay::Args),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -119,6 +124,8 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Input,
     #[command(hide = true)]
     Ask(gui::ask::Args),
+    #[command(hide = true)]
+    ShadersProgress,
     #[command(hide = true)]
     Title {
         #[arg(long)]
@@ -245,18 +252,25 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
         Command::Run(args) => return Ok(run::run(args)),
+        Command::FgReplay(args) => {
+            fg_replay::run(args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
         Command::Gui(args) => return Ok(gui::run(args)),
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
+        Command::ShadersProgress => return Ok(gui::shaders::window()),
         Command::Install => return Ok(installed(install::install().map(|installed| {
             println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
         }))),
         Command::Update => {
-            let updated = install::update(&run::Reporter::new(false)).map(|updated| match updated {
-                install::Updated::To(commit) => println!("update: commit {commit} is installed"),
-                install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
-            });
+            let updated = gui::preferences::Preferences::load()
+                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel()))
+                .map(|updated| match updated {
+                    install::Updated::To(commit) => println!("update: commit {commit} is installed"),
+                    install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
+                });
             return Ok(installed(updated));
         }
         Command::Profiling(cli) => return profiling::run(cli),

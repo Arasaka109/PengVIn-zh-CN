@@ -454,6 +454,25 @@ core::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".size pengvin_linux_guarded_copy, . - pengvin_linux_guarded_copy",
+    ".globl pengvin_linux_guarded_slots32",
+    ".hidden pengvin_linux_guarded_slots32",
+    ".type pengvin_linux_guarded_slots32, @function",
+    "pengvin_linux_guarded_slots32:",
+    "mfence",
+    "mov r8d, dword ptr [rdx]",
+    "2:",
+    "mov eax, dword ptr [rdx]",
+    "sub eax, r8d",
+    "movntdqa xmm0, xmmword ptr [rsi + rax]",
+    "movntdqa xmm1, xmmword ptr [rsi + rax + 16]",
+    "movdqu xmmword ptr [rdi + rax], xmm0",
+    "movdqu xmmword ptr [rdi + rax + 16], xmm1",
+    "add rdx, 4",
+    "dec rcx",
+    "jnz 2b",
+    "mov eax, 1",
+    "ret",
+    ".size pengvin_linux_guarded_slots32, . - pengvin_linux_guarded_slots32",
     ".globl pengvin_linux_guarded_exit",
     ".hidden pengvin_linux_guarded_exit",
     ".type pengvin_linux_guarded_exit, @function",
@@ -526,6 +545,12 @@ core::arch::global_asm!(
 
 unsafe extern "C" {
     fn pengvin_linux_guarded_copy(to: *mut u8, from: *const u8, blocks: usize) -> u32;
+    fn pengvin_linux_guarded_slots32(
+        to: *mut u8,
+        from: *const u8,
+        offsets: *const u32,
+        count: usize,
+    ) -> u32;
     fn pengvin_linux_guarded_exit();
     fn pengvin_linux_guarded_zero_lines(at: *mut u8, lines: usize) -> usize;
     fn pengvin_linux_guarded_zero_exit();
@@ -581,7 +606,24 @@ fn register_guarded_regions() {
 /// alternate signal stack.
 const CHUNK: usize = 256;
 
+fn sparse_slots32(offsets: &[u32], len: usize) -> bool {
+    let [first, .., last] = offsets else {
+        return false;
+    };
+    offsets.len() < len / 32
+        && last.checked_sub(*first).map(|n| n as usize + 32) == Some(len)
+        && offsets.windows(2).all(|w| {
+            let step = w[1].saturating_sub(w[0]);
+            step > 0 && step as usize <= crate::mem::PAGE && step.is_multiple_of(32)
+        })
+}
+
 pub fn read(at: usize, out: &mut [u8]) -> bool {
+    read_slots32(at, &[], out)
+}
+
+#[inline]
+pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
     if install().is_err() {
         return false;
     }
@@ -591,7 +633,16 @@ pub fn read(at: usize, out: &mut [u8]) -> bool {
     if at & 15 == 0 && out.len() & 15 == 0 {
         // SAFETY: a guarded copy into `out`, whose length it is told.
         return unsafe {
-            pengvin_linux_guarded_copy(out.as_mut_ptr(), at as *const u8, out.len() / 16)
+            if sparse_slots32(offsets, out.len()) {
+                pengvin_linux_guarded_slots32(
+                    out.as_mut_ptr(),
+                    at as *const u8,
+                    offsets.as_ptr(),
+                    offsets.len(),
+                )
+            } else {
+                pengvin_linux_guarded_copy(out.as_mut_ptr(), at as *const u8, out.len() / 16)
+            }
         } != 0;
     }
     let (mut block, last) = (at & !15, end.next_multiple_of(16));

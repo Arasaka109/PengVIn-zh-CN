@@ -98,7 +98,7 @@ fn check(name: &str, code: i32) -> Result<(), String> {
     }
 }
 
-pub(super) fn attach_fg(dir: &Path) -> Result<(), String> {
+pub fn attach_fg(dir: &Path) -> Result<(), String> {
     use pengvin_gpu::vk::dlssg::xefg;
     let ctx = VkContext::global().map_err(|e| e.to_string())?;
     if ctx.extensions.xefg.is_none() || ctx.dev.cmd_push_descriptor_set_khr.is_none() {
@@ -114,7 +114,7 @@ fn load_intel(dir: &Path, dll: &str, fg: bool) -> Result<usize, String> {
         hle: crate::HleResolver::new(crate::HostPolicy::none()),
         frame_generation: fg,
     };
-    let (base, modules) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver) }
+    let (base, modules) = unsafe { pengvin_loader::load_late(dll, dir, &|_| false, &resolver, false) }
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("missing {dll}"))?;
     if fg && !modules.iter().any(|m| m.base == base && m.name.eq_ignore_ascii_case(dll)) {

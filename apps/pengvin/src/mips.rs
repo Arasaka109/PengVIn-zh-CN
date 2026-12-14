@@ -31,6 +31,7 @@ pub(crate) struct Layer {
     pub(crate) shown: fn(u64) -> Option<u32>,
     pub(crate) kind: fn(u64) -> Option<Kind>,
     pub(crate) release: fn(u64),
+    pub(crate) release_batch: fn(&[u64]),
     pub(crate) can_hold: fn(&streamed::Desc) -> bool,
     pub(crate) hand_out_loaded: fn(&Loaded) -> u64,
     pub(crate) level: fn(u64, u32, u32) -> Result<Plain, ReadError>,
@@ -52,6 +53,7 @@ impl Layer {
         shown: streamed::shown,
         kind: streamed::kind,
         release: streamed::release,
+        release_batch: streamed::release_batch,
         can_hold: streamed::can_hold,
         hand_out_loaded: streamed::hand_out_loaded,
         level: streamed::level,
@@ -80,6 +82,13 @@ pub(crate) struct At {
 
 static AT: OnceLock<At> = OnceLock::new();
 
+/// The top levels every streamed texture goes without: 0 full detail, 1 half its size, 2 a quarter.
+static DETAIL_DROP: AtomicU8 = AtomicU8::new(0);
+
+/// `display.texture_detail`: requests the title makes from now on ask for `drop` fewer top levels.
+pub fn set_texture_detail(drop: u8) {
+    DETAIL_DROP.store(drop.min(2), Ordering::Relaxed);
+}
 pub use lod_scale::set_lod_scale;
 
 fn at() -> &'static At {

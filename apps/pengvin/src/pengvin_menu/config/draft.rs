@@ -41,11 +41,20 @@ fn display() -> &'static crate::settings::Display {
 macro_rules! rows {
     ($($id:ident = $number:literal: $field:ident, $set:ident, $ty:ty, $default:expr $(=> $reset:expr)?;)+) => {
         pub mod ids {
+            pub const SID_ASPECT_RATIO: u32 = 8;
+            pub const SID_OUT_RES: u32 = 2;
+            pub const SID_RT_REFLECTIONS: u32 = 52;
+            pub const SID_RT_SHADOWS: u32 = 54;
+            pub const SID_DETAIL_DISTANCE: u32 = 55;
+            pub const SID_GRASS_DISTANCE: u32 = 56;
+            pub const SID_SMALL_OBJECTS: u32 = 57;
             $(pub const $id: u32 = $number;)+
         }
 
         #[derive(Default)]
         struct Draft {
+            ray_traced: [Edit<bool>; 3],
+            geometry: [Edit<i32>; 3],
             $($field: Edit<$ty>,)+
         }
 
@@ -63,9 +72,21 @@ macro_rules! rows {
             }
         )+
 
+        /// Whether the page holds a change of row `sid` that has not been applied yet.
+        pub fn edited(sid: u32) -> bool {
+            DRAFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|draft| match sid {
+                $(ids::$id => !matches!(draft.$field, Edit::Keep),)+
+                _ => false,
+            })
+        }
+
         pub fn reset_single(sid: u32) {
             edit(|draft| {
                 match sid {
+                    ids::SID_ASPECT_RATIO => super::set_aspect_ratio(super::DEFAULT_ASPECT_RATIO),
+                    ids::SID_OUT_RES => super::reset_output_res(),
+                    ids::SID_RT_REFLECTIONS..=ids::SID_RT_SHADOWS => draft.ray_traced[(sid - ids::SID_RT_REFLECTIONS) as usize] = Edit::Reset,
+                    ids::SID_DETAIL_DISTANCE..=ids::SID_SMALL_OBJECTS => draft.geometry[(sid - ids::SID_DETAIL_DISTANCE) as usize] = Edit::Reset,
                     $(ids::$id => draft.$field = Edit::Reset,)+
                     _ => (),
                 }
@@ -73,17 +94,43 @@ macro_rules! rows {
                     draft.frame_gen_mode = Edit::Keep;
                 }
             });
+            // A graphics row applies from the next launch: its reset goes to config.toml now, not through the draft.
+            if crate::pengvin_menu::graphics::reset(sid).is_some() {
+                super::mark_dirty();
+            }
         }
 
         pub fn reset_defaults() {
             edit(|draft| {
+                super::set_aspect_ratio(super::DEFAULT_ASPECT_RATIO);
+                super::reset_output_res();
+                draft.ray_traced.fill(Edit::Reset);
+                draft.geometry.fill(Edit::Reset);
                 $(draft.$field = Edit::Reset;)+
                 draft.frame_gen_mode = Edit::Keep;
             });
+            crate::pengvin_menu::graphics::reset_all();
+            super::mark_dirty();
         }
 
         impl Draft {
             fn apply(self) {
+                for (i, part) in self.ray_traced.into_iter().enumerate() {
+                    match part {
+                        Edit::Keep => continue,
+                        Edit::Set(value) => super::set_ray_traced(i, value),
+                        Edit::Reset => super::reset_ray_traced(i),
+                    }
+                    super::mark_dirty();
+                }
+                for (i, row) in self.geometry.into_iter().enumerate() {
+                    match row {
+                        Edit::Keep => continue,
+                        Edit::Set(value) => super::set_geometry(i, value),
+                        Edit::Reset => super::reset_geometry(i),
+                    }
+                    super::mark_dirty();
+                }
                 $(match self.$field {
                     Edit::Keep => (),
                     Edit::Set(value) if value == super::$field() => (),
@@ -105,8 +152,6 @@ macro_rules! rows {
 
 rows! {
     SID_WIN_MODE = 1: window_mode, set_window_mode, i32, i32::from(!display().fullscreen) => super::reset_window_mode();
-    SID_ASPECT_RATIO = 8: aspect_ratio, set_aspect_ratio, i32, super::DEFAULT_ASPECT_RATIO;
-    SID_OUT_RES = 2: output_res_preset, set_output_res_preset, i32, super::inherited_output() => super::reset_output_res();
     SID_FPS_CAP = 3: frame_rate_interval, set_frame_rate_interval, Interval, display().frame_interval => super::reset_frame_rate();
     SID_VSYNC = 4: vsync_enabled, set_vsync_enabled, bool, display().vsync => super::reset_vsync();
     SID_GAMMA = 5: gamma, set_gamma, f32, super::DEFAULT_GAMMA;
@@ -120,7 +165,8 @@ rows! {
     SID_PERF_BACKGROUND = 63: perf_hud_background, set_perf_hud_background, f32, display().perf_hud_background => super::reset_perf_hud_look(shared::PERF_HUD_BACKGROUND);
     SID_UPS_ACTIVE = 10: upscaler_backend, set_upscaler_backend, i32, super::on_this_gpu(shared::backend_of(display().selected_upscaler()) as i32) => super::reset_upscaler();
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, shared::quality_index(display().upscaler_quality) => super::reset_upscaler_quality();
-    SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, super::DEFAULT_DLSS_PRESET;
+    SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, display().fsr4_model.row() => super::reset_fsr4_model();
+    SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, super::dlss_index(display()) => super::reset_dlss_preset();
     SID_SHARPNESS = 13: upscaler_sharpness, set_upscaler_sharpness, f32, super::DEFAULT_SHARPNESS;
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, inherited_generation() => super::reset_frame_generation();
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
@@ -129,8 +175,9 @@ rows! {
     SID_TAA = 30: taa_mode, set_taa_mode, i32, super::DEFAULT_TAA_MODE;
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::DEFAULT_MOTION_BLUR;
     SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, super::DEFAULT_MOTION_BLUR_SCALE;
-    SID_VIEW_DIST = 50: view_distance, set_view_distance, f32, super::DEFAULT_VIEW_DISTANCE;
-    SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, super::DEFAULT_TEXTURE_DETAIL;
+    SID_VIEW_DIST = 50: view_distance, set_view_distance, f32, super::DEFAULT_VIEW_DISTANCE => super::reset_view_distance();
+    SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, i32::from(display().texture_detail.drop()) => super::reset_texture_detail();
+    SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
     SID_HDR_TM = 35: hdr_tonemapper, set_hdr_tonemapper, i32, super::DEFAULT_HDR_TONEMAPPER;
     SID_HDR_PEAK = 36: hdr_peak_nits, set_hdr_peak_nits, f32, super::DEFAULT_HDR_PEAK;
@@ -138,6 +185,7 @@ rows! {
     SID_PROMPTS = 38: prompt_style, set_prompt_style, i32, super::DEFAULT_PROMPT_STYLE;
     SID_INV_Y = 39: mouse_invert_y, set_mouse_invert_y, bool, super::DEFAULT_MOUSE_INVERT_Y;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, super::inherited_settings().input.adaptive_triggers => super::reset_adaptive_triggers();
+    SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, super::inherited_settings().audio.controller_speaker => super::reset_controller_speaker();
     SID_RED_BG = 40: red_background_tint, set_red_background_tint, bool, super::DEFAULT_RED_BG_TINT;
     SID_SOLID_ICON = 41: solid_unfocused_icon, set_solid_unfocused_icon, bool, super::DEFAULT_SOLID_UNFOCUSED;
     SID_STROKE_W = 42: icon_stroke_width, set_icon_stroke_width, f32, super::DEFAULT_STROKE_WIDTH;
@@ -150,8 +198,32 @@ rows! {
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, display().heat_haze => super::reset_heat_haze();
 }
 
+pub fn ray_traced(part: usize) -> bool {
+    match read(|d| d.ray_traced[part]) {
+        Edit::Keep => super::ray_traced(part),
+        Edit::Set(value) => value,
+        Edit::Reset => [display().ray_traced_reflections, display().ray_traced_lighting, display().ray_traced_shadows][part],
+    }
+}
+
+pub fn set_ray_traced(part: usize, value: bool) {
+    edit(|d| d.ray_traced[part] = Edit::Set(value));
+}
+
+pub fn geometry(row: usize) -> i32 {
+    match read(|d| d.geometry[row]) {
+        Edit::Keep => super::geometry(row),
+        Edit::Set(value) => value,
+        Edit::Reset => super::geometry_rows(display())[row],
+    }
+}
+
+pub fn set_geometry(row: usize, value: i32) {
+    edit(|d| d.geometry[row] = Edit::Set(value));
+}
+
 fn inherited_generation() -> i32 {
-    let backend = if display().xefg { 4 } else { super::generation_backend(display().dlss_frame_generation, display().frame_generation) };
+    let backend = super::configured_generation(display());
     if gpu_caps::supported_fg_backends().contains(&backend) {
         backend
     } else {
@@ -168,7 +240,7 @@ pub fn generation() -> i32 {
 }
 
 pub fn multiplier() -> i32 {
-    if !matches!(generation(), 2 | 3) {
+    if !super::variable_multiplier(generation()) {
         return 0;
     }
     if matches!(read(|d| d.frame_gen_mode), Edit::Keep) {
@@ -229,11 +301,16 @@ pub fn picked_view_distance() -> bool {
 }
 
 pub fn upscaling_changed() -> bool {
-    super::different_upscaler(upscaler_backend(), quality())
+    super::different_upscaler(upscaler_backend(), quality(), fsr4_model(), dlss_preset())
+}
+
+pub fn graphics_changed() -> bool {
+    super::graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), [0, 1, 2].map(geometry))
 }
 
 pub fn display_changed() -> bool {
-    upscaling_changed()
+    graphics_changed()
+        || upscaling_changed()
         || super::different_pacing(
             window_mode(),
             frame_rate_interval(),
@@ -246,11 +323,15 @@ pub fn finish() {
     let Some(draft) = DRAFT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let upscaler = (super::upscaler_backend(), super::upscaler_quality());
+    let upscaler = (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection());
     let generation = (super::frame_gen_backend(), super::frame_gen_mode());
     let pacing = (super::frame_rate_interval(), super::vsync_enabled());
+    let rays = (super::ray_tracing(), [0, 1, 2].map(super::ray_traced));
     draft.apply();
-    if upscaler != (super::upscaler_backend(), super::upscaler_quality()) {
+    if rays != (super::ray_tracing(), [0, 1, 2].map(super::ray_traced)) {
+        super::apply_ray_tracing();
+    }
+    if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection()) {
         ultrawide::sync_upscaler_scale();
     }
     if generation != (super::frame_gen_backend(), super::frame_gen_mode()) {

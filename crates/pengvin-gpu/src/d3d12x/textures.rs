@@ -322,6 +322,7 @@ pub(crate) struct TrackedTexture {
     pub vk_image: Option<Arc<NativeImage>>,
     twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
     stencil_twin: Option<(NativeImageHandle, Arc<NativeImage>)>,
+    shared_shadow: bool,
     packed4: Option<Packed4>,
     views: HashMap<ImageViewKey, View>,
     unmade_aliases: HashSet<ImageViewKey>,
@@ -369,6 +370,14 @@ pub(crate) struct TrackedTexture {
 }
 
 impl TrackedTexture {
+    /// The title let go of the texture (`on`) or took it up again: its card-only memory is on its way back.
+    fn set_returning(&self, on: bool) {
+        let twins = self.twin.iter().chain(&self.stencil_twin).map(|(_, image)| image);
+        for image in self.vk_image.iter().chain(twins) {
+            image.set_returning(on);
+        }
+    }
+
     fn new(va: u64, desc: &ResourceDesc) -> TrackedTexture {
         let console_layout = resource::texture_layout(desc);
         let size = compute_size(desc, console_layout.as_deref());
@@ -385,6 +394,7 @@ impl TrackedTexture {
             vk_image: None,
             twin: None,
             stencil_twin: None,
+            shared_shadow: false,
             packed4: None,
             views: HashMap::new(),
             unmade_aliases: HashSet::new(),
@@ -476,7 +486,18 @@ impl TrackedTexture {
     }
 
     fn keep(&self) -> crate::um::Keep {
-        if self.vk_image.as_ref().is_some_and(|i| i.owns_memory()) { crate::um::Keep::Host } else { crate::um::Keep::Card }
+        match &self.vk_image {
+            Some(image) if image.owns_memory() => crate::um::Keep::Host,
+            Some(image)
+                if image.linear
+                    && image.format_info.vk_format == crate::vk::ffi::VK_FORMAT_R32_SFLOAT
+                    && self.desc.flags & 0x4 != 0
+                    && crate::settings::settings().linear_readback =>
+            {
+                crate::um::Keep::LinearReadback
+            }
+            _ => crate::um::Keep::Card,
+        }
     }
 
     fn touch_audit(&self, frame: u64) {
@@ -564,6 +585,7 @@ impl TrackedTexture {
         eligible.then_some((self.va, self.size))
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "says where its texels come from, not a conversion")]
     fn from_memory(&self) -> bool {
         self.desc.flags & 0x3 == 0
             && !self.depth
@@ -1191,12 +1213,28 @@ impl Store {
         let ids = self.at.get(&va)?;
         let want = shape(desc);
         let want_depth = wants_depth(desc);
-        let pick = |test: &dyn Fn(&TrackedTexture) -> bool| {
-            ids.iter().copied().find(|id| self.entries.get(id).is_some_and(|e| e.shape == want && test(e)))
-        };
-        pick(&|e| e.desc.flags == desc.flags && e.desc.format == desc.format)
-            .or_else(|| pick(&|e| e.depth == want_depth && refusal(&e.desc, desc).is_none()))
-            .or_else(|| pick(&|e| refusal(&e.desc, desc).is_none()))
+        let mut depth_match = None;
+        let mut any_match = None;
+        for &id in ids {
+            let Some(e) = self.entries.get(&id) else {
+                continue;
+            };
+            if e.shape != want {
+                continue;
+            }
+            if e.desc.flags == desc.flags && e.desc.format == desc.format {
+                return Some(id);
+            }
+            if refusal(&e.desc, desc).is_none() {
+                if depth_match.is_none() && e.depth == want_depth {
+                    depth_match = Some(id);
+                }
+                if any_match.is_none() {
+                    any_match = Some(id);
+                }
+            }
+        }
+        depth_match.or(any_match)
     }
 
     fn overlapping(&self, at: u64, len: u64) -> Vec<u64> {
@@ -1662,6 +1700,7 @@ impl Store {
         let Some(e) = self.entries.remove(&id) else {
             return;
         };
+        e.set_returning(true);
         if e.released {
             RELEASED
                 .lock()
@@ -1719,6 +1758,7 @@ impl Store {
 }
 
 static TEXTURES: OnceLock<RwLock<Store>> = OnceLock::new();
+static STORE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_RETILES: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 static PENDING_RETILES_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DIRTY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -1852,8 +1892,36 @@ fn read_store() -> std::sync::RwLockReadGuard<'static, Store> {
     textures().read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_store() -> std::sync::RwLockWriteGuard<'static, Store> {
-    textures().write().unwrap_or_else(|e| e.into_inner())
+struct WriteStoreGuard(std::sync::RwLockWriteGuard<'static, Store>);
+
+impl std::ops::Deref for WriteStoreGuard {
+    type Target = Store;
+    #[inline]
+    fn deref(&self) -> &Store {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WriteStoreGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.0
+    }
+}
+
+impl Drop for WriteStoreGuard {
+    fn drop(&mut self) {
+        STORE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn write_store() -> WriteStoreGuard {
+    WriteStoreGuard(textures().write().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[inline]
+pub(crate) fn store_gen() -> u64 {
+    STORE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn visit_entries_chunked(step: usize, mut visit: impl FnMut(u64, &TrackedTexture)) {
@@ -2083,6 +2151,24 @@ fn stencil_twin_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     }
 }
 
+fn shadow_storage(desc: &ResourceDesc, siblings: &[ResourceDesc]) -> Option<ResourceDesc> {
+    // The pair has no allocation a later owned sibling can inherit. Keep the
+    // whole group on the alias path if any of its shapes needs a separate twin.
+    let eligible = |d: &ResourceDesc| {
+        d.flags & 0x6 == 0x6
+            && crate::vk::image::depth_family(d.format) == Some(55)
+            && d.dimension == 3
+            && mip_count(d) == 1
+            && d.sample_count <= 1
+            && d.layout != texture::LAYOUT_ROW_MAJOR
+            && d.layout != (texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0)
+    };
+    if !eligible(desc) || !siblings.iter().all(eligible) {
+        return None;
+    }
+    twin_desc(desc)
+}
+
 fn finish_native_image(
     desc: &ResourceDesc,
     mut img: Arc<NativeImage>,
@@ -2193,6 +2279,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
             e.reach = e.reach.min(room);
         }
         if std::mem::take(&mut e.released) {
+            e.set_returning(false);
             spans::set(id, e.va, Some(e.size));
             RELEASED
                 .lock()
@@ -2299,6 +2386,7 @@ pub(crate) fn destroyed(va: u64, desc: &ResourceDesc) {
             }
             let e = store.entries.get_mut(&id).unwrap();
             e.released = true;
+            e.set_returning(true);
             spans::set(id, e.va, None);
             RELEASED
                 .lock()
@@ -2548,29 +2636,47 @@ fn ensure_reaching_urgent(
         }
         (id, image_desc, place, by_level, alias_primary, alias_twin, sib_descs, sib_twin_descs)
     };
-    let made_with_reason = if let Some(alloc) = alias_primary
-        && let Some((h, i, init)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
+    // Several array shapes can name this address. An existing allocation wins:
+    // neither member of a pair may silently leave an owned alias group.
+    let pair = if alias_primary.is_none()
+        && alias_twin.is_none()
+        && let Some(storage) = shadow_storage(&image_desc, &sib_descs)
+        && let Some([depth, twin]) = backend::get()?.bound_shadow_pair(&image_desc, &storage, place)
     {
-        Some((h, i, init, "aliased_dsv"))
-    } else if !sib_descs.is_empty() {
-        allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
+        Some((finish_native_image(&image_desc, Arc::new(depth), false),
+            finish_native_image(&storage, Arc::new(twin), true)))
     } else {
-        allocate_native_image_with_reason(&image_desc, place, by_level, false)
+        None
     };
-    let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, _, r)| *r);
-    let made = made_with_reason.map(|(h, i, init, _)| (h, i, init));
-    let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
-        if let Some(alloc) = alias_twin
-            && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+    let shared_shadow = pair.is_some();
+    let (made, twin, bound_reason) = if let Some((depth, twin)) = pair {
+        (Some(depth), Some(twin), "bound")
+    } else {
+        let made_with_reason = if let Some(alloc) = alias_primary
+            && let Some((h, i, init)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
         {
-            return Some(aliased);
-        }
-        if !sib_twin_descs.is_empty() {
-            allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, init, _)| (h, i, init))
+            Some((h, i, init, "aliased_dsv"))
+        } else if !sib_descs.is_empty() {
+            allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
         } else {
-            allocate_native_image(&d, None, false, true)
-        }
-    });
+            allocate_native_image_with_reason(&image_desc, place, by_level, false)
+        };
+        let bound_reason = made_with_reason.as_ref().map_or("", |(_, _, _, r)| *r);
+        let made = made_with_reason.map(|(h, i, init, _)| (h, i, init));
+        let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
+            if let Some(alloc) = alias_twin
+                && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+            {
+                return Some(aliased);
+            }
+            if !sib_twin_descs.is_empty() {
+                allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, init, _)| (h, i, init))
+            } else {
+                allocate_native_image(&d, None, false, true)
+            }
+        });
+        (made, twin, bound_reason)
+    };
     let stencil_twin =
         made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true));
     let mut store = write_store();
@@ -2618,6 +2724,7 @@ fn ensure_reaching_urgent(
     e.mark_unsynced();
     e.twin = twin;
     e.stencil_twin = stencil_twin;
+    e.shared_shadow = shared_shadow;
     e.residency = crate::um::keep(e.va as usize, e.reach as usize, e.keep());
     if e.written_by_gpu() || e.desc.flags & 0x4 != 0 {
         let mirrors = e
@@ -3176,17 +3283,17 @@ pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImag
     Some(view)
 }
 
-pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>) {
+pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>, bool) {
     let store = read_store();
     let Some(entry) = store
         .at
         .get(&va)
         .and_then(|ids| ids.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image)))
     else {
-        return (None, None);
+        return (None, None, false);
     };
     entry.touch_audit(crate::frame::current());
-    (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h))
+    (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h), entry.shared_shadow)
 }
 
 pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
@@ -3264,10 +3371,24 @@ pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u6
 }
 
 pub(crate) fn lookup(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc)> {
+    lookup_with_shadow(va, desc).map(|(image, desc, _)| (image, desc))
+}
+
+pub(crate) fn lookup_with_shadow(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, ResourceDesc, bool)> {
+    lookup_with_shadow_gen(va, desc).0
+}
+
+pub(crate) fn lookup_with_shadow_gen(va: u64, desc: &ResourceDesc) -> (Option<(NativeImageHandle, ResourceDesc, bool)>, u64) {
     let store = read_store();
-    let entry = store.entries.get(&store.find(va, desc)?)?;
-    entry.touch_audit(crate::frame::current());
-    Some((entry.native?, entry.desc))
+    let gen_now = STORE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let found = store
+        .find(va, desc)
+        .and_then(|id| store.entries.get(&id))
+        .and_then(|entry| {
+            entry.touch_audit(crate::frame::current());
+            Some((entry.native?, entry.desc, entry.shared_shadow))
+        });
+    (found, gen_now)
 }
 
 pub(crate) fn lookup_kept(va: u64, desc: &ResourceDesc) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
@@ -6802,6 +6923,30 @@ mod retile_ownership_tests {
         let va = 0x10000;
         tracked_texture(&mut store, va);
         assert!(store.gpu_write_runs([(va + 64, 64), (va + 144, 112)]).is_empty());
+    }
+
+    #[test]
+    fn shadow_storage_keeps_incompatible_depth_siblings_together_in_either_order() {
+        let depth = ResourceDesc {
+            dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
+            mip_levels: 1, format: 55, sample_count: 1, sample_quality: 0, layout: 0, flags: 0x6,
+        };
+        let array = ResourceDesc { depth_or_array_size: 6, ..depth };
+        let storage = shadow_storage(&array, &[depth]).unwrap();
+        assert_eq!((storage.format, storage.depth_or_array_size), (56, 6));
+        for sibling in [
+            ResourceDesc { mip_levels: 2, ..depth },
+            ResourceDesc { mip_levels: 0, ..depth },
+            ResourceDesc { sample_count: 4, ..depth },
+            ResourceDesc { dimension: 4, ..depth },
+            ResourceDesc { layout: texture::LAYOUT_ROW_MAJOR, ..depth },
+            ResourceDesc { layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0, ..depth },
+            ResourceDesc { flags: 0x2, ..depth },
+            ResourceDesc { format: 40, ..depth },
+        ] {
+            assert!(shadow_storage(&depth, &[array, sibling]).is_none(), "{sibling:?}");
+            assert!(shadow_storage(&sibling, &[depth, array]).is_none(), "{sibling:?}");
+        }
     }
 
     #[test]

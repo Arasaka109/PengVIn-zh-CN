@@ -5,7 +5,13 @@ use super::lower::LoweringCtx;
 use super::ops::*;
 
 impl<'a> LoweringCtx<'a> {
-    fn in_the_quad(&mut self, wanted: bool, ty: u32, sample: impl FnOnce(&mut Self) -> u32) -> u32 {
+    fn in_the_quad(
+        &mut self,
+        wanted: bool,
+        dst: u8,
+        ty: u32,
+        sample: impl FnOnce(&mut Self) -> u32,
+    ) -> u32 {
         let divergent = self.cfg.modifies_exec && !self.exec_all;
         if !wanted || !divergent || !self.quads || self.harness.is_some() {
             return sample(self);
@@ -52,7 +58,14 @@ impl<'a> LoweringCtx<'a> {
         let tail = self.b.current_label();
         self.b.branch(merge_lbl);
         self.b.label(merge_lbl);
-        let skipped = self.b.const_null(ty);
+        let skipped = if self.native_lane_predicates
+            && self.opts.stage == super::ShaderStage::Pixel
+            && (dst..=dst.saturating_add(3)).all(|r| !self.vgpr_is_unmasked(r) && !self.is_shared_vgpr(r))
+        {
+            self.b.undef(ty)
+        } else {
+            self.b.const_null(ty)
+        };
         self.b.phi(ty, &[(sampled, tail), (skipped, head)])
     }
 
@@ -105,8 +118,15 @@ impl<'a> LoweringCtx<'a> {
         for (i, &w) in t_words.iter().take(8).enumerate() {
             t8[i] = w;
         }
-        let host8 = match self.loop_images.and_then(|pair| pair.into_iter().find(|&(at, _)| at == inst.offset)) {
-            Some((_, [w1, w3])) => {
+        let fields = match (self.comparison_image, rsrc) {
+            (Some((r, words)), Operand::Scalar { code, dwords: 8 })
+                if code == r && !r128 && name == "image_sample_c_lz" => Some(words),
+            _ => self.loop_images.and_then(|pair| {
+                pair.into_iter().find(|&(at, _)| at == inst.offset).map(|(_, words)| words)
+            }),
+        };
+        let host8 = match fields {
+            Some([w1, w3]) => {
                 t8[1] = w1;
                 t8[3] = w3;
                 t8
@@ -289,7 +309,7 @@ impl<'a> LoweringCtx<'a> {
                 flags |= RAW_DESC_FLAG_D16;
             }
             let res_ty = if halves { self.b.ty_uvec2() } else { vec4_ty };
-            let res_v4 = self.in_the_quad(implicit, res_ty, |ctx| {
+            let res_v4 = self.in_the_quad(implicit, data_reg, res_ty, |ctx| {
                 if ctx.opts.strip_custom_ext_for_validation {
                     return ctx.b.const_null(res_ty);
                 }
@@ -350,7 +370,7 @@ impl<'a> LoweringCtx<'a> {
             let s_sharp = self.b.composite_construct(uvec4_ty, &s4);
             let ret_spirv_ty = if is_lod { vec4_ty } else { uvec4_ty };
 
-            let res_v4 = self.in_the_quad(is_lod && !non_uniform, ret_spirv_ty, |ctx| {
+            let res_v4 = self.in_the_quad(is_lod && !non_uniform, data_reg, ret_spirv_ty, |ctx| {
                 if ctx.opts.strip_custom_ext_for_validation {
                     return ctx.b.const_null(ret_spirv_ty);
                 }
@@ -710,7 +730,8 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn invariant_images(&mut self, body: &super::cfg::Region) -> Option<[(usize, [u32; 2]); 2]> {
-        if !self.pack_tsharp_late
+        if self.opts.stage != super::ShaderStage::Compute
+            || !self.pack_tsharp_late
             || self.opts.target.descriptors != super::Descriptors::Raw
             || self.opts.strip_custom_ext_for_validation
             || self.opts.card_check.is_some()
@@ -746,13 +767,15 @@ impl<'a> LoweringCtx<'a> {
         if count != 2 || pair.iter().any(|&(_, s)| writes[s as usize..s as usize + 8].contains(&true)) {
             return None;
         }
-        Some(pair.map(|(at, s)| {
-            let mut words = [self.b.const_u32(0); 8];
-            words[1] = self.read_sgpr(s + 1);
-            words[3] = self.read_sgpr(s + 3);
-            let host = self.title_tsharp_to_host(words);
-            (at, [host[1], host[3]])
-        }))
+        Some(pair.map(|(at, s)| (at, self.image_fields(s))))
+    }
+
+    pub(super) fn image_fields(&mut self, s: u8) -> [u32; 2] {
+        let mut words = [self.b.const_u32(0); 8];
+        words[1] = self.read_sgpr(s + 1);
+        words[3] = self.read_sgpr(s + 3);
+        let host = self.title_tsharp_to_host(words);
+        [host[1], host[3]]
     }
 
     fn title_tsharp_to_host(&mut self, t: [u32; 8]) -> [u32; 8] {

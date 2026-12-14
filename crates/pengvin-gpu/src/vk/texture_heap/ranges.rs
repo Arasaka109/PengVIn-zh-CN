@@ -53,6 +53,13 @@ pub struct Stats {
     pub largest_free: u64,
     pub own: u64,
     pub own_bytes: u64,
+    pub spilled_blocks: u64,
+    pub spilled_block_bytes: u64,
+    pub spilled_used_bytes: u64,
+    pub spilled_empty_bytes: u64,
+    pub spilled_trimmed_bytes: u64,
+    pub spilled_own: u64,
+    pub spilled_own_bytes: u64,
 }
 
 struct Gap {
@@ -63,6 +70,7 @@ struct Gap {
 
 struct Block {
     key: Key,
+    spilled: bool,
     retired: bool,
     used: u64,
     by_offset: BTreeMap<u64, u64>,
@@ -70,9 +78,10 @@ struct Block {
 }
 
 impl Block {
-    fn new(key: Key, size: u64) -> Self {
+    fn new(key: Key, size: u64, spilled: bool) -> Self {
         let mut block = Self {
             key,
+            spilled,
             retired: false,
             used: 0,
             by_offset: BTreeMap::new(),
@@ -122,9 +131,13 @@ impl Block {
 pub struct Ranges {
     block: u64,
     blocks: Vec<Block>,
+    spilled_blocks: u64,
     trimmed_bytes: u64,
+    spilled_trimmed_bytes: u64,
     own: u64,
     own_bytes: u64,
+    spilled_own: u64,
+    spilled_own_bytes: u64,
 }
 
 impl Ranges {
@@ -132,9 +145,13 @@ impl Ranges {
         Self {
             block,
             blocks: Vec::new(),
+            spilled_blocks: 0,
             trimmed_bytes: 0,
+            spilled_trimmed_bytes: 0,
             own: 0,
             own_bytes: 0,
+            spilled_own: 0,
+            spilled_own_bytes: 0,
         }
     }
 
@@ -150,6 +167,10 @@ impl Ranges {
         self.blocks[block].used == 0
     }
 
+    pub(super) fn is_spilled(&self, block: usize) -> bool {
+        self.blocks[block].spilled
+    }
+
     pub fn empty_blocks(&self) -> usize {
         self.empty().count()
     }
@@ -161,12 +182,28 @@ impl Ranges {
             .filter_map(|(i, b)| (!b.retired && b.used == 0).then_some((i, b.key)))
     }
 
+    pub(super) fn spilled_blocks(&self) -> u64 {
+        self.spilled_blocks
+    }
+
+    pub(super) fn empty_spilled(&self) -> impl Iterator<Item = usize> + '_ {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (!b.retired && b.spilled && b.used == 0).then_some(i))
+    }
+
     pub fn retire(&mut self, block: usize) {
         let b = &mut self.blocks[block];
         assert!(!b.retired, "block {block} is retired already");
         assert_eq!(b.used, 0, "block {block} holds ranges");
         b.retired = true;
-        self.trimmed_bytes += self.block;
+        if b.spilled {
+            self.spilled_blocks -= 1;
+            self.spilled_trimmed_bytes += self.block;
+        } else {
+            self.trimmed_bytes += self.block;
+        }
     }
 
     pub fn fit(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
@@ -177,13 +214,22 @@ impl Ranges {
         self.place(memory_type, size, align, true)
     }
 
-    pub(super) fn pack_any_class(&mut self, memory_type: u32, size: u64, align: u64) -> Option<Place> {
+    pub(super) fn pack_any_class(
+        &mut self,
+        memory_type: u32,
+        size: u64,
+        align: u64,
+    ) -> Option<Place> {
         self.blocks.iter_mut().enumerate().find_map(|(block, b)| {
             if b.retired || b.key.memory_type != memory_type {
                 return None;
             }
             let offset = b.take(size, align.max(1))?;
-            Some(Place { block, offset, size })
+            Some(Place {
+                block,
+                offset,
+                size,
+            })
         })
     }
 
@@ -226,7 +272,12 @@ impl Ranges {
     }
 
     pub fn add_block(&mut self, key: Key) -> usize {
-        let block = Block::new(key, self.block);
+        self.add_block_with_spill(key, false)
+    }
+
+    pub fn add_block_with_spill(&mut self, key: Key, spilled: bool) -> usize {
+        let block = Block::new(key, self.block, spilled);
+        self.spilled_blocks += u64::from(spilled);
         if let Some(at) = self.blocks.iter().position(|b| b.retired) {
             self.blocks[at] = block;
             return at;
@@ -281,24 +332,43 @@ impl Ranges {
         self.own_bytes -= size;
     }
 
+    pub fn own_spilled(&mut self, size: u64) {
+        self.spilled_own += 1;
+        self.spilled_own_bytes += size;
+    }
+
+    pub fn own_spilled_gone(&mut self, size: u64) {
+        self.spilled_own -= 1;
+        self.spilled_own_bytes -= size;
+    }
+
     pub fn stats(&self) -> Stats {
-        let live = || self.blocks.iter().filter(|b| !b.retired);
-        let blocks = live().count() as u64;
-        let small_blocks = live().filter(|b| b.key.class == Class::Small).count();
+        let card = || self.blocks.iter().filter(|b| !b.retired && !b.spilled);
+        let spilled = || self.blocks.iter().filter(|b| !b.retired && b.spilled);
+        let blocks = card().count() as u64;
+        let small_blocks = card().filter(|b| b.key.class == Class::Small).count();
+        let spilled_blocks = self.spilled_blocks();
         Stats {
             blocks,
             small_blocks: small_blocks as u64,
             block_bytes: blocks * self.block,
-            used_bytes: live().map(|b| b.used).sum(),
-            empty_bytes: self.empty_blocks() as u64 * self.block,
+            used_bytes: card().map(|b| b.used).sum(),
+            empty_bytes: card().filter(|b| b.used == 0).count() as u64 * self.block,
             reclaimable_bytes: 0,
             trimmed_bytes: self.trimmed_bytes,
-            largest_free: live()
+            largest_free: card()
                 .filter_map(|b| b.by_size.last().map(|&(len, _)| len))
                 .max()
                 .unwrap_or(0),
             own: self.own,
             own_bytes: self.own_bytes,
+            spilled_blocks,
+            spilled_block_bytes: spilled_blocks * self.block,
+            spilled_used_bytes: spilled().map(|b| b.used).sum(),
+            spilled_empty_bytes: spilled().filter(|b| b.used == 0).count() as u64 * self.block,
+            spilled_trimmed_bytes: self.spilled_trimmed_bytes,
+            spilled_own: self.spilled_own,
+            spilled_own_bytes: self.spilled_own_bytes,
         }
     }
 
@@ -634,5 +704,42 @@ mod tests {
     #[test]
     fn random_takes_and_gives_match_the_model_in_whole_blocks() {
         random_sequence(0x5eed, BLOCK, 1_000);
+    }
+
+    #[test]
+    fn spilled_blocks_and_own_are_excluded_from_card_stats() {
+        let mut r = Ranges::new(BLOCK);
+        let card_key = Key {
+            memory_type: 0,
+            class: Class::Large,
+        };
+        let spill_key = Key {
+            memory_type: 1,
+            class: Class::Large,
+        };
+        let card_b = r.add_block(card_key);
+        let _card_p = r.take_in(card_b, 16 << 20, 4096).unwrap();
+        let spill_b = r.add_block_with_spill(spill_key, true);
+        let spill_p = r.take_in(spill_b, 8 << 20, 4096).unwrap();
+        r.own(100 << 20);
+        r.own_spilled(80 << 20);
+
+        let s = r.stats();
+        assert_eq!(s.blocks, 1);
+        assert_eq!(s.block_bytes, BLOCK);
+        assert_eq!(s.used_bytes, 16 << 20);
+        assert_eq!(s.largest_free, BLOCK - (16 << 20));
+        assert_eq!((s.own, s.own_bytes), (1, 100 << 20));
+        assert_eq!(s.spilled_blocks, 1);
+        assert_eq!(s.spilled_block_bytes, BLOCK);
+        assert_eq!(s.spilled_used_bytes, 8 << 20);
+        assert_eq!((s.spilled_own, s.spilled_own_bytes), (1, 80 << 20));
+
+        r.give(spill_p);
+        r.own_spilled_gone(80 << 20);
+        let s2 = r.stats();
+        assert_eq!(s2.spilled_used_bytes, 0);
+        assert_eq!((s2.spilled_own, s2.spilled_own_bytes), (0, 0));
+        assert_eq!((s2.blocks, s2.used_bytes), (1, 16 << 20));
     }
 }

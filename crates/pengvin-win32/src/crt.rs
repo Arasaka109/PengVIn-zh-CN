@@ -327,6 +327,107 @@ pub(crate) unsafe extern "win64" fn memmove_s(
     unsafe { memcpy_s(dst, dst_size, src, count) }
 }
 
+pub(crate) unsafe extern "win64" fn memcpy(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+) -> *mut c_void {
+    // SAFETY: the caller's promise (non-overlapping, `count` bytes each).
+    unsafe { std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), count) };
+    dst
+}
+
+pub(crate) unsafe extern "win64" fn memmove(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+) -> *mut c_void {
+    // SAFETY: the caller's promise (`count` bytes each).
+    unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), count) };
+    dst
+}
+
+pub(crate) unsafe extern "win64" fn memset(
+    dst: *mut c_void,
+    value: c_int,
+    count: usize,
+) -> *mut c_void {
+    // SAFETY: the caller's promise (`count` writable bytes at `dst`).
+    unsafe { std::ptr::write_bytes(dst.cast::<u8>(), value as u8, count) };
+    dst
+}
+
+pub(crate) unsafe extern "win64" fn memcmp(
+    a: *const c_void,
+    b: *const c_void,
+    count: usize,
+) -> c_int {
+    for i in 0..count {
+        // SAFETY: the caller's promise (`count` readable bytes each).
+        let (x, y) = unsafe { (*(a.cast::<u8>().add(i)), *(b.cast::<u8>().add(i))) };
+        if x != y {
+            return c_int::from(x) - c_int::from(y);
+        }
+    }
+    0
+}
+
+pub(crate) unsafe extern "win64" fn strchr(s: *const c_char, c: c_int) -> *mut c_char {
+    let needle = c as u8;
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is NUL-terminated; the terminator itself matches a NUL needle.
+        let byte = unsafe { *s.add(i) } as u8;
+        if byte == needle {
+            // SAFETY: offset within the caller's string.
+            return unsafe { s.add(i) as *mut c_char };
+        }
+        if byte == 0 {
+            return null_mut();
+        }
+        i += 1;
+    }
+}
+
+pub(crate) unsafe extern "win64" fn strrchr(s: *const c_char, c: c_int) -> *mut c_char {
+    let needle = c as u8;
+    let mut found: *const c_char = null();
+    for i in 0.. {
+        // SAFETY: `s` is NUL-terminated; the terminator itself matches a NUL needle.
+        let byte = unsafe { *s.add(i) } as u8;
+        if byte == needle {
+            // SAFETY: offset within the caller's string.
+            found = unsafe { s.add(i) };
+        }
+        if byte == 0 {
+            break;
+        }
+    }
+    found as *mut c_char
+}
+
+pub(crate) unsafe extern "win64" fn strstr(
+    haystack: *const c_char,
+    needle: *const c_char,
+) -> *mut c_char {
+    // SAFETY: both are NUL-terminated strings.
+    let hay = unsafe { CStr::from_ptr(haystack) }.to_bytes();
+    let want = unsafe { CStr::from_ptr(needle) }.to_bytes();
+    if want.is_empty() {
+        return haystack as *mut c_char;
+    }
+    if want.len() > hay.len() {
+        return null_mut();
+    }
+    for start in 0..=(hay.len() - want.len()) {
+        if &hay[start..start + want.len()] == want {
+            // SAFETY: offset within the caller's string.
+            return unsafe { haystack.add(start) as *mut c_char };
+        }
+    }
+    null_mut()
+}
+
 pub(crate) unsafe extern "win64" fn strlen(s: *const c_char) -> usize {
     // SAFETY: caller passes a NUL-terminated C string.
     unsafe { libc::strlen(s) }
@@ -1912,6 +2013,13 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "_aligned_realloc" => _aligned_realloc as *const () as usize,
         "memcpy_s" => memcpy_s as *const () as usize,
         "memmove_s" => memmove_s as *const () as usize,
+        "memcpy" => memcpy as *const () as usize,
+        "memmove" => memmove as *const () as usize,
+        "memset" => memset as *const () as usize,
+        "memcmp" => memcmp as *const () as usize,
+        "strchr" => strchr as *const () as usize,
+        "strrchr" => strrchr as *const () as usize,
+        "strstr" => strstr as *const () as usize,
         "strlen" => strlen as *const () as usize,
         "strnlen" => strnlen as *const () as usize,
         "strcpy" => strcpy as *const () as usize,
@@ -2045,8 +2153,12 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "_crt_atexit" => _crt_atexit as *const () as usize,
         "_crt_at_quick_exit" => _crt_at_quick_exit as *const () as usize,
         "quick_exit" => quick_exit as *const () as usize,
-        "_register_thread_local_exe_atexit_callback" => _register_thread_local_exe_atexit_callback as *const () as usize,
-        "_get_narrow_winmain_command_line" => _get_narrow_winmain_command_line as *const () as usize,
+        "_register_thread_local_exe_atexit_callback" => {
+            _register_thread_local_exe_atexit_callback as *const () as usize
+        }
+        "_get_narrow_winmain_command_line" => {
+            _get_narrow_winmain_command_line as *const () as usize
+        }
         "__p__acmdln" => __p__acmdln as *const () as usize,
         "GetCommandLineA" => GetCommandLineA as *const () as usize,
         "GetCommandLineW" => GetCommandLineW as *const () as usize,

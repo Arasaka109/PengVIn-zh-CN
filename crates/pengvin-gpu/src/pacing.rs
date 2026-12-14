@@ -23,6 +23,7 @@ pub(crate) mod schedule;
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pengvin_probe::{Condvar, Mutex};
 
@@ -249,13 +250,20 @@ pub(crate) fn interval_for(period_us: u32) -> u64 {
 pub(crate) struct Policy {
     state: Mutex<State>,
     live_start: std::sync::atomic::AtomicU8,
+    fixed_refresh_hz: std::sync::atomic::AtomicU32,
     presented: Condvar,
     clock: Box<dyn Clock>,
 }
 
 impl Policy {
     fn with(clock: Box<dyn Clock>) -> Policy {
-        Policy { state: Mutex::new(State::new()), live_start: 0.into(), presented: Condvar::new(), clock }
+        Policy {
+            state: Mutex::new(State::new()),
+            live_start: 0.into(),
+            fixed_refresh_hz: 0.into(),
+            presented: Condvar::new(),
+            clock,
+        }
     }
 
     fn state(&self) -> pengvin_probe::MutexGuard<'_, State> {
@@ -368,11 +376,16 @@ impl Policy {
             };
         };
         // Then until every present authorised before is settled on the screen: no frame is queued behind one not shown.
-        let until = std::time::Instant::now() + std::time::Duration::from_nanos(UNSHOWN_MOST_NS);
+        let budget = if poll { 0 } else { deadline.map_or(u64::MAX, |d| d.saturating_sub(self.clock.now())) };
+        let until = std::time::Instant::now() + std::time::Duration::from_nanos(budget.min(UNSHOWN_MOST_NS));
         let display = if st.unshown > 0 && st.schedule.aim_enabled() { crate::light::start() } else { None };
         while st.unshown > 0 && st.schedule.aim_enabled() {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
+                if budget <= UNSHOWN_MOST_NS {
+                    crate::light::Counter::DisplayWait.since(display);
+                    return TIMEOUT;
+                }
                 break;
             }
             st = self.presented.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -470,6 +483,10 @@ impl Policy {
         let mut st = self.state();
         let Some(&(_, scanout)) = st.targets.iter().find(|&&(at, _)| at == id) else { return };
         st.schedule.scanned_out(scanout, shown);
+        self.fixed_refresh_hz.store(
+            st.schedule.fixed_refresh_hz().unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// A present authorised was settled on the screen: shown, or known not to be.
@@ -481,7 +498,17 @@ impl Policy {
     }
 
     pub(crate) fn set_display(&self, display: Display) {
-        self.state().schedule.set_display(display);
+        let mut st = self.state();
+        st.schedule.set_display(display);
+        self.fixed_refresh_hz.store(
+            st.schedule.fixed_refresh_hz().unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub(crate) fn fixed_refresh_hz(&self) -> Option<u32> {
+        let hz = self.fixed_refresh_hz.load(std::sync::atomic::Ordering::Acquire);
+        (hz != 0).then_some(hz)
     }
 
     /// The title's pace wait for `frame`: on a locked cadence, sleeps so that the frame begins the learned work before
@@ -611,11 +638,29 @@ pub(crate) fn frame_start_running() -> FrameStart {
     runs(policy().frame_start(), crate::vk::anti_lag::offered())
 }
 
+// The title marks simulation on the thread that starts the frame, between
+// the return from its pace wait and the handoff to the render workers.
+// This is a scheduling hint. No data or order depends on it.
+static SIMULATION: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The frame currently using the CPU for simulation, if the title marked one.
+pub fn simulation_frame() -> Option<u64> {
+    let frame = SIMULATION.load(Ordering::Relaxed);
+    (frame != u64::MAX).then_some(frame)
+}
+
 /// The title's `gfxFrameTrace_Mark(frame, phase, value)`, which its frame-start hook calls before the title's own: at
 /// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says. A choice for NVIDIA Reflex
 /// (`VK_NV_low_latency2`'s sleep) would go in here, as Hufflez's does.
 pub fn frame_trace_mark(frame: u64, phase: u8) {
+    const SIMULATION_START: u8 = 1;
+    const SIMULATION_END: u8 = 2;
     const PACE_WAIT: u8 = 0x0b;
+    match phase {
+        SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
+        SIMULATION_END | PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
+        _ => return,
+    }
     if phase != PACE_WAIT || frame == u64::MAX {
         return;
     }

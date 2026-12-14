@@ -83,7 +83,7 @@ pub fn rest(steps: &Steps, channel: Channel) -> ExitCode {
     channel.send(&Message::Started);
     drop(channel);
     let reporter = Reporter::new(false);
-    match precompile::pass(steps, Precompile::All, None, &reporter, None) {
+    match precompile::pass(steps, Precompile::All, None, &reporter, None, false) {
         Ok(Passed::Done) => ExitCode::SUCCESS,
         Ok(Passed::Interrupted) => ExitCode::from(130),
         Ok(Passed::Failed) => ExitCode::FAILURE,

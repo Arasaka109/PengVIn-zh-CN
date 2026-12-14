@@ -1,0 +1,48 @@
+[
+  {
+    "case": "final-histogram",
+    "exit_code": 0,
+    "expected_exit_code": 0,
+    "sha256": "33cb5912403699ca4f323507a1f0669f4f3425b9033a4b82c3ef3c2233b377a9",
+    "summary": [
+      "HISTOGRAM SUMMARY: PASSED cases=504 expected=504 failures=0; full outputs and input arena checked"
+    ]
+  },
+  {
+    "case": "final-original",
+    "exit_code": 0,
+    "expected_exit_code": 0,
+    "sha256": "20496399917ef17a656927454183d44e8e2b1a8f11a8b2e84c50236a9e003b60",
+    "summary": [
+      "PARITY SUMMARY: ALL PASSED (total_fail=0)"
+    ]
+  },
+  {
+    "case": "final-symmetric",
+    "exit_code": 0,
+    "expected_exit_code": 0,
+    "sha256": "33f697198b4f83b7f56816c4a6b2f3aa83b5d94493fd587eee04bd81b636ca90",
+    "summary": [
+      "V08-UV SUMMARY: PASSED (0 differing dwords)"
+    ]
+  },
+  {
+    "case": "final-asymmetric-boundaries",
+    "exit_code": 0,
+    "expected_exit_code": 0,
+    "sha256": "c1e360f080d0a7f8b5650eb63ced45b5c557d07c543dea61de4c6f986953764e",
+    "summary": [
+      "V08-UV SUMMARY: PASSED (0 differing dwords)"
+    ]
+  },
+  {
+    "case": "regression-unshifted",
+    "exit_code": 1,
+    "expected_exit_code": 1,
+    "sha256": "9327e98a6828ca1b427f551b243e5c5a762a8fff0b1aed18c1340b7d962c1f30",
+    "summary": [
+      "HISTOGRAM SUMMARY: FAILED cases=504 expected=504 failures=976; full outputs and input arena checked"
+    ],
+    "both_sites_detected": true
+  }
+]

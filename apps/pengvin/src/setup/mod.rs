@@ -24,10 +24,11 @@ pub enum Step {
     Dlssg,
     Xess,
     Xefg,
+    ApexNr,
 }
 
 impl Step {
-    const ALL: [Self; 6] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg];
+    const ALL: [Self; 7] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -37,6 +38,7 @@ impl Step {
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
             Self::Xefg => "xefg",
+            Self::ApexNr => "apex-nr",
         }
     }
 
@@ -44,10 +46,11 @@ impl Step {
         match self {
             Self::Mesa => "Patched RADV",
             Self::Fsr4 => "AMD FSR",
-            Self::Dlss => "DLSS Preset M",
+            Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
             Self::Xefg => "Intel XeFG",
+            Self::ApexNr => "Apex NR FG Beta",
         }
     }
 
@@ -63,6 +66,7 @@ impl Step {
             }
             Self::Dlss => upscaler == Upscaler::Dlss,
             Self::Xefg => display.xefg,
+            Self::ApexNr => display.apex_nr,
             Self::Xess => upscaler == Upscaler::Xess,
             Self::Dlssg => display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off,
         }
@@ -74,10 +78,15 @@ impl Step {
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
-            Self::Dlss => nvidia::dlss_ready(&settings.paths.dlss()),
+            Self::ApexNr => sdk::apex_installed(settings),
+            Self::Dlss => nvidia::dlss_ready(&settings.dlss_files()),
             Self::Dlssg => nvidia::dlssg_ready(&settings.paths.dlssg()),
         }
     }
+}
+
+pub fn dlss_models(settings: &Settings) -> Vec<pengvin_gpu::external::dlss::Active> {
+    nvidia::installed_models(&settings.paths.dlss())
 }
 
 pub fn dlssg_cache(settings: &Settings) -> PathBuf {
@@ -155,8 +164,13 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Xess => Sdk::xess(settings).plan(),
                 Step::Xefg => Sdk::xefg(settings).plan(),
                 _ if step.installed(settings) => "current".into(),
+                Step::ApexNr => format!(
+                    "would fetch Apex NR FG V.B20 from Apex Compute into {}",
+                    settings.paths.apex_package().display()
+                ),
                 Step::Dlss => format!(
-                    "would build d4r and prepare Preset M in {}",
+                    "would build d4r and prepare {} in {}",
+                    settings.dlss_files().requested().map(|p|p.name()).collect::<Vec<_>>().join(", "),
                     settings.paths.dlss().display()
                 ),
                 Step::Dlssg => format!(
@@ -196,7 +210,8 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
-            Step::Dlss => nvidia::dlss(&settings.paths.dlss(), reporter)?,
+            Step::ApexNr => sdk::apex(settings, reporter)?,
+            Step::Dlss => nvidia::dlss(&settings.dlss_files(), reporter)?,
             Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), reporter)?,
         }
         if step != Step::Mesa && !step.installed(settings) {
@@ -221,7 +236,7 @@ pub struct Status {
     pub place: PathBuf,
 }
 
-pub fn status(settings: &Settings, driver: &Driver) -> [Status; 6] {
+pub fn status(settings: &Settings, driver: &Driver) -> [Status; 7] {
     let mesa = mesa::Mesa::of(settings);
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
@@ -251,6 +266,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 6] {
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),
         graphics(Step::Xefg, settings.paths.xefg()),
+        graphics(Step::ApexNr, settings.paths.apex_nr()),
     ]
 }
 

@@ -4,6 +4,7 @@ use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::route::downtown;
+use crate::route::hold::Hold;
 use crate::script_hook::{Cells, Native, Natives};
 use pengvin_core::menu::{self, Destination, Request, Vehicle, VehicleCategory, WEATHERS};
 
@@ -14,6 +15,10 @@ const POLL_TICKS: u32 = 15;
 const STATUS_TICKS: u32 = 30;
 const BENCHMARK_TICKS: u32 = 300;
 const GOD_TICKS: u32 = 60;
+/// Often enough that a vehicle the player gets into is covered before it can be hurt much.
+const VEHICLE_GOD_TICKS: u32 = 10;
+/// A vehicle noclip let go stays invincible this many ticks (several seconds), for its fall.
+const NOCLIP_GUARD_TICKS: u32 = 300;
 const DEFAULT_MAX_WANTED: i32 = 5;
 const BEGIN_TICKS: u32 = 120;
 const TELEPORT_TICKS: u32 = 900;
@@ -30,6 +35,7 @@ pub(crate) enum Command {
     NeverWantedToggle,
     God(bool),
     GodToggle,
+    VehicleGodToggle,
     ClockStep(i32),
     WeatherStep(i32),
     Destination(Destination),
@@ -39,6 +45,8 @@ pub(crate) enum Command {
     RepairVehicle,
     Heal,
     RunBenchmark,
+    /// A world hold switch set, or flipped for `None`.
+    Hold(menu::Switch, Option<bool>),
 }
 
 pub(crate) fn hash(name: &str) -> u32 {
@@ -110,6 +118,7 @@ pub(crate) fn parse(line: &str) -> Result<Option<Command>, String> {
             Command::Spawn(vehicle)
         }
         "destination" => Command::Destination(match words.next() {
+            Some("waypoint") => Destination::Waypoint,
             Some("airport") => Destination::Airport,
             Some("beach") => Destination::Beach,
             Some("downtown") => Destination::Downtown,
@@ -132,6 +141,22 @@ pub(crate) fn parse(line: &str) -> Result<Option<Command>, String> {
         "save" => Command::Save,
         "repair" => Command::RepairVehicle,
         "heal" => Command::Heal,
+        verb @ ("freeze" | "empty" | "hide_player") => {
+            let switch = match verb {
+                "freeze" => menu::Switch::Freeze,
+                "empty" => menu::Switch::Empty,
+                _ => menu::Switch::HidePlayer,
+            };
+            Command::Hold(
+                switch,
+                match words.next() {
+                    None => None,
+                    Some("on") => Some(true),
+                    Some("off") => Some(false),
+                    Some(other) => return Err(format!("{verb}: `{other}` is not on or off")),
+                },
+            )
+        }
         other => return Err(format!("`{other}` is not a command")),
     };
     Ok(Some(command))
@@ -143,13 +168,44 @@ struct Teleporting {
     begun: bool,
 }
 
+/// What was moved to the waypoint (the player, or the vehicle with everyone in it), held in the
+/// air until the ground at `x, y` is known.
+struct Landing {
+    moved: [u64; 2],
+    x: f32,
+    y: f32,
+    since: u32,
+}
+
+/// The waypoint's ground gets this long to load, then what was moved drops where it is.
+const LANDING_TICKS: u32 = 120;
+/// Damage stays off this long after a waypoint teleport lands, so a fall or a bad landing cannot kill.
+const SAFE_AFTER_LANDING: Duration = Duration::from_secs(10);
+/// How high above the highest surface the player is put.
+const LANDING_LIFT: f32 = 1.0;
+/// Where the waypoint teleport aims before the ground is known: the waypoint's own height when it has
+/// one, else high enough to be over every roof while the area loads.
+fn waypoint_aim(z: f32) -> f32 {
+    if z.is_finite() && z > 1.0 { z + 20.0 } else { 300.0 }
+}
+
 struct Menu {
     dir: PathBuf,
     ready: u32,
     ticks: u32,
     queue: VecDeque<Command>,
     teleport: Option<Teleporting>,
+    landing: Option<Landing>,
+    /// Damage is off for these until then, after a waypoint teleport.
+    safe_until: Option<(Instant, Vec<[u64; 2]>)>,
     god: bool,
+    /// The vehicle the player is in is kept invincible; the last one set, to clear when this goes off.
+    vehicle_god: bool,
+    god_vehicle: Option<[u64; 2]>,
+    /// The vehicle noclip flies.
+    noclip_car: Option<[u64; 2]>,
+    /// A vehicle noclip let go, invincible for the ticks left, for its fall.
+    noclip_guard: Option<([u64; 2], u32)>,
     wanted_max: i32,
     never_wanted: bool,
     never_wanted_applied: bool,
@@ -160,6 +216,7 @@ struct Menu {
     benchmark_at: Option<u32>,
     status: String,
     full_said: bool,
+    hold: Hold,
 }
 
 static MENU: Mutex<Option<Menu>> = Mutex::new(None);
@@ -198,7 +255,13 @@ pub(crate) fn start(dir: PathBuf) {
         ticks: 0,
         queue: VecDeque::new(),
         teleport: None,
+        landing: None,
+        safe_until: None,
         god: false,
+        vehicle_god: false,
+        god_vehicle: None,
+        noclip_car: None,
+        noclip_guard: None,
         wanted_max: DEFAULT_MAX_WANTED,
         never_wanted: false,
         never_wanted_applied: false,
@@ -209,6 +272,7 @@ pub(crate) fn start(dir: PathBuf) {
         benchmark_at: None,
         status: String::new(),
         full_said: false,
+        hold: Hold::default(),
     });
 }
 
@@ -245,15 +309,19 @@ impl Menu {
         if !ped_exists {
             self.ready = 0;
             self.teleport = None;
+            self.landing = None;
+            self.safe_until = None;
             self.spawn = None;
             self.never_wanted_applied = false;
             menu::publish(
                 self.god,
+                self.vehicle_god,
                 self.never_wanted,
                 None,
                 None,
                 "",
                 menu::Benchmark::Unavailable("the benchmark needs gameplay".into()),
+                self.shown_hold(),
             );
             return;
         }
@@ -266,10 +334,24 @@ impl Menu {
             world.max_wanted_level(0);
             self.never_wanted_applied = true;
         }
+        self.hold.tick(world);
         self.poll_save();
         self.take_requests();
         if self.ticks.is_multiple_of(POLL_TICKS) {
             self.take_files();
+        }
+        if let Some((_, safe)) = self.safe_until.take_if(|(until, _)| Instant::now() >= *until) {
+            for entity in safe {
+                if !self.god || entity != world.player() {
+                    world.invincible(entity, false);
+                }
+            }
+            tracing::info!("mod menu: damage back on after the waypoint teleport");
+        }
+        if let Some(landing) = self.landing.take() {
+            self.landing = natives.and_then(|n| self.land(landing, world, n));
+            self.publish(world, natives);
+            return;
         }
         match self.teleport.take() {
             Some(t) => self.teleport = self.follow(t, world),
@@ -283,6 +365,15 @@ impl Menu {
         }
         if self.god && self.ticks.is_multiple_of(GOD_TICKS) {
             world.invincible(world.player(), true);
+        }
+        if self.vehicle_god
+            && self.ticks.is_multiple_of(VEHICLE_GOD_TICKS)
+            && let Some(n) = natives
+        {
+            self.keep_vehicle_god(world, n);
+        }
+        if let Some(n) = natives {
+            self.noclip_tick(world, n);
         }
         if self.never_wanted {
             self.keep_wanted_clear(world);
@@ -324,6 +415,7 @@ impl Menu {
         for request in menu::take_requests() {
             let command = match request {
                 Request::GodToggle => Command::GodToggle,
+                Request::VehicleGodToggle => Command::VehicleGodToggle,
                 Request::ClearWanted => Command::ClearWanted,
                 Request::NeverWantedToggle => Command::NeverWantedToggle,
                 Request::ClockStep(delta) => Command::ClockStep(delta),
@@ -335,6 +427,7 @@ impl Menu {
                 Request::RepairVehicle => Command::RepairVehicle,
                 Request::Heal => Command::Heal,
                 Request::RunBenchmark => Command::RunBenchmark,
+                Request::Hold(switch) => Command::Hold(switch, None),
             };
             // A second Enter before the queued run starts must not launch it twice.
             if command == Command::RunBenchmark && self.queue.contains(&Command::RunBenchmark) {
@@ -349,12 +442,18 @@ impl Menu {
         let (hours, minutes) = world.clock();
         menu::publish(
             self.god,
+            self.vehicle_god,
             self.never_wanted,
             Some((hours.rem_euclid(24) as u32, minutes.rem_euclid(60) as u32)),
             natives.and_then(current_weather),
             &self.status,
             self.benchmark.clone(),
+            self.shown_hold(),
         );
+    }
+
+    fn shown_hold(&self) -> menu::Hold {
+        menu::Hold { freeze: self.hold.frozen(), empty: self.hold.empty(), hidden: self.hold.hidden() }
     }
 
     fn refresh_benchmark(&mut self) {
@@ -377,6 +476,10 @@ impl Menu {
         tracing::info!(?command, "mod menu: running");
         match command {
             Command::Teleport { at, degrees } => self.teleport(world, at, degrees),
+            Command::Destination(Destination::Waypoint) => match natives {
+                Some(n) => self.to_waypoint(world, n),
+                None => self.feedback("Waypoint unavailable"),
+            },
             Command::Destination(destination) => {
                 self.teleport(world, destination_coords(destination), 0.0)
             }
@@ -416,6 +519,20 @@ impl Menu {
                 self.god = !self.god;
                 world.invincible(world.player(), self.god);
             }
+            Command::VehicleGodToggle => {
+                self.vehicle_god = !self.vehicle_god;
+                if self.vehicle_god {
+                    if let Some(n) = natives {
+                        self.keep_vehicle_god(world, n);
+                    }
+                    self.feedback("Vehicle god mode on");
+                } else {
+                    if let Some(car) = self.god_vehicle.take() {
+                        world.invincible(car, false);
+                    }
+                    self.feedback("Vehicle god mode off");
+                }
+            }
             Command::Spawn(vehicle) => {
                 self.spawn = Some(Spawn::Looking {
                     vehicle,
@@ -452,7 +569,23 @@ impl Menu {
                     self.request_save(n);
                 }
             }
+            Command::Hold(switch, on) => {
+                let (now, set, name): (bool, fn(&mut Hold, bool), &str) = match switch {
+                    menu::Switch::Freeze => (self.hold.frozen(), Hold::set_frozen, "Freeze world"),
+                    menu::Switch::Empty => (self.hold.empty(), Hold::set_empty, "Empty streets"),
+                    menu::Switch::HidePlayer => (self.hold.hidden(), Hold::set_hidden, "Hide player"),
+                };
+                let on = on.unwrap_or(!now);
+                set(&mut self.hold, on);
+                self.feedback(format!("{name}: {}", if on { "On" } else { "Off" }));
+            }
             Command::RunBenchmark => match crate::route::flight::request_benchmark() {
+                // The flight needs the world running.
+                Ok(()) if self.hold.held() => {
+                    self.hold.release(world);
+                    menu::suspend();
+                    self.feedback("Benchmark starting (world released)...");
+                }
                 Ok(()) => {
                     menu::suspend();
                     self.feedback("Benchmark starting...");
@@ -460,6 +593,80 @@ impl Menu {
                 Err(why) => self.feedback(why),
             },
         }
+    }
+
+    /// Noclip's vehicle side: on in a vehicle, the vehicle is frozen with no collision and put each
+    /// tick where the fly thread wants it, turned to the camera; off, or once the player left it,
+    /// it is let go and kept invincible a few seconds for its fall. On foot only whether the player
+    /// is in a vehicle is said, for the fly thread.
+    fn noclip_tick(&mut self, world: &dyn World, n: &Natives<'_>) {
+        if let Some((car, left)) = self.noclip_guard.as_mut() {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                if !self.vehicle_god || self.god_vehicle != Some(*car) {
+                    world.invincible(*car, false);
+                }
+                self.noclip_guard = None;
+            }
+        }
+        let on = menu::noclip_on();
+        if !on && self.noclip_car.is_none() {
+            menu::set_noclip_in_vehicle(false);
+            return;
+        }
+        let [ped, ped_ref] = n.player();
+        let car = if ped == 0 {
+            [0, 0]
+        } else {
+            let r = call(n, Native::GetVehiclePedIsUsing, &[ped, ped_ref, 0], 2);
+            [r[0], r[1]]
+        };
+        menu::set_noclip_in_vehicle(car[0] != 0);
+        match self.noclip_car {
+            Some(flying) if !on || flying != car => {
+                call(n, Native::SetEntityHasGravity, &[flying[0], flying[1], 1], 0);
+                self.noclip_guard = Some((flying, NOCLIP_GUARD_TICKS));
+                self.noclip_car = None;
+                tracing::info!("mod menu: noclip let the vehicle go");
+            }
+            Some(flying) => {
+                // A velocity each tick, not a place: the title's physics move the vehicle, so it
+                // bumps off what it meets instead of being put inside it (putting it there crashed
+                // the title three times on 2026-12-11).
+                let facing = menu::noclip_facing();
+                let v = menu::noclip_motion(menu::noclip_held(), facing, menu::NOCLIP_VEHICLE);
+                let xy = u64::from(v[0].to_bits()) | u64::from(v[1].to_bits()) << 32;
+                call(n, Native::SetEntityVelocity, &[flying[0], flying[1], xy, u64::from(v[2].to_bits())], 0);
+                let heading = menu::noclip_heading(facing).to_degrees().rem_euclid(360.0);
+                call(n, Native::SetEntityHeading, &[flying[0], flying[1], u64::from(heading.to_bits())], 0);
+            }
+            None if on && car[0] != 0 => {
+                world.invincible(car, true);
+                call(n, Native::SetEntityHasGravity, &[car[0], car[1], 0], 0);
+                self.noclip_car = Some(car);
+                tracing::info!("mod menu: noclip flies the vehicle");
+            }
+            None => {}
+        }
+    }
+
+    /// Sets the vehicle the player is in invincible; a vehicle it left is let go when it gets into another.
+    fn keep_vehicle_god(&mut self, world: &dyn World, n: &Natives<'_>) {
+        let [ped, ped_ref] = n.player();
+        if ped == 0 {
+            return;
+        }
+        let car = call(n, Native::GetVehiclePedIsUsing, &[ped, ped_ref, 0], 2);
+        let car = [car[0], car[1]];
+        if car[0] == 0 {
+            return;
+        }
+        if let Some(old) = self.god_vehicle.replace(car)
+            && old != car
+        {
+            world.invincible(old, false);
+        }
+        world.invincible(car, true);
     }
 
     fn repair_vehicle(&mut self, n: &Natives<'_>) {
@@ -630,6 +837,8 @@ impl Menu {
     }
 
     fn teleport(&mut self, world: &dyn World, at: [f32; 3], degrees: f32) {
+        // A figure noclip puts every step would fight the teleport.
+        menu::set_noclip(false);
         world.start_teleport(at, degrees.to_radians());
         self.teleport = Some(Teleporting {
             to: at,
@@ -637,6 +846,73 @@ impl Menu {
             begun: false,
         });
         self.feedback("Teleporting...");
+    }
+
+    fn to_waypoint(&mut self, world: &dyn World, n: &Natives<'_>) {
+        if call(n, Native::IsWaypointActive, &[], 1)[0] & 0xFF == 0 {
+            self.feedback("No waypoint set");
+            return;
+        }
+        let r = call(n, Native::GetWaypointCoords, &[], 2);
+        let (x, y, z) = (
+            f32::from_bits(r[0] as u32),
+            f32::from_bits((r[0] >> 32) as u32),
+            f32::from_bits(r[1] as u32),
+        );
+        if !x.is_finite() || !y.is_finite() {
+            self.feedback("Waypoint unreadable");
+            return;
+        }
+        let ped = world.player();
+        let vehicle = call(n, Native::GetVehiclePedIsUsing, &[ped[0], ped[1], 0], 2);
+        let vehicle = [vehicle[0], vehicle[1]];
+        // A vehicle carries everyone in it.
+        let moved = if vehicle != [0, 0] { vehicle } else { ped };
+        let mut safe = vec![ped];
+        if moved != ped {
+            safe.push(moved);
+        }
+        for &entity in &safe {
+            world.invincible(entity, true);
+        }
+        // Damage stays off from now until 10 s after the landing, which sets the real end.
+        self.safe_until = Some((Instant::now() + Duration::from_secs(60), safe));
+        let to = [x, y, waypoint_aim(z)];
+        place(n, moved, to);
+        world.freeze(moved, true);
+        tracing::info!(waypoint = ?[x, y, z], to = ?to, vehicle = moved != ped, "mod menu: to the waypoint");
+        self.landing = Some(Landing { moved, x, y, since: 0 });
+        self.feedback("Finding the ground...");
+    }
+
+    /// Put what was moved on the highest surface at the waypoint once its ground is known, or drop
+    /// it where it is.
+    fn land(&mut self, mut l: Landing, world: &dyn World, n: &Natives<'_>) -> Option<Landing> {
+        l.since += 1;
+        world.request_collision([l.x, l.y, 0.0]);
+        let ground = world
+            .collision_loaded()
+            .then(|| crate::route::downtown::ground_z(n, l.x, l.y).ok().flatten())
+            .flatten();
+        if ground.is_none() && l.since < LANDING_TICKS {
+            return Some(l);
+        }
+        match ground {
+            Some(z) => {
+                place(n, l.moved, [l.x, l.y, z + LANDING_LIFT]);
+                tracing::info!(ground = z, ticks = l.since, "mod menu: on the highest surface at the waypoint");
+                self.feedback("Teleported to waypoint");
+            }
+            None => {
+                tracing::warn!(ticks = l.since, "mod menu: no ground found at the waypoint; dropped");
+                self.feedback("Waypoint ground not found; dropped");
+            }
+        }
+        world.freeze(l.moved, false);
+        if let Some((until, _)) = self.safe_until.as_mut() {
+            *until = Instant::now() + SAFE_AFTER_LANDING;
+        }
+        None
     }
 
     fn poll_spawn(&mut self, n: &Natives<'_>) -> bool {
@@ -811,8 +1087,14 @@ fn current_weather(n: &Natives<'_>) -> Option<usize> {
     WEATHERS.iter().position(|&(_, name)| hash(name) == current)
 }
 
+fn place(n: &Natives<'_>, entity: [u64; 2], at: [f32; 3]) {
+    let v = crate::route::tour::vector(at);
+    call(n, Native::SetEntityCoordsNoOffset, &[entity[0], entity[1], v[0], v[1], 0, 0, 0, 0], 0);
+}
+
 fn destination_coords(destination: Destination) -> [f32; 3] {
     match destination {
+        Destination::Waypoint => unreachable!("the waypoint has no fixed place; `to_waypoint` takes it"),
         Destination::Airport => [-2860.3, -273.3, 5.0],
         Destination::Beach => [2201.70, 1547.74, 2.58],
         Destination::Downtown => [-652.87, -182.82, 2.39],
@@ -852,6 +1134,13 @@ fn spawn_position(n: &Natives<'_>, vehicle: &Vehicle) -> Result<([f32; 3], f32),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_waypoint_aim_is_above_its_height_or_above_the_roofs() {
+        assert_eq!(waypoint_aim(12.0), 32.0);
+        assert_eq!(waypoint_aim(0.0), 300.0);
+        assert_eq!(waypoint_aim(f32::NAN), 300.0);
+    }
 
     #[test]
     fn never_wanted_restores_zero_and_otherwise_keeps_the_player_cap() {

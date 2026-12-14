@@ -17,7 +17,6 @@ pub(super) struct HdrTransfer {
     pq_encode_outer_exp: u32,
     pq_scale: u32,
     pq_normalize_scale: u32,
-    scene_scale: u32,
     sdr_scale: u32,
     sdr_unscale: u32,
     bt709_to_2020: [u32; 3],
@@ -51,7 +50,6 @@ impl HdrTransfer {
             pq_encode_outer_exp: vector(s, [m2; 3]),
             pq_scale: scalar(s, 100.0),
             pq_normalize_scale: scalar(s, 1.0 / 100.0),
-            scene_scale: scalar(s, settings.scene_scale()),
             sdr_scale: scalar(s, settings.ui_white / 100.0),
             sdr_unscale: scalar(s, 100.0 / settings.ui_white),
             bt709_to_2020: [
@@ -92,15 +90,10 @@ impl HdrTransfer {
             self.vec3,
             &[self.glsl, super::spv::POW, ratio, self.pq_decode_outer_exp],
         );
-        let nits = s.val(
-            op::VECTOR_TIMES_SCALAR,
-            self.vec3,
-            &[normalized, self.pq_scale],
-        );
         s.val(
             op::VECTOR_TIMES_SCALAR,
             self.vec3,
-            &[nits, self.scene_scale],
+            &[normalized, self.pq_scale],
         )
     }
 

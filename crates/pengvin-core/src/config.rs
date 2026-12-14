@@ -254,7 +254,7 @@ macro_rules! section {
         $vis:vis struct $name:ident / $layer:ident $( as $group:literal )? $( for $audience:ident )? {
             $(
                 $( #[title = $title:literal] )?
-                $( #[help = $help:literal] )?
+                $( #[help = $help:expr] )?
                 $fvis:vis $field:ident : $ty:ty = $default:expr
             ),* $(,)?
         }
@@ -425,7 +425,7 @@ macro_rules! section {
     (@title $field:ident) => { $crate::config::title(stringify!($field)) };
     (@title $field:ident, $title:literal) => { ::std::string::String::from($title) };
     (@help) => { "" };
-    (@help $help:literal) => { $help };
+    (@help $help:expr) => { $help };
 }
 
 #[macro_export]

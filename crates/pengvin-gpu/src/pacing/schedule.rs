@@ -257,6 +257,16 @@ impl Schedule {
         }
     }
 
+    /// Rounded screen refresh rate in Hz when the display is known to have a fixed
+    /// (non-VRR) refresh; `None` when VRR is active or the refresh is not known.
+    pub(crate) fn fixed_refresh_hz(&self) -> Option<u32> {
+        let r = self.display.refresh;
+        if r == 0 || self.display.variable {
+            return None;
+        }
+        Some((((1_000_000_000u64 + r / 2) / r) as u32).max(1))
+    }
+
     #[cfg(test)]
     pub(crate) fn lead(&self) -> u64 {
         self.lead
@@ -409,5 +419,30 @@ mod tests {
         assert_eq!(s.origin(), MS + 100_000, "seven off the grid leave it");
         s.scanned_out(0, far + 7 * R120);
         assert_eq!(s.origin(), far + 7 * R120, "the eighth takes it from that frame");
+    }
+
+    #[test]
+    fn fixed_refresh_hz_is_reported_only_for_known_non_vrr_displays() {
+        let cases = [
+            ("unknown refresh", 0, false, None),
+            ("variable 120 Hz", R120, true, None),
+            ("fixed 60 Hz", 16_666_666, false, Some(60)),
+            ("fixed 59.94 Hz", 16_683_333, false, Some(60)),
+            ("fixed 120 Hz", R120, false, Some(120)),
+            ("fixed 144 Hz", 6_944_444, false, Some(144)),
+            ("fixed 240 Hz", 4_166_666, false, Some(240)),
+        ];
+        for (case, refresh, variable, want) in cases {
+            assert_eq!(on(refresh, variable).fixed_refresh_hz(), want, "{case}");
+        }
+        // A refresh reported fixed becomes None once off-grid feedback reveals VRR.
+        let mut s = on(R120, false);
+        assert_eq!(s.fixed_refresh_hz(), Some(120));
+        let off = R120 / 8 + 1;
+        s.scanned_out(0, MS);
+        (0..64).for_each(|k| s.scanned_out(0, MS + (k + 1) * 4 * R120 + if k % 4 == 0 { off } else { 0 }));
+        assert_eq!(s.fixed_refresh_hz(), None, "empirical VRR clears fixed refresh");
+        s.set_display(Display { refresh: R120, variable: false, surface: 2 });
+        assert_eq!(s.fixed_refresh_hz(), Some(120), "a new surface size resets VRR detection");
     }
 }

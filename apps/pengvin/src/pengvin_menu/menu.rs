@@ -52,6 +52,9 @@ const H_EXIT_TITLE: u32 = 0x5056_0801;
 const H_EXIT_BODY: u32 = 0x5056_0802;
 const H_EXIT_CONFIRM: u32 = 0x5056_0803;
 const H_EXIT_CANCEL: u32 = 0x5056_0804;
+const H_RES_TITLE: u32 = 0x5056_0805;
+const H_RES_BODY: u32 = 0x5056_0806;
+const H_RES_BODY_NEXT_LAUNCH: u32 = 0x5056_0807;
 
 #[repr(C)]
 struct AlertButtons {
@@ -82,6 +85,7 @@ static PENGVIN_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
+static RES_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SAVED_GRID_NODE: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CAP: AtomicUsize = AtomicUsize::new(0);
@@ -280,6 +284,17 @@ pub(super) fn trace_row_accept_behavior(row: usize) {
     );
 }
 
+/// The title's own setter, which returns at once when the node already is as asked.
+pub(super) fn set_node_visible(node: usize, visible: bool) {
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    if base == 0 || node < 0x10000 {
+        return;
+    }
+    let set_visible: extern "win64" fn(usize, u8) =
+        unsafe { std::mem::transmute(base + FN_SET_VISIBLE_RVA) };
+    set_visible(node, u8::from(visible));
+}
+
 fn clone_sidebar_item(
     base: usize,
     ui_alloc: usize,
@@ -323,9 +338,7 @@ fn clone_sidebar_item(
         [(a, _)] => (*a, 0),
         _ => (0, 0),
     };
-    let set_visible: extern "win64" fn(usize, u8) =
-        unsafe { std::mem::transmute(base + FN_SET_VISIBLE_RVA) };
-    set_visible(clone, 1);
+    set_node_visible(clone, true);
 
     super::log(&format!(
         "menu: cloned '{label}' node={clone:#x} text={text_node:#x} (of {} fwuiText) icons=({icon_unfoc:#x},{icon_foc:#x}) accept={patched_accept} text gate: {}",
@@ -594,17 +607,12 @@ unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) 
     }
 }
 
-fn push_exit_confirm_modal() {
+/// The title's own alert with `title` and `body` over CONFIRM / CANCEL; 0 when its alert manager is not up yet.
+fn push_confirm_alert(title: u32, body: u32) -> u64 {
     let base = GAME_BASE.load(Ordering::Relaxed);
-    if base == 0 || EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    let mgr = read64(base + GLOBAL_ALERT_MGR_RVA).unwrap_or(0);
+    let mgr = if base == 0 { 0 } else { read64(base + GLOBAL_ALERT_MGR_RVA).unwrap_or(0) };
     if mgr < 0x10000 {
-        super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
-        let _ = super::config::save_if_dirty();
-        pengvin_win32::psm::end_title("Exit Game from Pause menu");
-        return;
+        return 0;
     }
     let buttons = AlertButtons {
         btn0_hash: H_EXIT_CONFIRM,
@@ -619,16 +627,62 @@ fn push_exit_confirm_modal() {
         unsafe { std::mem::transmute(base + FN_ALERT_PUSH_AUTO_RVA) };
     // Verified stock Pause/Settings dark alert backdrop style_hash (`0x9e2894f1` at +0x44cef5c)
     const ALERT_STYLE_DARK: u32 = 0x9e28_94f1;
-    let handle = push_auto(mgr, H_EXIT_TITLE, H_EXIT_BODY, &buttons, ALERT_STYLE_DARK);
+    push_auto(mgr, title, body, &buttons, ALERT_STYLE_DARK)
+}
+
+pub fn resolution_confirm_open() -> bool {
+    RES_ALERT_HANDLE.load(Ordering::Acquire) != 0
+}
+
+/// Back on the PengVIn page with a changed resolution: CONFIRM applies it and leaves, CANCEL stays on the page.
+pub fn push_resolution_confirm_modal() {
+    if resolution_confirm_open() {
+        return;
+    }
+    let body = if super::config::picked_output_changes_live() { H_RES_BODY } else { H_RES_BODY_NEXT_LAUNCH };
+    let handle = push_confirm_alert(H_RES_TITLE, body);
+    if handle == 0 {
+        super::log("menu: resolution confirmation unavailable, keeping the current size");
+        super::config::finish_output(false);
+        pengvin_hle::release_settings_back();
+        return;
+    }
+    RES_ALERT_HANDLE.store(handle, Ordering::Release);
+    super::log(&format!("[PengVIn] Resolution confirmation modal pushed (handle={handle:#x})"));
+}
+
+fn push_exit_confirm_modal() {
+    if EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let handle = push_confirm_alert(H_EXIT_TITLE, H_EXIT_BODY);
+    if handle == 0 {
+        super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
+        let _ = super::config::save_if_dirty();
+        pengvin_win32::psm::end_title("Exit Game from Pause menu");
+        return;
+    }
     EXIT_ALERT_HANDLE.store(handle, Ordering::Release);
-    super::log(&format!(
-        "[PengVIn] Exit Game confirmation modal pushed (mgr={mgr:#x}, handle={handle:#x})"
-    ));
+    super::log(&format!("[PengVIn] Exit Game confirmation modal pushed (handle={handle:#x})"));
 }
 
 unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
     let orig: extern "win64" fn(usize, usize) =
         unsafe { std::mem::transmute(ORIG_ALERT_ON_ACTION.load(Ordering::Acquire)) };
+    let res_expected = RES_ALERT_HANDLE.load(Ordering::Acquire);
+    let mut res_confirmed = false;
+    if res_expected != 0 && event_obj > 0x10000 {
+        let handle = read64(event_obj + 0x08).unwrap_or(0) as u64;
+        let action = read32(event_obj + 0x10).unwrap_or(0);
+        if handle == res_expected {
+            RES_ALERT_HANDLE.store(0, Ordering::Release);
+            res_confirmed = action == ALERT_ACT_PRIMARY;
+            super::log(&format!(
+                "[PengVIn] Resolution modal {}",
+                if res_confirmed { "CONFIRMED -> applying and leaving the page" } else { "CANCELLED -> staying on the page" }
+            ));
+        }
+    }
     let expected = EXIT_ALERT_HANDLE.load(Ordering::Acquire);
     let mut confirmed = false;
     if expected != 0 && event_obj > 0x10000 {
@@ -647,6 +701,10 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         }
     }
     orig(mgr, event_obj);
+    if res_confirmed {
+        super::config::finish_output(true);
+        pengvin_hle::release_settings_back();
+    }
     if confirmed {
         let _ = super::config::save_if_dirty();
         pengvin_win32::psm::end_title("Exit Game confirmed from Pause menu");

@@ -1,6 +1,6 @@
-
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as i32;
 pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// QPC frequency in Hz: 10 MHz (100 ns ticks), matching Windows 10/11 and the
 /// console hardware timer.
@@ -245,10 +246,12 @@ pub unsafe extern "win64" fn NtDelayExecution(
 /// ends it, and whether one ran is the answer.
 fn delay(alertable: bool, until: Option<Deadline>) -> bool {
     match until {
-        None if alertable => crate::apc::deliver_current() || {
+        None if alertable => {
+            crate::apc::deliver_current() || {
             std::thread::yield_now();
             false
-        },
+        }
+        }
         None => {
             std::thread::yield_now();
             false
@@ -615,6 +618,116 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     unsafe { write_utf16_output(&formatted, lpDateStr, cchDate) }
 }
 
+/// 1 when `a` is earlier, 2 when later, 0 when equal, `u32::MAX` on bad input.
+///
+/// # Safety
+/// `a` and `b` are null or readable `FILETIME`s.
+pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> u32 {
+    if a.is_null() || b.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    // SAFETY: FILETIME is two u32s; little-endian layout matches u64 order.
+    let (x, y) = unsafe {
+        (
+            std::ptr::read_unaligned(a.cast::<u64>()),
+            std::ptr::read_unaligned(b.cast::<u64>()),
+        )
+    };
+    match x.cmp(&y) {
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 2,
+    }
+}
+
+/// LCID form of [`GetTimeFormatEx`]; the locale is ignored, as in the Ex form.
+///
+/// # Safety
+/// As [`GetTimeFormatEx`].
+pub unsafe extern "win64" fn GetTimeFormatW(
+    _locale: u32,
+    dwflags: u32,
+    lptime: *const SYSTEMTIME,
+    lpformat: *const u16,
+    lptime_str: *mut u16,
+    cchtime: i32,
+) -> i32 {
+    // SAFETY: forwarded unchanged; the locale argument has no Ex counterpart.
+    unsafe {
+        GetTimeFormatEx(
+            std::ptr::null(),
+            dwflags,
+            lptime,
+            lpformat,
+            lptime_str,
+            cchtime,
+        )
+    }
+}
+
+/// Zeroed zone information (bias 0, no names): `TIME_ZONE_ID_UNKNOWN`.
+///
+/// # Safety
+/// `lptimezone` is null or holds 156 writable bytes.
+pub unsafe extern "win64" fn GetTimeZoneInformation(lptimezone: *mut u8) -> u32 {
+    if lptimezone.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    // SAFETY: the caller guarantees 156 writable bytes (sizeof(TIME_ZONE_INFORMATION)).
+    unsafe { std::ptr::write_bytes(lptimezone, 0, 156) };
+    0
+}
+
+static PROCESS_START: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// # Safety
+/// Output pointers are null or writable `FILETIME`s.
+pub unsafe extern "win64" fn GetProcessTimes(
+    process: *mut c_void,
+    creation: *mut FILETIME,
+    exit: *mut FILETIME,
+    kernel: *mut FILETIME,
+    user: *mut FILETIME,
+) -> BOOL {
+    if process as usize != usize::MAX && process != crate::thread::GetCurrentProcess() {
+        crate::thread::set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    let start = PROCESS_START.get_or_init(std::time::SystemTime::now);
+    let since_epoch = start
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let ticks = (since_epoch.as_secs() + 11_644_473_600) * 10_000_000
+        + (since_epoch.subsec_nanos() / 100) as u64;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let created = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: the caller's contract for each non-null output.
+    unsafe {
+        if !creation.is_null() {
+            *creation = created;
+        }
+        if !exit.is_null() {
+            *exit = zero;
+        }
+        if !kernel.is_null() {
+            *kernel = zero;
+        }
+        if !user.is_null() {
+            *user = zero;
+        }
+    }
+    if creation.is_null() && exit.is_null() && kernel.is_null() && user.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
 /// # Safety
 ///
 /// Non-null input pointers must be readable; `lpTimeStr` must hold `cchTime`
@@ -666,6 +779,10 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "GetSystemTimeAdjustment" => GetSystemTimeAdjustment as *const () as usize,
         "GetDateFormatEx" => GetDateFormatEx as *const () as usize,
         "GetTimeFormatEx" => GetTimeFormatEx as *const () as usize,
+        "GetTimeFormatW" => GetTimeFormatW as *const () as usize,
+        "GetTimeZoneInformation" => GetTimeZoneInformation as *const () as usize,
+        "CompareFileTime" => CompareFileTime as *const () as usize,
+        "GetProcessTimes" => GetProcessTimes as *const () as usize,
         _ => return None,
     };
     Some(addr)

@@ -3283,6 +3283,8 @@ name = "pengvin-gpu"
 version = "0.2.3"
 dependencies = [
  "blake3",
+ "iced-x86",
+ "image",
  "libc",
  "libdeflater",
  "pengvin-core",
@@ -3360,9 +3362,11 @@ dependencies = [
  "anyhow",
  "blake3",
  "libc",
+ "libloading",
  "object",
  "pengvin-core",
  "pengvin-linux",
+ "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-win32",
@@ -3371,8 +3375,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
 ]
+
+[[package]]
+name = "pengvin-mod"
+version = "0.2.3"
 
 [[package]]
 name = "pengvin-nvml"
@@ -3411,6 +3420,8 @@ name = "pengvin-shader"
 version = "0.2.3"
 dependencies = [
  "pengvin-core",
+ "sha2",
+ "smallvec",
  "thiserror 2.0.21",
  "zlib-rs",
 ]
@@ -3419,6 +3430,8 @@ dependencies = [
 name = "pengvin-win32"
 version = "0.2.3"
 dependencies = [
+ "ab_glyph",
+ "image",
  "libc",
  "pengvin-core",
  "pengvin-linux",

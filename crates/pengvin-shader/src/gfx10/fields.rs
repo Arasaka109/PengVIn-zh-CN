@@ -173,6 +173,22 @@ pub enum Dpp {
 }
 
 impl Instruction {
+    pub fn may_write_scalar(&self) -> bool {
+        let name = self.name().unwrap_or("");
+        match self.encoding {
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopk | Encoding::Smem | Encoding::Vopc => {
+                true
+            }
+            Encoding::Vop1 | Encoding::Vop3 | Encoding::Vop3p => {
+                matches!(valu_dst(name, 0, 1), Operand::Scalar { .. })
+                    || self.encoding == Encoding::Vop3
+                        && (self.opcode < 0x100 || VOP3B.contains(&name))
+            }
+            Encoding::Vop2 => name.ends_with("_co_ci_u32"),
+            _ => false,
+        }
+    }
+
     pub fn fields(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);

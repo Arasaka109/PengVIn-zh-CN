@@ -115,7 +115,9 @@ pub unsafe extern "win64" fn CoCreateInstance(
         return CLASS_E_NOAGGREGATION;
     }
     // SAFETY: all three checked non-null; the caller vouches for them.
-    unsafe { create_registered_instance(rclsid, riid, ppv) }.unwrap_or(REGDB_E_CLASSNOTREG)
+    unsafe { create_registered_instance(rclsid, riid, ppv) }
+        .or_else(|| unsafe { crate::wic::try_create_factory_instance(rclsid, riid, ppv) })
+        .unwrap_or(REGDB_E_CLASSNOTREG)
 }
 
 /// # Safety

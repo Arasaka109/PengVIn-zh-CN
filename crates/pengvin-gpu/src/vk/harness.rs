@@ -7,7 +7,7 @@ use super::image::{NativeImage, NativeImageDesc};
 use super::ffi::*;
 use super::VkError;
 
-fn compute_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
+pub(crate) fn compute_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
     let read = VkMemoryBarrier2 {
         sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         pNext: std::ptr::null(),
@@ -215,18 +215,20 @@ impl Runner {
     }
 
     pub fn dispatch_native(&self, native: &Native, seen: &[Seen], groups: [u32; 3]) -> Result<(), VkError> {
+        self.ctx.submit_one_shot(self.ctx.compute_queue(), |cmd| self.record_native(cmd, native, seen, groups))
+    }
+
+    pub(crate) fn record_native(&self, cmd: VkCommandBuffer, native: &Native, seen: &[Seen], groups: [u32; 3]) -> Result<(), VkError> {
         let ctx = self.ctx;
         let push = ctx.dev.cmd_push_descriptor_set_khr.ok_or_else(|| VkError::Unsupported("push descriptors".into()))?;
         let held = described(seen);
         let writes = written(seen, &held);
-        ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-            unsafe {
-                (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.pipeline);
-                push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.layout, 0, writes.len() as u32, writes.as_ptr());
-                (ctx.dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-            }
-            Ok(())
-        })
+        unsafe {
+            (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.pipeline);
+            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, native.layout, 0, writes.len() as u32, writes.as_ptr());
+            (ctx.dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+        }
+        Ok(())
     }
 
     pub fn time_title(
@@ -758,9 +760,11 @@ fn written(seen: &[Seen], held: &Described) -> Vec<VkWriteDescriptorSet> {
 }
 
 pub struct Drawn {
-    pipeline: VkPipeline,
-    layout: VkPipelineLayout,
+    pub(crate) pipeline: VkPipeline,
+    pub(crate) layout: VkPipelineLayout,
     sets: VkDescriptorSetLayout,
+    /// A set the caller owns, bound at set 0 before each draw: the rebased title's globals.
+    bound: VkDescriptorSet,
 }
 
 type DrawMeshTasks = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
@@ -1049,17 +1053,37 @@ impl Runner {
 
     pub fn drawn_title(&self, stages: &[Shader], canvas: &Canvas) -> Result<Drawn, VkError> {
         let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_ALL, offset: 0, size: 256 };
-        self.drawn(stages, canvas, &[], Some(range))
+        self.drawn(stages, canvas, &[], Some(range), None)
+    }
+
+    /// A title draw whose shaders read set 0, such as the globals of a rebased title: `layout` and `set` stay the
+    /// caller's, and every draw binds `set`.
+    pub fn drawn_title_bound(
+        &self,
+        stages: &[Shader],
+        canvas: &Canvas,
+        layout: VkDescriptorSetLayout,
+        set: VkDescriptorSet,
+    ) -> Result<Drawn, VkError> {
+        let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_ALL, offset: 0, size: 256 };
+        self.drawn(stages, canvas, &[], Some(range), Some((layout, set)))
     }
 
     pub fn drawn_native(&self, stages: &[Shader], canvas: &Canvas, seen: &[Seen]) -> Result<Drawn, VkError> {
         if self.ctx.dev.cmd_push_descriptor_set_khr.is_none() {
             return Err(VkError::Unsupported("push descriptors".into()));
         }
-        self.drawn(stages, canvas, seen, None)
+        self.drawn(stages, canvas, seen, None, None)
     }
 
-    fn drawn(&self, stages: &[Shader], canvas: &Canvas, seen: &[Seen], push: Option<VkPushConstantRange>) -> Result<Drawn, VkError> {
+    fn drawn(
+        &self,
+        stages: &[Shader],
+        canvas: &Canvas,
+        seen: &[Seen],
+        push: Option<VkPushConstantRange>,
+        bound: Option<(VkDescriptorSetLayout, VkDescriptorSet)>,
+    ) -> Result<Drawn, VkError> {
         let ctx = self.ctx;
         let mut sets = VK_NULL_HANDLE;
         if push.is_none() {
@@ -1084,12 +1108,13 @@ impl Runner {
                 (ctx.dev.create_descriptor_set_layout)(ctx.device, &info, std::ptr::null(), &mut sets)
             })?;
         }
+        let set_layout = bound.map_or(sets, |(layout, _)| layout);
         let info = VkPipelineLayoutCreateInfo {
             sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
-            setLayoutCount: u32::from(push.is_none()),
-            pSetLayouts: &sets,
+            setLayoutCount: u32::from(push.is_none() || bound.is_some()),
+            pSetLayouts: &set_layout,
             pushConstantRangeCount: u32::from(push.is_some()),
             pPushConstantRanges: push.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         };
@@ -1097,7 +1122,7 @@ impl Runner {
         VkError::check("vkCreatePipelineLayout(drawn)", unsafe {
             (ctx.dev.create_pipeline_layout)(ctx.device, &info, std::ptr::null(), &mut layout)
         })?;
-        let mut drawn = Drawn { pipeline: VK_NULL_HANDLE, layout, sets };
+        let mut drawn = Drawn { pipeline: VK_NULL_HANDLE, layout, sets, bound: bound.map_or(VK_NULL_HANDLE, |(_, set)| set) };
         match self.graphics(stages, canvas, layout) {
             Ok(pipeline) => {
                 drawn.pipeline = pipeline;
@@ -1310,6 +1335,145 @@ impl Runner {
         }
     }
 
+    /// GPU time of `draws`, a list of title mesh draws, in ns: each of `iters` passes clears the depth canvas and
+    /// records every draw in one render pass between two timestamps, after `warmup` untimed passes.
+    pub fn time_title_draws(
+        &self,
+        drawn: &Drawn,
+        canvas: &Canvas,
+        draws: &[([u32; 64], [u32; 3])],
+        warmup: u32,
+        iters: u32,
+    ) -> Result<Vec<f64>, VkError> {
+        let ctx = self.ctx;
+        let mesh_tasks: DrawMeshTasks = unsafe { load_device_fn(ctx.inst.get_device_proc_addr, ctx.device, c"vkCmdDrawMeshTasksEXT") }
+            .ok_or_else(|| VkError::Unsupported("mesh shaders".into()))?;
+        if ctx.graphics_timestamp_valid_bits == 0 || ctx.timestamp_period_ns <= 0.0 {
+            return Err(VkError::Unsupported("graphics queue does not support timestamps".into()));
+        }
+        if iters == 0 || !canvas.colours.is_empty() || canvas.depth.is_none() || canvas.samples > 1 {
+            return Err(VkError::InvalidArgument("timing needs iterations and a single-sample depth-only canvas".into()));
+        }
+        let count = iters.checked_mul(2).ok_or_else(|| VkError::InvalidArgument("too many timing iterations".into()))?;
+        let pool_info = VkQueryPoolCreateInfo {
+            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            queryType: VK_QUERY_TYPE_TIMESTAMP,
+            queryCount: count,
+            pipelineStatistics: 0,
+        };
+        let mut pool = VK_NULL_HANDLE;
+        VkError::check("vkCreateQueryPool(timestamp)", unsafe {
+            (ctx.dev.create_query_pool)(ctx.device, &pool_info, std::ptr::null(), &mut pool)
+        })?;
+        let depth = canvas.depth.as_ref().unwrap();
+        let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: canvas.width, height: canvas.height } };
+        let turned = VkViewport { x: 0.0, y: canvas.height as f32, width: canvas.width as f32, height: -(canvas.height as f32), minDepth: 0.0, maxDepth: 1.0 };
+        let attachment = VkRenderingAttachmentInfo {
+            sType: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            pNext: std::ptr::null(),
+            imageView: canvas.views[0],
+            imageLayout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            resolveMode: VK_RESOLVE_MODE_NONE,
+            resolveImageView: VK_NULL_HANDLE,
+            resolveImageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+            loadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            storeOp: VK_ATTACHMENT_STORE_OP_STORE,
+            clearValue: VkClearValue { color: [1.0, 0.0, 0.0, 0.0] },
+        };
+        let rendering = VkRenderingInfo {
+            sType: VK_STRUCTURE_TYPE_RENDERING_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            renderArea: area,
+            layerCount: 1,
+            viewMask: 0,
+            colorAttachmentCount: 0,
+            pColorAttachments: std::ptr::null(),
+            pDepthAttachment: &attachment,
+            pStencilAttachment: std::ptr::null(),
+        };
+        let barrier = VkMemoryBarrier2 {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            pNext: std::ptr::null(),
+            srcStageMask: VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
+            dstStageMask: VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            dstAccessMask: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        };
+        let dep = VkDependencyInfo {
+            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            pNext: std::ptr::null(),
+            dependencyFlags: 0,
+            memoryBarrierCount: 1,
+            pMemoryBarriers: &barrier,
+            bufferMemoryBarrierCount: 0,
+            pBufferMemoryBarriers: std::ptr::null(),
+            imageMemoryBarrierCount: 0,
+            pImageMemoryBarriers: std::ptr::null(),
+        };
+        let pass = |cmd: VkCommandBuffer| unsafe {
+            (ctx.dev.cmd_begin_rendering)(cmd, &rendering);
+            (ctx.dev.cmd_set_viewport)(cmd, 0, 1, &turned);
+            (ctx.dev.cmd_set_scissor)(cmd, 0, 1, &area);
+            (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.pipeline);
+            if drawn.bound != VK_NULL_HANDLE {
+                (ctx.dev.cmd_bind_descriptor_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.layout, 0, 1, &drawn.bound, 0, std::ptr::null());
+            }
+            for (push, [x, y, z]) in draws {
+                (ctx.dev.cmd_push_constants)(cmd, drawn.layout, VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
+                mesh_tasks(cmd, *x, *y, *z);
+            }
+            (ctx.dev.cmd_end_rendering)(cmd);
+            (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep);
+        };
+        let run = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            super::cmd_transition_image(
+                ctx,
+                cmd,
+                depth.image,
+                depth.format_info.aspect_mask(),
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_NONE,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            );
+            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, 0, count) };
+            for _ in 0..warmup {
+                pass(cmd);
+            }
+            for i in 0..iters {
+                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 2 * i) };
+                pass(cmd);
+                unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 2 * i + 1) };
+            }
+            Ok(())
+        });
+        let mut stamps = vec![0u64; count as usize];
+        let read = run.and_then(|()| {
+            VkError::check("vkGetQueryPoolResults(timestamp)", unsafe {
+                (ctx.dev.get_query_pool_results)(
+                    ctx.device,
+                    pool,
+                    0,
+                    count,
+                    stamps.len() * size_of::<u64>(),
+                    stamps.as_mut_ptr().cast(),
+                    size_of::<u64>() as u64,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                )
+            })
+        });
+        unsafe { (ctx.dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
+        read?;
+        let period = f64::from(ctx.timestamp_period_ns);
+        let mask = if ctx.graphics_timestamp_valid_bits >= 64 { u64::MAX } else { (1u64 << ctx.graphics_timestamp_valid_bits) - 1 };
+        Ok(stamps.as_chunks::<2>().0.iter().map(|pair| (pair[1].wrapping_sub(pair[0]) & mask) as f64 * period).collect())
+    }
+
     pub fn draw(&self, drawn: &Drawn, canvas: &Canvas, push: Option<&[u32; 64]>, seen: &[Seen], call: &Call) -> Result<Vec<Vec<u8>>, VkError> {
         let ctx = self.ctx;
         let mesh_tasks: Option<DrawMeshTasks> = unsafe { load_device_fn(ctx.inst.get_device_proc_addr, ctx.device, c"vkCmdDrawMeshTasksEXT") };
@@ -1391,6 +1555,18 @@ impl Runner {
                 (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.pipeline);
                 if let Some(push) = push {
                     (ctx.dev.cmd_push_constants)(cmd, drawn.layout, VK_SHADER_STAGE_ALL, 0, 256, push.as_ptr().cast());
+                }
+                if drawn.bound != VK_NULL_HANDLE {
+                    (ctx.dev.cmd_bind_descriptor_sets)(
+                        cmd,
+                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        drawn.layout,
+                        0,
+                        1,
+                        &drawn.bound,
+                        0,
+                        std::ptr::null(),
+                    );
                 }
                 if let (false, Some(f)) = (writes.is_empty(), ctx.dev.cmd_push_descriptor_set_khr) {
                     f(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawn.layout, 0, writes.len() as u32, writes.as_ptr());

@@ -514,7 +514,13 @@ fn place(n: &Natives<'_>, camera: i32, p: &Pose) {
 const ARRIVE_M: f32 = 5.0;
 const TELEPORT_RETRY_TICKS: u32 = 60;
 const TELEPORT_MAX_TICKS: u32 = 900;
+// A faster load spends the tick cap sooner than the title takes to end the teleport, so the cap also waits this long.
+const TELEPORT_MAX_WAIT: Duration = Duration::from_secs(60);
 const BENCHMARK_BOOT_LIMIT: Duration = Duration::from_secs(120);
+/// The title's intro can start after gameplay is first reported, and its
+/// camera then takes the benchmark flight over. Wait for the loading screen to
+/// clear and the screen to fade in, steadily, for this long before starting.
+const INTRO_SETTLE: Duration = Duration::from_secs(3);
 const CAMERA_EXCHANGE_LIMIT: Duration = Duration::from_secs(2);
 const ACCEPT_PULSE: Duration = Duration::from_millis(200);
 static BENCHMARK_FRONTEND: OnceLock<Mutex<Option<BenchmarkFrontend>>> = OnceLock::new();
@@ -587,6 +593,7 @@ struct Teleport {
     radians: f32,
     waited: u32,
     asked: u32,
+    since: Instant,
 }
 
 enum Arrival {
@@ -611,7 +618,12 @@ impl Teleport {
             radians,
             waited: 0,
             asked: 0,
+            since: Instant::now(),
         }
+    }
+
+    fn capped(&self) -> bool {
+        self.waited >= TELEPORT_MAX_TICKS && self.since.elapsed() >= TELEPORT_MAX_WAIT
     }
 
     fn step(&mut self, w: &impl World, require_ended: bool) -> Arrival {
@@ -623,11 +635,11 @@ impl Teleport {
         let p = w.coords(w.player());
         let there = at_destination(p, self.to);
         // Under way, the player is at the place for a few ticks and then put back: only an ended teleport, or one at the cap, arrives.
-        if active && self.waited < TELEPORT_MAX_TICKS {
+        if active && !self.capped() {
             return Arrival::Under;
         }
         if !there || (active && require_ended) {
-            if self.waited >= TELEPORT_MAX_TICKS {
+            if self.capped() {
                 if active {
                     w.stop_teleport();
                 }
@@ -656,7 +668,11 @@ enum Phase {
     BenchmarkStart { since: Instant },
     CaptureLook { since: Instant },
     Teleport { trip: Teleport, loading_since: Option<Instant> },
-    Load { since: Instant },
+    Load {
+        since: Instant,
+        intro_since: Option<Instant>,
+        ready_at: Option<Instant>,
+    },
     Fly(Flying),
     Results,
     ExitRequested,
@@ -1541,6 +1557,38 @@ fn collision_loaded(n: &Natives<'_>, ped: crate::route::tour::Ped) -> bool {
         != 0
 }
 
+fn native_flag(n: &Natives<'_>, native: Native) -> bool {
+    n.call(native, &mut cells(&[]), 0, 1).0[0] & 0xff != 0
+}
+
+fn screen_faded_in(n: &Natives<'_>) -> bool {
+    native_flag(n, Native::IsScreenFadedIn)
+}
+
+fn loading_screen(n: &Natives<'_>) -> bool {
+    native_flag(n, Native::GetIsLoadingScreenActive)
+}
+
+fn load_scene_active(n: &Natives<'_>) -> bool {
+    native_flag(n, Native::IsLoadSceneActive)
+}
+
+/// The intro settle timer: reset whenever any of the title's intro conditions
+/// is false, otherwise report whether they have held for `INTRO_SETTLE`.
+fn intro_settle(
+    since: Option<Instant>,
+    loading: bool,
+    faded_in: bool,
+    load_scene: bool,
+    now: Instant,
+) -> (Option<Instant>, bool) {
+    if loading || !faded_in || load_scene {
+        return (None, false);
+    }
+    let since = since.unwrap_or(now);
+    (Some(since), now.duration_since(since) >= INTRO_SETTLE)
+}
+
 fn label(areas: &[Area], k: usize) -> String {
     format!(
         "area {}/{} {}",
@@ -2105,6 +2153,8 @@ impl Flight {
                             n.request_collision(tp.to);
                             self.phase = Phase::Load {
                                 since: loading_since.unwrap_or_else(Instant::now),
+                                intro_since: None,
+                                ready_at: None,
                             };
                         } else {
                             return self.begin_flight(frame, n, &title);
@@ -2112,19 +2162,64 @@ impl Flight {
                     }
                 }
             }
-            Phase::Load { since } => {
+            Phase::Load {
+                since,
+                intro_since,
+                ready_at,
+            } => {
                 let to = self.areas[0].player.expect("a certified warmup start");
-                match warmup_streaming(ped_exists, in_menu, since.elapsed(), to, || {
+                // Once collision is ready, the intro has its own budget:
+                // passing zero keeps the collision timeout out of the wait.
+                let elapsed = if ready_at.is_some() {
+                    Duration::ZERO
+                } else {
+                    since.elapsed()
+                };
+                match warmup_streaming(ped_exists, in_menu, elapsed, to, || {
                     let ped = n.player();
                     collision_loaded(n, ped).then(|| n.coords(ped))
                 }) {
-                    Ok(Warmup::Loading) => {}
+                    Ok(Warmup::Loading) => {
+                        *intro_since = None;
+                    }
                     Ok(Warmup::Displaced) => {
+                        *intro_since = None;
                         let started = *since;
                         tracing::warn!("benchmark player moved during streaming, retrying the warmup teleport");
                         self.teleport_to_start(frame, n, Some(started));
                     }
                     Ok(Warmup::Ready(position)) => {
+                        let now = Instant::now();
+                        // The intro budget starts when collision first reports
+                        // ready: slow streaming must not eat into it.
+                        let intro_at = *ready_at.get_or_insert(now);
+                        // The title's intro can begin after gameplay is first
+                        // reported; its camera then takes the flight over.
+                        // Wait for the loading screen to clear and the screen
+                        // to fade in, steadily, before starting.
+                        let loading = loading_screen(n);
+                        let faded_in = screen_faded_in(n);
+                        let load_scene = load_scene_active(n);
+                        let (intro_from, settled) = intro_settle(
+                            *intro_since,
+                            loading,
+                            faded_in,
+                            load_scene,
+                            now,
+                        );
+                        *intro_since = intro_from;
+                        if !settled {
+                            if intro_at.elapsed() >= BENCHMARK_BOOT_LIMIT {
+                                tracing::error!(
+                                    "benchmark startup: the title's intro did not settle"
+                                );
+                                if let Some(b) = &self.benchmark {
+                                    b.record(b.hooks.now(), BenchmarkSessionEvent::StartupTimedOut);
+                                }
+                                return self.abort();
+                            }
+                            return None;
+                        }
                         let benchmark = self.benchmark.as_ref().expect("benchmark streaming phase");
                         tracing::info!(
                             event = "benchmark_streaming_ready",
@@ -2134,6 +2229,10 @@ impl Flight {
                             player_xyz = ?position,
                             readiness_signal = "HAS_COLLISION_LOADED_AROUND_ENTITY",
                             collision_loaded = true,
+                            loading_screen = loading,
+                            screen_faded_in = faded_in,
+                            load_scene_active = load_scene,
+                            intro_settled = settled,
                             "benchmark warmup collision is ready"
                         );
                         return self.begin_flight(frame, n, &title);
@@ -2724,6 +2823,43 @@ mod tests {
     }
 
     #[test]
+    fn the_intro_settle_restarts_when_any_condition_drops() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // (timer, loading, faded_in, load_scene, now, expected timer, settled)
+        let cases = [
+            (None, false, true, false, 0, Some(0), false),
+            (Some(0), false, true, false, 2_999, Some(0), false),
+            (Some(0), false, true, false, 3_000, Some(0), true),
+            (Some(0), true, true, false, 2_000, None, false),
+            (Some(0), false, false, false, 2_000, None, false),
+            (Some(0), false, true, true, 2_000, None, false),
+            // A condition clearing after the window still restarts it.
+            (Some(0), true, true, false, 5_000, None, false),
+            // Ready -> not ready -> ready restarts the window.
+            (None, false, true, false, 1_000, Some(1_000), false),
+            (Some(1_000), false, true, false, 3_999, Some(1_000), false),
+            (Some(1_000), false, true, false, 4_000, Some(1_000), true),
+        ];
+        for (i, (timer, loading, faded_in, load_scene, now, want_timer, want_settled)) in
+            cases.into_iter().enumerate()
+        {
+            let got = intro_settle(
+                timer.map(at),
+                loading,
+                faded_in,
+                load_scene,
+                at(now),
+            );
+            assert_eq!(
+                got,
+                (want_timer.map(at), want_settled),
+                "case {i}: timer {timer:?}, loading {loading}, faded_in {faded_in}, load_scene {load_scene} at {now} ms"
+            );
+        }
+    }
+
+    #[test]
     fn restore_waits_for_gameplay_and_reports_a_missing_player() {
         use RestoreGate::{PlayerGone, Start, WaitForGameplay};
         assert_eq!(
@@ -2793,6 +2929,8 @@ mod tests {
         ));
         world.active.set(true);
         teleport.waited = TELEPORT_MAX_TICKS - 1;
+        assert!(matches!(teleport.step(&world, true), Arrival::Under));
+        teleport.since = Instant::now().checked_sub(TELEPORT_MAX_WAIT).unwrap();
         assert!(matches!(teleport.step(&world, true), Arrival::Not(_)));
         assert_eq!(world.done.get(), 1);
     }

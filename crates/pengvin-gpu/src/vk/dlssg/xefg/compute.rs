@@ -178,6 +178,7 @@ pub(super) struct Compute {
     arrays: BTreeMap<usize, VkImageView>,
     buffers: BTreeMap<usize, VkBufferAlloc>,
     upload: Option<VkBufferAlloc>,
+    retime: Option<Op>,
 }
 impl Drop for Compute {
     fn drop(&mut self) {
@@ -203,6 +204,7 @@ impl Compute {
             arrays: BTreeMap::new(),
             buffers: BTreeMap::new(),
             upload: None,
+            retime: None,
         }
     }
     fn buffer(&self, n: u64, usage: u32, source: &[u8]) -> Result<VkBufferAlloc, VkError> {
@@ -421,8 +423,10 @@ impl Compute {
         &mut self,
         cmd: VkCommandBuffer,
         external: [VkImageView; 8],
-        ops: &[Op],
+        ops: &mut [Op],
         tensors: Vec<Tensor>,
+        count: usize,
+        mut emit: impl FnMut(),
     ) -> Result<(), String> {
         if !tensors.is_empty() {
             if !self.pipelines.is_empty() {
@@ -430,6 +434,58 @@ impl Compute {
             }
             self.init(cmd, tensors, ops)?;
         }
+        if count == 1 {
+            self.encode(cmd, external, ops)?;
+            emit();
+            return Ok(());
+        }
+        let (shared, frames, motion) = flow::Motion::split(ops)?;
+        let size = self
+            .buffers
+            .get(&motion.input)
+            .ok_or("XeFG: missing optical flow")?
+            .size;
+        if size < motion.bytes() {
+            return Err("XeFG: truncated optical flow".into());
+        }
+        if let Some(Op::Run(d)) = &self.retime {
+            if d.push[..3] != motion.grid || d.views[0].index != motion.input {
+                return Err("XeFG: optical flow changed within a batch".into());
+            }
+        } else {
+            let pass = motion.pass();
+            let Op::Run(d) = &pass else { unreachable!() };
+            let pipeline =
+                Pipeline::new(self.ctx, &d.kernel, self.hdr).map_err(|e| e.to_string())?;
+            let buffer = self
+                .buffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &[])
+                .map_err(|e| e.to_string())?;
+            self.pipelines.insert(d.kernel.program.id, pipeline);
+            self.buffers.insert(flow::OUTPUT, buffer);
+            self.retime = Some(pass);
+        }
+        self.encode(cmd, external, shared)?;
+        for k in 1..=count {
+            if k > 1 {
+                self.encode(cmd, external, &[Op::Clear(motion.depth)])?;
+            }
+            let t = k as f32 / (count + 1) as f32;
+            let pass = self.retime.as_mut().unwrap();
+            motion.position(frames, pass, t);
+            if t != 0.5 {
+                self.encode(cmd, external, self.retime.as_slice())?;
+            }
+            self.encode(cmd, external, frames)?;
+            emit();
+        }
+        Ok(())
+    }
+    fn encode(
+        &self,
+        cmd: VkCommandBuffer,
+        external: [VkImageView; 8],
+        ops: &[Op],
+    ) -> Result<(), String> {
         let vk = &self.ctx.dev;
         let bind = vk
             .cmd_push_descriptor_set_khr

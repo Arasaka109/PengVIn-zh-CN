@@ -1,6 +1,7 @@
 use super::*;
 mod bridge;
 mod compute;
+mod flow;
 mod programs;
 pub use bridge::factory_address;
 pub use programs::{ARCHIVE, ARCHIVE_SHA, DLL, DLL_SHA, extract, install, verify_dll};
@@ -9,6 +10,7 @@ pub use programs::{ARCHIVE, ARCHIVE_SHA, DLL, DLL_SHA, extract, install, verify_
 pub struct Asked {
     pub folder: PathBuf,
     pub enabled: bool,
+    pub shown: Shown,
 }
 
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -82,9 +84,11 @@ impl Engine {
         g: &Generation,
         back: &OwnImage,
         out: &OwnImage,
+        count: usize,
+        emit: impl FnMut(),
     ) -> Result<(), String> {
         let (prev, v) = self.previous.as_ref().ok_or("XeFG has no previous frame")?;
-        let (ops, tensors) = self.model.run(v, &g.values)?;
+        let (mut ops, tensors) = self.model.run(v, &g.values)?;
         self.compute.record(
             cmd,
             [
@@ -97,8 +101,10 @@ impl Engine {
                 g.inputs.motion.view,
                 out.view,
             ],
-            &ops,
+            &mut ops,
             tensors,
+            count,
+            emit,
         )?;
         self.model.recycle(ops);
         Ok(())

@@ -1,7 +1,7 @@
-
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![allow(clippy::too_many_arguments)]
 
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
 use std::fs::{File, Metadata, OpenOptions};
@@ -10,9 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 
@@ -586,7 +585,7 @@ pub fn redirect(from: &Path, to: &Path) -> io::Result<()> {
     if shadow.original == shadow.copy {
         return Err(io::Error::other("the shadow names the original file"));
     }
-    SHADOW.set(shadow).map_err(|_| io::Error::other("a settings shadow is already installed"))
+    SHADOW.set(shadow).map_err(|_shadow| io::Error::other("a settings shadow is already installed"))
 }
 
 pub fn resolve_path(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
@@ -878,6 +877,11 @@ pub fn is_fs_handle(handle: HANDLE) -> bool {
 
 fn get_file(handle: HANDLE) -> Option<Arc<OpenFile>> {
     crate::sync::lookup_external_handle::<OpenFile>(handle)
+}
+
+/// Host path behind a file handle, for the winmem file-mapping slice.
+pub(crate) fn handle_path(handle: HANDLE) -> Option<PathBuf> {
+    get_file(handle).map(|file| file.path.clone())
 }
 
 fn get_iocp(handle: HANDLE) -> Option<Arc<Iocp>> {
@@ -2129,7 +2133,8 @@ fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Re
         Err(e) if e.raw_os_error() == Some(libc::EXDEV)
             && shadow.is_some_and(|s| src == s.copy || dst == s.copy)
             && src.is_file() => {
-            let Some(dir) = dst.parent() else { return Err(e) };
+            let Some(dir) = dst.parent() else { return Err(e);
+            };
             let mut staged = tempfile::NamedTempFile::new_in(dir)?;
             io::copy(&mut File::open(src)?, staged.as_file_mut())?;
             staged.persist(dst).map_err(|err| err.error)?;
@@ -3471,16 +3476,163 @@ pub unsafe extern "win64" fn CancelIoEx(hFile: HANDLE, _lpOverlapped: *const OVE
     0
 }
 
+static STD_IN_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static STD_OUT_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static STD_ERR_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn GetStdHandle(nStdHandle: u32) -> HANDLE {
     match nStdHandle {
-        STD_INPUT_HANDLE => (*STD_IN_HANDLE) as HANDLE,
-        STD_OUTPUT_HANDLE => (*STD_OUT_HANDLE) as HANDLE,
-        STD_ERROR_HANDLE => (*STD_ERR_HANDLE) as HANDLE,
+        STD_INPUT_HANDLE => {
+            let overridden = STD_IN_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_IN_HANDLE
+            }) as HANDLE
+        }
+        STD_OUTPUT_HANDLE => {
+            let overridden = STD_OUT_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_OUT_HANDLE
+            }) as HANDLE
+        }
+        STD_ERROR_HANDLE => {
+            let overridden = STD_ERR_OVERRIDE.load(Ordering::Relaxed);
+            (if overridden != 0 {
+                overridden
+            } else {
+                *STD_ERR_HANDLE
+            }) as HANDLE
+        }
         _ => {
             set_last_error(ERROR_INVALID_PARAMETER);
             INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn SetStdHandle(nStdHandle: u32, handle: HANDLE) -> BOOL {
+    match nStdHandle {
+        STD_INPUT_HANDLE => STD_IN_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        STD_OUTPUT_HANDLE => STD_OUT_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        STD_ERROR_HANDLE => STD_ERR_OVERRIDE.store(handle as usize, Ordering::Relaxed),
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn AreFileApisANSI() -> BOOL {
+    0
+}
+
+/// The host's standard streams are pipes/files, never a console: failing
+/// `GetConsoleMode` is what steers CRTs to the file APIs.
+///
+/// # Safety
+/// `mode` is null or writable.
+pub unsafe extern "win64" fn GetConsoleMode(_handle: HANDLE, mode: *mut u32) -> BOOL {
+    if mode.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetConsoleOutputCP() -> u32 {
+    65001
+}
+
+/// # Safety
+/// `buffer` holds `chars_to_write` UTF-16 units when non-null.
+pub unsafe extern "win64" fn WriteConsoleW(
+    handle: HANDLE,
+    buffer: *const u16,
+    chars_to_write: u32,
+    chars_written: *mut u32,
+    reserved: *mut c_void,
+) -> BOOL {
+    if !reserved.is_null() || (buffer.is_null() && chars_to_write > 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    let units = if chars_to_write == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer, chars_to_write as usize) }
+    };
+    let text = String::from_utf16_lossy(units);
+    let to_error = handle == unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let written = if to_error {
+        io::stderr().lock().write_all(text.as_bytes())
+    } else {
+        io::stdout().lock().write_all(text.as_bytes())
+    };
+    match written {
+        Ok(()) => {
+            if !chars_written.is_null() {
+                // SAFETY: the caller's promise.
+                unsafe { *chars_written = chars_to_write };
+            }
+            1
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+/// # Safety
+/// `buffer` holds `number_of_chars_to_read` UTF-16 units when non-null.
+pub unsafe extern "win64" fn ReadConsoleW(
+    _handle: HANDLE,
+    buffer: *mut u16,
+    number_of_chars_to_read: u32,
+    number_of_chars_read: *mut u32,
+    reserved: *mut c_void,
+) -> BOOL {
+    if !reserved.is_null() || buffer.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            if !number_of_chars_read.is_null() {
+                // SAFETY: the caller's promise.
+                unsafe { *number_of_chars_read = 0 };
+            }
+            0
+        }
+        Ok(_) => {
+            if line.ends_with('\n') && !line.ends_with("\r\n") {
+                line.insert(line.len() - 1, '\r');
+            }
+            let wide: Vec<u16> = line.encode_utf16().collect();
+            let count = (number_of_chars_to_read as usize).min(wide.len());
+            // SAFETY: the caller's promise.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, count);
+                if !number_of_chars_read.is_null() {
+                    *number_of_chars_read = count as u32;
+                }
+            }
+            1
         }
     }
 }
@@ -3501,6 +3653,214 @@ pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
 
 /// `CloseHandle` lives in [`crate::sync::resolve`] (N04) and closes all handles
 /// registered here through N04's unified handle table.
+/// A stable non-null token; the loader's search path is fixed (title dir,
+/// then the ASI shadow folder), so directory additions change nothing.
+///
+/// # Safety
+/// `dir` is null or a valid wide string; it is never read.
+pub unsafe extern "win64" fn AddDllDirectory(_dir: *const u16) -> *mut c_void {
+    std::ptr::NonNull::dangling().as_ptr()
+}
+
+unsafe fn wide_text(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller passes a NUL-terminated UTF-16 string.
+    let len = unsafe { crate::crt::wcslen(ptr) };
+    // SAFETY: as above.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn ini_section_of(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(|name| name.trim().to_string())
+}
+
+fn ini_key_of(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let sep = trimmed.find(['=', ':'])?;
+    Some((trimmed[..sep].trim(), trimmed[sep + 1..].trim()))
+}
+
+/// # Safety
+/// Wide pointers follow the `GetPrivateProfileStringW` contract.
+pub unsafe extern "win64" fn GetPrivateProfileStringW(
+    section: *const u16,
+    key: *const u16,
+    default: *const u16,
+    out: *mut u16,
+    out_len: u32,
+    file: *const u16,
+) -> u32 {
+    // SAFETY: the caller's contract for every wide pointer.
+    let (section, key, fallback, path) = unsafe {
+        (
+            wide_text(section),
+            wide_text(key),
+            wide_text(default).unwrap_or_default(),
+            wide_text(file),
+        )
+    };
+    let text = path
+        .and_then(|path| resolve_path(&path, ResolveMode::Existing).ok())
+        .and_then(|resolved| std::fs::read_to_string(resolved).ok())
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut units: Vec<u16> = Vec::new();
+    let push_wide = |value: &str, units: &mut Vec<u16>| {
+        units.extend(value.encode_utf16());
+        units.push(0);
+    };
+    match (&section, &key) {
+        (None, _) => {
+            for line in &lines {
+                if let Some(name) = ini_section_of(line) {
+                    push_wide(&name, &mut units);
+                }
+            }
+            units.push(0);
+        }
+        (Some(section), None) => {
+            let mut in_section = false;
+            for line in &lines {
+                if let Some(name) = ini_section_of(line) {
+                    in_section = name.eq_ignore_ascii_case(section);
+                } else if in_section && let Some((name, _)) = ini_key_of(line) {
+                    push_wide(name, &mut units);
+                }
+            }
+            units.push(0);
+        }
+        (Some(section), Some(key)) => {
+            let mut value: Option<String> = None;
+            let mut in_section = false;
+            for line in &lines {
+                if let Some(name) = ini_section_of(line) {
+                    in_section = name.eq_ignore_ascii_case(section);
+                } else if in_section
+                    && let Some((name, found)) = ini_key_of(line)
+                    && name.eq_ignore_ascii_case(key)
+                {
+                    value = Some(found.trim_matches('"').to_string());
+                    break;
+                }
+            }
+            units.extend(value.unwrap_or(fallback).encode_utf16());
+            units.push(0);
+        }
+    }
+    if out_len == 0 || out.is_null() {
+        return 0;
+    }
+    let count = (out_len as usize)
+        .saturating_sub(1)
+        .min(units.len().saturating_sub(1));
+    // SAFETY: the caller guarantees `out_len` writable units at `out`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), out, count);
+        if (count as u32) < out_len {
+            *out.add(count) = 0;
+        }
+    }
+    count as u32
+}
+
+/// # Safety
+/// Wide pointers follow the `WritePrivateProfileStringW` contract.
+pub unsafe extern "win64" fn WritePrivateProfileStringW(
+    section: *const u16,
+    key: *const u16,
+    value: *const u16,
+    file: *const u16,
+) -> BOOL {
+    // SAFETY: the caller's contract for every wide pointer.
+    let (section, key, value, path) = unsafe {
+        (
+            wide_text(section),
+            wide_text(key),
+            wide_text(value),
+            wide_text(file),
+        )
+    };
+    let (Some(section), Some(path)) = (section, path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(resolved) = resolve_path(&path, ResolveMode::Create) else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let mut lines: Vec<String> = std::fs::read_to_string(&resolved)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let start = lines.iter().position(|line| {
+        ini_section_of(line).is_some_and(|name| name.eq_ignore_ascii_case(&section))
+    });
+    let end = start.map(|from| {
+        (from + 1..lines.len())
+            .find(|&index| ini_section_of(&lines[index]).is_some())
+            .unwrap_or(lines.len())
+    });
+    match (&key, &value) {
+        (None, _) => {
+            if let (Some(start), Some(end)) = (start, end) {
+                lines.drain(start..end);
+            }
+        }
+        (Some(key), None) => {
+            if let (Some(start), Some(end)) = (start, end)
+                && let Some(at) = (start + 1..end).find(|&index| {
+                    ini_key_of(&lines[index])
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
+                })
+            {
+                lines.remove(at);
+            }
+        }
+        (Some(key), Some(value)) => {
+            let replacement = format!("{key}={value}");
+            let existing = match (start, end) {
+                (Some(start), Some(end)) => (start + 1..end)
+                    .find(|&index| {
+                        ini_key_of(&lines[index])
+                            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
+                    })
+                    .map(|at| (at, replacement.clone())),
+                _ => None,
+            };
+            match existing {
+                Some((at, replacement)) => lines[at] = replacement,
+                None => match (start, end) {
+                    (Some(_), Some(end)) => lines.insert(end, replacement),
+                    _ => {
+                        lines.push(format!("[{section}]"));
+                        lines.push(replacement);
+                    }
+                },
+            }
+        }
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    match std::fs::write(&resolved, text) {
+        Ok(()) => 1,
+        Err(_) => {
+            set_last_error(ERROR_ACCESS_DENIED);
+            0
+        }
+    }
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "CreateFileW" => CreateFileW as *const () as usize,
@@ -3573,6 +3933,15 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "CancelIo" => CancelIo as *const () as usize,
         "CancelIoEx" => CancelIoEx as *const () as usize,
         "GetStdHandle" => GetStdHandle as *const () as usize,
+        "SetStdHandle" => SetStdHandle as *const () as usize,
+        "AreFileApisANSI" => AreFileApisANSI as *const () as usize,
+        "GetConsoleMode" => GetConsoleMode as *const () as usize,
+        "GetConsoleOutputCP" => GetConsoleOutputCP as *const () as usize,
+        "WriteConsoleW" => WriteConsoleW as *const () as usize,
+        "ReadConsoleW" => ReadConsoleW as *const () as usize,
+        "AddDllDirectory" => AddDllDirectory as *const () as usize,
+        "GetPrivateProfileStringW" => GetPrivateProfileStringW as *const () as usize,
+        "WritePrivateProfileStringW" => WritePrivateProfileStringW as *const () as usize,
         _ => return None,
     };
     Some(addr)

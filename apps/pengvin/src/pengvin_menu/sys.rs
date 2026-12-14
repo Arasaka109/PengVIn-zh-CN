@@ -3,15 +3,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-pub unsafe fn GetSystemMetrics(i: i32) -> i32 {
-    let (w, h) = pengvin_win32::window::screen_size().unwrap_or((1920, 1080));
-    match i {
-        0 => w as i32,
-        1 => h as i32,
-        _ => 0,
-    }
-}
-
 pub unsafe fn VirtualAlloc(addr: *mut c_void, size: usize, _ty: u32, protect: u32) -> *mut c_void {
     use pengvin_linux::mem::{Access, Owner, Place};
     let access = match protect {

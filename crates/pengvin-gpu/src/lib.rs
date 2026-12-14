@@ -30,6 +30,7 @@ pub use um::rewritten_all_views;
 pub use d3d12x::streamed;
 pub(crate) mod query;
 pub mod resource;
+pub mod rt_shadow_unpack;
 pub mod settings;
 mod shot;
 pub mod splash;

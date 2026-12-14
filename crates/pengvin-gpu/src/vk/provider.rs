@@ -14,6 +14,7 @@ use super::host::TitleMemory;
 
 const PAGE: u64 = 4096;
 
+#[expect(clippy::large_enum_variant, reason = "one per device, and a box would add a load to every call")]
 pub enum Provider {
     Driver(Driver),
     Arena(ArenaMemory),
@@ -175,7 +176,17 @@ impl Provider {
 
     pub fn announce(&self, at: u64, end: u64) {
         if let Self::Arena(memory) = self {
-            memory.feed.announce(at, end);
+            memory.announce(at, end);
+        }
+    }
+
+    pub fn wrote_unseen(&self, store: Store, offset: u64, len: u64) {
+        let Self::Arena(memory) = self else {
+            return;
+        };
+        let pool = memory.shown.lock().unwrap_or_else(|e| e.into_inner()).stores.get(&store).copied();
+        if let Some(pool) = pool {
+            memory.feed.wrote_pool(pool, offset, len);
             memory.arena.invalidate_feed();
         }
     }
@@ -912,6 +923,10 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
         let result = self.feed.card_wrote(at, bytes, &held);
         self.arena.invalidate_feed();
         result
+    }
+
+    fn announce(&self, at: u64, end: u64) {
+        self.arena.invalidate(feed::Change::Announced { at, end });
     }
 
     fn card_waits(&self, lanes: feed::Lanes<'_>) -> Result<CardWaits, VkResult> {
@@ -2165,8 +2180,7 @@ mod tests {
             .unwrap();
         };
         flush(vec![feed::Change::Given(AT, PAGE)]);
-        feed.announce(AT, AT + PAGE);
-        flush(vec![]);
+        flush(vec![feed::Change::Announced { at: AT, end: AT + PAGE }]);
         feed.claim(AT, AT + PAGE);
         flush(vec![]);
         assert_eq!(file.metadata().unwrap().blocks(), 0);
@@ -2291,7 +2305,7 @@ mod tests {
         );
 
         write(old_pool, &vec![0x33; CARD_PAGE as usize]);
-        memory.feed.announce(AT, AT + PAGE);
+        memory.announce(AT, AT + PAGE);
 
         card.0.lock().unwrap().refuse = Some(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         let flushed_in_stop = Cell::new(false);
@@ -2581,6 +2595,32 @@ mod tests {
     }
 
     #[test]
+    fn only_writes_announced_after_rebinding_an_alias_reach_the_card() {
+        let (memory, sent) = sent_memory();
+        let shared = pool(&mut memory.ram(), CARD_PAGE, CARD_PAGE);
+        let alias = AT + CARD_PAGE;
+        give(&memory, &[pages(AT, CARD_PAGE, shared, 0)]);
+        give(&memory, &[pages(alias, CARD_PAGE, shared, 0)]);
+        fed(&memory);
+        sent.borrow_mut().clear();
+
+        memory.announce(alias, alias + PAGE);
+        give(&memory, &[nothing(alias, CARD_PAGE)]);
+        give(&memory, &[pages(alias, CARD_PAGE, shared, 0)]);
+        let offset = CARD_PAGE - 2 * PAGE;
+        let bytes = [0; 6144];
+        assert_eq!(
+            feed::Title::write_pool(&*memory.ram().told(), shared, offset, &bytes),
+            Ok(true)
+        );
+        let at = alias + offset;
+        memory.announce(at, at + bytes.len() as u64);
+        fed(&memory);
+
+        assert_eq!(*sent.borrow(), [(at, 6144)]);
+    }
+
+    #[test]
     fn an_alias_joining_a_piece_whose_holder_hides_a_slice_in_the_same_bind_sends_nothing() {
         let (memory, sent) = sent_memory();
         let shared = pool(&mut memory.ram(), PAGE, CARD_PAGE);
@@ -2797,6 +2837,285 @@ mod tests {
             memory.feed.destroy();
             memory.arena.destroy();
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PieceCard {
+        shown: std::rc::Rc<RefCell<Option<Arc<Mutex<Shown>>>>>,
+        bytes: std::rc::Rc<RefCell<HashMap<(u64, u64), Vec<u8>>>>,
+        budget: std::rc::Rc<Cell<usize>>,
+        room: std::rc::Rc<Cell<Option<usize>>>,
+    }
+
+    impl PieceCard {
+        fn new(budget: usize) -> Self {
+            Self {
+                budget: std::rc::Rc::new(Cell::new(budget)),
+                ..Default::default()
+            }
+        }
+
+        fn piece(&self, at: u64) -> Option<(u64, u64)> {
+            let shown = self.shown.borrow();
+            let shown = shown.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+            feed::Title::piece_of(&*shown, at & !(PAGE - 1))
+        }
+
+        fn write(&self, at: u64, src: &[u8]) {
+            for (k, &byte) in src.iter().enumerate() {
+                let at = at + k as u64;
+                if let Some(key) = self.piece(at) {
+                    let mut bytes = self.bytes.borrow_mut();
+                    let page = bytes.entry(key).or_insert_with(|| vec![0; PAGE as usize]);
+                    page[(at % PAGE) as usize] = byte;
+                }
+            }
+        }
+
+        fn read(&self, at: u64, len: u64) -> Vec<u8> {
+            (at..at + len)
+                .map(|at| {
+                    self.piece(at)
+                        .and_then(|key| {
+                            self.bytes
+                                .borrow()
+                                .get(&key)
+                                .map(|page| page[(at % PAGE) as usize])
+                        })
+                        .unwrap_or(0)
+                })
+                .collect()
+        }
+    }
+
+    impl feed::Copies for PieceCard {
+        fn budget(&self) -> usize {
+            self.budget.get()
+        }
+
+        fn send(
+            &mut self,
+            staged: &[u8],
+            regions: &[feed::Region],
+            zeros: &[(u64, u64)],
+            _: &[(VkSemaphore, u64)],
+            _: u64,
+        ) -> Result<feed::SendResult, VkResult> {
+            if let Some(room) = self.room.get() {
+                if room == 0 {
+                    return Ok(feed::SendResult::Wait(0xfeed, 1));
+                }
+                self.room.set(Some(room - 1));
+            }
+            for &(at, len) in zeros {
+                self.write(at, &vec![0; len as usize]);
+            }
+            for region in regions {
+                let from = region.from as usize;
+                self.write(region.at, &staged[from..from + region.len as usize]);
+            }
+            Ok(feed::SendResult::Ok)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MarkedPages(std::rc::Rc<RefCell<std::collections::BTreeSet<u64>>>);
+
+    impl feed::Watch for MarkedPages {
+        fn written(&mut self, run: &mut feed::WatchRun) -> feed::Written {
+            let std::ops::Range { start: at, end } = run.range();
+            let mut dirty = self.0.borrow_mut();
+            let found: Vec<u64> = dirty.range(at..end).copied().collect();
+            for page in &found {
+                dirty.remove(page);
+            }
+            feed::Written::Pages(found)
+        }
+    }
+
+    struct ShownAsCpu<'a>(&'a Shown);
+
+    impl feed::Title for ShownAsCpu<'_> {
+        fn cpu(&self) -> Vec<View> {
+            feed::Title::card(self.0, 0, u64::MAX)
+        }
+        fn card(&self, at: u64, end: u64) -> Vec<View> {
+            feed::Title::card(self.0, at, end)
+        }
+        fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
+            feed::Title::read(self.0, pool, offset, out)
+        }
+        fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
+            feed::Title::write_pool(self.0, pool, offset, bytes)
+        }
+        fn piece_of(&self, page: u64) -> Option<(u64, u64)> {
+            feed::Title::piece_of(self.0, page)
+        }
+        fn piece_bytes(&self) -> u64 {
+            feed::Title::piece_bytes(self.0)
+        }
+    }
+
+    type PieceMemory = ArenaMemory<Stub, PieceCard, MarkedPages>;
+
+    fn piece_memory(budget: usize) -> (PieceMemory, PieceCard, MarkedPages) {
+        let (arena, _) = arena();
+        let card = PieceCard::new(budget);
+        let dirty = MarkedPages::default();
+        let memory = ArenaMemory::new(arena, Feed::new(card.clone(), dirty.clone(), 0xfeed));
+        *card.shown.borrow_mut() = Some(memory.shown.clone());
+        (memory, card, dirty)
+    }
+
+    fn flush_piece(
+        memory: &PieceMemory,
+        card: &PieceCard,
+        room: Option<usize>,
+        at_call: usize,
+        hook: Option<&dyn Fn()>,
+    ) -> feed::Flushed {
+        card.room.set(room);
+        let calls = Cell::new(0usize);
+        let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call == at_call
+                && let Some(hook) = hook
+            {
+                hook();
+            }
+            let shown = memory.shown.lock().unwrap_or_else(|e| e.into_inner());
+            then(&ShownAsCpu(&shown))
+        };
+        let changes = || (memory.arena.changes(), memory.arena.wait());
+        let flushed = memory
+            .feed
+            .flush(&changes, &|| Ok(Vec::new()), &held)
+            .unwrap();
+        card.room.set(None);
+        flushed
+    }
+
+    #[test]
+    fn unmapping_one_alias_mid_flush_then_moving_the_other_keeps_the_cards_write() {
+        for hook_call in [1usize, 2] {
+            let (memory, card, dirty) = piece_memory(16 << 10);
+            let p = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+            let (a, b, c) = (AT, AT + 2 * CARD_PAGE, AT + 4 * CARD_PAGE);
+            let bind_unstopped = |entries: &[VkUnifiedMemoryBindPENGVIN]| {
+                super::bind(&memory.arena, &memory.ram, entries, &|_| {
+                    panic!("bind unexpectedly required stopping lanes")
+                })
+                .unwrap();
+            };
+
+            bind_unstopped(&[pages(a, CARD_PAGE, p, 0), pages(b, CARD_PAGE, p, 0)]);
+            assert!(matches!(
+                flush_piece(&memory, &card, None, 0, None),
+                feed::Flushed::Ready(_)
+            ));
+            let shared = card.piece(a).expect("a has a piece");
+            assert_eq!(card.piece(b), Some(shared));
+
+            assert_eq!(
+                feed::Title::write_pool(&*memory.ram().told(), p, 0, &[0xaa; PAGE as usize]),
+                Ok(true)
+            );
+            memory.feed.wrote_pool(p, 0, PAGE);
+            let unmap_a = || bind_unstopped(&[nothing(a, CARD_PAGE)]);
+            assert!(matches!(
+                flush_piece(&memory, &card, None, hook_call, Some(&unmap_a)),
+                feed::Flushed::Ready(_)
+            ));
+            assert_eq!(
+                card.read(b, 8),
+                [0xaa; 8],
+                "hook_call={hook_call}: b got landing"
+            );
+
+            card.write(b + 10, &[0xcc; 8]);
+            bind_unstopped(&[nothing(b, CARD_PAGE), pages(c, CARD_PAGE, p, 0)]);
+            assert_eq!(card.piece(c), Some(shared));
+
+            assert!(matches!(
+                flush_piece(&memory, &card, None, 0, None),
+                feed::Flushed::Ready(_)
+            ));
+            assert_eq!(
+                card.read(c + 10, 8),
+                [0xcc; 8],
+                "hook_call={hook_call}: move flush overwrote card write"
+            );
+
+            assert_eq!(
+                feed::Title::write_pool(&*memory.ram().told(), p, 200, &[0xbb; 8]),
+                Ok(true)
+            );
+            dirty.0.borrow_mut().insert(c);
+            assert!(matches!(
+                flush_piece(&memory, &card, None, 0, None),
+                feed::Flushed::Ready(_)
+            ));
+            assert_eq!(
+                card.read(c + 200, 8),
+                [0xbb; 8],
+                "hook_call={hook_call}: cpu write sent"
+            );
+            assert_eq!(
+                card.read(c + 10, 8),
+                [0xcc; 8],
+                "hook_call={hook_call}: later cpu write overwrote card write"
+            );
+        }
+    }
+
+    #[test]
+    fn a_landing_interrupted_between_two_pieces_reaches_a_moved_alias_and_keeps_the_cards_write() {
+        let (memory, card, _) = piece_memory(PAGE as usize);
+        let p = pool(&mut memory.ram(), PAGE, CARD_PAGE);
+        let a_priv = AT + CARD_PAGE;
+        let u_shared = AT + 4 * CARD_PAGE;
+        let c_shared = AT + 6 * CARD_PAGE;
+        let bind_now = |entries: &[VkUnifiedMemoryBindPENGVIN]| {
+            super::bind(&memory.arena, &memory.ram, entries, &|send| {
+                send(&[]);
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        bind_now(&[pages(a_priv, PAGE, p, 0), pages(u_shared, CARD_PAGE, p, 0)]);
+        assert!(matches!(
+            flush_piece(&memory, &card, None, 0, None),
+            feed::Flushed::Ready(_)
+        ));
+        assert_ne!(card.piece(a_priv), card.piece(u_shared));
+
+        // Untouched card bytes on the shared piece outside the landing must survive the move.
+        card.write(u_shared + 3000, &[0xcc; 8]);
+        assert_eq!(
+            feed::Title::write_pool(&*memory.ram().told(), p, 10, &[0xd5; 2056]),
+            Ok(true)
+        );
+        memory.feed.wrote_pool(p, 10, 2056);
+        assert!(matches!(
+            flush_piece(&memory, &card, Some(1), 0, None),
+            feed::Flushed::Wait(..)
+        ));
+        assert_eq!(card.read(a_priv + 10, 8), [0xd5; 8]);
+        assert_eq!(card.read(u_shared + 10, 8), [0; 8]);
+
+        bind_now(&[
+            nothing(a_priv - CARD_PAGE, 2 * CARD_PAGE),
+            nothing(u_shared, CARD_PAGE),
+            pages(c_shared, CARD_PAGE, p, 0),
+        ]);
+        assert!(matches!(
+            flush_piece(&memory, &card, None, 0, None),
+            feed::Flushed::Ready(_)
+        ));
+        assert_eq!(card.read(c_shared + 10, 8), [0xd5; 8]);
+        assert_eq!(card.read(c_shared + 3000, 8), [0xcc; 8]);
     }
 
     #[test]

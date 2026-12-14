@@ -85,8 +85,31 @@ impl Ring {
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
 static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
-static SPEAKER: AtomicBool = AtomicBool::new(false);
+static SPEAKER_ENABLED: AtomicBool = AtomicBool::new(true);
+static SPEAKER_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+
+fn speaker_active() -> bool {
+    SPEAKER_INSTALLED.load(Ordering::Acquire) && SPEAKER_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether the DualSense speaker is enabled for controller audio output.
+pub fn controller_speaker() -> bool {
+    SPEAKER_ENABLED.load(Ordering::Acquire)
+}
+
+/// Routes DualSense speaker voices to the controller (`on = true`) or back to the main mix (`on = false`).
+pub fn set_controller_speaker(on: bool) {
+    if SPEAKER_ENABLED.swap(on, Ordering::AcqRel) == on {
+        return;
+    }
+    let active = on && SPEAKER_INSTALLED.load(Ordering::Acquire) && PLAYING.load(Ordering::Acquire);
+    crate::pad_speaker::set_output_active(active);
+    if !on && let Some(ring) = lock_speaker().as_mut() {
+        ring.clear();
+    }
+    tracing::info!(on, active, "haptics: controller speaker switched");
+}
 
 fn lock() -> pengvin_probe::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -133,8 +156,7 @@ unsafe extern "win64" fn output_step(group: usize) {
         if PLAYING.load(Ordering::Acquire) {
             if pad_haptics_group(base) == Some(group) {
                 take(group, &RING_STATE);
-            } else if SPEAKER.load(Ordering::Relaxed) && crate::pad_speaker::group() == Some(group)
-            {
+            } else if speaker_active() && crate::pad_speaker::group() == Some(group) {
                 take(group, &SPEAKER_RING);
             }
         }
@@ -206,10 +228,9 @@ pub unsafe fn install_asked(base: usize, size: usize) {
     }
     // SAFETY: this is the same mapped and idle image.
     let speaker = unsafe { crate::pad_speaker::install(base, size) };
-    // With the Pad output never active, the title's speaker voices take the main mix, as they
-    // do with no DualSense plugged in.
-    let speaker = speaker && !crate::settings::settings().pad_speaker_off;
-    SPEAKER.store(speaker, Ordering::Relaxed);
+    // Always keep the speaker ring ready when hooks installed so `audio.controller_speaker`
+    // can be toggled live in-game without relaunching.
+    SPEAKER_INSTALLED.store(speaker, Ordering::Release);
     *lock() = Some(Ring::new(RING));
     *lock_speaker() = speaker.then(|| Ring::new(RING));
     if let Err(error) = pengvin_linux::thread::spawn(
@@ -285,7 +306,7 @@ fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()>
             interleave(&haptic[..h], &speaker[..s], gain, out);
         })?;
         if !PLAYING.swap(true, Ordering::AcqRel) {
-            let speaker = SPEAKER.load(Ordering::Relaxed);
+            let speaker = speaker_active();
             crate::pad_speaker::set_output_active(speaker);
             tracing::info!(
                 card,
@@ -293,6 +314,11 @@ fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()>
                 gain,
                 "haptics: playing on the four-channel USB sink"
             );
+        } else {
+            let want = speaker_active();
+            if crate::pad_speaker::output_active() != want {
+                crate::pad_speaker::set_output_active(want);
+            }
         }
         if Instant::now() >= next_scan {
             if primary_card() != Some(card) {
@@ -311,4 +337,46 @@ fn drain(ring: Option<&mut Ring>, out: &mut [[f32; 2]]) -> usize {
         ring.trim(BACKLOG);
         ring.pop_into(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_speaker_toggles_output_active_and_clears_ring() {
+        let prev_enabled = SPEAKER_ENABLED.load(Ordering::Acquire);
+        let prev_installed = SPEAKER_INSTALLED.load(Ordering::Acquire);
+        let prev_playing = PLAYING.load(Ordering::Acquire);
+        let prev_output = crate::pad_speaker::output_active();
+
+        SPEAKER_INSTALLED.store(true, Ordering::Release);
+        PLAYING.store(true, Ordering::Release);
+        SPEAKER_ENABLED.store(false, Ordering::Release);
+        crate::pad_speaker::set_output_active(false);
+        *lock_speaker() = Some(Ring::new(RING));
+
+        assert!(!controller_speaker());
+        assert!(!crate::pad_speaker::output_active());
+
+        set_controller_speaker(true);
+        assert!(controller_speaker());
+        assert!(crate::pad_speaker::output_active());
+
+        if let Some(ring) = lock_speaker().as_mut() {
+            ring.push(&[0.5, 0.25], &[0.5, 0.25]);
+            assert_eq!(ring.len, 2);
+        }
+
+        set_controller_speaker(false);
+        assert!(!controller_speaker());
+        assert!(!crate::pad_speaker::output_active());
+        assert_eq!(lock_speaker().as_ref().map(|r| r.len), Some(0));
+
+        *lock_speaker() = None;
+        SPEAKER_ENABLED.store(prev_enabled, Ordering::Release);
+        SPEAKER_INSTALLED.store(prev_installed, Ordering::Release);
+        PLAYING.store(prev_playing, Ordering::Release);
+        crate::pad_speaker::set_output_active(prev_output);
+    }
 }

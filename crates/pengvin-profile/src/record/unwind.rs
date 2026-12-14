@@ -63,9 +63,9 @@ impl Cfi {
         let table = self.hdr.table().ok_or(Fail::NoCfi)?;
         let fde = table
             .fde_for_address(&self.eh_frame, &self.bases, pc, EhFrame::cie_from_offset)
-            .map_err(|_| Fail::NoCfi)?;
+            .map_err(|_unreadable| Fail::NoCfi)?;
         let signal = fde.cie().is_signal_trampoline();
-        let row = fde.unwind_info_for_address(&self.eh_frame, &self.bases, ctx, pc).map_err(|_| Fail::NoCfi)?;
+        let row = fde.unwind_info_for_address(&self.eh_frame, &self.bases, ctx, pc).map_err(|_unreadable| Fail::NoCfi)?;
         let old = *regs;
         let get = |register: Register| match register.0 {
             r @ 0..16 => Ok(old.gpr[DWARF[r as usize]]),
@@ -109,14 +109,14 @@ impl Cfi {
         regs: &Registers,
         stack: &dyn Fn(u64) -> Option<u64>,
     ) -> Result<u64, Fail> {
-        let expression = expression.get(&self.eh_frame).map_err(|_| Fail::NoCfi)?;
+        let expression = expression.get(&self.eh_frame).map_err(|_unreadable| Fail::NoCfi)?;
         let mut eval = expression.evaluation(Encoding { format: Format::Dwarf32, version: 4, address_size: 8 });
         if let Some(value) = initial {
             eval.set_initial_value(value);
         }
         let mut result = eval.evaluate();
         loop {
-            result = match result.map_err(|_| Fail::NoCfi)? {
+            result = match result.map_err(|_unreadable| Fail::NoCfi)? {
                 EvaluationResult::Complete => break,
                 EvaluationResult::RequiresMemory { address, size, .. } => {
                     let word = stack(address).ok_or(Fail::Cut)?;

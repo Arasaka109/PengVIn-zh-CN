@@ -21,14 +21,25 @@ pub struct Room {
     pub reserve: u64,
     pub heaps: u64,
     pub taken: u64,
+    /// True when the card has room for another texture-heap block under the spill headroom.
+    pub card_block_fits: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Card(u64),
+    Spilled(u64),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub kept: u64,
     pub kept_bytes: u64,
+    pub kept_spilled: u64,
+    pub kept_spilled_bytes: u64,
     pub limit: u64,
     pub from_kept: u64,
+    pub from_kept_spilled: u64,
     pub from_shown: u64,
     pub not_found: u64,
     pub shown_not_shared: u64,
@@ -50,30 +61,35 @@ struct Stored<T> {
     users: u32,
     since: u64,
     bytes: u64,
+    spilled: bool,
 }
 
 pub struct Store<T> {
     by_name: HashMap<Name, Stored<T>>,
     kept: BTreeMap<u64, Name>,
+    kept_spilled: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    kept_spilled_bytes: u64,
     going: VecDeque<(u64, u64)>,
     looks: u64,
     cap: u64,
     limit: u64,
-    bytes_of: fn(&T) -> Option<u64>,
+    bytes_of: fn(&T) -> Option<Keep>,
     given: fn(&T) -> bool,
     share_shown: bool,
     stats: Stats,
 }
 
 impl<T> Store<T> {
-    pub fn new(cap: u64, bytes_of: fn(&T) -> Option<u64>, given: fn(&T) -> bool) -> Self {
+    pub fn new(cap: u64, bytes_of: fn(&T) -> Option<Keep>, given: fn(&T) -> bool) -> Self {
         Self {
             by_name: HashMap::new(),
             kept: BTreeMap::new(),
+            kept_spilled: BTreeMap::new(),
             tick: 0,
             kept_bytes: 0,
+            kept_spilled_bytes: 0,
             going: VecDeque::new(),
             looks: 0,
             cap,
@@ -93,6 +109,8 @@ impl<T> Store<T> {
         Stats {
             kept: self.kept.len() as u64,
             kept_bytes: self.kept_bytes,
+            kept_spilled: self.kept_spilled.len() as u64,
+            kept_spilled_bytes: self.kept_spilled_bytes,
             limit: self.limit,
             ..self.stats
         }
@@ -112,9 +130,14 @@ impl<T> Store<T> {
             self.stats.unwritten += 1;
             self.stats.not_found += 1;
             if s.users == 0 {
-                self.kept.remove(&s.since);
-                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-                self.going.push_back((self.looks, s.bytes));
+                if s.spilled {
+                    self.kept_spilled.remove(&s.since);
+                    self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
+                } else {
+                    self.kept.remove(&s.since);
+                    self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                    self.going.push_back((self.looks, s.bytes));
+                }
                 if let Some(s) = self.by_name.remove(&name) {
                     gone.push(s.texture);
                 }
@@ -132,8 +155,14 @@ impl<T> Store<T> {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.spilled {
+                self.kept_spilled.remove(&s.since);
+                self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
+                self.stats.from_kept_spilled += 1;
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            }
             self.stats.from_kept += 1;
         } else {
             self.stats.from_shown += 1;
@@ -154,8 +183,13 @@ impl<T> Store<T> {
                 self.stats.not_indexed += 1;
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.spilled {
+                self.kept_spilled.remove(&s.since);
+                self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            }
             self.stats.superseded += 1;
             if let Some(old) = self.by_name.remove(&name) {
                 gone.push(old.texture);
@@ -169,6 +203,7 @@ impl<T> Store<T> {
                 users: 1,
                 since: 0,
                 bytes: 0,
+                spilled: false,
             },
         );
         self.stats.entered += 1;
@@ -187,17 +222,26 @@ impl<T> Store<T> {
         if s.users > 0 {
             return;
         }
-        let bytes = (self.bytes_of)(&s.texture);
-        let Some(bytes) = bytes.filter(|_| self.limit > 0) else {
+        let kept = (self.bytes_of)(&s.texture).filter(|_| self.limit > 0);
+        let Some(kept) = kept else {
             if let Some(s) = self.by_name.remove(&name) {
                 gone.push(s.texture);
             }
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
+        match kept {
+            Keep::Card(bytes) => {
+                (s.since, s.bytes, s.spilled) = (self.tick, bytes, false);
+                self.kept.insert(self.tick, name);
+                self.kept_bytes += bytes;
+            }
+            Keep::Spilled(bytes) => {
+                (s.since, s.bytes, s.spilled) = (self.tick, bytes, true);
+                self.kept_spilled.insert(self.tick, name);
+                self.kept_spilled_bytes += bytes;
+            }
+        }
         self.stats.kept_entered += 1;
         self.trim_to_limit(gone);
     }
@@ -219,6 +263,9 @@ impl<T> Store<T> {
             .saturating_add(room.reserve)
             .saturating_sub(room.target);
         if asked == 0 {
+            if room.card_block_fits {
+                while self.drop_oldest_spilled(gone).is_some() {}
+            }
             return;
         }
         let going: u64 = self.going.iter().map(|g| g.1).sum();
@@ -237,6 +284,13 @@ impl<T> Store<T> {
                 break;
             }
         }
+        while self.kept_spilled_bytes > self.limit
+            || (self.limit == 0 && !self.kept_spilled.is_empty())
+        {
+            if self.drop_oldest_spilled(gone).is_none() {
+                break;
+            }
+        }
     }
 
     fn drop_oldest(&mut self, gone: &mut Vec<Arc<T>>) -> Option<u64> {
@@ -244,6 +298,16 @@ impl<T> Store<T> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((self.looks, s.bytes));
+        self.stats.dropped += 1;
+        self.stats.dropped_bytes += s.bytes;
+        gone.push(s.texture);
+        Some(s.bytes)
+    }
+
+    fn drop_oldest_spilled(&mut self, gone: &mut Vec<Arc<T>>) -> Option<u64> {
+        let (_, name) = self.kept_spilled.pop_first()?;
+        let s = self.by_name.remove(&name)?;
+        self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
         self.stats.dropped += 1;
         self.stats.dropped_bytes += s.bytes;
         gone.push(s.texture);
@@ -260,9 +324,9 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
-    struct Tex(Option<u64>);
+    struct Tex(Option<Keep>);
 
-    fn bytes(t: &Tex) -> Option<u64> {
+    fn bytes(t: &Tex) -> Option<Keep> {
         t.0
     }
 
@@ -285,6 +349,7 @@ mod tests {
             reserve: 0,
             heaps: 1_000 * MB + free,
             taken: 1_000 * MB,
+            card_block_fits: false,
         })
     }
 
@@ -298,7 +363,7 @@ mod tests {
     fn a_texture_let_go_is_kept_and_found_again_with_no_read() {
         let mut s = store(512);
         let mut gone = Vec::new();
-        let t = Arc::new(Tex(Some(64 * MB)));
+        let t = Arc::new(Tex(Some(Keep::Card(64 * MB))));
         assert!(s.find(name(3, 2), &D, &mut Vec::new()).is_none());
         assert!(s.enter(name(3, 2), D, &t, &mut gone));
         s.release(name(3, 2), &t, &mut gone);
@@ -315,8 +380,8 @@ mod tests {
 
     struct Marked(std::sync::atomic::AtomicBool);
 
-    fn marked_bytes(t: &Marked) -> Option<u64> {
-        (!t.0.load(std::sync::atomic::Ordering::Relaxed)).then_some(MB)
+    fn marked_bytes(t: &Marked) -> Option<Keep> {
+        (!t.0.load(std::sync::atomic::Ordering::Relaxed)).then_some(Keep::Card(MB))
     }
 
     #[test]
@@ -360,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_texture_whose_writes_are_not_submitted_is_not_given_until_they_are() {
-        let mut s = Store::new(512 * MB, |_: &Pending| Some(MB), pending_given);
+        let mut s = Store::new(512 * MB, |_: &Pending| Some(Keep::Card(MB)), pending_given);
         s.look(room(0, 0), &mut Vec::new());
         let mut gone = Vec::new();
         let t = Arc::new(Pending(false.into()));
@@ -369,9 +434,14 @@ mod tests {
         assert_eq!((s.stats().unsubmitted, s.stats().not_found), (1, 1));
         s.release(name(1, 0), &t, &mut gone);
         assert!(s.find(name(1, 0), &D, &mut gone).is_none());
-        assert_eq!((s.stats().unsubmitted, s.stats().kept, gone.len()), (2, 1, 0));
+        assert_eq!(
+            (s.stats().unsubmitted, s.stats().kept, gone.len()),
+            (2, 1, 0)
+        );
         t.0.store(true, std::sync::atomic::Ordering::Relaxed);
-        let found = s.find(name(1, 0), &D, &mut gone).expect("given once submitted");
+        let found = s
+            .find(name(1, 0), &D, &mut gone)
+            .expect("given once submitted");
         assert!(Arc::ptr_eq(&found, &t));
         assert_eq!((s.stats().from_kept, s.stats().kept), (1, 0));
     }
@@ -381,7 +451,10 @@ mod tests {
         let mut s = Store::new(512 * MB, marked_bytes, |_| true);
         s.look(room(0, 0), &mut Vec::new());
         let mut gone = Vec::new();
-        let (a, b) = (Arc::new(Marked(false.into())), Arc::new(Marked(false.into())));
+        let (a, b) = (
+            Arc::new(Marked(false.into())),
+            Arc::new(Marked(false.into())),
+        );
         for (i, t) in [&a, &b].into_iter().enumerate() {
             assert!(s.enter(name(i as u32, 0), D, t, &mut gone));
             s.release(name(i as u32, 0), t, &mut gone);
@@ -391,22 +464,30 @@ mod tests {
         assert!(s.find(name(0, 0), &D, &mut gone).is_none());
         assert_eq!((s.stats().kept, gone.len()), (1, 1));
         s.look(room(0, MB), &mut gone);
-        assert_eq!(s.stats().kept, 1, "the unwritten texture's bytes count as going");
+        assert_eq!(
+            s.stats().kept,
+            1,
+            "the unwritten texture's bytes count as going"
+        );
         for _ in 0..GOING_FRAMES {
             s.look(room(0, MB), &mut gone);
         }
-        assert_eq!(s.stats().kept, 0, "once they can have gone, the other is dropped");
+        assert_eq!(
+            s.stats().kept,
+            0,
+            "once they can have gone, the other is dropped"
+        );
     }
 
     #[test]
     fn a_shown_texture_is_shared_and_kept_only_when_its_last_user_goes() {
         let mut s = store(512);
         let mut gone = Vec::new();
-        let t = Arc::new(Tex(Some(MB)));
+        let t = Arc::new(Tex(Some(Keep::Card(MB))));
         s.enter(name(1, 0), D, &t, &mut gone);
         let again = s.find(name(1, 0), &D, &mut Vec::new()).unwrap();
         assert_eq!(s.stats().from_shown, 1);
-        let other = Arc::new(Tex(Some(MB)));
+        let other = Arc::new(Tex(Some(Keep::Card(MB))));
         assert!(!s.enter(name(1, 0), D, &other, &mut gone));
         s.release(name(1, 0), &other, &mut gone);
         s.release(name(1, 0), &t, &mut gone);
@@ -419,4 +500,160 @@ mod tests {
         assert_eq!((s.stats().kept, s.stats().superseded), (0, 1));
     }
 
+    #[test]
+    fn a_spilled_texture_shares_live_reuses_kept_and_stays_bounded_by_cap() {
+        let mut s = store(2);
+        let mut gone = Vec::new();
+        let sp1 = Arc::new(Tex(Some(Keep::Spilled(MB))));
+        let sp2 = Arc::new(Tex(Some(Keep::Spilled(MB))));
+        let sp3 = Arc::new(Tex(Some(Keep::Spilled(MB))));
+        let card = Arc::new(Tex(Some(Keep::Card(2 * MB))));
+
+        s.enter(name(1, 0), D, &sp1, &mut gone);
+        // Live sharing must hit without bumping `unwritten`.
+        let shared = s
+            .find(name(1, 0), &D, &mut gone)
+            .expect("live share of spilled");
+        assert!(Arc::ptr_eq(&shared, &sp1));
+        assert_eq!((s.stats().from_shown, s.stats().unwritten), (1, 0));
+
+        // Releasing spilled textures enters the separate spilled LRU without charging card bytes.
+        s.release(name(1, 0), &sp1, &mut gone);
+        s.release(name(1, 0), &shared, &mut gone);
+        s.enter(name(2, 0), D, &card, &mut gone);
+        s.release(name(2, 0), &card, &mut gone);
+        assert_eq!(
+            (
+                s.stats().kept,
+                s.stats().kept_bytes,
+                s.stats().kept_spilled,
+                s.stats().kept_spilled_bytes,
+                gone.len()
+            ),
+            (1, 2 * MB, 1, MB, 0)
+        );
+
+        // Kept reuse must return the spilled texture without re-reading from disk.
+        let reused = s
+            .find(name(1, 0), &D, &mut gone)
+            .expect("kept reuse of spilled");
+        assert!(Arc::ptr_eq(&reused, &sp1));
+        assert_eq!(
+            (
+                s.stats().from_kept,
+                s.stats().from_kept_spilled,
+                s.stats().kept_spilled,
+                s.stats().unwritten
+            ),
+            (1, 1, 0, 0)
+        );
+        s.release(name(1, 0), &reused, &mut gone);
+
+        // Adding more spilled textures past the cap evicts oldest spilled textures without touching card kept.
+        s.enter(name(3, 0), D, &sp2, &mut gone);
+        s.release(name(3, 0), &sp2, &mut gone);
+        assert_eq!(
+            (
+                s.stats().kept_spilled,
+                s.stats().kept_spilled_bytes,
+                gone.len()
+            ),
+            (2, 2 * MB, 0)
+        );
+        s.enter(name(4, 0), D, &sp3, &mut gone);
+        s.release(name(4, 0), &sp3, &mut gone);
+        assert_eq!(
+            (
+                s.stats().kept,
+                s.stats().kept_spilled,
+                s.stats().kept_spilled_bytes,
+                gone.len()
+            ),
+            (1, 2, 2 * MB, 1)
+        );
+        assert!(
+            Arc::ptr_eq(&gone[0], &sp1),
+            "oldest spilled texture evicted at cap"
+        );
+
+        // Card VRAM pressure evicts card kept without wasting evictions on spilled textures.
+        s.look(room(0, MB), &mut gone);
+        assert_eq!(
+            (s.stats().kept, s.stats().kept_spilled, gone.len()),
+            (0, 2, 2)
+        );
+        assert!(Arc::ptr_eq(&gone[1], &card));
+
+        // Unknown budget drops all kept spilled textures too.
+        s.look(None, &mut gone);
+        assert_eq!(
+            (
+                s.stats().kept_spilled,
+                s.stats().kept_spilled_bytes,
+                gone.len()
+            ),
+            (0, 0, 4)
+        );
+    }
+
+    #[test]
+    fn look_drops_kept_spilled_when_card_has_room_so_reuse_reloads_to_card() {
+        // Arrange
+        let mut s = store(4 * MB);
+        let mut gone = Vec::new();
+        let tight = Some(Room {
+            used: 3 * MB,
+            target: 4 * MB,
+            reserve: 0,
+            heaps: 0,
+            taken: 0,
+            card_block_fits: false,
+        });
+        let roomy = Some(Room {
+            used: MB,
+            target: 4 * MB,
+            reserve: 0,
+            heaps: 0,
+            taken: 0,
+            card_block_fits: true,
+        });
+        s.look(tight, &mut gone);
+        let sp = Arc::new(Tex(Some(Keep::Spilled(MB))));
+        let card = Arc::new(Tex(Some(Keep::Card(MB))));
+        s.enter(name(1, 0), D, &sp, &mut gone);
+        s.release(name(1, 0), &sp, &mut gone);
+        s.enter(name(2, 0), D, &card, &mut gone);
+        s.release(name(2, 0), &card, &mut gone);
+
+        // Act: asked == 0 but no card block fits yet -> keep both card and spilled entries.
+        s.look(tight, &mut gone);
+        assert_eq!(
+            (s.stats().kept, s.stats().kept_spilled, gone.len()),
+            (1, 1, 0)
+        );
+
+        // Act: card now has room for a new card block -> drop kept_spilled, keep card entry.
+        s.look(roomy, &mut gone);
+
+        // Assert
+        assert_eq!(
+            (
+                s.stats().kept,
+                s.stats().kept_spilled,
+                s.stats().kept_spilled_bytes,
+                gone.len()
+            ),
+            (1, 0, 0, 1)
+        );
+        assert!(Arc::ptr_eq(&gone[0], &sp));
+        assert!(
+            s.find(name(1, 0), &D, &mut gone).is_none(),
+            "dropped spilled texture must miss so caller reloads into card memory"
+        );
+        let reused_card = s
+            .find(name(2, 0), &D, &mut gone)
+            .expect("card kept texture stays available");
+        assert!(Arc::ptr_eq(&reused_card, &card));
+        assert_eq!((s.stats().from_kept, s.stats().from_kept_spilled), (1, 0));
+    }
 }

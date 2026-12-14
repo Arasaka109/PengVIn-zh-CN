@@ -25,8 +25,6 @@ const RAM_LABEL: &str = "Process RSS";
 #[derive(Clone, Default)]
 pub(crate) struct Stats {
     pub output: (u32, u32),
-    /// What the title presents, where it is not the output's size.
-    pub title: (u32, u32),
     pub hdr: bool,
     pub card_busy_percent: Option<u32>,
     pub card_power_w: Option<f32>,
@@ -106,6 +104,25 @@ impl Graph {
             canvas.rect(self.x, *row, self.w + (4.0 * scale) as i32, hair, LINE);
             canvas.text(self.right, row + (4.0 * scale) as i32, Font::Caps, label, DISABLED, Align::Right, 0);
         }
+    }
+
+    pub(crate) fn row_bounds(&self, canvas: &Canvas, scale: f32) -> (usize, usize) {
+        let mut y0 = self.y;
+        let mut y1 = self.y + self.h;
+        let hair = (scale.round() as i32).max(1);
+        let label_offset = (4.0 * scale) as i32;
+        for (row, label) in &self.guides {
+            y0 = y0.min(*row);
+            y1 = y1.max(*row + hair);
+            let (ly0, ly1) = canvas.text_row_bounds(row + label_offset, Font::Caps, label);
+            if ly0 < ly1 {
+                y0 = y0.min(ly0 as i32);
+                y1 = y1.max(ly1 as i32);
+            }
+        }
+        let lo = y0.clamp(0, canvas.height as i32) as usize;
+        let hi = y1.clamp(0, canvas.height as i32) as usize;
+        if lo >= hi { (0, 0) } else { (lo, hi) }
     }
 }
 
@@ -353,15 +370,12 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
                 y += row;
             };
             line(&mut c, "Output", &size(stats.output), if stats.hdr { "HDR" } else { "SDR" });
-            if stats.title.0 > 0 {
-                line(&mut c, "Title", &size(stats.title), "");
-            }
             if let Some(upscaler) = &stats.upscaler {
-                line(&mut c, "Upscaler", &upscaler.name, &upscaler.note);
                 if upscaler.render.0 > 0 && upscaler.output.1 > 0 {
                     let percent = format!("{:.0}%", f64::from(upscaler.render.1) * 100.0 / f64::from(upscaler.output.1));
                     line(&mut c, "Render", &size(upscaler.render), &percent);
                 }
+                line(&mut c, "Upscaler", &upscaler.name, &upscaler.note);
             }
             if let Some((name, method)) = &stats.frame_generation {
                 line(&mut c, "Frame gen", name, method);
@@ -495,12 +509,19 @@ pub(crate) fn frame_number(canvas: &mut Canvas, at: (i32, i32), tracking_64: i32
     canvas.text(at.0, at.1, Font::Caps, &format!("FRAME {frame:06}"), DISABLED, Align::Right, tracking_64);
 }
 
+pub(crate) fn frame_number_row_bounds(canvas: &Canvas, at: (i32, i32)) -> (usize, usize) {
+    canvas.text_row_bounds(at.1, Font::Caps, "FRAME 0123456789")
+}
+
 /// Chooses one overlay for the whole present, including its backdrop.
 pub(crate) enum BenchmarkLayer {
     None,
     Curtain,
     Landing(std::sync::Arc<pengvin_loader::script_hook::BenchmarkAvailability>),
     PreparationError(std::sync::Arc<str>),
+    /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
+    Typing(pengvin_loader::keyboard_events::TypingView),
+    Mod(std::sync::Arc<pengvin_loader::mods::hud::Panel>),
     Results(
         std::sync::Arc<super::results::Report>,
         std::sync::Arc<super::results::ExportStatus>,
@@ -536,6 +557,146 @@ pub(super) fn benchmark_hint(output: (u32, u32), heading: &str, reason: Option<&
     canvas
 }
 
+/// The typing test's letters to come, and its typed ones.
+const TYPING_LIGHT: Colour = Colour(255, 255, 255, 255);
+const TYPING_DIM: Colour = Colour(150, 150, 150, 255);
+
+/// The typing test's word over the picture, with no panel behind it, in the manner of the title's
+/// own prompts: light capitals with a dark edge, the typed ones dim, the next one in a key cap's
+/// ring, and a small word above for what typing does now. While no letter is taken (`waiting`: the
+/// hold at full, the rest) the whole word is dim and no letter is ringed. Returns
+/// the canvas and how much of each of its pixels is drawn, as `Layout::alpha` does.
+///
+/// The word is the HUD's largest type drawn larger still: smoothed between its texels, then made
+/// sharp again around half coverage. A word too wide for the picture is drawn smaller.
+pub(super) fn typing_panel(output: (u32, u32), view: pengvin_loader::keyboard_events::TypingView) -> (Canvas, Vec<u8>) {
+    let atlas = super::font::atlas_for_rows(output.1);
+    let big = super::font::atlases().last().unwrap_or(atlas);
+    // Sizes are given as they are on 1440 rows.
+    let rows = |n: i32| (output.1 as i32 * n / 1440).max(1);
+    let font = Font::Value;
+    let source_cap = (-i32::from(big.glyph(font, 'H').top)).max(1);
+    let probe = Canvas::new(1, 1, EDGE, big);
+    let advance = |ch: char| probe.text_width(font, ch.encode_utf8(&mut [0; 4]), 0);
+    let waiting = view.waiting;
+    let typed = view.typed.min(view.word.len());
+    let next = |at: usize| !waiting && at == typed;
+    let edge = rows(3);
+    // The word's width with capitals `cap` pixels tall: a key cap is two capitals across.
+    let measure = |cap: i32| -> i32 {
+        let scale = cap as f32 / source_cap as f32;
+        let letters: i32 = view
+            .word
+            .chars()
+            .enumerate()
+            .map(|(at, ch)| if next(at) { cap * 2 } else { (advance(ch) as f32 * scale).ceil() as i32 })
+            .sum();
+        letters + cap / 4 * (view.word.chars().count() as i32 - 1).max(0)
+    };
+    let room = (output.0 as i32 - 2 * edge).max(1);
+    // As tall as the title's own "REPS" beside it.
+    let mut cap = rows(38);
+    if measure(cap) > room {
+        cap = (cap * room / measure(cap) - 1).max(1);
+    }
+    let (word_w, ring, gap) = (measure(cap).min(room), cap * 2, cap / 4);
+    let scale = cap as f32 / source_cap as f32;
+
+    let caption = match (waiting, view.lowering) {
+        (true, true) => "HOLD",
+        (true, false) => "REST",
+        (false, true) => "LOWER",
+        (false, false) => "LIFT",
+    };
+    let caption_base = edge + rows(22);
+    let ring_top = caption_base + rows(10);
+    let baseline = ring_top + ring / 2 + cap / 2;
+    let width = word_w.max(probe.text_width(Font::Caps, caption, 64 * 2)) + 2 * edge;
+    let height = ring_top + ring + edge;
+    let (w, h) = (width as usize, height as usize);
+    let mut canvas = Canvas::new(w, h, EDGE, atlas);
+    // What is drawn, light on dark, for the edge.
+    let mut ink = Canvas::new(w, h, EDGE, atlas);
+    let mut put = |x: i32, y: i32, colour: Colour, cover: u8, drawn: u8| {
+        if x < 0 || y < 0 || x >= width || y >= height {
+            return;
+        }
+        let at = y as usize * w + x as usize;
+        let lit = |c: u8| ((u16::from(c) * u16::from(cover) + 127) / 255) as u8;
+        let pixel = &mut canvas.pixels[at];
+        *pixel = [pixel[0].max(lit(colour.0)), pixel[1].max(lit(colour.1)), pixel[2].max(lit(colour.2))];
+        ink.pixels[at] = [ink.pixels[at][0].max(drawn); 3];
+    };
+
+    let mut pen = (width - word_w) / 2;
+    for (at, ch) in view.word.chars().enumerate() {
+        let letter_w = (advance(ch) as f32 * scale).ceil() as i32;
+        let (left, colour) = if next(at) {
+            // The key cap: a dark disc in a light ring, the letter in its middle.
+            let (cx, cy, r) = (pen as f32 + ring as f32 / 2.0, (ring_top + ring / 2) as f32, ring as f32 / 2.0 - 1.0);
+            let thick = (ring as f32 / 22.0).max(2.0);
+            for y in ring_top..ring_top + ring {
+                for x in pen..pen + ring {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let disc = (r - d + 0.5).clamp(0.0, 1.0);
+                    let band = ((r - d).min(d - (r - thick)) + 0.5).clamp(0.0, 1.0);
+                    put(x, y, TYPING_LIGHT, (band * 255.0) as u8, (disc * 255.0) as u8);
+                }
+            }
+            (pen + (ring - letter_w) / 2, TYPING_LIGHT)
+        } else {
+            (pen, if waiting || at < typed { TYPING_DIM } else { TYPING_LIGHT })
+        };
+        // The letter at its own size, then each pixel of it here from the four texels around its place there.
+        let pad = 2;
+        let (small_w, small_h) = (advance(ch) + 2 * pad, source_cap + source_cap / 3 + 2 * pad);
+        let mut small = Canvas::new(small_w as usize, small_h as usize, EDGE, big);
+        small.text(pad, pad + source_cap, font, ch.encode_utf8(&mut [0; 4]), TYPING_LIGHT, Align::Left, 0);
+        let texel = |x: i32, y: i32| f32::from(small.pixels[(y.clamp(0, small_h - 1) * small_w + x.clamp(0, small_w - 1)) as usize][0]);
+        let (from_x, from_y) = (left - (pad as f32 * scale) as i32, baseline - ((pad + source_cap) as f32 * scale) as i32);
+        for row in 0..(small_h as f32 * scale).ceil() as i32 {
+            for col in 0..(small_w as f32 * scale).ceil() as i32 {
+                let (u, v) = ((col as f32 + 0.5) / scale - 0.5, (row as f32 + 0.5) / scale - 0.5);
+                let (x0, y0) = (u.floor(), v.floor());
+                let (fx, fy) = (u - x0, v - y0);
+                let (x0, y0) = (x0 as i32, y0 as i32);
+                let cover = (texel(x0, y0) * (1.0 - fx) + texel(x0 + 1, y0) * fx) * (1.0 - fy)
+                    + (texel(x0, y0 + 1) * (1.0 - fx) + texel(x0 + 1, y0 + 1) * fx) * fy;
+                let cover = if scale > 1.0 { ((cover - 88.0) * 255.0 / 80.0).clamp(0.0, 255.0) } else { cover } as u8;
+                if cover > 0 {
+                    put(from_x + col, from_y + row, colour, cover, cover);
+                }
+            }
+        }
+        pen += if next(at) { ring } else { letter_w } + gap;
+    }
+    canvas.text(width / 2, caption_base, Font::Caps, caption, TYPING_LIGHT, Align::Center, 64 * 2);
+    ink.text(width / 2, caption_base, Font::Caps, caption, TYPING_LIGHT, Align::Center, 64 * 2);
+    let alpha = edged(&ink, edge.min(4));
+    (canvas, alpha)
+}
+
+/// Each pixel's alpha as `outline` gives it, but from the square around it, a row pass then a
+/// column pass: this picture is larger and is made again at each letter typed.
+fn edged(ink: &Canvas, radius: i32) -> Vec<u8> {
+    let (w, h) = (ink.width as i32, ink.height as i32);
+    let mut across = vec![0u8; ink.pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let most = (x - radius).max(0)..=(x + radius).min(w - 1);
+            across[(y * w + x) as usize] = most.map(|sx| ink.pixels[(y * w + sx) as usize][0]).max().unwrap_or(0);
+        }
+    }
+    let mut alpha = vec![0u8; ink.pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let most = (y - radius).max(0)..=(y + radius).min(h - 1);
+            alpha[(y * w + x) as usize] = most.map(|sy| across[(sy * w + x) as usize]).max().unwrap_or(0).saturating_mul(2);
+        }
+    }
+    alpha
+}
+
 impl BenchmarkLayer {
     pub(super) fn choose(
         curtain: bool,
@@ -565,7 +726,6 @@ mod tests {
     fn full_stats() -> Stats {
         Stats {
             output: (3840, 2160),
-            title: (2560, 1440),
             card_busy_percent: Some(97),
             card_power_w: Some(220.0),
             card_mhz: Some(2790),
@@ -689,6 +849,49 @@ mod tests {
             Level::Frame => "frame",
             Level::Full => "full",
             Level::Ultra => "ultra",
+        }
+    }
+
+    /// `TYPING_PANEL_PICTURE=/file.png` also writes the panel for a look.
+    #[test]
+    fn the_typing_word_has_no_panel_dims_typed_letters_and_rings_the_next() {
+        use pengvin_loader::keyboard_events::TypingView;
+        let count = |canvas: &Canvas, colour: [u8; 3]| canvas.pixels.iter().filter(|&&p| p == colour).count();
+        let (light, dim) = ([255; 3], [150; 3]);
+        let view = |typed| TypingView { word: "QUADS", typed, lowering: false, waiting: false };
+        let (start, alpha) = typing_panel((2560, 1440), view(0));
+        assert_eq!(alpha.len(), start.width * start.height);
+        assert!(start.width <= 2560 / 2 && start.height <= 1440 / 4, "a word, not the screen");
+        // No panel: the corners and most of the canvas leave the picture as it is, and what is lit is drawn.
+        let last = alpha.len() - 1;
+        assert!([0, start.width - 1, last + 1 - start.width, last].iter().all(|&at| alpha[at] == 0));
+        assert!(alpha.iter().filter(|&&a| a >= 128).count() < alpha.len() / 2);
+        assert!((0..alpha.len()).filter(|&at| start.pixels[at] == light).all(|at| alpha[at] == 255));
+        // (A few pixels on a light letter's rim are as dark as a dim letter's middle.)
+        assert!(count(&start, dim) < 50, "nothing typed");
+        assert!(count(&start, light) > 150);
+
+        // Typed letters are dim, and the key cap's ring has moved to the third letter.
+        let (two, two_alpha) = typing_panel((2560, 1440), view(2));
+        assert!(count(&two, dim) > 150, "Q and U typed");
+        let ring_left = |canvas: &Canvas| {
+            let row = canvas.height / 2;
+            (0..canvas.width).find(|&x| canvas.pixels[row * canvas.width + x] == light).unwrap()
+        };
+        assert!(ring_left(&two) > ring_left(&start) + 40, "two letters to the right");
+
+        // The hold at full: the whole word dim and no letter ringed; only the small word above is light.
+        let waiting = TypingView { word: "QUADS", typed: 0, lowering: true, waiting: true };
+        let (hold, _) = typing_panel((2560, 1440), waiting);
+        assert!(count(&hold, dim) > count(&two, dim));
+        assert!(count(&hold, light) < count(&start, light) / 4);
+
+        // A word too wide for the picture is drawn smaller, inside it.
+        let long = TypingView { word: "HYPERTROPHYWWWWWWWWWWWW", typed: 0, lowering: false, waiting: false };
+        let (narrow, _) = typing_panel((640, 1440), long);
+        assert!(narrow.width <= 640 && narrow.height < start.height);
+        if let Some(file) = std::env::var_os("TYPING_PANEL_PICTURE") {
+            std::fs::write(file, crate::hud::paint::png_with_alpha(&two, Some(&two_alpha))).unwrap();
         }
     }
 

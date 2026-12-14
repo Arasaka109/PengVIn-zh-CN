@@ -135,6 +135,9 @@ pub(super) struct Shadows {
     free: BTreeSet<u32>,
     copies: usize,
     zeros: usize,
+    /// The pool page each address holds a copy of, and the addresses by pool page.
+    shows: BTreeMap<u64, (u64, u64)>,
+    holders: BTreeSet<(u64, u64, u64)>,
 }
 
 pub(super) fn zero(bytes: &[u8]) -> bool {
@@ -174,7 +177,26 @@ impl Shadows {
         &mut chunk[at..at + PAGE as usize]
     }
 
-    pub fn insert_zero(&mut self, page: u64) {
+    fn show(&mut self, page: u64, (pool, offset): (u64, u64)) {
+        if let Some((pool, offset)) = self.shows.insert(page, (pool, offset)) {
+            self.holders.remove(&(pool, offset, page));
+        }
+        self.holders.insert((pool, offset, page));
+    }
+
+    pub fn shows(&self, page: u64) -> Option<(u64, u64)> {
+        self.shows.get(&page).copied()
+    }
+
+    /// The addresses holding a copy of a page of `pool` in `[from, to)`, with the page's offset.
+    pub fn holders(&self, pool: u64, from: u64, to: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.holders
+            .range((pool, from - from % PAGE, 0)..(pool, to, 0))
+            .map(|&(_, offset, page)| (offset, page))
+    }
+
+    pub fn insert_zero(&mut self, page: u64, shows: (u64, u64)) {
+        self.show(page, shows);
         match self.sent.insert(page, ZERO) {
             Some(ZERO) => {}
             was => {
@@ -213,7 +235,7 @@ impl Shadows {
         {
             apply(self.bytes_mut(slot));
             if zero(self.bytes(slot)) {
-                self.insert_zero(page);
+                self.insert_zero(page, shows);
             }
             return;
         }
@@ -230,9 +252,10 @@ impl Shadows {
 
     pub fn insert(&mut self, page: u64, (pool, offset): (u64, u64), bytes: &[u8]) {
         if zero(bytes) {
-            self.insert_zero(page);
+            self.insert_zero(page, (pool, offset));
             return;
         }
+        self.show(page, (pool, offset));
         let (block, k) = place(pool, offset);
         let made = self.made.get(&block).map_or(NONE, |made| made[k]);
         let was = self.slot(page);
@@ -260,6 +283,9 @@ impl Shadows {
         if let Some(was) = self.sent.remove(page) {
             self.let_go(was);
         }
+        if let Some((pool, offset)) = self.shows.remove(&page) {
+            self.holders.remove(&(pool, offset, page));
+        }
     }
 
     pub fn slot(&self, page: u64) -> Option<u32> {
@@ -273,7 +299,8 @@ impl Shadows {
         Some(slot)
     }
 
-    pub fn adopt(&mut self, page: u64, slot: u32) {
+    pub fn adopt(&mut self, page: u64, slot: u32, shows: (u64, u64)) {
+        self.show(page, shows);
         self.share(slot);
         if let Some(was) = self.sent.insert(page, slot) {
             self.let_go(was);
@@ -650,10 +677,10 @@ mod tests {
         shadows.insert(A, (1, 0), &page(0));
         shadows.insert(B, (2, 0), &page(7));
         let zeros = shadows.slot(A).unwrap();
-        shadows.adopt(B, zeros);
+        shadows.adopt(B, zeros, (1, 0));
         assert_eq!((shadows.len(), shadows.held(), shadows.zeros()), (2, 0, 2 * PAGE));
         assert_eq!(shadows.get(B), Some(&page(0)[..]));
-        shadows.adopt(B, zeros);
+        shadows.adopt(B, zeros, (1, 0));
         assert_eq!(shadows.zeros(), 2 * PAGE);
         shadows.remove(A);
         shadows.remove(B);

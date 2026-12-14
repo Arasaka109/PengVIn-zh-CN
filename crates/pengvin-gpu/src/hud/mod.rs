@@ -2,10 +2,12 @@
 //! With frame generation it is copied onto each frame AMD shows, after generation (`Hud::record_held`), so it is
 //! never generated.
 
-mod encode;
+pub(crate) mod encode;
 mod font;
 mod layout;
 mod model;
+mod mods;
+mod overlay;
 mod paint;
 mod results;
 mod stats;
@@ -147,7 +149,6 @@ fn corner_offset(corner: Corner, margin: u32, size: VkExtent2D, output: (u32, u3
 struct Request {
     level: Level,
     output: (u32, u32),
-    title: (u32, u32),
     pq: bool,
     shown: Option<u64>,
 }
@@ -197,7 +198,7 @@ impl Worker {
                 last = Some(std::time::Instant::now());
                 let measurement = crate::frame::begin_hud_sample();
                 let times = frames.times();
-                let figures = stats.gather(ctx, request.output, request.title, request.pq, request.level);
+                let figures = stats.gather(ctx, request.output, request.pq, request.level);
                 let atlas = font::atlas_for_rows(request.output.1);
                 let mut layout = layout::lay_out(request.level, atlas, &times, &figures);
                 if let Some(graph) = &layout.graph {
@@ -236,12 +237,18 @@ struct Panel {
     regions: Option<Arc<[VkBufferImageCopy2]>>,
     times: model::Times,
     built_ns: u64,
+    encode_key: (VkFormat, Option<u32>),
+    encoded: Vec<u32>,
+    dynamic_rows: Vec<(usize, usize)>,
+    generation: u64,
 }
 
 struct BenchmarkPanel {
     output: (u32, u32),
     layer: BenchmarkLayer,
     canvas: paint::Canvas,
+    /// For a layer with no panel behind it: the only parts of the canvas that are copied.
+    regions: Option<Arc<[VkBufferImageCopy2]>>,
 }
 
 static LANDING_HINT: Mutex<Option<Arc<BenchmarkAvailability>>> = Mutex::new(None);
@@ -265,6 +272,16 @@ impl BenchmarkLayer {
             return Self::PreparationError(reason);
         }
         if matches!(benchmark, Self::None)
+            && let Some(view) = pengvin_loader::keyboard_events::typing_view()
+        {
+            return Self::Typing(view);
+        }
+        if matches!(benchmark, Self::None)
+            && let Some(panel) = pengvin_loader::mods::panel()
+        {
+            return Self::Mod(panel);
+        }
+        if matches!(benchmark, Self::None)
             && pengvin_loader::keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Acquire)
             && let Some(hint) = LANDING_HINT.lock().unwrap_or_else(|error| error.into_inner()).clone()
         {
@@ -276,8 +293,10 @@ impl BenchmarkLayer {
     fn same_picture(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Curtain, Self::Curtain) => true,
+            (Self::Mod(a), Self::Mod(b)) => Arc::ptr_eq(a, b),
             (Self::Landing(a), Self::Landing(b)) => Arc::ptr_eq(a, b),
             (Self::PreparationError(a), Self::PreparationError(b)) => Arc::ptr_eq(a, b),
+            (Self::Typing(a), Self::Typing(b)) => a == b,
             (Self::Results(a, a_export, a_focus), Self::Results(b, b_export, b_focus)) => {
                 Arc::ptr_eq(a, b) && Arc::ptr_eq(a_export, b_export) && a_focus == b_focus
             }
@@ -289,6 +308,7 @@ impl BenchmarkLayer {
 pub(crate) struct Hud {
     worker: Option<Worker>,
     worker_refused: bool,
+    mod_images: overlay::Images,
     worker_on: bool,
     uploaded: Option<(Arc<SampledPanel>, Arc<NativeImage>)>,
     held: Vec<Option<Arc<NativeImage>>>,
@@ -296,6 +316,9 @@ pub(crate) struct Hud {
     benchmark_uploaded: Vec<Option<(VkFormat, bool)>>,
     /// One staging buffer a frame in flight: the present's fence says its copy is done.
     staging: Vec<Option<VkBufferAlloc>>,
+    staging_gen: Vec<u64>,
+    scratch: Vec<[u8; 3]>,
+    panel_gen: u64,
     /// The benchmark layers' own staging, so their upload never rewrites or destroys the perf HUD's source.
     benchmark_staging: Vec<Option<VkBufferAlloc>>,
     /// The inline painter's clock, frames and panel for the frames AMD shows.
@@ -318,17 +341,20 @@ pub(crate) struct Held {
     pub regions: Option<Arc<[VkBufferImageCopy2]>>,
 }
 
-/// Where a panel goes on a picture: `margin` pixels in from `corner`.
+/// Performance panels follow a corner. Mod overlays use output pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Place {
-    pub corner: Corner,
-    pub margin: u32,
+pub(crate) enum Place {
+    Corner { corner: Corner, margin: u32 },
+    Pixels(u32, u32),
 }
 
 impl Place {
     /// The panel's top-left texel on an `output` picture; `None` when the picture cannot hold the panel there.
     pub(crate) fn at(self, size: VkExtent2D, output: (u32, u32)) -> Option<(u32, u32)> {
-        corner_offset(self.corner, self.margin, size, output)
+        match self {
+            Self::Corner { corner, margin } => corner_offset(corner, margin, size, output),
+            Self::Pixels(x, y) => fits((x, y), size, output).then_some((x, y)),
+        }
     }
 }
 
@@ -353,12 +379,49 @@ fn panel_margin(layout_scale: f32) -> u32 {
     (24.0 * layout_scale).round() as u32
 }
 
+fn encode_pixels(dst: &mut [u32], src: &[[u8; 3]], encode: impl Fn([u8; 3]) -> u32) {
+    // Most neighbours share a colour, and an HDR10 encode is not free.
+    let mut last = ([0u8; 3], encode([0; 3]));
+    for (texel, &pixel) in dst.iter_mut().zip(src) {
+        if pixel != last.0 {
+            last = (pixel, encode(pixel));
+        }
+        *texel = last.1;
+    }
+}
+
+fn dynamic_row_ranges(layout: &layout::Layout) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(2);
+    if let Some(graph) = &layout.graph {
+        let (y0, y1) = graph.row_bounds(&layout.canvas, layout.scale);
+        if y0 < y1 {
+            ranges.push((y0, y1));
+        }
+    }
+    if let Some(at) = layout.frame_at {
+        let (y0, y1) = layout::frame_number_row_bounds(&layout.canvas, at);
+        if y0 < y1 {
+            ranges.push((y0, y1));
+        }
+    }
+    ranges.sort_unstable_by_key(|&(y0, _)| y0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (y0, y1) in ranges {
+        if let Some(last) = merged.last_mut()
+            && y0 <= last.1
+        {
+            last.1 = last.1.max(y1);
+        } else {
+            merged.push((y0, y1));
+        }
+    }
+    merged
+}
+
 /// What the present knows of the picture.
 pub(crate) struct Picture {
     pub image: VkImage,
     pub extent: VkExtent2D,
-    /// The size of the picture the title presents, before it is fitted to the window.
-    pub title: (u32, u32),
     pub format: VkFormat,
     /// The image is HDR10 (ST 2084).
     pub pq: bool,
@@ -366,17 +429,29 @@ pub(crate) struct Picture {
     pub shown: Option<u64>,
 }
 
+impl Picture {
+    /// The panel's colours as this picture's texels: on an HDR10 one, white at the UI white (`display.hdr_ui_white`,
+    /// else the compositor's reference white).
+    fn encoder(&self) -> Option<impl Fn([u8; 3]) -> u32 + Copy> {
+        encode::encoder(self.format, self.pq.then(|| crate::vk::hdr_settings::settings().ui_white))
+    }
+}
+
 impl Hud {
     pub(crate) fn new(frames_in_flight: usize) -> Hud {
         Hud {
             worker: None,
             worker_refused: false,
+            mod_images: overlay::Images::default(),
             worker_on: false,
             uploaded: None,
             held: vec![None; frames_in_flight],
             benchmark_panel: None,
             benchmark_uploaded: vec![None; frames_in_flight],
             staging: (0..frames_in_flight).map(|_| None).collect(),
+            staging_gen: vec![0; frames_in_flight],
+            scratch: Vec::new(),
+            panel_gen: 0,
             benchmark_staging: (0..frames_in_flight).map(|_| None).collect(),
             started: Instant::now(),
             frames: model::Frames::default(),
@@ -401,9 +476,13 @@ impl Hud {
         let request = Request {
             level,
             output: (picture.extent.width, picture.extent.height),
-            title: picture.title,
             pq: picture.pq,
             shown: picture.shown,
+        };
+        let overlay = if matches!(layer, BenchmarkLayer::None) && pengvin_loader::mods::has_overlay() {
+            overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay).map(Arc::new)
+        } else {
+            None
         };
         let enabled = enabled(level);
         if enabled && self.worker.is_none() && !self.worker_refused {
@@ -412,19 +491,21 @@ impl Hud {
         }
         // Off costs nothing per present: the worker hears only the frame that turns it off.
         let was_on = std::mem::replace(&mut self.worker_on, enabled);
-        let worker = self.worker.as_ref()?;
-        if (enabled || was_on)
+        if let Some(worker) = self.worker.as_ref()
+            && (enabled || was_on)
             && worker.frames.try_send((crate::frame::monotonic_ns(), request)).is_err()
             && !enabled
         {
             // The worker missed the frame that turns it off: send it again next present.
             self.worker_on = true;
         }
-        if !enabled || !matches!(layer, BenchmarkLayer::None) {
+        if (!enabled && overlay.is_none()) || !matches!(layer, BenchmarkLayer::None) {
             return None;
         }
-        let ready = worker.panel.lock().unwrap_or_else(|error| error.into_inner())
-            .as_ref().filter(|panel| panel.request.same_surface(request)).cloned()?;
+        let ready = overlay.or_else(|| {
+            self.worker.as_ref()?.panel.lock().unwrap_or_else(|error| error.into_inner())
+                .as_ref().filter(|panel| panel.request.same_surface(request)).cloned()
+        })?;
         self.benchmark_panel = None;
         if self.uploaded.as_ref().is_none_or(|(panel, _)| !Arc::ptr_eq(panel, &ready)) {
             let image = self.upload_sample(ctx, cmd, slot, &ready)?;
@@ -546,57 +627,113 @@ impl Hud {
         self.frames.frame(now, picture.shown);
         self.frame += 1;
         let level = pengvin_core::hud::level();
+        if pengvin_loader::mods::has_overlay() {
+            let output = (picture.extent.width, picture.extent.height);
+            let request = Request { level, output, pq: picture.pq, shown: picture.shown };
+            if let Some(panel) = overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay) {
+                let bytes = panel.pixels.len() as u64 * 4;
+                let buffer = Self::buffer(ctx, &mut self.staging[slot], bytes)?;
+                // SAFETY: the slot fence has completed and the staging allocation holds the whole crop.
+                let dest = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), panel.pixels.len()) };
+                return overlay::for_copy(&panel, picture.format, buffer.buffer, dest);
+            }
+        }
         if level == Level::Off {
             self.panel = None;
             return None;
         }
-        let encode = encode::encoder(picture.format, picture.pq)?;
+        let encode = picture.encoder()?;
+        let encode_key = (
+            picture.format,
+            picture.pq.then(|| crate::vk::hdr_settings::settings().ui_white.to_bits()),
+        );
         let output = (picture.extent.width, picture.extent.height);
         if self.panel.as_ref().is_none_or(|p| p.level != level || p.output != output || now - p.built_ns >= REFRESH_NS) {
             let times = self.frames.times();
-            let stats = self.sampler.gather(ctx, output, picture.title, picture.pq, level);
+            let stats = self.sampler.gather(ctx, output, picture.pq, level);
             let layout = layout::lay_out(level, font::atlas_for_rows(output.1), &times, &stats);
             // Built with the panel, a few times a second, not for each frame it is copied onto.
             let regions = layout.alpha.as_deref().map(|alpha| {
                 let runs = encode::drawn_runs(alpha, layout.canvas.width);
                 run_regions(&runs, layout.canvas.width as u32).into()
             });
-            self.panel = Some(Panel { level, output, layout, regions, times, built_ns: now });
+            let dynamic_rows = dynamic_row_ranges(&layout);
+            let mut encoded = self.panel.take().map(|p| p.encoded).unwrap_or_default();
+            encoded.resize(layout.canvas.pixels.len(), 0);
+            encode_pixels(&mut encoded, &layout.canvas.pixels, encode);
+            self.panel_gen += 1;
+            self.panel = Some(Panel {
+                level,
+                output,
+                layout,
+                regions,
+                times,
+                built_ns: now,
+                encode_key,
+                encoded,
+                dynamic_rows,
+                generation: self.panel_gen,
+            });
+        } else if let Some(panel) = self.panel.as_mut()
+            && panel.encode_key != encode_key
+        {
+            panel.encoded.resize(panel.layout.canvas.pixels.len(), 0);
+            encode_pixels(&mut panel.encoded, &panel.layout.canvas.pixels, encode);
+            panel.encode_key = encode_key;
+            self.panel_gen += 1;
+            panel.generation = self.panel_gen;
         }
         let panel = self.panel.as_ref()?;
 
         let still = &panel.layout.canvas;
-        let place = Place { corner: appearance().look.corner, margin: panel_margin(panel.layout.scale) };
+        let place = Place::Corner { corner: appearance().look.corner, margin: panel_margin(panel.layout.scale) };
         let (width, height) = (still.width as u32, still.height as u32);
         place.at(VkExtent2D { width, height }, output)?; // the picture cannot hold this level
-        // This copy is not blended, so the background is not told apart.
-        let mut canvas = paint::Canvas {
-            width: still.width,
-            height: still.height,
-            pixels: still.pixels.clone(),
-            atlas: still.atlas,
-            surface: None,
-        };
-        if let Some(graph) = &panel.layout.graph {
-            graph.draw(&mut canvas, &self.frames.columns(graph.columns()), &panel.times, panel.layout.scale);
-        }
-        if let Some(at) = panel.layout.frame_at {
-            layout::frame_number(&mut canvas, at, panel.layout.tracking_64, self.frame);
-        }
 
         let bytes = u64::from(width) * u64::from(height) * 4;
         let store = Self::upload_store(&mut self.staging, &mut self.benchmark_staging, slot, &BenchmarkLayer::None)?;
+        let prev_mapped = store.as_ref().map(|b| b.mapped);
         let buffer = Self::buffer(ctx, store, bytes)?;
+        let buffer_recreated = prev_mapped != Some(buffer.mapped);
         // SAFETY: the buffer is mapped, host coherent and at least `bytes` long, and the card is
         // done with it: its slot's fence was waited for.
-        let texels = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), canvas.pixels.len()) };
-        // Most neighbours share a colour, and an HDR10 encode is not free.
-        let mut last = ([0u8; 3], encode([0; 3]));
-        for (texel, &pixel) in texels.iter_mut().zip(&canvas.pixels) {
-            if pixel != last.0 {
-                last = (pixel, encode(pixel));
+        let texels = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), still.pixels.len()) };
+        if buffer_recreated || self.staging_gen.get(slot).copied().unwrap_or(0) != panel.generation {
+            texels.copy_from_slice(&panel.encoded);
+            if let Some(slot_gen) = self.staging_gen.get_mut(slot) {
+                *slot_gen = panel.generation;
             }
-            *texel = last.1;
+        }
+        if !panel.dynamic_rows.is_empty() {
+            if self.scratch.len() != still.pixels.len() {
+                self.scratch.resize(still.pixels.len(), [0; 3]);
+            }
+            let row_w = still.width;
+            for &(y0, y1) in &panel.dynamic_rows {
+                let start = y0 * row_w;
+                let end = y1 * row_w;
+                self.scratch[start..end].copy_from_slice(&still.pixels[start..end]);
+            }
+            // This copy is not blended, so the background is not told apart.
+            let mut canvas = paint::Canvas {
+                width: still.width,
+                height: still.height,
+                pixels: std::mem::take(&mut self.scratch),
+                atlas: still.atlas,
+                surface: None,
+            };
+            if let Some(graph) = &panel.layout.graph {
+                graph.draw(&mut canvas, &self.frames.columns(graph.columns()), &panel.times, panel.layout.scale);
+            }
+            if let Some(at) = panel.layout.frame_at {
+                layout::frame_number(&mut canvas, at, panel.layout.tracking_64, self.frame);
+            }
+            self.scratch = canvas.pixels;
+            for &(y0, y1) in &panel.dynamic_rows {
+                let start = y0 * row_w;
+                let end = y1 * row_w;
+                encode_pixels(&mut texels[start..end], &self.scratch[start..end], encode);
+            }
         }
         Some(Painted { buffer: buffer.buffer, place, size: VkExtent2D { width, height }, regions: panel.regions.clone() })
     }
@@ -612,7 +749,7 @@ impl Hud {
         if matches!(layer, BenchmarkLayer::None) {
             return false;
         }
-        let Some(encode) = encode::encoder(picture.format, picture.pq) else {
+        let Some(encode) = picture.encoder() else {
             return false;
         };
         let output = (picture.extent.width, picture.extent.height);
@@ -621,11 +758,19 @@ impl Hud {
             .as_ref()
             .is_none_or(|panel| panel.output != output || !panel.layer.same_picture(&layer))
         {
+            let mut regions = None;
             let canvas = match &layer {
                 BenchmarkLayer::Curtain => results::curtain(output),
+                BenchmarkLayer::Mod(panel) => mods::paint(panel, output),
                 BenchmarkLayer::Landing(availability) => layout::landing_hint(output, availability),
                 BenchmarkLayer::PreparationError(reason) => {
                     layout::benchmark_hint(output, "Benchmark could not start", Some(reason))
+                }
+                BenchmarkLayer::Typing(view) => {
+                    let (canvas, alpha) = layout::typing_panel(output, *view);
+                    let runs = encode::drawn_runs(&alpha, canvas.width);
+                    regions = Some(block_regions(&runs, canvas.width as u32).into());
+                    canvas
                 }
 
                 BenchmarkLayer::Results(report, export, focus) => {
@@ -637,6 +782,7 @@ impl Hud {
                 output,
                 layer,
                 canvas,
+                regions,
             });
             self.benchmark_uploaded.fill(None);
         }
@@ -656,9 +802,14 @@ impl Hud {
             self.benchmark_uploaded[slot] = Some(encoding);
         }
         let (width, height) = (canvas.width as u32, canvas.height as u32);
-        let offset = if matches!(panel.layer, BenchmarkLayer::Landing(_) | BenchmarkLayer::PreparationError(_)) {
+        let offset = if let BenchmarkLayer::Mod(descriptor) = &panel.layer {
+            mods::offset(descriptor, canvas, output)
+        } else if matches!(panel.layer, BenchmarkLayer::Landing(_) | BenchmarkLayer::PreparationError(_)) {
             let margin = output.1 / 24;
             (margin.min(output.0 - width), (output.1 - height).saturating_sub(margin))
+        } else if matches!(panel.layer, BenchmarkLayer::Typing(_)) {
+            // Low in the middle, clear of the title's prompts in the corner.
+            ((output.0 - width) / 2, (output.1 - height).saturating_sub(output.1 / 10))
         } else {
             ((output.0 - width) / 2, (output.1 - height) / 2)
         };
@@ -671,7 +822,7 @@ impl Hud {
             offset,
             VkExtent2D { width, height },
             output,
-            None,
+            panel.regions.as_deref(),
         );
         matches!(panel.layer, BenchmarkLayer::Curtain)
     }
@@ -894,6 +1045,45 @@ fn run_regions(runs: &[Run], width: u32) -> Vec<VkBufferImageCopy2> {
         .collect()
 }
 
+/// `run_regions` with fewer copies: a run that the row above also has, from the same column and as wide,
+/// is one block with it. `runs` come a row at a time, top to bottom.
+fn block_regions(runs: &[Run], width: u32) -> Vec<VkBufferImageCopy2> {
+    // (x, y, width, height) of each block; `open` are the ones the last row reached.
+    let mut blocks: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while at < runs.len() {
+        let y = runs[at].y;
+        let mut reached = Vec::new();
+        while at < runs.len() && runs[at].y == y {
+            let run = &runs[at];
+            let above = open.iter().copied().find(|&block| {
+                let (x, top, w, h) = blocks[block];
+                x == run.x && w == run.width && top + h == y
+            });
+            reached.push(match above {
+                Some(block) => {
+                    blocks[block].3 += 1;
+                    block
+                }
+                None => {
+                    blocks.push((run.x, y, run.width, 1));
+                    blocks.len() - 1
+                }
+            });
+            at += 1;
+        }
+        open = reached;
+    }
+    blocks
+        .into_iter()
+        .map(|(x, y, w, h)| {
+            let texel = u64::from(y) * u64::from(width) + u64::from(x);
+            region(texel * 4, width, (x, y), VkExtent2D { width: w, height: h })
+        })
+        .collect()
+}
+
 fn record_copies(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, image: VkImage, regions: &[VkBufferImageCopy2]) {
     let info = VkCopyBufferToImageInfo2 {
         sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
@@ -911,6 +1101,26 @@ fn record_copies(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, image:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_one_under_the_other_are_copied_as_one_block() {
+        let run = |x, y, width| Run { x, y, width };
+        // Two rows of the same run, a second run beside the lower one, then the same run after a gap.
+        let blocks = block_regions(&[run(2, 0, 3), run(2, 1, 3), run(7, 1, 1), run(2, 3, 3)], 10);
+        let seen: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.imageOffset.x, b.imageOffset.y, b.imageExtent.width, b.imageExtent.height, b.bufferOffset, b.bufferRowLength))
+            .collect();
+        assert_eq!(seen, [(2, 0, 3, 2, 8, 10), (7, 1, 1, 1, 68, 10), (2, 3, 3, 1, 128, 10)]);
+
+        let view = pengvin_loader::keyboard_events::TypingView { word: "GLUTES", typed: 2, lowering: false, waiting: false };
+        let (canvas, alpha) = layout::typing_panel((2560, 1440), view);
+        let runs = encode::drawn_runs(&alpha, canvas.width);
+        let blocks = block_regions(&runs, canvas.width as u32);
+        let texels = |regions: &[VkBufferImageCopy2]| regions.iter().map(|r| r.imageExtent.width * r.imageExtent.height).sum::<u32>();
+        assert_eq!(texels(&blocks), texels(&run_regions(&runs, canvas.width as u32)), "the blocks hold what the runs do");
+        assert!(blocks.len() < runs.len());
+    }
 
     #[test]
     fn benchmark_layer_stages_its_pixels_apart_from_the_performance_hud_slot() {
@@ -985,7 +1195,7 @@ mod tests {
             ("a picture shorter than the panel and its margin", Corner::BottomLeft, (20, 4), None),
         ];
         for (name, corner, output, want) in cases {
-            assert_eq!(Place { corner, margin: 2 }.at(size, output), want, "case {name}");
+            assert_eq!(Place::Corner { corner, margin: 2 }.at(size, output), want, "case {name}");
         }
     }
 

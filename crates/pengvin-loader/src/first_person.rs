@@ -83,6 +83,10 @@
 //! step again, unless the title leaves it itself. larp-villain has since let View ask for the
 //! toggle with a view forced (1f2b6f5).
 //!
+//! First person has no fade where a camera comes up while the view is in it: the phone taken out,
+//! for one ([`camera_fade`], which the toggle's query tells where first person begins). The
+//! switches into and out of it fade as the title has them.
+//!
 //! The log says what the hook saw: each step it asks, with the View action pressed; a View press
 //! that asks nothing, once per View and context seen, the first few, with the context's flags;
 //! and the first few changes of the view state the toggle's query sees.
@@ -102,6 +106,8 @@ use pengvin_probe::Mutex;
 
 use crate::detour::DetourError;
 use crate::frame_rate::Patched;
+
+mod camera_fade;
 
 /// The view context's update (image offset), and its bytes from there to the end of the hooked
 /// call: their length and FNV-1a 64 hash.
@@ -519,6 +525,11 @@ unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, ac
     };
     // SAFETY: the context the title is updating on this thread.
     let state = i64::from(unsafe { std::ptr::read_unaligned((context + STATE) as *const i32) });
+    // SAFETY: as above; the phone's flags are the context's own fields.
+    let phone = [REQUEST, PHONE[0], PHONE[1]]
+        .iter()
+        .any(|&at| unsafe { std::ptr::read((context + at) as *const u8) } != 0);
+    camera_fade::note(state == i64::from(FIRST_PERSON) && !phone);
     let was = LAST_STATE.swap(state, Relaxed);
     if was != state && STATE_CHANGES.fetch_add(1, Relaxed) < PROBED_STATES {
         let from = (was != i64::MIN).then_some(was);
@@ -667,6 +678,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
     if !report("View's fourth step, by the title's own toggle", WINDOW + CALL, view, "not patched")? {
         return Ok(());
     }
+    // SAFETY: the caller's promise.
+    let quiet = unsafe { camera_fade::apply(base, size) };
+    report(
+        "no fade where a camera comes up in first person (the phone taken out)",
+        camera_fade::SITE,
+        quiet,
+        "a camera that comes up in first person fades the screen to black and back",
+    )?;
     // SAFETY: the caller's promise.
     let kept = unsafe { keep_camera(base, size) };
     if !report(

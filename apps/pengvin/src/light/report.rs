@@ -271,6 +271,12 @@ impl Capture {
                 facts.push((label, format!("{ms:.2} ms/frame")));
             }
         }
+        if let Some(us) = mean(times().filter_map(|t| t.feed_host_us).map(f64::from)) {
+            facts.push(("Mean Feed host time", format!("{:.2} ms/frame", us / 1000.)));
+        }
+        if let Some(calls) = mean(times().filter_map(|t| t.dispatch_x_calls).map(f64::from)) {
+            facts.push(("Mean DispatchX", format!("{calls:.2} calls/frame")));
+        }
         for (stage, label) in [
             (Stage::Pacer, "GPU busy (pacer)"),
             (Stage::GraphicsBatch, "Graphics batch"),
@@ -409,5 +415,56 @@ impl Capture {
             }
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pengvin_gpu::light::Frame;
+
+    #[test]
+    fn workload_means_include_idle_intervals_and_skip_missing_measurements() {
+        let old: Timing = serde_json::from_value(serde_json::json!({
+            "sim_cpu_us": 0, "sim_to_present_us": 0, "queue_us": 0,
+            "display_wait_us": 0, "flip_wait_us": 0, "fence_us": 0,
+            "acquire_us": 0, "present_us": 0, "limiter_us": 0, "anti_lag_us": 0,
+            "urgent_compiles": 0, "urgent_links": 0, "draws": 0
+        }))
+        .unwrap();
+        let measured = |us, calls| Timing {
+            feed_host_us: Some(us),
+            dispatch_x_calls: Some(calls),
+            ..old
+        };
+        let mut clip = Capture::new();
+        let mut push = |timing| {
+            clip.frames.push_back(Frame {
+                at_us: clip.frames.len() as u64 * 10_000,
+                generated: 0,
+                confirmed: 0,
+                timing,
+            });
+        };
+        push(Some(measured(90_000, 99)));
+        push(Some(old));
+        push(None);
+        push(Some(measured(3_000, 5)));
+        push(Some(measured(0, 0)));
+
+        let facts = |clip: &Capture| {
+            clip.report()
+                .facts
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let mixed = facts(&clip);
+        assert_eq!(mixed["Mean Feed host time"], "1.50 ms/frame");
+        assert_eq!(mixed["Mean DispatchX"], "2.50 calls/frame");
+
+        clip.frames.truncate(3);
+        let missing = facts(&clip);
+        assert!(!missing.contains_key("Mean Feed host time"));
+        assert!(!missing.contains_key("Mean DispatchX"));
     }
 }

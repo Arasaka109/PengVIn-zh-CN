@@ -75,6 +75,8 @@ pub enum Event {
         record: PathBuf,
         #[serde(skip_serializing_if = "Vec::is_empty", default)]
         xids: Vec<super::record::Xid>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        cause: Option<super::record::Cause>,
     },
     #[serde(rename = "ended")]
     BenchmarkEnded {
@@ -117,6 +119,15 @@ enum Sink {
 
 pub struct Reporter {
     sink: Sink,
+    shaders_tx: Mutex<Option<std::sync::mpsc::Sender<Progress>>>,
+}
+
+pub struct ShadersSubscription<'a>(&'a Reporter);
+
+impl Drop for ShadersSubscription<'_> {
+    fn drop(&mut self) {
+        *self.0.shaders_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
 }
 
 impl Reporter {
@@ -129,12 +140,16 @@ impl Reporter {
                 line_open: Mutex::new(false),
             }
         };
-        Self { sink }
+        Self {
+            sink,
+            shaders_tx: Mutex::new(None),
+        }
     }
 
     pub fn to(listener: impl Fn(Said) + Send + Sync + 'static) -> Self {
         Self {
             sink: Sink::Listener(Box::new(listener)),
+            shaders_tx: Mutex::new(None),
         }
     }
 
@@ -142,7 +157,13 @@ impl Reporter {
     pub(crate) fn recording() -> Self {
         Self {
             sink: Sink::Recorded(Mutex::new(Vec::new())),
+            shaders_tx: Mutex::new(None),
         }
+    }
+
+    pub fn subscribe_shaders(&self, tx: std::sync::mpsc::Sender<Progress>) -> ShadersSubscription<'_> {
+        *self.shaders_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        ShadersSubscription(self)
     }
 
     #[cfg(test)]
@@ -159,6 +180,10 @@ impl Reporter {
 
     pub fn listens(&self) -> bool {
         matches!(self.sink, Sink::Listener(_))
+    }
+
+    pub fn allows_progress_window(&self) -> bool {
+        matches!(self.sink, Sink::Terminal { .. })
     }
 
     pub fn installing(&self, stage: &str) {
@@ -190,6 +215,14 @@ impl Reporter {
     }
 
     pub fn event(&self, event: Event) {
+        if let Event::Shaders(progress) = &event {
+            let mut guard = self.shaders_tx.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tx) = guard.as_ref()
+                && tx.send(*progress).is_err()
+            {
+                *guard = None;
+            }
+        }
         let (tty, line_open) = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Event(event)),
             #[cfg(test)]
@@ -269,10 +302,13 @@ impl Reporter {
             Event::Scene(scened) => {
                 let _ = writeln!(out, "{scened}");
             }
-            Event::Ended { record, xids, .. } => {
+            Event::Ended { record, xids, cause, .. } => {
                 let _ = writeln!(out, "run record: {}", record.display());
                 for xid in xids {
                     let _ = writeln!(out, "{xid}");
+                }
+                if let Some(cause) = cause {
+                    let _ = writeln!(out, "GPU device lost: {}", cause.message());
                 }
             }
             Event::BenchmarkEnded {
@@ -332,5 +368,38 @@ impl Reporter {
 fn write_json(out: &mut impl Write, value: &impl Serialize) {
     if let Ok(line) = serde_json::to_string(value) {
         let _ = writeln!(out, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reporter_forwards_shader_progress_only_while_subscribed() {
+        let reporter = Reporter::recording();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sample = Progress {
+            done: 12,
+            total: 40,
+            compiled: 10,
+            cached: 2,
+            failed: 0,
+            seconds: 3,
+        };
+        let sub = reporter.subscribe_shaders(tx);
+        reporter.event(Event::Shaders(sample));
+        assert_eq!(rx.try_recv().expect("forwarded").done, 12);
+        drop(sub);
+        reporter.event(Event::Shaders(sample));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn progress_window_only_allowed_on_terminal_sink() {
+        assert!(Reporter::new(false).allows_progress_window());
+        assert!(!Reporter::new(true).allows_progress_window());
+        assert!(!Reporter::to(|_| {}).allows_progress_window());
+        assert!(!Reporter::recording().allows_progress_window());
     }
 }

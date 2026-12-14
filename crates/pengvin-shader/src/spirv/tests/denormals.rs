@@ -324,6 +324,10 @@ fn mixed_fma_flushes_its_single_precision_sources_and_result() {
     for inputs in [[1, 0x7f7f_ffff, 0], [0x9e80_0000, 0x2000_0000, 0]] {
         agrees("v_fma_mix_f32", &inputs, 1, std::slice::from_ref(&mix), nvidia());
     }
+    let partial = Target { partial_hw_f32_flush: true, ..nvidia() };
+    let mods = Mods { clamp: true, opsel_hi: 0b110, opsel: 0b100, ..Mods::default() };
+    let mix = assemble("v_fma_mix_f32", Some(Arg::V(0)), &[Arg::V(1), Arg::V(2), Arg::V(2)], mods).unwrap();
+    agrees("v_fma_mix_f32", &[0x8000_0000, 0x8000_3c00], 1, &[mix], partial);
 }
 
 #[test]
@@ -2151,4 +2155,22 @@ fn fma_mix_f32_all_f16_skips_settle_and_mixed_joins_fused_group() {
             "clamped mixed v_fma_mix_f32 {inputs:08x?}"
         );
     }
+}
+
+#[test]
+fn masked_wave32_readfirstlane_rejoins_the_subgroup_before_broadcast() {
+    let target = Target { partial_hw_f32_flush: true, ..nvidia() };
+    let ops = [
+        assemble("v_cmpx_eq_i32", None, &[Arg::Code(132), Arg::V(0)], Mods::default()).unwrap(),
+        mov(1, 42),
+        assemble("v_readfirstlane_b32", Some(Arg::S(4)), &[Arg::V(1)], Mods::default()).unwrap(),
+    ];
+    let words = module(&[], 1, &ops, true, target);
+    let insts = spirv_insts(&words);
+    let read = insts.iter().position(|&(op, _)| op == OP_GROUP_NON_UNIFORM_BROADCAST).unwrap();
+    let scope = insts[read].1[2];
+    let ty = insts[read].1[0];
+    let zero = insts.iter().find(|&&(op, a)| op == OP_CONSTANT && a[0] == ty && a[2] == 0).unwrap().1[1];
+    let mut block = insts[..read].iter().rev().take_while(|(op, _)| *op != OP_LABEL);
+    assert!(block.any(|&(op, a)| op == OP_CONTROL_BARRIER && a == [scope, scope, zero]));
 }

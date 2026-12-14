@@ -1,5 +1,9 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use pengvin_gpu::d3d12x::precompile::Left;
 use serde::{Deserialize, Serialize};
@@ -46,9 +50,19 @@ pub fn left(steps: &Steps) -> Left {
     pengvin_gpu::d3d12x::precompile::left(&steps.settings.paths.cache, steps.stamp.inputs(steps.game.path()))
 }
 
-fn choose(wanted: Precompile, left: &Left) -> Option<Pass> {
+fn choose(wanted: Precompile, left: &Left, nvidia: bool, reporter: &Reporter) -> Option<Pass> {
     match wanted {
-        Precompile::Off => None,
+        Precompile::Off => {
+            if nvidia && left.first_uses {
+                reporter.note(
+                    "shaders: first-use precompilation is out of date. Building shaders on demand \
+                     can cause long pauses on NVIDIA. Try --precompile first. With a cold cache, \
+                     this can take multiple hours. Later runs reuse the results while the cache \
+                     is up to date.",
+                );
+            }
+            None
+        }
         Precompile::All if left.all => Some(Pass::All),
         Precompile::First | Precompile::All if left.first_uses => Some(Pass::FirstUses),
         Precompile::First | Precompile::All => None,
@@ -79,20 +93,115 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
     }
 }
 
+fn has_display() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+fn should_show_window(show_window: bool, allows_window: bool, display: bool) -> bool {
+    show_window && allows_window && display
+}
+
+struct ProgressWindow<'a> {
+    subscription: Option<super::report::ShadersSubscription<'a>>,
+    child: Option<Child>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<'a> ProgressWindow<'a> {
+    fn open(steps: &Steps, reporter: &'a Reporter) -> Option<Self> {
+        let mut cmd = Command::new(&steps.exe);
+        cmd.arg("shaders-progress");
+        for var in [
+            "LD_PRELOAD",
+            "VK_INSTANCE_LAYERS",
+            "VK_LOADER_LAYERS_ENABLE",
+            "MANGOHUD",
+        ] {
+            cmd.env_remove(var);
+        }
+        Self::open_command(cmd, reporter)
+    }
+
+    fn open_command(mut cmd: Command, reporter: &'a Reporter) -> Option<Self> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (tx, rx) = mpsc::channel::<super::channel::Progress>();
+        let Ok(writer) = std::thread::Builder::new()
+            .name("shaders-progress-pipe".to_owned())
+            .spawn(move || {
+                while let Ok(progress) = rx.recv() {
+                    let Ok(mut line) = serde_json::to_vec(&progress) else {
+                        continue;
+                    };
+                    line.push(b'\n');
+                    if stdin.write_all(&line).is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let subscription = reporter.subscribe_shaders(tx);
+        Some(Self {
+            subscription: Some(subscription),
+            child: Some(child),
+            writer: Some(writer),
+        })
+    }
+}
+
+impl Drop for ProgressWindow<'_> {
+    fn drop(&mut self) {
+        // Drop the subscription first so the mpsc Sender closes and the writer exits on EOF.
+        drop(self.subscription.take());
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
 pub fn pass(
     steps: &Steps,
     wanted: Precompile,
     unit: Option<&str>,
     reporter: &Reporter,
     log: Option<&File>,
+    show_window: bool,
 ) -> Result<Passed, Failure> {
     let left = left(steps);
-    let Some(chosen) = choose(wanted, &left) else {
+    let Some(chosen) = choose(wanted, &left, steps.stamp.nvidia, reporter) else {
         if let Some(poisoned) = &left.poisoned {
             reporter.note(poisoned);
         }
         return Ok(Passed::Done);
     };
+    let _window = should_show_window(show_window, reporter.allows_progress_window(), has_display())
+        .then(|| ProgressWindow::open(steps, reporter))
+        .flatten();
     reporter.event(Event::Phase {
         phase: Phase::Shaders,
         state: Stage::Started,
@@ -147,4 +256,61 @@ pub fn pass(
         code: (passed == Passed::Failed).then_some(1),
     });
     Ok(passed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::channel::Progress;
+
+    #[test]
+    fn off_warns_only_for_pending_first_uses_on_nvidia() {
+        let reporter = Reporter::recording();
+        let stale = Left { first_uses: true, all: false, poisoned: None };
+        let current = Left { first_uses: false, all: true, poisoned: None };
+
+        assert_eq!(choose(Precompile::Off, &stale, true, &reporter), None);
+        let notes = reporter.take_recorded();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["event"], "note");
+        assert!(notes[0]["text"].as_str().unwrap().contains("--precompile first"));
+
+        choose(Precompile::Off, &current, true, &reporter);
+        choose(Precompile::Off, &stale, false, &reporter);
+        choose(Precompile::First, &stale, true, &reporter);
+        assert!(reporter.take_recorded().is_empty());
+    }
+
+    #[test]
+    fn progress_window_gate_skips_non_terminal_and_headless_runs() {
+        assert!(should_show_window(true, true, true));
+        assert!(!should_show_window(false, true, true));
+        assert!(!should_show_window(true, false, true));
+        assert!(!should_show_window(true, true, false));
+    }
+
+    #[test]
+    fn progress_window_drop_handles_eof_and_early_exit() {
+        let reporter = Reporter::recording();
+        let sample = Progress {
+            done: 1,
+            total: 10,
+            compiled: 1,
+            cached: 0,
+            failed: 0,
+            seconds: 1,
+        };
+
+        let mut eof_cmd = Command::new("sh");
+        eof_cmd.args(["-c", "cat >/dev/null"]);
+        let window = ProgressWindow::open_command(eof_cmd, &reporter).expect("spawn cat");
+        reporter.event(Event::Shaders(sample));
+        drop(window);
+
+        let mut early_cmd = Command::new("true");
+        early_cmd.args::<[&str; 0], _>([]);
+        let window = ProgressWindow::open_command(early_cmd, &reporter).expect("spawn true");
+        reporter.event(Event::Shaders(sample));
+        drop(window);
+    }
 }

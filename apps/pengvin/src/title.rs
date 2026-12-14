@@ -1,3 +1,5 @@
+mod native_jobs;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -263,19 +265,27 @@ fn check_cpu_features() -> Result<()> {
 }
 
 fn fsr4_asked() -> Option<pengvin_loader::resolution::Fsr4Preset> {
-    let preset = pengvin_loader::resolution::Fsr4Preset::asked()?;
+    let preset = pengvin_loader::resolution::Fsr4Preset::asked();
+    if preset.is_none() && !crate::pengvin_menu::enabled() {
+        return None;
+    }
     let settings = crate::settings::get();
     pengvin_hle::modules::fidelityfx::set_prefer_fsr3(
         settings.display.upscaler == pengvin_loader::resolution::Upscaler::Fsr3,
     );
     let dir = settings.paths.fsr4();
+    if preset.is_none() {
+        pengvin_hle::modules::fidelityfx::defer_attach();
+    }
     match pengvin_hle::modules::fidelityfx::ask(&dir) {
         Ok(what) => {
-            println!("fsr4: {what}");
-            Some(preset)
+            println!("fsr4: {what}{}", if preset.is_some() { "" } else { " (ready for the menu to switch to)" });
+            preset
         }
         Err(why) => {
-            println!("fsr4: {why}: the title's own upscaler runs");
+            if preset.is_some() {
+                println!("fsr4: {why}: the title's own upscaler runs");
+            }
             None
         }
     }
@@ -312,10 +322,12 @@ pub fn depth_of_field_active() -> bool {
 }
 
 fn finish_play() {
+    pengvin_loader::mods::shutdown();
+    pengvin_gpu::external::clear_pre_upscale_hooks();
     pengvin_gpu::light::flush();
     crate::pengvin_menu::config::flush_hud_press();
     let generated = pengvin_gpu::vk::dlssg::generated_frames();
-    if generated > 0 || crate::settings::get().display.xefg || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
+    if generated > 0 || crate::settings::get().display.apex_nr || crate::settings::get().display.xefg || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
         tracing::info!(generated, "Frame generation: generated frames accepted for presentation");
         crate::run::channel::play_frame_generation(generated > 0);
     }
@@ -375,6 +387,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::after_suspend(finish_play);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
+        pengvin_gpu::d3d12x::warm_objects(crate::settings::get().run.warm_objects);
     }
     if execute && let Some(set) = &crate::settings::get().dev.title_set {
         let shadow = crate::settings::get().paths.cache.join(format!("{:08X}/title-set", title.id));
@@ -388,13 +401,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
 
     let settings = crate::settings::get();
     let display = &settings.display;
+    pengvin_hle::modules::fidelityfx::models::choose(display.fsr4_model);
     let xess = execute && display.upscaler == pengvin_loader::resolution::Upscaler::Xess;
     let shared = execute && settings.live_upscaling()
         && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
     if shared {
         pengvin_hle::modules::fidelityfx::enable_switching(
             display.selected_upscaler(), display.upscaler_quality,
-            pengvin_gpu::external::dlss::Files::in_folder(&settings.paths.dlss()),
+            settings.dlss_files(),
             settings.verified_xess().then(|| settings.paths.xess()),
         ).map_err(anyhow::Error::msg)?;
     }
@@ -482,6 +496,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     unsafe { title.finish()? };
     // SAFETY: the title, mapped, its TLS set up by `finish`.
     unsafe { pengvin_loader::remember_title_tls(base, &title.main.info) };
+    // Keep IMAGE_PATHS in step when the loader forgets a module path (unload),
+    // so a reused base never resolves to the previous module's path.
+    pengvin_win32::loader::set_forget_hook(pengvin_hle::runtime::forget_image);
     let late_dir = title_dir.to_path_buf();
     pengvin_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         let host = HostPolicy::default();
@@ -494,7 +511,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         let resolver = HleResolver::new(HostPolicy::none());
         let chain = pengvin_hle::modules::bink::SkipMovies { inner: &resolver };
         // SAFETY: the title calls `LoadLibrary` on a thread with a TEB, after `finish`.
-        let loaded = unsafe { pengvin_loader::load_late(file, &late_dir, &wanted, &chain) }
+        let loaded = unsafe { pengvin_loader::load_late(file, &late_dir, &wanted, &chain, false) }
             .map_err(|e| format!("{e:#}"))?;
         Ok(loaded.map(|(base, new)| {
             for dll in new {
@@ -514,6 +531,94 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             base
         }))
     }));
+    // Unified PE mod reloader for drop-in `.dll` cores and `.asi` plugins under `dev.asi`.
+    // Resolves against HLE/title DLLs and falls back to PengVIn's built-in Win64 hosts
+    // (ViceHook / ScriptHook-VI) only when the user did not supply that `.dll` core.
+    pengvin_loader::mods::install_pe_reloader(Box::new(
+        |real, shadow_dir, shadow_file, strict, present_cores| {
+            struct ModImportChain<'a, R: pengvin_loader::ImportResolver> {
+                inner: &'a R,
+                present_cores: &'a std::collections::HashSet<String>,
+            }
+            impl<R: pengvin_loader::ImportResolver> pengvin_loader::ImportResolver
+                for ModImportChain<'_, R>
+            {
+                fn resolve(
+                    &self,
+                    dll: &str,
+                    symbol: &pengvin_pe::ImportSymbol,
+                ) -> pengvin_loader::Resolution {
+                    let hit = self.inner.resolve(dll, symbol);
+                    if !matches!(hit, pengvin_loader::Resolution::Missing) {
+                        return hit;
+                    }
+                    if !self.present_cores.contains(&dll.to_ascii_lowercase())
+                        && let Some(address) = pengvin_loader::mods::resolve_synthetic_host_export(
+                            dll,
+                            &symbol.to_string(),
+                        )
+                    {
+                        return pengvin_loader::Resolution::Found {
+                            address,
+                            provenance: pengvin_loader::Provenance::Host,
+                        };
+                    }
+                    pengvin_loader::Resolution::Missing
+                }
+            }
+            let host = HostPolicy::default();
+            let wanted = |dll: &str| {
+                host.allows(dll) || !pengvin_hle::registry().iter().any(|m| m.serves(dll))
+            };
+            let resolver = HleResolver::new(HostPolicy::none());
+            let bink = pengvin_hle::modules::bink::SkipMovies { inner: &resolver };
+            let chain = ModImportChain {
+                inner: &bink,
+                present_cores,
+            };
+            // SAFETY: caller's thread has a TEB and the title image is finished.
+            let loaded = unsafe {
+                pengvin_loader::load_late(shadow_file, shadow_dir, &wanted, &chain, strict)
+            }
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(loaded.map(|(_, loaded)| {
+                let mut lines = Vec::new();
+                for dll in &loaded {
+                    lines.push(format!(
+                        "bound          {}: {} hle/title, {} win32, {} missing",
+                        dll.name,
+                        dll.bound.hle,
+                        dll.bound.win32,
+                        dll.bound.missing.len()
+                    ));
+                    let image_path = if dll.name.eq_ignore_ascii_case(shadow_file) {
+                        real.to_path_buf()
+                    } else if let Some(sibling) =
+                        real.parent().map(|dir| dir.join(&dll.name)).filter(|p| p.exists())
+                    {
+                        sibling
+                    } else {
+                        shadow_dir.join(&dll.name)
+                    };
+                    pengvin_hle::runtime::set_image_path(dll.base, &image_path);
+                }
+                let base = loaded
+                    .iter()
+                    .rev()
+                    .find(|dll| dll.name.eq_ignore_ascii_case(shadow_file))
+                    .map(|dll| dll.base)
+                    .unwrap_or(0);
+                let image_size = pengvin_loader::image_range(base)
+                    .map(|range| range.end.saturating_sub(range.start))
+                    .unwrap_or(0);
+                pengvin_loader::mods::PeLoadedInfo {
+                    base,
+                    image_size,
+                    lines,
+                }
+            }))
+        },
+    ));
     let (tls_images, callbacks) = pengvin_loader::tls_summary();
     println!("tls            {tls_images} images with static TLS, {callbacks} TLS callbacks");
     if !execute {
@@ -524,6 +629,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let mut vignette = None;
     let mut heat_haze = None;
     let mut depth_of_field = None;
+    let mut glass_scene = None;
     let mut slot2_hooks = None;
     let mut frame_trace = None;
     let mut render_phases_hook = None;
@@ -535,10 +641,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         vignette = hooks.vignette;
         heat_haze = hooks.heat_haze;
         depth_of_field = hooks.depth_of_field;
+        glass_scene = hooks.glass_scene;
         slot2_hooks = hooks.slot2.as_ref();
         frame_trace = hooks.frame_trace;
         render_phases_hook = hooks.render_phases;
         Some((
+            hooks,
             hooks
                 .gate_store
                 .ok_or_else(|| anyhow::anyhow!("the hook table of this build holds no gate store"))?,
@@ -624,6 +732,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         if let Err(left) = unsafe { pengvin_loader::first_person::apply_asked(base, size) } {
             anyhow::bail!("first person: a failed write left the title's code patched or writable: {left}");
         }
+        if crate::settings::get().display.hdr {
+            // SAFETY: as above.
+            unsafe { pengvin_loader::hdr_calibration::install(base, size) };
+        }
     }
     let output = crate::pengvin_menu::boot_state()
         .filter(|state| state.sized)
@@ -632,7 +744,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let ultrawide = if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
-        && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::three_by_two(size))
+        && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::native_tall(size))
     {
         let native = fsr4.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
         pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some())
@@ -652,9 +764,34 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::install(base, &saves);
+    } else {
+        crate::pengvin_menu::install_graphics(base);
     }
     unsafe { pengvin_loader::watchdog::apply_asked(base, size) };
     unsafe { pengvin_loader::weather::apply(base, size) };
+    let graphics = &crate::settings::get().graphics;
+    let ps5_pro = graphics.preset == pengvin_loader::graphics_settings::Preset::Ps5Pro;
+    if let Some(key) = graphics.preset.key() {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { pengvin_loader::console_preset::apply(base, size, key) };
+    }
+    let fields = graphics.fields();
+    let text = match fields.len() {
+        0 => format!("graphics: {:?} preset", graphics.preset),
+        n => format!("graphics: {:?} preset, custom ({n} settings set over it)", graphics.preset),
+    };
+    tracing::info!("{text}");
+    println!("{text}");
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    unsafe { pengvin_loader::graphics_settings::apply(base, size, fields) };
+    // The title turns RT local shadows on only from these two; without them the hooks stay out of the boot.
+    let rt_local_shadows = ps5_pro
+        || graphics.rt_local_shadows.is_some_and(|quality| quality != pengvin_loader::graphics_settings::Quality::Low);
+    if graphics.rt_local_shadow_fix && rt_local_shadows {
+        pengvin_gpu::d3d12x::rt_shadow_denoise::enable();
+        // SAFETY: as above.
+        unsafe { pengvin_loader::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook) };
+    }
     // SAFETY: the image stays mapped for the process.
     unsafe {
         pengvin_loader::script_heap::explain_faults(
@@ -671,6 +808,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             pengvin_gpu::title_memory_off_limits,
         );
         pengvin_loader::vehicle_pool::watch(base, size, pengvin_gpu::title_memory_off_limits);
+        pengvin_loader::at_pool::watch(base, size);
     }
     if pengvin_loader::settings::settings()
         .benchmark_session
@@ -716,9 +854,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         display.upscaler,
         frame_generation,
     );
-    // SAFETY: the image stays mapped and nothing of it has run yet.
-    if !ultrawide {
-        unsafe { pengvin_loader::pool_sizes::apply(base, size, render) };
+    // The ultrawide boot sizes its own pools by render; the PS5 Pro preset still needs its minimums.
+    if !ultrawide || ps5_pro {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { pengvin_loader::pool_sizes::apply(base, size, render.filter(|_| !ultrawide), ps5_pro) };
     }
     pengvin_gpu::set_table_drain(
         pengvin_loader::table_copies::drain_now,
@@ -739,7 +878,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     unsafe { pengvin_loader::fence_polls::install(base, size, pengvin_gpu::title_fence_polled) };
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);
     match gate_hooks {
-        Some((gates, arena)) => {
+        Some((hooks, gates, arena)) => {
             let code = |f: pengvin_game::hooks::Function| pengvin_loader::gate_store::Code {
                 rva: f.rva,
                 bytes: f.entry,
@@ -765,6 +904,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             // title thread runs yet.
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
+            unsafe { native_jobs::install(base, hooks) }?;
         }
         None => tracing::warn!(
             %hash,
@@ -810,17 +950,40 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             None => println!("depth of field stays on: turning it off needs the retail build"),
         }
     }
-    if dev.slot2_demand {
+    if dev.glass_scene {
+        // SAFETY: the retail hook table was checked above, before starting title threads.
+        match glass_scene.map(|hook| unsafe { crate::glass_scene::place(base, hook) }) {
+            Some(Ok(())) => println!("glass          under water it keeps the scene copy the title makes for it"),
+            Some(Err(refused)) => println!("glass          under water it gets the title's black: {refused}"),
+            None => println!("glass          under water it gets the title's black: keeping the scene copy needs the retail build"),
+        }
+    } else {
+        println!("glass          under water it gets the title's black (dev.glass_scene = false)");
+    }
+    let adapter = pengvin_gpu::vk::context::selected_adapter();
+    let local_vram_mib = adapter.as_ref().map(|a| a.local_vram_mib);
+    let integrated = adapter.as_ref().is_some_and(|a| a.integrated);
+    let (use_slot2, slot2_reason) = crate::settings::Dev::resolve_slot2_demand(
+        dev.slot2_demand,
+        local_vram_mib,
+        integrated,
+        slot2_hooks.is_some(),
+    );
+    if use_slot2 {
         match slot2_hooks {
             Some(s) => {
                 // SAFETY: `for_build` found the table's bytes in the mapped image, which no write
                 // above touches, and no title thread runs yet.
                 unsafe { crate::slot2::place(base, s) }
                     .map_err(|refused| anyhow::anyhow!("slot 2 on demand could not be hooked: {refused}"))?;
-                println!("slot2          on demand: the heap's 5 allocator functions and 2 calls placed (dev.slot2_demand)");
+                println!(
+                    "slot2          on demand: the heap's 5 allocator functions and 2 calls placed ({slot2_reason}, local_vram_mib={local_vram_mib:?})"
+                );
             }
             None => println!("slot2          dev.slot2_demand needs the retail build: left as it is"),
         }
+    } else {
+        println!("slot2          full heap ({slot2_reason}, local_vram_mib={local_vram_mib:?})");
     }
     if dev.marks {
         match render_phases_hook {
@@ -860,6 +1023,45 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         line.push_str(arg);
     }
     pengvin_win32::crt::set_command_line(&line);
+    if let Some(folder) = &dev.asi {
+        let route_run = matches!(
+            pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
+            Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
+        );
+        if route_run {
+            tracing::info!(
+                folder = %folder.display(),
+                "mods: skipped on downtown/flight route run"
+            );
+        } else {
+            // SAFETY: all built-in patches are in place and no title thread has started.
+            if let Err(why) = unsafe {
+                pengvin_loader::mods::load(
+                    folder,
+                    base,
+                    &title.main.info,
+                    pengvin_loader::mods::AudioHost {
+                        play_clip: pengvin_hle::modules::audio::sink::play_mod_clip,
+                        open_stream: pengvin_hle::modules::audio::sink::open_mod_stream,
+                        register_pcm_tap: pengvin_hle::modules::apu::register_mod_pcm_tap,
+                        unregister_pcm_tap: pengvin_hle::modules::apu::unregister_mod_pcm_tap,
+                        clear_pcm_taps: pengvin_hle::modules::apu::clear_mod_pcm_taps,
+                        register_vfs_override: pengvin_hle::modules::dstorage::register_mod_override,
+                        unregister_vfs_override: pengvin_hle::modules::dstorage::unregister_mod_override,
+                        clear_vfs_overrides: pengvin_hle::modules::dstorage::clear_mod_overrides,
+                        register_pre_upscale: pengvin_gpu::external::register_pre_upscale_hook,
+                        unregister_pre_upscale: pengvin_gpu::external::unregister_pre_upscale_hook,
+                    },
+                )
+            } {
+                tracing::error!(
+                    folder = %folder.display(),
+                    %why,
+                    "mods: failed to load; continuing without mods"
+                );
+            }
+        }
+    }
     let entry = base + title.main.info.entry_rva as usize;
     let stack = usize::try_from(title.main.info.stack_reserve).unwrap_or(usize::MAX).max(8 << 20);
     let dlls: Vec<(String, usize, u32)> = title
@@ -905,6 +1107,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {
                     println!("upscaler: {what}");
                 }
+                pengvin_loader::mods::load_pe_mods();
                 pengvin_loader::run_module_tls_callbacks(base, pengvin_loader::DLL_PROCESS_ATTACH);
                 pengvin_loader::module_attached(base);
                 println!(

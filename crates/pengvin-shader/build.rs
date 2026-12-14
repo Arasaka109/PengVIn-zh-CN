@@ -149,7 +149,7 @@ fn main() {
     files(&src, &mut list);
     list.retain(|p| {
         let rel = p.strip_prefix(&src).unwrap_or(p).to_string_lossy().replace('\\', "/");
-        !rel.starts_with("harness/") && !rel.starts_with("gfx10/exec/")
+        !rel.starts_with("harness/")
     });
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];

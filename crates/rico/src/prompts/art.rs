@@ -67,6 +67,7 @@ pub(crate) fn for_token(token: &str) -> Option<(&'static Art, Option<&str>)> {
         "<RIGHT>" => named("Right"),
         "<WHEELUP>" => named("Wheel up"),
         "<WHEELDOWN>" => named("Wheel down"),
+        "<WHEELUD>" => named("Wheel up/down"),
         other if other.starts_with('<') || other.is_empty() => None,
         short if short.chars().count() <= 2 => find("Letter").map(|art| (art, Some(short))),
         word => find("Word").map(|art| (art, Some(word))),

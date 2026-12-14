@@ -310,31 +310,148 @@ fn apply_selection() {
         && backend.fidelityfx(quality).preset().is_some()
         && request_resize(quality)
     {
-        fidelityfx::switch(backend, quality);
+        fidelityfx::switch(backend, quality, config::dlss_selection());
+        remember(config::upscaler_backend(), config::upscaler_quality());
     }
 }
 
+const DEVICE_RESET_RVA: usize = 0x75DE420;
+
+fn external(backend: i32) -> bool {
+    matches!(UpscalerBackend::from_i32(backend), UpscalerBackend::Fsr3 | UpscalerBackend::Fsr4 | UpscalerBackend::Dlss | UpscalerBackend::XeSS)
+}
+
+fn remember(backend: i32, quality: i32) {
+    RUNNING_UPSCALER.store(((backend as u64 + 1) << 32) | u64::from(quality as u32), Ordering::Release);
+}
+
+/// Whether the title can switch to `picked` at `quality` while it runs. Every upscaler is rebuilt by the title's
+/// reset, but FSR needs AMD's DLL served from boot, and an ultrawide boot that sized its pools for a scaled FSR
+/// render (`small_pool`) has no room for a full-size one: Off, the title's own (it allocates 1.0x targets) or
+/// FSR's Native AA.
+pub fn upscaler_swaps_live(fsr_served: bool, small_pool: bool, picked: i32, quality: i32) -> bool {
+    let fsr = external(picked);
+    (fsr_served || !fsr) && (!small_pool || (fsr && quality != 0))
+}
+
+/// The upscaler running now as `(backend, quality)`: the boot's until a live switch (`backend + 1` in the high
+/// half; 0 before any).
+static RUNNING_UPSCALER: AtomicU64 = AtomicU64::new(0);
+/// A menu upscaler waiting for settings to close (or the last switch to settle).
+static UPSCALER_ASKED: AtomicBool = AtomicBool::new(false);
+/// When the last live switch was asked, in ms since start (`SWITCH_SETTLE_MS` before start: none yet).
+static LAST_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
+const SWITCH_SETTLE_MS: u64 = 5000;
+
+/// Switches to the menu's upscaler once settings have closed: called on the title's settings poll.
+pub fn flush_upscaler() {
+    if UPSCALER_ASKED.load(Ordering::Acquire) && !super::page::is_active() && UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
+        sync_upscaler_scale();
+    }
+}
+
+pub fn running_upscaler() -> Option<(i32, i32)> {
+    let packed = RUNNING_UPSCALER.load(Ordering::Acquire);
+    if packed != 0 {
+        return Some(((packed >> 32) as i32 - 1, packed as u32 as i32));
+    }
+    super::boot_state().map(|st| (st.upscaler, st.quality))
+}
+
+/// Whether a pick of `picked` at `quality` would switch the running title now.
+pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
+    let Some(st) = super::boot_state() else { return false };
+    if !fidelityfx::switching() && (matches!(UpscalerBackend::from_i32(picked), UpscalerBackend::Dlss | UpscalerBackend::XeSS | UpscalerBackend::Sgsr2)
+        || matches!(UpscalerBackend::from_i32(st.upscaler), UpscalerBackend::Dlss | UpscalerBackend::XeSS)) {
+        return false;
+    }
+    GAME_BASE.load(Ordering::Relaxed) != 0
+        // A `display.render_scale` the user gave wins over the menu (not the 1.0 the loader takes for Off), and a
+        // mismatched OWN_SCALE left it at 0.
+        && BOOT_SCALE_BITS.load(Ordering::Acquire) != 0
+        && crate::settings::get().display.render_scale.is_none()
+        && upscaler_swaps_live(pengvin_hle::modules::fidelityfx::serving(), st.use_vi_ultrawide && !st.native_pool, picked, quality)
+}
+
+/// Switches the running title to the menu's upscaler when it can (`picked_upscaler_swaps_live`). The title's reset
+/// does the rest: its re-pick callback (`+0x25f35a0`, while `0x147b977b0` is set, as it stays from boot on)
+/// rebuilds the upscaler of the renderer `+0x7e93f0` picks (`+0x290b2a0`: a new renderer is made, the same one is
+/// destroyed and made again, so FidelityFX's context and its FSR 3 or 4 come anew), and another (`+0x26192a0`)
+/// re-runs the size routine (`+0x7e92f0`) and with it the render size and the largest render size the targets
+/// follow (writing `+0x90` alone left those behind, #1990).
 pub fn sync_upscaler_scale() {
-    if fidelityfx::switching() {
+    let picked = config::upscaler_backend();
+    // Off renders at 1.0 whatever the quality row says: a change there switches nothing.
+    let quality = if picked == UpscalerBackend::Native as i32 { 0 } else { config::upscaler_quality() };
+    if fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
+        UPSCALER_ASKED.store(false, Ordering::Release);
         REFRESH_PENDING.store(true, Ordering::Release);
         return;
     }
+    REFRESH_PENDING.store(false, Ordering::Release);
     let scale = desired_internal_scale();
-    let boot = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
-    super::log(&format!(
-        "ultrawide: upscaler scale {scale:.4} chosen (backend={}, quality={}); this session runs at {boot:.4}, a change applies on next launch",
-        UpscalerBackend::from_i32(config::upscaler_backend()).name(),
-        config::upscaler_quality_name(config::upscaler_quality())
-    ));
-    if builtin_output(super::boot_state()).is_some() {
-        // The title's next size query publishes what it renders then.
-        pengvin_gpu::d3d12x::discard_zero::upscaling([0, 0], [0, 0]);
+    let names = || format!("backend={}, quality={}", UpscalerBackend::from_i32(picked).name(), config::upscaler_quality_name(quality));
+    if !picked_upscaler_swaps_live(picked, quality) {
+        super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
+        return;
     }
+    if running_upscaler() == Some((picked, quality)) {
+        return;
+    }
+    let base = GAME_BASE.load(Ordering::Relaxed);
+    // One switch per settings visit, and never into a reset still under way: a second switch 1.2 s after the
+    // first (TAAU then FSR, paused) faulted the title's workers at +0x5387616.
+    let now_ms = (super::elapsed_s() * 1000.0) as u64;
+    // SAFETY: a byte of the image's data, read as `sync_upscaler_scale`'s write below stores it.
+    let resetting = unsafe { std::ptr::read_volatile((base + DEVICE_RESET_RVA) as *const u8) } != 0;
+    if super::page::is_active() || resetting || now_ms < LAST_SWITCH_MS.load(Ordering::Acquire) + SWITCH_SETTLE_MS {
+        UPSCALER_ASKED.store(true, Ordering::Release);
+        return;
+    }
+    let fsr = external(picked).then(|| super::shared::quality_of(quality));
+    if fsr.is_none() {
+        let running = f32::from_bits(BOOT_SCALE_BITS.load(Ordering::Acquire));
+        let own_addr = base + OWN_SCALE_RVA;
+        let Some(cur) = sys::peek(own_addr, 10) else { return };
+        match own_scale_step(&cur, None, scale) {
+            ScaleStep::Write(want) => write_own_scale(base, own_addr, running, want),
+            ScaleStep::Already(_) => {}
+            step => {
+                super::log(&format!("ultrawide: OWN_SCALE (+0x28f1e78) not rewritten live ({step:?}): {cur:02x?}"));
+                return;
+            }
+        }
+    }
+    if !pengvin_loader::resolution::apply_live_upscaler(base, fsr) {
+        super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
+        return;
+    }
+    if let Some(preset) = fsr {
+        if let Some(backend) = super::shared::upscaler_of(UpscalerBackend::from_i32(picked)) {
+            fidelityfx::switch(backend, preset, config::dlss_selection());
+        }
+        fidelityfx::set_prefer_fsr3(picked == UpscalerBackend::Fsr3 as i32);
+        LIVE_SCALE.store(preset.scale().to_bits(), Ordering::Release);
+    }
+    pengvin_gpu::d3d12x::discard_zero::upscaling([0, 0], [0, 0]);
+    remember(picked, quality);
+    LAST_SWITCH_MS.store(now_ms, Ordering::Release);
+    // SAFETY: a byte of the image's data; the title's own setter (`+0x2473670`) stores the same.
+    unsafe { std::ptr::write_volatile((base + DEVICE_RESET_RVA) as *mut u8, 1) };
+    super::log(&format!("ultrawide: upscaler switched live to {} (scale {scale:.4}); title reset asked", names()));
 }
 
-/// The output the built-in upscaler was booted for; None under another backend, whatever the menu picks for the next launch.
 fn builtin_output(boot: Option<super::BootAppliedState>) -> Option<(u32, u32)> {
-    let boot = boot.filter(|boot| boot.upscaler == UpscalerBackend::BuiltIn as i32)?;
+    let boot = boot?;
+    let selection = RUNNING_UPSCALER.load(Ordering::Acquire);
+    let backend = if selection == 0 { boot.upscaler } else { (selection >> 32) as i32 - 1 };
+    if backend != UpscalerBackend::BuiltIn as i32 {
+        return None;
+    }
+    let live = config::live_output();
+    if live != (0, 0) {
+        return Some(live);
+    }
     Some(if boot.sized { (boot.rx, boot.ry) } else { pengvin_loader::resolution::default_output() })
 }
 
@@ -656,6 +773,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_upscaler_switches_live_unless_fsr_is_unserved_or_the_pools_are_too_small() {
+        use UpscalerBackend as B;
+        // (AMD's DLL served, pools sized for a scaled FSR render, picked, quality, live)
+        let cases = [
+            (true, false, B::Native, 0, true),
+            (false, false, B::BuiltIn, 3, true),
+            (true, false, B::Fsr4, 0, true),
+            (true, false, B::Fsr3, 4, true),
+            (false, false, B::Fsr4, 2, false),
+            (true, true, B::Fsr4, 2, true),
+            (true, true, B::Fsr3, 5, true),
+            (true, true, B::Fsr4, 0, false),
+            (true, true, B::Native, 0, false),
+            (true, true, B::BuiltIn, 4, false),
+        ];
+        for (served, small, picked, quality, live) in cases {
+            assert_eq!(upscaler_swaps_live(served, small, picked as i32, quality), live, "served={served} small={small} {picked:?} q{quality}");
+        }
+        assert_eq!(super::super::shared::quality_of(0), pengvin_loader::resolution::Fsr4Preset::NativeAA, "quality 0 is the full-size one");
+    }
+
+    #[test]
     fn own_scale_code_at_two_thirds_is_the_titles_own_bytes() {
         assert_eq!(own_scale_code(2.0 / 3.0), [0xc7, 0x81, 0x90, 0, 0, 0, 0xab, 0xaa, 0x2a, 0x3f]);
         assert_eq!(own_scale_code(1.0), [0xc7, 0x81, 0x90, 0, 0, 0, 0x00, 0x00, 0x80, 0x3f]);
@@ -696,7 +835,6 @@ mod tests {
                 fsr_missing: false,
                 quality: 2,
                 aspect: 0,
-                res_preset: 0,
                 rx,
                 ry,
                 sized,

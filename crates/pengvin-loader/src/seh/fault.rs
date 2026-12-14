@@ -59,7 +59,11 @@ pub(crate) fn signal_write(msg: &[u8]) {
 /// The router's arguments, the kernel's signal frame.
 unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     // SAFETY: the caller's contract.
-    unsafe { redirect(sig, (info as *const siginfo_t).cast_mut(), (uc as *mut ucontext_t).cast()) }
+    if unsafe { redirect(sig, (info as *const siginfo_t).cast_mut(), (uc as *mut ucontext_t).cast()) } {
+        return true;
+    }
+    // SAFETY: runs in `Order::Title`, after `Dirty`, `Instructions`, and `Watches`.
+    unsafe { crate::title_read::try_recover_guarded_signal(sig, uc) }
 }
 
 /// # Safety

@@ -7,8 +7,11 @@
 //! step, so a step after a shot never runs before the picture exists.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
+use super::hold::Hold;
 use super::tour::{self, AFTER_TICKS, Machine, READY_TICKS, Stop, World};
 use super::{End, stamp};
 
@@ -22,6 +25,9 @@ pub(crate) enum Step {
     Weather(String),
     Wait(u128),
     Shot(String),
+    Freeze(bool),
+    Empty(bool),
+    HidePlayer(bool),
 }
 
 fn word_name(word: &str) -> bool {
@@ -77,7 +83,22 @@ fn step(words: &[&str]) -> Result<Step, String> {
             }
             Ok(Step::Shot(name.into()))
         }
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait or shot")),
+        "freeze" => match rest {
+            [] | ["on"] => Ok(Step::Freeze(true)),
+            ["off"] => Ok(Step::Freeze(false)),
+            _ => Err("`freeze` takes nothing, on or off".into()),
+        },
+        "player" => match rest {
+            ["hide"] => Ok(Step::HidePlayer(true)),
+            ["show"] => Ok(Step::HidePlayer(false)),
+            _ => Err("`player` takes hide or show".into()),
+        },
+        "empty" => match rest {
+            [] | ["on"] => Ok(Step::Empty(true)),
+            ["off"] => Ok(Step::Empty(false)),
+            _ => Err("`empty` takes nothing, on or off".into()),
+        },
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, shot, freeze, empty or player")),
     }
 }
 
@@ -109,34 +130,63 @@ enum Asked {
     #[default]
     Idle,
     Wanted(PathBuf),
-    Taking,
+    /// The presenter has it; the number is this taking's turn, which its answer must carry.
+    Taking(u64),
     Taken(Result<PathBuf, String>),
 }
 
-/// The hand-over of a shot between the script tick, which asks, and the presenter, which takes it.
+/// The hand-over of a shot between who asks (the script tick, or the title's own screenshot call) and the
+/// presenter, which takes it.
 #[derive(Debug, Default)]
-pub struct Shots(Mutex<Asked>);
+pub struct Shots {
+    asked: Mutex<Asked>,
+    /// Told at each shot taken, for an asker that waits.
+    taken: Condvar,
+    /// Shots handed to the presenter so far: each taking's turn, so no two share one.
+    turns: AtomicU64,
+}
 
 impl Shots {
     pub const fn new() -> Self {
-        Self(Mutex::new(Asked::Idle))
+        Self { asked: Mutex::new(Asked::Idle), taken: Condvar::new(), turns: AtomicU64::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Asked> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.asked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn ask(&self, path: PathBuf) {
         *self.lock() = Asked::Wanted(path);
     }
 
-    /// For the presenter: the file the frame it shows now goes to, once for each shot asked.
-    pub fn wanted(&self) -> Option<PathBuf> {
+    /// Asks for a shot at `path` and waits until the presenter has written it, `most` at the longest. Never
+    /// from the presenter's own thread: it would wait for itself. A shot not taken in time is given up, so
+    /// one that ends later answers nobody.
+    pub fn ask_and_wait(&self, path: PathBuf, most: Duration) -> Result<PathBuf, String> {
+        let mut asked = self.lock();
+        if !matches!(*asked, Asked::Idle) {
+            return Err("another shot is being taken".into());
+        }
+        *asked = Asked::Wanted(path);
+        let (mut asked, _) = self
+            .taken
+            .wait_timeout_while(asked, most, |asked| !matches!(asked, Asked::Taken(_)))
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::take(&mut *asked) {
+            Asked::Taken(result) => result,
+            _ => Err(format!("no frame was shown and written in {} ms", most.as_millis())),
+        }
+    }
+
+    /// For the presenter: the file the frame it shows now goes to, once for each shot asked, and the turn
+    /// to answer it with.
+    pub fn wanted(&self) -> Option<(u64, PathBuf)> {
         let mut asked = self.lock();
         match std::mem::take(&mut *asked) {
             Asked::Wanted(path) => {
-                *asked = Asked::Taking;
-                Some(path)
+                let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+                *asked = Asked::Taking(turn);
+                Some((turn, path))
             }
             other => {
                 *asked = other;
@@ -145,11 +195,13 @@ impl Shots {
         }
     }
 
-    /// For the presenter: the shot it took is written to `path`, or why not.
-    pub fn taken(&self, result: Result<PathBuf, String>) {
+    /// For the presenter: the shot it took at `turn` is written to `path`, or why not. A shot given up
+    /// answers nobody, even when another is being taken by then.
+    pub fn taken(&self, turn: u64, result: Result<PathBuf, String>) {
         let mut asked = self.lock();
-        if matches!(*asked, Asked::Taking) {
+        if matches!(*asked, Asked::Taking(taking) if taking == turn) {
             *asked = Asked::Taken(result);
+            self.taken.notify_all();
         }
     }
 
@@ -167,6 +219,10 @@ impl Shots {
 
 /// The run's shots, asked by the scene and taken by the presenter.
 pub static SHOTS: Shots = Shots::new();
+
+/// The title's own screenshots (its photo mode), asked by its capture call and taken by the presenter. Apart
+/// from `SHOTS`, so a scene and the title never collect each other's picture.
+pub static PHOTOS: Shots = Shots::new();
 
 enum Doing {
     /// The player ped is up; the world gets `AFTER_TICKS` more, as for a tour.
@@ -187,11 +243,12 @@ pub(crate) struct Scene {
     asks: &'static Shots,
     ms: fn() -> u128,
     over: fn() -> bool,
+    hold: Hold,
 }
 
 impl Scene {
     pub(crate) fn new(steps: Vec<Step>, shots: &Path, asks: &'static Shots, ms: fn() -> u128, over: fn() -> bool) -> Self {
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots: shots.to_path_buf(), asks, ms, over }
+        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default() }
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
@@ -210,8 +267,10 @@ impl Scene {
         if self.ready < READY_TICKS {
             return None;
         }
+        self.hold.tick(world);
         let end = self.step(frame, world);
         if end.is_some() {
+            self.hold.release(world);
             self.doing = Doing::Done;
         }
         end
@@ -248,6 +307,18 @@ impl Scene {
                             tracing::info!("script scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
+                        Step::Freeze(on) => {
+                            self.hold.set_frozen(on);
+                            tracing::info!("script scene: freeze {on}, {}", stamp(frame));
+                        }
+                        Step::HidePlayer(on) => {
+                            self.hold.set_hidden(on);
+                            tracing::info!("script scene: player hidden {on}, {}", stamp(frame));
+                        }
+                        Step::Empty(on) => {
+                            self.hold.set_empty(on);
+                            tracing::info!("script scene: empty streets {on}, {}", stamp(frame));
+                        }
                         Step::Shot(name) => {
                             let path = self.shots.join(format!("{name}.png"));
                             tracing::info!("script scene: shot {name} asked for {}, {}", path.display(), stamp(frame));

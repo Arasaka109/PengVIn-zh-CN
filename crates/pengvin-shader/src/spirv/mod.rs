@@ -9,6 +9,7 @@ mod exact;
 mod execflow;
 mod float_mode;
 mod fp_clean;
+pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 mod harness;
 mod image;
@@ -38,6 +39,7 @@ pub use rt_census::{Lift, ProgramCensus, Site, Totals, Verdict, rt_census};
 pub use rounding::{HalfRounding, follows as follows_half_rounding, rounds_by_mode};
 mod salu;
 mod shape;
+mod simplify;
 pub use shape::{SpirvShape, spirv_shape};
 mod table_cbv;
 pub use table_cbv::table_cbv_resources;
@@ -365,6 +367,9 @@ pub struct ShaderOptions {
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
     pub rq_null_tlas_counter: Option<u64>,
+    /// A ray-tracing part's switch: the word's address and the part's bit. While the bit is set, this
+    /// program's ray queries see no TLAS, so its rays miss; the host flips it live, with no new build.
+    pub rq_part_off: Option<(u64, u32)>,
     /// Set when the code is several compute programs merged into one.
     pub variants: Option<Variants>,
     pub pixel_reads: HashedPixelReads,
@@ -421,6 +426,7 @@ impl std::hash::Hash for ShaderOptions {
             vertex_buffer_extents,
             table_cbvs,
             rq_null_tlas_counter,
+            rq_part_off,
             variants,
             pixel_reads,
         } = self;
@@ -449,9 +455,11 @@ impl std::hash::Hash for ShaderOptions {
             flushes_f32_denormals: _,
             keeps_f32_denormals: _,
             denorm_independence: _,
+            partial_hw_f32_flush: _,
             keeps_nan_payloads: _,
             split_utof: _,
             f2i_sat: _,
+            abs_as_select: _,
             quad_mask_word,
         } = target;
         std::hash::Hash::hash(stage, state);
@@ -518,14 +526,20 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_seams(state);
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
+        target.hash_partial_hw_f32_flush(state);
         target.hash_top_level(state);
         target.hash_f2i_sat(state);
+        target.hash_abs_as_select(state);
         if *quad_mask_word && *stage == ShaderStage::Pixel {
             state.write(b"pengvin-quad-mask-word-v1");
         }
         if let Some(va) = rq_null_tlas_counter {
             state.write(b"pengvin-rq-null-tlas-v1");
             std::hash::Hash::hash(va, state);
+        }
+        if let Some(part) = rq_part_off {
+            state.write(b"pengvin-rq-part-off-v1");
+            std::hash::Hash::hash(part, state);
         }
         // Only when set: every key made without dual-source blending stays as it was.
         if *ps_dual_source {
@@ -589,6 +603,7 @@ impl Default for ShaderOptions {
             card_check_takes: false,
             table_cbvs: HashedTableCbvs::default(),
             rq_null_tlas_counter: None,
+            rq_part_off: None,
             variants: None,
             pixel_reads: HashedPixelReads::default(),
         }
@@ -801,7 +816,11 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
         if options.wave64 || options.stage != ShaderStage::Compute {
             return Err(SpirvError::Lowering("merged programs are wave32 compute only".into()));
         }
-        cfg.guard_variants(variants)?;
+        if options.target.nvidia_shapes {
+            cfg.guard_variants_structured(variants, options.harness.is_none())?;
+        } else {
+            cfg.guard_variants(variants)?;
+        }
     }
     float_mode::refuse(code, &cfg)?;
     if options.target.wave64 == Wave64::Paired
@@ -823,7 +842,7 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
         && options.stage == ShaderStage::Compute
         && options.harness.is_none()
     {
-        let rq = rayquery::analyze(&cfg, options.wave64);
+        let mut rq = rayquery::analyze(&cfg, options.wave64);
         if !rq.unrewritten_hit_loads.is_empty() {
             let first = &rq.unrewritten_hit_loads[0].2;
             return Err(SpirvError::Lowering(format!(
@@ -836,6 +855,7 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
             return Err(SpirvError::Lowering("merged programs make no ray queries".into()));
         }
         if rq.is_active() {
+            rq.share_gather_stacks(&cfg, code, options);
             rq.apply_to_cfg(&mut cfg, options.wave64);
         }
         rq

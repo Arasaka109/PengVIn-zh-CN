@@ -316,9 +316,10 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
         PROBING.store(false, Ordering::Relaxed);
         return;
     };
+    // A PQ plane reads back at its own light over our UI white (`Transfer::PqToSdr`); the title draws its first
+    // screen near BT.2408's reference white, so that is where its key is looked for.
     let scale = if ui.space == Space::Pq {
-        let hdr = crate::vk::hdr_settings();
-        hdr.paper_white / hdr.ui_white
+        crate::vk::hdr_settings::REFERENCE_WHITE_NITS / crate::vk::hdr_settings().ui_white
     } else {
         1.0
     };

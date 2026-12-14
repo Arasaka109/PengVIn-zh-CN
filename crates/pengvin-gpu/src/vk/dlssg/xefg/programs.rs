@@ -55,6 +55,8 @@ pub fn extract(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(programs)
 }
 
+/// # Safety
+/// `base` is the mapped base of the XeFG library the archive was made for, and stays mapped for the rest of the process.
 pub unsafe fn install(base: usize, mut bytes: &[u8]) -> Result<(), String> {
     if format!("{:x}", Sha256::digest(bytes)) != ARCHIVE_SHA || base == 0 {
         return Err("XeFG: unsupported Vulkan program archive".into());

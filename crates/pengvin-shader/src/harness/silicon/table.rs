@@ -207,7 +207,7 @@ fn decoded(words: &[u32]) -> Option<(Instruction, Fields)> {
     let [inst, end] = &program.insts[..] else {
         return None;
     };
-    (inst.words == words && end.name() == Some("s_endpgm"))
+    (inst.words.as_slice() == words && end.name() == Some("s_endpgm"))
         .then(|| (inst.clone(), program.fields[0].clone()))
 }
 

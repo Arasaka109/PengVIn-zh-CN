@@ -1,28 +1,42 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub use crate::menu_vehicles::{
     VEHICLE_CATEGORIES, VEHICLES, Vehicle, VehicleCategory, vehicle_by_model, vehicles_in,
 };
 
-pub const WEATHERS: [(&str, &str); 6] = [
+pub const WEATHERS: [(&str, &str); 17] = [
     ("Sunny", "am_sunny"),
     ("Clear", "am_clear"),
+    ("Scattered clouds", "am_scattered_clouds"),
     ("Cloudy", "am_clouds"),
     ("Overcast", "am_overcast"),
-    ("Rain", "am_rain"),
+    ("Haze", "am_haze"),
+    ("Misty", "am_misty"),
     ("Fog", "am_fog"),
+    ("Drizzle", "am_drizzle"),
+    ("Shower", "am_shower"),
+    ("Rain", "am_rain"),
+    ("Heavy rain", "am_heavyrain"),
+    ("Thunderstorm", "am_thunder_storm"),
+    ("Hail", "hail"),
+    ("Tropical storm", "am_tropical_storm"),
+    ("Hurricane", "am_hurricane"),
+    ("Sandstorm", "sandstorm"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
+    /// The map's waypoint, on the highest surface there.
+    Waypoint,
     Airport,
     Beach,
     Downtown,
     GolfIsland,
 }
 
-const DESTINATIONS: [(Destination, &str); 4] = [
+const DESTINATIONS: [(Destination, &str); 5] = [
+    (Destination::Waypoint, "Waypoint"),
     (Destination::Airport, "Airport"),
     (Destination::Beach, "Beach"),
     (Destination::Downtown, "Downtown"),
@@ -34,6 +48,7 @@ pub const CASH_STEP: i64 = 1_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     GodToggle,
+    VehicleGodToggle,
     ClearWanted,
     NeverWantedToggle,
     ClockStep(i32),
@@ -45,6 +60,15 @@ pub enum Request {
     RepairVehicle,
     Heal,
     RunBenchmark,
+    Hold(Switch),
+}
+
+/// The world hold's switches (the loader's `route/hold.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Freeze,
+    Empty,
+    HidePlayer,
 }
 
 /// What the menu may offer for a benchmark run, published by the loader.
@@ -80,12 +104,17 @@ const KEY_UP: u8 = 0x26;
 const KEY_RIGHT: u8 = 0x27;
 const KEY_DOWN: u8 = 0x28;
 const KEY_MENU: u8 = 0x7A;
-const INPUT_KEYS: [u8; 7] = [
-    KEY_MENU, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_BACK,
+/// F10: noclip on and off, menu open or not.
+const KEY_NOCLIP: u8 = 0x79;
+const INPUT_KEYS: [u8; 8] = [
+    KEY_MENU, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_BACK, KEY_NOCLIP,
 ];
+/// The keys noclip moves with, kept from the title while it is on: W, S, A, D, Space, then the
+/// Ctrl and Shift keys (generic, left and right).
+const NOCLIP_MOVE_KEYS: [u8; 11] = [0x57, 0x53, 0x41, 0x44, 0x20, 0x11, 0xA2, 0xA3, 0x10, 0xA0, 0xA1];
 
 const MAIN_TITLE: &str = "MOD MENU";
-const MAIN_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   F11 CLOSE";
+const MAIN_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   F10 NOCLIP   F11 CLOSE";
 const SUBMENU_HINT: &str = "UP/DOWN MOVE   ENTER SPAWN   LEFT/BS BACK   F11 CLOSE";
 const SUBMENU_WINDOW: usize = 11;
 
@@ -99,14 +128,17 @@ enum Row {
     Cash,
     Save,
     God,
+    VehicleGod,
+    Noclip,
     Wanted,
     NeverWanted,
     RepairVehicle,
     Heal,
     Benchmark,
+    Hold(Switch),
 }
 
-const ROWS: [Row; 12] = [
+const ROWS: [Row; 17] = [
     Row::Time,
     Row::Weather,
     Row::Teleport,
@@ -114,11 +146,16 @@ const ROWS: [Row; 12] = [
     Row::Cash,
     Row::Save,
     Row::God,
+    Row::VehicleGod,
+    Row::Noclip,
     Row::Wanted,
     Row::NeverWanted,
     Row::RepairVehicle,
     Row::Heal,
     Row::Benchmark,
+    Row::Hold(Switch::Freeze),
+    Row::Hold(Switch::Empty),
+    Row::Hold(Switch::HidePlayer),
 ];
 
 pub struct Shown {
@@ -146,10 +183,12 @@ struct State {
     category: usize,
     submenu: Option<VehicleSubmenu>,
     god: bool,
+    vehicle_god: bool,
     never_wanted: bool,
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
     benchmark: Benchmark,
+    hold: Hold,
     status: String,
     requests: Vec<Request>,
 }
@@ -211,6 +250,8 @@ impl State {
                 "Add $1,000".into(),
                 "Save game".into(),
                 format!("God mode: {}", if self.god { "On" } else { "Off" }),
+                format!("Vehicle god mode: {}", if self.vehicle_god { "On" } else { "Off" }),
+                format!("Noclip (F10): {}", if noclip_on() { "On" } else { "Off" }),
                 "Clear wanted".into(),
                 format!(
                     "Never wanted: {}",
@@ -219,6 +260,9 @@ impl State {
                 "Repair vehicle".into(),
                 "Heal to full".into(),
                 self.benchmark.row(),
+                format!("Freeze world: {}", on_off(self.hold.freeze)),
+                format!("Empty streets: {}", on_off(self.hold.empty)),
+                format!("Hide player: {}", on_off(self.hold.hidden)),
             ],
         }
     }
@@ -230,6 +274,10 @@ impl State {
     fn key(&mut self, key: u8) {
         if key == KEY_MENU {
             self.visible = !self.visible;
+            return;
+        }
+        if key == KEY_NOCLIP {
+            toggle_noclip();
             return;
         }
         if !self.visible || self.suspended {
@@ -294,12 +342,18 @@ impl State {
             (KEY_ENTER, Row::Cash) => Request::AddCash,
             (KEY_ENTER, Row::Save) => Request::Save,
             (KEY_ENTER, Row::God) => Request::GodToggle,
+            (KEY_ENTER, Row::VehicleGod) => Request::VehicleGodToggle,
+            (KEY_ENTER, Row::Noclip) => {
+                toggle_noclip();
+                return;
+            }
             (KEY_ENTER, Row::Wanted) => Request::ClearWanted,
             (KEY_ENTER, Row::NeverWanted) => Request::NeverWantedToggle,
             (KEY_ENTER, Row::RepairVehicle) => Request::RepairVehicle,
             (KEY_ENTER, Row::Heal) => Request::Heal,
             (KEY_ENTER, Row::Benchmark) if !self.benchmark.enabled() => return,
             (KEY_ENTER, Row::Benchmark) => Request::RunBenchmark,
+            (KEY_ENTER, Row::Hold(switch)) => Request::Hold(switch),
             _ => return,
         };
         // Input can arrive while the title has no running script tick.
@@ -359,6 +413,9 @@ pub fn captures(key: u8) -> bool {
     if !ON.load(Ordering::Relaxed) {
         return false;
     }
+    if key == KEY_NOCLIP || (noclip_on() && NOCLIP_MOVE_KEYS.contains(&key)) {
+        return true;
+    }
     INPUT_KEYS.contains(&key)
         && with(|state| key == KEY_MENU || (state.visible && !state.suspended)).unwrap_or(false)
 }
@@ -372,19 +429,155 @@ pub fn poll_keys(down: &[u8]) {
             }
             state.held[index] = pressed;
         }
+        let held = if noclip_on() && !state.visible { noclip_bits(down) } else { 0 };
+        NOCLIP_HELD.store(held, Ordering::Relaxed);
     });
+}
+
+/// What the loader holds the world in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hold {
+    pub freeze: bool,
+    pub empty: bool,
+    pub hidden: bool,
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "On" } else { "Off" }
+}
+
+/// Noclip: F10 or the menu's row. On foot the fly thread moves the player's figure through its
+/// memory along the camera, once a frame, through walls. In a vehicle it flies rather than clips:
+/// the mod menu's tick gives the vehicle a velocity with its gravity off, so the title's physics
+/// still move it and it bumps off what it meets.
+static NOCLIP: AtomicBool = AtomicBool::new(false);
+/// The movement keys held, a bit each in [`NoclipHeld`]'s order.
+static NOCLIP_HELD: AtomicU8 = AtomicU8::new(0);
+/// Whether the player is in a vehicle, as the mod menu's tick last found while noclip is on.
+static NOCLIP_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+/// The camera's facing (its second row), as the fly thread last read it: f32 bits.
+static NOCLIP_FACING: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0x3f80_0000), AtomicU32::new(0)];
+
+/// Noclip's metres a second on foot, how many times that with Shift, and how many times faster a vehicle flies.
+pub const NOCLIP_SPEED: f32 = 10.0;
+pub const NOCLIP_FAST: f32 = 4.0;
+pub const NOCLIP_VEHICLE: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoclipHeld {
+    pub forward: bool,
+    pub back: bool,
+    pub left: bool,
+    pub right: bool,
+    pub up: bool,
+    pub down: bool,
+    pub fast: bool,
+}
+
+/// Noclip's motion over `dt` seconds (with `dt` 1, its velocity): along `facing` made level,
+/// sideways (that turned right), and up or down; two keys at once no faster than one.
+pub fn noclip_motion(held: NoclipHeld, facing: [f32; 3], dt: f32) -> [f32; 3] {
+    let level = facing[0].hypot(facing[1]);
+    let (fx, fy) = if level > 1e-3 { (facing[0] / level, facing[1] / level) } else { (0.0, 1.0) };
+    let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
+    let (ahead, side, up) = (axis(held.forward, held.back), axis(held.right, held.left), axis(held.up, held.down));
+    let mut v = [ahead * fx + side * fy, ahead * fy - side * fx, up];
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if length > 1.0 {
+        v = v.map(|c| c / length);
+    }
+    let speed = NOCLIP_SPEED * if held.fast { NOCLIP_FAST } else { 1.0 } * dt;
+    v.map(|c| c * speed)
+}
+
+/// The heading (radians, 0 north, counter-clockwise) of `facing` made level.
+pub fn noclip_heading(facing: [f32; 3]) -> f32 {
+    (-facing[0]).atan2(facing[1])
+}
+
+fn noclip_bits(down: &[u8]) -> u8 {
+    let any = |keys: &[u8]| keys.iter().any(|k| down.contains(k));
+    [
+        any(&[0x57]),
+        any(&[0x53]),
+        any(&[0x41]),
+        any(&[0x44]),
+        any(&[0x20]),
+        any(&[0x11, 0xA2, 0xA3]),
+        any(&[0x10, 0xA0, 0xA1]),
+    ]
+    .iter()
+    .enumerate()
+    .fold(0, |bits, (i, &on)| bits | (u8::from(on) << i))
+}
+
+fn toggle_noclip() {
+    let on = !NOCLIP.fetch_xor(true, Ordering::AcqRel);
+    if !on {
+        NOCLIP_HELD.store(0, Ordering::Relaxed);
+    }
+}
+
+pub fn noclip_on() -> bool {
+    NOCLIP.load(Ordering::Acquire)
+}
+
+pub fn set_noclip(on: bool) {
+    NOCLIP.store(on, Ordering::Release);
+    if !on {
+        NOCLIP_HELD.store(0, Ordering::Relaxed);
+    }
+}
+
+pub fn noclip_held() -> NoclipHeld {
+    held_from(NOCLIP_HELD.load(Ordering::Relaxed))
+}
+
+fn held_from(bits: u8) -> NoclipHeld {
+    let bit = |i: u8| bits & (1 << i) != 0;
+    NoclipHeld {
+        forward: bit(0),
+        back: bit(1),
+        left: bit(2),
+        right: bit(3),
+        up: bit(4),
+        down: bit(5),
+        fast: bit(6),
+    }
+}
+
+pub fn noclip_in_vehicle() -> bool {
+    NOCLIP_IN_VEHICLE.load(Ordering::Acquire)
+}
+
+pub fn set_noclip_in_vehicle(on: bool) {
+    NOCLIP_IN_VEHICLE.store(on, Ordering::Release);
+}
+
+pub fn set_noclip_facing(facing: [f32; 3]) {
+    for (cell, v) in NOCLIP_FACING.iter().zip(facing) {
+        cell.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub fn noclip_facing() -> [f32; 3] {
+    NOCLIP_FACING.each_ref().map(|cell| f32::from_bits(cell.load(Ordering::Relaxed)))
 }
 
 pub fn publish(
     god: bool,
+    vehicle_god: bool,
     never_wanted: bool,
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
     status: &str,
     benchmark: Benchmark,
+    hold: Hold,
 ) {
     with(|state| {
+        state.hold = hold;
         state.god = god;
+        state.vehicle_god = vehicle_god;
         state.never_wanted = never_wanted;
         state.clock = clock;
         state.weather = weather;
@@ -436,6 +629,73 @@ mod tests {
         select(&mut state, Row::Benchmark);
         state.key(key);
         state
+    }
+
+    #[test]
+    fn noclip_reads_each_movement_key_and_both_sides_of_ctrl_and_shift() {
+        let none = NoclipHeld::default();
+        let cases: [(&[u8], NoclipHeld); 8] = [
+            (&[0x57], NoclipHeld { forward: true, ..none }),
+            (&[0x53], NoclipHeld { back: true, ..none }),
+            (&[0x41, 0x44], NoclipHeld { left: true, right: true, ..none }),
+            (&[0x20], NoclipHeld { up: true, ..none }),
+            (&[0xA3], NoclipHeld { down: true, ..none }),
+            (&[0x11], NoclipHeld { down: true, ..none }),
+            (&[0xA0, 0x57], NoclipHeld { fast: true, forward: true, ..none }),
+            (&[0x45, KEY_NOCLIP], none),
+        ];
+        for (down, want) in cases {
+            assert_eq!(held_from(noclip_bits(down)), want, "{down:x?}");
+        }
+    }
+
+    #[test]
+    fn f10_toggles_noclip_with_the_menu_closed_and_noclip_keeps_its_keys_from_the_title() {
+        // The menu on without `start`, which would reset the state another test may be using.
+        ON.store(true, Ordering::Release);
+        set_noclip(false);
+        let mut state = State::default();
+        assert!(captures(KEY_NOCLIP), "F10 is ours even with noclip off");
+        assert!(!captures(0x57), "W reaches the title while noclip is off");
+        state.key(KEY_NOCLIP);
+        assert!(noclip_on(), "F10 turned it on with the menu closed");
+        assert!(NOCLIP_MOVE_KEYS.iter().all(|&key| captures(key)), "every movement key is kept");
+        assert!(!captures(0x45), "a key noclip does not use still reaches the title");
+        state.key(KEY_NOCLIP);
+        assert!(!noclip_on());
+        assert!(!captures(0x57));
+    }
+
+    #[test]
+    fn noclip_moves_along_the_level_camera_and_no_faster_on_a_diagonal() {
+        const NORTH: [f32; 3] = [0.0, 1.0, 0.0];
+        let none = NoclipHeld::default();
+        let s = NOCLIP_SPEED;
+        let d = s / 2f32.sqrt();
+        let cases = [
+            ("forward, facing north", NoclipHeld { forward: true, ..none }, NORTH, [0.0, s, 0.0]),
+            ("back", NoclipHeld { back: true, ..none }, NORTH, [0.0, -s, 0.0]),
+            ("right of north is east", NoclipHeld { right: true, ..none }, NORTH, [s, 0.0, 0.0]),
+            ("up", NoclipHeld { up: true, ..none }, NORTH, [0.0, 0.0, s]),
+            ("forward and right", NoclipHeld { forward: true, right: true, ..none }, NORTH, [d, d, 0.0]),
+            ("a camera looking down still goes level", NoclipHeld { forward: true, ..none }, [0.0, 0.5, -0.8], [0.0, s, 0.0]),
+            ("a camera straight down goes north", NoclipHeld { forward: true, ..none }, [0.0, 0.0, -1.0], [0.0, s, 0.0]),
+            ("Shift", NoclipHeld { forward: true, fast: true, ..none }, NORTH, [0.0, s * NOCLIP_FAST, 0.0]),
+            ("nothing held", none, NORTH, [0.0, 0.0, 0.0]),
+        ];
+        for (what, held, facing, want) in cases {
+            let got = noclip_motion(held, facing, 1.0);
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4), "{what}: {got:?}, want {want:?}");
+        }
+    }
+
+    #[test]
+    fn noclip_heading_is_zero_north_and_counter_clockwise() {
+        let cases = [([0.0, 1.0, 0.0], 0.0), ([-1.0, 0.0, 0.0], 90.0), ([0.0, -1.0, 0.0], 180.0), ([1.0, 0.0, 0.0], -90.0)];
+        for (facing, degrees) in cases {
+            let got = noclip_heading(facing).to_degrees();
+            assert!((got - degrees).abs() < 1e-3 || (got.abs() - 180.0).abs() < 1e-3 && degrees == 180.0, "{facing:?}: {got}");
+        }
     }
 
     #[test]

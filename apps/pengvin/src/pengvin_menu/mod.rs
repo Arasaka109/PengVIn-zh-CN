@@ -4,6 +4,7 @@ pub mod config;
 pub mod display;
 pub mod engine;
 pub mod gpu_caps;
+mod graphics;
 pub mod hook;
 pub mod icon;
 pub mod icon_data;
@@ -17,6 +18,7 @@ pub mod ultrawide;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use pengvin_loader::resolution::{self, Output};
 use pengvin_probe::Mutex;
 use std::time::Instant;
 
@@ -26,7 +28,6 @@ pub struct BootAppliedState {
     pub fsr_missing: bool,
     pub quality: i32,
     pub aspect: i32,
-    pub res_preset: i32,
     pub rx: u32,
     pub ry: u32,
     /// Whether `rx`x`ry` is forced on the title: false when it keeps its own modes.
@@ -50,11 +51,41 @@ pub fn boot_state() -> Option<BootAppliedState> {
     BOOT_STATE.get().copied()
 }
 
+/// The title's own output sizes: a boot at one of these at 16:9 runs without the VI-Ultrawide patches.
+const STOCK_16_9: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the title can move to `w`x`h` while it runs: within what the VI-Ultrawide patches allocated at boot,
+/// or between the title's own sizes when it booted without them.
+pub fn output_changes_live(w: u32, h: u32) -> bool {
+    match boot_state() {
+        Some(st) if st.use_vi_ultrawide => pengvin_loader::ultrawide::live_size_fits(w, h, config::hud_scale() as f64),
+        Some(st) if st.sized => resolution::live_output_fits(w, h),
+        Some(_) => STOCK_16_9.contains(&(w, h)),
+        None => false,
+    }
+}
+
+/// Readies the title's code for `w`x`h` before its settings change to it; false when it can't change live.
+pub fn apply_live_output(w: u32, h: u32) -> bool {
+    let base = IMAGE_BASE.load(std::sync::atomic::Ordering::Acquire);
+    match boot_state() {
+        Some(st) if st.use_vi_ultrawide && base != 0 => {
+            let aspect = config::aspect_ratio_value(config::aspect_ratio());
+            pengvin_loader::ultrawide::apply_live_size(base, w, h, aspect, config::hud_scale() as f64)
+        }
+        Some(st) if st.sized && base != 0 => resolution::apply_live_output(base, w, h),
+        _ => output_changes_live(w, h),
+    }
+}
+
 pub fn boot_render_scale() -> Option<f32> {
     ultrawide::boot_render_scale()
 }
 
 pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool) -> bool {
+    IMAGE_BASE.store(image_base, std::sync::atomic::Ordering::Release);
     let Some(st) = BOOT_STATE.get().copied() else {
         return false;
     };
@@ -108,21 +139,15 @@ fn booted_upscaler(ups: i32, fsr_active: bool) -> i32 {
     if fsr && !fsr_active { gpu_caps::UpscalerBackend::Native as i32 } else { ups }
 }
 
-pub fn prepare_boot_output(data_dir: &Path) {
-    let _ = START_TIME.set(Instant::now());
-    let _ = DATA_DIR.set(data_dir.to_path_buf());
-    config::load();
-    let display = &crate::settings::get().display;
-    let (base_w, base_h) = match display.output {
-        Some(pengvin_loader::resolution::Output::Size(w, h)) => (w, h),
-        _ => unsafe { (sys::GetSystemMetrics(0).max(1280) as u32, sys::GetSystemMetrics(1).max(720) as u32) },
+fn menu_output(output: Option<Output>, aspect_override: Option<f32>) -> Option<(u32, u32)> {
+    let (base_w, base_h) = match output {
+        Some(Output::Size(w, h)) => (w, h),
+        None if aspect_override.is_none() => return resolution::automatic_output(),
+        _ => {
+            let (w, h) = pengvin_win32::window::screen_size().unwrap_or((1920, 1080));
+            if resolution::native_tall((w, h)) { (w, h) } else { (w.max(1280), h.max(720)) }
+        }
     };
-    let aspect_idx = config::aspect_ratio();
-    let res_preset = config::output_res_preset();
-    let aspect_override = config::aspect_ratio_value(aspect_idx);
-    let sized = display.output.is_some()
-        || aspect_override.is_some()
-        || pengvin_loader::resolution::three_by_two((base_w, base_h));
     let (mut rx, mut ry) = if let Some(ar) = aspect_override {
         let cur_ar = (base_w as f32) / (base_h as f32);
         if (cur_ar - ar).abs() < 0.06 {
@@ -137,6 +162,20 @@ pub fn prepare_boot_output(data_dir: &Path) {
     };
     rx = (rx.max(640) + 1) & !1;
     ry = (ry.max(360) + 1) & !1;
+    Some((rx, ry))
+}
+
+pub fn prepare_boot_output(data_dir: &Path) {
+    let _ = START_TIME.set(Instant::now());
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
+    config::load();
+    let display = &crate::settings::get().display;
+    let aspect_idx = config::aspect_ratio();
+    let res_preset = config::output_res_preset();
+    let aspect_override = config::aspect_ratio_value(aspect_idx);
+    let size = menu_output(display.output, aspect_override);
+    let sized = size.is_some();
+    let (rx, ry) = size.unwrap_or_else(resolution::default_output);
 
     let ups = config::upscaler_backend();
     let qual = config::upscaler_quality();
@@ -156,13 +195,6 @@ pub fn prepare_boot_output(data_dir: &Path) {
         None => {}
     }
 
-    const STOCK_16_9: [(u32, u32); 5] = [
-        (1280, 720),
-        (1664, 936),
-        (1920, 1080),
-        (2560, 1440),
-        (3840, 2160),
-    ];
     let is_stock_16_9 = STOCK_16_9.contains(&(rx, ry))
         && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
     let use_vi_ultrawide = sized && !is_stock_16_9;
@@ -180,7 +212,6 @@ pub fn prepare_boot_output(data_dir: &Path) {
         fsr_missing: !fsr_files,
         quality: qual,
         aspect: aspect_idx,
-        res_preset,
         rx,
         ry,
         sized,
@@ -191,11 +222,18 @@ pub fn prepare_boot_output(data_dir: &Path) {
     });
 }
 
+pub fn install_graphics(image_base: usize) {
+    config::seed_graphics(&crate::settings::get().display);
+    if config::geometry_scales() != [1.0; 3] || config::title_gi_off() {
+        engine::install(image_base);
+    }
+}
+
 pub fn install(image_base: usize, data_dir: &Path) {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
-    engine::mark_engine_dirty(config::overrides());
+    engine::mark_engine_dirty(config::boot_fields());
     log(&format!(
         "pengvin-menu native (PengVIn fast) installing at image_base={image_base:#x}; data_dir={} ({})",
         data_dir.display(),

@@ -4,10 +4,13 @@
 use pengvin_probe::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use opus_pure::OpusDecoder;
+
+mod short;
+use short::{Clips, History};
 
 use super::audio::xaudio2::title_in;
 use super::xasync::E_INVALIDARG;
@@ -70,6 +73,109 @@ const DEINTERLEAVED_OUTPUT: u32 = 4;
 const RESULT_EVENT: u32 = 8;
 
 const MAX_FRAMES: usize = 5760;
+const MAX_PCM_TAPS: usize = 16;
+
+pub type ModPcmTap = unsafe extern "C" fn(usize, u32, u16, *mut f32, usize);
+
+#[derive(Clone, Copy)]
+struct TapEntry {
+    handle: u64,
+    callback: ModPcmTap,
+    user: usize,
+}
+
+struct TapRegistry {
+    next_handle: u64,
+    entries: Vec<TapEntry>,
+}
+
+static PCM_TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PCM_TAPS: Mutex<TapRegistry> = Mutex::new(TapRegistry {
+    next_handle: 1,
+    entries: Vec::new(),
+});
+
+pub fn register_mod_pcm_tap(callback: ModPcmTap, user: usize) -> u64 {
+    let mut reg = PCM_TAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.entries.len() >= MAX_PCM_TAPS {
+        return 0;
+    }
+    let handle = loop {
+        let candidate = reg.next_handle;
+        reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
+        if !reg.entries.iter().any(|e| e.handle == candidate) {
+            break candidate;
+        }
+    };
+    reg.entries.push(TapEntry {
+        handle,
+        callback,
+        user,
+    });
+    PCM_TAP_ACTIVE.store(true, Ordering::Release);
+    handle
+}
+
+pub fn unregister_mod_pcm_tap(handle: u64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let mut reg = PCM_TAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(idx) = reg.entries.iter().position(|e| e.handle == handle) else {
+        return false;
+    };
+    reg.entries.remove(idx);
+    PCM_TAP_ACTIVE.store(!reg.entries.is_empty(), Ordering::Release);
+    true
+}
+
+pub fn clear_mod_pcm_taps() {
+    let mut reg = PCM_TAPS.lock().unwrap_or_else(|e| e.into_inner());
+    reg.entries.clear();
+    PCM_TAP_ACTIVE.store(false, Ordering::Release);
+}
+
+fn invoke_mod_pcm_taps(stream_id: u32, channels: u16, pcm: &mut [f32], frame_count: usize) {
+    let mut handles = [0u64; MAX_PCM_TAPS];
+    let count = {
+        let reg = PCM_TAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let n = reg.entries.len().min(MAX_PCM_TAPS);
+        for (dst, entry) in handles[..n].iter_mut().zip(&reg.entries[..n]) {
+            *dst = entry.handle;
+        }
+        n
+    };
+    if count == 0 {
+        return;
+    }
+    for &handle in &handles[..count] {
+        let entry = PCM_TAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .find(|e| e.handle == handle)
+            .copied();
+        if let Some(entry) = entry {
+            // SAFETY: `pcm` holds `frame_count * channels` aligned interleaved f32 samples
+            // exclusively borrowed for this decode command, and registered taps stay resident.
+            unsafe {
+                (entry.callback)(
+                    entry.user,
+                    stream_id,
+                    channels,
+                    pcm.as_mut_ptr(),
+                    frame_count,
+                );
+            }
+        }
+    }
+    for sample in pcm.iter_mut() {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -250,10 +356,12 @@ impl Shared {
 }
 
 fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
-    let mut decoders: Vec<Option<OpusDecoder>> = (0..streams).map(|_| None).collect();
+    let mut clips = Clips::new();
+    let mut decoders: Vec<(Option<OpusDecoder>, History)> =
+        (0..streams).map(|_| (None, History::default())).collect();
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
-        let decoder = &mut decoders[id.stream as usize / DECODERS];
+        let (decoder, history) = &mut decoders[id.stream as usize / DECODERS];
         let mut result = ApuResult {
             id,
             pitch: 1.0,
@@ -275,15 +383,28 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
                     }
                 };
             }
-            Work::Deactivate => *decoder = None,
+            Work::Deactivate => {
+                clips.finish(history);
+                *decoder = None;
+            }
             Work::Reset => {
-                if let Some(d) = decoder {
-                    let _ = d.reset_state();
+                if let Some(d) = decoder
+                    && d.reset_state().is_ok()
+                {
+                    clips.finish(history);
                 }
             }
             Work::Notify => {}
             Work::Process(command) => match decoder {
-                Some(d) => process(d, &mut pcm_scratch, shared, &command, &mut result),
+                Some(d) => process(
+                    d,
+                    history,
+                    &mut clips,
+                    &mut pcm_scratch,
+                    shared,
+                    &command,
+                    &mut result,
+                ),
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -492,12 +613,15 @@ pub(crate) extern "win64" fn XApuEnqueueCommand(
 
 fn process(
     decoder: &mut OpusDecoder,
+    history: &mut History,
+    clips: &mut Clips,
     pcm_scratch: &mut Vec<f32>,
     shared: &Shared,
     command: &Process,
     result: &mut ApuResult,
 ) {
     let channels = decoder.channels();
+    let stream_id = command.id.stream;
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
     result.input = input as usize;
@@ -534,13 +658,21 @@ fn process(
             // and holds at least `pf * channels` f32s (`req_bytes <= output_length`).
             let out_f32 =
                 unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), pf * channels) };
-            let decoded = match decoder.decode(packet, pf, out_f32) {
+            let decoded = match clips.decode(history, decoder, packet, pf, out_f32) {
                 Ok(n) => n,
                 Err(_) => {
                     result.error = BAD_PACKET;
                     return;
                 }
             };
+            if PCM_TAP_ACTIVE.load(Ordering::Relaxed) && decoded > 0 {
+                invoke_mod_pcm_taps(
+                    stream_id,
+                    channels as u16,
+                    &mut out_f32[..decoded * channels],
+                    decoded,
+                );
+            }
             result.frames = decoded as u32;
             result.output_length = (decoded * channels * 4) as u32;
             return;
@@ -552,7 +684,13 @@ fn process(
     if pcm_scratch.len() < need {
         pcm_scratch.resize(need, 0.0);
     }
-    let decoded = match decoder.decode(packet, req_frames, &mut pcm_scratch[..need]) {
+    let decoded = match clips.decode(
+        history,
+        decoder,
+        packet,
+        req_frames,
+        &mut pcm_scratch[..need],
+    ) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -563,7 +701,16 @@ fn process(
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm_scratch[first * channels..(first + frames) * channels];
+    let sample_range = first * channels..(first + frames) * channels;
+    if PCM_TAP_ACTIVE.load(Ordering::Relaxed) && frames > 0 {
+        invoke_mod_pcm_taps(
+            stream_id,
+            channels as u16,
+            &mut pcm_scratch[sample_range.clone()],
+            frames,
+        );
+    }
+    let kept = &pcm_scratch[sample_range];
     let bytes = frames * channels * 4;
     if bytes > 0 {
         if deinterleaved {
@@ -1037,6 +1184,225 @@ mod tests {
             (BAD_PACKET, 0, 0)
         );
 
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn mod_pcm_tap_transforms_decoded_frames_and_resets_active_flag_on_unregister() {
+        static TAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        const TEST_STREAM: u32 = 77;
+
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                clear_mod_pcm_taps();
+            }
+        }
+
+        unsafe extern "C" fn stamp_pcm(
+            user: usize,
+            stream_id: u32,
+            channels: u16,
+            pcm: *mut f32,
+            frames: usize,
+        ) {
+            if stream_id != TEST_STREAM {
+                return;
+            }
+            let calls = unsafe { &*(user as *const AtomicUsize) };
+            calls.fetch_add(1, Ordering::Relaxed);
+            let samples =
+                unsafe { std::slice::from_raw_parts_mut(pcm, frames * usize::from(channels)) };
+            for (i, s) in samples.iter_mut().enumerate() {
+                *s = if i == 0 {
+                    f32::NAN
+                } else if i % 2 == 0 {
+                    0.25
+                } else {
+                    -0.5
+                };
+            }
+        }
+
+        let _lock = TAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_mod_pcm_taps();
+        let _clear = ClearGuard;
+        assert!(!PCM_TAP_ACTIVE.load(Ordering::Acquire));
+
+        let calls = AtomicUsize::new(0);
+        let user = std::ptr::from_ref(&calls) as usize;
+        let primary = register_mod_pcm_tap(stamp_pcm, user);
+        assert_ne!(primary, 0);
+        assert!(PCM_TAP_ACTIVE.load(Ordering::Acquire));
+
+        let mut extras = Vec::new();
+        for _ in 1..MAX_PCM_TAPS {
+            let h = register_mod_pcm_tap(stamp_pcm, user);
+            assert_ne!(h, 0);
+            extras.push(h);
+        }
+        assert_eq!(register_mod_pcm_tap(stamp_pcm, user), 0);
+        assert!(!unregister_mod_pcm_tap(0));
+        for h in extras {
+            assert!(unregister_mod_pcm_tap(h));
+            assert!(!unregister_mod_pcm_tap(h));
+        }
+        assert!(PCM_TAP_ACTIVE.load(Ordering::Acquire));
+
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let pkt_len = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        for (options, first_frame, frame_count, deinterleaved) in [
+            (0u32, 0u32, 960u32, false),
+            (DEINTERLEAVED_OUTPUT, 120u32, 300u32, true),
+        ] {
+            let input = ConnectInput {
+                process: DECODE_OPUS,
+                streams: 80,
+                commands_per_stream: 2,
+                memory: 0x4_0000,
+                frames_per_output: 0,
+                options,
+            };
+            let mut output = ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+            let base = output.memory.cast::<u8>();
+
+            let activate = Activate {
+                id: id(ACTIVATE, TEST_STREAM),
+                channels: 2,
+                init_length: 0,
+                init: std::ptr::null(),
+                start_pitch: 1.0,
+                processing_length: 0,
+                processing: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
+                S_OK
+            );
+            let mut res = ApuResult::default();
+            assert_eq!(XApuDequeueResult(handle, &mut res), S_OK);
+
+            // SAFETY: inside connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, pkt_len) };
+            let out_ptr = base.wrapping_add(0x10000);
+            let proc_cmd = Process {
+                id: id(PROCESS, TEST_STREAM),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame,
+                frame_count,
+                input_length: pkt_len as u32,
+                input: base,
+                output_length: frame_count * 8,
+                output: out_ptr,
+            };
+            assert_eq!(
+                XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(XApuDequeueResult(handle, &mut res), S_OK);
+            let decoded = res;
+            assert_eq!(
+                (decoded.error, decoded.frames, decoded.output_length),
+                (S_OK, frame_count, frame_count * 8)
+            );
+
+            // SAFETY: connection memory holds `frame_count * 2` f32 values at aligned `out_ptr`.
+            let out_samples = unsafe {
+                std::slice::from_raw_parts(out_ptr.cast::<f32>(), frame_count as usize * 2)
+            };
+            if deinterleaved {
+                let (left, right) = out_samples.split_at(frame_count as usize);
+                assert_eq!(left[0], 0.0);
+                assert!(left[1..].iter().all(|&s| s == 0.25));
+                assert!(right.iter().all(|&s| s == -0.5));
+            } else {
+                assert_eq!(out_samples[0], 0.0);
+                assert_eq!(out_samples[1], -0.5);
+                assert!(
+                    out_samples[2..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&f| f == [0.25, -0.5])
+                );
+            }
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        assert!(unregister_mod_pcm_tap(primary));
+        assert!(!PCM_TAP_ACTIVE.load(Ordering::Acquire));
+
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 80,
+            commands_per_stream: 2,
+            memory: 0x4_0000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let base = output.memory.cast::<u8>();
+        let activate = Activate {
+            id: id(ACTIVATE, TEST_STREAM),
+            channels: 2,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        let mut res = ApuResult::default();
+        assert_eq!(XApuDequeueResult(handle, &mut res), S_OK);
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, pkt_len) };
+        let out_ptr = base.wrapping_add(0x10000);
+        let proc_cmd = Process {
+            id: id(PROCESS, TEST_STREAM),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: pkt_len as u32,
+            input: base,
+            output_length: 960 * 8,
+            output: out_ptr,
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(XApuDequeueResult(handle, &mut res), S_OK);
+        // SAFETY: aligned 960 stereo frames inside connection memory.
+        let untampered = unsafe { std::slice::from_raw_parts(out_ptr.cast::<f32>(), 960 * 2) };
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(
+            untampered
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&f| f != [0.25, -0.5])
+        );
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

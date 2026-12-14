@@ -331,7 +331,8 @@ pub(super) fn upscaler(value: &str) -> String {
     let (family, quality) = value.split_once(':').unwrap_or((value, ""));
     let family = match family {
         "fsr4" => "FSR 4",
-        "dlss" | "dlss_m" => "DLSS Preset M",
+        "dlss" => "DLSS Preset M",
+        tag if tag.starts_with("dlss_") => pengvin_gpu::external::dlss::Active::ALL.into_iter().find(|p| p.tag() == tag).map_or(tag, |p|p.name()),
         "xess" => "XeSS",
         "fsr3" => "FSR 3.1",
         "title" => "Built-in TAAU",

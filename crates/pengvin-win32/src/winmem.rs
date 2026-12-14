@@ -1,7 +1,9 @@
-
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use std::ffi::c_void;
+use std::collections::HashMap;
+use std::ffi::{CString, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::{LazyLock, Mutex};
 
 use std::ops::Range;
 
@@ -59,7 +61,9 @@ fn whole_pages(at: usize, len: usize) -> Result<Range<usize>, Refused> {
 }
 
 fn reserve(place: Place, len: usize, align: usize, note: u64) -> Option<usize> {
-    let len = len.checked_next_multiple_of(GRANULARITY).filter(|&len| len != 0);
+    let len = len
+        .checked_next_multiple_of(GRANULARITY)
+        .filter(|&len| len != 0);
     taken(len.ok_or(Refused::Asked).and_then(|len| {
         mem::transact(|table| table.reserve(place, len, align.max(GRANULARITY), Owner::Title, note))
     }))
@@ -92,7 +96,10 @@ fn decommit(at: usize, len: usize) -> bool {
 }
 
 fn placeholder_over(table: &Table, at: usize, len: usize) -> Result<(Range<usize>, u64), Refused> {
-    let end = at.checked_add(len).filter(|_| len != 0).ok_or(Refused::Asked)?;
+    let end = at
+        .checked_add(len)
+        .filter(|_| len != 0)
+        .ok_or(Refused::Asked)?;
     let reservation = table.reservation(at).ok_or(Refused::NotReserved)?;
     if end > reservation.range.end {
         return Err(Refused::NotReserved);
@@ -111,7 +118,11 @@ fn preserve(at: usize, len: usize) -> bool {
         let (held, note) = placeholder_over(table, at, len)?;
         let whole = held == (at..at + len);
         if note & NOTE_FREE != 0 {
-            return if whole { Err(Refused::Shape) } else { table.split(at..at + len) };
+            return if whole {
+                Err(Refused::Shape)
+            } else {
+                table.split(at..at + len)
+            };
         }
         if !whole {
             return Err(Refused::Shape);
@@ -131,7 +142,9 @@ fn preserve(at: usize, len: usize) -> bool {
 fn coalesce(at: usize, len: usize) -> bool {
     taken(mem::transact(|table| {
         let end = at.checked_add(len).ok_or(Refused::Asked)?;
-        let first = table.reservation(at).filter(|first| first.range.start == at);
+        let first = table
+            .reservation(at)
+            .filter(|first| first.range.start == at);
         if !first.is_some_and(|first| free_placeholder(first.shell)) {
             return Err(Refused::Shape);
         }
@@ -146,7 +159,11 @@ fn replace(at: usize, len: usize, committed: Option<Access>) -> bool {
         if held != (at..at + len) || note & NOTE_FREE == 0 {
             return Err(Refused::Shape);
         }
-        if table.over(held).iter().any(|row| row.state == State::Committed) {
+        if table
+            .over(held)
+            .iter()
+            .any(|row| row.state == State::Committed)
+        {
             return Err(Refused::Shape);
         }
         if let Some(access) = committed {
@@ -190,6 +207,7 @@ pub const MEM_TOP_DOWN: VIRTUAL_ALLOCATION_TYPE = 1048576u32;
 pub const PAGE_NOACCESS: PAGE_PROTECTION_FLAGS = 1u32;
 pub const PAGE_READONLY: PAGE_PROTECTION_FLAGS = 2u32;
 pub const PAGE_READWRITE: PAGE_PROTECTION_FLAGS = 4u32;
+pub const PAGE_EXECUTE: PAGE_PROTECTION_FLAGS = 16u32;
 pub const PAGE_EXECUTE_READ: PAGE_PROTECTION_FLAGS = 32u32;
 pub const PAGE_EXECUTE_READWRITE: PAGE_PROTECTION_FLAGS = 64u32;
 pub const PAGE_WRITECOPY: PAGE_PROTECTION_FLAGS = 8u32;
@@ -324,10 +342,7 @@ fn reset(at: usize, size: usize) -> *mut c_void {
 /// `params` points to `count` readable parameters (or `count` is 0), and an
 /// address-requirements parameter's `Pointer` to a readable
 /// [`MEM_ADDRESS_REQUIREMENTS`].
-unsafe fn placement(
-    params: *const MEM_EXTENDED_PARAMETER,
-    count: u32,
-) -> Option<(Place, usize)> {
+unsafe fn placement(params: *const MEM_EXTENDED_PARAMETER, count: u32) -> Option<(Place, usize)> {
     if count == 0 {
         return Some((Place::Anywhere, GRANULARITY));
     }
@@ -505,6 +520,259 @@ unsafe fn alloc2(
     (base - base % PAGE) as *mut c_void
 }
 
+// SAFETY: every field is accessed only under the FILE_MAPPINGS mutex.
+unsafe impl Send for FileMapping {}
+
+struct FileMapping {
+    ptr: *mut u8,
+    len: usize,
+    fd: i32,
+    views: Vec<(usize, usize)>,
+}
+
+static FILE_MAPPINGS: LazyLock<Mutex<HashMap<usize, Box<FileMapping>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
+    // Equality chain (not a match): PAGE_* constants overlap as bit
+    // patterns, which made later match arms unreachable. First match wins,
+    // in the same order as before.
+    let protect = protect & 0xFF;
+    if protect == PAGE_NOACCESS {
+        Some(libc::PROT_NONE)
+    } else if protect == PAGE_READONLY {
+        Some(libc::PROT_READ)
+    } else if protect == PAGE_READWRITE || protect == PAGE_WRITECOPY {
+        Some(libc::PROT_READ | libc::PROT_WRITE)
+    } else if protect == PAGE_EXECUTE {
+        Some(libc::PROT_EXEC)
+    } else if protect == PAGE_EXECUTE_READ {
+        Some(libc::PROT_READ | libc::PROT_EXEC)
+    } else if protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY {
+        Some(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
+    } else {
+        None
+    }
+}
+
+/// # Safety
+///
+/// `file` is null/`INVALID_HANDLE_VALUE` (anonymous) or a file handle from
+/// the fs slice. The returned handle outlives its views; closing it is not
+/// tracked (mappings are reclaimed at process exit).
+pub unsafe fn CreateFileMappingW(
+    file: *mut c_void,
+    _attrs: *const c_void,
+    protect: PAGE_PROTECTION_FLAGS,
+    max_hi: u32,
+    max_lo: u32,
+    _name: *const u16,
+) -> *mut c_void {
+    let Some(prot) = mapping_protect(protect) else {
+        crate::thread::set_last_error(87);
+        return std::ptr::null_mut();
+    };
+    let size = ((u64::from(max_hi)) << 32) | u64::from(max_lo);
+    let (fd, len) = if file.is_null() || file as usize == usize::MAX {
+        if size == 0 {
+            crate::thread::set_last_error(87);
+            return std::ptr::null_mut();
+        }
+        (-1, size as usize)
+    } else {
+        let Some(path) = crate::fs::handle_path(file) else {
+            crate::thread::set_last_error(6);
+            return std::ptr::null_mut();
+        };
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            crate::thread::set_last_error(87);
+            return std::ptr::null_mut();
+        };
+        let writable = prot & libc::PROT_WRITE != 0;
+        // SAFETY: `cpath` is a valid C string for the call.
+        let fd = unsafe { libc::open(cpath.as_ptr(), if writable { libc::O_RDWR } else { libc::O_RDONLY }) };
+        if fd < 0 {
+            crate::thread::set_last_error(2);
+            return std::ptr::null_mut();
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is a valid out-pointer.
+        unsafe { libc::fstat(fd, &mut st) };
+        let file_len = st.st_size.max(0) as usize;
+        let len = if size == 0 { file_len } else { size as usize };
+        if writable && len > file_len {
+            // SAFETY: extending a writable file mapping's backing store.
+            unsafe { libc::ftruncate(fd, len as _) };
+        }
+        (fd, len)
+    };
+    if len == 0 {
+        crate::thread::set_last_error(87);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `fd` is -1 (anonymous) or an owned fd from above.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            prot,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+        crate::thread::set_last_error(8);
+        return std::ptr::null_mut();
+    }
+    let boxed = Box::new(FileMapping {
+        ptr: ptr.cast::<u8>(),
+        len,
+        fd,
+        views: vec![(ptr as usize, len)],
+    });
+    let handle = &*boxed as *const FileMapping as usize;
+    FILE_MAPPINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, boxed);
+    handle as *mut c_void
+}
+
+fn map_view(
+    handle: *mut c_void,
+    access: u32,
+    offset: usize,
+    size: usize,
+    preferred: *mut c_void,
+) -> *mut c_void {
+    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mapping) = mappings.get_mut(&(handle as usize)) else {
+        crate::thread::set_last_error(6);
+        return std::ptr::null_mut();
+    };
+    if offset > mapping.len {
+        crate::thread::set_last_error(998); // ERROR_NOACCESS
+        return std::ptr::null_mut();
+    }
+    let len = if size == 0 { mapping.len - offset } else { size };
+    if len == 0 || offset + len > mapping.len {
+        crate::thread::set_last_error(998);
+        return std::ptr::null_mut();
+    }
+    const FILE_MAP_READ: u32 = 1;
+    const FILE_MAP_WRITE: u32 = 2;
+    const FILE_MAP_EXECUTE: u32 = 4;
+    const FILE_MAP_COPY: u32 = 8;
+    if access & 0xF == 0 {
+        crate::thread::set_last_error(87);
+        return std::ptr::null_mut();
+    }
+    let mut prot = libc::PROT_NONE;
+    if access & FILE_MAP_READ != 0 || access & FILE_MAP_COPY != 0 {
+        prot |= libc::PROT_READ;
+    }
+    if access & FILE_MAP_WRITE != 0 || access & FILE_MAP_COPY != 0 {
+        prot |= libc::PROT_WRITE;
+    }
+    if access & FILE_MAP_EXECUTE != 0 {
+        prot |= libc::PROT_EXEC;
+    }
+    if mapping.fd < 0 && preferred.is_null() {
+        // Anonymous views are slices of the one reservation.
+        // SAFETY: bounds checked above.
+        let ptr = unsafe { mapping.ptr.add(offset) };
+        mapping.views.push((ptr as usize, len));
+        return ptr as *mut c_void;
+    }
+    let flags = if access & FILE_MAP_COPY != 0 {
+        libc::MAP_PRIVATE
+    } else {
+        libc::MAP_SHARED
+    } | if mapping.fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
+    // SAFETY: offset/len bounds checked; fd is the mapping's own.
+    let ptr = unsafe {
+        libc::mmap(
+            preferred,
+            len,
+            prot,
+            flags,
+            mapping.fd,
+            offset as libc::off_t,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        crate::thread::set_last_error(8);
+        return std::ptr::null_mut();
+    }
+    mapping.views.push((ptr as usize, len));
+    ptr
+}
+
+/// # Safety
+/// `handle` came from `CreateFileMappingW`.
+pub unsafe fn MapViewOfFile(
+    handle: *mut c_void,
+    access: u32,
+    offset_hi: u32,
+    offset_lo: u32,
+    size: usize,
+) -> *mut c_void {
+    map_view(
+        handle,
+        access,
+        ((u64::from(offset_hi)) << 32 | u64::from(offset_lo)) as usize,
+        size,
+        std::ptr::null_mut(),
+    )
+}
+
+/// # Safety
+/// `handle` came from `CreateFileMappingW`; `preferred` is a hint only.
+pub unsafe fn MapViewOfFileEx(
+    handle: *mut c_void,
+    access: u32,
+    offset_hi: u32,
+    offset_lo: u32,
+    size: usize,
+    preferred: *mut c_void,
+) -> *mut c_void {
+    map_view(
+        handle,
+        access,
+        ((u64::from(offset_hi)) << 32 | u64::from(offset_lo)) as usize,
+        size,
+        preferred,
+    )
+}
+
+/// # Safety
+/// `ptr` came from `MapViewOfFile`/`MapViewOfFileEx`.
+pub unsafe fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
+    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    for mapping in mappings.values_mut() {
+        if let Some(at) = mapping
+            .views
+            .iter()
+            .position(|&(view, _)| view == ptr as usize)
+        {
+            let (view, len) = mapping.views.remove(at);
+            // Anonymous slice views share the base reservation; only real
+            // mmap views are unmapped.
+            if !(mapping.fd < 0 && view != mapping.ptr as usize) {
+                // SAFETY: a registered view of exactly `len` bytes.
+                unsafe { libc::munmap(view as *mut c_void, len) };
+            }
+            return 1;
+        }
+    }
+    crate::thread::set_last_error(87);
+    0
+}
+
 /// # Safety
 ///
 /// As [`VirtualAlloc2`].
@@ -576,7 +844,11 @@ pub unsafe fn VirtualProtect(
         if lpfloldprotect.is_null() {
             return None;
         }
-        taken(mem::protect(lpaddress as usize, dwsize, protection(flnewprotect)?))
+        taken(mem::protect(
+            lpaddress as usize,
+            dwsize,
+            protection(flnewprotect)?,
+        ))
     });
     let Some(old) = old else {
         return 0;
@@ -804,12 +1076,292 @@ pub mod exports {
         crate::thread::set_last_error(error);
         0
     }
+
+    /// # Safety
+    ///
+    /// As [`super::VirtualProtect`].
+    pub unsafe extern "win64" fn VirtualProtect(
+        lpaddress: *const c_void,
+        dwsize: usize,
+        flnewprotect: PAGE_PROTECTION_FLAGS,
+        lpfloldprotect: *mut PAGE_PROTECTION_FLAGS,
+    ) -> BOOL {
+        // SAFETY: the caller's promise, forwarded unchanged.
+        unsafe { super::VirtualProtect(lpaddress, dwsize, flnewprotect, lpfloldprotect) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::VirtualQuery`].
+    pub unsafe extern "win64" fn VirtualQuery(
+        lpaddress: *const c_void,
+        lpbuffer: *mut MEMORY_BASIC_INFORMATION,
+        dwlength: usize,
+    ) -> usize {
+        // SAFETY: the caller's promise, forwarded unchanged.
+        unsafe { super::VirtualQuery(lpaddress, lpbuffer, dwlength) }
+    }
+
+    const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+    const PROCESS_HEAP: usize = 1;
+
+    /// The one heap every handle names; allocations delegate to the CRT slices.
+    ///
+    /// # Safety
+    /// None needed; `unsafe` matches `windows-sys`.
+    pub unsafe extern "win64" fn GetProcessHeap() -> *mut c_void {
+        PROCESS_HEAP as *mut c_void
+    }
+
+    /// # Safety
+    ///
+    /// `dwbytes` bytes are writable at the returned pointer until freed.
+    pub unsafe extern "win64" fn HeapAlloc(
+        _heap: *mut c_void,
+        flags: u32,
+        dwbytes: usize,
+    ) -> *mut c_void {
+        // SAFETY: allocator contract as in `crate::crt`.
+        unsafe {
+            if flags & HEAP_ZERO_MEMORY != 0 {
+                crate::crt::calloc(1.max(dwbytes), 1)
+            } else {
+                crate::crt::malloc(dwbytes.max(1))
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `mem` came from `HeapAlloc` on this heap.
+    pub unsafe extern "win64" fn HeapFree(
+        _heap: *mut c_void,
+        _flags: u32,
+        mem: *mut c_void,
+    ) -> BOOL {
+        // SAFETY: the caller's promise.
+        unsafe { crate::crt::free(mem) };
+        1
+    }
+
+    /// # Safety
+    ///
+    /// `mem` came from `HeapAlloc` on this heap; the result is writable for
+    /// `dwbytes` bytes.
+    pub unsafe extern "win64" fn HeapReAlloc(
+        _heap: *mut c_void,
+        flags: u32,
+        mem: *mut c_void,
+        dwbytes: usize,
+    ) -> *mut c_void {
+        // SAFETY: the caller's promise; `calloc`/`realloc` are the CRT slice's.
+        unsafe {
+            let old = if mem.is_null() {
+                0
+            } else {
+                crate::crt::_msize(mem)
+            };
+            let next = crate::crt::realloc(mem, dwbytes.max(1));
+            if !next.is_null() && flags & HEAP_ZERO_MEMORY != 0 && dwbytes > old {
+                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, dwbytes - old);
+            }
+            next
+        }
+    }
+
+    /// Every heap is the process heap here; the token only needs to be stable.
+    ///
+    /// # Safety
+    /// None needed; `unsafe` matches `windows-sys`.
+    pub unsafe extern "win64" fn HeapCreate(
+        _flags: u32,
+        _initial_size: usize,
+        _maximum_size: usize,
+    ) -> *mut c_void {
+        PROCESS_HEAP as *mut c_void
+    }
+
+    /// # Safety
+    ///
+    /// The returned block holds `dwbytes` bytes until `GlobalFree`.
+    pub unsafe extern "win64" fn GlobalAlloc(flags: u32, dwbytes: usize) -> *mut c_void {
+        // SAFETY: allocator contract as in `crate::crt`.
+        unsafe {
+            if flags & 0x40 != 0 {
+                crate::crt::calloc(1.max(dwbytes), 1)
+            } else {
+                crate::crt::malloc(dwbytes.max(1))
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `hmem` came from `GlobalAlloc`; the block is already at its final address.
+    pub unsafe extern "win64" fn GlobalLock(hmem: *mut c_void) -> *mut c_void {
+        hmem
+    }
+
+    /// # Safety
+    ///
+    /// `hmem` came from `GlobalAlloc`.
+    pub unsafe extern "win64" fn GlobalUnlock(hmem: *mut c_void) -> BOOL {
+        if hmem.is_null() {
+            crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        1
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::VirtualAlloc`].
+    pub unsafe extern "win64" fn VirtualAlloc(
+        lpaddress: *const c_void,
+        dwsize: usize,
+        flallocationtype: VIRTUAL_ALLOCATION_TYPE,
+        flprotect: PAGE_PROTECTION_FLAGS,
+    ) -> *mut c_void {
+        // SAFETY: the caller's promise, forwarded unchanged.
+        unsafe { super::VirtualAlloc(lpaddress, dwsize, flallocationtype, flprotect) }
+    }
+
+    /// # Safety
+    ///
+    /// `mem` came from `GlobalAlloc`; `flags & GMEM_ZEROINIT` zeroes growth.
+    pub unsafe extern "win64" fn GlobalReAlloc(
+        mem: *mut c_void,
+        bytes: usize,
+        flags: u32,
+    ) -> *mut c_void {
+        // SAFETY: the caller's promise; mirrors HeapReAlloc on the process heap.
+        unsafe {
+            let old = if mem.is_null() {
+                0
+            } else {
+                crate::crt::_msize(mem)
+            };
+            let next = crate::crt::realloc(mem, bytes.max(1));
+            if !next.is_null() && flags & 0x40 != 0 && bytes > old {
+                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, bytes - old);
+            }
+            next
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`crate::thread::GlobalMemoryStatusEx`].
+    pub unsafe extern "win64" fn GlobalMemoryStatusEx(lpbuffer: *mut u8) -> BOOL {
+        // SAFETY: forwarded unchanged.
+        unsafe {
+            crate::thread::GlobalMemoryStatusEx(lpbuffer.cast::<crate::thread::MEMORYSTATUSEX>())
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::CreateFileMappingW`].
+    pub unsafe extern "win64" fn CreateFileMappingW(
+        file: *mut c_void,
+        attrs: *const c_void,
+        protect: PAGE_PROTECTION_FLAGS,
+        max_hi: u32,
+        max_lo: u32,
+        name: *const u16,
+    ) -> *mut c_void {
+        // SAFETY: forwarded unchanged.
+        unsafe { super::CreateFileMappingW(file, attrs, protect, max_hi, max_lo, name) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::MapViewOfFile`].
+    pub unsafe extern "win64" fn MapViewOfFile(
+        handle: *mut c_void,
+        access: u32,
+        offset_hi: u32,
+        offset_lo: u32,
+        size: usize,
+    ) -> *mut c_void {
+        // SAFETY: forwarded unchanged.
+        unsafe { super::MapViewOfFile(handle, access, offset_hi, offset_lo, size) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::MapViewOfFileEx`].
+    pub unsafe extern "win64" fn MapViewOfFileEx(
+        handle: *mut c_void,
+        access: u32,
+        offset_hi: u32,
+        offset_lo: u32,
+        size: usize,
+        preferred: *mut c_void,
+    ) -> *mut c_void {
+        // SAFETY: forwarded unchanged.
+        unsafe { super::MapViewOfFileEx(handle, access, offset_hi, offset_lo, size, preferred) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::UnmapViewOfFile`].
+    pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
+        // SAFETY: forwarded unchanged.
+        unsafe { super::UnmapViewOfFile(ptr) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`super::VirtualFree`].
+    pub unsafe extern "win64" fn VirtualFree(
+        lpaddress: *mut c_void,
+        dwsize: usize,
+        dwfreetype: VIRTUAL_FREE_TYPE,
+    ) -> BOOL {
+        // SAFETY: the caller's promise, forwarded unchanged.
+        unsafe { super::VirtualFree(lpaddress, dwsize, dwfreetype) }
+    }
+
+    /// # Safety
+    ///
+    /// `mem` came from `HeapAlloc` on this heap.
+    pub unsafe extern "win64" fn HeapSize(
+        _heap: *mut c_void,
+        _flags: u32,
+        mem: *const c_void,
+    ) -> usize {
+        if mem.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller's promise (a heap pointer from HeapAlloc).
+        unsafe { crate::crt::_msize(mem.cast_mut()) }
+    }
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "LocalFree" => exports::LocalFree as *const () as usize,
         "GlobalFree" => exports::GlobalFree as *const () as usize,
+        "VirtualAlloc" => exports::VirtualAlloc as *const () as usize,
+        "VirtualFree" => exports::VirtualFree as *const () as usize,
+        "CreateFileMappingW" => exports::CreateFileMappingW as *const () as usize,
+        "MapViewOfFile" => exports::MapViewOfFile as *const () as usize,
+        "MapViewOfFileEx" => exports::MapViewOfFileEx as *const () as usize,
+        "UnmapViewOfFile" => exports::UnmapViewOfFile as *const () as usize,
+        "VirtualProtect" => exports::VirtualProtect as *const () as usize,
+        "VirtualQuery" => exports::VirtualQuery as *const () as usize,
+        "GetProcessHeap" => exports::GetProcessHeap as *const () as usize,
+        "HeapAlloc" => exports::HeapAlloc as *const () as usize,
+        "HeapFree" => exports::HeapFree as *const () as usize,
+        "HeapReAlloc" => exports::HeapReAlloc as *const () as usize,
+        "HeapSize" => exports::HeapSize as *const () as usize,
+        "HeapCreate" => exports::HeapCreate as *const () as usize,
+        "GlobalAlloc" => exports::GlobalAlloc as *const () as usize,
+        "GlobalLock" => exports::GlobalLock as *const () as usize,
+        "GlobalUnlock" => exports::GlobalUnlock as *const () as usize,
+        "GlobalReAlloc" => exports::GlobalReAlloc as *const () as usize,
+        "GlobalMemoryStatusEx" => exports::GlobalMemoryStatusEx as *const () as usize,
         "VirtualQueryEx" => exports::VirtualQueryEx as *const () as usize,
         _ => return None,
     };
@@ -856,8 +1408,13 @@ pub(crate) mod tests {
             // SAFETY: over our own committed pages, nothing refers into them.
             let got = unsafe { libc::mmap(at as *mut c_void, Self::LEN, prot, flags, -1, 0) };
             assert_eq!(got as usize, at);
-            watched(base, GRANULARITY, WRITE_WATCH_FLAG_RESET, GRANULARITY / PAGE)
-                .expect("GetWriteWatch");
+            watched(
+                base,
+                GRANULARITY,
+                WRITE_WATCH_FLAG_RESET,
+                GRANULARITY / PAGE,
+            )
+            .expect("GetWriteWatch");
             DriverPages { at, base }
         }
 
@@ -1081,7 +1638,14 @@ pub(crate) mod tests {
             | libc::MAP_FIXED_NOREPLACE;
         // SAFETY: FIXED_NOREPLACE never maps over anything.
         let got = unsafe {
-            libc::mmap(raw as *mut c_void, next - raw, libc::PROT_NONE, flags, -1, 0)
+            libc::mmap(
+                raw as *mut c_void,
+                next - raw,
+                libc::PROT_NONE,
+                flags,
+                -1,
+                0,
+            )
         };
         assert_eq!(got as usize, raw);
         assert_eq!(alloc(next, GRANULARITY, MEM_RESERVE, PAGE_NOACCESS), next);
@@ -1317,7 +1881,10 @@ pub(crate) mod tests {
         let k = GRANULARITY;
         let at = quiet_range(4 * k);
         assert_eq!(alloc(at, 2 * k, PLACEHOLDER, PAGE_NOACCESS), at);
-        assert_eq!(alloc(at + 2 * k, 2 * k, PLACEHOLDER, PAGE_NOACCESS), at + 2 * k);
+        assert_eq!(
+            alloc(at + 2 * k, 2 * k, PLACEHOLDER, PAGE_NOACCESS),
+            at + 2 * k
+        );
         assert_eq!(free(at, 4 * k, COALESCE), 0);
         assert_eq!(free(at + k, 2 * k, PRESERVE), 0);
         assert_eq!(free(at + 3 * k, k, PRESERVE), 1);
@@ -1520,14 +2087,21 @@ pub(crate) mod tests {
         poke(at, &[5 * PAGE + 9]);
         assert_eq!(listed(at, len), [5 * PAGE], "a write to a driver page");
         // SAFETY: committed read-write memory of the test.
-        assert_eq!(unsafe { std::ptr::read_volatile((at + 5 * PAGE + 9) as *const u8) }, 3);
+        assert_eq!(
+            unsafe { std::ptr::read_volatile((at + 5 * PAGE + 9) as *const u8) },
+            3
+        );
         poke(at, &[PAGE, 4 * PAGE, 8 * PAGE]);
         let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 3).unwrap();
         assert_eq!(first, [PAGE, 4 * PAGE, 5 * PAGE]);
         assert_eq!(listed(at, len), [8 * PAGE], "a write was lost");
         assert_eq!(reset_watch(at, len), 0);
         poke(at, &[4 * PAGE, 6 * PAGE]);
-        assert_eq!(listed(at, len), [4 * PAGE, 6 * PAGE], "writes after the second reset");
+        assert_eq!(
+            listed(at, len),
+            [4 * PAGE, 6 * PAGE],
+            "writes after the second reset"
+        );
         let mut old = 0;
         assert_eq!(reset_watch(at, len), 0);
         // SAFETY: no references into the pages.
@@ -1541,7 +2115,11 @@ pub(crate) mod tests {
                 1
             );
         }
-        assert_eq!(listed(at, len), [0usize; 0], "a protection change was taken for a write");
+        assert_eq!(
+            listed(at, len),
+            [0usize; 0],
+            "a protection change was taken for a write"
+        );
         poke(at, &[6 * PAGE]);
         assert_eq!(listed(at, len), [6 * PAGE]);
         mem::decommit(over, 3 * PAGE).unwrap();
@@ -1784,7 +2362,10 @@ pub(crate) mod tests {
         assert_eq!(free(at + k, k, PRESERVE), 1);
         assert_eq!(query(at + k).AllocationBase as usize, at + k);
         assert!(held(), "a split made a system call");
-        assert_eq!(alloc(at + k, k, REPLACE | MEM_COMMIT, PAGE_READWRITE), at + k);
+        assert_eq!(
+            alloc(at + k, k, REPLACE | MEM_COMMIT, PAGE_READWRITE),
+            at + k
+        );
         unsafe { std::ptr::write_volatile((at + k + 7) as *mut u8, 5) };
         assert!(write_faults(at));
         for part in [at, at + k, at + 2 * k] {
@@ -1820,7 +2401,10 @@ pub(crate) mod tests {
         );
         assert_eq!(free(base, 2 * k, COALESCE), 1);
         let joined = query(base + k - 2 * PAGE);
-        assert_eq!((joined.AllocationBase as usize, joined.RegionSize), (base, 4 * PAGE));
+        assert_eq!(
+            (joined.AllocationBase as usize, joined.RegionSize),
+            (base, 4 * PAGE)
+        );
         assert_eq!(query(base + k + 2 * PAGE).RegionSize, k - 2 * PAGE);
         mem::unmap(base, 2 * k).unwrap();
         assert_eq!(free(base + k, k, PRESERVE), 1);

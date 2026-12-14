@@ -51,6 +51,7 @@ pub(crate) fn player_look_state() -> Option<usize> {
     (agg != 0).then(|| agg - AGG_IN_S)
 }
 
+// Camera counts after applying the run's mouse sensitivity and, while aiming, aim sensitivity.
 static PENDING: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
 struct Last {
@@ -72,7 +73,11 @@ pub fn owns_mouse() -> bool {
     active() && BASE.load(Ordering::Relaxed) != 0
 }
 
-pub fn feed(dx: f32, dy: f32) {
+/// `sens` is the run's mouse sensitivity (`input.mouse_sensitivity`): it scales the counts the camera turns by,
+/// while the Alt view's stick and the lock-on flick keep the raw counts their tuning is measured in.
+/// `aim_sens` (`input.mouse_aim_sensitivity`) further scales camera counts while aiming;
+/// the tuning file's `turn_aim_mult` still applies when the camera consumes them.
+pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
     if !owns_mouse() {
         return;
     }
@@ -88,9 +93,16 @@ pub fn feed(dx: f32, dy: f32) {
             return;
         }
     }
+    let sens = if sens.is_finite() && sens > 0.0 { f64::from(sens) } else { 1.0 };
+    let aim_sens = if aiming_now() && aim_sens.is_finite() && aim_sens > 0.0 {
+        f64::from(aim_sens)
+    } else {
+        1.0
+    };
+    let sens = sens * aim_sens;
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.0 += f64::from(dx);
-    p.1 += f64::from(dy);
+    p.0 += f64::from(dx) * sens;
+    p.1 += f64::from(dy) * sens;
 }
 
 pub fn tap_tune() -> (f32, f32) {
@@ -281,7 +293,7 @@ fn log_second(aim: bool, dx: f64, dy: f64, yaw: f32, pitch: f32) {
                 target: "turn",
                 frames = a.frames,
                 aim_frames = a.aim_frames,
-                counts = format_args!("{:.0},{:.0}", a.counts.0, a.counts.1),
+                scaled_counts = format_args!("{:.0},{:.0}", a.counts.0, a.counts.1),
                 turned_deg = format_args!("{:.2},{:.2}", a.turned.0.to_degrees(), a.turned.1.to_degrees()),
                 "mouse turn"
             );

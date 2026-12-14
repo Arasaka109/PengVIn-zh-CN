@@ -53,11 +53,16 @@ pub(crate) fn image_path(base: usize) -> Option<PathBuf> {
 }
 
 pub fn image_named(file: &str) -> Option<usize> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths
-        .iter()
-        .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
-        .map(|(b, _)| *b)
+    let found = {
+        let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        paths
+            .iter()
+            .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+            .map(|(b, _)| *b)
+    };
+    // IMAGE_PATHS is set after load; the win32 registry is populated at map
+    // time, so by-name lookups during a module's own DllMain still resolve.
+    found.or_else(|| pengvin_win32::loader::module_named(file))
 }
 
 static TITLE_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();

@@ -159,6 +159,52 @@ pub fn capture_settings_accept(focus: Option<SettingsAcceptFocus>) {
     lock(&SETTINGS_ACCEPT).set_capture(focus);
 }
 
+/// Back (Esc, Backspace, pad B) on the settings page, held from the title while `hold` says so: the menu asks
+/// first. `release_settings_back` then sends the title one scripted Esc.
+#[derive(Default)]
+struct SettingsBack {
+    hold: Option<fn() -> bool>,
+    down: bool,
+    held: bool,
+    presses: u32,
+    release: u8,
+}
+
+const BACK_KEYS: [u8; 2] = [0x1B, 0x08];
+/// Polls the scripted Esc stays down for, about as long as a tap (`POLL` apart).
+const BACK_RELEASE_POLLS: u8 = 9;
+
+impl SettingsBack {
+    /// Whether this poll's Back is held from the title.
+    fn poll(&mut self, back_key: bool, pad_buttons: [u32; PADS]) -> bool {
+        let down = back_key || pad_buttons.iter().any(|buttons| buttons & B != 0);
+        let was_down = std::mem::replace(&mut self.down, down);
+        if down && !was_down && self.hold.is_some_and(|hold| hold()) {
+            self.held = true;
+            self.presses += 1;
+        }
+        self.held &= down;
+        self.held
+    }
+}
+
+static SETTINGS_BACK: LazyLock<Mutex<SettingsBack>> = LazyLock::new(|| Mutex::new(SettingsBack::default()));
+
+pub fn capture_settings_back(hold: Option<fn() -> bool>) {
+    let mut back = lock(&SETTINGS_BACK);
+    back.hold = hold;
+    back.presses = 0;
+}
+
+/// Whether Back was held since the last call.
+pub fn take_settings_back_press() -> bool {
+    std::mem::take(&mut lock(&SETTINGS_BACK).presses) > 0
+}
+
+pub fn release_settings_back() {
+    lock(&SETTINGS_BACK).release = BACK_RELEASE_POLLS;
+}
+
 pub fn pop_settings_accept_press() -> Option<SettingsAcceptPress> {
     lock(&SETTINGS_ACCEPT).pending.pop_front()
 }
@@ -305,17 +351,7 @@ fn pc_keyboard(keys: &[KeyState], driving: bool) -> PadState {
     pad
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
-}
+use pengvin_loader::mods::Pad as PadState;
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
@@ -847,6 +883,24 @@ impl Hub {
         };
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
+        {
+            let mut back = lock(&SETTINGS_BACK);
+            if back.poll(keys.iter().any(|key| BACK_KEYS.contains(&key.virtual_key)), own) {
+                keys.retain(|key| !BACK_KEYS.contains(&key.virtual_key));
+                for pad in pads.iter_mut().flatten() {
+                    pad.buttons &= !B;
+                }
+            }
+            if back.release > 0 {
+                back.release -= 1;
+                keys.push(KeyState {
+                    scan_code: pengvin_win32::keys::scan_code(PAUSE_DISMISS_KEY),
+                    virtual_key: PAUSE_DISMISS_KEY,
+                    ..KeyState::default()
+                });
+                marked.push(PAUSE_DISMISS_KEY);
+            }
+        }
         if cfg!(feature = "diagnostics") {
             static OWN_WAS: pengvin_probe::Mutex<[u32; PADS]> =
                 pengvin_probe::Mutex::new([0; PADS]);
@@ -943,7 +997,17 @@ impl State {
             keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
         let stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
-            let nm = mouse::read_native();
+            let mut nm = mouse::read_native();
+            if pengvin_loader::mods::is_active() {
+                if pengvin_loader::mods::mouse(nm.buttons, nm.raw, nm.wheel) {
+                    nm.buttons = 0;
+                    nm.raw = (0, 0);
+                    nm.stick = [0.0; 2];
+                    nm.wheel = 0;
+                } else if pengvin_loader::mods::wheel(nm.wheel) {
+                    nm.wheel = 0;
+                }
+            }
             let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
@@ -1021,7 +1085,7 @@ impl State {
                 self.menu_stepper.clear();
                 // The radio menu: the mouse moves nothing (as a stick it scrolled the stations and
                 // flipped the tabs while off centre); Q / E step the stations (R turns the radio off), the scroll wheel the tabs.
-                let radio = pengvin_loader::keyboard_events::radio_wheel_held();
+                let radio = pengvin_loader::keyboard_events::radio_wheel_open();
                 let (wx, wy) = if radio {
                     self.wheel_stick.clear();
                     (0.0, 0.0)
@@ -1120,7 +1184,7 @@ impl State {
             if pengvin_loader::keyboard_events::pair_tap_active() {
                 pad.buttons |= RIGHT_STICK;
             }
-            // A radio key in a vehicle: tapped, its d-pad button (Z: down, the objective; else left, the
+            // A radio key in a vehicle: tapped, its d-pad button (one also on the HUD view: down; else left, the
             // next station); held, d-pad left (the radio menu).
             let (tap, radio) = pengvin_loader::keyboard_events::radio_key_buttons();
             pad.buttons |= match tap {
@@ -1133,6 +1197,8 @@ impl State {
             if radio {
                 pad.buttons |= LEFT;
             }
+            // The camera key tapped in a vehicle: the camera change's inputs go up when the tap is over.
+            pengvin_loader::keyboard_events::camera_key_poll();
             with_held_axes(pad, pengvin_loader::keyboard_events::held_axes())
         } else {
             self.phone_wheel = (0, 0);
@@ -1839,6 +1905,26 @@ fn seat_host_pads(
         pads[0] = Some(PadState::default());
     }
     pads
+}
+
+// Keep connected slots even when the overlay consumes all their input. Settings use
+// physical button presses separately, so a consumed press must disappear there too.
+fn filter_pads(
+    mut pads: [Option<PadState>; PADS],
+    mut own: [u32; PADS],
+    mask: u32,
+) -> ([Option<PadState>; PADS], [u32; PADS]) {
+    if mask != 0 {
+        for pad in pads.iter_mut().flatten() {
+            if mask == u32::MAX {
+                *pad = PadState::default();
+            } else {
+                pad.buttons &= !mask;
+            }
+        }
+        own = own.map(|buttons| buttons & !mask);
+    }
+    (pads, own)
 }
 
 fn script_slot_zero(
@@ -2655,6 +2741,7 @@ mod x11_host {
         results_nav: ResultsNav,
         benchmark_input: BenchmarkInputLatch,
         marked: Vec<u8>,
+        injected_keys: Vec<u8>,
         mark_held: bool,
         benchmark_accept: bool,
         landing_key: bool,
@@ -2710,6 +2797,34 @@ mod x11_host {
             let results = pengvin_gpu::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
+            let mods_active = pengvin_loader::mods::is_active();
+            if mods_active {
+                for slot in 0..PADS {
+                    let vendor = match self.pad_slots[slot] {
+                        Some(id) if self.pads.is_sony(id) => pengvin_loader::mods::PadVendor::PlayStation,
+                        Some(id) if self.pads.is_nintendo(id) => pengvin_loader::mods::PadVendor::Switch,
+                        Some(_) => pengvin_loader::mods::PadVendor::Xbox,
+                        None => pengvin_loader::mods::PadVendor::Generic,
+                    };
+                    pengvin_loader::mods::set_pad_vendor(slot, vendor);
+                }
+                if !results {
+                    for (slot, pad) in pads.iter_mut().enumerate() {
+                        let mut input = pad.filter(|_| focused && self.pad_slots[slot].is_some());
+                        let mask = pengvin_loader::mods::gamepad_mut(slot, &mut input);
+                        if let (Some(state), Some(updated)) = (pad.as_mut(), input) {
+                            *state = updated;
+                        }
+                        if let Some(state) = pad {
+                            if mask == u32::MAX {
+                                *state = PadState::default();
+                            } else {
+                                state.buttons &= !mask;
+                            }
+                        }
+                    }
+                }
+            }
             let unfocused = !focused && touring.is_none();
             let (pads, own) = script_slot_zero(
                 pads,
@@ -2718,11 +2833,41 @@ mod x11_host {
                 touring,
                 downtown_nudge,
             );
-            self.own = if results { [0; PADS] } else { own };
-            if results {
-                return pads.map(|pad| pad.map(|_| PadState::default()));
+            let (filtered, own) = if mods_active {
+                let input = self.results_pad;
+                let has_pad = self.pad_slots.iter().any(Option::is_some);
+                pengvin_loader::mods::pad_snapshot((focused && !results && has_pad).then_some(input));
+                let mask = if results {
+                    u32::MAX
+                } else {
+                    pengvin_loader::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
+                };
+                filter_pads(pads, own, mask)
+            } else if results {
+                filter_pads(pads, own, u32::MAX)
+            } else {
+                (pads, own)
+            };
+            if pengvin_win32::xinput::is_active() {
+                for (slot, pad) in filtered.iter().take(4).enumerate() {
+                    let snap = pad
+                        .filter(|_| focused && self.pad_slots[slot].is_some())
+                        .map(|p| {
+                            pengvin_win32::xinput::from_gameinput(
+                                p.buttons,
+                                p.left_trigger,
+                                p.right_trigger,
+                                p.left_x,
+                                p.left_y,
+                                p.right_x,
+                                p.right_y,
+                            )
+                        });
+                    pengvin_win32::xinput::set_pad_state(slot, snap);
+                }
             }
-            pads
+            self.own = own;
+            filtered
         }
 
         fn own_buttons(&mut self) -> [u32; PADS] {
@@ -2748,13 +2893,35 @@ mod x11_host {
         fn keys(&mut self) -> Vec<KeyState> {
             let scripted = scripted(self.benchmark_accept);
             let focused = window::focused();
+            let mods_active = pengvin_loader::mods::is_active();
+            if mods_active {
+                pengvin_loader::mods::set_window_focused(focused);
+            }
             let mut real = if focused { window::keys_down() } else { Vec::new() };
-            self.landing_key = real.contains(&LANDING_SHORTCUT_KEY);
             pengvin_core::hud::poll_keys(&real);
             let results = results_keys(&real, self.results_pad, &mut self.results_nav);
             let report_open = pengvin_loader::script_hook::poll_benchmark_results_keys(&results);
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.keys(&mut real, focused, report_open, dismissing_pause);
+            if mods_active {
+                pengvin_loader::mods::keys(if report_open { &[] } else { &real });
+                real.retain(|&vk| !pengvin_loader::mods::captures(vk));
+                for (vk, down) in pengvin_loader::mods::drain_injected_keys() {
+                    if down {
+                        if !self.injected_keys.contains(&vk) {
+                            self.injected_keys.push(vk);
+                        }
+                    } else {
+                        self.injected_keys.retain(|&held| held != vk);
+                    }
+                }
+                for &vk in &self.injected_keys {
+                    if !real.contains(&vk) {
+                        real.push(vk);
+                    }
+                }
+            }
+            self.landing_key = real.contains(&LANDING_SHORTCUT_KEY);
             if pengvin_core::menu::ready() {
                 pengvin_core::menu::poll_keys(if report_open { &[] } else { &real });
             }
@@ -2796,6 +2963,25 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn a_mod_can_take_one_button_or_the_whole_pad_without_disconnects() {
+        let pad = PadState {
+            buttons: A | B,
+            left_trigger: 0.5,
+            right_x: -1.0,
+            ..Default::default()
+        };
+        let mut pads = [None; PADS];
+        pads[1] = Some(pad);
+        let own = [0, A | B, 0, 0];
+        let (partial, presses) = filter_pads(pads, own, B);
+        let (full, hidden) = filter_pads(pads, own, u32::MAX);
+        assert_eq!(partial[1], Some(PadState { buttons: A, ..pad }));
+        assert_eq!(presses, [0, A, 0, 0]);
+        assert_eq!(full, [None, Some(PadState::default()), None, None]);
+        assert_eq!(hidden, [0; PADS]);
+    }
 
     #[test]
     fn settings_accept_records_one_press_per_gesture_and_discards_it_on_detach() {
@@ -3954,5 +4140,43 @@ mod tests {
             assert_eq!(marked, want_marked, "case {name}: marked");
             assert_eq!(down, want_down, "case {name}: down");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_back_tests {
+    use super::*;
+
+    #[test]
+    fn back_is_held_only_on_a_new_press_while_the_menu_asks() {
+        fn asks() -> bool { true }
+        fn lets_go() -> bool { false }
+        // (hold, key down this poll, pad B down this poll, held this poll, presses so far)
+        let cases: [(&str, Option<fn() -> bool>, &[(bool, bool, bool)], u32); 4] = [
+            ("asked: Esc tap is held for as long as it is down", Some(asks), &[(true, false, true), (true, false, true), (false, false, false)], 1),
+            ("asked: pad B is held too", Some(asks), &[(false, true, true), (false, false, false)], 1),
+            ("not asked: Back reaches the title", Some(lets_go), &[(true, false, false), (false, false, false)], 0),
+            ("no capture: Back reaches the title", None, &[(true, false, false)], 0),
+        ];
+        for (case, hold, polls, presses) in cases {
+            let mut back = SettingsBack { hold, ..SettingsBack::default() };
+            for (at, &(key, pad, held)) in polls.iter().enumerate() {
+                let mut buttons = [0; PADS];
+                if pad { buttons[0] = B; }
+                assert_eq!(back.poll(key, buttons), held, "{case}: poll {at}");
+            }
+            assert_eq!(back.presses, presses, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_press_already_down_when_the_menu_starts_asking_stays_with_the_title() {
+        fn asks() -> bool { true }
+        let mut back = SettingsBack::default();
+        assert!(!back.poll(true, [0; PADS]));
+        back.hold = Some(asks);
+        assert!(!back.poll(true, [0; PADS]), "still the same press");
+        assert!(!back.poll(false, [0; PADS]));
+        assert!(back.poll(true, [0; PADS]), "a new press");
     }
 }

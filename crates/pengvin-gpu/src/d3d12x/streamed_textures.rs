@@ -615,7 +615,7 @@ impl<T, U> Streamed<T, U> {
     pub fn keep_textures(
         &self,
         cap: u64,
-        bytes_of: fn(&T) -> Option<u64>,
+        bytes_of: fn(&T) -> Option<kept::Keep>,
         given: fn(&T) -> bool,
         share_shown: bool,
     ) {

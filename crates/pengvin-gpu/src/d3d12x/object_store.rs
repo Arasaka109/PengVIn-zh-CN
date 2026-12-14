@@ -371,12 +371,15 @@ impl ObjectStore {
     }
 
     pub(crate) fn load(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        self.load_binary(key, pengvin_probe::ON && !super::compiler::on_worker())
+    }
+
+    pub(super) fn load_binary(&self, key: &[u8; 32], title_read: bool) -> Option<Vec<u8>> {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
         if preload::on() {
             preload::start(&self.root);
-            preload::used(key);
             if let Some(binary) = preload::take(key) {
                 if pengvin_probe::ON {
                     OBJECT_IO.note_preload_hit();
@@ -403,7 +406,7 @@ impl ObjectStore {
         };
         let checked = check_entry(&raw);
         if let Some(start) = start {
-            OBJECT_IO.note_disk(!super::compiler::on_worker(), start.elapsed().as_micros() as u64);
+            OBJECT_IO.note_disk(title_read, start.elapsed().as_micros() as u64);
         }
         if let Err(why) = checked {
             self.corrupt.fetch_add(1, Ordering::Relaxed);
@@ -606,7 +609,7 @@ fn prune_other_identities(base: &Path, open: &[String]) {
             None => others.push((id, kind, used, vec![entry.path()])),
         }
     }
-    others.sort_by(|a, b| b.2.cmp(&a.2));
+    others.sort_by_key(|other| std::cmp::Reverse(other.2));
     for (kind, (_, kept)) in IDENTITY_KINDS.iter().enumerate() {
         for (_, _, _, dirs) in others.iter().filter(|other| other.1 == kind).skip(*kept) {
             let Some(_leases) = dirs.iter().map(|dir| idle_directory(dir)).collect::<Option<Vec<_>>>() else {
@@ -672,42 +675,37 @@ fn hex_32(bytes: &[u8; 32]) -> String {
 
 mod preload {
     use std::collections::{HashMap, HashSet};
-    use std::io::Write as _;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
     use std::sync::OnceLock;
     use pengvin_probe::Mutex;
+    use super::super::objects::warm;
 
-    const CAP: u64 = 256 << 20;
-    const MAX_KEYS: usize = 16_384;
-    const FILE: &str = "used.keys";
+    const DEFAULT_CAP_MIB: u64 = 1024;
 
-    #[derive(Default)]
-    struct UsedKeys {
-        seen: HashSet<[u8; 32]>,
-        order: Vec<[u8; 32]>,
+    fn cap_bytes() -> u64 {
+        std::env::var("PENGVIN_SHADER_PRELOAD_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_CAP_MIB)
+            << 20
     }
 
-    impl UsedKeys {
-        fn record(&mut self, key: [u8; 32]) {
-            if self.seen.insert(key) {
-                self.order.push(key);
-            }
-        }
-
-        fn contains(&self, key: &[u8; 32]) -> bool {
-            self.seen.contains(key)
-        }
+    // A worker can consume a binary before preload reaches it. Suppress the redundant
+    // read in this process only. The title's successful asks alone update made.inputs.
+    struct Preload {
+        binaries: HashMap<[u8; 32], Vec<u8>>,
+        consumed: Option<HashSet<[u8; 32]>>,
     }
 
-    // Lock order: KEPT before USED (USED is a leaf lock).
-    static KEPT: Mutex<Option<HashMap<[u8; 32], Vec<u8>>>> = Mutex::new(None);
-    static USED: OnceLock<Mutex<UsedKeys>> = OnceLock::new();
+    static PRELOAD: std::sync::LazyLock<Mutex<Preload>> = std::sync::LazyLock::new(|| {
+        Mutex::new(Preload { binaries: HashMap::new(), consumed: Some(HashSet::new()) })
+    });
+
+    fn preload() -> pengvin_probe::MutexGuard<'static, Preload> {
+        PRELOAD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     static STARTED: OnceLock<()> = OnceLock::new();
-
-    fn used_keys() -> &'static Mutex<UsedKeys> {
-        USED.get_or_init(|| Mutex::new(UsedKeys::default()))
-    }
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -716,16 +714,12 @@ mod preload {
         })
     }
 
-    pub(super) fn used(key: &[u8; 32]) {
-        used_keys().lock().unwrap_or_else(|e| e.into_inner()).record(*key);
-    }
-
-    fn is_used(key: &[u8; 32]) -> bool {
-        used_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(key)
-    }
-
     pub(super) fn take(key: &[u8; 32]) -> Option<Vec<u8>> {
-        KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|k| k.remove(key))
+        let mut state = preload();
+        if let Some(seen) = &mut state.consumed {
+            seen.insert(*key);
+        }
+        state.binaries.remove(key)
     }
 
     pub(super) fn start(root: &Path) {
@@ -734,132 +728,43 @@ mod preload {
         }
         let worker_root = root.to_path_buf();
         if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(worker_root)) {
+            preload().consumed = None;
             tracing::warn!(%why, "shader objects: no thread to preload with");
             super::report_cache_opened(root, || listed_count(root));
         }
     }
 
-    fn keys_of(bytes: &[u8]) -> Vec<[u8; 32]> {
-        bytes.as_chunks::<32>().0.to_vec()
-    }
-
-    fn dedup_and_cap_slice(raw: &[[u8; 32]], max_keys: usize) -> Vec<[u8; 32]> {
-        if max_keys == 0 {
-            return Vec::new();
+    fn listed_keys(root: &Path) -> Vec<[u8; 32]> {
+        if let Some(keys) = warm::listed_keys(root) {
+            return keys;
         }
-        let mut seen = HashSet::with_capacity(raw.len().min(max_keys));
-        let mut unique = Vec::with_capacity(raw.len().min(max_keys));
-        for &key in raw.iter().rev() {
-            if seen.insert(key) {
-                unique.push(key);
-                if unique.len() == max_keys {
-                    break;
-                }
-            }
-        }
-        unique.reverse();
-        unique
-    }
-
-    fn dedup_and_cap_keys(bytes: &[u8], max_keys: usize) -> (Vec<[u8; 32]>, bool) {
-        let raw = keys_of(bytes);
-        let unique = dedup_and_cap_slice(&raw, max_keys);
-        let changed = bytes.len() != unique.len() * 32;
-        (unique, changed)
-    }
-
-    fn listed_keys(root: &Path, max_keys: usize) -> (Vec<[u8; 32]>, bool) {
-        std::fs::read(root.join(FILE))
-            .map(|bytes| dedup_and_cap_keys(&bytes, max_keys))
-            .unwrap_or_default()
+        // Older stores have only keys, insufficient to create live objects. Keep their
+        // RAM preload until the first run records full inputs in this namespace.
+        let bytes = std::fs::read(root.join("used.keys")).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut keys: Vec<_> = bytes.as_chunks::<32>().0.iter().rev().copied()
+            .filter(|key| seen.insert(*key)).take(warm::MAX_INPUTS).collect();
+        keys.reverse();
+        keys
     }
 
     pub(super) fn listed_count(root: &Path) -> usize {
-        listed_keys(root, MAX_KEYS).0.len()
-    }
-
-    fn rewrite_keys(root: &Path, keys: &[[u8; 32]]) {
-        let _ = std::fs::create_dir_all(root);
-        let final_path = root.join(FILE);
-        let seq = super::TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = root.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
-        let bytes: Vec<u8> = keys.iter().flatten().copied().collect();
-        if std::fs::write(&tmp_path, &bytes).is_ok()
-            && std::fs::rename(&tmp_path, &final_path).is_err()
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-    }
-
-    struct KeyLog {
-        root: PathBuf,
-        max_keys: usize,
-        // Per-run dedup set: every key used in this run is appended once even if an earlier
-        // run already recorded it, keeping the file ordered by last use rather than first use.
-        written_this_run: HashSet<[u8; 32]>,
-        on_disk: Vec<[u8; 32]>,
-    }
-
-    impl KeyLog {
-        fn open(root: PathBuf, max_keys: usize) -> (Self, Vec<[u8; 32]>) {
-            let (listed, needs_rewrite) = listed_keys(&root, max_keys);
-            if needs_rewrite {
-                rewrite_keys(&root, &listed);
-            }
-            let on_disk = listed.clone();
-            (
-                Self {
-                    root,
-                    max_keys,
-                    written_this_run: HashSet::new(),
-                    on_disk,
-                },
-                listed,
-            )
-        }
-
-        fn record(&mut self, keys: &[[u8; 32]]) {
-            if self.max_keys == 0 {
-                return;
-            }
-            let fresh: Vec<[u8; 32]> = keys
-                .iter()
-                .copied()
-                .filter(|k| self.written_this_run.insert(*k))
-                .collect();
-            if fresh.is_empty() {
-                return;
-            }
-            self.on_disk.extend_from_slice(&fresh);
-            // Bound on-disk growth during long sessions to at most 2 * max_keys; startup
-            // trims back to the newest max_keys.
-            if self.on_disk.len() > self.max_keys.saturating_mul(2) {
-                let compacted = dedup_and_cap_slice(&self.on_disk, self.max_keys);
-                rewrite_keys(&self.root, &compacted);
-                self.on_disk = compacted;
-            } else {
-                let _ = std::fs::create_dir_all(&self.root);
-                let bytes: Vec<u8> = fresh.iter().flatten().copied().collect();
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.root.join(FILE))
-                    .and_then(|mut f| f.write_all(&bytes));
-            }
-        }
+        listed_keys(root).len()
     }
 
     fn run(root: PathBuf) {
-        let (mut key_log, listed) = KeyLog::open(root.clone(), MAX_KEYS);
+        let listed = listed_keys(&root);
         super::report_cache_opened(&root, || listed.len());
-        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
         let started = std::time::Instant::now();
+        let cap = cap_bytes();
         let (mut read, mut bytes) = (0u64, 0u64);
-        for key in &listed {
-            if bytes >= CAP {
+        // Preload most recently used shader objects first so recent gameplay areas never miss
+        // into synchronous title-thread disk reads if the RAM cap is reached.
+        for key in listed.iter().rev() {
+            if bytes >= cap {
                 break;
             }
-            if is_used(key) {
+            if preload().consumed.as_ref().is_some_and(|seen| seen.contains(key)) {
                 continue;
             }
             let Ok(mut raw) = std::fs::read(super::ObjectStore::entry_path_in(&root, key)) else {
@@ -869,29 +774,15 @@ mod preload {
                 continue;
             }
             raw.drain(..super::HEADER_LEN);
-            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-            if !is_used(key)
-                && let Some(map) = kept.as_mut()
-            {
+            let mut state = preload();
+            if !state.consumed.as_ref().is_some_and(|seen| seen.contains(key)) {
                 bytes += raw.len() as u64;
                 read += 1;
-                map.insert(*key, raw);
+                state.binaries.insert(*key, raw);
             }
         }
+        preload().consumed = None;
         tracing::info!(listed = listed.len(), read, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: preloaded into RAM");
-        let mut written = 0usize;
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            let batch: Vec<[u8; 32]> = {
-                let used = used_keys().lock().unwrap_or_else(|e| e.into_inner());
-                let batch = used.order[written..].to_vec();
-                written = used.order.len();
-                batch
-            };
-            if !batch.is_empty() {
-                key_log.record(&batch);
-            }
-        }
     }
 }
 
@@ -1018,6 +909,10 @@ mod tests {
         let warm = store.cache_observation().unwrap();
         assert_eq!(warm.key, cold.key);
         assert_eq!(warm.listed, 2);
+
+        // A full input history replaces the old key-only list, even for registry hits.
+        std::fs::write(store.root().join("made.inputs"), [3; 52]).unwrap();
+        assert_eq!(store.cache_observation().unwrap().listed, 1);
     }
 
     #[test]
@@ -1025,7 +920,8 @@ mod tests {
         let scratch = Scratch::new("merged");
         let store = scratch.store();
         let merged = key(0x77, 0x01);
-        let cases: [(&str, u32, Option<&[u8]>, Option<([u8; 32], u32)>); 3] = [
+        type Case<'a> = (&'a str, u32, Option<&'a [u8]>, Option<([u8; 32], u32)>);
+        let cases: [Case; 3] = [
             ("a record as saved", 3, None, Some((merged, 3))),
             ("a variant past the last program", pengvin_shader::merge::MAX_PROGRAMS as u32, None, None),
             ("a record with a word more", 3, Some(&[0, 0, 0, 0]), None),

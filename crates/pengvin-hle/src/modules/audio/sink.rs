@@ -976,7 +976,7 @@ pub(super) struct SharedState {
     ring: Mutex<PcmRing>,
     ctrl_lock: Mutex<CtrlState>,
     ctrl_cv: Condvar,
-    /// Mirrors `ctrl_lock.running` for the period wakes, which do not take `ctrl_lock`.
+    /// Mirrors `ctrl_lock.running && !paused` for the period wakes and native mixer, which do not take `ctrl_lock`.
     running: AtomicBool,
     volume_bits: AtomicU32,
     muted: AtomicBool,
@@ -1049,6 +1049,7 @@ fn current_tid() -> i64 {
 pub struct AudioSink {
     spec: AudioSpec,
     shared: Arc<SharedState>,
+    paused: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     native: Option<pw_native::Handle>,
 }
@@ -1057,6 +1058,98 @@ const INITIAL_REOPEN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_REOPEN_BACKOFF: Duration = Duration::from_secs(5);
 
 type BackendFactory = Box<dyn FnMut() -> Option<Box<dyn AudioBackend>> + Send>;
+
+impl pengvin_loader::mods::audio::Clip for AudioSink {
+    fn volume(&self, level: f32) {
+        self.set_volume(level);
+    }
+
+    fn is_idle(&self) -> bool {
+        AudioSink::is_idle(self)
+    }
+}
+
+impl pengvin_loader::mods::audio::StreamSink for AudioSink {
+    fn write(&self, samples: &[f32]) -> usize {
+        self.write_f32(samples) * usize::from(self.spec.channels)
+    }
+
+    fn queued_frames(&self) -> usize {
+        self.shared
+            .ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available_read_frames()
+    }
+
+    fn volume(&self, level: f32) {
+        self.set_volume(level);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        AudioSink::set_paused(self, paused);
+    }
+
+    fn flush(&self) {
+        AudioSink::flush(self);
+    }
+}
+
+pub fn play_mod_clip(rate: u32, channels: u16, samples: &[f32], gain: f32) -> Option<Box<dyn pengvin_loader::mods::audio::Clip>> {
+    let frames = u32::try_from(samples.len().checked_div(usize::from(channels))?).ok()?;
+    let spec = AudioSpec {
+        sample_rate: rate,
+        channels,
+        channel_mask: super::speakers::mask_for(channels),
+        period_frames: rate / 100,
+        buffer_frames: frames.max(rate / 100),
+        format: SampleFormat::F32,
+        reserve_frames: 0,
+    };
+    let sink = AudioSink::open_for(spec, "mod").ok()?;
+    sink.set_volume(gain);
+    if sink.write_f32(samples) != frames as usize {
+        return None;
+    }
+    // Only the shared control block is upgraded here. Dropping a sink from
+    // its own worker would try to join the current thread.
+    let weak = Arc::downgrade(&sink.shared);
+    sink.set_period_callback(Some(Arc::new(move || {
+        if let Some(shared) = weak.upgrade()
+            && shared.ring.lock().unwrap_or_else(|e| e.into_inner()).available_read_frames() == 0
+        {
+            let mut ctrl = shared.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.running = false;
+            shared.running.store(false, Ordering::SeqCst);
+        }
+    })));
+    sink.start();
+    Some(Box::new(sink))
+}
+
+pub fn open_mod_stream(
+    rate: u32,
+    channels: u16,
+    gain: f32,
+) -> Option<Box<dyn pengvin_loader::mods::audio::StreamSink>> {
+    if !(8_000..=192_000).contains(&rate) || !(1..=2).contains(&channels) || !gain.is_finite() {
+        return None;
+    }
+    let period_frames = (rate / 100).max(1);
+    let spec = AudioSpec {
+        sample_rate: rate,
+        channels,
+        channel_mask: super::speakers::mask_for(channels),
+        period_frames,
+        buffer_frames: (rate / 5).max(period_frames),
+        format: SampleFormat::F32,
+        reserve_frames: 0,
+    };
+    let sink = AudioSink::open_for(spec, "mod-stream").ok()?;
+    sink.set_volume(gain.clamp(0.0, 1.0));
+    sink.start();
+    Some(Box::new(sink))
+}
 
 impl AudioSink {
     pub fn open(spec: AudioSpec) -> Result<Self, SinkError> {
@@ -1198,7 +1291,9 @@ impl AudioSink {
             "audio sink: created"
         );
 
+        let paused = Arc::new(AtomicBool::new(false));
         let thread_shared = Arc::clone(&shared);
+        let thread_paused = Arc::clone(&paused);
         let worker = match pengvin_linux::thread::spawn(
             pengvin_linux::thread::Class::Audio,
             "pengvin audio sink",
@@ -1283,21 +1378,28 @@ impl AudioSink {
                         }
                     }
 
-                    thread_shared
-                        .ring
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .read_frames(&mut period_buf);
+                    let paused = thread_paused.load(Ordering::Acquire);
+                    if paused {
+                        period_buf.fill(0.0);
+                    } else {
+                        thread_shared
+                            .ring
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read_frames(&mut period_buf);
+                    }
 
-                    let cb = thread_shared
-                        .period_callback
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(cb) = cb
-                        && thread_shared.wakes()
-                    {
-                        cb();
+                    if !paused {
+                        let cb = thread_shared
+                            .period_callback
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(cb) = cb
+                            && thread_shared.wakes()
+                        {
+                            cb();
+                        }
                     }
 
                     let volume = f32::from_bits(thread_shared.volume_bits.load(Ordering::Relaxed));
@@ -1339,6 +1441,7 @@ impl AudioSink {
         Ok(Self {
             spec,
             shared,
+            paused,
             worker,
             native,
         })
@@ -1375,7 +1478,8 @@ impl AudioSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ctrl.running = true;
-        self.shared.running.store(true, Ordering::SeqCst);
+        let active = !self.paused.load(Ordering::Acquire);
+        self.shared.running.store(active, Ordering::SeqCst);
         self.shared.ctrl_cv.notify_all();
     }
 
@@ -1390,6 +1494,43 @@ impl AudioSink {
             self.shared.running.store(false, Ordering::SeqCst);
             self.shared.ctrl_cv.notify_all();
         }
+    }
+
+    /// Pauses or resumes draining the ring buffer. While paused, the render loop
+    /// outputs silence without consuming queued frames.
+    pub fn set_paused(&self, paused: bool) {
+        let ctrl = self
+            .shared
+            .ctrl_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.paused.store(paused, Ordering::Release);
+        self.shared
+            .running
+            .store(ctrl.running && !paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Clears unread frames from the ring buffer without stopping playback.
+    pub fn flush(&self) {
+        self.shared
+            .ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Returns `true` when the ring buffer has no unread frames remaining.
+    pub fn is_idle(&self) -> bool {
+        self.shared
+            .ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available_read_frames()
+            == 0
     }
 
     pub fn reset(&self) {
@@ -1668,5 +1809,126 @@ mod tests {
         assert_eq!(ring.read_frames(&mut empty), 0);
         assert_eq!(empty, [0.0; 4]);
         assert_eq!(ring.underruns(), 1);
+    }
+
+    #[test]
+    fn stream_sink_reports_accepted_samples_and_queued_frames() {
+        use pengvin_loader::mods::audio::StreamSink;
+
+        for (rate, channels, gain) in [
+            (7_999, 2, 1.0_f32),
+            (192_001, 2, 1.0),
+            (48_000, 0, 1.0),
+            (48_000, 3, 1.0),
+            (48_000, 2, f32::NAN),
+        ] {
+            assert!(open_mod_stream(rate, channels, gain).is_none());
+        }
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: super::super::speakers::STEREO,
+            format: SampleFormat::F32,
+            period_frames: 2,
+            buffer_frames: 3,
+            reserve_frames: 0,
+        };
+        let sink = AudioSink::open_with_backend(spec, SinkBackend::Null).unwrap();
+        assert_eq!(
+            StreamSink::write(&sink, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]),
+            6
+        );
+        assert_eq!(StreamSink::queued_frames(&sink), 3);
+        StreamSink::volume(&sink, 0.5);
+        assert_eq!(sink.volume(), 0.5);
+    }
+
+    #[test]
+    fn pause_preserves_ring_while_rendering_silence_and_flush_clears_to_idle() {
+        use std::sync::mpsc;
+        use pengvin_loader::mods::audio::{Clip, StreamSink};
+
+        struct GatedBackend {
+            tx: mpsc::Sender<Vec<f32>>,
+            gate: mpsc::Receiver<()>,
+        }
+        impl AudioBackend for GatedBackend {
+            fn kind(&self) -> SinkBackend {
+                SinkBackend::Null
+            }
+            fn write_period(&mut self, samples: &[f32], frames: usize) -> Result<(), String> {
+                let _ = self.tx.send(samples[..frames * 2].to_vec());
+                let _ = self.gate.recv();
+                Ok(())
+            }
+            fn flush(&mut self) {}
+        }
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: super::super::speakers::STEREO,
+            format: SampleFormat::F32,
+            period_frames: 2,
+            buffer_frames: 8,
+            reserve_frames: 0,
+        };
+        let (out_tx, out_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let sink = AudioSink::from_backend(
+            spec,
+            || {
+                Ok(Box::new(GatedBackend {
+                    tx: out_tx,
+                    gate: gate_rx,
+                }))
+            },
+            None,
+            INITIAL_REOPEN_BACKOFF,
+            false,
+            "test-pause-flush",
+        )
+        .unwrap();
+
+        assert!(sink.is_idle());
+        assert!(Clip::is_idle(&sink));
+
+        // Queue 4 stereo frames (2 periods).
+        let pcm = [0.5_f32, -0.5, 0.25, -0.25, 0.75, -0.75, 0.1, -0.1];
+        assert_eq!(StreamSink::write(&sink, &pcm), 8);
+        assert!(!sink.is_idle());
+        assert!(!Clip::is_idle(&sink));
+        assert_eq!(StreamSink::queued_frames(&sink), 4);
+
+        // Pause before starting: worker renders silence and preserves all 4 queued frames.
+        StreamSink::set_paused(&sink, true);
+        assert!(sink.is_paused());
+        sink.start();
+        let paused_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(paused_period, vec![0.0; 4]);
+        assert_eq!(StreamSink::queued_frames(&sink), 4);
+        assert!(!sink.is_idle());
+
+        // Resume: worker drains the first 2 frames intact.
+        StreamSink::set_paused(&sink, false);
+        assert!(!sink.is_paused());
+        gate_tx.send(()).unwrap();
+        let resumed_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed_period, vec![0.5, -0.5, 0.25, -0.25]);
+        assert_eq!(StreamSink::queued_frames(&sink), 2);
+
+        // Flush clears remaining unread frames cleanly without stopping the sink.
+        StreamSink::flush(&sink);
+        assert_eq!(StreamSink::queued_frames(&sink), 0);
+        assert!(sink.is_idle());
+        assert!(Clip::is_idle(&sink));
+
+        // Next period renders silence after flush, then dropping unblocks gate cleanly.
+        gate_tx.send(()).unwrap();
+        let flushed_period = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(flushed_period, vec![0.0; 4]);
+        sink.stop();
+        drop(gate_tx);
     }
 }

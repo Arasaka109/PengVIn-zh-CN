@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,8 +55,29 @@ struct ViewShard {
     halves: FastMap<[u32; 4], (u64, u32, u64)>,
 }
 
+enum ImageTsharps {
+    One(Tsharp),
+    Many(Vec<Tsharp>),
+}
+
+impl ImageTsharps {
+    #[inline]
+    fn push(&mut self, words: Tsharp) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, words]);
+            }
+            Self::Many(list) => list.push(words),
+        }
+    }
+}
+
+#[repr(align(128))]
+struct PaddedByImageShard(Mutex<FastMap<u64, ImageTsharps>>);
+
 static VIEW_TABLE: OnceLock<Box<[PaddedViewShard; VIEW_SHARDS]>> = OnceLock::new();
-static BY_IMAGE: Mutex<Option<HashMap<u64, Vec<Tsharp>>>> = Mutex::new(None);
+static BY_IMAGE_TABLE: OnceLock<Box<[PaddedByImageShard; VIEW_SHARDS]>> = OnceLock::new();
 static BY_HALF: AtomicU64 = AtomicU64::new(0);
 const HALF_LOGGED: u64 = 16;
 /// Bumped when an existing `views`/`halves` mapping is overwritten or removed; keeps thread-local `Some(Slot)` caches valid across unrelated inserts.
@@ -74,9 +96,28 @@ pub(crate) fn view_gens() -> (u64, u64) {
 fn view_shards() -> &'static [PaddedViewShard; VIEW_SHARDS] {
     VIEW_TABLE.get_or_init(|| {
         Box::new(std::array::from_fn(|_| {
-            PaddedViewShard(RwLock::new(ViewShard::default()))
+            PaddedViewShard(RwLock::new(ViewShard {
+                views: FastMap::with_capacity_and_hasher(256, BuildHasherDefault::default()),
+                halves: FastMap::with_capacity_and_hasher(256, BuildHasherDefault::default()),
+            }))
         }))
     })
+}
+
+fn by_image_shards() -> &'static [PaddedByImageShard; VIEW_SHARDS] {
+    BY_IMAGE_TABLE.get_or_init(|| {
+        Box::new(std::array::from_fn(|_| {
+            PaddedByImageShard(Mutex::new(FastMap::with_capacity_and_hasher(
+                256,
+                BuildHasherDefault::default(),
+            )))
+        }))
+    })
+}
+
+#[inline]
+fn image_shard_index(image: u64) -> usize {
+    ((image.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize) & (VIEW_SHARDS - 1)
 }
 
 #[inline]
@@ -151,13 +192,16 @@ pub(crate) fn view_written(words: &Tsharp, address: u64, first: u32, image: u64)
         (whole, partial)
     };
     if whole.is_none_or(|old| old.2 != image) {
-        BY_IMAGE
+        let mut shard = by_image_shards()[image_shard_index(image)]
+            .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .entry(image)
-            .or_default()
-            .push(*words);
+            .unwrap_or_else(|e| e.into_inner());
+        match shard.entry(image) {
+            Entry::Vacant(v) => {
+                v.insert(ImageTsharps::One(*words));
+            }
+            Entry::Occupied(mut o) => o.get_mut().push(*words),
+        }
     }
     for (_, _, other) in [whole, partial].into_iter().flatten() {
         if other != image {
@@ -186,35 +230,74 @@ pub(crate) fn unrecord(words: &Tsharp) {
     }
 }
 
-pub(crate) fn forget(ids: &[u64]) {
-    let mut to_remove: Vec<(u64, Vec<Tsharp>)> = Vec::new();
+#[inline]
+fn remove_tsharp(shards: &[PaddedViewShard; VIEW_SHARDS], id: u64, words: Tsharp) -> bool {
+    let h = half(&words);
+    let mut shard = shards[view_shard_index(&h)]
+        .0
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut removed = false;
+    if let Entry::Occupied(e) = shard.views.entry(words)
+        && e.get().2 == id
     {
-        let mut by_image = BY_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(by_image) = by_image.as_mut() else {
-            return;
-        };
+        e.remove();
+        removed = true;
+    }
+    if let Entry::Occupied(e) = shard.halves.entry(h)
+        && e.get().2 == id
+    {
+        e.remove();
+        removed = true;
+    }
+    removed
+}
+
+pub(crate) fn forget(ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(by_image) = BY_IMAGE_TABLE.get() else {
+        return;
+    };
+    let shards = view_shards();
+    let mut removed = false;
+    if let &[id] = ids {
+        let found = by_image[image_shard_index(id)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(list) = found {
+            match list {
+                ImageTsharps::One(words) => removed |= remove_tsharp(shards, id, words),
+                ImageTsharps::Many(words_list) => {
+                    for words in words_list {
+                        removed |= remove_tsharp(shards, id, words);
+                    }
+                }
+            }
+        }
+    } else {
+        let mut to_remove: Vec<(u64, ImageTsharps)> = Vec::with_capacity(ids.len());
         for &id in ids {
-            if let Some(list) = by_image.remove(&id) {
+            if let Some(list) = by_image[image_shard_index(id)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+            {
                 to_remove.push((id, list));
             }
         }
-    }
-    let shards = view_shards();
-    let mut removed = false;
-    for (id, list) in to_remove {
-        for words in list {
-            let h = half(&words);
-            let mut shard = shards[view_shard_index(&h)]
-                .0
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard.views.get(&words).is_some_and(|v| v.2 == id) {
-                shard.views.remove(&words);
-                removed = true;
-            }
-            if shard.halves.get(&h).is_some_and(|v| v.2 == id) {
-                shard.halves.remove(&h);
-                removed = true;
+        for (id, list) in to_remove {
+            match list {
+                ImageTsharps::One(words) => removed |= remove_tsharp(shards, id, words),
+                ImageTsharps::Many(words_list) => {
+                    for words in words_list {
+                        removed |= remove_tsharp(shards, id, words);
+                    }
+                }
             }
         }
     }

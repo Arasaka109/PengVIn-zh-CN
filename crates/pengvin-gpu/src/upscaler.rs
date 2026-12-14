@@ -51,7 +51,7 @@ pub(crate) struct Runs {
 static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
 
 /// An upscaler context was made on AMD's DLL: `provider` is its version ("4.1.2"), `model` the network it runs
-/// ("fp8", "int8", "none").
+/// ("fp8", "int8", "int8_rdna2", "lite", "none").
 pub fn created(provider: &str, model: &str) -> Provider {
     fsr(provider, model, Fsr4Preset::asked())
 }
@@ -91,9 +91,16 @@ pub enum Provider {
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 pub fn dispatched(provider: Provider) {
-    let tag = provider as u64;
+    mark(provider as u64);
+}
+
+pub fn dlss(model: crate::external::dlss::Active) {
+    mark(Provider::Dlss as u64 | ((model as u64) << 8));
+}
+
+fn mark(tag: u64) {
     let _ = ACTIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-        (old & 0xff != tag).then(|| (old & !0xff).wrapping_add(256) | tag)
+        (old & 0xffff != tag).then(|| (old & !0xffff).wrapping_add(65536) | tag)
     });
 }
 
@@ -105,6 +112,11 @@ pub fn dispatch() -> Dispatch {
 }
 
 impl Dispatch {
+    pub fn dlss(self) -> crate::external::dlss::Active {
+        use crate::external::dlss::Active;
+        Active::ALL.into_iter().find(|&p| p as u8 == (self.0 >> 8) as u8).unwrap_or(Active::M)
+    }
+
     pub fn provider(self) -> Provider {
         match self.0 as u8 {
             n if n == Provider::Fsr3 as u8 => Provider::Fsr3,
@@ -117,8 +129,13 @@ impl Dispatch {
 }
 
 pub(crate) fn runs() -> Option<Runs> {
-    match dispatch().provider() {
-        Provider::Dlss => Some(Runs { name: "DLSS".into(), note: "Preset M".into() }),
+    let active = dispatch();
+    match active.provider() {
+        Provider::Dlss => {
+            let model = active.dlss();
+            let (name, note) = model.name().split_once(" Preset ").unwrap();
+            Some(Runs { name: name.into(), note: format!("Preset {note}") })
+        }
         _ => RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }
@@ -127,7 +144,11 @@ pub(crate) fn runs() -> Option<Runs> {
 /// machine-learned generation FSR 4 brings, "FSR 3.1.5" and "Optical flow" before it.
 pub(crate) fn frame_generation() -> Option<Runs> {
     if let Some((mode, shown)) = crate::vk::dlssg::current() {
-        let name = if mode == crate::vk::dlssg::Mode::Xefg { "XeFG".into() } else { format!("DLSS {mode:?}") };
+        let name = match mode {
+            crate::vk::dlssg::Mode::Xefg => "XeFG".into(),
+            crate::vk::dlssg::Mode::Apex => "Apex NR".into(),
+            _ => format!("DLSS {mode:?}"),
+        };
         return Some(Runs { name, note: format!("{shown}×") });
     }
     crate::vk::framegen::provider().map(|provider| describe_frame_generation(&provider))
@@ -159,7 +180,14 @@ fn describe(provider: &str, model: &str, preset: Option<Fsr4Preset>) -> Runs {
         Fsr4Preset::Performance => "Performance",
         Fsr4Preset::UltraPerformance => "Ultra Perf.",
     });
-    let model = matches!(model, "fp8" | "int8").then(|| model.to_ascii_uppercase());
+    let model = match model {
+        "fp8" => Some("FP8"),
+        "int8" => Some("INT8"),
+        "int8_rdna2" => Some("INT8 RDNA 2"),
+        "lite" => Some("Lite"),
+        _ => None,
+    }
+    .map(str::to_owned);
     let note = [preset.map(str::to_owned), model]
         .into_iter()
         .flatten()
@@ -220,6 +248,8 @@ mod tests {
                 "Native AA",
             ),
             ("", "fp8", None, "FSR", "FP8"),
+            ("4.1.2", "int8_rdna2", Some(Fsr4Preset::Quality), "FSR 4.1.2", "Quality \u{b7} INT8 RDNA 2"),
+            ("4.1.2", "lite", None, "FSR 4.1.2", "Lite"),
         ];
         for (provider, model, preset, name, note) in cases {
             let runs = describe(provider, model, preset);

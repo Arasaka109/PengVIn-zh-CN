@@ -89,6 +89,8 @@ struct AsSlab {
 
 struct AsSlabPoolInner {
     ctx: &'static VkContext,
+    /// Slabs in system memory instead of the card's: where pooled structures wait while ray tracing is off.
+    ram: bool,
     next_id: u64,
     slabs: Vec<AsSlab>,
     large: VecDeque<(Instant, OwnedBuf)>,
@@ -100,6 +102,7 @@ enum AsBacking {
     InPlace,
     Block { _held: Arc<crate::host_rt::blocks::BlockBuf> },
     Slab {
+        ram: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         slab_id: u64,
         buffer: VkBuffer,
@@ -107,12 +110,20 @@ enum AsBacking {
         size: u64,
     },
     Dedicated {
+        ram: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         buf: Option<OwnedBuf>,
     },
 }
 
 impl AsBacking {
+    fn in_ram(&self) -> Option<bool> {
+        match self {
+            Self::InPlace | Self::Block { .. } => None,
+            Self::Slab { ram, .. } | Self::Dedicated { ram, .. } => Some(*ram),
+        }
+    }
+
     fn buffer_and_offset(&self) -> (VkBuffer, u64) {
         match self {
             Self::InPlace | Self::Block { .. } => (VK_NULL_HANDLE, 0),
@@ -138,7 +149,7 @@ impl Drop for AsBacking {
                 drop(inner);
                 drop(gone);
             }
-            Self::Dedicated { pool, buf } => {
+            Self::Dedicated { pool, buf, .. } => {
                 let Some(buf) = buf.take() else {
                     return;
                 };
@@ -162,10 +173,19 @@ impl Drop for AsBacking {
 }
 
 impl AsSlabPoolInner {
+    fn create(ctx: &'static VkContext, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
+        let usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+        if !ram {
+            return create_device_or_sysmem_buffer(ctx, size, usage, label);
+        }
+        ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+            .map_err(|e| format!("{label} in RAM ({size}B): {e}"))
+    }
+
     fn alloc_slice(pool_arc: &Arc<Mutex<Self>>, alloc_size: u64) -> Result<AsBacking, String> {
         let alloc_size = alloc_size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = inner.ctx;
+        let (ctx, ram) = (inner.ctx, inner.ram);
         if alloc_size > AS_SLAB_BYTES {
             let best = inner
                 .large
@@ -182,12 +202,7 @@ impl AsSlabPoolInner {
                     buf
                 }
                 None => {
-                    let made = create_device_or_sysmem_buffer(
-                        ctx,
-                        alloc_size,
-                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                        "host_rt dedicated AS",
-                    )?;
+                    let made = Self::create(ctx, ram, alloc_size, "host_rt dedicated AS")?;
                     pengvin_probe::tally!(
                         "ray tracing: large structure bytes allocated",
                         alloc_size
@@ -196,6 +211,7 @@ impl AsSlabPoolInner {
                 }
             };
             return Ok(AsBacking::Dedicated {
+                ram,
                 pool: Arc::clone(pool_arc),
                 buf: Some(buf),
             });
@@ -227,6 +243,7 @@ impl AsSlabPoolInner {
             }
             slab.used_bytes += alloc_size;
             return Ok(AsBacking::Slab {
+                ram,
                 pool: Arc::clone(pool_arc),
                 slab_id: slab.id,
                 buffer: slab.buf.buffer,
@@ -236,12 +253,7 @@ impl AsSlabPoolInner {
         }
 
         drop(inner);
-        let buf = create_device_or_sysmem_buffer(
-            ctx,
-            AS_SLAB_BYTES,
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-            "host_rt AS slab",
-        )?;
+        let buf = Self::create(ctx, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
@@ -260,6 +272,7 @@ impl AsSlabPoolInner {
             used_bytes: alloc_size,
         });
         Ok(AsBacking::Slab {
+            ram,
             pool: Arc::clone(pool_arc),
             slab_id: id,
             buffer,
@@ -323,8 +336,18 @@ pub struct AsSlabPool(Arc<Mutex<AsSlabPoolInner>>);
 
 impl AsSlabPool {
     pub fn new(ctx: &'static VkContext) -> Self {
+        Self::on(ctx, false)
+    }
+
+    /// A pool whose slabs are in system memory.
+    pub fn in_ram(ctx: &'static VkContext) -> Self {
+        Self::on(ctx, true)
+    }
+
+    fn on(ctx: &'static VkContext, ram: bool) -> Self {
         Self(Arc::new(Mutex::new(AsSlabPoolInner {
             ctx,
+            ram,
             next_id: 1,
             slabs: Vec::new(),
             large: VecDeque::new(),
@@ -374,6 +397,11 @@ pub struct OwnedAs {
 impl OwnedAs {
     pub fn is_in_place(&self) -> bool {
         matches!(self._backing, AsBacking::InPlace | AsBacking::Block { .. })
+    }
+
+    /// For a pooled structure, whether it sits in system memory; `None` for one in the title's memory.
+    pub fn in_ram(&self) -> Option<bool> {
+        self._backing.in_ram()
     }
 }
 
@@ -480,6 +508,7 @@ pub fn create_as_in_pool(
 
     let alloc_size = size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
     let backing = AsSlabPoolInner::alloc_slice(&pool.0, alloc_size)?;
+    let on_card = backing.in_ram() != Some(true);
     let (buffer, offset) = backing.buffer_and_offset();
     let info = VkAccelerationStructureCreateInfoKHR {
         sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
@@ -509,7 +538,7 @@ pub fn create_as_in_pool(
         bda,
         size: alloc_size,
         _backing: backing,
-        _hud_usage: Some(crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
+        _hud_usage: on_card.then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
 
@@ -840,8 +869,75 @@ impl CompactedSizeRing {
 const REMAP_TAIL_BYTES: u64 = (REMAP_STATS_WORDS * 4) as u64;
 const REMAP_TAILS: u64 = 8;
 
+#[derive(Default)]
+struct UploadedRows {
+    source: Option<Arc<()>>,
+    version: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RowUpdates {
+    source: Arc<()>,
+    version: u64,
+    full: u64,
+    groups: Vec<u64>,
+}
+
+impl RowUpdates {
+    const ROWS: usize = 16;
+
+    pub(super) fn reset(&mut self, rows: usize) {
+        self.version += 1;
+        self.full = self.version;
+        self.groups.resize(rows.div_ceil(Self::ROWS), 0);
+    }
+
+    pub(super) fn touch(&mut self, at: usize) {
+        self.version += 1;
+        self.groups[at / Self::ROWS] = self.version;
+    }
+
+    fn upload(
+        &self,
+        last: &mut UploadedRows,
+        slots: &[[u64; 2]],
+        mut copy: impl FnMut(usize, &[[u64; 2]]),
+    ) {
+        if last
+            .source
+            .as_ref()
+            .is_none_or(|src| !Arc::ptr_eq(src, &self.source))
+        {
+            copy(0, slots);
+            last.source = Some(Arc::clone(&self.source));
+        } else if last.version == self.version {
+            return;
+        } else if last.version < self.full
+            || self.version - last.version >= self.groups.len() as u64 / 8
+        {
+            copy(0, slots);
+        } else {
+            let mut i = 0;
+            while i < self.groups.len() {
+                if self.groups[i] <= last.version {
+                    i += 1;
+                    continue;
+                }
+                let begin = i * Self::ROWS;
+                i += 1;
+                while i < self.groups.len() && self.groups[i] > last.version {
+                    i += 1;
+                }
+                copy(begin, &slots[begin..slots.len().min(i * Self::ROWS)]);
+            }
+        }
+        last.version = self.version;
+    }
+}
+
 #[derive(Clone)]
 pub struct RemapTableBuf {
+    uploaded: Arc<Mutex<UploadedRows>>,
     pub buf: Arc<OwnedBuf>,
     pub cap: u32,
     pub stats_offset: u64,
@@ -865,6 +961,7 @@ impl RemapTableBuf {
             buf: Arc::new(OwnedBuf::new(ctx, alloc)),
             cap,
             stats_offset: table_bytes,
+            uploaded: Default::default(),
         })
     }
 
@@ -872,7 +969,10 @@ impl RemapTableBuf {
         let stats_offset = self.stats_offset + REMAP_TAIL_BYTES;
         (self.cap == remap_table_cap_for(blas_count)
             && stats_offset < u64::from(self.cap) * 16 + REMAP_TAILS * REMAP_TAIL_BYTES)
-            .then(|| Self { buf: Arc::clone(&self.buf), cap: self.cap, stats_offset })
+            .then(|| Self {
+                stats_offset,
+                ..self.clone()
+            })
     }
 
     fn owns_rows(&self) -> bool {
@@ -880,16 +980,23 @@ impl RemapTableBuf {
     }
 
     /// Streams a pre-hashed table into the mapped buffer and zeroes the stats tail; never reads the mapped (WC) memory.
-    pub fn write_hashed(&self, slots: &[[u64; 2]]) {
+    pub(super) fn write_hashed(&self, slots: &[[u64; 2]], updates: &RowUpdates) {
         let mapped = self.buf.alloc.mapped;
         if mapped.is_null() {
             return;
         }
         assert_eq!(slots.len(), self.cap as usize);
+        if self.owns_rows() {
+            let mut last = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+            updates.upload(&mut last, slots, |at, rows| unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rows.as_ptr().cast::<u8>(),
+                    mapped.add(at * 16),
+                    std::mem::size_of_val(rows),
+                );
+            });
+        }
         unsafe {
-            if self.owns_rows() {
-                std::ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), mapped, std::mem::size_of_val(slots));
-            }
             std::ptr::write_bytes(mapped.add(self.stats_offset as usize), 0, REMAP_STATS_WORDS * 4);
         }
     }
@@ -1544,12 +1651,18 @@ impl Retirement {
                 break;
             }
         }
+        let mut dead_as = Vec::new();
         while let Some((s, _)) = self.retired_as.front() {
             if sub.saturating_sub(*s) >= RETIRE_LAG_SUBS {
-                self.retired_as.pop_front();
+                if let Some((_, obj)) = self.retired_as.pop_front() {
+                    dead_as.push(obj);
+                }
             } else {
                 break;
             }
+        }
+        if !dead_as.is_empty() {
+            crate::d3d12x::sync::retire_submitted(dead_as);
         }
         while let Some((s, _)) = self.retired_bufs.front() {
             if sub.saturating_sub(*s) >= RETIRE_LAG_SUBS {

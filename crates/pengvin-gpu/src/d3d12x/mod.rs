@@ -19,8 +19,10 @@ pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
 pub(crate) mod list;
+mod native;
 pub(crate) mod object_store;
 pub(crate) mod objects;
+pub use objects::warm::start as warm_objects;
 pub(crate) mod readback;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
@@ -36,7 +38,10 @@ pub(crate) mod shipped;
 pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
+pub mod rt_shadow_denoise;
 pub(crate) mod slot_map;
+pub(crate) mod ui_layouts;
+pub(crate) mod code_layouts;
 pub(crate) mod views;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
 
@@ -213,8 +218,15 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         return;
     }
     GUARDED.store(true, Ordering::Release);
+    let told = if device_lost {
+        let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
+        ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
+    } else {
+        None
+    };
+    let told = told.as_deref().unwrap_or(why);
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
-        tell(why);
+        tell(told);
     }
     let (send, done) = std::sync::mpsc::channel();
     let report = move || {
@@ -227,9 +239,55 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         tracing::warn!("device fault: diagnostics did not finish");
     }
     if let Some(f) = FAILURE.get() {
-        f(why);
+        f(told);
     }
-    tracing::error!(why, "d3d12x device failure");
+    tracing::error!(why = told, "d3d12x device failure");
+}
+
+/// The words a device loss carries when the kernel's RAM side for the card was full; the launcher looks for them.
+pub const RAM_SIDE_FULL: &str = "the GPU ran out of system RAM it may use";
+
+/// What a device loss says when the kernel's RAM side for the card was full: amdgpu then refuses command
+/// submissions ("Not enough memory for command submission") and the driver reports the device lost.
+fn ram_side_full(why: &str, used: u64, cap: u64, card_unreached: bool) -> Option<String> {
+    const FULL_WITHIN: u64 = 256 << 20;
+    if cap == 0 || cap.saturating_sub(used) >= FULL_WITHIN {
+        return None;
+    }
+    let (used, cap) = (accounts::mb(used), accounts::mb(cap));
+    let hint = if card_unreached {
+        "resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS"
+    } else {
+        "close other programs using the GPU and try again"
+    };
+    Some(format!("{why}: {RAM_SIDE_FULL} ({used} of {cap} MB); {hint}"))
+}
+
+#[cfg(test)]
+mod ram_side_tests {
+    use super::ram_side_full;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_full_ram_side_names_the_cause_and_the_bios_fix_when_resizable_bar_is_off() {
+        let why = "VK_ERROR_DEVICE_LOST in vkQueueSubmit2";
+        let told = ram_side_full(why, 7949 * MB, 7949 * MB, true).unwrap();
+        assert_eq!(
+            told,
+            "VK_ERROR_DEVICE_LOST in vkQueueSubmit2: the GPU ran out of system RAM it may use (7949 of 7949 MB); \
+             resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS"
+        );
+        let told = ram_side_full(why, 7900 * MB, 7949 * MB, false).unwrap();
+        assert!(told.contains("(7900 of 7949 MB)") && !told.contains("resizable BAR"), "{told}");
+    }
+
+    #[test]
+    fn room_left_or_no_reading_leaves_the_loss_as_it_was() {
+        assert_eq!(ram_side_full("lost", 6000 * MB, 7949 * MB, true), None);
+        assert_eq!(ram_side_full("lost", 7949 * MB - 256 * MB, 7949 * MB, true), None);
+        assert_eq!(ram_side_full("lost", 0, 0, true), None);
+    }
 }
 
 fn report_diagnostics(why: &str, device_lost: bool) {

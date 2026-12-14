@@ -394,11 +394,12 @@ impl Shelf {
     ) -> Option<Lookup> {
         // A buffer whose every byte has landed and that waits for a
         // request still holding it is named by no new request.
-        let draining = buffers
-            .draining
-            .range(..end)
-            .next_back()
-            .is_some_and(|(&a, b)| a + b.memory.len() > at);
+        let draining = !buffers.draining.is_empty()
+            && buffers
+                .draining
+                .range(..end)
+                .next_back()
+                .is_some_and(|(&a, b)| a + b.memory.len() > at);
         if draining {
             return Some(Lookup::Refused {
                 freed: false,
@@ -406,6 +407,9 @@ impl Shelf {
             });
         }
         let open = &buffers.open;
+        if open.is_empty() {
+            return None;
+        }
         let before = open
             .range(..=at)
             .next_back()

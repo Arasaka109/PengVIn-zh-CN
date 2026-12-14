@@ -1,8 +1,3 @@
-//! DLSS 4.5 super resolution, preset M, on d4r's own Vulkan engine in place of AMD's upscaler (`display.dlss = "m"`).
-//! The engine is `libd4r_engine.so` through its C interface (d4r's `engine/capi.h`), loaded at run time from the
-//! `dlss` folder of `paths.deps`; its model is the folder `m` there, which d4r's `compile_m.py` makes from the player's
-//! own DLSS DLL. It records into the title's list as AMD's DLL does; the FidelityFX context and its queries stay AMD's.
-
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -23,6 +18,12 @@ use crate::vk::ffi::{
     VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_GENERAL,
 };
 
+mod adapter;
+pub(crate) mod guides;
+mod presets;
+pub use presets::{Active, Preset, Reconstruction};
+
+pub const ENGINE: &str = "libpengvin_dlss.so";
 const ABI: u32 = 1;
 const MODEL_DYNAMIC_RESOLUTION: u32 = 2;
 const MODEL_PRESET_L: u32 = 16;
@@ -31,10 +32,10 @@ const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MOTION: u32 = 1 << 1;
 const FFX_JITTERED_MOTION: u32 = 1 << 2;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 /// The engine's smallest render size on either axis (`GameUpscalerM`).
 const MIN_RENDER: u32 = 64;
 
-/// `display.dlss`: which DLSS preset runs in place of AMD's upscaler dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dlss {
@@ -48,25 +49,30 @@ pengvin_core::choices!(Dlss {
     Dlss::M => "Preset M",
 });
 
-pub const ENGINE: &str = "libd4r_engine.so";
-pub const MODEL: &str = "m";
+pub const LEGACY: &str = "libd4r_engine.so";
 
-/// Where the engine and the model are: `libd4r_engine.so`, `m/` and `m-ldr/` in one folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Files {
-    pub engine: PathBuf,
-    pub model: PathBuf,
+    folder: PathBuf,
+    pub preset: Preset,
+    pub reconstruction: Reconstruction,
 }
 
 impl Files {
-    pub fn in_folder(folder: &Path) -> Self {
-        Self { engine: folder.join(ENGINE), model: folder.join(MODEL) }
+    pub fn new(folder: &Path, preset: Preset, reconstruction: Reconstruction) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            preset,
+            reconstruction,
+        }
     }
 
-    /// What is missing of the engine and the model's two folders (each holds `model.json`).
-    pub fn missing(&self) -> Vec<PathBuf> {
-        let models = [0, FFX_HDR].map(|flags| model_folder(&self.model, flags).join("model.json"));
-        std::iter::once(self.engine.clone()).chain(models).filter(|p| !p.is_file()).collect()
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn requested(&self) -> impl Iterator<Item = Active> {
+        std::iter::once(self.preset.active()).chain(self.reconstruction.active())
     }
 }
 
@@ -131,16 +137,22 @@ static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 
 /// The engine, loaded from `path` on the first call and kept for the process's life.
 fn load(path: &Path) -> Result<&'static Lib, String> {
-    LIB.get_or_init(|| open(path)).as_ref().map_err(Clone::clone)
+    LIB.get_or_init(|| open(path))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// The engine [`load`] loaded.
 fn lib() -> Result<&'static Lib, String> {
-    LIB.get().ok_or("d4r's engine is not loaded")?.as_ref().map_err(Clone::clone)
+    LIB.get()
+        .ok_or("d4r's engine is not loaded")?
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
-fn open(path: &Path) -> Result<Lib, String> {
-    let c_path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|why| format!("{}: {why}", path.display()))?;
+fn symbols(path: &Path) -> Result<impl Fn(&CStr) -> Result<*mut c_void, String> + '_, String> {
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|why| format!("{}: {why}", path.display()))?;
     // SAFETY: dlopen of a path; the handle is kept for the process's life.
     let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
@@ -150,28 +162,50 @@ fn open(path: &Path) -> Result<Lib, String> {
             String::from("not loaded")
         } else {
             // SAFETY: as above, NUL-terminated.
-            unsafe { CStr::from_ptr(why) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(why) }
+                .to_string_lossy()
+                .into_owned()
         };
         return Err(format!("{}: {why}", path.display()));
     }
-    let symbol = |name: &CStr| {
+    Ok(move |name: &CStr| {
         // SAFETY: a symbol of the library just opened.
         let at = unsafe { libc::dlsym(handle, name.as_ptr()) };
-        (!at.is_null()).then_some(at).ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
-    };
+        (!at.is_null())
+            .then_some(at)
+            .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
+    })
+}
+
+fn open(path: &Path) -> Result<Lib, String> {
+    let symbol = symbols(path)?;
     // SAFETY: the functions capi.h declares, with the signatures above.
     unsafe {
         let abi = std::mem::transmute::<*mut c_void, AbiVersion>(symbol(c"d4r_m_abi_version")?);
         if abi() != ABI {
-            return Err(format!("{} speaks C interface {} where PengVIn speaks {ABI}", path.display(), abi()));
+            return Err(format!(
+                "{} speaks C interface {} where PengVIn speaks {ABI}",
+                path.display(),
+                abi()
+            ));
         }
         tracing::info!(path = %path.display(), "DLSS: d4r's engine loaded");
         Ok(Lib {
-            model_create: std::mem::transmute::<*mut c_void, ModelCreate>(symbol(c"d4r_m_model_create")?),
-            model_flags: std::mem::transmute::<*mut c_void, ModelFlags>(symbol(c"d4r_m_model_flags")?),
-            upscaler_create: std::mem::transmute::<*mut c_void, UpscalerCreate>(symbol(c"d4r_m_upscaler_create")?),
-            upscaler_record: std::mem::transmute::<*mut c_void, UpscalerRecord>(symbol(c"d4r_m_upscaler_record")?),
-            upscaler_destroy: std::mem::transmute::<*mut c_void, UpscalerDestroy>(symbol(c"d4r_m_upscaler_destroy")?),
+            model_create: std::mem::transmute::<*mut c_void, ModelCreate>(symbol(
+                c"d4r_m_model_create",
+            )?),
+            model_flags: std::mem::transmute::<*mut c_void, ModelFlags>(symbol(
+                c"d4r_m_model_flags",
+            )?),
+            upscaler_create: std::mem::transmute::<*mut c_void, UpscalerCreate>(symbol(
+                c"d4r_m_upscaler_create",
+            )?),
+            upscaler_record: std::mem::transmute::<*mut c_void, UpscalerRecord>(symbol(
+                c"d4r_m_upscaler_record",
+            )?),
+            upscaler_destroy: std::mem::transmute::<*mut c_void, UpscalerDestroy>(symbol(
+                c"d4r_m_upscaler_destroy",
+            )?),
         })
     }
 }
@@ -217,7 +251,7 @@ fn model(dir: &Path) -> Result<Arc<Model>, String> {
     }
     // SAFETY: the model just made.
     let flags = unsafe { (lib.model_flags)(raw) };
-    tracing::info!(dir = %dir.display(), ?network, flags = format_args!("{flags:#x}"), ms = started.elapsed().as_millis(), "DLSS: preset M model loaded");
+    tracing::info!(dir = %dir.display(), ?network, flags = format_args!("{flags:#x}"), ms = started.elapsed().as_millis(), "DLSS: model loaded");
     let made = Arc::new(Model { raw, flags });
     models.push((dir.to_path_buf(), Arc::clone(&made)));
     Ok(made)
@@ -240,7 +274,7 @@ fn select_network(fp8: bool, dot2: bool, forced: Option<&str>) -> Result<Network
         Some("dot2") => Ok(Network::Dot2),
         _ if fp8 => Ok(Network::Matrix),
         _ if dot2 => Ok(Network::Dot2),
-        _ => Err("preset M needs FP8 cooperative matrices or VK_VALVE_shader_mixed_float_dot_product with integer dot products".into()),
+        _ => Err("DLSS L/M needs FP8 cooperative matrices or VK_VALVE_shader_mixed_float_dot_product with integer dot products".into()),
     }
 }
 
@@ -249,7 +283,8 @@ fn check_device(ctx: &crate::vk::VkContext) -> Result<Network, String> {
     let needs = [
         (
             props.requiredSubgroupSizeStages & crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT != 0
-                && props.minSubgroupSize <= 32 && props.maxSubgroupSize >= 32,
+                && props.minSubgroupSize <= 32
+                && props.maxSubgroupSize >= 32,
             "32-lane compute subgroups",
         ),
         (ctx.subgroup_size_control, "subgroupSizeControl"),
@@ -307,7 +342,7 @@ impl Engine {
         if let Some(why) = error(made) {
             return Err(why);
         }
-        tracing::info!(?output, ?capacity, "DLSS: a preset M engine");
+        tracing::info!(?output, ?capacity, "DLSS: transformer created");
         Ok(Self {
             raw,
             born: sync::now(),
@@ -336,55 +371,162 @@ pub struct Frame {
     pub jitter: [f32; 2],
     pub motion_scale: [f32; 2],
     pub reset: bool,
+    pub pre_exposure: f32,
+    pub frame_ms: f32,
+    pub camera: Option<[[f32; 3]; 4]>,
+    pub near: f32,
+    pub far: f32,
+    pub fov: f32,
 }
 
-/// Preset M for one FidelityFX context.
+enum Resolution {
+    Transformer(Transformer),
+    Adapter(adapter::Slot),
+}
+
 pub struct Upscaler {
-    engine: Option<Engine>,
-    model: Arc<Model>,
+    preset: Active,
+    sr: Resolution,
+    rr: Option<adapter::Slot>,
+    previous: Option<Active>,
     previous_jitter: [f32; 2],
 }
 
 impl Upscaler {
-    /// For a context made with these flags and largest sizes, with the engine and model in `files`; a context
-    /// without HDR colour takes the model's `-ldr` sibling (`m-ldr`).
-    pub fn new(files: &Files, context_flags: u32, max_render: [u32; 2], max_output: [u32; 2]) -> Result<Self, String> {
+    pub fn new(
+        files: &Files,
+        context_flags: u32,
+        max_render: [u32; 2],
+        max_output: [u32; 2],
+    ) -> Result<Self, String> {
         if context_flags & FFX_DISPLAY_RESOLUTION_MOTION != 0 {
-            return Err(String::from("the title's motion vectors are at the output size, which this model does not take"));
+            return Err("DLSS needs render-resolution motion vectors".into());
         }
-        load(&files.engine)?;
-        let dir = model_folder(&files.model, context_flags);
+        let preset = files.preset.active();
+        let sr = if matches!(preset, Active::M | Active::L) {
+            Resolution::Transformer(Transformer::new(
+                files,
+                context_flags,
+                max_render,
+                max_output,
+            )?)
+        } else {
+            Resolution::Adapter(adapter::Slot::new(files, preset, context_flags)?)
+        };
+        let rr = files.reconstruction.active().and_then(|active| {
+            match adapter::Slot::new(files, active, context_flags) {
+                Ok(slot) => Some(slot),
+                Err(why) => {
+                    tracing::warn!(%why, "DLSS RR unavailable, using Super Resolution");
+                    None
+                }
+            }
+        });
+        Ok(Self {
+            preset,
+            sr,
+            rr,
+            previous: None,
+            previous_jitter: [0.0; 2],
+        })
+    }
+
+    pub fn needs_camera(&self) -> bool {
+        self.rr.is_some()
+    }
+
+    pub fn record(&mut self, u: &Upscale, frame: &Frame) -> Result<Active, String> {
+        if (0..2).any(|i| {
+            frame.render[i] < MIN_RENDER
+                || frame.render[i] > frame.output[i]
+                || frame.output[i] > 16384
+                || [u.color, u.depth, u.motion]
+                    .iter()
+                    .any(|img| img.description[2 + i] < frame.render[i])
+                || u.output.description[2 + i] < frame.output[i]
+        }) {
+            return Err(format!(
+                "DLSS: unsupported dimensions {:?} to {:?}",
+                frame.render, frame.output
+            ));
+        }
+        let mut raw = raw_frame(u, frame, self.previous_jitter)?;
+        let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.preset;
+        if let Some(rr) = self.rr.as_mut()
+            && let Some(guides) = guides::take(u, frame, &raw)
+        {
+            raw.reset = (frame.reset || self.previous != Some(rr.active)).into();
+            match rr.record(u.cmd, frame, raw, Some(guides)) {
+                Ok(()) => active = rr.active,
+                Err(why) => {
+                    tracing::error!(%why, "DLSS RR failed, using Super Resolution");
+                    self.rr = None;
+                }
+            }
+        }
+        if !active.ray() {
+            raw.reset = (frame.reset || self.previous != Some(active)).into();
+            match &mut self.sr {
+                Resolution::Transformer(engine) => engine.record(u, frame, raw)?,
+                Resolution::Adapter(slot) => slot.record(u.cmd, frame, raw, None)?,
+            }
+        }
+        if self.previous != Some(active) {
+            if !active.ray() && self.rr.is_some() {
+                tracing::info!(
+                    camera = frame.camera.is_some(),
+                    "DLSS RR: waiting for matching material buffers and camera; using Super Resolution"
+                );
+            }
+            if active.ray() {
+                match &mut self.sr {
+                    Resolution::Transformer(engine) => engine.retire(),
+                    Resolution::Adapter(slot) => slot.retire(),
+                }
+            }
+            tracing::info!(model=active.name(),render=?frame.render,output=?frame.output,"DLSS: recording frames");
+        }
+        self.previous = Some(active);
+        self.previous_jitter = frame.jitter;
+        Ok(active)
+    }
+}
+
+struct Transformer {
+    engine: Option<Engine>,
+    model: Arc<Model>,
+}
+
+impl Transformer {
+    fn new(
+        files: &Files,
+        context_flags: u32,
+        max_render: [u32; 2],
+        max_output: [u32; 2],
+    ) -> Result<Self, String> {
+        let native = files.folder().join(ENGINE);
+        load(&if native.is_file() { native } else { files.folder().join(LEGACY) })?;
+        let dir = model_folder(
+            &files.folder().join(files.preset.active().folder()),
+            context_flags,
+        );
         let model = model(&dir)?;
-        if model.flags & MODEL_PRESET_L != 0 {
-            return Err(format!("{} holds preset L, not M", dir.display()));
+        if (model.flags & MODEL_PRESET_L != 0) != (files.preset == Preset::L) {
+            return Err(format!("{} holds the wrong DLSS preset", dir.display()));
         }
         let capacity = [
             max_render[0].min(max_output[0]),
             max_render[1].min(max_output[1]),
         ];
-        let engine = Engine::new(&model, max_output, capacity)?;
-        Ok(Self {
-            engine: Some(engine),
-            model,
-            previous_jitter: [0.0; 2],
-        })
+        let engine = (files.reconstruction == Reconstruction::Off)
+            .then(|| Engine::new(&model, max_output, capacity))
+            .transpose()?;
+        Ok(Self { engine, model })
     }
 
-    /// Records the whole upscaling into `u.cmd`, writing `u.output`.
-    pub fn record(&mut self, u: &Upscale, frame: &Frame) -> Result<(), String> {
+    fn record(&mut self, u: &Upscale, frame: &Frame, raw: RawFrame) -> Result<(), String> {
         let lib = lib()?;
-        if frame.render[0] < MIN_RENDER || frame.render[1] < MIN_RENDER {
-            return Err(format!(
-                "render size {:?} is below the engine's {MIN_RENDER}",
-                frame.render
-            ));
-        }
-        if frame.render[0] > frame.output[0] || frame.render[1] > frame.output[1] {
-            return Err(format!(
-                "render size {:?} beyond the output {:?}",
-                frame.render, frame.output
-            ));
-        }
         let fits = self.engine.as_ref().is_some_and(|e| {
             e.output == frame.output
                 && frame.render[0] <= e.capacity[0]
@@ -415,57 +557,65 @@ impl Upscaler {
                 frame.render, engine.capacity
             ));
         }
-        let motion_offset = if frame.context_flags & FFX_JITTERED_MOTION != 0
-            && frame.motion_scale.iter().all(|&s| s != 0.0)
-        {
-            [
-                (frame.jitter[0] - self.previous_jitter[0]) / frame.motion_scale[0],
-                (frame.jitter[1] - self.previous_jitter[1]) / frame.motion_scale[1],
-            ]
-        } else {
-            [0.0; 2]
-        };
-        // FidelityFX and the engine agree on both conventions (checked on d4r-m with a synthetic scene): a render
-        // pixel's centre samples the scene at centre - jitter, and a vector points from the pixel to its place in the
-        // previous frame. So the title's jitter and motion scale go through unchanged.
-        let mut raw = RawFrame {
-            color: image(&u.color, "colour", |f, _| match f {
-                FFX_R16G16B16A16_FLOAT => Some(VK_R16G16B16A16_SFLOAT),
-                FFX_R11G11B10_FLOAT => Some(VK_B10G11R11_UFLOAT),
-                FFX_R9G9B9E5_SHAREDEXP => Some(VK_E5B9G9R9_UFLOAT),
-                _ => None,
-            })?,
-            depth: image(&u.depth, "depth", depth_format)?,
-            motion: image(&u.motion, "motion", |f, _| {
-                (f == FFX_R16G16_FLOAT).then_some(VK_R16G16_SFLOAT)
-            })?,
-            output: image(&u.output, "output", |f, _| match f {
-                FFX_R16G16B16A16_FLOAT => Some(VK_R16G16B16A16_SFLOAT),
-                FFX_R11G11B10_FLOAT => Some(VK_B10G11R11_UFLOAT),
-                _ => None,
-            })?,
-            jitter: frame.jitter,
-            motion_to_render: frame.motion_scale,
-            motion_offset,
-            render: frame.render,
-            reset: frame.reset.into(),
-            depth_inverted: (frame.context_flags & FFX_DEPTH_INVERTED != 0).into(),
-            display_motion: 0,
-        };
-        raw.output.view = u.output_view;
-        let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
         // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
         if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, u.cmd, &raw) }) {
             return Err(why);
         }
-        self.previous_jitter = frame.jitter;
         Ok(())
     }
 }
 
-impl Drop for Upscaler {
+fn raw_frame(u: &Upscale, frame: &Frame, previous_jitter: [f32; 2]) -> Result<RawFrame, String> {
+    let motion_offset = if frame.context_flags & FFX_JITTERED_MOTION != 0
+        && frame.motion_scale.iter().all(|&s| s != 0.0)
+    {
+        [
+            (frame.jitter[0] - previous_jitter[0]) / frame.motion_scale[0],
+            (frame.jitter[1] - previous_jitter[1]) / frame.motion_scale[1],
+        ]
+    } else {
+        [0.0; 2]
+    };
+    // FidelityFX and the engine agree on both conventions (checked on d4r-m with a synthetic scene): a render
+    // pixel's centre samples the scene at centre - jitter, and a vector points from the pixel to its place in the
+    // previous frame. So the title's jitter and motion scale go through unchanged.
+    let mut raw = RawFrame {
+        color: image(&u.color, "colour", |f, _| match f {
+            FFX_R16G16B16A16_FLOAT => Some(VK_R16G16B16A16_SFLOAT),
+            FFX_R11G11B10_FLOAT => Some(VK_B10G11R11_UFLOAT),
+            FFX_R9G9B9E5_SHAREDEXP => Some(VK_E5B9G9R9_UFLOAT),
+            _ => None,
+        })?,
+        depth: image(&u.depth, "depth", depth_format)?,
+        motion: image(&u.motion, "motion", |f, _| {
+            (f == FFX_R16G16_FLOAT).then_some(VK_R16G16_SFLOAT)
+        })?,
+        output: image(&u.output, "output", |f, _| match f {
+            FFX_R16G16B16A16_FLOAT => Some(VK_R16G16B16A16_SFLOAT),
+            FFX_R11G11B10_FLOAT => Some(VK_B10G11R11_UFLOAT),
+            _ => None,
+        })?,
+        jitter: frame.jitter,
+        motion_to_render: frame.motion_scale,
+        motion_offset,
+        render: frame.render,
+        reset: frame.reset.into(),
+        depth_inverted: (frame.context_flags & FFX_DEPTH_INVERTED != 0).into(),
+        display_motion: 0,
+    };
+    raw.output.view = u.output_view;
+    Ok(raw)
+}
+
+impl Drop for Transformer {
     fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl Transformer {
+    fn retire(&mut self) {
         if let Some(engine) = self.engine.take() {
             let born = engine.born;
             sync::retire_since(engine, born);

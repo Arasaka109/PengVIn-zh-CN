@@ -443,6 +443,11 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x55, 0x41, 0x57, 0x41, 0x56],
             rip_relative: &[],
         },
+        top_detail: Function {
+            rva: 0x4DE_7DA0,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xB8, 0x0F, 0x08, 0x00, 0x00],
+            rip_relative: &[],
+        },
         ramp_address: CallSite {
             rva: 0x77_A75D,
             bytes: &[0xE8, 0xDE, 0x81, 0x85, 0x04],
@@ -523,6 +528,7 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
             layout_vtable: 0x61E_CEF0,
             default_view: 0x999_E9E0,
             files: 0x929_CF20,
+            request_rows: 0x98D_4B40,
         },
     }),
     gate_store: Some(GateStore {
@@ -590,9 +596,35 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
         rip_relative: &[],
     }),
+    index_lookup: Some(Function {
+        rva: 0x4_7DC0,
+        entry: &[0x56, 0x83, 0x79, 0x1C, 0x00],
+        rip_relative: &[],
+    }),
+    release_dependencies: Some(Function {
+        rva: 0x4E5_3AD0,
+        entry: &[0x48, 0x0F, 0xBF, 0xC2, 0x48, 0xC7, 0xC2, 0xE0, 0xFD, 0xFF, 0xFF],
+        rip_relative: &[],
+    }),
+    recycle_buckets: Some(Function {
+        rva: 0x55A_E100,
+        entry: &[0x56, 0x48, 0x8B, 0x81, 0x10, 0x00, 0x0F, 0x00],
+        rip_relative: &[],
+    }),
+    sphere_select: Some(Function {
+        rva: 0x54C_03E0,
+        entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48],
+        rip_relative: &[],
+    }),
     depth_of_field: Some(DepthOfField {
         mode_store: 0x574_5131,
         mode_store_code: &[0x89, 0x86, 0xB8, 0x01, 0x00, 0x00],
+    }),
+    // `mov eax, esi; or eax, 0x20; cmp eax, 0x2B`, before `je 0x20533E`. Every branch to these
+    // bytes lands on the first one.
+    glass_scene: Some(GlassScene {
+        default_test: 0x20_5046,
+        default_test_code: &[0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B],
     }),
     slot2: Some(Slot2 {
         // push r14/rsi/rdi/rbx; sub rsp, 0x28; lea r14, [g_MemPool2Lock]

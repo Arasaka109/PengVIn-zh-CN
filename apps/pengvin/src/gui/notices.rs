@@ -1,3 +1,5 @@
+use crate::install::Channel;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     Idle,
@@ -9,6 +11,8 @@ pub enum Check {
 
 pub struct Notices {
     pub enabled: bool,
+    pub channel: Channel,
+    pub check_id: u64,
     pub check: Check,
 }
 

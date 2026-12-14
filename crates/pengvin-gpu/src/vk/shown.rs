@@ -536,9 +536,10 @@ fn wait(q: &Queued) -> (PresentStep, Option<Instant>) {
         if *g != q.generation {
             return (PresentStep::Lost, None);
         }
-        let waiting = pengvin_probe::waiting(pengvin_probe::Wait::Shown, 0, 0);
-        let res = unsafe { wait_for_present(ctx.device, q.swapchain, q.id, SLICE.as_nanos() as u64) };
-        drop(waiting);
+        let res = {
+            let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Shown, 0, 0);
+            unsafe { wait_for_present(ctx.device, q.swapchain, q.id, SLICE.as_nanos() as u64) }
+        };
         // Read under the same hold, once the present is shown (not between slices): the swapchain is not
         // retired while its records and refresh are read, nor presented to. Not for one late, whose reads tell
         // nothing: an acquire blocked under `presenting` would keep it from settling.

@@ -132,11 +132,16 @@ extern "win64" fn license_for_durables_async(
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    durable_license(crate::settings::settings().add_ons, store_id, block)
+}
+/// An add-on's licence: valid for every add-on when `title.add_ons` is on, for none when it is off.
+fn durable_license(add_ons: bool, store_id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
     tracing::debug!(
         store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
+        owned = add_ons,
+        "add-on licence (title.add_ons)"
     );
-    license_for(true, block)
+    license_for(add_ons, block)
 }
 extern "win64" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -404,3 +409,29 @@ static VTABLE: Methods<92> = Methods([
     missing::<90> as *const (),
     missing::<91> as *const (),
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_add_on_licence_is_valid_only_with_title_add_ons_on() {
+        for add_ons in [true, false] {
+            let mut block = AsyncBlock {
+                queue: std::ptr::null(),
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            };
+            let mut license: Handle = std::ptr::null();
+
+            assert_eq!(
+                durable_license(add_ons, c"9NBLGGH4R315".as_ptr(), &mut block),
+                S_OK
+            );
+            assert_eq!(license_result(&OBJECT, &mut block, &mut license), S_OK);
+
+            assert_eq!(is_license_valid(&OBJECT, license), add_ons, "title.add_ons = {add_ons}");
+        }
+    }
+}

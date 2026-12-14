@@ -1,0 +1,9 @@
+{
+  "production_sha256": "8908130475c97531ebbcf4d268d976330aca04abfe9c4625b92c6c39f9bb0b8f",
+  "production_words": 33063,
+  "matching_artifacts": [
+    "ray_binning_gfx11.identity.ftz.spv"
+  ],
+  "stock_sha256": "598380ed995d2b88d9a88332d99d0aca04aa6380f5cbf22b858ea1fba4626c3e",
+  "stock_words": 205953
+}

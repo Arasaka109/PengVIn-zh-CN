@@ -123,10 +123,28 @@ fn kept_cap() -> u64 {
     crate::d3d12x::streamed_textures::kept::cap_of(crate::settings::settings().kept_mb.get())
 }
 
-fn kept_bytes(texture: &HostTexture) -> Option<u64> {
+fn kept_bytes_of(
+    bytes: u64,
+    unwritten: bool,
+    spilled: bool,
+) -> Option<crate::d3d12x::streamed_textures::kept::Keep> {
+    use crate::d3d12x::streamed_textures::kept::Keep;
     // A texture a submitted recording left something out of is never shown: not kept or given,
-    // so its content is read again.
-    Some(texture.bytes()).filter(|&b| b > 0 && !texture.unwritten())
+    // so its content is read again. A spilled texture sits in host RAM, not card blocks, so it
+    // stays shareable while live and reusable while kept in its own byte-bounded host LRU
+    // without charging card VRAM or counting toward card eviction.
+    if bytes == 0 || unwritten {
+        return None;
+    }
+    Some(if spilled {
+        Keep::Spilled(bytes)
+    } else {
+        Keep::Card(bytes)
+    })
+}
+
+fn kept_bytes(texture: &HostTexture) -> Option<crate::d3d12x::streamed_textures::kept::Keep> {
+    kept_bytes_of(texture.bytes(), texture.unwritten(), texture.spilled())
 }
 
 fn kept_given(texture: &HostTexture) -> bool {
@@ -146,12 +164,17 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
         return None;
     }
     let blocks = hosts.heap().stats();
+    let card_block_fits = used
+        .saturating_add(ctx.heap_headroom(heap as u32))
+        .saturating_add(crate::vk::texture_heap::BLOCK)
+        <= target;
     Some(Room {
         used,
         target,
         reserve: crate::d3d12x::accounts::vram_reserve_bytes(heaps[heap].size),
         heaps: blocks.block_bytes,
         taken: blocks.used_bytes,
+        card_block_fits,
     })
 }
 
@@ -303,8 +326,9 @@ fn one_plane(console: &Texture) -> Result<&Layout, ShapeError> {
 }
 
 fn shared_layout(console: Arc<Texture>) -> Arc<Layout> {
+    type Plane = Option<(Arc<Texture>, Arc<Layout>)>;
     thread_local! {
-        static PLANES: std::cell::RefCell<[Option<(Arc<Texture>, Arc<Layout>)>; 64]> =
+        static PLANES: std::cell::RefCell<[Plane; 64]> =
             const { std::cell::RefCell::new([const { None }; 64]) };
     }
     PLANES.with_borrow_mut(|cache| {
@@ -392,6 +416,15 @@ pub fn kind(handle: u64) -> Option<Kind> {
 pub fn release(handle: u64) {
     if let Some(f) = front_asserted("release") {
         f.release(handle)
+    }
+}
+
+pub fn release_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    if let Some(f) = front_asserted("release_batch") {
+        f.release_batch(handles)
     }
 }
 
@@ -643,6 +676,12 @@ pub struct Stats {
     pub heap_reclaimable_bytes: u64,
     pub heap_trimmed_bytes: u64,
     pub heap_own_bytes: u64,
+    pub heap_spilled_blocks: u64,
+    pub heap_spilled_bytes: u64,
+    pub heap_spilled_used_bytes: u64,
+    pub heap_spilled_empty_bytes: u64,
+    pub heap_spilled_trimmed_bytes: u64,
+    pub heap_spilled_own_bytes: u64,
     pub staging: crate::d3d12x::host_textures::StagingStats,
     pub read_bytes: u64,
     pub grave_bytes: u64,
@@ -743,8 +782,11 @@ impl Stats {
             Some(k) => {
                 put("kept", &k.kept);
                 put("kept_mb", &(k.kept_bytes >> 20));
+                put("kept_spilled", &k.kept_spilled);
+                put("kept_spilled_mb", &(k.kept_spilled_bytes >> 20));
                 put("kept_limit_mb", &(k.limit >> 20));
                 put("kept_from_kept", &k.from_kept);
+                put("kept_from_kept_spilled", &k.from_kept_spilled);
                 put("kept_from_shown", &k.from_shown);
                 put("kept_not_found", &k.not_found);
                 put("kept_shown_not_shared", &k.shown_not_shared);
@@ -772,6 +814,12 @@ impl Stats {
         put("heap_reclaimable_mb", &mb(self.heap_reclaimable_bytes));
         put("heap_trimmed_mb", &mb(self.heap_trimmed_bytes));
         put("heap_own_mb", &mb(self.heap_own_bytes));
+        put("heap_spilled_blocks", &self.heap_spilled_blocks);
+        put("heap_spilled_mb", &mb(self.heap_spilled_bytes));
+        put("heap_spilled_used_mb", &mb(self.heap_spilled_used_bytes));
+        put("heap_spilled_empty_mb", &mb(self.heap_spilled_empty_bytes));
+        put("heap_spilled_trimmed_mb", &mb(self.heap_spilled_trimmed_bytes));
+        put("heap_spilled_own_mb", &mb(self.heap_spilled_own_bytes));
         put("staged_mb", &mb(h.staged_live_bytes));
         put("staging_blocks", &self.staging.blocks);
         put("staging_mb", &mb(self.staging.block_bytes));
@@ -821,6 +869,21 @@ pub(crate) fn window_line() -> Option<String> {
 
 fn locked<X>(lock: &Mutex<X>) -> MutexGuard<'_, X> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct LoadedMemory {
+    at: u64,
+    len: u64,
+    ramp: Option<Arc<[u8]>>,
+}
+
+impl LoadedMemory {
+    fn uncount(&self, counts: &Counts) {
+        counts.loaded_title_bytes.fetch_sub(self.len, Relaxed);
+        if let Some(bytes) = &self.ramp {
+            counts.level0_bytes.fetch_sub(bytes.len() as u64, Relaxed);
+        }
+    }
 }
 
 struct Shaped {
@@ -896,6 +959,7 @@ pub(crate) trait Facade: Send + Sync {
     fn issued(&self, handle: u64);
     fn made(&self, handle: u64, change: u64, texture: &HostTexture);
     fn release(&self, handle: u64);
+    fn release_batch(&self, handles: &[u64]);
     fn hand_out_loaded(&self, loaded: &Loaded) -> u64;
     fn landed(&self, into: Destination, ok: bool);
     fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError>;
@@ -943,6 +1007,9 @@ impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
     }
     fn release(&self, handle: u64) {
         Front::release(self, handle)
+    }
+    fn release_batch(&self, handles: &[u64]) {
+        Front::release_batch(self, handles)
     }
     fn hand_out_loaded(&self, loaded: &Loaded) -> u64 {
         Front::hand_out_loaded(self, loaded)
@@ -1012,7 +1079,7 @@ pub(crate) struct Front<C: Card<Texture = HostTexture>> {
     gate: Mutex<()>,
     shaped: Mutex<HashMap<u64, Shaped>>,
     prefixes: Mutex<HashMap<u64, Arc<[u8]>>>,
-    memories: Mutex<HashMap<u64, (u64, u64)>>,
+    memories: Mutex<HashMap<u64, LoadedMemory>>,
     level0: Mutex<HashMap<u64, Arc<Plain>>>,
     counts: Counts,
     sender: Sender,
@@ -1262,8 +1329,8 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         let shaped = locked(&self.shaped).remove(&handle);
         let prefix = locked(&self.prefixes).remove(&handle);
         let c = &self.counts;
-        if let Some((_, len)) = locked(&self.memories).remove(&handle) {
-            c.loaded_title_bytes.fetch_sub(len, Relaxed);
+        if let Some(memory) = locked(&self.memories).remove(&handle) {
+            memory.uncount(c);
         }
         let level0 = locked(&self.level0).remove(&handle);
         if let Some(prefix) = &prefix {
@@ -1275,6 +1342,76 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         drop((shaped, prefix, level0));
         if live {
             add(&self.counts.released);
+        }
+    }
+
+    pub(crate) fn release_batch(&self, handles: &[u64]) {
+        if handles.len() <= 1 {
+            for &h in handles {
+                self.release(h);
+            }
+            return;
+        }
+        let mut live_count = 0u64;
+        for &handle in handles {
+            let live = self.model.kind(handle).is_some();
+            if cfg!(feature = "diagnostics")
+                && live
+                && self.views.unshown_with_views(handle)
+                && let Some((why, life)) = self.model.unshown_why(handle)
+            {
+                let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
+                add(&self.counts.released_unshown_why[i]);
+                let secs = life.map_or(0, |life| life.as_secs());
+                add(&self.counts.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
+            }
+            self.model.release(handle);
+            if live {
+                live_count += 1;
+            }
+        }
+        self.views.release_batch(handles);
+        let c = &self.counts;
+        let mut dropped_shaped = Vec::new();
+        {
+            let mut map = locked(&self.shaped);
+            for &handle in handles {
+                if let Some(v) = map.remove(&handle) {
+                    dropped_shaped.push(v);
+                }
+            }
+        }
+        let mut dropped_prefix = Vec::new();
+        {
+            let mut map = locked(&self.prefixes);
+            for &handle in handles {
+                if let Some(v) = map.remove(&handle) {
+                    c.prefix_bytes.fetch_sub(v.len() as u64, Relaxed);
+                    dropped_prefix.push(v);
+                }
+            }
+        }
+        {
+            let mut map = locked(&self.memories);
+            for &handle in handles {
+                if let Some(memory) = map.remove(&handle) {
+                    memory.uncount(c);
+                }
+            }
+        }
+        let mut dropped_level0 = Vec::new();
+        {
+            let mut map = locked(&self.level0);
+            for &handle in handles {
+                if let Some(v) = map.remove(&handle) {
+                    c.level0_bytes.fetch_sub(v.bytes.len() as u64, Relaxed);
+                    dropped_level0.push(v);
+                }
+            }
+        }
+        drop((dropped_shaped, dropped_prefix, dropped_level0));
+        if live_count != 0 {
+            c.released.fetch_add(live_count, Relaxed);
         }
     }
 
@@ -1297,6 +1434,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         }
         let mut staged = None;
         let mut unstaged = false;
+        let mut ramp = None;
         if let (Some(into), Some(s)) = (&texture, &shaped) {
             range.levels = s.full.mip_levels.max(1);
             range.slices = if s.full.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
@@ -1316,9 +1454,21 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
                 });
             }
             if !held.pieces.is_empty() {
-                staged = self
-                    .hosts
-                    .stage_bytes(bytes, &s.layout, s.shift, &held.pieces);
+                if s.full.dxgi_format == 28
+                    && s.shift == 0
+                    && s.layout.desc.depth == 1
+                    && !held.misplaced
+                    && len >= s.layout.size
+                    && len <= 64 * 1024
+                {
+                    ramp = Some(Arc::<[u8]>::from(bytes));
+                }
+                staged = self.hosts.stage_bytes(
+                    ramp.as_deref().unwrap_or(bytes),
+                    &s.layout,
+                    s.shift,
+                    &held.pieces,
+                );
                 if let Some(staged) = &staged {
                     into.make_retile_views(staged);
                 }
@@ -1359,10 +1509,22 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
                 }
             }
             if !bytes.is_empty() {
-                let (at, len) = (bytes.as_ptr() as u64, bytes.len() as u64);
-                c.loaded_title_bytes.fetch_add(len, Relaxed);
-                if let Some((_, old)) = locked(&self.memories).insert(handle, (at, len)) {
-                    c.loaded_title_bytes.fetch_sub(old, Relaxed);
+                let ramp = ramp.filter(|source| {
+                    c.level0_bytes
+                        .try_update(Relaxed, Relaxed, |used| {
+                            let next = used + source.len() as u64;
+                            (next <= 16 * 1024 * 1024).then_some(next)
+                        })
+                        .is_ok()
+                });
+                let memory = LoadedMemory {
+                    at: bytes.as_ptr() as u64,
+                    len: bytes.len() as u64,
+                    ramp,
+                };
+                c.loaded_title_bytes.fetch_add(memory.len, Relaxed);
+                if let Some(old) = locked(&self.memories).insert(handle, memory) {
+                    old.uncount(c);
                 }
             }
             self.handed(Kind::Loaded);
@@ -1464,11 +1626,45 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             .map(Some)
     }
 
+    fn loaded_ramp(&self, handle: u64) -> Option<Plain> {
+        let source = locked(&self.memories).get(&handle)?.ramp.clone()?;
+        let tiled = locked(&self.shaped).get(&handle)?.layout.clone();
+        let (_, texture) = self.model.shown(handle)?;
+        if texture.left_out() || !matches!(texture.shown(), Shown::Submitted | Shown::Made) {
+            return None;
+        }
+        let image = texture.image()?;
+        let layout = readback::plain(
+            &image.desc,
+            &image.format_info,
+            image.effective_usage,
+            texture.first(),
+            0,
+            0,
+        )
+        .ok()?;
+        let mut bytes = vec![0; layout.size as usize];
+        tiled
+            .detile(
+                &source,
+                0,
+                0,
+                &mut bytes,
+                layout.row_pitch as usize,
+                layout.slice_pitch as usize,
+            )
+            .ok()?;
+        Some(Plain { layout, bytes })
+    }
+
     pub(crate) fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
         if let Some(plain) = locked(&self.level0).get(&handle) {
             return Ok(plain.clone());
         }
-        let plain = Arc::new(self.level(handle, 0, 0)?);
+        let plain = Arc::new(match self.loaded_ramp(handle) {
+            Some(ramp) => self.read(Ok(ramp))?,
+            None => self.level(handle, 0, 0)?,
+        });
         // Kept only for a handle still live, asked under the cache's lock (release drops the model's record, then the cached level). Lock order: cache, then model handles.
         let mut cache = locked(&self.level0);
         if self.model.kind(handle).is_none() {
@@ -1504,7 +1700,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
                 AtHandle::Mip
             }
             Some(Kind::Loaded) => {
-                let Some((memory, _)) = locked(&self.memories).get(&handle).copied() else {
+                let Some(memory) = locked(&self.memories).get(&handle).map(|m| m.at) else {
                     self.model.premise(Premise::OtherKind, || {
                         format!(
                             "a resource object asked at loaded handle {handle:#x}, which keeps no \
@@ -1567,6 +1763,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         if let Some(room) = self.kept.get() {
             self.model.kept_look(room(&self.hosts));
         }
+        self.hosts.heap().trim_spilled();
         let ops = {
             let _gate = locked(&self.gate);
             self.model.take()
@@ -1656,6 +1853,12 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             heap_reclaimable_bytes: heap.reclaimable_bytes,
             heap_trimmed_bytes: heap.trimmed_bytes,
             heap_own_bytes: heap.own_bytes,
+            heap_spilled_blocks: heap.spilled_blocks,
+            heap_spilled_bytes: heap.spilled_block_bytes,
+            heap_spilled_used_bytes: heap.spilled_used_bytes,
+            heap_spilled_empty_bytes: heap.spilled_empty_bytes,
+            heap_spilled_trimmed_bytes: heap.spilled_trimmed_bytes,
+            heap_spilled_own_bytes: heap.spilled_own_bytes,
             staging: self.hosts.staging(),
             read_bytes: self.model.read_bytes(),
             grave_bytes: self.model.grave_bytes(),

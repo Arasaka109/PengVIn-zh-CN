@@ -205,7 +205,7 @@ fn residency(recording: &Recording, ask: &Mem<'_>) -> Result<String, String> {
     use pengvin_probe::facts::Binding;
     let rows = recording.table_unsorted("residency").filter(|rows| !rows.is_empty()).ok_or_else(|| {
         if recording.deep_frames().is_empty() {
-            "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
+            recording.no_deep_frame()
         } else {
             "the deep frames recorded no residency: a recording from before it".to_owned()
         }

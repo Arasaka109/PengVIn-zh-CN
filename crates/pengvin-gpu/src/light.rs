@@ -21,6 +21,7 @@ static MISSING_GPU: AtomicU64 = AtomicU64::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) const QUERY_EPOCH: u64 = u64::MAX;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static EVENTS: OnceLock<SyncSender<Event>> = OnceLock::new();
 static CONTROLS: OnceLock<SyncSender<Control>> = OnceLock::new();
 
@@ -59,6 +60,8 @@ pub struct Timing {
     pub urgent_compiles: u32,
     pub urgent_links: u32,
     pub draws: u32,
+    pub feed_host_us: Option<u32>,
+    pub dispatch_x_calls: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,25 +152,27 @@ pub(crate) enum Counter {
     AntiLag,
     Compile,
     Link,
+    FeedHost,
+    DispatchX,
     Confirmed,
 }
 use Counter::*;
-static COUNTERS: [AtomicU64; Confirmed as usize + 1] =
-    [const { AtomicU64::new(0) }; Confirmed as usize + 1];
+type Counters = [AtomicU64; Confirmed as usize + 1];
+static COUNTERS: Counters = [const { AtomicU64::new(0) }; Confirmed as usize + 1];
 
 impl Counter {
     pub(crate) fn add(self, value: u64) {
         if enabled() {
-            COUNTERS[self as usize].fetch_add(value, Relaxed);
+            self.add_to(&COUNTERS, value);
         }
+    }
+    fn add_to(self, counters: &Counters, value: u64) {
+        counters[self as usize].fetch_add(value, Relaxed);
     }
     pub(crate) fn since(self, start: Option<u64>) {
         if let Some(start) = start {
             self.add(monotonic_ns().saturating_sub(start));
         }
-    }
-    fn take(self) -> u64 {
-        COUNTERS[self as usize].swap(0, Relaxed)
     }
 }
 
@@ -198,6 +203,53 @@ static LAST_DRAWS: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
 
+fn take_timing(counters: &Counters, draws: u32) -> Timing {
+    let take = |counter: Counter| counters[counter as usize].swap(0, Relaxed);
+    Timing {
+        sim_cpu_us: micros(take(Simulation)),
+        sim_to_present_us: micros(take(Work)),
+        queue_us: micros(take(Queue)),
+        display_wait_us: micros(take(DisplayWait)),
+        flip_wait_us: micros(take(FlipWait)),
+        fence_us: micros(take(Fence)),
+        acquire_us: micros(take(Acquire)),
+        present_us: micros(take(Present)),
+        limiter_us: micros(take(Limiter)),
+        anti_lag_us: micros(take(AntiLag)),
+        urgent_compiles: take(Compile) as u32,
+        urgent_links: take(Link) as u32,
+        feed_host_us: Some(micros(take(FeedHost))),
+        dispatch_x_calls: Some(take(DispatchX) as u32),
+        draws,
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn feed_and_dispatch_totals_belong_to_one_rendered_interval() {
+        let counters: Counters = std::array::from_fn(|_| AtomicU64::new(0));
+        for ns in [1_500, 2_500] {
+            FeedHost.add_to(&counters, ns);
+            DispatchX.add_to(&counters, 1);
+        }
+
+        let busy = take_timing(&counters, 0);
+        let idle = take_timing(&counters, 0);
+
+        assert_eq!(
+            (busy.feed_host_us, busy.dispatch_x_calls),
+            (Some(4), Some(2))
+        );
+        assert_eq!(
+            (idle.feed_host_us, idle.dispatch_x_calls),
+            (Some(0), Some(0))
+        );
+    }
+}
+
 pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
     if !enabled() {
         return;
@@ -206,21 +258,8 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
     HDR.store(hdr, Relaxed);
     let first = SEQUENCE.fetch_add(1, Relaxed) == 0;
     let draws = crate::d3d12x::drawn();
-    let timing = Timing {
-        sim_cpu_us: micros(Simulation.take()),
-        sim_to_present_us: micros(Work.take()),
-        queue_us: micros(Queue.take()),
-        display_wait_us: micros(DisplayWait.take()),
-        flip_wait_us: micros(FlipWait.take()),
-        fence_us: micros(Fence.take()),
-        acquire_us: micros(Acquire.take()),
-        present_us: micros(Present.take()),
-        limiter_us: micros(Limiter.take()),
-        anti_lag_us: micros(AntiLag.take()),
-        urgent_compiles: Compile.take() as u32,
-        urgent_links: Link.take() as u32,
-        draws: draws.saturating_sub(LAST_DRAWS.swap(draws, Relaxed)) as u32,
-    };
+    let delta = draws.saturating_sub(LAST_DRAWS.swap(draws, Relaxed));
+    let timing = take_timing(&COUNTERS, delta as u32);
     send(Event::Frame(Frame {
         at_us: at_us(),
         timing: (!first).then_some(timing),
@@ -241,21 +280,41 @@ pub(crate) fn pacer(duration: u64, delay: u64) {
 }
 
 pub(crate) fn sample_gpu(stage: Stage) -> bool {
-    static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    if !capturing() {
-        return false;
-    }
-    let n = SEQUENCE.load(Relaxed);
-    if n == 0 || !n.is_multiple_of(16) || crate::frame::samples_presents() {
-        return false;
-    }
+    capturing() && !crate::frame::samples_presents() && sample_stage(stage, &SEQUENCE, &SAMPLES)
+}
+
+fn sample_stage(stage: Stage, sequence: &AtomicU64, samples: &[AtomicU64; 3]) -> bool {
     let slot = match stage {
         Stage::GraphicsBatch => 0,
         Stage::ComputeBatch => 1,
         Stage::Composition => 2,
         Stage::Pacer => return false,
     };
-    LAST[slot].swap(n, Relaxed) != n
+    // Compute queues share a slot. Update the frame (32 bits), target (16)
+    // and saturating batch count (16) together so only one queue can win.
+    let mut sample = false;
+    let updated = samples[slot].try_update(Relaxed, Relaxed, |state| {
+        let frame = sequence.load(Relaxed);
+        if frame == 0 || !frame.is_multiple_of(16) {
+            return None;
+        }
+        let mut count = state as u16;
+        let mut target = (state >> 16) as u16;
+        if (state >> 32) as u32 != frame as u32 {
+            // Bit reversal visits the start, middle, then quarters of the
+            // previous sampled frame's batch range even in short captures.
+            let fraction = ((frame / 16 - 1) as u16).reverse_bits();
+            target = if stage == Stage::Composition {
+                0
+            } else {
+                ((u32::from(fraction) * u32::from(count)) >> 16) as u16
+            };
+            count = 0;
+        }
+        sample = count == target;
+        Some((frame << 32) | (u64::from(target) << 16) | u64::from(count.saturating_add(1)))
+    });
+    updated.is_ok() && sample
 }
 
 pub(crate) fn query(stage: Stage, query: Arc<CompositionQuery>) {
@@ -298,7 +357,7 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                         if !history {
                             EPOCH.fetch_add(1, Relaxed);
                             SEQUENCE.store(0, Relaxed);
-                            for counter in &COUNTERS {
+                            for counter in COUNTERS.iter().chain(&SAMPLES) {
                                 counter.store(0, Relaxed);
                             }
                         }
@@ -379,4 +438,52 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
     )?;
     let _ = CONTROLS.set(controls);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composition_samples_once_every_sixteenth_frame() {
+        let samples = [const { AtomicU64::new(0) }; 3];
+        let sample = |n| sample_stage(Stage::Composition, &AtomicU64::new(n), &samples);
+        assert!(!sample(0));
+        assert!(!sample(15));
+        assert!(sample(16));
+        assert!(!sample(16));
+        assert!(sample(32));
+    }
+
+    #[test]
+    fn one_sample_per_sixteenth_frame_visits_every_batch_in_repeated_frames() {
+        for (stage, batches) in [
+            (Stage::GraphicsBatch, 256),
+            (Stage::ComputeBatch, 1),
+            (Stage::ComputeBatch, 2),
+        ] {
+            let samples = [const { AtomicU64::new(0) }; 3];
+            let mut seen = vec![false; batches];
+            for frame in 1..=16 * 256 {
+                let sequence = AtomicU64::new(frame);
+                let sample = || sample_stage(stage, &sequence, &samples);
+                if !frame.is_multiple_of(16) {
+                    assert!(!sample(), "{stage:?} frame {frame}");
+                    continue;
+                }
+                let mut hits = 0;
+                for visited in &mut seen {
+                    if sample() {
+                        *visited = true;
+                        hits += 1;
+                    }
+                }
+                assert_eq!(hits, 1, "{stage:?} frame {frame}");
+            }
+            assert!(
+                seen.into_iter().all(|hit| hit),
+                "{stage:?} with {batches} batches"
+            );
+        }
+    }
 }

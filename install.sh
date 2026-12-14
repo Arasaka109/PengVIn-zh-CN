@@ -2,6 +2,7 @@
 set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
+delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -31,6 +32,17 @@ require_build_tools() {
       esac
     done
     stop "Install a C compiler first."
+  fi
+  if ! command -v glslangValidator >/dev/null; then
+    local id
+    for id in $(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}"); do
+      case $id in
+        arch | cachyos | manjaro | endeavouros) stop "Install glslang: sudo pacman -S --needed glslang" ;;
+        fedora | nobara | rhel | centos) stop "Install glslang: sudo dnf install glslang" ;;
+        debian | ubuntu | linuxmint | pop) stop "Install glslang: sudo apt install glslang-tools" ;;
+      esac
+    done
+    stop "Install glslangValidator to compile the shaders."
   fi
   if ! command -v rustup >/dev/null || ! command -v cargo >/dev/null; then
     stop "Install Rustup first: https://rustup.rs"
@@ -87,21 +99,52 @@ sync_release() {
   if [[ $fresh == false || $mode != install || -e $data/current ]]; then
     fetch_release sync --fetch --replicas 1 --timeout 30s --signed-refs-feature-level parent "rad:$rid"
   fi
-  local ref
-  ref=$(git ls-remote --exit-code "rad://$rid" refs/heads/main) || stop "Radicle has no main branch for PengVIn." 20
-  release=${ref%%[[:space:]]*}
-  [[ $release =~ ^[a-f0-9]{40}$ ]] || stop "Invalid Radicle revision." 20
+  release=$(revision "$remote" "$branch")
+}
+
+revision() {
+  local ref commit
+  ref=$(git ls-remote --exit-code "$1" "refs/heads/$2") || stop "The $2 branch is unavailable on Radicle." 20
+  commit=${ref%%[[:space:]]*}
+  [[ $commit =~ ^[a-f0-9]{40}$ && $ref == "$commit"$'\t'"refs/heads/$2" ]] || stop "Invalid Radicle revision." 20
+  echo "$commit"
+}
+
+fetch_commit() {
+  if ! git -C "$src" cat-file -e "$2^{commit}" 2>/dev/null; then
+    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
+      "$1" "$2" || stop "Could not read the signed source from Radicle." 20
+  fi
 }
 
 fetch_source() {
   progress verify "${release:0:12}"
-  if ! git -C "$src" cat-file -e "$release^{commit}" 2>/dev/null; then
-    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
-      "rad://$rid" "$release" || stop "Could not read the signed source from Radicle." 20
+  fetch_commit "$remote" "$release"
+  local head previous other
+  head=$(git -C "$src" rev-parse --verify -q HEAD) || return 0
+  previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch") || previous=
+  if [[ -n $previous ]]; then
+    git -C "$src" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
   fi
-  if git -C "$src" rev-parse --verify -q HEAD >/dev/null; then
-    git -C "$src" merge-base --is-ancestor HEAD "$release" || stop "The release would roll back or replace your source history." 30
+  if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
+    return
   fi
+  if [[ $branch == unstable ]]; then
+    if ! other=$(git -C "$src" rev-parse --verify -q refs/pengvin/main); then
+      other=$(revision "rad://$rid" main)
+      fetch_commit "rad://$rid" "$other"
+      git -C "$src" merge-base --is-ancestor "$head" "$other" || stop "Your checkout has changes outside the stable history." 30
+      other=$head
+    fi
+  else
+    other=$(git -C "$src" rev-parse --verify -q refs/pengvin/unstable) || other=
+  fi
+  [[ $head == "$other" ]] || stop "The release would replace your source history." 30
+  git -C "$src" merge-base "$head" "$release" >/dev/null || stop "The channels have no shared history." 30
+}
+
+save_revision() {
+  git -C "$src" update-ref "refs/pengvin/$branch" "$release" || stop "Cannot save the $branch revision." 30
 }
 
 build_release() {
@@ -110,6 +153,7 @@ build_release() {
   changes=$(git -C "$src" status --porcelain --untracked-files=normal) || stop "Cannot inspect $src" 30
   [[ -z $changes ]] || stop "Save your changes in $src before updating." 30
   git -C "$src" checkout -q --no-overwrite-ignore --detach "$release" || stop "Cannot check out the signed source." 30
+  save_revision
   progress build
   step "Building PengVIn"
   (cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
@@ -130,7 +174,15 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src pengvin=$data/current/pengvin mode=${1:-install} report=${2:-} tool release
+  local src=$data/src pengvin=$data/current/pengvin mode=${1:-install} report= tool release
+  local branch=main remote=rad://$rid option
+  for option in "${@:2}"; do
+    case $option in
+      --unstable) branch=unstable; remote=rad://$rid/$delegate ;;
+      --progress) report=--progress ;;
+      *) stop "Unknown update option: $option" ;;
+    esac
+  done
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
   for tool in git timeout flock; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
@@ -148,7 +200,12 @@ main() {
   fi
   [[ -d $src/.git ]] || stop "Not a Git checkout: $src" 30
   fetch_source
-  if ! installed; then
+  if [[ $branch == unstable ]] && ! git -C "$src" show-ref --verify --quiet refs/pengvin/main; then
+    git -C "$src" update-ref refs/pengvin/main HEAD || stop "Cannot save the stable revision." 30
+  fi
+  if installed; then
+    save_revision
+  else
     build_release
     progress confirm
     installed || stop "The installed version does not match the signed release." 40

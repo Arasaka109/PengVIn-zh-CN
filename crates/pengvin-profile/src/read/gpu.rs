@@ -295,6 +295,8 @@ fn counted_line(row: &Row, frames: u64, by_stage: bool, count_frames: &impl Fn(u
 
 pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     let card = recording.card();
+    let queries = recording.query_stamps();
+    let source = if queries { "timestamp queries" } else { "driver stamps" };
     if !card.calibrated && card.stamped_lists > 0 {
         return Err("the card's clock was never read beside ours, so its stamps have no time".to_owned());
     }
@@ -302,8 +304,10 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
         return Err("the card counts waves by stage in deep frames only: add --deep".to_owned());
     }
     if card.stamped_lists == 0 {
-        let why = if card.lists.is_empty() {
-            "no command buffer was stamped: the run's driver has no vkCmdBeginStampsPENGVIN, or the probes were off"
+        let why = if queries {
+            "no timestamps returned for single-use lists; reusable lists were not measured"
+        } else if card.lists.is_empty() {
+            "no GPU samples: check profiling, calibrated clocks and driver timestamp support"
         } else {
             "command buffers were recorded but no stamp came back from the card"
         };
@@ -459,7 +463,7 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     }
     if ask.deep && per_frame.is_empty() {
         return Err(if recording.deep_frames().is_empty() {
-            "no deep frame was recorded: --set profiling.deep_every=N, profiling.deep_slow_ms=MS, or F12 while recording".to_owned()
+            recording.no_deep_frame()
         } else {
             "the deep frames have no stamped commands here".to_owned()
         });
@@ -545,13 +549,21 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
             "ledger": ledger_json,
             "unstamped_commands": unstamped,
             "lists_never_run": card.unrun,
+            "timing_source": source,
+            "single_use_only": queries,
+            "reusable_recordings_skipped": card.reusable,
+            "query_lists_pending_at_deadline": card.pending_queries,
+            "query_lists_unreadable_at_retirement": card.failed_queries,
         });
         return Ok(format!("{value}\n"));
     }
     let mut out = String::new();
     let queue_text: Vec<String> = queue_line.iter().map(|(queue, took)| format!("{queue} {}", ms(took / frames))).collect();
     let deep_note = if ask.deep { ", deep: each command alone on the card" } else { "" };
-    let _ = writeln!(out, "card {} ms a frame over {frames} frames{deep_note} · {}", ms(total / frames), queue_text.join(" · "));
+    let _ = writeln!(out, "card {} ms a frame over {frames} frames{deep_note} · {source} · {}", ms(total / frames), queue_text.join(" · "));
+    if queries {
+        let _ = writeln!(out, "Single-use lists only. Skipped {} reusable recordings. Times include work between measured commands.", card.reusable);
+    }
     let _ = writeln!(out, "{:>9} {:>7} {:>10} {:>16}  {}", "ms/frame", "share", "cmds/frame", "worst frame", ask.by.name());
     for (label, row) in sorted.iter().take(ask.limit) {
         let worst = if row.worst.1 > 0 { format!("{} ({})", row.worst.0, ms(row.worst.1)) } else { String::new() };
@@ -594,7 +606,10 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
         let _ = writeln!(out, "{} deep frames left out, their commands ran one at a time: --deep reads them alone", left_out.len());
     }
     if unstamped > 0 || card.unrun > 0 {
-        let _ = writeln!(out, "not stamped: {unstamped} commands past the room for stamps · {} lists closed and never run", card.unrun);
+        let _ = writeln!(out, "not stamped: {unstamped} commands, {} lists closed and never run", card.unrun);
+    }
+    if card.pending_queries > 0 || card.failed_queries > 0 {
+        let _ = writeln!(out, "timestamp lists: {} pending at deadline, {} unreadable at retirement", card.pending_queries, card.failed_queries);
     }
     let _ = writeln!(out, "fields for --where: {FIELDS}");
     Ok(out)
@@ -738,4 +753,166 @@ fn ledger(card: &Card, from: u64, to: u64, stamped: &[Vec<(u64, u64)>; 4]) -> Ve
     }
     out.sort_by_key(|ledger| std::cmp::Reverse(ledger.ran));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{Rows, Writer};
+    use crate::schema;
+    use pengvin_probe::facts::{Clock, Command as FactCmd, Commands, Counter, List, QueryStamps, Queue, QueueKind, Recorded, Stamps, Submit, pack};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_recording(query_stamps: bool, repeat_submit_on_second_queue: bool) -> (TempFile, Recording) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pengvin-profile-card-test-{}-{id}.pvprof", std::process::id()));
+        let guard = TempFile(path.clone());
+        let mut writer = Writer::create(&path).expect("create recording");
+
+        let mut summary = Rows::new(&schema::SUMMARY);
+        summary.row(&[], &["started", "0"]);
+        summary.row(&[], &["ended", "100000000"]);
+        writer.rows(&summary, 0, 0, 100_000_000).unwrap();
+
+        let mut sites = Rows::new(&schema::SITES);
+        sites.row(&[0, 0, 0], &["card: lists closed and never run", ""]);
+        sites.row(&[1, 0, 0], &["card: reusable recordings without timestamp queries", ""]);
+        sites.row(&[2, 0, 0], &["card: timestamp lists still pending at deadline", ""]);
+        sites.row(&[3, 0, 0], &["card: timestamp lists unreadable at retirement", ""]);
+        writer.rows(&sites, 0, 0, 0).unwrap();
+
+        let mut counters = Rows::new(schema::fact_table(Counter::CODE).unwrap());
+        if query_stamps {
+            counters.row(&[1000, 1, 1, 12], &[]);
+            counters.row(&[1000, 1, 2, 3], &[]);
+            counters.row(&[1000, 1, 3, 2], &[]);
+            writer.rows(&counters, 1, 1000, 1000).unwrap();
+        }
+
+        let mut clock = Rows::new(schema::fact_table(Clock::CODE).unwrap());
+        // period_fs = 1_000_000 (1 ns/tick), ticks = 1000 at t = 1000 ns
+        clock.row(&[1000, 1, 1000, 1000, 1_000_000], &[]);
+        writer.rows(&clock, 1, 1000, 1000).unwrap();
+
+        let mut queues = Rows::new(schema::fact_table(Queue::CODE).unwrap());
+        queues.row(&[1000, 1, 1, QueueKind::Graphics as u64, 0, 0], &[]);
+        queues.row(&[1000, 1, 2, QueueKind::Compute as u64, 1, 0], &[]);
+        writer.rows(&queues, 1, 1000, 1000).unwrap();
+
+        let mut lists = Rows::new(schema::fact_table(List::CODE).unwrap());
+        lists.row(&[1000, 1, 42, 10, 0x100, 0], &[]);
+        writer.rows(&lists, 1, 1000, 1000).unwrap();
+
+        if repeat_submit_on_second_queue {
+            let mut late = Rows::new(schema::fact_table(Submit::CODE).unwrap());
+            late.push(0, 3000);
+            late.push(1, 2);
+            late.push(2, 101);
+            late.push(3, 2); // queue 2
+            late.push(4, 11); // frame 11
+            late.list(5, &[42]);
+            late.count += 1;
+            writer.rows(&late, 2, 3000, 3000).unwrap();
+        }
+        let mut submits = Rows::new(schema::fact_table(Submit::CODE).unwrap());
+        submits.push(0, 2000);
+        submits.push(1, 1);
+        submits.push(2, 100);
+        submits.push(3, 1); // queue 1
+        submits.push(4, 10); // frame 10
+        submits.list(5, &[42]);
+        submits.count += 1;
+        writer.rows(&submits, 1, 2000, 2000).unwrap();
+
+        let mut recorded = Rows::new(schema::fact_table(Recorded::CODE).unwrap());
+        recorded.row(&[1500, 1, 42, 1, 1, 0], &[]);
+        writer.rows(&recorded, 1, 1500, 1500).unwrap();
+
+        let mut commands = Rows::new(schema::fact_table(Commands::CODE).unwrap());
+        commands.push(0, 1500);
+        commands.push(1, 1);
+        commands.push(2, 42);
+        commands.push(3, 0);
+        commands.list(4, &[pack(FactCmd::Draw, 0, 0)]);
+        commands.count += 1;
+        writer.rows(&commands, 1, 1500, 1500).unwrap();
+
+        let mut stamps = Rows::new(schema::fact_table(Stamps::CODE).unwrap());
+        stamps.push(0, 5000);
+        stamps.push(1, 1);
+        stamps.push(2, 42);
+        stamps.push(3, 0);
+        stamps.list(4, &[10_000, 2_010_000]); // 2.0 ms
+        stamps.count += 1;
+        writer.rows(&stamps, 1, 5000, 5000).unwrap();
+
+        if query_stamps {
+            let mut qs = Rows::new(schema::fact_table(QueryStamps::CODE).unwrap());
+            qs.row(&[1000, 1, 0, 64], &[]);
+            writer.rows(&qs, 1, 1000, 1000).unwrap();
+        }
+
+        writer.finish().expect("finish recording");
+        let recording = Recording::open(&path).expect("open recording");
+        (guard, recording)
+    }
+
+    #[test]
+    fn first_submit_keeps_its_queue_and_frame_across_later_submits() {
+        let (_guard, recording) = write_recording(false, true);
+        let card = recording.card();
+        let list = card.lists.get(&42).expect("list 42");
+        assert_eq!(list.queue, 1, "later submit must not overwrite first execution's queue");
+        assert_eq!(list.submitted, Some((10, 2000)), "later submit must not overwrite first execution's frame/time");
+    }
+
+    #[test]
+    fn gpu_report_json_deep_and_perfetto_distinguish_query_stamps_from_driver_stamps() {
+        let (_q_guard, query_rec) = write_recording(true, false);
+        let (_d_guard, driver_rec) = write_recording(false, false);
+
+        let ask_text = Gpu { frames: None, deep: false, by: By::Kind, filters: &[], limit: 10, json: false };
+        let q_text = gpu(&query_rec, &ask_text).expect("query text report");
+        let d_text = gpu(&driver_rec, &ask_text).expect("driver text report");
+        assert!(q_text.contains("timestamp queries"), "query header should name source: {q_text}");
+        assert!(q_text.contains("Skipped 12 reusable recordings"), "query report should state skipped reusable count: {q_text}");
+        assert!(q_text.contains("3 pending at deadline, 2 unreadable at retirement"), "query report should state pending/failed counts: {q_text}");
+        assert!(d_text.contains("driver stamps"), "driver header should name source: {d_text}");
+        assert!(!d_text.contains("Single-use lists only"), "driver report must not show single-use query warning");
+
+        let ask_json = Gpu { json: true, ..ask_text };
+        let q_json: Value = serde_json::from_str(&gpu(&query_rec, &ask_json).unwrap()).unwrap();
+        let d_json: Value = serde_json::from_str(&gpu(&driver_rec, &ask_json).unwrap()).unwrap();
+        assert_eq!(q_json["timing_source"], "timestamp queries");
+        assert_eq!(q_json["single_use_only"], true);
+        assert_eq!(q_json["reusable_recordings_skipped"], 12);
+        assert_eq!(q_json["query_lists_pending_at_deadline"], 3);
+        assert_eq!(q_json["query_lists_unreadable_at_retirement"], 2);
+        assert_eq!(d_json["timing_source"], "driver stamps");
+        assert_eq!(d_json["single_use_only"], false);
+
+        let ask_deep = Gpu { deep: true, ..ask_text };
+        let q_deep_err = gpu(&query_rec, &ask_deep).unwrap_err();
+        let d_deep_err = gpu(&driver_rec, &ask_deep).unwrap_err();
+        assert!(q_deep_err.contains("timestamp queries"), "query deep error should explain query limitation: {q_deep_err}");
+        assert_ne!(q_deep_err, d_deep_err);
+
+        let mut q_trace = Vec::new();
+        super::super::perfetto(&query_rec, None, &mut q_trace).expect("query perfetto export");
+        let mut d_trace = Vec::new();
+        super::super::perfetto(&driver_rec, None, &mut d_trace).expect("driver perfetto export");
+        let has_bytes = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        assert!(has_bytes(&q_trace, b"card (queries), graphics 0"), "query perfetto track should name query source");
+        assert!(has_bytes(&d_trace, b"card, graphics 0"), "driver perfetto track should keep native track name");
+        assert!(!has_bytes(&d_trace, b"card (queries)"), "driver perfetto track must not be labeled as queries");
+    }
 }

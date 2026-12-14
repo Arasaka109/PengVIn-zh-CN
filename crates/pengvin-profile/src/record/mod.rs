@@ -367,7 +367,7 @@ impl Recorder {
         shared.write(&totals, 0, 0, ended);
         shared.flush_streams(ended);
         drop(shared);
-        drop(Arc::try_unwrap(self.shared).map_err(|_| "the recorder's threads did not end".to_owned())?);
+        drop(Arc::try_unwrap(self.shared).map_err(|_still_shared| "the recorder's threads did not end".to_owned())?);
         let writer = self.writing.take().and_then(|thread| thread.join().ok()).ok_or("the recorder's writer did not end")?;
         let failed = |error: std::io::Error| format!("{}: {error}", self.path.display());
         let writer = writer.map_err(failed)?;

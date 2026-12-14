@@ -294,7 +294,8 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
-    pcm: VecDeque<i16>,
+    pcm: Vec<i16>,
+    consumed: usize,
     skip: usize,
     ended: bool,
     #[cfg(test)]
@@ -369,7 +370,8 @@ impl Xma {
         );
         *slot = Some(Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: Vec::new(),
+            consumed: 0,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             #[cfg(test)]
@@ -430,8 +432,12 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
-            return;
+        if voice.pcm.len() - voice.consumed < SAMPLES_PER_BLOCK {
+            voice.pcm.drain(..voice.consumed);
+            voice.consumed = 0;
+            if !decode(context, voice) {
+                return;
+            }
         }
         // The write block is the title's: taken modulo the ring before the first write.
         let write = context.field(0, 27, 5) % size;
@@ -439,10 +445,14 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            pair.copy_from_slice(&sample.to_le_bytes());
+        let pending = &voice.pcm[voice.consumed..];
+        let count = pending.len().min(SAMPLES_PER_BLOCK);
+        let (samples, padding) = out.split_at_mut(count * 2);
+        for (pair, &sample) in samples.as_chunks_mut::<2>().0.iter_mut().zip(pending) {
+            *pair = sample.to_le_bytes();
         }
+        padding.fill(0);
+        voice.consumed += count;
         #[cfg(test)]
         {
             voice.produced += SAMPLES_PER_BLOCK / context.channels();
@@ -467,9 +477,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                decoder.flush(&mut voice.pcm);
             }
             voice.ended = true;
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -500,8 +508,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    let pcm = &mut voice.pcm;
+    let start = pcm.len();
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         tracing::debug!(
             at,
             bits = frame.bits,
@@ -519,7 +528,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        pcm.truncate(start + keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -527,9 +536,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(pcm.len() - start);
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    pcm.drain(start..start + skip);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1015,7 +1024,8 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
-            pcm: VecDeque::new(),
+            pcm: Vec::new(),
+            consumed: 0,
             skip: 0,
             ended: false,
             produced: 0,

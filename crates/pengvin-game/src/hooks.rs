@@ -50,7 +50,12 @@ pub struct Hooks {
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
     pub heat_haze: Option<Function>,
+    pub index_lookup: Option<Function>,
+    pub sphere_select: Option<Function>,
+    pub recycle_buckets: Option<Function>,
+    pub release_dependencies: Option<Function>,
     pub depth_of_field: Option<DepthOfField>,
+    pub glass_scene: Option<GlassScene>,
     pub slot2: Option<Slot2>,
     pub place_count: Option<PlaceCount>,
     pub title_writes: Option<TitleWrites>,
@@ -207,11 +212,26 @@ impl Hooks {
         if let Some(g) = &self.vignette {
             g.checks("vignette", &mut out);
         }
+        if let Some(g) = &self.index_lookup {
+            g.push("index_lookup", "find", &mut out);
+        }
+        if let Some(g) = &self.sphere_select {
+            g.push("sphere_select", "select", &mut out);
+        }
+        if let Some(g) = &self.recycle_buckets {
+            g.push("recycle_buckets", "clear", &mut out);
+        }
+        if let Some(g) = &self.release_dependencies {
+            g.push("release_dependencies", "release", &mut out);
+        }
         if let Some(g) = &self.heat_haze {
             g.push("heat_haze", "active", &mut out);
         }
         if let Some(g) = &self.depth_of_field {
             g.checks("depth_of_field", &mut out);
+        }
+        if let Some(g) = &self.glass_scene {
+            g.checks("glass_scene", &mut out);
         }
         if let Some(g) = &self.slot2 {
             g.checks("slot2", &mut out);

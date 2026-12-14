@@ -67,6 +67,10 @@ extern "win64" fn scanner_positional_voice(
     make_voice(engine, sound, handle, settings)
 }
 
+pub(crate) fn output_active() -> bool {
+    OUTPUT_ACTIVE.load(Ordering::Acquire)
+}
+
 pub(crate) fn set_output_active(active: bool) {
     OUTPUT_ACTIVE.store(active, Ordering::Release);
 }

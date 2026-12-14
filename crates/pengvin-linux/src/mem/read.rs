@@ -17,6 +17,11 @@ impl fmt::Display for Unmapped {
 impl std::error::Error for Unmapped {}
 
 pub fn read(at: usize, out: &mut [u8]) -> Result<(), Unmapped> {
+    read_slots32(at, &[], out)
+}
+
+#[inline]
+pub fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> Result<(), Unmapped> {
     if out.is_empty() {
         return Ok(());
     }
@@ -24,7 +29,7 @@ pub fn read(at: usize, out: &mut [u8]) -> Result<(), Unmapped> {
     if let Some(first) = bits::first_unreadable(at..end) {
         return Err(Unmapped { at: first });
     }
-    if fault::read(at, out) {
+    if fault::read_slots32(at, offsets, out) {
         Ok(())
     } else {
         Err(Unmapped { at })

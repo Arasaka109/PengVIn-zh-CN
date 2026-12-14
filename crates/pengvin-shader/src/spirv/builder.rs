@@ -613,13 +613,19 @@ impl SpirvBuilder {
         if let Some(id) = self.push_constants_var {
             return id;
         }
+        let var_id = self.push_constants_var_len(64);
+        self.push_constants_var = Some(var_id);
+        var_id
+    }
+
+    pub fn push_constants_var_len(&mut self, words: u32) -> u32 {
         let u32_ty = self.ty_u32();
-        let len_64 = self.const_u32(64);
+        let len = self.const_u32(words);
         let arr_ty = self.alloc_id();
         emit_to(
             &mut self.types_consts_globals,
             OP_TYPE_ARRAY,
-            &[arr_ty, u32_ty, len_64],
+            &[arr_ty, u32_ty, len],
         );
         self.decorate(arr_ty, DEC_ARRAY_STRIDE, &[4]);
 
@@ -630,7 +636,6 @@ impl SpirvBuilder {
         let ptr_ty = self.ty_ptr(SC_PUSH_CONSTANT, struct_ty);
         let var_id = self.global_var(ptr_ty, SC_PUSH_CONSTANT);
         self.name(var_id, "pc");
-        self.push_constants_var = Some(var_id);
         var_id
     }
 
@@ -1710,6 +1715,7 @@ impl SpirvBuilder {
         #[cfg(not(feature = "op-tally"))]
         let mut owners: Option<&mut Vec<super::op_tally::Key>> = None;
         super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
+        super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
         super::dead_code::drop_dead_code(&mut out.words, owners);
         #[cfg(feature = "op-tally")]
         if !out.owners.is_empty() {

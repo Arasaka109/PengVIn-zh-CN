@@ -1194,7 +1194,7 @@ pub(crate) fn checked_interpolation(
 ) -> Result<PixelInputs, ShaderError> {
     use crate::gfx10::{Fields, Operand};
     let insts = crate::gfx10::decode(code)
-        .map_err(|_| Malformed("0x1c8 pixel shader code that does not decode"))?;
+        .map_err(|_undecodable| Malformed("0x1c8 pixel shader code that does not decode"))?;
     let mut first = 0u64;
     let mut moves = 0u64;
     let mut repeated = false;

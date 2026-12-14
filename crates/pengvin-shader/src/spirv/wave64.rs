@@ -6603,6 +6603,12 @@ pub(crate) struct Wave64Vars {
     deferred_rfl_stride: u32,
 }
 
+/// Whether a 64-lane wave of `stage` can be lowered as a pair of 32-lane waves. The code-address
+/// analysis reads a wave that cannot as a native one (task.rs), so the two must agree.
+pub(super) fn may_pair(stage: ShaderStage, has_harness: bool) -> bool {
+    has_harness || matches!(stage, ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification)
+}
+
 impl Wave64Plan {
     pub fn analyze(
         cfg: &Cfg,
@@ -6614,11 +6620,7 @@ impl Wave64Plan {
     ) -> Self {
         let total_threads = wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1));
         let num_warps = total_threads.div_ceil(32).clamp(1, 32);
-        let stage_ok = has_harness
-            || matches!(
-                opts.stage,
-                ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification
-            );
+        let stage_ok = may_pair(opts.stage, has_harness);
         let has_s_barrier = cfg
             .blocks
             .iter()

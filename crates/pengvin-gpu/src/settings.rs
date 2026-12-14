@@ -22,17 +22,35 @@ pub struct Settings {
     pub world_draws: Option<DrawRange>,
     pub card_detail: CardDetail,
     pub deep: Deep,
+    /// `display.ray_tracing` at launch: off, the host's TLAS holds no instances, so every ray misses (the menu switches it live).
+    pub ray_tracing: bool,
+    /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
+    pub ray_tracing_parts_off: u32,
+    /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
+    pub load_ray_tracing: bool,
     pub dlss: crate::external::dlss::Dlss,
+    pub apex_nr: Option<crate::vk::dlssg::Asked>,
     pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
     pub frame_start: FrameStart,
     /// `dev.targets_on_card`: render targets and depth in card-only memory (see [`TargetsOnCard`]).
     pub targets_on_card: TargetsOnCard,
+    pub shared_tables: bool,
+    pub linear_readback: bool,
     pub discard: Discard,
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
     /// `dev.mip_bias`: levels added to the LOD bias of every sampler the title makes in its heaps.
     pub mip_bias: MipBias,
+    /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
+    pub fg_capture: Option<FgCapture>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FgCapture {
+    pub path: Place,
+    pub frames: u32,
+    pub skip: u32,
 }
 
 /// `display.frame_start`: what holds the beginning of the title's frames, at its pace wait, so that a frame begins as
@@ -57,12 +75,14 @@ pub enum FrameStart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetsOnCard {
+    /// Choose from the card's local heap budget and whether card-only allocations enable GFX12 compression.
+    #[default]
+    Auto,
     /// All images in title memory.
     Off,
     /// Render targets and depth that would be bound at the title's address are held at addresses of ours
     /// instead, and every held image used as a render target or depth (not aliased) goes to card-only memory.
     /// Console-linear targets (the title's CPU reads them) stay bound; shared depth aliases are untouched.
-    #[default]
     All,
 }
 
@@ -181,6 +201,7 @@ pengvin_core::choices!(FrameStart {
 });
 
 pengvin_core::choices!(TargetsOnCard {
+    TargetsOnCard::Auto => "Automatic",
     TargetsOnCard::Off => "Off",
     TargetsOnCard::All => "All render targets",
 });
@@ -201,8 +222,9 @@ pengvin_core::choices!(open DiscardPoison {
 #[derive(Debug, Clone, Default)]
 pub struct Hdr {
     pub on: bool,
-    pub peak: PeakNits,
-    pub paper_white: WhiteNits,
+    /// Overrides the peak the display reports.
+    pub peak: Option<PeakNits>,
+    /// Overrides the compositor's reference white for PengVIn's own menus and HUD.
     pub ui_white: Option<WhiteNits>,
 }
 
@@ -235,14 +257,21 @@ impl Settings {
             world_draws: None,
             card_detail: CardDetail::default(),
             deep: Deep::default(),
+            ray_tracing: true,
+            ray_tracing_parts_off: 0,
+            load_ray_tracing: true,
             dlss: crate::external::dlss::Dlss::Off,
+            apex_nr: None,
             xefg: None,
             dlssg: None,
             frame_start: FrameStart::default(),
             targets_on_card: TargetsOnCard::default(),
+            shared_tables: false,
+            linear_readback: false,
             discard: Discard::default(),
             marks: false,
             mip_bias: MipBias::default(),
+            fg_capture: None,
         }
     }
 }

@@ -36,12 +36,19 @@ const BTN_TL2: u16 = 0x138;
 const BTN_TR2: u16 = 0x139;
 const BTN_SELECT: u16 = 0x13a;
 const BTN_START: u16 = 0x13b;
+const BTN_MODE: u16 = 0x13c;
 const BTN_THUMBL: u16 = 0x13d;
 const BTN_THUMBR: u16 = 0x13e;
 const BTN_DPAD_UP: u16 = 0x220;
 const BTN_DPAD_DOWN: u16 = 0x221;
 const BTN_DPAD_LEFT: u16 = 0x222;
 const BTN_DPAD_RIGHT: u16 = 0x223;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
+const KEY_NEXT: u16 = 0x197;
+const KEY_PREVIOUS: u16 = 0x19c;
 
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
@@ -53,6 +60,8 @@ const ABS_GAS: u16 = 0x09;
 const ABS_BRAKE: u16 = 0x0a;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
+const ABS_HAT1X: u16 = 0x12;
+const ABS_HAT1Y: u16 = 0x13;
 const ABS_HAT2X: u16 = 0x14;
 const ABS_HAT2Y: u16 = 0x15;
 
@@ -74,6 +83,12 @@ enum Layout {
     /// RB, Back, Start, L3, R3 from `BTN_SOUTH` on): Xbox-style Bluetooth pads on hid-generic whose report has no
     /// unused buttons. Their X comes as `BTN_C`, Y as `BTN_NORTH`, LB as `BTN_WEST` and Back as `BTN_TL`.
     Gapless,
+    /// hid-wiimote's Classic Controller, and the pads that plug into a Wii Remote as one (GameCube-style fight pads).
+    /// The driver names the face buttons by their letters, as a SNES pad has them: a (right) is `BTN_A` (`BTN_SOUTH`),
+    /// b (bottom) `BTN_B` (`BTN_EAST`), x (top) `BTN_X` (`BTN_NORTH`), y (left) `BTN_Y` (`BTN_WEST`); they are read
+    /// by place, as on [`Layout::Gamepad`]. The sticks are on Hat1 and Hat2 (-30..30, up positive), the D-pad is
+    /// `KEY_UP` .. `KEY_RIGHT`, + and − are `KEY_NEXT` and `KEY_PREVIOUS`. The pad has no stick clicks: Home is L3.
+    Classic,
     Joystick,
 }
 
@@ -108,7 +123,11 @@ fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) ->
         // An Xbox pad's report over Bluetooth leaves buttons 3 and 6 unused (BTN_C, BTN_Z) and puts L3 / R3 on its
         // 14th and 15th (BTN_THUMBL, BTN_THUMBR); a gapless one declares BTN_C and ends before BTN_THUMBL.
         let gapless = (bit(keys, BTN_C) && !bit(keys, BTN_THUMBL)) || GAPLESS_PADS.contains(&(vendor, product, version));
-        Some(if positional {
+        // The Wii Remote itself names + `KEY_NEXT` too, but has no axes and is never seated.
+        let classic = driver == "wiimote" && bit(keys, KEY_NEXT);
+        Some(if classic {
+            Layout::Classic
+        } else if positional {
             Layout::Gamepad
         } else if gapless {
             Layout::Gapless
@@ -193,10 +212,14 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         Layout::Xbox => (BTN_NORTH, BTN_WEST),
         _ => (BTN_WEST, BTN_NORTH),
     };
+    let (a_code, b_code) = match layout {
+        Layout::Classic => (BTN_EAST, BTN_SOUTH),
+        _ => (BTN_SOUTH, BTN_EAST),
+    };
     let (hx, hy) = s.hat();
     let named = [
-        (BTN_SOUTH, A),
-        (BTN_EAST, B),
+        (a_code, A),
+        (b_code, B),
         (x_code, X),
         (y_code, Y),
         (BTN_TL, LEFT_SHOULDER),
@@ -226,10 +249,22 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         (BTN_DPAD_LEFT, LEFT),
         (BTN_DPAD_RIGHT, RIGHT),
     ];
-    let buttons = if layout == Layout::Gapless { &gapless } else { &named }
-    .iter()
-    .filter(|(code, _)| s.held(*code))
-    .fold(0, |all, (_, b)| all | b)
+    let classic = [
+        (KEY_PREVIOUS, VIEW),
+        (KEY_NEXT, MENU),
+        (KEY_UP, UP),
+        (KEY_DOWN, DOWN),
+        (KEY_LEFT, LEFT),
+        (KEY_RIGHT, RIGHT),
+        (BTN_MODE, LEFT_STICK),
+    ];
+    let table: &[(u16, u32)] = if layout == Layout::Gapless { &gapless } else { &named };
+    let keys: &[(u16, u32)] = if layout == Layout::Classic { &classic } else { &[] };
+    let buttons = table
+        .iter()
+        .chain(keys)
+        .filter(|(code, _)| s.held(*code))
+        .fold(0, |all, (_, b)| all | b)
         | match hx {
             -1 => LEFT,
             1 => RIGHT,
@@ -241,6 +276,12 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
             _ => 0,
         };
     let (right, triggers) = gamepad_axes(s);
+    // evdev's Y axes are down positive; the Classic Controller's are up positive.
+    let ((left, right), up) = if layout == Layout::Classic {
+        (((ABS_HAT1X, ABS_HAT1Y), (ABS_HAT2X, ABS_HAT2Y)), 1.0)
+    } else {
+        (((ABS_X, ABS_Y), right), -1.0)
+    };
     // The analog trigger where there is one (hid-playstation also sets
     // BTN_TL2 / BTN_TR2 with it); the button only on pads without it.
     let trigger = |axis, button| {
@@ -251,18 +292,18 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         buttons,
         left_trigger: trigger(triggers.0, BTN_TL2),
         right_trigger: trigger(triggers.1, BTN_TR2),
-        left_x: s.axis(ABS_X).unwrap_or(0.0),
-        left_y: -s.axis(ABS_Y).unwrap_or(0.0),
+        left_x: s.axis(left.0).unwrap_or(0.0),
+        left_y: up * s.axis(left.1).unwrap_or(0.0),
         right_x: s.axis(right.0).unwrap_or(0.0),
-        right_y: -s.axis(right.1).unwrap_or(0.0),
+        right_y: up * s.axis(right.1).unwrap_or(0.0),
     }
 }
 
 /// Right-stick and trigger evdev axes for non-joystick layouts: Rx/Ry is the right stick
 /// (xpad, xone, hid-playstation, hid-steam); a HID pad without Rx has it on Z/Rz with
 /// Brake/Gas triggers (Xbox over Bluetooth); without Z, triggers are Hat2Y/Hat2X if they
-/// start at 0 (hid-steam), while a signed Hat2 (hid-wiimote Classic Controller) leaves
-/// triggers to BTN_TL2/BTN_TR2.
+/// start at 0 (hid-steam), while a signed Hat2 (the Classic Controller's right stick) leaves
+/// triggers to BTN_TL2/BTN_TR2 (its ZL and ZR).
 fn gamepad_axes(s: &Snapshot) -> ((u16, u16), (u16, u16)) {
     if s.axis(ABS_RX).is_none() && s.axis(ABS_RZ).is_some() {
         ((ABS_Z, ABS_RZ), (ABS_BRAKE, ABS_GAS))
@@ -441,6 +482,12 @@ impl Pad {
             rx_ry_triggers,
             "evdev pad connected"
         );
+        if let Some(node) = pad.found.touchpad.as_ref().filter(|_| !pad.has_touchpad()) {
+            tracing::warn!(
+                node = %node.display(),
+                "evdev: neither the pad's touchpad node nor its hidraw node can be read, so the touchpad press is not View and Create stays the map"
+            );
+        }
         Ok(Pad {
             id,
             pad,
@@ -490,8 +537,12 @@ impl Pad {
             }
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
-        if self.pad.touchpad_clicked() {
-            self.last.buttons |= VIEW;
+        if self.pad.has_touchpad() {
+            // As on a PS5: the touchpad press is the map (View), and Create is the system's share button.
+            self.last.buttons &= !VIEW;
+            if self.pad.touchpad_clicked() {
+                self.last.buttons |= VIEW;
+            }
         }
         Some(self.last)
     }
@@ -806,7 +857,7 @@ mod tests {
         // Each case: held buttons, axes, then the left and right triggers and
         // the right stick's x and y.
         type PadCase<'a> = (&'a str, &'a [u16], &'a [(u16, i32, i32, i32)], [f32; 4]);
-        let cases: [PadCase<'_>; 2] = [
+        let cases: [PadCase<'_>; 1] = [
             // hid-steam (a Steam Controller or the Steam Deck): no Z/Rz, the
             // left trigger on Hat2Y and the right on Hat2X (0..32767; 0..255 on
             // the first Steam Controller); BTN_TL2 / BTN_TR2 come only at a full
@@ -822,14 +873,6 @@ mod tests {
                 ],
                 [0.5, 0.25, 1.0, 0.0],
             ),
-            // hid-wiimote's Classic Controller: no Z, its right stick on Hat2X /
-            // Hat2Y (-30..30), ZL as BTN_TL2.
-            (
-                "Classic Controller, right stick at rest, ZL held",
-                &[BTN_TL2],
-                &[(ABS_HAT2X, 0, -30, 30), (ABS_HAT2Y, 0, -30, 30)],
-                [1.0, 0.0, 0.0, 0.0],
-            ),
         ];
         for (name, held, axes, want) in cases {
             let pad = snapshot_read(Layout::Xbox, held, axes);
@@ -844,6 +887,38 @@ mod tests {
                 "{name}: got {got:?}, want {want:?}"
             );
         }
+    }
+
+    const ABS_HAT3X: u16 = 0x16;
+    const ABS_HAT3Y: u16 = 0x17;
+
+    #[test]
+    fn the_classic_controller_reads_its_buttons_by_place_and_its_sticks() {
+        // hid-wiimote's Classic Controller: sticks on Hat1 / Hat2 (-30..30, up positive), the analog L / R on Hat3,
+        // ZL / ZR as BTN_TL2 / BTN_TR2, the D-pad and + / − as keyboard keys.
+        let pad = snapshot_read(
+            Layout::Classic,
+            &[KEY_NEXT, KEY_PREVIOUS, KEY_UP, KEY_LEFT, BTN_TL2, BTN_MODE],
+            &[
+                (ABS_HAT1X, 30, -30, 30),
+                (ABS_HAT1Y, 30, -30, 30),
+                (ABS_HAT2X, -30, -30, 30),
+                (ABS_HAT2Y, -30, -30, 30),
+                (ABS_HAT3X, 0, -30, 30),
+                (ABS_HAT3Y, 0, -30, 30),
+            ],
+        );
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0), "left stick right and up");
+        assert_eq!((pad.right_x, pad.right_y), (-1.0, -1.0), "right stick left and down");
+        assert_eq!(pad.buttons, MENU | VIEW | UP | LEFT | LEFT_STICK, "+, −, Up, Left and Home");
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0), "ZL held");
+        // Face buttons by place: b (bottom, BTN_EAST) is A, a (right, BTN_SOUTH) B, y (left) X, x (top) Y.
+        let face = |code| snapshot_read(Layout::Classic, &[code], &[]).buttons;
+        assert_eq!(
+            [BTN_EAST, BTN_SOUTH, BTN_WEST, BTN_NORTH].map(face),
+            [A, B, X, Y],
+            "b, a, y, x"
+        );
     }
 
     #[test]
@@ -868,6 +943,8 @@ mod tests {
             ("nintendo", 0, 0, &pad, Some(Layout::Gamepad)),
             // hid-wiimote: the Wii U Pro Controller's Y is BTN_WEST, X BTN_NORTH.
             ("wiimote", 0, 0, &pad, Some(Layout::Gamepad)),
+            // hid-wiimote's Classic Controller: + is KEY_NEXT.
+            ("wiimote", 0, 0, &keys(&[BTN_SOUTH, KEY_NEXT]), Some(Layout::Classic)),
             // joycond's combined Joy-Cons (057E:2008, uinput) relay hid-nintendo's codes.
             ("", 0x057E, 0, &pad, Some(Layout::Gamepad)),
             // A DualSense behind a uinput bridge and a DualShock 4 on hid-generic: Sony's, as their prompts are.

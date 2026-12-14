@@ -10,6 +10,7 @@ pub mod feed;
 pub mod ffi;
 pub(crate) mod frame_pacer;
 pub mod framegen;
+pub(crate) mod ftz_probe;
 pub mod harness;
 pub mod hdr_surface;
 pub mod hdr_settings;

@@ -17,7 +17,18 @@ pub(crate) const TRANSIENT: Site = Site {
 /// Pool 2's allocator hands out 32-bit offsets (0xffffffff for none): it takes less than 4 GiB.
 const POOL_2_LARGEST_MB: u64 = 4095;
 
-const ARRAY_PAGES: u64 = 16384;
+/// The title's transient page array (+0x75eaee0) holds 0x2c60 entries, with live globals right after it
+/// (+0x76011e0; Hufflez's Linux build, graphics.dlss-rt-pool-readers): any more pages need the moved array.
+const ARRAY_PAGES: u64 = 0x2c60;
+
+/// `graphics.preset = "ps5_pro"`: the PS5 Pro preset (Ultra BVH, RT sun and local shadows) needs pool 2 above the
+/// Series X 2,199 MiB (its allocator asserts at +0x2219650) and about 835 MiB of transient (RT pool) pages at
+/// 1440p, above Series X's 710; Hufflez's Linux build gives it 896 MiB of those (rt_pool_frames 0x3800). Its
+/// graphics.gpu_heap writes 2,816 MiB for pool 2 by default, but its demand_slot2 mode (on by default) reserves
+/// 3,840: with the Ultra overlay at a 2560x1440 render 2,816 was full 13 s into the boot (crash context "Game
+/// Physical: 2841000192/2952790016", the assert above on a 2.6 MiB request).
+const PS5_PRO_POOL_2_MB: u64 = 3840;
+const PS5_PRO_TRANSIENT_MB: u64 = 896;
 
 pub(crate) const ARRAY_USES: [Site; 4] = [
     Site { at: 0x2473fa1, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x38, 0x6f, 0x17, 0x05] },
@@ -101,14 +112,18 @@ unsafe fn write_all(base: usize, size: usize, name: &str, asked: &[(&Site, Vec<u
 
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>) {
-    let Some((w, h)) = render else {
-        return;
+pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>, ps5_pro: bool) {
+    let by_render = render.and_then(|(w, h)| sized(u64::from(w) * u64::from(h)).map(|s| (s, (w, h))));
+    let (pool_2_mb, transient_mb, why) = match (by_render, ps5_pro) {
+        (Some(((p, t), (w, h))), false) => (p, t, format!("for a {w}x{h} render")),
+        (Some(((p, t), (w, h))), true) => (
+            p.max(PS5_PRO_POOL_2_MB),
+            t.max(PS5_PRO_TRANSIENT_MB),
+            format!("for a {w}x{h} render and the PS5 Pro preset"),
+        ),
+        (None, true) => (PS5_PRO_POOL_2_MB, PS5_PRO_TRANSIENT_MB, "for the PS5 Pro preset".to_string()),
+        (None, false) => return,
     };
-    let Some((pool_2_mb, transient_mb)) = sized(u64::from(w) * u64::from(h)) else {
-        return;
-    };
-    let why = format!("for a {w}x{h} render");
     let code = pool_2_code(pool_2_mb);
     // SAFETY: the caller's promise.
     if unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code.clone()), (&POOL_2[1], code)]) } {
@@ -162,4 +177,13 @@ mod tests {
         assert_eq!(lea_code(&ARRAY_USES[0], IMAGE, IMAGE + 0x2473fa8 + (1 << 31)), None);
     }
 
+    #[test]
+    #[ignore = "title: needs PENGVIN_TITLE_EXE, the title's game_scarlett_master.exe"]
+    fn every_site_checks_out_on_the_title() {
+        let image = crate::graphics_settings::title_image().expect("PENGVIN_TITLE_EXE names the title's exe");
+        for site in POOL_2.iter().chain([&TRANSIENT]).chain(ARRAY_USES.iter()) {
+            // SAFETY: a buffer holding the image.
+            assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
+        }
+    }
 }

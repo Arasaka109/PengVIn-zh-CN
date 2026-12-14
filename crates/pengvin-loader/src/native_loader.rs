@@ -1,18 +1,18 @@
+use pengvin_probe::Mutex;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use pengvin_probe::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use object::read::pe::PeFile64;
-use object::{Object, ObjectSection, LittleEndian as LE};
-use pengvin_pe::{ImageInfo, ImportSymbol, PeError};
+use object::{LittleEndian as LE, Object, ObjectSection};
 use pengvin_linux::mem::{self, Access, Owner, Place};
 
-use crate::seh::fault::install_signal_handlers;
+use pengvin_pe::{ImageInfo, ImportSymbol, PeError};
 use crate::iat_resolver::{NativeBindReport, resolve_imports};
 use crate::resolve::{ImportResolver, Provenance, Resolution};
+use crate::seh::fault::install_signal_handlers;
 
 #[derive(Debug)]
 pub struct NativeLoadedImage {
@@ -86,7 +86,7 @@ pub fn module_at(address: usize) -> Option<(String, usize)> {
         .map(|m| (m.name.clone(), m.base))
 }
 
-pub(crate) fn image_range(address: usize) -> Option<std::ops::Range<usize>> {
+pub fn image_range(address: usize) -> Option<std::ops::Range<usize>> {
     MODULES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -177,18 +177,20 @@ pub(crate) fn place(address: usize) -> String {
 
 /// # Safety
 /// Nothing else is mapped where the image goes.
-unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<NativeLoadedImage> {
-    let data = std::fs::read(path)
-        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
-    if late.is_some_and(|resolver| !resolver.accepts_late_image(&data)) {
-        bail!("{}: unsupported library version", path.display());
+unsafe fn map_bytes(
+    name: String,
+    data: &[u8],
+    info: ImageInfo,
+    late: Option<&dyn ImportResolver>,
+) -> Result<NativeLoadedImage> {
+    if late.is_some_and(|resolver| !resolver.accepts_late_image(data)) {
+        bail!("{name}: unsupported library version");
     }
-    let pe = PeFile64::parse(&*data).map_err(PeError::from)?;
-    let info = pengvin_pe::ImageInfo::parse(&data)?;
+    let pe = PeFile64::parse(data).map_err(PeError::from)?;
 
     const MACHINE_AMD64: u16 = 0x8664;
     if info.machine != MACHINE_AMD64 {
-        bail!("{}: only AMD64 PE32+ images are supported", path.display());
+        bail!("{name}: only AMD64 PE32+ images are supported");
     }
     const IMAGE_FILE_DLL: u16 = 0x2000;
     let exe = info.characteristics & IMAGE_FILE_DLL == 0;
@@ -197,18 +199,14 @@ unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<Nati
             usize::try_from(info.stack_reserve).unwrap_or(usize::MAX),
         );
     }
-    let image_base = map_image_at_base(&data, &info, &pe)?;
+    let image_base = map_image_at_base(data, &info, &pe)?;
+    pengvin_win32::loader::set_modules(&Registry);
     if exe {
         MAIN.store(image_base as usize, Ordering::Release);
-        pengvin_win32::loader::set_modules(&Registry);
     }
     if image_base as u64 != info.image_base {
         apply_relocations(image_base, &info, &pe)?;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let base = image_base as usize;
     // SAFETY: mapped and relocated above; it stays mapped until dropped, which removes it.
     let functions = unsafe { crate::seh::table::add_image(base, info.size_of_image as usize, &name) };
@@ -228,12 +226,31 @@ unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<Nati
     })
 }
 
+/// # Safety
+/// Nothing else is mapped where the image goes.
+unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<NativeLoadedImage> {
+    let data = std::fs::read(path)
+        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+    if late.is_some_and(|resolver| !resolver.accepts_late_image(&data)) {
+        bail!("{}: unsupported library version", path.display());
+    }
+    let info = pengvin_pe::ImageInfo::parse(&data)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // SAFETY: the caller's contract.
+    unsafe { map_bytes(name, &data, info, None) }
+}
+
 fn find_in(dir: &Path, dll: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(dll)))
+        .find(|p| {
+            p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(dll))
+        })
 }
 
 /// # Safety
@@ -437,6 +454,121 @@ impl LoaderLock {
     }
 }
 
+struct PendingImage {
+    name: String,
+    path: PathBuf,
+    data: Vec<u8>,
+    info: ImageInfo,
+}
+
+fn collect_pending(
+    path: &Path,
+    dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    seen: &mut HashSet<String>,
+    pending: &mut Vec<PendingImage>,
+) -> Result<()> {
+    let data = std::fs::read(path)
+        .with_context(|| format!("failed to read PE file: {}", path.display()))?;
+    let info = pengvin_pe::ImageInfo::parse(&data)?;
+    const MACHINE_AMD64: u16 = 0x8664;
+    if info.machine != MACHINE_AMD64 {
+        bail!("{}: only AMD64 PE32+ images are supported", path.display());
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for module in info.imports.iter().chain(&info.delay_imports) {
+        let key = module.dll.to_ascii_lowercase();
+        if !seen.insert(key) || !wanted(&module.dll) {
+            continue;
+        }
+        let Some(dep_path) = find_in(dir, &module.dll) else {
+            continue;
+        };
+        collect_pending(&dep_path, dir, wanted, seen, pending)?;
+    }
+    pending.push(PendingImage {
+        name,
+        path: path.to_path_buf(),
+        data,
+        info,
+    });
+    Ok(())
+}
+
+/// Dry-run resolver over pending, not-yet-mapped local PE images so transitive
+/// census validation sees sibling exports (and their forwarders) before a
+/// single page is mapped.
+struct PendingExports<'a> {
+    inner: &'a dyn ImportResolver,
+    pending: &'a [PendingImage],
+}
+
+impl PendingExports<'_> {
+    fn resolve_depth(&self, dll: &str, symbol: &ImportSymbol, depth: u8) -> Resolution {
+        if depth >= 8 {
+            return Resolution::Missing;
+        }
+        let found = self.inner.resolve(dll, symbol);
+        if found != Resolution::Missing {
+            return found;
+        }
+        let Some(image) = self
+            .pending
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(dll))
+        else {
+            return Resolution::Missing;
+        };
+        let Some(export) = image.info.exports.iter().find(|e| match symbol {
+            ImportSymbol::Name { name, .. } => e.name.as_deref() == Some(name.as_str()),
+            ImportSymbol::Ordinal(o) => e.ordinal == *o,
+        }) else {
+            return Resolution::Missing;
+        };
+        match (&export.rva, &export.forward) {
+            (Some(_), _) => Resolution::Found {
+                address: 1,
+                provenance: Provenance::Title,
+            },
+            (None, Some(forward)) => {
+                let Some((target, name)) = forward.split_once('.') else {
+                    return Resolution::Missing;
+                };
+                let symbol = match name.strip_prefix('#').and_then(|o| o.parse().ok()) {
+                    Some(ordinal) => ImportSymbol::Ordinal(ordinal),
+                    None => ImportSymbol::Name {
+                        name: name.to_owned(),
+                        hint: 0,
+                    },
+                };
+                let target = format!("{target}.dll");
+                match self.resolve_depth(&target, &symbol, depth + 1) {
+                    Resolution::Missing => {
+                        crate::iat_resolver::slice_export(&target, &symbol.to_string()).map_or(
+                            Resolution::Missing,
+                            |address| Resolution::Found {
+                                address: address as usize,
+                                provenance: Provenance::Host,
+                            },
+                        )
+                    }
+                    found => found,
+                }
+            }
+            (None, None) => Resolution::Missing,
+        }
+    }
+}
+
+impl ImportResolver for PendingExports<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        self.resolve_depth(dll, symbol, 0)
+    }
+}
+
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
 const IMAGE_GRANULARITY: usize = 64 << 10;
 
@@ -448,6 +580,7 @@ pub unsafe fn load_late(
     dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
     first: &dyn ImportResolver,
+    strict: bool,
 ) -> Result<Option<(usize, Vec<LateDll>)>> {
     LOADER_LOCK.hold(|| {
         if let Some(base) = mapped_named(file) {
@@ -463,12 +596,61 @@ pub unsafe fn load_late(
             .map(|m| m.name.to_ascii_lowercase())
             .collect();
         seen.insert(file.to_ascii_lowercase());
-        // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
-        let image = unsafe { map_one(&path, Some(first))? };
         let mut new = Vec::new();
-        // SAFETY: as above.
-        unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new)? };
-        new.push(image);
+        if strict {
+            // Transitive, TOCTOU-free census gate before mapping: read every
+            // undiscovered local image in the dependency tree once into memory,
+            // verify all imports across the entire tree, and only then map from
+            // those exact bytes. A refused tree never maps a page or touches
+            // `MODULES` or `pengvin_win32::loader`.
+            let mut pending = Vec::new();
+            collect_pending(&path, dir, wanted, &mut seen, &mut pending)?;
+            if let Some(root) = pending.last()
+                && !first.accepts_late_image(&root.data)
+            {
+                bail!("{}: unsupported library version", root.path.display());
+            }
+            let mapped = MappedDlls { inner: first };
+            let census_resolver = PendingExports {
+                inner: &mapped,
+                pending: &pending,
+            };
+            let failures = crate::iat_resolver::missing_imports_batch(
+                &census_resolver,
+                pending.iter().map(|p| (p.name.as_str(), &p.info)),
+            );
+            if !failures.is_empty() {
+                let summary: Vec<String> = failures
+                    .into_iter()
+                    .map(|(module, missing)| {
+                        format!("{module}: missing imports ({})", missing.join(", "))
+                    })
+                    .collect();
+                bail!("{}; refusing to load", summary.join("; "));
+            }
+            let last_idx = pending.len().saturating_sub(1);
+            for (idx, item) in pending.into_iter().enumerate() {
+                let late = (idx == last_idx).then_some(first);
+                // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
+                match unsafe { map_bytes(item.name, &item.data, item.info, late) } {
+                    Ok(img) => new.push(img),
+                    Err(err) => {
+                        let bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
+                        MODULES
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|m| !bases.contains(&m.base));
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
+            let image = unsafe { map_one(&path, Some(first))? };
+            // SAFETY: as above.
+            unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new)? };
+            new.push(image);
+        }
         let resolver = MappedDlls { inner: first };
         let mut loaded = Vec::new();
         for dll in &new {
@@ -476,6 +658,12 @@ pub unsafe fn load_late(
             let bound = unsafe { resolve_imports(dll.image_base, &dll.info, &resolver, false)? };
             // SAFETY: bound and still writable; none of its code has run.
             unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
+            // Recorded before DllMain below: mods (ViceHook) read their own
+            // path in DllMain via GetModuleFileName and assume success.
+            pengvin_win32::loader::register_module_path(
+                dll.image_base as usize,
+                dir.join(&dll.name),
+            );
             // SAFETY: bound and still writable; none of its code has run.
             unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
             unsafe {
@@ -495,9 +683,14 @@ pub unsafe fn load_late(
                 let dll_main: extern "win64" fn(usize, u32, usize) -> i32 =
                     unsafe { std::mem::transmute(base + *entry_rva as usize) };
                 if dll_main(*base, crate::teb_peb::DLL_PROCESS_ATTACH, 0) == 0 {
+                    // Partial attach is intended: entries before `i` stay
+                    // mapped and attached (an ASI core whose plugin refused
+                    // remains usable by a later load), only the refused
+                    // image and its never-attached tail are rolled back.
                     let refused: Vec<usize> = entries[i..].iter().map(|e| e.1).collect();
                     for &base in &refused {
-                        crate::teb_peb::forget_image(base);
+                        forget_loaded(base);
+                        let _ = pengvin_linux::mem::release(base);
                     }
                     MODULES
                         .lock()
@@ -512,6 +705,18 @@ pub unsafe fn load_late(
         let base = loaded.last().map_or(0, |d| d.base);
         Ok(Some((base, loaded)))
     })
+}
+
+/// Forget a mapped image's loader registrations (PEB list and module table).
+/// The reservation itself is released separately (`mem::release`).
+pub(crate) fn forget_loaded(base: usize) {
+    crate::teb_peb::forget_image(base);
+    crate::seh::table::remove_base(base);
+    pengvin_win32::loader::forget_module_path(base);
+    MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|m| m.base != base);
 }
 
 fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Result<*mut u8> {
@@ -593,7 +798,9 @@ fn apply_section_protections(base: *mut u8, info: &ImageInfo, header_size: usize
         };
 
         let old = mem::protect(section_va, size, prot)
-            .map_err(|why| anyhow::anyhow!("mem::protect failed for section {}: {why}", section.name))?;
+            .map_err(|why| {
+            anyhow::anyhow!("mem::protect failed for section {}: {why}", section.name)
+        })?;
 
         if old == Access::None {
             bail!("section {} was not committed", section.name);
@@ -609,9 +816,7 @@ fn apply_relocations(base: *mut u8, info: &ImageInfo, pe: &PeFile64<'_>) -> Resu
         return Ok(());
     }
 
-    let reloc_dir = pe.data_directory(5).ok_or_else(|| {
-        anyhow::anyhow!("no base-relocation data directory")
-    })?;
+    let reloc_dir = pe.data_directory(5).ok_or_else(|| anyhow::anyhow!("no base-relocation data directory"))?;
 
     let reloc_rva = reloc_dir.virtual_address.get(LE) as usize;
     let reloc_size = reloc_dir.size.get(LE) as usize;
@@ -682,8 +887,8 @@ impl Drop for NativeLoadedImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::ManuallyDrop;
     use pengvin_pe::ExportInfo;
+    use std::mem::ManuallyDrop;
 
     struct Nothing;
 
@@ -802,7 +1007,11 @@ mod tests {
             proc_address(user32, "GetClientRect", &none),
             Some(pengvin_win32::window::GetClientRect as *const () as usize)
         );
-        for name in ["MessageBoxW", "GetActiveWindow", "GetWindowRect", "malloc", "CreateFileW"] {
+        assert_eq!(
+            proc_address(user32, "GetWindowRect", &none),
+            Some(pengvin_win32::window::GetWindowRect as *const () as usize)
+        );
+        for name in ["MessageBoxW", "GetActiveWindow", "malloc", "CreateFileW"] {
             assert_eq!(proc_address(user32, name, &none), None, "user32.dll!{name}");
         }
     }
@@ -822,5 +1031,210 @@ mod tests {
         assert_eq!(u64::from_le_bytes(image[3..11].try_into().unwrap()), 0x1_4010_1000);
         assert_eq!(u64::from_le_bytes(image[17..25].try_into().unwrap()), 0x1_4010_2000);
         assert!(image[..3].iter().chain(&image[11..17]).chain(&image[25..]).all(|&b| b == 0));
+    }
+
+    /// Build a minimal valid PE32+ DLL with a single `.rdata` section importing
+    /// `dll_name!sym_name`, suitable for exercising the strict census gate.
+    fn minimal_pe_with_import(dll_name: &str, sym_name: &str) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x1000];
+        // DOS header
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature + COFF header at 0x80
+        let coff = 0x84;
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes()); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+        // Optional Header PE32+ at 0x98
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[opt + 24..opt + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes()); // ImageBase
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[1] = Import Table at RVA 0x1000, size 40
+        let dd_import = opt + 112 + 8;
+        pe[dd_import..dd_import + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[dd_import + 4..dd_import + 8].copy_from_slice(&40u32.to_le_bytes());
+        // Section header `.rdata` at opt + 0xF0
+        let sec = opt + 0xF0;
+        pe[sec..sec + 6].copy_from_slice(b".rdata");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        pe[sec + 36..sec + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes()); // CNT_INITIALIZED_DATA | MEM_READ
+
+        // Section raw data starts at file offset 0x200 (RVA 0x1000):
+        // +0x00: Import Descriptor (20 bytes) + null descriptor (20 bytes)
+        // +0x30: ILT (2 * u64)
+        // +0x40: IAT (2 * u64)
+        // +0x50: DLL name (NUL-terminated)
+        // +0x80: Hint (u16) + Symbol name (NUL-terminated)
+        let raw = 0x200;
+        pe[raw..raw + 4].copy_from_slice(&0x1030u32.to_le_bytes()); // OriginalFirstThunk
+        pe[raw + 12..raw + 16].copy_from_slice(&0x1050u32.to_le_bytes()); // Name RVA
+        pe[raw + 16..raw + 20].copy_from_slice(&0x1040u32.to_le_bytes()); // FirstThunk
+        pe[raw + 0x30..raw + 0x38].copy_from_slice(&0x1080u64.to_le_bytes());
+        pe[raw + 0x40..raw + 0x48].copy_from_slice(&0x1080u64.to_le_bytes());
+        pe[raw + 0x50..raw + 0x50 + dll_name.len()].copy_from_slice(dll_name.as_bytes());
+        pe[raw + 0x82..raw + 0x82 + sym_name.len()].copy_from_slice(sym_name.as_bytes());
+        pe
+    }
+
+    /// Build a minimal valid PE32+ DLL with a single `.rdata` section importing
+    /// `import_dll!import_sym` and exporting `export_sym` (as `export_dll`).
+    fn minimal_pe_with_import_and_export(
+        import_dll: &str,
+        import_sym: &str,
+        export_dll: &str,
+        export_sym: &str,
+    ) -> Vec<u8> {
+        let mut pe = minimal_pe_with_import(import_dll, import_sym);
+        let opt = 0x84 + 20;
+        // DataDirectory[0] = Export Table at RVA 0x1100, size 0x80
+        let dd_export = opt + 112;
+        pe[dd_export..dd_export + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        pe[dd_export + 4..dd_export + 8].copy_from_slice(&0x80u32.to_le_bytes());
+
+        // Export directory at file offset 0x300 (RVA 0x1100):
+        // +0x0C: Name RVA (0x1140)
+        // +0x10: OrdinalBase (1)
+        // +0x14: NumberOfFunctions (1)
+        // +0x18: NumberOfNames (1)
+        // +0x1C: AddressOfFunctions RVA (0x1128)
+        // +0x20: AddressOfNames RVA (0x112C)
+        // +0x24: AddressOfNameOrdinals RVA (0x1130)
+        // +0x28: [u32] target RVA (0x1000, outside export dir so not a forwarder)
+        // +0x2C: [u32] name RVA (0x1160)
+        // +0x30: [u16] ordinal index (0)
+        // +0x40: export_dll (NUL-terminated)
+        // +0x60: export_sym (NUL-terminated)
+        let exp = 0x300;
+        pe[exp + 0x0C..exp + 0x10].copy_from_slice(&0x1140u32.to_le_bytes());
+        pe[exp + 0x10..exp + 0x14].copy_from_slice(&1u32.to_le_bytes());
+        pe[exp + 0x14..exp + 0x18].copy_from_slice(&1u32.to_le_bytes());
+        pe[exp + 0x18..exp + 0x1C].copy_from_slice(&1u32.to_le_bytes());
+        pe[exp + 0x1C..exp + 0x20].copy_from_slice(&0x1128u32.to_le_bytes());
+        pe[exp + 0x20..exp + 0x24].copy_from_slice(&0x112Cu32.to_le_bytes());
+        pe[exp + 0x24..exp + 0x28].copy_from_slice(&0x1130u32.to_le_bytes());
+        pe[exp + 0x28..exp + 0x2C].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[exp + 0x2C..exp + 0x30].copy_from_slice(&0x1160u32.to_le_bytes());
+        pe[exp + 0x30..exp + 0x32].copy_from_slice(&0u16.to_le_bytes());
+        pe[exp + 0x40..exp + 0x40 + export_dll.len()].copy_from_slice(export_dll.as_bytes());
+        pe[exp + 0x60..exp + 0x60 + export_sym.len()].copy_from_slice(export_sym.as_bytes());
+        pe
+    }
+
+    #[test]
+    fn strict_census_gate_refusal_leaves_modules_and_paths_untouched() {
+        struct EmptyResolver;
+        impl ImportResolver for EmptyResolver {
+            fn resolve(&self, _dll: &str, _symbol: &ImportSymbol) -> Resolution {
+                Resolution::Missing
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = "census_refused_test.asi";
+        let bytes = minimal_pe_with_import("no_such_dep_xyz.dll", "MissingImportFn");
+        std::fs::write(dir.path().join(file), &bytes).unwrap();
+
+        let err = unsafe { load_late(file, dir.path(), &|_| true, &EmptyResolver, true) }
+            .expect_err("strict census gate must refuse missing imports");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("no_such_dep_xyz.dll!MissingImportFn"),
+            "error must name missing import: {msg}"
+        );
+        assert_eq!(mapped_named(file), None);
+        assert_eq!(pengvin_win32::loader::module_named(file), None);
+    }
+
+    #[test]
+    fn strict_census_gate_refuses_transitive_local_dependency_before_mapping_anything() {
+        struct EmptyResolver;
+        impl ImportResolver for EmptyResolver {
+            fn resolve(&self, _dll: &str, _symbol: &ImportSymbol) -> Resolution {
+                Resolution::Missing
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "root.asi";
+        let helper_file = "helper_transitive.dll";
+
+        let root_bytes = minimal_pe_with_import(helper_file, "HelperFn");
+        let helper_bytes = minimal_pe_with_import_and_export(
+            "missing_leaf_xyz.dll",
+            "GhostFn",
+            helper_file,
+            "HelperFn",
+        );
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(helper_file), &helper_bytes).unwrap();
+
+        let err = unsafe { load_late(root_file, dir.path(), &|_| true, &EmptyResolver, true) }
+            .expect_err("strict census gate must refuse transitive missing leaf import");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("missing_leaf_xyz.dll!GhostFn"),
+            "error must name transitive missing import: {msg}"
+        );
+        assert!(
+            !msg.contains("helper_transitive.dll!HelperFn"),
+            "pending sibling export should satisfy root import: {msg}"
+        );
+        assert_eq!(mapped_named(root_file), None);
+        assert_eq!(mapped_named(helper_file), None);
+        assert_eq!(pengvin_win32::loader::module_named(root_file), None);
+        assert_eq!(pengvin_win32::loader::module_named(helper_file), None);
+    }
+
+    #[test]
+    fn forget_loaded_clears_modules_seh_and_module_path() {
+        let functions: &'static [crate::seh::RuntimeFunction] = Box::leak(Box::new([
+            crate::seh::RuntimeFunction {
+                begin: 0x100,
+                end: 0x200,
+                unwind: 0x1000,
+            },
+        ]));
+        let base = functions.as_ptr() as usize;
+        let size = 0x1000usize;
+        let name = "unload_cleanup_test.asi";
+        // SAFETY: leaked slice stays valid while registered; removed below by forget_loaded.
+        let _slot = unsafe {
+            crate::seh::table::add_functions(
+                functions.as_ptr(),
+                1,
+                base,
+                name,
+                crate::seh::table::Owner::Title,
+            )
+        }
+        .expect("SEH table registered");
+        MODULES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Mapped {
+                name: name.to_owned(),
+                base,
+                size,
+                exports: Vec::new(),
+            });
+        pengvin_win32::loader::register_module_path(base, PathBuf::from(format!("/mods/{name}")));
+
+        assert_eq!(mapped_named(name), Some(base));
+        assert!(crate::seh::table::find(base as u64 + 0x150).is_some());
+        assert!(pengvin_win32::loader::module_path(base).is_some());
+
+        forget_loaded(base);
+
+        assert_eq!(mapped_named(name), None);
+        assert!(crate::seh::table::find(base as u64 + 0x150).is_none());
+        assert!(pengvin_win32::loader::module_path(base).is_none());
     }
 }

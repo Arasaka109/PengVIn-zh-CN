@@ -8,11 +8,12 @@
 use pengvin_core::hud::{Corner, Level};
 use pengvin_loader::frame_rate::Interval;
 use pengvin_gpu::settings::FrameStart;
-use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler};
+use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 
 use super::gpu_caps::UpscalerBackend;
 
 pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
+pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
 pub const FULLSCREEN: &str = "display.fullscreen";
 pub const OUTPUT: &str = "display.output";
 pub const FRAME_INTERVAL: &str = "display.frame_interval";
@@ -21,10 +22,20 @@ pub const UPSCALER: &str = "display.upscaler";
 pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
 pub const FRAME_GENERATION: &str = "display.frame_generation";
 pub const DLSS: &str = "display.dlss";
+pub const APEX_NR: &str = "display.apex_nr";
 pub const XEFG: &str = "display.xefg";
+pub const DLSS_PRESET: &str = "display.dlss_preset";
+pub const RECONSTRUCTION: &str = "display.ray_reconstruction";
 pub const DLSS_GENERATION: &str = "display.dlss_frame_generation";
 pub const MULTIPLIER: &str = "display.dlss_frame_generation_frames";
 pub const HDR: &str = "display.hdr";
+pub const TEXTURE_DETAIL: &str = "display.texture_detail";
+pub const FSR4_MODEL: &str = "display.fsr4_model";
+pub const RAY_TRACING: &str = "display.ray_tracing";
+/// The Custom ray tracing parts, in `host_rt::parts::Part::ALL`'s order.
+pub const RAY_TRACED: [&str; 3] = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
+/// The Detail Distance, Grass Distance and Small Objects rows' keys.
+pub const GEOMETRY: [&str; 3] = ["display.detail_distance", "display.grass_distance", "display.small_objects"];
 pub const FRAME_START: &str = "display.frame_start";
 pub const VIGNETTE: &str = "display.vignette";
 pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
@@ -48,16 +59,29 @@ pub const KEYS: &[&str] = &[
     VSYNC,
     UPSCALER,
     UPSCALER_QUALITY,
+    FSR4_MODEL,
     FRAME_GENERATION,
     DLSS,
+    DLSS_PRESET,
+    RECONSTRUCTION,
     DLSS_GENERATION,
     XEFG,
+    APEX_NR,
     MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,
+    CONTROLLER_SPEAKER,
     FRAME_START,
     VIGNETTE,
     DEPTH_OF_FIELD,
+    TEXTURE_DETAIL,
+    RAY_TRACING,
+    RAY_TRACED[0],
+    RAY_TRACED[1],
+    RAY_TRACED[2],
+    GEOMETRY[0],
+    GEOMETRY[1],
+    GEOMETRY[2],
     HEAT_HAZE,
 ];
 
@@ -79,7 +103,6 @@ pub fn perf_hud_corner_of(index: i32) -> Corner {
     Corner::ALL[usize::try_from(index).unwrap_or(0).min(Corner::ALL.len() - 1)]
 }
 
-/// The menu's frame generation backends: 0 off, 1 AMD's, 2 ANR, 3 DLSS-G.
 const FG_OFF: i32 = 0;
 const FG_AMD: i32 = 1;
 
@@ -136,8 +159,13 @@ pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
     if anti_lag_offered { 2 } else { 1 }
 }
 
-/// The output sizes the menu offers, in its order: the monitor's, then fixed sizes.
-pub const OUTPUTS: [(Output, &str); 9] = [
+/// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
+pub fn nearest_size(height: u32, aspect: f32) -> Option<Output> {
+    common_sizes(aspect).iter().min_by_key(|&&(_, h)| h.abs_diff(height)).map(|&(w, h)| Output::Size(w, h))
+}
+
+/// The rows of pengvin-menu.ini's old `output_res_preset`, which the move to config.toml reads.
+const OLD_OUTPUTS: [(Output, &str); 9] = [
     (Output::Monitor, "Native"),
     (Output::Size(3840, 2160), "3840x2160"),
     (Output::Size(3840, 1600), "3840x1600"),
@@ -244,11 +272,14 @@ impl<T: Copy> Rows<T> {
     }
 }
 
-/// The output rows: the menu's sizes, then None (the config's default, the title's own choice of size), then each
-/// of `configs` (the run's value, and what a reset goes back to) as a row of its own when it is none of those.
-pub fn output_rows(configs: &[Option<Output>]) -> Rows<Option<Output>> {
-    let mut values: Vec<Option<Output>> = OUTPUTS.iter().map(|&(output, _)| Some(output)).collect();
-    let mut labels: Vec<String> = OUTPUTS.iter().map(|&(_, label)| label.to_owned()).collect();
+/// The output rows: the monitor's, the common sizes of `aspect`, then None (the config's default, the title's own choice
+/// of size), then each of `configs` (the run's value, and what a reset goes back to) as a row of its own when it is
+/// none of those.
+pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
+    let mut values: Vec<Option<Output>> = vec![Some(Output::Monitor)];
+    values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
+    let mut labels: Vec<String> = vec!["Native".to_owned()];
+    labels.extend(values[1..].iter().flatten().map(Output::to_string));
     values.push(None);
     labels.push("Default".to_owned());
     for &config in configs {
@@ -349,7 +380,7 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
                 }
             }
             "output_res_preset" => {
-                if let Some((output, _)) = number.and_then(|at| OUTPUTS.get(usize::try_from(at).ok()?)) {
+                if let Some((output, _)) = number.and_then(|at| OLD_OUTPUTS.get(usize::try_from(at).ok()?)) {
                     found.push((OUTPUT, toml::Value::String(output.to_string())));
                 }
             }
@@ -397,6 +428,93 @@ pub fn is_old_ini_line(line: &str) -> bool {
     super::config::entries(line).any(|(key, _)| OLD.contains(&key))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VsyncAdvice {
+    WaylandMailbox,
+    FixedRefresh(Option<u32>),
+    WaylandMailboxAndFixedRefresh(Option<u32>),
+}
+
+impl VsyncAdvice {
+    pub fn from_context(ctx: pengvin_gpu::vk::swapchain::VsyncAdviceContext) -> Option<Self> {
+        use pengvin_gpu::vk::swapchain::RefreshSupport;
+        match (ctx.wayland_mailbox, ctx.refresh) {
+            (true, RefreshSupport::Fixed(hz)) => Some(Self::WaylandMailboxAndFixedRefresh(hz)),
+            (true, RefreshSupport::Unknown | RefreshSupport::Variable) => Some(Self::WaylandMailbox),
+            (false, RefreshSupport::Fixed(hz)) => Some(Self::FixedRefresh(hz)),
+            (false, RefreshSupport::Unknown | RefreshSupport::Variable) => None,
+        }
+    }
+
+    pub fn description(self) -> String {
+        match self {
+            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => format!(
+                "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
+            ),
+            Self::WaylandMailboxAndFixedRefresh(None) => {
+                "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
+                    .to_owned()
+            }
+            Self::WaylandMailbox => {
+                "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
+                    .to_owned()
+            }
+            Self::FixedRefresh(Some(hz)) => format!(
+                "Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."
+            ),
+            Self::FixedRefresh(None) => {
+                "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// Resolves pre-launch VSync advice context for the launcher GUI from the Wayland mailbox probe,
+/// DRM connector capabilities, the configured `display.monitor` (if any), and the launcher's
+/// current monitor.
+pub fn launcher_vsync_context(
+    wayland_mailbox: bool,
+    selected_monitor: Option<&str>,
+    current_monitor: Option<&str>,
+    connectors: &[pengvin_linux::drm::ConnectorInfo],
+    monitor_refresh_hz: impl Fn(&str) -> Option<u32>,
+) -> pengvin_gpu::vk::swapchain::VsyncAdviceContext {
+    use pengvin_gpu::vk::swapchain::{RefreshSupport, VsyncAdviceContext};
+
+    let target = selected_monitor
+        .or(current_monitor)
+        .and_then(|name| connectors.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+        .or_else(|| (selected_monitor.is_none() && connectors.len() == 1).then(|| &connectors[0]));
+
+    let refresh = match target {
+        Some(conn) => match conn.vrr_capable {
+            Some(false) => RefreshSupport::Fixed(conn.refresh_hz.or_else(|| monitor_refresh_hz(&conn.name))),
+            Some(true) => RefreshSupport::Variable,
+            None => RefreshSupport::Unknown,
+        },
+        None if selected_monitor.is_none() && !connectors.is_empty() => {
+            let mut saw_fixed = false;
+            let mut saw_variable = false;
+            for conn in connectors {
+                match conn.vrr_capable {
+                    Some(false) => saw_fixed = true,
+                    Some(true) => saw_variable = true,
+                    None => {}
+                }
+            }
+            if saw_fixed && !saw_variable && connectors.iter().all(|c| c.vrr_capable == Some(false)) {
+                RefreshSupport::Fixed(None)
+            } else {
+                RefreshSupport::Unknown
+            }
+        }
+        None => RefreshSupport::Unknown,
+    };
+
+    VsyncAdviceContext { wayland_mailbox, refresh }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,17 +522,46 @@ mod tests {
     #[test]
     fn a_config_value_the_menu_has_no_row_for_gets_a_row_of_its_own() {
         let cases = [
-            ("a preset size", Some(Output::Size(2560, 1440)), 10, 4),
-            ("the monitor", Some(Output::Monitor), 10, 0),
-            ("a size the menu lacks", Some(Output::Size(5120, 1440)), 11, 10),
-            ("the title's modes, the default", None, 10, 9),
+            ("a listed size", Some(Output::Size(2560, 1440)), 11, 2),
+            ("the monitor", Some(Output::Monitor), 11, 0),
+            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 12, 11),
+            ("the title's modes, the default", None, 11, 10),
         ];
         for (name, config, rows, at) in cases {
-            let list = output_rows(&[config]);
+            let list = output_rows(16.0 / 9.0, &[config]);
             assert_eq!(list.values.len(), rows, "case {name}: rows");
             assert_eq!(output_index(&list, config), at, "case {name}: row");
             assert_eq!(list.value(at as i32), config, "case {name}: the row gives the config's value back");
             assert!(list.values.contains(&None), "case {name}: the default has a row, so a reset can show it");
+        }
+    }
+
+    #[test]
+    fn the_output_sizes_are_the_common_ones_of_the_nearest_aspect() {
+        let cases: [(&str, f32, &[&str]); 5] = [
+            ("16:9", 16.0 / 9.0, &["3840x2160", "2560x1440", "1920x1080", "1600x900", "1366x768", "1280x720", "960x540", "854x480", "640x360"]),
+            ("the 21:9 row", super::super::config::aspect_ratio_value(3).unwrap(), &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
+            ("Auto on a 2560x1080 monitor", 2560.0 / 1080.0, &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
+            ("16:10", 1.6, &["3840x2400", "3200x2000", "3072x1920", "2880x1800", "2560x1600", "2240x1400", "1920x1200", "1680x1050", "1440x900", "1280x800", "1024x640", "768x480"]),
+            ("Auto on a 5:4 monitor: 4:3's", 1.25, &["1600x1200", "1440x1080", "1280x960", "1024x768", "800x600", "640x480"]),
+        ];
+        for (name, aspect, sizes) in cases {
+            let list = output_rows(aspect, &[]);
+            assert_eq!(list.labels[0], "Native", "case {name}");
+            assert_eq!(list.labels[1..=sizes.len()], *sizes, "case {name}");
+            assert_eq!(list.values[sizes.len() + 1], None, "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_picked_size_keeps_its_height_across_an_aspect_change() {
+        let cases = [
+            ("1440 at 16:9 to 21:9", 1440, 43.0 / 18.0, Output::Size(3440, 1440)),
+            ("1080 at 21:9 to 16:9", 1080, 16.0 / 9.0, Output::Size(1920, 1080)),
+            ("900 to 21:9: the nearest, 1080", 900, 43.0 / 18.0, Output::Size(2560, 1080)),
+        ];
+        for (name, height, aspect, want) in cases {
+            assert_eq!(nearest_size(height, aspect), Some(want), "case {name}");
         }
     }
 
@@ -471,7 +618,7 @@ mod tests {
     #[test]
     fn what_a_reset_goes_back_to_has_a_row_even_when_the_run_does_not_use_it() {
         // A profile picks a preset; the file's top, which a reset goes back to, has a value the menu lacks.
-        let outputs = output_rows(&[Some(Output::Size(1920, 1080)), Some(Output::Size(5120, 1440))]);
+        let outputs = output_rows(16.0 / 9.0, &[Some(Output::Size(1920, 1080)), Some(Output::Size(5120, 1440))]);
         let at = output_index(&outputs, Some(Output::Size(5120, 1440)));
         assert_eq!(outputs.value(at as i32), Some(Output::Size(5120, 1440)), "the top's output has its row");
         assert_eq!(outputs.labels[at], "5120x1440");
@@ -519,9 +666,7 @@ mod tests {
             assert_eq!(backend_of(upscaler), backend, "{upscaler:?}");
             assert_eq!(upscaler_of(backend), Some(upscaler), "{backend:?}");
         }
-        for backend in [UpscalerBackend::Sgsr2] {
-            assert_eq!(upscaler_of(backend), None, "{backend:?} has no config value");
-        }
+        assert_eq!(upscaler_of(UpscalerBackend::Sgsr2), None, "Sgsr2 has no config value");
     }
 
     #[test]
@@ -611,6 +756,87 @@ mod tests {
         ];
         for (line, want) in cases {
             assert_eq!(is_old_ini_line(line), want, "case {line}");
+        }
+    }
+
+    #[test]
+    fn vsync_advice_triggers_for_wayland_mailbox_or_fixed_refresh_only() {
+        use pengvin_gpu::vk::swapchain::{RefreshSupport, VsyncAdviceContext};
+        let cases = [
+            (
+                "neither Wayland mailbox nor fixed refresh",
+                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Unknown },
+                None,
+            ),
+            (
+                "VRR display without Wayland mailbox",
+                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Variable },
+                None,
+            ),
+            (
+                "Wayland mailbox with VRR",
+                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Variable },
+                Some(VsyncAdvice::WaylandMailbox),
+            ),
+            (
+                "fixed 60 Hz without Wayland mailbox",
+                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Fixed(Some(60)) },
+                Some(VsyncAdvice::FixedRefresh(Some(60))),
+            ),
+            (
+                "fixed unknown Hz without Wayland mailbox",
+                VsyncAdviceContext { wayland_mailbox: false, refresh: RefreshSupport::Fixed(None) },
+                Some(VsyncAdvice::FixedRefresh(None)),
+            ),
+            (
+                "Wayland mailbox and fixed 60 Hz",
+                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Fixed(Some(60)) },
+                Some(VsyncAdvice::WaylandMailboxAndFixedRefresh(Some(60))),
+            ),
+            (
+                "Wayland mailbox and fixed unknown Hz",
+                VsyncAdviceContext { wayland_mailbox: true, refresh: RefreshSupport::Fixed(None) },
+                Some(VsyncAdvice::WaylandMailboxAndFixedRefresh(None)),
+            ),
+        ];
+        for (case, ctx, want) in cases {
+            let got = VsyncAdvice::from_context(ctx);
+            assert_eq!(got, want, "{case}");
+            if let Some(advice) = got {
+                let text = advice.description();
+                assert!(!text.is_empty(), "{case}");
+                if let RefreshSupport::Fixed(Some(hz)) = ctx.refresh {
+                    assert!(text.contains(&format!("{hz} Hz")), "{case}: expected {hz} Hz in {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_vsync_context_selects_the_configured_or_active_drm_connector() {
+        use pengvin_gpu::vk::swapchain::RefreshSupport;
+        use pengvin_linux::drm::ConnectorInfo;
+
+        let hdmi = ConnectorInfo { name: "HDMI-A-1".into(), vrr_capable: Some(false), refresh_hz: Some(60) };
+        let dp = ConnectorInfo { name: "DP-1".into(), vrr_capable: Some(true), refresh_hz: Some(144) };
+        let hdmi_no_hz = ConnectorInfo { name: "HDMI-A-2".into(), vrr_capable: Some(false), refresh_hz: None };
+
+        let cases = [
+            ("sole fixed connector with automatic monitor", true, None, None, &[hdmi.clone()][..], RefreshSupport::Fixed(Some(60))),
+            ("configured monitor picks fixed HDMI over VRR DP", false, Some("HDMI-A-1"), Some("DP-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Fixed(Some(60))),
+            ("configured monitor picks VRR DP over fixed HDMI", true, Some("DP-1"), Some("HDMI-A-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Variable),
+            ("automatic monitor uses current monitor when known", false, None, Some("DP-1"), &[dp.clone(), hdmi.clone()][..], RefreshSupport::Variable),
+            ("multi-monitor mixed VRR with no target stays unknown", false, None, None, &[dp.clone(), hdmi.clone()][..], RefreshSupport::Unknown),
+            ("multi-monitor all fixed with no target reports fixed", false, None, None, &[hdmi.clone(), hdmi_no_hz.clone()][..], RefreshSupport::Fixed(None)),
+            ("falls back to winit refresh rate when CRTC refresh missing", false, Some("HDMI-A-2"), None, &[hdmi_no_hz.clone()][..], RefreshSupport::Fixed(Some(75))),
+            ("no connectors (headless)", false, None, None, &[][..], RefreshSupport::Unknown),
+        ];
+        for (case, wl, selected, current, conns, want_refresh) in cases {
+            let got = launcher_vsync_context(wl, selected, current, conns, |name| {
+                (name == "HDMI-A-2").then_some(75)
+            });
+            assert_eq!(got.wayland_mailbox, wl, "{case}: wayland_mailbox");
+            assert_eq!(got.refresh, want_refresh, "{case}: refresh");
         }
     }
 }

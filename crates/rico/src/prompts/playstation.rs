@@ -49,6 +49,37 @@ fn rounded(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Option<Contour> {
     contour(&points)
 }
 
+/// The convex polygon `corners` (clockwise on screen) with each corner rounded to radius `r`, then grown by
+/// `grow` all round: the polygon shrunk by `r`, grown back by an arc of `r + grow` at each of its corners.
+fn rounded_polygon(corners: &[(f64, f64)], r: f64, grow: f64) -> Option<Contour> {
+    let n = corners.len();
+    let edges: Vec<((f64, f64), (f64, f64), (f64, f64))> = (0..n)
+        .map(|i| {
+            let ((x0, y0), (x1, y1)) = (corners[i], corners[(i + 1) % n]);
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let length = dx.hypot(dy);
+            let inward = (-dy / length, dx / length);
+            ((x0 + inward.0 * r, y0 + inward.1 * r), (dx, dy), inward)
+        })
+        .collect();
+    let mut points = Vec::new();
+    for i in 0..n {
+        let ((p, d, before), (q, e, after)) = (edges[(i + n - 1) % n], edges[i]);
+        let t = ((q.0 - p.0) * e.1 - (q.1 - p.1) * e.0) / (d.0 * e.1 - d.1 * e.0);
+        let (cx, cy) = (p.0 + d.0 * t, p.1 + d.1 * t);
+        let from = (-before.1).atan2(-before.0);
+        let mut to = (-after.1).atan2(-after.0);
+        while to < from {
+            to += std::f64::consts::TAU;
+        }
+        for step in 0..=8 {
+            let a = from + (to - from) * f64::from(step) / 8.0;
+            points.push(point(cx + (r + grow) * a.cos(), cy + (r + grow) * a.sin()));
+        }
+    }
+    contour(&points)
+}
+
 fn plus(half: f64, width: f64, degrees: f64) -> Option<Contour> {
     let (s, c) = degrees.to_radians().sin_cos();
     let w = width / 2.0;
@@ -141,26 +172,45 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
         37 => trigger("R2"),
         16 => stick("L3"),
         25 => stick("R3"),
-        39 => {
-            let mut lines = Vec::new();
-            for y in [470.0, 640.0, 810.0] {
-                lines.push(rounded(380.0, y - 38.0, 900.0, y + 38.0, 38.0)?);
+        // The PS5's Options glyph: the button standing up, a tilted capsule under a cap of three bars, each
+        // part white inside a black outline. Overlapping parts are layers of their own.
+        38 => {
+            let capsule = |r: f64| -> Option<Contour> {
+                let (s, c) = 15.0_f64.to_radians().sin_cos();
+                let (cx, cy, half) = (630.0, 850.0, 200.0);
+                let ends = [(std::f64::consts::PI, -half), (0.0, half)];
+                let points: Vec<Point> = ends
+                    .iter()
+                    .flat_map(|&(from, y)| {
+                        (0..=16).map(move |i| {
+                            let a = from + f64::from(i) * std::f64::consts::PI / 16.0;
+                            (r * a.cos(), y + r * a.sin())
+                        })
+                    })
+                    .map(|(x, y)| point(cx + x * c - y * s, cy + x * s + y * c))
+                    .collect();
+                contour(&points)
+            };
+            let mut bars = Vec::new();
+            for (top, bottom) in [(75.0, 165.0), (205.0, 295.0), (335.0, 420.0)] {
+                bars.push(rounded(480.0, top, 800.0, bottom, 10.0)?);
             }
             Some(vec![
-                (WHITE, vec![rounded(120.0, 300.0, 1160.0, 980.0, 340.0)?]),
-                (BLACK, super::art::orient(lines)),
+                (BLACK, vec![rounded(440.0, 30.0, 840.0, 450.0, 40.0)?]),
+                (BLACK, vec![capsule(238.0)?]),
+                (WHITE, bars),
+                (WHITE, vec![capsule(190.0)?]),
             ])
         }
-        38 => Some(vec![
-            (WHITE, vec![rounded(40.0, 250.0, 1240.0, 1030.0, 170.0)?]),
-            (
-                BLACK,
-                super::art::orient(vec![
-                    rounded(130.0, 340.0, 1150.0, 940.0, 110.0)?,
-                    rounded(180.0, 390.0, 1100.0, 890.0, 80.0)?,
-                ]),
-            ),
-        ]),
+        // The PS5's touchpad glyph: the pad seen from the front, wider at its top edge, white inside a black
+        // outline.
+        39 => {
+            let pad = [(100.0, 360.0), (1180.0, 360.0), (1050.0, 920.0), (230.0, 920.0)];
+            Some(vec![
+                (BLACK, vec![rounded_polygon(&pad, 110.0, 48.0)?]),
+                (WHITE, vec![rounded_polygon(&pad, 110.0, 0.0)?]),
+            ])
+        }
         _ => None,
     }
 }
@@ -205,5 +255,29 @@ pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers>
         39 => round_sign(vec![rounded(330.0, 585.0, 950.0, 695.0, 55.0)?]),
         38 => round_sign(vec![plus(310.0, 110.0, 0.0)?]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoFonts;
+
+    impl TextFonts for NoFonts {
+        fn outline(&self, _: Face, _: char) -> Option<crate::prompts::art::Outline> {
+            None
+        }
+    }
+
+    /// Menu (38) is the Options button, an outlined cap of three bars over an outlined capsule; View (39) is
+    /// the touchpad, one outlined shape.
+    #[test]
+    fn menu_is_options_and_view_is_the_touchpad() {
+        let shapes = |number| {
+            art(number, &NoFonts).map(|layers| layers.iter().map(|(_, c)| c.len()).collect::<Vec<_>>())
+        };
+        assert_eq!(shapes(38), Some(vec![1, 1, 3, 1]));
+        assert_eq!(shapes(39), Some(vec![1, 1]));
     }
 }

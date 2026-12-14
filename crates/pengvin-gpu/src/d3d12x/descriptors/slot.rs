@@ -51,17 +51,27 @@ pub(crate) fn write_slot16(handle: u64, words: [u32; 4]) {
     }
 }
 
+fn write_non_image_slot32(handle: u64, slot: &[u32; 8]) {
+    if handle == 0 {
+        return;
+    }
+    let store = || unsafe { (handle as *mut [u32; 8]).write_unaligned(*slot) };
+    if crate::d3d12x::slot_map::written_non_image(handle, store) {
+        crate::d3d12x::bindless_split::mark_dirty_slot(handle);
+    }
+}
+
 pub(crate) fn publish_null_slot(handle: u64) -> [u32; 8] {
-    write_slot32(handle, &[0; 8]);
+    write_non_image_slot32(handle, &[0; 8]);
     [0; 8]
 }
 
 pub(crate) fn publish_cbv_slot(handle: u64, va: u64, size: u32) {
-    write_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
+    write_non_image_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
 }
 
 pub(crate) fn publish_buffer_slot(handle: u64, info: Option<&BufferPublication>) {
-    write_slot32(handle, &info.map_or([0; 8], |info| info.words));
+    write_non_image_slot32(handle, &info.map_or([0; 8], |info| info.words));
 }
 
 pub(crate) fn publish_image_slot(
@@ -131,38 +141,52 @@ pub(crate) fn copy_slots_simple(count: u32, dst: u64, src: u64, kind: u32) {
         return;
     }
     crate::d3d12x::slot_map::copy(dst, src, bytes);
-    crate::d3d12x::bindless_split::mark_dirty_range(dst, bytes);
+    if count == 1 {
+        crate::d3d12x::bindless_split::mark_dirty_slot(dst);
+    } else {
+        crate::d3d12x::bindless_split::mark_dirty_range(dst, bytes);
+    }
 }
 
 pub(crate) fn copy_slot_ranges(
     dst_starts: &[u64],
-    dst_sizes: &[u32],
+    dst_sizes: Option<&[u32]>,
     src_starts: &[u64],
-    src_sizes: &[u32],
+    src_sizes: Option<&[u32]>,
     kind: u32,
 ) {
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
-    let mut dst_iter = dst_starts
-        .iter()
-        .zip(dst_sizes)
-        .flat_map(|(&at, &n)| (0..u64::from(n)).map(move |k| at + k * step));
-    'ranges: for (&src_at, &n) in src_starts.iter().zip(src_sizes) {
-        for k in 0..u64::from(n) {
-            let Some(dst) = dst_iter.next() else {
-                break 'ranges;
-            };
-            let src = src_at + k * step;
-            if dst == 0 || src == 0 || dst == src {
-                continue;
+    let mut destinations = dst_starts.iter().enumerate();
+    let (mut dst, mut left) = (0, 0);
+    for (i, &start) in src_starts.iter().enumerate() {
+        let mut src = start;
+        let mut remaining = src_sizes.map_or(1, |sizes| sizes[i]);
+        while remaining != 0 {
+            while left == 0 {
+                let Some((j, &at)) = destinations.next() else {
+                    return;
+                };
+                dst = at;
+                left = dst_sizes.map_or(1, |sizes| sizes[j]);
             }
-            if kind != 0 {
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, step as usize) };
-                continue;
+            let mut count = left.min(remaining);
+            if dst == 0 || src == 0 {
+                count = 1;
+            } else if dst != src {
+                if dst > src && dst - src < u64::from(count) * step {
+                    count = 1;
+                } else if kind == 0 {
+                    count = count.min(64);
+                }
+                copy_slots_simple(count, dst, src, kind);
             }
-            crate::d3d12x::slot_map::copy(dst, src, step as usize);
-            crate::d3d12x::bindless_split::mark_dirty_slot(dst);
+            left -= count;
+            remaining -= count;
+            let bytes = u64::from(count) * step;
+            dst = dst.wrapping_add(bytes);
+            src = src.wrapping_add(bytes);
         }
     }
 }

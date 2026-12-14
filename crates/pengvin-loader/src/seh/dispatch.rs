@@ -41,6 +41,11 @@ pub(crate) unsafe fn dispatch(record: &mut ExceptionRecord, context: &mut Contex
         // SAFETY: a handler's context to continue at.
         unsafe { frames::resume(context, state) }
     }
+    // SAFETY: last-chance guarded-call recovery on unhandled hardware faults after title SEH.
+    if unsafe { crate::title_read::try_recover_guarded_seh(record, context) } {
+        // SAFETY: restored guarded-call abort context.
+        unsafe { frames::resume(context, state) }
+    }
     let mut pointers = ExceptionPointers { record, context };
     let filter = unhandled_exception_filter as *const () as usize;
     // SAFETY: our filter, called through the frame that shows the exception's context.

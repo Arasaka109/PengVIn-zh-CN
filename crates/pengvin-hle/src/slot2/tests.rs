@@ -64,7 +64,7 @@ fn small_allocations_share_one_chunk_backed_once_and_given_back_with_the_last() 
     let a = low(&mut h, &g, 0x1000, 0x100);
     let b = low(&mut h, &g, 3 * MIB, 0x10000);
     assert_eq!(a, HEAP);
-    assert!(b >= a + 0x1000 && b % 0x10000 == 0 && b + 3 * MIB <= HEAP + CHUNK);
+    assert!(b >= a + 0x1000 && b.is_multiple_of(0x10000) && b + 3 * MIB <= HEAP + CHUNK);
     assert_eq!(h.backing.commits, [(HEAP, CHUNK, false)]);
     assert_eq!(g.field(ALLOCATED), 0x1000 + 3 * MIB);
     assert_eq!(g.field(END_OFFSET), SERIES_X);

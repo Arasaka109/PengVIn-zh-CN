@@ -1681,7 +1681,7 @@ impl Made {
         let set = allocate_set(ctx, self.pool, self.set_layout)?;
 
         let words = globals(ctx.host().title_memory());
-        let globals = self.globals.insert(ctx.create_buffer(
+        let globals = self.globals.insert(ctx.create_shared_buffer(
             size_of_val(&words) as u64,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,

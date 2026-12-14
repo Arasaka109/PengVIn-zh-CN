@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use crate::d3d12x::slot_map::FastHasher;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{OnceLock, mpsc};
 use smallvec::SmallVec;
 use pengvin_probe::Mutex;
@@ -47,6 +47,8 @@ const fn binding(kind: usize) -> Binding {
     }
 }
 
+const SLICES: u8 = 32;
+const FULL: u8 = u8::MAX;
 const EVERY: Duration = Duration::from_secs(1);
 const CAP: u64 = 256 << 20;
 const ROOT: u64 = 4 << 10;
@@ -57,8 +59,24 @@ static SAMPLING: Capture = Capture::new();
 static DEEP: Capture = Capture::new();
 static DEEP_FRAME: Mutex<Option<u64>> = Mutex::new(None);
 
-pub(crate) fn sampling() -> bool {
-    SAMPLING.active() || DEEP.active()
+pub(super) fn can_spread() -> bool {
+    super::slot_map::tracks_slots() && !super::textures::covering()
+}
+
+pub(super) fn full_frame() -> bool {
+    DEEP.active() || SAMPLING.slice() == FULL
+}
+
+pub(crate) fn sampling(ordinal: u64, pipeline: usize) -> bool {
+    let slice = SAMPLING.slice();
+    if slice == 0 {
+        return DEEP.active();
+    }
+    if slice == FULL {
+        return true;
+    }
+    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - SLICES.ilog2());
+    (ordinal as u8).wrapping_add(phase as u8) % SLICES == slice - 1 || DEEP.active()
 }
 
 #[derive(Default)]
@@ -123,25 +141,29 @@ struct Lane {
 }
 
 struct Capture {
-    on: AtomicBool,
+    slice: AtomicU8,
     lanes: [Mutex<Lane>; LANES],
 }
 
 impl Capture {
     const fn new() -> Self {
-        Self { on: AtomicBool::new(false), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
+        Self { slice: AtomicU8::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
+    }
+
+    fn slice(&self) -> u8 {
+        self.slice.load(Ordering::Acquire)
     }
 
     fn active(&self) -> bool {
-        self.on.load(Ordering::Acquire)
+        self.slice() != 0
     }
 
-    fn open(&self) {
-        self.on.store(true, Ordering::Release);
+    fn open(&self, slice: u8) {
+        self.slice.store(slice, Ordering::Release);
     }
 
     fn close(&self) -> Vec<Window> {
-        self.on.store(false, Ordering::Release);
+        self.slice.store(0, Ordering::Release);
         self.lanes.iter().filter_map(|lane| lane.lock().unwrap_or_else(|e| e.into_inner()).current.take()).collect()
     }
 
@@ -151,10 +173,11 @@ impl Capture {
         }
         let lane = pengvin_linux::wait::thread_id() as usize % LANES;
         let mut slot = self.lanes[lane].lock().unwrap_or_else(|e| e.into_inner());
-        if self.active() {
+        let slice = self.slice();
+        if slice != 0 {
             let Lane { current, spare } = &mut *slot;
             let w = current.get_or_insert_with(|| spare.take().unwrap_or_else(|| Window { lane, ..Window::default() }));
-            w.gather(stage as usize, given);
+            w.gather(stage as usize, slice, given);
         }
     }
 
@@ -222,9 +245,9 @@ impl Window {
         true
     }
 
-    fn gather(&mut self, s: usize, given: &Given<'_>) {
+    fn gather(&mut self, s: usize, slice: u8, given: &Given<'_>) {
         for (table, offsets) in &given.tables {
-            let key = (s, *table, offsets.id);
+            let key = (s + STAGES * usize::from(slice), *table, offsets.id);
             let offsets = &offsets.words;
             if !self.seen.insert(key) {
                 continue;
@@ -236,7 +259,7 @@ impl Window {
             if self.scratch.len() < len {
                 self.scratch.resize(len, 0);
             }
-            if !crumbs::peek(table + u64::from(first), &mut self.scratch[..len]) {
+            if !crumbs::peek_slots(table + u64::from(first), offsets, &mut self.scratch[..len]) {
                 continue;
             }
             self.ranges[s][Kind::Slots as usize].reserve(offsets.len());
@@ -267,7 +290,7 @@ pub(crate) fn deep_frame(frame: u64, chosen: bool) {
         let closed = deep.take().map(|frame| (frame, DEEP.close()));
         if chosen {
             *deep = Some(frame);
-            DEEP.open();
+            DEEP.open(1);
         }
         closed
     };
@@ -293,16 +316,23 @@ pub(crate) fn presented() {
     }
     let now = Instant::now();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if SAMPLING.active() {
+    let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
+    let slice = SAMPLING.slice();
+    let spread = wanted && can_spread();
+    let interrupted = (1..=SLICES).contains(&slice) && !spread;
+    if slice != 0 {
+        if spread && slice < SLICES {
+            SAMPLING.open(slice + 1);
+            return;
+        }
         let w = SAMPLING.close();
         if !w.is_empty() && let Some(lookup) = lookup() {
             let _ = lookup.lock().unwrap_or_else(|e| e.into_inner()).send(Closed::Used(w));
         }
     }
-    let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
-    if wanted && s.started.is_none_or(|t| now.duration_since(t) >= EVERY) {
+    if wanted && (interrupted || s.started.is_none_or(|t| now.duration_since(t) >= EVERY)) {
         s.started = Some(now);
-        SAMPLING.open();
+        SAMPLING.open(if spread { 1 } else { FULL });
     }
 }
 

@@ -544,7 +544,7 @@ impl GpuRetiler {
         let table = extract_flips_table(swizzle, thick, element_bytes, pipes)?;
         let table = split_flips(&table);
         let bytes = size_of_val(&table) as u64;
-        let buf = self.ctx.create_buffer(
+        let buf = self.ctx.create_shared_buffer(
             bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1738,7 +1738,7 @@ const _: () = assert!(HALF_BITS * 2 == COORD_BITS);
 
 fn split_flips(basis: &[u32; FLIPS_WORDS]) -> [[u32; HALF_SIZE]; 6] {
     let mut table = [[0; HALF_SIZE]; 6];
-    for (values, bits) in table.iter_mut().zip(basis.chunks_exact(HALF_BITS)) {
+    for (values, bits) in table.iter_mut().zip(basis.as_chunks::<HALF_BITS>().0) {
         for (i, &flip) in bits.iter().enumerate() {
             let at = 1 << i;
             for j in 0..at {

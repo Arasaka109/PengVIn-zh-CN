@@ -12,14 +12,16 @@ const TITLE: [f32; 4] = [1.0, 0.82, 0.18, 1.0];
 const TEXT: [f32; 4] = [0.94, 0.94, 0.94, 1.0];
 const HINT: [f32; 4] = [0.62, 0.62, 0.62, 1.0];
 
-pub(crate) fn draw(ctx: &VkContext, cmd: VkCommandBuffer, extent: VkExtent2D) {
+/// `pq`: the target is HDR10, whose values are ST 2084 codes with BT.2020 primaries: the sRGB colours are encoded
+/// for it at the UI white, as the HUD is.
+pub(crate) fn draw(ctx: &VkContext, cmd: VkCommandBuffer, extent: VkExtent2D, pq: bool) {
     let menu = menu::shown().map(|shown| paint(&shown, extent));
     let exit = exit_sign::shown().map(|held| paint_exit(held, extent));
     for group in menu.into_iter().chain(exit).flatten() {
         let clear = VkClearAttachment {
             aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
             colorAttachment: 0,
-            clearValue: VkClearValue { color: group.color },
+            clearValue: VkClearValue { color: if pq { on_pq(group.color) } else { group.color } },
         };
         // SAFETY: inside the rendering `Composer::begin` opened on the target image; the rects
         // are inside the render area and live for the call.
@@ -287,4 +289,9 @@ fn glyph(character: char) -> [u8; 5] {
         '&' => [0b010, 0b101, 0b010, 0b101, 0b011],
         _ => [0; 5],
     }
+}
+
+fn on_pq([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    let [r, g, b] = crate::hud::encode::pq([r, g, b], crate::vk::hdr_settings::settings().ui_white);
+    [r, g, b, a]
 }

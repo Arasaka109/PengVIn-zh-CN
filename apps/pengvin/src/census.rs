@@ -158,8 +158,13 @@ impl Census {
     fn classify(&self, resolver: &HleResolver, dll: &str, symbol: &ImportSymbol) -> Class {
         match resolver.classify_by_policy(dll, symbol) {
             Some(Provenance::Hle) => Class::Hle,
-            Some(Provenance::Host) => Class::Host,
+            // Mapped title images bind before slices in the loader's
+            // resolver chain, so they classify Title here too (a title
+            // DLL's own exports win over a slice export of the same name).
             _ if self.title_dlls.contains(&dll.to_ascii_lowercase()) => Class::Title,
+            // Coverage is actual slice resolution, the same test the loader's
+            // strict ASI gate applies at load time — not a policy claim.
+            _ if pengvin_loader::slice_export(dll, &symbol.to_string()).is_some() => Class::Host,
             _ => Class::Missing,
         }
     }

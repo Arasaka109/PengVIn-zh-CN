@@ -7,6 +7,8 @@ pub use crate::modules::gameinput::KeyScript;
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub skip_bink: SkipBink,
+    /// `title.add_ons`: every add-on the title asks the store about is owned; off, none is.
+    pub add_ons: bool,
     pub text_entry: fn(&TextEntry) -> Option<String>,
     pub frame_generation: bool,
     /// `display.dlss = "m"`: where d4r's engine and the preset M model are; `None` when off.

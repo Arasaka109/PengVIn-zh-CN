@@ -261,7 +261,7 @@ fn tell_arena(when: &str) {
         arena_ranges_held = ranked.len(),
         lock_wait_us = split.wait.as_micros() as u64,
         copy_us = split.copy.as_micros() as u64,
-        bucket_us = (started.elapsed() - split.wait - split.copy).as_micros() as u64,
+        bucket_us = started.elapsed().saturating_sub(split.wait + split.copy).as_micros() as u64,
         "card memory: the arena's pages on the card, by list"
     );
     for (rank, (index, [held, stale])) in ranked.into_iter().enumerate() {

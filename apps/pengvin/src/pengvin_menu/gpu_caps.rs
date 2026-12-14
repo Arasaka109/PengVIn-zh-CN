@@ -68,7 +68,6 @@ pub struct GpuCaps {
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
     pub sgsr2_verdict: Verdict,
-    pub anr_fg_verdict: Verdict,
     pub fsr3_fg_verdict: Verdict,
     pub reflex_verdict: Verdict,
 }
@@ -153,7 +152,6 @@ fn probe() -> GpuCaps {
 
     let dirs = search_dirs();
     let dlss_dll = find_dll(&dirs, &["nvngx_dlss.dll"]);
-    let dlssg_dll = find_dll(&dirs, &["nvngx_dlssg.dll", "sl.dlss_g.dll"]);
     let fsr4_dll = find_dll(
         &dirs,
         &[
@@ -167,7 +165,7 @@ fn probe() -> GpuCaps {
     let dlss_verdict = if crate::setup::Step::Dlss.installed(crate::settings::get()) {
         Verdict::ok()
     } else {
-        Verdict::no("Install DLSS Preset M in Setup.")
+        Verdict::no("Install the selected DLSS models in Setup.")
     };
 
     let fsr3_verdict = Verdict::ok();
@@ -199,14 +197,6 @@ fn probe() -> GpuCaps {
 
     let sgsr2_verdict = Verdict::ok();
 
-    let anr_fg_verdict = if !menu.tensor_cores {
-        Verdict::no("NVIDIA ANR / DLSS-G Frame Generation requires an NVIDIA RTX GPU.")
-    } else if !menu.optical_flow && dlssg_dll.is_none() {
-        Verdict::no("NVIDIA ANR / DLSS-G requires RTX 40-series+ optical flow or nvngx_dlssg.dll.")
-    } else {
-        Verdict::ok()
-    };
-
     let fsr3_fg_verdict = Verdict::ok();
 
     let reflex_verdict = if !menu.reflex {
@@ -227,13 +217,12 @@ fn probe() -> GpuCaps {
         fsr4_verdict,
         xess_verdict,
         sgsr2_verdict,
-        anr_fg_verdict,
         fsr3_fg_verdict,
         reflex_verdict,
     };
 
     super::log(&format!(
-        "gpu_caps (Vulkan): adapter={:?} pci={:04x}:{:04x} tensor_cores={} rdna={:?} | DLSS={} FSR3={} FSR4={} XeSS={} ANR_FG={} Reflex={}",
+        "gpu_caps (Vulkan): adapter={:?} pci={:04x}:{:04x} tensor_cores={} rdna={:?} | DLSS={} FSR3={} FSR4={} XeSS={} ApexNR={} Reflex={}",
         caps.adapter_name,
         caps.card.vendor,
         caps.card.device,
@@ -243,7 +232,7 @@ fn probe() -> GpuCaps {
         caps.fsr3_verdict.supported,
         caps.fsr4_verdict.supported,
         caps.xess_verdict.supported,
-        caps.anr_fg_verdict.supported,
+        pengvin_gpu::vk::dlssg::apex::available(),
         caps.reflex_verdict.supported,
     ));
     caps
@@ -289,6 +278,9 @@ pub fn supported_fg_backends() -> Vec<i32> {
     }
     if pengvin_gpu::vk::dlssg::xefg::available() {
         out.push(4);
+    }
+    if pengvin_gpu::vk::dlssg::apex::available() {
+        out.push(5);
     }
     out
 }

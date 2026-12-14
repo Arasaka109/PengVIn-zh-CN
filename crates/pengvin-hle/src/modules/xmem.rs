@@ -900,6 +900,48 @@ impl PhysicalWrite {
         }
         true
     }
+
+    /// The bytes [`Self::copy`] writes, as (store, offset, bytes) runs of the sections it holds.
+    pub(crate) fn stored(&self) -> Vec<(pengvin_linux::mem::Store, u64, u64)> {
+        let (mut within, mut done) = (self.offset % PAGE, 0);
+        let mut stored = Vec::new();
+        for (slice, n) in &self.runs {
+            let k = (n * PAGE - within).min(self.len - done);
+            if let Some(store) = slice.section.store() {
+                stored.push((store, (slice.index * PAGE + within) as u64, k as u64));
+            }
+            (within, done) = (0, done + k);
+        }
+        stored
+    }
+}
+
+/// Physical pages over `window`, numbered apart from the title's and every other call's, for a
+/// test that writes through them. Freed with [`XMemFreePhysicalPages`].
+#[cfg(test)]
+pub(crate) fn pages_over(window: &mut [u8], store: pengvin_linux::mem::Store) -> Vec<usize> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 46);
+    let n = window.len() / PAGE;
+    let section = Arc::new(Section {
+        handle: std::ptr::null_mut(),
+        um: u32::MAX,
+        pages: n,
+        home: Mutex::new(Home {
+            window: window.as_mut_ptr() as usize,
+            settled: true,
+        }),
+        store: std::sync::OnceLock::from(store),
+    });
+    let first = NEXT.fetch_add(n * FRAMES, std::sync::atomic::Ordering::Relaxed);
+    let mut table = page_table_mut();
+    (0..n)
+        .map(|index| {
+            let number = first + index * FRAMES;
+            let slice = Slice { section: section.clone(), index };
+            table.pages.insert(number, slice);
+            number
+        })
+        .collect()
 }
 
 /// The title addresses showing bytes `[offset, offset + len)` of `pages`, byte for byte (the title packs several small textures into one page and fills each with its own request),

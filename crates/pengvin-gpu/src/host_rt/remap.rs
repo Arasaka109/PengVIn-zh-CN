@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::d3d12x::sync;
 use crate::host_rt::gone::Holds;
 use crate::host_rt::kernels::{REMAP_ROW_LEFT, RemapStats};
-use crate::host_rt::pool::{OwnedAs, RemapTableBuf, hash_remap_rows, remap_row};
+use crate::host_rt::pool::{OwnedAs, RemapTableBuf, RowUpdates, hash_remap_rows, remap_row};
 use crate::host_rt::{range_contains, take_range};
 use crate::vk::ffi::VkCommandBuffer;
 
@@ -28,7 +28,7 @@ impl Structure for Arc<OwnedAs> {
 
 pub(crate) trait Table: Clone {
     fn cap(&self) -> u32;
-    fn write(&self, slots: &[[u64; 2]]);
+    fn write(&self, slots: &[[u64; 2]], updates: &RowUpdates);
     fn stats(&self) -> RemapStats;
     fn alone(&self) -> bool;
 }
@@ -38,8 +38,8 @@ impl Table for RemapTableBuf {
         self.cap
     }
 
-    fn write(&self, slots: &[[u64; 2]]) {
-        RemapTableBuf::write_hashed(self, slots);
+    fn write(&self, slots: &[[u64; 2]], updates: &RowUpdates) {
+        RemapTableBuf::write_hashed(self, slots, updates);
     }
 
     fn stats(&self) -> RemapStats {
@@ -102,12 +102,12 @@ impl Readers {
     }
 }
 
-struct Entry<S, T> {
+struct Entry<T> {
     tlas_va: u64,
     cmd: VkCommandBuffer,
     turn: u64,
     table: T,
-    resolved: Arc<Vec<S>>,
+    resolved: u64,
     readers: Readers,
     recorded: u64,
     filled: u64,
@@ -116,7 +116,7 @@ struct Entry<S, T> {
     held: Holds,
 }
 
-impl<S, T: Table> Entry<S, T> {
+impl<T: Table> Entry<T> {
     fn tail(&self) -> Tail {
         Tail {
             tlas_va: self.tlas_va,
@@ -141,9 +141,88 @@ pub(crate) struct Tail {
     pub held: Holds,
 }
 
-/// Host-RAM cache of the hashed table and pinned `visible` snapshot; invalidated when `visible` mutates.
+fn update_row(
+    slots: &mut [[u64; 2]],
+    updates: &mut RowUpdates,
+    va: u64,
+    value: Option<u64>,
+) -> bool {
+    if va == 0 {
+        return true;
+    }
+    let mask = slots.len() - 1;
+    let start = crate::host_rt::types::hash_u64(va) as usize;
+    let Some(at) = (0..128).map(|i| (start + i) & mask).find(|&i| {
+        let key = slots[i][0];
+        key == 0 || key >= va
+    }) else {
+        return false;
+    };
+    if slots[at][0] == 0 || slots[at][0] == va && value.is_some() {
+        updates.touch(at);
+        slots[at] = value.map_or([0; 2], |bda| [va, bda]);
+        return true;
+    }
+    if value.is_none() && slots[at][0] != va {
+        return true;
+    }
+    let mut moved = [[0u64; 2]; 16];
+    let mut count = 0;
+    let mut pos = at;
+    while slots[pos][0] != 0 {
+        if count == moved.len() {
+            return false;
+        }
+        updates.touch(pos);
+        let row = std::mem::take(&mut slots[pos]);
+        if row[0] != va {
+            moved[count] = row;
+            count += 1;
+        }
+        pos = (pos + 1) & mask;
+    }
+    updates.touch(pos);
+    if let Some(bda) = value {
+        if count == moved.len() {
+            return false;
+        }
+        moved[count] = [va, bda];
+        count += 1;
+    }
+    let rows = &mut moved[..count];
+    rows.sort_unstable_by_key(|r| r[0]);
+    if hash_remap_rows(
+        slots,
+        rows.iter().map(|&[va, bda]| (va, bda & !REMAP_ROW_LEFT)),
+    ) != 0
+    {
+        return false;
+    }
+    for &[key, bda] in rows.iter() {
+        if bda & REMAP_ROW_LEFT != 0 {
+            let Some(index) = remap_row(slots, key) else {
+                return false;
+            };
+            slots[index][1] = bda;
+        }
+    }
+    true
+}
+
+struct Resident<S> {
+    structure: S,
+    bda: u64,
+    first_snapshot: u64,
+}
+
 struct FillCache<S> {
-    snapshot: Option<Arc<Vec<S>>>,
+    visible: BTreeMap<u64, Resident<S>>,
+    retired: Vec<(Resident<S>, u64)>,
+    snapshot: u64,
+    active: Vec<u64>,
+    changes: Vec<u64>,
+    uploads: RowUpdates,
+    rebuild: bool,
     slots: Vec<[u64; 2]>,
     cap: u32,
     unplaced: usize,
@@ -153,7 +232,13 @@ struct FillCache<S> {
 impl<S> Default for FillCache<S> {
     fn default() -> Self {
         Self {
-            snapshot: None,
+            visible: BTreeMap::new(),
+            retired: Vec::new(),
+            snapshot: 0,
+            active: Vec::new(),
+            changes: Vec::new(),
+            uploads: RowUpdates::default(),
+            rebuild: true,
             slots: Vec::new(),
             cap: 0,
             unplaced: 0,
@@ -163,63 +248,134 @@ impl<S> Default for FillCache<S> {
 }
 
 impl<S: Structure> FillCache<S> {
-    fn invalidate(&mut self, dead_snapshots: &mut Vec<Arc<Vec<S>>>) {
+    fn changed(&mut self, va: u64) {
+        if !self.rebuild {
+            if self.changes.len() >= self.visible.len().div_ceil(16) {
+                self.rebuild = true;
+            } else {
+                self.changes.push(va);
+            }
+        }
+    }
+
+    fn has(&self, va: u64, s: &S) -> bool {
+        self.visible
+            .get(&va)
+            .is_some_and(|r| r.structure.same_as(s))
+    }
+
+    fn install(&mut self, va: u64, s: S, left: &mut BTreeMap<u64, S>, dead: &mut Vec<S>) {
+        let row = Resident {
+            bda: s.bda(),
+            structure: s,
+            first_snapshot: self.snapshot + 1,
+        };
+        if let Some(old) = self.visible.insert(va, row) {
+            ended(left, va, &old.structure, dead);
+            self.retired.push((old, self.snapshot));
+        }
+        self.changed(va);
         self.valid = false;
-        if let Some(snap) = self.snapshot.take() {
-            dead_snapshots.push(snap);
+    }
+
+    fn remove(&mut self, va: &u64) {
+        if let Some(old) = self.visible.remove(va) {
+            self.changed(*va);
+            self.retired.push((old, self.snapshot));
+            self.valid = false;
+        }
+    }
+
+    fn remove_range(&mut self, start: u64, len: u64) {
+        for (va, old) in take_range(&mut self.visible, start, len) {
+            self.changed(va);
+            self.retired.push((old, self.snapshot));
+            self.valid = false;
+        }
+    }
+
+    fn collect<T>(&mut self, pending: &[Entry<T>], dropped: &mut Vec<S>) {
+        if self.retired.is_empty() {
+            return;
+        }
+        if pending.is_empty() {
+            dropped.extend(self.retired.drain(..).map(|(old, _)| old.structure));
+            return;
+        }
+        let active = &mut self.active;
+        active.clear();
+        active.extend(pending.iter().map(|e| e.resolved));
+        active.sort_unstable();
+        let mut i = 0;
+        while i < self.retired.len() {
+            let (old, last_snapshot) = &self.retired[i];
+            let first = active.partition_point(|&v| v < old.first_snapshot);
+            if active.get(first).is_some_and(|v| v <= last_snapshot) {
+                i += 1;
+            } else {
+                let (old, _) = self.retired.swap_remove(i);
+                dropped.push(old.structure);
+            }
         }
     }
 
     fn mark(&mut self, va: u64) {
         if let Some(slot) = remap_row(&self.slots, va) {
+            self.uploads.touch(slot);
             self.slots[slot][1] |= REMAP_ROW_LEFT;
         }
     }
 
-    fn fill<T: Table>(
-        &mut self,
-        visible: &BTreeMap<u64, S>,
-        left: &BTreeMap<u64, S>,
-        unplaced: &mut u64,
-        table: &T,
-    ) -> Arc<Vec<S>> {
+    fn patch(&mut self, left: &BTreeMap<u64, S>) -> bool {
+        self.changes.iter().all(|va| {
+            let value = self.visible.get(va).map(|r| {
+                let marked = left.get(va).is_some_and(|s| r.structure.same_as(s));
+                if marked {
+                    r.bda | REMAP_ROW_LEFT
+                } else {
+                    r.bda
+                }
+            });
+            update_row(&mut self.slots, &mut self.uploads, *va, value)
+        })
+    }
+
+    fn fill<T: Table>(&mut self, left: &BTreeMap<u64, S>, unplaced: &mut u64, table: &T) -> u64 {
         let cap = table.cap();
         if !self.valid || self.cap != cap {
-            self.slots.clear();
-            self.slots.resize(cap as usize, [0u64; 2]);
-            let mut snapshot = self.snapshot.is_none().then(|| Vec::with_capacity(visible.len()));
-            self.unplaced = hash_remap_rows(&mut self.slots, visible.iter().map(|(&va, s)| {
-                if let Some(rows) = &mut snapshot {
-                    rows.push(s.clone());
+            if self.rebuild || self.cap != cap || self.unplaced != 0 || !self.patch(left) {
+                self.slots.clear();
+                self.slots.resize(cap as usize, [0u64; 2]);
+                self.uploads.reset(self.slots.len());
+                let rows = self.visible.iter().map(|(&va, r)| (va, r.bda));
+                self.unplaced = hash_remap_rows(&mut self.slots, rows);
+                for (&va, s) in left {
+                    if self.has(va, s) {
+                        self.mark(va);
+                    }
                 }
-                (va, s.bda())
-            }));
-            if let Some(rows) = snapshot {
-                self.snapshot = Some(Arc::new(rows));
             }
-            for (&va, s) in left {
-                if visible.get(&va).is_some_and(|v| v.same_as(s)) {
-                    self.mark(va);
-                }
+            self.rebuild = false;
+            self.changes.clear();
+            if !self.valid {
+                self.snapshot += 1;
             }
             self.cap = cap;
             self.valid = true;
         }
-        table.write(&self.slots);
+        table.write(&self.slots, &self.uploads);
         *unplaced += self.unplaced as u64;
-        Arc::clone(self.snapshot.as_ref().expect("a valid remap has a snapshot"))
+        self.snapshot
     }
 }
 
 /// A table is filled at submission with BLASes submitted before it and those recorded earlier in its own submission.
 pub(crate) struct Ledger<S, T> {
-    pending: Vec<Entry<S, T>>,
-    visible: BTreeMap<u64, S>,
+    pending: Vec<Entry<T>>,
     left: BTreeMap<u64, S>,
     recorded: HashMap<VkCommandBuffer, Recording<S, T>>,
     unplaced: u64,
     dead: Vec<S>,
-    dead_snapshots: Vec<Arc<Vec<S>>>,
     read: Vec<Tail>,
     cache: FillCache<S>,
     clock: u64,
@@ -229,12 +385,10 @@ impl<S, T> Default for Ledger<S, T> {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
-            visible: BTreeMap::new(),
             left: BTreeMap::new(),
             recorded: HashMap::new(),
             unplaced: 0,
             dead: Vec::new(),
-            dead_snapshots: Vec::new(),
             read: Vec::new(),
             cache: FillCache::default(),
             clock: 0,
@@ -268,14 +422,9 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             self.note(cmd, turn, Step::Built(va, s));
             return recorded;
         }
-        if self.visible.get(&va).is_some_and(|old| old.same_as(&s)) {
-            return recorded;
+        if !self.cache.has(va, &s) {
+            self.cache.install(va, s, &mut self.left, &mut self.dead);
         }
-        if let Some(old) = self.visible.insert(va, s) {
-            ended(&mut self.left, va, &old, &mut self.dead);
-            self.dead.push(old);
-        }
-        self.cache.invalidate(&mut self.dead_snapshots);
         recorded
     }
 
@@ -283,19 +432,12 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         if turn != 0 {
             return self.note(cmd, turn, Step::Unbuilt(va));
         }
-        if let Some(old) = self.visible.remove(&va) {
-            self.dead.push(old);
-            self.cache.invalidate(&mut self.dead_snapshots);
-        }
+        self.cache.remove(&va);
         self.dead.extend(self.left.remove(&va));
     }
 
     pub(crate) fn freed(&mut self, start: u64, len: u64) -> u64 {
-        let gone = take_range(&mut self.visible, start, len);
-        if !gone.is_empty() {
-            self.cache.invalidate(&mut self.dead_snapshots);
-        }
-        self.dead.extend(gone.into_iter().map(|(_, s)| s));
+        self.cache.remove_range(start, len);
         if !self.left.is_empty() {
             self.dead.extend(take_range(&mut self.left, start, len).into_iter().map(|(_, s)| s));
         }
@@ -307,7 +449,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
 
     /// The title left the structure `s` at `va` behind: rows naming it are marked `REMAP_ROW_LEFT` until it stops standing there.
     pub(crate) fn left(&mut self, va: u64, s: S) {
-        if self.cache.valid && self.visible.get(&va).is_some_and(|v| v.same_as(&s)) {
+        self.cache.changed(va);
+        if self.cache.valid && self.cache.has(va, &s) {
             self.cache.mark(va);
         }
         if let Some(old) = self.left.insert(va, s) {
@@ -316,7 +459,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
     }
 
     pub(crate) fn visible(&self) -> usize {
-        self.visible.len()
+        self.cache.visible.len()
     }
 
     pub(super) fn previous_tlas(&self, cmd: VkCommandBuffer, turn: u64) -> Option<&T> {
@@ -333,7 +476,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         if turn != 0 {
             return self.note(cmd, turn, Step::Tlas(tlas_va, table, recorded));
         }
-        let resolved = self.cache.fill(&self.visible, &self.left, &mut self.unplaced, &table);
+        let resolved = self.cache.fill(&self.left, &mut self.unplaced, &table);
         self.pending.push(Entry {
             tlas_va,
             cmd,
@@ -378,8 +521,23 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         !self.recorded.is_empty()
     }
 
-    pub(crate) fn submitting(&mut self, lane: usize, cmds: &[VkCommandBuffer], point: u64, card: &impl Card) {
-        let Self { pending, visible, left, recorded, unplaced, dead, dead_snapshots, read, cache, clock } = self;
+    pub(crate) fn submitting(
+        &mut self,
+        lane: usize,
+        cmds: &[VkCommandBuffer],
+        point: u64,
+        card: &impl Card,
+    ) {
+        let Self {
+            pending,
+            left,
+            recorded,
+            unplaced,
+            dead,
+            read,
+            cache,
+            clock,
+        } = self;
         let mut readers = Readers::default();
         readers.sent(lane, point);
         for &cmd in cmds {
@@ -391,20 +549,12 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             for step in &r.steps {
                 match step {
                     Step::Built(va, s) => {
-                        if visible.get(va).is_some_and(|old| old.same_as(s)) {
-                            continue;
+                        if !cache.has(*va, s) {
+                            cache.install(*va, s.clone(), left, dead);
                         }
-                        if let Some(old) = visible.insert(*va, s.clone()) {
-                            ended(left, *va, &old, dead);
-                            dead.push(old);
-                        }
-                        cache.invalidate(dead_snapshots);
                     }
                     Step::Unbuilt(va) => {
-                        if let Some(old) = visible.remove(va) {
-                            dead.push(old);
-                            cache.invalidate(dead_snapshots);
-                        }
+                        cache.remove(va);
                         dead.extend(left.remove(va));
                     }
                     Step::Tlas(tlas_va, table, at_recording) => {
@@ -418,9 +568,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                 // The last execution finished and was not collected yet: its
                                 // tail is read now, before the fill zeroes it.
                                 read.push(e.tail());
-                                let resolved = cache.fill(visible, left, unplaced, table);
-                                let old = std::mem::replace(&mut e.resolved, resolved);
-                                dead_snapshots.push(old);
+                                e.resolved = cache.fill(left, unplaced, table);
                                 e.readers = readers;
                                 *clock += 1;
                                 e.filled = *clock;
@@ -434,7 +582,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                     cmd,
                                     turn: r.turn,
                                     table: table.clone(),
-                                    resolved: cache.fill(visible, left, unplaced, table),
+                                    resolved: cache.fill(left, unplaced, table),
                                     readers,
                                     recorded: *at_recording,
                                     filled: *clock,
@@ -461,9 +609,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         self.collect_with_tables(card).0
     }
 
-    pub(crate) fn collect_with_tables(&mut self, card: &impl Card) -> (Vec<Tail>, Vec<T>) {
-        self.dead.clear();
-        self.dead_snapshots.clear();
+    pub(crate) fn collect_with_tables(&mut self, card: &impl Card) -> (Vec<Tail>, Vec<T>, Vec<S>) {
+        let mut dropped = std::mem::take(&mut self.dead);
         self.recorded.retain(|&cmd, r| card.current(cmd) == r.turn);
         let mut stood = [None; sync::LANES];
         let mut reached = |lane: usize| *stood[lane].get_or_insert_with(|| card.reached(lane));
@@ -481,7 +628,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             read.push(e.tail());
             tables.push(e.table);
         }
-        (read, tables)
+        self.cache.collect(&self.pending, &mut dropped);
+        (read, tables, dropped)
     }
 
     #[cfg(test)]
@@ -577,7 +725,7 @@ mod tests {
             64
         }
 
-        fn write(&self, slots: &[[u64; 2]]) {
+        fn write(&self, slots: &[[u64; 2]], _: &RowUpdates) {
             let mut f = self.0.lock().unwrap();
             f.rows = slots.iter().map(|s| s[0]).filter(|&va| va != 0).collect();
             f.rows.sort_unstable();
@@ -856,7 +1004,7 @@ mod tests {
             self.cap
         }
 
-        fn write(&self, slots: &[[u64; 2]]) {
+        fn write(&self, slots: &[[u64; 2]], _: &RowUpdates) {
             assert_eq!(slots.len(), self.cap as usize);
             *self.inner.lock().unwrap() = slots.to_vec();
         }
@@ -888,7 +1036,7 @@ mod tests {
         assert_eq!(t1.entries(), [(X, X)]);
         assert_eq!(t2.entries(), [(X, X)]);
         assert!(ledger.cache.valid);
-        assert!(Arc::ptr_eq(&ledger.pending[0].resolved, &ledger.pending[1].resolved));
+        assert_eq!(ledger.pending[0].resolved, ledger.pending[1].resolved);
 
         ledger.built(LIST_B, 1, Y, Arc::clone(&by));
         let t3 = HashedFake::new(32);
@@ -900,7 +1048,7 @@ mod tests {
         assert_eq!(ledger.cache.cap, 32);
 
         card.reach(0, 2);
-        let (reads, tables) = ledger.collect_with_tables(&card);
+        let (reads, tables, _dropped) = ledger.collect_with_tables(&card);
         assert_eq!(reads.len(), 3);
         assert_eq!(tables.len(), 3);
         assert_eq!(ledger.len(), 0);

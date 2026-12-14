@@ -568,8 +568,18 @@ fn scan_lanes_for_pool(
         let mut marked = u64::MAX;
         while next < published {
             let end = published.min(next + DRAIN_CHUNK);
-            for i in next..end {
-                dsts[(i - next) as usize] = record_dst(lane, i);
+            let count = (end - next) as usize;
+            let k0 = next as usize & LANE_MASK;
+            let first = (LANE_RECORDS - k0).min(count);
+            let base = (lane + LANE_DSTS) as *const AtomicU64;
+            // SAFETY: ring buffer holds `LANE_RECORDS` u64 entries written concurrently by title stubs.
+            unsafe {
+                for j in 0..first {
+                    dsts[j] = (*base.add(k0 + j)).load(Ordering::Relaxed);
+                }
+                for j in 0..(count - first) {
+                    dsts[first + j] = (*base.add(j)).load(Ordering::Relaxed);
+                }
             }
             let whole = first_whole(lane, next);
             lost |= whole > next;

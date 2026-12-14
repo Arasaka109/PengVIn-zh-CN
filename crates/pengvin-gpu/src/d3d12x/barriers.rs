@@ -857,7 +857,13 @@ fn texture_image_barrier_eligible(
     after_access: VkAccessFlags2,
     aspect: u32,
     allow_uav: bool,
+    shared_shadow: bool,
 ) -> bool {
+    // A copy to D16 can be followed by a storage read on R16 with no depth pass
+    // between them. An image barrier on the D16 alone cannot cover the alias.
+    if shared_shadow && before_access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) != 0 {
+        return false;
+    }
     const SHADER_WRITES: VkAccessFlags2 =
         VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     const ATT_READS: VkAccessFlags2 =
@@ -882,14 +888,18 @@ struct Texture {
     image: u64,
     range: VkImageSubresourceRange,
     allow_uav: bool,
+    shared_shadow: bool,
 }
 
-fn texture(res: This) -> Option<Texture> {
-    let made = crate::resource::made(res)?;
-    if made.desc.dimension < 2 {
-        return None;
-    }
-    let (native, _) = super::textures::lookup(made.address, &made.desc)?;
+const TEX_CACHE_SLOTS: usize = 64;
+
+thread_local! {
+    static TEX_CACHE: std::cell::RefCell<[Option<(crate::resource::Made, u64, Option<Texture>)>; TEX_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([None; TEX_CACHE_SLOTS]) };
+}
+
+fn texture_from_native(made: &crate::resource::Made, found: Option<(backend::NativeImageHandle, crate::resource::ResourceDesc, bool)>) -> Option<Texture> {
+    let (native, _, shared_shadow) = found?;
     if native.image == 0 {
         return None;
     }
@@ -904,7 +914,37 @@ fn texture(res: This) -> Option<Texture> {
             layer_count,
         },
         allow_uav: made.desc.flags & 0x4 != 0,
+        shared_shadow,
     })
+}
+
+fn texture(res: This) -> Option<Texture> {
+    let made = crate::resource::made(res)?;
+    if made.desc.dimension < 2 {
+        return None;
+    }
+    if backend::texture_sweep_policy().is_some() {
+        return texture_from_native(&made, super::textures::lookup_with_shadow(made.address, &made.desc));
+    }
+    let slot = (((made.address >> 12) ^ (made.address >> 18)) as usize) & (TEX_CACHE_SLOTS - 1);
+    let gen_now = super::textures::store_gen();
+    if let Some(hit) = TEX_CACHE.with(|cache| {
+        if let Some((k, g, cached)) = cache.borrow()[slot]
+            && g == gen_now
+            && k == made
+        {
+            return Some(cached);
+        }
+        None
+    }) {
+        return hit;
+    }
+    let (found, seen_gen) = super::textures::lookup_with_shadow_gen(made.address, &made.desc);
+    let result = texture_from_native(&made, found);
+    TEX_CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = Some((made, seen_gen, result));
+    });
+    result
 }
 
 type Masks = (VkPipelineStageFlags2, VkAccessFlags2, VkPipelineStageFlags2, VkAccessFlags2);
@@ -967,7 +1007,9 @@ impl Gather<'_> {
             Some(k) => (self.textures[k].1, self.textures[k].2),
             None => (texture(res), None),
         };
-        match found.filter(|t| texture_image_barrier_eligible(masks.1, masks.3, t.range.aspect_mask, t.allow_uav)) {
+        match found.filter(|t| {
+            texture_image_barrier_eligible(masks.1, masks.3, t.range.aspect_mask, t.allow_uav, t.shared_shadow)
+        }) {
             Some(t) => {
                 let at = self.image(masks, t.image, t.range, into);
                 if let (Some(k), Some(at)) = (slot, at) {
@@ -2010,6 +2052,7 @@ mod tests {
             VK_ACCESS_2_SHADER_READ_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
             false,
+            false,
         ));
         assert!(texture_image_barrier_eligible(
             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
@@ -2017,23 +2060,27 @@ mod tests {
             VK_ACCESS_2_SHADER_READ_BIT,
             depth_aspect,
             false,
+            false,
         ));
         assert!(texture_image_barrier_eligible(
             UAV,
             VK_ACCESS_2_SHADER_READ_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
             true,
+            false,
         ));
         assert!(texture_image_barrier_eligible(
             VK_ACCESS_2_NONE,
             VK_ACCESS_2_SHADER_READ_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
             false,
+            false,
         ));
         assert!(!texture_image_barrier_eligible(
             UAV,
             VK_ACCESS_2_SHADER_READ_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
+            false,
             false,
         ));
         assert!(!texture_image_barrier_eligible(
@@ -2041,11 +2088,29 @@ mod tests {
             VK_ACCESS_2_SHADER_READ_BIT,
             depth_aspect,
             true,
+            false,
         ));
         assert!(!texture_image_barrier_eligible(
             UAV,
             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn copied_depth_needs_a_memory_barrier_for_access_through_shared_storage() {
+        let aspect = backend::VK_IMAGE_ASPECT_DEPTH_BIT;
+        let copy = state_to_vk(STATE_COPY_DEST).1;
+        let storage = state_to_vk(STATE_UNORDERED_ACCESS).1;
+        assert!(!texture_image_barrier_eligible(copy, storage, aspect, true, true));
+        assert!(texture_image_barrier_eligible(copy, storage, aspect, true, false));
+        assert!(!texture_image_barrier_eligible(
+            enhanced_access(ACCESS_COPY_DEST).unwrap(),
+            enhanced_access(ACCESS_UNORDERED_ACCESS).unwrap(),
+            aspect,
+            true,
             true,
         ));
     }

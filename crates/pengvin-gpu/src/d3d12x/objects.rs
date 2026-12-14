@@ -11,6 +11,8 @@ use super::backend::{
 };
 use crate::vk::ffi::{VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT, VkCommandBuffer, VkShaderEXT};
 
+pub mod warm;
+
 const GRAPHICS_STAGES: [u32; 7] = [
     VK_SHADER_STAGE_VERTEX_BIT,
     VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
@@ -407,7 +409,34 @@ pub(crate) fn stage(
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
 ) -> Result<(Arc<StageObject>, Made), String> {
-    stage_in(Registry::global(), vk, input, stored, stored_spirv, translate)
+    staged(Registry::global(), vk, input, stored, stored_spirv, translate, &warm::asked)
+}
+
+/// A title's ask: every one that gets an object is told to `asked`, a warmed object included, so
+/// the warm-up's list keeps what each run asks for in the order of its last use.
+fn staged(
+    registry: &Arc<Registry>,
+    maker: &dyn Maker,
+    input: &StageInput,
+    stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    asked: &dyn Fn(&StageInput, &Arc<StageObject>),
+) -> Result<(Arc<StageObject>, Made), String> {
+    let made = stage_in(registry, maker, input, stored, stored_spirv, translate, Asker::Title);
+    if let Ok((object, _)) = &made {
+        asked(input, object);
+    }
+    made
+}
+
+/// Who asks for an object: what a refused stored binary leads to differs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// Compiles instead.
+    Title,
+    /// Leaves it to the title.
+    WarmUp,
 }
 
 fn first_refusal(key: &[u8; 32]) -> bool {
@@ -423,6 +452,7 @@ fn stage_in(
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    asker: Asker,
 ) -> Result<(Arc<StageObject>, Made), String> {
     let key = input.key();
     registry.get_or_make(key, input.stage, |unstored| {
@@ -432,6 +462,9 @@ fn stage_in(
                 Ok(shader) => {
                     *unstored = false;
                     return Ok((registry.compiled(shader, None), Made::Binary));
+                }
+                Err(err) if asker == Asker::WarmUp => {
+                    tracing::debug!(%err, stage = input.stage, object = crate::d3d12x::precompile::hex(&key), "a stored binary made no stage object in the warm-up: the title makes it when it asks");
                 }
                 Err(err) => {
                     if first_refusal(&key) {
@@ -472,7 +505,8 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
         link: Link::default(),
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false),
     };
-    let (object, _) = stage(vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())))?;
+    // Not through `stage`: an object of ours has no stored binary, so it is not listed for the warm-up.
+    let (object, _) = stage_in(Registry::global(), vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())), Asker::Title)?;
     Bound::compute(object).map(Arc::new)
 }
 
@@ -741,7 +775,7 @@ mod tests {
                 .map(|_| {
                     s.spawn(|| {
                         let none = |_: &[u8; 32]| None;
-                        stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv).unwrap()
+                        stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv, Asker::Title).unwrap()
                     })
                 })
                 .collect();
@@ -763,7 +797,7 @@ mod tests {
         }));
         let fake = Fake::default();
         let none = |_: &[u8; 32]| None;
-        let make = |input: StageInput| stage_in(&registry, &fake, &input, &none, &none, &spirv).unwrap();
+        let make = |input: StageInput| stage_in(&registry, &fake, &input, &none, &none, &spirv, Asker::Title).unwrap();
 
         let (a, made_a) = make(input(1, PS, 0));
         let (b, made_b) = make(input(2, PS, 0));
@@ -799,7 +833,7 @@ mod tests {
                     let (registry, fake) = (&registry, &fake);
                     s.spawn(move || {
                         let none = |_: &[u8; 32]| None;
-                        stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv).unwrap()
+                        stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv, Asker::Title).unwrap()
                     })
                 })
                 .collect();
@@ -810,6 +844,34 @@ mod tests {
         assert_eq!(got.iter().filter(|(_, how)| *how == Made::Shared).count(), 7);
         assert!(got.iter().all(|(object, _)| object.shader() == got[0].0.shader()));
         assert_eq!(registry.len(), 8);
+    }
+
+    #[test]
+    fn a_title_waiter_compiles_after_the_driver_refuses_a_warm_binary() {
+        let registry = registry();
+        let fake = Fake { refuse_binaries: true, ..Default::default() };
+        let input = input(1, PS, 0);
+        let none = |_: &[u8; 32]| None;
+        let (claimed, ready) = std::sync::mpsc::channel();
+
+        let (object, made) = std::thread::scope(|scope| {
+            let warm = scope.spawn(|| {
+                let stored = |_: &[u8; 32]| {
+                    claimed.send(()).unwrap();
+                    registry.await_waiting(1);
+                    Some(vec![1; 16])
+                };
+                stage_in(&registry, &fake, &input, &stored, &none, &|| Arc::new(Err(String::new())), Asker::WarmUp)
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let title = stage_in(&registry, &fake, &input, &none, &none, &spirv, Asker::Title).unwrap();
+            assert!(warm.join().unwrap().is_err());
+            title
+        });
+
+        assert_eq!(made, Made::Compiled);
+        assert!(object.unstored());
+        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -824,7 +886,7 @@ mod tests {
                 .into_iter()
                 .map(|translation| {
                     let (registry, fake) = (&registry, &fake);
-                    s.spawn(move || stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv))
+                    s.spawn(move || stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv, Asker::Title))
                 })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
@@ -837,7 +899,7 @@ mod tests {
 
         // The failed key's slots were cleared, not left making: asking again shares what was made.
         for translation in [1, 2] {
-            let (object, _) = stage_in(&registry, &fake, &input(translation, PS, 0), &none, &none, &spirv).unwrap();
+            let (object, _) = stage_in(&registry, &fake, &input(translation, PS, 0), &none, &none, &spirv, Asker::Title).unwrap();
             assert_eq!(object.shader(), made[0].0.shader());
         }
         assert_eq!(fake.spirv_asked.load(Ordering::SeqCst), 2);
@@ -849,28 +911,28 @@ mod tests {
         let fake = Fake { refuse_binaries: true, ..Default::default() };
         let none = |_: &[u8; 32]| None;
         let stale = |_: &[u8; 32]| Some(vec![0xde, 0xad]);
-        let (first, made) = stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv).unwrap();
+        let (first, made) = stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv, Asker::Title).unwrap();
         assert_eq!(made, Made::Compiled);
         assert!(first.unstored());
 
-        let (refused, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv).unwrap();
+        let (refused, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv, Asker::Title).unwrap();
         assert_eq!(made, Made::Shared);
         assert_eq!(refused.shader(), first.shader());
         assert!(refused.unstored(), "the refused entry under this key would never be replaced");
         assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
 
-        let (unreadable, made) = stage_in(&registry, &fake, &input(3, PS, 0), &none, &none, &spirv).unwrap();
+        let (unreadable, made) = stage_in(&registry, &fake, &input(3, PS, 0), &none, &none, &spirv, Asker::Title).unwrap();
         assert_eq!(made, Made::Shared);
         assert!(unreadable.unstored(), "an unreadable entry under this key would never be replaced");
 
         refused.mark_stored();
-        let (again, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv).unwrap();
+        let (again, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv, Asker::Title).unwrap();
         assert_eq!(made, Made::Registry);
         assert!(!again.unstored(), "a repaired entry would be rewritten at every later hit");
 
         let loaded = Fake::default();
         let good = |_: &[u8; 32]| Some(vec![1]);
-        let (from_binary, made) = stage_in(&self::registry(), &loaded, &input(4, PS, 0), &good, &none, &spirv).unwrap();
+        let (from_binary, made) = stage_in(&self::registry(), &loaded, &input(4, PS, 0), &good, &none, &spirv, Asker::Title).unwrap();
         assert_eq!(made, Made::Binary);
         assert!(!from_binary.unstored());
     }

@@ -1,4 +1,5 @@
 mod bench;
+pub mod bus;
 pub mod channel;
 pub mod child;
 pub mod clock;
@@ -41,7 +42,8 @@ use spec::{Spec, Unit};
 
 #[derive(clap::Args)]
 pub struct Layers {
-    /// A [profile.NAME] of the config file, applied over the rest of it.
+    /// A [profile.NAME] of the config file, applied over the rest of it. Without one, `pengvin run` takes the
+    /// profile last picked in the launcher; `default` names none.
     #[arg(short, long, value_name = "NAME")]
     profile: Option<String>,
     /// Override any config key for this run, like display.output=1920x1080.
@@ -59,10 +61,30 @@ impl Layers {
         }
         Ok(Asked {
             file: self.config.clone(),
-            profile: self.profile.clone(),
+            // `--profile default` names the top of the file, the profile the launcher calls default.
+            profile: self.profile.clone().filter(|name| name != "default"),
             flags,
         })
     }
+}
+
+/// The profile for a run: the one named, else (for a plain run of the usual config file, not a benchmark) the one
+/// last picked in the launcher, so a run here plays the same saves as Play there.
+fn chosen(named: Option<&str>, own_config: bool, benched: bool, last: impl FnOnce() -> Option<String>) -> Option<String> {
+    match named {
+        Some("default") => None,
+        Some(name) => Some(name.to_owned()),
+        None if own_config || benched => None,
+        None => last(),
+    }
+}
+
+/// The launcher's last profile, if config.toml still has it.
+fn last_picked() -> Option<String> {
+    let name = crate::gui::preferences::Preferences::load().ok()?.profile()?;
+    crate::settings::resolve(None, Some(&name), &[]).ok()?;
+    eprintln!("pengvin: profile {name}, last picked in the launcher (--profile default for none)");
+    Some(name)
 }
 
 #[derive(clap::Args)]
@@ -150,6 +172,13 @@ pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
     ExitCode::from(failures.first().map_or(1, Failure::code))
 }
 
+/// Where this run's PengVIn menu writes, and which of the keys it reads a `--set` gave.
+pub(crate) fn menu_written(resolved: &crate::settings::Resolved) -> crate::settings::Written {
+    // These two have no menu row but change what the graphics rows show.
+    let unlisted: &[&str] = &["title.console", "dev.lod_scale"];
+    resolved.written(&[crate::pengvin_menu::shared::KEYS, crate::graphics_ui::KEYS, unlisted].concat())
+}
+
 pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, title_args: &[String], probes: Option<RawFd>) -> Spec<TitleHandoff> {
     Spec {
         unit: plan.scope.then(|| Unit {
@@ -165,7 +194,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             settings: plan.settings.clone(),
             auto_pager: plan.settings.dev.pager_drift == crate::settings::PagerDrift::Off
                 && matches!(resolved.origins.of("dev.pager_vram"), pengvin_core::config::Source::Default),
-            written: resolved.written(crate::pengvin_menu::shared::KEYS),
+            written: menu_written(resolved),
             exe: plan.game.exe(),
             probes,
             benchmark: None,
@@ -190,6 +219,8 @@ pub fn run(args: Args) -> ExitCode {
         Ok(asked) => asked,
         Err(failure) => return refused(&reporter, &[failure]),
     };
+    let layers = &args.config.layers;
+    asked.profile = chosen(layers.profile.as_deref(), layers.config.is_some(), args.bench.is_some(), last_picked);
     if let Some(scene) = &args.scene {
         // First, so that --set and the rest still change what it sets.
         asked.flags.insert(0, scene::flag(scene));
@@ -228,13 +259,27 @@ pub fn run(args: Args) -> ExitCode {
     started(&asked, "pengvin run", &wanted, &reporter)
 }
 
-pub fn play(profile: Option<String>, reporter: &Reporter) -> ExitCode {
+pub fn play(profile: Option<String>, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
+    let flags = match gpu.map(gpu_flags).transpose() {
+        Ok(flags) => flags.unwrap_or_default(),
+        Err(failure) => return refused(reporter, &[failure]),
+    };
     let asked = Asked {
         file: None,
         profile,
-        flags: Vec::new(),
+        flags,
     };
     started(&asked, "pengvin gui", &Wanted::default(), reporter)
+}
+
+/// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, the system's otherwise), and
+/// that card alone among the ones the driver shows.
+fn gpu_flags((vendor, device): (u32, u32)) -> Result<Vec<Flag>, Failure> {
+    let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
+    Ok(vec![
+        Flag::set(&format!("driver.vulkan={vulkan}"))?,
+        Flag::set(&format!("driver.env.{}={vendor:04x}:{device:04x}", pengvin_gpu::vk::context::GPU_ENV))?,
+    ])
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
@@ -271,7 +316,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let _awake = record::keep_gpus_awake(&plan.gpus);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    let passed = precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log));
+    let passed = precompile::pass(&steps, plan.settings.run.precompile, Some(&unit), reporter, Some(&log), true);
     if passed? == Passed::Interrupted {
         return Ok(ExitCode::from(130));
     }
@@ -350,6 +395,16 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let lost = ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. }));
     let outcome = record::outcome(exit, child::stopped(), lost, &kernel_report, dump.as_deref());
     let profiled = recording.finish(exit.code(), outcome, reporter);
+    let lost_why: Vec<&str> = ran
+        .said
+        .iter()
+        .filter_map(|message| match message {
+            Message::DeviceLost { why } => Some(why.as_str()),
+            _ => None,
+        })
+        .collect();
+    let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
+    let cause = record::cause(outcome, &kernel_report, &lost_why, rebar_off);
     let xids = kernel_report.xids;
     let benched = wanted.bench.map(|bench| Benched::new(bench, &ran.said));
     let scened = wanted.scene.as_ref().zip(shots.as_deref()).map(|(scene, shots)| Scened::new(scene, &ran.said, shots));
@@ -361,6 +416,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         "ended": clock::iso(ended),
         "exit_code": exit.code(),
         "outcome": outcome,
+        "cause": cause,
         "commit": crate::revision::SHORT,
         "exe": plan.exe,
         "game": plan.game,
@@ -393,6 +449,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         outcome,
         record: record_path,
         xids,
+        cause,
     });
 
     if child::stopped() {
@@ -489,7 +546,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
     let shown = |entry: &&pengvin_core::config::Entry| {
         !entry.key.starts_with("dev.")
             || entry.source != pengvin_core::config::Source::Default
-            || matches!(entry.key.as_str(), "dev.pager_vram" | "dev.shadow_batch" | "dev.lighting_first")
+            || matches!(entry.key.as_str(), "dev.pager_vram" | "dev.slot2_demand" | "dev.shadow_batch" | "dev.lighting_first")
     };
     let value = |entry: &pengvin_core::config::Entry| entry.value.as_ref().map_or_else(|| "unset".to_owned(), ToString::to_string);
     let width = entries
@@ -557,7 +614,7 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
     let done = match command {
         Shaders::Compile { first_uses } => {
             let wanted = if first_uses { Precompile::First } else { Precompile::All };
-            precompile::pass(&steps, wanted, Some(&unit), &reporter, None).map(|passed| match passed {
+            precompile::pass(&steps, wanted, Some(&unit), &reporter, None, true).map(|passed| match passed {
                 Passed::Done => ExitCode::SUCCESS,
                 Passed::Failed => ExitCode::FAILURE,
                 Passed::Interrupted => ExitCode::from(130),
@@ -586,6 +643,40 @@ pub fn rest(handoff_fd: i32, channel_fd: i32) -> ExitCode {
         Err(why) => {
             eprintln!("pengvin: {why}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod chosen_tests {
+    use super::{chosen, gpu_flags};
+
+    #[test]
+    fn a_picked_card_takes_its_makers_driver_and_is_named_to_vulkan() {
+        let resolve = |gpu| {
+            let asked = super::Asked { file: Some(std::path::PathBuf::from("/dev/null")), profile: None, flags: gpu_flags(gpu).unwrap() };
+            asked.resolve().unwrap().settings.driver
+        };
+        let amd = resolve((0x1002, 0x744c));
+        assert_eq!(amd.vulkan, crate::settings::Vulkan::Radv);
+        assert_eq!(amd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("PENGVIN_GPU", "1002:744c")]);
+        let nvidia = resolve((0x10de, 0x2487));
+        assert_eq!(nvidia.vulkan, crate::settings::Vulkan::Host);
+        assert_eq!(pengvin_gpu::vk::context::parse_gpu(&nvidia.env.values().next().unwrap()), Some((0x10de, 0x2487)));
+    }
+
+    #[test]
+    fn a_run_takes_the_named_profile_else_the_launchers_unless_its_config_or_a_benchmark_is_its_own() {
+        let last = || Some("home".to_owned());
+        let cases = [
+            (Some("work"), false, false, Some("work")),
+            (Some("default"), false, false, None),
+            (None, false, false, Some("home")),
+            (None, true, false, None),
+            (None, false, true, None),
+        ];
+        for (named, own_config, benched, want) in cases {
+            assert_eq!(chosen(named, own_config, benched, last).as_deref(), want, "{named:?} {own_config} {benched}");
         }
     }
 }

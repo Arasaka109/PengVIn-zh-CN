@@ -300,7 +300,7 @@ impl CardBuffers {
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         };
         let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        let staging = match vk.ctx.create_buffer(
+        let staging = match vk.ctx.create_shared_buffer(
             STAGING_BYTES,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -331,7 +331,7 @@ impl CardBuffers {
                 None => crate::um::free_card_memory_for_keep_cpu(memory),
             }
         }
-        let card = match vk.ctx.create_buffer(BINDLESS_POOL_BYTES, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
+        let card = match vk.ctx.create_shared_buffer(BINDLESS_POOL_BYTES, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
             Ok(c) => c,
             Err(e) => {
                 vk.ctx.destroy_buffer_alloc(staging);
@@ -403,6 +403,7 @@ struct Engine {
     pool_start: u64,
     bufs: Arc<CardBuffers>,
     redirected: bool,
+    shared: Option<u64>,
     stats: Stats,
 }
 
@@ -642,7 +643,22 @@ fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() ->
         // title's boot free-list chain too).
         DIRTY.mark_all();
     }
-    *e = Some(Engine { pool_start: start, bufs, redirected, stats: Stats::default() });
+    let shared = (redirected
+        && crate::settings::settings().shared_tables
+        && size > BINDLESS_POOL_BYTES
+        && start.checked_add(size).is_some())
+    .then(|| {
+        let at = (start + BINDLESS_POOL_BYTES) as usize;
+        let len = (size - BINDLESS_POOL_BYTES) as usize;
+        crate::um::keep(at, len, crate::um::Keep::SharedTable)
+    });
+    *e = Some(Engine {
+        pool_start: start,
+        bufs,
+        redirected,
+        shared,
+        stats: Stats::default(),
+    });
     drop(e);
     tracing::info!(
         start = format_args!("{start:#x}"),
@@ -696,6 +712,9 @@ pub(crate) fn heap_gone(start: u64) {
         restore(start);
     }
     drop(e);
+    if let Some(mark) = gone.shared {
+        crate::um::unkeep(mark);
+    }
     tracing::info!(
         start = format_args!("{start:#x}"),
         stats = ?gone.stats,
@@ -824,6 +843,7 @@ mod tests {
             pool_start: pool.as_ptr() as u64,
             bufs: fake_bufs(staging),
             redirected: false,
+            shared: None,
             stats: Stats::default(),
         }
     }

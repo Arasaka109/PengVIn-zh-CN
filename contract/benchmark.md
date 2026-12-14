@@ -370,9 +370,9 @@ keys and their value types are listed below.
 
 | Value type | Exact settings keys |
 | --- | --- |
-| Path presence (`set` or `unset`) | `game`, `paths.saves`, `paths.cache`, `paths.logs`, `paths.deps`, `title.dialog`, `display.hud_config`, `input.mouse_tune`, `dev.threads_log`, `dev.mod_menu`, `dev.script.route` |
+| Path presence (`set` or `unset`) | `game`, `paths.saves`, `paths.cache`, `paths.logs`, `paths.deps`, `title.dialog`, `display.hud_config`, `input.mouse_tune`, `dev.threads_log`, `dev.mod_menu`, `dev.asi`, `dev.script.route` |
 | Boolean | `title.splash`, `title.menu`, `display.fullscreen`, `display.vsync`, `display.frame_generation`, `display.hud`, `display.hdr`, `audio.mute`, `run.rest`, `profiling.ops`, `dev.arena`, `dev.hold_watchdog`, `dev.dump_shared` |
-| Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.hdr_paper_white`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `display.perf_hud_background`, `dev.present_limit` |
+| Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `display.perf_hud_background`, `dev.present_limit` |
 | Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console`, `audio.speakers` |
 
 `display.upscaler` admits `title`, `fsr4`, `fsr3` and `off`;
@@ -382,7 +382,9 @@ keys and their value types are listed below.
 `balanced`, `performance` and `ultra_performance`. Snapshots from before
 `display.upscaler` carry `display.fsr4` with `off` or one of those qualities
 and stay valid, and snapshots from before `display.frame_start` carry
-`dev.anti_lag` with a boolean and stay valid.
+`dev.anti_lag` with a boolean and stay valid. Snapshots from before HDR10
+passed through unscaled carry `display.hdr_paper_white` with a number and
+stay valid.
 
 A custom `driver.vulkan` manifest carries the allowlisted driver family
 and only the presence of its ICD path. Use an allowlist for provenance.

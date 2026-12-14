@@ -1,6 +1,8 @@
 pub(super) fn write_signal(at: usize) -> Option<i32> {
+    // SAFETY: the child only makes the calls below and exits.
     let child = unsafe { libc::fork() };
     if child == 0 {
+        // SAFETY: `prctl` and `_exit` take plain values; a write that faults ends only this child, which is what the probe is for.
         unsafe {
             if libc::prctl(libc::PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) != 0 {
                 libc::_exit(1);
@@ -12,6 +14,7 @@ pub(super) fn write_signal(at: usize) -> Option<i32> {
     assert!(child > 0, "fork: {}", std::io::Error::last_os_error());
     let mut status = 0;
     loop {
+        // SAFETY: `child` is ours to reap, and `status` is a valid out-pointer.
         if unsafe { libc::waitpid(child, &mut status, 0) } == child {
             break;
         }

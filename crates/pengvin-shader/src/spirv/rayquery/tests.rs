@@ -112,7 +112,7 @@ fn lift_and_validate_all_cached_rt_shaders() {
         opts.strip_custom_ext_for_validation = true;
 
         let mut cfg = Cfg::build(&native.code, opts.wave64, opts.vgprs).unwrap();
-        let plan = analyze(&cfg, opts.wave64);
+        let mut plan = analyze(&cfg, opts.wave64);
         for q in &plan.query_list {
             if let Some(cb) = &q.callback {
                 let check_inst = |orig_b: usize, ins: &crate::gfx10::Instruction| {
@@ -836,10 +836,21 @@ fn a_view_in_user_sgprs_is_untraced() {
 }
 
 #[test]
+fn traversal_stack_stays_live_through_the_last_hit_read() {
+    let code = build_synthetic_bvh64_shader(false, false);
+    let cfg = Cfg::build(&code, false, 8).unwrap();
+    let plan = analyze(&cfg, false);
+    let last = plan.attr_loads.keys().map(|&(b, _)| b).max().unwrap();
+
+    assert!(plan.can_split_at(&cfg, *plan.query_list[0].loop_blocks.iter().min().unwrap()));
+    assert!(!plan.can_split_at(&cfg, last));
+}
+
+#[test]
 fn synthetic_bvh64_opaque_lifts_all_attr_landmines_and_respects_flags() {
     let code = build_synthetic_bvh64_shader(false, false);
     let mut cfg = Cfg::build(&code, false, 8).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1, "expected 1 lifted BVH64 query");
     assert!(!plan.has_any_callback());
     plan.apply_to_cfg(&mut cfg, false);
@@ -1543,7 +1554,7 @@ fn rebased_tlas_checks_title_address_and_bounds_before_accel_convert() {
 fn block_reads_keep_pre_loop_walk_inputs_live() {
     let code = build_synthetic_bvh64_shader(false, false);
     let mut cfg = Cfg::build(&code, false, 112).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1);
     let orig_x_vgpr = match plan.query_list[0].origin_srcs[0] {
         InputSrc::Reg(Reg::V(r)) => r as usize,
@@ -1602,6 +1613,46 @@ fn null_tlas_counter_emits_guarded_atomic_add_and_validates() {
             "expected guarded OpAtomicIAdd for null-TLAS counter before OpRayQueryInitializeKHR"
         );
         spirv_val(&with.words).expect("null-TLAS counter shader must pass spirv-val");
+    }
+}
+
+#[test]
+fn a_switched_off_part_gates_its_rays_on_the_live_word() {
+    const WORD: u64 = (1u64 << 37) - (20 << 20) + 64;
+    // (case, option, whether the word's bit gates the trace)
+    let cases = [("no part", None, false), ("reflections", Some((WORD, 1u32 << 0)), true), ("shadows", Some((WORD, 1u32 << 2)), true)];
+    let code = build_synthetic_bvh64_shader(false, false);
+    for (name, part, gated) in cases {
+        let opts = ShaderOptions {
+            stage: crate::spirv::ShaderStage::Compute,
+            wave64: false,
+            vgprs: 112,
+            user_sgpr_count: 6,
+            workgroup_size: [32, 1, 1],
+            target: Target { ray_nodes: RayNodes::Structures, ..Target::default() },
+            rq_part_off: part,
+            ..ShaderOptions::default()
+        };
+        let words = translate_gfx10_to_spirv(&code, &opts).expect("translates").words;
+        spirv_val(&words).unwrap_or_else(|e| panic!("case {name}: spirv-val: {e}"));
+        let mut insts = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            insts.push((words[i] & 0xFFFF, &words[i + 1..i + wc]));
+            i += wc;
+        }
+        let bit = part.map_or(u32::MAX, |(_, bit)| bit);
+        let bit_ids: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == bit).map(|(_, a)| a[1]).collect();
+        let zero_ids: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == 0).map(|(_, a)| a[1]).collect();
+        let masked: Vec<u32> = insts.iter().filter(|(op, a)| *op == OP_BITWISE_AND && a.len() == 4 && bit_ids.contains(&a[3])).map(|(_, a)| a[1]).collect();
+        let on: Vec<u32> = insts
+            .iter()
+            .filter(|(op, a)| *op == OP_I_EQUAL && a.len() == 4 && masked.contains(&a[2]) && zero_ids.contains(&a[3]))
+            .map(|(_, a)| a[1])
+            .collect();
+        let gates = insts.iter().any(|(op, a)| *op == OP_LOGICAL_AND && a.len() == 4 && (on.contains(&a[2]) || on.contains(&a[3])));
+        assert_eq!(gates, gated, "case {name}");
     }
 }
 
@@ -1848,7 +1899,7 @@ fn two_query_nvidia_shapes_keep_second_tlas_key_live() {
 
     let code = a.bytes();
     let mut cfg = Cfg::build(&code, false, 80).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 2, "expected both Q0 and Q1 to lift");
     plan.apply_to_cfg(&mut cfg, false);
 
@@ -1969,7 +2020,7 @@ fn paired_coop_barrier_ray_query_refuses_cleanly() {
         let mut code = base[..base.len() - 4].to_vec();
         code.extend(tail.iter().flat_map(|w| w.to_le_bytes()));
         let mut cfg = Cfg::build(&code, true, 112).unwrap();
-        let rq = analyze(&cfg, true);
+        let mut rq = analyze(&cfg, true);
         assert_eq!(rq.query_count(), 1, "{pattern}");
         assert!(rq.has_any_callback(), "{pattern}");
         rq.apply_to_cfg(&mut cfg, true);
@@ -2119,6 +2170,8 @@ fn merged_post_loop_single_phi_lifts_and_validates() {
     assert_eq!(plan.query_count(), 2);
     assert_eq!(plan.merged_queries.len(), 1, "expected 1 MergedQuery at B_merge");
     assert_eq!(plan.merged_queries[0].queries, vec![0, 1]);
+    let second = *plan.query_list[1].loop_blocks.iter().min().unwrap();
+    assert!(!plan.can_split_at(&cfg, second), "the join can still read either hit");
     assert!(plan.unrewritten_hit_loads.is_empty(), "{:?}", plan.unrewritten_hit_loads);
     assert!(
         plan.attr_loads.values().all(|al| al.source == AttrSource::Merged(0)),
@@ -2189,6 +2242,62 @@ fn merged_post_loop_cascaded_phi_lifts_and_validates() {
     let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate cascaded-PHI");
     assert!(!compiled.uses_bvh64);
     spirv_val(&compiled.words).expect("spirv-val cascaded-PHI");
+}
+
+/// Loads InstanceId for the hit in `hit_inst_v` of the walk over the TLAS whose `>> 8`
+/// is in `shr8_s`, and stores it at `store_off`.
+fn emit_instance_id_load(a: &mut Gfx10Asm, shr8_s: u32, hit_inst_v: u32, store_off: u32) {
+    a.vop1(0x01, 60, shr8_s, None);
+    a.vop1(0x01, 61, shr8_s + 1, None);
+    a.vop3(0x2FF, 60, 0, iconst(8), vreg(60), 0, 0);
+    a.vop2(0x1B, 60, 0xFF, 60, Some(0xFFFF_FF00));
+    a.vop2(0x16, 62, iconst(3), hit_inst_v, None);
+    a.vop1(0x01, 63, iconst(0), None);
+    a.vop3(0x2FF, 62, 0, iconst(6), vreg(62), 0, 0);
+    a.vop3(0x30F, 64, 106, vreg(60), vreg(62), 0, 0);
+    a.vop1(0x01, 65, vreg(61), None);
+    a.global_load(0x0C, 70, 64, 0x7D, 48);
+    a.global_store(0x1C, 1, 70, 0, store_off);
+}
+
+#[test]
+fn walks_share_a_ray_query_only_when_no_load_of_one_waits_across_the_other() {
+    for (loads_between, share) in [(true, true), (false, false)] {
+        let mut a = Gfx10Asm::new();
+        a.sop2(0x21, 6, 2, iconst(8), None);
+        a.sop2(0x21, 28, 24, iconst(8), None);
+        a.vop2(0x1A, 1, iconst(8), 0, None);
+        a.global_load(0x0E, 2, 1, 0, 0);
+        a.global_load(0x0E, 6, 1, 0, 16);
+        emit_synthetic_opaque_bvh64_loop(&mut a, 2, 6, 24, 25);
+        if loads_between {
+            emit_instance_id_load(&mut a, 6, 24, 32);
+        }
+        emit_synthetic_opaque_bvh64_loop(&mut a, 24, 28, 32, 33);
+        if !loads_between {
+            emit_instance_id_load(&mut a, 6, 24, 32);
+        }
+        emit_instance_id_load(&mut a, 28, 32, 36);
+        a.sopp(0x01, 0);
+
+        let code = a.bytes();
+        let mut cfg = Cfg::build(&code, false, 80).unwrap();
+        let mut plan = analyze(&cfg, false);
+        assert_eq!(plan.query_count(), 2, "loads_between={loads_between}");
+        assert!(plan.merged_queries.is_empty(), "loads_between={loads_between}");
+        assert!(plan.unrewritten_hit_loads.is_empty(), "{:?}", plan.unrewritten_hit_loads);
+        plan.apply_to_cfg(&mut cfg, false);
+        assert_eq!(
+            plan.query_slot(0) == plan.query_slot(1),
+            share,
+            "loads_between={loads_between}"
+        );
+
+        let mut opts = structures_compute_options();
+        opts.vgprs = 80;
+        let compiled = translate_gfx10_to_spirv(&code, &opts).expect("translate two walks");
+        spirv_val(&compiled.words).expect("spirv-val two walks");
+    }
 }
 
 fn post_hit_program() -> Gfx10Asm {
@@ -2540,8 +2649,10 @@ fn build_looped_synthetic_bvh64_shader() -> Vec<u8> {
 fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
     let code = build_looped_synthetic_bvh64_shader();
     let mut cfg = Cfg::build(&code, false, 112).unwrap();
-    let plan = analyze(&cfg, false);
+    let mut plan = analyze(&cfg, false);
     assert_eq!(plan.query_count(), 1, "inner bvh64 loop must lift");
+    let start = *plan.query_list[0].loop_blocks.iter().min().unwrap();
+    assert!(!plan.can_split_at(&cfg, start), "inactive lanes can retain the previous iteration's hit");
     let orig_x = match plan.query_list[0].origin_srcs[0] {
         InputSrc::Reg(Reg::V(r)) => r,
         other => panic!("expected VGPR origin_srcs[0], got {other:?}"),
@@ -2648,6 +2759,7 @@ fn execflow_tracks_ray_query_sgpr_writes_and_merge_snapshot_reads() {
 
     let mut plan = Plan::default();
     plan.query_list.push(Query {
+        stack: 0,
         header: 1,
         exit: 2,
         loop_blocks: HashSet::from([1]),

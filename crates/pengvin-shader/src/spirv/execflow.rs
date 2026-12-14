@@ -242,7 +242,7 @@ pub(crate) fn analyze_with_masks(
         exec: if pixel || counted { LIVE } else { ALL },
         sgpr: [UNKNOWN; 128],
         single_masks: 0,
-        nonempty_masks: if track_masks && !counted { ExecState::EXEC } else { 0 },
+        nonempty_masks: if track_masks && !pixel && !counted { ExecState::EXEC } else { 0 },
     };
     let mut ins: Vec<Option<ExecState>> = vec![None; n];
     ins[0] = Some(entry);

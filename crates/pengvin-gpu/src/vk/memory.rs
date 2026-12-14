@@ -227,6 +227,8 @@ pub struct Allocation {
     zeroed: bool,
     aliasable: bool,
     used_for: Option<ImageUse>,
+    /// The title let go of the image this holds; the bytes come back once the card is done with it.
+    returning: AtomicBool,
 }
 
 impl Allocation {
@@ -256,6 +258,7 @@ impl Allocation {
             zeroed: false,
             aliasable,
             used_for: None,
+            returning: AtomicBool::new(false),
         }
     }
 
@@ -338,6 +341,7 @@ impl Allocation {
             zeroed: self.zeroed,
             aliasable: false,
             used_for: self.used_for,
+            returning: AtomicBool::new(false),
         };
         if let Some(used_for) = self.used_for {
             IN_USE.sub(used_for, self.size);
@@ -359,11 +363,63 @@ impl Allocation {
             IN_USE.sub(used_for, self.size);
         }
     }
+
+    /// Whether the title has let go of the image this holds. Card-only bytes on their way back are room
+    /// [`Heap::card_block`] may count on: a title that rebuilds its render targets makes the new ones before
+    /// the card is done with the old.
+    pub(crate) fn set_returning(&self, on: bool) {
+        let card_only = HEAP.get().is_some_and(|heap| is_card_only(heap.ctx, self.memory_type));
+        if card_only && self.returning.swap(on, Ordering::AcqRel) != on {
+            if on {
+                RETURNING.left(self.size);
+            } else {
+                RETURNING.back(self.size);
+            }
+        }
+    }
+}
+
+/// Card-only bytes of images the title has let go of that are not back in their blocks yet, and the part of
+/// them blocks have already grown on. A byte is spent once: what grows past the budget never exceeds what
+/// is on its way back.
+struct Returning {
+    bytes: AtomicU64,
+    spent: AtomicU64,
+}
+
+static RETURNING: Returning = Returning::new();
+
+impl Returning {
+    const fn new() -> Self {
+        Self { bytes: AtomicU64::new(0), spent: AtomicU64::new(0) }
+    }
+
+    fn left(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    fn back(&self, bytes: u64) {
+        let rest = self.bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
+        self.spent.fetch_min(rest, Ordering::AcqRel);
+    }
+
+    /// Takes `bytes` of the room on its way back, or None when less than that is unspent. Callers hold
+    /// [`Heap::card_growth`], so two growths never take the same bytes.
+    fn spend(&self, bytes: u64) -> Option<u64> {
+        let unspent = self.bytes.load(Ordering::Acquire).saturating_sub(self.spent.load(Ordering::Acquire));
+        (unspent >= bytes).then(|| {
+            self.spent.fetch_add(bytes, Ordering::AcqRel);
+            unspent
+        })
+    }
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.uncount();
+        if *self.returning.get_mut() {
+            RETURNING.back(self.size);
+        }
         if let Some(heap) = HEAP.get() {
             heap.give_back(self);
         }
@@ -1373,6 +1429,16 @@ impl Kind {
         }
         gone
     }
+
+    fn is_refused(&self, bytes: u64, now: Instant, let_go: u64) -> bool {
+        self.refused.is_some_and(|(refused, at, then)| {
+            bytes >= refused && then == let_go && now.saturating_duration_since(at) < REFUSED_FOR
+        })
+    }
+
+    fn note_refused(&mut self, bytes: u64, now: Instant, let_go: u64) {
+        self.refused = Some((bytes, now, let_go));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1559,11 +1625,20 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             grown_on_caller: AtomicU64::new(0),
             spilled: Spilled::default(),
         };
-        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image memory", 0, || {
-            crate::topology::pin_background_worker();
-            tend();
-        }) {
-            tracing::warn!(%why, "no image memory thread; image blocks grow on the threads that need them");
+        // SAFETY: registers a plain function with no captured state before spawning any worker.
+        if unsafe { libc::atexit(stop_tending) } != 0 {
+            tracing::warn!("image memory: no exit hook; image blocks grow on the threads that need them");
+        } else if let Some(init_guard) = EXIT_GATE.try_enter() {
+            match pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image memory", 0, || {
+                crate::topology::pin_background_worker();
+                tend();
+            }) {
+                Ok(handle) => locked(&WORKERS).push(handle),
+                Err(why) => {
+                    tracing::warn!(%why, "no image memory thread; image blocks grow on the threads that need them");
+                }
+            }
+            drop(init_guard);
         }
         heap
     })
@@ -1635,6 +1710,43 @@ fn card_only_among(flags: impl Iterator<Item = u32>, bits: u32) -> Option<u32> {
 pub fn is_card_only(ctx: &'static VkContext, kind: u32) -> bool {
     let heap = heap(ctx);
     Some(kind) != heap.title && kind != heap.pages && kind != heap.space && card_only_type(ctx, 1 << kind.min(31)) == Some(kind)
+}
+
+/// Resolves `dev.targets_on_card` from the card's local heap budget and whether card-only allocations
+/// enable GFX12 compression, keeping explicit choices authoritative.
+pub fn resolve_targets_on_card(
+    asked: crate::settings::TargetsOnCard,
+    local_mib: u64,
+    compresses_card_only: bool,
+) -> (crate::settings::TargetsOnCard, &'static str) {
+    use crate::settings::TargetsOnCard;
+    match asked {
+        TargetsOnCard::Off => (TargetsOnCard::Off, "explicit dev.targets_on_card=off"),
+        TargetsOnCard::All => (TargetsOnCard::All, "explicit dev.targets_on_card=all"),
+        TargetsOnCard::Auto => {
+            if compresses_card_only && local_mib >= 14 * 1024 {
+                (TargetsOnCard::All, "auto: GFX12 compression with >= 14 GiB local VRAM")
+            } else if compresses_card_only {
+                (TargetsOnCard::Off, "auto: local VRAM below 14 GiB; keeping targets in title memory for pager")
+            } else {
+                (TargetsOnCard::Off, "auto: GPU has no card-only compression; keeping targets in title memory for pager")
+            }
+        }
+    }
+}
+
+/// Effective `dev.targets_on_card` mode for `ctx`, resolved once and logged with the card's local VRAM budget.
+pub fn targets_on_card_mode(ctx: &'static VkContext) -> crate::settings::TargetsOnCard {
+    static MODE: OnceLock<crate::settings::TargetsOnCard> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = crate::settings::settings().targets_on_card;
+        let local_mib = ctx.local_vram_mib();
+        let compresses_card_only = ctx.host().compresses_card_only();
+        let (chosen, reason) = resolve_targets_on_card(asked, local_mib, compresses_card_only);
+        debug_assert!(!matches!(chosen, crate::settings::TargetsOnCard::Auto));
+        tracing::info!(?asked, ?chosen, local_mib, compresses_card_only, reason, "dev.targets_on_card: resolved");
+        chosen
+    })
 }
 
 /// An image block in card-only memory (`dev.targets_on_card`), or None when there is no such type for the image
@@ -2159,8 +2271,132 @@ pub fn tell(when: &str) {
     }
 }
 
+struct ExitGateState {
+    stopped: bool,
+    active: usize,
+}
+
+/// Coordinates process-exit teardown across `tend` and `image memory grower` workers.
+struct ExitGate {
+    state: Mutex<ExitGateState>,
+    done: Condvar,
+}
+
+struct ExitGuard<'a>(&'a ExitGate);
+
+impl<'a> ExitGuard<'a> {
+    fn bind_current_thread(self) -> LocalGuard<'a> {
+        HELD_GUARDS.with(|count| count.set(count.get() + 1));
+        LocalGuard(self)
+    }
+}
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = locked(&self.0.state);
+        s.active -= 1;
+        if s.stopped || s.active == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+struct LocalGuard<'a>(ExitGuard<'a>);
+
+impl Drop for LocalGuard<'_> {
+    fn drop(&mut self) {
+        HELD_GUARDS.with(|count| count.set(count.get() - 1));
+    }
+}
+
+std::thread_local! {
+    static HELD_GUARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ExitGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ExitGateState {
+                stopped: false,
+                active: 0,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        locked(&self.state).stopped
+    }
+
+    fn try_enter(&self) -> Option<ExitGuard<'_>> {
+        let mut s = locked(&self.state);
+        if s.stopped {
+            return None;
+        }
+        s.active += 1;
+        Some(ExitGuard(self))
+    }
+
+    fn stop(&self, wake: impl FnOnce()) {
+        {
+            let mut s = locked(&self.state);
+            s.stopped = true;
+        }
+        wake();
+        // Only wait down to the guards currently held by this thread so an exiting worker
+        // drains peer growers without deadlocking on its own guard.
+        let own = HELD_GUARDS.with(std::cell::Cell::get);
+        let mut s = locked(&self.state);
+        while s.active > own {
+            s = self.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static EXIT_GATE: ExitGate = ExitGate::new();
+static WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn reap_finished_workers() {
+    let done = {
+        let mut workers = locked(&WORKERS);
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < workers.len() {
+            if workers[i].is_finished() {
+                done.push(workers.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        done
+    };
+    for handle in done {
+        let _ = handle.join();
+    }
+}
+
+/// Runs at `exit`, before the driver's own exit handlers: those were registered when the driver was loaded, before
+/// the heap existed, and exit runs its handlers in reverse. Passes and spawned growers under way finish; none start after it.
+extern "C" fn stop_tending() {
+    EXIT_GATE.stop(|| {
+        if let Some(heap) = HEAP.get() {
+            heap.ring();
+        }
+    });
+    let me = std::thread::current().id();
+    let handles = std::mem::take(&mut *locked(&WORKERS));
+    for handle in handles {
+        if handle.thread().id() != me {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn tend() {
     let heap = loop {
+        if EXIT_GATE.is_stopped() {
+            return;
+        }
         if let Some(heap) = HEAP.get() {
             break heap;
         }
@@ -2175,7 +2411,12 @@ fn tend() {
                 .unwrap_or_else(|e| e.into_inner());
             *rung = false;
         }
+        let Some(pass) = EXIT_GATE.try_enter() else {
+            return;
+        };
+        let _pass = pass.bind_current_thread();
         heap.tend();
+        reap_finished_workers();
     }
 }
 
@@ -2299,7 +2540,6 @@ impl Heap {
     }
 
     fn release(&self, kind: u32, backing: Backing) {
-        LET_GO.fetch_add(1, Ordering::Relaxed);
         if kind == self.space {
             crate::um::unreserve(backing.address);
         } else if kind == self.pages {
@@ -2309,6 +2549,7 @@ impl Heap {
         } else {
             unsafe { (self.ctx.dev.free_memory)(self.ctx.device, backing.memory, std::ptr::null()) };
         }
+        LET_GO.fetch_add(1, Ordering::Release);
     }
 
     fn allocation(&self, k: &Kind, kind: u32, block: u64, at: u64, size: u64, unknown: Vec<(u64, u64)>) -> Option<Allocation> {
@@ -2316,7 +2557,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, returning: AtomicBool::new(false) })
     }
 
     fn finish_packed_take(
@@ -2374,6 +2615,17 @@ impl Heap {
 
     fn card_block(&self, kind: u32, bytes: u64, reclaim: bool) -> Option<Backing> {
         let _growth = locked(&self.card_growth);
+        if !self.ctx.device_local_fits(kind, bytes)
+            && let Some(returning) = RETURNING.spend(bytes)
+        {
+            static TIMES: AtomicU64 = AtomicU64::new(0);
+            let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::info!(mb = bytes >> 20, returning_mb = returning >> 20, times,
+                    "image memory: a card-only block grows past the budget on the room of images the title let go of");
+            }
+            return self.make_block(kind, bytes);
+        }
         if !self.ctx.device_local_fits(kind, bytes) {
             self.card_room[kind as usize].store(false, Ordering::Release);
             let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
@@ -2430,12 +2682,8 @@ impl Heap {
                 pool.caller_min_block(false, device_local(self.ctx, kind), size)
             };
             let bytes = size.max(align).max(min_caller).next_multiple_of(self.granule(kind));
-            let let_go = LET_GO.load(Ordering::Relaxed);
-            if let Some((refused, at, then)) = k.refused
-                && bytes >= refused
-                && then == let_go
-                && at.elapsed() < REFUSED_FOR
-            {
+            let let_go = LET_GO.load(Ordering::Acquire);
+            if k.is_refused(bytes, Instant::now(), let_go) {
                 if kind == self.space {
                     SPACE_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2458,11 +2706,7 @@ impl Heap {
                 if matches!(grow, Growth::Budgeted) {
                     return None;
                 }
-                let least = k
-                    .refused
-                    .filter(|&(_, _, then)| then == let_go)
-                    .map_or(bytes, |(r, _, _)| r.min(bytes));
-                k.refused = Some((least, Instant::now(), let_go));
+                k.note_refused(bytes, Instant::now(), let_go);
                 if kind == self.space {
                     SPACE_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2607,6 +2851,9 @@ impl Heap {
         let mut pressure: HashMap<u32, bool> = HashMap::new();
         let low = self.title.is_some() && crate::d3d12x::accounts::cached_budget_sample().vram_low();
         for (kind, lock) in self.kinds.iter().enumerate() {
+            if EXIT_GATE.is_stopped() {
+                return;
+            }
             let kind = kind as u32;
             let block_size = self.block_size_for(kind);
             let active = {
@@ -2669,12 +2916,21 @@ impl Heap {
             if blocks == 0 || !room {
                 continue;
             }
-            locked(lock).growing += blocks as u32;
             for _ in 0..blocks {
-                let grower = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image memory grower", 0, move || self.grow(kind));
-                if let Err(why) = grower {
-                    tracing::warn!(%why, "no thread to grow image memory ahead of use");
-                    locked(lock).growing -= 1;
+                let Some(guard) = EXIT_GATE.try_enter() else {
+                    return;
+                };
+                locked(lock).growing += 1;
+                let grower = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image memory grower", 0, move || {
+                    let _guard = guard.bind_current_thread();
+                    self.grow(kind);
+                });
+                match grower {
+                    Ok(handle) => locked(&WORKERS).push(handle),
+                    Err(why) => {
+                        tracing::warn!(%why, "no thread to grow image memory ahead of use");
+                        locked(lock).growing -= 1;
+                    }
                 }
             }
         }
@@ -2847,6 +3103,20 @@ mod tests {
             k.give(block, offset, len, |_, _, _| true);
         }
         assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![(0, GIVE_PIECE, GIVE_PIECE)]);
+    }
+
+    #[test]
+    fn room_on_its_way_back_is_spent_once_and_never_past_what_is_left() {
+        let r = Returning::new();
+        assert_eq!(r.spend(1), None, "nothing is on its way back");
+        r.left(100);
+        assert_eq!(r.spend(60), Some(100));
+        assert_eq!(r.spend(60), None, "40 are unspent");
+        r.back(70);
+        assert_eq!(r.spend(1), None, "the 30 still out are all spent");
+        r.left(50);
+        assert_eq!(r.spend(50), Some(50));
+        assert_eq!(r.spend(1), None);
     }
 
     #[test]
@@ -3254,6 +3524,54 @@ mod tests {
         assert!(k.blocks.is_empty());
         assert_eq!(k.capacity, 0);
     }
+
+    #[test]
+    fn refusal_records_latest_failed_size_and_clears_on_expiry_or_release() {
+        let mut k = Kind::default();
+        let t0 = Instant::now();
+        let almost = t0 + REFUSED_FOR - Duration::from_millis(1);
+        let expired = t0 + REFUSED_FOR;
+
+        k.note_refused(16 * MIB, t0, 1);
+        let size_cases = [
+            ("smaller", 8 * MIB, false),
+            ("equal", 16 * MIB, true),
+            ("larger", 32 * MIB, true),
+        ];
+        for (name, bytes, want) in size_cases {
+            assert_eq!(k.is_refused(bytes, almost, 1), want, "case {name}");
+        }
+        assert!(!k.is_refused(16 * MIB, expired, 1), "refusal should expire at REFUSED_FOR");
+        assert!(!k.is_refused(16 * MIB, almost, 2), "advancing let_go should clear refusal");
+
+        k.note_refused(32 * MIB, expired, 1);
+        assert!(
+            !k.is_refused(16 * MIB, expired, 1),
+            "larger failure after expiry must not revive smaller refusal"
+        );
+        assert!(
+            k.is_refused(32 * MIB, expired + REFUSED_FOR - Duration::from_millis(1), 1),
+            "larger failure after expiry should stay suppressed for REFUSED_FOR"
+        );
+
+        let t1 = expired + REFUSED_FOR;
+        let t1_almost = t1 + REFUSED_FOR - Duration::from_millis(1);
+        let t1_expired = t1 + REFUSED_FOR;
+        k.note_refused(16 * MIB, t1, 2);
+        k.note_refused(32 * MIB, t1_almost, 2);
+        assert!(
+            !k.is_refused(16 * MIB, t1_expired, 2),
+            "overlapping larger failure must not extend smaller refusal past its deadline"
+        );
+        assert!(
+            k.is_refused(32 * MIB, t1_almost + REFUSED_FOR - Duration::from_millis(1), 2),
+            "overlapping larger failure should stay suppressed for its own REFUSED_FOR"
+        );
+        assert!(
+            !k.is_refused(32 * MIB, t1_almost + REFUSED_FOR, 2),
+            "overlapping larger failure should expire at REFUSED_FOR"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3381,7 +3699,7 @@ mod zero_tests {
 
     #[test]
     fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
+        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None, returning: AtomicBool::new(false) };
         let mut rest = a.split(4 * PAGE).unwrap();
         assert_eq!(a.window, 0x1000_0000);
         assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
@@ -3407,6 +3725,7 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
+            returning: AtomicBool::new(false),
         };
         let b = Allocation {
             memory: 7,
@@ -3420,6 +3739,7 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
+            returning: AtomicBool::new(false),
         };
         assert!(a.can_merge_with(&b));
         a.merge_adjacent(b);
@@ -3440,5 +3760,94 @@ mod zero_tests {
         let (_, at, chunk) = k.fit_packed_chunk(4 << 20, PIECE, PAGE, false).unwrap();
         assert_eq!(chunk, 4 << 20, "multi-piece chunk request should take 4 MiB contiguous span");
         assert!(at >= 3 << 20);
+    }
+
+    #[test]
+    fn resolve_targets_on_card_respects_budget_compression_and_explicit_overrides() {
+        use crate::settings::TargetsOnCard;
+
+        // Explicit overrides stay authoritative regardless of card specs.
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::All, 8188, false).0, TargetsOnCard::All);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Off, 16384, true).0, TargetsOnCard::Off);
+
+        // Auto enables card-only targets only for GFX12 with >= 14 GiB local VRAM.
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 16384, true).0, TargetsOnCard::All);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 14 * 1024, true).0, TargetsOnCard::All);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 14 * 1024 - 1, true).0, TargetsOnCard::Off);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 24 * 1024, false).0, TargetsOnCard::Off);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 12288, true).0, TargetsOnCard::Off);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 12288, false).0, TargetsOnCard::Off);
+        assert_eq!(resolve_targets_on_card(TargetsOnCard::Auto, 8188, false).0, TargetsOnCard::Off);
+    }
+
+    #[test]
+    fn exit_gate_drains_active_growers_and_accounts_for_held_guard() {
+        use std::sync::mpsc;
+
+        // 1. Normal stop() closes admission before releasing the peer and returns only after peer completion.
+        let gate = ExitGate::new();
+        let grower_guard = gate.try_enter().expect("grower enters");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let grower_done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let gate_ref = &gate;
+            let grower_done_ref = &grower_done;
+            s.spawn(move || {
+                let _guard = grower_guard.bind_current_thread();
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                grower_done_ref.store(true, Ordering::Release);
+            });
+            entered_rx.recv_timeout(Duration::from_secs(1)).expect("grower entered");
+            s.spawn(move || {
+                gate_ref.stop(|| wake_tx.send(()).unwrap());
+                stopped_tx.send(grower_done_ref.load(Ordering::Acquire)).unwrap();
+            });
+            wake_rx.recv_timeout(Duration::from_secs(1)).expect("stop entered wake");
+            assert!(gate.try_enter().is_none(), "admission must be closed before peer is released");
+            assert!(!grower_done.load(Ordering::Acquire), "grower must still be held");
+            release_tx.send(()).unwrap();
+            let done_at_return = stopped_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("stop() finishes after grower drops");
+            assert!(done_at_return, "grower must be finished when stop() returns");
+        });
+
+        // 2. Worker holding its own guard drains a peer grower down to own=1 and observes completion at return.
+        let self_gate = ExitGate::new();
+        let own_guard = self_gate.try_enter().expect("worker holds pass");
+        let peer_guard = self_gate.try_enter().expect("peer grower active");
+        let (peer_entered_tx, peer_entered_rx) = mpsc::channel();
+        let (peer_wake_tx, peer_wake_rx) = mpsc::channel();
+        let (peer_release_tx, peer_release_rx) = mpsc::channel();
+        let (self_done_tx, self_done_rx) = mpsc::channel();
+        let peer_done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let self_gate_ref = &self_gate;
+            let peer_done_ref = &peer_done;
+            s.spawn(move || {
+                let _guard = peer_guard.bind_current_thread();
+                peer_entered_tx.send(()).unwrap();
+                peer_release_rx.recv().unwrap();
+                peer_done_ref.store(true, Ordering::Release);
+            });
+            peer_entered_rx.recv_timeout(Duration::from_secs(1)).expect("peer entered");
+            s.spawn(move || {
+                let _own = own_guard.bind_current_thread();
+                self_gate_ref.stop(|| peer_wake_tx.send(()).unwrap());
+                self_done_tx.send(peer_done_ref.load(Ordering::Acquire)).unwrap();
+            });
+            peer_wake_rx.recv_timeout(Duration::from_secs(1)).expect("worker stop entered wake");
+            assert!(self_gate.try_enter().is_none(), "admission must be closed before peer is released");
+            assert!(!peer_done.load(Ordering::Acquire), "peer must still be held");
+            peer_release_tx.send(()).unwrap();
+            let peer_done_at_return = self_done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("self-exit must not deadlock");
+            assert!(peer_done_at_return, "peer grower must be finished when worker stop() returns");
+        });
     }
 }

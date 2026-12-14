@@ -1895,6 +1895,42 @@ impl<'a> LoweringCtx<'a> {
         Some(typed)
     }
 
+    fn inline_format_entry(&mut self, fmt: u32, entry_of: impl Fn(u32) -> u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let fallback = self.b.const_u32(entry_of(0));
+        let mut bias = fallback;
+        let mut start = 1;
+        while start < 128 {
+            let entry = entry_of(start);
+            if entry == entry_of(0) {
+                start += 1;
+                continue;
+            }
+            let delta = entry.wrapping_sub(start << 10);
+            let mut end = start + 1;
+            while end < 128 && entry_of(end).wrapping_sub(end << 10) == delta {
+                end += 1;
+            }
+            let first = self.b.const_u32(start);
+            let matches = if end == start + 1 {
+                self.b.emit_res(OP_I_EQUAL, bool_ty, &[fmt, first])
+            } else {
+                let index = self.b.emit_res(OP_I_SUB, u32_ty, &[fmt, first]);
+                let length = self.b.const_u32(end - start);
+                self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[index, length])
+            };
+            let value = self.b.const_u32(delta);
+            bias = self.b.select(u32_ty, matches, value, bias);
+            start = end;
+        }
+        let valid = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bias, fallback]);
+        let shift = self.b.const_u32(10);
+        let scaled = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[fmt, shift]);
+        let value = self.b.emit_res(OP_I_ADD, u32_ty, &[bias, scaled]);
+        self.b.select(u32_ty, valid, value, fallback)
+    }
+
     /// A FORMAT the host lacks (0, 78-127, GFX10-only 10_11_11/11_11_10 and 10_10_10_2 SCALED) goes as a 32_UINT access with no records: nothing stored, every channel loads 0.
     /// Word 3 never keeps ADD_TID_ENABLE: the unstrided `V#` takes the index's bytes in the offset.
     pub(super) fn native_typed_vsharp(
@@ -1910,7 +1946,7 @@ impl<'a> LoweringCtx<'a> {
         let c1 = self.b.const_u32(1);
         let c4 = self.b.const_u32(4);
         let is_gfx10_3 = self.opts.target.gfx == HostGfx::Gfx10_3;
-        let selector_table = self.compact_indexed_buffers();
+        let selector_table = self.opts.target.gfx == HostGfx::Gfx12 && self.opts.stage == ShaderStage::Compute;
         let bytes_of = |f: u32| {
             let entry = gfx10_format_entry(f);
             (0..4).map(|channel| entry >> (6 * channel) & 0x3f).sum::<u32>() / 8
@@ -1946,6 +1982,20 @@ impl<'a> LoweringCtx<'a> {
         });
         let entry = match static_fmt {
             Some(f) => self.b.const_u32(entry_of(u32::from(f))),
+            None if selector_table
+                && self.pack_tsharp_late
+                && !is_store
+                && load_channels == 1
+                && self.last_block == Some(0)
+                && self.cfg.blocks.iter().skip(1).any(|block| {
+                    block.insts.windows(2).any(|pair| {
+                        pair.iter().all(|i| i.name() == Some("buffer_load_format_xyz"))
+                    })
+                }) =>
+            {
+                let fmt = self.buffer_format(w3, None);
+                self.inline_format_entry(fmt, entry_of)
+            }
             None => {
                 // One constant table over the 7-bit FORMAT field: a scalar load where a compare chain took about 60 scalar instructions.
                 let var = match self.typed_fmt_var {
@@ -1991,11 +2041,23 @@ impl<'a> LoweringCtx<'a> {
         let host_w3 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w3, keep3]);
         let set3 = self.b.const_u32(self.raw_oob_level());
         let host_w3 = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, set3]);
-        let c12 = self.b.const_u32(12);
-        let fmt_bits = self.host_format_bits();
-        let fmt_at = if selector_table { self.b.const_u32(10) } else { c12 };
-        let host_fmt = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[entry, fmt_at]);
-        let mut raw_w3 = self.b.emit_res(OP_BITFIELD_INSERT, u32_ty, &[host_w3, host_fmt, c12, fmt_bits]);
+        let mut raw_w3 = if self.opts.target.gfx == HostGfx::Gfx12 {
+            // keep3 and the OOB setting both leave the six FORMAT bits clear.
+            let shifted = if selector_table {
+                let two = self.b.const_u32(2);
+                self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[entry, two])
+            } else {
+                entry
+            };
+            let fmt_mask = self.b.const_u32(0x0003_F000);
+            let host_fmt = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, fmt_mask]);
+            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, host_fmt])
+        } else {
+            let c12 = self.b.const_u32(12);
+            let fmt_bits = self.host_format_bits();
+            let host_fmt = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[entry, c12]);
+            self.b.emit_res(OP_BITFIELD_INSERT, u32_ty, &[host_w3, host_fmt, c12, fmt_bits])
+        };
         let mut filled_mask = None;
         if is_store {
             let in_place = self.b.const_u32(4 | 5 << 3 | 6 << 6 | 7 << 9);

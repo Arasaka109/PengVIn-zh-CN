@@ -131,7 +131,7 @@ impl Case {
         let program = Program::new(&self.code(), self.wave64)
             .map_err(|e| e.to_string())?
             .starting(self.mode);
-        if program.insts.len() != 2 || program.insts[0].words != self.words {
+        if program.insts.len() != 2 || program.insts[0].words.as_slice() != self.words {
             return Err("the words are not exactly one instruction".into());
         }
         Ok(program)
@@ -367,7 +367,7 @@ pub fn canonical(inst: &Instruction, wave64: bool) -> Result<Vec<u32>, &'static 
     };
     let name = inst.name().unwrap_or("");
     let literal = literal_for(name, hash(&shape(inst, fields)));
-    let mut w = inst.words.clone();
+    let mut w = inst.words.to_vec();
     match (inst.encoding, fields) {
         (Encoding::Sop2, _) => {
             w[0] = field(field(field(w[0], 0, 8, &smap), 8, 8, &smap), 16, 7, &smap);
@@ -462,7 +462,7 @@ pub fn canonical(inst: &Instruction, wave64: bool) -> Result<Vec<u32>, &'static 
         .collect();
     let again = Program::new(&code, wave64).ok().ok_or("the re-encoding does not decode")?;
     if again.insts.len() != 2
-        || again.insts[0].words != w
+        || again.insts[0].words.as_slice() != w
         || shape(&again.insts[0], &again.fields[0]) != shape(inst, fields)
     {
         return Err("the re-encoding changes the form");

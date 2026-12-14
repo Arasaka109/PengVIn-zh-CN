@@ -22,6 +22,60 @@ fn fill_pattern(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+#[test]
+#[ignore = "hardware: RADV with identity memory, CPU-visible VRAM and a separate compute family"]
+fn pager_upload_changes_only_the_gpu_copy_across_queues_until_the_redirect_is_restored() {
+    use super::arena::tests::{copy, for_a_copy, for_the_cpu, read};
+    use crate::{pager_vram::BLOCK, um};
+
+    let ctx = VkContext::global().unwrap();
+    let graphics = ctx.graphics_queue();
+    let compute = ctx.compute_queue();
+    assert_ne!(graphics.family(), compute.family(), "the two queues must cross families");
+    let at = um::own(BLOCK, false, um::Origin::Ours).expect("a CPU window");
+    let len = BLOCK as u64;
+    let identity = um::identity_buffer_at(at as u64, len).unwrap();
+    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    let upload = ctx.create_shared_buffer(len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).unwrap();
+    let readback = ctx.create_shared_buffer(len, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+    let original = fill_pattern(BLOCK, 1);
+    // SAFETY: this test owns both mappings for the complete block.
+    unsafe { std::ptr::copy_nonoverlapping(original.as_ptr(), at as *mut u8, BLOCK) };
+    let (memory, _) = um::pager_memory(BLOCK).expect("a pager block");
+    let buffer = um::keep_cpu_buffer(memory, len, VK_BUFFER_USAGE_TRANSFER_DST_BIT).unwrap();
+    assert!(um::map_gpu_only_keep_cpu(memory, 0, BLOCK, at));
+    for (queue, seed) in [(compute, 2), (graphics, 3), (compute, 4)] {
+        let expected = fill_pattern(BLOCK, seed);
+        // SAFETY: the previous one-shot submission has completed.
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), upload.mapped, BLOCK) };
+        ctx.submit_one_shot(queue, |cmd| {
+            copy(ctx, cmd, (upload.buffer, 0), (buffer, 0), len);
+            for_a_copy(ctx, cmd);
+            copy(ctx, cmd, identity, (readback.buffer, 0), len);
+            for_the_cpu(ctx, cmd);
+            Ok(())
+        })
+        .unwrap();
+        assert!(read(&readback, len) == expected, "GPU sees its new upload on family {}", queue.family());
+        // SAFETY: redirecting the GPU leaves the CPU window mapped.
+        let cpu = unsafe { std::slice::from_raw_parts(at as *const u8, BLOCK) };
+        assert!(cpu == original, "CPU mapping must stay intact");
+    }
+    assert!(um::restore_gpu_identity(at, BLOCK));
+    um::destroy_keep_cpu_buffer(buffer);
+    um::free_card_memory_for_keep_cpu(memory);
+    ctx.submit_one_shot(graphics, |cmd| {
+        copy(ctx, cmd, identity, (readback.buffer, 0), len);
+        for_the_cpu(ctx, cmd);
+        Ok(())
+    })
+    .unwrap();
+    assert!(read(&readback, len) == original, "GPU sees the CPU's bytes again");
+    ctx.destroy_buffer_alloc(upload);
+    ctx.destroy_buffer_alloc(readback);
+    um::disown(at);
+}
+
 fn verify_gpu_retile_bit_exact(
     ctx: &'static VkContext,
     retiler: &GpuRetiler,
@@ -581,6 +635,7 @@ fn present_compose_rgba_to_bgra() {
             },
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             true,
+            None,
         );
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
@@ -749,7 +804,14 @@ fn upload_hdr_test_image(
         super::compose::scene_first(&mut planes);
         assert_eq!(planes.last().unwrap().space, Space::Srgb);
         let composition = composer.prepare_hdr10(&planes, overlay_extent)?;
-        composer.record_prepared_hdr10(cmd, &composition, target.image, target_view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        composer.record_prepared_hdr10(
+            cmd,
+            &composition,
+            target.image,
+            target_view,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            None,
+        );
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
             pNext: std::ptr::null(),
@@ -866,37 +928,31 @@ fn present_compose_hdr10_sdr_overlay_and_linear_resampling() {
     let light_code = pq_encode_code(400.0);
     let black = pq10_pixel(0, 3);
     let light = pq10_pixel(light_code, 3);
-    let scene_pixels = [black, light, black, light].concat();
-    let overlay_pixels = vec![0; 3 * 3 * 4];
-    let output = upload_hdr_test_image(
-        ctx,
-        &composer,
-        &retiler,
-        &scene_pixels,
-        VkExtent2D {
-            width: 2,
-            height: 2,
-        },
-        &overlay_pixels,
-        VkExtent2D {
-            width: 3,
-            height: 3,
-        },
-    );
-    let center = u32::from_le_bytes(output[(4 * (3 + 1))..(4 * (3 + 2))].try_into().unwrap());
-    let expected = pq_encode_code(pq_decode_code(light_code) / 2.0);
-    assert_rgb10_near(
-        center,
-        [expected; 3],
-        "center sample averages decoded black and light PQ texels in linear light",
-    );
+    // At (1, 1) a unit footprint covers half or a quarter of the bright column
+    // when enlarging. Reducing 3:2 covers half a texel out of a width of 1.5.
+    let row = [black, light, black];
+    for (src, dst, coverage) in [(2, 3, 0.5), (2, 4, 0.25), (3, 2, 1.0 / 3.0)] {
+        let scene = row[..src as usize].repeat(src as usize);
+        let output = upload_hdr_test_image(
+            ctx,
+            &composer,
+            &retiler,
+            scene.as_flattened(),
+            VkExtent2D { width: src, height: src },
+            &vec![0; (dst * dst * 4) as usize],
+            VkExtent2D { width: dst, height: dst },
+        );
+        let pixel = u32::from_le_bytes(output.as_chunks::<4>().0[dst as usize + 1]);
+        let expected = pq_encode_code(pq_decode_code(light_code) * coverage);
+        assert_rgb10_near(pixel, [expected; 3], &format!("linear PQ coverage at (1, 1) scaling {src} to {dst}"));
+    }
 }
 
 #[test]
 fn compose_shaders_valid() {
-    use super::compose::{FILTERS, Filter, Transfer, fragment_spirv, vertex_spirv};
+    use super::compose::{Filter, Transfer, fragment_spirv, plane_filters, vertex_spirv};
     let mut all = vec![("vertex".to_string(), vertex_spirv())];
-    // Every variant a composer builds: the HDR grid's transfers with area filters only, sRGB views and
+    // Every variant a composer builds: the HDR grid's texel and area filters, sRGB views and
     // premultiplied planes only of SDR planes, and the grid's PQ encode alone.
     let transfers = [Transfer::Sdr, Transfer::PqToSdr, Transfer::LinearizeSdr, Transfer::DecodePq];
     for transfer in transfers {
@@ -904,10 +960,10 @@ fn compose_shaders_valid() {
         let grid = matches!(transfer, Transfer::LinearizeSdr | Transfer::DecodePq);
         for srgb_view in [false, true].into_iter().filter(|&v| sdr_plane || !v) {
             for over in [false, true] {
-                for (k, filter) in FILTERS.iter().enumerate().skip(usize::from(grid)) {
+                for filter in plane_filters(grid) {
                     all.push((
-                        format!("fragment {transfer:?} srgb={srgb_view} over={over} filter={k}"),
-                        fragment_spirv(srgb_view, over, *filter, transfer),
+                        format!("fragment {transfer:?} srgb={srgb_view} over={over} filter={filter:?}"),
+                        fragment_spirv(srgb_view, over, filter, transfer),
                     ));
                 }
             }
@@ -1005,5 +1061,131 @@ fn an_alias_gets_its_views_on_the_image_the_store_picks() {
         let refused = entry_alias_incompatibility(&held, &want);
         assert_eq!(refused.is_some(), parted, "held {held:?} want {want:?}: {refused:?}");
         views_of(if parted { &own } else { &held_image }, &want, own.effective_usage, also);
+    }
+}
+
+#[test]
+#[ignore = "hardware: RADV with the private shadow-pair entry"]
+fn shadow_pair_exposes_every_depth_texel_as_color_and_back() {
+    let ctx = VkContext::global().unwrap();
+    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    let general = VK_IMAGE_LAYOUT_GENERAL;
+    for (width, height, layers) in [
+        (128, 128, 6),
+        (256, 256, 6),
+        (768, 768, 6),
+        (513, 333, 2),
+        (256, 256, 3),
+        (512, 512, 3),
+        (1024, 1024, 3),
+        (512, 512, 1),
+        (1024, 1024, 1),
+        (2048, 2048, 1),
+    ] {
+        let descs = [55, 56].map(|format| {
+            let mut d = NativeImageDesc::tex2d_array(format, width, height, layers, 1);
+            d.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+            d
+        });
+        let reqs = NativeImage::query_memory_requirements(ctx, &descs[0], true).unwrap();
+        let heap = super::image::SharedMemoryHeap::allocate(ctx, reqs.size, reqs.memoryTypeBits).unwrap();
+        let at = |room| NativeImage::shadow_pair(ctx, descs, heap.memory, 0, room, heap.memory_type);
+        let pair = at(reqs.size).expect("a shared depth map");
+        let mut mismatch = descs;
+        mismatch[1].width -= 1;
+        assert!(
+            NativeImage::shadow_pair(ctx, mismatch, heap.memory, 0, reqs.size, heap.memory_type).is_none(),
+            "a different storage extent must be rejected even if it fits"
+        );
+        assert!(
+            at(pair[0].memory_size - 1).is_none(),
+            "must not overwrite the next target"
+        );
+        let bytes = u64::from(width * height * layers * 2);
+        let upload = ctx
+            .create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false)
+            .unwrap();
+        let read = ctx
+            .create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false)
+            .unwrap();
+        let aspects = [VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_COLOR_BIT];
+        let region = |aspect| VkBufferImageCopy2 {
+            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            pNext: std::ptr::null(),
+            bufferOffset: 0,
+            bufferRowLength: 0,
+            bufferImageHeight: 0,
+            imageSubresource: VkImageSubresourceLayers {
+                aspectMask: aspect,
+                mipLevel: 0,
+                baseArrayLayer: 0,
+                layerCount: layers,
+            },
+            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+            imageExtent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            for i in 0..2 {
+                cmd_transition_image(
+                    ctx,
+                    cmd,
+                    pair[i].image,
+                    aspects[i],
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    general,
+                    VK_PIPELINE_STAGE_2_NONE,
+                    VK_ACCESS_2_NONE,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        for src in 0..2 {
+            let dst = 1 - src;
+            let expected = fill_pattern(bytes as usize, 123 + src as u64);
+            // SAFETY: the upload buffer holds exactly this pattern, between submissions.
+            unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), upload.mapped, expected.len()) };
+            ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+                let up = VkCopyBufferToImageInfo2 {
+                    sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+                    pNext: std::ptr::null(),
+                    srcBuffer: upload.buffer,
+                    dstImage: pair[src].image,
+                    dstImageLayout: general,
+                    regionCount: 1,
+                    pRegions: &region(aspects[src]),
+                };
+                unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &up) };
+                super::arena::tests::for_a_copy(ctx, cmd);
+                let down = VkCopyImageToBufferInfo2 {
+                    sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+                    pNext: std::ptr::null(),
+                    srcImage: pair[dst].image,
+                    srcImageLayout: general,
+                    dstBuffer: read.buffer,
+                    regionCount: 1,
+                    pRegions: &region(aspects[dst]),
+                };
+                unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &down) };
+                super::arena::tests::for_the_cpu(ctx, cmd);
+                Ok(())
+            })
+            .unwrap();
+            let got = super::arena::tests::read(&read, bytes);
+            if let Some(at) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "{width}x{height}x{layers} from {} byte {at}: {} != {}",
+                    descs[src].dxgi_format, got[at], expected[at]
+                );
+            }
+        }
+        ctx.destroy_buffer_alloc(upload);
+        ctx.destroy_buffer_alloc(read);
     }
 }

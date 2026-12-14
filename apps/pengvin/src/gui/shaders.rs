@@ -1,9 +1,20 @@
 use std::collections::VecDeque;
+use std::io::BufRead;
+use std::process::ExitCode;
 
-use pengvin_gui::App;
+use pengvin_gui::slint::ComponentHandle;
+use pengvin_gui::{App, Ink, ShaderWindow};
 
 use super::view::s;
 use crate::run::channel::Progress;
+
+pub(super) struct ShaderState {
+    pub stage: &'static str,
+    pub count: String,
+    pub time: String,
+    pub percent: String,
+    pub fraction: f32,
+}
 
 #[derive(Default)]
 pub(super) struct Preparation {
@@ -58,9 +69,9 @@ impl Preparation {
         }
     }
 
-    pub fn show(&mut self, app: &App<'_>, p: Progress) {
+    pub fn update(&mut self, p: Progress) -> Option<ShaderState> {
         if p.total == 0 {
-            return;
+            return None;
         }
         if self.total != p.total {
             *self = Self { total: p.total, ..Self::default() };
@@ -88,16 +99,128 @@ impl Preparation {
                 None => format!("{}:{:02} elapsed", p.seconds / 60, p.seconds % 60),
             }
         };
-        app.set_job(s(stage));
-        app.set_shader_stage(s(stage));
-        let summary = if self.failed == 0 {
+        let count = if self.failed == 0 {
             format!("{} of {}", count(ready), count(self.total))
         } else {
             format!("{} ready, {} unavailable", count(ready), count(self.failed))
         };
-        app.set_shader_count(s(summary));
-        app.set_shader_time(s(time));
-        app.set_shader_percent(s(format!("{}%", ready * 100 / self.total)));
-        app.set_job_progress(ready as f32 / self.total as f32);
+        Some(ShaderState {
+            stage,
+            count,
+            time,
+            percent: format!("{}%", ready * 100 / self.total),
+            fraction: ready as f32 / self.total as f32,
+        })
+    }
+
+    pub fn show(&mut self, app: &App<'_>, p: Progress) {
+        let Some(state) = self.update(p) else {
+            return;
+        };
+        app.set_job(s(state.stage));
+        app.set_shader_stage(s(state.stage));
+        app.set_shader_count(s(state.count));
+        app.set_shader_time(s(state.time));
+        app.set_shader_percent(s(state.percent));
+        app.set_job_progress(state.fraction);
+    }
+}
+
+pub fn window() -> ExitCode {
+    let ui = match ShaderWindow::new() {
+        Ok(ui) => ui,
+        Err(error) => {
+            eprintln!("pengvin: the shader progress window cannot open: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Ok(preferences) = super::preferences::Preferences::load() {
+        ui.global::<Ink>().set_theme(preferences.theme());
+    }
+    let weak = ui.as_weak();
+    if let Err(error) = std::thread::Builder::new()
+        .name("shaders-progress".to_owned())
+        .spawn(move || {
+            let mut prep = Preparation::default();
+            let stdin = std::io::stdin().lock();
+            for line in stdin.lines() {
+                let Ok(line) = line else { break };
+                let Ok(progress) = serde_json::from_str::<Progress>(&line) else {
+                    continue;
+                };
+                let Some(state) = prep.update(progress) else {
+                    continue;
+                };
+                let weak = weak.clone();
+                if pengvin_gui::slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_stage(s(state.stage));
+                        ui.set_count(s(state.count));
+                        ui.set_time(s(state.time));
+                        ui.set_percent(s(state.percent));
+                        ui.set_fraction(state.fraction);
+                    }
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = pengvin_gui::slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let _ = ui.hide();
+                }
+                let _ = pengvin_gui::slint::quit_event_loop();
+            });
+        })
+    {
+        eprintln!("pengvin: the shader progress reader cannot start: {error}");
+        return ExitCode::FAILURE;
+    }
+    match ui.run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pengvin: the shader progress window failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(done: u64, total: u64, failed: u64, seconds: u64) -> Progress {
+        Progress {
+            done,
+            total,
+            compiled: done.saturating_sub(failed),
+            cached: 0,
+            failed,
+            seconds,
+        }
+    }
+
+    #[test]
+    fn preparation_formats_progress_resume_and_finish() {
+        let mut prep = Preparation::default();
+        assert!(prep.update(progress(0, 0, 0, 0)).is_none());
+
+        let first = prep.update(progress(500, 2000, 0, 4)).expect("non-zero total");
+        assert_eq!(first.stage, "Compiling shaders…");
+        assert_eq!(first.count, "500 of 2,000");
+        assert_eq!(first.percent, "25%");
+        assert_eq!(first.time, "0:04 elapsed");
+
+        let resumed = prep.update(progress(400, 2000, 2, 10)).expect("resume");
+        assert_eq!(resumed.stage, "Resuming shader compilation…");
+        assert_eq!(resumed.count, "500 of 2,000");
+        assert_eq!(resumed.time, "");
+
+        let finished = prep.update(progress(2000, 2000, 3, 25)).expect("finish");
+        assert_eq!(finished.stage, "Finishing shaders…");
+        assert_eq!(finished.count, "1,997 ready, 3 unavailable");
+        assert_eq!(finished.percent, "99%");
+        assert_eq!(finished.time, "");
     }
 }

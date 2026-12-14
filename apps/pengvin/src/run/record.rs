@@ -84,6 +84,43 @@ impl fmt::Display for Xid {
 pub struct KernelReport {
     pub reset: bool,
     pub xids: Vec<Xid>,
+    /// amdgpu refused a command submission for want of memory on the title's card.
+    pub out_of_memory: bool,
+}
+
+/// Why a device loss happened, when the run's evidence says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The kernel's RAM side for the card filled up.
+    GpuMemory,
+    /// As `GpuMemory`, on a card whose resizable BAR is off, which puts the title's memory there.
+    GpuMemoryRebarOff,
+}
+
+impl Cause {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::GpuMemory => "the GPU ran out of the system RAM it may use; close other programs using the GPU and try again",
+            Self::GpuMemoryRebarOff => {
+                "the GPU ran out of the system RAM it may use because resizable BAR is off; turn on Above 4G Decoding \
+                 and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
+            }
+        }
+    }
+}
+
+/// The cause of a device loss: the kernel log's refused submissions, or the title's own word on the loss.
+pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool) -> Option<Cause> {
+    if outcome != Outcome::DeviceLost {
+        return None;
+    }
+    let full = kernel.out_of_memory || lost_why.iter().any(|why| why.contains(pengvin_gpu::d3d12x::RAM_SIDE_FULL));
+    match (full, unreached) {
+        (false, _) => None,
+        (true, false) => Some(Cause::GpuMemory),
+        (true, true) => Some(Cause::GpuMemoryRebarOff),
+    }
 }
 
 fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
@@ -122,6 +159,9 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
         {
             report.reset = true;
         }
+        if line.contains("Not enough memory for command submission") && amdgpu_line_applies(line, gpu_pcis) {
+            report.out_of_memory = true;
+        }
         if let Some(xid) = parse_xid(line)
             && xid.applies_to(title_pid, gpu_pcis)
         {
@@ -129,6 +169,20 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
         }
     }
     report
+}
+
+/// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.
+fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
+    let Some((_, rest)) = line.split_once("amdgpu ") else {
+        return true;
+    };
+    let Some(pci) = rest.split_whitespace().next().map(|word| word.trim_end_matches(':')) else {
+        return true;
+    };
+    if !pci.contains(':') || gpu_pcis.is_empty() {
+        return true;
+    }
+    gpu_pcis.iter().any(|gpu| pci_matches(pci, gpu))
 }
 
 fn parse_timestamp(prefix: &str) -> Option<String> {
@@ -356,6 +410,8 @@ pub struct Last {
     pub profile: Option<String>,
     pub exit_code: i32,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub cause: Option<Cause>,
     pub log: PathBuf,
 }
 
@@ -515,6 +571,57 @@ mod tests {
                 assert_eq!(actual, expected, "Xid {number}, PCI {pci}, PID {pid}");
             }
         }
+    }
+
+    // From a 7700 XT run with resizable BAR off: no reset, only refused submissions.
+    const REFUSED: &str = concat!(
+        "Dec 13 23:05:34 cachyos-x8664 kernel: amdgpu 0000:09:00.0: [drm] *ERROR* Not enough memory for command submission!\n",
+        "Dec 13 23:05:34 cachyos-x8664 kernel: amdgpu 0000:09:00.0: [drm] *ERROR* amdgpu_vm_validate() failed.\n",
+    );
+
+    #[test]
+    fn refused_submissions_on_the_titles_card_mark_out_of_memory_but_not_device_loss() {
+        let ours = parse_kernel(REFUSED, Some(17779), &["0000:09:00".to_owned()]);
+        assert!(ours.out_of_memory && !ours.reset);
+        // The refusal alone does not turn a clean exit into a loss; the title says when it lost the device.
+        assert_eq!(outcome(Exit::Code(0), false, false, &ours, None), Outcome::Exited);
+
+        let other_card = parse_kernel(REFUSED, Some(17779), &["0000:03:00".to_owned()]);
+        assert!(!other_card.out_of_memory);
+
+        let no_cards_known = parse_kernel(REFUSED, Some(17779), &[]);
+        assert!(no_cards_known.out_of_memory);
+
+        let clean = parse_kernel("Dec 13 23:05:34 host kernel: amdgpu 0000:09:00.0: [drm] fine\n", None, &[]);
+        assert!(!clean.out_of_memory);
+    }
+
+    #[test]
+    fn a_device_loss_with_a_full_ram_side_names_its_cause() {
+        let refused = parse_kernel(REFUSED, None, &[]);
+        let quiet = KernelReport::default();
+        let lost = Outcome::DeviceLost;
+        let said_full = format!("VK_ERROR_DEVICE_LOST in vkQueueSubmit2: {} (7949 of 7949 MB)", pengvin_gpu::d3d12x::RAM_SIDE_FULL);
+
+        assert_eq!(cause(lost, &refused, &[], true), Some(Cause::GpuMemoryRebarOff));
+        assert_eq!(cause(lost, &refused, &[], false), Some(Cause::GpuMemory));
+        // The title's own word stands in for a kernel log that could not be read.
+        assert_eq!(cause(lost, &quiet, &[said_full.as_str()], true), Some(Cause::GpuMemoryRebarOff));
+        assert_eq!(cause(lost, &quiet, &["VK_ERROR_DEVICE_LOST in vkQueueSubmit2"], true), None);
+        assert_eq!(cause(Outcome::Exited, &refused, &[], true), None);
+        assert_eq!(
+            serde_json::to_value(Cause::GpuMemoryRebarOff).unwrap(),
+            serde_json::json!("gpu_memory_rebar_off")
+        );
+    }
+
+    #[test]
+    fn a_last_run_from_before_causes_still_reads() {
+        let old = r#"{"started":"2026-12-13T23:05:22+0000","profile":null,"exit_code":1,"outcome":"device_lost","log":"/x.log"}"#;
+        let last: Last = serde_json::from_str(old).unwrap();
+        assert_eq!(last.cause, None);
+        let new = old.replace(r#""log""#, r#""cause":"gpu_memory","log""#);
+        assert_eq!(serde_json::from_str::<Last>(&new).unwrap().cause, Some(Cause::GpuMemory));
     }
 
     #[test]

@@ -17,6 +17,7 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 pengvin-core = { path = "crates/pengvin-core" }
 pengvin-pe = { path = "crates/pengvin-pe" }
 pengvin-loader = { path = "crates/pengvin-loader" }
+pengvin-mod = { path = "crates/pengvin-mod" }
 pengvin-hle = { path = "crates/pengvin-hle" }
 pengvin-gpu = { path = "crates/pengvin-gpu" }
 pengvin-shader = { path = "crates/pengvin-shader" }
@@ -30,6 +31,9 @@ pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
 
 # External crates
+# Pure-Rust font outlines for the DirectWrite slice's text rasterization
+# (pengvin-win32); already transitive via the GUI stack.
+ab_glyph = "0.2"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }

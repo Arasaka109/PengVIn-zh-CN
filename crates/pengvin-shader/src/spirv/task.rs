@@ -113,11 +113,23 @@ pub(crate) fn analyze(cfg: &Cfg, code: &[u8], opts: &ShaderOptions) -> Result<Pl
     let (code_reads, sites) = pcrel::analyze_with(
         cfg,
         code,
-        opts.wave64,
-        !(opts.harness.is_some()
-            || opts.stage == ShaderStage::Pixel
-            || opts.stage == ShaderStage::Compute
-                && (opts.dispatch_threads || super::whole_waves(opts).is_some())),
+        if !opts.wave64 {
+            pcrel::Wave::W32
+        } else if opts.stage == ShaderStage::Pixel && !super::wave64::may_pair(opts.stage, opts.harness.is_some()) {
+            // Wave64Plan never pairs these waves.
+            pcrel::Wave::Native64
+        } else {
+            pcrel::Wave::PossiblyPaired64
+        },
+        if opts.stage == ShaderStage::Pixel && opts.harness.is_none() {
+            pcrel::Start::Some
+        } else {
+            pcrel::Start::from(
+                !(opts.harness.is_some()
+                    || opts.stage == ShaderStage::Compute
+                        && (opts.dispatch_threads || super::whole_waves(opts).is_some())),
+            )
+        },
         // A wave64 shares its VGPRs from the header's count on (lower.rs is_shared_vgpr).
         if opts.wave64 && opts.vgprs != 0 { opts.vgprs } else { 256 },
         // The local ids the program asks for, each at most its largest. The harness loads v0..v2
@@ -753,10 +765,7 @@ fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]
                         && inst.name()? == "v_mov_b32"
                         && inst.encoding == Encoding::Vop1
                         && v.dpp.is_none()
-                        && v.src.iter().all(local) =>
-                {
-                    ()
-                }
+                        && v.src.iter().all(local) => {}
                 Fields::Exp {
                     target: 12..=14 | 32..=63,
                     ..
@@ -772,10 +781,7 @@ fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]
                         && matches!(inst.name()?, "v_min_u32" | "v_lshl_or_b32")
                         && v.dpp.is_none()
                         && v.src.iter().all(local)
-                        && matches!(v.dst, Some(Operand::Vector { .. })) =>
-                {
-                    ()
-                }
+                        && matches!(v.dst, Some(Operand::Vector { .. })) => {}
                 _ => return None,
             }
         }

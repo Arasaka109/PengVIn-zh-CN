@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::x11::Pointer;
 
+mod color;
+pub use color::Luminance;
+
 
 type WlDisplay = c_void;
 type WlEventQueue = c_void;
@@ -944,7 +947,7 @@ impl WindowState {
             self.asked_size.0,
             self.asked_size.1,
             size(self.compositor_size),
-            size(self.named_output().or(self.outputs.first()).and_then(Output::pixels)),
+            size(self.screen_output().and_then(Output::pixels)),
         )
     }
 
@@ -979,6 +982,12 @@ impl WindowState {
         self.output_mut(id).name = Some(name);
     }
 
+    /// The output the title is sized for: the one `display.monitor` names, else the first. Fullscreen asks for
+    /// it too, so the window lands on the monitor its size and aspect were measured on, not where the pointer is.
+    fn screen_output(&self) -> Option<&Output> {
+        self.named_output().or(self.outputs.first())
+    }
+
     fn named_output(&self) -> Option<&Output> {
         let wanted = self.wanted_output.as_deref()?;
         self.outputs
@@ -986,9 +995,19 @@ impl WindowState {
             .find(|o| o.name.as_deref() == Some(wanted))
     }
 
+    /// The outputs the title's window may be shown on: the one its surface has entered; before that, the one
+    /// `display.monitor` names if the window opens fullscreen (the compositor is asked for that one). Otherwise all
+    /// of them: the compositor places the window, and which output it takes is not known until the surface enters
+    /// one.
+    fn possible_outputs(&self, opens_fullscreen: bool) -> Vec<usize> {
+        match self.entered.or(self.named_output().filter(|_| opens_fullscreen).map(|o| o.id)) {
+            Some(id) => vec![id],
+            None => self.outputs.iter().map(|o| o.id).collect(),
+        }
+    }
+
     fn screen_size(&self) -> (u16, u16) {
-        self.named_output()
-            .or(self.outputs.first())
+        self.screen_output()
             .and_then(Output::pixels)
             .map_or((1920, 1080), |(w, h)| {
                 (
@@ -1041,8 +1060,7 @@ impl WindowState {
     }
 
     fn screen_scale(&self) -> u32 {
-        self.named_output()
-            .or(self.outputs.first())
+        self.screen_output()
             .map_or(1, |o| o.scale.max(1) as u32)
     }
 
@@ -1107,12 +1125,13 @@ impl WindowState {
             .map(|o| self.describe_output(o.id))
             .collect::<Vec<_>>()
             .join(", ");
-        let chosen = match (self.wanted_output.as_deref(), self.named_output()) {
-            (Some(_), Some(o)) => self.describe_output(o.id),
-            (Some(wanted), None) => {
-                format!("{wanted} is not one of them: the compositor chooses")
+        let chosen = match (self.wanted_output.as_deref(), self.named_output(), self.screen_output()) {
+            (Some(_), Some(o), _) => self.describe_output(o.id),
+            (_, _, None) => "the compositor chooses (no outputs yet)".into(),
+            (Some(wanted), None, Some(o)) => {
+                format!("{wanted} is not one of them: the first, {}", self.describe_output(o.id))
             }
-            (None, _) => "the compositor chooses (display.monitor not set)".into(),
+            (None, _, Some(o)) => format!("the first, {} (display.monitor not set)", self.describe_output(o.id)),
         };
         (all, chosen)
     }
@@ -1155,6 +1174,7 @@ impl WindowState {
 
     fn on_keyboard_enter(&mut self, pressed_evdev: &[u32]) {
         self.keyboard_focus = true;
+        crate::steam_focus::keyboard_focus(true);
         self.keys_down.clear();
         self.keys_down.extend_from_slice(pressed_evdev);
         self.keys_down.sort_unstable();
@@ -1163,6 +1183,7 @@ impl WindowState {
 
     fn on_keyboard_leave(&mut self) {
         self.keyboard_focus = false;
+        crate::steam_focus::keyboard_focus(false);
         self.keys_down.clear();
     }
 
@@ -1383,7 +1404,7 @@ impl Inner {
     fn fullscreen_output(&self) -> *mut WlProxy {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
-            .named_output()
+            .screen_output()
             .map_or(ptr::null_mut(), |o| o.id as *mut WlProxy)
     }
 
@@ -2992,6 +3013,15 @@ impl Display {
         crate::keys::held_evdev(state.keys_down.iter().copied())
     }
 
+    pub fn key_down(&self, vk: u8) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.keyboard_focus
+            && state
+                .keys_down
+                .iter()
+                .any(|&code| crate::keys::virtual_key_evdev(code) == Some(vk))
+    }
+
     pub fn pointer(&self) -> Option<Pointer> {
         self.inner
             .state
@@ -3315,6 +3345,33 @@ impl Drop for Display {
 mod tests {
     use super::*;
 
+    /// What the title is told of the display is told once, so an output is the answer only if the window cannot be
+    /// shown on another.
+    #[test]
+    fn the_window_may_be_on_any_output_until_one_is_entered_or_asked_for() {
+        const A: usize = 0x10;
+        const B: usize = 0x20;
+        let cases = [
+            ("the one the surface entered, not the named one", &[A, B][..], Some("B"), true, Some(A), &[A][..]),
+            ("the named one of a window that opens fullscreen", &[A, B], Some("B"), true, None, &[B]),
+            ("a windowed window goes where the compositor puts it", &[A, B], Some("B"), false, None, &[A, B]),
+            ("several outputs and none named", &[A, B], None, true, None, &[A, B]),
+            ("a name no output has", &[A, B], Some("C"), true, None, &[A, B]),
+            ("the only output", &[A], None, false, None, &[A]),
+        ];
+        for (name, outputs, wanted, opens_fullscreen, entered, want) in cases {
+            let mut state = WindowState::new();
+            for &id in outputs {
+                state.on_output_name(id, if id == A { "A" } else { "B" }.into());
+            }
+            state.wanted_output = wanted.map(str::to_owned);
+            if let Some(id) = entered {
+                state.on_surface_enter(id);
+            }
+            assert_eq!(state.possible_outputs(opens_fullscreen), want, "case {name}");
+        }
+    }
+
     #[test]
     fn layouts_match_wayland_util() {
         assert_eq!(size_of::<WlMessage>(), 24);
@@ -3375,6 +3432,23 @@ mod tests {
                 CStr::from_ptr((*inhibitor.methods).name).to_bytes(),
                 b"destroy"
             );
+        }
+    }
+
+    #[test]
+    fn fullscreen_goes_to_the_output_the_screen_size_comes_from() {
+        let output = |id, name: &str, mode| Output { id, name: Some(name.into()), mode: Some(mode), transform: 0, scale: 1 };
+        let mut state = WindowState::new();
+        state.outputs = vec![output(1, "DP-1", (3440, 1440)), output(2, "DP-2", (1920, 1080))];
+        let cases: [(&str, Option<&str>, usize, (u16, u16)); 3] = [
+            ("display.monitor not set: the first", None, 1, (3440, 1440)),
+            ("display.monitor names one", Some("DP-2"), 2, (1920, 1080)),
+            ("display.monitor names none of them: the first", Some("HDMI-1"), 1, (3440, 1440)),
+        ];
+        for (case, wanted, id, size) in cases {
+            state.wanted_output = wanted.map(str::to_owned);
+            assert_eq!(state.screen_output().map(|o| o.id), Some(id), "{case}");
+            assert_eq!(state.screen_size(), size, "{case}");
         }
     }
 

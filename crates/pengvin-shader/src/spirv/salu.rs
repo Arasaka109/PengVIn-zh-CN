@@ -312,14 +312,14 @@ impl<'a> LoweringCtx<'a> {
             }
             "s_abs_i32" => {
                 let a = self.read_op_u32(&src[0]);
-                let res = self.b.glsl(u32_ty, GLSL_S_ABS, &[a]);
+                let res = self.abs_i32(a);
                 write32_nz(self, res);
             }
             "s_absdiff_i32" => {
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
                 let diff = self.b.emit_res(OP_I_SUB, u32_ty, &[a, b]);
-                let res = self.b.glsl(u32_ty, GLSL_S_ABS, &[diff]);
+                let res = self.abs_i32(diff);
                 write32_nz(self, res);
             }
 
@@ -856,8 +856,11 @@ impl<'a> LoweringCtx<'a> {
             }
 
             "s_cmp_eq_i32" | "s_cmp_eq_u32" => {
-                let a = self.read_op_u32(&src[0]);
-                let b = self.read_op_u32(&src[1]);
+                let (a, b) = if let Some((_, reg)) = self.loop_xor.filter(|&(at, _)| at == inst.offset) {
+                    (self.read_sgpr(reg), zero32)
+                } else {
+                    (self.read_op_u32(&src[0]), self.read_op_u32(&src[1]))
+                };
                 let c = self.b.emit_res(OP_I_EQUAL, bool_ty, &[a, b]);
                 self.write_scc(c);
             }
@@ -1032,6 +1035,19 @@ impl<'a> LoweringCtx<'a> {
             self.lane_bool_cache.insert(dst_code, res_b);
         }
         Ok(())
+    }
+
+    /// The 32-bit integer absolute value of `x`, which stays `i32::MIN` for `i32::MIN`, as `SAbs` and the card do.
+    pub(super) fn abs_i32(&mut self, x: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        if !self.opts.target.abs_as_select {
+            return self.b.glsl(u32_ty, GLSL_S_ABS, &[x]);
+        }
+        let bool_ty = self.b.ty_bool();
+        let zero = self.b.const_u32(0);
+        let negative = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[x, zero]);
+        let negated = self.b.emit_res(OP_S_NEGATE, u32_ty, &[x]);
+        self.b.select(u32_ty, negative, negated, x)
     }
 
     fn emit_bitwise_32(&mut self, name: &str, a: u32, b: u32) -> u32 {
@@ -1221,66 +1237,37 @@ impl<'a> LoweringCtx<'a> {
         let u64_ty = self.b.ty_u64();
         let bool_ty = self.b.ty_bool();
         let zero = self.b.const_u32(0);
+        let zero64 = self.b.const_u64(0);
         let dword = self.b.const_u64(4);
-        let bytes = self.b.const_u64(4 * u64::from(dwords));
-        let first = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, total]);
-        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[total, bytes]);
-        let whole = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
-        let wide = self.b.alloc_id();
-        let tail = self.b.alloc_id();
-        let done = self.b.alloc_id();
-        let array_ty = self.b.ty_array(u32_ty, u32::from(dwords));
-        let empty = self.b.const_null(array_ty);
-        let results = self.b.local_var(array_ty);
-        self.b.selection_merge(done);
-        self.b.branch_cond(whole, wide, tail);
-
-        self.b.label(wide);
-        self.invalidate_cache();
-        let values = self.load_words(first, usize::from(dwords), true);
-        let values = self.b.composite_construct(array_ty, &values);
-        self.b.store(results, values);
-        self.b.branch(done);
-
-        self.b.label(tail);
-        self.invalidate_cache();
-        self.b.store(results, empty);
-        let index = self.b.temp_var(u32_ty, zero);
-        let header = self.b.alloc_id();
-        let read = self.b.alloc_id();
-        let next = self.b.alloc_id();
-        let tail_done = self.b.alloc_id();
-        self.b.branch(header);
-        self.b.label(header);
-        let k = self.b.load(u32_ty, index);
-        let k64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[k]);
-        let delta = self.b.emit_res(OP_I_MUL, u64_ty, &[k64, dword]);
-        let off = self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta]);
-        let end = self.b.emit_res(OP_I_ADD, u64_ty, &[off, dword]);
-        let in_bounds = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, limit]);
-        self.b.loop_merge(tail_done, next);
-        self.b.branch_cond(in_bounds, read, tail_done);
-        self.b.label(read);
-        let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, off]);
-        let value = self.scalar_load_u32(addr);
-        let word_ptr = self.b.ty_ptr(SC_FUNCTION, u32_ty);
-        let dest = self.b.access_chain(word_ptr, results, &[k]);
-        self.b.store(dest, value);
-        self.b.branch(next);
-        self.b.label(next);
-        let one = self.b.const_u32(1);
-        let k_next = self.b.emit_res(OP_I_ADD, u32_ty, &[k, one]);
-        self.b.store(index, k_next);
-        self.b.branch(header);
-        self.b.label(tail_done);
-        self.b.branch(done);
-        self.b.label(done);
-        self.invalidate_cache();
+        let (arena, arena_size) = self.b.arena_and_size();
+        let last_base = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, dword]);
+        let in_arena = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[base_va, last_base]);
+        let room = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, base_va]);
+        let avail = self.b.select(u64_ty, in_arena, room, zero64);
+        let valid_limit = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit, avail]);
+        let base_off = self.b.select(u64_ty, in_arena, base_va, zero64);
+        let read_only = self.scalar_cache_only && !self.coherent;
+        let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
         let mut vals = Vec::with_capacity(usize::from(dwords));
-        for k in 0..dwords {
-            let slot = self.b.const_u32(u32::from(k));
-            let source = self.b.access_chain(word_ptr, results, &[slot]);
-            vals.push(self.b.load(u32_ty, source));
+        for k in 0..u64::from(dwords) {
+            let off = if k == 0 {
+                total
+            } else {
+                let delta = self.b.const_u64(4 * k);
+                self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta])
+            };
+            let end = self.b.emit_res(OP_I_ADD, u64_ty, &[off, dword]);
+            let valid = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_limit]);
+            let off_from_arena = self.b.emit_res(OP_I_ADD, u64_ty, &[base_off, off]);
+            let clamped_off = self.b.select(u64_ty, valid, off_from_arena, base_off);
+            let at = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, clamped_off]);
+            let ptr = self.card_ptr(at, u32_ty, tag);
+            let raw = if read_only {
+                self.b.load_aligned(u32_ty, ptr, 4)
+            } else {
+                self.memory_load(u32_ty, ptr, 4)
+            };
+            vals.push(self.b.select(u32_ty, valid, raw, zero));
         }
         vals
     }
@@ -1450,6 +1437,11 @@ impl<'a> LoweringCtx<'a> {
                         Some(soff) => (soff, at),
                         None => (self.b.const_u32(at), 0),
                     };
+                    let n = if n == 4 && !self.coherent && self.scalar_triples.contains(&(inst.offset, first)) {
+                        3
+                    } else {
+                        n
+                    };
                     let loaded = self.native_load(flags, desc, [zero, off, zero], base, n);
                     if self.opts.card_check.is_some() {
                         card.extend(loaded);
@@ -1493,7 +1485,7 @@ impl<'a> LoweringCtx<'a> {
             };
 
             let zero = self.b.const_u32(0);
-            let full: Vec<u32> = if dwords >= 4 && self.reads_cannot_fault() {
+            let full: Vec<u32> = if self.reads_cannot_fault() {
                 self.arena_scalar_words(base_va, total, limit, dwords)
             } else if self.code_space {
                 let (first_off, first) = offset_at(self, 0);

@@ -5,8 +5,8 @@ mod benchmark;
 mod details;
 mod logs;
 mod notices;
-mod preferences;
-mod shaders;
+pub(crate) mod preferences;
+pub(crate) mod shaders;
 mod updates;
 mod view;
 
@@ -19,13 +19,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pengvin_core::config::Source;
+use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
     Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact, RunStat,
     SettingItem, StepState, Theme,
 };
 
-use crate::install::{self, Updated};
+use crate::graphics_ui;
+use crate::install::{self, Channel, Updated};
+use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
 use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child};
 use crate::settings;
@@ -33,6 +36,7 @@ use crate::setup::{self, Step};
 use logs::Output;
 use notices::{Check, Notices};
 use preferences::Preferences;
+use pengvin_gpu::vk::context::{Adapter, parse_gpu};
 use view::{Snapshot, s, short, strings};
 
 #[derive(clap::Args)]
@@ -101,6 +105,9 @@ struct State {
     log_view: Option<(Opened, String, usize)>,
     notices: Notices,
     preferences: Preferences,
+    /// The cards Play can run on, best first, and the one picked.
+    gpus: Vec<Adapter>,
+    gpu: usize,
     closing: bool,
 }
 
@@ -122,6 +129,32 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// A card as the picker names it: the model without its maker or driver. An integrated card's Vulkan name is often
+/// the processor's, so it takes the PCI database's name for it instead ("Radeon 610M"), else "Integrated graphics".
+fn gpu_label(card: &Adapter, pci_ids: Option<&str>) -> String {
+    if card.integrated {
+        return pci_ids
+            .and_then(|ids| pci_name(ids, card.vendor, card.device))
+            .unwrap_or_else(|| "Integrated graphics".to_owned());
+    }
+    let name = card.name.split(" (").next().unwrap_or(&card.name);
+    ["AMD Radeon ", "NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel(R) ", "Intel "]
+        .iter()
+        .find_map(|maker| name.strip_prefix(maker))
+        .unwrap_or(name)
+        .to_owned()
+}
+
+/// A device's name in pci.ids: its marketing name in brackets when there is one ("Granite Ridge [Radeon 610M]").
+fn pci_name(ids: &str, vendor: u32, device: u32) -> Option<String> {
+    let (vendor, device) = (format!("{vendor:04x} "), format!("\t{device:04x} "));
+    let mut lines = ids.lines().skip_while(|line| !line.starts_with(&vendor)).skip(1);
+    let line = lines.by_ref().take_while(|line| line.starts_with('\t') || line.starts_with('#')).find(|line| line.starts_with(&device))?;
+    let name = line[device.len()..].trim();
+    let name = name.split_once('[').and_then(|(_, rest)| rest.split_once(']')).map_or(name, |(inside, _)| inside);
+    Some(name.to_owned()).filter(|name| !name.is_empty())
 }
 
 fn post(work: impl FnOnce(&App) + Send + 'static) {
@@ -284,20 +317,60 @@ impl App {
         let own = snapshot.own();
         let diagnostics = state.diagnostics;
         let entries = snapshot.loaded.iter().flat_map(|loaded| &loaded.entries).filter(|entry| diagnostics || !entry.diagnostic);
-        use slint::winit_030::WinitWindowAccessor;
-        let monitors = self.ui.window().with_winit_window(|window| {
-            window.available_monitors().filter_map(|monitor| monitor.name()).filter(|name| !name.is_empty()).collect::<Vec<_>>()
+        let (monitors, monitor_rates, current_monitor) = self.ui.window().with_winit_window(|window| {
+            let mut names = Vec::new();
+            let mut rates = Vec::new();
+            for monitor in window.available_monitors() {
+                if let Some(name) = monitor.name().filter(|name| !name.is_empty()) {
+                    let hz = monitor.refresh_rate_millihertz().map(|mhz| (mhz + 500) / 1000).filter(|&hz| hz > 0);
+                    rates.push((name.clone(), hz));
+                    names.push(name);
+                }
+            }
+            let current = window.current_monitor().and_then(|monitor| monitor.name()).filter(|name| !name.is_empty());
+            (names, rates, current)
         }).unwrap_or_default();
+        let dev_refusals = snapshot
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.resolved.settings.dev.refusal_entries())
+            .unwrap_or_default();
+        let selected_monitor = snapshot.loaded.as_ref().ok()
+            .and_then(|loaded| loaded.resolved.settings.display.monitor.as_ref())
+            .map(|monitor| monitor.as_str());
+        let vsync_advice = shared::VsyncAdvice::from_context(shared::launcher_vsync_context(
+            snapshot.wayland_mailbox,
+            selected_monitor,
+            current_monitor.as_deref(),
+            &snapshot.connectors,
+            |name| {
+                monitor_rates
+                    .iter()
+                    .find(|(m, _)| m.eq_ignore_ascii_case(name))
+                    .and_then(|(_, hz)| *hz)
+            },
+        ));
         let items: Vec<SettingItem> = view::rows(entries, &groups, &group, &state.query).into_iter().map(|(entry, section)| {
             let mut item = view::setting(entry, &section, &own);
+            let problems: Vec<&str> = dev_refusals
+                .iter()
+                .filter(|(key, _)| *key == entry.key.as_str())
+                .map(|(_, problem)| problem.as_str())
+                .collect();
+            if !problems.is_empty() {
+                item.problem = s(problems.join("\n"));
+            }
             if let Ok(loaded) = &snapshot.loaded {
+                if let Some(row) = loaded.graphics.iter().find(|row| row.entry.key == entry.key) {
+                    view::graphics(&mut item, row);
+                }
                 let display = &loaded.resolved.settings.display;
                 item.unavailable = match entry.key.as_str() {
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
-                        && !display.frame_generation && !display.xefg && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
+                        && !display.frame_generation && !display.xefg && !display.apex_nr && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
                     "display.render_scale" => display.upscaler != pengvin_loader::resolution::Upscaler::Title,
-                    "display.hdr_peak" | "display.hdr_paper_white" | "display.hdr_ui_white" => !display.hdr,
+                    "display.hdr_peak" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
                         display.perf_hud == pengvin_core::hud::Level::Off
                     }
@@ -306,6 +379,9 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
+                    key @ ("display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
+                        view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
+                    }
                     "display.upscaler_quality" => match display.upscaler {
                         pengvin_loader::resolution::Upscaler::Off => true,
                         pengvin_loader::resolution::Upscaler::Title => display.render_scale.is_some() || !loaded.resolved.settings.title.menu,
@@ -324,6 +400,12 @@ impl App {
                 if item.chosen < 0 && !item.unavailable {
                     item.help = s("Custom bindings");
                 }
+            }
+            if entry.key == shared::VSYNC
+                && let Some(advice) = vsync_advice
+            {
+                item.help = s(advice.description());
+                item.warn = item.on;
             }
             if entry.key == "display.monitor" {
                 item.kind = pengvin_gui::SettingKind::Choice;
@@ -426,15 +508,16 @@ impl App {
         app.set_log_status(s(""));
         let query = app.get_log_query().to_string();
         let view = Some((state.opened.clone(), query.clone(), state.level));
-        if state.log_view != view {
+        let changed = state.log_view != view;
+        if changed {
             // Another log, search or level: the pane drops a selection made in the old text.
             app.set_log_source(app.get_log_source().wrapping_add(1));
             state.log_view = view;
         }
         let level = logs::LEVELS[state.level].1;
         let (item, text) = match &state.opened {
-            Opened::None => (LogItem::default(), String::new()),
-            Opened::Live => (view::live_item(), logs::shown(state.output.lines(), &query, level)),
+            Opened::None => (LogItem::default(), Some(String::new())),
+            Opened::Live => (view::live_item(), Some(logs::shown(state.output.lines(), &query, level))),
             Opened::File(path) => {
                 let item = state.files.iter().find(|file| file.path == *path).map(view::log_item);
                 if app.get_page() == Page::Logs {
@@ -463,18 +546,24 @@ impl App {
                                         ui.set_log_text(s(lines.join("\n")));
                                         ui.set_log_status(s(status));
                                     }
-                                    Err(error) => ui.set_log_status(s(format!("Couldn’t read log: {error}"))),
+                                    Err(error) => {
+                                        ui.set_log_text(s(""));
+                                        ui.set_log_status(s(format!("Couldn’t read log: {error}")));
+                                    }
                                 }
                             });
                         });
                     });
                 }
-                (item.unwrap_or_default(), String::new())
+                // Read again, the same view keeps its text until the lines arrive, and with it the pane's scroll.
+                (item.unwrap_or_default(), changed.then(String::new))
             }
         };
         app.set_log(item);
         app.set_log_level(state.level as i32);
-        app.set_log_text(s(text));
+        if let Some(text) = text {
+            app.set_log_text(s(text));
+        }
     }
 
     fn show_output(&self) {
@@ -650,6 +739,7 @@ impl App {
         let app = self.app();
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
+        app.set_unstable_updates(state.notices.channel == Channel::Unstable);
         app.set_update_offer(s(if app.get_restart_offered() || state.activity == Activity::Updating { "" } else { state.notices.offer() }));
         app.set_checking(state.notices.check == Check::Checking);
         app.set_up_to_date(state.notices.check == Check::Current);
@@ -679,7 +769,7 @@ impl App {
     }
 
     fn check_updates(&self, manual: bool) {
-        {
+        let (channel, check_id) = {
             let mut state = self.state.borrow_mut();
             if (!manual && !state.notices.enabled)
                 || state.activity == Activity::Updating
@@ -691,13 +781,15 @@ impl App {
             state.notices.check = Check::Checking;
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
-        }
+            state.notices.check_id += 1;
+            (state.notices.channel, state.notices.check_id)
+        };
         self.fill_notices();
-        std::thread::spawn(|| {
-            let found = install::available();
+        std::thread::spawn(move || {
+            let found = install::available(channel);
             post(move |app| {
                 let mut state = app.state.borrow_mut();
-                if state.notices.check != Check::Checking {
+                if state.notices.check != Check::Checking || state.notices.check_id != check_id {
                     return;
                 }
                 state.notices.check = match found {
@@ -737,8 +829,15 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            state.profile.clone()
+            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)))
         };
+        let (profile, gpu) = profile;
+        if activity == Activity::Playing
+            && let Some((vendor, device)) = gpu
+            && let Err(error) = self.state.borrow_mut().preferences.set_gpu(format!("{vendor:04x}:{device:04x}"))
+        {
+            self.app().set_message(s(error.message()));
+        }
         let app = self.app();
         app.set_message(s(""));
         if activity == Activity::Updating {
@@ -755,7 +854,7 @@ impl App {
         match activity {
             Activity::Idle => {}
             Activity::Playing => work(move || {
-                let _ = run::play(profile, &reporter);
+                let _ = run::play(profile, gpu, &reporter);
                 Done::Played
             }),
             Activity::SettingUp(step) => {
@@ -775,9 +874,10 @@ impl App {
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
+                let channel = self.state.borrow().notices.channel;
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter))
+                    Done::Updated(install::update(&reporter, channel))
                 });
             }
             Activity::Benchmarking => {
@@ -876,9 +976,12 @@ impl App {
                     }
                     Said::Event(Event::Bench(benched)) => state.output.line(&benched.to_string()),
                     Said::Event(Event::Scene(scened)) => state.output.line(&scened.to_string()),
-                    Said::Event(Event::Ended { code, outcome, record, .. }) => {
+                    Said::Event(Event::Ended { code, outcome, record, cause, .. }) => {
                         let outcome = pengvin_core::config::name(&outcome);
                         state.output.line(&format!("ended: {outcome} (exit {code}), record {}", short(&record)));
+                        if let Some(cause) = cause {
+                            state.output.line(&format!("GPU device lost: {}", cause.message()));
+                        }
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
                         state.output.line(&format!("pengvin: {message}"));
@@ -966,6 +1069,13 @@ impl App {
         }
     }
 
+    /// Focus back on the window reads the file again: the in-game menu may have saved since.
+    fn window_event(&self, event: &winit::event::WindowEvent) {
+        if matches!(event, winit::event::WindowEvent::Focused(true)) {
+            self.refresh();
+        }
+    }
+
     fn write(&self, key: &str, value: Option<&toml::Value>) {
         let (file, profile) = {
             let state = self.state.borrow();
@@ -979,8 +1089,9 @@ impl App {
                 let selected = value.and_then(toml::Value::as_str);
                 let amd = selected.map(|s| toml::Value::Boolean(s == "fsr"));
                 let dlss = selected.map(|s| toml::Value::from(if matches!(s,"full"|"lite") {s} else {"off"}));
+                let apex = selected.map(|s| toml::Value::Boolean(s == "apex_nr"));
                 let intel = selected.map(|s| toml::Value::Boolean(s == "xefg"));
-                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref()), ("display.xefg", intel.as_ref())])
+                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref()), ("display.xefg", intel.as_ref()), ("display.apex_nr", apex.as_ref())])
             }
             "display.upscaler" => {
                 let off = toml::Value::from("off");
@@ -1029,12 +1140,25 @@ impl App {
             }
         }
         match settings::parsed(key, raw) {
+            // A graphics number is an f32: written at that width, not as its f64 widening.
+            Ok(value) if key.starts_with("graphics.") => self.write(key, Some(&graphics_ui::shortest(&value))),
             Ok(value) => self.write(key, Some(&value)),
             Err(why) => self.app().set_message(s(format!("{key}: {why}"))),
         }
     }
 
     fn choose(&self, key: &str, index: usize) {
+        let graphics = {
+            let state = self.state.borrow();
+            let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
+            loaded.and_then(|loaded| loaded.graphics.iter().find(|row| row.entry.key == key)).map(|row| row.options().0)
+        };
+        if let Some(picks) = graphics {
+            if let Some(pick) = picks.get(index) {
+                self.write(key, pick.value.as_ref());
+            }
+            return;
+        }
         if key == "display.monitor" {
             let selected = index.checked_sub(1).and_then(|i| self.state.borrow().monitors.get(i).cloned());
             if index == 0 || selected.is_some() {
@@ -1088,6 +1212,18 @@ impl App {
         app.set_focus_key(s(key));
         app.set_page(Page::Settings);
         self.fill_settings();
+    }
+
+    /// The cards found, best first; the one Play last ran on is picked if it is still here, else the best.
+    fn show_gpus(&self, gpus: Vec<Adapter>) {
+        let mut state = self.state.borrow_mut();
+        let last = state.preferences.gpu().as_deref().and_then(parse_gpu);
+        state.gpu = last.and_then(|ids| gpus.iter().position(|card| (card.vendor, card.device) == ids)).unwrap_or(0);
+        let app = self.app();
+        let pci_ids = std::fs::read_to_string("/usr/share/hwdata/pci.ids").or_else(|_| std::fs::read_to_string("/usr/share/misc/pci.ids")).ok();
+        app.set_gpus(strings(gpus.iter().map(|card| gpu_label(card, pci_ids.as_deref()))));
+        app.set_gpu(i32::try_from(state.gpu).unwrap_or(0));
+        state.gpus = gpus;
     }
 
     fn remember_profile(&self) {
@@ -1155,11 +1291,13 @@ impl App {
             snapshot.file()
         };
         let name = name.trim();
-        match settings::add_profile(&file, name) {
+        let saves = self.app().get_new_profile_own_saves().then(|| settings::profile_saves(name));
+        match settings::add_profile(&file, name, saves.as_deref()) {
             Ok(()) => {
                 self.state.borrow_mut().profile = Some(name.to_owned());
                 self.remember_profile();
                 self.app().set_new_profile_name(s(""));
+                self.app().set_new_profile_own_saves(true);
                 self.app().set_message(s(""));
                 self.refresh();
             }
@@ -1185,6 +1323,10 @@ impl App {
     /// The theme changes on screen only once it is saved.
     fn set_theme(&self, theme: Theme) {
         let saved = self.state.borrow_mut().preferences.set_theme(theme);
+        self.preference_saved(saved);
+    }
+
+    fn preference_saved(&self, saved: Result<(), Failure>) {
         match saved {
             Ok(()) => self.take_preferences(),
             Err(failure) => self.app().set_message(s(failure.message())),
@@ -1193,22 +1335,26 @@ impl App {
 
     /// Shows what was just saved, which also holds any change another launcher window made.
     fn take_preferences(&self) {
-        let (theme, enabled) = {
+        let (theme, enabled, channel) = {
             let state = self.state.borrow();
-            (state.preferences.theme(), state.preferences.notify_updates())
+            (state.preferences.theme(), state.preferences.notify_updates(), state.preferences.update_channel())
         };
         self.ui.global::<Ink>().set_theme(theme);
-        let changed = {
-            let mut state = self.state.borrow_mut();
-            let changed = state.notices.enabled != enabled;
-            if changed {
-                state.notices.enabled = enabled;
-                state.notices.check = Check::Idle;
-            }
-            changed
-        };
+        let mut state = self.state.borrow_mut();
+        let switched = state.notices.channel != channel;
+        let changed = switched || state.notices.enabled != enabled;
         if changed {
-            self.check_updates(false);
+            state.notices.enabled = enabled;
+            state.notices.channel = channel;
+            state.notices.check = Check::Idle;
+        }
+        drop(state);
+        if switched {
+            self.app().set_update_message(s(""));
+            self.app().set_update_error(s(""));
+        }
+        if changed {
+            self.check_updates(switched);
         }
         self.fill_notices();
     }
@@ -1242,6 +1388,12 @@ impl App {
         app.on_create_profile(move |name| me.create_profile(&name));
         let me = self.clone();
         app.on_play(move || me.start(Activity::Playing));
+        let me = self.clone();
+        app.on_select_gpu(move |index| {
+            let mut state = me.state.borrow_mut();
+            state.gpu = usize::try_from(index).unwrap_or(0).min(state.gpus.len().saturating_sub(1));
+            me.app().set_gpu(i32::try_from(state.gpu).unwrap_or(0));
+        });
         let me = self.clone();
         app.on_benchmark(move || me.start(Activity::Benchmarking));
         let me = self.clone();
@@ -1281,6 +1433,7 @@ impl App {
                 Component::Dlssg => Step::Dlssg,
                 Component::Xess => Step::Xess,
                 Component::Xefg => Step::Xefg,
+                Component::ApexNr => Step::ApexNr,
             }));
         });
         let me = self.clone();
@@ -1299,13 +1452,16 @@ impl App {
         let me = self.clone();
         app.on_set_update_notice(move |enabled| {
             let saved = me.state.borrow_mut().preferences.set_notify_updates(enabled);
-            match saved {
-                Ok(()) => me.take_preferences(),
-                Err(failure) => {
-                    me.app().set_message(s(failure.message()));
-                    me.fill_notices();
-                }
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_set_unstable_updates(move |unstable| {
+            let channel = if unstable { Channel::Unstable } else { Channel::Stable };
+            if !me.app().get_free() || me.state.borrow().notices.channel == channel {
+                return;
             }
+            let saved = me.state.borrow_mut().preferences.set_update_channel(channel);
+            me.preference_saved(saved);
         });
         let me = self.clone();
         app.on_dismiss_update_notice(move || {
@@ -1381,6 +1537,11 @@ impl App {
         let me = self.clone();
         app.on_search_log(move |_| me.show_log());
         let me = self.clone();
+        self.ui.window().on_winit_window_event(move |_, event| {
+            me.window_event(event);
+            EventResult::Propagate
+        });
+        let me = self.clone();
         self.ui.window().on_close_requested(move || {
             if me.app().get_page() == Page::Bindings && me.app().get_bindings_dirty() {
                 me.app().set_message(s("Save or discard your key changes first."));
@@ -1400,6 +1561,12 @@ impl App {
 }
 
 fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> std::io::Result<()> {
+    let card = |vendor, device, name: &str, integrated| Adapter { vendor, device, name: name.to_owned(), integrated, local_vram_mib: 0, preference: 0 };
+    app.show_gpus(vec![
+        card(0x1002, 0x744c, "AMD Radeon RX 7900 XTX (RADV NAVI31)", false),
+        card(0x10de, 0x2487, "NVIDIA GeForce RTX 3060", false),
+        card(0x1002, 0x13c0, "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)", true),
+    ]);
     let pages = [
         ("home", Page::Home),
         ("profiles", Page::Profiles),
@@ -1420,6 +1587,13 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
+    // The new-profile form, open with a name typed in.
+    app.app().set_page(Page::Profiles);
+    app.app().set_new_profile_name(s("home"));
+    let path = folder.join("profile-new.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_new_profile_name(s(""));
     if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
         app.show_details(&export.run_id);
         let path = folder.join("details.png");
@@ -1434,6 +1608,8 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
     ui.global::<Ink>().set_theme(preferences.theme());
     let notices = Notices {
         enabled: preferences.notify_updates(),
+        channel: preferences.update_channel(),
+        check_id: 0,
         check: Check::Idle,
     };
     let app = Rc::new(App {
@@ -1467,6 +1643,8 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
             log_view: None,
             notices,
             preferences,
+            gpus: Vec::new(),
+            gpu: 0,
             closing: false,
         }),
         feed: Arc::new(Feed::default()),
@@ -1500,6 +1678,12 @@ fn opened(args: Args) -> Result<(), String> {
         ui.set_message(s(failure.message()));
     }
     app.show_activity();
+    if args.screenshot.is_none() {
+        std::thread::spawn(|| {
+            let gpus = pengvin_gpu::vk::context::adapters();
+            post(move |app| app.show_gpus(gpus));
+        });
+    }
     if let (Some(surface), Some(folder)) = (&surface, &args.screenshot) {
         let profile = app.state.borrow().profile.clone();
         app.state.borrow_mut().snapshot = Some(Snapshot::read(profile));
@@ -1625,6 +1809,15 @@ mod tests {
     const APPEARANCE: (f32, f32) = (130.0, 241.0);
     const WIDTH: u32 = 900;
     const HEIGHT: u32 = 560;
+    // Down the control column, just inside the left edge of its boxes and left of their text.
+    const CONTROLS: u32 = WIDTH - 72 - 280 + 4;
+
+    /// The heights at which a control box covers that column, below the header.
+    fn control_boxes(surface: &pengvin_gui::Offscreen) -> Vec<u32> {
+        let frame = settled(surface);
+        let control = |pixel: &slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (0x22, 0x1f, 0x23);
+        (150..HEIGHT).filter(|y| control(&frame[(y * WIDTH + CONTROLS) as usize])).collect()
+    }
 
     /// The launcher on its Settings page over a config file of its own, loaded on `profile` the way a refresh
     /// loads it.
@@ -1709,26 +1902,20 @@ mod tests {
         typed(&app, "display.output");
         assert_eq!(app.settings.iter().map(|item| item.key.to_string()).collect::<Vec<_>>(), ["display.output"]);
 
-        // Control boxes down the control column, just inside their left edge, left of their text.
-        let column = WIDTH - 72 - 280 + 4;
-        let control = |pixel: &slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (0x22, 0x1f, 0x23);
-        let boxes = |frame: &[slint::Rgb8Pixel]| -> Vec<u32> {
-            (150..HEIGHT).filter(|y| control(&frame[(y * WIDTH + column) as usize])).collect()
-        };
         // The choice box's last entry, Custom…, opens the value editor: the box clicked open, then picked with the
         // keys, as the list scrolls past the window.
-        let choice = boxes(&settled(&surface))[0];
-        click(&app, (column as f32 + 100.0, (choice + 16) as f32));
+        let choice = control_boxes(&surface)[0];
+        click(&app, (CONTROLS as f32 + 100.0, (choice + 16) as f32));
         settled(&surface);
         for _ in 0..app.settings.row_data(0).unwrap().choices.row_count() {
             pressed(&app, slint::platform::Key::DownArrow.into());
         }
         pressed(&app, slint::platform::Key::Return.into());
         // The editor is the second control box down the control column, under the choice box.
-        let boxes = boxes(&settled(&surface));
+        let boxes = control_boxes(&surface);
         let starts: Vec<u32> = boxes.iter().copied().filter(|y| !boxes.contains(&(y - 1))).collect();
         assert_eq!(starts.len(), 2, "the choice box and the editor under it: {starts:?}");
-        let editor = (column as f32 + 40.0, (starts[1] + 20) as f32);
+        let editor = (CONTROLS as f32 + 40.0, (starts[1] + 20) as f32);
 
         // Typed and applied in profile a: it is written there, the search kept.
         click(&app, editor);
@@ -1751,6 +1938,210 @@ mod tests {
         pressed(&app, slint::platform::Key::Return.into());
         assert_eq!(written(&file, Some("b"), "display.output"), None);
         assert_eq!(written(&file, Some("a"), "display.output"), Some("3000x1200".into()));
+    }
+
+    fn item(app: &App, key: &str) -> SettingItem {
+        app.settings.iter().find(|item| item.key == key).unwrap_or_else(|| panic!("no row {key}"))
+    }
+
+    fn choices(item: &SettingItem) -> Vec<String> {
+        item.choices.iter().map(|label| label.to_string()).collect()
+    }
+
+    const LAYERS: &str = "[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\
+        [profile.p.graphics]\nvrs_enabled = false\n";
+
+    #[test]
+    fn graphics_rows_show_what_the_open_layer_leaves_and_when_it_applies() {
+        let (_surface, _folder, _file, app) = settings_window(LAYERS, Some("p"), "Graphics");
+
+        // Inherited from the base file: the first entry is picked, and the value in effect is warned about.
+        let inherited = item(&app, "graphics.local_shadow_quality");
+        assert_eq!(inherited.kind, pengvin_gui::SettingKind::Choice);
+        assert_eq!(choices(&inherited), ["Ultra *", "Low", "Medium", "High", "Ultra"]);
+        assert_eq!((inherited.chosen, inherited.here, inherited.open), (0, false, false));
+        assert!(!inherited.problem.is_empty());
+        // An optional switch can be left unset.
+        let own = item(&app, "graphics.vrs_enabled");
+        assert_eq!(choices(&own), ["Off *", "Off", "On"]);
+        assert_eq!((own.chosen, own.here), (1, true));
+        assert!(own.problem.is_empty());
+        // The fix always has a value and stays a switch.
+        let fix = item(&app, "graphics.rt_local_shadow_fix");
+        assert_eq!((fix.kind, fix.on), (pengvin_gui::SettingKind::Toggle, true));
+        // A number keeps free entry, printed as written rather than widened.
+        let number = item(&app, "graphics.lod_scale");
+        assert_eq!((number.kind, number.text.as_str(), number.placeholder.as_str()), (pengvin_gui::SettingKind::Text, "", "1.35 *"));
+        assert_eq!(item(&app, "graphics.motion_blur_limit").placeholder, "16 *");
+
+        let mut sections: Vec<String> = app.settings.iter().map(|item| item.section.to_string()).collect();
+        sections.dedup();
+        let mut expected = vec!["Preset", "Rendering", "Detail", "Ray tracing", "Effects"];
+        expected.extend(graphics_ui::GROUPS[1..].iter().map(|group| group.title));
+        assert_eq!(sections, expected);
+        let listed: Vec<String> = app.settings.iter().map(|item| item.key.to_string()).filter(|key| key.starts_with("graphics.")).collect();
+        assert_eq!(listed, graphics_ui::KEYS);
+
+        for key in graphics_ui::KEYS {
+            assert_eq!(item(&app, key).section_note.as_str(), graphics_ui::NEXT_LAUNCH, "{key}");
+        }
+        assert!(item(&app, "display.upscaler").section_note.is_empty());
+
+        // The Profiles page lists the base values the same way.
+        let base = Snapshot::read_from(app.state.borrow().config.as_deref(), None);
+        let listed = view::overrides(&base);
+        let value = |key: &str| listed.iter().find(|row| row.key == key).map(|row| row.value.to_string());
+        assert_eq!(value("graphics.lod_scale").as_deref(), Some("1.35"));
+    }
+
+    #[test]
+    fn an_unset_graphics_row_names_the_value_it_takes_and_follows_the_preset_and_profile() {
+        const STREAMING: &str = "graphics.texture_streaming_quality";
+        let (_surface, _folder, file, app) = settings_window("[profile.p]\n", Some("p"), "Graphics");
+        let note = |key: &str| {
+            let state = app.state.borrow();
+            let loaded = state.snapshot.as_ref().unwrap().loaded.as_ref().unwrap();
+            loaded.graphics.iter().find(|row| row.entry.key == key).unwrap().source_note()
+        };
+        let pick = |key: &str, label: &str| {
+            let index = choices(&item(&app, key)).iter().position(|listed| listed == label);
+            app.choose(key, index.unwrap_or_else(|| panic!("{key} does not offer {label}")));
+            refreshed(&app, &file);
+        };
+
+        let vehicles = || item(&app, "graphics.vehicle_hd_count").placeholder.to_string();
+        assert_eq!((item(&app, STREAMING).shown.as_str(), vehicles().as_str()), ("Medium *", "2 *"));
+        let console = note(STREAMING);
+        assert!(!console.is_empty() && item(&app, STREAMING).help.contains(&console));
+
+        // Another preset changes what the unset rows take, and what they name as its source.
+        assert!(item(&app, "graphics.preset").problem.is_empty());
+        pick("graphics.preset", "Xbox Series S");
+        let warned = graphics_ui::warning("graphics.preset", Some(&"series_s".into()));
+        assert_eq!(Some(item(&app, "graphics.preset").problem.as_str()), warned);
+        let low = item(&app, STREAMING);
+        assert_eq!((low.shown.as_str(), low.chosen, low.here), ("Low *", 0, false));
+        assert_eq!(vehicles(), "0 *");
+        assert_ne!(note(STREAMING), console);
+        assert!(low.help.contains(&note(STREAMING)));
+
+        // The same value picked by name is set, not inherited, and carries no note.
+        pick(STREAMING, "Low");
+        let set = item(&app, STREAMING);
+        assert_eq!((set.shown.as_str(), set.here), ("Low", true));
+        assert_eq!(written(&file, Some("p"), STREAMING), Some("low".into()));
+        assert!(note(STREAMING).is_empty() && !set.help.contains('*'));
+        pick(STREAMING, "Low *");
+        assert_eq!(written(&file, Some("p"), STREAMING), None);
+
+        // The base profile has its own preset.
+        app.select_profile(0);
+        refreshed(&app, &file);
+        assert_eq!((item(&app, STREAMING).shown.as_str(), vehicles().as_str()), ("Medium *", "2 *"));
+    }
+
+    #[test]
+    fn a_graphics_pick_is_written_to_the_open_profile_and_the_first_entry_removes_it() {
+        let (_surface, _folder, file, app) = settings_window(LAYERS, Some("p"), "Graphics");
+        let cases: [(&str, usize, Option<toml::Value>); 5] = [
+            ("graphics.local_shadow_quality", 2, Some("medium".into())),
+            ("graphics.local_shadow_quality", 0, None),
+            ("graphics.vrs_enabled", 2, Some(true.into())),
+            ("graphics.vrs_enabled", 0, None),
+            ("graphics.preset", 1, Some("series_s".into())),
+        ];
+        for (key, index, want) in cases {
+            app.choose(key, index);
+            assert_eq!(written(&file, Some("p"), key), want, "{key} entry {index}");
+            refreshed(&app, &file);
+        }
+        assert_eq!(written(&file, None, "graphics.local_shadow_quality"), Some("ultra".into()));
+    }
+
+    #[test]
+    fn a_number_typed_for_a_graphics_setting_is_written_as_typed() {
+        let (_surface, _folder, file, app) = settings_window("", None, "Graphics");
+        app.set_text("graphics.lod_scale", " 1.35 ");
+        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(1.35.into()));
+        refreshed(&app, &file);
+        app.set_text("graphics.lod_scale", "inf");
+        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(1.35.into()));
+        app.set_text("graphics.lod_scale", "");
+        assert_eq!(written(&file, None, "graphics.lod_scale"), None);
+    }
+
+    #[test]
+    fn regaining_focus_and_the_end_of_a_run_read_the_file_again() {
+        use slint::winit_030::winit::event::WindowEvent as Winit;
+        let (_surface, _folder, _file, app) = settings_window("", None, "Graphics");
+        let reading = || app.state.borrow().reading;
+        let before = reading();
+        app.window_event(&Winit::Focused(false));
+        assert_eq!(reading(), before);
+        app.window_event(&Winit::Focused(true));
+        assert_eq!(reading(), before + 1);
+        app.state.borrow_mut().activity = Activity::Playing;
+        app.finished(Done::Played, false, false);
+        assert_eq!(reading(), before + 2);
+    }
+
+    #[test]
+    fn a_read_on_focus_keeps_the_log_on_screen_and_another_log_replaces_it() {
+        use slint::winit_030::winit::event::WindowEvent as Winit;
+        let logs = tempfile::tempdir().unwrap();
+        let [shown, other] = ["a.log", "b.log"].map(|name| logs.path().join(name));
+        for path in [&shown, &other] {
+            std::fs::write(path, "a line\n").unwrap();
+        }
+        let config = format!("[paths]\nlogs = {:?}\n", logs.path());
+        let (_surface, _folder, file, app) = settings_window(&config, None, "General");
+        let open = |path: &Path| {
+            app.app().invoke_open_log(LogItem { path: s(path.to_string_lossy()), ..LogItem::default() });
+        };
+        app.app().set_page(Page::Logs);
+        app.fill_logs();
+        open(&shown);
+        // The read runs off the UI thread and no event loop delivers it here, so its result is set by hand.
+        app.app().set_log_text(s("a line"));
+        let source = app.app().get_log_source();
+
+        app.window_event(&Winit::Focused(true));
+        let reading = app.state.borrow().reading;
+        app.loaded(reading, Snapshot::read_from(Some(&file), None));
+        assert_eq!(app.app().get_log().path, shown.to_string_lossy().as_ref());
+        assert_eq!((app.app().get_log_text().as_str(), app.app().get_log_source()), ("a line", source));
+
+        open(&other);
+        assert_eq!(app.app().get_log().path, other.to_string_lossy().as_ref());
+        assert_eq!(app.app().get_log_text(), "");
+    }
+
+    #[test]
+    fn a_read_keeps_a_draft_and_shows_an_outside_change_in_the_other_fields() {
+        let (surface, _folder, file, app) = settings_window("", None, "Graphics");
+        click(&app, SEARCH_FIELD);
+        typed(&app, "graphics.lod_scale");
+        assert_eq!(app.settings.row_count(), 1);
+        let field = (CONTROLS as f32 + 40.0, (control_boxes(&surface)[0] + 20) as f32);
+
+        // A draft survives a read that finds another key changed.
+        click(&app, field);
+        typed(&app, "1.5");
+        settings::write(&file, None, "graphics.grass_lod", Some(&2.0.into())).unwrap();
+        refreshed(&app, &file);
+        pressed(&app, slint::platform::Key::Return.into());
+        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(1.5.into()));
+        refreshed(&app, &file);
+        settled(&surface);
+
+        // The same field, edited before, follows what another writer saved since.
+        settings::write(&file, None, "graphics.lod_scale", Some(&2.0.into())).unwrap();
+        refreshed(&app, &file);
+        settled(&surface);
+        pressed(&app, slint::platform::Key::End.into());
+        typed(&app, "5");
+        pressed(&app, slint::platform::Key::Return.into());
+        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(25.0.into()));
     }
 
     #[test]
@@ -1816,5 +2207,87 @@ mod tests {
         app.app().invoke_toggle_diagnostics(true);
         assert!(listed().iter().any(|(key, _)| *key == diagnostic));
         assert_eq!(app.app().get_settings_query(), diagnostic.as_str());
+    }
+
+    #[test]
+    fn launcher_vsync_row_warns_when_enabled_on_wayland_mailbox_or_non_vrr() {
+        let _surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("config.toml");
+        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None);
+        app.state.borrow_mut().group = "Display".to_owned();
+        app.app().set_page(Page::Settings);
+
+        let fixed = pengvin_linux::drm::ConnectorInfo {
+            name: "HDMI-A-1".into(),
+            vrr_capable: Some(false),
+            refresh_hz: Some(60),
+        };
+        let vrr = pengvin_linux::drm::ConnectorInfo {
+            name: "DP-1".into(),
+            vrr_capable: Some(true),
+            refresh_hz: Some(144),
+        };
+        let cases = [
+            ("VRR without Wayland mailbox, VSync on", true, false, vec![vrr.clone()], false, false),
+            ("Wayland mailbox + fixed 60 Hz, VSync off", false, true, vec![fixed.clone()], true, false),
+            ("Wayland mailbox + fixed 60 Hz, VSync on", true, true, vec![fixed.clone()], true, true),
+            ("fixed 60 Hz only, VSync on", true, false, vec![fixed.clone()], true, true),
+            ("Wayland mailbox only, VSync on", true, true, vec![vrr.clone()], true, true),
+        ];
+        for (case, vsync, wl_mailbox, connectors, expect_not_rec, expect_warn) in cases {
+            std::fs::write(&file, format!("[display]\nvsync = {vsync}\n")).unwrap();
+            let mut snap = Snapshot::read_from(Some(&file), None);
+            snap.wayland_mailbox = wl_mailbox;
+            snap.connectors = connectors;
+            app.state.borrow_mut().snapshot = Some(snap);
+            app.fill_settings();
+            let row = app
+                .settings
+                .iter()
+                .find(|item| item.key == shared::VSYNC)
+                .expect("display.vsync row");
+            assert_eq!(row.help.starts_with("Not recommended:"), expect_not_rec, "{case}: help={:?}", row.help);
+            assert_eq!(row.warn, expect_warn, "{case}: warn");
+        }
+    }
+
+    #[test]
+    fn dev_refusal_shows_and_clears_on_offending_setting_row() {
+        let (_surface, _folder, file, app) =
+            settings_window("[dev]\nnv05 = false\npager_vram = true\n", None, "Dev");
+        app.app().invoke_toggle_diagnostics(true);
+        app.app().invoke_select_group(s("Dev"));
+        let row = |key: &str| {
+            let model = app.app().get_settings();
+            (0..model.row_count())
+                .filter_map(|i| model.row_data(i))
+                .find(|item| item.key.as_str() == key)
+                .expect(key)
+        };
+        assert!(row("dev.pager_vram").problem.as_str().contains("dev.nv05 = true"));
+        assert!(row("dev.nv05").problem.as_str().is_empty());
+
+        std::fs::write(&file, "[dev]\nnv05 = true\npager_vram = true\n").unwrap();
+        refreshed(&app, &file);
+        assert!(row("dev.pager_vram").problem.as_str().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::{Adapter, gpu_label};
+
+    #[test]
+    fn a_card_is_named_by_its_model_and_an_integrated_one_by_its_pci_name() {
+        let card = |vendor, device, name: &str, integrated| Adapter { vendor, device, name: name.to_owned(), integrated, local_vram_mib: 0, preference: 0 };
+        let ids = "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t13c0  Granite Ridge [Radeon 610M]\n\t\t1043 8877  Board\n\t744c  Navi 31\n10de  NVIDIA Corporation\n\t13c0  Other\n";
+        assert_eq!(gpu_label(&card(0x1002, 0x744c, "AMD Radeon RX 7900 XTX (RADV NAVI31)", false), Some(ids)), "RX 7900 XTX");
+        assert_eq!(gpu_label(&card(0x10de, 0x2487, "NVIDIA GeForce RTX 3060", false), Some(ids)), "RTX 3060");
+        let igpu = card(0x1002, 0x13c0, "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)", true);
+        assert_eq!(gpu_label(&igpu, Some(ids)), "Radeon 610M");
+        assert_eq!(gpu_label(&igpu, None), "Integrated graphics");
+        assert_eq!(super::pci_name(ids, 0x1002, 0x744c).as_deref(), Some("Navi 31"));
+        assert_eq!(super::pci_name(ids, 0x1002, 0x1234), None);
     }
 }

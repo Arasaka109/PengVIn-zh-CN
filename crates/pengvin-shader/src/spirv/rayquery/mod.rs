@@ -10,6 +10,7 @@ mod callback;
 mod detect;
 mod emit;
 mod ssa;
+mod stacks;
 #[cfg(test)]
 mod tests;
 mod walks;
@@ -152,8 +153,8 @@ struct MergedQuery {
     queries: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttrKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AttrKind {
     InstanceId,
     InstanceContribution,
     InstanceIndex,
@@ -182,6 +183,7 @@ pub(crate) enum IndexFrom {
 
 #[derive(Debug, Clone)]
 struct Query {
+    stack: usize,
     header: usize,
     exit: usize,
     loop_blocks: HashSet<usize>,
@@ -210,6 +212,8 @@ pub(crate) struct Plan {
     merged_queries: Vec<MergedQuery>,
     pub(super) merged_by_block: HashMap<usize, Vec<usize>>,
     pub(crate) unrewritten_hit_loads: Vec<(usize, usize, String)>,
+    /// The RayQuery variable each walk uses, from `apply_to_cfg`.
+    query_slot: Vec<usize>,
 }
 
 impl Plan {
@@ -554,7 +558,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn apply_to_cfg(&self, cfg: &mut Cfg, wave64: bool) {
+    pub(crate) fn apply_to_cfg(&mut self, cfg: &mut Cfg, wave64: bool) {
         if !self.is_active() {
             return;
         }
@@ -669,6 +673,80 @@ impl Plan {
         cfg.uses_scratch = uses_scratch;
         cfg.uses_dynamic_vgprs = uses_dynamic_vgprs;
         cfg.modifies_exec = modifies_exec;
+        self.query_slot = if self.query_list.iter().enumerate().any(|(i, q)| q.stack != i) {
+            self.query_list.iter().map(|q| q.stack).collect()
+        } else {
+            self.query_slots(cfg)
+        };
+    }
+
+    pub(super) fn query_slot(&self, qidx: usize) -> usize {
+        self.query_slot.get(qidx).copied().unwrap_or(qidx)
+    }
+
+    /// Gives walks one RayQuery variable unless one walk runs while the other's query
+    /// still has loads to come. Each RayQuery variable holds a whole traversal state, so
+    /// fewer of them live at once means fewer VGPRs. `cfg` is the one `apply_to_cfg` left,
+    /// where each walk is its header block jumping to its exit.
+    fn query_slots(&self, cfg: &Cfg) -> Vec<usize> {
+        let n = cfg.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        for u in 0..n {
+            for v in cfg.successors(u) {
+                if v < n {
+                    preds[v].push(u);
+                }
+            }
+        }
+        let flood = |starts: &mut Vec<usize>, next: &dyn Fn(usize) -> Vec<usize>| {
+            let mut seen = vec![false; n];
+            while let Some(b) = starts.pop() {
+                if b < n && !seen[b] {
+                    seen[b] = true;
+                    starts.extend(next(b));
+                }
+            }
+            seen
+        };
+        let mut owner: HashMap<usize, usize> = HashMap::new();
+        for q in &self.query_list {
+            for &b in &q.loop_blocks {
+                owner.insert(b, q.header);
+            }
+        }
+        let mut uses: Vec<Vec<usize>> = vec![Vec::new(); self.query_list.len()];
+        for (&(b, _), al) in &self.attr_loads {
+            let at = owner.get(&b).copied().unwrap_or(b);
+            // A merged load reads copies each walk made as it ended, and a candidate load
+            // inside the walk's own callback is done when the walk ends.
+            if let AttrSource::Single(q) = al.source
+                && at != self.query_list[q].header
+            {
+                uses[q].push(at);
+            }
+        }
+        // A query is live from its walk to its loads. Paths that pass through the walk
+        // again still count: a lane outside exec there keeps the state of an earlier pass.
+        let live: Vec<Vec<bool>> = self
+            .query_list
+            .iter()
+            .zip(uses)
+            .map(|(q, mut u)| {
+                let from = flood(&mut vec![q.header], &|b| cfg.successors(b));
+                let to = flood(&mut u, &|b| preds[b].clone());
+                from.iter().zip(&to).map(|(&f, &t)| f && t).collect()
+            })
+            .collect();
+        let header = |q: usize| self.query_list[q].header;
+        let mut slot: Vec<usize> = Vec::with_capacity(live.len());
+        for i in 0..live.len() {
+            let clash = |j: usize| live[i][header(j)] || live[j][header(i)];
+            let s = (0..)
+                .find(|&s| (0..i).all(|j| slot[j] != s || !clash(j)))
+                .unwrap_or(i);
+            slot.push(s);
+        }
+        slot
     }
 }
 
@@ -1043,6 +1121,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
         }
 
         let query = Query {
+            stack: qidx,
             header: cand.header,
             exit: cand.exit,
             loop_blocks: cand.loop_blocks,

@@ -484,8 +484,10 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd};
 
     fn dump_maps(kept: &File) -> String {
+        // SAFETY: NUL-terminated static name.
         let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0, "memfd_create");
+        // SAFETY: `fd` was just made and nothing else owns it.
         let mut log = unsafe { File::from_raw_fd(fd) };
         stream_maps(&mut RawSink::new(fd), kept.as_raw_fd());
         log.rewind().unwrap();

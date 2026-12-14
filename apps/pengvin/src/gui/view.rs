@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use pengvin_core::config::{Choice, Entry, Shape, Source};
 use pengvin_gui::slint::{Color, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
-    CheckAction, CheckItem, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
+    CheckAction, CheckItem, CheckPart, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
     StepState,
 };
 
@@ -12,10 +12,12 @@ use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_loader::frame_rate::Interval;
 use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
 
+use crate::graphics_ui;
 use crate::install::{self, Installed};
 use crate::pengvin_menu::shared;
 use crate::revision;
 use crate::run::Outcome;
+use crate::run::bus::Bus;
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
@@ -30,9 +32,12 @@ const PROFILE_COLOURS: [u32; 6] = [0xdc1a43, 0x7d8cff, 0x4cc38a, 0xffb02e, 0xf24
 pub struct Loaded {
     pub resolved: Resolved,
     pub entries: Vec<Entry>,
+    pub graphics: Vec<graphics_ui::Row>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
-    pub components: [Status; 6],
+    /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
+    pub bus: Option<Bus>,
+    pub components: [Status; 7],
     pub last: Option<Last>,
 }
 
@@ -42,6 +47,8 @@ pub struct Snapshot {
     pub repair: Option<(String, String)>,
     pub installed: Option<Installed>,
     pub runs_installed: bool,
+    pub wayland_mailbox: bool,
+    pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
 }
 
 impl Snapshot {
@@ -51,16 +58,20 @@ impl Snapshot {
 
     /// As `read`, from this config file instead of the usual one.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
-        let loaded = settings::resolve(file, profile.as_deref(), &[]).map(|mut resolved| {
-            let driver = Driver::for_run(&mut resolved, &driver::gpus());
-            Loaded {
+        let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|mut resolved| {
+            let gpus = driver::gpus();
+            let driver = Driver::for_run(&mut resolved, &gpus);
+            let bus = Bus::of(&gpus);
+            Ok(Loaded {
                 entries: entries(&resolved),
-                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver).map(|(_, notes)| notes),
+                graphics: graphics_ui::rows(&resolved)?,
+                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
+                bus,
                 components: setup::status(&resolved.settings, &driver),
                 last: record::last(&resolved.settings.paths.logs),
                 driver,
                 resolved,
-            }
+            })
         });
         Self {
             repair: loaded.is_err().then(|| {
@@ -73,6 +84,8 @@ impl Snapshot {
             loaded,
             installed: install::installed(),
             runs_installed: install::runs_installed(),
+            wayland_mailbox: pengvin_gpu::vk::swapchain::probe_wayland_mailbox(),
+            connectors: pengvin_linux::drm::connected_connectors(),
         }
     }
 
@@ -124,10 +137,12 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     let mut entries = resolved.entries();
     use pengvin_gpu::vk::dlssg::Mode;
     let display = &resolved.settings.display;
-    let generation_source = entries.iter().find(|e| e.key == if display.xefg { "display.xefg" } else { "display.dlss_frame_generation" }).map(|e| e.source.clone());
+    let generation_source = entries.iter().find(|e| e.key == if display.apex_nr { "display.apex_nr" } else if display.xefg { "display.xefg" } else { "display.dlss_frame_generation" }).map(|e| e.source.clone());
     entries.retain(|entry| match entry.key.as_str() {
-        "input.style" | "display.dlss" | "display.dlss_frame_generation" | "display.xefg" => false,
-        "display.dlss_frame_generation_frames" => display.frame_generation || display.dlss_frame_generation != Mode::Off,
+        "input.style" | "display.dlss" | "display.dlss_frame_generation" | "display.xefg" | "display.apex_nr"
+        | "display.fsr4_model" => false,
+        "display.dlss_preset" | "display.ray_reconstruction" => display.selected_upscaler() == Upscaler::Dlss,
+        "display.dlss_frame_generation_frames" => display.apex_nr || display.xefg || display.frame_generation || display.dlss_frame_generation != Mode::Off,
         _ => true,
     });
     let fsr = display.fidelityfx().preset().is_some();
@@ -136,10 +151,13 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
         entry.group = match entry.key.as_str() {
             "audio.controller_speaker" => "Input",
             "audio.speakers" => "General",
-            "title.skip_bink" | "title.splash" | "title.menu" | "run.precompile" | "run.rest" => "General",
+            "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
             "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
-            | "display.dlss" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
-            | "display.vignette" | "display.depth_of_field" | "display.heat_haze" => "Graphics",
+            | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
+            | "display.vignette" | "display.depth_of_field" | "display.heat_haze"
+            | "display.texture_detail" | "display.load_ray_tracing"
+            | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
+            | "display.ray_traced_shadows" | "display.detail_distance" | "display.grass_distance" | "display.small_objects" => "Graphics",
             _ if matches!(entry.group, "Run" | "Title" | "Driver") => "System",
             _ => entry.group,
         };
@@ -177,12 +195,14 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.help = match selected {
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
-                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "First launch builds Preset M. Up to 1.9 GB to download.",
-                    Upscaler::Dlss => "Preset M uses FP8 when available.",
+                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
+                    Upscaler::Dlss => "",
                     _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
                     _ => "",
                 };
             }
+            "display.ray_reconstruction" => entry.help = "Experimental. Replaces Super Resolution when scene data is available.",
+            "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
                 match display.selected_upscaler() {
                     Upscaler::Xess => entry.title = "XeSS quality".into(),
@@ -205,6 +225,8 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             }
             shared::FRAME_GENERATION => {
                 let mode = match display.dlss_frame_generation {
+                    _ if display.apex_nr => "apex_nr",
+                    Mode::Apex => "apex_nr",
                     _ if display.xefg => "xefg",
                     Mode::Xefg => "xefg",
                     Mode::Full => "full",
@@ -215,13 +237,14 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.value = Some(mode.into());
                 entry.shape = Shape::Choice {
                     open: false,
-                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full"), ("xefg","Intel XeFG 2×")]
+                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full"), ("xefg","Intel XeFG"), ("apex_nr","Apex NR")]
                         .into_iter().filter(|(value, _)| fsr || *value == "off").map(|(value,label)| Choice::new(&value,label)).collect(),
                 };
-                if (display.xefg || display.dlss_frame_generation != Mode::Off) && let Some(source) = &generation_source {
+                if (display.apex_nr || display.xefg || display.dlss_frame_generation != Mode::Off) && let Some(source) = &generation_source {
                     entry.source = source.clone();
                 }
                 entry.help = if !fsr { "Choose FSR, DLSS or XeSS upscaling." }
+                    else if display.apex_nr && !Step::ApexNr.installed(&resolved.settings) { "Downloads Apex NR FG Beta from Apex Compute before launch." }
                     else if display.xefg && !Step::Xefg.installed(&resolved.settings) { "Intel XeFG installs before launch." }
                     else if display.frame_generation && !fsr_path.join(FRAMEGEN_DLL).is_file() { "FSR frame generation installs before launch." }
                     else if display.dlss_frame_generation != Mode::Off && !Step::Dlssg.installed(&resolved.settings) { "DLSS Frame Generation installs before launch." }
@@ -241,14 +264,14 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
         }
     }
     entries.retain(|entry| !matches!(entry.key.as_str(),
-        "dev.lod_scale" | "dev.mip_bias" | "dev.fsr_sharpness" | "dev.lighting_first" | "dev.shadow_batch" | "dev.title_set" | "dev.audio_capture" | "dev.recording_threads" | "dev.recording_async_compute"
+        "dev.lod_scale" | "dev.mip_bias" | "dev.fsr_sharpness" | "dev.lighting_first" | "dev.shadow_batch" | "dev.shared_tables" | "dev.linear_readback" | "dev.title_set" | "dev.audio_capture" | "dev.recording_threads" | "dev.recording_async_compute"
     ));
     entries
 }
 
 pub fn frame_interval(raw: &str) -> Result<toml::Value, &'static str> {
     let error = "Enter a frame rate from 1 to 1,000 FPS, or 0 for uncapped.";
-    let rate = raw.parse::<f64>().map_err(|_| error)?;
+    let rate = raw.parse::<f64>().map_err(|_not_a_number| error)?;
     if rate == 0.0 {
         return Ok(toml::Value::Float(0.0));
     }
@@ -312,6 +335,9 @@ fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
         return if entry.key == shared::OUTPUT { "Default" } else { "Unset" }.to_owned();
     };
+    if entry.key.starts_with("graphics.") {
+        return graphics_ui::label(entry, value);
+    }
     if let Shape::Choice { options, .. } = &entry.shape
         && let Some(option) = options.iter().find(|option| option.value == *value)
     {
@@ -381,6 +407,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         detail: s(detail),
         mark,
         action,
+        parts: ModelRc::default(),
     };
     let home = pengvin_core::paths::home();
     let loaded = match &snapshot.loaded {
@@ -423,6 +450,8 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
             Note::Settings(message) => ("Settings", message.as_str(), CheckAction::None),
+            // Home shows resizable BAR in the card's row, read from the same bus as this note.
+            Note::Rebar(_) => continue,
         };
         checks.push(check(title, detail.to_owned(), Mark::Note, action));
     }
@@ -441,7 +470,37 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         };
         checks.push(check("Vulkan driver", driver.to_owned(), Mark::Ok, CheckAction::None));
     }
+    checks.extend(loaded.bus.as_ref().map(card));
     checks
+}
+
+/// The card's row: resizable BAR and PCIe lanes. Either one short makes it a warning that opens to the fix.
+fn card(bus: &Bus) -> CheckItem {
+    let bar = bus.rebar().map(|on| if on { "Resizable BAR on" } else { "Resizable BAR off" });
+    let lanes = match (bus.narrowed, bus.lanes) {
+        (Some((lanes, max)), _) => Some(format!("PCIe x{lanes} of x{max}")),
+        (None, lanes) => lanes.map(|lanes| format!("PCIe x{lanes}")),
+    };
+    let mut short = Vec::new();
+    if bus.rebar() == Some(false) {
+        let detail = if bus.runs_out() {
+            "The title will run out of GPU memory. Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
+        } else {
+            "The title's memory stays in system RAM. Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
+        };
+        short.push(CheckPart { title: s("Resizable BAR off"), detail: s(detail), mark: Mark::Note });
+    }
+    if bus.narrowed.is_some() && let Some(lanes) = &lanes {
+        let detail = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
+        short.push(CheckPart { title: s(lanes), detail: s(detail), mark: Mark::Note });
+    }
+    CheckItem {
+        title: s("Graphics card"),
+        detail: s(bar.map(str::to_owned).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
+        mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
+        action: CheckAction::None,
+        parts: model(short),
+    }
 }
 
 pub fn headline(snapshot: &Snapshot) -> &'static str {
@@ -482,7 +541,11 @@ pub struct LastRun {
 pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
         Outcome::Exited => "Exited normally".to_owned(),
-        Outcome::DeviceLost => "GPU device lost".to_owned(),
+        Outcome::DeviceLost => match last.cause {
+            Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: turn on Resizable BAR in the BIOS".to_owned(),
+            Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
+            None => "GPU device lost".to_owned(),
+        },
         Outcome::Killed => "Stopped".to_owned(),
         Outcome::Interrupted => "Interrupted".to_owned(),
         Outcome::Failed => format!("Failed (exit {})", last.exit_code),
@@ -538,9 +601,9 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 /// Sub-sections of the larger groups on the Settings page; presentation only. A key of these groups missing here
 /// shows under Other, and the other groups show as one section with the group's name.
 const SECTIONS: &[(&str, &str, &[&str])] = &[
-    ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.splash", "title.menu"]),
-    ("General", "Shader compilation", &["run.precompile", "run.rest"]),
-    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.frame_interval", "display.frame_start", "display.vsync"]),
+    ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
+    ("General", "Shader compilation", &["run.precompile", "run.warm_objects", "run.rest"]),
+    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.vsync"]),
     (
         "Display",
         "Overlays",
@@ -554,8 +617,20 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
             "display.hud_config",
         ],
     ),
-    ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_paper_white", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale"]),
+    ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_ui_white"]),
+    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale"]),
+    ("Graphics", "Detail", &["display.texture_detail", "display.detail_distance", "display.grass_distance", "display.small_objects"]),
+    (
+        "Graphics",
+        "Ray tracing",
+        &[
+            "display.load_ray_tracing",
+            "display.ray_tracing",
+            "display.ray_traced_reflections",
+            "display.ray_traced_lighting",
+            "display.ray_traced_shadows",
+        ],
+    ),
     ("Graphics", "Effects", &["display.vignette", "display.depth_of_field", "display.heat_haze"]),
     ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
@@ -565,11 +640,29 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
 ];
 
+/// Whether a ray tracing row has nothing to switch: rays need their structures loaded, and a part needs Custom.
+pub fn ray_tracing_unavailable(key: &str, loaded: bool, mode: crate::settings::RayTracing) -> bool {
+    match key {
+        "display.ray_tracing" => !loaded,
+        "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows" => {
+            !loaded || mode != crate::settings::RayTracing::Custom
+        }
+        _ => false,
+    }
+}
+
 /// The section a key shows under on the Settings page, and that section's place in its group.
 pub fn section(entry: &Entry) -> ((usize, usize), &'static str) {
+    for (at, group) in graphics_ui::GROUPS.iter().enumerate() {
+        if let Some(row) = group.keys.iter().position(|key| *key == entry.key) {
+            // The first of them, the preset, leads the page; the others follow the sections above.
+            let section = if at == 0 { 0 } else { SECTIONS.len() + at };
+            return ((section, row), group.title);
+        }
+    }
     for (section, (group, title, keys)) in SECTIONS.iter().enumerate() {
         if *group == entry.group && let Some(row) = keys.iter().position(|key| *key == entry.key) {
-            return ((section, row), title);
+            return ((section + 1, row), title);
         }
     }
     if SECTIONS.iter().any(|(group, _, _)| *group == entry.group) {
@@ -631,8 +724,10 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
     SettingItem {
         key: s(&entry.key),
         section: s(section),
+        section_note: s(""),
         title: s(&entry.title),
         help: s(entry.help),
+        problem: s(""),
         kind,
         on: entry.value == Some(toml::Value::Boolean(true)),
         text: s(text),
@@ -647,7 +742,35 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         open,
         here: entry.source == *own,
         unavailable: false,
+        warn: false,
     }
+}
+
+/// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what aborted.
+pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
+    let entry = &row.entry;
+    item.section_note = s(graphics_ui::NEXT_LAUNCH);
+    let note = row.source_note();
+    if !note.is_empty() {
+        item.help = s(format!("{}\n{note}", entry.help));
+    }
+    item.problem = s(graphics_ui::warning(&entry.key, entry.value.as_ref()).unwrap_or_default());
+    if entry.shape == Shape::Text {
+        // An unset number stays empty, so its placeholder names the value it takes.
+        let own = entry.value.as_ref().filter(|_| row.here);
+        item.text = s(own.map(|value| graphics_ui::label(entry, value)).unwrap_or_default());
+        item.placeholder = s(row.unset_label());
+        return;
+    }
+    let (picks, chosen) = row.options();
+    // A list without a removal is one of a setting that always has a value: its own control already shows it.
+    if picks[0].value.is_some() {
+        return;
+    }
+    item.kind = SettingKind::Choice;
+    item.chosen = chosen as i32;
+    item.shown = s(&picks[chosen].label);
+    item.choices = strings(picks.iter().map(|pick| &pick.label));
 }
 
 pub fn settings_place(snapshot: &Snapshot) -> String {
@@ -666,6 +789,7 @@ pub fn component(step: Step) -> Component {
         Step::Dlssg => Component::Dlssg,
         Step::Xess => Component::Xess,
         Step::Xefg => Component::Xefg,
+        Step::ApexNr => Component::ApexNr,
     }
 }
 
@@ -736,6 +860,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ray_tracing_and_its_parts_are_unavailable_until_what_they_need_is_set() {
+        use crate::settings::RayTracing;
+        // (key, load_ray_tracing, ray_tracing, unavailable)
+        let cases = [
+            ("display.ray_tracing", false, RayTracing::On, true),
+            ("display.ray_tracing", true, RayTracing::On, false),
+            ("display.load_ray_tracing", false, RayTracing::On, false),
+            ("display.ray_traced_reflections", true, RayTracing::Custom, false),
+            ("display.ray_traced_lighting", true, RayTracing::On, true),
+            ("display.ray_traced_shadows", true, RayTracing::Off, true),
+            ("display.ray_traced_shadows", false, RayTracing::Custom, true),
+            ("display.vsync", false, RayTracing::Off, false),
+        ];
+        for (key, load, rays, want) in cases {
+            assert_eq!(ray_tracing_unavailable(key, load, rays), want, "{key} with load={load} rays={rays:?}");
+        }
+    }
+
+    #[test]
+    fn the_graphics_rows_show_under_graphics_in_their_own_sections() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").expect("config");
+        let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap());
+        let cases = [
+            ("display.texture_detail", "Detail"),
+            ("display.detail_distance", "Detail"),
+            ("display.grass_distance", "Detail"),
+            ("display.small_objects", "Detail"),
+            ("display.load_ray_tracing", "Ray tracing"),
+            ("display.ray_tracing", "Ray tracing"),
+            ("display.ray_traced_reflections", "Ray tracing"),
+            ("display.ray_traced_lighting", "Ray tracing"),
+            ("display.ray_traced_shadows", "Ray tracing"),
+            ("display.upscaler", "Rendering"),
+        ];
+        for (key, want) in cases {
+            let entry = entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("{key} is listed"));
+            assert_eq!((entry.group, section(entry).1), ("Graphics", want), "{key}");
+        }
+    }
+
+    #[test]
     fn check_text_paths_are_short() {
         let home = Path::new("/home/player");
         assert_eq!(
@@ -745,6 +912,28 @@ mod tests {
         assert_eq!(readable("no folder at /home/player/games/title.", home), "no folder at ~/games/title.");
         assert_eq!(readable("see /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv.so: missing", home), "see /…/dri/radeonsi_drv.so: missing");
         assert_eq!(readable("plain words, no paths", home), "plain words, no paths");
+    }
+
+    #[test]
+    fn the_card_row_warns_and_opens_to_what_is_short() {
+        use pengvin_gui::slint::Model;
+        let gib = 1 << 30;
+        let bus = |window, memory, lanes, narrowed| Bus { vendor: driver::AMD, window, memory, lanes, narrowed };
+        let cases = [
+            ("all good", bus(16 * gib, Some(16 * gib), Some(16), None), Mark::Ok, 0),
+            ("resizable BAR off", bus(256 << 20, Some(16 * gib), Some(16), None), Mark::Note, 1),
+            ("x8 of x16", bus(16 * gib, Some(16 * gib), Some(8), Some((8, 16))), Mark::Note, 1),
+            ("both short", bus(256 << 20, Some(16 * gib), Some(4), Some((4, 16))), Mark::Note, 2),
+            ("a x8 card on all its lanes", bus(16 * gib, Some(16 * gib), Some(8), None), Mark::Ok, 0),
+            ("lanes unreadable, BAR off", bus(256 << 20, Some(16 * gib), None, None), Mark::Note, 1),
+            ("a 2 GB card the CPU reaches all of", bus(2 * gib, Some(2 * gib), Some(16), None), Mark::Ok, 0),
+            ("card memory unknown: no word on BAR", bus(256 << 20, None, Some(16), None), Mark::Ok, 0),
+        ];
+        for (case, bus, mark, parts) in cases {
+            let row = card(&bus);
+            assert_eq!((row.mark, row.parts.row_count()), (mark, parts), "{case}");
+            assert!(row.parts.iter().all(|part| part.mark == Mark::Note), "{case}: the row opens to what is short only");
+        }
     }
 
     #[test]

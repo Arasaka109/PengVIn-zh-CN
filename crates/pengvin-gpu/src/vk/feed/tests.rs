@@ -195,6 +195,7 @@ struct Card {
     sent: Vec<Sent>,
     refuse: Option<VkResult>,
     interrupt: Option<(u64, Result<SendResult, VkResult>)>,
+    room: Option<usize>,
     budget: usize,
     pages: BTreeMap<u64, Vec<u8>>,
 }
@@ -248,6 +249,13 @@ impl Copies for Stub {
         }
         if let Some(result) = card.refuse {
             return Err(result);
+        }
+        if let Some(room) = &mut card.room {
+            if *room == 0 {
+                *room = 1;
+                return Ok(SendResult::Wait(CLOCK, signal - 1));
+            }
+            *room -= 1;
         }
         for &(at, len) in zeros {
             card.write(at, &vec![0u8; len as usize]);
@@ -406,7 +414,7 @@ fn a_retried_offset_and_a_new_write_keep_the_unwatched_read() {
     let ram = Ram::one(1, 0);
     for blind in [false, true] {
         let mut pages = Pages::default();
-        pages.unsent(&[(T, Kind::Changed { pool: 1, offset: 0, unwatched: !blind })]);
+        pages.unsent(&[(T, Kind::Changed { pool: 1, offset: 0, unwatched: !blind }, Some((1, 0)))]);
         let mut marks = Marks::default();
         marks.wrote(T, P);
         marks.blind.set(blind);
@@ -548,8 +556,7 @@ fn a_write_matching_the_shadow_keeps_card_bytes_except_where_announced() {
     assert_eq!(setup.on_card(T + 8, 4), [0xcc; 4]);
 
     setup.cpu_writes(T + 9, &[0; 2]);
-    setup.feed.announce(T + 9, T + 11);
-    setup.flush(&[]).unwrap();
+    setup.flush(&[Change::Announced { at: T + 9, end: T + 11 }]).unwrap();
     assert_eq!(setup.on_card(T + 8, 4), [0xcc, 0, 0, 0xcc]);
     assert_eq!(setup.sent()[0].regions, [(T + 9, 2)]);
 }
@@ -698,6 +705,127 @@ fn a_page_written_through_one_view_is_sent_where_the_card_reads_it_through_anoth
         [(U + 2 * P + 8, 4), (U + 3 * P, 4)]
     );
     assert_eq!(setup.on_card(U + 2 * P + 9, 3), [0x55; 3]);
+}
+
+#[test]
+fn bytes_that_land_past_a_full_ring_all_reach_the_card_one_wait_at_a_time() {
+    let setup = Setup::with_budget(Ram::one(3, 7), P as usize);
+    setup.flush(&[Change::Given(T, 3 * P)]).unwrap();
+    let copies = setup.sent().len() as u64;
+    setup.ram.borrow_mut().write(1, 0, &[0xd5; 3 * P as usize]);
+    setup.feed.wrote_pool(1, 0, 3 * P);
+    setup.card.borrow_mut().room = Some(1);
+    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
+    for page in 0..3 {
+        let flushed = setup.feed.flush(&|| (vec![], None), &quiet, &held).unwrap();
+        if page < 2 {
+            assert_eq!(flushed, Flushed::Wait(CLOCK, copies + page + 1));
+        } else {
+            assert!(matches!(flushed, Flushed::Ready(_)));
+        }
+        let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+        assert_eq!(regions, [(T + page * P, P)]);
+        assert_eq!(setup.on_card(T + page * P, P), [0xd5; P as usize]);
+        if page == 0 {
+            setup.card.borrow_mut().write(T + 10, &[0xcc; 8]);
+        }
+    }
+    assert_eq!(setup.on_card(T + 10, 8), [0xcc; 8]);
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.sent(), []);
+}
+
+#[test]
+fn bytes_that_land_over_what_the_card_wrote_replace_it_even_where_they_equal_the_copy() {
+    const U: u64 = 0x5000_0000;
+    let mut ram = Ram::one(4, 3);
+    ram.card.push(shown(U, 2 * P, 1, P));
+    let setup = Setup::new(ram);
+    setup.flush(&[Change::Given(T, 4 * P), Change::Given(U, 2 * P)]).unwrap();
+    setup.sent();
+    let copy = setup.in_ram(T + P + 96, 16);
+    for at in [T + P, U] {
+        setup.card.borrow_mut().write(at + 100, &[0xcc; 8]);
+        setup.card.borrow_mut().write(at + 200, &[0xee; 4]);
+    }
+    setup.ram.borrow_mut().write(1, P + 96, &[0xd5; 4]);
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.sent(), [], "no watch saw the write");
+    setup.feed.wrote_pool(1, P + 96, 16);
+    setup.flush(&[]).unwrap();
+    let regions: Vec<(u64, u64)> = setup.sent().into_iter().flat_map(|sent| sent.regions).collect();
+    assert_eq!(regions, [(T + P + 96, 16), (U + 96, 16)]);
+    let landed = [&[0xd5; 4][..], &copy[4..]].concat();
+    for at in [T + P, U] {
+        assert_eq!(setup.on_card(at + 96, 16), landed);
+        assert_eq!(setup.on_card(at + 200, 4), [0xee; 4], "bytes the landing did not write stay the card's");
+    }
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.sent(), [], "told once, sent once");
+}
+
+#[test]
+fn bytes_that_land_reach_the_address_their_page_moves_to_while_the_flush_waits() {
+    let (a, b) = (T + P, T + 16 * P);
+    let setup = Setup::new(Ram::one(2, 7));
+    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
+    setup.sent();
+    setup.ram.borrow_mut().write(1, P + 10, &[0xd5; 8]);
+    setup.feed.wrote_pool(1, P + 10, 8);
+    setup.card.borrow_mut().interrupt = Some((2, Ok(SendResult::Wait(CLOCK, 1))));
+    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
+    let flushed = setup.feed.flush(&|| (vec![], None), &|| Ok(Vec::new()), &held);
+    assert_eq!(flushed, Ok(Flushed::Wait(CLOCK, 1)));
+    let was = setup.on_card(a, P);
+    setup.card.borrow_mut().write(b, &was);
+    *setup.ram.borrow_mut().card_mut() = vec![shown(T, P, 1, 0), shown(b, P, 1, P)];
+    setup
+        .flush(&[Change::Joined { at: b, from: a, len: P }, Change::Taken(a, P), Change::Given(b, P)])
+        .unwrap();
+    assert_eq!(setup.on_card(b + 10, 8), [0xd5; 8]);
+}
+
+#[test]
+fn a_landing_is_not_sent_at_an_address_rebound_between_planning_and_staging() {
+    let setup = Setup::new(Ram::one(2, 7));
+    setup.flush(&[Change::Given(T, 2 * P)]).unwrap();
+    setup.sent();
+    setup.ram.borrow_mut().write(1, 10, &[0xd5; 8]);
+    setup.feed.wrote_pool(1, 10, 8);
+
+    let held = |then: &mut dyn FnMut(&dyn Title)| {
+        then(&*setup.ram.borrow());
+        let mut ram = setup.ram.borrow_mut();
+        *ram.card_mut() = vec![shown(T, P, 1, P), shown(T + P, P, 1, P)];
+    };
+    setup.feed.flush(&|| (vec![], None), &quiet, &held).unwrap();
+    assert_eq!(setup.sent(), [], "the landing belongs to offset zero");
+}
+
+#[test]
+fn bytes_that_land_are_not_sent_at_an_address_rebound_to_another_pool_while_the_flush_waits() {
+    const U: u64 = 0x5000_0000;
+    let mut ram = Ram::one(2, 7);
+    ram.pools.insert(2, bytes(P, 11));
+    ram.card.push(shown(U, P, 2, 0));
+    let setup = Setup::new(ram);
+    setup.flush(&[Change::Given(T, 2 * P), Change::Given(U, P)]).unwrap();
+    setup.sent();
+    setup.ram.borrow_mut().write(1, P + 10, &[0xd5; 8]);
+    setup.feed.wrote_pool(1, P + 10, 8);
+    setup.card.borrow_mut().interrupt = Some((2, Ok(SendResult::Wait(CLOCK, 1))));
+    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
+    let flushed = setup.feed.flush(&|| (vec![], None), &|| Ok(Vec::new()), &held);
+    assert_eq!(flushed, Ok(Flushed::Wait(CLOCK, 1)));
+    let was = setup.on_card(U, P);
+    setup.card.borrow_mut().write(T + P, &was);
+    setup.card.borrow_mut().write(T + P + 10, &[0xcc; 8]);
+    *setup.ram.borrow_mut().card_mut() = vec![shown(T, P, 1, 0), shown(T + P, P, 2, 0), shown(U, P, 2, 0)];
+    setup
+        .flush(&[Change::Fresh(T + P, P), Change::Joined { at: T + P, from: U, len: P }])
+        .unwrap();
+    assert_eq!(setup.sent(), [], "pool 1's landing is shown nowhere now");
+    assert_eq!(setup.on_card(T + P + 10, 8), [0xcc; 8], "what the card wrote in pool 2 stays");
 }
 
 #[test]
@@ -1486,17 +1614,20 @@ fn announcements_read_current_pool_bytes_across_views_and_keep_the_gaps() {
     ram.card = vec![shown(T, P, 1, P), shown(T + P, P, 2, 0)];
     let setup = Setup::new(ram);
     setup.feed.claim(T, T + 2 * P);
-    setup.feed.announce(T + P, T + P + 4);
-    setup.feed.announce(T + P - 3, T + P + 2);
-    setup.feed.announce(T + P + 4, T + P + 5);
-    setup.feed.announce(T + P + 7, T + P + 8);
     setup.card.borrow_mut().write(T + P - 4, &[0xcc; 13]);
     setup.ram.borrow_mut().write(1, 2 * P - 3, &[1, 2, 3]);
     setup
         .ram
         .borrow_mut()
         .write(2, 0, &[4, 5, 6, 7, 8, 9, 10, 11]);
-    setup.flush(&[]).unwrap();
+    setup
+        .flush(&[
+            Change::Announced { at: T + P, end: T + P + 4 },
+            Change::Announced { at: T + P - 3, end: T + P + 2 },
+            Change::Announced { at: T + P + 4, end: T + P + 5 },
+            Change::Announced { at: T + P + 7, end: T + P + 8 },
+        ])
+        .unwrap();
     assert_eq!(setup.sent()[0].regions, [(T + P - 3, 8), (T + P + 7, 1)]);
     assert_eq!(
         setup.on_card(T + P - 4, 13),
@@ -1511,8 +1642,7 @@ fn a_claimed_page_is_initialized_once_per_backing_without_a_shadow() {
     setup.feed.claim(T, T + P);
     let given = Change::Given(T, P);
     for change in [given, Change::Fresh(T, P)] {
-        setup.feed.announce(T + 3, T + 8);
-        setup.flush(&[change, given]).unwrap();
+        setup.flush(&[Change::Announced { at: T + 3, end: T + 8 }, change, given]).unwrap();
         assert_eq!(setup.sent()[0].regions, [(T, P)]);
         assert_eq!(setup.on_card(T, P), setup.in_ram(T, P));
         assert_eq!(setup.feed.shadowed().0, []);
@@ -1531,16 +1661,16 @@ fn wait_and_send_error_retry_only_unsent_bytes_and_keep_concurrent_announcements
     for interruption in [Ok(SendResult::Wait(CLOCK, 1)), Err(VK_ERROR_DEVICE_LOST)] {
         let setup = Setup::with_budget(Ram::one(3, 9), P as usize);
         setup.feed.claim(T, T + 3 * P);
-        setup.feed.announce(T + 1, T + 3 * P - 1);
+        let (arena, _card) = crate::vk::arena::tests::arena();
+        arena.invalidate(Change::Announced { at: T + 1, end: T + 3 * P - 1 });
         setup.card.borrow_mut().interrupt = Some((2, interruption));
         let held = |then: &mut dyn FnMut(&dyn Title)| then(&*setup.ram.borrow());
         let lanes = || {
             assert!(setup.feed.is_locked());
-            assert!(setup.feed.announced.try_lock().is_ok());
-            setup.feed.announce(T + 3, T + 4);
+            arena.invalidate(Change::Announced { at: T + 3, end: T + 4 });
             Ok(LANES.to_vec())
         };
-        let flushed = setup.feed.flush(&|| (vec![], Some(BIND)), &lanes, &held);
+        let flushed = setup.feed.flush(&|| (arena.changes(), Some(BIND)), &lanes, &held);
         assert_eq!(flushed, interruption.map(|_| Flushed::Wait(CLOCK, 1)));
         assert_eq!(
             setup.sent(),
@@ -1556,7 +1686,7 @@ fn wait_and_send_error_retry_only_unsent_bytes_and_keep_concurrent_announcements
         setup.ram.borrow_mut().write(1, 3, &[99]);
         setup.ram.borrow_mut().write(1, P + 1, &[55]);
         *setup.lanes.borrow_mut() = Ok(LANES.to_vec());
-        assert_eq!(setup.flush(&[]), Ok(Some((CLOCK, 4))));
+        assert_eq!(setup.flush(&arena.changes()), Ok(Some((CLOCK, 4))));
         let sent = setup.sent();
         let regions: Vec<_> = sent
             .iter()
@@ -1585,13 +1715,19 @@ fn wait_and_send_error_retry_only_unsent_bytes_and_keep_concurrent_announcements
 fn taken_subtracts_only_its_pages_from_both_retried_and_new_announcements() {
     let setup = Setup::new(Ram::one(3, 5));
     setup.feed.claim(T, T + 3 * P);
-    setup.feed.announce(T + P - 3, T + 2 * P + 5);
     setup.ram.borrow_mut().fail_read = true;
-    assert_eq!(setup.flush(&[]), Err(VK_ERROR_MEMORY_MAP_FAILED));
+    assert_eq!(
+        setup.flush(&[Change::Announced { at: T + P - 3, end: T + 2 * P + 5 }]),
+        Err(VK_ERROR_MEMORY_MAP_FAILED)
+    );
     setup.ram.borrow_mut().fail_read = false;
-    setup.feed.announce(T + P + 2, T + P + 4);
     setup.card.borrow_mut().write(T + P, &[99; 8]);
-    setup.flush(&[Change::Taken(T + P, P)]).unwrap();
+    setup
+        .flush(&[
+            Change::Announced { at: T + P + 2, end: T + P + 4 },
+            Change::Taken(T + P, P),
+        ])
+        .unwrap();
     assert_eq!(setup.sent()[0].regions, [(T + P - 3, 3), (T + 2 * P, 5)]);
     assert_eq!(setup.on_card(T + P, 8), [99; 8]);
 }
@@ -1600,8 +1736,7 @@ fn taken_subtracts_only_its_pages_from_both_retried_and_new_announcements() {
 fn an_unmapped_hole_in_an_announcement_is_skipped_and_forgotten() {
     let setup = Setup::new(Ram::one(3, 5));
     setup.ram.borrow_mut().card = vec![shown(T, P, 1, 0), shown(T + 2 * P, P, 1, 2 * P)];
-    setup.feed.announce(T + P - 1, T + 2 * P + 1);
-    setup.flush(&[]).unwrap();
+    setup.flush(&[Change::Announced { at: T + P - 1, end: T + 2 * P + 1 }]).unwrap();
     assert_eq!(setup.sent()[0].regions, [(T + P - 1, 1), (T + 2 * P, 1)]);
     *setup.ram.borrow_mut().card_mut() = vec![shown(T, 3 * P, 1, 0)];
     setup.flush(&[]).unwrap();
@@ -1614,12 +1749,10 @@ fn announcements_merge_with_watched_changes_and_keep_the_shadow_current() {
     setup.flush(&[Change::Given(T, P)]).unwrap();
     setup.sent();
     setup.cpu_writes(T + 3, &[4, 5]);
-    setup.feed.announce(T + 4, T + 9);
-    setup.flush(&[]).unwrap();
+    setup.flush(&[Change::Announced { at: T + 4, end: T + 9 }]).unwrap();
     assert_eq!(setup.sent()[0].regions, [(T, 9)]);
     setup.ram.borrow_mut().write(1, 4, &[8]);
-    setup.feed.announce(T + 4, T + 5);
-    setup.flush(&[]).unwrap();
+    setup.flush(&[Change::Announced { at: T + 4, end: T + 5 }]).unwrap();
     setup.cpu_writes(T + 4, &[5]);
     setup.flush(&[]).unwrap();
     assert_eq!(setup.on_card(T + 3, 2), [4, 5]);
@@ -1668,8 +1801,7 @@ fn staging_uses_the_pool_that_joined_the_piece_after_planning() {
             assert_eq!(inner.pages.counts.unread, 0);
         }
         setup.ram.borrow_mut().write(2, 0, &[0x33; 4]);
-        setup.feed.announce(T, T + 4);
-        setup.flush(&[]).unwrap();
+        setup.flush(&[Change::Announced { at: T, end: T + 4 }]).unwrap();
         assert_eq!(setup.ram.borrow().card_scans.get(), 2);
         assert_eq!(setup.on_card(T, 4), if unmap { [0; 4] } else { [0x33; 4] });
     }
@@ -2016,7 +2148,7 @@ fn joined_alias_inherits_shadow_and_is_not_sent_whole() {
 }
 
 #[test]
-fn joining_a_claimed_initialized_page_sends_nothing_and_the_cpu_s_later_writes_there_are_sent() {
+fn joining_a_claimed_initialized_page_takes_a_baseline_only_without_pending_writes() {
     let setup = Setup::new(Ram::one(1, 5));
     setup.feed.claim(T, T + P);
     setup.flush(&[Change::Given(T, P)]).unwrap();
@@ -2026,16 +2158,12 @@ fn joining_a_claimed_initialized_page_sends_nothing_and_the_cpu_s_later_writes_t
     let alias = T + 16 * P;
     setup.ram.borrow_mut().card_mut().push(shown(alias, P, 1, 0));
     setup.ram.borrow_mut().cpu.push(shown(alias, P, 1, 0));
-    setup
-        .flush(&[
-            Change::Joined {
-                at: alias,
-                from: T,
-                len: P,
-            },
-            Change::Given(alias, P),
-        ])
-        .unwrap();
+    let joined = Change::Joined {
+        at: alias,
+        from: T,
+        len: P,
+    };
+    setup.flush(&[joined, Change::Given(alias, P)]).unwrap();
     assert!(setup.sent().is_empty(), "joining sends nothing whole");
     assert_eq!(setup.feed.counts().1, 0, "no page owed whole");
     assert_eq!(setup.feed.shadowed().0, [(alias, alias + P)]);
@@ -2045,6 +2173,16 @@ fn joining_a_claimed_initialized_page_sends_nothing_and_the_cpu_s_later_writes_t
     setup.flush(&[]).unwrap();
     let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
     assert_eq!(regions, [(alias + 4, 8)]);
+
+    setup
+        .flush(&[
+            Change::Taken(alias, P),
+            joined,
+            Change::Given(alias, P),
+            Change::Announced { at: alias + 5, end: alias + 11 },
+        ])
+        .unwrap();
+    assert_eq!(setup.sent()[0].regions, [(alias, P)]);
 }
 
 #[test]
@@ -2281,9 +2419,8 @@ fn a_first_shadow_includes_the_part_already_sent_through_another_address() {
     ram.pieces = vec![(T, T + P, 1), (ALIAS, ALIAS + P, 1)];
     let setup = Setup::new(ram);
     setup.flush(&[Change::Given(T, P)]).unwrap();
-    setup.feed.announce(T, T + 1);
     setup.ram.borrow().racing.set(Some(17));
-    setup.flush(&[Change::Given(ALIAS, P)]).unwrap();
+    setup.flush(&[Change::Announced { at: T, end: T + 1 }, Change::Given(ALIAS, P)]).unwrap();
 
     let inner = setup.feed.inner();
     let shadow = inner.pages.shadows.get(ALIAS).unwrap();
@@ -2308,15 +2445,12 @@ fn an_address_whose_run_another_address_of_its_piece_sent_keeps_the_bytes_the_ca
             .flush(&[Change::Given(T, P), Change::Given(alias, P)])
             .unwrap();
         setup.sent();
-        if announced {
-            // only `alias` is announced there, so it has a longer run to send
-            setup.feed.announce(alias + 8, alias + 9);
-        }
+        let changes = announced.then_some(Change::Announced { at: alias + 8, end: alias + 9 });
 
         // RAM's byte 0 reads as 17 for `T` and 18 for `alias`: a CPU write between the reads
         setup.ram.borrow().racing.set(Some(17));
         setup.cpu_writes(T, &[3; 8]);
-        setup.flush(&[]).unwrap();
+        setup.flush(changes.as_slice()).unwrap();
         let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
         assert_eq!(regions, sent, "{case}: runs sent");
         {
@@ -2368,6 +2502,114 @@ fn a_cpu_write_after_the_scan_to_an_address_joining_a_claimed_page_is_sent_next_
     let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
     assert_eq!(regions, [(alias, 4)]);
     assert_eq!(setup.on_card(alias, 1), [17]);
+}
+
+#[test]
+fn bytes_that_land_and_reach_a_piece_through_one_address_are_not_sent_again_through_another() {
+    let (a, b, c) = (T, T + 16 * P, T + 32 * P);
+    let mut ram = Ram::one(1, 5);
+    ram.card.push(shown(b, P, 1, 0));
+    ram.pieces = vec![(a, a + P, 1), (b, b + P, 1), (c, c + P, 1)];
+    let setup = Setup::new(ram);
+    setup
+        .flush(&[Change::Given(a, P), Change::Given(b, P)])
+        .unwrap();
+    setup.sent();
+
+    setup.ram.borrow_mut().write(1, 0, &[0xd5; 64]);
+    setup.feed.wrote_pool(1, 0, 64);
+    // `a` is unmapped while the flush runs: its view is gone and its `Taken` comes with the next.
+    setup.ram.borrow_mut().card_mut().remove(0);
+    setup.flush(&[]).unwrap();
+    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    assert_eq!(regions, [(b, 64)]);
+
+    let mut piece = setup.on_card(b, P);
+    piece[10..18].fill(0xcc);
+    setup.card.borrow_mut().write(c, &piece);
+    *setup.ram.borrow_mut().card_mut() = vec![shown(c, P, 1, 0)];
+    setup.ram.borrow_mut().cpu = vec![shown(c, P, 1, 0)];
+    setup
+        .flush(&[
+            Change::Taken(a, P),
+            Change::Taken(b, P),
+            Change::Fresh(c, P),
+            Change::Joined {
+                at: c,
+                from: a,
+                len: P,
+            },
+            Change::Joined {
+                at: c,
+                from: b,
+                len: P,
+            },
+            Change::Given(c, P),
+        ])
+        .unwrap();
+    assert_eq!(
+        setup.sent(),
+        [],
+        "the piece was sent the landing through `b`"
+    );
+
+    setup.ram.borrow_mut().write(1, 200, &[7; 4]);
+    setup.marks.wrote(c + 200, 4);
+    setup.flush(&[]).unwrap();
+    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    assert_eq!(regions, [(c + 200, 4)], "the copy `c` took has the landing");
+    assert_eq!(setup.on_card(c + 10, 8), [0xcc; 8]);
+}
+
+#[test]
+fn an_address_joining_a_piece_takes_the_copy_of_a_holder_left_in_place_before_one_taken_away() {
+    let (gone, kept, joiner) = (T, T + 16 * P, T + 32 * P);
+    let mut ram = Ram::one(1, 5);
+    ram.card.push(shown(kept, P, 1, 0));
+    ram.pieces = vec![
+        (gone, gone + P, 1),
+        (kept, kept + P, 1),
+        (joiner, joiner + P, 1),
+    ];
+    let setup = Setup::new(ram);
+    setup
+        .flush(&[Change::Given(gone, P), Change::Given(kept, P)])
+        .unwrap();
+    setup.sent();
+
+    // `gone` is unmapped before `card_wrote` runs, while its `Taken` waits for the next flush.
+    setup.ram.borrow_mut().card_mut().remove(0);
+    setup.card_wrote(kept + 10, &[0xcc; 8]).unwrap();
+    setup.ram.borrow_mut().card_mut().push(shown(joiner, P, 1, 0));
+    setup.ram.borrow_mut().cpu = vec![shown(joiner, P, 1, 0)];
+    setup
+        .flush(&[
+            Change::Taken(gone, P),
+            Change::Fresh(joiner, P),
+            Change::Joined {
+                at: joiner,
+                from: gone,
+                len: P,
+            },
+            Change::Joined {
+                at: joiner,
+                from: kept,
+                len: P,
+            },
+            Change::Given(joiner, P),
+        ])
+        .unwrap();
+    assert_eq!(setup.sent(), []);
+
+    setup.ram.borrow_mut().write(1, 200, &[7; 4]);
+    setup.marks.wrote(joiner + 200, 4);
+    setup.flush(&[]).unwrap();
+    let regions: Vec<_> = setup.sent().into_iter().flat_map(|s| s.regions).collect();
+    assert_eq!(
+        regions,
+        [(kept + 200, 4)],
+        "what the card wrote at +10 is not sent back"
+    );
 }
 
 #[test]
@@ -2484,7 +2726,7 @@ fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
     let total_pages = hole_pages + 3;
     let mut pool = vec![0u8; (total_pages * P) as usize];
     pool[(hole_pages * P) as usize..((hole_pages + 1) * P) as usize].fill(0x55);
-    let title = SparseTitle {
+    let mut title = SparseTitle {
         ram: Ram {
             pools: BTreeMap::from([(1, pool)]),
             card: vec![shown(T, total_pages * P, 1, 0), shown(ALIAS, 2 * P, 1, 0)],
@@ -2552,6 +2794,13 @@ fn sparse_holes_and_zero_whole_pages_skip_reads_and_preserve_piece_aliases() {
         sent[0].regions,
         vec![(T, hole_pages * P), (T + hole_pages * P, 3 * P)]
     );
+
+    let offset = 3 * P + 11;
+    title.ram.pools.get_mut(&1).unwrap()[offset as usize] = 0xd5;
+    card.borrow_mut().write(T + offset - 1, &[0xcc; 3]);
+    feed.wrote_pool(1, offset, 1);
+    feed.flush(&|| (vec![], None), &quiet, &|then| then(&title)).unwrap();
+    assert_eq!(card.borrow().bytes(T + offset - 1, 3), [0xcc, 0xd5, 0xcc]);
 }
 
 #[test]
@@ -2590,8 +2839,7 @@ fn lower_address_copy_blocks_higher_address_zero_fill_on_shared_piece() {
         let held = |then: &mut dyn FnMut(&dyn Title)| then(&title);
         let higher = Change::Given(higher_alias, run_bytes);
         let changes = if announced {
-            feed.announce(T, T + P);
-            vec![higher]
+            vec![Change::Announced { at: T, end: T + P }, higher]
         } else {
             vec![Change::Given(T, P), higher]
         };
@@ -2720,7 +2968,9 @@ fn batched_unwatched_read_counts_one_pread_per_title_read() {
     setup.flush(&[Change::Given(T, 4 * P)]).unwrap();
     setup.sent();
     setup.marks.blind();
+    setup.feed.wrote_pool(1, P + 7, 1);
     setup.flush(&[]).unwrap();
+    assert_eq!(setup.sent()[0].regions, [(T + P + 7, 1)]);
     assert_eq!(
         setup.feed.counts().2.unwatched_preads,
         1,

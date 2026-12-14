@@ -51,6 +51,29 @@ pub(crate) fn variant_of(cond_op: &str) -> Option<u32> {
     u32::from_str_radix(cond_op.strip_prefix("variant_")?, 16).ok()
 }
 
+/// The compound branch condition "the merged program running is one of `mask` AND `inner` holds"
+/// ([`Cfg::guard_variants_structured`]).
+pub(crate) fn variant_and_cond(mask: u32, inner: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Option<HashMap<(u32, &'static str), &'static str>>> =
+        std::sync::Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    names
+        .get_or_insert_with(HashMap::new)
+        .entry((mask, inner))
+        .or_insert_with(|| Box::leak(format!("variant_{mask:08x}&{inner}").into_boxed_str()))
+}
+
+/// Splits a [`variant_and_cond`] condition into `(mask, inner)`.
+pub(crate) fn variant_and_of(cond_op: &str) -> Option<(u32, &str)> {
+    let (lhs, rhs) = cond_op.split_once('&')?;
+    Some((variant_of(lhs)?, rhs))
+}
+
+/// The underlying GFX10 branch condition opcode of `cond_op` (unwrapping [`variant_and_cond`]).
+pub(crate) fn branch_cond_op(cond_op: &str) -> &str {
+    variant_and_of(cond_op).map_or(cond_op, |(_, inner)| inner)
+}
+
 #[derive(Debug, Clone)]
 pub enum Terminator {
     Jump(usize),
@@ -807,6 +830,24 @@ impl Cfg {
     /// branches on the program running to an empty block that ends as the instruction does, or on
     /// to the next block, where the other programs go on.
     pub(crate) fn guard_variants(&mut self, variants: &super::Variants) -> Result<(), super::SpirvError> {
+        self.guard_variants_impl(variants, false)
+    }
+
+    /// NVIDIA-scoped variant guarding: drops dead `mask == 0` anchor branches, folds guarded
+    /// fallthrough conditional branches into single compound-condition branches to prevent
+    /// exponential structurizer duplication, and peels small acyclic multi-entry loop prefixes so
+    /// merged CFGs stay reducible and lower via [`CfgPlan::Structured`].
+    pub(crate) fn guard_variants_structured(
+        &mut self,
+        variants: &super::Variants,
+        allow_image_peel: bool,
+    ) -> Result<(), super::SpirvError> {
+        self.guard_variants_impl(variants, true)?;
+        self.peel_irreducible_entries(allow_image_peel);
+        Ok(())
+    }
+
+    fn guard_variants_impl(&mut self, variants: &super::Variants, fold_terms: bool) -> Result<(), super::SpirvError> {
         let inside: HashSet<usize> = self.blocks.iter().flat_map(|b| b.insts.iter().map(|i| i.offset)).collect();
         let mut term_masks: Vec<Option<(usize, u32)>> = vec![None; self.blocks.len()];
         for &(at, mask) in variants.0.iter().filter(|&&(at, _)| !inside.contains(&(at as usize))) {
@@ -836,7 +877,20 @@ impl Cfg {
         let old_blocks = std::mem::take(&mut self.blocks);
         let mut terms = Vec::with_capacity(old_blocks.len());
         let mut offsets = Vec::with_capacity(old_blocks.len());
+        let needs_extra = |old: usize, term: &Terminator| -> bool {
+            let Some((_, mask)) = term_masks[old] else {
+                return false;
+            };
+            if !fold_terms {
+                return true;
+            }
+            if mask == 0 {
+                return false;
+            }
+            !matches!(term, Terminator::Branch { not_taken, .. } if *not_taken == old + 1)
+        };
         for blk in old_blocks {
+            let old = plan.len();
             let mut pieces: Vec<(Option<u32>, Vec<Instruction>)> = Vec::new();
             for inst in blk.insts {
                 let mask = variants.mask(inst.offset);
@@ -849,23 +903,26 @@ impl Cfg {
             if pieces.last().is_none_or(|(m, _)| m.is_some()) {
                 pieces.push((None, Vec::new()));
             }
-            count += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>() + usize::from(term_masks[plan.len()].is_some());
+            count += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>()
+                + usize::from(needs_extra(old, &blk.term));
             plan.push(pieces);
             terms.push(blk.term);
             offsets.push(blk.offset);
         }
         let mut old_to_new = Vec::with_capacity(plan.len());
         let mut cur = 0usize;
-        for (pieces, guarded) in plan.iter().zip(&term_masks) {
+        for (old, (pieces, term)) in plan.iter().zip(&terms).enumerate() {
             old_to_new.push(cur);
-            cur += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>() + usize::from(guarded.is_some());
+            cur += pieces.iter().map(|(m, _)| if m.is_some() { 2 } else { 1 }).sum::<usize>()
+                + usize::from(needs_extra(old, term));
         }
         let remap = |b: usize| -> usize { old_to_new.get(b).copied().unwrap_or(b) };
         let mut blocks = Vec::with_capacity(count);
-        for (old, ((pieces, term), offset)) in plan.into_iter().zip(terms).zip(offsets).enumerate() {
+        for (old, ((pieces, orig_term), offset)) in plan.into_iter().zip(terms).zip(offsets).enumerate() {
             let last = pieces.len() - 1;
             let guarded = term_masks[old];
-            let mut term = Some(match term {
+            let extra = needs_extra(old, &orig_term);
+            let mut term = Some(match orig_term {
                 Terminator::Jump(t) => Terminator::Jump(remap(t)),
                 Terminator::Branch { cond_op, taken, not_taken } => {
                     Terminator::Branch { cond_op, taken: remap(taken), not_taken: remap(not_taken) }
@@ -880,6 +937,15 @@ impl Cfg {
                 let next = blocks.len() + if mask.is_some() { 2 } else { 1 };
                 let term = match guarded {
                     _ if k < last => Terminator::Jump(next),
+                    Some((_, 0)) if fold_terms => Terminator::Jump(remap(old + 1)),
+                    Some((_, mask)) if !extra => match term.take().unwrap_or(Terminator::End) {
+                        Terminator::Branch { cond_op, taken, not_taken } => Terminator::Branch {
+                            cond_op: variant_and_cond(mask, cond_op),
+                            taken,
+                            not_taken,
+                        },
+                        other => other,
+                    },
                     Some((_, mask)) => Terminator::Branch { cond_op: variant_cond(mask), taken: next, not_taken: remap(old + 1) },
                     None => term.take().unwrap_or(Terminator::End),
                 };
@@ -898,7 +964,7 @@ impl Cfg {
                 }
             }
             // The last piece is never a guarded run, so it branches to this block as `next`.
-            if let Some((at, _)) = guarded {
+            if extra && let Some((at, _)) = guarded {
                 let id = blocks.len();
                 blocks.push(BasicBlock { id, offset: at, insts: Vec::new(), term: term.take().unwrap_or(Terminator::End) });
             }
@@ -909,6 +975,294 @@ impl Cfg {
         }
         self.blocks = blocks;
         Ok(())
+    }
+
+    /// Controlled node splitting for multi-entry irreducible loops created when merged variants
+    /// enter the same loop at slightly offset pre-header blocks (e.g. one variant skips a 1–6
+    /// instruction back-edge landing pad on initial entry while another falls through it).
+    /// Clones only bounded acyclic entry prefixes onto external predecessors, assigning fresh
+    /// synthetic offsets so per-offset downstream analyses never collide between entry and loop
+    /// copies.
+    fn peel_irreducible_entries(&mut self, allow_image: bool) {
+        const MAX_ITERS: usize = 32;
+        const MAX_CHAIN_BLOCKS: usize = 32;
+        const MAX_CHAIN_INSTS: usize = 32;
+        const MAX_CLONED_BLOCKS: usize = 256;
+
+        let mut next_offset = self
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                std::iter::once(b.offset)
+                    .chain(b.insts.iter().map(|i| i.offset + 4 * i.words.len()))
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(4);
+        let mut total_cloned = 0usize;
+
+        for _ in 0..MAX_ITERS {
+            let n = self.blocks.len();
+            if n <= 1
+                || self.blocks.iter().any(|b| {
+                    matches!(b.term, Terminator::Call { .. } | Terminator::IndirectJump { .. })
+                })
+            {
+                break;
+            }
+            let succs: Vec<Vec<usize>> = (0..n).map(|b| self.successors(b)).collect();
+            let mut post = Vec::with_capacity(n);
+            let mut seen = vec![false; n];
+            let mut stack = vec![(0usize, 0usize)];
+            seen[0] = true;
+            while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+                if let Some(&s) = succs[b].get(*i) {
+                    *i += 1;
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push((s, 0));
+                    }
+                } else {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+            let rpo: Vec<usize> = post.iter().rev().copied().collect();
+            let mut order = vec![usize::MAX; n];
+            for (i, &b) in rpo.iter().enumerate() {
+                order[b] = i;
+            }
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for &b in &rpo {
+                for &s in &succs[b] {
+                    preds[s].push(b);
+                }
+            }
+            let mut idom = vec![usize::MAX; n];
+            idom[0] = 0;
+            let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+                while a != b {
+                    while order[a] > order[b] {
+                        a = idom[a];
+                    }
+                    while order[b] > order[a] {
+                        b = idom[b];
+                    }
+                }
+                a
+            };
+            loop {
+                let mut changed = false;
+                for &b in rpo.iter().skip(1) {
+                    let mut new = usize::MAX;
+                    for &p in &preds[b] {
+                        if idom[p] == usize::MAX {
+                            continue;
+                        }
+                        new = if new == usize::MAX {
+                            p
+                        } else {
+                            intersect(&idom, p, new)
+                        };
+                    }
+                    if new != idom[b] {
+                        idom[b] = new;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let dominates = |a: usize, mut b: usize| loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 || b == usize::MAX {
+                    return false;
+                }
+                b = idom[b];
+            };
+
+            let mut bad_edge = None;
+            'find: for &u in &rpo {
+                for &h in &succs[u] {
+                    if order[h] <= order[u] && !dominates(h, u) {
+                        bad_edge = Some((u, h));
+                        break 'find;
+                    }
+                }
+            }
+            let Some((u, h)) = bad_edge else {
+                break;
+            };
+
+            // Exclude all common dominators of `h` and `u` so we isolate the innermost
+            // irreducible SCC rather than an enclosing reducible outer loop.
+            let mut excluded = vec![false; n];
+            let mut d = intersect(&idom, h, u);
+            loop {
+                excluded[d] = true;
+                if d == 0 {
+                    break;
+                }
+                d = idom[d];
+            }
+
+            let mut fwd = vec![false; n];
+            let mut q = vec![h];
+            fwd[h] = true;
+            while let Some(x) = q.pop() {
+                for &s in &succs[x] {
+                    if !excluded[s] && !fwd[s] {
+                        fwd[s] = true;
+                        q.push(s);
+                    }
+                }
+            }
+            let mut in_scc = vec![false; n];
+            if fwd[u] {
+                let mut q = vec![u];
+                in_scc[u] = true;
+                while let Some(x) = q.pop() {
+                    for &p in &preds[x] {
+                        if fwd[p] && !in_scc[p] {
+                            in_scc[p] = true;
+                            q.push(p);
+                        }
+                    }
+                }
+            }
+
+            let mut is_entry = vec![false; n];
+            let mut entries = Vec::new();
+            for &b in &rpo {
+                if in_scc[b] && (b == 0 || preds[b].iter().any(|&p| !in_scc[p])) {
+                    is_entry[b] = true;
+                    entries.push(b);
+                }
+            }
+            if entries.len() < 2 {
+                break;
+            }
+
+            let mut best: Option<(usize, usize, usize, Vec<usize>)> = None;
+            for &e in &entries {
+                if e == 0 {
+                    continue;
+                }
+                let mut chain = Vec::new();
+                let mut state = vec![0u8; n];
+                let mut dfs = vec![(e, 0usize)];
+                state[e] = 1;
+                let mut ok = true;
+                let mut inst_count = 0usize;
+                while let Some(&(x, i)) = dfs.last() {
+                    if i == 0 {
+                        inst_count += self.blocks[x].insts.len();
+                        if chain.len() + dfs.len() > MAX_CHAIN_BLOCKS
+                            || inst_count > MAX_CHAIN_INSTS
+                            || (!allow_image
+                                && self.blocks[x]
+                                    .insts
+                                    .iter()
+                                    .any(|inst| inst.name().is_some_and(|n| n.starts_with("image_"))))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if let Some(&s) = succs[x].get(i) {
+                        dfs.last_mut().unwrap().1 += 1;
+                        if !in_scc[s] || (is_entry[s] && s != e) {
+                            continue;
+                        }
+                        if state[s] == 1 {
+                            ok = false;
+                            break;
+                        }
+                        if state[s] == 0 {
+                            state[s] = 1;
+                            dfs.push((s, 0));
+                        }
+                    } else {
+                        state[x] = 2;
+                        chain.push(x);
+                        dfs.pop();
+                    }
+                }
+                if !ok || total_cloned + chain.len() > MAX_CLONED_BLOCKS {
+                    continue;
+                }
+                chain.reverse();
+                let key = (inst_count, chain.len(), e);
+                if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
+                    best = Some((inst_count, chain.len(), e, chain));
+                }
+            }
+            let Some((_, _, entry, chain)) = best else {
+                break;
+            };
+
+            let mut clone_of: HashMap<usize, usize> = HashMap::with_capacity(chain.len());
+            for &orig in &chain {
+                let new_id = self.blocks.len();
+                clone_of.insert(orig, new_id);
+                let mut blk = self.blocks[orig].clone();
+                blk.id = new_id;
+                blk.offset = next_offset;
+                for inst in &mut blk.insts {
+                    inst.offset = next_offset;
+                    next_offset = next_offset.saturating_add(4 * inst.words.len());
+                }
+                if blk.insts.is_empty() {
+                    next_offset = next_offset.saturating_add(4);
+                }
+                self.blocks.push(blk);
+            }
+            for &orig in &chain {
+                let new_id = clone_of[&orig];
+                let map_t = |t: usize| clone_of.get(&t).copied().unwrap_or(t);
+                match &mut self.blocks[new_id].term {
+                    Terminator::Jump(t) => *t = map_t(*t),
+                    Terminator::Branch { taken, not_taken, .. } => {
+                        *taken = map_t(*taken);
+                        *not_taken = map_t(*not_taken);
+                    }
+                    _ => {}
+                }
+            }
+            let cloned_entry = clone_of[&entry];
+            for &p in &preds[entry] {
+                if in_scc[p] {
+                    continue;
+                }
+                match &mut self.blocks[p].term {
+                    Terminator::Jump(t) => {
+                        if *t == entry {
+                            *t = cloned_entry;
+                        }
+                    }
+                    Terminator::Branch { taken, not_taken, .. } => {
+                        if *taken == entry {
+                            *taken = cloned_entry;
+                        }
+                        if *not_taken == entry {
+                            *not_taken = cloned_entry;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            total_cloned += chain.len();
+        }
+
+        if total_cloned > 0 {
+            self.offset_to_block.clear();
+            for blk in &self.blocks {
+                self.offset_to_block.entry(blk.offset).or_insert(blk.id);
+            }
+        }
     }
 
     pub fn plan(&self) -> CfgPlan {
@@ -1079,7 +1433,7 @@ impl Cfg {
             let Some((taint, scc)) = out[b] else {
                 continue;
             };
-            let varies = match cond_op {
+            let varies = match branch_cond_op(cond_op) {
                 "s_cbranch_scc0" | "s_cbranch_scc1" => scc,
                 "s_cbranch_vccz" | "s_cbranch_vccnz" => taint[106] || taint[107],
                 c if variant_of(c).is_some() => false,
@@ -1985,7 +2339,7 @@ impl Cfg {
                 }
             }
             match blk.term {
-                Terminator::Branch { cond_op, .. } => match cond_op {
+                Terminator::Branch { cond_op, .. } => match branch_cond_op(cond_op) {
                     "s_cbranch_scc0" | "s_cbranch_scc1" => {
                         if !sd {
                             su = true;
@@ -3251,5 +3605,97 @@ mod tests {
         assert!(v_out[1][3] && !v_in[1][3]);
         assert!(v_in[1][2]);
         assert!(v_in[0][3] && v_in[0][0] && v_in[0][2] && v_in[0][12]);
+    }
+
+    #[test]
+    fn nvidia_guard_variants_keeps_branch_ladder_and_multi_entry_loop_structured() {
+        let s_branch = |dwords: i16| vec![0xBF82_0000 | u32::from(dwords as u16)];
+        let s_cbranch_scc0 = |dwords: i16| vec![0xBF84_0000 | u32::from(dwords as u16)];
+        let s_cbranch_scc1 = |dwords: i16| vec![0xBF85_0000 | u32::from(dwords as u16)];
+        let cmp0 = assemble("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Lit(0)], Mods::default()).unwrap();
+        let add1 = assemble("v_add_nc_u32", Some(Arg::V(1)), &[Arg::V(1), Arg::Lit(1)], Mods::default()).unwrap();
+
+        // Case 1: Guarded fallthrough branch ladder where `steps` variant-only `s_cbranch_scc0`
+        // branches jump to `target_a`, followed by a final branch jumping past `target_a` to
+        // `target_b` (so `target_a` does not post-dominate the ladder). Without compound-condition
+        // folding, every guarded branch doubles the remaining ladder in Structurizer ("too much
+        // duplication").
+        let steps = 16usize;
+        let step_words = (cmp0.len() + 1) as i16;
+        let tail_xor = assemble("v_xor_b32", Some(Arg::V(4)), &[Arg::V(4), Arg::Lit(1)], Mods::default()).unwrap();
+        let mut a_ops: Vec<Vec<u32>> = Vec::new();
+        let mut b_ops: Vec<Vec<u32>> = Vec::new();
+        for i in 0..steps {
+            // Final step jumps past `tail_xor` + `add1`; earlier steps jump to `tail_xor`.
+            let rem_steps = ((steps - 1 - i) * (step_words as usize)) as i16;
+            let extra = if i + 1 == steps { (tail_xor.len() + add1.len()) as i16 } else { 0 };
+            a_ops.push(cmp0.clone());
+            a_ops.push(s_cbranch_scc0(rem_steps + extra));
+            b_ops.push(cmp0.clone());
+            if i + 1 == steps {
+                b_ops.push(s_cbranch_scc0(rem_steps + (tail_xor.len() + add1.len()) as i16));
+            }
+        }
+        a_ops.push(tail_xor.clone());
+        b_ops.push(tail_xor);
+        a_ops.push(add1.clone());
+        b_ops.push(add1.clone());
+        for k in 0..256u32 {
+            let x = assemble("v_xor_b32", Some(Arg::V(2)), &[Arg::V(2), Arg::Lit(k)], Mods::default()).unwrap();
+            a_ops.push(x.clone());
+            b_ops.push(x);
+        }
+        let (a, b) = (program(&a_ops), program(&b_ops));
+        let merged = crate::merge::merge(&[&a, &b]).unwrap();
+
+        let mut cfg_plain = Cfg::build(&merged.code, false, 0).unwrap();
+        cfg_plain.guard_variants(&merged.variants).unwrap();
+        assert_eq!(cfg_plain.structure().err(), Some("too much duplication"));
+
+        let mut cfg_nv = Cfg::build(&merged.code, false, 0).unwrap();
+        cfg_nv.guard_variants_structured(&merged.variants, true).unwrap();
+        assert!(matches!(cfg_nv.plan(), CfgPlan::Structured(_)), "folded ladder must stay structured");
+
+        // Case 2: Two-entry irreducible loop nested inside an outer reducible loop. Variant 0
+        // skips a 1-instruction landing pad on entry to the inner loop, while Variant 1 falls
+        // through it; the back-edge returns to the landing pad.
+        let pad_inst = assemble("s_mov_b32", Some(Arg::S(5)), &[Arg::S(6)], Mods::default()).unwrap();
+        let inner_body = vec![
+            add1.clone(),
+            cmp0.clone(),
+        ];
+        let pad_words = pad_inst.len() as i16;
+        let inner_body_words: i16 = inner_body.iter().map(|w| w.len() as i16).sum();
+        let inner_back = -(pad_words + inner_body_words + 1);
+        let outer_cmp = assemble("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Lit(0)], Mods::default()).unwrap();
+        let outer_a_words = 1 + pad_words + inner_body_words + 1 + outer_cmp.len() as i16;
+        let outer_b_words = pad_words + inner_body_words + 1 + outer_cmp.len() as i16;
+        let mut la = vec![s_branch(pad_words), pad_inst.clone()];
+        la.extend(inner_body.iter().cloned());
+        la.push(s_cbranch_scc1(inner_back));
+        la.push(outer_cmp.clone());
+        la.push(s_cbranch_scc1(-(outer_a_words + 1)));
+
+        let mut lb = vec![pad_inst];
+        lb.extend(inner_body);
+        lb.push(s_cbranch_scc1(inner_back));
+        lb.push(outer_cmp);
+        lb.push(s_cbranch_scc1(-(outer_b_words + 1)));
+
+        for k in 0..32u32 {
+            let x = assemble("v_xor_b32", Some(Arg::V(3)), &[Arg::V(3), Arg::Lit(k)], Mods::default()).unwrap();
+            la.push(x.clone());
+            lb.push(x);
+        }
+        let (pa, pb) = (program(&la), program(&lb));
+        let merged_loop = crate::merge::merge(&[&pa, &pb]).unwrap();
+
+        let mut cfg_loop_plain = Cfg::build(&merged_loop.code, false, 0).unwrap();
+        cfg_loop_plain.guard_variants(&merged_loop.variants).unwrap();
+        assert_eq!(cfg_loop_plain.structure().err(), Some("irreducible"));
+
+        let mut cfg_loop_nv = Cfg::build(&merged_loop.code, false, 0).unwrap();
+        cfg_loop_nv.guard_variants_structured(&merged_loop.variants, true).unwrap();
+        assert!(matches!(cfg_loop_nv.plan(), CfgPlan::Structured(_)), "peeled nested loop must stay structured");
     }
 }

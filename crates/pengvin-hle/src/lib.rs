@@ -17,7 +17,7 @@ pub use modules::dstorage::pager_allocations::{
 pub use modules::gameinput::{benchmark_landing_attached, benchmark_landing_detached, dismiss_benchmark_pause};
 pub use modules::gameinput::{
     SettingsAcceptInput, SettingsAcceptPress, SettingsAcceptTarget, capture_settings_accept,
-    pop_settings_accept_press,
+    capture_settings_back, pop_settings_accept_press, release_settings_back, take_settings_back_press,
 };
 pub use registry::{HleExport, HleModule, registry};
 pub use pengvin_gpu::console;

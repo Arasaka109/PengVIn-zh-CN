@@ -15,6 +15,7 @@ const ARCH_SET_GS: c_int = 0x1001;
 const TEB_SIZE: usize = 0x2000;
 const PEB_SIZE: usize = 0x2000;
 
+pub const DLL_PROCESS_DETACH: u32 = 0;
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 pub const DLL_THREAD_ATTACH: u32 = 2;
 pub const DLL_THREAD_DETACH: u32 = 3;
@@ -83,6 +84,34 @@ fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
 }
 
 fn map(len: usize, what: &str) -> Result<*mut u8> {
+    // Registered reservations (not bare mmaps) so VirtualQuery reports
+    // these committed: plugin readable() gates scan TLS blocks by
+    // address and reject MEM_FREE outright. Gated on dev.asi: without
+    // an ASI root configured, title threads keep the historical bare
+    // mappings and the memory table sees nothing new.
+    let len = len.max(1).next_multiple_of(pengvin_linux::mem::PAGE);
+    let asi_enabled = crate::settings::asi_enabled();
+    if asi_enabled {
+        match pengvin_linux::mem::reserve(
+            pengvin_linux::mem::Place::Anywhere,
+            len,
+            pengvin_linux::mem::PAGE,
+            pengvin_linux::mem::Owner::Ours,
+        ) {
+            Ok(base) => {
+                match pengvin_linux::mem::commit(base, len, pengvin_linux::mem::Access::ReadWrite) {
+                    Ok(()) => return Ok(base as *mut u8),
+                    Err(e) => {
+                        let _ = pengvin_linux::mem::release(base);
+                        tracing::warn!(what, "committing {what} failed ({e:?}), raw mapping");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(what, "reserving {what} failed ({e:?}), raw mapping");
+            }
+        }
+    }
     // SAFETY: a fresh anonymous mapping.
     let p = unsafe {
         libc::mmap(
@@ -98,6 +127,19 @@ fn map(len: usize, what: &str) -> Result<*mut u8> {
         anyhow::bail!("failed to allocate {what}: {}", std::io::Error::last_os_error());
     }
     Ok(p.cast())
+}
+
+fn unmap(base: *mut u8, len: usize) {
+    match pengvin_linux::mem::release(base as usize) {
+        Ok(_) => {}
+        Err(pengvin_linux::mem::Refused::NotReserved) => {
+            // SAFETY: not a registered reservation (raw-mapping fallback).
+            unsafe { libc::munmap(base.cast::<c_void>(), len) };
+        }
+        Err(e) => {
+            tracing::warn!(base = base as usize, "release refused ({e:?}); leaking the mapping");
+        }
+    }
 }
 
 /// # Safety
@@ -137,6 +179,38 @@ unsafe fn read_tls(base: usize, info: &ImageInfo, index_value: u32) -> (Option<T
 }
 
 /// # Safety
+/// Sets up a minimal process PEB with no title executable (for standalone tools hosting Windows
+/// PE DLLs such as `pengvin fg-replay`).
+pub unsafe fn set_up_standalone() -> Result<()> {
+    let peb = map(PEB_SIZE, "PEB")?;
+    let parameters = map(size_of::<ProcessParameters>(), "process parameters")?.cast::<ProcessParameters>();
+    // SAFETY: fresh zeroed mappings, as large as the fields written. Windows CRTs read
+    // PEB->ProcessParameters, so it is never left null.
+    unsafe {
+        (*parameters).maximum_length = size_of::<ProcessParameters>() as u32;
+        (*parameters).length = size_of::<ProcessParameters>() as u32;
+        (*parameters).flags = 1;
+        (*(peb as *mut Peb)).process_parameters = parameters;
+    };
+    let process = Process {
+        peb: peb as usize,
+        modules: RwLock::new(Vec::new()),
+        tls: RwLock::new(Vec::new()),
+    };
+    if PROCESS.set(process).is_err() {
+        anyhow::bail!("native process already set up");
+    }
+    pengvin_win32::thread::register_last_error_hooks(Some(pengvin_win32::thread::LastErrorHooks {
+        get: last_error,
+        set: set_last_error,
+    }));
+    pengvin_win32::thread::register_thread_hooks(Some(pengvin_win32::thread::ThreadHooks {
+        on_thread_start,
+        on_thread_exit,
+    }));
+    Ok(())
+}
+
 /// Each `(base, info)` is a mapped, relocated image, its imports bound and still writable;
 /// called once, before any title code runs.
 pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
@@ -144,8 +218,15 @@ pub unsafe fn set_up_process(images: &[(usize, &ImageInfo)]) -> Result<()> {
         anyhow::bail!("no executable to set the process up for");
     };
     let peb = map(PEB_SIZE, "PEB")?;
+    let parameters = map(size_of::<ProcessParameters>(), "process parameters")?.cast::<ProcessParameters>();
     // SAFETY: a fresh zeroed mapping, as large as the PEB fields written.
-    unsafe { (*(peb as *mut Peb)).image_base = main_base as u64 };
+    unsafe {
+        (*parameters).maximum_length = size_of::<ProcessParameters>() as u32;
+        (*parameters).length = size_of::<ProcessParameters>() as u32;
+        (*parameters).flags = 1;
+        (*(peb as *mut Peb)).image_base = main_base as u64;
+        (*(peb as *mut Peb)).process_parameters = parameters;
+    }
     let mut modules = Vec::new();
     let mut templates = Vec::new();
     for (i, &(base, info)) in images.iter().enumerate() {
@@ -320,6 +401,21 @@ pub(crate) fn teb_stack() -> Option<(usize, usize)> {
     Some((teb.stack_limit as usize, teb.stack_base as usize))
 }
 
+/// Replaces this thread's TEB `(StackLimit, StackBase)` and returns the previous pair, if a TEB
+/// is installed. Used across cooperative fiber switches so Win64 `__chkstk` probes the active stack.
+///
+/// # Safety
+/// `[low, high)` must bound the stack active while the swapped TEB bounds remain published.
+pub(crate) unsafe fn swap_teb_stack(low: usize, high: usize) -> Option<(usize, usize)> {
+    let teb = TEB.try_with(Cell::get).ok().filter(|&t| t != 0)?;
+    // SAFETY: this thread's live TEB, exclusively owned by this OS thread.
+    let teb = unsafe { &mut *(teb as *mut Teb) };
+    let prev = (teb.stack_limit as usize, teb.stack_base as usize);
+    teb.stack_limit = low as *mut u8;
+    teb.stack_base = high as *mut u8;
+    Some(prev)
+}
+
 pub(crate) fn stack_range() -> Option<(usize, usize)> {
     teb_stack().or_else(|| {
         HOST_STACK.with(|known| {
@@ -451,14 +547,14 @@ impl Drop for TebPeb {
         // SAFETY: clears this thread's GS base, then frees what only this thread used.
         unsafe {
             syscall(SYS_arch_prctl, ARCH_SET_GS as c_long, 0);
-            libc::munmap(self.teb_base.cast(), TEB_SIZE);
-            libc::munmap(self.tls_array.cast(), TLS_SLOTS * 8);
-            for &(block, len) in &self.tls_blocks {
-                libc::munmap(block.cast(), len);
-            }
-            for &(block, len) in &later {
-                libc::munmap(block as *mut c_void, len);
-            }
+        }
+        unmap(self.teb_base, TEB_SIZE);
+        unmap(self.tls_array, TLS_SLOTS * 8);
+        for &(block, len) in &self.tls_blocks {
+            unmap(block, len);
+        }
+        for &(block, len) in &later {
+            unmap(block as *mut u8, len);
         }
     }
 }
@@ -481,11 +577,19 @@ struct Teb {
 }
 
 #[repr(C)]
+struct ProcessParameters {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    reserved: [u8; 0x448 - 12],
+}
+
+#[repr(C)]
 struct Peb {
     _pad1: [u8; 0x10],           // 0x00-0x0F
     image_base: u64,             // 0x10 - ImageBaseAddress
     ldr: *mut u8,                // 0x18 - Ldr
-    process_parameters: *mut u8, // 0x20 - ProcessParameters
+    process_parameters: *mut ProcessParameters, // 0x20 - ProcessParameters
     subsystem_data: *mut u8,     // 0x28 - SubSystemData
     process_heap: *mut u8,       // 0x30 - ProcessHeap
     fast_peb_lock: *mut u8,      // 0x38 - FastPebLock

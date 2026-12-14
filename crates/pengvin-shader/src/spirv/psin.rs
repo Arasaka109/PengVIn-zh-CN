@@ -1626,7 +1626,7 @@ impl LoweringCtx<'_> {
         // An interpolated f32 is flushed before its clamp, as the console orders them.
         let mut r = result_f32;
         let mut bits = None;
-        if self.flush_f32 && matches!(name, "v_interp_p1_f32" | "v_interp_p2_f32") {
+        if self.flush_f32_inputs && matches!(name, "v_interp_p1_f32" | "v_interp_p2_f32") {
             let u = self.b.bitcast(u32_ty, r);
             bits = Some(self.flush_f32_bits(u));
         }

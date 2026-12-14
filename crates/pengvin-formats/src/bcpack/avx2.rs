@@ -119,6 +119,7 @@ mod x86 {
         t
     };
 
+    #[cfg(not(target_feature = "bmi2"))]
     static LOWEST: [[u8; 256]; 9] = {
         let mut t = [[0; 256]; 9];
         let mut k = 0;
@@ -141,6 +142,14 @@ mod x86 {
         t
     };
 
+    #[cfg(target_feature = "bmi2")]
+    #[inline]
+    #[target_feature(enable = "bmi2")]
+    fn lowest(bits: u32, k: u32) -> u32 {
+        _pdep_u32((1 << k) - 1, bits)
+    }
+
+    #[cfg(not(target_feature = "bmi2"))]
     #[inline(always)]
     fn lowest(bits: u32, k: u32) -> u32 {
         let lo = bits & 0xff;
@@ -256,6 +265,7 @@ mod x86 {
 
     /// # Safety
     /// The processor has AVX2 and POPCNT ([`usable`]).
+    #[cfg_attr(target_feature = "bmi2", target_feature(enable = "bmi2"))]
     #[target_feature(enable = "avx2,popcnt")]
     pub(in crate::bcpack) unsafe fn run(
         l: &mut Lanes,
@@ -264,9 +274,26 @@ mod x86 {
         count: usize,
         final_chunk: bool,
     ) -> Result<(), Error> {
-        let (n, per, live) = (l.n, l.per, l.live);
-        let stride = n * per;
-        let positions = count * per;
+        match (l.n, l.per) {
+            (12, 1) => unpack::<12, 1>(l, t, records, count, final_chunk),
+            (12, 2) => unpack::<12, 2>(l, t, records, count, final_chunk),
+            (16, 2) => unpack::<16, 2>(l, t, records, count, final_chunk),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(target_feature = "bmi2", target_feature(enable = "bmi2"))]
+    #[target_feature(enable = "avx2,popcnt")]
+    fn unpack<const N: usize, const PER: usize>(
+        l: &mut Lanes,
+        t: &Tables,
+        records: &mut [u8],
+        count: usize,
+        final_chunk: bool,
+    ) -> Result<(), Error> {
+        let live = (1u32 << N) - 1;
+        let stride = N * PER;
+        let positions = count * PER;
         assert!(records.len() >= count * stride + RECORD_SLACK);
         let src = l.src;
         let zero = splat(0);
@@ -403,8 +430,8 @@ mod x86 {
                     _mm256_castsi256_si128(packed),
                     _mm256_extracti128_si256::<1>(packed),
                 );
-                let first = pos / per * stride;
-                if per == 1 {
+                let first = pos / PER * stride;
+                if PER == 1 {
                     // SAFETY: 16 bytes from `first`, within the records and their slack.
                     unsafe { _mm_storeu_si128(records.as_mut_ptr().add(first).cast(), row) };
                 } else if pos % 2 == 0 {

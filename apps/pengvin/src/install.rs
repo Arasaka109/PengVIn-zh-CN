@@ -141,15 +141,26 @@ pub fn remove_shortcut() -> Result<(), Failure> {
     Ok(())
 }
 
-fn installer(mode: &str) -> Command {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Unstable,
+}
+
+fn installer(mode: &str, channel: Channel) -> Command {
     let mut command = Command::new("bash");
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
+    if channel == Channel::Unstable {
+        command.arg("--unstable");
+    }
     command
 }
 
-pub fn available() -> Result<Option<String>, Failure> {
+pub fn available(channel: Channel) -> Result<Option<String>, Failure> {
     let Some(current) = installed() else { return Ok(None) };
-    let output = installer("--check").output().at("update check")?;
+    let output = installer("--check", channel).output().at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) { Failure::Requirement(why) } else { Failure::Fetch(why) });
@@ -168,10 +179,10 @@ pub enum Updated {
     To(String),
 }
 
-pub fn update(reporter: &Reporter) -> Result<Updated, Failure> {
+pub fn update(reporter: &Reporter, channel: Channel) -> Result<Updated, Failure> {
     let previous = installed();
     reporter.note("update: syncing with Radicle");
-    let mut command = installer("--update");
+    let mut command = installer("--update", channel);
     if reporter.listens() {
         command
             .arg("--progress")

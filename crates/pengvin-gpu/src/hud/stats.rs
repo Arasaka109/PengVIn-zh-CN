@@ -20,7 +20,6 @@ impl Sampler {
         &mut self,
         ctx: &VkContext,
         output: (u32, u32),
-        title: (u32, u32),
         hdr: bool,
         level: Level,
     ) -> Stats {
@@ -31,7 +30,6 @@ impl Sampler {
         }
         let mut stats = Stats {
             output,
-            title: if title == output { (0, 0) } else { title },
             hdr,
             // "AMD Radeon RX 9070 XT (RADV GFX1201)": the driver's part does not fit the panel.
             adapter: ctx

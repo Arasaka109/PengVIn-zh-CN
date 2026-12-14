@@ -16,13 +16,12 @@ pub struct Settings {
     pub hold_watchdog: bool,
     pub recording_threads: Option<u32>,
     pub recording_async_compute: crate::recording_threads::AsyncCompute,
-    /// audio.controller_speaker off: the title's controller sounds stay in the main mix.
-    pub pad_speaker_off: bool,
     /// Frame generation is on: the script hook reads the title's camera for it.
     pub frame_generation: bool,
     pub separate_ui: bool,
     pub first_person: bool,
     pub mod_menu: Option<Place>,
+    pub asi: Option<Place>,
     pub script: Option<Script>,
     pub benchmark_session: Option<Place>,
     pub geometry_probe: Option<Place>,
@@ -62,4 +61,16 @@ pub fn install(settings: Settings) {
 
 pub fn settings() -> &'static Settings {
     SETTINGS.get_or_install(Settings::default)
+}
+
+/// Whether an ASI root is configured (`dev.asi`): gates the always-on
+/// loader deltas (TEB/TLS registration) so plain runs keep main's
+/// historical behaviour. The ASI host (top stacked PR) reads the
+/// same field for its root path.
+pub fn asi_enabled() -> bool {
+    settings()
+        .asi
+        .clone()
+        .map(PathBuf::from)
+        .is_some_and(|p| !p.as_os_str().is_empty())
 }

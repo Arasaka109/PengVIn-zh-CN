@@ -4,6 +4,9 @@
 #   weather NAME                a weather by the title's name, like am_sunny
 #   wait SECONDS                nothing for that long
 #   shot NAME                   the next frame shown, written to NAME.png in the run's shots folder
+#   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run
+#   player hide|show            hides the player, whose idle pose differs run to run
+#   empty [on|off]              no pedestrians or traffic: those within 300 m go, and no new ones come
 # Run with: pengvin run --scene built-in:downtown (or --scene FILE for a scene of your own).
 # The tour's first stop (config/routes/tour.txt), at noon in the sun.
 go busydowntown -652.87 -182.82 2.39 -

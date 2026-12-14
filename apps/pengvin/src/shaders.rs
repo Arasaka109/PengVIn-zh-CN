@@ -52,6 +52,9 @@ fn progress(p: &precompile::Progress) -> Progress {
 
 pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     let game = handoff.game.path();
+    if handoff.settings.dev.shadow_batch {
+        pengvin_gpu::d3d12x::enable_shadow_batch();
+    }
     let said = match handoff.work {
         Work::Alone { which, spirv } => which
             .parse::<precompile::Alone>()
@@ -162,6 +165,9 @@ fn summary(r: &precompile::Report) {
         println!("{}", precompile::line(p));
     }
     println!("{}", precompile::failed_count(r));
+    if let Some(why) = &r.unplanned {
+        println!("shaders: {}", precompile::unplanned_text(why));
+    }
     if let Some(store) = &r.object_store {
         println!("shaders: shader object store: {store}");
     }

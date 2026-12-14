@@ -1,7 +1,9 @@
 #![allow(non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub type BOOL = i32;
 pub type HMODULE = *mut c_void;
@@ -20,6 +22,58 @@ pub trait Modules: Sync {
 }
 
 static MODULES: OnceLock<&'static dyn Modules> = OnceLock::new();
+
+/// Host paths of mapped images, recorded by the loader before `DllMain`
+/// runs so `GetModuleFileName` answers correctly during attach (the app's
+/// real-path registration lands after load and takes precedence there).
+static MODULE_PATHS: LazyLock<Mutex<HashMap<usize, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn register_module_path(base: usize, path: PathBuf) {
+    MODULE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base, path);
+}
+
+pub fn module_path(base: usize) -> Option<PathBuf> {
+    MODULE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&base)
+        .cloned()
+}
+
+/// By-name lookup over the module-path registry (registered at map time,
+/// before DllMain — the window where IMAGE_PATHS-style registries set after
+/// load are still empty).
+pub fn module_named(file: &str) -> Option<usize> {
+    MODULE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+        .map(|(b, _)| *b)
+}
+
+static FORGET_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Register a callback run whenever a module path registration is forgotten
+/// (unload), so path registries keyed elsewhere (the HLE IMAGE_PATHS) stay
+/// in step instead of serving a stale path for a reused base.
+pub fn set_forget_hook(hook: fn(usize)) {
+    let _ = FORGET_HOOK.set(hook);
+}
+
+pub fn forget_module_path(base: usize) {
+    MODULE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&base);
+    if let Some(hook) = FORGET_HOOK.get() {
+        hook(base);
+    }
+}
 
 pub fn set_modules(modules: &'static dyn Modules) -> bool {
     MODULES.set(modules).is_ok()
@@ -104,8 +158,20 @@ pub extern "win64" fn RtlDllShutdownInProgress() -> u8 {
     0
 }
 
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`. The module is not unloaded
+/// (our images stay mapped); the calling thread exits like `ExitThread`.
+pub unsafe extern "win64" fn FreeLibraryAndExitThread(
+    module: *mut c_void,
+    exit_code: u32,
+) -> ! {
+    let _ = module;
+    crate::thread::ExitThread(exit_code)
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
+        "FreeLibraryAndExitThread" => FreeLibraryAndExitThread as *const () as usize,
         "GetModuleHandleExW" => GetModuleHandleExW as *const () as usize,
         "WerRegisterFile" => WerRegisterFile as *const () as usize,
         "RtlDllShutdownInProgress" => RtlDllShutdownInProgress as *const () as usize,

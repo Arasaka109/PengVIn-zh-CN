@@ -331,7 +331,7 @@ impl VkCopies {
         if begun != VK_SUCCESS {
             return Err(begun);
         }
-        crate::vk::probe::began(cmd, 0);
+        crate::vk::probe::began(cmd, 0, begin.flags);
         for &(dst, len) in zeros {
             let dst = dst
                 .checked_sub(self.origin)

@@ -46,13 +46,12 @@ impl Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transfer {
     Sdr,
-    /// A PQ plane on an SDR output, as an SDR plane beside it in HDR10 would show it: the scene at `scene_scale`,
-    /// SDR white at `ui_white`, brighter clipped.
+    /// A PQ plane on an SDR output, as an SDR plane beside it in HDR10 would show it: the scene's own light, SDR
+    /// white at `ui_white`, brighter clipped.
     PqToSdr,
     DecodePq,
     LinearizeSdr,
     EncodePq,
-    EncodeScene,
 }
 
 impl Transfer {
@@ -105,6 +104,7 @@ pub(crate) struct HdrComposition<'a> {
     hdr: Hdr,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PerfHud<'a> {
     pub plane: Plane<'a>,
     pub query: Option<VkQueryPool>,
@@ -200,7 +200,9 @@ fn spots(planes: &[Shape], canvas: (f32, f32), keep: bool) -> impl Iterator<Item
     planes
         .iter()
         .enumerate()
-        .map(move |(i, p)| (p, if i == 0 || !keep { p.spot() } else { spot_on(p, canvas) }))
+        .map(move |(i, p)| {
+        (p, if i == 0 || !keep { p.spot() } else { spot_on(p, canvas) })
+    })
 }
 
 pub(crate) fn place(planes: &[Shape], extent: VkExtent2D) -> Vec<Option<Placed>> {
@@ -263,19 +265,16 @@ pub(crate) fn grid(planes: &[Shape], limit: u32) -> Option<VkExtent2D> {
 }
 
 /// Whether a lone PQ plane can be written to the target as it is instead of decoded to the
-/// grid and encoded back: the decode scales by `scene_scale`, so only at 1 is that round trip
-/// the identity, and only a texel-for-texel cover in the target's own format keeps every code.
+/// grid and encoded back: only a texel-for-texel cover in the target's own format keeps every code.
 pub(crate) fn pq_unchanged(
     shape: &Shape,
     format: VkFormat,
     key: Option<[f32; 4]>,
     target: VkFormat,
     extent: VkExtent2D,
-    scene_scale: f32,
 ) -> bool {
     key.is_none()
         && format == target
-        && scene_scale == 1.0
         && shape.covers(extent)
 }
 
@@ -471,7 +470,7 @@ pub(crate) fn copy_shown(
 
 /// Indexed by onto (0 the target, 1 the grid), over (drawn over the planes beneath), the plane's space (`Space as
 /// usize`), whether its view is sRGB, and the filter.
-type Pipelines = [[[[[VkPipeline; FILTERS.len()]; 2]; 2]; 2]; 2];
+type Pipelines = [[[[[VkPipeline; FILTER_SLOTS]; 2]; 2]; 2]; 2];
 
 pub struct Composer {
     ctx: &'static VkContext,
@@ -484,7 +483,6 @@ pub struct Composer {
     pipelines: Pipelines,
     unchanged: VkPipeline,
     combine: VkPipeline,
-    encode_scene: VkPipeline,
     staging: Mutex<Grids>,
     limit: u32,
     grids: Mutex<Grids>,
@@ -534,10 +532,9 @@ impl Composer {
             sampler: VK_NULL_HANDLE,
             set_layout: VK_NULL_HANDLE,
             layout: VK_NULL_HANDLE,
-            pipelines: [[[[[VK_NULL_HANDLE; FILTERS.len()]; 2]; 2]; 2]; 2],
+            pipelines: [[[[[VK_NULL_HANDLE; FILTER_SLOTS]; 2]; 2]; 2]; 2],
             unchanged: VK_NULL_HANDLE,
             combine: VK_NULL_HANDLE,
-            encode_scene: VK_NULL_HANDLE,
             staging: Mutex::new(Grids::default()),
             limit: (properties.limitsAndSparse[0] >> 32) as u32,
             grids: Mutex::new(Grids::default()),
@@ -653,8 +650,7 @@ impl Composer {
                     // A PQ plane's values are codes: never read through an sRGB view.
                     let views: &[bool] = if space == Space::Srgb { &[false, true] } else { &[false] };
                     for &srgb in views {
-                        for (i, &filter) in FILTERS.iter().enumerate() {
-                            let filter = if i == 0 && self.output == Output::Hdr10 { Filter::Area(2) } else { filter };
+                        for (i, filter) in plane_filters(self.output == Output::Hdr10).enumerate() {
                             self.pipelines[at][usize::from(over)][space as usize][usize::from(srgb)][i] =
                                 self.plane_pipeline(vertex, (space, over, srgb, filter), format)?;
                         }
@@ -669,19 +665,13 @@ impl Composer {
         self.build_planes(vertex, &[(0, self.format), (1, self.grid_format)])
     }
 
-    /// The planes are drawn onto the linear grid with area filters only; the grid is encoded onto the target.
+    /// The planes are drawn onto the linear grid before it is encoded onto the target.
     fn build_hdr10(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
         self.build_planes(vertex, &[(1, self.grid_format)])?;
         let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq))?;
         let encode = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.pipelines[0][0][0][0][0] = encode?;
-        if super::hdr_settings::settings().scene_scale() != 1.0 {
-            let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodeScene))?;
-            let encode = self.pipeline(vertex, fragment, false, self.format);
-            unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
-            self.encode_scene = encode?;
-        }
         let fragment = self.module(&pixel_spirv(None))?;
         let unchanged = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
@@ -1058,7 +1048,7 @@ impl Composer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record(
+    pub(crate) fn record(
         &self,
         cmd: VkCommandBuffer,
         planes: &[Plane],
@@ -1067,9 +1057,12 @@ impl Composer {
         extent: VkExtent2D,
         final_layout: VkImageLayout,
         sdr_output: bool,
+        layered: Option<PerfHud<'_>>,
     ) {
         let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
-        self.record_composition(cmd, planes, target, view, extent, final_layout, mode);
+        self.record_composition(cmd, planes, target, view, extent, final_layout, mode,
+            layered,
+        );
     }
 
     /// The planes alone, as the title shows them, without PengVIn's menu: what a capture of the title reads.
@@ -1082,7 +1075,9 @@ impl Composer {
         final_layout: VkImageLayout,
     ) {
         let (image, view) = target;
-        self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None, None, false);
+        self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None, None,
+            None,
+            false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1095,8 +1090,10 @@ impl Composer {
         extent: VkExtent2D,
         final_layout: VkImageLayout,
         mode: Composition,
+        layered: Option<PerfHud<'_>>,
     ) {
-        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None, true);
+        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None,
+            layered, true);
     }
 
     /// An HDR10 composition of `planes`, whatever their spaces, in their order.
@@ -1113,7 +1110,6 @@ impl Composer {
                 plane.key,
                 self.format,
                 extent,
-                super::hdr_settings::settings().scene_scale(),
             )
         {
             return Ok(HdrComposition {
@@ -1139,6 +1135,7 @@ impl Composer {
         target: VkImage,
         view: VkImageView,
         final_layout: VkImageLayout,
+        layered: Option<PerfHud<'_>>,
     ) {
         self.record_into(
             cmd,
@@ -1150,6 +1147,7 @@ impl Composer {
             Composition::Legacy,
             Some(composition.hdr),
             None,
+            layered,
             true,
         );
     }
@@ -1175,11 +1173,13 @@ impl Composer {
         sdr_output: bool,
         hdr: Option<&HdrComposition<'_>>,
         hud: PerfHud<'_>,
+        layered: Option<PerfHud<'_>>,
     ) -> Option<u64> {
         let planes = hdr.map_or(planes, |prepared| prepared.planes.as_slice());
         let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
         self.record_into(cmd, planes, target, view, extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            mode, hdr.map(|prepared| prepared.hdr), Some(hud), true)
+            mode, hdr.map(|prepared| prepared.hdr), Some(hud),
+            layered, true)
     }
 
     fn draw_perf_hud(&self, cmd: VkCommandBuffer, onto: usize, extent: VkExtent2D, hud: PerfHud<'_>) -> u64 {
@@ -1189,6 +1189,7 @@ impl Composer {
         let height = ((bottom - top) * extent.height as f32).round();
         let image = hud.plane.image;
         let size = (image.desc.width, image.desc.height);
+        let [sx0, sy0, sx1, sy1] = hud.plane.shape().rect().map(|v| v as f32);
         let placed = Placed {
             viewport: VkViewport {
                 x: (left * extent.width as f32).round(),
@@ -1198,8 +1199,13 @@ impl Composer {
                 minDepth: 0.0,
                 maxDepth: 1.0,
             },
-            uv: [0.0, 0.0, 1.0, 1.0],
-            footprint: [size.0 as f32 / width, size.1 as f32 / height],
+            uv: [
+                sx0 / size.0 as f32,
+                sy0 / size.1 as f32,
+                sx1 / size.0 as f32,
+                sy1 / size.1 as f32,
+            ],
+            footprint: [(sx1 - sx0) / width, (sy1 - sy0) / height],
         };
         let stamp = |index| {
             if let Some(pool) = hud.query {
@@ -1226,13 +1232,15 @@ impl Composer {
         mode: Composition,
         mut hdr: Option<Hdr>,
         mut hud: Option<PerfHud<'_>>,
+        mut layered: Option<PerfHud<'_>>,
         menu: bool,
     ) -> Option<u64> {
-        if hud.is_some() && matches!(hdr, Some(Hdr::Unchanged)) {
+        if (hud.is_some() || layered.is_some()) && matches!(hdr, Some(Hdr::Unchanged)) {
             if let Some(grid) = self.grid(extent) {
                 hdr = Some(Hdr::Grid(grid));
             } else {
                 hud = None;
+                layered = None;
             }
         }
         let mut hud_cpu_ns = None;
@@ -1298,8 +1306,13 @@ impl Composer {
                 self.barrier(cmd, Some(&written), &[to_grid]);
                 self.begin(cmd, grid_view, want, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw_planes(cmd, 1, planes, &place(&shapes, want));
-                if hdr.is_some() && let Some(hud) = hud.take() {
+                if hdr.is_some() {
+                    if let Some(hud) = hud.take() {
                     hud_cpu_ns = Some(self.draw_perf_hud(cmd, 1, want, hud));
+                    }
+                    if let Some(layered) = layered.take() {
+                        self.draw_perf_hud(cmd, 1, want, layered);
+                    }
                 }
                 unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
                 let to_read = transition(
@@ -1336,11 +1349,7 @@ impl Composer {
                 self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw(
                     cmd,
-                    if matches!(mode, Composition::Scene) && self.encode_scene != VK_NULL_HANDLE {
-                        self.encode_scene
-                    } else {
-                        self.pipelines[0][0][0][0][filter(whole.footprint)]
-                    },
+                    self.pipelines[0][0][0][0][filter(whole.footprint)],
                     grid_view,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     (held.width, held.height),
@@ -1371,8 +1380,13 @@ impl Composer {
         if let Some(hud) = hud {
             hud_cpu_ns = Some(self.draw_perf_hud(cmd, 0, extent, hud));
         }
+        if self.output == Output::Sdr
+            && let Some(layered) = layered
+        {
+            self.draw_perf_hud(cmd, 0, extent, layered);
+        }
         if menu {
-            crate::menu_overlay::draw(self.ctx, cmd, extent);
+            crate::menu_overlay::draw(self.ctx, cmd, extent, self.output == Output::Hdr10);
         }
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         let shown = transition(
@@ -1394,7 +1408,7 @@ impl Drop for Composer {
         let (dev, device) = (&self.ctx.dev, self.ctx.device);
         unsafe {
             let pipelines = self.pipelines.into_iter().flatten().flatten().flatten().flatten();
-            for p in pipelines.chain([self.unchanged, self.combine, self.encode_scene]) {
+            for p in pipelines.chain([self.unchanged, self.combine]) {
                 if p != VK_NULL_HANDLE {
                     (dev.destroy_pipeline)(device, p, std::ptr::null());
                 }
@@ -1412,13 +1426,13 @@ impl Drop for Composer {
     }
 }
 
-struct Spirv {
+pub(super) struct Spirv {
     words: Vec<u32>,
     next: u32,
 }
 
 impl Spirv {
-    fn new(model: u32, interface: usize) -> (Self, u32, u32, Vec<u32>) {
+    pub(super) fn new(model: u32, interface: usize) -> (Self, u32, u32, Vec<u32>) {
         let mut s = Self {
             words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
             next: 1,
@@ -1438,19 +1452,19 @@ impl Spirv {
         (s, glsl, main, vars)
     }
 
-    fn id(&mut self) -> u32 {
+    pub(super) fn id(&mut self) -> u32 {
         let id = self.next;
         self.next += 1;
         id
     }
 
-    fn op(&mut self, code: u16, operands: &[u32]) {
+    pub(super) fn op(&mut self, code: u16, operands: &[u32]) {
         self.words
             .push(((operands.len() as u32 + 1) << 16) | u32::from(code));
         self.words.extend_from_slice(operands);
     }
 
-    fn def(&mut self, code: u16, operands: &[u32]) -> u32 {
+    pub(super) fn def(&mut self, code: u16, operands: &[u32]) -> u32 {
         let id = self.id();
         let mut all = vec![id];
         all.extend_from_slice(operands);
@@ -1458,7 +1472,7 @@ impl Spirv {
         id
     }
 
-    fn val(&mut self, code: u16, ty: u32, operands: &[u32]) -> u32 {
+    pub(super) fn val(&mut self, code: u16, ty: u32, operands: &[u32]) -> u32 {
         let id = self.id();
         let mut all = vec![ty, id];
         all.extend_from_slice(operands);
@@ -1466,11 +1480,11 @@ impl Spirv {
         id
     }
 
-    fn float(&mut self, ty: u32, v: f32) -> u32 {
+    pub(super) fn float(&mut self, ty: u32, v: f32) -> u32 {
         self.val(op::CONSTANT, ty, &[v.to_bits()])
     }
 
-    fn finish(mut self) -> Vec<u32> {
+    pub(super) fn finish(mut self) -> Vec<u32> {
         self.words[3] = self.next;
         self.words
     }
@@ -1485,7 +1499,7 @@ fn text(s: &str) -> Vec<u32> {
         .collect()
 }
 
-mod op {
+pub(super) mod op {
     pub const EXT_INST_IMPORT: u16 = 11;
     pub const EXT_INST: u16 = 12;
     pub const MEMORY_MODEL: u16 = 14;
@@ -1521,6 +1535,7 @@ mod op {
     pub const IMAGE: u16 = 100;
     pub const CONVERT_F_TO_S: u16 = 110;
     pub const CONVERT_S_TO_F: u16 = 111;
+    pub const BITCAST: u16 = 124;
     pub const I_ADD: u16 = 128;
     pub const F_ADD: u16 = 129;
     pub const I_SUB: u16 = 130;
@@ -1530,19 +1545,22 @@ mod op {
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
     pub const DOT: u16 = 148;
     pub const SELECT: u16 = 169;
+    pub const I_EQUAL: u16 = 170;
     pub const S_LESS_THAN_EQUAL: u16 = 179;
     pub const F_ORD_GREATER_THAN: u16 = 186;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+    pub const BITWISE_OR: u16 = 197;
     pub const BITWISE_AND: u16 = 199;
     pub const LOOP_MERGE: u16 = 246;
     pub const SELECTION_MERGE: u16 = 247;
     pub const LABEL: u16 = 248;
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
+    pub const KILL: u16 = 252;
     pub const RETURN: u16 = 253;
 }
 
-mod spv {
+pub(super) mod spv {
     pub const VERTEX: u32 = 0;
     pub const FRAGMENT: u32 = 4;
     pub const ORIGIN_UPPER_LEFT: u32 = 7;
@@ -1562,6 +1580,7 @@ mod spv {
     pub const FUNCTION: u32 = 7;
     pub const DIM_2D: u32 = 1;
     pub const LOD: u32 = 2;
+    pub const ROUND_EVEN: u32 = 2;
     pub const FLOOR: u32 = 8;
     pub const CEIL: u32 = 9;
     pub const POW: u32 = 26;
@@ -1693,19 +1712,18 @@ fn pixel_spirv(combine: Option<Output>) -> Vec<u32> {
         let foreground = s.val(op::VECTOR_SHUFFLE, vec3, &[layer, layer, 0, 1, 2]);
         let scene = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
         let background = if let Some(hdr) = &hdr {
-            if super::hdr_settings::settings().scene_scale() == 1.0 {
-                let energy = s.val(op::DOT, float, &[layer, layer]);
-                let covered = s.val(op::F_ORD_GREATER_THAN, boolean, &[energy, zero]);
-                let pass = s.id();
-                let blend = s.id();
-                s.op(op::SELECTION_MERGE, &[blend, 0]);
-                s.op(op::BRANCH_CONDITIONAL, &[covered, blend, pass]);
-                s.op(op::LABEL, &[pass]);
-                let original = s.val(op::COMPOSITE_INSERT, vec4, &[opaque, texel, 3]);
-                s.op(op::STORE, &[color, original]);
-                s.op(op::RETURN, &[]);
-                s.op(op::LABEL, &[blend]);
-            }
+            // The scene's codes pass as they are wherever the UI layer draws nothing.
+            let energy = s.val(op::DOT, float, &[layer, layer]);
+            let covered = s.val(op::F_ORD_GREATER_THAN, boolean, &[energy, zero]);
+            let pass = s.id();
+            let blend = s.id();
+            s.op(op::SELECTION_MERGE, &[blend, 0]);
+            s.op(op::BRANCH_CONDITIONAL, &[covered, blend, pass]);
+            s.op(op::LABEL, &[pass]);
+            let original = s.val(op::COMPOSITE_INSERT, vec4, &[opaque, texel, 3]);
+            s.op(op::STORE, &[color, original]);
+            s.op(op::RETURN, &[]);
+            s.op(op::LABEL, &[blend]);
             hdr.decode_pq(&mut s, scene)
         } else {
             scene
@@ -1794,19 +1812,49 @@ impl Srgb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Filter {
     Bilinear,
+    Texel,
     Area(u32),
+    ThreeToTwo,
     AreaLoop,
 }
 
-pub(crate) const FILTERS: [Filter; 5] = [
+const FILTERS: [Filter; 6] = [
     Filter::Bilinear,
     Filter::Area(3),
     Filter::Area(4),
     Filter::Area(5),
+    Filter::ThreeToTwo,
     Filter::AreaLoop,
 ];
 
+// The HDR grid replaces bilinear sampling with a 2x2 filter and adds one aligned variant.
+const TEXEL_SLOT: usize = FILTERS.len();
+const FILTER_SLOTS: usize = TEXEL_SLOT + 1;
+
+pub(crate) fn plane_filters(hdr: bool) -> impl Iterator<Item = Filter> {
+    let mut filters = FILTERS;
+    if hdr {
+        filters[0] = Filter::Area(2);
+    }
+    filters.into_iter().chain(hdr.then_some(Filter::Texel))
+}
+
 fn plane_filter(hdr: bool, image: &NativeImage, placed: &Placed) -> usize {
+    // A full plane reduced 3:2 starts each footprint on a whole or half texel.
+    // Both phases touch only two texels per axis. A fractional viewport origin
+    // can instead span three, even at the same scale.
+    let v = placed.viewport;
+    if placed.footprint == [1.5, 1.5]
+        && placed.uv == [0.0, 0.0, 1.0, 1.0]
+        && v.x == 0.0
+        && v.y == 0.0
+        && v.width.fract() == 0.0
+        && v.height.fract() == 0.0
+        && v.width * 1.5 == image.desc.width as f32
+        && v.height * 1.5 == image.desc.height as f32
+    {
+        return FILTERS.iter().position(|&f| f == Filter::ThreeToTwo).unwrap();
+    }
     let sampling = filter(placed.footprint);
     if !hdr || sampling != 0 {
         return sampling;
@@ -1817,7 +1865,21 @@ fn plane_filter(hdr: bool, image: &NativeImage, placed: &Placed) -> usize {
     ) && image.desc.width.max(image.desc.height) <= 1 << 23
         && placed.footprint.iter().all(|&f| f > 0.0 && f <= 1.0)
         && placed.uv.iter().all(|v| (0.0..=1.0).contains(v));
-    usize::from(!unit)
+    if !unit {
+        return 1;
+    }
+    // At an integer origin a full, unscaled plane covers exactly one texel per pixel.
+    // A unit footprint alone also admits fractional offsets, which need all four taps.
+    let v = placed.viewport;
+    if placed.uv == [0.0, 0.0, 1.0, 1.0]
+        && v.width == image.desc.width as f32
+        && v.height == image.desc.height as f32
+        && v.x.fract() == 0.0
+        && v.y.fract() == 0.0
+    {
+        return TEXEL_SLOT;
+    }
+    0
 }
 
 pub(crate) fn filter(footprint: [f32; 2]) -> usize {
@@ -1902,7 +1964,7 @@ pub(crate) fn fragment_spirv(
     let f0 = s.float(float, 0.0);
     let f1 = s.float(float, 1.0);
     let half = s.float(float, 0.5);
-    let undo_scale = (transfer == Transfer::EncodeScene).then(|| s.float(float, 1.0 / super::hdr_settings::settings().scene_scale()));
+    let twice = (filter == Filter::ThreeToTwo).then(|| s.float(float, 2.0));
     let minimum_footprint = hdr
         .as_ref()
         .map(|_| s.val(op::CONSTANT_COMPOSITE, vec2, &[f1, f1]));
@@ -1981,8 +2043,7 @@ pub(crate) fn fragment_spirv(
             &[texture, at, spv::LOD, f0],
         );
         let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
-        let (shown, alpha) = if matches!(transfer, Transfer::EncodePq | Transfer::EncodeScene) {
-            let rgb = undo_scale.map_or(rgb, |scale| s.val(op::VECTOR_TIMES_SCALAR, vec3, &[rgb, scale]));
+        let (shown, alpha) = if transfer == Transfer::EncodePq {
             let hdr = hdr.as_ref().expect("made for every transfer but Sdr");
             (hdr.encode_pq(&mut s, rgb), f1)
         } else if transfer == Transfer::PqToSdr {
@@ -1992,7 +2053,7 @@ pub(crate) fn fragment_spirv(
             let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[texel, 3]);
             (srgb.encode(&mut s, sdr), alpha)
         } else {
-            debug_assert!(transfer == Transfer::Sdr, "drawn onto the HDR grid with area filters only");
+            debug_assert!(transfer == Transfer::Sdr, "HDR grid planes never use bilinear sampling");
             let alpha = s.val(op::COMPOSITE_EXTRACT, float, &[texel, 3]);
             let shown = if srgb_view {
                 srgb.encode(&mut s, rgb)
@@ -2030,8 +2091,21 @@ pub(crate) fn fragment_spirv(
     let low = s.val(op::EXT_INST, vec2, &[glsl, spv::FMAX, below, start]);
     let beyond = s.val(op::F_ADD, vec2, &[centre, reach]);
     let high = s.val(op::EXT_INST, vec2, &[glsl, spv::FMIN, beyond, end]);
+    // Snap the interpolated lower edge before flooring it. Just below an
+    // integer, flooring alone would waste one of the two taps on the left.
+    let (low, high) = if let Some(twice) = twice {
+        let doubled = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[low, twice]);
+        let rounded = s.val(op::EXT_INST, vec2, &[glsl, spv::ROUND_EVEN, doubled]);
+        let low = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[rounded, half]);
+        (low, s.val(op::F_ADD, vec2, &[low, footprint]))
+    } else {
+        (low, high)
+    };
     let low_floor = s.val(op::EXT_INST, vec2, &[glsl, spv::FLOOR, low]);
-    let from = s.val(op::CONVERT_F_TO_S, ivec2, &[low_floor]);
+    // The aligned shader reads the centre directly. Interpolation can put the lower
+    // edge just below an integer and flooring that edge would pick the previous texel.
+    let first_texel = if filter == Filter::Texel { centre } else { low_floor };
+    let from = s.val(op::CONVERT_F_TO_S, ivec2, &[first_texel]);
     let texels = s.val(op::CONVERT_F_TO_S, ivec2, &[size]);
     let edge = s.val(op::I_SUB, ivec2, &[texels, ione2]);
     let [from_x, from_y] = [0, 1].map(|k| s.val(op::COMPOSITE_EXTRACT, int, &[from, k]));
@@ -2045,16 +2119,22 @@ pub(crate) fn fragment_spirv(
         let width = s.val(op::F_SUB, float, &[right, left]);
         s.val(op::EXT_INST, float, &[glsl, spv::FMAX, width, f0])
     };
-    let tap = |s: &mut Spirv, x: u32, y: u32, height: u32| {
-        let width = overlap(s, x, low_x, high_x);
-        let weight = s.val(op::F_MUL, float, &[width, height]);
+    let fetch = |s: &mut Spirv, x: u32, y: u32| {
         let spot = s.val(op::COMPOSITE_CONSTRUCT, ivec2, &[x, y]);
         let inside = s.val(
             op::EXT_INST,
             ivec2,
             &[glsl, spv::SCLAMP, spot, izero2, edge],
         );
-        let texel = s.val(op::IMAGE_FETCH, vec4, &[picture, inside, spv::LOD, i0]);
+        s.val(op::IMAGE_FETCH, vec4, &[picture, inside, spv::LOD, i0])
+    };
+    let tap = |s: &mut Spirv, x: u32, height: u32, texel: u32| {
+        let weight = if filter == Filter::Texel {
+            f1
+        } else {
+            let width = overlap(s, x, low_x, high_x);
+            s.val(op::F_MUL, float, &[width, height])
+        };
         let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
         let raw_alpha = s.val(op::COMPOSITE_EXTRACT, float, &[texel, 3]);
         let alpha = s.val(op::EXT_INST, float, &[glsl, spv::FCLAMP, raw_alpha, f0, f1]);
@@ -2122,20 +2202,60 @@ pub(crate) fn fragment_spirv(
             .zip(b.excess)
             .map(|(x, y)| s.val(op::F_ADD, vec3, &[x, y])),
     };
-    let totals = if let Filter::Area(taps) = filter {
+    let taps = match filter {
+        Filter::Texel => Some(1),
+        Filter::ThreeToTwo => Some(2),
+        Filter::Area(n) => Some(n),
+        Filter::AreaLoop => None,
+        Filter::Bilinear => unreachable!("bilinear sampling returned above"),
+    };
+    let totals = if let Some(taps) = taps {
         let mut sum: Option<Totals> = None;
         let offsets = &steps[..taps as usize];
+        let mut accumulate = |s: &mut Spirv, x, height, texel| {
+            let one = tap(s, x, height, texel);
+            sum = Some(match sum {
+                Some(before) => add(s, before, one),
+                None => one,
+            });
+        };
+        let check_empty = premultiplied && filter == Filter::ThreeToTwo;
+        let mut samples = Vec::new();
         for &dy in offsets {
             let y = s.val(op::I_ADD, int, &[from_y, dy]);
             let height = overlap(&mut s, y, low_y, high_y);
             for &dx in offsets {
                 let x = s.val(op::I_ADD, int, &[from_x, dx]);
-                let one = tap(&mut s, x, y, height);
-                sum = Some(match sum {
-                    Some(before) => add(&mut s, before, one),
-                    None => one,
-                });
+                let texel = fetch(&mut s, x, y);
+                if check_empty {
+                    samples.push((x, height, texel));
+                } else {
+                    accumulate(&mut s, x, height, texel);
+                }
             }
+        }
+        // A zero premultiplied overlay contributes nothing to either blend equation.
+        // Include RGB: even at zero alpha a texel can carry additive colour.
+        if check_empty {
+            let mut bits = i0;
+            for &(_, _, texel) in &samples {
+                for channel in 0..4 {
+                    let value = s.val(op::COMPOSITE_EXTRACT, float, &[texel, channel]);
+                    let raw = s.val(op::BITCAST, int, &[value]);
+                    bits = s.val(op::BITWISE_OR, int, &[bits, raw]);
+                }
+            }
+            let empty = s.val(op::I_EQUAL, boolean, &[bits, i0]);
+            let skip = s.id();
+            let shade = s.id();
+            s.op(op::SELECTION_MERGE, &[shade, 0]);
+            s.op(op::BRANCH_CONDITIONAL, &[empty, skip, shade]);
+            s.op(op::LABEL, &[skip]);
+            s.op(op::KILL, &[]);
+            s.op(op::LABEL, &[shade]);
+        }
+        for (x, height, texel) in samples {
+            accumulate(&mut s, x, height, texel);
         }
         sum.expect("at least one tap")
     } else {
@@ -2186,7 +2306,8 @@ pub(crate) fn fragment_spirv(
             &[more_columns, column_body, column_done],
         );
         s.op(op::LABEL, &[column_body]);
-        let one = tap(&mut s, x, y, height);
+        let texel = fetch(&mut s, x, y);
+        let one = tap(&mut s, x, height, texel);
         let mut store_sum = |sum: u32, ty: u32, add: u32| {
             let before = s.val(op::LOAD, ty, &[sum]);
             let after = s.val(op::F_ADD, ty, &[before, add]);
@@ -2257,9 +2378,9 @@ mod tests;
 #[cfg(test)]
 mod results_tests {
     use super::*;
-    use std::sync::Arc;
     use crate::vk::harness::{Runner, SAMPLED};
     use crate::vk::image::NativeImageDesc;
+    use std::sync::Arc;
 
     #[test]
     fn performance_hud_blends_only_inside_its_output_rectangle() {

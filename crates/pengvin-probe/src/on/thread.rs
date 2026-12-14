@@ -206,8 +206,8 @@ pub(crate) fn frame(number: u64) {
         control.frame.store(number, Release);
         region.wake_frame();
         let every = u64::from(control.bare_every.load(Relaxed));
-        if every > 0 {
-            let bare = (number / every) % 2 == 1;
+        if let Some(stretch) = number.checked_div(every) {
+            let bare = stretch % 2 == 1;
             if control.bare.swap(u32::from(bare), Relaxed) != u32::from(bare) {
                 crate::facts::Bare { frame: number, bare }.emit();
             }

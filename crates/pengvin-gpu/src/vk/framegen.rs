@@ -1,11 +1,10 @@
+use pengvin_probe::Mutex;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use pengvin_probe::Mutex;
-
-use super::compose::{Composer, Over};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use super::compose::{Composer, Over, PerfHud};
 use super::context::VkContext;
 use super::ffi::*;
 
@@ -192,7 +191,9 @@ fn offered(fns: &Fns, device: *mut c_void) -> Vec<(u64, String)> {
         .zip(names)
         .filter(|(_, n)| !n.is_null())
         // SAFETY: NUL-terminated names the DLL keeps.
-        .map(|(id, n)| (id, unsafe { std::ffi::CStr::from_ptr(n) }.to_string_lossy().trim().to_string()))
+        .map(|(id, n)| {
+            (id, unsafe { std::ffi::CStr::from_ptr(n) }.to_string_lossy().trim().to_string())
+        })
         .collect()
 }
 
@@ -518,7 +519,9 @@ fn layout_of(state: u32) -> VkImageLayout {
         STATE_COPY_DEST => VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         STATE_PRESENT => VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         STATE_RENDER_TARGET => VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        read if read != 0 && read & STATE_SHADER_READ == read => VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        read if read != 0 && read & STATE_SHADER_READ == read => {
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        }
         _ => VK_IMAGE_LAYOUT_GENERAL,
     }
 }
@@ -529,6 +532,8 @@ pub(crate) struct Shown<'a> {
     pub over: Option<Over<'a>>,
     /// The performance HUD's panel, copied over last.
     pub hud: Option<crate::hud::Held>,
+    /// A layered ASI overlay surface, drawn under PengVIn's menu.
+    pub layered: Option<PerfHud<'a>>,
 }
 
 thread_local! {
@@ -625,8 +630,12 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
     let view = over.and_then(|(composer, _)| output_view(ctx, image, composer.format()));
     match (over, view) {
         (Some((composer, over)), Some(view)) => {
+            let layered = shown.and_then(|s| s.layered).map(|hud| PerfHud {
+                plane: hud.plane,
+                query: hud.query,
+            });
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
-            composer.record_shown(cmd, source, (image, view, layout), extent, over);
+            composer.record_shown(cmd, source, (image, view, layout), extent, over, layered);
         }
         _ => {
             let shown = (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
@@ -661,7 +670,8 @@ fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u3
         unsafe { (ctx.inst.get_device_proc_addr)(ctx.device, c"vkQueueSubmit".as_ptr()) }.map(|f| f as usize)
     }))?;
     // SAFETY: `vkQueueSubmit`'s signature.
-    Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult>(f) })
+    Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult,
+        >(f) })
 }
 
 unsafe extern "win64" fn submit_on_graphics(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
@@ -985,7 +995,9 @@ impl Swapchain {
     }
 
     fn make(fns: &Fns, ctx: &'static VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> Result<Self, String> {
-        let format = surface_format(ci.imageFormat).ok_or_else(|| format!("VkFormat {} is not one AMD's swapchain takes", ci.imageFormat))?;
+        let format = surface_format(ci.imageFormat).ok_or_else(|| {
+            format!("VkFormat {} is not one AMD's swapchain takes", ci.imageFormat)
+        })?;
         let present = ctx.framegen_present_queue().ok_or("the device keeps no queue for its presents")?;
         let _ = CTX.set(ctx);
         let queue = |h: &super::context::VkQueueHandle, submit: Option<SubmitFn>| QueueInfo { queue: *h.lock(), family: h.family(), submit };
@@ -1131,7 +1143,8 @@ impl Swapchain {
     }
 
     pub(crate) fn set_hdr_metadata(&self, device: VkDevice, swapchain: VkSwapchainKHR, metadata: &VkHdrMetadataEXT) -> bool {
-        let Some(set) = self.functions.set_hdr_metadata else { return false };
+        let Some(set) = self.functions.set_hdr_metadata else { return false;
+        };
         // SAFETY: the DLL's replacement of vkSetHdrMetadataEXT, for the swapchain it made; both pointers live
         // through the call.
         unsafe { set(device, 1, &swapchain, metadata) };

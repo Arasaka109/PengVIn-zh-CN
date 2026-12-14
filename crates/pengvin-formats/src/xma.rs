@@ -90,26 +90,43 @@ impl Cursor<'_> {
     }
 
     fn bits(&mut self, n: u32) -> Option<u32> {
+        let offset = self.pos % PACKET_BITS;
+        if offset != 0
+            && (1..=24).contains(&n)
+            && offset + n as usize <= PACKET_BITS
+            && let Some(bytes) = self.data.get(self.pos / 8..)?.first_chunk::<4>()
+        {
+            let value = u32::from_be_bytes(*bytes) << (self.pos % 8);
+            self.pos += n as usize;
+            return Some(value >> (32 - n));
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
-    /// A payload byte, MSB first. At a packet edge the individual bits
-    /// may be separated by a header and other streams' packets.
-    fn byte(&mut self) -> Option<u8> {
-        let in_packet = self.pos % PACKET_BITS;
-        if in_packet == 0 || in_packet > PACKET_BITS - 8 {
-            return self.bits(8).map(|v| v as u8);
+    fn payload(&mut self, bits: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(bits.div_ceil(8));
+        while out.len() < bits / 8 {
+            let offset = self.pos % PACKET_BITS;
+            if offset == 0 || offset > PACKET_BITS - 8 {
+                out.push(self.bits(8)? as u8);
+                continue;
+            }
+            let count = (bits / 8 - out.len()).min((PACKET_BITS - offset) / 8);
+            let data = self.data.get(self.pos / 8..)?;
+            let shift = self.pos % 8;
+            if shift == 0 {
+                out.extend_from_slice(data.get(..count)?);
+            } else {
+                let pairs = data.get(..=count)?.windows(2);
+                out.extend(pairs.map(|p| (p[0] << shift) | (p[1] >> (8 - shift))));
+            }
+            self.pos += 8 * count;
         }
-        let at = self.pos / 8;
-        let shift = self.pos % 8;
-        let first = *self.data.get(at)?;
-        let byte = if shift == 0 {
-            first
-        } else {
-            (first << shift) | (self.data.get(at + 1)? >> (8 - shift))
-        };
-        self.pos += 8;
-        Some(byte)
+        let tail = (bits % 8) as u32;
+        if tail != 0 {
+            out.push((self.bits(tail)? << (8 - tail)) as u8);
+        }
+        Some(out)
     }
 }
 
@@ -119,15 +136,8 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
-    let mut cursor = Cursor { data, pos: start };
-    for _ in 0..bits / 8 {
-        out.push(cursor.byte()?);
-    }
-    let tail = (bits % 8) as u32;
-    if tail != 0 {
-        out.push((cursor.bits(tail)? << (8 - tail)) as u8);
-    }
+    cursor.pos = start;
+    let out = cursor.payload(bits)?;
     let end = cursor.pos;
     let next = next_frame(data, start, end);
     Some(Frame {
@@ -191,12 +201,15 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        let rest = self.data.get(self.pos / 8..).unwrap_or_default();
+        let word = if let Some(bytes) = rest.first_chunk::<8>() {
+            u64::from_be_bytes(*bytes)
+        } else {
+            let mut bytes = [0; 8];
+            bytes[..rest.len()].copy_from_slice(rest);
+            u64::from_be_bytes(bytes)
+        };
+        (word << (self.pos % 8) >> 32) as u32
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -228,26 +241,72 @@ impl Bits<'_> {
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
-    codes: Vec<(u32, u8, i32)>,
+    entries: Box<[Prefix]>,
+}
+
+#[derive(Clone, Copy)]
+enum Prefix {
+    Symbol(i16, u8),
+    Branch(u16),
 }
 
 impl Vlc {
+    const ROOT: u8 = 10;
+    const STEP: u8 = 6;
+
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
+        let empty = Prefix::Symbol(0, 0);
+        let mut table = vec![empty; 1 << Self::ROOT];
         let mut code = 0u64;
-        let mut codes = Vec::new();
         for (symbol, len) in entries {
-            codes.push((code as u32, len, symbol));
+            assert!(u32::from(len) + 4 <= u32::BITS);
+            let mut at = (code >> (32 - Self::ROOT)) as usize;
+            let mut depth = Self::ROOT;
+            while len > depth {
+                let base = match table[at] {
+                    Prefix::Branch(base) => usize::from(base),
+                    Prefix::Symbol(_, 0) => {
+                        let base = table.len();
+                        table[at] = Prefix::Branch(u16::try_from(base).unwrap());
+                        table.resize(base + (1 << Self::STEP), empty);
+                        base
+                    }
+                    _ => unreachable!(),
+                };
+                depth += Self::STEP;
+                at = base + ((code >> (32 - depth)) as usize & ((1 << Self::STEP) - 1));
+            }
+            let end = at + (1 << (depth - len));
+            table[at..end].fill(Prefix::Symbol(i16::try_from(symbol).unwrap(), len));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        assert_eq!(code, 1 << 32);
+        Vlc {
+            entries: table.into_boxed_slice(),
+        }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        self.read_with_signs(bits).0
+    }
+
+    fn read_with_signs(&self, bits: &mut Bits) -> (i32, u32) {
+        let word = bits.peek32();
+        let mut depth = Self::ROOT;
+        let mut at = (word >> (32 - depth)) as usize;
+        loop {
+            match self.entries[at] {
+                Prefix::Symbol(symbol, len) => {
+                    bits.pos += usize::from(len);
+                    return (i32::from(symbol), word << len);
+                }
+                Prefix::Branch(base) => {
+                    depth += Self::STEP;
+                    at = usize::from(base)
+                        + ((word >> (32 - depth)) as usize & ((1 << Self::STEP) - 1));
+                }
+            }
+        }
     }
 }
 
@@ -340,18 +399,22 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         .iter()
         .zip(&rotations.pre_im)
         .zip(&rotations.reversed);
-    for (k, ((&c, &s), &to)) in pre.enumerate() {
-        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
+    let pairs = input.as_chunks::<2>().0;
+    for (((&c, &s), &to), (lo, hi)) in pre.zip(pairs.iter().zip(pairs.iter().rev())) {
+        let (a, b) = (lo[0] as f64, hi[1] as f64);
         re[to as usize] = a * c - b * s;
         im[to as usize] = a * s + b * c;
     }
     rotations.butterflies(re, im);
-    let post = rotations.post_re.iter().zip(&rotations.post_im);
-    for (k, ((&re, &im), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
-        let (wr, wi) = (re * c - im * s, re * s + im * c);
+    let c = &rotations.post_re[..m];
+    let s = &rotations.post_im[..m];
+    let pairs = &mut out.as_chunks_mut::<2>().0[..m];
+    for k in 0..m {
+        let j = m - 1 - k;
+        let wi = re[k] * s[k] + im[k] * c[k];
+        let wr = re[j] * c[j] - im[j] * s[j];
         // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-        out[n - 1 - 2 * k] = (wr as f32) * scale;
-        out[2 * k] = -(wi as f32) * scale;
+        pairs[k] = [-(wi as f32) * scale, (wr as f32) * scale];
     }
 }
 
@@ -423,19 +486,27 @@ impl Rotations {
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         let mut len = 2;
+        if m >= 8 {
+            self.stage(re, im, 2);
+            self.stage(re, im, 4);
+            self.stage(re, im, 8);
+            len = 16;
+        }
         while len <= m {
-            let half = len / 2;
-            let wr = &self.twiddle_re[half - 1..][..half];
-            let wi = &self.twiddle_im[half - 1..][..half];
-            let blocks = re[..m]
-                .chunks_exact_mut(len)
-                .zip(im[..m].chunks_exact_mut(len));
-            for (re, im) in blocks {
-                let (are, bre) = re.split_at_mut(half);
-                let (aim, bim) = im.split_at_mut(half);
-                butterfly_block(are, aim, bre, bim, wr, wi);
-            }
+            self.stage(re, im, len);
             len <<= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn stage(&self, re: &mut [f64], im: &mut [f64], len: usize) {
+        let half = len / 2;
+        let wr = &self.twiddle_re[half - 1..][..half];
+        let wi = &self.twiddle_im[half - 1..][..half];
+        for (re, im) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (are, bre) = re.split_at_mut(half);
+            let (aim, bim) = im.split_at_mut(half);
+            butterfly_block(are, aim, bre, bim, wr, wi);
         }
     }
 }
@@ -631,11 +702,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for ch in &self.ch[..self.channels] {
-                out.push(to_i16(ch.out[i]));
-            }
-        }
+        self.append_pcm(out, FRAME_SAMPLES);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -645,12 +712,22 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for ch in &self.ch[..self.channels] {
-                out.push(to_i16(ch.out[i]));
-            }
-        }
+        self.append_pcm(out, FRAME_SAMPLES / 2);
         self.reset();
+    }
+
+    fn append_pcm(&self, out: &mut Vec<i16>, samples: usize) {
+        let left = &self.ch[0].out[..samples];
+        if self.channels == 1 {
+            out.extend(left.iter().copied().map(to_i16));
+        } else {
+            let right = &self.ch[1].out[..samples];
+            out.extend(
+                left.iter()
+                    .zip(right)
+                    .flat_map(|(&l, &r)| [to_i16(l), to_i16(r)]),
+            );
+        }
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -791,7 +868,7 @@ impl Decoder {
         let mut num_zeros = 0;
         while (self.transmit_num_vec_coeffs || !rl_mode) && cur + 3 < ch.num_vec_coeffs {
             let mut vals = [0u32; 4];
-            let idx = codes.vec4.read(b);
+            let (idx, mut signs) = codes.vec4.read_with_signs(b);
             if idx < 0 {
                 for i in (0..4).step_by(2) {
                     let idx = codes.vec2.read(b);
@@ -808,6 +885,7 @@ impl Decoder {
                         vals[i + 1] = (idx & 0xf) as u32;
                     }
                 }
+                signs = b.peek32();
             } else {
                 vals = [
                     (idx >> 12) as u32,
@@ -818,7 +896,9 @@ impl Decoder {
             }
             for v in vals {
                 if v != 0 {
-                    let negative = !b.bit();
+                    let negative = signs >> 31 == 0;
+                    signs <<= 1;
+                    b.pos += 1;
                     ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
                     num_zeros = 0;
                 } else {
@@ -837,10 +917,11 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, signs) = codes.coef[table].read_with_signs(b);
                 if code > 1 {
                     offset += run[code as usize] as usize;
-                    let negative = !b.bit();
+                    let negative = signs >> 31 == 0;
+                    b.pos += 1;
                     let v = level[code as usize];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
@@ -1063,7 +1144,7 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quantizer(exp);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1134,6 +1215,16 @@ impl Decoder {
     }
 }
 
+fn quantizer(exp: i32) -> f32 {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    let scale = |exp: i32| 10f32.powf(exp as f32 / 20.0);
+    let table = TABLE.get_or_init(|| std::array::from_fn(|i| scale(i as i32 - 128)));
+    table
+        .get(exp.wrapping_add(128) as usize)
+        .copied()
+        .unwrap_or_else(|| scale(exp))
+}
+
 fn windows() -> &'static [Vec<f32>; 3] {
     static WINDOWS: OnceLock<[Vec<f32>; 3]> = OnceLock::new();
     WINDOWS.get_or_init(|| [sine_window(128), sine_window(256), sine_window(512)])
@@ -1142,18 +1233,26 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
-    let len = block.len() / 2;
-    for k in 0..len {
-        let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
-        let (wi, wj) = (window[i], window[j]);
-        block[i] = s0 * wj - s1 * wi;
-        block[j] = s0 * wi + s1 * wj;
+    let half = block.len() / 2;
+    let (lo, hi) = block[..2 * half].split_at_mut(half);
+    let (left, right) = window[..2 * half].split_at(half);
+    for i in 0..half {
+        let j = half - 1 - i;
+        let (a, b) = (lo[i], hi[j]);
+        let (wi, wj) = (left[i], right[j]);
+        lo[i] = a * wj - b * wi;
+        hi[j] = a * wi + b * wj;
     }
 }
 
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    const UNIT_ULP_BIAS: f32 = 1.5 * (1 << 23) as f32;
+    let sample = (v * 32768.0).round().clamp(-32768.0, 32767.0);
+    if sample.is_nan() {
+        0
+    } else {
+        (UNIT_ULP_BIAS + sample).to_bits() as i16
+    }
 }
 
 #[cfg(test)]
@@ -1261,7 +1360,6 @@ mod tests {
     }
 
     fn stereo_frame() -> (Decoder, Vec<u8>, usize) {
-        let c = codes();
         let mut frame = vec![0u8; 512];
         let mut bw = 0usize;
         let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
@@ -1295,39 +1393,20 @@ mod tests {
         put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
         put_at(&mut frame, &mut bw, 0, 2); // ch1 sf step=1
         put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
-        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
-        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 > 1).unwrap();
-        let &(v4_nz, v4_nz_len, v4_sym) = c.vec4.codes.iter().find(|c| c.2 > 0).unwrap();
-        let nz_v4: u32 = [0, 4, 8, 12]
-            .into_iter()
-            .filter(|sh| (v4_sym >> sh) & 0xf != 0)
-            .count() as u32;
+        let coef_end = 0b0101011;
+        let coef_first = 0b00;
+        let vector_1111 = 0b100000;
         for _ in 0..2 {
-            put_at(&mut frame, &mut bw, 0, 1); // table=0
+            put_at(&mut frame, &mut bw, 0, 1);
             for _ in 0..16 {
-                put_at(
-                    &mut frame,
-                    &mut bw,
-                    v4_nz >> (32 - v4_nz_len),
-                    v4_nz_len as u32,
-                );
-                put_at(&mut frame, &mut bw, 0xA & ((1 << nz_v4) - 1), nz_v4);
+                put_at(&mut frame, &mut bw, vector_1111, 6);
+                put_at(&mut frame, &mut bw, 0xA, 4);
             }
             for _ in 0..16 {
-                put_at(
-                    &mut frame,
-                    &mut bw,
-                    c0_nz >> (32 - c0_nz_len),
-                    c0_nz_len as u32,
-                );
+                put_at(&mut frame, &mut bw, coef_first, 2);
                 put_at(&mut frame, &mut bw, 1, 1);
             }
-            put_at(
-                &mut frame,
-                &mut bw,
-                c0_end >> (32 - c0_end_len),
-                c0_end_len as u32,
-            );
+            put_at(&mut frame, &mut bw, coef_end, 7);
         }
         let total_bits = bw + 8;
         put_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);

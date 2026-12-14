@@ -2,13 +2,15 @@ use std::sync::{Arc, OnceLock};
 
 use crate::frame::{CompositionClock, CompositionQuery, CompositionTiming, HudPresent, PresentAttempt};
 use crate::pacing::Target;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::VkError;
-use super::compose::{Composer, Output, PerfHud, Plane};
+use super::compose::{Composer, Output, PerfHud, Plane, Space};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
+use crate::vk::context::VkBufferAlloc;
+use crate::vk::image::{NativeImage, NativeImageDesc};
 use pengvin_win32::window::NativeWindow;
 
 const FRAMES_IN_FLIGHT: usize = 3;
@@ -16,6 +18,220 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
 static LIVE_RESIZE_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Surface presentation capabilities of the active swapchain:
+/// bit 0 = native Wayland surface, bit 1 = `VK_PRESENT_MODE_MAILBOX_KHR` supported.
+static SURFACE_PRESENT_CAPS: AtomicU8 = AtomicU8::new(0);
+const CAP_WAYLAND: u8 = 1 << 0;
+const CAP_MAILBOX: u8 = 1 << 1;
+
+/// Whether the active display output exposes VRR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshSupport {
+    #[default]
+    Unknown,
+    Variable,
+    /// Display does not expose VRR; carries the rounded refresh rate in Hz when known.
+    Fixed(Option<u32>),
+}
+
+/// Display and swapchain facts used to warn when VSync only adds overhead or stalls
+/// frame rates below a fixed refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VsyncAdviceContext {
+    /// Native Wayland surface whose swapchain offers `MAILBOX` when VSync is off
+    /// (already tear-free without `FIFO` vblank stalls).
+    pub wayland_mailbox: bool,
+    /// Whether the target display exposes VRR or runs at a fixed refresh rate.
+    pub refresh: RefreshSupport,
+}
+
+fn surface_present_caps(wayland: bool, modes: &[u32]) -> u8 {
+    (u8::from(wayland) * CAP_WAYLAND)
+        | (u8::from(modes.contains(&VK_PRESENT_MODE_MAILBOX_KHR)) * CAP_MAILBOX)
+}
+
+fn caps_have_wayland_mailbox(caps: u8) -> bool {
+    (caps & (CAP_WAYLAND | CAP_MAILBOX)) == (CAP_WAYLAND | CAP_MAILBOX)
+}
+
+pub fn vsync_advice_context() -> VsyncAdviceContext {
+    let caps = SURFACE_PRESENT_CAPS.load(Ordering::Acquire);
+    let refresh = match crate::pacing::policy().fixed_refresh_hz() {
+        Some(hz) => RefreshSupport::Fixed(Some(hz)),
+        None => RefreshSupport::Unknown,
+    };
+    VsyncAdviceContext {
+        wayland_mailbox: caps_have_wayland_mailbox(caps),
+        refresh,
+    }
+}
+
+/// Lightweight, instance-only probe for the launcher GUI: checks whether the current
+/// session is native Wayland and a Vulkan physical device exposes `VK_PRESENT_MODE_MAILBOX_KHR`
+/// on a bare Wayland surface. Creates no `VkDevice` and caches the result for the process.
+pub fn probe_wayland_mailbox() -> bool {
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    *PROBED.get_or_init(probe_wayland_mailbox_uncached)
+}
+
+fn probe_wayland_mailbox_uncached() -> bool {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+    if !has_wayland {
+        return false;
+    }
+    let Ok(display) = pengvin_win32::wayland::Display::open() else {
+        return false;
+    };
+    let Ok(lib) = VulkanLibrary::load() else {
+        return false;
+    };
+    // SAFETY: `vkCreateInstance` is a standard global Vulkan loader symbol.
+    let Some(create_instance): Option<PFN_vkCreateInstance> =
+        (unsafe { lib.load_instance_fn(0, c"vkCreateInstance") })
+    else {
+        return false;
+    };
+    let exts = [
+        c"VK_KHR_surface".as_ptr(),
+        c"VK_KHR_wayland_surface".as_ptr(),
+    ];
+    let app = VkApplicationInfo {
+        sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        pNext: std::ptr::null(),
+        pApplicationName: c"PengVIn".as_ptr(),
+        applicationVersion: 1,
+        pEngineName: c"PengVIn".as_ptr(),
+        engineVersion: 1,
+        apiVersion: VK_API_VERSION_1_3,
+    };
+    let ci = VkInstanceCreateInfo {
+        sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        pApplicationInfo: &app,
+        enabledLayerCount: 0,
+        ppEnabledLayerNames: std::ptr::null(),
+        enabledExtensionCount: exts.len() as u32,
+        ppEnabledExtensionNames: exts.as_ptr(),
+    };
+    let mut instance: VkInstance = 0;
+    // SAFETY: `ci` and its pointed-to arrays live across `vkCreateInstance`.
+    if unsafe { create_instance(&ci, std::ptr::null(), &mut instance) } != VK_SUCCESS || instance == 0 {
+        return false;
+    }
+    let result = (|| {
+        let inst = VkInstanceFns::load(&lib, instance).ok()?;
+        let create_surface = inst.create_wayland_surface_khr?;
+        let destroy_surface = inst.destroy_surface_khr?;
+        let get_modes = inst.get_physical_device_surface_present_modes_khr?;
+        let mut dev_count = 0u32;
+        if unsafe { (inst.enumerate_physical_devices)(instance, &mut dev_count, std::ptr::null_mut()) } != VK_SUCCESS
+            || dev_count == 0
+        {
+            return None;
+        }
+        let mut devices = vec![0usize; dev_count as usize];
+        if unsafe { (inst.enumerate_physical_devices)(instance, &mut dev_count, devices.as_mut_ptr()) } != VK_SUCCESS {
+            return None;
+        }
+        devices.truncate(dev_count as usize);
+        display
+            .with_bare_surface(|wl_surface| {
+                let sci = VkWaylandSurfaceCreateInfoKHR {
+                    sType: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    display: display.raw_display(),
+                    surface: wl_surface,
+                };
+                let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
+                if unsafe { create_surface(instance, &sci, std::ptr::null(), &mut surface) } != VK_SUCCESS
+                    || surface == VK_NULL_HANDLE
+                {
+                    return false;
+                }
+                let has_mailbox = devices.iter().any(|&phys| {
+                    let mut count = 0u32;
+                    if unsafe { get_modes(phys, surface, &mut count, std::ptr::null_mut()) } != VK_SUCCESS
+                        || count == 0
+                    {
+                        return false;
+                    }
+                    let mut modes = vec![0u32; count as usize];
+                    if unsafe { get_modes(phys, surface, &mut count, modes.as_mut_ptr()) } != VK_SUCCESS {
+                        return false;
+                    }
+                    modes.truncate(count as usize);
+                    modes.contains(&VK_PRESENT_MODE_MAILBOX_KHR)
+                });
+                // SAFETY: `surface` was created on `instance` above and has no swapchain.
+                unsafe { destroy_surface(instance, surface, std::ptr::null()) };
+                has_mailbox
+            })
+            .ok()
+    })()
+    .unwrap_or(false);
+    if let Some(destroy_instance) = unsafe { lib.load_instance_fn::<PFN_vkDestroyInstance>(instance, c"vkDestroyInstance") } {
+        // SAFETY: all surfaces made on `instance` were destroyed above.
+        unsafe { destroy_instance(instance, std::ptr::null()) };
+    }
+    result
+}
+
+/// Outcome of a layered-surface scan: only a settled or uploaded scan remembers
+/// its generation and skips the per-present scan until the next publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayeredScanOutcome {
+    /// No visible surface yet and nothing uploaded: retry so a surface published
+    /// while hidden is uploaded once it becomes visible.
+    HiddenWithoutUpload,
+    /// Allocation or a malformed frame failed: retry on the next present.
+    Failed,
+    /// An uploaded frame is hidden, zero-sized, or unchanged: settled.
+    Settled,
+    /// A new frame was uploaded.
+    Uploaded,
+}
+
+impl LayeredScanOutcome {
+    fn commits(self) -> bool {
+        matches!(self, Self::Settled | Self::Uploaded)
+    }
+}
+
+fn settle_layered_scan(scan_gen: &mut u64, generation: u64, outcome: LayeredScanOutcome) {
+    if outcome.commits() {
+        *scan_gen = generation;
+    }
+}
+
+fn empty_layered_scan_outcome(uploaded: bool) -> LayeredScanOutcome {
+    if uploaded {
+        LayeredScanOutcome::Settled
+    } else {
+        LayeredScanOutcome::HiddenWithoutUpload
+    }
+}
+
+/// Whether a visible layered surface carries the uploaded frame's generation.
+fn layered_visible_generation(
+    visible: impl IntoIterator<Item = u64>,
+    uploaded: u64,
+) -> bool {
+    visible.into_iter().any(|generation| generation == uploaded)
+}
+
+/// The byte size and checked `usize` length of `width`×`height` BGRA pixels,
+/// rejecting overflow and frames whose `bgra` length does not match.
+fn layered_frame_bytes(width: u32, height: u32, available: usize) -> Option<(u64, usize)> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    let len = usize::try_from(bytes).ok()?;
+    (available == len).then_some((bytes, len))
+}
 
 pub fn set_live_vsync(enabled: Option<bool>) {
     let val = match enabled {
@@ -43,6 +259,7 @@ pub(crate) fn synced_present() -> bool {
 pub(crate) struct Surface {
     ctx: &'static VkContext,
     pub(crate) handle: VkSurfaceKHR,
+    wayland: bool,
 }
 
 impl Surface {
@@ -50,6 +267,7 @@ impl Surface {
         if ctx.inst.destroy_surface_khr.is_none() {
             return Err(VkError::Unsupported("vkDestroySurfaceKHR is missing".into()));
         }
+        let wayland = matches!(window, NativeWindow::Wayland { .. });
         let mut handle = VK_NULL_HANDLE;
         match window {
             NativeWindow::Wayland { display, surface } => {
@@ -85,7 +303,7 @@ impl Surface {
                 })?;
             }
         }
-        Ok(Self { ctx, handle })
+        Ok(Self { ctx, handle, wayland })
     }
 }
 
@@ -186,6 +404,10 @@ pub struct SwapchainPresenter {
     composition_queries: [Option<Arc<CompositionQuery>>; FRAMES_IN_FLIGHT],
     frame_index: usize,
     hud: crate::hud::Hud,
+    layered_uploaded: Option<(u64, Arc<NativeImage>, i32, i32, u32, u32)>,
+    layered_scan_gen: u64,
+    layered_retired: [Vec<Arc<NativeImage>>; FRAMES_IN_FLIGHT],
+    layered_staging: [Option<VkBufferAlloc>; FRAMES_IN_FLIGHT],
     framegen: Option<super::framegen::Swapchain>,
     dlssg: Option<super::dlssg::Generator>,
 }
@@ -343,6 +565,10 @@ impl SwapchainPresenter {
             composition_queries: Default::default(),
             frame_index: 0,
             hud: crate::hud::Hud::new(FRAMES_IN_FLIGHT),
+            layered_uploaded: None,
+            layered_scan_gen: 0,
+            layered_retired: [Vec::new(), Vec::new(), Vec::new()],
+            layered_staging: [None, None, None],
             framegen: None,
             dlssg: None,
         };
@@ -353,6 +579,255 @@ impl SwapchainPresenter {
         }
         presenter.recreate_swapchain()?;
         Ok(presenter)
+    }
+
+    /// Upload the latest layered ASI surface (if any) for drawing over the
+    /// composed frame. Runs inside the present command buffer. The staging
+    /// buffer rotates with the frame slot: slot `s` is only rewritten after
+    /// fence `s` was waited on above, so an in-flight copy never tears.
+    fn layered_upload(&mut self, cmd: VkCommandBuffer, slot: usize) {
+        // Fence `slot` signaled above, so resized images retired on this slot's
+        // previous cycle are no longer sampled by the GPU.
+        self.layered_retired[slot].clear();
+        // No overlay has ever published: skip the per-present scan.
+        if !pengvin_win32::window::layered_ever_published() {
+            return;
+        }
+        // Nothing published since the last scan: the uploaded frame (or
+        // its absence) still stands. Visibility is re-checked per frame
+        // in layered_perf; placement refreshes on the next publish.
+        let generation = pengvin_win32::window::layered_generation();
+        if generation == self.layered_scan_gen {
+            return;
+        }
+        let Some((frame, dx, dy)) = pengvin_win32::window::layered_surfaces().into_iter().next()
+        else {
+            let outcome = empty_layered_scan_outcome(self.layered_uploaded.is_some());
+            settle_layered_scan(&mut self.layered_scan_gen, generation, outcome);
+            return;
+        };
+        let (x, y) = (frame.x + dx, frame.y + dy);
+        let (w, h) = (frame.width.max(0) as u32, frame.height.max(0) as u32);
+        if w == 0 || h == 0 {
+            settle_layered_scan(
+                &mut self.layered_scan_gen,
+                generation,
+                LayeredScanOutcome::Settled,
+            );
+            return;
+        }
+        if self
+            .layered_uploaded
+            .as_ref()
+            .is_some_and(|(generation, image, _, _, _, _)| {
+                *generation == frame.generation && image.desc.width == w && image.desc.height == h
+            })
+        {
+            settle_layered_scan(
+                &mut self.layered_scan_gen,
+                generation,
+                LayeredScanOutcome::Settled,
+            );
+            return;
+        }
+        let Some((bytes, len)) = layered_frame_bytes(w, h, frame.bgra.len()) else {
+            settle_layered_scan(
+                &mut self.layered_scan_gen,
+                generation,
+                LayeredScanOutcome::Failed,
+            );
+            return;
+        };
+        if self.layered_staging[slot].as_ref().is_none_or(|b| b.size < bytes) {
+            if let Some(small) = self.layered_staging[slot].take() {
+                self.ctx.destroy_buffer_alloc(small);
+            }
+            match self.ctx.create_buffer(
+                bytes,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                false,
+            ) {
+                Ok(buffer) => self.layered_staging[slot] = Some(buffer),
+                Err(e) => {
+                    tracing::warn!("asi layered: no staging buffer: {e}");
+                    settle_layered_scan(
+                        &mut self.layered_scan_gen,
+                        generation,
+                        LayeredScanOutcome::Failed,
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(buffer) = self.layered_staging[slot].as_ref() else {
+            settle_layered_scan(
+                &mut self.layered_scan_gen,
+                generation,
+                LayeredScanOutcome::Failed,
+            );
+            return;
+        };
+        if buffer.mapped.is_null() {
+            settle_layered_scan(
+                &mut self.layered_scan_gen,
+                generation,
+                LayeredScanOutcome::Failed,
+            );
+            return;
+        }
+        // SAFETY: staging holds `bytes`; `layered_frame_bytes` checked that
+        // the source has exactly `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                frame.bgra.as_ptr(),
+                buffer.mapped.cast::<u8>(),
+                len,
+            );
+        }
+        let (image, previous) = if let Some((_, image, _, _, _, _)) = &self.layered_uploaded
+            && (image.desc.width, image.desc.height) == (w, h)
+        {
+            (Arc::clone(image), VK_IMAGE_LAYOUT_GENERAL)
+        } else {
+            // B8G8R8A8_UNORM: the surface uploads verbatim and the sampler
+            // sees correct RGBA channels; no CPU swizzle on the present thread.
+            match NativeImage::create(self.ctx, NativeImageDesc::tex2d(87, w, h, 1)) {
+                Ok(made) => (Arc::new(made), VK_IMAGE_LAYOUT_UNDEFINED),
+                Err(e) => {
+                    tracing::warn!("asi layered: image unavailable: {e}");
+                    settle_layered_scan(
+                        &mut self.layered_scan_gen,
+                        generation,
+                        LayeredScanOutcome::Failed,
+                    );
+                    return;
+                }
+            }
+        };
+        let transition = |old, new, src_stage, src_access, dst_stage, dst_access| {
+            crate::vk::retile::cmd_transition_image(
+                self.ctx,
+                cmd,
+                image.image,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                old,
+                new,
+                src_stage,
+                src_access,
+                dst_stage,
+                dst_access,
+            )
+        };
+        transition(
+            previous,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        );
+        let region = VkBufferImageCopy2 {
+            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            pNext: std::ptr::null(),
+            bufferOffset: 0,
+            bufferRowLength: 0,
+            bufferImageHeight: 0,
+            imageSubresource: VkImageSubresourceLayers {
+                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mipLevel: 0,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+            imageExtent: VkExtent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+        };
+        let copy = VkCopyBufferToImageInfo2 {
+            sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            pNext: std::ptr::null(),
+            srcBuffer: buffer.buffer,
+            dstImage: image.image,
+            dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            regionCount: 1,
+            pRegions: &region,
+        };
+        // SAFETY: buffer and image outlive the recording; cmd is recording.
+        unsafe { (self.ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
+        transition(
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        );
+        // Keep any previous resized image alive until this frame slot's fence
+        // completes again instead of stalling the graphics queue.
+        replace_layered_image(
+            &mut self.layered_uploaded,
+            &mut self.layered_retired[slot],
+            (frame.generation, image, x, y, w, h),
+        );
+        settle_layered_scan(
+            &mut self.layered_scan_gen,
+            generation,
+            LayeredScanOutcome::Uploaded,
+        );
+    }
+
+    /// The uploaded layered surface as a sampled plane over `extent`, when
+    /// a visible surface still carries the uploaded frame.
+    fn layered_perf(
+        uploaded: &Option<(u64, Arc<NativeImage>, i32, i32, u32, u32)>,
+        extent: VkExtent2D,
+    ) -> Option<PerfHud<'_>> {
+        let (generation, image, x, y, fw, fh) = uploaded.as_ref()?;
+        // Only the uploaded frame may be shown: a hidden surface or another
+        // window's visible frame must not keep a stale overlay on screen.
+        let visible = pengvin_win32::window::layered_surfaces();
+        if !layered_visible_generation(
+            visible.iter().map(|(frame, _, _)| frame.generation),
+            *generation,
+        ) {
+            return None;
+        }
+        let x = *x;
+        let y = *y;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + *fw as i32).min(extent.width as i32);
+        let y1 = (y + *fh as i32).min(extent.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let source = [
+            (x0 - x).min(image.desc.width as i32),
+            (y0 - y).min(image.desc.height as i32),
+            (x1 - x).min(image.desc.width as i32),
+            (y1 - y).min(image.desc.height as i32),
+        ];
+        if source[2] <= source[0] || source[3] <= source[1] {
+            return None;
+        }
+        Some(PerfHud {
+            plane: Plane {
+                image,
+                space: Space::Srgb,
+                source: Some(source),
+                placement: Some([
+                    x0 as f32 / extent.width.max(1) as f32,
+                    y0 as f32 / extent.height.max(1) as f32,
+                    x1 as f32 / extent.width.max(1) as f32,
+                    y1 as f32 / extent.height.max(1) as f32,
+                ]),
+                key: None,
+            },
+            query: None,
+        })
     }
 
     pub fn present_mode(&self) -> &'static str {
@@ -803,6 +1278,7 @@ impl SwapchainPresenter {
         self.composite_alpha = composite_alpha;
         self.extent = extent;
         self.present_mode = present_mode;
+        SURFACE_PRESENT_CAPS.store(surface_present_caps(self.surface.wayland, &modes), Ordering::Release);
         self.surface_modes = modes;
         self.needs_recreate = false;
         if format_changed || (width, height) != (extent.width, extent.height) {
@@ -829,7 +1305,9 @@ impl SwapchainPresenter {
             return;
         }
         let settings = super::hdr_settings::settings();
-        let (max_content, max_average) = settings.content_light_levels();
+        // The title is told this display's luminance (`XDisplayTryEnableHdrMode`) and grades for it, so the content
+        // stays inside it: the compositor need not tone-map.
+        let (max_content, max_average) = (settings.peak, settings.full_frame);
         let metadata = VkHdrMetadataEXT {
             sType: VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
             pNext: std::ptr::null(),
@@ -841,7 +1319,7 @@ impl SwapchainPresenter {
                 y: 0.3290,
             },
             maxLuminance: settings.peak,
-            minLuminance: super::hdr_settings::MIN_LUMINANCE_NITS,
+            minLuminance: settings.min,
             maxContentLightLevel: max_content,
             maxFrameAverageLightLevel: max_average,
         };
@@ -866,8 +1344,7 @@ impl SwapchainPresenter {
             }
             tracing::info!(
                 peak_nits = settings.peak,
-                paper_white_nits = settings.paper_white,
-                ui_white_nits = settings.ui_white,
+                peak_from = ?settings.peak_from,
                 minimum_nits = metadata.minLuminance,
                 max_content_nits = max_content,
                 max_frame_average_nits = max_average,
@@ -978,12 +1455,20 @@ impl SwapchainPresenter {
         let layer = crate::hud::BenchmarkLayer::for_present();
         let allow_dlssg = self.framegen.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
         let mut generation = None;
-        if let Some(dlssg) = self.dlssg.as_mut().filter(|_| allow_dlssg) {
-            if dlssg.reserve(self.acquirable) {
-                self.needs_recreate = true;
-            }
-            if self.composer.is_some() {
-                generation = dlssg.begin(slot, title_frame, self.extent, self.format.format);
+        if let Some(dlssg) = self.dlssg.as_mut() {
+            if allow_dlssg {
+                if dlssg.reserve(self.acquirable) {
+                    self.needs_recreate = true;
+                }
+                dlssg.take_wait_error()?;
+                if self.composer.is_some() {
+                    generation = dlssg.begin(slot, title_frame, self.extent, self.format.format);
+                }
+            } else {
+                if dlssg.flush() {
+                    self.needs_recreate = true;
+                }
+                dlssg.take_wait_error()?;
             }
         }
 
@@ -1086,7 +1571,7 @@ impl SwapchainPresenter {
         VkError::check("vkBeginCommandBuffer(present)", unsafe {
             (self.ctx.dev.begin_command_buffer)(cmd, &begin)
         })?;
-        crate::vk::probe::began(cmd, 0);
+        crate::vk::probe::began(cmd, 0, begin.flags);
         let benchmark = attempt.is_some() && self.framegen.is_none();
         let query = if self.composer.is_some() && (benchmark || crate::light::sample_gpu(crate::light::Stage::Composition)) {
             self.composition_query(slot, attempt.as_ref())
@@ -1123,6 +1608,9 @@ impl SwapchainPresenter {
         let mut shown_hud = None;
         let mut recorded = None;
         let mut dlssg_timing = None;
+        if self.composer.is_some() {
+            self.layered_upload(cmd, slot);
+        }
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
             let level = pengvin_core::hud::level();
@@ -1132,7 +1620,6 @@ impl SwapchainPresenter {
             let picture = crate::hud::Picture {
                 image: self.images[image],
                 extent: self.extent,
-                title: (planes[0].image.desc.width, planes[0].image.desc.height),
                 format: self.format.format,
                 pq: hdr10,
                 shown: if self.framegen.is_some() {
@@ -1153,20 +1640,25 @@ impl SwapchainPresenter {
             };
             let drawn = if let Some(over) = &over {
                 composer.record_scene(cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                composer.record_layer(cmd, self.extent, over, plane)
+                composer.record_layer(cmd, self.extent, over, plane,
+                    Self::layered_perf(&self.layered_uploaded, picture.extent),
+                )
             } else if let Some(plane) = plane {
                 composer.record_with_perf_hud(
                     cmd, planes, picture.image, self.views[image], picture.extent,
                     sdr_output, hdr_composition.as_ref(), plane,
+                    Self::layered_perf(&self.layered_uploaded, picture.extent),
                 )
             } else {
                 if let Some(composition) = &hdr_composition {
                     composer.record_prepared_hdr10(
                         cmd, composition, picture.image, self.views[image], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        Self::layered_perf(&self.layered_uploaded, picture.extent),
                     );
                 } else {
                     composer.record(
                         cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, sdr_output,
+                        Self::layered_perf(&self.layered_uploaded, picture.extent),
                     );
                 }
                 None
@@ -1235,7 +1727,8 @@ impl SwapchainPresenter {
         let mut waits = Vec::new();
         let mut signals = Vec::new();
         let mut generated = Vec::new();
-        if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, &self.dlssg) {
+        let mut batch_done = None;
+        if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
             let info = |semaphore, value| VkSemaphoreSubmitInfo {
                 sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 pNext: std::ptr::null(),
@@ -1245,7 +1738,7 @@ impl SwapchainPresenter {
                 deviceIndex: 0,
             };
             waits.reserve_exact(generated_images.len() + 2);
-            signals.reserve_exact(generated_images.len() + 1);
+            signals.reserve_exact(generated_images.len() + 1 + usize::from(!generated_images.is_empty()));
             waits.push(info(acquire_sem, 0));
             waits.push(info(producer, value));
             signals.push(info(render_done_sem, 0));
@@ -1254,6 +1747,11 @@ impl SwapchainPresenter {
                 generated.push((index, done));
                 waits.push(info(dlssg.acquire_semaphore(slot, k), 0));
                 signals.push(info(done, 0));
+            }
+            if !generated_images.is_empty() {
+                let done_sig = dlssg.next_signal();
+                batch_done = Some(done_sig);
+                signals.push(info(done_sig.0, done_sig.1));
             }
         }
         let waits = if waits.is_empty() { std::slice::from_ref(&wait_info) } else { waits.as_slice() };
@@ -1272,7 +1770,10 @@ impl SwapchainPresenter {
         let composition = match query {
             Some(query) => CompositionTiming::Pending { query, submitted_ns: crate::frame::monotonic_ns(), with_hud: hud_query },
             None if attempt.is_some() && self.composer.is_some()
-                && self.composition_clock.get().is_some_and(Option::is_some) => CompositionTiming::Lost,
+                && self.composition_clock.get().is_some_and(Option::is_some) =>
+            {
+                CompositionTiming::Lost
+            }
             None => CompositionTiming::Unavailable,
         };
         self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
@@ -1281,11 +1782,7 @@ impl SwapchainPresenter {
         if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
             crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
         }
-        if recorded.is_some() {
-            let wait = crate::light::start();
-            self.ctx.wait_fence(fence)?;
-            crate::light::Counter::Fence.since(wait);
-        } else if let Some(dlssg) = &self.dlssg {
+        if recorded.is_none() && let Some(dlssg) = &self.dlssg {
             self.needs_recreate |= dlssg.flush();
         }
 
@@ -1293,7 +1790,9 @@ impl SwapchainPresenter {
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(self.swapchain);
         let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
         let domain = self.present_timing.unwrap_or_default();
-        let timing = present_timing(aimed, domain, |t| super::shown::to_domain(self.ctx, self.swapchain, self.present_timing.ok()?, t));
+        let timing = present_timing(aimed, domain, |t| {
+            super::shown::to_domain(self.ctx, self.swapchain, self.present_timing.ok()?, t)
+        });
         let timings = VkPresentTimingsInfoEXT {
             sType: VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
             pNext: std::ptr::null(),
@@ -1308,7 +1807,9 @@ impl SwapchainPresenter {
         });
         let present_info = VkPresentInfoKHR {
             sType: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            pNext: id_info.as_ref().map_or(std::ptr::null(), |info| (info as *const VkPresentIdKHR).cast()),
+            pNext: id_info.as_ref().map_or(std::ptr::null(), |info| {
+                (info as *const VkPresentIdKHR).cast()
+            }),
             waitSemaphoreCount: 1,
             pWaitSemaphores: &render_done_sem,
             swapchainCount: 1,
@@ -1322,13 +1823,15 @@ impl SwapchainPresenter {
         let handed = std::time::Instant::now();
         let direct = recorded.is_none() && self.framegen.is_none();
         let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
-            let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), dlssg_timing);
+            let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), dlssg_timing, batch_done);
             dlssg.recorded(title_frame, present_accepted(result).then_some((values, made + 1)));
             result
         } else if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
-            let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud: shown_hud };
+            let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud: shown_hud,
+                layered: Self::layered_perf(&self.layered_uploaded, self.extent),
+            };
             super::framegen::presenting(&shown, || unsafe { present_fn(q, &present_info) })
         } else {
             if let Some(dlssg) = self.dlssg.as_mut() {
@@ -1384,6 +1887,9 @@ impl SwapchainPresenter {
                 self.needs_recreate = true;
             }
             other => return Err(VkError::Vulkan("vkQueuePresentKHR", other)),
+        }
+        if let Some(dlssg) = &self.dlssg {
+            dlssg.take_wait_error()?;
         }
         if let Some(id) = present_id.filter(|_| present_accepted(pres_res)) {
             if let Some(plan) = &plan {
@@ -1442,6 +1948,19 @@ fn shown_in_order(mode: u32) -> bool {
     mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR
 }
 
+fn replace_layered_image<T>(
+    uploaded: &mut Option<(u64, T, i32, i32, u32, u32)>,
+    retired: &mut Vec<T>,
+    next: (u64, T, i32, i32, u32, u32),
+) {
+    let (w, h) = (next.4, next.5);
+    if let Some((_, old, _, _, old_w, old_h)) = uploaded.replace(next)
+        && (old_w, old_h) != (w, h)
+    {
+        retired.push(old);
+    }
+}
+
 /// Bracketed composes wait at all commands: the start stamp is top of pipe and may run before a colour-output wait.
 fn present_accepted(result: VkResult) -> bool {
     result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR
@@ -1449,12 +1968,22 @@ fn present_accepted(result: VkResult) -> bool {
 
 impl Drop for SwapchainPresenter {
     fn drop(&mut self) {
+        SURFACE_PRESENT_CAPS.store(0, Ordering::Release);
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         if let Some(dlssg) = self.dlssg.take() {
             dlssg.destroy();
         }
         let _retiring = super::shown::retiring();
         self.hud.destroy(self.ctx);
+        for slot in &mut self.layered_staging {
+            if let Some(buffer) = slot.take() {
+                self.ctx.destroy_buffer_alloc(buffer);
+            }
+        }
+        self.layered_uploaded = None;
+        for retired in &mut self.layered_retired {
+            retired.clear();
+        }
         for view in self.views.drain(..) {
             unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
         }
@@ -1498,8 +2027,13 @@ fn hud_after_generation(shows_over: bool, split: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::hud_after_generation;
-    use super::present_timing;
+    use std::sync::Arc;
+
+    use super::{
+        FRAMES_IN_FLIGHT, LayeredScanOutcome, empty_layered_scan_outcome, hud_after_generation,
+        layered_frame_bytes, layered_visible_generation, present_timing, replace_layered_image,
+        settle_layered_scan,
+    };
     use crate::pacing::schedule::{Display, Schedule};
     use crate::vk::ffi::VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
 
@@ -1538,5 +2072,113 @@ mod tests {
         for (case, shows_over, split, want) in cases {
             assert_eq!(hud_after_generation(shows_over, split), want, "case {case}");
         }
+    }
+
+    #[test]
+    fn wayland_mailbox_requires_both_a_wayland_surface_and_mailbox_present_mode() {
+        use super::{caps_have_wayland_mailbox, surface_present_caps};
+        use crate::vk::ffi::{
+            VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
+        };
+        let cases = [
+            ("Wayland with MAILBOX", true, &[VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR][..], true),
+            ("Wayland without MAILBOX", true, &[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR][..], false),
+            ("Wayland FIFO only", true, &[VK_PRESENT_MODE_FIFO_KHR][..], false),
+            ("X11 with MAILBOX", false, &[VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR][..], false),
+        ];
+        for (case, wayland, modes, want) in cases {
+            let caps = surface_present_caps(wayland, modes);
+            assert_eq!(caps_have_wayland_mailbox(caps), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn layered_scan_failures_and_hidden_publishes_retry_until_settled() {
+        let cases = [
+            (LayeredScanOutcome::Failed, false),
+            (LayeredScanOutcome::HiddenWithoutUpload, false),
+            (LayeredScanOutcome::Settled, true),
+            (LayeredScanOutcome::Uploaded, true),
+        ];
+        for (outcome, commits) in cases {
+            let mut scan_gen = 7;
+            settle_layered_scan(&mut scan_gen, 11, outcome);
+            assert_eq!(
+                scan_gen,
+                if commits { 11 } else { 7 },
+                "outcome {outcome:?}"
+            );
+        }
+        assert!(!empty_layered_scan_outcome(false).commits());
+        assert!(empty_layered_scan_outcome(true).commits());
+    }
+
+    #[test]
+    fn layered_overlay_requires_a_visible_frame_with_the_uploaded_generation() {
+        let cases: [(&str, &[u64], u64, bool); 4] = [
+            ("hidden", &[], 7, false),
+            ("another generation", &[6], 7, false),
+            ("uploaded generation", &[7], 7, true),
+            ("one of several", &[6, 7, 8], 7, true),
+        ];
+        for (case, visible, uploaded, want) in cases {
+            assert_eq!(
+                layered_visible_generation(visible.iter().copied(), uploaded),
+                want,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_frame_bytes_rejects_short_long_and_overflowing_frames() {
+        type FrameBytesCase = (&'static str, u32, u32, usize, Option<(u64, usize)>);
+        let cases: [FrameBytesCase; 5] = [
+            ("one pixel", 1, 1, 4, Some((4, 4))),
+            ("short frame", 2, 2, 15, None),
+            ("long frame", 2, 2, 17, None),
+            ("wrapped width", 65536, 65536, 16, None),
+            ("u64 overflow", u32::MAX, u32::MAX, usize::MAX, None),
+        ];
+        for (case, width, height, available, want) in cases {
+            assert_eq!(
+                layered_frame_bytes(width, height, available),
+                want,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_retired_images_stay_alive_until_their_retiring_slot_recycles() {
+        let mut uploaded: Option<(u64, Arc<u32>, i32, i32, u32, u32)> = None;
+        let mut retired: [Vec<Arc<u32>>; FRAMES_IN_FLIGHT] = Default::default();
+
+        let img_a = Arc::new(1);
+        let weak_a = Arc::downgrade(&img_a);
+        replace_layered_image(&mut uploaded, &mut retired[0], (1, img_a, 0, 0, 100, 100));
+        assert!(retired[0].is_empty());
+
+        // Same-size update reuses the image without retiring it.
+        let reused_a = Arc::clone(&uploaded.as_ref().unwrap().1);
+        replace_layered_image(&mut uploaded, &mut retired[1], (2, reused_a, 10, 20, 100, 100));
+        assert!(retired[1].is_empty());
+
+        // Resize on slot 2 retires `img_a` into slot 2's bucket.
+        let img_b = Arc::new(2);
+        let weak_b = Arc::downgrade(&img_b);
+        replace_layered_image(&mut uploaded, &mut retired[2], (3, img_b, 0, 0, 200, 150));
+        assert_eq!(retired[2].len(), 1);
+        assert!(weak_a.upgrade().is_some(), "resized image must stay alive for in-flight slots");
+
+        // Slots 0 and 1 cycling their fences must not drop slot 2's retired image.
+        retired[0].clear();
+        retired[1].clear();
+        assert!(weak_a.upgrade().is_some());
+
+        // Once slot 2's fence completes and recycles, `img_a` drops while `img_b` stays live.
+        retired[2].clear();
+        assert!(weak_a.upgrade().is_none());
+        assert!(weak_b.upgrade().is_some());
     }
 }

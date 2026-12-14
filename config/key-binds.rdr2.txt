@@ -22,8 +22,11 @@
 # title picks among a button's actions by context). Actions named below keep their own keys.
 # A native key (right click) takes them on the end of its line instead: it sends the button for
 # them when none of its own actions is active. Each key is the one this file already uses most on
-# that button (L1: Q, the menus' tab left; R1: R, the radio wheel's tab right; View: F1, as M is
-# the map's open and close). The menus' d-pad actions are the arrows'.
+# that button (L1: Q, the menus' tab left; View: F1, as M is the map's open and close). R1 is the
+# pad's cover button, and the actions of R1 with no key are its other uses in play (cover from an
+# aim, the hold, surrender): Q, the cover key, not R, which reloads (R took cover when it reloaded
+# while aiming or crouched, the press held long enough to be R1's hold). The menus' d-pad actions
+# are the arrows'.
 PAD_TRIANGLE = E
 PAD_SQUARE = F
 PAD_CROSS = Space
@@ -36,7 +39,7 @@ PAD_DPAD_UP = B
 PAD_DPAD_RIGHT = Home
 PAD_OPTIONS = P
 PAD_L1 = Q
-PAD_R1 = R
+PAD_R1 = Q
 PAD_DPAD_DOWN = Z
 PAD_DPAD_LEFT = X
 PAD_VIEW = F1
@@ -58,7 +61,8 @@ PAD_VIEW = F1
 # tell: it is on in play and in menus (off with the phone in hand, 00:56), and as an `unless` here
 # it blocked all 17 of those presses.
 # RICO_ESC_PROMPT is on while a prompt on screen shows Esc (a shop's or the wardrobe's exit, the
-# phone's back, a kettlebell's put down): there Esc does that prompt's action and does not pause.
+# phone's back, a kettlebell's put down), and while the character panel is up (Alt held or tapped:
+# Esc is the partner's hand over there, the pad's B): Esc does that action and does not pause.
 INPUT_FRONTEND_PAUSE = P, Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
 INPUT_FRONTEND_PAUSE_ALTERNATE = Esc if INPUT_FRONTEND_PAUSE unless exclusive INPUT_GAME_MENU_CANCEL + 0xed3bb0ff + RICO_ESC_PROMPT
 # In a vehicle Esc pauses on INPUT_VEH_ACCELERATE too.
@@ -104,8 +108,11 @@ INPUT_CINEMATIC_CAM_CHANGE_SHOT = C
 # Smoke on V: the pad's RB with cigarettes out (unnamed; of RB's actions it stayed held with
 # RB, controller watch 2026-12-05; 0xb3faec5a, the other one, did not smoke).
 0x7e29e406 = V
-INPUT_NEXT_CAMERA = V
-INPUT_SWITCH_CAMERA = V
+# V changes the camera, and held is the cinematic camera. In a vehicle the camera change comes only
+# from a tap of V: these two lines' own inputs, sent down at the release and up a moment later (the
+# pad's camera button is also the door there); as sent at the press it undid the cinematic camera.
+INPUT_NEXT_CAMERA = V unless RICO_IN_VEHICLE
+INPUT_SWITCH_CAMERA = V unless RICO_IN_VEHICLE
 INPUT_CINEMATIC_CAM = V
 INPUT_CINEMATIC_CAM_HOLD = V
 INPUT_FOCUS_CAM = V
@@ -244,11 +251,19 @@ INPUT_VEH_TOGGLE_HOLSTER = Tab
 INPUT_VEH_INDICATOR_LEFT = J
 INPUT_VEH_INDICATOR_RIGHT = K
 INPUT_VEH_ROOF = Y
-# The radio: Z, the Alt view's key on foot (the pad's d-pad left does both: held in a vehicle it
-# opens the radio wheel, tapped it changes station); Period too.
-INPUT_VEH_NEXT_RADIO = Z, Period
-INPUT_VEH_RADIO_WHEEL = Z
+# The radio: X (held in a vehicle it opens the radio wheel, tapped it turns the radio on / off: a
+# double tap of d-pad left, as one is the left indicator), as Z was; Period changes station.
+# Z stays the HUD view in vehicles as on foot. Bound by name, not left
+# to d-pad left's home key: a home key sends its button only while none of its own actions is on,
+# and X's (duck, drop projectile...) are on in a car, so X held never opened the wheel.
+INPUT_VEH_NEXT_RADIO = X, Period
+INPUT_VEH_RADIO_WHEEL = X
 INPUT_VEH_PREV_RADIO = Comma
+# The radio wheel's track: the pad's right stick up / down there, the stick's two halves (unnamed:
+# 0x69cf4b1f up, 0x7e8db55c down; no key reached them, and the mouse is off on that wheel). Page Up /
+# Page Down while the wheel is open; the rest of the time they keep their native lines.
+0x69cf4b1f = PageUp if RICO_RADIO_WHEEL_OPEN
+0x7e8db55c = PageDown if RICO_RADIO_WHEEL_OPEN
 INPUT_VEH_NEXT_RADIO_TRACK = Equals
 INPUT_VEH_PREV_RADIO_TRACK = Minus
 INPUT_PARACHUTE_DEPLOY = Space
@@ -262,14 +277,17 @@ INPUT_SHOP_BOUNTY = B
 INPUT_SHOP_CHANGE_CURRENCY = Shift
 
 # --- Inventory, wheels and radar ---------------------------------------------------------
-INPUT_PHONE = B
+# B is the phone as the pad's d-pad up is ('^'): while the phone can be taken out, a tap of B is B
+# (the phone, and B's other actions), and B held is d-pad up held, so the title's hold opens wAInk.
+INPUT_PHONE = B^
 # The house radio's wheel (its prompt shows at the house radio).
 INPUT_PLAYER_MENU = V
 INPUT_OPEN_WHEEL_MENU = Tab
 # The weapon wheel's own actions on LB while it is open (unnamed): keep it open while Tab is held.
+# 0xb8cf12de is also the radio wheel's station left (Q there): not Tab's while that wheel is open.
 0xc294bf44 = Tab
 0x16b3b441 = Tab
-0xb8cf12de = Q!, Tab
+0xb8cf12de = Q!, Tab unless RICO_RADIO_WHEEL_OPEN
 INPUT_QUICK_EQUIP_ITEM = Tab
 INPUT_SELECT_NEXT_WHEEL = R!
 # The weapon wheel's own actions (unnamed, from the controller watch): R switches Weapons /
@@ -376,9 +394,13 @@ INPUT_FRONTEND_ACCEPT = Enter
 INPUT_GAME_MENU_ACCEPT = Enter
 INPUT_MAP_MENU_ACCEPT = Enter
 INPUT_FRONTEND_RDOWN = Enter
-INPUT_SCRIPT_RDOWN = Enter
+# The scripts' accept (the pad's A in scripted prompts; the bench press's extra effort, seen in play 12-13):
+# Space first so its prompt shows Space, as the native keys already have it; Enter still does it.
+INPUT_SCRIPT_RDOWN = Space, Enter
 INPUT_SKIP_CUTSCENE = Enter
 INPUT_SKIP_SEQUENCE = Enter
+# The scripts' LB (the partner menu's TAKE WEAPON, shown as "?" with no key): Q, LB's home key.
+INPUT_SCRIPT_LB = Q
 # The minigames' action (the bench press's extra effort): Space first, so its prompt shows Space
 # (Space already does it through the native keys); Enter still does it.
 INPUT_MINIGAME_ACTION = Space, Enter
@@ -388,6 +410,9 @@ INPUT_MINIGAME_ACTION = Space, Enter
 0xed3bb0ff = Esc, Backspace
 0x514cdf47 = Esc, Backspace
 0x085e9ac1 = Enter
+# The WAiNK IT app's vehicle card: C flips its pages, as its prompt shows (the pad's R3 there,
+# an unnamed action the card holds exclusive).
+0xe5840c9c = C
 INPUT_CONTEXT_B = Backspace
 INPUT_RELEASE = Backspace
 INPUT_MELEE_GRAPPLE_RELEASE = Backspace
@@ -399,6 +424,9 @@ INPUT_GAME_MENU_TAB_LEFT_ALT = Q
 INPUT_GAME_MENU_TAB_RIGHT_ALT = E
 INPUT_FRONTEND_LB = Q
 INPUT_FRONTEND_RB = E
+# The next page of a help prompt, and the social menu's second action, are R1's: E, as the tab right.
+INPUT_PROMPT_PAGE_NEXT = E
+INPUT_FRONTEND_SOCIAL_CLUB_SECONDARY = E
 # The frontend's X / Y buttons: F and Space (as the extra options above), and the map's.
 INPUT_FRONTEND_X = F
 INPUT_MAP_MENU_OPTION = F

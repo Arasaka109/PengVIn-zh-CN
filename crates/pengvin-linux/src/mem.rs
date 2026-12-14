@@ -11,7 +11,7 @@ mod table;
 
 pub use mapping::Mapping;
 pub(crate) use read::title;
-pub use read::{Unmapped, read, read_words, readable, shown, shown_any, shown_runs};
+pub use read::{Unmapped, read, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
     Access, Anonymous, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
     SPACE, Source, State, Store, Table, claim, close, commit, decommit, hold,

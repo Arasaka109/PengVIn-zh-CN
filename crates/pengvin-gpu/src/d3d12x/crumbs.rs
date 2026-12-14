@@ -29,7 +29,7 @@ impl Tables {
         if !self.queued.load(Ordering::Relaxed) && !self.queued.swap(true, Ordering::Relaxed) {
             let tables = Arc::clone(self);
             let shaders = shaders();
-            crate::d3d12x::compiler::submit_later(move || {
+            crate::d3d12x::compiler::scan_tables(move || {
                 let _ = tables.slots.set(fixed(&shaders));
             });
         }
@@ -47,6 +47,9 @@ fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
     };
     let mut origin: [Option<u8>; 128] = std::array::from_fn(|r| Some(r as u8));
     for inst in &insts[..=last] {
+        if !inst.may_write_scalar() {
+            continue;
+        }
         let name = inst.name().unwrap_or("");
         let fields = inst.fields(wave64);
         if let Fields::Smem {
@@ -132,12 +135,13 @@ fn fixed(shaders: &Shaders) -> Box<[(u8, Offsets)]> {
 
 #[inline]
 pub(crate) fn peek(at: u64, out: &mut [u8]) -> bool {
-    if at < 0x1_0000 || out.is_empty() {
-        return false;
-    }
-    !super::guarded() && read(at, out)
+    peek_slots(at, &[], out)
 }
 
-fn read(at: u64, out: &mut [u8]) -> bool {
-    pengvin_linux::mem::read(at as usize, out).is_ok()
+#[inline]
+pub(super) fn peek_slots(at: u64, offsets: &[u32], out: &mut [u8]) -> bool {
+    if at < 0x1_0000 || out.is_empty() || super::guarded() {
+        return false;
+    }
+    pengvin_linux::mem::read_slots32(at as usize, offsets, out).is_ok()
 }
