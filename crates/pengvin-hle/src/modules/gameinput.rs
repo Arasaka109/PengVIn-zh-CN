@@ -511,6 +511,7 @@ fn phone_zoom(held: (u32, u64), active: bool, wheel: i32, now: u64) -> (u32, u64
 fn arrows_dpad(keys: &[KeyState]) -> u32 {
     [(0x25u8, LEFT), (0x26, UP), (0x27, RIGHT), (0x28, DOWN)]
         .into_iter()
+        .filter(|&(vk, _)| !pengvin_loader::keyboard_events::move_key(vk))
         .filter(|&(vk, _)| keys.iter().any(|k| k.virtual_key == vk))
         .fold(0, |bits, (_, bit)| bits | bit)
 }
@@ -1097,7 +1098,7 @@ impl State {
                 let (wx, wy) = if radio {
                     self.wheel_stick.clear();
                     (0.0, 0.0)
-                } else if mouse::wheel_pointer_on() {
+                } else if pengvin_loader::rico_enabled() {
                     let entering = self.wheel_stick.is_clear();
                     let w = mouse::wheel_pointer_stick(entering);
                     self.wheel_stick.mark_open();
@@ -1107,14 +1108,14 @@ impl State {
                 };
                 pad.right_x = wx;
                 pad.right_y = wy;
-                if pengvin_loader::keyboard_events::mouse_device_on() && (wx != 0.0 || wy != 0.0) {
+                if pengvin_loader::rico_enabled() && (wx != 0.0 || wy != 0.0) {
                     pengvin_loader::keyboard_events::claim_pad_device();
                 }
                 if radio {
                     if let Some(y) = self.radio_tab_stick(nm.wheel, now) {
                         pad.right_x = 0.0;
                         pad.right_y = y;
-                        if pengvin_loader::keyboard_events::mouse_device_on() {
+                        if pengvin_loader::rico_enabled() {
                             pengvin_loader::keyboard_events::claim_pad_device();
                         }
                     }
@@ -1127,7 +1128,7 @@ impl State {
                     self.menu_stepper.clear();
                     pad.left_x = nm.stick[0];
                     pad.left_y = nm.stick[1];
-                    if pengvin_loader::keyboard_events::mouse_device_on()
+                    if pengvin_loader::rico_enabled()
                         && (nm.stick[0] != 0.0 || nm.stick[1] != 0.0)
                     {
                         pengvin_loader::keyboard_events::claim_pad_device();
@@ -1147,7 +1148,7 @@ impl State {
                 pad.right_y = y;
                 let (lx, ly) = pengvin_loader::keyboard_events::minigame_left();
                 if x != 0.0 || y != 0.0 || lx != 0.0 || ly != 0.0 {
-                    if pengvin_loader::keyboard_events::mouse_device_on() {
+                    if pengvin_loader::rico_enabled() {
                         pengvin_loader::keyboard_events::claim_pad_device();
                     }
                     if cfg!(feature = "diagnostics") {
@@ -1175,7 +1176,7 @@ impl State {
                 pad.right_y = y;
                 // The pad is taken for the device in use only while the stick is pushed: locked
                 // on, the stick at rest comes every poll.
-                if pengvin_loader::keyboard_events::mouse_device_on() && (x != 0.0 || y != 0.0) {
+                if pengvin_loader::rico_enabled() && (x != 0.0 || y != 0.0) {
                     pengvin_loader::keyboard_events::claim_pad_device();
                 }
             } else {

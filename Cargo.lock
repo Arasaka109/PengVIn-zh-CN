@@ -3294,6 +3294,7 @@ dependencies = [
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
+ "pengvin-vk",
  "pengvin-win32",
  "resvg",
  "serde",
@@ -3426,6 +3427,30 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror 2.0.21",
+ "zlib-rs",
+]
+
+[[package]]
+name = "pengvin-vk"
+version = "0.2.3"
+dependencies = [
+ "blake3",
+ "image",
+ "libc",
+ "libdeflater",
+ "pengvin-core",
+ "pengvin-formats",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-pe",
+ "pengvin-probe",
+ "pengvin-shader",
+ "pengvin-win32",
+ "serde",
+ "sha2",
+ "smallvec",
+ "tempfile",
+ "tracing",
  "zlib-rs",
 ]
 

@@ -69,7 +69,6 @@ pub struct GpuCaps {
     pub xess_verdict: Verdict,
     pub sgsr2_verdict: Verdict,
     pub fsr3_fg_verdict: Verdict,
-    pub reflex_verdict: Verdict,
 }
 
 static CAPS: OnceLock<GpuCaps> = OnceLock::new();
@@ -199,12 +198,6 @@ fn probe() -> GpuCaps {
 
     let fsr3_fg_verdict = Verdict::ok();
 
-    let reflex_verdict = if !menu.reflex {
-        Verdict::no("NVIDIA Reflex Low Latency requires an NVIDIA GPU.")
-    } else {
-        Verdict::ok()
-    };
-
     let caps = GpuCaps {
         adapter_name,
         card,
@@ -218,11 +211,10 @@ fn probe() -> GpuCaps {
         xess_verdict,
         sgsr2_verdict,
         fsr3_fg_verdict,
-        reflex_verdict,
     };
 
     super::log(&format!(
-        "gpu_caps (Vulkan): adapter={:?} pci={:04x}:{:04x} tensor_cores={} rdna={:?} | DLSS={} FSR3={} FSR4={} XeSS={} ApexNR={} Reflex={}",
+        "gpu_caps (Vulkan): adapter={:?} pci={:04x}:{:04x} tensor_cores={} rdna={:?} | DLSS={} FSR3={} FSR4={} XeSS={} ApexNR={}",
         caps.adapter_name,
         caps.card.vendor,
         caps.card.device,
@@ -233,7 +225,6 @@ fn probe() -> GpuCaps {
         caps.fsr4_verdict.supported,
         caps.xess_verdict.supported,
         pengvin_gpu::vk::dlssg::apex::available(),
-        caps.reflex_verdict.supported,
     ));
     caps
 }

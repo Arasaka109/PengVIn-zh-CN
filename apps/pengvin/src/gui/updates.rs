@@ -49,25 +49,11 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
     if let Some(event) = line.strip_prefix("::pengvin::") {
         let (event, value) = event.split_once(' ').unwrap_or((event, ""));
         let (stage, job, detail) = match event {
-            "clone" => (
-                UpdateStage::Sync,
-                "Syncing with Radicle",
-                "Downloading the source",
-            ),
             "sync" => (
                 UpdateStage::Sync,
                 "Syncing with Radicle",
                 "Fetching the latest signed release",
             ),
-            "waiting" => {
-                app.set_job(s("Finding a Radicle seed"));
-                progress.detail = match value.split_once(' ') {
-                    Some((retry, limit)) => s(format!("Retry {retry} of {limit}")),
-                    None => s("Waiting for a connection"),
-                };
-                app.set_update_progress(progress);
-                return false;
-            }
             "verify" => {
                 progress.target = s(value);
                 (

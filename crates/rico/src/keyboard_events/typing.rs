@@ -2,8 +2,8 @@
 //! INPUT_SCRIPT_LT / INPUT_SCRIPT_RT: a rep counts once they have stayed at full for a second or
 //! so, and the next begins once they are back at rest. A mouse button is all or nothing, and a
 //! controller's reps let go slowly, so on the keyboard a typing test drives them: one word typed
-//! raises both triggers a letter at a time, the next lowers them; a wrong letter takes one step
-//! back. The level follows the typed target no faster than [`RISE_S`] up and [`FALL_S`] down.
+//! raises both triggers a letter at a time, the next lowers them, each once the screen's trigger
+//! prompt asks that way; a wrong letter takes one step back. The level follows the typed target no faster than [`RISE_S`] up and [`FALL_S`] down.
 
 use pengvin_probe::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,21 +78,45 @@ pub(super) fn eased(level: f32, target: f32, dt: f32) -> f32 {
 
 /// The title's prompts (Series 1.0.2.1): the prompt manager's pointer in the image, in it the
 /// active prompts' pointer array and its u16 count, and in a prompt the hash of its main label.
-/// A gym screen's trigger prompt reads "Pull" until the triggers have stayed at full long enough
-/// for the rep to count, then "Return" until they are back at rest (the workout's last rep
-/// counts with no flip). The rep is only done once the pull is through: words typed back to
-/// back, 0.6 s at full, count no rep. So a done word takes no letter until a label changes.
+/// A gym screen's trigger prompt says which way the triggers go next, and each machine flips it
+/// at its own moment: the leg press reads "Pull" until the triggers have stayed at full long
+/// enough for the rep to count, then "Return"; the bench reads "Lower" as soon as the bar is
+/// up; the squat shows no trigger prompt while the bar is walked out of the rack, then "Lower",
+/// then "Lift" at the bottom. The other prompts change too (the bench's and the squat's "Get
+/// Up" or "Release" become "Rerack" once the bar is off the rack). So a done word takes no
+/// letter until the trigger prompt asks the way the next word goes.
 const PROMPT_MANAGER: usize = 0x9e2_5800;
 const ACTIVE_PROMPTS: (usize, usize) = (0x118, 0x120);
 const PROMPT_LABEL_HASH: usize = 0xb50 + 0x10;
 
-/// One number for the labels the screen's prompts show, in their order.
-pub(super) fn labels_seen(hashes: impl IntoIterator<Item = u32>) -> u64 {
-    hashes.into_iter().fold(0x9e37_79b9, |seen: u64, hash| seen.rotate_left(7).wrapping_mul(31) ^ u64::from(hash))
+/// The trigger prompts' labels, by hash: "Pull" (leg press), "Lift" (bench and squat), "Lift"
+/// (dip station), "Push" (chest fly).
+const RAISE_LABELS: [u32; 4] = [0x9d78_f1a8, 0x6335_312a, 0x0031_645f, 0x8d6b_6e6e];
+/// "Return" (leg press, chest fly), "Lower" (bench and squat), "Lower" (dip station).
+const LOWER_LABELS: [u32; 3] = [0x8b54_8ac6, 0x82d7_ad42, 0xd21a_514c];
+
+/// Which way a screen's trigger prompt asks the triggers to go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ask {
+    Raise,
+    Lower,
 }
 
-/// The labels of the title's active prompts as [`labels_seen`], or `None` while they cannot be read.
-pub(super) fn read_labels(base: usize) -> Option<u64> {
+/// The way the trigger prompt among `labels` asks, or `None` with no trigger prompt known to
+/// this test (or one asking both ways).
+pub(super) fn ask(labels: &[u32]) -> Option<Ask> {
+    let raise = labels.iter().any(|l| RAISE_LABELS.contains(l));
+    let lower = labels.iter().any(|l| LOWER_LABELS.contains(l));
+    match (raise, lower) {
+        (true, false) => Some(Ask::Raise),
+        (false, true) => Some(Ask::Lower),
+        _ => None,
+    }
+}
+
+
+/// The label hashes of the title's active prompts, or `None` while they cannot be read.
+pub(super) fn read_labels(base: usize) -> Option<Vec<u32>> {
     fn word<const N: usize>(at: usize) -> Option<[u8; N]> {
         let mut bytes = [0u8; N];
         (at > 0x1_0000 && pengvin_linux::fault::read(at, &mut bytes)).then_some(bytes)
@@ -101,10 +125,9 @@ pub(super) fn read_labels(base: usize) -> Option<u64> {
     let manager = pointer(base + PROMPT_MANAGER)?;
     let prompts = pointer(manager + ACTIVE_PROMPTS.0)?;
     let count = usize::from(u16::from_le_bytes(word::<2>(manager + ACTIVE_PROMPTS.1)?)).min(64);
-    let hashes: Option<Vec<u32>> = (0..count)
+    (0..count)
         .map(|i| word::<4>(pointer(prompts + 8 * i)? + PROMPT_LABEL_HASH).map(u32::from_le_bytes))
-        .collect();
-    hashes.map(labels_seen)
+        .collect()
 }
 
 struct Live {
@@ -113,35 +136,36 @@ struct Live {
     eased_at: Option<Instant>,
     /// The letters held down (bit 0 = A): a held key repeats its press.
     down: u32,
-    /// A word is done and no letter is taken: until the title's prompt changes its label.
+    /// A word is done and no letter is taken: until the trigger prompt asks the other way.
     waiting: bool,
-    /// The prompts' labels at the last look ([`labels_seen`]).
-    labels: Option<u64>,
-    /// The prompts' labels when the raising word's first letter was typed: the triggers at rest.
-    rest: Option<u64>,
 }
 
 impl Live {
     const fn new(word: usize) -> Self {
-        Self { test: Test::new(word), level: 0.0, eased_at: None, down: 0, waiting: false, labels: None, rest: None }
+        Self { test: Test::new(word), level: 0.0, eased_at: None, down: 0, waiting: false }
+    }
+
+    /// The way the current word goes.
+    fn way(&self) -> Ask {
+        if self.test.lowering { Ask::Lower } else { Ask::Raise }
     }
 }
 
-/// Whether a done word's wait is over with the prompts' labels `seen`, given those at `rest`:
-/// before the lowering word the rep has counted (the labels are no longer the rest's), before
-/// the next rep's word the triggers are back (they are the rest's again). Never with no `rest`.
-pub(super) fn wait_over(lowering_next: bool, rest: Option<u64>, seen: u64) -> bool {
-    rest.is_some_and(|rest| (seen != rest) == lowering_next)
-}
-
-/// The screen's prompt labels at this look.
-pub(super) fn labels(seen: u64) {
+/// The screen's prompt labels at this look: a done word's wait is over once the trigger prompt
+/// asks the way the next word goes (the other way from the done word's).
+pub(super) fn labels(seen: &[u32]) {
     let mut live = LIVE.lock().unwrap_or_else(|p| p.into_inner());
-    live.labels = Some(seen);
-    if live.waiting && wait_over(live.test.lowering, live.rest, seen) {
+    if live.waiting && ask(seen) == Some(live.way()) {
         live.waiting = false;
         tracing::info!(target: "keyboard_events", lowering = live.test.lowering, "typing test: the title's prompt says the next word can be typed");
     }
+}
+
+/// Whether the test is on, given whether it was on and the prompts' labels this look (`None`:
+/// not read, or no trigger screen): it comes on only with a trigger prompt it knows, and stays
+/// on while the labels can be read.
+pub(super) fn stays_on(was_on: bool, seen: Option<&[u32]>) -> bool {
+    seen.is_some_and(|seen| was_on || ask(seen).is_some())
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -206,9 +230,6 @@ pub(super) fn key(kind: u32, key: u32) -> bool {
         7 if on() => {
             if live.down & (1 << bit) == 0 && !live.waiting {
                 let before = live.test;
-                if before.at == 0 && !before.lowering {
-                    live.rest = live.labels;
-                }
                 live.test = before.typed(key as u8);
                 live.waiting = live.test.word != before.word;
                 tracing::info!(target: "keyboard_events", letter = %(key as u8 as char), right = live.test.at > before.at || live.test.word != before.word, left = live.test.left(), target = live.test.target(), level = live.level, "typing test: a letter typed");
@@ -319,28 +340,38 @@ mod tests {
         assert_eq!(start.typed(wrong), start, "none typed: nothing to take back");
     }
 
+    // Labels logged on the gym screens: the trigger prompts' ways, and the others.
+    const PULL: u32 = 0x9d78_f1a8;
+    const RETURN: u32 = 0x8b54_8ac6;
+    const LIFT: u32 = 0x6335_312a;
+    const LOWER: u32 = 0x82d7_ad42;
+    const GET_UP: u32 = 0xb196_80d1;
+    const RERACK: u32 = 0xf29e_3959;
+    const RELEASE: u32 = 0x72e8_7200;
+
     #[test]
-    fn the_prompts_labels_are_one_number_that_a_changed_label_changes() {
-        let (pull, back, quit) = (0x9d78_f1a8, 0x8b54_8ac6, 0xb196_80d1);
-        assert_eq!(labels_seen([0, 0, pull, quit]), labels_seen([0, 0, pull, quit]));
-        assert_ne!(labels_seen([0, 0, pull, quit]), labels_seen([0, 0, back, quit]), "Pull became Return");
-        assert_ne!(labels_seen([pull, quit]), labels_seen([quit, pull]));
-        assert_ne!(labels_seen([pull]), labels_seen([pull, 0]), "a prompt came");
+    fn the_trigger_prompt_says_which_way_the_triggers_go() {
+        assert_eq!(ask(&[0, 0, PULL, GET_UP]), Some(Ask::Raise), "leg press at rest");
+        assert_eq!(ask(&[0, 0, RETURN, GET_UP]), Some(Ask::Lower), "leg press, the rep counted");
+        assert_eq!(ask(&[0, 0, LIFT, RERACK]), Some(Ask::Raise), "bench or squat, bar off the rack");
+        assert_eq!(ask(&[0, 0, LOWER, RERACK]), Some(Ask::Lower));
+        assert_eq!(ask(&[0x0031_645f, RELEASE]), Some(Ask::Raise), "dip station");
+        assert_eq!(ask(&[0xd21a_514c, RELEASE]), Some(Ask::Lower), "dip station");
+        assert_eq!(ask(&[0, 0, 0x8d6b_6e6e, GET_UP]), Some(Ask::Raise), "chest fly: Push");
+        assert_eq!(ask(&[0, 0, RERACK]), None, "the squat's walk-out: no trigger prompt");
+        assert_eq!(ask(&[0, 0]), None, "no prompt with a label (the curls' are not read)");
+        assert_eq!(ask(&[0, 0, 0x1234_5678, RELEASE]), None, "a machine the test has not met");
+        assert_eq!(ask(&[LIFT, LOWER]), None, "both ways at once");
     }
 
     #[test]
-    fn a_done_word_waits_for_the_prompt_to_leave_its_rest_label_or_come_back_to_it() {
-        // (the lowering word is next, the labels at rest, the labels seen) -> the wait is over
-        for (lowering_next, rest, seen, over, why) in [
-            (true, Some(1), 1, false, "at full, the rep not counted yet"),
-            (true, Some(1), 2, true, "the rep counted"),
-            (false, Some(1), 2, false, "the triggers still on their way down"),
-            (false, Some(1), 1, true, "back at rest"),
-            (true, None, 2, false, "the prompts were never read"),
-            (false, None, 2, false, "the prompts were never read"),
-        ] {
-            assert_eq!(wait_over(lowering_next, rest, seen), over, "{why}");
-        }
+    fn the_test_comes_on_only_with_a_trigger_prompt_it_knows() {
+        assert!(stays_on(false, Some(&[0, 0, PULL, GET_UP])));
+        assert!(!stays_on(false, Some(&[0, 0])), "the curls: the mouse stays the input");
+        assert!(!stays_on(false, Some(&[0, 0, 0x1234_5678, RELEASE])), "a machine not met");
+        assert!(stays_on(true, Some(&[0, 0, RERACK])), "on: the walk-out keeps it");
+        assert!(!stays_on(true, None), "the labels cannot be read");
+        assert!(!stays_on(false, None));
     }
 
     #[test]
@@ -374,13 +405,20 @@ mod tests {
         assert!(eased(0.0, 1.0, 0.1) > 1.0 - eased(1.0, 0.0, 0.1), "up is quicker than down");
     }
 
+    fn type_word(word: &str) {
+        for letter in word.bytes() {
+            assert!(key(7, u32::from(letter)));
+            key(11, u32::from(letter));
+        }
+    }
+
     /// The one test that turns the shared test on.
     #[test]
     fn a_letter_is_taken_only_while_the_test_is_on_and_a_held_one_types_once() {
         assert!(!key(7, 0x51), "off: the key is the title's");
         set_on(true, 0);
-        let at_rest = labels_seen([1, 2]);
-        labels(at_rest);
+        let at_rest = [0, 0, PULL, GET_UP];
+        labels(&at_rest);
         let word = left().expect("on");
         let first = u32::from(word.as_bytes()[0]);
         assert!(key(7, first), "taken: no binding sees it");
@@ -406,21 +444,48 @@ mod tests {
         assert!(key(7, next), "taken from the title all the same");
         assert_eq!(left(), Some(lower), "but not typed");
         key(11, next);
-        // The title's prompt still reads as at rest, then changes its label: the rep counted.
-        labels(at_rest);
+        // The prompt still reads "Pull", then "Return": the rep counted.
+        labels(&at_rest);
         assert!(view().expect("on").waiting, "the rep has not counted");
-        labels(labels_seen([1, 3]));
+        labels(&[0, 0, RETURN, GET_UP]);
         assert!(!view().expect("on").waiting);
-        for letter in lower.bytes() {
-            assert!(key(7, u32::from(letter)));
-            key(11, u32::from(letter));
-        }
+        type_word(lower);
         assert_ne!(left(), Some(lower), "the lowering word was typed");
-        // The next rep's word waits for the prompt to read as at rest again.
-        labels(labels_seen([1, 3]));
+        // The next rep's word waits for the prompt to read "Pull" again.
+        labels(&[0, 0, RETURN, GET_UP]);
         assert!(view().expect("on").waiting);
-        labels(at_rest);
+        labels(&at_rest);
         assert!(!view().expect("on").waiting);
+        set_on(false, 0);
+        assert_eq!(level(), 0.0);
+
+        // The squat: its other prompt changes once the bar is off the rack ("Release" becomes
+        // "Rerack"), the walk-out shows no trigger prompt, and the triggers go down first.
+        set_on(true, 1);
+        labels(&[0, 0, LIFT, RELEASE]);
+        let unrack = left().expect("on");
+        type_word(unrack);
+        labels(&[0, 0, RERACK]);
+        assert!(view().expect("on").waiting, "the walk-out: the triggers stay up");
+        labels(&[0, 0, LOWER, RERACK]);
+        let view_down = view().expect("on");
+        assert!(!view_down.waiting && view_down.lowering, "squat down: the next word lowers");
+        type_word(view_down.word);
+        labels(&[0, 0, LOWER, RERACK]);
+        assert!(view().expect("on").waiting, "still on the way down");
+        labels(&[0, 0, LIFT, RERACK]);
+        let view_up = view().expect("on");
+        assert!(!view_up.waiting && !view_up.lowering, "at the bottom: the next word raises (the rep)");
+        type_word(view_up.word);
+        labels(&[0, 0, LOWER, RERACK]);
+        assert!(view().expect("on").lowering && !view().expect("on").waiting, "the rep counted at the top");
+        set_on(false, 0);
+
+        // A "Lower" prompt as the test comes on (mid-set) does not raise the triggers untyped:
+        // the first word raises.
+        set_on(true, 3);
+        labels(&[0, 0, LOWER, RERACK]);
+        assert!(!view().expect("on").lowering);
         set_on(false, 0);
         assert_eq!(level(), 0.0);
         assert_eq!(left(), None);

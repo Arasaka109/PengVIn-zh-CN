@@ -1,0 +1,16 @@
+{
+  "commit": "d6ba8a5b72f103aee0f01e33a7279164f8ef4fdc",
+  "worktree": "/tmp/pengvin-s27-gfx11",
+  "config_sha256": "213a9d6e8aaad7c552a0f4959201deb2f3b47c56b7f378fed6dd2a8bfeac54f5",
+  "previous_config": "/home/dot/.local/state/pengvin-2535/fast-ab-gfx11/config.toml",
+  "planned": [
+    "unrecorded off warmup",
+    "recorded on1",
+    "recorded off",
+    "recorded on2"
+  ],
+  "scope": "S27 and consumer median/p95, same route/settings, fast_shaders only changed setting; no frame-time attribution",
+  "binary_sha256": "85ca2ba36789d1498f44e2fafab87a57f7f9fe7ccfa778715c17b797e6545c16",
+  "binary_bytes": 344800608,
+  "built_at": "2026-12-15T02:35:13.418759+00:00"
+}

@@ -1596,33 +1596,72 @@ fn land(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    let pages = page_list(list, offset, len);
     let n = fill(data)?;
     if n > len {
         return Err(E_INVALIDARG);
     }
     // The list may change. Keep every backing we wrote until the last possible landing.
     let mut backing = Vec::new();
-    for _ in 0..3 {
-        {
-            let _landing = pengvin_probe::tally!("streaming: a request lands");
-            into_pages(&pages, offset, &data[..n], &mut backing)?;
+    land_on_pages(
+        Paged { list, offset, len },
+        pages,
+        |pages| {
+            {
+                let _landing = pengvin_probe::tally!("streaming: a request lands");
+                into_pages(pages, offset, &data[..n], &mut backing)?;
+            }
+            Ok(page_list(list, offset, len))
+        },
+        |now| super::xmem::pages_known(now, offset, len),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Paged {
+    list: *const usize,
+    offset: usize,
+    len: usize,
+}
+
+/// A write only completes the request if the list still names the pages we wrote.
+fn land_on_pages(
+    at: Paged,
+    mut pages: Vec<usize>,
+    mut write_and_reread: impl FnMut(&[usize]) -> Result<Vec<usize>, HRESULT>,
+    known: impl Fn(&[usize]) -> bool,
+) -> Result<(), HRESULT> {
+    let mut attempt = 1;
+    loop {
+        let now = write_and_reread(&pages)?;
+        if now == pages {
+            return Ok(());
         }
-        let now = read_list(list, offset, len);
-        if now == pages || !super::xmem::pages_known(&now, offset, len) {
-            break;
+        let known = known(&now);
+        let changed = pages.iter().zip(&now).position(|(old, new)| old != new);
+        if !known || attempt == 3 {
+            tracing::error!(
+                list = format_args!("{:p}", at.list),
+                offset = at.offset,
+                len = at.len,
+                attempt,
+                known,
+                changed,
+                "dstorage: a destination's page list names pages its data never reached; its request fails"
+            );
+            return Err(INVALID_DATA);
         }
         tracing::warn!(
-            list = format_args!("{list:p}"),
-            offset,
-            len,
-            first = pages.first(),
-            first_now = now.first(),
+            list = format_args!("{:p}", at.list),
+            offset = at.offset,
+            len = at.len,
+            attempt,
+            changed,
             "dstorage: a destination's page list changed during the write; written to its new pages too"
         );
         pages = now;
+        attempt += 1;
     }
-    Ok(())
 }
 
 fn into_pages(
@@ -1728,6 +1767,9 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         known = super::xmem::pages_known(&pages, offset, len);
     }
     tracing::warn!(
+        list = format_args!("{list:p}"),
+        offset,
+        len,
         ms = started.elapsed().as_millis() as u64,
         known,
         "dstorage: a destination's page list was not filled in yet"
@@ -1765,6 +1807,30 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_page_destination_must_stabilize_before_success() {
+        for (reads, expected, writes) in [
+            ([1, 0, 0], Ok(()), &[1][..]),
+            ([2, 3, 3], Ok(()), &[1, 2, 3]),
+            ([2, 3, 4], Err(INVALID_DATA), &[1, 2, 3]),
+            ([0, 0, 0], Err(INVALID_DATA), &[1]),
+        ] {
+            let mut seen = Vec::new();
+            let result = land_on_pages(
+                Paged { list: std::ptr::null(), offset: 0, len: 0 },
+                vec![7, 1],
+                |pages| {
+                    let next = reads[seen.len()];
+                    seen.push(pages[1]);
+                    Ok(vec![7, next])
+                },
+                |pages| !pages.contains(&0),
+            );
+            assert_eq!(result, expected, "rereads {reads:?}");
+            assert_eq!(seen, writes, "rereads {reads:?}");
+        }
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.

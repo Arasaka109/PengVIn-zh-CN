@@ -34,6 +34,14 @@ const SERIES_X_POOL_2_MB: u64 = 2199;
 const POOL_2_HELD_MB: u64 = 3223;
 const SERIES_X_TRANSIENT_MB: u64 = 710;
 
+/// A Series S pool 2 (1,277 MiB) holds an output up to 1920x1080: at 2560x1440, with the 3840x2160 UI overlay,
+/// it refuses 8 MiB during Game Init (int3 at +0x2219650).
+const SERIES_S_OUTPUT_PIXELS: u64 = 1920 * 1080;
+
+pub(crate) fn outgrows_series_s((width, height): (u32, u32)) -> bool {
+    u64::from(width) * u64::from(height) > SERIES_S_OUTPUT_PIXELS
+}
+
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     let side = |n: u32| ((n as f32 * scale) as u32) & !1;
     (side(width), side(height))
@@ -93,7 +101,7 @@ unsafe fn write_all(base: usize, size: usize, name: &str, asked: &[(&Site, Vec<u
 
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>, ps5_pro: bool) {
+pub unsafe fn apply(base: usize, size: usize, output: (u32, u32), render: Option<(u32, u32)>, ps5_pro: bool) {
     let by_render = render.and_then(|(w, h)| sized(u64::from(w) * u64::from(h)).map(|s| (s, (w, h))));
     let (pool_2_mb, transient_mb, why) = match (by_render, ps5_pro) {
         (Some(((p, t), (w, h))), false) => (p, t, format!("for a {w}x{h} render")),
@@ -103,7 +111,15 @@ pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>, ps5_pr
             format!("for a {w}x{h} render and the PS5 Pro preset"),
         ),
         (None, true) => (PS5_PRO_POOL_2_MB, PS5_PRO_TRANSIENT_MB, "for the PS5 Pro preset".to_string()),
-        (None, false) => return,
+        (None, false) => {
+            let code = pool_2_code(SERIES_X_POOL_2_MB);
+            // SAFETY: the caller's promise.
+            if outgrows_series_s(output) && unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code)]) } {
+                let (w, h) = output;
+                println!("pool 2: {SERIES_X_POOL_2_MB} MiB as a Series S too for a {w}x{h} output, in place of 1277");
+            }
+            return;
+        }
     };
     let code = pool_2_code(pool_2_mb);
     // SAFETY: the caller's promise.
@@ -125,6 +141,20 @@ pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>, ps5_pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_series_s_takes_the_series_x_pool_2_only_above_1920x1080() {
+        assert_eq!(pool_2_code(SERIES_X_POOL_2_MB), POOL_2[1].bytes, "the size a Series X holds");
+        for (output, want) in [
+            ((1280, 720), false),
+            ((1920, 1080), false),
+            ((1920, 1200), true),
+            ((2560, 1440), true),
+            ((3840, 2160), true),
+        ] {
+            assert_eq!(outgrows_series_s(output), want, "{output:?}");
+        }
+    }
 
     #[test]
     #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]

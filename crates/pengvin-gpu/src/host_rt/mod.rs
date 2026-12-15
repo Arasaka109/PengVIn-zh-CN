@@ -14,7 +14,6 @@ pub mod console_blas;
 pub mod gone;
 pub mod hidden;
 pub(crate) mod remap;
-pub(crate) mod rows;
 mod steps;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -161,7 +160,6 @@ pub struct HostRtStatsSnapshot {
     pub block_notes_lost: u64,
     pub live_tlas_slots: usize,
     pub peak_tlas_slots: usize,
-    pub slot_rows: rows::RowStats,
     pub live_as_bytes: u64,
     pub compact_src_live_bytes: u64,
     pub slab_count: usize,
@@ -635,8 +633,6 @@ pub struct HostRtEngine {
     tlas_table: TlasTable,
     /// Each TLAS address's `ray_tracing()` when it was last built.
     tlas_rays: HashMap<u64, bool>,
-    /// Set 0's rows for structures in `dev.portable`; separate from `tlas_table`, whose buffer moves when it grows.
-    slot_rows: rows::SlotRows,
     prebuild: Arc<PrebuildContext>,
     compact_sources: HashMap<usize, Weak<OwnedAs>>,
     retirement: Retirement,
@@ -696,7 +692,6 @@ impl HostRtEngine {
             redirects: BTreeMap::new(),
             tlas_table,
             tlas_rays: HashMap::new(),
-            slot_rows: rows::SlotRows::new(),
             prebuild: Arc::new(PrebuildContext { ctx, scratch_align, position_fetch, budgets, calls: Count::default() }),
             compact_sources: HashMap::new(),
             retirement: Retirement::new(),
@@ -792,7 +787,6 @@ impl HostRtEngine {
             block_notes_lost: blocks::notes_lost(),
             live_tlas_slots: self.tlas_table.live_slots(),
             peak_tlas_slots: self.tlas_table.peak_slots(),
-            slot_rows: self.slot_rows.stats(),
             live_as_bytes,
             compact_src_live_bytes,
             slab_count,
@@ -835,7 +829,6 @@ impl HostRtEngine {
     fn next_sub(&mut self) -> u64 {
         self.sub = self.sub.wrapping_add(1);
         self.retirement.gc(self.sub);
-        self.slot_rows.gc(self.sub);
         self.take_block_notes();
         self.sub
     }
@@ -1150,7 +1143,6 @@ impl HostRtEngine {
             let freed = start..start.saturating_add(len);
             self.tlas_rays.retain(|va, _| !freed.contains(va));
         }
-        self.slot_rows.release_range(start, len);
         gone.len() + removed_tlas
     }
 
@@ -1749,7 +1741,6 @@ impl HostRtEngine {
                 &mut self.retirement,
             )?;
             self.tlas_rays.insert(dest_va, src_rays);
-            self.slot_rows.publish(self.ctx, cmd, dest_va, &dst_as, sub, &mut pinned);
             // `publish` emits only the table barrier; reader ordering for the copied TLAS stays on the title's barriers.
             self.stats.copies.add(1);
             if vk_mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR {
@@ -3031,7 +3022,6 @@ impl HostRtEngine {
             pinned,
             &mut self.retirement,
         );
-        self.slot_rows.publish(self.ctx, cmd, build.dest_va, &tlas, sub, pinned);
         // `publish` emits only the table barrier; reader ordering for the built TLAS stays on the title's barriers.
         self.stats.tlas_builds.add(1);
         pinned.push_as(Arc::clone(&tlas));
@@ -3102,15 +3092,6 @@ fn log_stats(s: &HostRtStatsSnapshot) {
         block_notes_lost = s.block_notes_lost,
         live_tlas = s.live_tlas_slots,
         peak_tlas = s.peak_tlas_slots,
-        slot_rows_live = s.slot_rows.live,
-        slot_rows_clearing = s.slot_rows.clearing,
-        slot_rows_retiring = s.slot_rows.retiring,
-        slot_rows_peak = s.slot_rows.peak,
-        slot_overflow = s.slot_rows.overflow,
-        slot_exhausted = s.slot_rows.exhausted,
-        slot_assigned = s.slot_rows.assigned,
-        slot_clears = s.slot_rows.clears,
-        slot_bda_mismatch = s.slot_rows.bda_mismatch,
         slabs = s.slab_count,
         slab_mib = s.slab_bytes >> 20,
         scratch_made = s.scratch.made,

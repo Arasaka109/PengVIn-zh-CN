@@ -15,9 +15,7 @@ use crate::vk::context::DescriptorIndexing;
 use crate::vk::descriptors::canonical_f32_bits;
 use crate::vk::ffi::{
     VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
     VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
     VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
@@ -58,7 +56,6 @@ use crate::vk::host::TitleMemory;
 use crate::vk::{VkBufferAlloc, VkContext, VkError};
 use pengvin_shader::indexed_abi::{
     BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
-    BINDING_TOP_LEVEL_KEYS, BINDING_TOP_LEVELS, TOP_LEVEL_STRUCTURES, TOTAL_BINDINGS_WITH_TOP_LEVELS,
     IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI,
     IMG_MIN_LOD_WORD, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_I32,
     NUM_U32, RuntimeGlobals, SDIM_1D, SDIM_1D_ARRAY, SDIM_2D_ARRAY, SDIM_2DMS, SDIM_2DMS_ARRAY,
@@ -137,7 +134,7 @@ fn sampler_slots(most: u32) -> u32 {
     MAX_SAMPLERS.min(LITERAL_SAMPLERS.saturating_add(most))
 }
 
-fn unsupported(indexing: &DescriptorIndexing, most: u32, rows: bool) -> Option<String> {
+fn unsupported(indexing: &DescriptorIndexing, most: u32) -> Option<String> {
     let mut missing: Vec<String> = [
         (
             indexing.sampled_image_update_after_bind,
@@ -185,9 +182,8 @@ fn unsupported(indexing: &DescriptorIndexing, most: u32, rows: bool) -> Option<S
     let samplers = sampler_slots(most);
     let sampled = image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, most);
     let storage = image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, most);
-    // a sampler is a descriptor but not a resource; the top-level rows are a storage buffer and TOP_LEVEL_STRUCTURES acceleration structures, both resources
-    let top_levels = if rows { 1 + TOP_LEVEL_STRUCTURES } else { 0 };
-    let resources = 1 + sampled + storage + top_levels;
+    // a sampler is a descriptor but not a resource
+    let resources = 1 + sampled + storage;
     let all = resources + samplers;
     missing.extend(
         [
@@ -247,41 +243,6 @@ fn unsupported(indexing: &DescriptorIndexing, most: u32, rows: bool) -> Option<S
         .map(|(name, limit, need)| format!("{name} of {need}, not {limit}")),
     );
     (!missing.is_empty()).then(|| format!("indexed descriptors need {}", missing.join(", ")))
-}
-
-fn unsupported_rows(
-    update_after_bind: bool,
-    ray_queries: bool,
-    props: &crate::vk::ffi::VkPhysicalDeviceAccelerationStructurePropertiesKHR,
-) -> Option<String> {
-    let mut missing: Vec<String> = [
-        (
-            update_after_bind,
-            "descriptorBindingAccelerationStructureUpdateAfterBind",
-        ),
-        (ray_queries, "VK_KHR_acceleration_structure and VK_KHR_ray_query"),
-    ]
-    .into_iter()
-    .filter(|&(on, _)| !on)
-    .map(|(_, feature)| feature.to_owned())
-    .collect();
-    missing.extend(
-        [
-            (
-                "maxPerStageDescriptorUpdateAfterBindAccelerationStructures",
-                props.maxPerStageDescriptorUpdateAfterBindAccelerationStructures,
-            ),
-            (
-                "maxDescriptorSetUpdateAfterBindAccelerationStructures",
-                props.maxDescriptorSetUpdateAfterBindAccelerationStructures,
-            ),
-        ]
-        .into_iter()
-        .filter(|&(_, limit)| limit < TOP_LEVEL_STRUCTURES)
-        .map(|(name, limit)| format!("{name} of {TOP_LEVEL_STRUCTURES}, not {limit}")),
-    );
-    (!missing.is_empty())
-        .then(|| format!("top-level rows (dev.portable = \"structures\") need {}", missing.join(", ")))
 }
 
 fn kind(binding: u32) -> VkDescriptorType {
@@ -703,7 +664,6 @@ pub(crate) struct IndexedDescriptors {
     default_samplers: [VkSampler; 2],
     slots: Mutex<Slots>,
     ledger: LiteralLedger,
-    rows: bool,
 }
 
 impl IndexedDescriptors {
@@ -723,29 +683,12 @@ impl IndexedDescriptors {
         most: u32,
         literals: Option<LiteralFile>,
     ) -> Result<Self, VkError> {
-        let rows = ctx.host().top_level() == pengvin_shader::TopLevel::Slot;
-        if let Some(why) = unsupported(&ctx.descriptor_indexing, most, rows) {
+        if let Some(why) = unsupported(&ctx.descriptor_indexing, most) {
             return Err(VkError::Unsupported(why));
         }
-        if rows
-            && let Some(why) = unsupported_rows(
-                ctx.top_levels_update_after_bind,
-                ctx.extensions.acceleration_structure && ctx.extensions.ray_query,
-                &ctx.acceleration_structure_props,
-            )
-        {
-            return Err(VkError::Unsupported(why));
-        }
-        let mut made = Made { rows, ..Made::default() };
+        let mut made = Made::default();
         let set = made.set_0(ctx, most).inspect_err(|_| made.destroy(ctx))?;
-        tracing::info!(
-            bindings = if rows { TOTAL_BINDINGS_WITH_TOP_LEVELS } else { TOTAL_BINDINGS },
-            "indexed descriptors: set 0 made"
-        );
-        // The engine is made apart from the descriptors and finds the rows there.
-        if let Some(keys) = &made.keys {
-            super::top_levels::made(Arc::new(super::top_levels::TopLevelRows::new(ctx, set, keys)));
-        }
+        tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
         let mut set_0 = Self {
             ctx,
             set_layout: made.set_layout,
@@ -755,7 +698,6 @@ impl IndexedDescriptors {
             default_samplers: made.default_samplers,
             slots: Mutex::new(Slots::new(most)),
             ledger: LiteralLedger::default(),
-            rows,
         };
         if let Some(literals) = literals {
             set_0.keep_literals(literals);
@@ -804,7 +746,7 @@ impl IndexedDescriptors {
 
     pub(crate) fn layout_description(&self) -> Vec<u8> {
         let most = self.slots.lock().unwrap_or_else(|e| e.into_inner()).most;
-        layout_description(most, self.rows)
+        layout_description(most)
     }
 
     #[inline]
@@ -1432,7 +1374,7 @@ fn open_literals(
     (kept, at_end.is_ok().then_some(file))
 }
 
-fn layout_bindings(most: u32, rows: bool) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
+fn layout_bindings(most: u32) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
     let binding = |binding, ty, count| VkDescriptorSetLayoutBinding {
         binding,
         descriptorType: ty,
@@ -1451,39 +1393,22 @@ fn layout_bindings(most: u32, rows: bool) -> Vec<(VkDescriptorSetLayoutBinding, 
     bindings.extend(
         (BINDING_SAMPLED_BASE..TOTAL_BINDINGS).map(|b| binding(b, kind(b), capacity(b, most))),
     );
-    if rows {
-        bindings.push(binding(
-            BINDING_TOP_LEVEL_KEYS,
-            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            1,
-        ));
-        bindings.push(binding(
-            BINDING_TOP_LEVELS,
-            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-            TOP_LEVEL_STRUCTURES,
-        ));
-    }
     let indexed = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
         | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
         | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
     bindings
         .into_iter()
         .map(|b| {
-            // The keys are written from the stream, never from the host, as the globals are.
-            let flags = if b.binding == BINDING_GLOBALS || b.binding == BINDING_TOP_LEVEL_KEYS {
-                0
-            } else {
-                indexed
-            };
+            let flags = if b.binding == BINDING_GLOBALS { 0 } else { indexed };
             (b, flags)
         })
         .collect()
 }
 
 /// Set 0's layout as bytes: a stage object is created against it, so the object store is named for it.
-pub(crate) fn layout_description(most: u32, rows: bool) -> Vec<u8> {
+pub(crate) fn layout_description(most: u32) -> Vec<u8> {
     let mut out = Vec::new();
-    for (b, flags) in layout_bindings(most, rows) {
+    for (b, flags) in layout_bindings(most) {
         for word in [b.binding, b.descriptorType as u32, b.descriptorCount, b.stageFlags, flags] {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -1491,8 +1416,8 @@ pub(crate) fn layout_description(most: u32, rows: bool) -> Vec<u8> {
     out
 }
 
-fn set_layout(ctx: &VkContext, most: u32, rows: bool) -> Result<VkDescriptorSetLayout, VkError> {
-    let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most, rows).into_iter().unzip();
+fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
+    let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most).into_iter().unzip();
     let flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
         pNext: std::ptr::null(),
@@ -1513,8 +1438,8 @@ fn set_layout(ctx: &VkContext, most: u32, rows: bool) -> Result<VkDescriptorSetL
     VkError::check("vkCreateDescriptorSetLayout", res).map(|()| layout)
 }
 
-fn pool(ctx: &VkContext, most: u32, rows: bool) -> Result<VkDescriptorPool, VkError> {
-    let mut sizes = vec![
+fn pool(ctx: &VkContext, most: u32) -> Result<VkDescriptorPool, VkError> {
+    let sizes = [
         VkDescriptorPoolSize {
             r#type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount: 1,
@@ -1532,16 +1457,6 @@ fn pool(ctx: &VkContext, most: u32, rows: bool) -> Result<VkDescriptorPool, VkEr
             descriptorCount: image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, most),
         },
     ];
-    if rows {
-        sizes.push(VkDescriptorPoolSize {
-            r#type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptorCount: 1,
-        });
-        sizes.push(VkDescriptorPoolSize {
-            r#type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-            descriptorCount: TOP_LEVEL_STRUCTURES,
-        });
-    }
     let info = VkDescriptorPoolCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         pNext: std::ptr::null(),
@@ -1667,8 +1582,6 @@ struct Made {
     set_layout: VkDescriptorSetLayout,
     pool: VkDescriptorPool,
     globals: Option<VkBufferAlloc>,
-    rows: bool,
-    keys: Option<VkBufferAlloc>,
     images: Vec<(VkImage, VkDeviceMemory)>,
     views: Vec<VkImageView>,
     default_samplers: [VkSampler; 2],
@@ -1676,8 +1589,8 @@ struct Made {
 
 impl Made {
     fn set_0(&mut self, ctx: &VkContext, most: u32) -> Result<VkDescriptorSet, VkError> {
-        self.set_layout = set_layout(ctx, most, self.rows)?;
-        self.pool = pool(ctx, most, self.rows)?;
+        self.set_layout = set_layout(ctx, most)?;
+        self.pool = pool(ctx, most)?;
         let set = allocate_set(ctx, self.pool, self.set_layout)?;
 
         let words = globals(ctx.host().title_memory());
@@ -1705,10 +1618,6 @@ impl Made {
             )],
         );
 
-        if self.rows {
-            self.top_level_keys(ctx, set)?;
-        }
-
         for slot in [DEFAULT_LITERAL_SLOT, DEFAULT_COMPARE_LITERAL_SLOT] {
             let (sampler, _) =
                 ctx.sampler_ssharp(&default_literal_desc(slot == DEFAULT_COMPARE_LITERAL_SLOT))?;
@@ -1727,48 +1636,6 @@ impl Made {
         self.dummy_images(ctx)?;
         self.dummies(ctx, set)?;
         Ok(set)
-    }
-
-    /// The rows' keys, every one free: a row no publication wrote must match no title address, and
-    /// device memory comes with whatever it held before.
-    fn top_level_keys(&mut self, ctx: &VkContext, set: VkDescriptorSet) -> Result<(), VkError> {
-        let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        let keys = self.keys.insert(
-            // Zeroed on the compute queue, written and read from graphics lists as well: shared
-            // between the queue families, as the tree's other cross-queue buffers are.
-            ctx.create_shared_buffer(
-                super::top_levels::KEYS_BYTES,
-                usage,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                false,
-            )
-            .or_else(|_| ctx.create_shared_buffer(super::top_levels::KEYS_BYTES, usage, 0, false))?,
-        );
-        let buffer = keys.buffer;
-        let zeros = [0u8; super::top_levels::KEYS_BYTES as usize];
-        ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
-            unsafe {
-                (ctx.dev.cmd_update_buffer)(cmd, buffer, 0, zeros.len() as u64, zeros.as_ptr().cast());
-            }
-            Ok(())
-        })?;
-        let info = VkDescriptorBufferInfo {
-            buffer,
-            offset: 0,
-            range: super::top_levels::KEYS_BYTES,
-        };
-        write(
-            ctx,
-            &[descriptor(
-                set,
-                BINDING_TOP_LEVEL_KEYS,
-                0,
-                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                std::ptr::null(),
-                &info,
-            )],
-        );
-        Ok(())
     }
 
     fn dummy_images(&mut self, ctx: &VkContext) -> Result<(), VkError> {
@@ -1955,9 +1822,6 @@ impl Made {
             }
             if let Some(globals) = self.globals.take() {
                 ctx.destroy_buffer_alloc(globals);
-            }
-            if let Some(keys) = self.keys.take() {
-                ctx.destroy_buffer_alloc(keys);
             }
             (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
             (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.set_layout, std::ptr::null());

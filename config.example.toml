@@ -11,7 +11,7 @@
 # game = "/path/to/your/dump"
 
 # [display]
-# output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset
+# output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset (the monitor's size)
 # fullscreen = true              # default: false
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
@@ -32,7 +32,7 @@
 # precompile = "all"             # shaders compiled before the title starts: "all", "first" (previously used shaders) or "off"; default: "all"
 # warm_objects = false           # Prepare previously used shader objects from cached binaries during startup. Default: true.
 #
-# [dev]
+# [title]
 # mod_menu = "/path/to/mod-menu-folder"   # enables the F11 in-game mod menu; that folder also receives cmd-*.txt commands and status.txt; default: unset
-# asi = "/path/to/asi-root"               # enables ASI mod loading; .dll cores load before .asi plugins from <root>/plugins/ (see docs/asi-mods.md); default: unset
+# mods = "/path/to/asi-root"              # enables ASI mod loading; .dll cores load before .asi plugins from <root>/plugins/ (see docs/asi-mods.md); default: unset
 #                                           # shadows load from <root>/.shadow/ (auto-created; do not edit)

@@ -1,4 +1,4 @@
-//! The RT local shadow denoiser's missing 1/9 (`graphics.rt_local_shadow_fix`).
+//! The RT local shadow denoiser's missing 1/9.
 //!
 //! `CS_DenoiseShadowMaskPoissonDisc` and its `Packed` twin run only with RT local shadows on (the PS5 Pro preset).
 //! Each 8x8 tile is one wave64. After the Poisson disc, the lanes of tiles that pass a gate (tile class > 10, no
@@ -71,7 +71,7 @@ pub(crate) const FIXES: &[Fix] = &[
 
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// `graphics.rt_local_shadow_fix`: set before the title makes its pipelines.
+/// With RT local shadows on: set before the title makes its pipelines.
 pub fn enable() {
     ON.store(true, Ordering::Release);
 }

@@ -38,7 +38,7 @@
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 !/crates/pengvin-formats/src/bcpack-tables.bin
-!/crates/pengvin-gpu/src/hud/font.bin
+!/crates/pengvin-vk/src/hud/font.bin
 !/first-uses/*.bin
 *.dat
 *.pak

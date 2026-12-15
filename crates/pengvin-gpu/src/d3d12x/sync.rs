@@ -1748,12 +1748,7 @@ pub(crate) fn record_inits(cmd: VkCommandBuffer, inits: &[ImageInit]) {
     unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
-pub(crate) enum Shift {
-    Moved,
-    Unmoved,
-    Busy,
-    Pending,
-}
+pub(crate) use crate::console_side::Shift;
 
 struct Mover {
     lane: usize,

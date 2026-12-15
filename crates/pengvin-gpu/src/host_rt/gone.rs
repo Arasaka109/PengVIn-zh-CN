@@ -14,20 +14,7 @@ impl Held {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Freed {
-    Buffer,
-    Pages(Hider),
-    Alias,
-    Span,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hider {
-    Call,
-    Copy,
-    Release,
-}
+pub use crate::console_side::{Freed, Hider};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Holds(u8);

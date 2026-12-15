@@ -1,5 +1,5 @@
 //! Unified Windows PE32+ (`.dll` core + `.asi` plugin) drop-in mod loader
-//! under `dev.asi`.
+//! under `title.mods`.
 //!
 //! Handles deterministic discovery (cores before plugins), real-name shadow
 //! copies with sibling symlinks, strict census-gated loading via a pluggable

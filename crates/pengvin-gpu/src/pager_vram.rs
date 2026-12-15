@@ -1,4 +1,4 @@
-//! Card memory for the NV05 pager's blocks of placed chunks (`dev.pager_vram`).
+//! Card memory for the NV05 pager's blocks of placed chunks.
 //!
 //! A block of placed chunks (2 MiB, the pager backing's block) has its window-B view moved to card
 //! memory once, when the block is made or first holds placed chunks ([`bind`]), and kept so for as

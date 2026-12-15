@@ -198,7 +198,7 @@ impl<'a> LoweringCtx<'a> {
         }
 
         match name {
-            "v_nop" | "v_clrexcp" => return Ok(()),
+            "v_nop" | "v_pipeflush" | "v_clrexcp" => return Ok(()),
             "v_readfirstlane_b32" => {
                 let src0 = self.read_op_u32(&v.src[0]);
                 let res = if self.w64.active() {

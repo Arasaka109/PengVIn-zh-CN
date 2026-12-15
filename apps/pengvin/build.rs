@@ -35,9 +35,10 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     for path in [
         "Cargo.lock", "Cargo.toml", "first-uses", "crates/pengvin-formats/src", "crates/pengvin-formats/Cargo.toml",
-        "crates/pengvin-gpu/src/d3d12x", "crates/pengvin-gpu/src/vk", "crates/pengvin-gpu/src/settings.rs",
-        "crates/pengvin-gpu/src/root.rs", "crates/pengvin-gpu/src/signature.rs",
-        "crates/pengvin-gpu/Cargo.toml", "apps/pengvin/src/run/precompile.rs", "apps/pengvin/src/shaders.rs",
+        "crates/pengvin-gpu/src/d3d12x", "crates/pengvin-vk/src/d3d12x", "crates/pengvin-vk/src/vk",
+        "crates/pengvin-vk/src/settings.rs", "crates/pengvin-vk/src/fast_hash.rs", "crates/pengvin-gpu/src/root.rs",
+        "crates/pengvin-vk/src/root_signature.rs", "crates/pengvin-gpu/src/signature.rs", "crates/pengvin-gpu/Cargo.toml",
+        "crates/pengvin-vk/Cargo.toml", "apps/pengvin/src/run/precompile.rs", "apps/pengvin/src/shaders.rs",
     ] {
         for item in walkdir::WalkDir::new(root.join(path)).sort_by_file_name() {
             let item = item.expect("shader compilation input");

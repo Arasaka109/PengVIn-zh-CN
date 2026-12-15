@@ -1,4 +1,4 @@
-//! Slot 2 on demand (`dev.slot2_demand`): the title's pool-2 GPU heap
+//! Slot 2 on demand (`experiments.slot2_demand`): the title's pool-2 GPU heap
 //! (`mem_pool2_allocator`, 2,199 MiB on Series X unless `pool_sizes` grows it) is only reserved,
 //! and the card backs it in 64 MiB chunks while something lives in them.
 //!
@@ -984,7 +984,7 @@ pub extern "win64" fn reserve_heap(
         tracing::info!(
             at = format_args!("{at:p}"),
             mb = size >> 20,
-            "slot 2: the heap is reserved; the card backs it chunk by chunk (dev.slot2_demand)"
+            "slot 2: the heap is reserved; the card backs it chunk by chunk (experiments.slot2_demand)"
         );
     }
     at

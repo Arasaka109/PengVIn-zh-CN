@@ -396,21 +396,11 @@ pub(super) fn parse_sampler_x(w: &[u32; 27], indexed: bool) -> SamplerDesc {
     }
 }
 
-/// `dev.mip_bias` on a sampler of the title's: added to its LOD bias when its coordinates are normalized (an
-/// unnormalized sampler reads level 0 whatever the bias).
-fn with_mip_bias(mut desc: SamplerDesc, levels: f32) -> SamplerDesc {
-    if levels != 0.0 && !desc.unnormalized {
-        desc.bias += levels;
-    }
-    desc
-}
-
 fn write_sampler_from_desc(parse: impl FnOnce(bool) -> SamplerDesc, handle: u64) {
     let backend = backend::get();
     let indexed =
         backend.is_some_and(|vk| matches!(vk.descriptors, descriptors::DescriptorBackend::Indexed(_)));
     let desc = parse(indexed);
-    let desc = with_mip_bias(desc, crate::settings::settings().mip_bias.get());
     let fallback = descriptors::encode_gfx10_ssharp(&desc);
     let ssharp = match backend {
         Some(vk) => vk.descriptors.sampler_slot(&desc, fallback).1,
@@ -920,48 +910,5 @@ mod placed_tests {
             write_placed_view(&tex, &desc, at, uav);
             assert_eq!(slot, [0; 8], "uav {uav}");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sampler(unnormalized: bool) -> SamplerDesc {
-        SamplerDesc {
-            mag: 3,
-            min: 3,
-            mip: 2,
-            z: 0,
-            mode: 0,
-            address: [1, 1, 1],
-            min_lod: 0.0,
-            max_lod: 15.0,
-            bias: -0.5,
-            bias_secondary: 0.0,
-            anisotropy: 8,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: true,
-            perf_mip: None,
-            perf_z: 0,
-        }
-    }
-
-    fn encoded_bias(desc: &SamplerDesc) -> i32 {
-        // LOD_BIAS: word 2 bits 0..13, signed, 1/256 of a level.
-        (encode_gfx10_ssharp(desc)[2] << 18) as i32 >> 18
-    }
-
-    #[test]
-    fn a_mip_bias_moves_the_encoded_lod_bias_of_normalized_samplers_only() {
-        let normalized = sampler(false);
-        assert_eq!(encoded_bias(&with_mip_bias(normalized, -1.0)), encoded_bias(&normalized) - 256);
-        assert_eq!(encoded_bias(&with_mip_bias(normalized, 0.0)), encoded_bias(&normalized));
-        let texels = sampler(true);
-        assert_eq!(encoded_bias(&with_mip_bias(texels, -1.0)), encoded_bias(&texels));
     }
 }

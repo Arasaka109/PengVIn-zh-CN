@@ -1,4 +1,4 @@
-use pengvin_shader::{ResourceType, RootType, ShaderOptions, UsedResource};
+use pengvin_shader::{HostGfx, ResourceType, RootType, ShaderOptions, UsedResource};
 use sha2::{Digest, Sha256};
 
 // CS_GenerateRayBinOffsets (dfd3007e). A second program has the same short name.
@@ -23,6 +23,7 @@ const GRID: UsedResource = UsedResource {
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
     code.len() == 768
         && opts.target.native_lanes()
+        && (opts.target.gfx != HostGfx::Gfx11 || opts.target.gfx11_native_buffers)
         && opts.wave64
         && opts.workgroup_size == [64, 1, 1]
         && opts.vgprs == 24

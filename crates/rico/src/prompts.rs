@@ -241,10 +241,6 @@ pub(crate) fn typing_picture() -> Option<i32> {
 
 static LIVE_ICONS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
-fn live_prompts_on() -> bool {
-    crate::settings::settings().rico.live_prompts
-}
-
 pub(crate) fn is_live(number: u32) -> bool {
     LIVE_ICONS.read().is_ok_and(|live| live.binary_search(&number).is_ok())
 }
@@ -524,6 +520,48 @@ enum Meaning {
     Key(&'static str),
 }
 
+fn movement(directions: &[usize], default: Meaning) -> Meaning {
+    use crate::keyboard_events::MOVE_DEFAULTS;
+    const ARROWS: [u32; 4] = [0x26, 0x28, 0x25, 0x27];
+    let keys = crate::keyboard_events::move_keys();
+    if directions.iter().all(|&d| keys[d] == MOVE_DEFAULTS[d]) {
+        return default;
+    }
+    let tokens: Vec<&'static str> =
+        directions.iter().filter_map(|&d| cap_token_for_vk(keys[d])).collect();
+    let plain = |token: &str| token.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
+    let drawn = |token: &str| art::for_token(token).is_some_and(|(_, label)| label.is_none());
+    if tokens.len() != directions.len() {
+        return Meaning::Key("Move");
+    }
+    if let [token] = tokens[..] {
+        return Meaning::Key(if plain(token) || drawn(token) { token } else { "Move" });
+    }
+    if directions.iter().all(|&d| keys[d] == ARROWS[d]) {
+        return Meaning::Art(match directions {
+            [0, 1] => "Arrows up/down",
+            [2, 3] => "Arrows left/right",
+            _ => "Arrows all",
+        });
+    }
+    if !tokens.iter().all(|token| plain(token)) {
+        return Meaning::Key("Move");
+    }
+    let letters = tokens.len() == 4 && tokens.iter().all(|token| token.len() == 1);
+    Meaning::Key(kept_label(tokens.join(if letters { "" } else { " " })))
+}
+
+fn kept_label(text: String) -> &'static str {
+    static LABELS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut labels = LABELS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(known) = labels.iter().find(|known| **known == text) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(text.into_boxed_str());
+    labels.push(kept);
+    kept
+}
+
 fn meaning(number: u32) -> Option<Meaning> {
     use Meaning::{Art, Key};
     let pad = |code| token_for_pad(code).map(Key);
@@ -536,14 +574,14 @@ fn meaning(number: u32) -> Option<Meaning> {
         9 => Art("Arrows all"),
         10 => Art("Arrows up/down"),
         11 => Art("Arrows left/right"),
-        12 => Key("W"),
-        13 => Key("S"),
-        14 => Key("A"),
-        15 => Key("D"),
+        12 => movement(&[0], Key("W")),
+        13 => movement(&[1], Key("S")),
+        14 => movement(&[2], Key("A")),
+        15 => movement(&[3], Key("D")),
         16 => pad(0x300a)?,
-        17 | 20 | 58 => Art("WASD"),
-        18 => Art("W/S"),
-        19 => Art("A/D"),
+        17 | 20 | 58 => movement(&[0, 2, 1, 3], Art("WASD")),
+        18 => movement(&[0, 1], Art("W/S")),
+        19 => movement(&[2, 3], Art("A/D")),
         21 => Art("Mouse up"),
         22 => Art("Mouse down"),
         23 => Art("Mouse left"),
@@ -1118,19 +1156,12 @@ pub(crate) fn key_caps(
     Ok(drawn)
 }
 
-fn art_on() -> bool {
-    crate::settings::settings().rico.icon_art
-}
-
 pub(crate) fn key_caps_with_art(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
     text: &dyn art::TextFonts,
 ) -> Result<Vec<u8>, Refusal> {
     let classic = key_caps(movie, glyph)?;
-    if !art_on() {
-        return Ok(classic);
-    }
     match icon_art(movie, text) {
         Ok(drawn) => {
             tracing::info!(
@@ -1189,7 +1220,6 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     };
     let mut replace: HashMap<u16, Vec<u16>> = HashMap::new();
     let mut add: Vec<gfx::NewIcon> = Vec::new();
-    let live_on = live_prompts_on();
     let mut wrappers: HashMap<u32, u16> = HashMap::new();
     let mut key_art = Vec::new();
     for (sprite, name) in &classes {
@@ -1204,20 +1234,16 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
             Meaning::Key(token) => art::for_token(token).ok_or("no art for a key")?,
         };
         let ids = draw(art, label, &mut alloc)?.ok_or("a title icon's text has no glyph")?;
-        if live_on {
-            add.push(gfx::NewIcon {
-                class: format!("{prefix}{}", KEY_ART_BASE + number),
-                sprite: alloc()?,
-                shapes: ids,
-                live: false,
-            });
-            key_art.push(number);
-            let wrapper = alloc()?;
-            wrappers.insert(number, wrapper);
-            replace.insert(*sprite, vec![wrapper]);
-        } else {
-            replace.insert(*sprite, ids);
-        }
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", KEY_ART_BASE + number),
+            sprite: alloc()?,
+            shapes: ids,
+            live: false,
+        });
+        key_art.push(number);
+        let wrapper = alloc()?;
+        wrappers.insert(number, wrapper);
+        replace.insert(*sprite, vec![wrapper]);
         let original = sprites.iter().find(|s| s.id == *sprite).and_then(|s| {
             let mut placed: Vec<(u16, u16)> = Vec::new();
             for p in &s.placements {
@@ -1309,29 +1335,25 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         });
         switch.push(number);
     }
-    let mut live = Vec::new();
-    if live_on {
-        live.extend(
-            classes
-                .iter()
-                .filter_map(|(_, name)| icon_number(name))
-                .filter(|&n| n < KEY_CAP_BASE),
-        );
-        live.extend(&keys);
-        live.sort_unstable();
-        live.dedup();
-        for &number in &live {
-            let sprite = match wrappers.get(&number) {
-                Some(&sprite) => sprite,
-                None => alloc()?,
-            };
-            add.push(gfx::NewIcon {
-                class: format!("{prefix}{}", LIVE_BASE + number),
-                sprite,
-                shapes: Vec::new(),
-                live: true,
-            });
-        }
+    let mut live: Vec<u32> = classes
+        .iter()
+        .filter_map(|(_, name)| icon_number(name))
+        .filter(|&n| n < KEY_CAP_BASE)
+        .collect();
+    live.extend(&keys);
+    live.sort_unstable();
+    live.dedup();
+    for &number in &live {
+        let sprite = match wrappers.get(&number) {
+            Some(&sprite) => sprite,
+            None => alloc()?,
+        };
+        add.push(gfx::NewIcon {
+            class: format!("{prefix}{}", LIVE_BASE + number),
+            sprite,
+            shapes: Vec::new(),
+            live: true,
+        });
     }
     let frames = replace
         .keys()

@@ -1,4 +1,4 @@
-//! The placement's callers, by what is done with their chunks (`dev.pager_vram`: which placed
+//! The placement's callers, by what is done with their chunks (card memory: which placed
 //! chunks get a card copy, and when).
 //!
 //! Every store's place function ends with a direct call of `StreamedChunks::place`

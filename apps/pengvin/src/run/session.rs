@@ -25,7 +25,6 @@ use super::failure::{At, Failure};
 use super::lock::{self, Holder, Lock};
 use super::plan::{Note, Plan};
 use super::report::{Event, Phase, Reporter, Stage};
-use super::rest;
 use super::spec::{self, Spec};
 use crate::settings::{self, Flag, Resolved};
 
@@ -51,7 +50,7 @@ pub struct Session {
 impl Session {
     pub fn open(asked: &Asked, command: &str, reporter: Option<&Reporter>) -> Result<Self, Vec<Failure>> {
         let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
-        let mut plan = Plan::new(&mut resolved)?;
+        let mut plan = Plan::new(&resolved)?;
         let lock = take_run_lock(
             &pengvin_core::paths::state_home(),
             command,
@@ -73,7 +72,7 @@ impl Session {
                 ),
             };
             resolved = asked.resolve().map_err(|failure| vec![failure])?;
-            plan = Plan::new(&mut resolved)?;
+            plan = Plan::new(&resolved)?;
             plan.notes.push(Note::Settings(note));
         }
         let watch = child::watch();
@@ -87,7 +86,6 @@ impl Session {
                 plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
             }
         }
-        rest::stop();
         let paths = &plan.settings.paths;
         for dir in [
             paths.saves.to_path_buf(),
@@ -733,7 +731,7 @@ impl Session {
         };
         let env = self.plan.title_env();
         let snapshot =
-            move |id| provenance::snapshot(id, &self.resolved, &env, spec::driver_variable);
+            move |id| provenance::snapshot(id, &self.resolved, &self.plan.decided, &env, spec::driver_variable);
         let requirements = route.requirements();
         let instruments_off = cli::instruments_off(&self.plan.settings);
         let evidence = move |run_id: RunId| Evidence {
@@ -1424,6 +1422,7 @@ mod tests {
                 evidence.launch_snapshot = Some(provenance::snapshot(
                     id,
                     &resolved,
+                    &crate::settings::Decided::outside_a_run(&resolved.settings.experiments),
                     &Default::default(),
                     spec::driver_variable,
                 ));
@@ -1787,7 +1786,7 @@ ack=${BASH_REMATCH[1]}
             .into(),
             handoff: TitleHandoff {
                 settings: Settings::default(),
-                auto_pager: false,
+                decided: crate::settings::Decided::outside_a_run(&Default::default()),
                 written: Default::default(),
                 exe: PathBuf::from("fixture"),
                 probes: None,
@@ -1900,6 +1899,7 @@ ack=${BASH_REMATCH[1]}
                     evidence.launch_snapshot = Some(provenance::snapshot(
                         id,
                         &resolved,
+                        &crate::settings::Decided::outside_a_run(&resolved.settings.experiments),
                         &Default::default(),
                         spec::driver_variable,
                     ));
@@ -2031,7 +2031,7 @@ ack=${BASH_REMATCH[1]}
                 env: Default::default(),
                 handoff: TitleHandoff {
                     settings: Settings::default(),
-                    auto_pager: false,
+                    decided: crate::settings::Decided::outside_a_run(&Default::default()),
                     written: Default::default(),
                     exe: PathBuf::from("fixture"),
                     probes: None,

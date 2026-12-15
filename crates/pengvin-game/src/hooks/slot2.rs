@@ -2,7 +2,7 @@ use super::{CallSite, Check, Checks, Function};
 
 /// The title's pool-2 GPU heap (`mem_pool2_allocator` `0x1471c2808`, and the ray-tracing
 /// sub-heap `gfx_pool2_subheap` `0x148420808`, both of vtable `0x1461883a0`), for
-/// `dev.slot2_demand` (`pengvin_hle::slot2`).
+/// `experiments.slot2_demand` (`pengvin_hle::slot2`).
 #[derive(Debug, Clone, Copy)]
 pub struct Slot2 {
     /// Vtable slots 0, 2, 9, 16 and 39, replaced whole: the only functions that take the heap's

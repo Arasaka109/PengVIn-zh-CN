@@ -315,7 +315,6 @@ const BASE_EVAL_CALL: usize = 0x420_a191;
 const BASE_EVAL: usize = 0x20b_7a00;
 type BaseEval = unsafe extern "win64" fn(usize, u8);
 static VEHICLE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCHMARK_CAMERA_ASKED: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA_BOUND: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA_PENDING: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_CAMERA: Mutex<CameraExchange> = Mutex::new(CameraExchange::Idle);
@@ -332,10 +331,6 @@ enum CameraExchange {
     Captured(SavedPlayerLook),
     Restore(SavedPlayerLook),
     Restored(bool),
-}
-
-pub fn enable_benchmark_camera() {
-    BENCHMARK_CAMERA_ASKED.store(true, Ordering::Relaxed);
 }
 
 pub fn request_player_look_snapshot() -> bool {
@@ -424,22 +419,11 @@ fn exchange_player_look(s: usize) {
     BENCHMARK_CAMERA_PENDING.store(false, Ordering::Release);
 }
 
-fn vehicle_hold_on() -> bool {
-    crate::settings::settings().rico.vehicle_hold
-}
-
-/// The hook is also installed for the benchmark camera, so the setting is checked here as well.
-fn holds_vehicle_look(setting: bool, mouse_moved: bool, in_vehicle: bool) -> bool {
-    setting && mouse_moved && in_vehicle
-}
-
 unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     let s = block.wrapping_sub(0x40);
-    if holds_vehicle_look(
-        vehicle_hold_on(),
-        VEHICLE_HOLDING.load(Ordering::Relaxed),
-        crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed),
-    ) && !reveal_key_held()
+    if VEHICLE_HOLDING.load(Ordering::Relaxed)
+        && crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+        && !reveal_key_held()
         && player_look_state() == Some(s)
         && !title_steers()
     {
@@ -564,17 +548,16 @@ pub unsafe fn install(base: usize) {
     let look_at = sets.join(" ");
     let at = base + BASE_EVAL_CALL;
     // SAFETY: the title's 5-byte call, checked before it changes.
-    let base_eval_installed = (vehicle_hold_on() || BENCHMARK_CAMERA_ASKED.load(Ordering::Relaxed))
-        && unsafe {
-            match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
-                (Some(old), Some(new)) => patch(
-                    at,
-                    &[&[0xe8][..], &old[..]].concat(),
-                    &[&[0xe8][..], &new[..]].concat(),
-                ),
-                _ => false,
-            }
-        };
+    let base_eval_installed = unsafe {
+        match (rel32(at + 5, base + BASE_EVAL), rel32(at + 5, eval)) {
+            (Some(old), Some(new)) => patch(
+                at,
+                &[&[0xe8][..], &old[..]].concat(),
+                &[&[0xe8][..], &new[..]].concat(),
+            ),
+            _ => false,
+        }
+    };
     BENCHMARK_CAMERA_BOUND.store(base_eval_installed, Ordering::Release);
     {
         // SAFETY: before the title runs.
@@ -588,7 +571,7 @@ pub unsafe fn install(base: usize) {
             LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
         }
     }
-    tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, vehicle_hold = base_eval_installed && vehicle_hold_on(), base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
+    tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
 }
 
 /// The binoculars' look state is [look-at + 0x20]; `0x140ed5040` builds the camera's matrix from it ([camera + 0x58]).
@@ -962,11 +945,5 @@ mod tests {
         assert!(!aim.steers(at(250), false), "sets that began in a weapon's aim stay the mouse's");
         aim.set(at(200) + STEER_GAP, false, false);
         assert!(aim.steers(at(200) + STEER_GAP, false), "after a gap, a new run is the title's");
-    }
-
-    #[test]
-    fn vehicle_hold_off_never_holds_the_look_even_when_the_mouse_moved_in_a_vehicle() {
-        assert!(!holds_vehicle_look(false, true, true));
-        assert!(holds_vehicle_look(true, true, true));
     }
 }

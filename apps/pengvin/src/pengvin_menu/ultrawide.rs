@@ -445,23 +445,23 @@ fn sync_upscaler_scale() {
     super::log(&format!("ultrawide: upscaler switched live to {} (scale {scale:.4}); title reset asked", names()));
 }
 
-fn builtin_output(boot: Option<super::BootAppliedState>) -> Option<(u32, u32)> {
-    let boot = boot?;
-    let selection = RUNNING_UPSCALER.load(Ordering::Acquire);
-    let backend = if selection == 0 { boot.upscaler } else { (selection >> 32) as i32 - 1 };
-    if backend != UpscalerBackend::BuiltIn as i32 {
-        return None;
-    }
+fn scene_output(boot: super::BootAppliedState) -> (u32, u32) {
     let live = config::live_output();
     if live != (0, 0) {
-        return Some(live);
+        return live;
     }
-    Some(if boot.sized { (boot.rx, boot.ry) } else { pengvin_loader::resolution::default_output() })
+    if boot.sized { (boot.rx, boot.ry) } else { pengvin_loader::resolution::default_output() }
 }
 
-/// The title also asks for the sizes of its 3840x2160 UI, which are not those it upscales at.
-fn upscales_to(boot: Option<super::BootAppliedState>, output: (u32, u32)) -> bool {
-    builtin_output(boot) == Some(output)
+fn publishes_scene_sizes(boot: Option<super::BootAppliedState>, render: (u32, u32), output: (u32, u32)) -> bool {
+    let Some(boot) = boot else { return false };
+    let selection = RUNNING_UPSCALER.load(Ordering::Acquire);
+    let (backend, quality) =
+        if selection == 0 { (boot.upscaler, boot.quality) } else { ((selection >> 32) as i32 - 1, selection as u32 as i32) };
+    let native_aa = external(backend)
+        && super::shared::quality_of(quality) == Fsr4Preset::NativeAA
+        && render == resolution::render_size(output, 1.0);
+    (backend == UpscalerBackend::BuiltIn as i32 || native_aa) && scene_output(boot) == output
 }
 
 /// The bytes of the title's `mov dword [rcx+0x90], imm32` at `OWN_SCALE_RVA` with `scale` as its immediate.
@@ -548,7 +548,7 @@ unsafe extern "win64" fn hk_get_render_size(
 ) {
     let render = unsafe { render_size_within(this, out_w, out_h, output_w, output_h) };
     if let Some((rw, rh)) = render
-        && upscales_to(super::boot_state(), (output_w, output_h))
+        && publishes_scene_sizes(super::boot_state(), (rw, rh), (output_w, output_h))
     {
         pengvin_gpu::d3d12x::discard_zero::upscaling([rw, rh], [output_w, output_h]);
     }
@@ -832,12 +832,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_built_in_upscalers_booted_output_reaches_the_discard_table() {
-        let boot = |upscaler: UpscalerBackend, sized: bool, (rx, ry): (u32, u32)| {
+    fn only_the_scenes_sizes_reach_the_discard_table_when_no_fidelityfx_dispatch_publishes_them() {
+        let boot = |upscaler: UpscalerBackend, quality: i32, sized: bool, (rx, ry): (u32, u32)| {
             Some(super::super::BootAppliedState {
                 upscaler: upscaler as i32,
                 fsr_missing: false,
-                quality: 2,
+                quality,
                 aspect: 0,
                 rx,
                 ry,
@@ -849,21 +849,26 @@ mod tests {
             })
         };
         let (uhd, qhd, wide) = ((3840, 2160), (2560, 1440), (5120, 1440));
-        let title = UpscalerBackend::BuiltIn;
+        let (title, fsr4, native, quality) = (UpscalerBackend::BuiltIn, UpscalerBackend::Fsr4, 0, 2);
         let cases = [
-            ("no boot state", None, uhd, false),
-            ("4K", boot(title, true, uhd), uhd, true),
-            ("1440p", boot(title, true, qhd), qhd, true),
-            ("1440p, the title's 4K UI", boot(title, true, qhd), uhd, false),
-            ("ultrawide, the title's 4K UI", boot(title, true, wide), uhd, false),
-            ("the title's modes run at 4K", boot(title, false, qhd), uhd, true),
-            ("the title's modes, another size", boot(title, false, qhd), qhd, false),
-            ("FSR 4 booted", boot(UpscalerBackend::Fsr4, true, uhd), uhd, false),
-            ("FSR 3 booted", boot(UpscalerBackend::Fsr3, true, uhd), uhd, false),
-            ("off booted", boot(UpscalerBackend::Native, true, uhd), uhd, false),
+            ("no boot state", None, uhd, uhd, false),
+            ("4K", boot(title, quality, true, uhd), (2560, 1440), uhd, true),
+            ("1440p", boot(title, quality, true, qhd), (1706, 960), qhd, true),
+            ("1440p, the title's 4K UI", boot(title, quality, true, qhd), uhd, uhd, false),
+            ("ultrawide, the title's 4K UI", boot(title, quality, true, wide), uhd, uhd, false),
+            ("the title's modes run at 4K", boot(title, quality, false, qhd), uhd, uhd, true),
+            ("the title's modes, another size", boot(title, quality, false, qhd), qhd, qhd, false),
+            ("FSR 4 quality: its dispatch publishes", boot(fsr4, quality, true, uhd), (2560, 1440), uhd, false),
+            ("FSR 3 quality: its dispatch publishes", boot(UpscalerBackend::Fsr3, quality, true, uhd), (2560, 1440), uhd, false),
+            ("off booted", boot(UpscalerBackend::Native, native, true, uhd), uhd, uhd, false),
+            ("FSR 4 Native AA", boot(fsr4, native, true, qhd), qhd, qhd, true),
+            ("DLSS Native AA", boot(UpscalerBackend::Dlss, native, true, uhd), uhd, uhd, true),
+            ("FSR 4 Native AA, the title's 4K UI", boot(fsr4, native, true, qhd), uhd, uhd, false),
+            ("FSR 4 Native AA, a smaller render", boot(fsr4, native, true, qhd), (1706, 960), qhd, false),
+            ("FSR 4 Native AA, a wide width in whole tiles", boot(fsr4, native, true, (5160, 2160)), (5152, 2160), (5160, 2160), true),
         ];
-        for (case, state, output, want) in cases {
-            assert_eq!(upscales_to(state, output), want, "{case}");
+        for (case, state, render, output, want) in cases {
+            assert_eq!(publishes_scene_sizes(state, render, output), want, "{case}");
         }
     }
 

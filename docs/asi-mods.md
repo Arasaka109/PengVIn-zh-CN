@@ -10,13 +10,12 @@ this host.
 
 ## Quickstart — drop in a mod
 
-1. **Point PengVIn at an ASI root.** In the launcher (**Settings → ASI
-   mods folder**, under the *Diagnostic settings* toggle together with the
-   other `dev.*` keys) or in `~/.config/PengVIn/config.toml`:
+1. **Point PengVIn at an ASI root.** In the launcher (**Settings → Mods
+   folder**) or in `~/.config/PengVIn/config.toml`:
 
    ```toml
-   [dev]
-   asi = "/path/to/asi-root"
+   [title]
+   mods = "/path/to/asi-root"
    ```
 
 2. **Lay out the root** (create the folders by hand except where noted):
@@ -155,7 +154,7 @@ those two files). ABI 1.2, plugins compiled against 1.1 also accepted.
 | `query_capability` | `script_tick`=1, `natives`=1, `target_image`=1; unknown names return `VISE_OK` with 0 (not an error). There is no capability *name* for `is_menu_open`, though the function itself works |
 | `target_image` | ✓ base, image size, COFF timestamp, build string `1.0.2.1` (output struct must be at least 40 bytes) |
 | `is_menu_open` | ✓ whether PengVIn's own F11 menu is currently shown (not a mod's menu) |
-| `register_ui` / `unregister_ui` | ✓ renders through the host HUD overlay (`crates/pengvin-gpu/src/hud/overlay.rs`) and VISE UI widgets (`crates/pengvin-loader/src/mods/vise/ui.rs`) |
+| `register_ui` / `unregister_ui` | ✓ renders through the host HUD overlay (`crates/pengvin-vk/src/hud/overlay.rs`) and VISE UI widgets (`crates/pengvin-loader/src/mods/vise/ui.rs`) |
 | `invoke_interface` | validates call arguments and script-thread context; returns `VISE_ERR_NOT_FOUND` (no interface slots bound) |
 
 Native-call context is `vise_native_ctx_v1`: `size` must be exactly 304,
@@ -393,7 +392,7 @@ rely on after host changes.
   kernel32-only, or update/roll back the core+plugin bundle as a unit
   (see *Update resilience*).
 - `asi: <path>: not found after shadow copy` — the file vanished between
-  scan and load, or the plugins folder moved. Check `dev.asi` points at
+  scan and load, or the plugins folder moved. Check `title.mods` points at
   the root containing `plugins/` (or the root itself, which is scanned
   when no `plugins/` subdir exists).
 - `asi: script hook not armed (downtown/flight route, or install

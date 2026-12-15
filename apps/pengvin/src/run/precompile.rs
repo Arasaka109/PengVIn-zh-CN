@@ -21,6 +21,7 @@ const LAUNCHES: u32 = 64;
 #[derive(Serialize, Deserialize)]
 pub struct StepHandoff {
     pub settings: Settings,
+    pub decided: crate::settings::Decided,
     pub game: GameDir,
     pub stamp: Stamp,
     pub memory_mib: u64,
@@ -82,6 +83,7 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
         env: steps.env.clone(),
         handoff: StepHandoff {
             settings: steps.settings.clone(),
+            decided: steps.decided.clone(),
             game: steps.game.clone(),
             stamp: steps.stamp.clone(),
             memory_mib: steps.memory_mib,
@@ -241,9 +243,6 @@ pub fn pass(
         }
     };
     match passed {
-        Passed::Done if chosen == Pass::FirstUses && left.all && steps.settings.run.rest => {
-            reporter.note("shaders: the ones the game has used are ready; the others compile once it closes");
-        }
         Passed::Done => {}
         Passed::Failed => reporter.note("shaders: precompiling stopped; what it did not reach compiles in game"),
         Passed::Interrupted => {

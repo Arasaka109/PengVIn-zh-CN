@@ -238,9 +238,6 @@ macro_rules! graphics {
                 #[title = "Graphics preset"]
                 #[help = "Custom settings override this preset."]
                 pub preset: Preset = Preset::Console,
-                #[title = "Smooth local shadows"]
-                #[help = "Reduces banding in ray-traced shadows from lamps and headlights."]
-                pub rt_local_shadow_fix: bool = true,
                 $(
                     #[title = $title]
                     #[help = preset_help!($help, $series_s, $series_x, $ps5, $ps5_pro)]
@@ -337,7 +334,7 @@ graphics! {
     grass_lod: f32 = "grassLod", FW_ADVANCED, 9, 0x38, 0x6c37_84a, [0.8, 1.0, 1.0, 1.0], "Grass Detail Distance", "The distance at which grass is drawn in full detail.";
     hair_gpu_memory_budget: Quality = "hairGpuMemoryBudget", FW_ADVANCED, 10, 0x3c, 0x6c37_876, [Low, High, High, High], "Hair Memory Budget", "The title's hairGpuMemoryBudget (no menu text in the title).";
     hair_simulation_quality: Quality = "hairSimulationQuality", FW_ADVANCED, 11, 0x40, 0x6c37_8ad, [Low, High, High, High], "Hair Simulation Quality", "The detail of hair movement on characters.";
-    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "The distance at which objects in the world switch to more detailed models. The pause menu's View Distance row and dev.lod_scale write this too, later, and win.";
+    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "The distance at which objects in the world switch to more detailed models. The pause menu's View Distance row writes this too, later, and wins.";
     max_tex_upgrades_per_frame: u32 = "maxTexUpgradesPerFrame", FW_ADVANCED, 27, 0x80, 0x6c37_b78, [5, 5, 5, 5], "Texture Upgrades per Frame", "The title's maxTexUpgradesPerFrame (no menu text in the title).";
     texture_streaming_quality: Quality = "textureStreamingQuality", FW_ADVANCED, 28, 0x84, 0x6c37_ba4, [Low, Medium, Medium, Medium], "Texture Streaming Quality", "The title's textureStreamingQuality (no menu text in the title).";
     motion_blur: bool = "motionBlur", FW_ADVANCED, 30, 0x8c, 0x6c37_c07, [On, On, On, On], "Motion Blur", "Choose whether fast movement is blurred. The pause menu's motion blur row writes this too, later, and wins.";

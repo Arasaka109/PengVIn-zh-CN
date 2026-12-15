@@ -11,6 +11,7 @@ mod float_mode;
 mod fp_clean;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
+mod gvn;
 mod harness;
 mod image;
 mod image_indexed;
@@ -44,7 +45,7 @@ pub use shape::{SpirvShape, spirv_shape};
 mod table_cbv;
 pub use table_cbv::table_cbv_resources;
 mod target;
-pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, RayNodes, Target, TopLevel, Wave64};
+pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, RayNodes, Target, Wave64};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 mod task;
@@ -140,6 +141,7 @@ pub const DISPATCH_THREADS: u32 = 32;
 pub const QUAD_HIDDEN: u32 = 63;
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
 pub const MESH_ROW_COUNT: u32 = 7;
+pub const MESH_GROUPS: u32 = 65535;
 
 pub const fn mesh_row(index: u32) -> std::ops::Range<usize> {
     let offset = 8 * index as usize;
@@ -436,7 +438,6 @@ impl std::hash::Hash for ShaderOptions {
             addresses: _,
             wave64: _,
             ray_nodes: _,
-            top_level: _,
             compute_derivative_groups,
             pack_half_not_rtz,
             native_mix_f16,
@@ -528,7 +529,6 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
         target.hash_partial_hw_f32_flush(state);
-        target.hash_top_level(state);
         target.hash_f2i_sat(state);
         target.hash_abs_as_select(state);
         if *quad_mask_word && *stage == ShaderStage::Pixel {

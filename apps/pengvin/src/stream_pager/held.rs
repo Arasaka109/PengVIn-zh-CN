@@ -21,7 +21,7 @@ pub(super) enum Holder {
     Stats,
     /// The trimmer's hides and frees, with no lock held (wait times are 0).
     Hide,
-    /// The card-memory reclaimer's unbinds (`dev.pager_vram`).
+    /// The card-memory reclaimer's unbinds.
     Reclaim,
 }
 

@@ -60,7 +60,7 @@
 //! match is refused and recorded ([`Pager::breaches`]), never acted on.
 
 //!
-//! **Kinds kept apart** (`dev.pager_vram`, [`Pager::segregate`]): the hand-outs of each
+//! **Kinds kept apart** (card memory, [`Pager::segregate`]): the hand-outs of each
 //! [`Kind`] (virtual chunks, placed physical chunks, the GPU sub-allocator's ranges) take 2 MiB
 //! regions of their own ([`space`]), so that no backing block holds two kinds. Without it the
 //! space is the one buddy allocator above and a range is a physical hand-out like any other.
@@ -389,7 +389,7 @@ impl<H: Host> Pager<H> {
     }
 
     /// Keeps the three kinds of hand-out in 2 MiB regions of their own from now on
-    /// (`dev.pager_vram`): ranges are handed out as [`Kind::Range`]. Only before the first
+    /// (card memory): ranges are handed out as [`Kind::Range`]. Only before the first
     /// hand-out; false (nothing changed) after it.
     pub fn segregate(&mut self) -> bool {
         if !self.blocks.is_empty() || !self.small.is_empty() || !self.resting.is_empty() {

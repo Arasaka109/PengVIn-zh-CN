@@ -1,4 +1,4 @@
-//! The title's writer hooks (`dev.pager_vram`, with `dev.nv05`): each site of
+//! The title's writer hooks (placed chunks in card memory): each site of
 //! [`pengvin_game::hooks::TitleWrites`] tells [`super::vram::written`] the range the title has just
 //! finished writing, on the title thread that wrote it.
 //!

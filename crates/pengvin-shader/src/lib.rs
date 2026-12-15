@@ -14,7 +14,7 @@ pub use native::{
 pub use spirv::{
     Addresses, CompiledShader, Descriptors, HostGfx, LdsLimits,
     LiteralSamplerSlot, RayNodes, ShaderOptions, ShaderStage, SpirvError, SpirvShape, Target,
-    TopLevel, Variants, Wave64, indexed_abi, spirv_shape, translate_gfx10_to_spirv,
+    Variants, Wave64, indexed_abi, spirv_shape, translate_gfx10_to_spirv,
 };
 
 pub const SOURCE_HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/source_hash"));

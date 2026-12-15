@@ -41,13 +41,6 @@ struct WlInterface {
 }
 
 #[repr(C)]
-struct WlArray {
-    size: usize,
-    alloc: usize,
-    data: *mut c_void,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 union WlArgument {
     i: i32,
@@ -56,7 +49,6 @@ union WlArgument {
     s: *const c_char,
     o: *mut c_void,
     n: u32,
-    a: *mut WlArray,
     h: i32,
 }
 
@@ -1006,15 +998,13 @@ impl WindowState {
         }
     }
 
-    fn screen_size(&self) -> (u16, u16) {
-        self.screen_output()
-            .and_then(Output::pixels)
-            .map_or((1920, 1080), |(w, h)| {
-                (
-                    w.min(u32::from(u16::MAX)) as u16,
-                    h.min(u32::from(u16::MAX)) as u16,
-                )
-            })
+    fn screen_size(&self) -> Option<(u16, u16)> {
+        self.screen_output().and_then(Output::pixels).map(|(w, h)| {
+            (
+                w.min(u32::from(u16::MAX)) as u16,
+                h.min(u32::from(u16::MAX)) as u16,
+            )
+        })
     }
 
     fn fullscreen_pixels(&self, logical: (u32, u32)) -> Option<(u32, u32)> {
@@ -1172,13 +1162,10 @@ impl WindowState {
         self.events.push_back(Event::Close);
     }
 
-    fn on_keyboard_enter(&mut self, pressed_evdev: &[u32]) {
+    fn on_keyboard_enter(&mut self) {
         self.keyboard_focus = true;
         crate::steam_focus::keyboard_focus(true);
         self.keys_down.clear();
-        self.keys_down.extend_from_slice(pressed_evdev);
-        self.keys_down.sort_unstable();
-        self.keys_down.dedup();
     }
 
     fn on_keyboard_leave(&mut self) {
@@ -2307,28 +2294,15 @@ unsafe extern "C" fn dispatch_keyboard(
         }
         1 => {
             let surface = unsafe { (*args.add(1)).o };
-            let keys_arr = unsafe { (*args.add(2)).a };
             let our_surface = inner
                 .proxies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .surface;
             if surface == our_surface && !our_surface.is_null() {
-                let mut keys = Vec::new();
-                if !keys_arr.is_null() {
-                    let arr = unsafe { &*keys_arr };
-                    if !arr.data.is_null() && arr.size >= size_of::<u32>() {
-                        let count = arr.size / size_of::<u32>();
-                        // SAFETY: Wayland guarantees `wl_keyboard.enter`'s `keys`
-                        // array holds `uint32_t` evdev keycodes.
-                        let slice =
-                            unsafe { std::slice::from_raw_parts(arr.data.cast::<u32>(), count) };
-                        keys.extend_from_slice(slice);
-                    }
-                }
                 let awake = {
                     let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.on_keyboard_enter(&keys);
+                    state.on_keyboard_enter();
                     state.display_awake()
                 };
                 if awake {
@@ -2621,7 +2595,7 @@ impl Display {
         self.display
     }
 
-    pub fn screen_size(&self) -> (u16, u16) {
+    pub fn screen_size(&self) -> Option<(u16, u16)> {
         self.inner
             .state
             .lock()
@@ -3376,7 +3350,6 @@ mod tests {
     fn layouts_match_wayland_util() {
         assert_eq!(size_of::<WlMessage>(), 24);
         assert_eq!(size_of::<WlInterface>(), 40);
-        assert_eq!(size_of::<WlArray>(), 24);
         assert_eq!(size_of::<WlArgument>(), 8);
     }
 
@@ -3448,7 +3421,7 @@ mod tests {
         for (case, wanted, id, size) in cases {
             state.wanted_output = wanted.map(str::to_owned);
             assert_eq!(state.screen_output().map(|o| o.id), Some(id), "{case}");
-            assert_eq!(state.screen_size(), size, "{case}");
+            assert_eq!(state.screen_size(), Some(size), "{case}");
         }
     }
 

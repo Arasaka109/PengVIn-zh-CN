@@ -563,3 +563,93 @@ fn streamed_object_at_a_loaded_handle_is_a_resource_at_its_title_memory() {
     assert_eq!(ask(AtHandle::Dead).0, crate::object::E_INVALIDARG);
     drop(memory);
 }
+
+#[test]
+fn an_alias_gets_its_views_on_the_image_the_store_picks() {
+    use crate::vk::ffi::*;
+    use crate::vk::image::{entry_alias_incompatibility, view_format, view_usage};
+    use crate::vk::{NativeImage, NativeImageDesc, VkContext};
+    let ctx = VkContext::global().expect("VkContext::global");
+    let desc = |format, rt: bool, uav: bool, samples| {
+        let resource = crate::resource::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: samples,
+            sample_quality: 0,
+            layout: 0,
+            flags: u32::from(rt) | u32::from(uav) << 2,
+        };
+        crate::d3d12x::backend::VkBackend::native_image_desc(&resource).expect("a 2D texture")
+    };
+    let tex = |format, rt, uav| desc(format, rt, uav, 1);
+    let msaa = |format, rt, uav| desc(format, rt, uav, VK_SAMPLE_COUNT_4_BIT);
+    let views_of = |image: &NativeImage, want: &NativeImageDesc, own_usage: VkFlags, also: &[(u32, bool)]| {
+        let mut asked = vec![(want.dxgi_format, VK_IMAGE_USAGE_SAMPLED_BIT, true)];
+        for bit in [VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT] {
+            if want.usage & own_usage & bit != 0 {
+                asked.push((want.dxgi_format, bit, true));
+            }
+        }
+        asked.extend(also.iter().map(|&(dxgi, allowed)| (dxgi, VK_IMAGE_USAGE_SAMPLED_BIT, allowed)));
+        for (dxgi, usage, allowed) in asked {
+            let (format, aspect) = view_format(&image.format_info, dxgi, false, false);
+            assert_eq!(image.allows_view_format(format), allowed, "view of format {format} on {:?}", image.desc);
+            if !allowed {
+                continue;
+            }
+            let usage = VkImageViewUsageCreateInfo {
+                sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                pNext: std::ptr::null(),
+                usage: view_usage(ctx, format, usage, false),
+            };
+            let vi = VkImageViewCreateInfo {
+                sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                pNext: (&raw const usage).cast(),
+                flags: 0,
+                image: image.image,
+                viewType: VK_IMAGE_VIEW_TYPE_2D,
+                format,
+                components: VkComponentMapping::default(),
+                subresourceRange: VkImageSubresourceRange {
+                    aspectMask: aspect,
+                    baseMipLevel: 0,
+                    levelCount: 1,
+                    baseArrayLayer: 0,
+                    layerCount: 1,
+                },
+            };
+            let mut view = VK_NULL_HANDLE;
+            let made = unsafe { (ctx.dev.create_image_view)(ctx.device, &vi, std::ptr::null(), &mut view) };
+            assert_eq!(made, VK_SUCCESS, "view of format {format} usage {:#x}", usage.usage);
+            unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
+        }
+    };
+    let pairs: [(NativeImageDesc, NativeImageDesc, bool, &[(u32, bool)]); 14] = [
+        (tex(10, true, false), tex(10, false, false), false, &[]),
+        (tex(10, true, false), tex(10, false, true), true, &[]),
+        (tex(10, true, false), tex(12, false, false), true, &[]),
+        (tex(10, true, true), tex(10, false, true), false, &[]),
+        (tex(28, true, false), tex(29, true, false), false, &[]),
+        (tex(28, true, false), tex(30, false, false), true, &[]),
+        (tex(28, true, false), tex(28, false, true), true, &[]),
+        (tex(28, true, false), tex(27, false, false), false, &[(30, false)]),
+        (tex(27, true, false), tex(30, false, false), false, &[]),
+        (tex(27, true, false), tex(27, false, false), false, &[(30, true)]),
+        (tex(41, true, true), tex(42, false, true), false, &[(43, false)]),
+        (tex(10, false, false), tex(10, true, false), true, &[]),
+        (tex(10, false, false), tex(12, false, true), false, &[]),
+        (msaa(10, true, false), msaa(10, true, true), false, &[]),
+    ];
+    for (held, want, parted, also) in pairs {
+        let held_image = NativeImage::create(ctx, held).expect("held image");
+        let own = NativeImage::create(ctx, want).expect("the alias's own image");
+        let refused = entry_alias_incompatibility(&held, &want);
+        assert_eq!(refused.is_some(), parted, "held {held:?} want {want:?}: {refused:?}");
+        views_of(if parted { &own } else { &held_image }, &want, own.effective_usage, also);
+    }
+}

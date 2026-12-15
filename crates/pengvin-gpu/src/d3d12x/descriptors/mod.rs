@@ -3,7 +3,6 @@ pub(crate) mod handle_views;
 pub(crate) mod indexed;
 pub(crate) mod native;
 pub(crate) mod slot;
-pub(crate) mod top_levels;
 
 use pengvin_shader::HostGfx;
 

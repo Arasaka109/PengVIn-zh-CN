@@ -4,8 +4,8 @@
 # a controller button is: the game picks among them by context (F antagonises while you are
 # locked on to someone, and punches in a fight). A key does nothing outside its actions (Space
 # jumps, but does not accept in menus or on the phone).
-# Keys not named here work as before: W/A/S/D, mouse look, left / right click (fire / aim and
-# lock on), the mouse wheel, the arrows and the number pad.
+# Keys not named here work as before: mouse look, left / right click (fire / aim and lock on),
+# the mouse wheel, the arrows and the number pad.
 #
 # Extras: "Key unless ACTION" / "Key if ACTION" (only while that action is off / on), and "Key!"
 # (the action gets an input of its own, apart from the key's other actions).
@@ -15,6 +15,16 @@
 # Insert, Delete, Home, End, PageUp, PageDown, ArrowUp/Down/Left/Right, Comma, Period, Minus,
 # Equals, LeftBracket, RightBracket, Semicolon, Quote, Slash, Backslash, Backquote, Numpad0-9,
 # MiddleClick. An action may have several keys; a key several actions.
+
+# --- Movement --------------------------------------------------------------------------
+# MOVE_<direction> = Key, one key each: walking, driving (forward accelerates, back brakes),
+# steering, and moving through menus and the map. A key that moves does nothing else: one that
+# also has actions below does those and does not move. The key a direction leaves takes over
+# what the new key did before.
+MOVE_FORWARD = W
+MOVE_BACK = S
+MOVE_LEFT = A
+MOVE_RIGHT = D
 
 # --- Home keys of the pad's buttons -----------------------------------------------------
 # PAD_<button> = Key: every action whose first binding is that button and that this file gives no

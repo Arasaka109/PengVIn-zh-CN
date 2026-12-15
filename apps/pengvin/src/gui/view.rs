@@ -59,9 +59,9 @@ impl Snapshot {
 
     /// As `read`, from this config file instead of the usual one.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
-        let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|mut resolved| {
+        let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
             let gpus = driver::gpus();
-            let driver = Driver::for_run(&mut resolved, &gpus);
+            let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::of(&gpus);
             Ok(Loaded {
                 entries: entries(&resolved),
@@ -149,10 +149,9 @@ fn group(entry: &Entry) -> &'static str {
     match entry.key.as_str() {
         "audio.controller_speaker" => "Input",
         "audio.speakers" | "audio.mute" => "General",
-        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
+        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "title.mods" | "title.mod_menu" | "run.precompile" | "run.warm_objects" => "General",
         "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
-        | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
-        | "display.xefg" | "display.apex_nr" | "display.fsr4_model" | "display.fsr_sharpness"
+        | "display.dlss_preset" | "display.ray_reconstruction" | "display.frame_generation_frames" | "display.fsr4_model" | "display.fsr_sharpness"
         | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
         | "display.texture_detail" | "display.load_ray_tracing"
         | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
@@ -164,16 +163,14 @@ fn group(entry: &Entry) -> &'static str {
 
 fn entries(resolved: &Resolved) -> Vec<Entry> {
     let mut entries = resolved.entries();
-    use pengvin_gpu::vk::dlssg::Mode;
+    use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
-    let generation_source = entries.iter().find(|e| e.key == if display.apex_nr { "display.apex_nr" } else if display.xefg { "display.xefg" } else { "display.dlss_frame_generation" }).map(|e| e.source.clone());
     entries.retain(|entry| match entry.key.as_str() {
-        "input.style" | "display.dlss" | "display.dlss_frame_generation" | "display.xefg" | "display.apex_nr"
-        | "driver.gpu" => false,
-        "display.dlss_preset" | "display.ray_reconstruction" => display.selected_upscaler() == Upscaler::Dlss,
-        "display.fsr4_model" => display.selected_upscaler() == Upscaler::Fsr4,
-        "display.fsr_sharpness" => matches!(display.selected_upscaler(), Upscaler::Fsr4 | Upscaler::Fsr3),
-        "display.dlss_frame_generation_frames" => display.apex_nr || display.xefg || display.frame_generation || display.dlss_frame_generation != Mode::Off,
+        "input.style" | "driver.gpu" | "driver.vulkan" => false,
+        "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
+        "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
+        "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
+        "display.frame_generation_frames" => display.frame_generation != FrameGeneration::Off,
         _ => true,
     });
     let fsr = display.fidelityfx().preset().is_some();
@@ -191,7 +188,6 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             "display.render_scale" => entry.help = "Custom scale for built-in TAAU (0.5 to 1.0).",
             "game" => entry.help = "",
             "run.precompile" => entry.title = "Before launch".to_owned(),
-            "run.rest" => entry.title = "Compile remaining shaders after exit".to_owned(),
             "display.hud_config" => entry.title = "MangoHud file".to_owned(),
             shared::FRAME_INTERVAL => {
                 let mut options = vec![Choice::new(&Interval::Title, "Title default")];
@@ -206,7 +202,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 entry.shape = Shape::Choice { options, open: true };
             }
             shared::UPSCALER => {
-                let selected = display.selected_upscaler();
+                let selected = display.upscaler;
                 entry.value = Some(Choice::new(&selected, "").value);
                 entry.help = match selected {
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
@@ -220,7 +216,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             "display.ray_reconstruction" => entry.help = "Experimental. Replaces Super Resolution when scene data is available.",
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
-                match display.selected_upscaler() {
+                match display.upscaler {
                     Upscaler::Xess => entry.title = "XeSS quality".into(),
                     Upscaler::Dlss => entry.title = "DLSS quality".into(),
                     Upscaler::Fsr3 | Upscaler::Fsr4 => entry.title = "FSR quality".into(),
@@ -240,48 +236,40 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 };
             }
             shared::FRAME_GENERATION => {
-                let mode = match display.dlss_frame_generation {
-                    _ if display.apex_nr => "apex_nr",
-                    Mode::Apex => "apex_nr",
-                    _ if display.xefg => "xefg",
-                    Mode::Xefg => "xefg",
-                    Mode::Full => "full",
-                    Mode::Lite => "lite",
-                    Mode::Off if display.frame_generation => "fsr",
-                    Mode::Off => "off",
-                };
-                entry.value = Some(mode.into());
-                entry.shape = Shape::Choice {
-                    open: false,
-                    options: [("off","Off"), ("fsr","FSR"), ("lite","DLSS Lite"), ("full","DLSS Full"), ("xefg","Intel XeFG"), ("apex_nr","Apex NR")]
-                        .into_iter().filter(|(value, _)| fsr || *value == "off").map(|(value,label)| Choice::new(&value,label)).collect(),
-                };
-                if (display.apex_nr || display.xefg || display.dlss_frame_generation != Mode::Off) && let Some(source) = &generation_source {
-                    entry.source = source.clone();
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| fsr || option.value.as_str() == Some("off"));
                 }
-                entry.help = if !fsr { "Choose FSR, DLSS or XeSS upscaling." }
-                    else if display.apex_nr && !Step::ApexNr.installed(&resolved.settings) { "Downloads Apex NR FG Beta from Apex Compute before launch." }
-                    else if display.xefg && !Step::Xefg.installed(&resolved.settings) { "Intel XeFG installs before launch." }
-                    else if display.frame_generation && !fsr_path.join(FRAMEGEN_DLL).is_file() { "FSR frame generation installs before launch." }
-                    else if display.dlss_frame_generation != Mode::Off && !Step::Dlssg.installed(&resolved.settings) { "DLSS Frame Generation installs before launch." }
-                    else { "Independent of the upscaler. Disabled during benchmarks." };
+                let missing = match display.frame_generation {
+                    FrameGeneration::Off => false,
+                    FrameGeneration::Fsr => !fsr_path.join(FRAMEGEN_DLL).is_file(),
+                    FrameGeneration::Lite | FrameGeneration::Full => !Step::Dlssg.installed(&resolved.settings),
+                    FrameGeneration::Xefg => !Step::Xefg.installed(&resolved.settings),
+                    FrameGeneration::ApexNr => !Step::ApexNr.installed(&resolved.settings),
+                };
+                entry.help = match display.frame_generation {
+                    _ if !fsr => "Choose FSR, DLSS or XeSS upscaling.",
+                    FrameGeneration::ApexNr if missing => "Downloads Apex NR FG Beta from Apex Compute before launch.",
+                    FrameGeneration::Xefg if missing => "Intel XeFG installs before launch.",
+                    FrameGeneration::Fsr if missing => "FSR frame generation installs before launch.",
+                    FrameGeneration::Lite | FrameGeneration::Full if missing => "DLSS Frame Generation installs before launch.",
+                    _ => "Independent of the upscaler. Disabled during benchmarks.",
+                };
             }
-            "display.dlss_frame_generation_frames" => {
+            "display.frame_generation_frames" => {
                 entry.title = "Multiplier".into();
                 let labels = ["2×","3×","4×","5×","6×"];
-                let count = if display.frame_generation { 1 } else { labels.len() };
-                if display.frame_generation { entry.value = Some(2.into()); }
+                let amd = display.frame_generation == FrameGeneration::Fsr;
+                let count = if amd { 1 } else { labels.len() };
+                if amd { entry.value = Some(2.into()); }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
                     .map(|(i,label)| Choice::new(&(i+2),label)).collect() };
-                entry.help = if display.frame_generation { "FSR adds one frame per rendered frame." }
+                entry.help = if amd { "FSR adds one frame per rendered frame." }
                     else { "Includes the rendered frame. Limited by the driver and swapchain." };
             }
             _ => {}
         }
     }
-    entries.retain(|entry| !matches!(entry.key.as_str(),
-        "dev.lod_scale" | "dev.mip_bias" | "dev.lighting_first" | "dev.shadow_batch" | "dev.shared_tables" | "dev.linear_readback" | "dev.title_set" | "dev.audio_capture" | "dev.recording_threads" | "dev.recording_async_compute"
-    ));
+    entries.retain(|entry| !matches!(entry.key.as_str(), "dev.title_set" | "dev.audio_capture"));
     entries
 }
 
@@ -481,7 +469,6 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     {
         let driver = match loaded.driver.family {
             settings::Family::Radv => "RADV",
-            settings::Family::Mesa => "Mesa",
             settings::Family::Nvidia => "NVIDIA",
         };
         checks.push(check("Vulkan driver", driver.to_owned(), Mark::Ok, CheckAction::None));
@@ -620,7 +607,8 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 /// shows under Other, and the other groups show as one section with the group's name.
 const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
-    ("General", "Shader compilation", &["run.precompile", "run.warm_objects", "run.rest"]),
+    ("General", "Mods", &["title.mods", "title.mod_menu"]),
+    ("General", "Shader compilation", &["run.precompile", "run.warm_objects"]),
     ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.vsync"]),
     (
         "Display",
@@ -636,7 +624,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.fsr4_model", "display.fsr_sharpness", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
+    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.fsr4_model", "display.fsr_sharpness", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
     ("Graphics", "Detail", &["display.texture_detail", "display.detail_distance", "display.grass_distance", "display.small_objects"]),
     (
         "Graphics",
@@ -654,7 +642,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
     ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers"]),
     ("System", "Diagnostics", &["run.performance_history"]),
-    ("System", "Hardware", &["title.console", "driver.vulkan", "title.affinity"]),
+    ("System", "Hardware", &["title.console", "title.affinity"]),
     ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
 ];
 

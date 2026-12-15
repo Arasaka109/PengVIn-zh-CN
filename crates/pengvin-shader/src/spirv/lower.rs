@@ -522,7 +522,6 @@ fn is_s49_injection(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.full_buffers
         && opts.variants.is_none()
         && opts.target.ray_nodes == super::RayNodes::Structures
-        && opts.target.top_level == super::TopLevel::TitleAddress
         && opts.table_cbvs.as_slice()
             == [(984, 11, 0), (128, 19, 1), (136, 0, 1), (144, 3, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -565,7 +564,6 @@ fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.full_buffers
         && opts.variants.is_none()
         && opts.target.ray_nodes == super::RayNodes::Structures
-        && opts.target.top_level == super::TopLevel::TitleAddress
         && opts.table_cbvs.as_slice() == [UsedResource {
             kind: ResourceType::Cbv,
             root: RootType::Table,
@@ -604,7 +602,6 @@ fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
         && !opts.full_buffers
         && opts.variants.is_none()
         && opts.target.ray_nodes == super::RayNodes::Structures
-        && opts.target.top_level == super::TopLevel::TitleAddress
         && opts.table_cbvs.as_slice()
             == [(792, 10, 0), (808, 11, 0), (824, 13, 0), (208, 18, 1), (216, 0, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -655,7 +652,6 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
         && opts.card_range.is_none()
         && opts.card_check.is_none()
         && opts.target.ray_nodes == super::RayNodes::Structures
-        && opts.target.top_level == super::TopLevel::TitleAddress
         && opts.table_cbvs.as_slice() == [UsedResource {
             kind: ResourceType::Cbv,
             root: RootType::Table,
@@ -694,6 +690,9 @@ pub(crate) fn lower_program<'a>(
     };
 
     let mut b = SpirvBuilder::new(exec_model, &opts.entry_point);
+    if opts.target.nvidia_shapes {
+        b.enable_dominator_cse();
+    }
     if opts.target.wave64 == super::Wave64::Paired {
         b.enable_vulkan_memory_model();
     }
@@ -6913,12 +6912,11 @@ impl<'a> LoweringCtx<'a> {
                     self.write_vgpr(reg, value);
                     return Ok(());
                 }
+                let load = name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_");
                 self.coherent = cache.glc
+                    || (cache.dlc && load)
                     || (self.resource_barrier_memory & MEM_SEM_UNIFORM_MEMORY != 0
-                        && (name.starts_with("buffer_load_")
-                            || name.starts_with("buffer_store_")
-                            || name.starts_with("tbuffer_load_")
-                            || name.starts_with("tbuffer_store_")));
+                        && (load || name.starts_with("buffer_store_") || name.starts_with("tbuffer_store_")));
                 let r = self.lower_buffer(
                     inst, name, *data, *addr, *rsrc, *soffset, *offset, *offen, *idxen, *format, *lds,
                 );
@@ -6968,12 +6966,11 @@ impl<'a> LoweringCtx<'a> {
                     cache,
                 },
             ) => {
+                let load = name.starts_with("global_load_") || name.starts_with("flat_load_");
                 self.coherent = cache.glc
+                    || (cache.dlc && load)
                     || (self.resource_barrier_memory & MEM_SEM_UNIFORM_MEMORY != 0
-                        && (name.starts_with("global_load_")
-                            || name.starts_with("global_store_")
-                            || name.starts_with("flat_load_")
-                            || name.starts_with("flat_store_")));
+                        && (load || name.starts_with("global_store_") || name.starts_with("flat_store_")));
                 let r = self.lower_flat(inst, name, *dst, *addr, *data, *saddr, *offset, *lds);
                 self.coherent = false;
                 r
@@ -7354,6 +7351,12 @@ impl<'a> LoweringCtx<'a> {
                         v
                     } else {
                         self.b.add_execution_mode(EXEC_MODE_DEPTH_REPLACING, &[]);
+                        // DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT constrains an actual Z export.
+                        match (self.opts.db_shader_control >> 13) & 3 {
+                            1 => self.b.add_execution_mode(EXEC_MODE_DEPTH_LESS, &[]),
+                            2 => self.b.add_execution_mode(EXEC_MODE_DEPTH_GREATER, &[]),
+                            _ => {}
+                        }
                         let ptr_ty = self.b.ty_ptr(SC_OUTPUT, f32_ty);
                         let v = self.b.global_var(ptr_ty, SC_OUTPUT);
                         self.b.decorate(v, DEC_BUILTIN, &[BUILTIN_FRAG_DEPTH]);

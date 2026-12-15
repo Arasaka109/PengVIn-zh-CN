@@ -217,11 +217,6 @@ pub(super) struct NativeMouse {
 static DRIVING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(true);
 
-pub(crate) fn wheel_pointer_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pengvin_loader::rico_enabled() && rico::settings::settings().rico.wheel_pointer)
-}
-
 fn in_wheel() -> bool {
     pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed)
 }
@@ -293,31 +288,28 @@ const WHEEL_SLOTS: [(f32, f32); 8] = [
     (0.214, 0.150),
 ];
 const WHEEL_BOX_HALF: (f32, f32) = (0.0875, 0.056);
-/// The wheel's middle from the window's, in window heights (y down): 0.0124 above and a hair left; `dev.rico.wheel_offset` overrides.
-fn wheel_middle() -> (f32, f32) {
-    let [x, y] = rico::settings::settings().rico.wheel_offset.get();
-    (x, y)
-}
+const WHEEL_MIDDLE: (f32, f32) = (-0.0013, -0.0124);
+const WHEEL_MARGIN: f32 = 0.015;
+const WHEEL_COUNTS_PER_HEIGHT: f32 = 1000.0;
 
 fn wheel_slot_at((x, y): (f32, f32)) -> Option<usize> {
-    let (ox, oy) = wheel_middle();
-    slot_at((x - ox, y - oy), wheel_margin())
+    slot_at((x - WHEEL_MIDDLE.0, y - WHEEL_MIDDLE.1))
 }
 
 /// Inside this many window heights of the wheel's middle the pointer picks no slot (the boxes start
 /// at about 0.16).
 const WHEEL_INNER: f32 = 0.12;
 
-/// The slot under a pointer `(x, y)` from the wheel's middle: the box it is in (with `margin` around
+/// The slot under a pointer `(x, y)` from the wheel's middle: the box it is in (with [`WHEEL_MARGIN`] around
 /// each), else, past [`WHEEL_INNER`], the slot whose direction is nearest the pointer's: the boxes
 /// leave gaps beside the diagonal slots and end at about 0.36, and a pointer in a gap or flung past
 /// the wheel still picks the slot it points at.
-fn slot_at((x, y): (f32, f32), margin: f32) -> Option<usize> {
+fn slot_at((x, y): (f32, f32)) -> Option<usize> {
     let distance = |&(cx, cy): &(f32, f32)| (x - cx).hypot(y - cy);
     let boxed = WHEEL_SLOTS
         .iter()
         .enumerate()
-        .filter(|&(_, &(cx, cy))| (x - cx).abs() <= WHEEL_BOX_HALF.0 + margin && (y - cy).abs() <= WHEEL_BOX_HALF.1 + margin)
+        .filter(|&(_, &(cx, cy))| (x - cx).abs() <= WHEEL_BOX_HALF.0 + WHEEL_MARGIN && (y - cy).abs() <= WHEEL_BOX_HALF.1 + WHEEL_MARGIN)
         .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
         .map(|(k, _)| k);
     if boxed.is_some() || x.hypot(y) < WHEEL_INNER {
@@ -333,14 +325,6 @@ fn slot_at((x, y): (f32, f32), margin: f32) -> Option<usize> {
         .enumerate()
         .min_by(|a, b| off(a.1).total_cmp(&off(b.1)))
         .map(|(k, _)| k)
-}
-
-fn wheel_margin() -> f32 {
-    rico::settings::settings().rico.wheel_margin.get()
-}
-
-fn wheel_counts_per_height() -> f32 {
-    rico::settings::settings().rico.wheel_speed.get()
 }
 
 fn mouse_pad(pressed: u8, right_x: f32, right_y: f32, driving: bool) -> PadState {
@@ -443,7 +427,7 @@ mod tests {
             ("past slot 6 (down)", (0.03, 0.5), Some(6)),
         ];
         for (name, pointer, want) in cases {
-            assert_eq!(slot_at(pointer, 0.015), want, "{name}");
+            assert_eq!(slot_at(pointer), want, "{name}");
         }
     }
 }

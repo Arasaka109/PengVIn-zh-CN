@@ -12,7 +12,7 @@
 //! Every block is shown at B, whatever kind of chunk made it: the allocator packs the CPU's
 //! (virtual) chunks from the bottom of the window and the GPU's (physical) from the top, so blocks
 //! are of one kind but where the two meet; nothing shows yet that the title never hands the card a
-//! virtual chunk's B address, so B is kept for them. With `dev.pager_vram` the allocator
+//! virtual chunk's B address, so B is kept for them. With card memory the allocator
 //! keeps the kinds in blocks of their own, and a block of placed chunks is shown whole and its
 //! B view bound to card memory once ([`ProviderBacking::place_in_vram`]); it is unbound before
 //! its views go, or when RAM chunks take it over idle.
@@ -48,7 +48,7 @@ pub(crate) trait Views {
     /// The title was handed `[at, at + len)` of a view again over kept backing, as at a mapping.
     fn handed_again(&mut self, at: usize, len: usize);
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
-    /// memory (`dev.pager_vram`).
+    /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
     /// Shows the card the block's RAM again at `b`; false when the card memory would not go.
     fn unbind_vram(&mut self, b: usize) -> bool;
@@ -252,7 +252,7 @@ struct Block {
     /// The kind of the commit that made it (with card memory on, of its last commit: one kind's
     /// live pages at a time).
     kind: Kind,
-    /// The card reads card memory under it, not its pool (`dev.pager_vram`, placed chunks).
+    /// The card reads card memory under it, not its pool (placed chunks).
     vram: bool,
     /// Kept with its pool until teardown, and passed over by hand-outs ([`Host::refuses`]): its
     /// views could not be taken away, the driver would not take its card memory back, or the
@@ -298,7 +298,7 @@ pub(crate) struct ProviderBacking<V = UnifiedMemory> {
     clock: u64,
     rollback_failed: bool,
     reserve_next: bool,
-    /// Placed chunks' blocks are bound to card memory at B (`dev.pager_vram`).
+    /// Placed chunks' blocks are bound to card memory at B.
     vram: bool,
     /// When the driver last refused a bind ([`VRAM_BIND_PAUSE`]).
     bind_refused: Option<Instant>,
@@ -527,7 +527,7 @@ impl<V: Views> ProviderBacking<V> {
         true
     }
 
-    /// Binds placed chunks' blocks to card memory at B from now on (`dev.pager_vram`):
+    /// Binds placed chunks' blocks to card memory at B from now on:
     /// only before any block is made, and only with distinct windows (A stays the RAM).
     pub(crate) fn place_in_vram(&mut self) -> bool {
         if !self.blocks.is_empty() || self.cpu == self.card {

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use crate::clock::Instant;
@@ -26,42 +26,7 @@ pub(crate) fn begin_table_drain() -> u64 {
     DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-#[derive(Default)]
-pub(crate) struct FastHasher<const ROTATE: u32 = 0>(u64);
-
-impl<const ROTATE: u32> Hasher for FastHasher<ROTATE> {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0.rotate_right(ROTATE)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            let w = u64::from_ne_bytes(chunk);
-            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        for &b in rest {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-/// A map hashed by `FastHasher` (a multiply-rotate over the key's words): for keys that are our own addresses, handles and ids, where SipHash's protection buys nothing.
-pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) use crate::fast_hash::{FastHasher, FastMap};
 type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 #[repr(align(128))]
@@ -241,7 +206,6 @@ const CAP_DOWN_DEADBAND_PRESSURED: u64 = 64 * MIB;
 const CAP_MAX_STEP_UP: u64 = 512 * MIB;
 const CAP_MAX_STEP_DOWN_CALM: u64 = 256 * MIB;
 const CAP_MAX_STEP_DOWN_PRESSURED: u64 = 1024 * MIB;
-const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
 
 /// Feedback uses `non_pool_vram = vram_used - pools_resident`, invariant to eviction and piece-return lag, so the steady-state cap is `(vram_total - vram_reserve - non_pool_vram) - POOL_SLACK_RESERVE`.
 #[derive(Debug, Clone, Copy)]
@@ -356,9 +320,7 @@ fn update_dynamic_cache_cap(pools_used: u64, pools_resident: u64) -> u64 {
     cap
 }
 
-pub(crate) fn refresh_budget() -> crate::d3d12x::accounts::BudgetSample {
-    crate::d3d12x::accounts::refresh_budget_sample(BUDGET_REFRESH_EVERY)
-}
+pub(crate) use crate::d3d12x::accounts::refresh_budget;
 
 /// What the image pools may hold before count-0 images are let go: it tracks physical VRAM and GTT headroom and falls back to 4096 MiB when sysfs reports `vram_total == 0`.
 pub(crate) fn cache_cap() -> u64 {

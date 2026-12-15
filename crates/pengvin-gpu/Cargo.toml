@@ -17,6 +17,7 @@ sha2.workspace = true
 libc.workspace = true
 tracing.workspace = true
 pengvin-core.workspace = true
+pengvin-vk.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 pengvin-formats.workspace = true
@@ -34,7 +35,7 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = ["pengvin-linux/diagnostics"]
+diagnostics = ["pengvin-linux/diagnostics", "pengvin-vk/diagnostics"]
 # `translation_dump --tally`: the translation counts its SPIR-V by GFX op and helper (`pengvin_shader::spirv::op_tally`).
 op-tally = ["pengvin-shader/op-tally"]
 

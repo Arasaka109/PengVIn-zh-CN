@@ -1,0 +1,176 @@
+{
+  "first": 26516,
+  "last": 43473,
+  "route_frames": 16958,
+  "rows": [
+    {
+      "calls_per_frame_histogram": {
+        "2": 1,
+        "3": 16957
+      },
+      "commands": 50873,
+      "detail_histogram": {
+        "1": 50873
+      },
+      "frames_with_commands": 16958,
+      "gpu_ns": 1275023655,
+      "id": "0a129c54",
+      "kinds": {
+        "dispatch": 50873
+      },
+      "max_us": 166.722,
+      "mean_us": 25.062875297308988,
+      "min_us": 3.48,
+      "name": "CS_GenerateRayBinOffsets_895d2139_Wrapped",
+      "p01_us": 4.441,
+      "p05_us": 5.04,
+      "p50_us": 25.88,
+      "p95_us": 47.6,
+      "p99_us": 79.441,
+      "reversed": 0,
+      "route_frames": 16958,
+      "threshold_counts": [
+        {
+          "at_or_below": 11389,
+          "threshold_us": 15
+        },
+        {
+          "at_or_below": 35947,
+          "threshold_us": 30
+        },
+        {
+          "at_or_below": 48851,
+          "threshold_us": 50
+        },
+        {
+          "at_or_below": 49692,
+          "threshold_us": 60
+        },
+        {
+          "at_or_below": 50745,
+          "threshold_us": 100
+        },
+        {
+          "at_or_below": 50873,
+          "threshold_us": 200
+        },
+        {
+          "at_or_below": 50873,
+          "threshold_us": 400
+        }
+      ]
+    },
+    {
+      "calls_per_frame_histogram": {
+        "1": 16958
+      },
+      "commands": 16958,
+      "detail_histogram": {
+        "57600": 16958
+      },
+      "frames_with_commands": 16958,
+      "gpu_ns": 356240263,
+      "id": "60c14790",
+      "kinds": {
+        "dispatch": 16958
+      },
+      "max_us": 49.681,
+      "mean_us": 21.00720975350867,
+      "min_us": 20.12,
+      "name": "CS_ScreenProbes_GenerateRayBins_59938a8c_Wrapped",
+      "p01_us": 20.36,
+      "p05_us": 20.48,
+      "p50_us": 20.8,
+      "p95_us": 21.401,
+      "p99_us": 22.441,
+      "reversed": 0,
+      "route_frames": 16958,
+      "threshold_counts": [
+        {
+          "at_or_below": 0,
+          "threshold_us": 15
+        },
+        {
+          "at_or_below": 16857,
+          "threshold_us": 30
+        },
+        {
+          "at_or_below": 16958,
+          "threshold_us": 50
+        },
+        {
+          "at_or_below": 16958,
+          "threshold_us": 60
+        },
+        {
+          "at_or_below": 16958,
+          "threshold_us": 100
+        },
+        {
+          "at_or_below": 16958,
+          "threshold_us": 200
+        },
+        {
+          "at_or_below": 16958,
+          "threshold_us": 400
+        }
+      ]
+    },
+    {
+      "calls_per_frame_histogram": {
+        "1": 16958
+      },
+      "commands": 16958,
+      "detail_histogram": {
+        "1": 16958
+      },
+      "frames_with_commands": 16958,
+      "gpu_ns": 1956419657,
+      "id": "dfd3007e",
+      "kinds": {
+        "dispatch": 16958
+      },
+      "max_us": 429.369,
+      "mean_us": 115.36853738648425,
+      "min_us": 74.842,
+      "name": "CS_GenerateRayBinOffsets_d9de1a55_Wrapped",
+      "p01_us": 81.322,
+      "p05_us": 88.961,
+      "p50_us": 113.482,
+      "p95_us": 140.882,
+      "p99_us": 153.243,
+      "reversed": 0,
+      "route_frames": 16958,
+      "threshold_counts": [
+        {
+          "at_or_below": 0,
+          "threshold_us": 15
+        },
+        {
+          "at_or_below": 0,
+          "threshold_us": 30
+        },
+        {
+          "at_or_below": 0,
+          "threshold_us": 50
+        },
+        {
+          "at_or_below": 0,
+          "threshold_us": 60
+        },
+        {
+          "at_or_below": 2919,
+          "threshold_us": 100
+        },
+        {
+          "at_or_below": 16861,
+          "threshold_us": 200
+        },
+        {
+          "at_or_below": 16953,
+          "threshold_us": 400
+        }
+      ]
+    }
+  ]
+}

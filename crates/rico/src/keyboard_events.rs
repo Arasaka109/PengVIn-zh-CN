@@ -14,7 +14,7 @@ pub use typing::{View as TypingView, view as typing_view};
 
 use pengvin_linux::title;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 const KEYBOARD_SLOT: usize = 0x9ab_14c8;
 const PAD_SLOT: usize = 0x9ab_14d0;
@@ -95,6 +95,67 @@ type KeyEntry = (u32, Vec<u32>, Vec<u32>);
 
 static KEY_MAP: pengvin_probe::Mutex<Vec<KeyEntry>> = pengvin_probe::Mutex::new(Vec::new());
 
+pub const MOVEMENT: [(&str, &str); 4] =
+    [("MOVE_FORWARD", "W"), ("MOVE_BACK", "S"), ("MOVE_LEFT", "A"), ("MOVE_RIGHT", "D")];
+
+pub(crate) const MOVE_DEFAULTS: [u32; 4] = [0x57, 0x53, 0x41, 0x44];
+
+static MOVE_KEYS: [AtomicU32; 4] =
+    [AtomicU32::new(0x57), AtomicU32::new(0x53), AtomicU32::new(0x41), AtomicU32::new(0x44)];
+
+pub(crate) fn movement(name: &str) -> Option<usize> {
+    MOVEMENT.iter().position(|(known, _)| *known == name)
+}
+
+pub(crate) fn move_keys() -> [u32; 4] {
+    [0, 1, 2, 3].map(|direction: usize| MOVE_KEYS[direction].load(Ordering::Relaxed))
+}
+
+fn move_direction(key: u32) -> Option<usize> {
+    move_keys().iter().position(|&bound| bound == key)
+}
+
+pub fn move_key(key: u8) -> bool {
+    move_direction(u32::from(key)).is_some()
+}
+
+fn movement_keys(text: &str) -> [u32; 4] {
+    let mut keys = MOVE_DEFAULTS;
+    for line in text.lines().map(|line| line.split('#').next().unwrap_or("")) {
+        let Some((name, key)) = line.split_once('=') else { continue };
+        let Some(direction) = movement(name.trim()) else { continue };
+        match key_code(key) {
+            Some(vk) => keys[direction] = vk,
+            None => tracing::warn!(target: "keyboard_events", key = key.trim(), name = name.trim(), "key binds: unknown key name"),
+        }
+    }
+    keys
+}
+
+fn rekeyed(vk: u32, keys: [u32; 4]) -> u32 {
+    if let Some(direction) = MOVE_DEFAULTS.iter().position(|&default| default == vk) {
+        keys[direction]
+    } else if let Some(direction) = keys.iter().position(|&bound| bound == vk) {
+        MOVE_DEFAULTS[direction]
+    } else {
+        vk
+    }
+}
+
+fn moved(map: Vec<KeyEntry>, keys: [u32; 4]) -> Vec<KeyEntry> {
+    let (moves, rest): (Vec<KeyEntry>, Vec<KeyEntry>) =
+        map.into_iter().partition(|(vk, _, _)| MOVE_DEFAULTS.contains(vk));
+    let mut out: Vec<KeyEntry> =
+        moves.into_iter().map(|(vk, play, menu)| (rekeyed(vk, keys), play, menu)).collect();
+    for (vk, play, menu) in rest {
+        let vk = rekeyed(vk, keys);
+        if !out.iter().any(|(taken, _, _)| *taken == vk) {
+            out.push((vk, play, menu));
+        }
+    }
+    out
+}
+
 /// The action whose activity tells play from a menu: on foot and in vehicles it is active (+0x158
 /// bit 2); the pause menu and the like turn it off (seen in the title: 0x0a in play, 0x08 in a menu).
 const PLAY_ACTION: u32 = 0x8fd0_15d8; // INPUT_MOVE_UP_ONLY
@@ -122,6 +183,10 @@ const ARROWS: [u32; 4] = [0x25, 0x26, 0x27, 0x28];
 /// the d-pad while they are down; here they are not translated in play.
 pub fn arrows_are_dpad() -> bool {
     crate::enabled() && crate::settings::settings().rico.arrows_dpad
+}
+
+fn dpad_arrow(key: u32) -> bool {
+    ARROWS.contains(&key) && move_direction(key).is_none() && arrows_are_dpad()
 }
 
 static DOWN: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
@@ -571,13 +636,12 @@ const MOVE_LR: u32 = joaat("INPUT_MOVE_LR");
 const MOVE_UD: u32 = joaat("INPUT_MOVE_UD");
 
 fn free_move_stick(key: u32) -> Option<(u32, f32)> {
-    match key {
-        0x57 => Some((0x3011, -1.0)),
-        0x53 => Some((0x3011, 1.0)),
-        0x41 => Some((0x3010, -1.0)),
-        0x44 => Some((0x3010, 1.0)),
-        _ => None,
-    }
+    Some(match move_direction(key)? {
+        0 => (0x3011, -1.0),
+        1 => (0x3011, 1.0),
+        2 => (0x3010, -1.0),
+        _ => (0x3010, 1.0),
+    })
 }
 
 pub static IN_FREE_MOVE: AtomicBool = AtomicBool::new(false);
@@ -594,7 +658,7 @@ fn free_move_menu(base: usize) -> bool {
 }
 
 fn minigame_key(key: u32) -> bool {
-    matches!(key, 0x57 | 0x44 | 0x41 | 0x53)
+    move_direction(key).is_some()
 }
 
 static TAP_LEVEL: pengvin_probe::Mutex<(f32, Option<std::time::Instant>)> =
@@ -935,15 +999,17 @@ fn watch_menus(base: usize) {
             pad_first(),
         );
         typing::set_screen(triggers && !menu && !wheel);
-        // The trigger prompt turns the test on; once on it stays for as long as the screen's
-        // actions do. Only while the prompts' labels can be read: without them a done word's
-        // wait would never end, so the mouse stays the input.
+        // The trigger prompt turns the test on, and only one whose label the test knows (a
+        // machine it has not met, or one with a trigger per arm, keeps the mouse); once on it
+        // stays for as long as the screen's actions do. Only while the prompts' labels can be
+        // read: without them a done word's wait would never end, so the mouse stays the input.
         let seen = (typing::screen() && (typing::on() || typing::prompt_up(rotate_ms())))
             .then(|| typing::read_labels(base))
             .flatten();
-        typing::set_on(seen.is_some(), rotate_ms() as usize);
-        if let Some(seen) = seen {
-            typing::labels(seen);
+        let on = typing::stays_on(typing::on(), seen.as_deref());
+        typing::set_on(on, rotate_ms() as usize);
+        if let Some(seen) = seen.filter(|_| on) {
+            typing::labels(&seen);
         }
         if typing::on() && script_ptrs[0] != 0 && crate::settings::settings().rico.listen {
             // The left script trigger as the title holds it (the word the listen watch reads)
@@ -1200,7 +1266,7 @@ fn press_again(base: usize, veh: bool) {
     }
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in down {
-        if held.iter().any(|h| h.key == key) || (arrows_are_dpad() && ARROWS.contains(&key)) {
+        if held.iter().any(|h| h.key == key) || dpad_arrow(key) {
             continue;
         }
         let Some((_, play, _)) = map.iter().find(|(k, _, _)| *k == key) else {
@@ -1253,10 +1319,6 @@ const LAST_SOURCE: usize = 0xab7_b114;
 /// update 0x1407a4150 sets it each frame from the player's paired devices; a pad is paired once
 /// its reading has a button down (seen in the title with a watch on the byte).
 const PAD_CONNECTED: usize = 0x9ab_213c;
-
-pub fn mouse_device_on() -> bool {
-    crate::enabled() && crate::settings::settings().rico.mouse_device
-}
 
 static PAIR_TAP: pengvin_probe::Mutex<Option<std::time::Instant>> = pengvin_probe::Mutex::new(None);
 
@@ -2273,17 +2335,29 @@ fn deep_codes(vk: u32) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn parse_deep_binds(spec: &str) -> Result<Vec<(u32, Vec<u32>)>, String> {
+pub(crate) type DeepKeys = (Vec<(u32, Vec<u32>)>, [u32; 4]);
+
+pub(crate) fn parse_deep_binds(spec: &str) -> Result<DeepKeys, String> {
     let mut keys: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut moves = MOVE_DEFAULTS;
     for bind in spec.split(';').filter(|bind| !bind.trim().is_empty()) {
         let (key, actions) = bind
             .split_once('=')
             .ok_or_else(|| format!("`{bind}` is not KEY=ACTION,ACTION"))?;
         let vk = key_code(key.trim()).ok_or_else(|| format!("`{}` is not a key", key.trim()))?;
+        let mut moving = false;
         let ids = actions
             .split(',')
             .map(str::trim)
             .filter(|a| !a.is_empty())
+            .filter(|a| {
+                let direction = movement(a);
+                if let Some(direction) = direction {
+                    moves[direction] = vk;
+                    moving = true;
+                }
+                direction.is_none()
+            })
             .map(|a| match a.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).ok().ok_or_else(|| format!("`{a}` is not an action")),
                 None if a.starts_with("INPUT_") => Ok(joaat(a)),
@@ -2291,6 +2365,9 @@ pub(crate) fn parse_deep_binds(spec: &str) -> Result<Vec<(u32, Vec<u32>)>, Strin
             })
             .collect::<Result<Vec<u32>, String>>()?;
         if ids.is_empty() {
+            if moving {
+                continue;
+            }
             return Err(format!("`{bind}` names no action"));
         }
         if let Some((_, saved)) = keys.iter_mut().find(|(key, _)| *key == vk) {
@@ -2299,7 +2376,7 @@ pub(crate) fn parse_deep_binds(spec: &str) -> Result<Vec<(u32, Vec<u32>)>, Strin
             keys.push((vk, ids));
         }
     }
-    Ok(keys)
+    Ok((keys, moves))
 }
 
 /// A key's conditions: "K unless A + B" (blocked while any is active), "K if A + B" (only while all
@@ -2359,8 +2436,8 @@ pub fn bindings(text: &str) -> Result<Vec<Binding<'_>>, String> {
         let invalid = || format!("Invalid key binding on line {}.", index + 1);
         let (action, keys) = line.split_once('=').ok_or_else(invalid)?;
         let action = action.trim();
-        let pad = pad_button(action).is_some();
-        if action.is_empty() || (action.starts_with("PAD_") && !pad)
+        let single = pad_button(action).is_some() || movement(action).is_some();
+        if action.is_empty() || (action.starts_with("PAD_") && !single)
             || action.strip_prefix("0x").is_some_and(|hex| u32::from_str_radix(hex, 16).unwrap_or(0) == 0)
         {
             return Err(invalid());
@@ -2369,7 +2446,7 @@ pub fn bindings(text: &str) -> Result<Vec<Binding<'_>>, String> {
             return Err(invalid());
         }
         for part in keys.split(',').map(str::trim).filter(|part| !part.is_empty()) {
-            let key = if pad {
+            let key = if single {
                 keys.trim()
             } else if let Some(key) = part.strip_suffix('!').or_else(|| part.strip_suffix('^')) {
                 key.trim()
@@ -2398,6 +2475,9 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
             continue;
         };
         let action = action.trim();
+        if movement(action).is_some() {
+            continue;
+        }
         if let Some(source) = pad_button(action) {
             match key_code(keys.trim()) {
                 Some(vk) => homes.push((source, vk)),
@@ -3269,13 +3349,8 @@ unsafe fn translate(me: &Relay, e: &Event) {
             _ => {}
         }
     }
-    if let Some(bit) = match key {
-        0x57 => Some(0u8),
-        0x53 => Some(1),
-        0x41 => Some(2),
-        0x44 => Some(3),
-        _ => None,
-    } {
+    let direction = move_direction(key);
+    if let Some(bit) = direction {
         let held = MAP_WASD.load(Ordering::Relaxed) & (1 << bit) != 0;
         if (e.kind == 7 && IN_MAP.load(Ordering::Relaxed)) || (e.kind == 11 && held) {
             if e.kind == 7 {
@@ -3293,6 +3368,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
     }
     if let Some(bit) = match key {
+        _ if direction.is_some() => None,
         0x68 => Some(0u8),
         0x65 | 0x62 => Some(1),
         0x64 => Some(2),
@@ -3426,7 +3502,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
     }
     let base = IMAGE.load(Ordering::Relaxed);
     let in_menu = in_menu_now(base) && !IN_WHEEL.load(Ordering::Relaxed);
-    if e.kind == 7 && !in_menu && arrows_are_dpad() && ARROWS.contains(&key) {
+    if e.kind == 7 && !in_menu && dpad_arrow(key) {
         return;
     }
     let actions: Vec<u32> = if in_menu {
@@ -3505,7 +3581,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if !in_menu && IN_HOTWIRE.load(Ordering::Relaxed) && minigame_key(key) {
-                if key == 0x57 {
+                if move_direction(key) == Some(0) {
                     tap_level(crate::turn::tap_tune().0);
                 }
                 return;
@@ -4344,8 +4420,30 @@ pub const DEFAULT_KEY_BINDS: &str = include_str!("../../../config/key-binds.rdr2
 pub fn start(base: usize) {
     IMAGE.store(base, Ordering::Relaxed);
     const NATIVE_KEYS: &str = include_str!("../../../config/native-keys.default.txt");
-    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) = parse_native_keys(NATIVE_KEYS);
-    let _ = NEGATED.set(negated_axes(NATIVE_KEYS));
+    let text = if !crate::enabled() {
+        None
+    } else {
+        match &crate::settings::settings().key_binds {
+            crate::settings::KeyBinds::BuiltIn => Some(DEFAULT_KEY_BINDS.to_owned()),
+            crate::settings::KeyBinds::Keys(_) => None,
+            crate::settings::KeyBinds::File(file) => std::fs::read_to_string(file)
+                .inspect_err(|e| tracing::warn!(target: "keyboard_events", error = %e, file = %file, "key binds: file not read"))
+                .ok(),
+        }
+    };
+    let mut moves = match &crate::settings::settings().key_binds {
+        crate::settings::KeyBinds::Keys(binds) if crate::enabled() => binds.moves,
+        _ => text.as_deref().map_or(MOVE_DEFAULTS, movement_keys),
+    };
+    if (1..4).any(|i| moves[..i].contains(&moves[i])) {
+        tracing::warn!(target: "keyboard_events", keys = ?moves, "key binds: two movement directions share a key, the defaults are kept");
+        moves = MOVE_DEFAULTS;
+    }
+    for (slot, key) in MOVE_KEYS.iter().zip(moves) {
+        slot.store(key, Ordering::Relaxed);
+    }
+    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) = moved(parse_native_keys(NATIVE_KEYS), moves);
+    let _ = NEGATED.set(negated_axes(NATIVE_KEYS).into_iter().map(|(vk, id)| (rekeyed(vk, moves), id)).collect());
     let _ = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Io,
         "menu watch",
@@ -4353,22 +4451,14 @@ pub fn start(base: usize) {
         move || watch_menus(base),
     );
     let mut binds = Vec::new();
-    let deep_spec = if !crate::enabled() {
-        None
-    } else {
-        match &crate::settings::settings().key_binds {
-            crate::settings::KeyBinds::BuiltIn => Some(parse_key_binds_file(DEFAULT_KEY_BINDS)),
-            crate::settings::KeyBinds::Keys(binds) => Some(binds.keys.clone()),
-            crate::settings::KeyBinds::File(file) => match std::fs::read_to_string(file) {
-                Ok(text) => Some(parse_key_binds_file(&text)),
-                Err(e) => {
-                    tracing::warn!(target: "keyboard_events", error = %e, file = %file, "key binds: file not read");
-                    None
-                }
-            },
-        }
+    let deep_spec = match &crate::settings::settings().key_binds {
+        crate::settings::KeyBinds::Keys(binds) if crate::enabled() => Some(binds.keys.clone()),
+        _ => text.as_deref().map(parse_key_binds_file),
     };
     if let Some(deep) = deep_spec {
+        for key in moves.into_iter().filter(|key| deep.iter().any(|(bound, _)| bound == key)) {
+            tracing::warn!(target: "keyboard_events", key = format_args!("{key:#x}"), "key binds: a movement key has actions of its own and does not move");
+        }
         let spec = format!("{} keys", deep.len());
         binds.extend(binding_records(&deep));
         tracing::info!(target: "keyboard_events", keys = deep.len(), records = binds.len(), spec, "deep binds: keys get sources of their own");

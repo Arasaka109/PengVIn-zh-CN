@@ -30,7 +30,7 @@ macro_rules! groups {
 }
 
 groups! {
-    "Preset": [preset, rt_local_shadow_fix],
+    "Preset": [preset],
     "Lighting": [
         ambient_lighting_quality, lighting_quality, global_illumination_quality, reflection_quality, mirror_quality,
         subsurface_scatter_quality, alpha_transmission, scattering_volume_quality, volumetrics_lighting_quality,
@@ -119,8 +119,6 @@ pub struct Row {
     pub preset: Preset,
     /// `title.console` is the Series S, which decides what the console preset is.
     pub series_s: bool,
-    /// `dev.lod_scale`, which wins over `graphics.lod_scale`, and whether a `--set` of this run gave it.
-    pub dev_lod_scale: Option<(f32, bool)>,
 }
 
 /// The rows of `resolved`, one for each of [`KEYS`] and in that order.
@@ -147,7 +145,6 @@ pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
                     .and_then(|entry| entry.value.clone()),
                 preset: settings.graphics.preset,
                 series_s: settings.title.console == Console::SeriesS,
-                dev_lod_scale: settings.dev.lod_scale.map(|scale| (scale.get(), false)),
                 entry,
             }
         })
@@ -155,12 +152,9 @@ pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
 }
 
 impl Row {
-    // The preset and the fix always have a value: their lists offer no removal.
+    // The preset always has a value: its list offers no removal.
     fn optional(&self) -> bool {
-        !matches!(
-            self.entry.key.as_str(),
-            "graphics.preset" | "graphics.rt_local_shadow_fix"
-        )
+        self.entry.key != "graphics.preset"
     }
 
     /// What removing the key from the open layer leaves: the base file's value, else the preset's.
@@ -196,24 +190,13 @@ impl Row {
             }
         }
         let key = self.entry.key.as_str();
-        match self.dev_lod_scale {
-            Some((scale, set)) if key == "graphics.lod_scale" => {
-                let by = if set { "--set " } else { "" };
-                notes.push(format!(
-                    "{by}dev.lod_scale = {scale} takes priority in the title."
-                ));
-            }
-            // A saved pause menu value beats the preset, never an explicit [graphics] one.
-            _ if self.entry.value.is_none()
-                && matches!(
-                    key,
-                    "graphics.lod_scale" | "graphics.motion_blur" | "graphics.motion_blur_scale"
-                ) =>
-            {
-                notes
-                    .push("A value saved by the pause menu takes priority in the title.".to_owned());
-            }
-            _ => {}
+        if self.entry.value.is_none()
+            && matches!(
+                key,
+                "graphics.lod_scale" | "graphics.motion_blur" | "graphics.motion_blur_scale"
+            )
+        {
+            notes.push("A value saved by the pause menu takes priority in the title.".to_owned());
         }
         notes.join(" ")
     }
@@ -633,11 +616,9 @@ mod tests {
 
     #[test]
     fn the_rows_under_an_older_control_say_that_it_takes_priority() {
-        let (_dir, file) =
-            config("[dev]\nlod_scale = 2.0\n[graphics]\nlod_scale = 1.5\nmotion_blur = false\n");
+        let (_dir, file) = config("[graphics]\nlod_scale = 1.5\nmotion_blur = false\n");
         let rows = open(&file, None);
         for (key, older, said) in [
-            ("graphics.lod_scale", "dev.lod_scale", true),
             ("graphics.motion_blur", "pause menu", false),
             ("graphics.motion_blur_scale", "pause menu", true),
             ("graphics.sharpen_enabled", "pause menu", false),
@@ -647,20 +628,12 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_and_the_fix_show_their_value_and_offer_no_removal() {
+    fn the_preset_shows_its_value_and_offers_no_removal() {
         let (_dir, file) = config("");
         let rows = open(&file, None);
-        for (key, want) in [
-            ("graphics.preset", "Console default"),
-            ("graphics.rt_local_shadow_fix", "On"),
-        ] {
-            let row = row(&rows, key);
-            assert_eq!(shown(row).1, want);
-            assert!(
-                row.options().0.iter().all(|pick| pick.value.is_some()),
-                "{key}"
-            );
-        }
+        let row = row(&rows, "graphics.preset");
+        assert_eq!(shown(row).1, "Console default");
+        assert!(row.options().0.iter().all(|pick| pick.value.is_some()));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{AttrSource, Cfg, Plan, Terminator};
 use crate::native::{ResourceType, RootType, UsedResource};
-use crate::spirv::{HostGfx, RayNodes, ShaderOptions, TopLevel};
+use crate::spirv::{HostGfx, RayNodes, ShaderOptions};
 use sha2::{Digest, Sha256};
 
 // CS_Primary_GatherVBuffer_WithFar (cfd143c2).
@@ -41,7 +41,6 @@ fn gather_headers(code: &[u8], opts: &ShaderOptions) -> Option<[usize; 8]> {
         && target.native_lanes()
         && !target.nvidia_shapes
         && target.ray_nodes == RayNodes::Structures
-        && target.top_level == TopLevel::TitleAddress
         && !opts.wave64
         && opts.lds_bytes == 2048
         && opts.scratch_bytes == 0

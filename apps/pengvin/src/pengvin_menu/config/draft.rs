@@ -163,14 +163,13 @@ rows! {
     SID_PERF_SCALE = 61: perf_hud_scale, set_perf_hud_scale, f32, display().perf_hud_scale => super::reset_perf_hud_look(shared::PERF_HUD_SCALE);
     SID_PERF_ALPHA = 62: perf_hud_alpha, set_perf_hud_alpha, f32, alpha(display().perf_hud_alpha) => super::reset_perf_hud_look(shared::PERF_HUD_ALPHA);
     SID_PERF_BACKGROUND = 63: perf_hud_background, set_perf_hud_background, f32, display().perf_hud_background => super::reset_perf_hud_look(shared::PERF_HUD_BACKGROUND);
-    SID_UPS_ACTIVE = 10: upscaler_backend, set_upscaler_backend, i32, super::on_this_gpu(shared::backend_of(display().selected_upscaler()) as i32) => super::reset_upscaler();
+    SID_UPS_ACTIVE = 10: upscaler_backend, set_upscaler_backend, i32, super::on_this_gpu(shared::backend_of(display().upscaler) as i32) => super::reset_upscaler();
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, shared::quality_index(display().upscaler_quality) => super::reset_upscaler_quality();
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, display().fsr4_model.row() => super::reset_fsr4_model();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, super::dlss_index(display()) => super::reset_dlss_preset();
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, display().fsr_sharpness.get() => super::reset_fsr_sharpness();
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, inherited_generation() => super::reset_frame_generation();
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
-    SID_REFLEX = 22: reflex_mode, set_reflex_mode, i32, super::DEFAULT_REFLEX;
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, shared::frame_start_index(display().frame_start).min(super::frame_start_last()) => super::reset_frame_start();
     SID_TAA = 30: taa_mode, set_taa_mode, i32, super::DEFAULT_TAA_MODE;
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::DEFAULT_MOTION_BLUR;
@@ -179,14 +178,8 @@ rows! {
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, i32::from(display().texture_detail.drop()) => super::reset_texture_detail();
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
-    SID_HDR_TM = 35: hdr_tonemapper, set_hdr_tonemapper, i32, super::DEFAULT_HDR_TONEMAPPER;
-    SID_HDR_PEAK = 36: hdr_peak_nits, set_hdr_peak_nits, f32, super::DEFAULT_HDR_PEAK;
-    SID_INPUT = 37: input_method, set_input_method, i32, super::DEFAULT_INPUT_METHOD;
-    SID_PROMPTS = 38: prompt_style, set_prompt_style, i32, super::DEFAULT_PROMPT_STYLE;
-    SID_INV_Y = 39: mouse_invert_y, set_mouse_invert_y, bool, super::DEFAULT_MOUSE_INVERT_Y;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, super::inherited_settings().input.adaptive_triggers => super::reset_adaptive_triggers();
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, super::inherited_settings().audio.controller_speaker => super::reset_controller_speaker();
-    SID_RED_BG = 40: red_background_tint, set_red_background_tint, bool, super::DEFAULT_RED_BG_TINT;
     SID_SOLID_ICON = 41: solid_unfocused_icon, set_solid_unfocused_icon, bool, super::DEFAULT_SOLID_UNFOCUSED;
     SID_STROKE_W = 42: icon_stroke_width, set_icon_stroke_width, f32, super::DEFAULT_STROKE_WIDTH;
     SID_ICON_COLOR = 43: icon_color, set_icon_color, i32, super::DEFAULT_ICON_COLOR;
@@ -245,7 +238,7 @@ pub fn multiplier() -> i32 {
     }
     if matches!(read(|d| d.frame_gen_mode), Edit::Keep) {
         if matches!(read(|d| d.frame_gen_backend), Edit::Reset) {
-            return display().dlss_frame_generation_frames.get() as i32 - 2;
+            return display().frame_generation_frames.get() as i32 - 2;
         }
         return super::selected_multiplier();
     }

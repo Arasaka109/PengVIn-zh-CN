@@ -76,6 +76,14 @@ fn find_ext_inst_word_counts(words: &[u32], ext_name: &str) -> Vec<(u32, usize)>
 }
 
 #[test]
+fn operandless_vop1_translates_whatever_its_unread_src0_holds() {
+    let code = words_to_bytes(&[0x7e00_00ff, 0x7e00_36fa, 0x7e00_82f9, S_ENDPGM]);
+    let opts = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+}
+
+#[test]
 fn translates_all_shader_stages_and_validates() {
     let code = words_to_bytes(&[S_ENDPGM]);
     for stage in [
@@ -1051,6 +1059,11 @@ fn native_buffer_scalar_and_image_coherence_flags() {
             (RADV_RAW_DESC_UAV_ATOMIC, false),
         ]
     );
+
+    // DLC without GLC also requires coherent loads, including formatted buffers; stores stay as they were.
+    let dlc = |[op, args]: [u32; 2]| [op | (1 << 15), args];
+    let calls = compile(&[&dlc(buf_load(false)), &dlc(fmt_load(false)), &dlc(buf_store(false)), &dlc(fmt_store(false))], 32);
+    assert_eq!(calls.iter().map(is_coherent).collect::<Vec<_>>(), [true, true, false, false]);
 
     // 4. Plain single-wave image_load_mip keeps RADV_RAW_DESC_FETCH without COHERENT.
     let calls = compile(&[&img_load_mip(false)], 32);
@@ -5399,6 +5412,30 @@ fn spirv_has_exec_mode(words: &[u32], mode: u32) -> bool {
 }
 
 #[test]
+fn global_and_flat_loads_honor_dlc_independently_of_glc() {
+    let opts = ShaderOptions { stage: ShaderStage::Compute, workgroup_size: [32, 1, 1], ..ShaderOptions::default() };
+    for op in [0xDC30_8000, 0xDC30_0000] { // global_load_dword, flat_load_dword
+        for flags in [0, 1 << 12, 1 << 16, (1 << 12) | (1 << 16)] {
+            let code = words_to_bytes(&[
+                op | flags, 0x037D_0001, // v3, v[1:2]
+                0xDC70_9000, 0x007D_0301, // global_store_dword v[1:2], v3, off, dlc
+                S_ENDPGM,
+            ]);
+            let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
+            let insts = spirv_insts(&shader.words);
+            let volatile = |wanted: u32, mask_at: usize| {
+                insts.iter().any(|(op, args)| {
+                    *op == wanted && args.get(mask_at).is_some_and(|mask| mask & MEM_ACCESS_VOLATILE != 0)
+                })
+            };
+            assert_eq!(volatile(OP_LOAD, 3), flags != 0, "op={op:x} flags={flags:x}");
+            assert!(!volatile(OP_STORE, 2), "a store with DLC alone stays as it was: op={op:x} flags={flags:x}");
+            assert_spirv_valid(&shader.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn coherent_global_mem_and_lds_validate_across_targets() {
     let words = [
         0xF404_0100, 0xFA00_0000, // s_load_dwordx2 s[4:5], s[0:1], 0
@@ -5472,6 +5509,26 @@ fn multi_mode_barycentrics_deduplicates_builtin_and_validates() {
         assert_eq!(builtins(BUILTIN_BARY_COORD_NO_PERSP_KHR), 0, "{target:?}");
         assert_eq!(builtins(BUILTIN_SAMPLE_ID), 1, "{target:?}");
         assert_spirv_valid(&compiled.as_bytes());
+    }
+}
+
+#[test]
+fn conservative_depth_requires_a_pixel_depth_export() {
+    for (export, has_depth) in [(0xF800_0881, true), (0xF800_080f, false)] {
+        let code = words_to_bytes(&[export, 0x0302_0100, S_ENDPGM]);
+        for mode in 0..4 {
+            let opts = ShaderOptions {
+                stage: ShaderStage::Pixel,
+                db_shader_control: mode << 13,
+                ..ShaderOptions::default()
+            };
+            let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
+            let has = |flag| spirv_has_exec_mode(&shader.words, flag);
+            assert_eq!(has(EXEC_MODE_DEPTH_REPLACING), has_depth);
+            assert_eq!(has(EXEC_MODE_DEPTH_LESS), has_depth && mode == 1);
+            assert_eq!(has(EXEC_MODE_DEPTH_GREATER), has_depth && mode == 2);
+            assert_spirv_valid(&shader.as_bytes());
+        }
     }
 }
 

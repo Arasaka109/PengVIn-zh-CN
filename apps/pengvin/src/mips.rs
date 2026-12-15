@@ -89,7 +89,6 @@ static DETAIL_DROP: AtomicU8 = AtomicU8::new(0);
 pub fn set_texture_detail(drop: u8) {
     DETAIL_DROP.store(drop.min(2), Ordering::Relaxed);
 }
-pub use lod_scale::set_lod_scale;
 
 fn at() -> &'static At {
     AT.get()

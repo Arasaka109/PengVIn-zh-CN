@@ -2178,12 +2178,6 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         return None;
     };
 
-    if let Some(refusal) = host.structures_refusal() {
-        tracing::error!("{}: {refusal}", ctx.device_name);
-        *why = refusal.to_string();
-        return None;
-    }
-
     let graphics_family = ctx.graphics_queue().family();
     let compute_family = ctx.compute_queue().family();
     let transfer_family = ctx.transfer_queue().family();
@@ -3449,7 +3443,7 @@ impl VkBackend {
     ) -> Option<[crate::vk::NativeImage; 2]> {
         let (at, room) = bound_image_placement(self.ctx.host().provider, place).ok()?;
         // Like other shared depth aliases, the pair can stay at the title's address
-        // even with targets_on_card = all. Never trade local depth for writes over PCIe.
+        // even with targets on card. Never trade local depth for writes over PCIe.
         if !crate::um::mapped(at as usize, room as usize)
             || crate::um::placed(at as usize, room as usize).card != room
         {
@@ -4401,7 +4395,7 @@ fn console_linear_readback_target(
     Some((va, room, layout))
 }
 
-/// `dev.targets_on_card`: which render targets and depth buffers went to card-only memory, and which stayed in
+/// Targets on card ([`crate::vk::memory::targets_on_card`]): which render targets and depth buffers went to card-only memory, and which stayed in
 /// title memory, counted as they are made and logged at most every 10 s.
 pub(crate) fn note_target_place(desc: &crate::resource::ResourceDesc, image: &crate::vk::NativeImage, reason: &'static str) {
     targets_on_card::note(desc, image, reason);
@@ -4413,23 +4407,17 @@ mod targets_on_card {
 
     use pengvin_probe::Mutex;
 
-    use crate::settings::TargetsOnCard;
     use crate::vk::NativeImage;
     use crate::vk::ffi::{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_STORAGE_BIT};
 
-    fn effective_mode() -> TargetsOnCard {
-        crate::vk::VkContext::global()
-            .map(crate::vk::memory::targets_on_card_mode)
-            .unwrap_or_else(|_| match crate::settings::settings().targets_on_card {
-                TargetsOnCard::All => TargetsOnCard::All,
-                TargetsOnCard::Auto | TargetsOnCard::Off => TargetsOnCard::Off,
-            })
+    fn on() -> bool {
+        crate::vk::VkContext::global().is_ok_and(crate::vk::memory::targets_on_card)
     }
 
-    /// With `all`: a render target or depth buffer is held (at an address of ours) instead of bound at the title's
+    /// When on: a render target or depth buffer is held (at an address of ours) instead of bound at the title's
     /// address, unless the console lays it out linear (the title's CPU reads those) or it is a shared depth alias.
     pub(super) fn kept_off_title_address(desc: &crate::resource::ResourceDesc) -> bool {
-        effective_mode() == TargetsOnCard::All
+        on()
             && desc.dimension >= 2
             && desc.flags & 0x3 != 0
             && crate::resource::console_linear_row_pitch(desc).is_none()
@@ -4457,8 +4445,7 @@ mod targets_on_card {
         } else {
             return;
         };
-        let mode = effective_mode();
-        if mode == TargetsOnCard::Off {
+        if !on() {
             return;
         }
         let place = if image.card_only() {
@@ -4476,10 +4463,7 @@ mod targets_on_card {
         };
         let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
         if !std::mem::replace(&mut tally.said, true) {
-            tracing::info!(
-                ?mode,
-                "dev.targets_on_card: render targets and depth are held (console-linear ones excepted) and placed in card-only memory"
-            );
+            tracing::info!("targets on card: render targets and depth are held (console-linear ones excepted) and placed in card-only memory");
         }
         let e = tally.by.entry((what, place, desc.format)).or_default();
         e.0 += 1;
@@ -4511,7 +4495,7 @@ mod targets_on_card {
             .take(24)
             .map(|((what, place, format), (n, bytes))| format!("{what} dxgi {format} {place}: {n} {} MiB", bytes >> 20))
             .collect();
-        tracing::info!(?mode, made = %line.join("; "), by_format = %top.join("; "), "dev.targets_on_card: render targets and depth made so far, by where they live");
+        tracing::info!(made = %line.join("; "), by_format = %top.join("; "), "targets on card: render targets and depth made so far, by where they live");
     }
 }
 

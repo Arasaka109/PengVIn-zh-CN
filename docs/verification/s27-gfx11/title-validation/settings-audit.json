@@ -1,0 +1,14 @@
+{
+  "checked_laps": [
+    "on1",
+    "off",
+    "on2"
+  ],
+  "only_effective_setting_changed_between_current_laps": "display.fast_shaders",
+  "old_to_new_metadata_difference": {
+    "display.fsr_sharpness": "new serialized default 0.0; absent in old record",
+    "dev.fsr_sharpness": "old null field removed",
+    "paths.logs": "new evidence destination"
+  },
+  "source_verification": "cc73fb5b6: old dev.fsr_sharpness=None leaves dispatch settings unchanged; new display.fsr_sharpness=0.0 also leaves settings unchanged because override requires strength>0.0"
+}

@@ -14,8 +14,6 @@ pub struct Settings {
     pub fsr4: Fsr4,
     pub frame_interval: Interval,
     pub hold_watchdog: bool,
-    pub recording_threads: Option<u32>,
-    pub recording_async_compute: crate::recording_threads::AsyncCompute,
     /// Frame generation is on: the script hook reads the title's camera for it.
     pub frame_generation: bool,
     pub separate_ui: bool,
@@ -63,7 +61,7 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_install(Settings::default)
 }
 
-/// Whether an ASI root is configured (`dev.asi`): gates the always-on
+/// Whether an ASI root is configured (`title.mods`): gates the always-on
 /// loader deltas (TEB/TLS registration) so plain runs keep main's
 /// historical behaviour. The ASI host (top stacked PR) reads the
 /// same field for its root path.

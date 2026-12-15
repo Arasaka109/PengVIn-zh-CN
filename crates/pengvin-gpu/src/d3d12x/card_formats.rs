@@ -19,15 +19,7 @@ fn gfx12_host() -> bool {
     super::backend::get().is_some_and(|vk| vk.host_gfx == pengvin_shader::HostGfx::Gfx12)
 }
 
-static GFX11_NATIVE: OnceLock<bool> = OnceLock::new();
-
-pub(crate) fn gfx11_native_on(gfx11_0: bool) -> bool {
-    *GFX11_NATIVE.get_or_init(|| gfx11_0)
-}
-
-pub(crate) fn gfx11_native() -> bool {
-    GFX11_NATIVE.get().copied().unwrap_or(false)
-}
+pub(crate) use crate::vk::host::{gfx11_native, gfx11_native_on};
 
 pub(crate) fn formats() -> [u128; 2] {
     if on() { CARD_FORMATS_GFX12 } else { [0; 2] }

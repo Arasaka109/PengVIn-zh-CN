@@ -1,5 +1,5 @@
 //! View Distance: writes the title's `advancedGraphics.lodScale` into its settings in memory. The pause menu's row
-//! sets it; `dev.lod_scale` overrides the row, and `graphics.lod_scale` the saved row until it is moved.
+//! sets it, and `graphics.lod_scale` overrides the saved row until it is moved.
 //!
 //! The title keeps its settings manager behind `g_settings_manager_holder` (+8 the manager). The manager holds four
 //! copies of the settings, at +0xC98, +0x1390, +0x1A88 and +0x2180, each with `advancedGraphics` at +0x90; in it
@@ -16,27 +16,20 @@ const HOLDER: usize = 0xAAD_3CE0;
 const COPIES: [usize; 4] = [0xC98, 0x1390, 0x1A88, 0x2180];
 const ADVANCED: usize = 0x90;
 
-static LOD_SCALE: AtomicU32 = AtomicU32::new(0);
 /// The value last logged, so each new one is logged once.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// Set once a value other than the title's own was written: from then on 1.0 is written back too.
 static WROTE: AtomicBool = AtomicBool::new(false);
 
-pub fn set_lod_scale(scale: Option<f32>) {
-    LOD_SCALE.store(scale.map_or(0, f32::to_bits), Ordering::Relaxed);
-}
-
-/// The lodScale to write now: `dev.lod_scale`'s, else the View Distance row's unless the row or [graphics] carries it.
-fn wanted(dev: Option<f32>, picked: bool, held: bool, row: f32) -> Option<f32> {
-    dev.or_else(|| (!picked && !held).then_some(row))
+/// The lodScale to write now: the View Distance row's, unless the row or [graphics] carries it.
+fn wanted(picked: bool, held: bool, row: f32) -> Option<f32> {
+    (!picked && !held).then_some(row)
 }
 
 pub(super) fn apply(t: &At) {
-    let bits = LOD_SCALE.load(Ordering::Relaxed);
-    let dev = (bits != 0).then(|| f32::from_bits(bits));
     // A pick goes through `SettingsManager::set` (pengvin_menu::engine), which sees it only if the copies still hold the old value.
     let (picked, held) = (config::picked_view_distance(), config::view_distance_held());
-    let Some(scale) = wanted(dev, picked, held, config::view_distance()) else {
+    let Some(scale) = wanted(picked, held, config::view_distance()) else {
         return;
     };
     if scale == 1.0 && !WROTE.load(Ordering::Relaxed) {
@@ -76,15 +69,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_launch_value_gives_way_to_dev_to_a_pick_and_to_graphics() {
+    fn the_launch_value_gives_way_to_a_pick_and_to_graphics() {
         let cases = [
-            ("the row alone", None, false, false, Some(2.0)),
-            ("dev over all", Some(3.0), true, true, Some(3.0)),
-            ("a pick goes through the settings manager", None, true, false, None),
-            ("graphics.lod_scale beats the saved row", None, false, true, None),
+            ("the row alone", false, false, Some(2.0)),
+            ("a pick goes through the settings manager", true, false, None),
+            ("graphics.lod_scale beats the saved row", false, true, None),
         ];
-        for (name, dev, picked, graphics, want) in cases {
-            assert_eq!(wanted(dev, picked, graphics, 2.0), want, "case {name}");
+        for (name, picked, graphics, want) in cases {
+            assert_eq!(wanted(picked, graphics, 2.0), want, "case {name}");
         }
     }
 }

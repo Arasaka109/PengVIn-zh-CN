@@ -86,7 +86,7 @@ fn tls_block(t: &TlsTemplate) -> Result<(*mut u8, usize)> {
 fn map(len: usize, what: &str) -> Result<*mut u8> {
     // Registered reservations (not bare mmaps) so VirtualQuery reports
     // these committed: plugin readable() gates scan TLS blocks by
-    // address and reject MEM_FREE outright. Gated on dev.asi: without
+    // address and reject MEM_FREE outright. Gated on title.mods: without
     // an ASI root configured, title threads keep the historical bare
     // mappings and the memory table sees nothing new.
     let len = len.max(1).next_multiple_of(pengvin_linux::mem::PAGE);

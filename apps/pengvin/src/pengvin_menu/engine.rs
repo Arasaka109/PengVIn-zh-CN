@@ -159,10 +159,8 @@ fn apply_block_now(manager: usize, fields: u32) {
         }
 
         if has_boot {
-            // The lodScale is Detail Distance's share of the title's own times View Distance; a `dev.lod_scale` holds it.
-            let lod = (fields & (config::GEOMETRY_FIELDS | config::VIEW_DISTANCE) != 0
-                && crate::settings::get().dev.lod_scale.is_none())
-            .then(config::view_distance);
+            // The lodScale is Detail Distance's share of the title's own times View Distance.
+            let lod = (fields & (config::GEOMETRY_FIELDS | config::VIEW_DISTANCE) != 0).then(config::view_distance);
             let views = [lod, (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0), (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0)];
             for (((boot, off), scale), view) in BOOT_GEOMETRY.iter().zip(OFF_GEOMETRY).zip(config::geometry_scales()).zip(views) {
                 let own = f32::from_bits(boot.load(Ordering::Relaxed));

@@ -60,7 +60,10 @@ pub(crate) fn for_token(token: &str) -> Option<(&'static Art, Option<&str>)> {
         "<RMB>" => named("Right click"),
         "<MMB>" => named("Middle click"),
         "<MOUSE>" => named("Mouse"),
-        "WASD" => named("WASD"),
+        "WASD" => match super::meaning(17)? {
+            super::Meaning::Art(name) => named(name),
+            super::Meaning::Key(token) => for_token(token),
+        },
         "<UP>" => named("Up"),
         "<DOWN>" => named("Down"),
         "<LEFT>" => named("Left"),

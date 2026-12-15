@@ -1,25 +1,7 @@
 use super::*;
 use crate::vk::VkContext;
 
-static WANTED: AtomicBool = AtomicBool::new(false);
-
-static OPTIONAL: AtomicBool = AtomicBool::new(false);
-
-pub fn offer() {
-    OPTIONAL.store(true, Ordering::Release);
-}
-
-pub(crate) fn offered() -> bool {
-    requested() || OPTIONAL.load(Ordering::Acquire)
-}
-
-pub fn request() {
-    WANTED.store(true, Ordering::Release);
-}
-
-pub(crate) fn requested() -> bool {
-    WANTED.load(Ordering::Acquire)
-}
+pub use crate::upscaler::{offer_xess as offer, request_xess as request};
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]

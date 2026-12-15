@@ -19,20 +19,30 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, Rustup and a C compiler.
-- Radicle with a local identity (`rad auth`) and a running node (`rad node start`).
+- Git, curl, Rustup, a C compiler, glslang and OpenSSL 3.
 
-## Install
+## One-liner
 
 ```sh
-rad clone --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b &&
-  ./PengVIn/install.sh
+curl -fsSL https://radicle.jarg.io/raw/z2K8fticzSEZb5PF9YDFk2GHY3V3b/05a9d63d2347060aa26d45731109b4e5dcc3ed1a/install.sh | bash
+```
+
+Installs the latest signed stable release and adds PengVIn to your applications menu. No Radicle node is needed for installation or updates.
+
+## Manual installation
+
+Install [Radicle](https://radicle.xyz), run `rad auth` once and start your node with `rad node start`.
+
+```sh
+rad clone --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
+  cd PengVIn &&
+  cargo run --release --locked -p pengvin -- gui
 ```
 
 ## Mods
 
 Drop-in `.asi` mods (including ViceHook bundles) load from a folder you
-assign in **Settings → ASI mods folder**. See
+assign in **Settings → Mods folder**. See
 [ASI mods for PengVIn](docs/asi-mods.md) for the folder layout, the load
 gate, hot reload, and what is supported. Mods are trusted native code
 running with your privileges in the title's process — only load mods you

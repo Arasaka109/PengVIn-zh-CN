@@ -3,7 +3,7 @@
 //! [`Space::Plain`] is the one buddy allocator over every page: a CPU chunk takes the lowest block
 //! that fits, a GPU chunk (and a range of the title's GPU sub-allocator) the highest.
 //!
-//! [`Space::Split`] (`dev.pager_vram`) keeps the three kinds of [`Kind`] in 2 MiB regions of
+//! [`Space::Split`] (card memory) keeps the three kinds of [`Kind`] in 2 MiB regions of
 //! their own (32 pages, the backing's block): a region holds the hand-outs of one kind only, so the
 //! backing can give a region of placed chunks card memory at window B and keep the others RAM.
 //! Whole regions, and blocks of a region or more, come from a buddy allocator over whole regions;

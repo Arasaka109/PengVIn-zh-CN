@@ -165,6 +165,16 @@ pub(crate) fn device() -> This {
     (&raw const DEVICE).cast()
 }
 
+pub(crate) extern "win64" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let device = device();
+    object::answer(
+        object::DEVICE,
+        iid,
+        is_device(iid).then_some(device),
+        out,
+    )
+}
+
 /// # Safety
 ///
 /// `parameters` is null or points to the title's device parameters: a readable version word and,

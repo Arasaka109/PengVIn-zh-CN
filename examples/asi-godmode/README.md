@@ -20,12 +20,12 @@ dispatch on the script thread, and `invoke_native` by hash.
    <asi-root>/scripts/            (for .luau mods; may stay empty)
    ```
 
-2. Set it in the launcher (**Settings → ASI mods folder**) or in
+2. Set it in the launcher (**Settings → Mods folder**) or in
    `~/.config/PengVIn/config.toml`:
 
    ```toml
-   [dev]
-   asi = "/path/to/asi-root"
+   [title]
+   mods = "/path/to/asi-root"
    ```
 
 3. Launch the title normally (not a benchmark/flight). In the run log you

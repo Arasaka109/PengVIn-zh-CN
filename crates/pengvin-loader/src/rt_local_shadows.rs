@@ -1,4 +1,4 @@
-//! `graphics.rt_local_shadow_fix`: the lighting shaders read the RT local shadow atlas unpacked.
+//! The lighting shaders read the RT local shadow atlas unpacked.
 //!
 //! Port of graphics.rt-local-shadows-unpack / -bind / -resolve of Hufflez's Linux build (host/app/src/rt_local_shadows_*).
 //! With RT local shadows on (`g_CRtShadows_Enabled` != 0, `g_CShadowMask_TracePairingEnabled` == 0; the PS5 Pro preset

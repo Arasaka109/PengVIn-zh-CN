@@ -1,4 +1,4 @@
-//! A stand-in `libnvidia-ml.so.1` for NVIDIA's DLSS frame generation library (`display.dlss_frame_generation`).
+//! A stand-in `libnvidia-ml.so.1` for NVIDIA's DLSS frame generation library (`display.frame_generation = "lite"` or `"full"`).
 //!
 //! The library asks NVML for the GPU it runs on. This answers with one GPU of architecture Blackwell (NVML's 10,
 //! which makes the library run its PTX kernels and offer Lite) whose UUID is the one PengVIn's Vulkan device reports:

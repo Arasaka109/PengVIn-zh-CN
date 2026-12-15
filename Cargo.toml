@@ -20,6 +20,7 @@ pengvin-loader = { path = "crates/pengvin-loader" }
 pengvin-mod = { path = "crates/pengvin-mod" }
 pengvin-hle = { path = "crates/pengvin-hle" }
 pengvin-gpu = { path = "crates/pengvin-gpu" }
+pengvin-vk = { path = "crates/pengvin-vk" }
 pengvin-shader = { path = "crates/pengvin-shader" }
 pengvin-formats = { path = "crates/pengvin-formats" }
 pengvin-game = { path = "crates/pengvin-game" }
@@ -95,15 +96,11 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 lto = "thin"
-codegen-units = 1
 
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p pengvin --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
-[profile.diag]
+[profile.quick]
 inherits = "release"
-lto = false
-codegen-units = 16
+lto = "off"
+incremental = true
 
 # The profiling build: release code generation plus the probes
 # (`cargo profiling run --profiling`), in its own folder.

@@ -69,7 +69,7 @@ struct Handout {
     size: u64,
     gpu: bool,
     /// The kind its blocks were taken as, which its return gives back as: a virtual chunk's CPU;
-    /// a physical chunk's GPU (in card memory with `dev.pager_vram`), range, or CPU for an
+    /// a physical chunk's GPU (in card memory), range, or CPU for an
     /// external allocation's or a texture dictionary's ([`StreamPagerOwner::allocate`]).
     kind: pager::Kind,
     direct_tiny: bool,
@@ -183,7 +183,7 @@ struct Return {
     budgeted: bool,
     /// The kind it was handed out as.
     kind: pager::Kind,
-    /// A placed physical chunk's (`dev.pager_vram`): true once the card's work that may read
+    /// A placed physical chunk's (card memory): true once the card's work that may read
     /// its card copy has finished, so the extent may be handed out and copied over again.
     fence: Option<Passed>,
     /// Whether it ever waited for its fence.
@@ -248,7 +248,7 @@ pub(crate) struct StreamPagerOwner<H: Host> {
     /// The stock block allocator's totals (`+0x71bfaf8`, `+0x71bfb00`): the bytes of every block
     /// and range handed out, and what their power-of-two blocks left over.
     stock_totals: [u64; 2],
-    /// With kinds kept apart (`dev.pager_vram`): a placed chunk given back is not handed out
+    /// With kinds kept apart (card memory): a placed chunk given back is not handed out
     /// again before this fence, made at its release, passes.
     fence: Option<Fence>,
     reuse_waits: u64,
@@ -285,7 +285,7 @@ impl<H: Host> StreamPagerOwner<H> {
     }
 
     /// Keeps virtual chunks, placed chunks and ranges in 2 MiB blocks of their own
-    /// (`dev.pager_vram`), and holds each placed chunk given back from reuse until `fence`'s
+    /// (card memory), and holds each placed chunk given back from reuse until `fence`'s
     /// fence passes. Only before the first hand-out: false after it.
     pub(crate) fn keep_kinds_apart(&mut self, fence: Fence) -> bool {
         if !self.pager.segregate() {

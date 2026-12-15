@@ -90,7 +90,7 @@ so every reader of the mode treats depth of field as absent.
 
 ## Vesuvite and larp
 
-Parts of `crates/pengvin-gpu/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
+Parts of `crates/pengvin-vk/src/vk/ngx.rs` (NGX constants, `repr(C)` Vulkan
 resource layouts, and the Itanium C++ ABI `NVSDK_NGX_Parameter` vtable layout
 and call wrappers) are adapted from `UMCEKO/vesuvite`
 (<https://github.com/UMCEKO/vesuvite>, author `umceko`, `crates/larp-gpu-vk/src/upscale.rs`,
@@ -185,7 +185,7 @@ groups by `Hooks::verify` before any hook is placed, where Vesuvite keeps a tabl
 of its own; the colour ramp's two call sites are byte strings of the group; the
 five fills that open with a RIP-relative test of their view list its displacement.
 
-The texture heap in `crates/pengvin-gpu/src/vk/texture_heap.rs` and `texture_heap/`
+The texture heap in `crates/pengvin-vk/src/vk/texture_heap.rs` and `texture_heap/`
 (blocks of 64 MiB that stay, the small textures of up to 128 KiB in blocks of
 their own, and a texture larger than a block given memory of its own) follows
 the design of the same repository at revision `21bddfb`
@@ -457,9 +457,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 The performance HUD comes from the native Linux build of the title by Hufflez:
 
-- `crates/pengvin-gpu/src/hud/font.bin` is that build's
+- `crates/pengvin-vk/src/hud/font.bin` is that build's
   `native/host/gfx/perf_hud_font.bin`, unchanged;
-- the layout, palette and statistics in `crates/pengvin-gpu/src/hud/` are a
+- the layout, palette and statistics in `crates/pengvin-vk/src/hud/` are a
   Rust port of its `native/host/gfx/perf_hud*` sources.
 
 Hufflez shared the source on 2026-12-09 on the project's Discord server, as the
@@ -503,7 +503,7 @@ denoisers' missing 1/9 in `crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` (
 
 ## Inter
 
-`crates/pengvin-gpu/src/hud/font.bin` holds glyphs of Inter rasterised as 8-bit
+`crates/pengvin-vk/src/hud/font.bin` holds glyphs of Inter rasterised as 8-bit
 coverage atlases (source: <https://github.com/rsms/inter>, SIL OFL 1.1).
 The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:

@@ -1,4 +1,4 @@
-//! Placed chunks in card memory (`dev.pager_vram`, with `dev.nv05`).
+//! Placed chunks in card memory.
 //!
 //! The backing binds each 2 MiB block that holds placed (physical) chunks to card memory at window
 //! B, once, when the block is made for them (`backing::ProviderBacking::place_in_vram`); window A

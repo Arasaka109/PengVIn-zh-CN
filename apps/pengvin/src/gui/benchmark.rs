@@ -187,22 +187,42 @@ impl Snapshot {
         if ["dev.title_set", "dev.audio_capture"].iter().any(|key| self.settings.get(*key).is_some_and(|s| s.value == "set")) {
             return None;
         }
-        let mut graphics: std::collections::BTreeMap<_, _> = self.settings.into_iter()
-            .filter(|(key, setting)| {
-                key.starts_with("display.") || key == "title.console" || key == "title.menu"
-                    || key == "run.warm_objects"
-                    || (key == "dev.mip_bias" && setting.value.as_f64().is_some_and(|v| v != 0.0))
-                    || (matches!(key.as_str(), "dev.lod_scale" | "dev.fsr_sharpness") && !setting.value.is_null())
-                    || (matches!(key.as_str(), "dev.lighting_first" | "dev.shadow_batch" | "dev.pager_vram" | "dev.slot2_demand" | "dev.shared_tables" | "dev.linear_readback") && setting.value == true)
-                    || (key == "dev.recording_threads" && setting.value.as_u64().is_some_and(|n| n > 5))
-                    || (key == "dev.recording_async_compute" && setting.value == false)
-                    || key.starts_with("graphics.")
+        let recorded = self.settings.into_iter().filter_map(|(key, setting)| Some((key, toml::Value::try_from(setting.value).ok()?)));
+        let (now, differs) = crate::settings::retired::current(recorded);
+        let mut settings = std::collections::BTreeMap::new();
+        dotted("", now, &mut settings);
+        if !settings.contains_key("display.frame_interval") || !settings.contains_key("title.console") { return None; }
+        let plain = crate::settings::experiments::plain();
+        let mut defaults = Vec::new();
+        pengvin_core::config::Section::entries(&crate::settings::Settings::default(), "", &Default::default(), &mut defaults);
+        let ran = |key: &str, value: &toml::Value| {
+            value.as_str() != Some("auto") && !plain.iter().any(|(plain, was)| plain == key && was == value)
+        };
+        let default = |key: &str, value: &toml::Value| defaults.iter().any(|entry| entry.key == key && entry.value.as_ref() == Some(value));
+        let mut graphics: std::collections::BTreeMap<_, _> = settings.into_iter()
+            .filter(|(key, value)| {
+                (key.starts_with("display.") || key.starts_with("graphics.")
+                    || matches!(key.as_str(), "title.console" | "title.menu" | "run.warm_objects"))
+                    && !default(key, value)
+                    || (key.starts_with("experiments.") && ran(key, value))
             })
-            .map(|(key, setting)| (key, setting.value))
+            .chain(differs.into_iter().map(|(key, value)| (key.to_owned(), value)))
+            .filter_map(|(key, value)| Some((key, serde_json::to_value(value).ok()?)))
             .collect();
-        if !graphics.contains_key("display.frame_interval") || !graphics.contains_key("title.console") { return None; }
         graphics.insert("menu".into(), serde_json::to_value(menu).ok()?);
         Some(graphics)
+    }
+}
+
+fn dotted(at: &str, table: toml::Table, out: &mut std::collections::BTreeMap<String, toml::Value>) {
+    for (name, value) in table {
+        let key = if at.is_empty() { name } else { format!("{at}.{name}") };
+        match value {
+            toml::Value::Table(inner) => dotted(&key, inner, out),
+            value => {
+                out.insert(key, value);
+            }
+        }
     }
 }
 

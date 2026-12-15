@@ -1,5 +1,5 @@
 //! Physical chunks the card never reads from its own memory, handed out in RAM
-//! (`dev.pager_vram`): external allocations' and texture dictionaries'.
+//! (card memory): external allocations' and texture dictionaries'.
 //!
 //! **Texture dictionaries.** The texture dictionary store's placements are `host_only`: no card
 //! copy is made of them, because the title's textures are read from the title's own memory (our

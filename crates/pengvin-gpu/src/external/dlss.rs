@@ -20,8 +20,8 @@ use crate::vk::ffi::{
 
 mod adapter;
 pub(crate) mod guides;
-mod presets;
-pub use presets::{Active, Preset, Reconstruction};
+pub use crate::settings::Dlss;
+pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
 
 pub const ENGINE: &str = "libpengvin_dlss.so";
 const ABI: u32 = 1;
@@ -35,19 +35,6 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 /// The engine's smallest render size on either axis (`GameUpscalerM`).
 const MIN_RENDER: u32 = 64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Dlss {
-    #[default]
-    Off,
-    M,
-}
-
-pengvin_core::choices!(Dlss {
-    Dlss::Off => "Off",
-    Dlss::M => "Preset M",
-});
 
 pub const LEGACY: &str = "libd4r_engine.so";
 

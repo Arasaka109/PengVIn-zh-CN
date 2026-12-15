@@ -34,13 +34,6 @@ pub enum DenormIndependence {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopLevel {
-    TitleAddress,
-    /// In set 0's structure array (binding 65), in the row keyed by its title address (binding 64); needs indexed descriptors.
-    Slot,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LdsLimits {
     pub compute: u32,
@@ -77,7 +70,6 @@ pub struct Target {
     pub addresses: Addresses,
     pub wave64: Wave64,
     pub ray_nodes: RayNodes,
-    pub top_level: TopLevel,
     pub compute_derivative_groups: [bool; 2],
     /// `PackHalf2x16` may not round toward zero (Vulkan leaves it to the driver; RADV's does), so results are corrected.
     pub pack_half_not_rtz: bool,
@@ -141,7 +133,6 @@ impl Default for Target {
             addresses: Addresses::Identity,
             wave64: Wave64::Native,
             ray_nodes: RayNodes::Native,
-            top_level: TopLevel::TitleAddress,
             compute_derivative_groups: [false; 2],
             pack_half_not_rtz: false,
             native_mix_f16: false,
@@ -186,9 +177,6 @@ impl Target {
         if self.addresses == Addresses::Rebased && self.descriptors == Descriptors::Raw {
             // The card reads title addresses in its own descriptor words unrebased; the arena's base and size are in set 0, which only indexed descriptors declare.
             Some("rebased addresses with raw descriptors (#755 U10: rebased takes indexed descriptors)")
-        } else if self.top_level == TopLevel::Slot && self.descriptors == Descriptors::Raw {
-            // The structure table is set 0's bindings 64 and 65, which raw descriptors do not have.
-            Some("structures bound by slot with raw descriptors (#1534 NV10b: slot takes indexed descriptors)")
         } else {
             None
         }
@@ -213,15 +201,6 @@ impl Target {
             self.wave64 as u8,
             self.ray_nodes as u8,
         ]);
-    }
-
-    /// Kept out of the extra facts, which are keyed whole and would change every key of a host with an extra fact set.
-    pub(super) fn hash_top_level<H: std::hash::Hasher>(&self, state: &mut H) {
-        if self.top_level == TopLevel::TitleAddress {
-            return;
-        }
-        state.write(b"pengvin-target-top-level-v1");
-        state.write(&[self.top_level as u8]);
     }
 
     pub(super) fn hash_f2i_sat<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -288,7 +267,7 @@ mod tests {
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
 
-    use super::{Addresses, Descriptors, HostGfx, RayNodes, Target, TopLevel, Wave64};
+    use super::{Addresses, Descriptors, HostGfx, RayNodes, Target, Wave64};
     use crate::harness::Mode;
     use crate::native::{ResourceType, RootType, UsedResource};
     use crate::spirv::{
@@ -556,30 +535,6 @@ mod tests {
                     }
                 }
                 assert_eq!(keys.len(), 2 * 2 * 2 * 3);
-            }
-        }
-    }
-
-    #[test]
-    fn top_level_by_slot_is_in_the_key_and_title_address_is_not() {
-        let nvidia = Target {
-            descriptors: Descriptors::Indexed,
-            addresses: Addresses::Rebased,
-            ray_nodes: RayNodes::Structures,
-            nvidia_shapes: true,
-            ..Target::default()
-        };
-        for program in [ShaderOptions::default(), every_field_set()] {
-            assert_eq!(bytes(&program), bytes(&legacy(&program)));
-            for host in [Target::default(), nvidia] {
-                let off = ShaderOptions { target: Target { top_level: TopLevel::TitleAddress, ..host }, ..program.clone() };
-                let on = ShaderOptions { target: Target { top_level: TopLevel::Slot, ..host }, ..program.clone() };
-                assert_eq!(off.target, host);
-                assert_eq!(
-                    bytes(&on),
-                    [bytes(&off), b"pengvin-target-top-level-v1".to_vec(), vec![TopLevel::Slot as u8]].concat(),
-                    "{host:?}"
-                );
             }
         }
     }

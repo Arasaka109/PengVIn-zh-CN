@@ -147,10 +147,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         refuse_ineligible(&asked)?;
     }
     let mut layer = SettingsLayer::default();
-    layer.display.frame_generation = Some(false);
-    layer.display.xefg = Some(false);
-    layer.display.apex_nr = Some(false);
-    layer.display.dlss_frame_generation = Some(pengvin_gpu::vk::dlssg::Mode::Off);
+    layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
         Some(Some(manual.clone().unwrap_or_else(|| {
@@ -643,8 +640,8 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && !settings.dev.hold_watchdog
         && !settings.dev.marks
         && settings.dev.present_limit.is_none()
-        && settings.dev.mod_menu.is_none()
-        && settings.dev.asi.is_none()
+        && settings.title.mod_menu.is_none()
+        && settings.title.mods.is_none()
         && settings.dev.script.geometry_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()

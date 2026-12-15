@@ -195,10 +195,10 @@ impl DisplayServer {
         }
     }
 
-    fn screen_size(&self) -> (u16, u16) {
+    fn screen_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Wayland(d) => d.screen_size(),
-            Self::X11(d) => d.screen_size(),
+            Self::X11(d) => Some(d.screen_size()),
         }
     }
 
@@ -278,7 +278,7 @@ pub fn display_luminances() -> Result<Vec<(crate::wayland::Luminance, String)>, 
 }
 
 pub fn screen_size() -> Option<(u32, u32)> {
-    let (w, h) = display().ok()?.screen_size();
+    let (w, h) = display().ok()?.screen_size()?;
     (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)))
 }
 
@@ -659,7 +659,7 @@ pub unsafe extern "win64" fn CreateWindowExA(
         }
     };
     let fullscreen = crate::settings::settings().fullscreen;
-    let (w, h) = fit(width, height, display.screen_size());
+    let (w, h) = fit(width, height, display.screen_size().unwrap_or((1920, 1080)));
     let handle = match display.create_window(w, h, "PengVIn", fullscreen) {
         Ok(handle) => handle,
         Err(e) => {
@@ -760,6 +760,9 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                                 pressed,
                             } if window == xid => x11_button(button, pressed),
                             x11::Event::Focus { window, focused } if window == xid => {
+                                if focused {
+                                    display.ignore_held_keys();
+                                }
                                 x11::keep_display_on(focused)
                             }
                             x11::Event::Error { code, sequence } => {

@@ -8,7 +8,7 @@ use super::bus::Bus;
 use super::driver::{Driver, Gpu};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
-use crate::settings::{Family, Resolved, Settings};
+use crate::settings::{Decided, Family, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 const SHADERS: &str = "shaders.rpf";
@@ -48,12 +48,6 @@ impl GameDir {
     pub fn exe(&self) -> PathBuf {
         self.0.join(GAME_EXE)
     }
-
-    pub fn build_hash(&self) -> std::io::Result<String> {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(std::fs::File::open(self.exe())?)?;
-        Ok(hasher.finalize().to_hex().to_string())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +71,7 @@ pub struct Steps {
     pub memory_mib: u64,
     pub scoped: bool,
     pub settings: Settings,
+    pub decided: Decided,
 }
 
 pub enum Note {
@@ -115,6 +110,7 @@ impl Note {
 
 pub struct Plan {
     pub settings: Settings,
+    pub decided: Decided,
     pub exe: PathBuf,
     pub game: GameDir,
     pub gpus: Vec<Gpu>,
@@ -182,7 +178,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
     set("DISABLE_LSFGVK", "1");
     let tunables = if !title {
         STEP_TUNABLES
-    } else if settings.dev.asi.is_some() {
+    } else if settings.title.mods.is_some() {
         TITLE_MODS_TUNABLES
     } else {
         TITLE_TUNABLES
@@ -212,7 +208,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
 
 fn dlssg_env(settings: &Settings, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mode = settings.display.dlss_frame_generation;
+    let mode = settings.display.frame_generation.dlssg();
     if !settings.prepare_dlssg() {
         return env;
     }
@@ -231,7 +227,7 @@ fn dlssg_env(settings: &Settings, layer_path: Option<std::ffi::OsString>) -> BTr
     env
 }
 
-fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> Result<Stamp, Failure> {
+fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, decided: &Decided) -> Result<Stamp, Failure> {
     let mut hasher = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
         hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -239,7 +235,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> 
     };
     field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
-    if settings.dev.shadow_batch {
+    if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
     }
     if settings.display.fast_shaders
@@ -297,7 +293,6 @@ impl Plan {
             problems.push(Failure::Config(format!("input.key_binds: {why}")));
         }
         problems.extend(settings.display.conflicts().into_iter().map(|why| Failure::Config(why.to_owned())));
-        problems.extend(settings.dev.refusals().into_iter().map(Failure::Config));
         let Some(game) = game else {
             return Err(problems);
         };
@@ -327,25 +322,22 @@ impl Plan {
         Ok((game, notes))
     }
 
-    pub fn new(resolved: &mut Resolved) -> Result<Self, Vec<Failure>> {
+    pub fn new(resolved: &Resolved) -> Result<Self, Vec<Failure>> {
         let gpus = super::driver::gpus();
-        let driver = Driver::for_run(resolved, &gpus);
+        let driver = Driver::choose(&resolved.settings, &gpus);
         let bus = Bus::of(&gpus);
         let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
-        if matches!(resolved.origins.of("dev.lighting_first"), pengvin_core::config::Source::Default) {
-            let dev = &mut resolved.settings.dev;
-            dev.lighting_first = matches!(dev.recording_threads, None | Some(5))
-                && game.build_hash().is_ok_and(|hash| hash == pengvin_game::RETAIL_BLAKE3);
-        }
         let settings = resolved.settings.clone();
+        let decided = Decided::at_launch(&Launch { settings: &settings, driver: &driver, gpus: &gpus });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
-        let stamp = stamp(&game, &driver, &gpus, &settings).map_err(|failure| vec![failure])?;
+        let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
         let memory_max_mib = budget(available, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
             settings,
+            decided,
             exe,
             game,
             gpus,
@@ -372,6 +364,7 @@ impl Plan {
             memory_mib: self.memory_max_mib,
             scoped: self.scope,
             settings: self.settings.clone(),
+            decided: self.decided.clone(),
         }
     }
 }
@@ -379,9 +372,9 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::{budget, dlssg_env};
-    use crate::settings::Settings;
+    use crate::settings::experiments::Decision;
+    use crate::settings::{Decided, FrameGeneration, Settings};
     use pengvin_core::paths::Place;
-    use pengvin_gpu::vk::dlssg::Mode;
 
     #[test]
     fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {
@@ -393,22 +386,23 @@ mod tests {
         std::fs::write(game.path().join(GAME_EXE), []).unwrap();
         let driver = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
         let mut settings = Settings::default();
+        let plain = Decided::outside_a_run(&settings.experiments);
         settings.paths.cache = Place::new(temp.path().join("old"));
-        let original = stamp(&game, &driver, &[], &settings).unwrap();
+        let original = stamp(&game, &driver, &[], &settings, &plain).unwrap();
 
         settings.paths.cache = Place::new(temp.path().join("new"));
         let vars = env(&settings, &driver, false);
         assert_eq!(vars["__GL_SHADER_DISK_CACHE_PATH"], settings.paths.cache.join("nvidia").to_string_lossy());
-        assert_eq!(stamp(&game, &driver, &[], &settings).unwrap(), original);
+        assert_eq!(stamp(&game, &driver, &[], &settings, &plain).unwrap(), original);
 
         settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE = "0""#).unwrap();
-        assert_ne!(stamp(&game, &driver, &[], &settings).unwrap(), original);
+        assert_ne!(stamp(&game, &driver, &[], &settings, &plain).unwrap(), original);
 
-        let mesa = Driver { family: Family::Mesa, ..driver };
+        let radv = Driver { family: Family::Radv, ..driver };
         settings.driver.env.clear();
-        let before = stamp(&game, &mesa, &[], &settings).unwrap();
+        let before = stamp(&game, &radv, &[], &settings, &plain).unwrap();
         settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE_PATH = "other""#).unwrap();
-        assert_ne!(stamp(&game, &mesa, &[], &settings).unwrap(), before);
+        assert_ne!(stamp(&game, &radv, &[], &settings, &plain).unwrap(), before);
     }
 
     #[test]
@@ -422,11 +416,12 @@ mod tests {
         let mut settings = Settings::default();
         settings.paths.cache = Place::new(temp.path());
         let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        settings.dev.shadow_batch = false;
-        let plain = stamp(&game, &driver, &[], &settings).unwrap();
+        let mut decided = Decided::outside_a_run(&settings.experiments);
+        decided.shadow_batch = Decision { on: Some(false), why: String::new() };
+        let plain = stamp(&game, &driver, &[], &settings, &decided).unwrap();
 
-        settings.dev.shadow_batch = true;
-        assert_ne!(stamp(&game, &driver, &[], &settings).unwrap(), plain);
+        decided.shadow_batch = Decision { on: Some(true), why: String::new() };
+        assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), plain);
     }
 
     #[test]
@@ -439,8 +434,9 @@ mod tests {
         std::fs::write(game.path().join(GAME_EXE), []).unwrap();
         let mut settings = Settings::default();
         settings.paths.cache = Place::new(temp.path());
-        let driver = Driver { family: Family::Mesa, icd: None, reason: String::new() };
-        let current = || stamp(&game, &driver, &[], &settings).unwrap();
+        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let plain = Decided::outside_a_run(&settings.experiments);
+        let current = || stamp(&game, &driver, &[], &settings, &plain).unwrap();
         let shaders = temp.path().join("shaders");
         std::fs::create_dir(&shaders).unwrap();
         let roots = shaders.join("native-roots.bin");
@@ -457,15 +453,15 @@ mod tests {
     #[test]
     fn frame_generation_puts_its_layer_first_on_the_layer_path() {
         let cases = [
-            (Mode::Off, None, None, None),
-            (Mode::Full, None, Some("/deps/dlssg/nvxrt"), None),
-            (Mode::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-            (Mode::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+            (FrameGeneration::Off, None, None, None),
+            (FrameGeneration::Full, None, Some("/deps/dlssg/nvxrt"), None),
+            (FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
+            (FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
         ];
         for (mode, before, layer_path, groups) in cases {
             let mut settings = Settings::default();
             settings.paths.deps = Place::new("/deps");
-            settings.display.dlss_frame_generation = mode;
+            settings.display.frame_generation = mode;
             let env = dlssg_env(&settings, before.map(std::ffi::OsString::from));
             assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{mode:?} after {before:?}");
             assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{mode:?}");
@@ -490,7 +486,7 @@ mod tests {
     fn title_env_reserves_optional_static_tls_only_when_dev_asi_is_set() {
         use super::{Driver, Family, STEP_TUNABLES, TITLE_MODS_TUNABLES, TITLE_TUNABLES, env};
 
-        let driver = Driver { family: Family::Mesa, icd: None, reason: String::new() };
+        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
         let cases = [
             (false, None, STEP_TUNABLES),
             (false, Some("/mods"), STEP_TUNABLES),
@@ -499,7 +495,7 @@ mod tests {
         ];
         for (title, asi, expected) in cases {
             let mut settings = Settings::default();
-            settings.dev.asi = asi.map(Place::new);
+            settings.title.mods = asi.map(Place::new);
             let vars = env(&settings, &driver, title);
             assert_eq!(vars["GLIBC_TUNABLES"], expected, "title={title} asi={asi:?}");
         }

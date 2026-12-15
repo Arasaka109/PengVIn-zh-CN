@@ -1,6 +1,6 @@
 use pengvin_shader::{
     Addresses, Descriptors, HostGfx, RayNodes, ResourceType, RootType, ShaderOptions, ShaderStage,
-    TopLevel, UsedResource,
+    UsedResource,
 };
 use sha2::{Digest, Sha256};
 
@@ -46,7 +46,6 @@ pub(super) fn matches_options(opts: &ShaderOptions, gfx: HostGfx) -> bool {
         && target.descriptors == Descriptors::Raw
         && target.addresses == Addresses::Identity
         && target.ray_nodes == RayNodes::Structures
-        && target.top_level == TopLevel::TitleAddress
         && target.native_lanes()
         && target.turns
         && target.log2
@@ -81,7 +80,7 @@ pub(super) fn matches_for(code: &[u8], opts: &ShaderOptions, gfx: HostGfx) -> bo
 #[cfg(test)]
 mod tests {
     use pengvin_shader::{
-        Addresses, Descriptors, HostGfx, RayNodes, ShaderOptions, ShaderStage, Target, TopLevel,
+        Addresses, Descriptors, HostGfx, RayNodes, ShaderOptions, ShaderStage, Target,
     };
 
     use super::{
@@ -97,7 +96,6 @@ mod tests {
                 descriptors: Descriptors::Raw,
                 addresses: Addresses::Identity,
                 ray_nodes: RayNodes::Structures,
-                top_level: TopLevel::TitleAddress,
                 f2i_sat: true,
                 ..Target::default()
             },
@@ -161,13 +159,6 @@ mod tests {
             ShaderOptions {
                 target: Target {
                     ray_nodes: RayNodes::Lowered,
-                    ..opts.target
-                },
-                ..opts.clone()
-            },
-            ShaderOptions {
-                target: Target {
-                    top_level: TopLevel::Slot,
                     ..opts.target
                 },
                 ..opts.clone()

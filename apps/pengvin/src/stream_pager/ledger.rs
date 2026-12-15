@@ -1,7 +1,6 @@
 //! The NV05 pager's placed chunks while they live, for their copies in card memory
-//! (`dev.pager_vram`, [`super::vram`]) and whether those stay the title's bytes
-//! (`dev.pager_drift`). Card memory needs `dev.nv05`; without it nothing here runs and no hook of
-//! it is placed.
+//! ([`super::vram`]) and whether those stay the title's bytes (`dev.pager_drift`). Nothing here
+//! runs while the pager keeps placed chunks in RAM (one shared window).
 //!
 //! Every direct call of the title's place function (`pengvin_game::hooks::PlaceCount`, and NV05's
 //! own rewritten one) tells the placed resource's map and its caller, whose family says what its
@@ -52,14 +51,6 @@ fn compares(drift: Drift, family: PlaceFamily) -> bool {
         Drift::Off => false,
         Drift::All => true,
         Drift::MapData => family == PlaceFamily::MapData,
-    }
-}
-
-impl Switches {
-    /// As the `[dev]` keys set them (`pager_vram` needs `nv05`, `pager_drift` needs `pager_vram`:
-    /// checked before the launch).
-    pub(crate) fn of(dev: &crate::settings::Dev) -> Self {
-        Switches { vram: dev.pager_vram, drift: dev.pager_drift }
     }
 }
 

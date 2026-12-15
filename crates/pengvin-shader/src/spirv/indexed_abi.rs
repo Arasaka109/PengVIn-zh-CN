@@ -8,43 +8,6 @@ pub const BINDING_STORAGE_BASE: u32 = 29;
 
 pub const TOTAL_BINDINGS: u32 = 64;
 
-/// Set 0 Binding 64, only with a top level bound by slot: a storage buffer of [`TOP_LEVEL_ROWS`] `u64` keys (see [`top_level_key`]); 0 is a free row.
-pub const BINDING_TOP_LEVEL_KEYS: u32 = 64;
-
-pub const BINDING_TOP_LEVELS: u32 = 65;
-
-/// Rows of the top-level table: a power of two, since a top level is found by hashed probing; a tour has about 5 live top levels at a time.
-pub const TOP_LEVEL_ROWS: u32 = 1024;
-
-/// Elements of [`BINDING_TOP_LEVELS`]: written from the host, so one a key stopped naming is held for the retire lag before it is given again.
-pub const TOP_LEVEL_STRUCTURES: u32 = 4096;
-
-pub const TOP_LEVEL_KEY_ELEMENT_BITS: u32 = 16;
-
-const _: () = assert!(TOP_LEVEL_STRUCTURES <= 1 << TOP_LEVEL_KEY_ELEMENT_BITS);
-
-/// The key of the top level at title address `va` with `element`: `(va >> 8) << 16 | element`; never 0 at a non-zero address (256-byte aligned, below `1 << 56`).
-pub const fn top_level_key(va: u64, element: u32) -> u64 {
-    ((va >> TOP_LEVEL_HASH_SHIFT_IN) << TOP_LEVEL_KEY_ELEMENT_BITS) | element as u64
-}
-
-/// Rows a top level may take from its home row on, wrapping: the programs probe this many keys at most.
-pub const TOP_LEVEL_PROBE: u32 = 8;
-
-/// The home row of `va`: `((va >> 8) * 0x9E3779B97F4A7C15) >> 54`, wrapping in 64 bits; the host and the programs (`rayquery::emit`) must compute it the same.
-pub const fn top_level_home(va: u64) -> u32 {
-    (((va >> TOP_LEVEL_HASH_SHIFT_IN).wrapping_mul(TOP_LEVEL_HASH_MUL)) >> TOP_LEVEL_HASH_SHIFT_OUT) as u32
-}
-
-pub const TOP_LEVEL_HASH_SHIFT_IN: u32 = 8;
-pub const TOP_LEVEL_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-pub const TOP_LEVEL_HASH_SHIFT_OUT: u32 = 54;
-
-const _: () = assert!(TOP_LEVEL_ROWS == 1 << (64 - TOP_LEVEL_HASH_SHIFT_OUT));
-const _: () = assert!(TOP_LEVEL_PROBE <= TOP_LEVEL_ROWS);
-
-pub const TOTAL_BINDINGS_WITH_TOP_LEVELS: u32 = 66;
-
 pub const MAX_SAMPLERS: u32 = 16_384;
 
 pub const MAX_SAMPLED_IMAGES: u32 = 262_144;
@@ -351,33 +314,3 @@ const _: () = {
     assert!(size_of::<CodeDirEntry>() == 16);
     assert!(CODE_DIR_CAPACITY.is_power_of_two());
 };
-
-#[cfg(test)]
-mod top_level_tests {
-    use super::*;
-
-    #[test]
-    fn a_key_holds_the_address_above_the_alignment_and_the_element_below() {
-        let key = top_level_key(0xd_deea_4b00, 0xfff);
-        assert_eq!(key, 0xdde_ea4b_0fff);
-        assert_eq!(key >> TOP_LEVEL_KEY_ELEMENT_BITS, 0xd_deea_4b00 >> 8);
-        assert_eq!(key & 0xffff, 0xfff);
-        assert_ne!(top_level_key(0x100, 0), 0);
-        assert_ne!(top_level_key(0x100, 1), top_level_key(0x200, 1));
-    }
-
-    #[test]
-    fn the_home_row_is_in_range_and_depends_on_the_address_above_the_alignment() {
-        for va in [0u64, 0x100, 0x1_0000, 0x7fff_ffff_ff00, u64::MAX] {
-            assert!(top_level_home(va) < TOP_LEVEL_ROWS);
-        }
-        // Table values: the hash is part of the ABI with the programs.
-        assert_eq!(top_level_home(0), 0);
-        assert_eq!(top_level_home(0x100), (0x9E37_79B9_7F4A_7C15u64 >> 54) as u32);
-        assert_eq!(top_level_home(0x1ff), top_level_home(0x100), "the low 8 bits are dropped");
-        assert_eq!(
-            top_level_home(0x2_0000),
-            ((0x200u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as u32
-        );
-    }
-}

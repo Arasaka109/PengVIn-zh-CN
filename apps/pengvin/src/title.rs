@@ -246,7 +246,7 @@ fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader
 
 pub enum Mode {
     Bind { imports: bool },
-    Execute { auto_pager: bool, play: bool },
+    Execute { play: bool },
 }
 
 fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
@@ -327,7 +327,7 @@ fn finish_play() {
     pengvin_gpu::light::flush();
     crate::pengvin_menu::config::flush_hud_press();
     let generated = pengvin_gpu::vk::dlssg::generated_frames();
-    if generated > 0 || crate::settings::get().display.apex_nr || crate::settings::get().display.xefg || crate::settings::get().display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
+    if generated > 0 || !matches!(crate::settings::get().display.frame_generation, crate::settings::FrameGeneration::Off | crate::settings::FrameGeneration::Fsr) {
         tracing::info!(generated, "Frame generation: generated frames accepted for presentation");
         crate::run::channel::play_frame_generation(generated > 0);
     }
@@ -408,7 +408,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
     if shared {
         pengvin_hle::modules::fidelityfx::enable_switching(
-            display.selected_upscaler(), display.upscaler_quality,
+            display.upscaler, display.upscaler_quality,
             settings.dlss_files(),
             settings.verified_xess().then(|| settings.paths.xess()),
         ).map_err(anyhow::Error::msg)?;
@@ -532,7 +532,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             base
         }))
     }));
-    // Unified PE mod reloader for drop-in `.dll` cores and `.asi` plugins under `dev.asi`.
+    // Unified PE mod reloader for drop-in `.dll` cores and `.asi` plugins under `title.mods`.
     // Resolves against HLE/title DLLs and falls back to PengVIn's built-in Win64 hosts
     // (ViceHook / ScriptHook-VI) only when the user did not supply that `.dll` core.
     pengvin_loader::mods::install_pe_reloader(Box::new(
@@ -658,42 +658,31 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     } else {
         None
     };
-    // Recording threads 5-8 (#1630 N23g): relocate static per-thread tables and place
-    // setter replay detours after TLS is remembered and hook tables are checked, before
-    // any other title-code patch or detour.
-    // SAFETY: the title image is mapped, TLS is set up, and no title thread runs yet.
-    unsafe { pengvin_loader::recording_threads::apply_asked(&hash, base) }.map_err(anyhow::Error::msg)?;
     let dev = &crate::settings::get().dev;
-    if dev.shadow_batch {
+    let decided = crate::settings::decided();
+    if decided.shadow_batch.is_on() {
         pengvin_gpu::d3d12x::enable_shadow_batch();
     }
-    if dev.lighting_first {
-        unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
-    }
-    let auto_pager = matches!(mode, Mode::Execute { auto_pager: true, .. });
-    if dev.nv05 && (gate_hooks.is_some() || (dev.pager_vram && !auto_pager)) {
+    if gate_hooks.is_some() || dev.pager_drift != crate::settings::PagerDrift::Off {
         let mapped = Mapped { base, size };
-        let switches = crate::stream_pager::ledger::Switches::of(dev);
         // SAFETY: the retail image is mapped and no title thread has started.
         // Any refusal exits this launch before title code can see the image.
-        unsafe { crate::stream_pager::startup::install(&hash, &mapped, base, switches, auto_pager) }?;
+        unsafe { crate::stream_pager::startup::install(&hash, &mapped, base, dev.pager_drift) }?;
     }
-    if crate::settings::get().dev.rico.key_prompts {
-        if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
-            // SAFETY: the original executable is the retail build these offsets were checked
-            // on; the image is bound and no title thread runs yet.
-            match unsafe {
-                pengvin_game::prompts::hook::install(
-                    &pengvin_loader::rico_image(base, &title.main.info),
-                    pengvin_game::RETAIL_KEY_PROMPTS,
-                )
-            } {
-                Ok(()) => println!("prompts        RICO key caps: hook placed"),
-                Err(refused) => println!("prompts        controller pictures: {refused}"),
-            }
-        } else {
-            println!("prompts        controller pictures: RICO's key caps need the retail build");
+    if hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3) {
+        // SAFETY: the original executable is the retail build these offsets were checked
+        // on; the image is bound and no title thread runs yet.
+        match unsafe {
+            pengvin_game::prompts::hook::install(
+                &pengvin_loader::rico_image(base, &title.main.info),
+                pengvin_game::RETAIL_KEY_PROMPTS,
+            )
+        } {
+            Ok(()) => println!("prompts        RICO key caps: hook placed"),
+            Err(refused) => println!("prompts        controller pictures: {refused}"),
         }
+    } else {
+        println!("prompts        controller pictures: RICO's key caps need the retail build");
     }
     pengvin_hle::require_unified_memory();
     match mips_hooks {
@@ -760,7 +749,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     };
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
     let fsr4_applied = fsr4
-        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_upscaler(base, size, preset, display.selected_upscaler(), shared) });
+        .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_upscaler(base, size, preset, display.upscaler, shared) });
     if xess && !fsr4_applied {
         anyhow::bail!("XeSS: could not enable the title upscaler interface");
     }
@@ -789,7 +778,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     // The title turns RT local shadows on only from these two; without them the hooks stay out of the boot.
     let rt_local_shadows = ps5_pro
         || graphics.rt_local_shadows.is_some_and(|quality| quality != pengvin_loader::graphics_settings::Quality::Low);
-    if graphics.rt_local_shadow_fix && rt_local_shadows {
+    if rt_local_shadows {
         pengvin_gpu::d3d12x::rt_shadow_denoise::enable();
         // SAFETY: as above.
         unsafe { pengvin_loader::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook) };
@@ -859,7 +848,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     // The ultrawide boot sizes its own pools by render; the PS5 Pro preset still needs its minimums.
     if !ultrawide || ps5_pro {
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { pengvin_loader::pool_sizes::apply(base, size, render.filter(|_| !ultrawide), ps5_pro) };
+        unsafe { pengvin_loader::pool_sizes::apply(base, size, output, render.filter(|_| !ultrawide), ps5_pro) };
     }
     pengvin_gpu::set_table_drain(
         pengvin_loader::table_copies::drain_now,
@@ -952,21 +941,17 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             None => println!("depth of field stays on: turning it off needs the retail build"),
         }
     }
-    if dev.glass_scene {
-        // SAFETY: the retail hook table was checked above, before starting title threads.
-        match glass_scene.map(|hook| unsafe { crate::glass_scene::place(base, hook) }) {
-            Some(Ok(())) => println!("glass          under water it keeps the scene copy the title makes for it"),
-            Some(Err(refused)) => println!("glass          under water it gets the title's black: {refused}"),
-            None => println!("glass          under water it gets the title's black: keeping the scene copy needs the retail build"),
-        }
-    } else {
-        println!("glass          under water it gets the title's black (dev.glass_scene = false)");
+    // SAFETY: the retail hook table was checked above, before starting title threads.
+    match glass_scene.map(|hook| unsafe { crate::glass_scene::place(base, hook) }) {
+        Some(Ok(())) => println!("glass          under water it keeps the scene copy the title makes for it"),
+        Some(Err(refused)) => println!("glass          under water it gets the title's black: {refused}"),
+        None => println!("glass          under water it gets the title's black: keeping the scene copy needs the retail build"),
     }
     let adapter = pengvin_gpu::vk::context::selected_adapter();
     let local_vram_mib = adapter.as_ref().map(|a| a.local_vram_mib);
     let integrated = adapter.as_ref().is_some_and(|a| a.integrated);
-    let (use_slot2, slot2_reason) = crate::settings::Dev::resolve_slot2_demand(
-        dev.slot2_demand,
+    let (use_slot2, slot2_reason) = crate::settings::slot2_demand(
+        &decided.slot2_demand,
         local_vram_mib,
         integrated,
         slot2_hooks.is_some(),
@@ -982,7 +967,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     "slot2          on demand: the heap's 5 allocator functions and 2 calls placed ({slot2_reason}, local_vram_mib={local_vram_mib:?})"
                 );
             }
-            None => println!("slot2          dev.slot2_demand needs the retail build: left as it is"),
+            None => println!("slot2          experiments.slot2_demand needs the retail build: left as it is"),
         }
     } else {
         println!("slot2          full heap ({slot2_reason}, local_vram_mib={local_vram_mib:?})");
@@ -1025,7 +1010,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         line.push_str(arg);
     }
     pengvin_win32::crt::set_command_line(&line);
-    if let Some(folder) = &dev.asi {
+    if let Some(folder) = &crate::settings::get().title.mods {
         let route_run = matches!(
             pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
             Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
@@ -1075,7 +1060,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
     let marks = pengvin_gpu::start_marks();
-    if matches!(mode, Mode::Execute { play: true, .. }) {
+    if matches!(mode, Mode::Execute { play: true }) {
         crate::light::install(settings.run.performance_history);
     }
     let main = std::thread::Builder::new()

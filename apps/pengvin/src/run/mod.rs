@@ -11,7 +11,6 @@ pub mod precompile;
 pub mod record;
 mod recording;
 pub(crate) mod report;
-pub mod rest;
 pub(crate) mod scene;
 pub(crate) mod session;
 pub(crate) mod spec;
@@ -157,8 +156,7 @@ pub struct Args {
 #[derive(Serialize, Deserialize)]
 pub struct TitleHandoff {
     pub settings: Settings,
-    #[serde(default)]
-    pub auto_pager: bool,
+    pub decided: crate::settings::Decided,
     /// Where the in-game menu writes a change to a setting it shares with the config.
     pub written: crate::settings::Written,
     pub exe: PathBuf,
@@ -174,8 +172,8 @@ pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
 
 /// Where this run's PengVIn menu writes, and which of the keys it reads a `--set` gave.
 pub(crate) fn menu_written(resolved: &crate::settings::Resolved) -> crate::settings::Written {
-    // These two have no menu row but change what the graphics rows show.
-    let unlisted: &[&str] = &["title.console", "dev.lod_scale"];
+    // No menu row, but it changes what the graphics rows show.
+    let unlisted: &[&str] = &["title.console"];
     resolved.written(&[crate::pengvin_menu::shared::KEYS, crate::graphics_ui::KEYS, unlisted].concat())
 }
 
@@ -192,8 +190,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         env: plan.title_env(),
         handoff: TitleHandoff {
             settings: plan.settings.clone(),
-            auto_pager: plan.settings.dev.pager_drift == crate::settings::PagerDrift::Off
-                && matches!(resolved.origins.of("dev.pager_vram"), pengvin_core::config::Source::Default),
+            decided: plan.decided.clone(),
             written: menu_written(resolved),
             exe: plan.game.exe(),
             probes,
@@ -272,7 +269,7 @@ pub fn play(profile: Option<String>, gpu: Option<(u32, u32)>, reporter: &Reporte
     started(&asked, "pengvin gui", &Wanted::default(), reporter)
 }
 
-/// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, the system's otherwise), and
+/// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, NVIDIA's otherwise), and
 /// that card alone among the ones the driver shows.
 fn gpu_flags((vendor, device): (u32, u32)) -> Result<Vec<Flag>, Failure> {
     let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
@@ -332,7 +329,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         shots
     });
     // Only the PengVIn page, its landing shortcut and the mod menu can ask for a run in play.
-    let in_game_benchmark = plan.settings.title.menu || plan.settings.dev.mod_menu.is_some();
+    let in_game_benchmark = plan.settings.title.menu || plan.settings.title.mod_menu.is_some();
     let benchmark = match in_game_benchmark.then(|| session.interactive_benchmark(reporter)) {
         Some(Ok(benchmark)) => {
             benchmark.wire(&mut spec);
@@ -427,6 +424,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         },
         "session_locked": record::session_locked(),
         "settings": plan.settings,
+        "experiments": plan.decided,
         "said": ran.said,
         "log": log_path,
         "kernel_log": kernel,
@@ -455,12 +453,6 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     if child::stopped() {
         return Ok(ExitCode::from(130));
     }
-    if plan.settings.run.rest {
-        let left = precompile::left(&steps);
-        if left.all || left.first_uses {
-            rest::start(plan, reporter)?;
-        }
-    }
     if let Some(scened) = scened {
         return Ok(scened.exit(exit));
     }
@@ -469,11 +461,11 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
 
 fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) -> ExitCode {
     let reporter = Reporter::new(json);
-    let mut resolved = match asked.resolve() {
+    let resolved = match asked.resolve() {
         Ok(resolved) => resolved,
         Err(failure) => return refused(&reporter, &[failure]),
     };
-    let planned = Plan::new(&mut resolved);
+    let planned = Plan::new(&resolved);
     let entries = resolved.entries();
     let prepared = planned.as_ref().ok().map(|plan| title_spec(plan, &resolved, title_args, None).prepare());
     // A real run moves an old pause-menu ini's display settings into config.toml first: say what that changes.
@@ -530,6 +522,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
                 "icd": plan.driver.icd,
             })),
             "memory_max_mib": plan.map(|plan| plan.memory_max_mib),
+            "experiments": plan.map(|plan| &plan.decided),
             "env": env.iter().filter_map(|(key, value)| Some((key.clone(), value.clone()?))).collect::<std::collections::BTreeMap<_, _>>(),
             "unset": env.iter().filter(|(_, value)| value.is_none()).map(|(key, _)| key).collect::<Vec<_>>(),
             "command": command.map(spec::shown),
@@ -544,9 +537,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
     println!("config   {}{found}, {profile}", resolved.file.display());
     println!();
     let shown = |entry: &&pengvin_core::config::Entry| {
-        !entry.key.starts_with("dev.")
-            || entry.source != pengvin_core::config::Source::Default
-            || matches!(entry.key.as_str(), "dev.pager_vram" | "dev.slot2_demand" | "dev.shadow_batch" | "dev.lighting_first")
+        !entry.key.starts_with("dev.") || entry.source != pengvin_core::config::Source::Default
     };
     let value = |entry: &pengvin_core::config::Entry| entry.value.as_ref().map_or_else(|| "unset".to_owned(), ToString::to_string);
     let width = entries
@@ -555,9 +546,15 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         .map(|entry| entry.key.len() + value(entry).len() + 3)
         .max()
         .unwrap_or(0);
+    let decided = planned.as_ref().ok().map(|plan| &plan.decided);
     for entry in entries.iter().filter(shown) {
         let pair = format!("{} = {}", entry.key, value(entry));
-        println!("  {pair:<width$}  {}", entry.source);
+        let auto = entry.value.as_ref().and_then(toml::Value::as_str) == Some("auto");
+        match decided.and_then(|decided| decided.of(&entry.key)).filter(|_| auto) {
+            Some(decision) if decision.on.is_some() => println!("  {pair:<width$}  {}, {}: {}", entry.source, decision.shown(), decision.why),
+            Some(decision) => println!("  {pair:<width$}  {}, {}", entry.source, decision.why),
+            None => println!("  {pair:<width$}  {}", entry.source),
+        }
     }
     println!();
     if let Ok(plan) = &planned {
@@ -634,17 +631,6 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         }
     };
     done.unwrap_or_else(|failure| refused(&reporter, &[failure]))
-}
-
-pub fn rest(handoff_fd: i32, channel_fd: i32) -> ExitCode {
-    let channel = channel::Channel::adopt(channel_fd);
-    match channel::handoff::<plan::Steps>(handoff_fd) {
-        Ok(steps) => rest::rest(&steps, channel),
-        Err(why) => {
-            eprintln!("pengvin: {why}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 #[cfg(test)]

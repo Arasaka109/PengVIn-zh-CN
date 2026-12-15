@@ -16,7 +16,7 @@ MOUSE
   Mouse move        Camera; picks the weapon wheel slot while it is open (clicks do nothing there)
 
 MOVEMENT
-  W A S D           Move (and drive / steer)
+  W A S D           Move (and drive / steer); the MOVE_ lines of the binds file change them
 
 KEYS
   Space             Jump | Surface (swimming) | Context action | Block (hold) / dodge (tap) in a fight | Extra lock-on option 3 | Handbrake (vehicle) | Vehicle jump | Bike jump | Deploy parachute | Menus: extra option

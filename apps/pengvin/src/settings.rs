@@ -10,7 +10,7 @@ use pengvin_gpu::console::Console;
 use pengvin_gpu::external::dlss::{self, Dlss};
 use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
-use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameStart, KeptMb, MipBias, TargetsOnCard};
+use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameStart};
 use pengvin_gpu::topology::Affinity;
 use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
@@ -25,6 +25,11 @@ use rico::settings::{KeyBinds, Rico, Style};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::run::failure::Failure;
+
+pub(crate) mod experiments;
+pub(crate) mod retired;
+
+pub use experiments::{Decided, Experiments, Launch, Switch, slot2_demand};
 
 pengvin_core::section! {
     pub struct Settings / SettingsLayer as "General" {
@@ -42,6 +47,7 @@ pengvin_core::section! {
         pub driver: Driver,
         pub run: Run,
         pub profiling: Profiling,
+        pub experiments: Experiments,
         pub dev: Dev,
     }
     profiles profile
@@ -125,12 +131,19 @@ pengvin_core::section! {
         pub affinity: Affinity = Affinity::Split,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
+        #[title = "Mods folder"]
+        #[help = "Loads .asi, .dll, .so and .luau mods from this folder and its plugins folder."]
+        pub mods: Option<Place> = None,
+        #[title = "Mod menu folder"]
+        #[help = "F11 opens the mod menu in the title."]
+        pub mod_menu: Option<Place> = None,
     }
 }
 
 pengvin_core::section! {
     pub struct Display / DisplayLayer {
         #[title = "Output resolution"]
+        #[help = "Default matches the monitor."]
         pub output: Option<Output> = None,
         pub fullscreen: bool = false,
         #[help = "Display name, e.g. DP-1."]
@@ -162,21 +175,13 @@ pengvin_core::section! {
         pub fsr_sharpness: FsrSharpness = FsrSharpness::default(),
         #[title = "Frame generation"]
         #[help = "Disabled during benchmarks."]
-        pub frame_generation: bool = false,
-        #[title = "Intel XeFG"]
-        pub xefg: bool = false,
-        #[title = "Apex NR"]
-        pub apex_nr: bool = false,
-        #[title = "DLSS upscaling"]
-        pub dlss: Dlss = Dlss::Off,
+        pub frame_generation: FrameGeneration = FrameGeneration::Off,
         #[title = "DLSS preset"]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
-        #[title = "DLSS frame generation"]
-        pub dlss_frame_generation: dlssg::Mode = dlssg::Mode::Off,
         #[title = "Frames per rendered frame"]
-        pub dlss_frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
+        pub frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
         #[help = "Also controls the screen colour gradient."]
         pub vignette: bool = true,
         #[title = "Depth of field"]
@@ -242,21 +247,10 @@ pengvin_core::section! {
 }
 
 impl Display {
-    pub fn selected_upscaler(&self) -> Upscaler {
-        if self.upscaler == Upscaler::Fsr4 && self.dlss == Dlss::M { Upscaler::Dlss } else { self.upscaler }
-    }
-
     pub fn conflicts(&self) -> Vec<&'static str> {
         let mut found = Vec::new();
-        if (self.apex_nr || self.xefg || self.dlss != Dlss::Off || self.dlss_frame_generation != dlssg::Mode::Off) && self.fidelityfx().preset().is_none() {
+        if !matches!(self.frame_generation, FrameGeneration::Off | FrameGeneration::Fsr) && self.fidelityfx().preset().is_none() {
             found.push("Choose FSR, DLSS or XeSS to supply depth and motion vectors.");
-        }
-        if (self.xefg && self.apex_nr)
-            || ((self.xefg || self.apex_nr) && (self.frame_generation || self.dlss_frame_generation != dlssg::Mode::Off))
-        {
-            found.push("Choose only one frame generation provider.");
-        } else if self.dlss_frame_generation != dlssg::Mode::Off && self.frame_generation {
-            found.push("Choose either DLSS or AMD frame generation.");
         }
         found
     }
@@ -333,7 +327,7 @@ pengvin_core::section! {
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
         #[title = "Vulkan driver"]
-        #[help = "Auto uses patched RADV on AMD and the system driver on NVIDIA."]
+        #[help = "Auto uses patched RADV on AMD and NVIDIA's driver on NVIDIA."]
         pub vulkan: Vulkan = Vulkan::Auto,
         #[title = "Graphics card"]
         #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
@@ -355,14 +349,13 @@ pub enum Vulkan {
 pengvin_core::choices!(open Vulkan {
     Vulkan::Auto => "Auto",
     Vulkan::Radv => "Patched RADV",
-    Vulkan::Host => "System Vulkan driver",
+    Vulkan::Host => "NVIDIA driver",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
     Radv,
-    Mesa,
     Nvidia,
 }
 
@@ -396,7 +389,7 @@ impl<'de> Deserialize<'de> for Vulkan {
             Named(String),
             Manifest(Manifest),
         }
-        let expected = "\"auto\", \"radv\", \"host\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"mesa\" | \"nvidia\" }";
+        let expected = "\"auto\", \"radv\", \"host\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"nvidia\" }";
         let raw = Raw::deserialize(deserializer).ok();
         // An untagged enum's own error only says that no variant matched.
         match raw.ok_or_else(|| serde::de::Error::custom(format!("expected {expected}")))? {
@@ -442,8 +435,6 @@ pengvin_core::section! {
         #[title = "Load cached shader objects at startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
         pub warm_objects: bool = true,
-        #[title = "Compile remaining shaders on exit"]
-        pub rest: bool = false,
         #[title = "Keep performance history"]
         #[help = "Save the last 60 seconds on exit. Shift+F3 captures another 30 seconds during play."]
         pub performance_history: bool = false,
@@ -576,6 +567,39 @@ impl RayTracing {
     pub const ALL: [Self; 3] = [Self::On, Self::Off, Self::Custom];
 }
 
+pengvin_core::choices!(FrameGeneration {
+    FrameGeneration::Off => "Off",
+    FrameGeneration::Fsr => "FSR",
+    FrameGeneration::Lite => "DLSS Lite",
+    FrameGeneration::Full => "DLSS Full",
+    FrameGeneration::Xefg => "Intel XeFG",
+    FrameGeneration::ApexNr => "Apex NR",
+});
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameGeneration {
+    #[default]
+    Off,
+    Fsr,
+    Lite,
+    Full,
+    Xefg,
+    ApexNr,
+}
+
+impl FrameGeneration {
+    pub const ALL: [Self; 6] = [Self::Off, Self::Fsr, Self::Lite, Self::Full, Self::Xefg, Self::ApexNr];
+
+    pub fn dlssg(self) -> dlssg::Mode {
+        match self {
+            Self::Lite => dlssg::Mode::Lite,
+            Self::Full => dlssg::Mode::Full,
+            _ => dlssg::Mode::Off,
+        }
+    }
+}
+
 pengvin_core::choices!(Precompile {
     Precompile::First => "Previously used shaders",
     Precompile::All => "All shaders",
@@ -669,12 +693,6 @@ pengvin_core::bounded!(
     "samples a second of each thread, from 0 (none) to 20000"
 );
 
-pengvin_core::bounded!(
-    pub struct LodScale(f32),
-    scale if (1.0..=3.0).contains(&scale),
-    "a scale from 1 to 3"
-);
-
 pengvin_core::section! {
     pub struct Dev / DevLayer for diagnostics {
         #[help = "Logs GPU calls that may be stalled. Disable markers to run a benchmark."]
@@ -686,59 +704,21 @@ pengvin_core::section! {
         pub threads_log: Option<Place> = None,
         #[help = "Ends the run after this many presented frames. Empty runs until you quit."]
         pub present_limit: Option<NonZeroU64> = None,
-        #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
-        pub kept_mb: KeptMb = KeptMb::default(),
-        #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always. Structures: ray structures by slot too."]
+        #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always."]
         pub portable: Portable = Portable::Off,
-        #[help = "Uses sparse GPU memory instead of direct mapping on patched RADV. Pages unmapped for 2 seconds can be reclaimed."]
-        pub arena: bool = false,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
         #[help = "Core dumps keep shared and memfd memory (the pool views). Off: they leave it out, so dumping the pool views cannot run the title's cgroup out of memory."]
         pub dump_shared: bool = false,
-        #[help = "Threads that record the title's frames: 5 (empty) is the title's own, 6 to 8 add threads (the retail build only)."]
-        pub recording_threads: Option<u32> = None,
-        #[help = "Off turns off the title's async compute switch. Needs recording_threads 6 to 8."]
-        pub recording_async_compute: bool = true,
-        #[help = "A folder for the mod menu: F11 opens it in the title, and cmd-*.txt files put there run commands. Not with a route."]
-        pub mod_menu: Option<Place> = None,
-        #[title = "Mods folder"]
-        #[help = "Folder for native Linux .so/.luau mods and drop-in Windows .dll/.asi plugins (loads from <folder> and <folder>/plugins)."]
-        pub asi: Option<Place> = None,
         #[help = "Logs where the player and the camera are and face every 2 s, to find spots for routes."]
         pub fly_where: bool = false,
-        #[help = "The title's lighting job moved to the front of its queue. Needs 5 recording threads (the retail build only)."]
-        pub lighting_first: bool = false,
-        #[help = "The title's glass pass under water keeps the scene copy it makes. Off leaves the title's black there (the retail build only)."]
-        pub glass_scene: bool = true,
-        #[help = "Combines up to seven compatible shadow draws into one on RDNA 4 with RADV."]
-        pub shadow_batch: bool = false,
-        #[help = "Mip levels added to the title's texture LOD bias, -3 to 1. Below 0 is sharper, with more shimmer."]
-        pub mip_bias: MipBias = MipBias::default(),
-        #[help = "The title's view distance, 1 to 3, over the pause menu's View Distance. Empty keeps the menu's."]
-        pub lod_scale: Option<LodScale> = None,
-        #[help = "Automatic: GFX12 cards with >= 14 GiB local VRAM compress targets in card-only memory (about 3 GB more at 4K); others keep them in title memory for the pager."]
-        pub targets_on_card: TargetsOnCard = TargetsOnCard::Auto,
-        #[help = "Keeps descriptor tables in RAM after the mirrored pool. CPU reads cost less, but GPU reads can take longer."]
-        pub shared_tables: bool = false,
-        #[help = "Keeps small linear R32 float targets in RAM for CPU reads. Other resources on the same page can slow down."]
-        pub linear_readback: bool = false,
         #[help = "Where needed skips redundant clears. Fill batches clears. Each range uses a separate barrier for each clear."]
         pub discard_zero: DiscardZero = DiscardZero::Need,
         #[help = "Fills selected textures with 4096 instead of zero to expose reads before writes. Requires Fill or Where needed."]
         pub discard_poison: DiscardPoison = DiscardPoison::None,
         #[help = "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames, and by texture class every 4096."]
         pub discard_tally: bool = false,
-        #[title = "DLSS frame generation camera"]
-        #[help = "Sends the camera position and orientation on each script tick."]
-        pub dlss_frame_generation_camera: bool = true,
-        #[help = "NV05: the title's streaming pager replaced by ours (the retail build only)."]
-        pub nv05: bool = true,
-        #[help = "Unset: backs pool 2 in 64 MiB chunks on demand on retail builds when local VRAM size <= 17 GiB or integrated (saves ~606 MiB). True/false forces it."]
-        pub slot2_demand: Option<bool> = None,
-        #[help = "NV05's placed chunks copied into card memory at window B, the title's later writes into them sent after. Needs nv05."]
-        pub pager_vram: bool = true,
-        #[help = "Whether pager_vram's card copies stay the title's bytes, checked at each release. Needs pager_vram."]
+        #[help = "Checks at each release that the pager's copies in card memory still hold the title's bytes. The run stops if they cannot go to card memory."]
         pub pager_drift: PagerDrift = PagerDrift::Off,
         #[help = "Values set in a copy of the title's settings.xml for this run, as name=value;name=value. The file itself is untouched."]
         pub title_set: Option<TitleSet> = None,
@@ -774,69 +754,6 @@ pub enum PagerDrift {
     Off,
     All,
     MapData,
-}
-
-impl Dev {
-    /// Resolves `dev.slot2_demand` from an explicit override, detected local VRAM size (MiB), whether the
-    /// adapter is integrated, and whether the build supports the `#2098` slot 2 demand hooks.
-    pub fn resolve_slot2_demand(
-        asked: Option<bool>,
-        local_mib: Option<u64>,
-        integrated: bool,
-        retail_hooks: bool,
-    ) -> (bool, &'static str) {
-        match asked {
-            Some(true) => (true, "explicit dev.slot2_demand=true"),
-            Some(false) => (false, "explicit dev.slot2_demand=false"),
-            None if !retail_hooks => (false, "auto: build lacks slot 2 hooks"),
-            None if integrated => (true, "auto: integrated/unified GPU shares system memory"),
-            None if local_mib.is_none_or(|mib| mib <= 17 * 1024) => {
-                (true, "auto: local VRAM size <= 17 GiB")
-            }
-            None => (false, "auto: local VRAM size > 17 GiB"),
-        }
-    }
-
-    /// What the `[dev]` keys ask that cannot run together: each names the offending key and the key it needs.
-    pub fn refusal_entries(&self) -> Vec<(&'static str, String)> {
-        let mut out = Vec::new();
-        match self.recording_threads.unwrap_or(5) {
-            5 if !self.recording_async_compute => out.push((
-                "dev.recording_async_compute",
-                "dev.recording_async_compute = false needs dev.recording_threads = 6 to 8".into(),
-            )),
-            6..=8 if self.lighting_first => out.push((
-                "dev.lighting_first",
-                "dev.lighting_first needs the title's five recording threads".into(),
-            )),
-            5..=8 => {}
-            _ => out.push((
-                "dev.recording_threads",
-                "dev.recording_threads must be between 5 and 8".into(),
-            )),
-        }
-        if self.pager_vram && !self.nv05 {
-            out.push((
-                "dev.pager_vram",
-                "dev.pager_vram copies NV05's placed chunks into card memory: it needs dev.nv05 = true".to_owned(),
-            ));
-        }
-        if self.pager_drift != PagerDrift::Off && !self.pager_vram {
-            out.push((
-                "dev.pager_drift",
-                "dev.pager_drift compares card copies: it needs dev.pager_vram = true".to_owned(),
-            ));
-        }
-        out
-    }
-
-    /// What the `[dev]` keys ask that cannot run together: each names the key it needs.
-    pub fn refusals(&self) -> Vec<String> {
-        self.refusal_entries()
-            .into_iter()
-            .map(|(_, message)| message)
-            .collect()
-    }
 }
 
 pengvin_core::section! {
@@ -968,249 +885,32 @@ fn implicit() -> toml_edit::Item {
     toml_edit::Item::Table(table)
 }
 
-/// Whether `value` is one `display.fsr4` took: "off" or a preset. Any other stays where it is, so that the error
-/// reading it names display.fsr4, the line to fix.
-fn old_fsr4(value: &toml::Value) -> bool {
-    value.as_str() == Some("off") || value.clone().try_into::<Fsr4Preset>().is_ok()
-}
-
-/// `display.fsr4`, which `display.upscaler` and `display.upscaler_quality` replaced: a preset there asks for
-/// FSR 4 at that preset, and "off" for the title's upscaler, as `--set display.fsr4=off` does. A key the table
-/// already sets is kept. A value that is not a string stays, so that reading the file fails on it. Whether it folded.
-///
-/// One quality serves every upscaler, so a profile's "off" under a top part's preset runs the title's upscaler at
-/// that preset's quality; the profile's own `upscaler_quality` sets another.
-fn fold_fsr4(display: &mut toml::Table) -> bool {
-    let Some(toml::Value::String(preset)) = display.get("fsr4").cloned().filter(old_fsr4) else {
-        return false;
-    };
-    display.remove("fsr4");
-    if preset == "off" {
-        display.entry("upscaler").or_insert_with(|| "title".into());
-    } else {
-        display.entry("upscaler").or_insert_with(|| "fsr4".into());
-        display.entry("upscaler_quality").or_insert_with(|| preset.into());
-    }
-    true
-}
-
-/// `display.hdr_paper_white`, gone since HDR10 passes through: the title's own settings set its whites. Dropped with
-/// a warning, so that a file that still has it reads. Whether it was there.
-fn drop_paper_white(display: &mut toml::Table) -> bool {
-    let dropped = display.remove("hdr_paper_white");
-    if let Some(value) = &dropped {
-        tracing::warn!(%value, "display.hdr_paper_white no longer applies: HDR passes through, so set paper white in the game");
-    }
-    dropped.is_some()
-}
-
-/// Each `display` table of a config, the top one's and every profile's.
-fn each_display(table: &mut toml::Table, mut fold: impl FnMut(&mut toml::Table) -> bool) -> bool {
-    let mut folded = false;
-    if let Some(toml::Value::Table(display)) = table.get_mut("display") {
-        folded |= fold(display);
-    }
-    if let Some(toml::Value::Table(profiles)) = table.get_mut("profile") {
-        for (_, layer) in profiles.iter_mut() {
-            if let toml::Value::Table(layer) = layer
-                && let Some(toml::Value::Table(display)) = layer.get_mut("display")
-            {
-                folded |= fold(display);
-            }
-        }
-    }
-    folded
-}
-
-fn old_anti_lag(on: bool, above: Option<&str>) -> Option<&'static str> {
-    match (on, above) {
-        (true, _) => Some("anti_lag"),
-        (false, None | Some("anti_lag")) => Some("present_timed"),
-        (false, _) => None,
-    }
-}
-
-/// `dev.anti_lag`, which `display.frame_start` replaced, in one part of a config (the top, or a profile under a top
-/// whose `frame_start` is `above`), as [`old_anti_lag`] reads it. A `frame_start` the part already sets is kept. A
-/// value that is not a bool stays, so that reading the file fails on it. Whether it folded.
-fn fold_anti_lag(part: &mut toml::Table, above: Option<&str>) -> bool {
-    let Some(toml::Value::Table(dev)) = part.get_mut("dev") else {
-        return false;
-    };
-    let Some(&toml::Value::Boolean(on)) = dev.get("anti_lag") else {
-        return false;
-    };
-    dev.remove("anti_lag");
-    if let Some(start) = old_anti_lag(on, above)
-        && let toml::Value::Table(display) = part.entry("display").or_insert_with(|| toml::Table::new().into())
-    {
-        display.entry("frame_start").or_insert_with(|| start.into());
-    }
-    true
-}
-
-/// `fold_anti_lag` on the top part of a config, then on each profile under it.
-fn each_anti_lag(table: &mut toml::Table) -> bool {
-    let mut folded = fold_anti_lag(table, None);
-    let above = table.get("display").and_then(|display| display.get("frame_start")).and_then(toml::Value::as_str).map(str::to_owned);
-    if let Some(toml::Value::Table(profiles)) = table.get_mut("profile") {
-        for (_, part) in profiles.iter_mut() {
-            if let toml::Value::Table(part) = part {
-                folded |= fold_anti_lag(part, above.as_deref());
-            }
-        }
-    }
-    folded
-}
-
-fn fold_fsr_sharpness(part: &mut toml::Table) -> bool {
-    let Some(toml::Value::Table(dev)) = part.get_mut("dev") else {
-        return false;
-    };
-    let Some(strength) = dev.remove("fsr_sharpness") else {
-        return false;
-    };
-    if let toml::Value::Table(display) = part.entry("display").or_insert_with(|| toml::Table::new().into()) {
-        display.entry("fsr_sharpness").or_insert(strength);
-    }
-    true
-}
-
-fn each_part(table: &mut toml::Table, mut fold: impl FnMut(&mut toml::Table) -> bool) -> bool {
-    let mut folded = fold(table);
-    if let Some(toml::Value::Table(profiles)) = table.get_mut("profile") {
-        for (_, part) in profiles.iter_mut() {
-            if let toml::Value::Table(part) = part {
-                folded |= fold(part);
-            }
-        }
-    }
-    folded
-}
-
-/// A config file's layer. A file that still has a key a later one replaced is read as that one.
 fn layer_of(text: &str) -> Result<SettingsLayer, String> {
     toml::from_str(text).or_else(|error: toml::de::Error| {
-        // Text that is not TOML at all keeps the first error, which names the line.
         let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
             return Err(error.to_string());
         };
-        // Every old key folds: `|`, not `||`.
-        if !(each_display(&mut table, |display| fold_fsr4(display) | drop_paper_white(display))
-            | each_anti_lag(&mut table)
-            | each_part(&mut table, fold_fsr_sharpness))
-        {
+        let folded = retired::fold_config(&mut table);
+        if !folded.any {
             return Err(error.to_string());
         }
+        folded.warn();
         toml::Value::Table(table).try_into().map_err(|error: toml::de::Error| error.to_string())
     })
 }
 
-/// `fold_fsr4` on an edited file, so that a file the launcher or the in-game menu writes no longer has the old key.
-fn fold_fsr4_kept(display: &mut dyn toml_edit::TableLike) {
-    let Some(preset) = display
-        .get("fsr4")
-        .and_then(toml_edit::Item::as_str)
-        .filter(|preset| old_fsr4(&toml::Value::String((*preset).to_owned())))
-        .map(str::to_owned)
-    else {
-        return;
-    };
-    display.remove("fsr4");
-    let upscaler = if preset == "off" { "title" } else { "fsr4" };
-    if !display.contains_key("upscaler") {
-        display.insert("upscaler", toml_edit::value(upscaler));
-    }
-    if preset != "off" && !display.contains_key("upscaler_quality") {
-        display.insert("upscaler_quality", toml_edit::value(preset));
-    }
-}
-
-/// The folds of `layer_of` on a `display` table of an edited file.
-fn fold_display_kept(display: &mut dyn toml_edit::TableLike) {
-    fold_fsr4_kept(display);
-    display.remove("hdr_paper_white");
-}
-
-/// `fold_anti_lag` on a part of an edited file.
-fn fold_anti_lag_kept(part: &mut dyn toml_edit::TableLike, above: Option<&str>) {
-    let Some(dev) = part.get_mut("dev").and_then(toml_edit::Item::as_table_like_mut) else {
-        return;
-    };
-    let Some(on) = dev.get("anti_lag").and_then(toml_edit::Item::as_bool) else {
-        return;
-    };
-    dev.remove("anti_lag");
-    let Some(start) = old_anti_lag(on, above) else {
-        return;
-    };
-    if !part.contains_key("display") {
-        part.insert("display", implicit());
-    }
-    if let Some(display) = part.get_mut("display").and_then(toml_edit::Item::as_table_like_mut)
-        && !display.contains_key("frame_start")
-    {
-        display.insert("frame_start", toml_edit::value(start));
-    }
-}
-
-fn fold_fsr_sharpness_kept(part: &mut dyn toml_edit::TableLike) {
-    let Some(dev) = part.get_mut("dev").and_then(toml_edit::Item::as_table_like_mut) else {
-        return;
-    };
-    let Some(strength) = dev.remove("fsr_sharpness") else {
-        return;
-    };
-    if !part.contains_key("display") {
-        part.insert("display", implicit());
-    }
-    if let Some(display) = part.get_mut("display").and_then(toml_edit::Item::as_table_like_mut)
-        && !display.contains_key("fsr_sharpness")
-    {
-        display.insert("fsr_sharpness", strength);
-    }
-}
-
-fn fold_kept(document: &mut toml_edit::DocumentMut) {
-    fold_fsr_sharpness_kept(document.as_table_mut());
-    if let Some(display) = document.get_mut("display").and_then(toml_edit::Item::as_table_like_mut) {
-        fold_display_kept(display);
-    }
-    fold_anti_lag_kept(document.as_table_mut(), None);
-    let above = document
-        .get("display")
-        .and_then(|display| display.get("frame_start"))
-        .and_then(toml_edit::Item::as_str)
-        .map(str::to_owned);
-    if let Some(profiles) = document.get_mut("profile").and_then(toml_edit::Item::as_table_like_mut) {
-        for (_, layer) in profiles.iter_mut() {
-            if let Some(display) = layer
-                .as_table_like_mut()
-                .and_then(|layer| layer.get_mut("display"))
-                .and_then(toml_edit::Item::as_table_like_mut)
-            {
-                fold_display_kept(display);
-            }
-            if let Some(layer) = layer.as_table_like_mut() {
-                fold_fsr_sharpness_kept(layer);
-                fold_anti_lag_kept(layer, above.as_deref());
-            }
-        }
-    }
-}
-
-fn set_in(document: &mut toml_edit::DocumentMut, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), String> {
-    let path: Vec<&str> = profile.into_iter().flat_map(|name| ["profile", name]).chain(key.split('.')).collect();
-    let (leaf, tables) = path.split_last().ok_or("an empty key")?;
-    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+fn table_at<'a>(
+    mut table: &'a mut dyn toml_edit::TableLike,
+    tables: &[&str],
+    create: bool,
+) -> Result<Option<&'a mut dyn toml_edit::TableLike>, String> {
     for name in tables {
         if !table.contains_key(name) {
-            if value.is_none() {
-                return Ok(());
+            if !create {
+                return Ok(None);
             }
             table.insert(name, implicit());
             if !table.contains_key(name) {
-                // An inline table holds only values, so a part under it is one too.
                 table.insert(name, toml_edit::Item::Value(toml_edit::Value::InlineTable(Default::default())));
             }
         }
@@ -1219,6 +919,15 @@ fn set_in(document: &mut toml_edit::DocumentMut, profile: Option<&str>, key: &st
             .and_then(toml_edit::Item::as_table_like_mut)
             .ok_or_else(|| format!("{name} is not a table"))?;
     }
+    Ok(Some(table))
+}
+
+fn set_in(document: &mut toml_edit::DocumentMut, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), String> {
+    let path: Vec<&str> = profile.into_iter().flat_map(|name| ["profile", name]).chain(key.split('.')).collect();
+    let (leaf, tables) = path.split_last().ok_or("an empty key")?;
+    let Some(table) = table_at(document.as_table_mut(), tables, value.is_some())? else {
+        return Ok(());
+    };
     match value {
         Some(value) => {
             table.insert(leaf, toml_edit::value(edit_value(value)));
@@ -1233,14 +942,15 @@ fn set_in(document: &mut toml_edit::DocumentMut, profile: Option<&str>, key: &st
 /// `text` with each key of `changes` set in `profile`'s part (removed for None), every other line as it was.
 fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Value>)]) -> Result<String, String> {
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
-    fold_kept(&mut document);
+    retired::fold_document(&mut document);
     for (key, value) in changes {
         let redundant = profile.is_none()
             && matches!(*key, "display.vignette" | "display.depth_of_field" | "display.heat_haze")
             && value.and_then(toml::Value::as_bool) == Some(true);
         set_in(&mut document, profile, key, if redundant { None } else { *value })?;
     }
-    if changes.iter().any(|(key, _)| matches!(*key, "display.upscaler" | "display.dlss_frame_generation" | "display.xefg" | "display.apex_nr")) {
+    let needs_inputs = |value: Option<&toml::Value>| value.and_then(|value| value.clone().try_into::<FrameGeneration>().ok()) != Some(FrameGeneration::Fsr);
+    if changes.iter().any(|(key, value)| *key == "display.upscaler" || (*key == "display.frame_generation" && needs_inputs(*value))) {
         let layers = layer_of(&document.to_string())?;
         let mut display = Display::default();
         let mut origins = Origins::default();
@@ -1248,19 +958,8 @@ fn edited(text: &str, profile: Option<&str>, changes: &[(&str, Option<&toml::Val
         if let Some(layer) = profile.and_then(|name| layers.profile.get(name)) {
             display.apply(&layer.display, "display", &Source::File, &mut origins);
         }
-        if display.fidelityfx().preset().is_none() {
-            if display.apex_nr {
-                set_in(&mut document, profile, "display.apex_nr", Some(&false.into()))?;
-            }
-            if display.xefg {
-                set_in(&mut document, profile, "display.xefg", Some(&false.into()))?;
-            }
-            if display.frame_generation {
-                set_in(&mut document, profile, "display.frame_generation", Some(&false.into()))?;
-            }
-            if display.dlss_frame_generation != dlssg::Mode::Off {
-                set_in(&mut document, profile, "display.dlss_frame_generation", Some(&"off".into()))?;
-            }
+        if display.fidelityfx().preset().is_none() && display.frame_generation != FrameGeneration::Off {
+            set_in(&mut document, profile, "display.frame_generation", Some(&"off".into()))?;
         }
     }
     Ok(document.to_string())
@@ -1387,7 +1086,7 @@ pub fn write_missing(file: &Path, profile: Option<&str>, changes: &[(&str, &toml
     let mut wrote = Vec::new();
     rewrite(file, |text| {
         let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
-        fold_kept(&mut document);
+        retired::fold_document(&mut document);
         for (key, value) in changes {
             if !set_already(&document, profile, key) {
                 set_in(&mut document, profile, key, Some(value))?;
@@ -1491,20 +1190,17 @@ impl Flag {
         })?;
         let mut layer = SettingsLayer::default();
         let failed = |why: String| Failure::Config(format!("--set {pair}: {why}"));
-        if key.trim() == "display.fsr4" {
-            match raw.trim().trim_matches('"') {
-                "off" => Settings::set(&mut layer, "display.upscaler", "title").map_err(failed)?,
-                preset => {
-                    Settings::set(&mut layer, "display.upscaler_quality", preset).map_err(failed)?;
-                    Settings::set(&mut layer, "display.upscaler", "fsr4").map_err(failed)?;
-                }
+        let key = key.trim();
+        let mut part = toml::Table::new();
+        retired::Part::set(&mut part, key, pengvin_core::config::value::<toml::Value>(raw.trim()).map_err(failed)?);
+        let folded = retired::fold(&mut part, None);
+        if folded.any {
+            folded.warn();
+            for (key, value) in &folded.set {
+                Settings::set(&mut layer, key, &value.to_string()).map_err(failed)?;
             }
-        } else if key.trim() == "dev.anti_lag" {
-            // Over whatever the file asks for: false turns Anti-Lag 2 off, to the default.
-            let on = raw.trim().parse::<bool>().map_err(|_not_a_bool| failed("expected true or false".to_owned()))?;
-            Settings::set(&mut layer, "display.frame_start", if on { "anti_lag" } else { "present_timed" }).map_err(failed)?;
         } else {
-            Settings::set(&mut layer, key.trim(), raw).map_err(failed)?;
+            Settings::set(&mut layer, key, raw).map_err(failed)?;
         }
         Ok(Self {
             name: "--set".to_owned(),
@@ -1574,9 +1270,6 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     for flag in flags {
         settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
     }
-    if !settings.dev.nv05 && matches!(origins.of("dev.pager_vram"), Source::Default) {
-        settings.dev.pager_vram = false;
-    }
     settings.graphics.validate().map_err(Failure::Config)?;
     Ok(Resolved {
         settings,
@@ -1592,6 +1285,11 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
 }
 
 static INSTALLED: Installed<Settings> = Installed::new();
+static DECIDED: Installed<Decided> = Installed::new();
+
+pub fn decided() -> &'static Decided {
+    DECIDED.get()
+}
 
 pub fn get() -> &'static Settings {
     INSTALLED.get()
@@ -1610,7 +1308,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         Some(Err(fly)) => (None, Some(fly)),
         None => (None, None),
     };
-    let amd_fg = s.display.frame_generation
+    let amd_fg = s.display.frame_generation == FrameGeneration::Fsr
         || (s.live_upscaling() && s.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file());
     let ngx_fg = s.prepare_dlssg() || s.prepare_apex();
     let loader = pengvin_loader::settings::Settings {
@@ -1619,19 +1317,13 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         fsr4: s.display.fidelityfx(),
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
-        recording_threads: s.dev.recording_threads,
-        recording_async_compute: if s.dev.recording_async_compute {
-            pengvin_loader::recording_threads::AsyncCompute::Keep
-        } else {
-            pengvin_loader::recording_threads::AsyncCompute::Off
-        },
-        frame_generation: amd_fg || (ngx_fg && s.dev.dlss_frame_generation_camera)
-            || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.selected_upscaler() == Upscaler::Dlss)
+        frame_generation: amd_fg || ngx_fg
+            || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
         first_person: s.title.first_person,
-        mod_menu: s.dev.mod_menu.clone(),
-        asi: s.dev.asi.clone(),
+        mod_menu: s.title.mod_menu.clone(),
+        asi: s.title.mods.clone(),
         benchmark_session: script.benchmark_session.clone(),
         script: drive.map(|route| pengvin_loader::script_hook::Script {
             route,
@@ -1664,15 +1356,15 @@ impl Settings {
     }
 
     fn prepare_apex(&self) -> bool {
-        self.display.apex_nr || (self.live_upscaling() && crate::setup::Step::ApexNr.installed(self))
+        self.display.frame_generation == FrameGeneration::ApexNr || (self.live_upscaling() && crate::setup::Step::ApexNr.installed(self))
     }
 
     fn prepare_xefg(&self) -> bool {
-        self.display.xefg || (self.live_upscaling() && crate::setup::Step::Xefg.installed(self))
+        self.display.frame_generation == FrameGeneration::Xefg || (self.live_upscaling() && crate::setup::Step::Xefg.installed(self))
     }
 
     pub fn prepare_dlssg(&self) -> bool {
-        if self.display.dlss_frame_generation != dlssg::Mode::Off {
+        if self.display.frame_generation.dlssg() != dlssg::Mode::Off {
             return true;
         }
         self.live_upscaling() && crate::setup::Step::Dlssg.installed(self)
@@ -1690,9 +1382,8 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             ui_white: s.display.hdr_ui_white,
         },
         present_limit: s.dev.present_limit,
-        kept_mb: s.dev.kept_mb,
+        kept_mb: s.experiments.kept_mb,
         portable: s.dev.portable,
-        arena: s.dev.arena,
         affinity: s.title.affinity,
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
@@ -1700,7 +1391,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         ray_tracing: s.display.ray_tracing != RayTracing::Off,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         load_ray_tracing: s.display.load_ray_tracing,
-        dlss: if s.display.selected_upscaler() == Upscaler::Dlss
+        dlss: if s.display.upscaler == Upscaler::Dlss
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
         {
             Dlss::M
@@ -1709,13 +1400,13 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         },
         apex_nr: s.prepare_apex().then(|| dlssg::Asked {
             folder: s.paths.apex_nr(),
-            mode: if s.display.apex_nr { dlssg::Mode::Apex } else { dlssg::Mode::Off },
-            shown: s.display.dlss_frame_generation_frames,
+            mode: if s.display.frame_generation == FrameGeneration::ApexNr { dlssg::Mode::Apex } else { dlssg::Mode::Off },
+            shown: s.display.frame_generation_frames,
         }),
         xefg: s.prepare_xefg().then(|| dlssg::xefg::Asked {
             folder: s.paths.xefg(),
-            enabled: s.display.xefg,
-            shown: s.display.dlss_frame_generation_frames,
+            enabled: s.display.frame_generation == FrameGeneration::Xefg,
+            shown: s.display.frame_generation_frames,
         }),
         fg_capture: s.dev.fg_capture.clone().map(|path| pengvin_gpu::settings::FgCapture {
             path,
@@ -1723,15 +1414,11 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             skip: s.dev.fg_capture_skip,
         }),
         dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
-            mode: s.display.dlss_frame_generation,
-            shown: s.display.dlss_frame_generation_frames,
+            mode: s.display.frame_generation.dlssg(),
+            shown: s.display.frame_generation_frames,
             folder: s.paths.dlssg(),
         }),
         frame_start: s.display.frame_start,
-        targets_on_card: s.dev.targets_on_card,
-        shared_tables: s.dev.shared_tables,
-        linear_readback: s.dev.linear_readback,
-        mip_bias: s.dev.mip_bias,
         discard: pengvin_gpu::settings::Discard {
             zero: s.dev.discard_zero,
             poison: s.dev.discard_poison.clone(),
@@ -1743,11 +1430,8 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
     }
 }
 
-pub fn install(settings: &Settings) {
+pub fn install(settings: &Settings, decided: &Decided) {
     let s = settings.clone();
-    if s.dev.script.benchmark_session.is_some() {
-        rico::turn::enable_benchmark_camera();
-    }
     pengvin_win32::settings::install(pengvin_win32::settings::Settings {
         fullscreen: s.display.fullscreen,
         monitor: s.display.monitor.clone(),
@@ -1762,14 +1446,13 @@ pub fn install(settings: &Settings) {
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
-    crate::mips::set_lod_scale(s.dev.lod_scale.map(|scale| scale.get()));
     pengvin_gpu::settings::install(gpu_settings(&s));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
         text_entry: crate::gui::ask::from_the_title,
-        frame_generation: s.display.frame_generation,
-        dlss: (s.display.selected_upscaler() == Upscaler::Dlss).then(|| s.dlss_files()),
+        frame_generation: s.display.frame_generation == FrameGeneration::Fsr,
+        dlss: (s.display.upscaler == Upscaler::Dlss).then(|| s.dlss_files()),
         mute: s.audio.mute,
         speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
@@ -1797,8 +1480,9 @@ pub fn install(settings: &Settings) {
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
     );
-    pengvin_gpu::switch_frame_generation(s.display.frame_generation);
+    pengvin_gpu::switch_frame_generation(s.display.frame_generation == FrameGeneration::Fsr);
     INSTALLED.install(s);
+    DECIDED.install(decided.clone());
 }
 
 #[cfg(test)]
@@ -1807,19 +1491,15 @@ mod tests {
 
     #[test]
     fn display_keys_that_need_another_conflict_without_it() {
-        let quality = Upscaler::Fsr4;
-        let (off, lite) = (dlssg::Mode::Off, dlssg::Mode::Lite);
         let cases = [
-            ("all off", Dlss::Off, Upscaler::Title, off, false, 0),
-            ("dlss with fsr4", Dlss::M, quality, off, false, 0),
-            ("dlss without fsr4", Dlss::M, Upscaler::Title, off, false, 1),
-            ("nvidia's frame generation with fsr4", Dlss::M, quality, lite, false, 0),
-            ("nvidia's frame generation without fsr4", Dlss::Off, Upscaler::Title, lite, false, 1),
-            ("both frame generations", Dlss::Off, quality, lite, true, 1),
-            ("amd's frame generation alone", Dlss::Off, quality, off, true, 0),
+            ("all off", Upscaler::Title, FrameGeneration::Off, 0),
+            ("dlss", Upscaler::Dlss, FrameGeneration::Off, 0),
+            ("nvidia's frame generation with dlss", Upscaler::Dlss, FrameGeneration::Lite, 0),
+            ("nvidia's frame generation without fsr, dlss or xess", Upscaler::Title, FrameGeneration::Lite, 1),
+            ("amd's frame generation alone", Upscaler::Fsr4, FrameGeneration::Fsr, 0),
         ];
-        for (name, dlss, upscaler, dlss_frame_generation, frame_generation, conflicts) in cases {
-            let display = Display { dlss, upscaler, dlss_frame_generation, frame_generation, ..Display::default() };
+        for (name, upscaler, frame_generation, conflicts) in cases {
+            let display = Display { upscaler, frame_generation, ..Display::default() };
             assert_eq!(display.conflicts().len(), conflicts, "case {name}");
         }
     }
@@ -1828,27 +1508,8 @@ mod tests {
     fn frames_shown_a_title_frame_take_two_to_six() {
         for (value, ok) in [("1", false), ("2", true), ("4", true), ("6", true), ("7", false)] {
             let mut layer = SettingsLayer::default();
-            let set = Settings::set(&mut layer, "display.dlss_frame_generation_frames", value);
+            let set = Settings::set(&mut layer, "display.frame_generation_frames", value);
             assert_eq!(set.is_ok(), ok, "{value}");
-        }
-    }
-
-    #[test]
-    fn the_pager_keys_are_refused_without_the_key_they_build_on() {
-        let dev = |nv05, pager_vram, pager_drift| Dev { nv05, pager_vram, pager_drift, ..Dev::default() };
-        let cases = [
-            ("all off", dev(false, false, PagerDrift::Off), 0),
-            ("nv05 alone", dev(true, false, PagerDrift::Off), 0),
-            ("card memory on nv05", dev(true, true, PagerDrift::Off), 0),
-            ("full drift", dev(true, true, PagerDrift::All), 0),
-            ("map_data drift", dev(true, true, PagerDrift::MapData), 0),
-            ("card memory without nv05", dev(false, true, PagerDrift::Off), 1),
-            ("drift without card memory", dev(true, false, PagerDrift::MapData), 1),
-            ("drift with neither", dev(false, false, PagerDrift::All), 1),
-            ("drift and card memory without nv05", dev(false, true, PagerDrift::All), 1),
-        ];
-        for (name, dev, refused) in cases {
-            assert_eq!(dev.refusals().len(), refused, "{name}");
         }
     }
 
@@ -2160,12 +1821,12 @@ mod tests {
 
     #[test]
     fn writing_any_key_moves_the_old_anti_lag_key_and_keeps_the_other_lines() {
-        let text = "# mine\n[dev]\nanti_lag = true # AL2\narena = true\n\n[profile.p.dev]\nanti_lag = false\n";
+        let text = "# mine\n[dev]\nanti_lag = true # AL2\nhold_watchdog = true\n\n[profile.p.dev]\nanti_lag = false\n";
         let new = edited(text, None, &[("display.vsync", Some(&toml::Value::Boolean(true)))]).expect("edited");
         assert!(new.starts_with("# mine\n"), "the comment stays: {new}");
         let table: toml::Table = toml::from_str(&new).expect("still TOML");
         assert_eq!(table["dev"].get("anti_lag"), None, "{new}");
-        assert_eq!(table["dev"]["arena"].as_bool(), Some(true), "{new}");
+        assert_eq!(table["dev"]["hold_watchdog"].as_bool(), Some(true), "{new}");
         assert_eq!(table["display"]["frame_start"].as_str(), Some("anti_lag"), "{new}");
         assert_eq!(table["display"]["vsync"].as_bool(), Some(true), "{new}");
         assert_eq!(table["profile"]["p"]["dev"].get("anti_lag"), None, "{new}");
@@ -2261,54 +1922,5 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(child.dev.marks);
         assert!(gpu_settings(&child).marks);
-    }
-
-    #[test]
-    fn dev_refusal_entries_name_offending_keys() {
-        let keys = |dev: &Dev| {
-            dev.refusal_entries()
-                .iter()
-                .map(|(k, _)| *k)
-                .collect::<Vec<_>>()
-        };
-
-        let mut dev = Dev::default();
-        assert!(dev.refusal_entries().is_empty());
-
-        dev.recording_async_compute = false;
-        assert_eq!(keys(&dev), vec!["dev.recording_async_compute"]);
-
-        dev.recording_async_compute = true;
-        dev.recording_threads = Some(6);
-        dev.lighting_first = true;
-        assert_eq!(keys(&dev), vec!["dev.lighting_first"]);
-
-        dev.lighting_first = false;
-        dev.recording_threads = Some(4);
-        assert_eq!(keys(&dev), vec!["dev.recording_threads"]);
-
-        dev.recording_threads = None;
-        dev.nv05 = false;
-        dev.pager_vram = true;
-        assert_eq!(keys(&dev), vec!["dev.pager_vram"]);
-
-        dev.pager_vram = false;
-        dev.pager_drift = PagerDrift::All;
-        assert_eq!(keys(&dev), vec!["dev.pager_drift"]);
-    }
-
-    #[test]
-    fn resolve_slot2_demand_respects_budget_hooks_and_explicit_overrides() {
-        assert!(Dev::resolve_slot2_demand(Some(true), Some(24 * 1024), false, false).0);
-        assert!(!Dev::resolve_slot2_demand(Some(false), Some(8 * 1024), false, true).0);
-        assert!(!Dev::resolve_slot2_demand(None, Some(12 * 1024), false, false).0);
-        assert!(Dev::resolve_slot2_demand(None, Some(12 * 1024), false, true).0);
-        assert!(Dev::resolve_slot2_demand(None, Some(8188), false, true).0);
-        assert!(Dev::resolve_slot2_demand(None, Some(16 * 1024 + 512), false, true).0);
-        assert!(Dev::resolve_slot2_demand(None, Some(17 * 1024), false, true).0);
-        assert!(!Dev::resolve_slot2_demand(None, Some(17 * 1024 + 1), false, true).0);
-        assert!(!Dev::resolve_slot2_demand(None, Some(24 * 1024), false, true).0);
-        assert!(Dev::resolve_slot2_demand(None, Some(24 * 1024), true, true).0);
-        assert!(Dev::resolve_slot2_demand(None, None, false, true).0);
     }
 }

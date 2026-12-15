@@ -1,21 +1,22 @@
 #![recursion_limit = "256"]
 
-pub mod console;
+pub use pengvin_vk::console;
+pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;
-pub mod footprint;
+pub use pengvin_vk::footprint;
 pub mod device;
 pub mod external;
-pub mod frame;
+pub(crate) use pengvin_vk::fast_hash;
+pub use pengvin_vk::frame;
 pub mod host_rt;
 pub(crate) mod host_thread;
-pub mod hud;
-pub mod light;
-pub(crate) mod menu_overlay;
-pub mod object;
-pub mod pacing;
-pub mod topology;
-pub mod upscaler;
-pub mod vk;
+pub use pengvin_vk::hud;
+pub use pengvin_vk::light;
+pub use pengvin_vk::object;
+pub use pengvin_vk::pacing;
+pub use pengvin_vk::topology;
+pub use pengvin_vk::upscaler;
+pub use pengvin_vk::vk;
 pub mod replay;
 pub use d3d12x::textures::{
     HeldState as TextureHeldState, held as texture_held, held_bytes as texture_held_bytes,
@@ -31,18 +32,18 @@ pub use d3d12x::streamed;
 pub(crate) mod query;
 pub mod resource;
 pub mod rt_shadow_unpack;
-pub mod settings;
+pub use pengvin_vk::settings;
 mod shot;
 pub mod splash;
 pub(crate) mod splash_font;
 pub(crate) mod splash_layout;
 pub mod root;
+pub(crate) use pengvin_vk::root_signature;
 pub mod mapping_record;
 pub(crate) mod signature;
-pub(crate) mod title_memory;
-mod cpu_only;
-pub mod gpu_only;
-pub mod um;
+use pengvin_vk::cpu_only;
+pub use pengvin_vk::gpu_only;
+pub use pengvin_vk::um;
 pub mod pager_vram;
 
 mod clock;
@@ -110,7 +111,7 @@ pub fn set_pool_table_scan(scan: PoolTableScan) {
     d3d12x::bindless_split::set_pool_table_scan(scan);
 }
 
-pub use d3d12x::AT_DEVICE_LOSS;
+pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running};
 
 pub fn set_xmem_teller(tell: fn(&str)) {
     d3d12x::accounts::set_xmem_teller(tell);
@@ -175,18 +176,6 @@ pub fn presents() -> u64 {
     d3d12x::backend::presents_completed()
 }
 
-/// Only a served hook whose effect exists generates frames: `Wanted` is a request the swapchain may
-/// refuse (`give_up`), and a served hook whose `make_effect` was refused generates nothing either.
-fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool {
-    effect && matches!(state, vk::framegen::FrameGen::Served)
-}
-
-/// Whether the title's frame generation is served now, after the swapchain had its chance to give
-/// it up. The boot estimate in the display report can be stale; this is the runtime truth.
-pub fn frame_generation_running() -> bool {
-    vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
-}
-
 pub fn switch_frame_generation(on: bool) {
     vk::framegen::switch(on);
 }
@@ -202,28 +191,4 @@ pub fn anti_lag_offered() -> bool {
 
 pub fn title_read_guarded(at: u64, out: &mut [u8]) -> Option<bool> {
     (!d3d12x::guarded()).then(|| d3d12x::crumbs::peek(at, out))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_served_hook_with_a_made_effect_counts_as_running() {
-        use vk::framegen::FrameGen;
-
-        let cases = [
-            ("off", FrameGen::Off, true, false),
-            ("asked but the swapchain gave up", FrameGen::Wanted, true, false),
-            ("serving", FrameGen::Served, true, true),
-            ("served but the DLL refused the effect", FrameGen::Served, false, false),
-        ];
-        for (case, state, effect, want) in cases {
-            assert_eq!(
-                frame_generation_serves(state, effect),
-                want,
-                "case {case}"
-            );
-        }
-    }
 }

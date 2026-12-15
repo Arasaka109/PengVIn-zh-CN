@@ -1,5 +1,5 @@
 //! The title's own CPU writes into memory a card copy may hold, at the sites that make them final
-//! (`dev.pager_vram`). The sites are the other developer's writer hooks
+//! (card memory). The sites are the other developer's writer hooks
 //! (`graphics.explicit_writeback`, `memory.entity_batch_*_commit`) and Hufflez's native host's
 //! cracked-glass vertex buffer hooks (`graphics.vehicle_glass_vb_{initial,rebuild,tracked}`), CPU
 //! map unmap (`stream.cpu_map_unmap`) and software stream decode

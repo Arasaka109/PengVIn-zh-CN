@@ -1760,7 +1760,7 @@ extern "win64" fn end_event(_: This) {}
 const METHODS: [(usize, *const ()); 15] = [
     (0, query as *const ()),
     (2, release as *const ()),
-    (7, object::parent_device as *const ()),
+    (7, crate::device::parent_device as *const ()),
     (10, execute as *const ()),
     (11, marker as *const ()),
     (12, marker as *const ()),
@@ -2350,8 +2350,6 @@ mod tests {
 
     #[test]
     fn a_present_with_no_plane_made_is_done_at_once_so_that_its_flip_wait_ends() {
-        // PresentX times its present for a sampling run while one is on: none starts meanwhile.
-        let _sampling = crate::frame::SAMPLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let policy = crate::pacing::policy();
         let unmade: This = std::ptr::null();
         // (case, the plane's resources)

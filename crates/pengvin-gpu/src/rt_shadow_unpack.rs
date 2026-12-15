@@ -1,4 +1,4 @@
-//! `graphics.rt_local_shadow_fix`: the RT local shadow atlas unpacked for the lighting shaders.
+//! The RT local shadow atlas unpacked for the lighting shaders.
 //!
 //! With RT local shadows on (the PS5 Pro preset), `CS_DenoiseShadowMaskPoissonDisc` stores each texel of
 //! `g_CShadowMask_BankedFormat3ETargets[idx]` (R8_UINT) as `penumbra << 6 | round(sqrt(shadow) * 63)`, for the next

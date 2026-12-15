@@ -4,7 +4,6 @@
 //!   `out_rgb = clamp(pixel_rgb + (byte_rgb / 255.0 - 1.0), 0.0, 1.0)` (with `Rm = Gm = Bm = 1.0`).
 #![allow(unsafe_code, non_snake_case)]
 
-use super::config;
 use super::hook::{hook_inline_n, read32, read64, rva_if_image};
 use super::sys;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -83,9 +82,8 @@ pub fn on_settings_exit() {
     }
 }
 
-pub fn sync_background_tint(pengvin_page_active: bool) {
-    let want = pengvin_page_active && config::red_background_tint();
-    TINT_ACTIVE.store(want, Ordering::SeqCst);
+pub fn tint_background() {
+    TINT_ACTIVE.store(true, Ordering::SeqCst);
     dirty_tracked_nodes();
 }
 

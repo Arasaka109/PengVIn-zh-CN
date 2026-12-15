@@ -848,7 +848,7 @@ fn hand_out_resource(
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
     resource._hud_usage = info.map(|info| {
-        crate::d3d12x::usage::Charge::resource(&desc, acceleration, info.size)
+        crate::d3d12x::usage::Charge::resource(desc.dimension, desc.flags, acceleration, info.size)
     });
     crate::d3d12x::textures::created_with_size(
         resource.data() as u64,
@@ -1213,7 +1213,7 @@ pub(crate) static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
     f[2] = heap_release as *const ();
-    f[7] = object::parent_device as *const (); // 0x38
+    f[7] = crate::device::parent_device as *const (); // 0x38
     f[8] = heap_desc as *const (); // 0x40
     Table(f)
 };
@@ -1224,7 +1224,7 @@ pub(crate) static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();
-    f[7] = object::parent_device as *const (); // 0x38
+    f[7] = crate::device::parent_device as *const (); // 0x38
     f[8] = map as *const (); // 0x40
     f[9] = unmap as *const (); // 0x48
     f[10] = resource_desc as *const (); // 0x50

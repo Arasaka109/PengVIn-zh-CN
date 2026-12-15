@@ -481,6 +481,9 @@ impl Title {
         // SAFETY: a u32 in the title's `.data` or in the live director.
         unsafe { (at as *const u32).read_volatile() }
     }
+    fn streaming_focus(&self) -> u32 {
+        self.read(self.0 + FOCUS_STATE)
+    }
     fn focus(&self, at: [f32; 3], velocity: [f32; 3]) {
         let (p, v) = (
             Float4([at[0], at[1], at[2], 0.0]),
@@ -665,7 +668,7 @@ impl Teleport {
 
 enum Phase {
     Wait { since: Option<Instant>, ticks: u32 },
-    BenchmarkStart { since: Instant },
+    BenchmarkStart { since: Instant, ready_since: Option<Instant> },
     CaptureLook { since: Instant },
     Teleport { trip: Teleport, loading_since: Option<Instant> },
     Load {
@@ -1385,7 +1388,7 @@ fn warmup_streaming(
         return Err("the player left gameplay while loading the warmup");
     }
     if elapsed >= BENCHMARK_BOOT_LIMIT {
-        return Err("warmup collision streaming timed out");
+        return Err("warmup streaming timed out");
     }
     // The title can restore the save position after acknowledging the teleport.
     Ok(match loaded_position() {
@@ -1568,6 +1571,16 @@ pub(crate) fn benchmark_gameplay_ready(ped_exists: bool, n: &Natives<'_>) -> boo
     ped_exists && collision_loaded(n, n.player())
 }
 
+// During initial loading the title can briefly report collision around a temporary
+// player, then return to the frontend. Never capture that position for restore.
+fn ready_for_warmup(since: &mut Option<Instant>, origin: BenchmarkOrigin, ready: bool, now: Instant) -> bool {
+    if !ready {
+        *since = None;
+        return false;
+    }
+    origin == BenchmarkOrigin::InGame || now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(5)
+}
+
 fn collision_loaded(n: &Natives<'_>, ped: crate::route::tour::Ped) -> bool {
     n.call(
         Native::HasCollisionLoadedAroundEntity,
@@ -1704,7 +1717,7 @@ pub(crate) fn start(flight: Flight) {
         total(&flight.areas)
     );
     let mut slot = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Phase::BenchmarkStart { since } = flight.phase
+    if let Phase::BenchmarkStart { since, .. } = flight.phase
         && flight.launch
     {
         // The input poll sees the frontend before the script hook can tick.
@@ -1998,6 +2011,7 @@ impl Flight {
             areas: route.areas,
             phase: Phase::BenchmarkStart {
                 since: Instant::now(),
+                ready_since: None,
             },
             benchmark: Some(benchmark),
             return_to: None,
@@ -2040,13 +2054,16 @@ impl Flight {
             self.benchmark.is_some() && crate::keyboard_events::IN_MENU.load(Ordering::Relaxed);
         match &mut self.phase {
             Phase::Done | Phase::Results | Phase::ExitRequested => {}
-            Phase::BenchmarkStart { since } => {
+            Phase::BenchmarkStart { since, ready_since } => {
                 let benchmark = self.benchmark.as_mut().expect("a benchmark start");
                 benchmark.start_run(self.origin, self.launch);
                 let focused = pengvin_win32::window::focused();
                 let gameplay = focused && benchmark_gameplay_ready(ped_exists, n);
-                if !in_menu && gameplay {
+                let ready = !in_menu && gameplay;
+                if ready && ready_since.is_none() {
                     stop_benchmark_menu_accept();
+                }
+                if ready_for_warmup(ready_since, self.origin, ready, Instant::now()) {
                     benchmark.set_curtain(true, "prepare_warmup", None);
                     if self.return_to.is_none() {
                         let state = PlayerPosition::capture(n);
@@ -2191,6 +2208,15 @@ impl Flight {
                 ready_at,
             } => {
                 let to = self.areas[0].player.expect("a certified warmup start");
+                if ready_at.is_some_and(|at| at.elapsed() >= BENCHMARK_BOOT_LIMIT) {
+                    tracing::error!(
+                        "benchmark startup: the title's intro did not settle"
+                    );
+                    if let Some(b) = &self.benchmark {
+                        b.record(b.hooks.now(), BenchmarkSessionEvent::StartupTimedOut);
+                    }
+                    return self.abort();
+                }
                 // Once collision is ready, the intro has its own budget:
                 // passing zero keeps the collision timeout out of the wait.
                 let elapsed = if ready_at.is_some() {
@@ -2199,6 +2225,9 @@ impl Flight {
                     since.elapsed()
                 };
                 match warmup_streaming(ped_exists, in_menu, elapsed, to, || {
+                    if title.streaming_focus() != 0 {
+                        return None;
+                    }
                     let ped = n.player();
                     collision_loaded(n, ped).then(|| n.coords(ped))
                 }) {
@@ -2215,7 +2244,7 @@ impl Flight {
                         let now = Instant::now();
                         // The intro budget starts when collision first reports
                         // ready: slow streaming must not eat into it.
-                        let intro_at = *ready_at.get_or_insert(now);
+                        ready_at.get_or_insert(now);
                         // The title's intro can begin after gameplay is first
                         // reported; its camera then takes the flight over.
                         // Wait for the loading screen to clear and the screen
@@ -2232,15 +2261,6 @@ impl Flight {
                         );
                         *intro_since = intro_from;
                         if !settled {
-                            if intro_at.elapsed() >= BENCHMARK_BOOT_LIMIT {
-                                tracing::error!(
-                                    "benchmark startup: the title's intro did not settle"
-                                );
-                                if let Some(b) = &self.benchmark {
-                                    b.record(b.hooks.now(), BenchmarkSessionEvent::StartupTimedOut);
-                                }
-                                return self.abort();
-                            }
                             return None;
                         }
                         let benchmark = self.benchmark.as_ref().expect("benchmark streaming phase");
@@ -2639,7 +2659,7 @@ impl Flight {
                 "the title made no script camera (create flag {allowed}, entered past it)"
             ));
         }
-        let focus_was = title.read(title.0 + FOCUS_STATE);
+        let focus_was = title.streaming_focus();
         let p = flight_pose(&self.areas, 0.0);
         camera_call(n, Native::SetCamFov, camera, &[u64::from(FOV.to_bits())], 0);
         place(n, camera, &p);
@@ -2893,6 +2913,20 @@ mod tests {
         assert_eq!(restore_gate(true, false), Start);
         assert_eq!(restore_gate(false, true), PlayerGone);
         assert_eq!(restore_gate(false, false), PlayerGone);
+    }
+
+    #[test]
+    fn benchmark_start_ignores_transient_gameplay_during_loading() {
+        let start = Instant::now();
+        for origin in [BenchmarkOrigin::CommandLine, BenchmarkOrigin::Landing] {
+            let mut since = None;
+            let mut ready = |secs, state| ready_for_warmup(&mut since, origin, state, start + Duration::from_secs(secs));
+            assert!(!ready(0, true));
+            assert!(!ready(3, false));
+            assert!(!ready(6, true));
+            assert!(ready(11, true));
+        }
+        assert!(ready_for_warmup(&mut None, BenchmarkOrigin::InGame, true, start));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-pub(crate) mod accounts;
-pub(crate) mod usage;
+pub(crate) use pengvin_vk::d3d12x::accounts;
+pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
 pub(crate) mod bindless_split;
@@ -8,9 +8,10 @@ pub(crate) mod last_binds;
 pub(crate) mod marks;
 pub(crate) mod capture;
 pub(crate) mod compiler;
+mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
-pub mod discard_zero;
+pub use pengvin_vk::d3d12x::discard_zero;
 pub(crate) mod draw_state;
 pub(crate) mod dxgi;
 pub(crate) mod fence;
@@ -60,9 +61,10 @@ pub use pipeline::{
 };
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::object::HRESULT;
+pub(crate) use crate::frame::{count_draws, drawn};
 
 pub(crate) const GRAPHICS_FIRST_USER: u32 = 8;
 pub(crate) const COMPUTE_FIRST_USER: u32 = 4;
@@ -186,7 +188,6 @@ pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
 
 static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
-static DRAWS: AtomicU64 = AtomicU64::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
 
@@ -401,7 +402,7 @@ fn report_diagnostics(why: &str, device_lost: bool) {
     accounts::tell(AT_DEVICE_LOSS);
 }
 
-pub const AT_DEVICE_LOSS: &str = "at the device's loss";
+pub use crate::AT_DEVICE_LOSS;
 
 pub(crate) fn lost() -> Option<HRESULT> {
     let hr = LOST_REASON.load(Ordering::Acquire);
@@ -434,16 +435,6 @@ impl Drop for GuardedForTest {
 
 pub(crate) fn ready() -> Result<(), String> {
     backend::ready()
-}
-
-pub(crate) fn drawn() -> u64 {
-    DRAWS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn count_draws(draws: u64) {
-    if draws != 0 {
-        DRAWS.fetch_add(draws, Ordering::Relaxed);
-    }
 }
 
 pub(crate) const fn device_methods(mut f: [*const (); 160]) -> [*const (); 160] {

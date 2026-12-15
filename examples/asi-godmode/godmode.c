@@ -4,7 +4,7 @@
  * A VISE-API plugin (vise_plugin_init + host tick + invoke_native) that
  * keeps the local player invincible. It is the worked example for
  * docs/asi-mods.md: drop the built godmode.asi into <asi-root>/plugins/,
- * point dev.asi at <asi-root>, launch. Toggle with godmode.ini next to
+ * point title.mods at <asi-root>, launch. Toggle with godmode.ini next to
  * the .asi (`enabled=0` turns god mode off; missing file means on).
  *
  * Build (MinGW-w64, from this folder):

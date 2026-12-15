@@ -22,6 +22,8 @@ pub const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
 pub const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
+pub const EXEC_MODE_DEPTH_GREATER: u32 = 14;
+pub const EXEC_MODE_DEPTH_LESS: u32 = 15;
 pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 pub const EXEC_MODE_DENORM_FLUSH_TO_ZERO: u32 = 4460;
 pub const EXEC_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
@@ -41,6 +43,7 @@ pub const EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5290;
 pub const SC_UNIFORM_CONSTANT: u32 = 0;
 pub const SC_INPUT: u32 = 1;
 pub const SC_UNIFORM: u32 = 2;
+#[cfg(test)]
 pub const SC_STORAGE_BUFFER: u32 = 12;
 pub const SC_OUTPUT: u32 = 3;
 pub const SC_WORKGROUP: u32 = 4;

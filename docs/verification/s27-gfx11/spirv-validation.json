@@ -1,0 +1,18 @@
+[
+  {
+    "file": "/home/dot/.cache/pengvin-shadow-rows-gfx11-target/debug/build/pengvin-gpu/2874e1f770bdb533/out/ray_bin_offsets.identity.native.validation.spv",
+    "sha256": "81674894dbc9a9f73bb9b26feb4b54a5258d373a4889069cef29a001ccbe4345",
+    "target": "vulkan1.3",
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "file": "/home/dot/.cache/pengvin-shadow-rows-gfx11-target/debug/build/pengvin-gpu/2874e1f770bdb533/out/ray_bin_offsets.identity.native.validation.spv",
+    "sha256": "81674894dbc9a9f73bb9b26feb4b54a5258d373a4889069cef29a001ccbe4345",
+    "target": "vulkan1.4",
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  }
+]

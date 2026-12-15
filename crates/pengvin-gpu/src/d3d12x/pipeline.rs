@@ -1028,7 +1028,7 @@ pub(crate) static PIPELINE_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = pipeline_query as *const ();
     f[2] = pipeline_release as *const ();
-    f[7] = object::parent_device as *const ();
+    f[7] = crate::device::parent_device as *const ();
     Table(f)
 };
 
@@ -1036,7 +1036,7 @@ pub(crate) static STATE_OBJECT_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = state_object_query as *const ();
     f[2] = pipeline_release as *const ();
-    f[7] = object::parent_device as *const ();
+    f[7] = crate::device::parent_device as *const ();
     Table(f)
 };
 
@@ -2538,7 +2538,7 @@ fn build_compute_code_seen(
 }
 
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
-    // graphics.rt_local_shadow_fix: the RT local shadow denoiser's 3x3 sum divided by 9 (off: nothing).
+    // With RT local shadows on, the RT local shadow denoiser's 3x3 sum divided by 9 (off: nothing).
     super::rt_shadow_denoise::apply(&mut cs.code);
     let opts = options_for_native(&cs);
     let wave32 = !cs.wave64;

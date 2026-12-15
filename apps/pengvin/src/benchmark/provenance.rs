@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{Error, Provenance, RunId};
 use crate::run::driver::{self, Driver, Gpu};
-use crate::settings::{Family, Resolved, Settings};
+use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
 const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
 const MAX_FACT: usize = 120;
@@ -156,9 +156,7 @@ impl LaunchSnapshot {
                 .env
                 .iter()
                 .all(|(key, value)| env_rule(key).is_some_and(|rule| rule.accepts(value)))
-            && self.settings.iter().all(|(key, setting)| {
-                setting_rule(key).is_some_and(|rule| rule.accepts(&setting.value))
-            })
+            && self.settings.iter().all(|(key, setting)| rules(key).any(|rule| rule.accepts(&setting.value)))
     }
 
     pub(crate) fn without_depth_of_field(&self) -> bool {
@@ -172,11 +170,12 @@ impl LaunchSnapshot {
 pub(crate) fn snapshot(
     run_id: RunId,
     resolved: &Resolved,
+    decided: &Decided,
     title_overrides: &BTreeMap<String, String>,
     driver_variable: impl Fn(&str) -> bool,
 ) -> LaunchSnapshot {
     let env = launch_env(std::env::vars_os(), title_overrides, driver_variable);
-    sanitize_snapshot(run_id, env, resolved.entries())
+    sanitize_snapshot(run_id, env, decided.ran(resolved.entries()))
 }
 
 fn launch_env(
@@ -224,7 +223,8 @@ pub(crate) fn sanitize_snapshot(
         if entry.value.is_none() && entry.key.starts_with("graphics.") {
             continue;
         }
-        if let Some(value) = setting_rule(&entry.key).and_then(|rule| rule.setting(entry.value)) {
+        let value = rules(&entry.key).find_map(|rule| rule.setting(entry.value.clone()));
+        if let Some(value) = value {
             result.settings.insert(
                 entry.key,
                 Setting {
@@ -247,12 +247,15 @@ enum Rule {
     Number,
     OptionalNumber,
     Choice(&'static [&'static str]),
+    ChoiceOrSwitch(&'static [&'static str]),
     Graphic(fn(&Value) -> bool),
     Flags(&'static [&'static str]),
     Interval,
     Output,
     Vulkan,
     Path,
+    Experiment,
+    Shaped(&'static pengvin_core::config::Shape),
 }
 
 impl Rule {
@@ -281,7 +284,7 @@ impl Rule {
                 let bytes = digits.parse::<u64>().ok()?.checked_mul(scale)?;
                 Value::from(if bytes == 0 { 1 << 30 } else { bytes })
             }
-            Self::Choice(_) => Value::from(text),
+            Self::Choice(_) | Self::ChoiceOrSwitch(_) => Value::from(text),
             Self::Flags(_) => Value::Array(text.split(',').map(Value::from).collect()),
             _ => return None,
         };
@@ -290,7 +293,7 @@ impl Rule {
 
     fn setting(self, value: Option<toml::Value>) -> Option<Value> {
         let value = match (self, value) {
-            (Self::Path, value) => path_state(value.is_some()),
+            (Self::Path | Self::Shaped(pengvin_core::config::Shape::Path), value) => path_state(value.is_some()),
             (Self::Vulkan, Some(toml::Value::Table(mut table))) => {
                 serde_json::json!({
                     "family": table.remove("family")?.as_str()?,
@@ -311,6 +314,7 @@ impl Rule {
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
             Self::Choice(allowed) => choice(allowed),
+            Self::ChoiceOrSwitch(allowed) => value.is_boolean() || choice(allowed),
             Self::Graphic(check) => (value.is_string() || value.is_boolean() || value.is_number()) && check(value),
             Self::Flags(allowed) => value.as_array().is_some_and(|flags| {
                 !flags.is_empty()
@@ -344,7 +348,7 @@ impl Rule {
                     || value.as_object().is_some_and(|map| {
                         map.len() == 2
                             && map.get("family").is_some_and(|value| {
-                                Self::Choice(&["radv", "mesa", "nvidia"]).accepts(value)
+                                Self::Choice(&["radv", "nvidia"]).accepts(value)
                             })
                             && map
                                 .get("icd")
@@ -352,6 +356,20 @@ impl Rule {
                     })
             }
             Self::Path => choice(&["set", "unset"]),
+            Self::Experiment => {
+                value.is_null()
+                    || value.is_boolean()
+                    || value.is_number()
+                    || serde_json::from_value::<crate::settings::Switch>(value.clone()).is_ok()
+            }
+            Self::Shaped(shape) => match shape {
+                pengvin_core::config::Shape::Switch => value.is_boolean(),
+                pengvin_core::config::Shape::Choice { options, open: false } => {
+                    value.as_str().is_some_and(|text| options.iter().any(|option| option.value.as_str() == Some(text)))
+                }
+                pengvin_core::config::Shape::Path => choice(&["set", "unset"]),
+                _ => false,
+            },
         }
     }
 }
@@ -381,17 +399,33 @@ fn env_rule(key: &str) -> Option<Rule> {
 
 const QUALITIES: [&str; 6] = ["native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"];
 
+fn rules(key: &str) -> impl Iterator<Item = Rule> {
+    [setting_rule(key), retired_rule(key)].into_iter().flatten()
+}
+
+fn retired_rule(key: &str) -> Option<Rule> {
+    use crate::settings::retired::{self, Now};
+    static SHAPES: std::sync::LazyLock<BTreeMap<String, pengvin_core::config::Shape>> = std::sync::LazyLock::new(|| {
+        let mut entries = Vec::new();
+        pengvin_core::config::Section::entries(&Settings::default(), "", &pengvin_core::config::Origins::default(), &mut entries);
+        entries.into_iter().map(|entry| (entry.key, entry.shape)).collect()
+    });
+    match &retired::source(key)?.now {
+        Now::Moved(from) => setting_rule(from),
+        _ => SHAPES.get(key).map(Rule::Shaped),
+    }
+}
+
 fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
-        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "dev.mod_menu" | "dev.asi"
+        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu"
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
         "title.splash"
         | "title.menu"
         | "display.fullscreen"
         | "display.vsync"
-        | "display.frame_generation"
         | "display.vignette"
         | "display.heat_haze"
         | "display.depth_of_field"
@@ -403,7 +437,6 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_lighting"
         | "display.ray_traced_shadows"
         | "audio.mute"
-        | "run.rest"
         | "run.warm_objects"
         | "profiling.ops"
         | "dev.arena"
@@ -428,12 +461,15 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
-        "display.dlss" => Rule::Choice(&["off", "m"]),
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
-        "display.xefg" | "display.apex_nr" => Rule::Bool,
+        "display.frame_generation" => Rule::ChoiceOrSwitch(&["off", "fsr", "lite", "full", "xefg", "apex_nr"]),
+        "display.frame_generation_frames" => Rule::Unsigned,
+        "display.dlss" => Rule::Choice(&["off", "m"]),
+        "display.xefg" | "display.apex_nr" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" => Rule::Unsigned,
+        "dev.mod_menu" | "dev.asi" => Rule::Path,
         "dev.dlss_frame_generation_camera" => Rule::Bool,
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
@@ -463,6 +499,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "run.precompile" => Rule::Choice(&["first", "all", "off"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
+        _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
             <pengvin_loader::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
         }),
@@ -477,6 +514,9 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
     let output = output_extent(settings);
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
+    let nvrm = (driver.family == Family::Nvidia)
+        .then(driver::nvidia_version_text)
+        .flatten();
     Ok(Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -485,7 +525,7 @@ pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
         gpu: fact(gpu_name(title_gpu(&cards, &driver))),
-        driver: fact(driver_identity(&driver, &cards)),
+        driver: driver_fact(&driver, &cards, nvrm.as_deref(), &secrets),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
@@ -626,7 +666,7 @@ fn kernel_release() -> Option<String> {
 fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
     let vendor = match driver.family {
         Family::Nvidia => NVIDIA,
-        Family::Radv | Family::Mesa => AMD,
+        Family::Radv => AMD,
     };
     let family: Vec<&Gpu> = cards.iter().filter(|gpu| gpu.vendor == vendor).collect();
     let pool: Vec<&Gpu> = if family.is_empty() {
@@ -742,8 +782,22 @@ fn reported_name(report: &DeviceReport, cards: &[Gpu], table: Option<&str>) -> S
         .unwrap_or_else(|| report.name.clone())
 }
 
-fn driver_identity(driver: &Driver, cards: &[Gpu]) -> Option<String> {
-    let identity = driver.identity(cards).ok()?;
+pub(super) fn driver_fact(
+    driver: &Driver,
+    cards: &[Gpu],
+    nvrm: Option<&str>,
+    secrets: &[String],
+) -> Option<String> {
+    fact(driver_identity(driver, cards, nvrm), secrets)
+}
+
+fn driver_identity(driver: &Driver, cards: &[Gpu], nvrm: Option<&str>) -> Option<String> {
+    if driver.family == Family::Nvidia
+        && let Some(nvrm) = nvrm
+    {
+        return nvidia_driver_identity(nvrm, cards);
+    }
+    let identity = driver.icd_identity().ok()?;
     if identity.contains(['/', '\\']) {
         return None;
     }
@@ -755,6 +809,100 @@ fn driver_identity(driver: &Driver, cards: &[Gpu]) -> Option<String> {
     } else {
         Some(identity)
     }
+}
+
+/// Projects NVIDIA's `/proc/driver/nvidia/version` banner onto a short, allowlisted driver
+/// identity (family, numeric version, and validated PCI device/revision pairs) so build tags
+/// and length never drop benchmark provenance.
+fn nvidia_driver_identity(nvrm: &str, cards: &[Gpu]) -> Option<String> {
+    let version = parse_nvidia_version(nvrm)?;
+    let mut identity = format!("{} {version}", pengvin_core::config::name(&Family::Nvidia));
+    let mut has_device = false;
+    for gpu in cards.iter().filter(|gpu| gpu.vendor == NVIDIA) {
+        let Some(device) = nvidia_device_pair(gpu) else {
+            continue;
+        };
+        let sep = if has_device { ',' } else { ' ' };
+        if identity.len() + 1 + device.len() > MAX_FACT {
+            break;
+        }
+        identity.push(sep);
+        identity.push_str(&device);
+        has_device = true;
+    }
+    Some(identity)
+}
+
+fn parse_nvidia_version(nvrm: &str) -> Option<&str> {
+    let line = nvrm
+        .lines()
+        .find_map(|line| line.strip_prefix("NVRM version:"))?
+        .trim();
+    let (prefix, suffix) = line.split_once("Kernel Module")?;
+    if !prefix.starts_with("NVIDIA UNIX ")
+        || !prefix.ends_with(char::is_whitespace)
+        || !suffix.starts_with(char::is_whitespace)
+        || !prefix.split_whitespace().all(is_nvrm_word)
+    {
+        return None;
+    }
+    let mut words = suffix.split_whitespace();
+    let version = match words.next()? {
+        "for" => {
+            let arch = words.next()?;
+            if !is_nvrm_word(arch) {
+                return None;
+            }
+            words.next()?
+        }
+        token => token,
+    };
+    is_nvidia_version(version).then_some(version)
+}
+
+fn is_nvrm_word(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 16
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_nvidia_version(token: &str) -> bool {
+    let mut parts = 0usize;
+    for part in token.split('.') {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+    }
+    (2..=4).contains(&parts)
+}
+
+fn nvidia_device_pair(gpu: &Gpu) -> Option<String> {
+    let device = parse_hex_u16(&gpu.device)?;
+    if gpu.revision.trim().is_empty() {
+        return Some(format!("0x{device:04x}"));
+    }
+    let revision = parse_hex_u8(&gpu.revision)?;
+    Some(format!("0x{device:04x}:0x{revision:02x}"))
+}
+
+fn parse_hex_u16(text: &str) -> Option<u16> {
+    u16::from_str_radix(hex_digits(text)?, 16).ok()
+}
+
+fn parse_hex_u8(text: &str) -> Option<u8> {
+    u8::from_str_radix(hex_digits(text)?, 16).ok()
+}
+
+fn hex_digits(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digits)
 }
 
 fn output_extent(settings: &Settings) -> Option<[u32; 2]> {
@@ -804,17 +952,13 @@ pub(crate) fn frame_generation(settings: &Settings) -> bool {
     if settings.display.fidelityfx().preset().is_none() {
         return false;
     }
-    if settings.display.apex_nr {
-        return crate::setup::Step::ApexNr.installed(settings);
+    match settings.display.frame_generation {
+        FrameGeneration::Off => false,
+        FrameGeneration::ApexNr => crate::setup::Step::ApexNr.installed(settings),
+        FrameGeneration::Xefg => crate::setup::Step::Xefg.installed(settings),
+        FrameGeneration::Lite | FrameGeneration::Full => pengvin_gpu::vk::dlssg::library_in(&settings.paths.dlssg()).is_some(),
+        FrameGeneration::Fsr => settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file(),
     }
-    if settings.display.xefg {
-        return crate::setup::Step::Xefg.installed(settings);
-    }
-    if settings.display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off {
-        return pengvin_gpu::vk::dlssg::library_in(&settings.paths.dlssg()).is_some();
-    }
-    settings.display.frame_generation
-        && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file()
 }
 
 #[cfg(test)]
@@ -1062,7 +1206,7 @@ mod tests {
     fn the_graphics_settings_are_kept_in_the_snapshot() {
         let text = |v: &str| Some(toml::Value::String(v.into()));
         let cases = [
-            ("dev.slot2_demand", Some(toml::Value::Boolean(true)), serde_json::json!(true)),
+            ("experiments.slot2_demand", text("on"), serde_json::json!("on")),
             ("display.texture_detail", text("quarter"), serde_json::json!("quarter")),
             ("display.detail_distance", text("three_quarters"), serde_json::json!("three_quarters")),
             ("display.grass_distance", text("quarter"), serde_json::json!("quarter")),
@@ -1139,6 +1283,146 @@ mod tests {
             })
         );
         assert_eq!(json["dropped_settings"], 2);
+    }
+
+    #[test]
+    fn nvidia_driver_provenance_projects_version_and_drops_build_identity() {
+        let gpu = |vendor, device: &str, revision: &str| Gpu {
+            sysfs: std::path::PathBuf::new(),
+            vendor,
+            device: device.to_owned(),
+            revision: revision.to_owned(),
+            boot: false,
+            memory: 0,
+        };
+        let nvidia_driver = Driver {
+            family: Family::Nvidia,
+            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            reason: "primary NVIDIA GPU".into(),
+        };
+        let rtx_4060_ti = || gpu(NVIDIA, "0x2803", "0xa1");
+        let rtx_4090 = || gpu(NVIDIA, "0x2684", "0xa1");
+        let amd_igpu = || gpu(AMD, "0x15bf", "0xc0");
+        let secrets = [
+            "notroot",
+            "alice",
+            "workstation",
+            "workstation.corp.example.com",
+        ]
+        .map(str::to_owned);
+
+        let reported_nvrm = concat!(
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (notroot@)  Sun Dec  6 17:12:05 UTC 2026\n",
+            "GCC version:  gcc version 15.2.1 20261101 (GCC)\n",
+        );
+        let user_at_host_nvrm = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (alice@workstation.corp.example.com)  Sun Dec  6 17:12:05 UTC 2026\n";
+        // Overlong line with no `@`, exceeding MAX_FACT on its own.
+        let overlong_without_at = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.14  Release Build  very-long-distribution-builder-identifier-exceeding-one-hundred-twenty-bytes-total  Tue Feb 27 01:44:20 UTC 2024\n";
+        assert!(overlong_without_at.len() > MAX_FACT);
+
+        let cases = [
+            ("reported open module with @ tag", reported_nvrm, vec![rtx_4060_ti()], "nvidia 620.85.02 0x2803:0xa1"),
+            ("realistic user@host build tag", user_at_host_nvrm, vec![rtx_4060_ti()], "nvidia 620.85.02 0x2803:0xa1"),
+            ("overlong banner without @", overlong_without_at, vec![rtx_4060_ti()], "nvidia 550.54.14 0x2803:0xa1"),
+            ("proprietary two-part version", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  565.77  Wed Nov 27 23:33:48 UTC 2024", vec![rtx_4060_ti()], "nvidia 565.77 0x2803:0xa1"),
+            ("four-part vulkan beta version", "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.40.07.01  Release Build  (dvs-builder@U16-I1-B01-01)", vec![rtx_4060_ti()], "nvidia 550.40.07.01 0x2803:0xa1"),
+            ("mixed AMD and multiple NVIDIA GPUs", reported_nvrm, vec![amd_igpu(), rtx_4060_ti(), rtx_4090()], "nvidia 620.85.02 0x2803:0xa1,0x2684:0xa1"),
+            ("untrusted sysfs fields are skipped", reported_nvrm, vec![gpu(NVIDIA, "/etc/passwd", "0xa1"), gpu(NVIDIA, "0x2803", "alice@host")], "nvidia 620.85.02"),
+        ];
+        for (name, nvrm, cards, want) in cases {
+            let got = driver_fact(&nvidia_driver, &cards, Some(nvrm), &secrets);
+            assert_eq!(got.as_deref(), Some(want), "case {name}");
+            let got = got.unwrap();
+            assert!(got.len() <= MAX_FACT, "case {name} exceeded MAX_FACT");
+            assert!(!got.contains('@') && !got.contains("notroot") && !got.contains("alice") && !got.contains("workstation"), "case {name} leaked build identity: {got:?}");
+        }
+
+        // Even an oversized multi-GPU list stays within MAX_FACT and survives the privacy filter.
+        let many_cards = vec![rtx_4060_ti(); 12];
+        let bounded = driver_fact(&nvidia_driver, &many_cards, Some(reported_nvrm), &secrets)
+            .expect("many-GPU NVIDIA identity stays bounded");
+        assert!(bounded.starts_with("nvidia 620.85.02 0x2803:0xa1"));
+        assert!(bounded.len() <= MAX_FACT);
+    }
+
+    #[test]
+    fn malformed_nvidia_version_input_yields_no_driver_provenance() {
+        let nvidia_driver = Driver {
+            family: Family::Nvidia,
+            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            reason: "primary NVIDIA GPU".into(),
+        };
+        let cards = [Gpu {
+            sysfs: std::path::PathBuf::new(),
+            vendor: NVIDIA,
+            device: "0x2803".into(),
+            revision: "0xa1".into(),
+            boot: true,
+            memory: 0,
+        }];
+        let cases = [
+            ("empty", ""),
+            ("gcc version only", "GCC version:  gcc version 15.2.1 20261101 (GCC)\n"),
+            ("missing NVRM prefix", "NVIDIA UNIX x86_64 Kernel Module  550.54.14  Tue Feb 27 01:44:20 UTC 2024"),
+            ("unrecognised banner", "NVRM version: custom driver 1.2.3"),
+            ("missing version before dotted host", "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  Release Build  (user@10.20.30)  Sun Dec  6 17:12:05 UTC 2026"),
+            ("version with @ suffix", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.85@host  Tue Feb 27 01:44:20 UTC 2024"),
+            ("single numeric component", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620  Tue Feb 27 01:44:20 UTC 2024"),
+            ("five numeric components", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  1.2.3.4.5  Tue Feb 27 01:44:20 UTC 2024"),
+            ("empty dot component", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620..02  Tue Feb 27 01:44:20 UTC 2024"),
+            ("non-numeric version", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.85.beta  Tue Feb 27 01:44:20 UTC 2024"),
+            ("untrusted arch path", "NVRM version: NVIDIA UNIX Open Kernel Module for /etc/passwd  620.85.02"),
+        ];
+        for (name, nvrm) in cases {
+            assert_eq!(
+                driver_fact(&nvidia_driver, &cards, Some(nvrm), &[]),
+                None,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_nvidia_and_icd_fallback_driver_provenance_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_path = dir.path().join("libvulkan_test.so");
+        let lib_bytes = b"fake-vulkan-icd-library";
+        std::fs::write(&lib_path, lib_bytes).unwrap();
+        let want_hash = blake3::hash(lib_bytes).to_hex().to_string();
+
+        let icd_with_lib = dir.path().join("with_lib.json");
+        std::fs::write(
+            &icd_with_lib,
+            serde_json::json!({ "ICD": { "library_path": lib_path } }).to_string(),
+        )
+        .unwrap();
+        let icd_without_lib = dir.path().join("bare_name.json");
+        std::fs::write(
+            &icd_without_lib,
+            serde_json::json!({ "ICD": { "library_path": "libvulkan_bare.so" } }).to_string(),
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                "radv library hash",
+                Driver { family: Family::Radv, icd: Some(icd_with_lib.clone()), reason: String::new() },
+                Some(format!("radv library {want_hash}")),
+            ),
+            (
+                "unresolvable manifest path is rejected",
+                Driver { family: Family::Radv, icd: Some(icd_without_lib), reason: String::new() },
+                None,
+            ),
+            (
+                "nvidia library fallback when proc version is absent",
+                Driver { family: Family::Nvidia, icd: Some(icd_with_lib), reason: String::new() },
+                Some(format!("nvidia library {want_hash}")),
+            ),
+        ];
+        for (name, driver, want) in cases {
+            assert_eq!(driver_fact(&driver, &[], None, &[]), want, "case {name}");
+        }
     }
 
     #[test]

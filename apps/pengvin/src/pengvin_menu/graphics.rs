@@ -136,12 +136,6 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
         .iter()
         .any(|pinned| pinned == "title.console");
     let series_s = console_pinned.then_some(booted.title.console == Console::SeriesS);
-    let dev_pinned = written
-        .pinned
-        .iter()
-        .any(|pinned| pinned == "dev.lod_scale");
-    let dev_lod_scale = booted.dev.lod_scale.filter(|_| dev_pinned);
-    let dev_lod_scale = dev_lod_scale.map(|scale| (scale.get(), true));
     let booted = entries(booted);
     let mut items: Vec<Item> = graphics_ui::rows(&resolved)?
         .into_iter()
@@ -150,7 +144,6 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
             if let Some(series_s) = series_s {
                 row.series_s = series_s;
             }
-            row.dev_lod_scale = dev_lod_scale.or(row.dev_lod_scale);
             let pin = written.pinned.iter().any(|pinned| pinned == key);
             let pin = pin.then(|| value_of(&booted, key)).flatten();
             // A locked row stands at what this run booted with; nothing of that is saved.
@@ -320,14 +313,13 @@ mod tests {
         let tree = tree(
             "[graphics]\npreset = \"ps5\"\nlocal_shadow_quality = \"high\"\n\
              [profile.p.graphics]\npreset = \"ps5_pro\"\nlocal_shadow_quality = \"low\"\n\
-             rt_local_shadow_fix = false\nlighting_quality = \"ultra\"\n",
+             lighting_quality = \"ultra\"\n",
             Some("p"),
             &[],
         );
         let cases = [
             ("graphics.preset", "PS5"),
             ("graphics.local_shadow_quality", "High *"),
-            ("graphics.rt_local_shadow_fix", "On"),
             ("graphics.lighting_quality", "Medium *"),
         ];
         let mut items = open(&tree);
@@ -573,23 +565,6 @@ mod tests {
         std::fs::write(&tree.written.file, saved).expect("config.toml");
         let items = load(&written, &run.settings).expect("loads");
         (written, items)
-    }
-
-    #[test]
-    fn the_lod_scale_row_names_the_developer_scale_that_wins_on_it() {
-        let text = |scale: &str| format!("[dev]\nlod_scale = {scale}\n");
-        // The --set, the scale saved at boot and since, then what the row's help says of it.
-        let cases = [
-            (Some("2"), "1.5", "1.5", "--set dev.lod_scale = 2 takes"),
-            (Some("2"), "1.5", "3.0", "--set dev.lod_scale = 2 takes"),
-            (None, "1.5", "3.0", ". dev.lod_scale = 3 takes"),
-        ];
-        for (set, booted, saved, want) in cases {
-            let pair = set.map(|scale| format!("dev.lod_scale={scale}"));
-            let (_, mut items) = reopened(&text(booted), pair, &text(saved));
-            let help = item(&mut items, "graphics.lod_scale").menu_row().help;
-            assert!(help.contains(want), "--set {set:?}, saved {saved}: {help}");
-        }
     }
 
     #[test]

@@ -48,27 +48,7 @@ pub struct Device {
     pub missing: Vec<&'static str>,
 }
 
-static FP8_WANTED: AtomicBool = AtomicBool::new(false);
-
-static UPSCALER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
-
-pub fn upscaler_dispatched(recorded: bool) {
-    if recorded {
-        UPSCALER_DISPATCHES.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub fn upscaler_dispatches() -> u64 {
-    UPSCALER_DISPATCHES.load(Ordering::Relaxed)
-}
-
-pub fn want_fp8() {
-    FP8_WANTED.store(true, Ordering::Relaxed);
-}
-
-pub(crate) fn fp8_wanted() -> bool {
-    FP8_WANTED.load(Ordering::Relaxed)
-}
+pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_fp8};
 
 pub fn device() -> Option<Device> {
     let vk = backend::get()?;
@@ -85,12 +65,6 @@ pub fn device() -> Option<Device> {
         kmd_adapter: ctx.host().amdgpu_info.map(|info| (info.external_rev, info.family)),
         missing,
     })
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Image {
-    pub image: u64,
-    pub description: [u32; 8],
 }
 
 pub use pengvin_loader::mods::session::{PreUpscaleFrame, PreUpscaleHookFn};

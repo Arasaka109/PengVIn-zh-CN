@@ -2,7 +2,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use pengvin_gui::{BindingRow, Page};
-use rico::keyboard_events::{DEFAULT_KEY_BINDS, bindings};
+use rico::keyboard_events::{DEFAULT_KEY_BINDS, MOVEMENT, bindings};
 use rico::settings::KeyBinds;
 
 use super::{
@@ -99,6 +99,49 @@ fn readable(name: &str) -> String {
     label
 }
 
+fn with_movement(mut text: String) -> String {
+    let missing: Vec<String> = match bindings(&text) {
+        Ok(rows) => MOVEMENT
+            .iter()
+            .filter(|(name, _)| !rows.iter().any(|row| row.action == *name))
+            .map(|(name, key)| format!("{name} = {key}\n"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if !missing.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.extend(missing);
+    text
+}
+
+fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
+    let rows = bindings(text)?;
+    let row = rows.get(index).ok_or("No such key binding.")?;
+    let moves = |action: &str| MOVEMENT.iter().any(|(name, _)| *name == action);
+    let mut edits = vec![(row.range.clone(), key)];
+    if moves(row.action) {
+        edits.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(other, b)| *other != index && b.key.eq_ignore_ascii_case(key))
+                .map(|(_, b)| (b.range.clone(), row.key)),
+        );
+    } else if let Some(taken) = rows
+        .iter()
+        .find(|b| moves(b.action) && b.key.eq_ignore_ascii_case(key))
+    {
+        return Err(format!("{key} is bound to {}.", readable(taken.action)));
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    edits.dedup_by_key(|(range, _)| range.start);
+    let mut text = text.to_owned();
+    for (range, key) in edits {
+        text.replace_range(range, key);
+    }
+    Ok(text)
+}
+
 impl App {
     fn show_bindings(&self) {
         let editor = self.bindings.borrow();
@@ -108,6 +151,10 @@ impl App {
         };
         let mut parsed: Vec<_> = parsed.into_iter().enumerate().collect();
         let common = [
+            "MOVE_FORWARD",
+            "MOVE_BACK",
+            "MOVE_LEFT",
+            "MOVE_RIGHT",
             "INPUT_SPRINT",
             "INPUT_JUMP",
             "INPUT_DUCK",
@@ -248,6 +295,7 @@ impl App {
             if let Err(error) = bindings(&text) {
                 return me.app().set_message(s(error));
             }
+            let text = with_movement(text);
             *me.bindings.borrow_mut() = Some(Editor {
                 original: text.clone(),
                 text,
@@ -276,12 +324,15 @@ impl App {
         let me = self.clone();
         ui.on_rebind(move |index, choice| {
             if let Some(edit) = me.bindings.borrow_mut().as_mut()
-                && let Ok(rows) = bindings(&edit.text)
-                && let Some(row) = rows.get(index as usize)
                 && let Some(key) = KEYS.split_whitespace().nth(choice as usize)
             {
-                edit.text.replace_range(row.range.clone(), key);
-                me.app().set_message(s(""));
+                match rebound(&edit.text, index as usize, key) {
+                    Ok(text) => {
+                        edit.text = text;
+                        me.app().set_message(s(""));
+                    }
+                    Err(why) => me.app().set_message(s(why)),
+                }
             }
             me.show_bindings();
         });

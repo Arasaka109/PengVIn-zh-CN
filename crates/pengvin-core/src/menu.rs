@@ -376,7 +376,7 @@ pub fn story_saves() -> u64 {
 }
 
 static MENU: Mutex<Option<State>> = Mutex::new(None);
-/// Set once by [`start`]. Without `dev.mod_menu` it stays false and each hook the rest of the
+/// Set once by [`start`]. Without `title.mod_menu` it stays false and each hook the rest of the
 /// port calls (`ready`, `captures`, `shown`, `story_save_committed`) returns on this one load.
 static ON: AtomicBool = AtomicBool::new(false);
 

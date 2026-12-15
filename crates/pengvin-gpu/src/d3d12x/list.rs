@@ -361,7 +361,7 @@ pub(crate) static ALLOCATOR_FUNCTIONS: Table<16> = {
     let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 16>());
     f[0] = allocator_query as *const ();
     f[2] = allocator_release as *const ();
-    f[7] = object::parent_device as *const ();
+    f[7] = crate::device::parent_device as *const ();
     f[8] = allocator_reset as *const ();
     f[9] = allocator_memory_callback as *const ();
     Table(f)
@@ -4710,7 +4710,7 @@ const fn table(newer: bool) -> [*const (); 160] {
     let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
     f[0] = list_query as *const ();
     f[2] = list_release as *const ();
-    f[7] = object::parent_device as *const ();
+    f[7] = crate::device::parent_device as *const ();
     f[8] = list_type as *const ();
     f[9] = close as *const ();
     f[10] = reset as *const ();
@@ -4864,6 +4864,15 @@ mod shadow_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_recycled_upload_keeps_the_mesh_count_null_after_gpu_output() {
+        let (output_bytes, table_bytes) = (4096 + 12, 86 * 48);
+        let (output, table) = super::recycled_upload_addresses(0x1000_0000, output_bytes, table_bytes);
+        let output = output..output + output_bytes as u64;
+        let table = table..table + table_bytes as u64;
+        assert!(table.end <= output.start || output.end <= table.start, "the table {table:x?} reuses the GPU output {output:x?}");
+    }
+
     #[test]
     fn oversized_upload_keeps_the_next_slab_on_a_separate_page() {
         use super::{UPLOAD_CHUNK, UnifiedArena, alloc_upload_slab};
@@ -5451,7 +5460,7 @@ mod queued_allocator_reset_tests {
 }
 
 #[cfg(test)]
-pub(crate) fn recycled_upload_addresses(base: usize, table_bytes: usize) -> (u64, u64) {
+pub(crate) fn recycled_upload_addresses(base: usize, output_bytes: usize, table_bytes: usize) -> (u64, u64) {
     let mut alloc: This = std::ptr::null();
     let mut cmd: This = std::ptr::null();
     let null = std::ptr::null();
@@ -5465,7 +5474,7 @@ pub(crate) fn recycled_upload_addresses(base: usize, table_bytes: usize) -> (u64
         }
     }
     assert_eq!(create_list(null, 0, 0, alloc, null, &LIST_IIDS[0], &mut cmd), S_OK);
-    let output = list(cmd).gpu_output(4096 + 12);
+    let output = list(cmd).gpu_output(output_bytes);
     assert_eq!(allocator_reset(alloc), S_OK);
     list(cmd).reset_state(alloc, null);
     let table = list(cmd).transient(table_bytes);

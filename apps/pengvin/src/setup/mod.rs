@@ -14,7 +14,7 @@ use crate::run::clock;
 use crate::run::driver::{self, Driver};
 use crate::run::failure::{At, Failure};
 use crate::run::lock::{self, Holder};
-use crate::settings::{Family, Resolved, Settings};
+use crate::settings::{Family, FrameGeneration, Resolved, Settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Step {
@@ -56,19 +56,19 @@ impl Step {
 
     fn wanted(self, settings: &Settings) -> bool {
         let display = &settings.display;
-        let upscaler = display.selected_upscaler();
+        let upscaler = display.upscaler;
         match self {
             Self::Mesa => false,
             Self::Fsr4 => {
-                display.frame_generation
+                display.frame_generation == FrameGeneration::Fsr
                     || (display.fidelityfx().preset().is_some()
                         && (upscaler != Upscaler::Xess || settings.live_upscaling()))
             }
             Self::Dlss => upscaler == Upscaler::Dlss,
-            Self::Xefg => display.xefg,
-            Self::ApexNr => display.apex_nr,
+            Self::Xefg => display.frame_generation == FrameGeneration::Xefg,
+            Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr,
             Self::Xess => upscaler == Upscaler::Xess,
-            Self::Dlssg => display.dlss_frame_generation != pengvin_gpu::vk::dlssg::Mode::Off,
+            Self::Dlssg => display.frame_generation.dlssg() != pengvin_gpu::vk::dlssg::Mode::Off,
         }
     }
 
@@ -102,7 +102,7 @@ pub fn pending(settings: &Settings) -> Vec<Step> {
 
 fn expanded(settings: &Settings, steps: &[Step]) -> Vec<Step> {
     let fsr = steps.contains(&Step::Dlss)
-        || (steps.contains(&Step::Xess) && (settings.title.menu || settings.display.frame_generation));
+        || (steps.contains(&Step::Xess) && (settings.title.menu || settings.display.frame_generation == FrameGeneration::Fsr));
     Step::ALL
         .into_iter()
         .filter(|s| steps.contains(s) || (*s == Step::Fsr4 && fsr))

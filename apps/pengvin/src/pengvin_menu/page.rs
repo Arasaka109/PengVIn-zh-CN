@@ -133,7 +133,6 @@ const H_SEC_CAMERA_HUD: u32 = 0x5056_0102;
 const H_SEC_UPSCALER: u32 = 0x5056_0103;
 const H_SEC_FRAMEGEN: u32 = 0x5056_0105;
 const H_SEC_POSTFX: u32 = 0x5056_0106;
-const H_SEC_CONTROLS: u32 = 0x5056_0107;
 const H_SEC_STYLE: u32 = 0x5056_0108;
 const H_SEC_ABOUT: u32 = 0x5056_010a;
 const H_SEC_RUNTIME: u32 = 0x5056_010b;
@@ -187,8 +186,6 @@ const H_OPT_FG_BACKEND: u32 = 0x5056_0323;
 const H_DESC_FG_BACKEND: u32 = 0x5056_0324;
 const H_OPT_FRAME_GEN: u32 = 0x5056_0325;
 const H_DESC_FRAME_GEN: u32 = 0x5056_0326;
-const H_OPT_REFLEX: u32 = 0x5056_0327;
-const H_DESC_REFLEX: u32 = 0x5056_0328;
 const H_OPT_FRAME_START: u32 = 0x5056_0329;
 const H_DESC_FRAME_START: u32 = 0x5056_032a;
 
@@ -206,16 +203,6 @@ const H_OPT_TEX_DETAIL: u32 = 0x5056_0407;
 const H_DESC_TEX_DETAIL: u32 = 0x5056_0408;
 const H_OPT_HDR_MODE: u32 = 0x5056_0409;
 const H_DESC_HDR_MODE: u32 = 0x5056_040a;
-const H_OPT_HDR_TM: u32 = 0x5056_040b;
-const H_DESC_HDR_TM: u32 = 0x5056_040c;
-const H_OPT_HDR_PEAK: u32 = 0x5056_040d;
-const H_DESC_HDR_PEAK: u32 = 0x5056_040e;
-const H_OPT_INPUT: u32 = 0x5056_040f;
-const H_DESC_INPUT: u32 = 0x5056_0410;
-const H_OPT_PROMPTS: u32 = 0x5056_0411;
-const H_DESC_PROMPTS: u32 = 0x5056_0412;
-const H_OPT_INV_Y: u32 = 0x5056_0413;
-const H_DESC_INV_Y: u32 = 0x5056_0414;
 const H_OPT_RAY_TRACING: u32 = 0x5056_0430;
 const H_DESC_RAY_TRACING: u32 = 0x5056_0431;
 const H_OPT_RT_REFLECTIONS: u32 = 0x5056_0432;
@@ -235,8 +222,6 @@ const H_DESC_ADAPTIVE_TRIGGERS: u32 = 0x5056_0462;
 const H_OPT_CONTROLLER_SPEAKER: u32 = 0x5056_0463;
 const H_DESC_CONTROLLER_SPEAKER: u32 = 0x5056_0464;
 
-const H_OPT_RED_BG: u32 = 0x5056_0501;
-const H_DESC_RED_BG: u32 = 0x5056_0502;
 const H_OPT_SOLID_ICON: u32 = 0x5056_0503;
 const H_DESC_SOLID_ICON: u32 = 0x5056_0504;
 const H_OPT_STROKE_W: u32 = 0x5056_0505;
@@ -276,7 +261,6 @@ const H_DIS_NEED_RT_CUSTOM: u32 = 0x5056_0711;
 
 const H_DIS_NEED_DLSS_ACTIVE: u32 = 0x5056_0704;
 const H_DIS_NEED_FSR: u32 = 0x5056_0705;
-const H_DIS_NEED_NVIDIA: u32 = 0x5056_0707;
 const H_DIS_NEED_MBLUR: u32 = 0x5056_0708;
 const H_DIS_BUILTIN_FIXED: u32 = 0x5056_0709;
 const H_DIS_FG_OFF: u32 = 0x5056_070a;
@@ -325,7 +309,6 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_SEC_UPSCALER, b"SUPER RESOLUTION\0"),
     (H_SEC_FRAMEGEN, b"FRAME GENERATION & LATENCY\0"),
     (H_SEC_POSTFX, b"EFFECTS\0"),
-    (H_SEC_CONTROLS, b"INPUT & PROMPTS\0"),
     (H_SEC_STYLE, b"APPEARANCE\0"),
     (H_SEC_ABOUT, b"PENGVIN\0"),
     (H_SEC_RUNTIME, b"DIAGNOSTICS\0"),
@@ -384,8 +367,6 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_FG_MODE, b"\0"),
     (H_OPT_FG_BACKEND, b"Frame Generation\0"),
     (H_DESC_FG_BACKEND, b"\0"),
-    (H_OPT_REFLEX, b"NVIDIA Reflex Low Latency\0"),
-    (H_DESC_REFLEX, b"Reduces input latency.\0"),
     (H_OPT_FRAME_GEN, b"Frame Generation\0"),
     (H_DESC_FRAME_GEN, b"Adds a generated frame between rendered frames. Disabled during benchmarks.\0"),
     (H_OPT_FRAME_START, b"Low Latency\0"),
@@ -423,23 +404,11 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_GEOMETRY[2].1, b"Fewer and Fewest leave out more small objects.\0"),
     (H_OPT_HDR_MODE, b"HDR Output\0"),
     (H_DESC_HDR_MODE, b"Restart required.\0"),
-    (H_OPT_HDR_TM, b"HDR Tonemapper\0"),
-    (H_DESC_HDR_TM, b"\0"),
-    (H_OPT_HDR_PEAK, b"HDR Peak Brightness (Nits)\0"),
-    (H_DESC_HDR_PEAK, b"\0"),
-    (H_OPT_INPUT, b"Input Method\0"),
-    (H_DESC_INPUT, b"\0"),
-    (H_OPT_PROMPTS, b"Button Prompt Icons\0"),
-    (H_DESC_PROMPTS, b"\0"),
-    (H_OPT_INV_Y, b"Mouse Invert Y\0"),
-    (H_DESC_INV_Y, b"\0"),
     (H_OPT_ADAPTIVE_TRIGGERS, b"Adaptive Triggers\0"),
     (H_DESC_ADAPTIVE_TRIGGERS, b"DualSense trigger resistance and vibration.\0"),
     (H_OPT_CONTROLLER_SPEAKER, b"DualSense Speaker\0"),
     (H_DESC_CONTROLLER_SPEAKER, b"Route controller audio to the DualSense speaker (wired only). Off sends it to the main audio output.\0"),
 
-    (H_OPT_RED_BG, b"Red Background Filter\0"),
-    (H_DESC_RED_BG, b"Applies only to PengVIn settings.\0"),
     (H_OPT_SOLID_ICON, b"Solid Unfocused Icon\0"),
     (H_DESC_SOLID_ICON, b"\0"),
     (H_OPT_STROKE_W, b"Icon Stroke Width\0"),
@@ -469,7 +438,6 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
 
     (H_DIS_NEED_DLSS_ACTIVE, b"Requires NVIDIA DLSS.\0"),
     (H_DIS_NEED_FSR, b"Requires AMD FSR.\0"),
-    (H_DIS_NEED_NVIDIA, b"Requires an NVIDIA GPU.\0"),
     (H_DIS_NEED_MBLUR, b"Requires Motion Blur.\0"),
     (H_DIS_BUILTIN_FIXED, b"Requires upscaling.\0"),
     (H_DIS_FG_OFF, b"Requires Frame Generation.\0"),
@@ -605,11 +573,6 @@ static LBL_FG_MODE: [&[u8]; 5] = [
     b"5x   4\0",
     b"6x   5\0",
 ];
-static LBL_REFLEX: [&[u8]; 3] = [
-    b"Off   1\0",
-    b"On   2\0",
-    b"On + Boost   3\0",
-];
 static LBL_FRAME_START: [&[u8]; 3] = [
     b"Off   1\0",
     b"Present-Timed   2\0",
@@ -645,21 +608,6 @@ static LBL_HDR_MODE: [&[u8]; 3] = [
     b"Auto   1\0",
     b"Off   2\0",
     b"On   3\0",
-];
-static LBL_HDR_TM: [&[u8]; 2] = [
-    b"Title   1\0",
-    b"PsychoV   2\0",
-];
-static LBL_INPUT: [&[u8]; 3] = [
-    b"Auto   1\0",
-    b"Controller   2\0",
-    b"Mouse & KB   3\0",
-];
-static LBL_PROMPTS: [&[u8]; 4] = [
-    b"Auto   1\0",
-    b"Xbox   2\0",
-    b"PlayStation   3\0",
-    b"Keyboard   4\0",
 ];
 static LBL_ICON_COLOR: [&[u8]; 4] = [
     b"White   1\0",
@@ -965,7 +913,7 @@ pub fn enter_pengvin_page() {
     PENGVIN_PAGE_ACTIVE.store(true, Ordering::SeqCst);
     pengvin_hle::capture_settings_accept(Some(capture_focused_action));
     pengvin_hle::capture_settings_back(Some(back_asks_first));
-    super::theme::sync_background_tint(true);
+    super::theme::tint_background();
     super::log(&format!(
         "[PengVIn] Entering PengVIn page (open #{opens}; {})",
         config::summary()
@@ -1017,7 +965,6 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
         SID_DLSS_PRESET => return config::dlss_label(idx as i32),
         SID_FSR4_MODEL => &LBL_FSR4_MODEL,
         SID_FG_MODE => &LBL_FG_MODE,
-        SID_REFLEX => &LBL_REFLEX,
         SID_FRAME_START => &LBL_FRAME_START,
         SID_TAA => &LBL_TAA,
         SID_TEX_DETAIL => &LBL_TEX_DETAIL,
@@ -1025,9 +972,6 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
         SID_DETAIL_DISTANCE | SID_GRASS_DISTANCE => &LBL_DISTANCE,
         SID_SMALL_OBJECTS => &LBL_SMALL_OBJECTS,
         SID_HDR_MODE => &LBL_HDR_MODE,
-        SID_HDR_TM => &LBL_HDR_TM,
-        SID_INPUT => &LBL_INPUT,
-        SID_PROMPTS => &LBL_PROMPTS,
         SID_ICON_COLOR => &LBL_ICON_COLOR,
         SID_ICON_SIZE => &LBL_ICON_SIZE,
         SID_PERF_HUD => &LBL_PERF_HUD,
@@ -1486,10 +1430,8 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
             SID_VIGNETTE => u8::from(draft::vignette()),
             SID_DOF => u8::from(draft::depth_of_field()),
             SID_HEAT_HAZE => u8::from(draft::heat_haze()),
-            SID_INV_Y => u8::from(draft::mouse_invert_y()),
             SID_ADAPTIVE_TRIGGERS => u8::from(draft::adaptive_triggers()),
             SID_CONTROLLER_SPEAKER => u8::from(draft::controller_speaker()),
-            SID_RED_BG => u8::from(draft::red_background_tint()),
             SID_SOLID_ICON => u8::from(draft::solid_unfocused_icon()),
             SID_VERBOSE => u8::from(draft::verbose_logging()),
             SID_RT_REFLECTIONS..=SID_RT_SHADOWS => u8::from(rt_part_shown(sid_part(item.setting_id))),
@@ -1517,7 +1459,6 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_SHARPNESS => draft::fsr_sharpness(),
             SID_MBLUR_SCALE => draft::motion_blur_scale(),
             SID_VIEW_DIST => draft::view_distance(),
-            SID_HDR_PEAK => draft::hdr_peak_nits(),
             SID_FPS_CAP => draft::frame_rate_fps(),
             SID_STROKE_W => draft::icon_stroke_width(),
             SID_OPACITY => draft::icon_opacity(),
@@ -1556,14 +1497,10 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
             SID_FSR4_MODEL => draft::fsr4_model(),
             SID_FG_MODE => draft::multiplier(),
             SID_FG_BACKEND => fg_backend_compact_idx(draft::generation()),
-            SID_REFLEX => draft::reflex_mode(),
             SID_FRAME_START => draft::frame_start(),
             SID_TAA => draft::taa_mode(),
             SID_TEX_DETAIL => draft::texture_detail(),
             SID_HDR_MODE => draft::hdr_mode(),
-            SID_HDR_TM => draft::hdr_tonemapper(),
-            SID_INPUT => draft::input_method(),
-            SID_PROMPTS => draft::prompt_style(),
             SID_ICON_COLOR => draft::icon_color(),
             SID_ICON_SIZE => draft::icon_size_preset(),
             SID_PERF_HUD => draft::perf_hud(),
@@ -1615,10 +1552,8 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         SID_VIGNETTE => { draft::set_vignette(v); "Vignette" }
         SID_DOF => { draft::set_depth_of_field(v); "Depth of Field" }
         SID_HEAT_HAZE => { draft::set_heat_haze(v); "Heat Haze" }
-        SID_INV_Y => { draft::set_mouse_invert_y(v); "Mouse Invert Y" }
         SID_ADAPTIVE_TRIGGERS => { draft::set_adaptive_triggers(v); "Adaptive Triggers" }
         SID_CONTROLLER_SPEAKER => { draft::set_controller_speaker(v); "DualSense Speaker" }
-        SID_RED_BG => { draft::set_red_background_tint(v); "Red Background Filter" }
         SID_SOLID_ICON => { draft::set_solid_unfocused_icon(v); "Solid Unfocused Icon" }
         SID_VERBOSE => { draft::set_verbose_logging(v); "Verbose Event Logging" }
         SID_RT_REFLECTIONS..=SID_RT_SHADOWS => {
@@ -1649,7 +1584,6 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_SHARPNESS => { draft::set_fsr_sharpness(v); "FSR Sharpness" }
         SID_MBLUR_SCALE => { draft::set_motion_blur_scale(v); "Motion Blur Intensity" }
         SID_VIEW_DIST => { draft::set_view_distance(v); "View Distance" }
-        SID_HDR_PEAK => { draft::set_hdr_peak_nits(v); "HDR Peak Brightness" }
         SID_FPS_CAP => {
             draft::set_frame_rate_fps(v);
             super::log(&format!("[PengVIn] Setting changed: Frame Rate Limit = {}", shared::rate_name(draft::frame_rate_interval())));
@@ -1741,10 +1675,6 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
             sync_dependent_rows_in_place();
             super::log(&format!("[PengVIn] Setting changed: Frame Generation = {}", config::frame_gen_backend_name(fg_id)));
         }
-        SID_REFLEX => {
-            draft::set_reflex_mode(v);
-            super::log(&format!("[PengVIn] Setting changed: NVIDIA Reflex = {}", config::reflex_mode_name(v)));
-        }
         SID_FRAME_START => {
             draft::set_frame_start(v);
             super::log(&format!("[PengVIn] Setting changed: Low Latency = {}", config::frame_start_name(v)));
@@ -1771,18 +1701,6 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         SID_HDR_MODE => {
             draft::set_hdr_mode(v);
             super::log(&format!("[PengVIn] Setting changed: HDR Mode = {v}"));
-        }
-        SID_HDR_TM => {
-            draft::set_hdr_tonemapper(v);
-            super::log(&format!("[PengVIn] Setting changed: HDR Tonemapper = {v}"));
-        }
-        SID_INPUT => {
-            draft::set_input_method(v);
-            super::log(&format!("[PengVIn] Setting changed: Input Method = {v}"));
-        }
-        SID_PROMPTS => {
-            draft::set_prompt_style(v);
-            super::log(&format!("[PengVIn] Setting changed: Button Prompts = {v}"));
         }
         SID_ICON_COLOR => {
             draft::set_icon_color(v);
@@ -2825,9 +2743,7 @@ fn shared_key(hash: u32) -> Option<&'static str> {
 fn pinned_note(hash: u32) -> Option<&'static str> {
     let key = shared_key(hash)?;
     let pinned = config::pinned(key)
-        || (hash == H_DESC_FG_BACKEND && (config::pinned(shared::DLSS_GENERATION) || config::pinned(shared::XEFG) || config::pinned(shared::APEX_NR)))
-        || (hash == H_DESC_DLSS_PRESET && config::pinned(shared::RECONSTRUCTION))
-        || (hash == H_DESC_UPS_ACTIVE && config::pinned(shared::DLSS));
+        || (hash == H_DESC_DLSS_PRESET && config::pinned(shared::RECONSTRUCTION));
     pinned.then_some("Launch options override saved settings.")
 }
 
@@ -2937,7 +2853,7 @@ unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
             add_tab(vm, &tab_id, title_hash, title_hash, TAB_LAYOUT_LIST);
         }
     }
-    super::theme::sync_background_tint(true);
+    super::theme::tint_background();
     if config::verbose_logging() {
         super::log("[PengVIn] Settings tabs ready");
     }

@@ -83,7 +83,8 @@ struct State {
     activity: Activity,
     watch: Option<child::Watch>,
     job_id: u64,
-    monitors: Vec<String>,
+    /// The monitors plugged in, each with its refresh rate in Hz.
+    monitors: Vec<(String, Option<u32>)>,
     history_loading: bool,
     history_pending: bool,
     benchmark_report: Option<&'static str>,
@@ -220,6 +221,33 @@ impl App {
             let snapshot = Snapshot::read_from(config.as_deref(), profile);
             post(move |app| app.loaded(id, snapshot));
         });
+        self.read_monitors();
+    }
+
+    /// Asks the event loop for the monitors. The window's own list is wrong on Wayland: it holds every monitor
+    /// plugged in at the start twice, and keeps one of the two after the monitor is unplugged.
+    fn read_monitors(&self) {
+        let _ = slint::winit_030::invoke_from_active_event_loop(|event_loop| {
+            let monitors = event_loop
+                .available_monitors()
+                .filter_map(|monitor| {
+                    let name = monitor.name().filter(|name| !name.is_empty())?;
+                    let hz = monitor.refresh_rate_millihertz().map(|mhz| (mhz + 500) / 1000).filter(|&hz| hz > 0);
+                    Some((name, hz))
+                })
+                .collect();
+            if let Some(app) = APP.with(|app| app.borrow().clone()) {
+                app.show_monitors(monitors);
+            }
+        });
+    }
+
+    fn show_monitors(&self, monitors: Vec<(String, Option<u32>)>) {
+        if self.state.borrow().monitors == monitors {
+            return;
+        }
+        self.state.borrow_mut().monitors = monitors;
+        self.fill_settings();
     }
 
     fn loaded(&self, id: u64, snapshot: Snapshot) {
@@ -319,24 +347,10 @@ impl App {
         app.set_group_reset(!snapshot.reset(&group).is_empty());
         let diagnostics = state.diagnostics;
         let entries = snapshot.loaded.iter().flat_map(|loaded| &loaded.entries).filter(|entry| diagnostics || !entry.diagnostic);
-        let (monitors, monitor_rates, current_monitor) = self.ui.window().with_winit_window(|window| {
-            let mut names = Vec::new();
-            let mut rates = Vec::new();
-            for monitor in window.available_monitors() {
-                if let Some(name) = monitor.name().filter(|name| !name.is_empty()) {
-                    let hz = monitor.refresh_rate_millihertz().map(|mhz| (mhz + 500) / 1000).filter(|&hz| hz > 0);
-                    rates.push((name.clone(), hz));
-                    names.push(name);
-                }
-            }
-            let current = window.current_monitor().and_then(|monitor| monitor.name()).filter(|name| !name.is_empty());
-            (names, rates, current)
-        }).unwrap_or_default();
-        let dev_refusals = snapshot
-            .loaded
-            .as_ref()
-            .map(|loaded| loaded.resolved.settings.dev.refusal_entries())
-            .unwrap_or_default();
+        let monitors = state.monitors.clone();
+        let current_monitor = self.ui.window().with_winit_window(|window| {
+            window.current_monitor().and_then(|monitor| monitor.name()).filter(|name| !name.is_empty())
+        }).flatten();
         let selected_monitor = snapshot.loaded.as_ref().ok()
             .and_then(|loaded| loaded.resolved.settings.display.monitor.as_ref())
             .map(|monitor| monitor.as_str());
@@ -346,7 +360,7 @@ impl App {
             current_monitor.as_deref(),
             &snapshot.connectors,
             |name| {
-                monitor_rates
+                monitors
                     .iter()
                     .find(|(m, _)| m.eq_ignore_ascii_case(name))
                     .and_then(|(_, hz)| *hz)
@@ -354,14 +368,6 @@ impl App {
         ));
         let items: Vec<SettingItem> = view::rows(entries, &groups, &group, &state.query).into_iter().map(|(entry, section)| {
             let mut item = view::setting(entry, &section, &own);
-            let problems: Vec<&str> = dev_refusals
-                .iter()
-                .filter(|(key, _)| *key == entry.key.as_str())
-                .map(|(_, problem)| problem.as_str())
-                .collect();
-            if !problems.is_empty() {
-                item.problem = s(problems.join("\n"));
-            }
             if let Ok(loaded) = &snapshot.loaded {
                 if let Some(row) = loaded.graphics.iter().find(|row| row.entry.key == entry.key) {
                     view::graphics(&mut item, row);
@@ -370,7 +376,7 @@ impl App {
                 item.unavailable = match entry.key.as_str() {
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
-                        && !display.frame_generation && !display.xefg && !display.apex_nr && display.dlss_frame_generation == pengvin_gpu::vk::dlssg::Mode::Off,
+                        && display.frame_generation == crate::settings::FrameGeneration::Off,
                     "display.render_scale" => display.upscaler != pengvin_loader::resolution::Upscaler::Title,
                     "display.hdr_peak" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
@@ -411,14 +417,14 @@ impl App {
             }
             if entry.key == "display.monitor" {
                 item.kind = pengvin_gui::SettingKind::Choice;
-                item.open = monitors.is_empty() || (!item.text.is_empty() && !monitors.iter().any(|m| m == item.text.as_str()));
+                item.open = monitors.is_empty() || (!item.text.is_empty() && !monitors.iter().any(|(m, _)| m == item.text.as_str()));
                 item.help = s("");
-                item.choices = strings(std::iter::once("Automatic").chain(monitors.iter().map(String::as_str)));
+                item.choices = strings(std::iter::once("Automatic").chain(monitors.iter().map(|(name, _)| name.as_str())));
                 item.chosen = if item.text.is_empty() {
                     item.shown = s("Automatic");
                     0
                 } else {
-                    monitors.iter().position(|name| name == item.text.as_str()).map_or(-1, |i| i as i32 + 1)
+                    monitors.iter().position(|(name, _)| name == item.text.as_str()).map_or(-1, |i| i as i32 + 1)
                 };
             }
             if item.open {
@@ -427,7 +433,6 @@ impl App {
             item
         }).filter(|item| !item.unavailable || item.here || item.key == app.get_focus_key()
             || matches!(item.key.as_str(), "display.frame_generation" | "input.key_binds" | "display.upscaler_quality")).collect();
-        state.monitors = monitors;
         // The same rows of the same layer change in place, so a row being edited keeps its place and focus. Rows of
         // another layer are new rows: a value typed for one profile and not applied goes with that profile's rows
         // instead of staying in an editor that would write it to the next one.
@@ -1106,22 +1111,7 @@ impl App {
             };
             (snapshot.file(), snapshot.profile.clone())
         };
-        let result = match key {
-            "display.frame_generation" => {
-                let selected = value.and_then(toml::Value::as_str);
-                let amd = selected.map(|s| toml::Value::Boolean(s == "fsr"));
-                let dlss = selected.map(|s| toml::Value::from(if matches!(s,"full"|"lite") {s} else {"off"}));
-                let apex = selected.map(|s| toml::Value::Boolean(s == "apex_nr"));
-                let intel = selected.map(|s| toml::Value::Boolean(s == "xefg"));
-                settings::write_all(&file, profile.as_deref(), &[(key, amd.as_ref()), ("display.dlss_frame_generation", dlss.as_ref()), ("display.xefg", intel.as_ref()), ("display.apex_nr", apex.as_ref())])
-            }
-            "display.upscaler" => {
-                let off = toml::Value::from("off");
-                settings::write_all(&file, profile.as_deref(), &[(key, value), ("display.dlss", value.map(|_| &off))])
-            }
-            _ => settings::write(&file, profile.as_deref(), key, value),
-        };
-        self.wrote(result);
+        self.wrote(settings::write(&file, profile.as_deref(), key, value));
     }
 
     fn reset_group(&self) {
@@ -1198,7 +1188,7 @@ impl App {
             return;
         }
         if key == "display.monitor" {
-            let selected = index.checked_sub(1).and_then(|i| self.state.borrow().monitors.get(i).cloned());
+            let selected = index.checked_sub(1).and_then(|i| self.state.borrow().monitors.get(i).map(|(name, _)| name.clone()));
             if index == 0 || selected.is_some() {
                 self.write(key, selected.map(toml::Value::String).as_ref());
             }
@@ -1547,6 +1537,8 @@ impl App {
                 state.query.clear();
             }
             me.fill_settings();
+            // A monitor plugged in while the window kept focus shows up when another group is opened.
+            me.read_monitors();
         });
         let me = self.clone();
         app.on_search_settings(move |query| {
@@ -1960,8 +1952,8 @@ mod tests {
     }
 
     #[test]
-    fn changing_upscaler_preserves_the_generator_and_switching_generator_clears_the_other() {
-        let (_surface, _folder, file, app) = settings_window("[profile.a.display]\nupscaler = 'fsr4'\ndlss = 'm'\n", Some("a"), "Graphics");
+    fn changing_upscaler_preserves_the_generator_and_no_upscaler_turns_it_off() {
+        let (_surface, _folder, file, app) = settings_window("[profile.a.display]\nupscaler = 'dlss'\n", Some("a"), "Graphics");
         let pick = |key: &str, value: &str| {
             let index = {
                 let state = app.state.borrow();
@@ -1976,10 +1968,8 @@ mod tests {
         pick("display.frame_generation", "lite");
         pick("display.upscaler", "xess");
         assert_eq!(read("display.upscaler").as_str(), Some("xess"));
-        assert_eq!(read("display.dlss").as_str(), Some("off"));
-        assert_eq!(read("display.dlss_frame_generation").as_str(), Some("lite"));
-        assert_eq!(read("display.frame_generation").as_bool(), Some(false));
-        let multiplier = "display.dlss_frame_generation_frames";
+        assert_eq!(read("display.frame_generation").as_str(), Some("lite"));
+        let multiplier = "display.frame_generation_frames";
         app.choose(multiplier, 4);
         refreshed(&app, &file);
         assert_eq!(read(multiplier).as_integer(), Some(6));
@@ -1991,10 +1981,9 @@ mod tests {
             assert_eq!(options.len(), 1);
             assert_eq!(options[0].value.as_integer(), Some(2));
         }
-        assert_eq!(read("display.dlss_frame_generation").as_str(), Some("off"));
-        assert_eq!(read("display.frame_generation").as_bool(), Some(true));
+        assert_eq!(read("display.frame_generation").as_str(), Some("fsr"));
         pick("display.upscaler", "off");
-        assert_eq!(read("display.frame_generation").as_bool(), Some(false));
+        assert_eq!(read("display.frame_generation").as_str(), Some("off"));
     }
 
     #[test]
@@ -2051,6 +2040,26 @@ mod tests {
         item.choices.iter().map(|label| label.to_string()).collect()
     }
 
+    #[test]
+    fn the_monitor_row_offers_the_monitors_last_reported() {
+        let (_surface, _folder, file, app) = settings_window("[display]\nmonitor = \"HDMI-1\"\n", None, "Display");
+        let monitor = |name: &str| (name.to_owned(), Some(60));
+
+        app.show_monitors(vec![monitor("DP-3"), monitor("HDMI-1")]);
+        let row = item(&app, "display.monitor");
+        assert_eq!(choices(&row), ["Automatic", "DP-3", "HDMI-1"]);
+        assert_eq!(row.chosen, 2);
+
+        // The file's monitor unplugged: it is no longer offered, and a name can be typed instead.
+        app.show_monitors(vec![monitor("DP-3")]);
+        let row = item(&app, "display.monitor");
+        assert_eq!(choices(&row), ["Automatic", "DP-3", "Custom…"]);
+        assert_eq!(row.chosen, -1);
+
+        app.choose("display.monitor", 1);
+        assert_eq!(written(&file, None, "display.monitor"), Some("DP-3".into()));
+    }
+
     const LAYERS: &str = "[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\
         [profile.p.graphics]\nvrs_enabled = false\n";
 
@@ -2069,9 +2078,6 @@ mod tests {
         assert_eq!(choices(&own), ["Off *", "Off", "On"]);
         assert_eq!((own.chosen, own.here), (1, true));
         assert!(own.problem.is_empty());
-        // The fix always has a value and stays a switch.
-        let fix = item(&app, "graphics.rt_local_shadow_fix");
-        assert_eq!((fix.kind, fix.on), (pengvin_gui::SettingKind::Toggle, true));
         // A number keeps free entry, printed as written rather than widened.
         let number = item(&app, "graphics.lod_scale");
         assert_eq!((number.kind, number.text.as_str(), number.placeholder.as_str()), (pengvin_gui::SettingKind::Text, "", "1.35 *"));
@@ -2353,27 +2359,6 @@ mod tests {
             assert_eq!(row.help.starts_with("Not recommended:"), expect_not_rec, "{case}: help={:?}", row.help);
             assert_eq!(row.warn, expect_warn, "{case}: warn");
         }
-    }
-
-    #[test]
-    fn dev_refusal_shows_and_clears_on_offending_setting_row() {
-        let (_surface, _folder, file, app) =
-            settings_window("[dev]\nnv05 = false\npager_vram = true\n", None, "Dev");
-        app.app().invoke_toggle_diagnostics(true);
-        app.app().invoke_select_group(s("Dev"));
-        let row = |key: &str| {
-            let model = app.app().get_settings();
-            (0..model.row_count())
-                .filter_map(|i| model.row_data(i))
-                .find(|item| item.key.as_str() == key)
-                .expect(key)
-        };
-        assert!(row("dev.pager_vram").problem.as_str().contains("dev.nv05 = true"));
-        assert!(row("dev.nv05").problem.as_str().is_empty());
-
-        std::fs::write(&file, "[dev]\nnv05 = true\npager_vram = true\n").unwrap();
-        refreshed(&app, &file);
-        assert!(row("dev.pager_vram").problem.as_str().is_empty());
     }
 }
 

@@ -1,0 +1,32 @@
+[
+  {
+    "label": "on1",
+    "recording": "/home/dot/.local/state/pengvin-2535/s27-gfx11/title-validation/runs/20261214-204131-1072222.pvprof",
+    "start_present": 26837,
+    "end_present": 43898,
+    "first_frame": 26838,
+    "last_frame": 43898,
+    "start_log": "2026-12-15T02:42:20.227616Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=26837",
+    "end_log": "2026-12-15T02:47:40.230316Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=43898"
+  },
+  {
+    "label": "off",
+    "recording": "/home/dot/.local/state/pengvin-2535/s27-gfx11/title-validation/runs/20261214-204753-1125723.pvprof",
+    "start_present": 30103,
+    "end_present": 46952,
+    "first_frame": 30104,
+    "last_frame": 46952,
+    "start_log": "2026-12-15T02:48:43.129378Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=30103",
+    "end_log": "2026-12-15T02:54:03.162411Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=46952"
+  },
+  {
+    "label": "on2",
+    "recording": "/home/dot/.local/state/pengvin-2535/s27-gfx11/title-validation/runs/20261214-205415-1179557.pvprof",
+    "start_present": 25739,
+    "end_present": 42712,
+    "first_frame": 25740,
+    "last_frame": 42712,
+    "start_log": "2026-12-15T02:55:04.580568Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=25739",
+    "end_log": "2026-12-15T03:00:24.607398Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=42712"
+  }
+]

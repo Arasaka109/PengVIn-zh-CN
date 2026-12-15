@@ -1,0 +1,29 @@
+[
+  {
+    "label": "on1",
+    "error_lines": 0,
+    "recording_bytes": 758337151,
+    "route_start": "2026-12-15T02:42:20.227616Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=26837",
+    "route_end": "2026-12-15T02:47:40.230316Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=43898",
+    "urgent_compiles_max": 0,
+    "urgent_compile_stat_lines": 53
+  },
+  {
+    "label": "off",
+    "error_lines": 0,
+    "recording_bytes": 754964096,
+    "route_start": "2026-12-15T02:48:43.129378Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=30103",
+    "route_end": "2026-12-15T02:54:03.162411Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=46952",
+    "urgent_compiles_max": 0,
+    "urgent_compile_stat_lines": 54
+  },
+  {
+    "label": "on2",
+    "error_lines": 0,
+    "recording_bytes": 756130059,
+    "route_start": "2026-12-15T02:55:04.580568Z  INFO pengvin_loader::route::downtown: bench route: downtown: start (corner -2600 -1000, a path of 68 points, 45 m high, 31.6 m/s) presents=25739",
+    "route_end": "2026-12-15T03:00:24.607398Z  INFO pengvin_loader::route::downtown: bench route: downtown: lap done presents=42712",
+    "urgent_compiles_max": 0,
+    "urgent_compile_stat_lines": 53
+  }
+]

@@ -34,11 +34,7 @@ mod pad_speaker;
 mod sony_pad;
 mod vehicle_notch;
 pub mod prepare;
-#[allow(dead_code)]
-pub mod recording_threads;
-pub mod relocate;
 pub mod render_phases;
-pub mod replay;
 pub mod resolution;
 pub mod ultrawide;
 pub mod resolve;
@@ -75,7 +71,6 @@ pub use seh::dispatch::title_callers;
 mod iat_resolver;
 
 pub use prepare::{PrepareError, PreparedImage, prepare};
-pub use relocate::{MoveError, Moved, Site, function_ends, search};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use native_loader::{
     LateDll, MappedDlls, NativeLoadedImage, NativeTitle, NativeTitleDlls, image_range, load_late,

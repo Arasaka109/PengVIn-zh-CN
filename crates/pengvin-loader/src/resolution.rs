@@ -115,7 +115,11 @@ pub fn asked_output() -> Option<(u32, u32)> {
 }
 
 pub fn automatic_output() -> Option<(u32, u32)> {
-    pengvin_win32::window::screen_size().filter(|&size| native_tall(size))
+    let (width, height) = pengvin_win32::window::screen_size()?;
+    if native_tall((width, height)) || wide((width, height)) {
+        return Some((width, height));
+    }
+    MODES.iter().rev().copied().find(|&(w, h)| w <= width && h <= height).filter(|&size| size != FOUR_K)
 }
 
 pub fn output() -> (u32, u32) {
@@ -245,6 +249,10 @@ pub(crate) fn back_buffer_pool(width: u32, height: u32) -> u32 {
     // At least two output and two 3840x2160 UI RGBA8 buffers in 64 KiB tiles of 128x128, rounded up to 2 MiB; the share above falls short of it for a wide output.
     let laid_out = tiled_pool((width, height), FOUR_K);
     (bytes.max(laid_out).next_multiple_of(0x10000)) as u32
+}
+
+pub(crate) fn back_buffer_pool_s(width: u32, height: u32) -> u32 {
+    back_buffer_pool(width, height) + (0x520_0000 - 0x400_0000)
 }
 
 pub(crate) fn pool_code(series_s: u32, series_x: u32) -> Vec<u8> {
@@ -895,7 +903,7 @@ pub unsafe fn apply_asked(
             } else if let Some(ui_size_at) = ui_size_at {
                 overlay = Some(Some(ui_size_at));
                 let bytes = back_buffer_pool(w, h);
-                asked.push((&BACK_BUFFER_POOLS, pool_code(bytes.max(0x5200000), bytes), format!("{bytes} bytes")));
+                asked.push((&BACK_BUFFER_POOLS, pool_code(back_buffer_pool_s(w, h), bytes), format!("{bytes} bytes")));
                 asked.push((&POOL_CHECK, pool_check_code(), output.clone()));
                 asked.push((
                     &OUTPUT,
@@ -953,6 +961,15 @@ pub unsafe fn apply_asked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_series_s_back_buffer_pool_never_falls_below_its_stock_size() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440)] {
+            let pool = back_buffer_pool_s(w, h);
+            assert!(pool >= 0x520_0000, "{w}x{h}: {pool:#x}");
+            assert_eq!(pool % 0x10000, 0, "{w}x{h}: {pool:#x}");
+        }
+    }
 
     #[test]
     fn a_live_upscaler_switch_between_fidelityfx_presets_changes_only_values() {

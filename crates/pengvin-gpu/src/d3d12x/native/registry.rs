@@ -147,7 +147,7 @@ shaders! {
     ray_bin_offsets("ray_bin_offsets.comp", []) {
         stage: Compute(Wave64, Integer),
         matches: ray_bin_offsets::matches,
-        architectures: &[Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
     }

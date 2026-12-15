@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn missing_evidence_invalidates_the_run() {
         type Change = fn(&mut Evidence);
-        let cases: [(&str, Reason, Change); 8] = [
+        let cases: [(&str, Reason, Change); 9] = [
             ("no run end", Reason::MissingRunEnd, no_run_end),
             ("no flush", Reason::IncompleteFlush, no_flush),
             ("no observed route", Reason::MissingProvenance, no_observed_route),
@@ -512,6 +512,7 @@ mod tests {
             ("one sample", Reason::MissingSamples, |e| drop_measured_presents(e, 1)),
             ("no dirty state", Reason::MissingProvenance, |e| e.provenance.pengvin_dirty = None),
             ("no card", Reason::MissingProvenance, |e| e.provenance.gpu = None),
+            ("no driver", Reason::MissingProvenance, |e| e.provenance.driver = None),
             ("unavailable HUD query", Reason::MissingHudTiming, |e| {
                 let timing = e.events.iter_mut().find_map(|event| match &mut event.kind {
                     EventKind::Present { outcome: PresentOutcome::Accepted, timing, .. } => Some(timing),
@@ -788,5 +789,42 @@ mod tests {
 
         set_levels(&mut evidence, &[changes[0], changes[1], (start.0 + 1, Level::Ultra), (start.0 + 2, Level::Full)]);
         assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::HudChanged] });
+    }
+
+    #[test]
+    fn nvidia_driver_provenance_satisfies_verdict_and_malformed_driver_fails() {
+        use super::super::provenance;
+        use crate::run::driver::{Driver, Gpu};
+        use crate::settings::Family;
+
+        let driver = Driver {
+            family: Family::Nvidia,
+            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            reason: "primary NVIDIA GPU".into(),
+        };
+        let cards = [Gpu {
+            sysfs: std::path::PathBuf::new(),
+            vendor: 0x10de,
+            device: "0x2803".into(),
+            revision: "0xa1".into(),
+            boot: true,
+            memory: 0,
+        }];
+        let nvrm = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (notroot@)  Sun Dec  6 17:12:05 UTC 2026\n";
+        let secrets = ["notroot".to_owned()];
+
+        let mut evidence = complete_run(&wall_ms(4));
+        evidence.provenance.driver = provenance::driver_fact(&driver, &cards, Some(nvrm), &secrets);
+        assert_eq!(verdict(&evidence), Verdict::Yes);
+
+        // An independent disqualifier remains intact without adding MissingProvenance.
+        evidence.checks.peak_vram_percent = Some(98.5);
+        assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::VramNearLimit] });
+
+        // Malformed NVRM input leaves driver provenance absent and still fails the verdict.
+        evidence.checks.peak_vram_percent = Some(50.0);
+        evidence.provenance.driver =
+            provenance::driver_fact(&driver, &cards, Some("NVRM version: malformed"), &secrets);
+        assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::MissingProvenance] });
     }
 }

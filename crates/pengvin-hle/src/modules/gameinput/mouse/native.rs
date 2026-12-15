@@ -11,7 +11,7 @@ use pengvin_win32::x11::Pointer;
 use super::{
     DRIVING, KeyState, Motion, NativeMouse, PadState, WANTED, frame_pad, in_minigame,
     in_wheel, lock, minigame_edge, native_input, pc_keyboard, pc_pad, route_motion, unblocked,
-    wheel_counts_per_height, wheel_pointer_on, wheel_slot_stick, wheel_units,
+    WHEEL_COUNTS_PER_HEIGHT, wheel_slot_stick, wheel_units,
 };
 
 #[derive(Default)]
@@ -198,9 +198,9 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
         if !(pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed()) {
             let (dx, dy) = (dx as f32, dy as f32);
             state.motion.add(dx, dy, now, true);
-            if in_wheel() && wheel_pointer_on() {
+            if in_wheel() && pengvin_loader::rico_enabled() {
                 let (_, half_w, half_h) = wheel_units(pointer.width as f32, pointer.height as f32);
-                let per = 1.0 / wheel_counts_per_height();
+                let per = 1.0 / WHEEL_COUNTS_PER_HEIGHT;
                 state.wheel_ptr = (
                     (state.wheel_ptr.0 + dx * per).clamp(-half_w, half_w),
                     (state.wheel_ptr.1 + dy * per).clamp(-half_h, half_h),
@@ -221,7 +221,7 @@ const WHEEL_HINT_LEAD: Duration = Duration::from_millis(50);
 
 fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
     // Not over the radio menu: the mouse picks nothing there.
-    let on = in_wheel() && wheel_pointer_on() && !pengvin_loader::keyboard_events::radio_wheel_open();
+    let on = in_wheel() && pengvin_loader::rico_enabled() && !pengvin_loader::keyboard_events::radio_wheel_open();
     if !on {
         if state.wheel_hint.take().is_some() || state.wheel_free {
             if state.wheel_free {

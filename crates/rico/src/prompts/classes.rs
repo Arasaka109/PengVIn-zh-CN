@@ -203,8 +203,7 @@ unsafe extern "win64" fn lookup(
             let live = name_for(&name[..at], number + super::LIVE_BASE as i32);
             (text, len) = (live.as_ptr(), live.len() - 1);
         } else if let Some((at, number)) = icon_number(name) {
-            // (Without a live icon for it, as with `dev.rico.live_prompts` off, the turned right stick
-            // is asked here: review of #1905.)
+            // (Without a live icon for it, the turned right stick is asked here: review of #1905.)
             if let Ok(n) = u32::try_from(number) {
                 crate::keyboard_events::note_prompt_picture(n);
             }

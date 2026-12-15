@@ -11,6 +11,7 @@ use pengvin_gpu::settings::FrameStart;
 use pengvin_loader::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 
 use super::gpu_caps::UpscalerBackend;
+use crate::settings::FrameGeneration;
 
 pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
 pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
@@ -21,13 +22,9 @@ pub const VSYNC: &str = "display.vsync";
 pub const UPSCALER: &str = "display.upscaler";
 pub const UPSCALER_QUALITY: &str = "display.upscaler_quality";
 pub const FRAME_GENERATION: &str = "display.frame_generation";
-pub const DLSS: &str = "display.dlss";
-pub const APEX_NR: &str = "display.apex_nr";
-pub const XEFG: &str = "display.xefg";
 pub const DLSS_PRESET: &str = "display.dlss_preset";
 pub const RECONSTRUCTION: &str = "display.ray_reconstruction";
-pub const DLSS_GENERATION: &str = "display.dlss_frame_generation";
-pub const MULTIPLIER: &str = "display.dlss_frame_generation_frames";
+pub const MULTIPLIER: &str = "display.frame_generation_frames";
 pub const HDR: &str = "display.hdr";
 pub const TEXTURE_DETAIL: &str = "display.texture_detail";
 pub const FSR4_MODEL: &str = "display.fsr4_model";
@@ -63,12 +60,8 @@ pub const KEYS: &[&str] = &[
     FSR4_MODEL,
     FSR_SHARPNESS,
     FRAME_GENERATION,
-    DLSS,
     DLSS_PRESET,
     RECONSTRUCTION,
-    DLSS_GENERATION,
-    XEFG,
-    APEX_NR,
     MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,
@@ -105,21 +98,13 @@ pub fn perf_hud_corner_of(index: i32) -> Corner {
     Corner::ALL[usize::try_from(index).unwrap_or(0).min(Corner::ALL.len() - 1)]
 }
 
-const FG_OFF: i32 = 0;
-const FG_AMD: i32 = 1;
-
-/// The menu's frame generation backend for `display.frame_generation` (AMD's frame generation).
-pub fn fg_backend_of(frame_generation: bool) -> i32 {
-    if frame_generation { FG_AMD } else { FG_OFF }
+/// The menu's frame generation backend for `display.frame_generation`: the rows are in [`FrameGeneration::ALL`]'s order.
+pub fn fg_backend_of(frame_generation: FrameGeneration) -> i32 {
+    FrameGeneration::ALL.iter().position(|&at| at == frame_generation).unwrap_or(0) as i32
 }
 
-/// `display.frame_generation` for a menu backend. None for backends the config has no value for.
-pub fn frame_generation_of(backend: i32) -> Option<bool> {
-    match backend {
-        FG_OFF => Some(false),
-        FG_AMD => Some(true),
-        _ => None,
-    }
+pub fn frame_generation_of(backend: i32) -> FrameGeneration {
+    FrameGeneration::ALL[usize::try_from(backend).unwrap_or(0).min(FrameGeneration::ALL.len() - 1)]
 }
 
 /// The menu's HDR rows: 0 Auto, 1 Off, 2 On.
@@ -274,9 +259,9 @@ impl<T: Copy> Rows<T> {
     }
 }
 
-/// The output rows: the monitor's, the common sizes of `aspect`, then None (the config's default, the title's own choice
-/// of size), then each of `configs` (the run's value, and what a reset goes back to) as a row of its own when it is
-/// none of those.
+/// The output rows: the monitor's, the common sizes of `aspect`, then None (the config's default: the monitor's size),
+/// then each of `configs` (the run's value, and what a reset goes back to) as a row of its own when it is none of
+/// those.
 pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
     let mut values: Vec<Option<Output>> = vec![Some(Output::Monitor)];
     values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
@@ -673,13 +658,11 @@ mod tests {
 
     #[test]
     fn frame_generation_hdr_rows_read_back_as_the_config_value() {
-        for on in [false, true] {
-            assert_eq!(frame_generation_of(fg_backend_of(on)), Some(on), "frame generation {on}");
-            assert_eq!(hdr_of(hdr_mode_of(on)), Some(on), "hdr {on}");
+        for generation in FrameGeneration::ALL {
+            assert_eq!(frame_generation_of(fg_backend_of(generation)), generation, "frame generation {generation:?}");
         }
-        let cases = [("ANR FG", 2, None), ("DLSS-G", 3, None), ("off", 0, Some(false)), ("AMD", 1, Some(true))];
-        for (name, backend, want) in cases {
-            assert_eq!(frame_generation_of(backend), want, "case {name}");
+        for on in [false, true] {
+            assert_eq!(hdr_of(hdr_mode_of(on)), Some(on), "hdr {on}");
         }
         assert_eq!(hdr_of(0), None, "Auto (row 0) takes the key out");
     }

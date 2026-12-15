@@ -1,4 +1,4 @@
-//! `dev.slot2_demand`: the title's pool-2 GPU heap only reserved, and backed by the card
+//! `experiments.slot2_demand`: the title's pool-2 GPU heap only reserved, and backed by the card
 //! chunk by chunk (`pengvin_hle::slot2`).
 
 use pengvin_game::hooks::Slot2;

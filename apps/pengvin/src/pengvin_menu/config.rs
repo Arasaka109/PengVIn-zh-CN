@@ -11,6 +11,7 @@ use pengvin_loader::resolution::Output;
 use pengvin_gpu::settings::FrameStart;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
+use crate::settings::FrameGeneration;
 
 use super::shared::{self, Rows};
 
@@ -26,7 +27,6 @@ pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
 
 pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: index + 2, up to 6x
 pub const DEFAULT_FG_BACKEND: i32 = 0;
-pub const DEFAULT_REFLEX: i32 = 0;            // 0=Off, 1=On, 2=On+Boost
 
 pub const DEFAULT_TAA_MODE: i32 = 2;          // 0=Off, 1=TAA, 2=TAA2
 pub const DEFAULT_MOTION_BLUR: bool = true;
@@ -34,13 +34,7 @@ pub const DEFAULT_MOTION_BLUR_SCALE: f32 = 1.0; // 0.25..=2.0
 pub const DEFAULT_VIEW_DISTANCE: f32 = 1.0;  // 1.0..=3.0; 1.0 is the title's own lodScale
 pub const DEFAULT_TEXTURE_DETAIL: i32 = 0;    // 0=Full, 1=1 Level Down, 2=2 Levels Down
 pub const DEFAULT_HDR_MODE: i32 = 0;          // 0=Auto, 1=Off, 2=On
-pub const DEFAULT_HDR_TONEMAPPER: i32 = 0;    // 0=Title, 1=PsychoV
-pub const DEFAULT_HDR_PEAK: f32 = 1000.0;     // 400..=4000 nits
-pub const DEFAULT_INPUT_METHOD: i32 = 0;      // 0=Auto, 1=Controller, 2=Mouse & Keyboard
-pub const DEFAULT_PROMPT_STYLE: i32 = 0;      // 0=Auto, 1=Xbox, 2=PlayStation, 3=Keyboard
-pub const DEFAULT_MOUSE_INVERT_Y: bool = false;
 
-pub const DEFAULT_RED_BG_TINT: bool = true;
 pub const DEFAULT_VERBOSE_LOGGING: bool = false;
 pub const DEFAULT_SOLID_UNFOCUSED: bool = false;
 pub const DEFAULT_STROKE_WIDTH: f32 = 3.0;
@@ -194,7 +188,6 @@ static FSR4_MODEL: AtomicI32 = AtomicI32::new(0);
 static DLSS_MODEL: OnceLock<Mutex<(Preset, Reconstruction)>> = OnceLock::new();
 static FG_MODE: AtomicI32 = AtomicI32::new(DEFAULT_FG_MODE);
 static FG_BACKEND: AtomicI32 = AtomicI32::new(DEFAULT_FG_BACKEND);
-static REFLEX_MODE: AtomicI32 = AtomicI32::new(DEFAULT_REFLEX);
 static FRAME_START: AtomicI32 = AtomicI32::new(1);
 static DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
 
@@ -210,13 +203,7 @@ static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(tru
 /// `Distance::ALL` and `SmallObjects::ALL`.
 static GEOMETRY: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 static HDR_MODE: AtomicI32 = AtomicI32::new(DEFAULT_HDR_MODE);
-static HDR_TONEMAPPER: AtomicI32 = AtomicI32::new(DEFAULT_HDR_TONEMAPPER);
-static HDR_PEAK_BITS: AtomicU32 = AtomicU32::new(0x447a_0000);
-static INPUT_METHOD: AtomicI32 = AtomicI32::new(DEFAULT_INPUT_METHOD);
-static PROMPT_STYLE: AtomicI32 = AtomicI32::new(DEFAULT_PROMPT_STYLE);
-static MOUSE_INVERT_Y: AtomicBool = AtomicBool::new(DEFAULT_MOUSE_INVERT_Y);
 
-static RED_BG_TINT: AtomicBool = AtomicBool::new(DEFAULT_RED_BG_TINT);
 static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(DEFAULT_VERBOSE_LOGGING);
 static SOLID_UNFOCUSED: AtomicBool = AtomicBool::new(DEFAULT_SOLID_UNFOCUSED);
 static STROKE_WIDTH_BITS: AtomicU32 = AtomicU32::new(0x4040_0000);
@@ -273,7 +260,7 @@ fn applied(boot: Applied, window: i32, interval: Option<Interval>, vsync: Option
 
 fn different_upscaler(backend: i32, quality: i32, model: i32, preset: i32) -> bool {
     let display = &crate::settings::get().display;
-    let initial = shared::backend_of(display.selected_upscaler()) as i32;
+    let initial = shared::backend_of(display.upscaler) as i32;
     let changed = |(b, q)| b != initial || (b != super::gpu_caps::UpscalerBackend::Native as i32 && q != shared::quality_index(display.upscaler_quality));
     let other_network = backend == super::gpu_caps::UpscalerBackend::Fsr4 as i32 && model != display.fsr4_model.row();
     let other_preset = backend == super::gpu_caps::UpscalerBackend::Dlss as i32 && preset != dlss_index(display);
@@ -361,7 +348,7 @@ pub(super) fn seed() {
         OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).confirmed = display.output;
         store_frame_rate(display.frame_interval);
         VSYNC_ENABLED.store(display.vsync, Ordering::SeqCst);
-        UPSCALER_BACKEND.store(shared::backend_of(display.selected_upscaler()) as i32, Ordering::SeqCst);
+        UPSCALER_BACKEND.store(shared::backend_of(display.upscaler) as i32, Ordering::SeqCst);
         UPSCALER_QUALITY.store(shared::quality_index(display.upscaler_quality), Ordering::SeqCst);
         seed_generation(display);
         HDR_MODE.store(shared::hdr_mode_of(display.hdr), Ordering::SeqCst);
@@ -613,7 +600,6 @@ pub fn set_upscaler_backend(v: i32) {
     UPSCALER_BACKEND.store(c, Ordering::SeqCst);
     if let Some(upscaler) = shared::upscaler_of(b) {
         queue(shared::UPSCALER, Some(upscaler));
-        queue(shared::DLSS, Some("off"));
         if !supports_generation(c) {
             set_frame_gen_backend(0);
         }
@@ -729,7 +715,7 @@ fn reset_fsr_sharpness() {
 fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
     use pengvin_gpu::vk::dlssg::Mode;
     match mode {
-        Mode::Off => shared::fg_backend_of(amd),
+        Mode::Off => shared::fg_backend_of(if amd { FrameGeneration::Fsr } else { FrameGeneration::Off }),
         Mode::Lite => 2,
         Mode::Full => 3,
         Mode::Xefg => 4,
@@ -738,13 +724,13 @@ fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
 }
 
 fn configured_generation(display: &crate::settings::Display) -> i32 {
-    if display.apex_nr { 5 } else if display.xefg { 4 } else { generation_backend(display.dlss_frame_generation, display.frame_generation) }
+    shared::fg_backend_of(display.frame_generation)
 }
 
 fn seed_generation(display: &crate::settings::Display) {
     let backend = configured_generation(display);
     FG_BACKEND.store(backend, Ordering::SeqCst);
-    FG_MODE.store(display.dlss_frame_generation_frames.get() as i32 - 2, Ordering::SeqCst);
+    FG_MODE.store(display.frame_generation_frames.get() as i32 - 2, Ordering::SeqCst);
 }
 
 pub fn generation_note(selected: i32, multiplier: i32) -> Option<String> {
@@ -800,19 +786,10 @@ fn supports_generation(backend: i32) -> bool {
 pub fn set_frame_gen_backend(v: i32) {
     let v = if supports_generation(upscaler_backend()) { v.clamp(0, 5) } else { 0 };
     FG_BACKEND.store(v, Ordering::SeqCst);
-    queue(shared::FRAME_GENERATION, Some(shared::frame_generation_of(v).unwrap_or(false)));
-    queue(shared::XEFG, Some(v == 4));
-    queue(shared::APEX_NR, Some(v == 5));
-    queue(shared::DLSS_GENERATION, Some(match v {2 => "lite", 3 => "full", _ => "off"}));
+    queue(shared::FRAME_GENERATION, Some(shared::frame_generation_of(v)));
 }
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
     match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", 4 => "XeFG", 5 => "Apex NR", _ => "Off" }
-}
-
-pub fn reflex_mode() -> i32 { REFLEX_MODE.load(Ordering::Relaxed).clamp(0, 2) }
-pub fn set_reflex_mode(v: i32) { REFLEX_MODE.store(v.clamp(0, 2), Ordering::SeqCst); }
-pub fn reflex_mode_name(v: i32) -> &'static str {
-    match v { 0 => "Off", 2 => "On + Boost", _ => "On" }
 }
 
 /// The Low Latency row, `display.frame_start`: Off, Present-Timed or AMD Anti-Lag 2.
@@ -1143,30 +1120,6 @@ pub fn set_hdr_mode(v: i32) {
     queue(shared::HDR, shared::hdr_of(v));
 }
 
-pub fn hdr_tonemapper() -> i32 { HDR_TONEMAPPER.load(Ordering::Relaxed).clamp(0, 1) }
-pub fn set_hdr_tonemapper(v: i32) { HDR_TONEMAPPER.store(v.clamp(0, 1), Ordering::SeqCst); }
-
-pub fn hdr_peak_nits() -> f32 { f32::from_bits(HDR_PEAK_BITS.load(Ordering::Relaxed)).clamp(400.0, 4000.0) }
-pub fn set_hdr_peak_nits(v: f32) {
-    let snapped = ((v / 100.0).round() * 100.0).clamp(400.0, 4000.0);
-    HDR_PEAK_BITS.store(snapped.to_bits(), Ordering::SeqCst);
-}
-
-pub fn input_method() -> i32 { INPUT_METHOD.load(Ordering::Relaxed).clamp(0, 2) }
-pub fn set_input_method(v: i32) { INPUT_METHOD.store(v.clamp(0, 2), Ordering::SeqCst); }
-
-pub fn prompt_style() -> i32 { PROMPT_STYLE.load(Ordering::Relaxed).clamp(0, 3) }
-pub fn set_prompt_style(v: i32) { PROMPT_STYLE.store(v.clamp(0, 3), Ordering::SeqCst); }
-
-pub fn mouse_invert_y() -> bool { MOUSE_INVERT_Y.load(Ordering::Relaxed) }
-pub fn set_mouse_invert_y(v: bool) { MOUSE_INVERT_Y.store(v, Ordering::SeqCst); }
-
-pub fn red_background_tint() -> bool { true }
-pub fn set_red_background_tint(v: bool) {
-    RED_BG_TINT.store(v, Ordering::SeqCst);
-    super::theme::sync_background_tint(super::page::is_active());
-}
-
 pub fn verbose_logging() -> bool { VERBOSE_LOGGING.load(Ordering::Relaxed) }
 pub fn set_verbose_logging(v: bool) { VERBOSE_LOGGING.store(v, Ordering::SeqCst); }
 
@@ -1242,13 +1195,9 @@ fn fallback(backend: i32, supported: &[super::gpu_caps::UpscalerBackend]) -> i32
 }
 
 pub fn reconcile_with_gpu_caps() {
-    let caps = super::gpu_caps::get();
     UPSCALER_BACKEND.store(on_this_gpu(upscaler_backend()), Ordering::SeqCst);
     if !super::gpu_caps::supported_fg_backends().contains(&frame_gen_backend()) {
         FG_BACKEND.store(0, Ordering::SeqCst);
-    }
-    if !caps.reflex_verdict.supported {
-        REFLEX_MODE.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1282,7 +1231,6 @@ pub fn load() {
     let mut zoom = DEFAULT_MINIMAP_ZOOM;
     for (k, v) in entries(&text) {
         match k {
-            "red_background_tint" => if let Some(b) = parse_bool(v) { RED_BG_TINT.store(b, Ordering::SeqCst); },
             "verbose_logging" => if let Some(b) = parse_bool(v) { VERBOSE_LOGGING.store(b, Ordering::SeqCst); },
             "solid_unfocused_icon" => if let Some(b) = parse_bool(v) { SOLID_UNFOCUSED.store(b, Ordering::SeqCst); },
             "icon_stroke_width" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { STROKE_WIDTH_BITS.store(f.clamp(1.0, 6.0).to_bits(), Ordering::SeqCst); },
@@ -1294,16 +1242,10 @@ pub fn load() {
             "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); fields |= GAMMA; },
             "fov_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { FOV_SCALE_BITS.store(f.clamp(0.5, 2.0).to_bits(), Ordering::SeqCst); },
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
-            "reflex_mode" => if let Ok(i) = v.parse::<i32>() { REFLEX_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); fields |= TAA; },
             "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); fields |= BLUR; },
             "motion_blur_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { MOTION_BLUR_SCALE_BITS.store(f.clamp(0.25, 2.0).to_bits(), Ordering::SeqCst); fields |= BLUR_SCALE; },
             "view_distance" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { VIEW_DISTANCE_BITS.store(snap_distance(f).to_bits(), Ordering::SeqCst); },
-            "hdr_tonemapper" => if let Ok(i) = v.parse::<i32>() { HDR_TONEMAPPER.store(i.clamp(0, 1), Ordering::SeqCst); },
-            "hdr_peak_nits" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HDR_PEAK_BITS.store(f.clamp(400.0, 4000.0).to_bits(), Ordering::SeqCst); },
-            "input_method" => if let Ok(i) = v.parse::<i32>() { INPUT_METHOD.store(i.clamp(0, 2), Ordering::SeqCst); },
-            "prompt_style" => if let Ok(i) = v.parse::<i32>() { PROMPT_STYLE.store(i.clamp(0, 3), Ordering::SeqCst); },
-            "mouse_invert_y" => if let Some(b) = parse_bool(v) { MOUSE_INVERT_Y.store(b, Ordering::SeqCst); },
             _ => {}
         }
     }
@@ -1355,18 +1297,7 @@ fn format_ini() -> String {
          fov_scale = {:.2}\n\
          hud_scale = {:.2}\n\
          \n\
-         // Upscaling & Frame Gen (CrossScaler)\n\
-         reflex_mode = {}\n\
-         \n\
-         // Graphics & Controls\n\
-         hdr_tonemapper = {}\n\
-         hdr_peak_nits = {:.0}\n\
-         input_method = {}\n\
-         prompt_style = {}\n\
-         mouse_invert_y = {}\n\
-         \n\
          // PengVIn UI & Sidebar Vector Icon\n\
-         red_background_tint = {}\n\
          verbose_logging = {}\n\
          solid_unfocused_icon = {}\n\
          icon_stroke_width = {:.1}\n\
@@ -1377,13 +1308,6 @@ fn format_ini() -> String {
         minimap_zoom(),
         fov_scale(),
         hud_scale(),
-        reflex_mode(),
-        hdr_tonemapper(),
-        hdr_peak_nits(),
-        input_method(),
-        prompt_style(),
-        u8::from(mouse_invert_y()),
-        u8::from(red_background_tint()),
         u8::from(verbose_logging()),
         u8::from(solid_unfocused_icon()),
         icon_stroke_width(),
@@ -1630,9 +1554,8 @@ fn reset_vsync() {
 
 fn reset_upscaler() {
     let display = inherited();
-    UPSCALER_BACKEND.store(shared::backend_of(display.selected_upscaler()) as i32, Ordering::SeqCst);
+    UPSCALER_BACKEND.store(shared::backend_of(display.upscaler) as i32, Ordering::SeqCst);
     queue::<bool>(shared::UPSCALER, None);
-    queue::<bool>(shared::DLSS, None);
     reconcile_with_gpu_caps();
     if !supports_generation(upscaler_backend()) {
         set_frame_gen_backend(0);
@@ -1651,9 +1574,6 @@ fn reset_frame_generation() {
         FG_BACKEND.store(0, Ordering::SeqCst);
     }
     queue::<u32>(shared::MULTIPLIER, None);
-    queue::<bool>(shared::DLSS_GENERATION, None);
-    queue::<bool>(shared::XEFG, None);
-    queue::<bool>(shared::APEX_NR, None);
     queue::<bool>(shared::FRAME_GENERATION, None);
     reconcile_with_gpu_caps();
 }
@@ -1741,7 +1661,7 @@ fn reset_controller_speaker() {
 
 pub fn summary() -> String {
     format!(
-        "win={} res={} fps={} vsync={} fov={:.2} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} red_bg={} icon=({},{:.1},{},{},{:.1})",
+        "win={} res={} fps={} vsync={} fov={:.2} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} icon=({},{:.1},{},{},{:.1})",
         super::display::mode_name(window_mode()),
         output_res_name(output_res_preset()),
         frame_rate_name(),
@@ -1755,7 +1675,6 @@ pub fn summary() -> String {
         frame_gen_backend_name(frame_gen_backend()),
         hdr_mode(),
         frame_start_name(frame_start()),
-        u8::from(red_background_tint()),
         u8::from(solid_unfocused_icon()),
         icon_stroke_width(),
         icon_color_name(icon_color()),
@@ -2171,10 +2090,10 @@ mod tests {
     #[test]
     fn shared_menu_choices_reach_the_next_launch() {
         let cases = [
-            ("all on, Anti-Lag 2", 1, 2, 2, Some(true), (true, true, FrameStart::AntiLag, true)),
-            ("all off over a file that had them on", 0, 1, 0, Some(false), (false, false, FrameStart::Off, false)),
-            ("HDR Auto takes the key out, the default; present-timed", 1, 0, 1, None, (true, false, FrameStart::PresentTimed, true)),
-            ("DLSS-G has no config value: the file's stays", 3, 2, 0, Some(false), (true, true, FrameStart::Off, false)),
+            ("all on, Anti-Lag 2", 1, 2, 2, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
+            ("all off over a file that had them on", 0, 1, 0, Some(false), (FrameGeneration::Off, false, FrameStart::Off, false)),
+            ("HDR Auto takes the key out, the default; present-timed", 1, 0, 1, None, (FrameGeneration::Fsr, false, FrameStart::PresentTimed, true)),
+            ("DLSS-G without an upscaler to give it its inputs goes off", 3, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
         ];
         for (name, backend, hdr, frame_start, triggers, want) in cases {
             let dir = tempfile::tempdir().expect("a temporary folder");
@@ -2182,9 +2101,7 @@ mod tests {
             std::fs::write(&file, "[display]\nframe_generation = true\nhdr = true\nframe_start = \"anti_lag\"\n[input]\nadaptive_triggers = false\n[audio]\ncontroller_speaker = false\n").expect("config");
             let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
             let mut pending = BTreeMap::new();
-            if let Some(on) = shared::frame_generation_of(backend) {
-                pending.insert(shared::FRAME_GENERATION, Some(toml::Value::Boolean(on)));
-            }
+            pending.insert(shared::FRAME_GENERATION, pengvin_core::config::shown(&shared::frame_generation_of(backend)));
             pending.insert(shared::HDR, shared::hdr_of(hdr).map(toml::Value::Boolean));
             pending.insert(shared::ADAPTIVE_TRIGGERS, triggers.map(toml::Value::Boolean));
             pending.insert(shared::CONTROLLER_SPEAKER, triggers.map(toml::Value::Boolean));

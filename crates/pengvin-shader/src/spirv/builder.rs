@@ -144,11 +144,10 @@ pub struct SpirvBuilder {
     push_constants_var: Option<u32>,
     indexed_globals_var: Option<u32>,
     indexed_sampler_array: Option<u32>,
-    indexed_top_level_keys: Option<u32>,
-    indexed_top_levels: Option<u32>,
     indexed_sampled_arrays: HashMap<(u32, u32), (u32, u32)>,
     indexed_storage_arrays: HashMap<(u32, u32), (u32, u32)>,
     cur_label: u32,
+    dominator_cse: bool,
 }
 
 impl SpirvBuilder {
@@ -191,10 +190,9 @@ impl SpirvBuilder {
             push_constants_var: None,
             indexed_globals_var: None,
             indexed_sampler_array: None,
-            indexed_top_level_keys: None,
-            indexed_top_levels: None,
             indexed_sampled_arrays: HashMap::new(),
             indexed_storage_arrays: HashMap::new(),
+            dominator_cse: false,
         };
         b.add_capability(CAP_SHADER);
         b.add_capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
@@ -226,6 +224,10 @@ impl SpirvBuilder {
         self.vulkan_memory_model = true;
         self.add_capability(CAP_VULKAN_MEMORY_MODEL);
         self.add_capability(CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE);
+    }
+
+    pub fn enable_dominator_cse(&mut self) {
+        self.dominator_cse = true;
     }
 
     pub fn is_vulkan_memory_model(&self) -> bool {
@@ -761,47 +763,6 @@ impl SpirvBuilder {
         var_id
     }
 
-    pub fn indexed_top_level_keys_var(&mut self) -> u32 {
-        if let Some(id) = self.indexed_top_level_keys {
-            return id;
-        }
-        let u64_ty = self.ty_u64();
-        let arr_ty = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_RUNTIME_ARRAY,
-            &[arr_ty, u64_ty],
-        );
-        self.decorate(arr_ty, DEC_ARRAY_STRIDE, &[8]);
-        let st = self.ty_struct(vec![arr_ty], StructKind::Plain);
-        self.decorate(st, DEC_BLOCK, &[]);
-        self.member_decorate(st, 0, DEC_OFFSET, &[0]);
-        self.member_decorate(st, 0, DEC_NON_WRITABLE, &[]);
-        let ptr_ty = self.ty_ptr(SC_STORAGE_BUFFER, st);
-        let var_id = self.global_var(ptr_ty, SC_STORAGE_BUFFER);
-        self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
-        self.decorate(var_id, DEC_BINDING, &[BINDING_TOP_LEVEL_KEYS]);
-        self.name(var_id, "indexed_top_level_keys");
-        self.add_interface_var(var_id);
-        self.indexed_top_level_keys = Some(var_id);
-        var_id
-    }
-
-    pub fn indexed_top_levels_var(&mut self) -> u32 {
-        if let Some(id) = self.indexed_top_levels {
-            return id;
-        }
-        let accel_ty = self.ty_acceleration_structure();
-        let arr_ty = self.ty_runtime_array(accel_ty);
-        let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, arr_ty);
-        let var_id = self.global_var(ptr_ty, SC_UNIFORM_CONSTANT);
-        self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
-        self.decorate(var_id, DEC_BINDING, &[BINDING_TOP_LEVELS]);
-        self.name(var_id, "indexed_top_levels");
-        self.add_interface_var(var_id);
-        self.indexed_top_levels = Some(var_id);
-        var_id
-    }
 
     pub fn indexed_sampler_array_var(&mut self) -> u32 {
         if let Some(id) = self.indexed_sampler_array {
@@ -1716,6 +1677,9 @@ impl SpirvBuilder {
         let mut owners: Option<&mut Vec<super::op_tally::Key>> = None;
         super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
         super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
+        if self.dominator_cse {
+            super::gvn::eliminate_redundant_pure(&mut out.words, owners.as_deref_mut());
+        }
         super::dead_code::drop_dead_code(&mut out.words, owners);
         #[cfg(feature = "op-tally")]
         if !out.owners.is_empty() {

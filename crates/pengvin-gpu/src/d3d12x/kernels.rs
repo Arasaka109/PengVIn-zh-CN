@@ -15,7 +15,7 @@ const OP_UGREATER_THAN: u16 = 172;
 const OP_BITWISE_OR: u16 = 197;
 const OP_ATOMIC_IADD: u16 = 234;
 const SCOPE_DEVICE: u32 = 1;
-pub(crate) const MESH_GROUPS: u32 = 65535;
+pub(crate) use pengvin_shader::spirv::MESH_GROUPS;
 /// The most vertices or indices one draw record runs over all its instances.
 pub(crate) const DRAW_WORK: u32 = 1 << 26;
 pub(crate) const DISPATCH_SIDE: u32 = 65535;

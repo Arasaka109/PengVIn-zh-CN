@@ -403,7 +403,6 @@ struct Engine {
     pool_start: u64,
     bufs: Arc<CardBuffers>,
     redirected: bool,
-    shared: Option<u64>,
     stats: Stats,
 }
 
@@ -643,20 +642,10 @@ fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() ->
         // title's boot free-list chain too).
         DIRTY.mark_all();
     }
-    let shared = (redirected
-        && crate::settings::settings().shared_tables
-        && size > BINDLESS_POOL_BYTES
-        && start.checked_add(size).is_some())
-    .then(|| {
-        let at = (start + BINDLESS_POOL_BYTES) as usize;
-        let len = (size - BINDLESS_POOL_BYTES) as usize;
-        crate::um::keep(at, len, crate::um::Keep::SharedTable)
-    });
     *e = Some(Engine {
         pool_start: start,
         bufs,
         redirected,
-        shared,
         stats: Stats::default(),
     });
     drop(e);
@@ -712,9 +701,6 @@ pub(crate) fn heap_gone(start: u64) {
         restore(start);
     }
     drop(e);
-    if let Some(mark) = gone.shared {
-        crate::um::unkeep(mark);
-    }
     tracing::info!(
         start = format_args!("{start:#x}"),
         stats = ?gone.stats,
@@ -843,7 +829,6 @@ mod tests {
             pool_start: pool.as_ptr() as u64,
             bufs: fake_bufs(staging),
             redirected: false,
-            shared: None,
             stats: Stats::default(),
         }
     }

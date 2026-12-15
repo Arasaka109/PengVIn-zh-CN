@@ -486,17 +486,26 @@ impl TrackedTexture {
     }
 
     fn keep(&self) -> crate::um::Keep {
-        match &self.vk_image {
-            Some(image) if image.owns_memory() => crate::um::Keep::Host,
-            Some(image)
-                if image.linear
-                    && image.format_info.vk_format == crate::vk::ffi::VK_FORMAT_R32_SFLOAT
-                    && self.desc.flags & 0x4 != 0
-                    && crate::settings::settings().linear_readback =>
-            {
-                crate::um::Keep::LinearReadback
-            }
-            _ => crate::um::Keep::Card,
+        use crate::um::Keep;
+        use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
+
+        let Some(image) = &self.vk_image else { return Keep::Card };
+        if image.owns_memory() {
+            return Keep::Host;
+        }
+        if !image.linear || self.desc.flags & 0x4 == 0 {
+            return Keep::Card;
+        }
+        let format = image.format_info.vk_format;
+        let simulation_grid = self.desc.flags & 0x1 != 0
+            && matches!(
+                (format, self.desc.width, self.desc.height),
+                (VK_FORMAT_R16G16_UINT, 128, 128) | (VK_FORMAT_R32G32_SFLOAT, 64, 64)
+            );
+        if simulation_grid || format == VK_FORMAT_R32_SFLOAT {
+            Keep::LinearReadback
+        } else {
+            Keep::Card
         }
     }
 
@@ -2855,13 +2864,7 @@ pub(crate) fn sweep_unmapped(budget: usize, idle_frames: u64) -> usize {
     store.retire_unmapped_sweep_candidates(&candidates, now, idle_frames, has_shown)
 }
 
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Unowned {
-    pub images: u64,
-    pub bytes: u64,
-    pub unmapped: u64,
-    pub unmapped_bytes: u64,
-}
+pub(crate) use crate::console_side::Unowned;
 
 pub(crate) fn unowned() -> Unowned {
     let store = read_store();

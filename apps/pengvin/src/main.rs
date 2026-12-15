@@ -142,13 +142,6 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
         #[arg(long)]
         channel_fd: RawFd,
     },
-    #[command(hide = true)]
-    Rest {
-        #[arg(long)]
-        handoff_fd: RawFd,
-        #[arg(long)]
-        channel_fd: RawFd,
-    },
 }
 
 #[derive(Subcommand)]
@@ -282,14 +275,14 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 ShadersCommand::Rank { translate } => {
                     let resolved = resolved(&config)?;
                     let game = game(&resolved)?;
-                    settings::install(&resolved.settings);
+                    settings::install(&resolved.settings, &settings::Decided::outside_a_run(&resolved.settings.experiments));
                     shaders::rank(game.path(), translate.as_deref())?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 ShadersCommand::Merges { translate } => {
                     let resolved = resolved(&config)?;
                     let game = game(&resolved)?;
-                    settings::install(&resolved.settings);
+                    settings::install(&resolved.settings, &settings::Decided::outside_a_run(&resolved.settings.experiments));
                     for line in pengvin_gpu::d3d12x::precompile::merges(game.path(), &translate, |n| eprintln!("{n}")).map_err(|why| anyhow::anyhow!(why))? {
                         println!("{line}");
                     }
@@ -304,7 +297,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 Some(exe) => exe,
                 None => game(&resolved)?.exe(),
             };
-            settings::install(&resolved.settings);
+            settings::install(&resolved.settings, &settings::Decided::outside_a_run(&resolved.settings.experiments));
             title::run(&exe, title::Mode::Bind { imports })?;
         }
         Command::Inspect { file, imports, exports } => inspect::run(&file, imports, exports)?,
@@ -323,7 +316,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::route::on_end(route_ended);
-            settings::install(&handoff.settings);
+            settings::install(&handoff.settings, &handoff.decided);
             settings::install_written(handoff.written.clone());
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
             if let Some(benchmark) = handoff.benchmark {
@@ -349,16 +342,15 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            title::run(&handoff.exe, title::Mode::Execute { auto_pager: handoff.auto_pager, play })?;
+            title::run(&handoff.exe, title::Mode::Execute { play })?;
         }
         Command::Step { handoff_fd, channel_fd } => {
             let handoff: run::precompile::StepHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let channel = run::channel::Channel::adopt(channel_fd);
-            settings::install(&handoff.settings);
+            settings::install(&handoff.settings, &handoff.decided);
             pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
             return Ok(shaders::step(handoff, &channel));
         }
-        Command::Rest { handoff_fd, channel_fd } => return Ok(run::rest(handoff_fd, channel_fd)),
     }
     Ok(ExitCode::SUCCESS)
 }
