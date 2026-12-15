@@ -85,7 +85,8 @@
 //!
 //! First person has no fade where a camera comes up while the view is in it: the phone taken out,
 //! for one ([`camera_fade`], which the toggle's query tells where first person begins). The
-//! switches into and out of it fade as the title has them.
+//! switches into and out of it fade as the title has them. At pool, an automatic
+//! switch lets the title line up a shot along the cue ([`pool`]).
 //!
 //! The log says what the hook saw: each step it asks, with the View action pressed; a View press
 //! that asks nothing, once per View and context seen, the first few, with the context's flags;
@@ -108,6 +109,7 @@ use crate::detour::DetourError;
 use crate::frame_rate::Patched;
 
 mod camera_fade;
+mod pool;
 
 /// The view context's update (image offset), and its bytes from there to the end of the hooked
 /// call: their length and FNV-1a 64 hash.
@@ -500,7 +502,7 @@ unsafe fn flag_at(context: usize) -> bool {
 /// arguments are the title's (`r9` the stub's).
 unsafe extern "win64" fn toggle_pressed(count: u32, events: *const usize, action: u32, context: usize) -> u8 {
     // SAFETY: the title's call, its functions set before it was patched.
-    unsafe { toggle_pressed_with(Calls::title(), count, events, action, context) }
+    unsafe { toggle_pressed_with(Calls::title(), pool::TABLE.get(), count, events, action, context) }
 }
 
 /// [`toggle_pressed`] with the functions it calls.
@@ -509,7 +511,14 @@ unsafe extern "win64" fn toggle_pressed(count: u32, events: *const usize, action
 /// As the title's call: `context` is the view context being updated on this thread, `events` its
 /// `count` actions pressed; `calls.pressed`, `calls.next` and `calls.held` are the title's
 /// functions, or functions of their signatures.
-unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, action: u32, context: usize) -> u8 {
+unsafe fn toggle_pressed_with(
+    calls: Calls,
+    table: Option<&pool::Table>,
+    count: u32,
+    events: *const usize,
+    action: u32,
+    context: usize,
+) -> u8 {
     // SAFETY: the caller's promise.
     let title = unsafe { std::mem::transmute::<usize, Pressed>(calls.pressed) };
     // SAFETY: the title's own call, with its own arguments.
@@ -567,7 +576,8 @@ unsafe fn toggle_pressed_with(calls: Calls, count: u32, events: *const usize, ac
         }
         Some(_) | None => {}
     }
-    u8::from(yes)
+    let pool = table.is_some_and(|t| t.toggle(context, action != TOGGLE || yes || asked.is_some(), seen));
+    u8::from(yes || pool)
 }
 
 /// What the log said of the list so far: first person's entry put in, in the normal state (1)
@@ -640,7 +650,7 @@ fn failed(error: DetourError) -> Result<Patched, DetourError> {
     })
 }
 
-/// Logs and prints what came of one of the three patches; whether it went in, or the error of a
+/// Logs and prints what came of a patch; whether it went in, or the error of a
 /// write that left the title's code patched or writable.
 fn report(what: &str, at: usize, done: Result<Patched, DetourError>, without: &str) -> Result<bool, DetourError> {
     let site = format_args!("title+{at:#x}");
@@ -680,12 +690,21 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
     }
     // SAFETY: the caller's promise.
     let quiet = unsafe { camera_fade::apply(base, size) };
-    report(
+    if report(
         "no fade where a camera comes up in first person (the phone taken out)",
         camera_fade::SITE,
         quiet,
         "a camera that comes up in first person fades the screen to black and back",
-    )?;
+    )? {
+        // SAFETY: the caller's promise. The camera fade hook checked the manager getter.
+        let aim = unsafe { pool::apply(base, size) };
+        report(
+            "the view along the cue while aiming at pool",
+            pool::SITE,
+            aim,
+            "aiming at pool keeps the first-person camera",
+        )?;
+    }
     // SAFETY: the caller's promise.
     let kept = unsafe { keep_camera(base, size) };
     if !report(

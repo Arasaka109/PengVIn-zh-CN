@@ -13,6 +13,7 @@ use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::FrameGeneration;
 
+use super::gameplay_fov::{self, Cam};
 use super::shared::{self, Rows};
 
 pub(super) mod draft;
@@ -22,7 +23,6 @@ pub const DEFAULT_ASPECT_RATIO: i32 = 0;
 pub const DEFAULT_GAMMA: f32 = 15.0;          // 0..=30
 pub const DEFAULT_MINIMAP_ZOOM: i32 = 5;
 
-pub const DEFAULT_FOV_SCALE: f32 = 1.0;       // 0.50..=2.00
 pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
 
 pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: index + 2, up to 6x
@@ -178,7 +178,8 @@ fn change(field: u32) {
 
 static GAMMA_BITS: AtomicU32 = AtomicU32::new(0x4170_0000);
 
-static FOV_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// The FOV rows (`gameplay_fov::Cam` order): horizontal degrees at 16:9, 0 = the title's own FOV.
+static FOV_DEGREES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static HUD_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static MINIMAP_ZOOM: AtomicI32 = AtomicI32::new(DEFAULT_MINIMAP_ZOOM);
 
@@ -566,12 +567,21 @@ pub fn set_gamma(v: f32) {
     change(GAMMA);
 }
 
-pub fn fov_scale() -> f32 { f32::from_bits(FOV_SCALE_BITS.load(Ordering::Relaxed)).clamp(0.5, 2.0) }
-pub fn set_fov_scale(v: f32) {
-    let snapped = ((v * 20.0).round() / 20.0).clamp(0.5, 2.0);
-    FOV_SCALE_BITS.store(snapped.to_bits(), Ordering::SeqCst);
-    super::ultrawide::apply_fov_scale(snapped);
+/// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Game default" (nothing written).
+pub fn fov_degrees(cam: Cam) -> u32 { FOV_DEGREES[cam as usize].load(Ordering::Relaxed) }
+fn set_fov_degrees(cam: Cam, deg: u32) {
+    let deg = gameplay_fov::snap_degrees(deg);
+    FOV_DEGREES[cam as usize].store(deg, Ordering::SeqCst);
+    gameplay_fov::note_changed(cam, deg);
 }
+pub fn fov_third_foot() -> i32 { fov_degrees(Cam::ThirdFoot) as i32 }
+pub fn set_fov_third_foot(v: i32) { set_fov_degrees(Cam::ThirdFoot, v.max(0) as u32) }
+pub fn fov_third_vehicle() -> i32 { fov_degrees(Cam::ThirdVehicle) as i32 }
+pub fn set_fov_third_vehicle(v: i32) { set_fov_degrees(Cam::ThirdVehicle, v.max(0) as u32) }
+pub fn fov_first_foot() -> i32 { fov_degrees(Cam::FirstFoot) as i32 }
+pub fn set_fov_first_foot(v: i32) { set_fov_degrees(Cam::FirstFoot, v.max(0) as u32) }
+pub fn fov_first_vehicle() -> i32 { fov_degrees(Cam::FirstVehicle) as i32 }
+pub fn set_fov_first_vehicle(v: i32) { set_fov_degrees(Cam::FirstVehicle, v.max(0) as u32) }
 
 pub fn hud_scale() -> f32 { f32::from_bits(HUD_SCALE_BITS.load(Ordering::Relaxed)).clamp(0.8, 1.5) }
 pub fn set_hud_scale(v: f32) {
@@ -820,10 +830,12 @@ pub fn set_perf_hud(v: i32) {
         queue(shared::PERF_HUD, Some(level));
     }
 }
-pub fn perf_hud_name(v: i32) -> &'static str {
+pub fn perf_hud_name(v: i32) -> String {
     use pengvin_core::config::Setting;
-    let pengvin_core::config::Shape::Choice { options, .. } = pengvin_core::hud::Level::shape() else { return "" };
-    options.get(usize::try_from(v).unwrap_or(0)).map_or("", |choice| choice.label)
+    let pengvin_core::config::Shape::Choice { options, .. } = pengvin_core::hud::Level::shape() else { return String::new() };
+    options
+        .get(usize::try_from(v).unwrap_or(0))
+        .map_or_else(String::new, |choice| choice.label.to_string())
 }
 /// F3 stepped the HUD to `level`: saved to config.toml about a second after the last press, off the input thread.
 pub fn perf_hud_pressed(level: pengvin_core::hud::Level) {
@@ -882,10 +894,12 @@ pub fn set_perf_hud_corner(v: i32) {
     set_look(|look| look.corner = corner);
     queue(shared::PERF_HUD_CORNER, Some(corner));
 }
-pub fn perf_hud_corner_name(v: i32) -> &'static str {
+pub fn perf_hud_corner_name(v: i32) -> String {
     use pengvin_core::config::Setting;
-    let pengvin_core::config::Shape::Choice { options, .. } = pengvin_core::hud::Corner::shape() else { return "" };
-    options.get(usize::try_from(v).unwrap_or(0)).map_or("", |choice| choice.label)
+    let pengvin_core::config::Shape::Choice { options, .. } = pengvin_core::hud::Corner::shape() else { return String::new() };
+    options
+        .get(usize::try_from(v).unwrap_or(0))
+        .map_or_else(String::new, |choice| choice.label.to_string())
 }
 
 pub fn perf_hud_scale() -> f32 { pengvin_gpu::hud::look().scale }
@@ -934,6 +948,14 @@ pub fn adaptive_triggers() -> bool { pengvin_loader::pad_effects::adaptive_trigg
 pub fn set_adaptive_triggers(v: bool) {
     pengvin_loader::pad_effects::set_adaptive_triggers(v);
     queue(shared::ADAPTIVE_TRIGGERS, Some(v));
+}
+
+pub fn light_bar_brightness() -> f32 { pengvin_loader::pad_effects::light_bar_brightness().get() }
+pub fn set_light_bar_brightness(v: f32) {
+    if let Ok(level) = pengvin_loader::pad_effects::LightBarBrightness::new((v * 20.0).round() / 20.0) {
+        pengvin_loader::pad_effects::set_light_bar_brightness(level);
+        queue(shared::LIGHT_BAR_BRIGHTNESS, Some(level));
+    }
 }
 
 pub fn controller_speaker() -> bool { pengvin_loader::haptics::controller_speaker() }
@@ -1229,6 +1251,8 @@ pub fn load() {
     let legacy = text.starts_with("// PengVIn native pause-menu options.") && text.contains("log_forwarders = ");
     let mut fields = 0;
     let mut zoom = DEFAULT_MINIMAP_ZOOM;
+    let mut old_fov_scale = None;
+    let mut fov_rows_seen = false;
     for (k, v) in entries(&text) {
         match k {
             "verbose_logging" => if let Some(b) = parse_bool(v) { VERBOSE_LOGGING.store(b, Ordering::SeqCst); },
@@ -1240,7 +1264,15 @@ pub fn load() {
             "aspect_ratio" => if let Ok(i) = v.parse::<i32>() { ASPECT_RATIO.store(i.clamp(0, LAST_ASPECT), Ordering::SeqCst); },
             "minimap_zoom" => zoom = v.parse().unwrap_or(DEFAULT_MINIMAP_ZOOM),
             "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); fields |= GAMMA; },
-            "fov_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { FOV_SCALE_BITS.store(f.clamp(0.5, 2.0).to_bits(), Ordering::SeqCst); },
+            "fov_scale" => old_fov_scale = v.parse::<f32>().ok().filter(|f| f.is_finite()),
+            k if Cam::ALL.iter().any(|cam| cam.key() == k) => {
+                if let Some(cam) = Cam::ALL.into_iter().find(|cam| cam.key() == k)
+                    && let Ok(d) = v.parse::<u32>()
+                {
+                    FOV_DEGREES[cam as usize].store(gameplay_fov::snap_degrees(d), Ordering::SeqCst);
+                    fov_rows_seen = true;
+                }
+            }
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
             "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); fields |= TAA; },
             "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); fields |= BLUR; },
@@ -1255,10 +1287,32 @@ pub fn load() {
         if saved_motion_blur() == DEFAULT_MOTION_BLUR { fields &= !BLUR; }
         if saved_motion_blur_scale() == DEFAULT_MOTION_BLUR_SCALE { fields &= !BLUR_SCALE; }
     }
+    if !fov_rows_seen {
+        migrate_fov_scale(old_fov_scale);
+    }
     OVERRIDES.store(fields, Ordering::Release);
     set_minimap_zoom(zoom);
     super::icon::mark_style_dirty();
     super::log(&format!("config: loaded {} -> {}", path.display(), summary()));
+}
+
+/// An ini from before the per-camera FOV rows: its Player FOV Scale becomes the on-foot rows, in the degrees that
+/// scale gave each camera (the vehicle rows stay at Game default); 1.00 or no scale leaves every row at Game default.
+/// The next save writes the rows and drops `fov_scale`.
+fn migrate_fov_scale(old: Option<f32>) {
+    let Some(k) = old else { return };
+    let (third, first) = gameplay_fov::migrate_old_scale(k);
+    FOV_DEGREES[Cam::ThirdFoot as usize].store(third, Ordering::SeqCst);
+    FOV_DEGREES[Cam::FirstFoot as usize].store(first, Ordering::SeqCst);
+    let shown = |d: u32| if d == 0 { "Game default".to_owned() } else { format!("{d} deg") };
+    super::log(&format!(
+        "config: old fov_scale = {k:.2} carried over once: third person on foot {}, first person on foot {}, vehicle rows Game default",
+        shown(third),
+        shown(first)
+    ));
+    if third != 0 || first != 0 {
+        mark_dirty();
+    }
 }
 
 /// What the menu saves over an ini that holds `before`.
@@ -1293,8 +1347,13 @@ fn format_ini() -> String {
          aspect_ratio = {}\n\
          minimap_zoom = {}\n\
          \n\
+         // Field of view per camera: horizontal degrees at 16:9 (60 to 130); 0 keeps the title's own\n\
+         fov_third_person_foot = {}\n\
+         fov_third_person_vehicle = {}\n\
+         fov_first_person_foot = {}\n\
+         fov_first_person_vehicle = {}\n\
+         \n\
          // Ultrawide (VI-Ultrawide)\n\
-         fov_scale = {:.2}\n\
          hud_scale = {:.2}\n\
          \n\
          // PengVIn UI & Sidebar Vector Icon\n\
@@ -1306,7 +1365,10 @@ fn format_ini() -> String {
          icon_opacity = {:.1}\n",
         OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).prior_aspect.unwrap_or_else(aspect_ratio),
         minimap_zoom(),
-        fov_scale(),
+        fov_degrees(Cam::ThirdFoot),
+        fov_degrees(Cam::ThirdVehicle),
+        fov_degrees(Cam::FirstFoot),
+        fov_degrees(Cam::FirstVehicle),
         hud_scale(),
         u8::from(verbose_logging()),
         u8::from(solid_unfocused_icon()),
@@ -1654,6 +1716,11 @@ fn reset_adaptive_triggers() {
     queue::<bool>(shared::ADAPTIVE_TRIGGERS, None);
 }
 
+fn reset_light_bar_brightness() {
+    pengvin_loader::pad_effects::set_light_bar_brightness(inherited_settings().input.light_bar_brightness);
+    queue::<pengvin_loader::pad_effects::LightBarBrightness>(shared::LIGHT_BAR_BRIGHTNESS, None);
+}
+
 fn reset_controller_speaker() {
     pengvin_loader::haptics::set_controller_speaker(inherited_settings().audio.controller_speaker);
     queue::<bool>(shared::CONTROLLER_SPEAKER, None);
@@ -1661,12 +1728,15 @@ fn reset_controller_speaker() {
 
 pub fn summary() -> String {
     format!(
-        "win={} res={} fps={} vsync={} fov={:.2} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} icon=({},{:.1},{},{},{:.1})",
+        "win={} res={} fps={} vsync={} fov={}/{}/{}/{} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} icon=({},{:.1},{},{},{:.1})",
         super::display::mode_name(window_mode()),
         output_res_name(output_res_preset()),
         frame_rate_name(),
         u8::from(vsync_enabled()),
-        fov_scale(),
+        fov_degrees(Cam::ThirdFoot),
+        fov_degrees(Cam::ThirdVehicle),
+        fov_degrees(Cam::FirstFoot),
+        fov_degrees(Cam::FirstVehicle),
         hud_scale(),
         super::gpu_caps::UpscalerBackend::from_i32(upscaler_backend()).name(),
         upscaler_quality_name(upscaler_quality()),

@@ -10,6 +10,7 @@ pub mod gpu_only;
 pub mod hud;
 pub mod light;
 pub mod menu_overlay;
+pub mod mod_overlay;
 pub mod object;
 pub mod pacing;
 pub mod root_signature;

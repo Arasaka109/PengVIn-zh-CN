@@ -3056,6 +3056,16 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 prev_label = cur_label;
                 pc = labels[&target];
             }
+            OP_IMAGE_READ => {
+                let read = (0..4).map(|i| def(u64::from(mem[&i]))).collect();
+                result(&mut vals, &mut ty_of, read);
+            }
+            OP_IMAGE_WRITE => {
+                for (i, c) in v(&a[2]).iter().enumerate() {
+                    assert!(!c.undefined());
+                    mem.insert(i as u64 + 4, c.bits as u32);
+                }
+            }
             OP_RETURN => break,
             OP_FUNCTION_CALL => {
                 let callee = functions[&a[2]];
@@ -3940,6 +3950,7 @@ pub(super) mod simt;
 mod typed_norm_loads;
 mod w64_reduce;
 mod wave64;
+mod wave_plan;
 
 #[test]
 fn native_s_buffer_load_folds_a_known_soffset_and_passes_a_dynamic_one() {
@@ -4970,14 +4981,14 @@ fn indexed_abi_layout_and_handle_encoding() {
     assert_eq!(total_sampled_image_descriptors(), 786_432);
     assert_eq!(sampled_binding_capacity(NUM_F32, SDIM_2D), MAX_SAMPLED_IMAGES);
 
-    let h = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, true, true, 11, 22, 33);
+    let h = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, true, true, 22, 33);
     assert_eq!(h[0] >> 16, IMG_MAGIC_HI);
     assert_eq!(h[0] & 0xF, SDIM_CUBE_ARRAY);
     assert_eq!((h[0] >> 4) & 3, NUM_U32);
     assert_ne!(h[0] & IMG_FLAG_IS_UAV, 0);
     assert_ne!(h[0] & IMG_FLAG_IS_CUBE_ARRAY, 0);
     assert_ne!(h[0] & IMG_FLAG_IS_R32_ATOMIC, 0);
-    assert_eq!([h[1], h[2], h[3]], [11, 22, 33]);
+    assert_eq!(h[1], 22 | (33 << 16));
 
     let s = encode_sampler_handle(7);
     assert_eq!(s, [SAMP_MAGIC, 7, 0, 0]);
@@ -5023,6 +5034,96 @@ fn indexed_literal_image(ssharp: [u32; 4], mimg: u32) -> super::CompiledShader {
     let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &options).unwrap();
     assert_spirv_valid(&compiled.as_bytes());
     compiled
+}
+
+#[test]
+fn indexed_1d_samples_remove_width_bits_before_clamping_the_slot() {
+    use super::indexed_abi::{NUM_F32, SDIM_1D, sampled_binding};
+
+    let compiled = indexed_literal_image([0; 4], 0xF080_0100); // image_sample dim:1D
+    let binding = sampled_binding(NUM_F32, SDIM_1D);
+    let ops = || spirv_ops(&compiled.words);
+    let (_, array) = ops()
+        .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
+        .expect("sampled 1D binding");
+    let (_, access) = ops()
+        .find(|(op, a)| *op == OP_ACCESS_CHAIN && a[2] == array[0])
+        .expect("sampled 1D access");
+    let definition = |opcode, id| {
+        ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
+    };
+    let clamp = definition(OP_EXT_INST, access[3]).expect("clamped slot");
+    assert_eq!(clamp[3], GLSL_U_MIN);
+    let masked = definition(OP_BITWISE_AND, clamp[4]).expect("width removed before the clamp");
+    assert_eq!(definition(OP_CONSTANT, masked[3]).unwrap()[2], 0x3FFF_FFFF);
+    let slot = definition(OP_SELECT, masked[2]).unwrap();
+    let valid = definition(OP_I_EQUAL, slot[2]).unwrap();
+    let tag = definition(OP_BITWISE_AND, valid[2]).unwrap();
+    assert_eq!(definition(OP_CONSTANT, tag[3]).unwrap()[2], 0xFFFF_0040);
+}
+
+#[test]
+fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
+    use super::indexed_abi::{IMG_FLAG_IS_UAV, NUM_U32, SDIM_2D, encode_image_handle};
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    for (name, inst) in [
+        ("image_store", [0xF020_0F08u32, 0x0002_0004]),
+        ("image_atomic_add", [0xF048_2108u32, 0x0002_0004]),
+    ] {
+        let mut handle = encode_image_handle(SDIM_2D, NUM_U32, true, false, 7, 11);
+        handle[1] |= 3 << 30;
+        handle[2] = 0x007F_C0FF;
+        handle[3] = 0x1000;
+        let mut words = Vec::new();
+        for (i, &val) in handle[..4].iter().enumerate() {
+            words.extend([0xBE88_03FF + ((i as u32) << 16), val]);
+        }
+        words.extend([inst[0], inst[1], S_ENDPGM]);
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let ops = || spirv_ops(&compiled.words);
+        let definition = |opcode, id| {
+            ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
+        };
+        let (_, select) = ops()
+            .find(|(op, a)| {
+                *op == OP_SELECT
+                    && definition(OP_BITWISE_AND, a[3])
+                        .and_then(|c| definition(OP_CONSTANT, c[3]))
+                        .is_some_and(|k| k[2] == 0x3FFF)
+            })
+            .unwrap_or_else(|| panic!("{name}: storage/atomic slot select"));
+        let slot = definition(OP_BITWISE_AND, select[3]).unwrap();
+        let packed = if name == "image_atomic_add" {
+            let shift = definition(OP_SHIFT_RIGHT_LOGICAL, slot[2]).unwrap();
+            assert_eq!(definition(OP_CONSTANT, shift[3]).unwrap()[2], 16);
+            shift[2]
+        } else {
+            let (_, call) = ops().find(|(op, _)| *op == OP_FUNCTION_CALL).unwrap();
+            let param = ops()
+                .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+                .position(|(_, p)| p[1] == slot[2])
+                .unwrap();
+            call[3 + param]
+        };
+        assert_eq!(definition(OP_CONSTANT, packed).unwrap()[2], handle[1], "{name}");
+        let is_uav = definition(OP_LOGICAL_AND, select[2])
+            .unwrap_or_else(|| panic!("{name}: slot select must be gated on IMG_FLAG_IS_UAV"));
+        let uav_nz = definition(OP_I_NOT_EQUAL, is_uav[3])
+            .unwrap_or_else(|| panic!("{name}: IMG_FLAG_IS_UAV non-zero test"));
+        let uav_and = definition(OP_BITWISE_AND, uav_nz[2])
+            .unwrap_or_else(|| panic!("{name}: IMG_FLAG_IS_UAV mask"));
+        assert_eq!(
+            definition(OP_CONSTANT, uav_and[3]).unwrap()[2],
+            IMG_FLAG_IS_UAV,
+            "{name}: expected IMG_FLAG_IS_UAV constant"
+        );
+    }
 }
 
 #[test]
@@ -5945,7 +6046,8 @@ fn nvidia_shapes_reload_after_a_relative_vgpr_write_and_hoist_the_position_expor
         op("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(0x3F80_0000)]),
         op("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(0x3F80_0000)]),
         op("v_add_f32", Some(Arg::V(4)), &[Arg::V(0), Arg::V(1)]),
-        vec![(0x3Eu32 << 26) | (1u32 << 11) | (12u32 << 4) | 0xF, (3 << 24) | (2 << 16) | (1 << 8)], // exp pos0 v0..v3 done
+        vec![(0x3Eu32 << 26) | (12u32 << 4) | 0xF, (3 << 24) | (2 << 16) | (1 << 8)], // exp pos0 v0..v3
+        vec![(0x3Eu32 << 26) | (1u32 << 11) | (32u32 << 4) | 0xF, (4 << 24) | (4 << 16) | (4 << 8) | 4], // exp param0 v4 done
     ]);
     let pos_store_before_fadd = |spv: &[u32]| -> bool {
         let pos_var = spirv_ops(spv)
@@ -6631,5 +6733,64 @@ fn pixel_early_return_keeps_state_machine_for_unmatched_programs_while_plan_with
     assert!(
         insts.iter().any(|(op, _)| *op == OP_SWITCH),
         "unmatched pixel shaders must keep the stock state-machine CFG path"
+    );
+}
+
+#[test]
+fn indexed_packed_b5g5r5a1_uav_load_and_store_are_exact() {
+    use super::indexed_abi::*;
+    let compile = |from: u32, to: u32, d16: bool| {
+        let mut words = Vec::new();
+        for (reg, class) in [(8, from), (16, to)] {
+            let handle = encode_image_handle(SDIM_2D, class, true, false, 7, 0);
+            for (i, &val) in handle[..2].iter().enumerate() {
+                words.extend([0xBE80_03FF + ((reg + i as u32) << 16), val]);
+            }
+        }
+        let bit = u32::from(d16) << 31;
+        words.extend([0xF000_0F08, bit | 0x0002_0804, 0xF020_0F08, bit | 0x0004_0804, S_ENDPGM]);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&words_to_bytes(&words), &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        compiled.words
+    };
+    let run = |words: &[u32], input: [u32; 4]| {
+        let mut mem = HashMap::from([(0, input[0]), (1, input[1]), (2, input[2]), (3, input[3])]);
+        eval_spirv_lane0(words, &mut mem);
+        [mem[&4], mem[&5], mem[&6], mem[&7]]
+    };
+
+    let unpack_f32 = compile(UAV_B5G5R5A1, NUM_F32, false);
+    for c in 0u32..32 {
+        let packed = (c << 10) | ((31 - c) << 5) | c | ((c & 1) << 15);
+        let exact = |v: u32| ((f64::from(v) / 31.0) as f32).to_bits();
+        let want = [exact(c), exact(31 - c), exact(c), ((c & 1) as f32).to_bits()];
+        assert_eq!(run(&unpack_f32, [packed, 0, 0, 0]), want, "code {c}");
+    }
+
+    let unpack_d16 = compile(UAV_B5G5R5A1, NUM_F32, true);
+    assert_eq!(
+        run(&unpack_d16, [0x83ff, 0, 0, 0]),
+        [0.0f32, 1.0, 1.0, 1.0].map(f32::to_bits)
+    );
+
+    let pack_f32 = compile(NUM_F32, UAV_B5G5R5A1, false);
+    assert_eq!(
+        run(&pack_f32, [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5].map(f32::to_bits)),
+        [0x03e0, 0, 0, 0]
+    );
+    assert_eq!(
+        run(&pack_f32, [0.0f32, -1.0, 1.5, 1.0].map(f32::to_bits)),
+        [0x801f, 0, 0, 0]
+    );
+
+    let pack_d16 = compile(NUM_F32, UAV_B5G5R5A1, true);
+    assert_eq!(
+        run(&pack_d16, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits)),
+        [0xfe00, 0, 0, 0]
     );
 }

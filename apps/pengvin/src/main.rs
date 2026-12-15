@@ -13,6 +13,7 @@ mod light;
 mod install;
 mod mips;
 mod pengvin_menu;
+mod playtime;
 mod profiling;
 mod revision;
 mod run;
@@ -214,6 +215,7 @@ fn game(resolved: &settings::Resolved) -> Result<run::plan::GameDir> {
 static CHANNEL: std::sync::OnceLock<run::channel::Channel> = std::sync::OnceLock::new();
 
 fn device_lost(why: &str) {
+    pengvin_loader::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::DeviceLost { why: why.to_owned() });
     }

@@ -731,14 +731,18 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
+    let graphics = &crate::settings::get().graphics;
+    let ps5_pro = graphics.preset == pengvin_loader::graphics_settings::Preset::Ps5Pro;
+    let heavy_graphics = graphics.needs_larger_pools();
+    let ultrawide_pool_min = heavy_graphics.then(pengvin_loader::pool_sizes::high_graphics_minimum);
     unsafe { pengvin_loader::transient_pages::install(base, size) };
     let ultrawide = if crate::pengvin_menu::enabled() {
-        crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
+        crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some(), ultrawide_pool_min)
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
         && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::native_tall(size))
     {
         let native = fsr4.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
-        pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some())
+        pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some(), ultrawide_pool_min)
     } else {
         false
     };
@@ -760,8 +764,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     unsafe { pengvin_loader::watchdog::apply_asked(base, size) };
     unsafe { pengvin_loader::weather::apply(base, size) };
-    let graphics = &crate::settings::get().graphics;
-    let ps5_pro = graphics.preset == pengvin_loader::graphics_settings::Preset::Ps5Pro;
     if let Some(key) = graphics.preset.key() {
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { pengvin_loader::console_preset::apply(base, size, key) };
@@ -845,11 +847,31 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         display.upscaler,
         frame_generation,
     );
-    // The ultrawide boot sizes its own pools by render; the PS5 Pro preset still needs its minimums.
-    if !ultrawide || ps5_pro {
+    let adapter = pengvin_gpu::vk::context::selected_adapter();
+    let local_vram_mib = adapter.as_ref().map(|a| a.local_vram_mib);
+    let integrated = adapter.as_ref().is_some_and(|a| a.integrated);
+    let needs_64bit_pool2 = !ultrawide
+        && pengvin_loader::pool_sizes::desired_pool_2_mb(render, heavy_graphics)
+            .is_some_and(|mb| mb > pengvin_loader::pool_sizes::POOL_2_LARGEST_MB);
+    let (use_slot2, slot2_reason) = if needs_64bit_pool2 && decided.slot2_demand.on.is_none() && slot2_hooks.is_some() {
+        (true, "auto: pool 2 needs >4 GiB (64-bit demand heap)")
+    } else {
+        crate::settings::slot2_demand(
+            &decided.slot2_demand,
+            local_vram_mib,
+            integrated,
+            slot2_hooks.is_some(),
+        )
+    };
+    let slot2_active = use_slot2 && slot2_hooks.is_some();
+    // The ultrawide boot sizes its own pools (including the high-graphics minimum) in one pass.
+    if !ultrawide {
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { pengvin_loader::pool_sizes::apply(base, size, output, render.filter(|_| !ultrawide), ps5_pro) };
+        unsafe { pengvin_loader::pool_sizes::apply(base, size, output, render, heavy_graphics, slot2_active) };
     }
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    unsafe { pengvin_loader::constant_heap::install(base, size) };
+    pengvin_loader::constant_heap::watch();
     pengvin_gpu::set_table_drain(
         pengvin_loader::table_copies::drain_now,
         pengvin_loader::table_copies::issued,
@@ -947,15 +969,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         Some(Err(refused)) => println!("glass          under water it gets the title's black: {refused}"),
         None => println!("glass          under water it gets the title's black: keeping the scene copy needs the retail build"),
     }
-    let adapter = pengvin_gpu::vk::context::selected_adapter();
-    let local_vram_mib = adapter.as_ref().map(|a| a.local_vram_mib);
-    let integrated = adapter.as_ref().is_some_and(|a| a.integrated);
-    let (use_slot2, slot2_reason) = crate::settings::slot2_demand(
-        &decided.slot2_demand,
-        local_vram_mib,
-        integrated,
-        slot2_hooks.is_some(),
-    );
     if use_slot2 {
         match slot2_hooks {
             Some(s) => {
@@ -1010,11 +1023,11 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         line.push_str(arg);
     }
     pengvin_win32::crt::set_command_line(&line);
+    let route_run = matches!(
+        pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
+        Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
+    );
     if let Some(folder) = &crate::settings::get().title.mods {
-        let route_run = matches!(
-            pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
-            Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
-        );
         if route_run {
             tracing::info!(
                 folder = %folder.display(),
@@ -1047,6 +1060,29 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     "mods: failed to load; continuing without mods"
                 );
             }
+        }
+    }
+    if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
+        && let Some(folder) = &crate::settings::get().title.villain_wear
+    {
+        if route_run {
+            tracing::info!(
+                folder = %folder.display(),
+                "villain-wear: skipped on downtown/flight route run"
+            );
+        } else if !folder.is_dir() {
+            tracing::warn!(
+                folder = %folder.display(),
+                "villain-wear: configured folder does not exist; skipping"
+            );
+        } else {
+            villain_wear::set_title_wrote(crate::stream_pager::vram::written);
+            villain_wear::set_title_frame(pengvin_loader::resolution::output);
+            for (dir, init_fn) in pengvin_loader::mods::wear_addons() {
+                villain_wear::register_addon(dir, init_fn);
+            }
+            // SAFETY: title image is mapped and patched, and no title thread has started yet.
+            unsafe { villain_wear::install(base, folder.to_path_buf()) };
         }
     }
     let entry = base + title.main.info.entry_rva as usize;

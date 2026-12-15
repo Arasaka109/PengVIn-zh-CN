@@ -15,6 +15,9 @@ pub use slint;
 pub use ui::*;
 
 pub const ICON: &[u8] = include_bytes!("../assets/icon-256.png");
+pub const ICON_LARGE: &[u8] = include_bytes!("../assets/icon-512.png");
+pub const TITLE_ICON: &[u8] = include_bytes!("../assets/title-256.png");
+pub const TITLE_ICON_LARGE: &[u8] = include_bytes!("../assets/title-512.png");
 
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
     let _suspended = controller::NativeDialog::suspend();

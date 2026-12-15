@@ -839,3 +839,269 @@ fn a_load_of_the_code_by_an_index_nothing_bounds_reads_the_program_and_0_beside_
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+#[ignore = "hardware: Vulkan compute on a Wave64::Paired host"]
+fn planned_wave64_compute_programs_match_the_console_on_the_card() {
+    use pengvin_shader::gfx10::exec::{EXEC, Host, Machine};
+    use pengvin_shader::spirv::Addresses;
+
+    enum Item {
+        I(Vec<u32>),
+        Br(u32, &'static str),
+        L(&'static str),
+    }
+    use Item::{Br, I, L};
+
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        I(assemble(name, dst, src, Mods::default()).unwrap_or_else(|| panic!("assemble {name}")))
+    };
+    let sopp = |opcode: u32, imm: i16| vec![0xBF80_0000 | (opcode << 16) | u32::from(imm as u16)];
+    let store = || {
+        [
+            op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]),
+            op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::S(0), Arg::V(4)]),
+            op("v_mov_b32", Some(Arg::V(5)), &[Arg::S(1)]),
+            // global_store_dword v[4:5], v2, off
+            I(vec![0xDC70_8000, 0x007D_0000 | (2 << 8) | 4]),
+        ]
+    };
+    let build = |mut items: Vec<Item>| -> Vec<u8> {
+        items.extend(store());
+        let mut at = HashMap::new();
+        let mut pc = 0usize;
+        for item in &items {
+            match item {
+                I(w) => pc += w.len(),
+                Br(..) => pc += 1,
+                L(name) => {
+                    at.insert(*name, pc);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for item in &items {
+            match item {
+                I(w) => out.extend_from_slice(w),
+                Br(opcode, to) => {
+                    let rel = at[to] as i64 - (out.len() as i64 + 1);
+                    out.extend(sopp(*opcode, rel as i16));
+                }
+                L(_) => {}
+            }
+        }
+        out.push(0xBF81_0000); // s_endpgm
+        out.into_iter().flat_map(u32::to_le_bytes).collect()
+    };
+    let exec_diamond = |edge: u32| {
+        build(vec![
+            op("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(128)]),
+            op("v_cmp_lt_u32", None, &[Arg::Lit(edge), Arg::V(0)]),
+            Br(0x08, "skip"), // s_cbranch_execz
+            op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Code(135), Arg::V(0)]),
+            op("v_cndmask_b32", Some(Arg::V(2)), &[Arg::Code(128), Arg::V(2)]),
+            L("skip"),
+        ])
+    };
+    let saveexec_narrow = |edge: u32| {
+        build(vec![
+            op("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(128)]),
+            op("v_cmp_lt_u32", None, &[Arg::Lit(edge), Arg::V(0)]),
+            op("s_and_saveexec_b64", Some(Arg::S(8)), &[Arg::S(106)]),
+            op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Code(135), Arg::V(0)]),
+            op("s_mov_b64", Some(Arg::S(126)), &[Arg::S(8)]),
+        ])
+    };
+    let vcc_diamond = |edge: u32| {
+        build(vec![
+            op("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(128)]),
+            op("v_cmp_lt_u32", None, &[Arg::Lit(edge), Arg::V(0)]),
+            Br(0x06, "skip"), // s_cbranch_vccz
+            op("v_add_nc_u32", Some(Arg::V(2)), &[Arg::Code(135), Arg::V(0)]),
+            L("skip"),
+        ])
+    };
+    let has_paired_spirv = |spirv: &[u32]| -> (bool, bool, bool) {
+        const OP_CAPABILITY: u32 = 17;
+        const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+        const OP_CONSTANT: u32 = 43;
+        const OP_VARIABLE: u32 = 59;
+        const STORAGE_CLASS_WORKGROUP: u32 = 4;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        const SCOPE_WORKGROUP: u32 = 2;
+        let (mut vmm, mut wg_var, mut wg_barrier) = (false, false, false);
+        let mut const_u32 = HashMap::new();
+        let mut at = 5;
+        while at < spirv.len() {
+            let (opcode, len) = (spirv[at] & 0xffff, (spirv[at] >> 16) as usize);
+            if len == 0 || at + len > spirv.len() {
+                break;
+            }
+            match opcode {
+                OP_CAPABILITY if len >= 2 && spirv[at + 1] == CAP_VULKAN_MEMORY_MODEL => vmm = true,
+                OP_CONSTANT if len == 4 => {
+                    const_u32.insert(spirv[at + 2], spirv[at + 3]);
+                }
+                OP_VARIABLE if len >= 4 && spirv[at + 3] == STORAGE_CLASS_WORKGROUP => wg_var = true,
+                OP_CONTROL_BARRIER if len >= 2 && const_u32.get(&spirv[at + 1]) == Some(&SCOPE_WORKGROUP) => {
+                    wg_barrier = true;
+                }
+                _ => {}
+            }
+            at += len;
+        }
+        (vmm, wg_var, wg_barrier)
+    };
+
+    let card = card();
+    let paired_target = card
+        .supported_targets()
+        .into_iter()
+        .find(|t| t.wave64 == Wave64::Paired)
+        .expect("host must support a Wave64::Paired target");
+    let target = Target {
+        addresses: Addresses::Identity,
+        ..paired_target
+    };
+
+    let mut wrexec_items = vec![
+        op("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(128)]),
+        op("v_cmp_gt_u32", None, &[Arg::Code(148), Arg::V(0)]),
+        op("s_andn1_wrexec_b64", Some(Arg::S(8)), &[Arg::S(106)]),
+        op("v_mov_b32", Some(Arg::V(2)), &[Arg::Code(133)]),
+    ];
+    wrexec_items.extend(store());
+    wrexec_items.push(op("s_andn2_wrexec_b64", Some(Arg::S(10)), &[Arg::S(106)]));
+
+    let cases: [(&str, Vec<u8>, u32, bool); 11] = [
+        ("execz diamond, lanes > 20", exec_diamond(20), 128, true),
+        ("execz diamond, lanes > 70", exec_diamond(70), 128, true),
+        ("execz diamond, part wave 100", exec_diamond(50), 100, true),
+        ("saveexec narrow, lanes > 20", saveexec_narrow(20), 128, true),
+        ("saveexec narrow, high half only (> 40)", saveexec_narrow(40), 64, true),
+        (
+            "carry-in from compare",
+            build(vec![
+                op("v_cmp_gt_u32", None, &[Arg::Lit(40), Arg::V(0)]),
+                op("v_add_co_ci_u32", Some(Arg::V(2)), &[Arg::Code(128), Arg::V(0)]),
+            ]),
+            64,
+            true,
+        ),
+        (
+            "uniform select into vcc (SCC 1)",
+            build(vec![
+                op("s_cmp_eq_u32", None, &[Arg::Code(128), Arg::Code(128)]),
+                op("s_cselect_b64", Some(Arg::S(106)), &[Arg::Code(193), Arg::Code(128)]),
+                op("v_cndmask_b32", Some(Arg::V(2)), &[Arg::Code(128), Arg::V(0)]),
+            ]),
+            64,
+            true,
+        ),
+        (
+            "uniform select into vcc (SCC 0)",
+            build(vec![
+                op("s_cmp_lg_u32", None, &[Arg::Code(128), Arg::Code(128)]),
+                op("s_cselect_b64", Some(Arg::S(106)), &[Arg::Code(193), Arg::Code(128)]),
+                op("v_cndmask_b32", Some(Arg::V(2)), &[Arg::Code(128), Arg::V(0)]),
+            ]),
+            64,
+            true,
+        ),
+        (
+            "uniform readfirstlane with empty half",
+            build(vec![
+                op("v_mov_b32", Some(Arg::V(3)), &[Arg::Code(133)]),
+                op("v_cmp_le_u32", None, &[Arg::Code(160), Arg::V(0)]),
+                op("s_and_saveexec_b64", Some(Arg::S(8)), &[Arg::S(106)]),
+                op("v_readfirstlane_b32", Some(Arg::S(10)), &[Arg::V(3)]),
+                op("s_mov_b64", Some(Arg::S(126)), &[Arg::S(8)]),
+                op("v_mov_b32", Some(Arg::V(2)), &[Arg::S(10)]),
+            ]),
+            64,
+            true,
+        ),
+        ("wrexec-only exec writes", build(wrexec_items), 64, true),
+        ("vccz diamond control (refused -> Paired)", vcc_diamond(20), 128, false),
+    ];
+
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    let out_buf = card.runner.buffer(256 * 4).expect("output buffer");
+    assert!(
+        (out_buf.device_address as u32) <= u32::MAX - 1024,
+        "output buffer low 32 bits must not wrap within 256 dwords"
+    );
+    let mut push = [0u32; 64];
+    push[0] = out_buf.device_address as u32;
+    push[1] = (out_buf.device_address >> 32) as u32;
+
+    struct Zeros;
+    impl Host for Zeros {
+        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
+            out.fill(0);
+            true
+        }
+    }
+
+    for (name, code, threads, expect_planned) in cases {
+        let options = ShaderOptions {
+            stage: ShaderStage::Compute,
+            target,
+            wave64: true,
+            vgprs: 16,
+            workgroup_size: [threads, 1, 1],
+            user_sgpr_count: 2,
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &options)
+            .unwrap_or_else(|e| panic!("{name}: translation failed: {e}"));
+        let (vmm, wg_var, wg_barrier) = has_paired_spirv(&compiled.words);
+        if expect_planned {
+            assert!(
+                !vmm && !wg_var && !wg_barrier,
+                "{name}: expected wave plan (no VulkanMemoryModel/Workgroup var/Workgroup barrier), got vmm={vmm} wg_var={wg_var} wg_barrier={wg_barrier}"
+            );
+        } else {
+            assert!(vmm, "{name}: expected refusal to stay Paired (VulkanMemoryModel)");
+        }
+
+        let pipeline = card
+            .runner
+            .pipeline_for_target(&compiled.words, true, &target)
+            .unwrap_or_else(|e| panic!("{name}: pipeline creation failed: {e}"));
+        let out_words = words(&out_buf, 256);
+        out_words.fill(SENTINEL);
+        card.runner
+            .dispatch_title(pipeline, &push, [1, 1, 1])
+            .unwrap_or_else(|e| panic!("{name}: dispatch failed: {e}"));
+        card.runner.destroy(pipeline);
+
+        let prog = Program::new(&code, true).expect("decode").with_vgprs(16);
+        let mut expected = Vec::new();
+        for wave_idx in 0..(threads as usize).div_ceil(64) {
+            let mut start = Wave::new(0);
+            start.s[usize::from(EXEC)] = u32::MAX;
+            start.s[usize::from(EXEC) + 1] = u32::MAX;
+            start.s[0] = 0x2000_0000;
+            start.s[1] = 0;
+            for (lane, dst) in start.v[0].iter_mut().enumerate().take(64) {
+                *dst = (wave_idx * 64 + lane) as u32;
+            }
+            let mut host = Zeros;
+            let mut machine = Machine::new(&prog, start, &mut host);
+            machine.run().expect("console interpreter");
+            expected.extend_from_slice(&machine.wave.v[2]);
+        }
+        expected.truncate(threads as usize);
+
+        let got = &words(&out_buf, 256)[..threads as usize];
+        assert_eq!(got, expected.as_slice(), "{name}: GPU output differs from console");
+        let pad = &words(&out_buf, 256)[threads as usize..threads.next_multiple_of(64) as usize];
+        assert!(
+            pad.iter().all(|&w| w == SENTINEL),
+            "{name}: padding lanes wrote past workgroup size ({pad:?})"
+        );
+    }
+
+    card.runner.context().destroy_buffer_alloc(out_buf);
+}

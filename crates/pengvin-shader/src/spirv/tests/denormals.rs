@@ -391,7 +391,10 @@ fn the_flush_is_integer_operations_alone() {
         }
         n
     };
-    let (ours, theirs) = (count(&alone(&floor, nvidia())), count(&alone(&floor, Target::default())));
+    let (ours, theirs) = (
+        count(&alone(&floor, nvidia())),
+        count(&alone(&floor, Target { nvidia_shapes: true, ..Target::default() })),
+    );
     let mut added: Vec<(u32, i32)> = ours.iter().map(|(&op, &k)| (op, k - theirs.get(&op).copied().unwrap_or(0))).filter(|&(_, k)| k != 0).collect();
     added.sort_unstable();
     let declared = [(OP_CAPABILITY, -1), (OP_EXECUTION_MODE, -1)];

@@ -71,7 +71,7 @@ const PLAY_HEAD: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 /// The cameras' manager: the title's getter (image offset, bytes), which returns the global.
 const GETTER: usize = 0x507_3c10;
 const GETTER_BYTES: [u8; 8] = [0x48, 0x8b, 0x05, 0xd1, 0xb0, 0x98, 0x04, 0xc3]; // mov rax, [+0x99fece8]; ret
-const MANAGER: usize = 0x99f_ece8;
+pub(super) const MANAGER: usize = 0x99f_ece8;
 /// The switch into first person, to its read of the effect: the settings `+0x270` of what it gets
 /// (`rcx`), the effect `+0x190` of those.
 const SWITCH: usize = 0x420_f3e0;

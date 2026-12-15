@@ -1261,7 +1261,7 @@ impl Display {
                 name.len(),
                 name.as_ptr().cast(),
             );
-            let class = b"pengvin\0PengVIn\0";
+            let class = b"pengvin-title\0pengvin-title\0";
             property(
                 ATOM_WM_CLASS,
                 ATOM_STRING,
@@ -1572,7 +1572,7 @@ impl Display {
             if self.has_error() {
                 return Err("lost the X server".into());
             }
-            let class = b"pengvin\0PengVIn\0";
+            let class = b"pengvin-title\0pengvin-title\0";
             (xcb.change_property)(
                 c,
                 PROP_MODE_REPLACE,

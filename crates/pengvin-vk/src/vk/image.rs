@@ -510,6 +510,38 @@ impl NativeImageDesc {
         (w, h, d)
     }
 
+    /// Image creation and the first barrier must agree on the layout of the title's data.
+    pub fn initial_layout(&self, linear: bool) -> VkImageLayout {
+        // The title can populate a linear volume before we bind it. Transitioning
+        // from UNDEFINED would let the driver discard those writes.
+        if linear && self.image_type == VK_IMAGE_TYPE_3D {
+            VK_IMAGE_LAYOUT_PREINITIALIZED
+        } else {
+            VK_IMAGE_LAYOUT_UNDEFINED
+        }
+    }
+
+    fn check_linear_layout(&self, pitch: VkDeviceSize, layout: &VkSubresourceLayout) -> Result<(), VkError> {
+        if layout.offset != 0 || layout.rowPitch != pitch {
+            return Err(VkError::Unsupported(format!(
+                "linear: rows {:#x} apart from {:#x}, the console's {pitch:#x} apart from 0",
+                layout.rowPitch, layout.offset
+            )));
+        }
+        // A single uncompressed mip occupies exactly height rows per slice.
+        // Vulkan defines depthPitch only for 3D images.
+        if self.image_type == VK_IMAGE_TYPE_3D {
+            let slice = pitch.saturating_mul(u64::from(self.height.max(1)));
+            if layout.depthPitch != slice {
+                return Err(VkError::Unsupported(format!(
+                    "linear: slices {:#x} apart, the console's {slice:#x} apart",
+                    layout.depthPitch
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn mip_element_extent(&self, mip: u32, block_dim: u32) -> (u32, u32, u32) {
         let (w, h, d) = self.mip_extent(mip);
         (w.div_ceil(block_dim), h.div_ceil(block_dim), d)
@@ -1254,7 +1286,9 @@ impl NativeImage {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
                 view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
                 view_format_count = 2;
-            } else if needs_unrestricted_mutability(desc.dxgi_format) {
+            } else if needs_unrestricted_mutability(desc.dxgi_format)
+                || (desc.dxgi_format == 86 && allow_storage)
+            {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             } else if let Some(pair) = dcc_compatible_format_pair(info.vk_format) {
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -1342,7 +1376,7 @@ impl NativeImage {
             sharingMode: shared.map_or(VK_SHARING_MODE_EXCLUSIVE, |_| VK_SHARING_MODE_CONCURRENT),
             queueFamilyIndexCount: shared.map_or(0, |f| f.len() as u32),
             pQueueFamilyIndices: shared.map_or(std::ptr::null(), |f| f.as_ptr()),
-            initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+            initialLayout: desc.initial_layout(tiling == VK_IMAGE_TILING_LINEAR),
         }
     }
 
@@ -1669,15 +1703,15 @@ impl NativeImage {
             VkError::InvalidArgument(format!("unsupported DXGI format {}", desc.dxgi_format))
         })?;
         let mut params = Self::compute_create_params(&desc, info, true);
-        if linear_row_pitch.is_some() {
-            if desc.image_type != VK_IMAGE_TYPE_2D
+        if let Some(pitch) = linear_row_pitch {
+            if !matches!(desc.image_type, VK_IMAGE_TYPE_2D | VK_IMAGE_TYPE_3D)
                 || desc.mip_levels.max(1) != 1
                 || desc.array_layers.max(1) != 1
                 || desc.samples > VK_SAMPLE_COUNT_1_BIT
                 || info.is_depth_stencil()
                 || info.is_compressed
             {
-                return Err(VkError::Unsupported("linear: not a single-sample 2D colour image of one mip and layer".into()));
+                return Err(VkError::Unsupported("linear: expected a single-sample 2D or 3D colour image of one mip and layer".into()));
             }
             params.tiling = VK_IMAGE_TILING_LINEAR;
             let mut props = VkImageFormatProperties::default();
@@ -1692,10 +1726,11 @@ impl NativeImage {
                     &mut props,
                 )
             };
-            let bytes = linear_row_pitch.unwrap_or(0).saturating_mul(u64::from(desc.height.max(1)));
+            let bytes = pitch.saturating_mul(u64::from(desc.height.max(1))).saturating_mul(u64::from(desc.depth.max(1)));
             if res != VK_SUCCESS
                 || props.maxExtent.width < desc.width.max(1)
                 || props.maxExtent.height < desc.height.max(1)
+                || props.maxExtent.depth < desc.depth.max(1)
                 || props.sampleCounts & VK_SAMPLE_COUNT_1_BIT == 0
                 || bytes > props.maxResourceSize
             {
@@ -1716,12 +1751,9 @@ impl NativeImage {
             let sub = VkImageSubresource { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, arrayLayer: 0 };
             let mut layout = VkSubresourceLayout::default();
             unsafe { (ctx.dev.get_image_subresource_layout)(ctx.device, image, &sub, &mut layout) };
-            if layout.offset != 0 || layout.rowPitch != want {
+            if let Err(why) = desc.check_linear_layout(want, &layout) {
                 unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
-                return Err(VkError::Unsupported(format!(
-                    "linear: rows {:#x} apart from {:#x}, the console's {want:#x} apart from 0",
-                    layout.rowPitch, layout.offset
-                )));
+                return Err(why);
             }
         }
         let mut reqs = VkMemoryRequirements::default();
@@ -2721,6 +2753,38 @@ mod create_params_tests {
     }
 
     #[test]
+    fn only_a_linear_volume_starts_with_the_titles_rows() {
+        let volume = NativeImageDesc::tex3d(42, 32, 32, 36, 1);
+        let flat = NativeImageDesc::tex2d(42, 32, 32, 1);
+        for (desc, tiling, expected) in [
+            (volume, VK_IMAGE_TILING_LINEAR, VK_IMAGE_LAYOUT_PREINITIALIZED),
+            (volume, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED),
+            (flat, VK_IMAGE_TILING_LINEAR, VK_IMAGE_LAYOUT_UNDEFINED),
+        ] {
+            let ci = NativeImage::make_image_create_info_with_families(
+                &desc, dxgi_format_info(desc.dxgi_format).unwrap(), 0, desc.usage, tiling, std::ptr::null(), None,
+            );
+            assert_eq!(ci.initialLayout, expected, "type {} tiling {tiling}", desc.image_type);
+        }
+    }
+
+    #[test]
+    fn a_matching_row_pitch_alone_cannot_bind_a_volume() {
+        let volume = NativeImageDesc::tex3d(42, 32, 32, 36, 1);
+        let rows = VkSubresourceLayout { rowPitch: 256, depthPitch: 8192, ..Default::default() };
+        volume.check_linear_layout(256, &rows).unwrap();
+        for different in [
+            VkSubresourceLayout { depthPitch: 16384, ..rows },
+            VkSubresourceLayout { rowPitch: 128, ..rows },
+            VkSubresourceLayout { offset: 256, ..rows },
+        ] {
+            assert!(volume.check_linear_layout(256, &different).is_err(), "{different:?}");
+        }
+        let flat = NativeImageDesc::tex2d(42, 32, 32, 1);
+        flat.check_linear_layout(256, &VkSubresourceLayout { depthPitch: 0, ..rows }).unwrap();
+    }
+
+    #[test]
     fn concrete_rt_only_drops_mutable_extended_and_storage() {
         for dxgi in [10u32, 26, 24, 61, 62, 49, 54, 41, 65] {
             let p = params_for(NativeImageDesc::render_target(dxgi, 2560, 1440), false, true);
@@ -2880,6 +2944,12 @@ mod create_params_tests {
         float_rt.samples = VK_SAMPLE_COUNT_4_BIT;
         let msaa = params_for(float_rt, false, true);
         assert_eq!(msaa.resolve_view_format(&float_info, 42, false, false), None);
+
+        let mut packed = NativeImageDesc::render_target(86, 16, 16);
+        packed.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        let storage = params_for(packed, false, true);
+        assert!(storage.allows_view_format(VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_R16_UINT));
+        assert_ne!(storage.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
     }
 
     #[test]

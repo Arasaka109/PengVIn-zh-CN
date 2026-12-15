@@ -4,12 +4,36 @@ use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use crate::clock::Instant;
+use crate::d3d12x::backend::VkImageView;
 use pengvin_probe::Mutex;
 use smallvec::SmallVec;
 use std::time::Duration;
 
 type Tsharp = [u32; 8];
-type HeldSlots = SmallVec<[(u64, Tsharp); 2]>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeldSlot {
+    pub at: u64,
+    pub words: Tsharp,
+    pub view: VkImageView,
+}
+
+pub(crate) type HeldSlots = SmallVec<[HeldSlot; 2]>;
+
+/// Different mip ranges can clamp to the same words. Follow the published
+/// view when they separate. A table write with no known source has only words.
+pub(crate) fn take_view(slots: &mut HeldSlots, words: &Tsharp, view: VkImageView) -> HeldSlots {
+    let mut matched = SmallVec::new();
+    slots.retain(|slot| {
+        if slot.words == *words && (slot.view == 0 || slot.view == view) {
+            matched.push(*slot);
+            false
+        } else {
+            true
+        }
+    });
+    matched
+}
 
 const SLOT: u64 = 32;
 const EVERY: Duration = Duration::from_secs(5);
@@ -865,6 +889,9 @@ struct SlotShard {
     unknown_slots: FastSet<u64>,
     /// NV06's reverse index: for each streamed handle the slots, in heaps or outside, that name it, as a set so an entry going is O(1).
     holders: FastMap<u64, HolderSlots>,
+    /// Native views at streamed slots, including copies with a known source.
+    /// Forget the view with the holder. Aligned addresses have five low zeroes.
+    slot_views: HashMap<u64, VkImageView, BuildHasherDefault<FastHasher<5>>>,
     held: FastMap<usize, u32>,
     holder_shards: Arc<HolderShards>,
     bit: u64,
@@ -888,6 +915,7 @@ impl SlotShard {
             outside: FastMap::default(),
             unknown_slots: FastSet::default(),
             holders: FastMap::default(),
+            slot_views: HashMap::default(),
             held: FastMap::default(),
             holder_shards,
             bit: 1 << index,
@@ -901,6 +929,9 @@ impl SlotShard {
         let n = new.map_or(0, |s| s.image);
         if (o | n) & HANDLE_IMAGE == 0 || o == n {
             return;
+        }
+        if o & HANDLE_IMAGE != 0 {
+            self.slot_views.remove(&at);
         }
         self.track_handles(at, o, n);
     }
@@ -945,6 +976,25 @@ impl SlotShard {
             (false, Some(slot)) => self.insert_outside(at, slot),
             (false, None) => self.remove_outside(at),
         }
+    }
+
+    #[inline]
+    fn replace_view(
+        &mut self,
+        at: u64,
+        next: Option<(Slot, VkImageView)>,
+        in_heap: bool,
+    ) -> (Option<Slot>, Option<Slot>) {
+        let now = next.map(|(slot, _)| slot);
+        let old = self.replace(at, now, in_heap);
+        if let Some((slot, view)) = next {
+            if view != 0 {
+                self.slot_views.insert(at, view);
+            } else if slot.image & HANDLE_IMAGE != 0 && old.is_some_and(|o| o.image == slot.image) {
+                self.slot_views.remove(&at);
+            }
+        }
+        (old, now)
     }
 
     #[inline]
@@ -1671,19 +1721,41 @@ impl SlotDeltas for Vec<(Option<Slot>, Option<Slot>, bool)> {
     }
 }
 
+struct CountBuckets {
+    shards: Box<[Vec<CountOp>; SHARDS]>,
+    mask: u64,
+}
+
+impl Default for CountBuckets {
+    fn default() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| Vec::new())),
+            mask: 0,
+        }
+    }
+}
+
+impl CountBuckets {
+    #[inline]
+    fn push(&mut self, shard: usize, op: CountOp) {
+        self.mask |= 1u64 << shard;
+        self.shards[shard].push(op);
+    }
+}
+
 struct CompactDeltas<'a> {
-    incs: &'a mut Vec<CountOp>,
-    decs: &'a mut Vec<CountOp>,
+    incs: &'a mut CountBuckets,
+    decs: &'a mut CountBuckets,
 }
 
 impl SlotDeltas for CompactDeltas<'_> {
     #[inline]
     fn changed(&mut self, old: Option<Slot>, now: Option<Slot>, outside: bool) {
         if let Some(n) = now {
-            self.incs.push(CountOp::inc(n, outside));
+            self.incs.push(image_shard_index(n.image), CountOp::inc(n, outside));
         }
         if let Some(o) = old {
-            self.decs.push(CountOp::dec(o, outside));
+            self.decs.push(image_shard_index(o.image), CountOp::dec(o, outside));
         }
     }
 }
@@ -1700,7 +1772,8 @@ struct DrainScratch {
     blocks: Vec<(usize, usize, usize, u64)>,
     deltas: Vec<(Option<Slot>, Option<Slot>, bool)>,
     count_ops: Vec<CountOp>,
-    decs: Vec<CountOp>,
+    inc_buckets: CountBuckets,
+    dec_buckets: CountBuckets,
     resolve_cache: ResolveCache,
 }
 
@@ -1718,7 +1791,8 @@ impl Default for DrainScratch {
             blocks: Vec::new(),
             deltas: Vec::new(),
             count_ops: Vec::new(),
-            decs: Vec::new(),
+            inc_buckets: CountBuckets::default(),
+            dec_buckets: CountBuckets::default(),
             resolve_cache: ResolveCache::default(),
         }
     }
@@ -2005,9 +2079,14 @@ impl SlotMap {
         self.apply_decs(ops);
     }
 
-    fn set_in_shard(&self, shard: &mut SlotShard, write: SlotWrite) {
-        let SlotWrite { at, now, in_heap } = write;
-        let old = shard.replace(at, now, in_heap);
+    fn set_in_shard(
+        &self,
+        shard: &mut SlotShard,
+        at: u64,
+        next: Option<(Slot, VkImageView)>,
+        in_heap: bool,
+    ) {
+        let (old, now) = shard.replace_view(at, next, in_heap);
         self.apply_count_delta(old, now, !in_heap);
     }
 
@@ -2218,7 +2297,7 @@ impl SlotMap {
         let mut shard = self.lock_slot(s_idx);
         let in_heap = heap_in_slice(&shard.heaps, at).is_some();
         shard.stats.viewed(false);
-        self.set_in_shard(&mut shard, SlotWrite { at, now: None, in_heap });
+        self.set_in_shard(&mut shard, at, None, in_heap);
         store();
         self.bump_view_gen(s_idx);
         shard.mark_written(at);
@@ -2227,12 +2306,12 @@ impl SlotMap {
 
     fn rewrite_impl(
         &self,
-        at: u64,
+        old: &HeldSlot,
         id: u64,
-        old: &Tsharp,
-        now: Option<(Tsharp, Slot)>,
+        now: Option<(Slot, VkImageView)>,
         store: impl FnOnce() -> bool,
     ) -> bool {
+        let at = old.at;
         let s_idx = slot_shard_index(at);
         let mut shard = self.lock_slot(s_idx);
         // A slot no longer recorded for the handle (written over, freed, its heap gone since the
@@ -2250,7 +2329,7 @@ impl SlotMap {
             return false;
         }
         let held = words_of(&bytes);
-        if held != *old {
+        if held != old.words || shard.slot_views.get(&at).copied().unwrap_or(0) != old.view {
             return false;
         }
         // A page readable but no longer writable (the title protects its own) refuses the store;
@@ -2260,7 +2339,7 @@ impl SlotMap {
             return false;
         }
         let in_heap = heap_in_slice(&shard.heaps, at).is_some();
-        self.set_in_shard(&mut shard, SlotWrite { at, now: now.map(|n| n.1), in_heap });
+        self.set_in_shard(&mut shard, at, now, in_heap);
         self.bump_view_gen(s_idx);
         shard.mark_written(at);
         self.clear_unknown(&mut shard, at);
@@ -2271,6 +2350,7 @@ impl SlotMap {
         &self,
         id: u64,
         old: &Tsharp,
+        view: VkImageView,
         mut store_at: impl FnMut(u64) -> bool,
     ) -> (SmallVec<[u64; 4]>, usize) {
         let index = crate::d3d12x::streamed_textures::handles::index_of(id);
@@ -2293,6 +2373,9 @@ impl SlotMap {
                 };
                 let mut shard_mutated = false;
                 for at in candidates {
+                    if shard.slot_views.get(&at).is_some_and(|&source| source != view) {
+                        continue;
+                    }
                     let mut bytes = [0u8; SLOT as usize];
                     if !crate::d3d12x::crumbs::peek(at, &mut bytes) {
                         self.note_unknown(&mut shard, at);
@@ -2307,7 +2390,7 @@ impl SlotMap {
                         continue;
                     }
                     let in_heap = heap_in_slice(&shard.heaps, at).is_some();
-                    self.set_in_shard(&mut shard, SlotWrite { at, now: None, in_heap });
+                    self.set_in_shard(&mut shard, at, None, in_heap);
                     shard.mark_written(at);
                     self.clear_unknown(&mut shard, at);
                     shard_mutated = true;
@@ -2328,14 +2411,17 @@ impl SlotMap {
         image: u64,
         store: impl FnOnce(),
     ) -> bool {
-        let slot = Slot { va, first, image };
+        self.publish_slot(handle, Slot { va, first, image }, 0, store)
+    }
+
+    fn publish_slot(&self, handle: u64, slot: Slot, view: VkImageView, store: impl FnOnce()) -> bool {
         let s_idx = slot_shard_index(handle);
         let mut shard = self.lock_slot(s_idx);
         let heap = heap_in_slice(&shard.heaps, handle);
         let in_heap = heap.is_some();
         let visible = heap.is_some_and(|(_, h)| h.visible);
         shard.stats.viewed(true);
-        self.set_in_shard(&mut shard, SlotWrite { at: handle, now: Some(slot), in_heap });
+        self.set_in_shard(&mut shard, handle, Some((slot, view)), in_heap);
         store();
         self.bump_view_gen(s_idx);
         shard.mark_written(handle);
@@ -2343,15 +2429,31 @@ impl SlotMap {
         visible
     }
 
+    // Resolve every source before locking any destination. Streamed views with
+    // equal words can only be distinguished while we still know the source slot.
+    fn copied_slot(&self, src: u64, words: &Tsharp) -> Option<(Slot, VkImageView)> {
+        let slot = resolve(words)?;
+        let mut view = 0;
+        if slot.image & HANDLE_IMAGE != 0 {
+            let shard = self.lock_slot(slot_shard_index(src));
+            if let Some(&v) = shard.slot_views.get(&src)
+                && shard.holders.get(&slot.image).is_some_and(|h| h.contains(src))
+            {
+                view = v;
+            }
+        }
+        Some((slot, view))
+    }
+
     fn copy_one(&self, dst: u64, src: u64) {
         let mut moved = [0u8; SLOT as usize];
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, moved.as_mut_ptr(), moved.len()) };
-        let now = resolve(&words_of(&moved));
+        let copy = self.copied_slot(src, &words_of(&moved));
         let s_idx = slot_shard_index(dst);
         let mut shard = self.lock_slot(s_idx);
         shard.stats.copied();
         let in_heap = heap_in_slice(&shard.heaps, dst).is_some();
-        let old = shard.replace(dst, now, in_heap);
+        let (old, now) = shard.replace_view(dst, copy, in_heap);
         let changed = old.map(|o| (o.image, o.first)) != now.map(|n| (n.image, n.first));
         if changed && let Some(n) = now {
             self.lock_count(image_shard_index(n.image))
@@ -2384,7 +2486,7 @@ impl SlotMap {
             }
             let mut resolved = [None; STACK_SLOTS];
             for (k, piece) in moved.as_chunks::<{ SLOT as usize }>().0.iter().enumerate() {
-                resolved[k] = resolve(&words_of(piece));
+                resolved[k] = self.copied_slot(src + k as u64 * SLOT, &words_of(piece));
             }
             self.apply_copied_slots(dst, src, moved, &resolved[..n_slots]);
             return;
@@ -2393,11 +2495,12 @@ impl SlotMap {
         unsafe {
             std::ptr::copy_nonoverlapping(src as *const u8, moved.as_mut_ptr(), bytes);
         }
-        let resolved: Vec<Option<Slot>> = moved
+        let resolved: Vec<_> = moved
             .as_chunks::<{ SLOT as usize }>()
             .0
             .iter()
-            .map(|piece| resolve(&words_of(piece)))
+            .enumerate()
+            .map(|(k, piece)| self.copied_slot(src + k as u64 * SLOT, &words_of(piece)))
             .collect();
         self.apply_copied_slots(dst, src, &moved, &resolved);
     }
@@ -2407,7 +2510,7 @@ impl SlotMap {
         dst: u64,
         src: u64,
         moved: &[u8],
-        resolved: &[Option<Slot>],
+        resolved: &[Option<(Slot, VkImageView)>],
     ) {
         let mut k = 0usize;
         let mut deltas = Vec::new();
@@ -2448,7 +2551,7 @@ impl SlotMap {
             let all_in_heap = heap_in_slice(&shard.heaps, start_at)
                 .is_some_and(|(hs, hh)| last_at + SLOT <= hs + hh.bytes);
             deltas.clear();
-            for (offset, &now) in resolved[k..end_k].iter().enumerate() {
+            for (offset, &copy) in resolved[k..end_k].iter().enumerate() {
                 let idx = k + offset;
                 let at = dst + idx as u64 * SLOT;
                 shard.stats.copied();
@@ -2465,7 +2568,7 @@ impl SlotMap {
                     }
                 };
                 let in_heap = all_in_heap || heap_in_slice(&shard.heaps, at).is_some();
-                let old = shard.replace(at, now, in_heap);
+                let (old, now) = shard.replace_view(at, copy, in_heap);
                 if old.map(|o| (o.image, o.first)) != now.map(|n| (n.image, n.first)) {
                     dead_check(&mut shard, now);
                     deltas.push((old, now, !in_heap));
@@ -2538,7 +2641,7 @@ impl SlotMap {
                 let s = ask.trailing_zeros() as usize;
                 ask &= ask - 1;
                 let mut shard = self.lock_slot(s);
-                let SlotShard { holders, unknown_slots, .. } = &mut *shard;
+                let SlotShard { holders, slot_views, unknown_slots, .. } = &mut *shard;
                 let Some(v) = holders.get(&id) else {
                     continue;
                 };
@@ -2549,7 +2652,11 @@ impl SlotMap {
                     // no show or release writes it.
                     let mut bytes = [0u8; SLOT as usize];
                     if crate::d3d12x::crumbs::peek(at, &mut bytes) {
-                        out.push((at, words_of(&bytes)));
+                        out.push(HeldSlot {
+                            at,
+                            words: words_of(&bytes),
+                            view: slot_views.get(&at).copied().unwrap_or(0),
+                        });
                     } else {
                         complete = false;
                         self.note_unknown_slot(unknown_slots, at);
@@ -3060,8 +3167,13 @@ impl SlotMap {
                     .filter(|&at| at >= start && at < end)
                     .collect();
                 for at in inside {
+                    // Registration moves the slot into the heap without changing its view.
+                    let view = shard.slot_views.get(&at).copied();
                     if let Some(slot) = shard.remove_outside(at) {
                         let displaced = shard.insert_slot(at, slot);
+                        if let Some(view) = view {
+                            shard.slot_views.insert(at, view);
+                        }
                         self.lock_count(image_shard_index(slot.image))
                             .move_outside_to_heap(slot.image);
                         if let Some(d) = displaced {
@@ -3214,8 +3326,8 @@ impl SlotMap {
             acc_of,
             outcomes,
             raced_dsts,
-            count_ops,
-            decs,
+            inc_buckets,
+            dec_buckets,
             resolve_cache,
             ..
         } = scratch;
@@ -3263,15 +3375,17 @@ impl SlotMap {
             }
         }
 
-        const DRAIN_LOCK_CHUNK: usize = 8;
+        const DRAIN_LOCK_CHUNK: usize = 4;
         for (s_idx, list) in shard_blocks.iter_mut().enumerate() {
             if list.is_empty() {
                 continue;
             }
             for chunk in list.chunks(DRAIN_LOCK_CHUNK) {
                 let mut shard = self.lock_slot(s_idx);
-                count_ops.clear();
-                let deltas = &mut CompactDeltas { incs: count_ops, decs };
+                let deltas = &mut CompactDeltas {
+                    incs: inc_buckets,
+                    decs: dec_buckets,
+                };
                 let fast_ok = shard.unknown_slots.is_empty() && shard.unaligned_slots == 0;
                 let mut cached_heap: Option<(u64, u64)> = None;
                 let mut mutated = false;
@@ -3331,8 +3445,8 @@ impl SlotMap {
                         }
                     }
                 }
-                if !count_ops.is_empty() {
-                    self.apply_incs(count_ops);
+                if inc_buckets.mask != 0 {
+                    self.apply_inc_buckets(inc_buckets);
                 }
                 if mutated {
                     self.bump_view_gen(s_idx);
@@ -3351,8 +3465,37 @@ impl SlotMap {
             self.drain_dirty_sorted(&raced, scratch);
         }
         scratch.raced_dsts = raced;
-        self.apply_decs(&mut scratch.decs);
+        if scratch.dec_buckets.mask != 0 {
+            self.apply_dec_buckets(&mut scratch.dec_buckets);
+        }
         reread_len
+    }
+
+    fn apply_inc_buckets(&self, buckets: &mut CountBuckets) {
+        let mut mask = buckets.mask;
+        buckets.mask = 0;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut cs = self.lock_count(s);
+            for op in buckets.shards[s].drain(..) {
+                cs.inc(op.id, op.first, op.outside);
+            }
+        }
+    }
+
+    fn apply_dec_buckets(&self, buckets: &mut CountBuckets) {
+        let mut mask = buckets.mask;
+        buckets.mask = 0;
+        let mut now = None;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut cs = self.lock_count(s);
+            for op in buckets.shards[s].drain(..) {
+                cs.dec(op.id, op.va, op.first, op.outside, &mut now);
+            }
+        }
     }
 
     fn apply_decs(&self, decs: &mut Vec<CountOp>) {
@@ -3892,50 +4035,53 @@ pub(crate) fn handle_image(handle: u64) -> u64 {
     handle
 }
 
-/// Entered under [`handle_image`], so the title's own copies of the words count for the handle too; `store` runs under the shard's lock so no copy is made between the write and its entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HandleSlot {
+    pub words: Tsharp,
+    pub view: VkImageView,
+    pub first: u32,
+}
+
+impl HandleSlot {
+    fn record(self, handle: u64) -> Slot {
+        let image = handle_image(handle);
+        crate::d3d12x::release_slots::view_written(&self.words, handle, self.first, image);
+        Slot { va: handle, first: self.first, image }
+    }
+}
+
+/// The title can copy the words without telling us the view. Keep the handle as
+/// the image key for those copies, and the exact view for the slot we write here.
 pub(crate) fn publish_handle_view(
     at: u64,
-    words: Tsharp,
-    va: u64,
-    first: u32,
+    slot: HandleSlot,
     handle: u64,
     store: impl FnOnce(),
 ) -> bool {
-    let id = handle_image(handle);
-    crate::d3d12x::release_slots::view_written(&words, va, first, id);
-    publish_view(at, va, first, id, store)
+    map().publish_slot(at, slot.record(handle), slot.view, store)
 }
 
-/// Rewrites the slot at `at` only if it still holds `old` (the title may have written it since the holders were taken), compared under the shard's lock; a slot whose store is refused is marked unknown.
+/// Under the shard lock check both the words and the view we read. The title
+/// can have copied a different view there since. A refused store marks it unknown.
 /// The title's table writers store without our lock, so a store of theirs between the compare and `store` is overwritten (not seen in any run; the bound checker reports such a slot).
 pub(crate) fn rewrite_handle_slot(
-    at: u64,
-    old: &Tsharp,
-    now: Option<(Tsharp, u64, u32)>,
+    old: &HeldSlot,
+    now: Option<HandleSlot>,
     handle: u64,
     store: impl FnOnce() -> bool,
 ) -> bool {
     let id = handle_image(handle);
-    let now = now.map(|(words, va, first)| {
-        crate::d3d12x::release_slots::view_written(&words, va, first, id);
-        (
-            words,
-            Slot {
-                va,
-                image: id,
-                first,
-            },
-        )
-    });
-    map().rewrite_impl(at, id, old, now, store)
+    let now = now.map(|slot| (slot.record(handle), slot.view));
+    map().rewrite_impl(old, id, now, store)
 }
 
 pub(crate) fn clear_handle_view(
     handle: u64,
     old: &Tsharp,
+    view: VkImageView,
     store_at: impl FnMut(u64) -> bool,
 ) -> (SmallVec<[u64; 4]>, usize) {
-    map().clear_handle_view_impl(handle_image(handle), old, store_at)
+    map().clear_handle_view_impl(handle_image(handle), old, view, store_at)
 }
 
 pub(crate) fn read_holders(handle: u64) -> (HeldSlots, bool) {
@@ -4337,7 +4483,7 @@ fn tell_residency_diagnostics(m: &SlotMap, r: &Res) {
 mod tests {
     use super::{
         Heap, SHARDS,
-        Slot, SlotMap, SlotWrite, Verdict, heap_in_slice, heap_of, image_shard_index,
+        Slot, SlotMap, Verdict, heap_in_slice, heap_of, image_shard_index,
         slot_shard_index,
     };
     use std::collections::BTreeMap;
@@ -4350,7 +4496,7 @@ mod tests {
     fn set_slot(m: &SlotMap, at: u64, now: Option<Slot>, in_heap: bool) {
         let s = slot_shard_index(at);
         let mut shard = m.lock_slot(s);
-        m.set_in_shard(&mut shard, SlotWrite { at, now, in_heap });
+        m.set_in_shard(&mut shard, at, now.map(|s| (s, 0)), in_heap);
         m.bump_view_gen(s);
     }
 
@@ -4458,6 +4604,10 @@ mod tests {
         crate::d3d12x::release_slots::forget(&[tex, other]);
     }
 
+    fn held_slot(at: u64, words: [u32; 8], view: u64) -> super::HeldSlot {
+        super::HeldSlot { at, words, view }
+    }
+
     #[test]
     fn a_holder_whose_memory_is_gone_is_neither_read_nor_written() {
         let m = SlotMap::new();
@@ -4481,14 +4631,14 @@ mod tests {
         // SAFETY: 32 bytes inside the page just mapped.
         let store = || unsafe { (at as *mut [u32; 8]).write_unaligned(w) };
         assert!(!m.publish_view_impl(at, 0x8_0000, 0, tex, store));
-        assert_eq!(m.held_by_impl(tex).as_slice(), [(at, w)], "readable: a holder with its words");
+        assert_eq!(m.held_by_impl(tex).as_slice(), [held_slot(at, w, 0)], "readable: a holder with its words");
 
         // Revoked, not unmapped: a parallel test's mmap could reuse the address and make it readable again.
         // SAFETY: the page mapped above; nothing reads it but the slot map's peeks.
         assert_eq!(unsafe { libc::mprotect(page, 4096, libc::PROT_NONE) }, 0);
         assert!(m.held_by_impl(tex).is_empty(), "an unreadable slot is no holder");
         let wrote = std::cell::Cell::new(false);
-        assert!(!m.rewrite_impl(at, tex, &w, None, || {
+        assert!(!m.rewrite_impl(&held_slot(at, w, 0), tex, None, || {
             wrote.set(true);
             true
         }));
@@ -4526,19 +4676,93 @@ mod tests {
 
         // SAFETY: the page mapped above.
         assert_eq!(unsafe { libc::mprotect(page, 4096, libc::PROT_READ) }, 0);
-        assert_eq!(m.held_by_impl(tex).as_slice(), [(at, w)], "still readable: still a holder");
+        assert_eq!(m.held_by_impl(tex).as_slice(), [held_slot(at, w, 0)], "still readable: still a holder");
         let bytes: Vec<u8> = w2.iter().flat_map(|v| v.to_le_bytes()).collect();
         // SAFETY: the page mapped above, which no reference of ours reaches.
         let guarded = || unsafe { pengvin_linux::title::write_unchecked(at as usize, &bytes) }.is_ok();
-        assert!(!m.rewrite_impl(at, tex, &w, None, guarded), "the store is refused");
+        assert!(!m.rewrite_impl(&held_slot(at, w, 0), tex, None, guarded), "the store is refused");
         // SAFETY: the page is readable.
         assert_eq!(unsafe { (at as *const [u32; 8]).read_unaligned() }, w, "the slot keeps its words");
-        assert_eq!(m.held_by_impl(tex).as_slice(), [(at, w)], "the map records nothing new");
+        assert_eq!(m.held_by_impl(tex).as_slice(), [held_slot(at, w, 0)], "the map records nothing new");
         assert!(m.lock_slot(slot_shard_index(at)).unknown_slots.contains(&at));
 
         // SAFETY: the page mapped above; nothing reads it after this.
         assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
         crate::d3d12x::release_slots::forget(&[tex]);
+    }
+
+    #[test]
+    fn copying_clamped_views_replaces_the_request_even_when_the_bytes_match() {
+        let map = SlotMap::new();
+        let handle = super::handle_image(super::HANDLE_IMAGE | 0x1260_0027);
+        let mut heap = [AlignedSlot([0; 8]); 6];
+        let base = heap.as_mut_ptr() as u64;
+        let at = |i: u64| base + i * 32;
+        let old = [0x4e06_0027, 0, 0, 0x9165_0fac, 0, 0, 0, 0];
+        let slot = Slot { va: handle, first: 1, image: handle };
+        let (tail, full) = (11, 12);
+        crate::d3d12x::release_slots::view_written(&old, handle, 1, handle);
+        map.heap_made_impl(base, Heap { bytes: 6 * 32, visible: true, placed: false });
+        for (i, view) in [(0, full), (1, tail), (2, tail), (3, full), (4, tail)] {
+            map.publish_slot(at(i), slot, view, || heap[i as usize] = AlignedSlot(old));
+        }
+
+        let before = map.held_by_impl(handle);
+        let old_dst = before.iter().find(|h| h.at == at(4)).unwrap();
+        map.copy_impl(at(4), at(0), 32);
+        map.copy_impl(at(2), at(0), 64);
+        map.copy_impl(at(5), at(2), 32);
+
+        let mut holders = map.held_by_impl(handle);
+        let mut addresses = |view| {
+            let selected = super::take_view(&mut holders, &old, view);
+            let mut slots: Vec<_> = selected.iter().map(|slot| slot.at).collect();
+            slots.sort_unstable();
+            slots
+        };
+        crate::d3d12x::release_slots::forget(&[handle]);
+        assert_eq!(addresses(tail), [at(1), at(3)]);
+        assert_eq!(addresses(full), [at(0), at(2), at(4), at(5)]);
+        assert!(!map.rewrite_impl(old_dst, handle, None, || panic!("stale snapshot")));
+    }
+
+    #[test]
+    fn clamped_views_follow_their_own_slots_when_a_finer_mip_arrives() {
+        let map = SlotMap::new();
+        let handle = super::handle_image(super::HANDLE_IMAGE | 0x1260_0024);
+        let mut heap = [AlignedSlot([0; 8]), AlignedSlot([0; 8])];
+        let a = heap.as_mut_ptr() as u64;
+        let b = a + 32;
+        let old = [0x4e06_0024, 0, 0, 0x9165_0fac, 0, 0, 0, 0];
+        let fine = [0x4e06_0025, 0, 0, 0x91a6_0fac, 0, 0, 0, 0];
+        let slot = Slot { va: handle, first: 1, image: handle };
+        let (tail, full, promoted) = (11, 12, 13);
+        // While mip 0 is missing, requesting the full chain in b writes the
+        // same words as the tail already in both slots.
+        for (i, view) in [(0, tail), (1, tail), (1, full)] {
+            map.publish_slot(a + i * 32, slot, view, || heap[i as usize] = AlignedSlot(old));
+        }
+        // The heap can be registered after the title has filled its slots.
+        map.heap_made_impl(a, Heap { bytes: 64, visible: true, placed: false });
+        let mut holders = map.held_by_impl(handle);
+
+        assert_eq!(super::take_view(&mut holders, &old, tail).as_slice(), [held_slot(a, old, tail)]);
+        assert_eq!(super::take_view(&mut holders, &old, full).as_slice(), [held_slot(b, old, full)]);
+        // Even a failed remake of the tail can only clear a.
+        let (cleared, _) = map.clear_handle_view_impl(handle, &old, tail, |at| {
+            heap[((at - a) / 32) as usize] = AlignedSlot([0; 8]);
+            true
+        });
+        assert_eq!(cleared.as_slice(), [a]);
+        let now = Some((Slot { first: 0, ..slot }, promoted));
+        assert!(map.rewrite_impl(&held_slot(b, old, full), handle, now, || {
+            heap[1] = AlignedSlot(fine);
+            true
+        }));
+
+        let mut holders = map.held_by_impl(handle);
+        assert!(super::take_view(&mut holders, &fine, full).is_empty());
+        assert_eq!(super::take_view(&mut holders, &fine, promoted).as_slice(), [held_slot(b, fine, promoted)]);
     }
 
     #[test]
@@ -4559,10 +4783,10 @@ mod tests {
             }));
         }
         heap[1] = AlignedSlot(other);
-        let now = Some((new, Slot { va: 0x6_3000, image: h, first: 0 }));
+        let now = Some((Slot { va: 0x6_3000, image: h, first: 0 }, 0));
         let mut wrote = Vec::new();
         for i in 0..3u64 {
-            if m.rewrite_impl(at(i), h, &old, now, || {
+            if m.rewrite_impl(&held_slot(at(i), old, 0), h, now, || {
                 wrote.push(i);
                 true
             }) {
@@ -4571,15 +4795,15 @@ mod tests {
         }
         assert_eq!(wrote, [0, 2]);
         assert_eq!(holders(&m, h).len(), 3, "slot 1 is still recorded as the view it held");
-        assert!(m.rewrite_impl(at(2), h, &new, None, || true));
-        assert!(!m.rewrite_impl(at(0), h, &old, None, || true), "slot 0 holds the new view");
+        assert!(m.rewrite_impl(&held_slot(at(2), new, 0), h, None, || true));
+        assert!(!m.rewrite_impl(&held_slot(at(0), old, 0), h, None, || true), "slot 0 holds the new view");
         assert_eq!(holders(&m, h), { let mut v = vec![at(0), at(1)]; v.sort(); v });
-        assert!(!m.rewrite_impl(at(2), h, &[0; 8], None, || panic!("not a holder")));
+        assert!(!m.rewrite_impl(&held_slot(at(2), [0; 8], 0), h, None, || panic!("not a holder")));
         let mut held = m.held_by_impl(h);
-        held.sort_unstable();
-        assert_eq!(held.as_slice(), [(at(0), new), (at(1), other)]);
+        held.sort_unstable_by_key(|s| s.at);
+        assert_eq!(held.as_slice(), [held_slot(at(0), new, 0), held_slot(at(1), other, 0)]);
         m.heap_gone_impl(base);
-        assert!(!m.rewrite_impl(at(0), h, &new, None, || panic!("its heap is gone")));
+        assert!(!m.rewrite_impl(&held_slot(at(0), new, 0), h, None, || panic!("its heap is gone")));
         assert!(m.held_by_impl(h).is_empty());
         crate::d3d12x::release_slots::forget(&[h]);
     }
@@ -4802,7 +5026,7 @@ mod tests {
         let image = 0x4_1260;
         let id = m.image_born_impl(image);
         let index = 0x1267;
-        let words = encode_image_handle(SDIM_2D, 0, false, false, index, 0, 0);
+        let words = encode_image_handle(SDIM_2D, 0, false, false, index, 0);
         assert!(crate::d3d12x::descriptors::held(&words).is_image());
         crate::d3d12x::release_slots::view_written(&words, 0xa_0000, 0, id);
         let mut clamped = words;
@@ -5018,7 +5242,7 @@ mod tests {
         let srv_id = m.image_born_impl(0x8101);
         let uav_id = m.image_born_impl(0x8102);
         let srv = [0x4E56_0001, 5, 0, 0, 256, 0, 0, 0];
-        let uav = [0x4E56_0151, 0, 6, 7, 0, 0, 0, 0];
+        let uav = [0x4E56_0151, 6 | (7 << 16), 0, 0, 0, 0, 0, 0];
         let sampler = [0x4E53_5052, 1024, 0xFF_F000, 0, 0, 0, 0, 0];
         let buffer = [0x10_0000, 0x0008_0000, 0x100, 0x0102_4FAC, 0, 0, 0, 0];
         crate::d3d12x::release_slots::view_written(&srv, 0xf_0000, 0, srv_id);
@@ -5469,11 +5693,11 @@ mod tests {
         let bytes_b: Vec<u8> = words_b.iter().flat_map(|w| w.to_le_bytes()).collect();
         let zeros = vec![0u8; super::SLOT as usize];
 
-        m.apply_copied_slots(base, 0, &bytes_a, &[Some(slot_a)]);
+        m.apply_copied_slots(base, 0, &bytes_a, &[Some((slot_a, 0))]);
         assert_eq!(count_for(&m, id_a, 0), 1);
         assert_eq!(unsafe { (base as *const [u32; 8]).read_unaligned() }, words_a);
 
-        m.apply_copied_slots(base, 0, &bytes_b, &[Some(slot_b)]);
+        m.apply_copied_slots(base, 0, &bytes_b, &[Some((slot_b, 0))]);
         assert_eq!(count_for(&m, id_a, 0), 0);
         assert_eq!(count_for(&m, id_b, 2), 1);
         assert_eq!(unsafe { (base as *const [u32; 8]).read_unaligned() }, words_b);

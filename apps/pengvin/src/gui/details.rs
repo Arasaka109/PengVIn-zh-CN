@@ -387,6 +387,17 @@ fn settings(export: &Value) -> Vec<Fact> {
     if let Some(fov) = menu["fov_scale"].as_f64() {
         facts.push(Fact { label: "Field of view", value: format!("{:.0}%", fov * 100.0) });
     }
+    if let Some(rows) = menu["fov_degrees"].as_array() {
+        let shown: Vec<String> = ["3rd foot", "3rd vehicle", "1st foot", "1st vehicle"]
+            .iter()
+            .zip(rows)
+            .map(|(name, deg)| match deg.as_u64() {
+                Some(0) | None => format!("{name} default"),
+                Some(d) => format!("{name} {d}\u{b0}"),
+            })
+            .collect();
+        facts.push(Fact { label: "Field of view", value: shown.join(", ") });
+    }
     if let Some(taa) = menu["taa"].as_i64() {
         facts.push(fact("Anti-aliasing", Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
     }

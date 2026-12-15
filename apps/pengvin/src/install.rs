@@ -10,7 +10,13 @@ use crate::setup::tool;
 
 const EXE: &str = "pengvin";
 const ENTRY: &str = "applications/pengvin.desktop";
-const ICON: &str = "icons/hicolor/256x256/apps/pengvin.png";
+const TITLE_ENTRY: &str = "applications/pengvin-title.desktop";
+const ICONS: [(&str, &[u8]); 4] = [
+    ("icons/hicolor/256x256/apps/pengvin.png", pengvin_gui::ICON),
+    ("icons/hicolor/512x512/apps/pengvin.png", pengvin_gui::ICON_LARGE),
+    ("icons/hicolor/256x256/apps/pengvin-title.png", pengvin_gui::TITLE_ICON),
+    ("icons/hicolor/512x512/apps/pengvin-title.png", pengvin_gui::TITLE_ICON_LARGE),
+];
 
 fn versions() -> PathBuf {
     paths::data_home().join("versions")
@@ -134,23 +140,33 @@ fn quoted(path: &Path) -> Result<String, Failure> {
 
 fn shortcut(exe: &Path) -> Result<(), Failure> {
     let home = desktop_home();
-    let (entry, icon) = (home.join(ENTRY), home.join(ICON));
-    for file in [&entry, &icon] {
-        if let Some(folder) = file.parent() {
+    for (path, bytes) in ICONS {
+        let icon = home.join(path);
+        if let Some(folder) = icon.parent() {
             std::fs::create_dir_all(folder).at(folder.display())?;
         }
+        std::fs::write(&icon, bytes).at(icon.display())?;
     }
-    std::fs::write(&icon, pengvin_gui::ICON).at(icon.display())?;
+    let (entry, title_entry) = (home.join(ENTRY), home.join(TITLE_ENTRY));
+    if let Some(folder) = entry.parent() {
+        std::fs::create_dir_all(folder).at(folder.display())?;
+    }
+    let exe = quoted(exe)?;
+    // Let desktops resolve the running title without adding a second menu item.
+    let title = format!(
+        "[Desktop Entry]\nType=Application\nName=PengVIn Title\nExec={exe} run\nIcon=pengvin-title\nNoDisplay=true\nStartupWMClass=pengvin-title\nTerminal=false\n"
+    );
+    std::fs::write(&title_entry, title).at(title_entry.display())?;
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=PengVIn\nComment=Set up and run the title\nExec={} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n",
-        quoted(exe)?
+        "[Desktop Entry]\nType=Application\nName=PengVIn Launcher\nComment=Set up and run the title\nExec={exe} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n"
     );
     std::fs::write(&entry, text).at(entry.display())
 }
 
 pub fn remove_shortcut() -> Result<(), Failure> {
     let home = desktop_home();
-    for file in [home.join(ENTRY), home.join(ICON)] {
+    for path in [ENTRY, TITLE_ENTRY].into_iter().chain(ICONS.map(|(path, _)| path)) {
+        let file = home.join(path);
         match std::fs::remove_file(&file) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error).at(file.display()),
             _ => {}

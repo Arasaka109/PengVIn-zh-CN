@@ -2893,13 +2893,20 @@ fn key_drives(vk: u32, id: u32) -> bool {
 /// Whether key `vk` does something now: an action the binds give it is active, through a line whose
 /// condition lets it through.
 fn key_busy(base: usize, vk: u32) -> bool {
+    key_busy_beyond(base, vk, &[])
+}
+
+/// [`key_busy`], not counting the actions in `skip`.
+fn key_busy_beyond(base: usize, vk: u32, skip: &[u32]) -> bool {
     if base == 0 {
         return true;
     }
     let by_action = BY_ACTION.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
     by_action.iter().any(|(id, keys)| {
-        keys.iter().any(|&k| real_key(k) == vk && key_live(base, &conds, k)) && cond_active(base, *id)
+        !skip.contains(id)
+            && keys.iter().any(|&k| real_key(k) == vk && key_live(base, &conds, k))
+            && cond_active(base, *id)
     })
 }
 
@@ -3252,6 +3259,47 @@ fn hold_stick(me: &Relay, base: usize, vk: u32, press: bool) {
     }
 }
 
+/// Keys pressed in a menu list that went their native line's menu half instead of their deep binds
+/// ([`menu_native_key`]), so their release goes the same way.
+static MENU_NATIVE: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
+
+/// Whether a deep-bound key goes its native line's menu half, as the arrows do: in a menu list
+/// (`in_list`: not the map, the weapon wheel or the PengVIn settings) while none of the actions
+/// the binds give it is on, but those of that menu half, and no prompt shows it. A key's deep
+/// binds send its own sources, which reach only the actions they are for, and menu lists read the
+/// pad's buttons: the wheel (its binds' INPUT_FRONTEND_UP among them) left Help's list still, and
+/// Arrow Right, once it unhooked a tow, no longer changed a setting. The menu half sends the first
+/// active action's pad button. A release follows its press's way.
+fn menu_native_key(key: u32, kind: u32, in_list: impl FnOnce() -> bool) -> bool {
+    let mut keys = MENU_NATIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let was = keys.iter().position(|&k| k == key);
+    match kind {
+        7 => {
+            if let Some(i) = was {
+                keys.swap_remove(i);
+            }
+            let on = in_list();
+            if on {
+                keys.push(key);
+            }
+            on
+        }
+        11 => was.map(|i| keys.swap_remove(i)).is_some(),
+        _ => was.is_some(),
+    }
+}
+
+/// Key `vk`'s native line's menu half (the actions after its `|`).
+fn menu_half(vk: u32) -> Vec<u32> {
+    KEY_MAP
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(k, _, _)| *k == vk)
+        .map(|(_, _, menu)| menu.clone())
+        .unwrap_or_default()
+}
+
 fn bound_key(key: u32, kind: u32) -> bool {
     if DEEP.get().is_some_and(|d| d.iter().any(|(k, _)| *k == key)) {
         return true;
@@ -3387,7 +3435,21 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
         return;
     }
-    if bound_key(key, e.kind) && !radio_key(key, e.kind) {
+    let menu_native = menu_native_key(key, e.kind, || {
+        let base = IMAGE.load(Ordering::Relaxed);
+        in_menu_now(base)
+            && !IN_MAP.load(Ordering::Relaxed)
+            && !IN_WHEEL.load(Ordering::Relaxed)
+            && !SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+            && bound_key(key, e.kind)
+            && {
+                let menu = menu_half(key);
+                !menu.is_empty() && !key_busy_beyond(base, key, &menu)
+            }
+            && prompt_showing(key).is_none()
+            && !BUTTON_KEYS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|&(k, _)| k == key)
+    });
+    if !menu_native && bound_key(key, e.kind) && !radio_key(key, e.kind) {
         let (kind, value) = match e.kind {
             7 => (7, 1.0),
             11 => (11, 0.0),
@@ -4955,5 +5017,15 @@ mod tests {
             assert_eq!(obeys_esc_prompt(prompt), obeyed, "{name}");
             assert_eq!(prompt_source(prompt), sent, "{name}");
         }
+    }
+
+    #[test]
+    fn a_deep_key_in_a_menu_list_takes_the_arrows_way_and_its_release_follows() {
+        assert!(menu_native_key(0x82, 7, || true));
+        // The menu closed between the notch's press and its release: the release still goes its way.
+        assert!(menu_native_key(0x82, 11, || false));
+        assert!(!menu_native_key(0x82, 11, || true), "a second release has no press");
+        assert!(!menu_native_key(0x27, 7, || false), "a deep bind on: its own sources");
+        assert!(!menu_native_key(0x27, 11, || true));
     }
 }

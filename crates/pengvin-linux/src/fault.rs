@@ -24,11 +24,12 @@ pub enum Order {
     Dirty = 1,
     Instructions = 2,
     Watches = 3,
-    Title = 4,
-    Crash = 5,
+    ModGuard = 4,
+    Title = 5,
+    Crash = 6,
 }
 
-const PLACES: usize = 6;
+const PLACES: usize = 7;
 
 /// Runs in a synchronous signal handler: must be async-signal-safe, lock-free, and allocation-free.
 pub type Consumer = unsafe fn(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool;
@@ -128,6 +129,7 @@ const PLACE_NAMES: [&str; PLACES] = [
     "Dirty",
     "Instructions",
     "Watches",
+    "ModGuard",
     "Title",
     "Crash",
 ];

@@ -105,7 +105,7 @@ const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
-const TEXTURE_2D: u32 = 3;
+pub(crate) const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 const HOST_UAV_MIN_WIDTH: u64 = 1280;
 const HOST_UAV_MIN_BYTES: u64 = 2 << 20;
@@ -247,6 +247,17 @@ pub(crate) fn console_linear_layout(desc: &ResourceDesc) -> Option<ConsoleLinear
 }
 
 pub(crate) fn console_linear_row_pitch(desc: &ResourceDesc) -> Option<u64> {
+    // A storage view may be the CPU's linear volume. Its rows must reach the
+    // shader in source order. The 2D readback path does not handle depth slices.
+    if desc.dimension == TEXTURE_3D && desc.flags & 0x7 == 0x4 {
+        let t = texture_layout(desc)?;
+        let [plane] = t.planes.as_slice() else { return None };
+        let l = &plane.layout;
+        if plane.offset != 0 || l.desc.swizzle != texture::Swizzle::LINEAR {
+            return None;
+        }
+        return Some(u64::from(l.mips.first()?.pitch) * u64::from(l.desc.element_bytes));
+    }
     console_linear_layout(desc).map(|l| l.pitch_bytes)
 }
 
@@ -1263,6 +1274,23 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    fn linear_storage_volumes_use_the_source_pitch_without_enabling_2d_readback() {
+        let volume = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: 36,
+            flags: 0x300004,
+            layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0,
+            ..texture(32, 32, 42, 1)
+        };
+        assert_eq!(console_linear_row_pitch(&volume), Some(256));
+        assert!(console_linear_layout(&volume).is_none());
+        let wide = ResourceDesc { width: 65, layout: texture::LAYOUT_ROW_MAJOR, ..volume };
+        assert_eq!(console_linear_row_pitch(&wide), Some(512));
+        let tiled = ResourceDesc { layout: texture::LAYOUT_PICK, ..volume };
+        assert_eq!(console_linear_row_pitch(&tiled), None);
     }
 
     #[test]

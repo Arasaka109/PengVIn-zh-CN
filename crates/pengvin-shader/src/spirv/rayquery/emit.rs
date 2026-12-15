@@ -5,6 +5,8 @@ use super::super::ops::*;
 use super::super::SpirvError;
 use super::*;
 
+const SEQUENTIAL_WALK: &str = "pengvin.sequential_walk";
+
 impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
@@ -28,6 +30,7 @@ impl<'a> LoweringCtx<'a> {
         self.rq_enable_ray_query();
         let rq_ty = self.b.ty_ray_query();
         let var = self.b.local_var(rq_ty);
+        self.b.name(var, SEQUENTIAL_WALK);
         self.rq_vars[stack] = Some(var);
         var
     }

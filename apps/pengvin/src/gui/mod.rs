@@ -294,6 +294,8 @@ impl App {
                 app.set_last_detail(s(last.detail));
                 app.set_last_bad(last.bad);
             }
+            app.set_play_time(s(crate::playtime::total(snapshot.played.seconds)));
+            app.set_last_played(s(crate::playtime::day(snapshot.played.last, crate::run::clock::now(), crate::run::clock::date)));
             app.set_places(view::model(view::places(snapshot)));
             app.set_overrides(view::model(view::overrides(snapshot)));
             app.set_settings_place(s(view::settings_place(snapshot)));
@@ -1147,6 +1149,12 @@ impl App {
         if raw.is_empty() {
             return self.write(key, None);
         }
+        if matches!(key, "discord.custom_icon" | "discord.custom_small_icon") {
+            if !raw.starts_with("https://") && !raw.starts_with("http://") {
+                return self.app().set_message(s("Enter a direct http:// or https:// image link."));
+            }
+            return self.write(key, Some(&toml::Value::String(raw.to_owned())));
+        }
         if key == "input.key_binds" {
             let path = pengvin_core::paths::Place::new(raw);
             if let Err(why) = settings::binding_file(&path)
@@ -1191,6 +1199,20 @@ impl App {
             let selected = index.checked_sub(1).and_then(|i| self.state.borrow().monitors.get(i).map(|(name, _)| name.clone()));
             if index == 0 || selected.is_some() {
                 self.write(key, selected.map(toml::Value::String).as_ref());
+            }
+            return;
+        }
+        if key == shared::PERF_HUD_ALPHA {
+            let selected = index.checked_sub(1).and_then(|i| {
+                let state = self.state.borrow();
+                let entry = state.snapshot.as_ref().and_then(|snapshot| snapshot.entry(key))?;
+                match &entry.shape {
+                    pengvin_core::config::Shape::Choice { options, .. } => options.get(i).map(|option| option.value.clone()),
+                    _ => None,
+                }
+            });
+            if index == 0 || selected.is_some() {
+                self.write(key, selected.as_ref());
             }
             return;
         }
@@ -2058,6 +2080,55 @@ mod tests {
 
         app.choose("display.monitor", 1);
         assert_eq!(written(&file, None, "display.monitor"), Some("DP-3".into()));
+    }
+
+    #[test]
+    fn the_performance_overlay_look_rows_offer_percent_steps_and_write_them_as_typed() {
+        let (_surface, _folder, file, app) = settings_window(
+            "[display]\nperf_hud = \"full\"\nperf_hud_alpha = 0.8\nperf_hud_background = 0.5\nperf_hud_scale = 1.1\n",
+            None,
+            "Display",
+        );
+
+        let cases = [
+            ("display.perf_hud_alpha", 20, "Level default", "100%", "80%", 15),
+            ("display.perf_hud_background", 21, "0%", "100%", "50%", 10),
+            ("display.perf_hud_scale", 31, "50%", "200%", "110%", 12),
+        ];
+        for (key, count, first, last, shown, chosen) in cases {
+            let row = item(&app, key);
+            let labels = choices(&row);
+            assert_eq!(row.kind, pengvin_gui::SettingKind::Choice, "{key}");
+            assert_eq!(
+                (labels.len(), labels.first().map(String::as_str), labels.last().map(String::as_str)),
+                (count, Some(first), Some(last)),
+                "{key}"
+            );
+            assert_eq!((row.shown.as_str(), row.chosen), (shown, chosen), "{key}");
+        }
+
+        for (key, label, value) in [
+            ("display.perf_hud_alpha", "65%", 0.65),
+            ("display.perf_hud_background", "25%", 0.25),
+            ("display.perf_hud_scale", "175%", 1.75),
+        ] {
+            let index = choices(&item(&app, key)).iter().position(|shown| shown == label).unwrap();
+            app.choose(key, index);
+            refreshed(&app, &file);
+            assert_eq!(written(&file, None, key), Some(toml::Value::Float(value)), "{key}");
+            assert_eq!(item(&app, key).shown.as_str(), label, "{key}");
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("perf_hud_alpha = 0.65\n"), "{text}");
+        assert!(text.contains("perf_hud_background = 0.25\n"), "{text}");
+        assert!(text.contains("perf_hud_scale = 1.75\n"), "{text}");
+
+        app.choose("display.perf_hud_alpha", 0);
+        refreshed(&app, &file);
+        assert_eq!(written(&file, None, "display.perf_hud_alpha"), None);
+        let alpha = item(&app, "display.perf_hud_alpha");
+        assert_eq!((alpha.shown.as_str(), alpha.chosen), ("Level default", 0));
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("perf_hud_alpha"));
     }
 
     const LAYERS: &str = "[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\

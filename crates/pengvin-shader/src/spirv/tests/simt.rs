@@ -68,12 +68,13 @@ struct Lane {
     calls: Vec<(usize, u32, u32, u32)>,
 }
 
+/// Runs the module's workgroup over `mem`; returns how many `OpStore`s reached each word of it.
 pub(in crate::spirv) fn run_workgroup(
     words: &[u32],
     invocations: usize,
     mem: &mut HashMap<u64, u32>,
-) {
-    execute(&prepare(words), invocations, mem);
+) -> HashMap<u64, usize> {
+    execute(&prepare(words), invocations, mem)
 }
 
 pub(super) struct Module<'a> {
@@ -224,7 +225,12 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     }
 }
 
-pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap<u64, u32>) {
+/// [`run_workgroup`] of a module prepared once.
+pub(super) fn execute(
+    module: &Module<'_>,
+    invocations: usize,
+    mem: &mut HashMap<u64, u32>,
+) -> HashMap<u64, usize> {
     let Module {
         body, types, consts, ty_of, builtins, globals, glsl, params, labels, starts, entry_pc,
     } = module;
@@ -251,6 +257,7 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
     };
 
     let mut shared: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut stores: HashMap<u64, usize> = HashMap::new();
     let mut lanes: Vec<Lane> = Vec::with_capacity(invocations);
     for _ in 0..invocations {
         let mut lane = Lane {
@@ -343,6 +350,8 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
                     }
                     OP_GROUP_NON_UNIFORM_BALLOT
                     | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+                    | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+                    | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
                     | OP_GROUP_NON_UNIFORM_BROADCAST
                     | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
                     | OP_GROUP_NON_UNIFORM_ELECT
@@ -383,6 +392,20 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
                                     let words = &lanes[l].vals[&a[3]];
                                     let i = in_sg(l);
                                     words[i / 32] >> (i % 32) & 1
+                                }
+                                OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+                                | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB => {
+                                    // Only the bits of the subgroup's invocations count; with none
+                                    // of them set the result is undefined, here all ones.
+                                    let words = &lanes[l].vals[&a[3]];
+                                    let bits = (words[0] | words[1] << 32) & mask(SUBGROUP as u32);
+                                    match (bits, op) {
+                                        (0, _) => u64::MAX,
+                                        (_, OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB) => {
+                                            u64::from(bits.trailing_zeros())
+                                        }
+                                        _ => u64::from(63 - bits.leading_zeros()),
+                                    }
                                 }
                                 OP_GROUP_NON_UNIFORM_BROADCAST | OP_GROUP_NON_UNIFORM_SHUFFLE => {
                                     from(l, val(l, a[4]) as usize)
@@ -592,6 +615,7 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
                                     assert!(addr % 4 == 0, "unaligned physical store at {addr:#x}");
                                     for (k, &x) in val.iter().enumerate() {
                                         mem.insert(addr + 4 * k as u64, x as u32);
+                                        *stores.entry(addr + 4 * k as u64).or_default() += 1;
                                     }
                                 }
                                 Ptr::Sink => {}
@@ -899,4 +923,5 @@ pub(super) fn execute(module: &Module<'_>, invocations: usize, mem: &mut HashMap
             lane.pc += 1;
         }
     }
+    stores
 }

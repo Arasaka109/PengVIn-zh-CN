@@ -343,6 +343,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         None => None,
     };
     let title_pid = std::sync::atomic::AtomicU32::new(0);
+    // Benchmarks and scenes are not play.
+    let counts = wanted.bench.is_none() && wanted.scene.is_none();
+    let counting = std::sync::Mutex::new(None);
     let history = std::sync::Mutex::new(crate::light::History::new(&run, plan.settings.run.performance_history));
     let result = child::watched_with_messages(
         &spec,
@@ -358,6 +361,10 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
                 code: None,
             });
             recording.watch(pid);
+            if counts {
+                *counting.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::playtime::Counting::start(profile.map(str::to_owned)));
+            }
         },
         &|message, lost| {
             if let Message::Performance { batch } = message {
@@ -367,6 +374,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
             }
         },
     );
+    drop(counting);
     history.into_inner().unwrap_or_else(|e| e.into_inner()).finish(reporter);
     if let Some(benchmark) = benchmark {
         benchmark.finish(&result);

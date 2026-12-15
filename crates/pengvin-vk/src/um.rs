@@ -1832,10 +1832,14 @@ pub fn notify_mapped(at: u64, len: u64) {
     crate::console_side::notify_mapped(at, len);
 }
 
-/// A DirectStorage write at the pager's card address. The card may have changed
-/// bytes that still match the feed's CPU shadow.
+/// A DirectStorage write at the pager's card address.
 pub fn pager_landed(at: u64, len: u64) {
     notify_mapped(at, len);
+    writeback(at, len);
+}
+
+/// Send the written range even if it matches the feed's CPU shadow.
+pub fn writeback(at: u64, len: u64) {
     if let Some(um) = initialized() {
         um.door.announce(at, at + len);
     }

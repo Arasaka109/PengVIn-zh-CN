@@ -179,11 +179,17 @@ fn prepare_view_descriptor(
     atomic_view: Option<VkImageView>,
 ) -> Option<PreparedView> {
     let words = if uav {
-        vk.descriptors
-            .storage_image_slot(image_view, atomic_view, key, vk_format, samples)
+        vk.descriptors.storage_image_slot(
+            image_view,
+            atomic_view,
+            key,
+            vk_format,
+            samples,
+            [native.width, native.height],
+        )
     } else {
         vk.descriptors
-            .sampled_image_slot(image_view, key, vk_format, samples)
+            .sampled_image_slot(image_view, key, vk_format, samples, u64::from(native.width))
     }?;
     let first = key.base_mip;
     let id = super::slot_map::image_id(native.image);

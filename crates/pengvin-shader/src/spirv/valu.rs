@@ -145,6 +145,7 @@ impl<'a> LoweringCtx<'a> {
             || (self.opts.stage == super::ShaderStage::Pixel && self.wave64))
             && self.opts.target.gfx == super::HostGfx::Gfx12
             && self.opts.target.native_lanes()
+            && !self.wave_halves
             && self.harness.is_none()
             && self.opts.probe.is_none()
     }
@@ -166,7 +167,14 @@ impl<'a> LoweringCtx<'a> {
             };
             return self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[mask]);
         }
-        let hi = if self.wave64 { self.read_sgpr(127) } else { zero };
+        // A half of the wave plan has its own lanes in exec's low word. With none of
+        // them on it reads lane 0: the plan takes a `v_readfirstlane` only of a source
+        // that is the same in every lane.
+        let hi = if self.wave64 && !self.wave_halves {
+            self.read_sgpr(127)
+        } else {
+            zero
+        };
         let mask = self.b.composite_construct(uvec4_ty, &[lo, hi, zero, zero]);
         let first = self.b.emit_res(OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB, u32_ty, &[scope, mask]);
         if native && self.exec_nonempty {
@@ -224,7 +232,7 @@ impl<'a> LoweringCtx<'a> {
                     let scope = self.b.const_u32(SCOPE_SUBGROUP);
                     if self.opts.stage == super::ShaderStage::Compute
                         && self.opts.target.partial_hw_f32_flush
-                        && !self.wave64
+                        && (!self.wave64 || self.wave_halves)
                         && !self.exec_all
                     {
                         // SM89 can branch around the broadcast's warp sync after a masked write.
@@ -3997,9 +4005,9 @@ impl<'a> LoweringCtx<'a> {
                     }
                     _ => lane,
                 };
-                let last = self
-                    .b
-                    .const_u32(if self.wave64 && !self.w64.active() { 63 } else { 31 });
+                // The subgroup's last lane: the wave plan's halves are 32-lane subgroups.
+                let native64 = self.wave64 && !self.w64.active() && !self.wave_halves;
+                let last = self.b.const_u32(if native64 { 63 } else { 31 });
                 let target = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[target, last]);
                 shuffle(self, target)
             }

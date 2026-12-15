@@ -1,4 +1,5 @@
 use std::any::type_name;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::OnceLock;
@@ -48,14 +49,14 @@ impl Origins {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub value: toml::Value,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
 }
 
 impl Choice {
-    pub fn new<T: Serialize>(value: &T, label: &'static str) -> Self {
+    pub fn new<T: Serialize>(value: &T, label: impl Into<Cow<'static, str>>) -> Self {
         Self {
             value: shown(value).unwrap_or_else(|| toml::Value::String(String::new())),
-            label,
+            label: label.into(),
         }
     }
 }
@@ -121,7 +122,7 @@ macro_rules! choices {
                 $crate::config::Shape::Choice {
                     options: options
                         .iter()
-                        .map(|(value, label)| $crate::config::Choice::new(value, label))
+                        .map(|(value, label)| $crate::config::Choice::new(value, *label))
                         .collect(),
                     open: $open,
                 }

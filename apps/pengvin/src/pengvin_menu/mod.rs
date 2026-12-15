@@ -3,6 +3,7 @@
 pub mod config;
 pub mod display;
 pub mod engine;
+pub mod gameplay_fov;
 pub mod gpu_caps;
 mod graphics;
 pub mod hook;
@@ -84,7 +85,7 @@ pub fn boot_render_scale() -> Option<f32> {
     ultrawide::boot_render_scale()
 }
 
-pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool) -> bool {
+pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool, pool_min: Option<(u64, u64)>) -> bool {
     IMAGE_BASE.store(image_base, std::sync::atomic::Ordering::Release);
     let Some(st) = BOOT_STATE.get().copied() else {
         return false;
@@ -100,6 +101,7 @@ pub fn apply_boot_ultrawide(image_base: usize, fsr_active: bool) -> bool {
         config::hud_scale() as f64,
         st.native_pool,
         fsr_active,
+        pool_min,
     );
     log(&format!(
         "boot: pengvin_loader::ultrawide applied={ok} ({}x{}, hud={:.2}, native_pool={}, fsr={fsr_active})",
@@ -198,8 +200,12 @@ pub fn prepare_boot_output(data_dir: &Path) {
     let is_stock_16_9 = STOCK_16_9.contains(&(rx, ry))
         && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
     let use_vi_ultrawide = sized && !is_stock_16_9;
+    let booted = booted_upscaler(ups, fsr_active);
+    let builtin_scaled = booted == gpu_caps::UpscalerBackend::BuiltIn as i32
+        && ultrawide::internal_scale(booted, qual) < 1.0;
     let native_pool = pengvin_hle::modules::fidelityfx::switching()
-        || preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
+        || (preset.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA)
+            && !builtin_scaled);
     log(&format!(
         "boot: {} -> {} (aspect={}, preset={}, native_pool={native_pool})",
         if use_vi_ultrawide { "VI-Ultrawide mode" } else { "stock 16:9 mode" },
@@ -208,7 +214,7 @@ pub fn prepare_boot_output(data_dir: &Path) {
         config::output_res_name(res_preset)
     ));
     let _ = BOOT_STATE.set(BootAppliedState {
-        upscaler: booted_upscaler(ups, fsr_active),
+        upscaler: booted,
         fsr_missing: !fsr_files,
         quality: qual,
         aspect: aspect_idx,

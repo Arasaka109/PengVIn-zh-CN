@@ -48,6 +48,8 @@ pub struct Session {
     pub draw2d_v25: Draw2dV25,
     /// ABI 2.5. Script-start filter, bare content, commands, farewell, entity pools, VFS overrides.
     pub world_ext: WorldExt,
+    /// ABI 2.6. Watch the title's file opens and reads.
+    pub file_hooks: FileHooks,
 }
 
 impl Session {
@@ -705,10 +707,177 @@ pub struct WorldExt {
     pub unregister_pre_upscale: extern "C" fn(u64) -> bool,
 }
 
+/// ABI 2.6. Watch the title's file opens and reads: a watcher claims a file when the title opens
+/// it, and is then called before and after every read of it. A file no watcher claimed is read
+/// as before; with no watcher registered, an open costs one atomic load.
+///
+/// Callbacks run on DirectStorage workers (several at once) and on title threads. They must be
+/// thread-safe and quick, must not block on the title, and must not unwind.
+///
+/// `watch` works during init and later. A file opened before `watch` is not reported later.
+/// After `unwatch` returns, a call may still begin on each thread that was already past its check,
+/// once per such thread: keep what the callbacks use (`user` included) alive for the process.
+/// After `unwatch`, the claims still open get no `on_close`: release per-token state yourself when
+/// you unwatch. A read whose `before_read` ran before `unwatch` gets no `after_read`, unless it is
+/// such a late call.
+///
+/// Not seen: file mappings, the C runtime's `fopen` family, DirectStorage requests whose source
+/// is memory, and files the host reads whole for the title: image files it decodes by name, and
+/// the version information of a file. A file's reported size is never changed. Raw overrides
+/// (`WorldExt::vfs_register_override`) apply first, to the stored bytes; file hooks see decoded
+/// bytes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FileHooks {
+    pub ctx: usize,
+    /// Registers a watcher. The `FileWatcher` is copied; it need live only for the call. Returns a
+    /// nonzero handle, or 0 if refused (null, or a `size` below `FileWatcher::SIZE_V2_6`).
+    pub watch: unsafe extern "C" fn(usize, *const FileWatcher, usize /*user*/) -> u64,
+    pub unwatch: extern "C" fn(usize, u64) -> bool,
+}
+
+impl FileHooks {
+    /// Registers `w`; `user` is passed back as the first argument of every callback.
+    /// Returns `None` if the host refuses it: a `size` below `FileWatcher::SIZE_V2_6`.
+    pub fn watch(&self, w: &FileWatcher, user: usize) -> Option<u64> {
+        // SAFETY: `w` is a live FileWatcher; the host copies it before returning.
+        let handle = unsafe { (self.watch)(self.ctx, w, user) };
+        (handle != 0).then_some(handle)
+    }
+
+    pub fn unwatch(&self, h: u64) -> bool {
+        (self.unwatch)(self.ctx, h)
+    }
+}
+
+/// One watcher's callbacks; the first argument of each is the `user` given to `watch`. An absent
+/// callback means: never claim (`on_open`), read as usual with cookie 0 (`before_read`), serve
+/// what was filled (`after_read`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FileWatcher {
+    /// `size_of::<FileWatcher>()`.
+    pub size: u32,
+    /// `(user, path, path_len, file_len)`: a file was opened to read. `path` is `path_len` bytes of
+    /// UTF-8, as the title named it (not normalized), not NUL-terminated, valid for the call only;
+    /// `file_len` is the file's length in bytes now. Return a nonzero token to claim the file for
+    /// this watcher, or 0. Asked only for read-only opens of existing files (an open that may
+    /// create the file is not offered), in the order the watchers registered; every watcher that
+    /// claims is called for the file's reads, in that order. Such opens are offered when made
+    /// through the host's `CreateFile`, by the title, a plugin or the host; files the host reads
+    /// by other means are not (see `FileHooks`).
+    pub on_open: Option<unsafe extern "C" fn(usize, *const u8, usize, u64) -> u64>,
+    /// `(user, token)`: the last handle to a claimed file and the last read in flight of it are
+    /// gone; the token is not used again. Not called for claims still open when the watcher is
+    /// unwatched.
+    pub on_close: Option<extern "C" fn(usize, u64)>,
+    /// `(user, token, read)`: before a read of a claimed file. Returns a `ReadPlan`. The first plan
+    /// that is not `PLAN_AS_USUAL` is used, and later watchers are not asked.
+    pub before_read: Option<unsafe extern "C" fn(usize, u64, *const ReadInfo) -> ReadPlan>,
+    /// `(user, token, read, out, out_len, filled, cookie)`: after the bytes are produced. Edit
+    /// `out` in place; return how many bytes are served, or -1 to fail the read (DirectStorage:
+    /// invalid data; `ReadFile`: `ERROR_READ_FAULT`).
+    ///
+    /// `out` is the whole destination for a DirectStorage request and the caller's buffer for
+    /// `ReadFile`. `out_len` may be 0 (a zero-length read): `out` must then not be read or
+    /// written. `filled` is how many leading bytes the file or the decoder produced; for the first
+    /// watcher the bytes past it are zero. An uncompressed DirectStorage request reads at most
+    /// `source_size` bytes of the file into the front of `out`; a watcher may fill the rest. A
+    /// later watcher sees the count the earlier one served as its `filled`, and past it whatever
+    /// the earlier ones left there.
+    ///
+    /// `cookie` is the one this watcher's `before_read` returned for the same read, or 0 if
+    /// `before_read` is absent or was not asked (an earlier watcher's plan won). A watcher that
+    /// answered before a later watcher's plan won gets its own cookie.
+    ///
+    /// A compressed DirectStorage request succeeds only if this returns exactly `out_len`. An
+    /// uncompressed one succeeds with any count in `source_size..=destination_size`, and that many
+    /// bytes land: serving `filled` after a full read lands what the host lands with no watcher.
+    /// If its file ends before `source_size` bytes under a plan that asks the file for all of them
+    /// (`PLAN_AS_USUAL`, or a `PLAN_PREFIX` of at least `source_size`), a count below
+    /// `source_size` fails it with end of file, as it fails with no watcher. `ReadFile` may be
+    /// served any count up to `out_len`; 0 for a read of at least one byte is reported as end of
+    /// file to an overlapped read and as a successful read of 0 bytes to a streaming one. A count
+    /// past `out_len` fails the read, as -1 does.
+    ///
+    /// Not called when the host fails the read after `before_read` (a disk or decode error), when
+    /// an earlier watcher failed it, or when this watcher was unwatched in between: keep no
+    /// per-read state that only this releases.
+    pub after_read: Option<
+        unsafe extern "C" fn(usize, u64, *const ReadInfo, *mut u8, usize, usize, u64) -> i64,
+    >,
+}
+
+impl FileWatcher {
+    /// The `size` of a 2.6 watcher: the smallest a host accepts, whatever this struct grows to.
+    pub const SIZE_V2_6: u32 = 40;
+}
+
+/// One read of a claimed file, lent to a callback for that call only.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ReadInfo {
+    /// `size_of::<ReadInfo>()` of the host; fields past it are absent.
+    pub size: u32,
+    /// `PATH_DSTORAGE` or `PATH_READFILE`.
+    pub path_kind: u32,
+    /// Bit 0 zlib (`COMPRESSION_ZLIB`), bit 1 BCPack (`COMPRESSION_BCPACK`, with its mode in bits 8..), 0 = none.
+    pub compression: u32,
+    /// File offset of the source bytes.
+    pub offset: u64,
+    /// Bytes the request reads from the file (ReadFile: bytes asked for).
+    pub source_size: u64,
+    /// Bytes the title receives (ReadFile: = source_size).
+    pub destination_size: u64,
+    /// The title address the bytes are written at, when they land at one address: a DirectStorage
+    /// request into title memory without a page list, or `ReadFile`'s buffer. It may differ from
+    /// the address the title passed: a destination in the stream pager's second window is written
+    /// at its twin in the first window (the same pages), and that twin is reported. 0 for a page
+    /// list or a host-side read buffer.
+    pub destination: u64,
+    /// The title's own name for a DirectStorage request (`Request::name`, UTF-8 view, may be empty); empty for ReadFile.
+    /// Valid for the call only.
+    pub name: *const u8,
+    pub name_len: usize,
+}
+
+/// How the host reads a claimed file's bytes, from `before_read`.
+///
+/// `PLAN_PREFIX` reads or decodes only `out[..len]` and zeroes the rest; a `len` above `out_len`
+/// is clamped to it, and an uncompressed request still reads at most `source_size` bytes. A
+/// compressed request is decoded in one shot. For zlib a prefix is never needed: a stream that
+/// ends short of `out` already arrives as `filled` under `PLAN_AS_USUAL`; a `len` at or above the
+/// decoded length behaves as `PLAN_AS_USUAL`, and one below it fails the request. For BCPack
+/// (alone or after zlib), `len` must be the size the data was packed for: any other decodes wrong
+/// bytes or fails the request.
+///
+/// `PLAN_SKIP` reads and decodes nothing, zeroes `out` and calls `after_read` with `filled` 0. A
+/// compressed request's source must lie inside the file unless it is skipped. An unknown `kind`
+/// reads as usual.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ReadPlan {
+    /// `PLAN_AS_USUAL`, `PLAN_PREFIX` (decode/read only the first `len` bytes) or `PLAN_SKIP` (skip the file: the mod
+    /// fills all).
+    pub kind: u32,
+    pub len: u64,
+    /// Handed unchanged to this watcher's `after_read` for the same read, so a decision made before the read is not
+    /// made again after it. Not interpreted by the host.
+    pub cookie: u64,
+}
+
+pub const PLAN_AS_USUAL: u32 = 0;
+pub const PLAN_PREFIX: u32 = 1;
+pub const PLAN_SKIP: u32 = 2;
+pub const PATH_DSTORAGE: u32 = 0;
+pub const PATH_READFILE: u32 = 1;
+pub const COMPRESSION_ZLIB: u32 = 1;
+pub const COMPRESSION_BCPACK: u32 = 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::offset_of;
+    use std::mem::{align_of, offset_of};
 
     #[test]
     fn session_keeps_v2_prefix_offsets_and_appends_v2_3_and_v2_4_tables() {
@@ -774,7 +943,8 @@ mod tests {
         assert_eq!(size_of::<Draw2dV25>(), 56);
         assert_eq!(offset_of!(Session, world_ext), 712);
         assert_eq!(size_of::<WorldExt>(), 112);
-        assert_eq!(size_of::<Session>(), 824);
+        assert_eq!(offset_of!(Session, file_hooks), 824);
+        assert_eq!(size_of::<Session>(), 848);
         assert_eq!(offset_of!(PreUpscaleFrame, size), 0);
         assert_eq!(offset_of!(PreUpscaleFrame, device), 8);
         assert_eq!(offset_of!(PreUpscaleFrame, cmd), 32);
@@ -811,6 +981,79 @@ mod tests {
             [BLOCK_KEYBOARD, BLOCK_PAD_NAV, BLOCK_ALL_PAD, BLOCK_MOUSE],
             [1, 2, 4, 8]
         );
+    }
+
+    #[test]
+    fn file_hooks_pin_their_abi_layout() {
+        let cases = [
+            ("FileHooks.ctx", offset_of!(FileHooks, ctx), 0),
+            ("FileHooks.watch", offset_of!(FileHooks, watch), 8),
+            ("FileHooks.unwatch", offset_of!(FileHooks, unwatch), 16),
+            ("FileHooks size", size_of::<FileHooks>(), 24),
+            ("FileHooks align", align_of::<FileHooks>(), 8),
+            ("FileWatcher.size", offset_of!(FileWatcher, size), 0),
+            ("FileWatcher.on_open", offset_of!(FileWatcher, on_open), 8),
+            (
+                "FileWatcher.on_close",
+                offset_of!(FileWatcher, on_close),
+                16,
+            ),
+            (
+                "FileWatcher.before_read",
+                offset_of!(FileWatcher, before_read),
+                24,
+            ),
+            (
+                "FileWatcher.after_read",
+                offset_of!(FileWatcher, after_read),
+                32,
+            ),
+            ("FileWatcher size", size_of::<FileWatcher>(), 40),
+            (
+                "FileWatcher::SIZE_V2_6",
+                FileWatcher::SIZE_V2_6 as usize,
+                40,
+            ),
+            ("FileWatcher align", align_of::<FileWatcher>(), 8),
+            ("ReadInfo.size", offset_of!(ReadInfo, size), 0),
+            ("ReadInfo.path_kind", offset_of!(ReadInfo, path_kind), 4),
+            ("ReadInfo.compression", offset_of!(ReadInfo, compression), 8),
+            ("ReadInfo.offset", offset_of!(ReadInfo, offset), 16),
+            (
+                "ReadInfo.source_size",
+                offset_of!(ReadInfo, source_size),
+                24,
+            ),
+            (
+                "ReadInfo.destination_size",
+                offset_of!(ReadInfo, destination_size),
+                32,
+            ),
+            (
+                "ReadInfo.destination",
+                offset_of!(ReadInfo, destination),
+                40,
+            ),
+            ("ReadInfo.name", offset_of!(ReadInfo, name), 48),
+            ("ReadInfo.name_len", offset_of!(ReadInfo, name_len), 56),
+            ("ReadInfo size", size_of::<ReadInfo>(), 64),
+            ("ReadInfo align", align_of::<ReadInfo>(), 8),
+            ("ReadPlan.kind", offset_of!(ReadPlan, kind), 0),
+            ("ReadPlan.len", offset_of!(ReadPlan, len), 8),
+            ("ReadPlan.cookie", offset_of!(ReadPlan, cookie), 16),
+            ("ReadPlan size", size_of::<ReadPlan>(), 24),
+            ("ReadPlan align", align_of::<ReadPlan>(), 8),
+            ("PLAN_AS_USUAL", PLAN_AS_USUAL as usize, 0),
+            ("PLAN_PREFIX", PLAN_PREFIX as usize, 1),
+            ("PLAN_SKIP", PLAN_SKIP as usize, 2),
+            ("PATH_DSTORAGE", PATH_DSTORAGE as usize, 0),
+            ("PATH_READFILE", PATH_READFILE as usize, 1),
+            ("COMPRESSION_ZLIB", COMPRESSION_ZLIB as usize, 1),
+            ("COMPRESSION_BCPACK", COMPRESSION_BCPACK as usize, 2),
+        ];
+        for (name, got, want) in cases {
+            assert_eq!(got, want, "{name}");
+        }
     }
 
     #[test]

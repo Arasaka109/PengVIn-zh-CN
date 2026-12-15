@@ -2,6 +2,7 @@
 pub mod audio;
 mod draw2d;
 mod events;
+mod file_hooks;
 mod input;
 mod natives;
 mod packages;
@@ -32,6 +33,17 @@ pub use pengvin_mod::session;
 pub use pengvin_mod::session::Pad;
 use pengvin_mod::{Host, Init, Install};
 use session::Listeners;
+
+/// Optional Villain Wear extension entrypoint exported by native `.so` mods in `/mods`.
+pub type WearAddonInitFn =
+    unsafe extern "C" fn(host: *const std::ffi::c_void, addon_dir: *const std::ffi::c_char) -> bool;
+
+static WEAR_ADDONS: Mutex<Vec<(PathBuf, WearAddonInitFn)>> = Mutex::new(Vec::new());
+
+/// Registered Villain Wear extension mods discovered in `/mods`.
+pub fn wear_addons() -> Vec<(PathBuf, WearAddonInitFn)> {
+    WEAR_ADDONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 pub fn install_pe_reloader(reloader: PeReloader) {
     pe::install_reloader(reloader);
@@ -1075,7 +1087,7 @@ unsafe fn open(
         let session = session::Session {
             size: size_of::<session::Session>() as u32,
             major: 2,
-            minor: 5,
+            minor: 6,
             host,
             resolve: natives::resolve,
             invoke: natives::invoke,
@@ -1181,6 +1193,11 @@ unsafe fn open(
                 register_pre_upscale: world_ext_register_pre_upscale,
                 unregister_pre_upscale: world_ext_unregister_pre_upscale,
             },
+            file_hooks: session::FileHooks {
+                ctx: services_ctx,
+                watch: file_hooks::watch,
+                unwatch: file_hooks::unwatch,
+            },
         };
         unsafe { init(&session, ini.as_ptr(), &mut install, &mut callbacks) }
     } else if let Ok(init) = unsafe { services.library.get::<Init>(b"pengvin_mod_v1\0") } {
@@ -1267,7 +1284,29 @@ pub unsafe fn load(
                 audio_host,
             )
         } {
-            Ok(mod_loaded) => loaded.push(mod_loaded),
+            Ok(mod_loaded) => {
+                // SAFETY: `villain_wear_addon_v1` is an optional versioned extension entrypoint exported by Villain Wear addon mods.
+                let addon_init = unsafe {
+                    mod_loaded
+                        .services
+                        .library
+                        .get::<WearAddonInitFn>(b"villain_wear_addon_v1\0")
+                        .ok()
+                        .map(|sym| *sym)
+                };
+                if let Some(init_fn) = addon_init {
+                    let addon_dir = path.parent().unwrap_or(folder).to_path_buf();
+                    tracing::info!(
+                        dir = %addon_dir.display(),
+                        "mods: registered Villain Wear extension mod"
+                    );
+                    WEAR_ADDONS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((addon_dir, init_fn));
+                }
+                loaded.push(mod_loaded);
+            }
             Err(why) => {
                 tracing::error!(
                     path = %path.display(),

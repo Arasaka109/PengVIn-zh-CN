@@ -1058,10 +1058,12 @@ impl Composer {
         final_layout: VkImageLayout,
         sdr_output: bool,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) {
         let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
         self.record_composition(cmd, planes, target, view, extent, final_layout, mode,
             layered,
+            overlays,
         );
     }
 
@@ -1077,7 +1079,7 @@ impl Composer {
         let (image, view) = target;
         self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None, None,
             None,
-            false);
+            &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1091,9 +1093,10 @@ impl Composer {
         final_layout: VkImageLayout,
         mode: Composition,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) {
         self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None,
-            layered, true);
+            layered, overlays);
     }
 
     /// An HDR10 composition of `planes`, whatever their spaces, in their order.
@@ -1128,6 +1131,7 @@ impl Composer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_prepared_hdr10(
         &self,
         cmd: VkCommandBuffer,
@@ -1136,6 +1140,7 @@ impl Composer {
         view: VkImageView,
         final_layout: VkImageLayout,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) {
         self.record_into(
             cmd,
@@ -1148,7 +1153,7 @@ impl Composer {
             Some(composition.hdr),
             None,
             layered,
-            true,
+            overlays,
         );
     }
 
@@ -1174,12 +1179,13 @@ impl Composer {
         hdr: Option<&HdrComposition<'_>>,
         hud: PerfHud<'_>,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
         let planes = hdr.map_or(planes, |prepared| prepared.planes.as_slice());
         let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
         self.record_into(cmd, planes, target, view, extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             mode, hdr.map(|prepared| prepared.hdr), Some(hud),
-            layered, true)
+            layered, overlays)
     }
 
     fn draw_perf_hud(&self, cmd: VkCommandBuffer, onto: usize, extent: VkExtent2D, hud: PerfHud<'_>) -> u64 {
@@ -1233,14 +1239,16 @@ impl Composer {
         mut hdr: Option<Hdr>,
         mut hud: Option<PerfHud<'_>>,
         mut layered: Option<PerfHud<'_>>,
-        menu: bool,
+        mut overlays: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
-        if (hud.is_some() || layered.is_some()) && matches!(hdr, Some(Hdr::Unchanged)) {
+        let has_overlays = overlays.iter().any(Option::is_some);
+        if (hud.is_some() || layered.is_some() || has_overlays) && matches!(hdr, Some(Hdr::Unchanged)) {
             if let Some(grid) = self.grid(extent) {
                 hdr = Some(Hdr::Grid(grid));
             } else {
                 hud = None;
                 layered = None;
+                overlays = &[];
             }
         }
         let mut hud_cpu_ns = None;
@@ -1308,11 +1316,15 @@ impl Composer {
                 self.draw_planes(cmd, 1, planes, &place(&shapes, want));
                 if hdr.is_some() {
                     if let Some(hud) = hud.take() {
-                    hud_cpu_ns = Some(self.draw_perf_hud(cmd, 1, want, hud));
+                        hud_cpu_ns = Some(self.draw_perf_hud(cmd, 1, want, hud));
                     }
                     if let Some(layered) = layered.take() {
                         self.draw_perf_hud(cmd, 1, want, layered);
                     }
+                    for overlay in overlays.iter().flatten() {
+                        self.draw_perf_hud(cmd, 1, want, *overlay);
+                    }
+                    overlays = &[];
                 }
                 unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
                 let to_read = transition(
@@ -1380,13 +1392,13 @@ impl Composer {
         if let Some(hud) = hud {
             hud_cpu_ns = Some(self.draw_perf_hud(cmd, 0, extent, hud));
         }
-        if self.output == Output::Sdr
-            && let Some(layered) = layered
-        {
-            self.draw_perf_hud(cmd, 0, extent, layered);
-        }
-        if menu {
-            crate::menu_overlay::draw(self.ctx, cmd, extent, self.output == Output::Hdr10);
+        if self.output == Output::Sdr {
+            if let Some(layered) = layered {
+                self.draw_perf_hud(cmd, 0, extent, layered);
+            }
+            for overlay in overlays.iter().flatten() {
+                self.draw_perf_hud(cmd, 0, extent, *overlay);
+            }
         }
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         let shown = transition(
@@ -1814,16 +1826,18 @@ pub(crate) enum Filter {
     Bilinear,
     Texel,
     Area(u32),
-    ThreeToTwo,
+    Aligned(u32),
     AreaLoop,
 }
 
-const FILTERS: [Filter; 6] = [
+const FILTERS: [Filter; 8] = [
     Filter::Bilinear,
     Filter::Area(3),
     Filter::Area(4),
     Filter::Area(5),
-    Filter::ThreeToTwo,
+    Filter::Aligned(2),
+    Filter::Aligned(3),
+    Filter::Aligned(4),
     Filter::AreaLoop,
 ];
 
@@ -1839,23 +1853,35 @@ pub(crate) fn plane_filters(hdr: bool) -> impl Iterator<Item = Filter> {
     filters.into_iter().chain(hdr.then_some(Filter::Texel))
 }
 
-fn plane_filter(hdr: bool, image: &NativeImage, placed: &Placed) -> usize {
-    // A full plane reduced 3:2 starts each footprint on a whole or half texel.
-    // Both phases touch only two texels per axis. A fractional viewport origin
-    // can instead span three, even at the same scale.
-    let v = placed.viewport;
-    if placed.footprint == [1.5, 1.5]
-        && placed.uv == [0.0, 0.0, 1.0, 1.0]
-        && v.x == 0.0
-        && v.y == 0.0
-        && v.width.fract() == 0.0
-        && v.height.fract() == 0.0
-        && v.width * 1.5 == image.desc.width as f32
-        && v.height * 1.5 == image.desc.height as f32
-    {
-        return FILTERS.iter().position(|&f| f == Filter::ThreeToTwo).unwrap();
+// For a scale k + 1/d, the starting phases are 0, 1/d, ..., (d-1)/d.
+// Even the last phase ends at k+1, so k+1 taps always suffice. After k
+// whole texels per pixel, each extra texel must span exactly d pixels.
+fn aligned_taps(src: u32, dst: f32) -> Option<u32> {
+    if dst <= 0.0 || dst.fract() != 0.0 || src <= dst as u32 {
+        return None;
     }
-    let sampling = filter(placed.footprint);
+    let dst = dst as u32;
+    let taps = src.div_ceil(dst);
+    let extra = src - (taps - 1) * dst;
+    dst.is_multiple_of(extra).then_some(taps)
+}
+
+fn reduction([width, height]: [u32; 2], placed: &Placed) -> usize {
+    let v = placed.viewport;
+    if placed.uv == [0.0, 0.0, 1.0, 1.0]
+        && v.x.fract() == 0.0
+        && v.y.fract() == 0.0
+        && let Some(n) = aligned_taps(width, v.width)
+        && aligned_taps(height, v.height) == Some(n)
+        && let Some(index) = FILTERS.iter().position(|&f| f == Filter::Aligned(n))
+    {
+        return index;
+    }
+    filter(placed.footprint)
+}
+
+fn plane_filter(hdr: bool, image: &NativeImage, placed: &Placed) -> usize {
+    let sampling = reduction([image.desc.width, image.desc.height], placed);
     if !hdr || sampling != 0 {
         return sampling;
     }
@@ -1964,10 +1990,11 @@ pub(crate) fn fragment_spirv(
     let f0 = s.float(float, 0.0);
     let f1 = s.float(float, 1.0);
     let half = s.float(float, 0.5);
-    let twice = (filter == Filter::ThreeToTwo).then(|| s.float(float, 2.0));
-    let minimum_footprint = hdr
-        .as_ref()
-        .map(|_| s.val(op::CONSTANT_COMPOSITE, vec2, &[f1, f1]));
+    let one2 = s.val(op::CONSTANT_COMPOSITE, vec2, &[f1, f1]);
+    let whole_texels = match filter {
+        Filter::Aligned(n) => Some(s.float(float, (n - 1) as f32)),
+        _ => None,
+    };
     let zero3 = splat(&mut s, 0.0);
     let one3 = splat(&mut s, 1.0);
     let steps: Vec<u32> = (0..5).map(|k| s.val(op::CONSTANT, int, &[k])).collect();
@@ -2074,9 +2101,11 @@ pub(crate) fn fragment_spirv(
     let rect = s.val(op::LOAD, vec4, &[rect_at]);
     let footprint_at = s.val(op::ACCESS_CHAIN, vec2_push, &[push, i1]);
     let footprint = s.val(op::LOAD, vec2, &[footprint_at]);
-    let footprint = minimum_footprint.map_or(footprint, |minimum| {
-        s.val(op::EXT_INST, vec2, &[glsl, spv::FMAX, footprint, minimum])
-    });
+    let footprint = if hdr.is_some() {
+        s.val(op::EXT_INST, vec2, &[glsl, spv::FMAX, footprint, one2])
+    } else {
+        footprint
+    };
     let size_at = s.val(op::ACCESS_CHAIN, vec2_push, &[push, i2]);
     let size = s.val(op::LOAD, vec2, &[size_at]);
     let centre = s.val(op::F_MUL, vec2, &[at, size]);
@@ -2091,20 +2120,34 @@ pub(crate) fn fragment_spirv(
     let low = s.val(op::EXT_INST, vec2, &[glsl, spv::FMAX, below, start]);
     let beyond = s.val(op::F_ADD, vec2, &[centre, reach]);
     let high = s.val(op::EXT_INST, vec2, &[glsl, spv::FMIN, beyond, end]);
-    // Snap the interpolated lower edge before flooring it. Just below an
-    // integer, flooring alone would waste one of the two taps on the left.
-    let (low, high) = if let Some(twice) = twice {
-        let doubled = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[low, twice]);
-        let rounded = s.val(op::EXT_INST, vec2, &[glsl, spv::ROUND_EVEN, doubled]);
-        let low = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[rounded, half]);
-        (low, s.val(op::F_ADD, vec2, &[low, footprint]))
+    // Work from pixel centres. Rounding an interpolated edge down can lose the last tap.
+    let (first_texel, spans) = if let Some(k) = whole_texels {
+        // Each group of d pixels advances by one extra texel. Recover the
+        // integer output extent and group count from the full plane.
+        let extent = s.val(op::F_DIV, vec2, &[size, footprint]);
+        let extent = s.val(op::EXT_INST, vec2, &[glsl, spv::ROUND_EVEN, extent]);
+        let full = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[extent, k]);
+        let extra = s.val(op::F_SUB, vec2, &[size, full]);
+        let d = s.val(op::F_DIV, vec2, &[extent, extra]);
+        let d = s.val(op::EXT_INST, vec2, &[glsl, spv::ROUND_EVEN, d]);
+        let pixel = s.val(op::F_MUL, vec2, &[at, extent]);
+        let pixel = s.val(op::EXT_INST, vec2, &[glsl, spv::FLOOR, pixel]);
+        let group = s.val(op::F_MUL, vec2, &[at, extra]);
+        let group = s.val(op::EXT_INST, vec2, &[glsl, spv::FLOOR, group]);
+        let start = s.val(op::VECTOR_TIMES_SCALAR, vec2, &[pixel, k]);
+        let first = s.val(op::F_ADD, vec2, &[start, group]);
+        // In units of 1/d texel, phase j covers d-j, d, ..., d, j+1.
+        // Integer reductions have d=1 and equal weights throughout.
+        let base = s.val(op::F_MUL, vec2, &[group, d]);
+        let phase = s.val(op::F_SUB, vec2, &[pixel, base]);
+        let left = s.val(op::F_SUB, vec2, &[d, phase]);
+        let right = s.val(op::F_ADD, vec2, &[phase, one2]);
+        (first, Some([left, d, right]))
+    } else if filter == Filter::Texel {
+        (centre, None)
     } else {
-        (low, high)
+        (s.val(op::EXT_INST, vec2, &[glsl, spv::FLOOR, low]), None)
     };
-    let low_floor = s.val(op::EXT_INST, vec2, &[glsl, spv::FLOOR, low]);
-    // The aligned shader reads the centre directly. Interpolation can put the lower
-    // edge just below an integer and flooring that edge would pick the previous texel.
-    let first_texel = if filter == Filter::Texel { centre } else { low_floor };
     let from = s.val(op::CONVERT_F_TO_S, ivec2, &[first_texel]);
     let texels = s.val(op::CONVERT_F_TO_S, ivec2, &[size]);
     let edge = s.val(op::I_SUB, ivec2, &[texels, ione2]);
@@ -2128,11 +2171,10 @@ pub(crate) fn fragment_spirv(
         );
         s.val(op::IMAGE_FETCH, vec4, &[picture, inside, spv::LOD, i0])
     };
-    let tap = |s: &mut Spirv, x: u32, height: u32, texel: u32| {
+    let tap = |s: &mut Spirv, width: u32, height: u32, texel: u32| {
         let weight = if filter == Filter::Texel {
             f1
         } else {
-            let width = overlap(s, x, low_x, high_x);
             s.val(op::F_MUL, float, &[width, height])
         };
         let rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[texel, texel, 0, 1, 2]);
@@ -2204,33 +2246,51 @@ pub(crate) fn fragment_spirv(
     };
     let taps = match filter {
         Filter::Texel => Some(1),
-        Filter::ThreeToTwo => Some(2),
-        Filter::Area(n) => Some(n),
+        Filter::Aligned(n) | Filter::Area(n) => Some(n),
         Filter::AreaLoop => None,
         Filter::Bilinear => unreachable!("bilinear sampling returned above"),
     };
     let totals = if let Some(taps) = taps {
         let mut sum: Option<Totals> = None;
         let offsets = &steps[..taps as usize];
-        let mut accumulate = |s: &mut Spirv, x, height, texel| {
-            let one = tap(s, x, height, texel);
+        let mut accumulate = |s: &mut Spirv, width, height, texel| {
+            let one = tap(s, width, height, texel);
             sum = Some(match sum {
                 Some(before) => add(s, before, one),
                 None => one,
             });
         };
-        let check_empty = premultiplied && filter == Filter::ThreeToTwo;
+        let axis_taps = |s: &mut Spirv, axis, from, low, high| {
+            let mut taps = Vec::with_capacity(offsets.len());
+            for (i, &offset) in offsets.iter().enumerate() {
+                let index = s.val(op::I_ADD, int, &[from, offset]);
+                let width = if let Some([first, full, last]) = spans {
+                    let span = match i {
+                        0 => first,
+                        i if i + 1 == offsets.len() => last,
+                        _ => full,
+                    };
+                    s.val(op::COMPOSITE_EXTRACT, float, &[span, axis])
+                } else if filter == Filter::Texel {
+                    f1
+                } else {
+                    overlap(s, index, low, high)
+                };
+                taps.push((index, width));
+            }
+            taps
+        };
+        let columns = axis_taps(&mut s, 0, from_x, low_x, high_x);
+        let rows = axis_taps(&mut s, 1, from_y, low_y, high_y);
+        let check_empty = premultiplied && spans.is_some();
         let mut samples = Vec::new();
-        for &dy in offsets {
-            let y = s.val(op::I_ADD, int, &[from_y, dy]);
-            let height = overlap(&mut s, y, low_y, high_y);
-            for &dx in offsets {
-                let x = s.val(op::I_ADD, int, &[from_x, dx]);
+        for (y, height) in rows {
+            for &(x, width) in &columns {
                 let texel = fetch(&mut s, x, y);
                 if check_empty {
-                    samples.push((x, height, texel));
+                    samples.push((width, height, texel));
                 } else {
-                    accumulate(&mut s, x, height, texel);
+                    accumulate(&mut s, width, height, texel);
                 }
             }
         }
@@ -2254,8 +2314,8 @@ pub(crate) fn fragment_spirv(
             s.op(op::KILL, &[]);
             s.op(op::LABEL, &[shade]);
         }
-        for (x, height, texel) in samples {
-            accumulate(&mut s, x, height, texel);
+        for (width, height, texel) in samples {
+            accumulate(&mut s, width, height, texel);
         }
         sum.expect("at least one tap")
     } else {
@@ -2307,7 +2367,8 @@ pub(crate) fn fragment_spirv(
         );
         s.op(op::LABEL, &[column_body]);
         let texel = fetch(&mut s, x, y);
-        let one = tap(&mut s, x, height, texel);
+        let width = overlap(&mut s, x, low_x, high_x);
+        let one = tap(&mut s, width, height, texel);
         let mut store_sum = |sum: u32, ty: u32, add: u32| {
             let before = s.val(op::LOAD, ty, &[sum]);
             let after = s.val(op::F_ADD, ty, &[before, add]);

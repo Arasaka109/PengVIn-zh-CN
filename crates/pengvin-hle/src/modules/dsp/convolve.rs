@@ -173,13 +173,12 @@ impl Fft {
                 continue;
             }
 
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx2",
-                target_feature = "fma"
-            ))]
-            if stride >= 8 {
-                // SAFETY: target_feature avx2+fma enabled at compile time; stride is a power of 2 >= 8.
+            #[cfg(target_arch = "x86_64")]
+            if stride >= 8
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: runtime-checked avx2+fma; stride is a power of 2 >= 8.
                 unsafe {
                     radix4_stage_avx2(re, im, stage, inverse);
                 }
@@ -248,11 +247,7 @@ fn radix4_stage_scalar(re: &mut [f32], im: &mut [f32], stage: &StageTwiddles, in
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    target_feature = "fma"
-))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn radix4_stage_avx2(re: &mut [f32], im: &mut [f32], stage: &StageTwiddles, inverse: bool) {
     use std::arch::x86_64::*;
@@ -559,15 +554,15 @@ pub(super) fn response(ir: &[f32], block: usize, fft: &Fft) -> Option<Vec<f32>> 
 
 #[inline]
 fn is_all_zero(samples: &[f32]) -> bool {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    if samples.len() >= 32 {
-        // SAFETY: target_feature avx2 enabled at compile time.
+    #[cfg(target_arch = "x86_64")]
+    if samples.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime-checked avx2.
         return unsafe { is_all_zero_avx2(samples) };
     }
     samples.iter().all(|&s| s == 0.0)
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn is_all_zero_avx2(samples: &[f32]) -> bool {
     use std::arch::x86_64::*;
@@ -750,13 +745,12 @@ impl Convolver {
             return;
         }
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            target_feature = "fma"
-        ))]
-        if block >= 32 {
-            // SAFETY: target_feature avx2+fma enabled at compile time; block is power of 2 >= 32.
+        #[cfg(target_arch = "x86_64")]
+        if block >= 32
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime-checked avx2+fma; block is power of 2 >= 32.
             unsafe {
                 mac_tiled_avx2(
                     &self.parts_re,
@@ -782,11 +776,7 @@ impl Convolver {
             );
         }
 
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            target_feature = "fma"
-        )))]
+        #[cfg(not(target_arch = "x86_64"))]
         mac_scalar(
             &self.parts_re,
             &self.parts_im,
@@ -845,11 +835,7 @@ fn mac_scalar(
     sum_im[0] = nyq;
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    target_feature = "fma"
-))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn mac_tiled_avx2(

@@ -31,10 +31,6 @@ impl LoweringCtx<'_> {
         }
     }
 
-    pub(crate) fn title_addresses_are_the_cards(&self) -> bool {
-        self.opts.target.addresses == Addresses::Identity
-    }
-
     pub(crate) fn memory_va(&mut self, address: u32, bytes: u64) -> u32 {
         if self.harness.is_some() { address } else { self.title_va(address, bytes) }
     }

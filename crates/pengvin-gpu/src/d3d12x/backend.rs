@@ -2374,14 +2374,7 @@ impl VkBackend {
         replace_spirv: bool,
         binary: &[u8],
     ) -> std::io::Result<()> {
-        let store = &self.object_store;
-        store.save(key, binary)?;
-        if let Some(sk) = spirv_key
-            && (replace_spirv || !store.contains_spirv(sk))
-        {
-            let _ = store.save_spirv(sk, binary);
-        }
-        Ok(())
+        self.object_store.save_with_spirv(key, spirv_key, replace_spirv, binary)
     }
 
     pub(crate) fn store_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<()> {
@@ -3467,10 +3460,13 @@ impl VkBackend {
         by_level: bool,
     ) -> Option<(std::sync::Arc<crate::vk::NativeImage>, &'static str)> {
         let img_desc = Self::native_image_desc(desc)?;
-        if targets_on_card::kept_off_title_address(desc) {
-            return crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level)
+        let held = |reason| {
+            crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level)
                 .ok()
-                .map(|image| (std::sync::Arc::new(image), "held_for_the_card"));
+                .map(|image| (std::sync::Arc::new(image), reason))
+        };
+        if targets_on_card::kept_off_title_address(desc) {
+            return held("held_for_the_card");
         }
         let reason = match bound_image_placement(self.ctx.host().provider, place) {
             Err(why) => {
@@ -3503,11 +3499,19 @@ impl VkBackend {
                 if !crate::um::mapped(va as usize, room as usize) {
                     "unmapped"
                 } else if let Some((memory, offset, kind)) = crate::um::identity_memory_at(va, room) {
-                    // A texture the console lays out linear keeps that layout in title memory (the title's CPU reads the card's writes); else the host's tiling.
+                    // The CPU reads linear targets and writes linear volumes at this address.
                     if let Some(pitch) = crate::resource::console_linear_row_pitch(desc) {
                         match crate::vk::NativeImage::create_bound_linear(self.ctx, img_desc, memory, offset, room, kind, pitch) {
                             Ok(image) => return Some((std::sync::Arc::new(image), "bound_linear")),
-                            Err(why) => linear_refused(va, desc, &why),
+                            Err(why) => {
+                                linear_refused(va, desc, &why);
+                                // An optimal image bound here would misread the title's linear rows.
+                                // The title writes these volumes on the CPU and reads them on the GPU.
+                                // This upload does not copy GPU writes back to title memory.
+                                if img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
+                                    return held("held_linear_volume");
+                                }
+                            }
                         }
                     }
                     match crate::vk::NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind) {
@@ -3530,9 +3534,7 @@ impl VkBackend {
                 }
             }
         };
-        crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level)
-            .ok()
-            .map(|image| (std::sync::Arc::new(image), reason))
+        held(reason)
     }
 
     /// Aliases an existing shared `kind 7` allocation for placed resources whose `create_bound` fell back (HTILE/metadata size).
@@ -3637,6 +3639,7 @@ impl VkBackend {
         output: crate::vk::compose::Output,
         title_frame: u64,
         timing: Option<(crate::frame::QueuedPresent, u64)>,
+        retired: &mut Vec<Arc<crate::vk::NativeImage>>,
     ) -> Option<bool> {
         if planes.is_empty() && timing.is_none() {
             return None;
@@ -3686,7 +3689,7 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(planes, output, title_frame, &mut attempt) {
+            return match presenter.present_sampled(planes, output, title_frame, &mut attempt, retired) {
                 Ok(true) => Some(presenter.is_opaque()),
                 Ok(false) => None,
                 Err(why) => {
@@ -4063,12 +4066,16 @@ pub(crate) fn present_planes(
         crate::vk::compose::scene_first(&mut shown);
         let ui = shown.last().copied();
         let shot = crate::shot::wanted(&shown);
-        let splash = crate::splash::planes(vk.ctx, ui);
-        let timing = if splash.is_empty() { timing } else { None };
-        if !splash.is_empty() {
-            shown = splash;
-        }
-        let present_opaque = vk.present_native(&shown, output, title_frame, timing);
+        let mut splash_prompt = None;
+        let splash = crate::splash::planes(vk.ctx, ui, &mut splash_prompt);
+        let (present_planes, timing) = if splash.is_empty() {
+            (shown.as_slice(), timing)
+        } else {
+            (splash.as_slice(), None)
+        };
+        let mut retired = crate::splash::take_retired();
+        let present_opaque = vk.present_native(present_planes, output, title_frame, timing, &mut retired);
+        crate::splash::keep_retired(retired);
         presented = present_opaque.is_some();
         clock.mark("present");
         if let Ok(point) = ready
@@ -4079,6 +4086,7 @@ pub(crate) fn present_planes(
         if let Some((asks, turn, path, planes)) = shot {
             crate::shot::take(asks, turn, path, &planes, ready.as_ref().ok().map(Option::as_slice));
         }
+        crate::card_grab::serve(&shown, ready.as_ref().ok().map(Option::as_slice));
         clock.mark("splash");
         let emptied = crate::d3d12x::sync::submit(crate::d3d12x::sync::GRAPHICS, &[], &[], &[]).is_ok();
         clock.mark("empty_submit");

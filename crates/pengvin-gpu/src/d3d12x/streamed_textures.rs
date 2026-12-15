@@ -702,6 +702,43 @@ impl<T, U> Streamed<T, U> {
         }
     }
 
+    /// Shows `texture`, a copy of what `handle` shows from level `first` made again whole, once
+    /// `upload` has written it: the Upload and Shows a loaded texture is shown by. The texture
+    /// shown is never written. Refused (false; texture and upload dropped after the lock) unless
+    /// the handle is a mip range that shows a texture from `first` and has no change.
+    pub fn restage(&self, handle: u64, first: u32, texture: Arc<T>, upload: U) -> bool {
+        let mut texture = Some(texture);
+        let mut upload = Some(upload);
+        let done = self.with_shard(handle, |h| {
+            let Ok(r) = self.mip_record(&mut h.slots, handle) else {
+                return false;
+            };
+            if !r.changes.is_empty() || r.shown.as_ref().is_none_or(|(f, _)| *f != first) {
+                return false;
+            }
+            let (Some(texture), Some(upload)) = (texture.take(), upload.take()) else {
+                return false;
+            };
+            {
+                let mut ops = locked(&self.ops);
+                ops.push(Op::Upload {
+                    into: texture.clone(),
+                    upload,
+                });
+                ops.push(Op::Shows {
+                    handle,
+                    first,
+                    texture: texture.clone(),
+                });
+            }
+            self.show(r, first, texture, true, &mut h.gone_textures);
+            true
+        });
+        drop(texture);
+        drop(upload);
+        done
+    }
+
     pub fn set_levels_kept(&self, handle: u64, first: u32) -> bool {
         if !self.kept_enabled.load(Acquire) {
             return false;

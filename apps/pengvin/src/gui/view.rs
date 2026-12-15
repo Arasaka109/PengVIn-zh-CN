@@ -50,6 +50,7 @@ pub struct Snapshot {
     pub runs_installed: bool,
     pub wayland_mailbox: bool,
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
+    pub played: crate::playtime::Played,
 }
 
 impl Snapshot {
@@ -81,6 +82,7 @@ impl Snapshot {
                 let (key, _) = settings::repair_line(&text)?;
                 Some((key, text))
             }).flatten(),
+            played: crate::playtime::read(profile.as_deref()),
             profile,
             loaded,
             installed: install::installed(),
@@ -138,8 +140,9 @@ impl Snapshot {
             "Graphics" => 2,
             "Input" => 3,
             "System" => 4,
-            "Paths" => 5,
-            _ => 6,
+            "Discord" => 5,
+            "Paths" => 6,
+            _ => 7,
         });
         groups
     }
@@ -149,7 +152,7 @@ fn group(entry: &Entry) -> &'static str {
     match entry.key.as_str() {
         "audio.controller_speaker" => "Input",
         "audio.speakers" | "audio.mute" => "General",
-        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "title.mods" | "title.mod_menu" | "run.precompile" | "run.warm_objects" => "General",
+        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "title.mods" | "title.mod_menu" | "title.villain_wear" | "run.precompile" | "run.warm_objects" => "General",
         "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
         | "display.dlss_preset" | "display.ray_reconstruction" | "display.frame_generation_frames" | "display.fsr4_model" | "display.fsr_sharpness"
         | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
@@ -171,6 +174,9 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" => display.frame_generation != FrameGeneration::Off,
+        "discord.custom_icon" | "discord.custom_small_icon" => {
+            resolved.settings.discord.icon == settings::DiscordIcon::Custom
+        }
         _ => true,
     });
     let fsr = display.fidelityfx().preset().is_some();
@@ -200,6 +206,20 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                     options.push(Choice::new(&interval, label));
                 }
                 entry.shape = Shape::Choice { options, open: true };
+            }
+            shared::PERF_HUD_ALPHA => {
+                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
+                entry.shape = percent_choices(10, 100, 5, entry.value.as_ref());
+                entry.help = "Level default is 90% in Ultra, 100% otherwise.";
+            }
+            shared::PERF_HUD_BACKGROUND => {
+                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
+                entry.shape = percent_choices(0, 100, 5, entry.value.as_ref());
+                entry.help = "The figures stay as opaque as the overlay.";
+            }
+            shared::PERF_HUD_SCALE => {
+                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
+                entry.shape = percent_choices(50, 200, 5, entry.value.as_ref());
             }
             shared::UPSCALER => {
                 let selected = display.upscaler;
@@ -262,7 +282,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
                 let count = if amd { 1 } else { labels.len() };
                 if amd { entry.value = Some(2.into()); }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
-                    .map(|(i,label)| Choice::new(&(i+2),label)).collect() };
+                    .map(|(i,label)| Choice::new(&(i+2),*label)).collect() };
                 entry.help = if amd { "FSR adds one frame per rendered frame." }
                     else { "Includes the rendered frame. Limited by the driver and swapchain." };
             }
@@ -337,7 +357,12 @@ fn plain(value: &toml::Value) -> String {
 
 fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
-        return if entry.key == shared::OUTPUT { "Default" } else { "Unset" }.to_owned();
+        return match entry.key.as_str() {
+            shared::OUTPUT => "Default",
+            shared::PERF_HUD_ALPHA => "Level default",
+            _ => "Unset",
+        }
+        .to_owned();
     };
     if entry.key.starts_with("graphics.") {
         return graphics_ui::label(entry, value);
@@ -345,7 +370,7 @@ fn label(entry: &Entry) -> String {
     if let Shape::Choice { options, .. } = &entry.shape
         && let Some(option) = options.iter().find(|option| option.value == *value)
     {
-        return option.label.to_owned();
+        return option.label.to_string();
     }
     if entry.key == shared::FRAME_INTERVAL && let Some(ms) = value.as_float() {
         return format!("{} FPS", shared::fps(ms));
@@ -561,7 +586,7 @@ pub fn last(last: &Last) -> LastRun {
         detail.push(format!("profile {profile}"));
     }
     LastRun {
-        title: format!("Last played {started}"),
+        title: format!("Last run {started}"),
         detail: detail.join(" · "),
         bad: last.outcome != Outcome::Exited,
     }
@@ -607,9 +632,9 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 /// shows under Other, and the other groups show as one section with the group's name.
 const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
-    ("General", "Mods", &["title.mods", "title.mod_menu"]),
+    ("General", "Mods", &["title.mods", "title.mod_menu", "title.villain_wear"]),
     ("General", "Shader compilation", &["run.precompile", "run.warm_objects"]),
-    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.vsync"]),
+    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.frame_latency", "display.vsync"]),
     (
         "Display",
         "Overlays",
@@ -640,7 +665,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("Graphics", "Effects", &["display.vignette", "display.depth_of_field", "display.heat_haze"]),
     ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
-    ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers"]),
+    ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers", "input.light_bar_brightness"]),
     ("System", "Diagnostics", &["run.performance_history"]),
     ("System", "Hardware", &["title.console", "title.affinity"]),
     ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
@@ -711,6 +736,30 @@ pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], g
         .collect()
 }
 
+/// A list of percentages in `step` steps from `first` to `last`, written as the fraction the config holds. A value
+/// outside those steps stays in the list so a file that had one keeps showing what it has.
+fn percent_choices(first: u32, last: u32, step: u32, current: Option<&toml::Value>) -> Shape {
+    let mut options: Vec<Choice> = (first..=last)
+        .step_by(step as usize)
+        .map(|percent| Choice::new(&(f64::from(percent) / 100.0), format!("{percent}%")))
+        .collect();
+    if let Some(value) = current.and_then(toml::Value::as_float)
+        && !options.iter().any(|option| option.value.as_float().is_some_and(|at| (at as f32) == (value as f32)))
+    {
+        let percent = value * 100.0 + 0.0;
+        let rounded = percent.round();
+        let whole = format!("{rounded:.0}%");
+        let label = if (percent - rounded).abs() < 1e-5 && !options.iter().any(|option| option.label == whole) {
+            whole
+        } else {
+            format!("{percent:.1}%")
+        };
+        options.push(Choice::new(&value, label));
+        options.sort_by(|a, b| a.value.as_float().unwrap_or_default().total_cmp(&b.value.as_float().unwrap_or_default()));
+    }
+    Shape::Choice { options, open: false }
+}
+
 pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
     let text = if entry.key == shared::FRAME_INTERVAL {
         entry.value.as_ref().and_then(toml::Value::as_float).map(shared::fps).unwrap_or_default()
@@ -723,8 +772,16 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         Shape::Path => (SettingKind::Path, Vec::new(), -1, false),
         Shape::Slider { .. } => (SettingKind::Slider, Vec::new(), -1, false),
         Shape::Choice { options, open } => {
-            let chosen = options.iter().position(|option| Some(&option.value) == entry.value.as_ref());
-            let labels = options.iter().map(|option| option.label).collect();
+            let unset = (entry.key == shared::PERF_HUD_ALPHA).then_some("Level default");
+            let chosen = match &entry.value {
+                None if unset.is_some() => Some(0),
+                Some(value) => options
+                    .iter()
+                    .position(|option| option.value == *value)
+                    .map(|index| index + usize::from(unset.is_some())),
+                None => None,
+            };
+            let labels = unset.into_iter().chain(options.iter().map(|option| option.label.as_ref())).collect();
             (SettingKind::Choice, labels, chosen.map_or(-1, |index| index as i32), *open)
         }
     };
@@ -750,6 +807,7 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         placeholder: s(match entry.key.as_str() {
             shared::FRAME_INTERVAL => "0",
             shared::OUTPUT => "2560x1440",
+            "discord.custom_icon" | "discord.custom_small_icon" => "https://...",
             _ => "Unset",
         }),
         choices: strings(choices),
@@ -1047,6 +1105,28 @@ mod tests {
         ];
         for (name, entry, query, want) in cases {
             assert_eq!(matches(entry, &query), want, "case {name}: {} for {query:?}", entry.key);
+        }
+    }
+
+    #[test]
+    fn an_overlay_value_off_the_percent_steps_keeps_its_own_row() {
+        let cases = [
+            (10, 100, 5, 0.08, "8%", 0, 20),
+            (10, 100, 5, 0.651, "65.1%", 12, 20),
+            (0, 100, 5, 0.37, "37%", 8, 22),
+            (50, 200, 5, 1.012, "101.2%", 11, 32),
+        ];
+        for (first, last, step, current, label, index, count) in cases {
+            let current = toml::Value::Float(current);
+            let Shape::Choice { options, open } = percent_choices(first, last, step, Some(&current)) else {
+                panic!("the overlay steps are not a choice");
+            };
+            assert!(!open, "the overlay offers no free entry");
+            assert_eq!(options.len(), count, "{first}..{last} by {step}");
+            assert_eq!(
+                (options[index].value.as_float(), options[index].label.as_ref()),
+                (current.as_float(), label),
+            );
         }
     }
 

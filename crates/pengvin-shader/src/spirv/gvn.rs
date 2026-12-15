@@ -154,7 +154,7 @@ fn allowed_value_decoration(dec: u32) -> bool {
 ///
 /// Returns `false` if `op` is unrecognized so the caller can conservatively pin all of its words
 /// against replacement rather than risk leaving a dangling ID or rewriting a literal.
-fn visit_value_operands(op: u32, a: &mut [u32], mut f: impl FnMut(&mut u32)) -> bool {
+pub(super) fn visit_value_operands(op: u32, a: &mut [u32], mut f: impl FnMut(&mut u32)) -> bool {
     match op {
         OP_FUNCTION
         | OP_FUNCTION_PARAMETER
@@ -846,11 +846,13 @@ mod tests {
         let bool_ty = b.ty_bool();
         let v_a = b.local_var(u32_ty);
         let v_b = b.local_var(u32_ty);
-        let v_out = b.local_var(u32_ty);
+        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
+        let out_addr = b.const_u64(0x1000);
         let zero = b.const_u32(0);
 
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
+        let out_ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[out_addr]);
         let a = b.load(u32_ty, v_a);
         let c = b.load(u32_ty, v_b);
         let cond = b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[a, zero]);
@@ -863,12 +865,12 @@ mod tests {
 
         b.label(left);
         let l_and = b.emit_res(OP_BITWISE_AND, u32_ty, &[a, c]);
-        b.store(v_out, l_and);
+        b.store_aligned(out_ptr, l_and, 4);
         b.branch(merge);
 
         b.label(right);
         let r_and = b.emit_res(OP_BITWISE_AND, u32_ty, &[a, c]);
-        b.store(v_out, r_and);
+        b.store_aligned(out_ptr, r_and, 4);
         b.branch(merge);
 
         b.label(merge);
@@ -891,20 +893,22 @@ mod tests {
         let f32_ty = b.ty_f32();
         let u32_ty = b.ty_u32();
         let v_f = b.local_var(f32_ty);
-        let v_out = b.local_var(u32_ty);
+        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u32_ty);
+        let out_addr = b.const_u64(0x2000);
 
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
+        let out_ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[out_addr]);
         let x = b.load(f32_ty, v_f);
         let c1 = b.emit_res(OP_CONVERT_F_TO_U, u32_ty, &[x]);
-        b.store(v_out, c1);
+        b.store_aligned(out_ptr, c1, 4);
         let next = b.alloc_id();
         b.branch(next);
 
         b.label(next);
         let c2 = b.emit_res(OP_CONVERT_F_TO_U, u32_ty, &[x]);
         let sum = b.emit_res(OP_I_ADD, u32_ty, &[c1, c2]);
-        b.store(v_out, sum);
+        b.store_aligned(out_ptr, sum, 4);
         b.ret();
 
         let words = b.finish(entry);
@@ -920,22 +924,24 @@ mod tests {
         let f32_ty = b.ty_f32();
         let v_a = b.local_var(f32_ty);
         let v_b = b.local_var(f32_ty);
-        let v_out = b.local_var(f32_ty);
+        let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, f32_ty);
+        let out_addr = b.const_u64(0x3000);
 
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
+        let out_ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[out_addr]);
         let x = b.load(f32_ty, v_a);
         let y = b.load(f32_ty, v_b);
         // `emit_res` decorates OP_F_ADD with NoContraction automatically.
         let s1 = b.emit_res(OP_F_ADD, f32_ty, &[x, y]);
-        b.store(v_out, s1);
+        b.store_aligned(out_ptr, s1, 4);
         let next = b.alloc_id();
         b.branch(next);
 
         b.label(next);
         let s2 = b.emit_res(OP_F_ADD, f32_ty, &[x, y]);
         let s3 = b.emit_res(OP_F_ADD, f32_ty, &[s1, s2]);
-        b.store(v_out, s3);
+        b.store_aligned(out_ptr, s3, 4);
         b.ret();
 
         let words = b.finish(entry);
@@ -959,10 +965,12 @@ mod tests {
             let mul_struct = b.ty_struct(vec![u32_ty, u32_ty], super::super::builder::StructKind::Plain);
             let v_a = b.local_var(u32_ty);
             let v_b = b.local_var(u32_ty);
-            let v_out = b.local_var(u64_ty);
+            let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u64_ty);
+            let out_addr = b.const_u64(0x4000);
 
             let entry = b.alloc_id();
             b.enter_entry_block(entry);
+            let out_ptr = b.emit_res(OP_CONVERT_U_TO_PTR, out_ptr_ty, &[out_addr]);
             let a = b.load(u32_ty, v_a);
             let c = b.load(u32_ty, v_b);
             let m1 = b.emit_res(OP_U_MUL_EXTENDED, mul_struct, &[a, c]);
@@ -970,7 +978,7 @@ mod tests {
             let hi1 = b.composite_extract(u32_ty, m1, 1);
             let pair1 = b.composite_construct(vec2_u32, &[lo1, hi1]);
             let addr1 = b.bitcast(u64_ty, pair1);
-            b.store(v_out, addr1);
+            b.store_aligned(out_ptr, addr1, 8);
 
             let next = b.alloc_id();
             b.branch(next);
@@ -982,7 +990,7 @@ mod tests {
             let pair2 = b.composite_construct(vec2_u32, &[lo2, hi2]);
             let addr2 = b.bitcast(u64_ty, pair2);
             let sum = b.emit_res(OP_I_ADD, u64_ty, &[addr1, addr2]);
-            b.store(v_out, sum);
+            b.store_aligned(out_ptr, sum, 8);
             b.ret();
 
             b.finish(entry)

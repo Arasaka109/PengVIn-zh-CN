@@ -1659,7 +1659,7 @@ extern "win64" fn present(
         && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
     {
         if let Some(vk) = backend::get() {
-            let _ = vk.present_native(&[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)));
+            let _ = vk.present_native(&[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
         } else {
             drop(call.begin(0));
         }

@@ -3,15 +3,15 @@
 //! never generated.
 
 pub(crate) mod encode;
-mod font;
+pub(crate) mod font;
 mod layout;
 mod model;
 mod mods;
 mod overlay;
-mod paint;
+pub(crate) mod paint;
 mod results;
 mod stats;
-mod theme;
+pub(crate) mod theme;
 
 pub use pengvin_core::bench_stats::SegmentWindow;
 pub use results::{

@@ -168,21 +168,57 @@ struct Teleporting {
     begun: bool,
 }
 
-/// What was moved to the waypoint (the player, or the vehicle with everyone in it), held in the
-/// air until the ground at `x, y` is known.
+/// What was moved by a teleport (the player, or the vehicle with everyone in it), held in the
+/// air until the ground or water surface at `x, y` is known.
 struct Landing {
     moved: [u64; 2],
     x: f32,
     y: f32,
+    fallback_z: Option<f32>,
+    label: &'static str,
     since: u32,
+    collision_ticks: u32,
 }
 
-/// The waypoint's ground gets this long to load, then what was moved drops where it is.
+/// The destination's ground gets this long to load, then what was moved lands on water/fallback or drops.
 const LANDING_TICKS: u32 = 120;
-/// Damage stays off this long after a waypoint teleport lands, so a fall or a bad landing cannot kill.
+/// After collision reports loaded around `(x, y)`, wait this long before settling on water alone
+/// so bridges or piers over water have time to register ground first.
+const WATER_SETTLE_TICKS: u32 = 30;
+/// Damage stays off this long after a teleport lands, so a fall or a bad landing cannot kill.
 const SAFE_AFTER_LANDING: Duration = Duration::from_secs(10);
-/// How high above the highest surface the player is put.
+/// How high above solid ground the player/vehicle is put.
 const LANDING_LIFT: f32 = 1.0;
+/// How high above a water surface the player/vehicle is put.
+const WATER_LIFT: f32 = 0.5;
+/// Heights probed with `GET_WATER_HEIGHT_NO_WAVES` to catch ocean (`z ~ 0`) and elevated lakes.
+const WATER_PROBES: [f32; 4] = [2.0, 25.0, 100.0, 500.0];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Surface {
+    Ground(f32),
+    Water(f32),
+}
+
+impl Surface {
+    fn z(self) -> f32 {
+        match self {
+            Self::Ground(z) => z + LANDING_LIFT,
+            Self::Water(z) => z + WATER_LIFT,
+        }
+    }
+}
+
+/// Picks the highest surface to land on: a bridge/island above water uses ground; a body of water
+/// (no ground, or seabed below the water plane) uses the water surface.
+fn landing_surface(ground: Option<f32>, water: Option<f32>) -> Option<Surface> {
+    match (ground, water) {
+        (Some(g), Some(w)) if w > g => Some(Surface::Water(w)),
+        (Some(g), _) => Some(Surface::Ground(g)),
+        (None, Some(w)) => Some(Surface::Water(w)),
+        (None, None) => None,
+    }
+}
 /// Where the waypoint teleport aims before the ground is known: the waypoint's own height when it has
 /// one, else high enough to be over every roof while the area loads.
 fn waypoint_aim(z: f32) -> f32 {
@@ -481,7 +517,17 @@ impl Menu {
                 None => self.feedback("Waypoint unavailable"),
             },
             Command::Destination(destination) => {
-                self.teleport(world, destination_coords(destination), 0.0)
+                let at = destination_coords(destination);
+                match natives {
+                    Some(n) => self.teleport_with_vehicle(
+                        world,
+                        n,
+                        at,
+                        Some(at[2]),
+                        destination_label(destination),
+                    ),
+                    None => self.teleport(world, at, 0.0),
+                }
             }
             Command::Clock { hours, minutes } => world.set_clock(hours, minutes),
             Command::ClockStep(delta) => {
@@ -863,7 +909,24 @@ impl Menu {
             self.feedback("Waypoint unreadable");
             return;
         }
+        self.teleport_with_vehicle(world, n, [x, y, z], None, "waypoint");
+    }
+
+    fn teleport_with_vehicle(
+        &mut self,
+        world: &dyn World,
+        n: &Natives<'_>,
+        at: [f32; 3],
+        fallback_z: Option<f32>,
+        label: &'static str,
+    ) {
+        // A figure noclip puts every step would fight the teleport.
+        menu::set_noclip(false);
         let ped = world.player();
+        if ped == [0, 0] {
+            self.feedback("Player unavailable");
+            return;
+        }
         let vehicle = call(n, Native::GetVehiclePedIsUsing, &[ped[0], ped[1], 0], 2);
         let vehicle = [vehicle[0], vehicle[1]];
         // A vehicle carries everyone in it.
@@ -877,35 +940,61 @@ impl Menu {
         }
         // Damage stays off from now until 10 s after the landing, which sets the real end.
         self.safe_until = Some((Instant::now() + Duration::from_secs(60), safe));
-        let to = [x, y, waypoint_aim(z)];
+        let to = [at[0], at[1], waypoint_aim(at[2])];
         place(n, moved, to);
         world.freeze(moved, true);
-        tracing::info!(waypoint = ?[x, y, z], to = ?to, vehicle = moved != ped, "mod menu: to the waypoint");
-        self.landing = Some(Landing { moved, x, y, since: 0 });
+        tracing::info!(destination = label, target = ?at, to = ?to, vehicle = moved != ped, "mod menu: teleporting");
+        self.landing = Some(Landing {
+            moved,
+            x: at[0],
+            y: at[1],
+            fallback_z,
+            label,
+            since: 0,
+            collision_ticks: 0,
+        });
         self.feedback("Finding the ground...");
     }
 
-    /// Put what was moved on the highest surface at the waypoint once its ground is known, or drop
-    /// it where it is.
+    /// Put what was moved on the highest surface (solid ground or water surface) once collision is
+    /// known, or drop it on its fallback height.
     fn land(&mut self, mut l: Landing, world: &dyn World, n: &Natives<'_>) -> Option<Landing> {
         l.since += 1;
         world.request_collision([l.x, l.y, 0.0]);
-        let ground = world
-            .collision_loaded()
+        let loaded = world.collision_loaded();
+        if loaded {
+            l.collision_ticks += 1;
+        }
+        let ground = loaded
             .then(|| crate::route::downtown::ground_z(n, l.x, l.y).ok().flatten())
             .flatten();
-        if ground.is_none() && l.since < LANDING_TICKS {
+        let water = water_z(n, l.x, l.y);
+        let ready = ground.is_some()
+            || (water.is_some() && l.collision_ticks >= WATER_SETTLE_TICKS)
+            || l.since >= LANDING_TICKS;
+        if !ready {
             return Some(l);
         }
-        match ground {
-            Some(z) => {
-                place(n, l.moved, [l.x, l.y, z + LANDING_LIFT]);
-                tracing::info!(ground = z, ticks = l.since, "mod menu: on the highest surface at the waypoint");
-                self.feedback("Teleported to waypoint");
+        match landing_surface(ground, water) {
+            Some(surface @ Surface::Ground(z)) => {
+                place(n, l.moved, [l.x, l.y, surface.z()]);
+                tracing::info!(destination = l.label, ground = z, ticks = l.since, "mod menu: landed on ground");
+                self.feedback(format!("Teleported to {}", l.label));
+            }
+            Some(surface @ Surface::Water(z)) => {
+                place(n, l.moved, [l.x, l.y, surface.z()]);
+                tracing::info!(destination = l.label, water = z, ground = ?ground, ticks = l.since, "mod menu: landed on water surface");
+                self.feedback(format!("Teleported to {} (water)", l.label));
             }
             None => {
-                tracing::warn!(ticks = l.since, "mod menu: no ground found at the waypoint; dropped");
-                self.feedback("Waypoint ground not found; dropped");
+                if let Some(z) = l.fallback_z {
+                    place(n, l.moved, [l.x, l.y, z + LANDING_LIFT]);
+                    tracing::info!(destination = l.label, fallback = z, ticks = l.since, "mod menu: landed on fallback height");
+                    self.feedback(format!("Teleported to {}", l.label));
+                } else {
+                    tracing::warn!(destination = l.label, ticks = l.since, "mod menu: no ground or water found; dropped");
+                    self.feedback("Destination ground not found; dropped");
+                }
             }
         }
         world.freeze(l.moved, false);
@@ -1092,6 +1181,34 @@ fn place(n: &Natives<'_>, entity: [u64; 2], at: [f32; 3]) {
     call(n, Native::SetEntityCoordsNoOffset, &[entity[0], entity[1], v[0], v[1], 0, 0, 0, 0], 0);
 }
 
+fn water_z(n: &Natives<'_>, x: f32, y: f32) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for probe_z in WATER_PROBES {
+        let mut water = f32::NAN;
+        let mut args = Cells([0; 16]);
+        args.0[0] = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        args.0[1] = u64::from(probe_z.to_bits());
+        args.0[2] = (&mut water as *mut f32) as u64;
+        if n.call(Native::GetWaterHeight, &mut args, 3, 1).0[0] & 0xFF != 0
+            && water.is_finite()
+            && water > -500.0
+        {
+            best = Some(best.map_or(water, |b| b.max(water)));
+        }
+    }
+    best
+}
+
+fn destination_label(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Waypoint => "waypoint",
+        Destination::Airport => "Airport",
+        Destination::Beach => "Beach",
+        Destination::Downtown => "Downtown",
+        Destination::GolfIsland => "Golf Island",
+    }
+}
+
 fn destination_coords(destination: Destination) -> [f32; 3] {
     match destination {
         Destination::Waypoint => unreachable!("the waypoint has no fixed place; `to_waypoint` takes it"),
@@ -1140,6 +1257,22 @@ mod tests {
         assert_eq!(waypoint_aim(12.0), 32.0);
         assert_eq!(waypoint_aim(0.0), 300.0);
         assert_eq!(waypoint_aim(f32::NAN), 300.0);
+    }
+
+    #[test]
+    fn landing_surface_picks_water_over_submerged_seabed_and_ground_over_bridges() {
+        let cases = [
+            ("dry land", Some(12.0), None, Some(Surface::Ground(12.0))),
+            ("bridge over ocean", Some(18.0), Some(0.0), Some(Surface::Ground(18.0))),
+            ("shoreline equal height", Some(0.0), Some(0.0), Some(Surface::Ground(0.0))),
+            ("shallow water with seabed", Some(-8.0), Some(0.0), Some(Surface::Water(0.0))),
+            ("elevated lake over bed", Some(12.0), Some(18.0), Some(Surface::Water(18.0))),
+            ("open ocean without ground", None, Some(0.0), Some(Surface::Water(0.0))),
+            ("unloaded area", None, None, None),
+        ];
+        for (name, ground, water, want) in cases {
+            assert_eq!(landing_surface(ground, water), want, "case {name}");
+        }
     }
 
     #[test]

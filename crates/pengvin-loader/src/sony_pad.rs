@@ -7,6 +7,7 @@ use pengvin_linux::input::report::Output;
 static WANTED: Mutex<Output> = Mutex::new(Output {
     triggers: [None, None],
     light_bar: None,
+    player_indicator: None,
 });
 static CHANGED: Condvar = Condvar::new();
 const RESCAN: Duration = Duration::from_secs(2);

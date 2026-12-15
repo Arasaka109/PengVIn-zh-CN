@@ -137,6 +137,7 @@ mod device_type {
     const VALUE: &str = "ConsoleMode";
     const SUCCESS: u32 = 0;
     const FILE_NOT_FOUND: u32 = 2;
+    const ACCESS_DENIED: u32 = 5;
     const INVALID_HANDLE: u32 = 6;
     const INVALID_PARAMETER: u32 = 87;
     const MORE_DATA: u32 = 234;
@@ -167,20 +168,33 @@ mod device_type {
         Some(String::from_utf16_lossy(slice))
     }
 
-    fn is(text: *const u16, expected: &str) -> bool {
-        utf16(text).is_some_and(|s| s.eq_ignore_ascii_case(expected))
+    fn ascii(text: *const u8) -> Option<String> {
+        if text.is_null() {
+            return None;
+        }
+        // SAFETY: the caller passes a NUL-terminated ANSI string.
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        // SAFETY: as above.
+        Some(String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) }).into_owned())
     }
 
-    fn open(root: Key, sub: *const u16, out: *mut Key) -> Option<u32> {
+    fn open_text(root: Key, sub: Option<&str>, out: *mut Key) -> Option<u32> {
         if root == oem() {
             return Some(FILE_NOT_FOUND);
         }
-        if root == LOCAL_MACHINE && is(sub, KEY) && !out.is_null() {
+        if root == LOCAL_MACHINE
+            && sub.is_some_and(|s| s.eq_ignore_ascii_case(KEY))
+            && !out.is_null()
+        {
             // SAFETY: checked non-null; the title passes room for a key.
             unsafe { out.write(oem()) };
             return Some(SUCCESS);
         }
         None
+    }
+
+    fn open(root: Key, sub: *const u16, out: *mut Key) -> Option<u32> {
+        open_text(root, utf16(sub).as_deref(), out)
     }
 
     // Only the OEM console-mode key exists; non-OEM registry calls are refused and logged (Linux has no host Windows registry).
@@ -218,25 +232,19 @@ mod device_type {
         FILE_NOT_FOUND
     }
 
-    pub(crate) extern "win64" fn RegQueryValueExW(
+    fn query_value(
         key: Key,
-        name: *const u16,
+        name: Option<&str>,
         reserved: *mut u32,
         kind: *mut u32,
         data: *mut u8,
         size: *mut u32,
     ) -> u32 {
         if key != oem() {
-            let name = utf16(name).unwrap_or_else(|| "<null>".to_owned());
-            tracing::warn!(
-                key = key as usize,
-                %name,
-                "xsystem: refused non-OEM RegQueryValueExW (no host registry)"
-            );
             return INVALID_HANDLE;
         }
         let _ = reserved;
-        if !is(name, VALUE) {
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case(VALUE)) {
             return FILE_NOT_FOUND;
         }
         if !data.is_null() && size.is_null() {
@@ -265,6 +273,106 @@ mod device_type {
         SUCCESS
     }
 
+    pub(crate) extern "win64" fn RegOpenKeyExA(
+        root: Key,
+        sub: *const u8,
+        options: u32,
+        access: u32,
+        out: *mut Key,
+    ) -> u32 {
+        let sub_text = ascii(sub);
+        if let Some(status) = open_text(root, sub_text.as_deref(), out) {
+            return status;
+        }
+        let sub = sub_text.unwrap_or_else(|| "<null>".to_owned());
+        tracing::warn!(
+            root = root as usize,
+            %sub,
+            options,
+            access,
+            "xsystem: refused non-OEM RegOpenKeyExA (no host registry)"
+        );
+        FILE_NOT_FOUND
+    }
+
+    pub(crate) extern "win64" fn RegCreateKeyExA(
+        root: Key,
+        sub: *const u8,
+        reserved: u32,
+        class: *mut u8,
+        options: u32,
+        access: u32,
+        security: *const std::ffi::c_void,
+        out: *mut Key,
+        disposition: *mut u32,
+    ) -> u32 {
+        let _ = (root, reserved, class, options, security, out, disposition);
+        let sub = ascii(sub).unwrap_or_else(|| "<null>".to_owned());
+        tracing::warn!(%sub, access, "xsystem: refused RegCreateKeyExA (no host registry)");
+        ACCESS_DENIED
+    }
+
+    pub(crate) extern "win64" fn RegQueryValueExA(
+        key: Key,
+        name: *const u8,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        size: *mut u32,
+    ) -> u32 {
+        let name_text = ascii(name);
+        if key != oem() {
+            let name = name_text.unwrap_or_else(|| "<null>".to_owned());
+            tracing::warn!(
+                key = key as usize,
+                %name,
+                "xsystem: refused non-OEM RegQueryValueExA (no host registry)"
+            );
+            return INVALID_HANDLE;
+        }
+        query_value(key, name_text.as_deref(), reserved, kind, data, size)
+    }
+
+    pub(crate) extern "win64" fn RegSetValueExA(
+        key: Key,
+        name: *const u8,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        size: u32,
+    ) -> u32 {
+        let _ = (reserved, data, size);
+        let name = ascii(name).unwrap_or_else(|| "<null>".to_owned());
+        tracing::warn!(
+            key = key as usize,
+            %name,
+            kind,
+            "xsystem: refused RegSetValueExA (no host registry)"
+        );
+        ACCESS_DENIED
+    }
+
+    pub(crate) extern "win64" fn RegQueryValueExW(
+        key: Key,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        size: *mut u32,
+    ) -> u32 {
+        let name_text = utf16(name);
+        if key != oem() {
+            let name = name_text.unwrap_or_else(|| "<null>".to_owned());
+            tracing::warn!(
+                key = key as usize,
+                %name,
+                "xsystem: refused non-OEM RegQueryValueExW (no host registry)"
+            );
+            return INVALID_HANDLE;
+        }
+        query_value(key, name_text.as_deref(), reserved, kind, data, size)
+    }
+
     pub(crate) extern "win64" fn RegCloseKey(key: Key) -> u32 {
         if key == oem() {
             return SUCCESS;
@@ -283,9 +391,77 @@ mod device_type {
             exports: vec![
                 hle_export!(RegOpenKeyW),
                 hle_export!(RegOpenKeyExW),
+                hle_export!(RegOpenKeyExA),
+                hle_export!(RegCreateKeyExA),
                 hle_export!(RegQueryValueExW),
+                hle_export!(RegQueryValueExA),
+                hle_export!(RegSetValueExA),
                 hle_export!(RegCloseKey),
             ],
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_registry_exports_share_the_oem_key_and_refuse_writes() {
+            let path = b"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM\0";
+            let mut key: Key = std::ptr::null_mut();
+            assert_eq!(
+                RegOpenKeyExA(LOCAL_MACHINE, path.as_ptr(), 0, 0, &mut key),
+                SUCCESS
+            );
+            assert_eq!(key, oem());
+            let value = b"ConsoleMode\0";
+            let (mut kind, mut data, mut size) = (0u32, 0u32, 4u32);
+            assert_eq!(
+                RegQueryValueExA(
+                    key,
+                    value.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    (&mut data as *mut u32).cast(),
+                    &mut size,
+                ),
+                SUCCESS
+            );
+            assert_eq!(
+                (kind, data, size),
+                (DWORD, console_mode(console::current()), 4)
+            );
+            let mut out: Key = std::ptr::null_mut();
+            assert_eq!(
+                RegCreateKeyExA(
+                    LOCAL_MACHINE,
+                    path.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    &mut out,
+                    std::ptr::null_mut(),
+                ),
+                ACCESS_DENIED
+            );
+            assert_eq!(
+                RegSetValueExA(
+                    key,
+                    value.as_ptr(),
+                    0,
+                    DWORD,
+                    (&data as *const u32).cast(),
+                    4
+                ),
+                ACCESS_DENIED
+            );
+            let other = b"Software\\Other\0";
+            assert_eq!(
+                RegOpenKeyExA(LOCAL_MACHINE, other.as_ptr(), 0, 0, &mut key),
+                FILE_NOT_FOUND
+            );
         }
     }
 }

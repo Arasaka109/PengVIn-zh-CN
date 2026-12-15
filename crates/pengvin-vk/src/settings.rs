@@ -32,6 +32,8 @@ pub struct Settings {
     pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
     pub frame_start: FrameStart,
+    /// `display.frame_latency`: how many frames may be on the card at once (see [`FrameLatency`]).
+    pub frame_latency: FrameLatency,
     pub discard: Discard,
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
@@ -244,6 +246,17 @@ pengvin_core::bounded!(
     "megabytes up to 1048576 (a terabyte)"
 );
 
+pengvin_core::bounded!(
+    /// `display.frame_latency`: how many frames may be on the card at once. At 1 the flip wait of a frame waits for
+    /// that frame itself, so a frame's time is its recording plus the card's work; at 2 it waits for the present
+    /// before, and the CPU records the next frame while the card draws the one before (one frame more latency). Two is
+    /// the most a swapchain of three images holds without the image being presented waiting for its own fence
+    /// (`vk::swapchain::FRAMES_IN_FLIGHT`).
+    pub struct FrameLatency(u32) = 1,
+    frames if (1..=2).contains(&frames),
+    "frames from 1 to 2"
+);
+
 impl Settings {
     pub fn for_tools() -> Self {
         let cache = pengvin_core::paths::configured("paths.cache").unwrap_or_else(pengvin_core::paths::cache_home);
@@ -267,6 +280,7 @@ impl Settings {
             xefg: None,
             dlssg: None,
             frame_start: FrameStart::default(),
+            frame_latency: FrameLatency::default(),
             discard: Discard::default(),
             marks: false,
             fast_shaders: true,

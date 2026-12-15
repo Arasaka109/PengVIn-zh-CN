@@ -17,6 +17,11 @@
 //! behind one not shown: without it the title ran two frames further ahead, 76 ms from its frame's beginning to the
 //! first pixel in the start menu against 35), and for the card to be done with its present.
 //!
+//! `display.frame_latency = 2` moves the last of those back one frame: the flip wait of a frame waits for the card to
+//! be done with the present before, so the CPU records the next frame while the card draws the one before. The
+//! presents, their cadence and the holds are unchanged, so the rate and the cap are; what is given up is the one
+//! frame of latency the card was never allowed to hold.
+//!
 //! Times are CLOCK_MONOTONIC nanoseconds; frame statistics carry the title's QueryPerformanceCounter.
 
 pub(crate) mod schedule;
@@ -50,6 +55,10 @@ const SIM_WORK_HISTORY: usize = 8;
 const SPIN_TAIL_NS: u64 = 150_000;
 /// The most a flip wait waits for the presents before it to be settled on the screen.
 const UNSHOWN_MOST_NS: u64 = 1_000_000_000;
+/// The most frames `display.frame_latency` may keep on the card: the swapchain's three images present the image of the
+/// frame three before, whose fence has been waited for by then only while at most two frames are on the card (see
+/// `vk::swapchain`'s `FRAMES_IN_FLIGHT`).
+pub(crate) const MAX_FRAMES_ON_CARD: u32 = 2;
 
 /// The clock the policy keeps time with; tests use one they move by hand.
 pub(crate) trait Clock: Send + Sync {
@@ -191,6 +200,30 @@ impl State {
         (token != 0 && r.token == token).then_some(r)
     }
 
+    /// The token whose card point a flip wait for `token` waits for, when `frames` frames may be on the card at once:
+    /// the newest present handed over at least `frames - 1` frames before `token`. With `frames` 1 that is `token`
+    /// itself, handed over or not (a wait for one not yet handed over waits for it, and an unknown one ends at once, as
+    /// it always did). With more, only a present already handed over is named: waiting for an older frame is the point.
+    /// A frame that never presented is passed over for the one before it, and one with no present behind it names none
+    /// — nothing of an older frame is on the card — which ends the wait at once rather than on a present that cannot
+    /// come.
+    fn waited_token(&self, token: u64, frames: u32) -> Option<u64> {
+        if token == 0 {
+            return None;
+        }
+        let behind = u64::from(frames.max(1) - 1);
+        if behind == 0 {
+            return Some(token);
+        }
+        let top = token.checked_sub(behind)?;
+        // Walk back over the history's last [`HISTORY`] tokens: an entry older than those is not known any more.
+        let floor = top.saturating_sub(HISTORY as u64 - 1);
+        (floor..=top).rev().find(|&at| {
+            let r = &self.history[(at % HISTORY as u64) as usize];
+            r.token == at && r.presented
+        })
+    }
+
     fn clear_sim_pace(&mut self, index: usize) {
         let r = &mut self.history[index];
         if r.token != 0 && r.sim_paced {
@@ -251,6 +284,8 @@ pub struct Policy {
     state: Mutex<State>,
     live_start: std::sync::atomic::AtomicU8,
     fixed_refresh_hz: std::sync::atomic::AtomicU32,
+    /// `display.frame_latency` as a test sets it; 0 follows the settings.
+    live_latency: std::sync::atomic::AtomicU32,
     presented: Condvar,
     clock: Box<dyn Clock>,
 }
@@ -261,6 +296,7 @@ impl Policy {
             state: Mutex::new(State::new()),
             live_start: 0.into(),
             fixed_refresh_hz: 0.into(),
+            live_latency: 0.into(),
             presented: Condvar::new(),
             clock,
         }
@@ -352,12 +388,19 @@ impl Policy {
     /// screen, until every present authorised before is settled on it (at most [`UNSHOWN_MOST_NS`]), then to the next present's deadline
     /// (within the title's timeout), then until the card is done with it (`reached`, given the time left). An unknown
     /// or zero token ends at once; a poll times out at once.
+    ///
+    /// With `display.frame_latency` over 1, the card may keep a frame while the next is recorded: the present waited
+    /// for is that many frames before ([`State::waited_token`]), and one present may still be on the screen when the
+    /// wait ends. Nothing else moves: the present itself, the cadence and the deadline hold are the same, so the rate
+    /// and its cap are the same.
     pub fn flip(&self, token: u64, timeout_ms: u32, flags: u32, reached: impl FnOnce((u64, u64), Option<u64>) -> bool) -> HRESULT {
         let poll = timeout_ms == 0 || flags & POLL != 0;
         let deadline = (!poll && timeout_ms != INFINITE).then(|| self.clock.now() + u64::from(timeout_ms) * 1_000_000);
+        let frames = self.frames_on_card();
         let mut st = self.state();
+        let Some(waited) = st.waited_token(token, frames) else { return S_OK };
         let point = loop {
-            let Some(r) = st.find(token) else { return S_OK };
+            let Some(r) = st.find(waited) else { return S_OK };
             if r.presented {
                 break r.point;
             }
@@ -376,10 +419,12 @@ impl Policy {
             };
         };
         // Then until every present authorised before is settled on the screen: no frame is queued behind one not shown.
+        // With this many frames allowed on the card, that many presents may be outstanding: one less than it holds.
+        let allowed = u64::from(frames - 1);
         let budget = if poll { 0 } else { deadline.map_or(u64::MAX, |d| d.saturating_sub(self.clock.now())) };
         let until = std::time::Instant::now() + std::time::Duration::from_nanos(budget.min(UNSHOWN_MOST_NS));
-        let display = if st.unshown > 0 && st.schedule.aim_enabled() { crate::light::start() } else { None };
-        while st.unshown > 0 && st.schedule.aim_enabled() {
+        let display = if st.unshown > allowed && st.schedule.aim_enabled() { crate::light::start() } else { None };
+        while st.unshown > allowed && st.schedule.aim_enabled() {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 if budget <= UNSHOWN_MOST_NS {
@@ -622,20 +667,37 @@ impl Policy {
             _ => crate::settings::settings().frame_start,
         }
     }
+
+    /// How many frames may be on the card at once: `display.frame_latency`, from 1 to [`MAX_FRAMES_ON_CARD`].
+    pub(crate) fn frames_on_card(&self) -> u32 {
+        let asked = match self.live_latency.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => crate::settings::settings().frame_latency.get(),
+            live => live,
+        };
+        asked.clamp(1, MAX_FRAMES_ON_CARD)
+    }
+
+    #[cfg(test)]
+    fn set_live_latency(&self, frames: u32) {
+        self.live_latency.store(frames, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// What holds the title's frame beginnings for the choice `start`: Anti-Lag 2 only on a card that offers it
-/// (`anti_lag`), present-timed in its place otherwise.
-fn runs(start: FrameStart, anti_lag: bool) -> FrameStart {
+/// (`anti_lag`), present-timed in its place otherwise. Anti-Lag 2 also steps aside while more than one frame may be on
+/// the card (`display.frame_latency`): its delay holds a frame so that one is on the card, the very bubble the deeper
+/// flip wait removes, and present-timed pacing counts the frames begun and not yet presented itself
+/// ([`Policy::pace_sim_origin`]).
+fn runs(start: FrameStart, anti_lag: bool, frames_on_card: u32) -> FrameStart {
     match start {
-        FrameStart::AntiLag if !anti_lag => FrameStart::PresentTimed,
+        FrameStart::AntiLag if !anti_lag || frames_on_card > 1 => FrameStart::PresentTimed,
         start => start,
     }
 }
 
 /// What holds the title's frame beginnings now.
 pub(crate) fn frame_start_running() -> FrameStart {
-    runs(policy().frame_start(), crate::vk::anti_lag::offered())
+    runs(policy().frame_start(), crate::vk::anti_lag::offered(), policy().frames_on_card())
 }
 
 // The title marks simulation on the thread that starts the frame, between

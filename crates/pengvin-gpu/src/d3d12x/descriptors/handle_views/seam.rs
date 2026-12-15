@@ -34,6 +34,7 @@ pub(crate) trait Card: Sized + Send + Sync + 'static {
         &self,
         at: u64,
         view: &HandleView,
+        host: Self::View,
         texture: Option<&Arc<Self::Texture>>,
         words: &[u32; 8],
         store: &mut dyn FnMut(),
@@ -311,7 +312,7 @@ impl<C: Card> HandleViews<C> {
         let words = self.card.words(host, texture, view, at)?;
         let card = &self.card;
         Some(write(words, &mut |store: &mut dyn FnMut()| {
-            card.store(at, view, texture, &words.slot, store)
+            card.store(at, view, host, texture, &words.slot, store)
         }))
     }
 
@@ -600,6 +601,7 @@ mod tests {
             &self,
             at: u64,
             _: &HandleView,
+            _: Self::View,
             texture: Option<&Arc<Tex>>,
             words: &[u32; 8],
             store: &mut dyn FnMut(),
@@ -1103,11 +1105,12 @@ mod tests {
                 &self,
                 at: u64,
                 view: &HandleView,
+                host: Self::View,
                 texture: Option<&Arc<Tex>>,
                 words: &[u32; 8],
                 store: &mut dyn FnMut(),
             ) {
-                self.inner.store(at, view, texture, words, store)
+                self.inner.store(at, view, host, texture, words, store)
             }
             fn repoint(
                 &self,

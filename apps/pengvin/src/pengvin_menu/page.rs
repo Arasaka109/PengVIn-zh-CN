@@ -2,6 +2,7 @@
 
 use super::config::{self, draft, draft::ids::*};
 use super::graphics::{self, FIRST_SID, MenuRow};
+use super::gameplay_fov;
 use super::gpu_caps::{self, UpscalerBackend};
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image};
 use super::shared;
@@ -152,8 +153,6 @@ const H_OPT_VSYNC: u32 = 0x5056_0207;
 const H_DESC_VSYNC: u32 = 0x5056_0208;
 const H_OPT_GAMMA: u32 = 0x5056_0209;
 const H_DESC_GAMMA: u32 = 0x5056_020a;
-const H_OPT_FOV: u32 = 0x5056_020b;
-const H_DESC_FOV: u32 = 0x5056_020c;
 const H_OPT_HUD: u32 = 0x5056_020d;
 const H_DESC_HUD: u32 = 0x5056_020e;
 const H_OPT_PERF_HUD: u32 = 0x5056_0211;
@@ -221,6 +220,8 @@ const H_OPT_ADAPTIVE_TRIGGERS: u32 = 0x5056_0461;
 const H_DESC_ADAPTIVE_TRIGGERS: u32 = 0x5056_0462;
 const H_OPT_CONTROLLER_SPEAKER: u32 = 0x5056_0463;
 const H_DESC_CONTROLLER_SPEAKER: u32 = 0x5056_0464;
+const H_OPT_LIGHT_BAR: u32 = 0x5056_0465;
+const H_DESC_LIGHT_BAR: u32 = 0x5056_0466;
 
 const H_OPT_SOLID_ICON: u32 = 0x5056_0503;
 const H_DESC_SOLID_ICON: u32 = 0x5056_0504;
@@ -345,8 +346,6 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_VSYNC, b"Reduces screen tearing.\0"),
     (H_OPT_GAMMA, b"Gamma\0"),
     (H_DESC_GAMMA, b"Adjusts midtone brightness.\0"),
-    (H_OPT_FOV, b"Field of View Scale\0"),
-    (H_DESC_FOV, b"Higher values show more of the scene.\0"),
     (H_OPT_HUD, b"HUD and Minimap Size\0"),
     (H_DESC_HUD, b"Resizes the HUD and minimap.\0"),
     (H_OPT_MINIMAP_ZOOM, b"Minimap Zoom\0"),
@@ -408,6 +407,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_ADAPTIVE_TRIGGERS, b"DualSense trigger resistance and vibration.\0"),
     (H_OPT_CONTROLLER_SPEAKER, b"DualSense Speaker\0"),
     (H_DESC_CONTROLLER_SPEAKER, b"Route controller audio to the DualSense speaker (wired only). Off sends it to the main audio output.\0"),
+    (H_OPT_LIGHT_BAR, b"Light Bar Brightness\0"),
+    (H_DESC_LIGHT_BAR, b"Dims or turns off the DualSense and DualShock 4 light bar and player LEDs.\0"),
 
     (H_OPT_SOLID_ICON, b"Solid Unfocused Icon\0"),
     (H_DESC_SOLID_ICON, b"\0"),
@@ -493,6 +494,9 @@ fn graphics_text(hash: u32) -> Option<&'static [u8]> {
 fn own_text(hash: u32) -> Option<&'static [u8]> {
     if hash & 0xffff_0000 != 0x5056_0000 {
         return graphics_text(hash);
+    }
+    if let Some(text) = gameplay_fov::text(hash) {
+        return Some(intern(&text));
     }
     PENGVIN_STRINGS.iter().find(|&&(k, _)| k == hash).map(|&(_, text)| text)
 }
@@ -944,6 +948,31 @@ fn note_row(map: &mut Vec<(usize, u32)>, node: usize, sid: Option<u32>) {
     }
 }
 
+/// The most positions a stepper's labels cover: the FOV rows' 37.
+const MAX_STEPPER_LABELS: usize = 40;
+
+/// The FOV row with setting id `sid`.
+fn fov_cam(sid: u32) -> Option<gameplay_fov::Cam> {
+    match sid {
+        SID_FOV_THIRD_FOOT => Some(gameplay_fov::Cam::ThirdFoot),
+        SID_FOV_THIRD_VEHICLE => Some(gameplay_fov::Cam::ThirdVehicle),
+        SID_FOV_FIRST_FOOT => Some(gameplay_fov::Cam::FirstFoot),
+        SID_FOV_FIRST_VEHICLE => Some(gameplay_fov::Cam::FirstVehicle),
+        _ => None,
+    }
+}
+
+/// A FOV row's setting id and the degrees the open page holds for it (0 = Game default).
+fn fov_row(cam: gameplay_fov::Cam) -> (u32, u32) {
+    let (sid, degrees) = match cam {
+        gameplay_fov::Cam::ThirdFoot => (SID_FOV_THIRD_FOOT, draft::fov_third_foot()),
+        gameplay_fov::Cam::ThirdVehicle => (SID_FOV_THIRD_VEHICLE, draft::fov_third_vehicle()),
+        gameplay_fov::Cam::FirstFoot => (SID_FOV_FIRST_FOOT, draft::fov_first_foot()),
+        gameplay_fov::Cam::FirstVehicle => (SID_FOV_FIRST_VEHICLE, draft::fov_first_vehicle()),
+    };
+    (sid, degrees.max(0) as u32)
+}
+
 fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     let idx = num_1based.checked_sub(1)?;
     if sid >= FIRST_SID {
@@ -957,6 +986,9 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     }
     if sid == SID_OUT_RES {
         return config::output_res_label(idx as i32);
+    }
+    if fov_cam(sid).is_some() {
+        return gameplay_fov::stepper_label(idx);
     }
     let slice: &[&[u8]] = match sid {
         SID_WIN_MODE => &LBL_WIN_MODE,
@@ -1218,7 +1250,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     }
 
     let num: usize = s.parse().ok()?;
-    if !(1..=16).contains(&num) || !is_stepper_numerator(node) {
+    if !(1..=MAX_STEPPER_LABELS).contains(&num) || !is_stepper_numerator(node) {
         return None;
     }
     let sid = row_sid(node)?;
@@ -1454,7 +1486,6 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
         let item = &mut *this;
         let val = match item.setting_id {
             SID_GAMMA => draft::gamma(),
-            SID_FOV => draft::fov_scale(),
             SID_HUD => draft::hud_scale(),
             SID_SHARPNESS => draft::fsr_sharpness(),
             SID_MBLUR_SCALE => draft::motion_blur_scale(),
@@ -1465,6 +1496,7 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_PERF_SCALE => draft::perf_hud_scale(),
             SID_PERF_ALPHA => draft::opacity(),
             SID_PERF_BACKGROUND => draft::perf_hud_background(),
+            SID_LIGHT_BAR_BRIGHTNESS => draft::light_bar_brightness(),
             _ => item.value,
         };
         let en = u8::from(item.hdr.state != 1);
@@ -1507,6 +1539,7 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
             SID_PERF_CORNER => draft::perf_hud_corner(),
             SID_RAY_TRACING => ray_tracing_shown(),
             SID_DETAIL_DISTANCE..=SID_SMALL_OBJECTS => draft::geometry((item.setting_id - SID_DETAIL_DISTANCE) as usize),
+            sid if fov_cam(sid).is_some() => fov_cam(sid).map_or(0, |cam| gameplay_fov::index_of_degrees(fov_row(cam).1)),
             _ => item.value,
         };
         let val = val.clamp(item.min, item.max);
@@ -1579,7 +1612,6 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
     }
     let name = match item.setting_id {
         SID_GAMMA => { draft::set_gamma(v); "Gamma" }
-        SID_FOV => { draft::set_fov_scale(v); "Player FOV Scale" }
         SID_HUD => { draft::set_hud_scale(v); "HUD and Minimap Size" }
         SID_SHARPNESS => { draft::set_fsr_sharpness(v); "FSR Sharpness" }
         SID_MBLUR_SCALE => { draft::set_motion_blur_scale(v); "Motion Blur Intensity" }
@@ -1594,6 +1626,7 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_PERF_SCALE => { draft::set_perf_hud_scale(v); "Overlay Size" }
         SID_PERF_ALPHA => { draft::set_perf_hud_alpha(v); "Overlay Opacity" }
         SID_PERF_BACKGROUND => { draft::set_perf_hud_background(v); "Overlay Background Opacity" }
+        SID_LIGHT_BAR_BRIGHTNESS => { draft::set_light_bar_brightness(v); "Light Bar Brightness" }
         _ => "Slider",
     };
     super::log(&format!("[PengVIn] Setting changed: {name} = {v:.2}"));
@@ -1718,6 +1751,18 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         SID_PERF_CORNER => {
             draft::set_perf_hud_corner(v);
             super::log(&format!("[PengVIn] Setting changed: Overlay Corner = {}", config::perf_hud_corner_name(v)));
+        }
+        sid if fov_cam(sid).is_some() => {
+            let Some(cam) = fov_cam(sid) else { return };
+            let degrees = gameplay_fov::degrees_of_index(v);
+            match cam {
+                gameplay_fov::Cam::ThirdFoot => draft::set_fov_third_foot(degrees as i32),
+                gameplay_fov::Cam::ThirdVehicle => draft::set_fov_third_vehicle(degrees as i32),
+                gameplay_fov::Cam::FirstFoot => draft::set_fov_first_foot(degrees as i32),
+                gameplay_fov::Cam::FirstVehicle => draft::set_fov_first_vehicle(degrees as i32),
+            }
+            let shown = if degrees == 0 { "Game default".to_owned() } else { format!("{degrees} deg") };
+            super::log(&format!("[PengVIn] Setting changed: {} = {shown}", cam.title()));
         }
         _ => {}
     }
@@ -2922,7 +2967,10 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, s1, new_float_item(H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, draft::gamma(), 0.0, 30.0, 1.0, false, 0));
 
                 let s2 = get_sec(items, &SectionKey { hash: H_SEC_CAMERA_HUD, sort_order: 90 });
-                push_item_to_section(base, s2, new_float_item(H_OPT_FOV, H_DESC_FOV, SID_FOV, draft::fov_scale(), 0.5, 2.0, 0.05, false, 0));
+                for cam in gameplay_fov::Cam::ALL {
+                    let (sid, degrees) = fov_row(cam);
+                    push_item_to_section(base, s2, new_int_item(gameplay_fov::title_hash(cam), gameplay_fov::desc_hash(cam), sid, gameplay_fov::index_of_degrees(degrees), 0, gameplay_fov::OPTIONS as i32 - 1, 1, false, 0));
+                }
                 push_item_to_section(base, s2, new_float_item(H_OPT_HUD, H_DESC_HUD, SID_HUD, draft::hud_scale(), 0.8, 1.5, 0.05, false, 0));
                 if super::hook::minimap_zoom_available() {
                     push_item_to_section(base, s2, new_int_item(H_OPT_MINIMAP_ZOOM, H_DESC_MINIMAP_ZOOM, SID_MINIMAP_ZOOM, draft::minimap_zoom(), 1, 10, 1, false, 0));
@@ -2940,6 +2988,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let controller = get_sec(items, &SectionKey { hash: H_SEC_CONTROLLER, sort_order: 80 });
                 push_item_to_section(base, controller, new_bool_item(H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, draft::adaptive_triggers(), false, 0));
                 push_item_to_section(base, controller, new_bool_item(H_OPT_CONTROLLER_SPEAKER, H_DESC_CONTROLLER_SPEAKER, SID_CONTROLLER_SPEAKER, draft::controller_speaker(), false, 0));
+                push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, false, 0));
             }
             TAB_GRAPHICS_ID => {
                 push_graphics_group(base, items, 0, 110);

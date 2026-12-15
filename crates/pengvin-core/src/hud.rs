@@ -19,6 +19,17 @@ pub enum Level {
 
 impl Level {
     pub const ALL: [Level; 6] = [Level::Off, Level::Mini, Level::Fps, Level::Frame, Level::Full, Level::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Mini => "Mini",
+            Self::Fps => "FPS",
+            Self::Frame => "Frame timing",
+            Self::Full => "Full",
+            Self::Ultra => "Ultra",
+        }
+    }
 }
 
 crate::choices!(Level {
@@ -139,6 +150,24 @@ pub fn poll_keys(down: &[u8]) {
     poll(down, ON_PRESS.get().copied());
 }
 
+/// Steps the performance HUD by `delta` (wrapping through [`Level::ALL`]) and saves the choice
+/// outside a benchmark flight, as F3 does.
+pub fn step(delta: i32) -> Level {
+    step_with(delta, ON_PRESS.get().copied())
+}
+
+fn step_with(delta: i32, keep: Option<fn(Level)>) -> Level {
+    let (now, players) = change(|level| {
+        let next = (level as i32 + delta).rem_euclid(Level::ALL.len() as i32) as usize;
+        Level::ALL[next]
+    });
+    tracing::info!(level = ?now, "performance HUD");
+    if players && let Some(keep) = keep {
+        keep(now);
+    }
+    now
+}
+
 fn poll(down: &[u8], keep: Option<fn(Level)>) {
     let shift = down.iter().any(|key| matches!(key, 0x10 | 0xa0 | 0xa1));
     let fg_down = shift && down.contains(&F9);
@@ -154,11 +183,7 @@ fn poll(down: &[u8], keep: Option<fn(Level)>) {
             capture();
             return;
         }
-        let (now, players) = change(|level| Level::ALL[(level as usize + 1) % Level::ALL.len()]);
-        tracing::info!(level = ?now, "performance HUD");
-        if players && let Some(keep) = keep {
-            keep(now);
-        }
+        step_with(1, keep);
     }
 }
 
@@ -172,7 +197,7 @@ mod tests {
             panic!("display.perf_hud is not a choice");
         };
         assert_eq!(options.len(), Level::ALL.len(), "one choice per HUD level");
-        let labels: Vec<&str> = options.iter().map(|choice| choice.label).collect();
+        let labels: Vec<&str> = options.iter().map(|choice| choice.label.as_ref()).collect();
         assert!(labels.contains(&"Ultra"), "the config does not offer the Ultra level: {labels:?}");
     }
 
@@ -204,6 +229,9 @@ mod tests {
         assert!(!set(Level::Fps), "a level set in a flight is the flight's");
         finish_flight();
         assert_eq!(level(), Level::Full);
+        assert_eq!(step_with(-1, None), Level::Frame);
+        set(Level::Off);
+        assert_eq!(step_with(-1, None), Level::Ultra);
         set(start);
     }
 }

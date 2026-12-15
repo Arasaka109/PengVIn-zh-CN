@@ -188,10 +188,11 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
+        width: u64,
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => native.sampled_image_slot(view, key, vk_format, samples),
-            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples),
+            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples, width),
         }
     }
 
@@ -202,13 +203,14 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => {
                 native.storage_image_slot(view, atomic_view, key, vk_format, samples)
             }
             Self::Indexed(indexed) => {
-                indexed.storage_image_slot(view, atomic_view, key, vk_format, samples)
+                indexed.storage_image_slot(view, atomic_view, key, vk_format, samples, extent)
             }
         }
     }
@@ -265,8 +267,8 @@ mod tests {
         let tsharp = [0x0012_3456, 0, 0, 0x9000_0000, 0, 0, 0, 0];
         let cbv = pad(encode_cbv_vsharp(0x0001_2345_6780, 256));
         let structured = pad(encode_structured_buffer_vsharp(0x0001_2345_6780, 64, 16));
-        let srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 7, 0, 0);
-        let uav = encode_image_handle(SDIM_2D, NUM_U32, true, false, 0, 9, 11);
+        let srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 7, 0);
+        let uav = encode_image_handle(SDIM_2D, NUM_U32, true, false, 9, 11);
         let sampler = pad(encode_sampler_handle(1024));
 
         let unasked = || -> bool { panic!("a T# is classed without asking") };

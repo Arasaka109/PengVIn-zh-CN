@@ -1,8 +1,0 @@
-{
-  "crates/pengvin-gpu/src/d3d12x/ray_binning.comp": "1b2145eb0d2baba77f69808bf5e37fd69677b963a7812c30b4d2ce52b665d3cb",
-  "crates/pengvin-gpu/src/d3d12x/native/ray_binning_gfx103.rs": "e77148fa371bf94ca7ab3e7c65d8140d9f9b0dbe13e5b7c4fec1bd706a4293e7",
-  "crates/pengvin-gpu/src/d3d12x/native/ray_binning_gfx11.rs": "ff36c3fabaa8e9ea38af4a38486ae88a7392b5461b30e01f344cc333324b7472",
-  "crates/pengvin-gpu/src/d3d12x/native/registry.rs": "43775c690377ec3f45cb56d3f15b985f6260329cbe38bdf9ebafb586e9f92b70",
-  "crates/pengvin-gpu/examples/v08_uv_export.rs": "8ea670ab93fbea946237fa92a3043c4c752edc106483510820110e34f18fd828",
-  "docs/verification/v08-xtx/s08_parity_replay_uv.c": "ed1aca3638f1ac4d1200a1cd88ddd86b1073707719dd34b2f1c7850f0ffca1a8"
-}

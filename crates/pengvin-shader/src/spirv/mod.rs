@@ -12,6 +12,7 @@ mod fp_clean;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 mod gvn;
+mod mem2reg;
 mod harness;
 mod image;
 mod image_indexed;
@@ -55,6 +56,7 @@ mod turns;
 mod valu;
 pub(crate) use turns::turns_fixed;
 pub(crate) mod wave64;
+mod wave_plan;
 
 use crate::ShaderError;
 use crate::native::{HwStage, NativeProgram, StageIo};
@@ -811,7 +813,20 @@ pub fn translate_gfx10_to_spirv(
     float_mode::refuse_start(code, options.float_mode)?;
     let (cfg, rq_plan) = lifted(code, options)?;
     let plan = task::analyze(&cfg, code, options)?;
-    lower::lower_program(&cfg, options, &plan, &rq_plan)
+    // The group keeps `Paired`'s flat shape; the lowering is the one for a host's own waves.
+    let flat = flat_local_size(options);
+    let halves;
+    let wave_halves = !rq_plan.is_active() && wave_plan::halves_apart(&cfg, options);
+    let options = if wave_halves {
+        halves = ShaderOptions {
+            target: Target { wave64: Wave64::Native, ..options.target },
+            ..options.clone()
+        };
+        &halves
+    } else {
+        options
+    };
+    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave_halves)
 }
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {

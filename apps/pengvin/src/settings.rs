@@ -10,7 +10,7 @@ use pengvin_gpu::console::Console;
 use pengvin_gpu::external::dlss::{self, Dlss};
 use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
-use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameStart};
+use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameLatency, FrameStart};
 use pengvin_gpu::topology::Affinity;
 use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
@@ -44,6 +44,7 @@ pengvin_core::section! {
         pub display: Display,
         pub audio: Audio,
         pub input: Input,
+        pub discord: Discord,
         pub driver: Driver,
         pub run: Run,
         pub profiling: Profiling,
@@ -137,6 +138,49 @@ pengvin_core::section! {
         #[title = "Mod menu folder"]
         #[help = "F11 opens the mod menu in the title."]
         pub mod_menu: Option<Place> = None,
+        #[title = "Villain Wear folder"]
+        #[help = "F5 opens Villain Wear in the title."]
+        pub villain_wear: Option<Place> = None,
+    }
+}
+
+pengvin_core::choices!(DiscordIcon {
+    DiscordIcon::Pengvin => "PengVIn",
+    DiscordIcon::Discord => "Discord default",
+    DiscordIcon::Custom => "Custom",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordIcon {
+    Pengvin,
+    Discord,
+    Custom,
+}
+
+pengvin_core::section! {
+    pub struct Discord / DiscordLayer {
+        #[title = "Show in Discord"]
+        #[help = "Shows the title on your Discord profile while you play. Needs only the Discord app running."]
+        pub status: bool = false,
+        #[title = "Show missions"]
+        #[help = "The story mission you are in, by name."]
+        pub mission: bool = true,
+        #[title = "Show location"]
+        #[help = "Where you are and how you move, e.g. Driving in Key Lento."]
+        pub location: bool = true,
+        #[title = "Show time played"]
+        #[help = "How long this session has run."]
+        pub elapsed: bool = true,
+        #[title = "Icon"]
+        #[help = "Image shown on your Discord profile."]
+        pub icon: DiscordIcon = DiscordIcon::Pengvin,
+        #[title = "Custom icon link"]
+        #[help = "Direct link to the main image (https://...)."]
+        pub custom_icon: Option<String> = None,
+        #[title = "Custom small icon link"]
+        #[help = "Optional direct link to the small corner badge (https://...)."]
+        pub custom_small_icon: Option<String> = None,
     }
 }
 
@@ -159,6 +203,9 @@ pengvin_core::section! {
         #[title = "Low latency"]
         #[help = "Reduces input latency."]
         pub frame_start: FrameStart = FrameStart::default(),
+        #[title = "Frame latency"]
+        #[help = "2 can raise the frame rate at one frame more input latency."]
+        pub frame_latency: FrameLatency = FrameLatency::default(),
         #[title = "Render scale"]
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
@@ -321,6 +368,9 @@ pengvin_core::section! {
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
         #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free. The in-game menu switches it too, at once."]
         pub adaptive_triggers: bool = true,
+        #[title = "Light bar brightness"]
+        #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
+        pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
     }
 }
 
@@ -1324,6 +1374,19 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         first_person: s.title.first_person,
         mod_menu: s.title.mod_menu.clone(),
         asi: s.title.mods.clone(),
+        discord: s.discord.status.then(|| pengvin_loader::presence::Show {
+            mission: s.discord.mission,
+            location: s.discord.location,
+            elapsed: s.discord.elapsed,
+            icon: match s.discord.icon {
+                DiscordIcon::Pengvin => pengvin_loader::presence::Icon::Pengvin,
+                DiscordIcon::Discord => pengvin_loader::presence::Icon::Discord,
+                DiscordIcon::Custom => pengvin_loader::presence::Icon::Custom {
+                    large: s.discord.custom_icon.clone(),
+                    small: s.discord.custom_small_icon.clone(),
+                },
+            },
+        }),
         benchmark_session: script.benchmark_session.clone(),
         script: drive.map(|route| pengvin_loader::script_hook::Script {
             route,
@@ -1419,6 +1482,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             folder: s.paths.dlssg(),
         }),
         frame_start: s.display.frame_start,
+        frame_latency: s.display.frame_latency,
         discard: pengvin_gpu::settings::Discard {
             zero: s.dev.discard_zero,
             poison: s.dev.discard_poison.clone(),
@@ -1471,6 +1535,7 @@ pub fn install(settings: &Settings, decided: &Decided) {
         },
     });
     pengvin_loader::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
+    pengvin_loader::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
     pengvin_loader::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());

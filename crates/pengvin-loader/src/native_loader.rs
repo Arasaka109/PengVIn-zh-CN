@@ -48,6 +48,7 @@ struct Mapped {
     name: String,
     base: usize,
     size: usize,
+    entry: u32,
     exports: Vec<pengvin_pe::ExportInfo>,
 }
 
@@ -74,6 +75,37 @@ impl pengvin_win32::loader::Modules for Registry {
             .find(|m| m.name.eq_ignore_ascii_case(file))
             .map(|m| m.base)
             .or_else(|| system_module(file))
+    }
+
+    fn images(&self) -> Vec<pengvin_win32::loader::ModuleImage> {
+        let mut images: Vec<_> = MODULES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|m| pengvin_win32::loader::ModuleImage {
+                base: m.base,
+                size: m.size as u32,
+                entry: m.entry,
+                name: m.name.clone(),
+            })
+            .collect();
+        images.sort_unstable_by_key(|image| image.base);
+        images.dedup_by_key(|image| image.base);
+        images
+    }
+
+    fn image(&self, base: usize) -> Option<pengvin_win32::loader::ModuleImage> {
+        MODULES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|m| m.base == base)
+            .map(|m| pengvin_win32::loader::ModuleImage {
+                base: m.base,
+                size: m.size as u32,
+                entry: m.entry,
+                name: m.name.clone(),
+            })
     }
 }
 
@@ -214,6 +246,7 @@ unsafe fn map_bytes(
         name: name.clone(),
         base,
         size: info.size_of_image as usize,
+        entry: info.entry_rva,
         exports: info.exports.clone(),
     });
     Ok(NativeLoadedImage {
@@ -285,9 +318,13 @@ unsafe fn map_imports(
         };
         // SAFETY: as above.
         let dll = unsafe { map_one(&path, None)? };
+        let base = dll.image_base as usize;
         let imports = dll.info.clone();
         // SAFETY: as above.
-        unsafe { map_imports(&imports, dir, wanted, seen, dlls)? };
+        if let Err(err) = unsafe { map_imports(&imports, dir, wanted, seen, dlls) } {
+            forget_mapped_bases(&[base]);
+            return Err(err);
+        }
         dlls.push(dll);
     }
     Ok(())
@@ -636,10 +673,7 @@ pub unsafe fn load_late(
                     Ok(img) => new.push(img),
                     Err(err) => {
                         let bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
-                        MODULES
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .retain(|m| !bases.contains(&m.base));
+                        forget_mapped_bases(&bases);
                         return Err(err);
                     }
                 }
@@ -648,30 +682,46 @@ pub unsafe fn load_late(
             // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
             let image = unsafe { map_one(&path, Some(first))? };
             // SAFETY: as above.
-            unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new)? };
+            if let Err(err) = unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new) } {
+                let mut bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
+                bases.push(image.image_base as usize);
+                forget_mapped_bases(&bases);
+                return Err(err);
+            }
             new.push(image);
         }
         let resolver = MappedDlls { inner: first };
-        let mut loaded = Vec::new();
-        for dll in &new {
-            // SAFETY: mapped at `image_base` as `info` describes, not yet protected.
-            let bound = unsafe { resolve_imports(dll.image_base, &dll.info, &resolver, false)? };
-            // SAFETY: bound and still writable; none of its code has run.
-            unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
-            // Recorded before DllMain below: mods (ViceHook) read their own
-            // path in DllMain via GetModuleFileName and assume success.
-            pengvin_win32::loader::register_module_path(
-                dll.image_base as usize,
-                dir.join(&dll.name),
-            );
-            // SAFETY: bound and still writable; none of its code has run.
-            unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
-            unsafe {
-                crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
-            };
-            apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
-            loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
-        }
+        let bound = (|| -> Result<Vec<LateDll>> {
+            let mut loaded = Vec::new();
+            for dll in &new {
+                // SAFETY: mapped at `image_base` as `info` describes, not yet protected.
+                let bound = unsafe { resolve_imports(dll.image_base, &dll.info, &resolver, false)? };
+                // SAFETY: bound and still writable; none of its code has run.
+                unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
+                // Recorded before DllMain below: mods (ViceHook) read their own
+                // path in DllMain via GetModuleFileName and assume success.
+                pengvin_win32::loader::register_module_path(
+                    dll.image_base as usize,
+                    dir.join(&dll.name),
+                );
+                // SAFETY: bound and still writable; none of its code has run.
+                unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
+                unsafe {
+                    crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
+                };
+                apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
+                loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
+            }
+            Ok(loaded)
+        })();
+        let loaded = match bound {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
+                forget_mapped_bases(&bases);
+                return Err(err);
+            }
+        };
         let entries: Vec<(String, usize, u32)> =
             new.iter().map(|d| (d.name.clone(), d.image_base as usize, d.info.entry_rva)).collect();
         new.into_iter().for_each(std::mem::forget);
@@ -717,6 +767,20 @@ pub(crate) fn forget_loaded(base: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|m| m.base != base);
+}
+
+/// Drop the loader registrations of a newly mapped batch whose owned
+/// `NativeLoadedImage`s are about to fall out of scope; their `Drop` removes
+/// the SEH tables and releases the reservations.
+fn forget_mapped_bases(bases: &[usize]) {
+    for &base in bases {
+        crate::teb_peb::forget_image(base);
+        pengvin_win32::loader::forget_module_path(base);
+    }
+    MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|m| !bases.contains(&m.base));
 }
 
 fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Result<*mut u8> {
@@ -1194,6 +1258,53 @@ mod tests {
     }
 
     #[test]
+    fn failed_binding_unregisters_the_whole_mapped_batch() {
+        struct EmptyResolver;
+        impl ImportResolver for EmptyResolver {
+            fn resolve(&self, _dll: &str, _symbol: &ImportSymbol) -> Resolution {
+                Resolution::Missing
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_root.asi";
+        let helper_file = "rollback_helper.dll";
+        let mut root_bytes = minimal_pe_with_import(helper_file, "HelperFn");
+        let mut helper_bytes = minimal_pe_with_import_and_export(
+            "missing_leaf_xyz.dll",
+            "GhostFn",
+            helper_file,
+            "HelperFn",
+        );
+        // Minimal base-relocation data directory so an image remapped away from
+        // its preferred base still binds (there are no relocations to apply).
+        for pe in [&mut root_bytes, &mut helper_bytes] {
+            let opt = 0x84 + 20;
+            let dd_reloc = opt + 112 + 5 * 8;
+            pe[dd_reloc..dd_reloc + 4].copy_from_slice(&0x1180u32.to_le_bytes());
+            pe[dd_reloc + 4..dd_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
+            let raw = 0x200 + 0x180;
+            pe[raw..raw + 4].copy_from_slice(&0u32.to_le_bytes());
+            pe[raw + 4..raw + 8].copy_from_slice(&8u32.to_le_bytes());
+        }
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(helper_file), &helper_bytes).unwrap();
+
+        let _err = unsafe { load_late(root_file, dir.path(), &|_| true, &EmptyResolver, false) }
+            .expect_err("binding must fail before DllMain in this test process");
+        assert_eq!(mapped_named(root_file), None, "failed root stays out of MODULES");
+        assert_eq!(mapped_named(helper_file), None, "failed dependency stays out of MODULES");
+        assert_eq!(pengvin_win32::loader::module_named(root_file), None);
+        assert_eq!(pengvin_win32::loader::module_named(helper_file), None);
+        let images = pengvin_win32::loader::images().unwrap_or_default();
+        assert!(
+            images
+                .iter()
+                .all(|image| image.name != root_file && image.name != helper_file),
+            "failed batch stays out of the loader registry: {images:?}"
+        );
+    }
+
+    #[test]
     fn forget_loaded_clears_modules_seh_and_module_path() {
         let functions: &'static [crate::seh::RuntimeFunction] = Box::leak(Box::new([
             crate::seh::RuntimeFunction {
@@ -1223,6 +1334,7 @@ mod tests {
                 name: name.to_owned(),
                 base,
                 size,
+                entry: 0,
                 exports: Vec::new(),
             });
         pengvin_win32::loader::register_module_path(base, PathBuf::from(format!("/mods/{name}")));

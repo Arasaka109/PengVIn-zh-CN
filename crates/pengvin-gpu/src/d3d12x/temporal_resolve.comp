@@ -57,8 +57,6 @@ uint64_t arenaAddress(uint64_t addr, uint64_t bytes) {
     return globals.arena + (globals.size >= bytes && addr <= globals.size - bytes ? addr : 0ul);
 }
 
-// A handle: word 0 holds the magic, the class and the UAV flag; words 1
-// and 2 hold the sampled and storage slots.
 bool handleValid(TSharp h) { return (h.x >> 16) == 0x4E56u; }
 uint handleClass(TSharp h) { return handleValid(h) ? (h.x >> 4) & 3u : 0u; }
 
@@ -98,7 +96,7 @@ uvec4 rawRow(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
 vec4 read2D(uint flags, TSharp h, ivec4 pixel, int lod) {
     uint kind = handleClass(h);
     if (handleValid(h) && (h.x & 0x40u) != 0u) {
-        uint slot = min(h.z, 16383u);
+        uint slot = h.z;
         if (kind == 1u) return uintBitsToFloat(imageLoad(storageU[slot], pixel.xy));
         if (kind == 2u) return intBitsToFloat(imageLoad(storageI[slot], pixel.xy));
         return imageLoad(storageF[slot], pixel.xy);
@@ -110,7 +108,7 @@ vec4 read2D(uint flags, TSharp h, ivec4 pixel, int lod) {
 }
 
 void write2D(uint flags, TSharp h, ivec4 pixel, int lod, vec4 value) {
-    uint slot = handleValid(h) ? min(h.z, 16383u) : 0u;
+    uint slot = handleValid(h) ? h.z : 0u;
     if (slot == 0u) return;
     uint kind = handleClass(h);
     if (kind == 1u) imageStore(storageU[slot], pixel.xy, floatBitsToUint(value));
@@ -206,7 +204,9 @@ vec4 row(uvec4 d, uint off) {
 // bits of word 3 followed by the high bits of the base and last mip.
 TSharp imageView(uint slot, uint off) {
 #ifdef REBASED
-    return table(slot, off).data[0];
+    uvec4 h = table(slot, off).data[0];
+    if ((h.x & 0x40u) != 0u) return uvec4(h.x, 0u, h.y & 0x3fffu, 0u);
+    return uvec4(h.x, h.y & 0x3fffffffu, 0u, 0u);
 #else
     Table t = table(slot, off);
     uvec4 a = t.data[0], b = t.data[1];

@@ -38,10 +38,12 @@
 //! was out (all answered "not busy", as the stock pager would without page lists). `breaches` is the
 //! allocator's total of broken invariants. Last the process: `fds`
 //! of `fd_limit` (the soft limit) and `maps` (lines of `/proc/self/maps`) of `max_map_count`, and
-//! of those the lines starting in window A (`maps_a`) and in window B (`maps_b`); last, the three
-//! names (path, or `anon`) with the most lines (`maps_top`, `name:lines`), after `held`: for
-//! each holder of the pager's locks in the window (a hook, or the trimmer, pool maker or this
-//! line's thread), `name:calls:title_wait_ms:owner_wait_ms:held_ms:longest_ms`; last
+//! of those the lines starting in window A (`maps_a`) and in window B (`maps_b`).
+//! `maps`, `maps_a`, `maps_b` and `maps_top` (below) are read in the first 5 s window and then in
+//! every 12th, so they can be up to 55 s old (older after a failed read).
+//! Last, the three names (path, or `anon`) with the most lines (`maps_top`, `name:lines`), after
+//! `held`: for each holder of the pager's locks in the window (a hook, or the trimmer, pool maker
+//! or this line's thread), `name:calls:title_wait_ms:owner_wait_ms:held_ms:longest_ms`; last
 //! `mapping_parts`, the recorded mappings' pages and ms by what each cost (`block`: through blocks
 //! shown already, `kept`: a kept page pool handed again, `made`: through blocks shown or made for
 //! them, `go`: let go, `pool`: a 64 KiB pool from the stock for a sparse page); `footprint_mib`, what is backed now by what it holds (`unused`: blocks
@@ -295,12 +297,44 @@ fn map_count() -> Option<u64> {
 }
 
 /// Lines of `/proc/self/maps` in all, and those starting in each of `windows`.
-fn map_census(windows: &[(usize, usize); 2]) -> Option<(u64, [u64; 2], String)> {
+fn map_census(windows: &[(usize, usize); 2]) -> Option<MapCensus> {
     let text = std::fs::read_to_string("/proc/self/maps").ok()?;
     Some(census_of(&text, windows))
 }
 
-fn census_of(text: &str, windows: &[(usize, usize); 2]) -> (u64, [u64; 2], String) {
+/// The map census is read once in this many windows, so the maps fields of the line can be up to
+/// 55 s old.
+const CENSUS_EVERY: u32 = 12;
+
+/// Lines of `/proc/self/maps` in all, those starting in each of the two windows, and the top names.
+type MapCensus = (u64, [u64; 2], String);
+
+/// Counts windows and keeps the last census read, so the file is read in the first window and
+/// then in every `CENSUS_EVERY`th.
+#[derive(Default)]
+struct CensusCarry {
+    window: u32,
+    last: Option<MapCensus>,
+}
+
+impl CensusCarry {
+    /// The census for this window: `read` runs in a reading window; when it gives `Some` that
+    /// replaces the carried one and is returned. When it gives `None` this returns `None` too (the
+    /// caller falls back to the line count) and the carried one is kept for the next window. In
+    /// the other windows the carried one is returned, or `None` if there is none.
+    fn take(&mut self, read: impl FnOnce() -> Option<MapCensus>) -> Option<&MapCensus> {
+        let reading = self.window.is_multiple_of(CENSUS_EVERY);
+        self.window = self.window.wrapping_add(1);
+        if !reading {
+            return self.last.as_ref();
+        }
+        let census = read()?;
+        self.last = Some(census);
+        self.last.as_ref()
+    }
+}
+
+fn census_of(text: &str, windows: &[(usize, usize); 2]) -> MapCensus {
     let mut inside = [0u64; 2];
     let mut lines = 0u64;
     let mut by_name: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
@@ -355,6 +389,7 @@ pub(super) fn start(sample: fn() -> Option<Sample>) {
             let limits = Limits::read();
             let mut before = Sample::default();
             let mut since = Instant::now();
+            let mut carry = CensusCarry::default();
             loop {
                 std::thread::sleep(WINDOW);
                 let Some(mut now) = sample() else {
@@ -365,11 +400,11 @@ pub(super) fn start(sample: fn() -> Option<Sample>) {
                 super::vram::report(&now, window_ms);
                 now.fds = open_fds();
                 let mut maps_top = String::new();
-                match map_census(&now.windows) {
+                match carry.take(|| map_census(&now.windows)) {
                     Some((lines, inside, top)) => {
-                        now.maps = Some(lines);
-                        now.maps_in = inside;
-                        maps_top = top;
+                        now.maps = Some(*lines);
+                        now.maps_in = *inside;
+                        maps_top = top.clone();
                     }
                     None => now.maps = map_count(),
                 }
@@ -440,5 +475,39 @@ mod tests {
         let (lines, inside, top) = census_of(text, &windows);
         assert_eq!((lines, inside), (3, [1, 1]));
         assert_eq!(top, "anon:2,/x:1");
+    }
+
+    #[test]
+    fn the_census_is_read_in_windows_0_12_and_24_and_carried_between() {
+        let tagged = |n: u64| (n, [n, n + 1], format!("top{n}"));
+        // What each read window's read gives; a failed read is `None`.
+        let cases: [(&str, [Option<u64>; 3]); 3] = [
+            ("every read works", [Some(1), Some(2), Some(3)]),
+            ("the second read fails", [Some(1), None, Some(3)]),
+            ("the first read fails", [None, Some(2), Some(3)]),
+        ];
+        for (name, results) in cases {
+            let mut carry = CensusCarry::default();
+            let mut reads = Vec::new();
+            for window in 0..25u32 {
+                let result = results.get((window / CENSUS_EVERY) as usize).copied().flatten();
+                let given = carry
+                    .take(|| {
+                        reads.push(window);
+                        result.map(tagged)
+                    })
+                    .cloned();
+                let [first, second, third] = results;
+                let want = match window {
+                    0..=11 => first,
+                    12 => second,
+                    13..=23 => second.or(first),
+                    _ => third,
+                };
+                // A failed read gives nothing in its own window; later ones carry what was kept.
+                assert_eq!(given, want.map(tagged), "case {name}, window {window}");
+            }
+            assert_eq!(reads, [0, 12, 24], "case {name}");
+        }
     }
 }

@@ -296,7 +296,7 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
     if let Shape::Choice { options, .. } = &entry.shape
         && let Some(option) = options.iter().find(|option| option.value == *value)
     {
-        return option.label.to_owned();
+        return option.label.to_string();
     }
     match value {
         toml::Value::Boolean(true) => "On".to_owned(),

@@ -92,6 +92,7 @@ impl Card for Numbered {
         &self,
         _: u64,
         _: &HandleView,
+        _: Self::View,
         _: Option<&Arc<HostTexture>>,
         _: &[u32; 8],
         store: &mut dyn FnMut(),

@@ -434,6 +434,12 @@ impl ObjectStore {
     }
 
     fn save_in(&self, dir: &Path, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
+        Self::check_storable(binary)?;
+        self.store_plain(dir, key, &entry_header(binary), binary)
+    }
+
+    /// The refusals that apply to every save: the store is not kept, or there is nothing to keep.
+    fn check_storable(binary: &[u8]) -> std::io::Result<()> {
         if SET_ASIDE.load(Ordering::Relaxed) || KEEPING_STOPPED.load(Ordering::Relaxed) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -446,36 +452,206 @@ impl ObjectStore {
                 "empty shader object binary",
             ));
         }
-        let final_path = Self::entry_path_in(dir, key);
+        Ok(())
+    }
+
+    /// A new temporary name in the shard directory of `final_path`, which is created.
+    fn tmp_beside(final_path: &Path, key: &[u8; 32]) -> std::io::Result<PathBuf> {
         let parent = final_path
             .parent()
             .expect("entry path always has shard parent");
         std::fs::create_dir_all(parent)?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(
+        Ok(parent.join(format!(
             "{}.{}.{seq}.tmp",
             hex_32(key),
             std::process::id()
-        ));
-        let header = entry_header(binary);
+        )))
+    }
+
+    /// Makes the temporary name `tmp_path` with `make`, which fails with `AlreadyExists` when the
+    /// name is taken. A process that was killed leaves its temporary names behind, and one of them
+    /// can be a second name of a stored entry: it is unlinked, never opened, because a write
+    /// through it would change that entry in place. The name is then made once more.
+    fn make_tmp<T>(tmp_path: &Path, make: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+        match make() {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(tmp_path);
+                make()
+            }
+            made => made,
+        }
+    }
+
+    /// Writes the entry (`header`, then `binary`) to the new file `tmp_path`; on an error it is gone.
+    fn write_tmp(tmp_path: &Path, header: &[u8; HEADER_LEN], binary: &[u8]) -> std::io::Result<()> {
         let write_res = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp_path)?;
-            f.write_all(&header)?;
+            let mut f = Self::make_tmp(tmp_path, || {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(tmp_path)
+            })?;
+            f.write_all(header)?;
             f.write_all(binary)?;
             Ok(())
         })();
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(tmp_path);
         }
-        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
+        write_res
+    }
+
+    /// Renames `tmp_path` onto `final_path`; the temporary name is gone again on an error.
+    fn rename_tmp(tmp_path: &Path, final_path: &Path) -> std::io::Result<()> {
+        let renamed = std::fs::rename(tmp_path, final_path);
+        if renamed.is_err() {
+            let _ = std::fs::remove_file(tmp_path);
         }
+        renamed
+    }
+
+    /// Counts `names` stored names and the `bytes` really written to disk for them.
+    fn count_saved(&self, names: u64, bytes: u64) {
+        self.saves.fetch_add(names, Ordering::Relaxed);
+        self.bytes_saved.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// One entry written whole under its own name: a new file, renamed onto the name. No writer
+    /// may change an entry's file in place, because another name can be a link to that file.
+    fn store_plain(
+        &self,
+        dir: &Path,
+        key: &[u8; 32],
+        header: &[u8; HEADER_LEN],
+        binary: &[u8],
+    ) -> std::io::Result<usize> {
+        let final_path = Self::entry_path_in(dir, key);
+        let tmp_path = Self::tmp_beside(&final_path, key)?;
+        Self::write_tmp(&tmp_path, header, binary)?;
+        Self::rename_tmp(&tmp_path, &final_path)?;
         let written = HEADER_LEN + binary.len();
-        self.saves.fetch_add(1, Ordering::Relaxed);
-        self.bytes_saved.fetch_add(written as u64, Ordering::Relaxed);
+        self.count_saved(1, written as u64);
         Ok(written)
+    }
+
+    /// Stores `binary` under the object `key`, and under the SPIR-V key too when that entry is
+    /// missing or `replace_spirv` asks for it.
+    pub(crate) fn save_with_spirv(
+        &self,
+        key: &[u8; 32],
+        spirv_key: Option<&[u8; 32]>,
+        replace_spirv: bool,
+        binary: &[u8],
+    ) -> std::io::Result<()> {
+        self.save_with_spirv_by(key, spirv_key, replace_spirv, binary, &|from, to| {
+            std::fs::hard_link(from, to)
+        })
+    }
+
+    /// [`Self::save_with_spirv`] with the link operation as a parameter.
+    ///
+    /// A name that holds the same bytes as another is a hard link to it: the bytes are written
+    /// once. Entries are never written in place, so a link cannot change under its other name;
+    /// every replacement is a rename of a new name. A link that is refused for any reason is
+    /// replaced by a plain write of the name.
+    fn save_with_spirv_by(
+        &self,
+        key: &[u8; 32],
+        spirv_key: Option<&[u8; 32]>,
+        replace_spirv: bool,
+        binary: &[u8],
+        link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some(spirv_key) = spirv_key else {
+            return self.save(key, binary).map(drop);
+        };
+        Self::check_storable(binary)?;
+        let header = entry_header(binary);
+        let spirv_path = Self::entry_path_in(&self.spirv_root, spirv_key);
+        if Self::holds_entry(&spirv_path, &header, binary) {
+            return self.adopt_spirv_entry(key, &spirv_path, &header, binary, link);
+        }
+        if replace_spirv || !self.contains_spirv(spirv_key) {
+            return self.store_pair(key, spirv_key, &header, binary, link);
+        }
+        self.store_plain(&self.root, key, &header, binary).map(drop)
+    }
+
+    /// Whether the file at `path` is exactly the entry of `binary`, every byte.
+    fn holds_entry(path: &Path, header: &[u8; HEADER_LEN], binary: &[u8]) -> bool {
+        std::fs::read(path).is_ok_and(|raw| {
+            raw.len() == HEADER_LEN + binary.len()
+                && raw[..HEADER_LEN] == header[..]
+                && raw[HEADER_LEN..] == *binary
+        })
+    }
+
+    /// Stores the object name as a link to the equal SPIR-V entry, which stays as it is.
+    ///
+    /// If the SPIR-V entry is replaced between the compare and the link, the object name links
+    /// to another whole entry of the same SPIR-V key, which is valid content.
+    fn adopt_spirv_entry(
+        &self,
+        key: &[u8; 32],
+        spirv_path: &Path,
+        header: &[u8; HEADER_LEN],
+        binary: &[u8],
+        link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let object_path = self.entry_path(key);
+        let tmp_path = Self::tmp_beside(&object_path, key)?;
+        if Self::make_tmp(&tmp_path, || link(spirv_path, &tmp_path)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return self.store_plain(&self.root, key, header, binary).map(drop);
+        }
+        Self::rename_tmp(&tmp_path, &object_path)?;
+        // Renaming a name onto another name of the same file does nothing and keeps both.
+        let _ = std::fs::remove_file(&tmp_path);
+        self.count_saved(1, 0);
+        Ok(())
+    }
+
+    /// Writes the entry once under the object name and links the SPIR-V name to the same file.
+    fn store_pair(
+        &self,
+        key: &[u8; 32],
+        spirv_key: &[u8; 32],
+        header: &[u8; HEADER_LEN],
+        binary: &[u8],
+        link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let object_path = self.entry_path(key);
+        let spirv_path = Self::entry_path_in(&self.spirv_root, spirv_key);
+        let object_tmp = Self::tmp_beside(&object_path, key)?;
+        Self::write_tmp(&object_tmp, header, binary)?;
+        let spirv_tmp = match Self::tmp_beside(&spirv_path, spirv_key) {
+            // The SPIR-V shard cannot be made: no link.
+            Err(_) => None,
+            Ok(tmp) => match Self::make_tmp(&tmp, || link(&object_tmp, &tmp)) {
+                // The link is refused: the half-made name is removed, no link.
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    None
+                }
+                Ok(()) => Some(tmp),
+            },
+        };
+        if let Err(err) = Self::rename_tmp(&object_tmp, &object_path) {
+            if let Some(tmp) = &spirv_tmp {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(err);
+        }
+        self.count_saved(1, (HEADER_LEN + binary.len()) as u64);
+        match spirv_tmp {
+            Some(tmp) => {
+                if Self::rename_tmp(&tmp, &spirv_path).is_ok() {
+                    self.count_saved(1, 0);
+                }
+            }
+            None => {
+                let _ = self.save_spirv(spirv_key, binary);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn entry_count(&self) -> usize {
@@ -1044,4 +1220,513 @@ mod tests {
         assert_eq!(store_layout.load_spirv(&spirv_key), None);
     }
 
+    fn spirv_entry_path(store: &ObjectStore, spirv_key: &[u8; 32]) -> PathBuf {
+        ObjectStore::entry_path_in(&store.spirv_root, spirv_key)
+    }
+
+    fn inode(path: &Path) -> u64 {
+        std::fs::metadata(path).expect("entry file").ino()
+    }
+
+    fn links(path: &Path) -> u64 {
+        std::fs::metadata(path).expect("entry file").nlink()
+    }
+
+    /// Every temporary file in the shard directories of the object and the SPIR-V root.
+    fn leftover_tmp_files(store: &ObjectStore) -> Vec<PathBuf> {
+        [&store.root, &store.spirv_root]
+            .into_iter()
+            .filter_map(|root| std::fs::read_dir(root).ok())
+            .flat_map(|shards| shards.flatten())
+            .filter_map(|shard| std::fs::read_dir(shard.path()).ok())
+            .flat_map(|files| files.flatten())
+            .map(|file| file.path())
+            .filter(|file| file.extension().is_some_and(|ext| ext == "tmp"))
+            .collect()
+    }
+
+    fn entry_len(binary: &[u8]) -> u64 {
+        (HEADER_LEN + binary.len()) as u64
+    }
+
+    /// A link that fails, after leaving an empty file under the new name as a broken one may.
+    fn refuse(kind: std::io::ErrorKind) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
+        move |_, to| {
+            let _ = std::fs::write(to, b"");
+            Err(kind.into())
+        }
+    }
+
+    /// Flips one bit of the byte at offset `at` of the entry file, in place.
+    fn damage_in_place(path: &Path, at: usize) {
+        let mut raw = std::fs::read(path).expect("entry file");
+        raw[at] ^= 0x01;
+        std::fs::write(path, &raw).expect("damaged in place");
+    }
+
+    #[test]
+    fn a_saved_pair_is_one_inode_under_both_keys() {
+        // Arrange
+        let scratch = Scratch::new("pair-link");
+        let store = scratch.store();
+        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+        let binary = vec![0x5a; 256];
+
+        // Act
+        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
+
+        // Assert
+        assert_eq!(store.load(&k).as_ref(), Some(&binary));
+        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
+        let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
+        assert_eq!(inode(&object), inode(&spirv), "one inode under both names");
+        assert_eq!(links(&object), 2);
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+        let stats = store.stats();
+        assert_eq!(stats.saves, 2, "both names are stored");
+        assert_eq!(stats.bytes_saved, entry_len(&binary), "the bytes are written once");
+    }
+
+    #[test]
+    fn a_refused_link_leaves_two_whole_entries() {
+        use std::io::ErrorKind::*;
+        let kinds = [PermissionDenied, Unsupported, CrossesDevices, NotFound, AlreadyExists, Other];
+        for kind in kinds {
+            // Arrange
+            let scratch = Scratch::new("pair-refused");
+            let store = scratch.store();
+            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+            let binary = vec![0x5a; 256];
+
+            // Act
+            store
+                .save_with_spirv_by(&k, Some(&sk), true, &binary, &refuse(kind))
+                .expect("pair save");
+
+            // Assert
+            let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
+            assert_ne!(inode(&object), inode(&spirv), "{kind:?}");
+            assert_eq!(store.load(&k).as_ref(), Some(&binary), "{kind:?}");
+            assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary), "{kind:?}");
+            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{kind:?}");
+            let stats = store.stats();
+            assert_eq!(stats.saves, 2, "{kind:?}");
+            assert_eq!(stats.bytes_saved, 2 * entry_len(&binary), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn rewriting_one_name_of_a_pair_leaves_the_other_whole() {
+        #[derive(Clone, Copy)]
+        enum Rewrite {
+            ObjectAlone,
+            SpirvAlone,
+            ObjectInAPairSave,
+            SpirvInAPairSave,
+            ObjectAdoptingAnotherSpirvEntry,
+        }
+        use Rewrite::*;
+        let (old, new) = (vec![0x5a; 64], vec![0xa5; 80]);
+        // (case, how the name is rewritten, the rewritten name is the object name). Saving `k` under
+        // a second SPIR-V key does not happen in a run; here it is the way to rewrite an object name
+        // that is still a link to another name's file.
+        let cases = [
+            ("object name saved alone", ObjectAlone, true),
+            ("spirv name saved alone", SpirvAlone, false),
+            ("object name replaced by a pair save", ObjectInAPairSave, true),
+            ("spirv name replaced by a pair save", SpirvInAPairSave, false),
+            ("object name linked to another spirv entry", ObjectAdoptingAnotherSpirvEntry, true),
+        ];
+        for (case, how, rewrite_object) in cases {
+            // Arrange
+            let scratch = Scratch::new("pair-rewrite");
+            let store = scratch.store();
+            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+            let (other_k, other_sk) = (key(0xa3, 0x03), key(0xb4, 0x04));
+            store.save_with_spirv(&k, Some(&sk), true, &old).expect("pair save");
+            if matches!(how, ObjectAdoptingAnotherSpirvEntry) {
+                store.save_spirv(&other_sk, &new).expect("another spirv entry");
+            }
+
+            // Act
+            match how {
+                ObjectAlone => store.save(&k, &new).map(drop),
+                SpirvAlone => store.save_spirv(&sk, &new).map(drop),
+                ObjectInAPairSave => store.save_with_spirv(&k, Some(&other_sk), true, &new),
+                SpirvInAPairSave => store.save_with_spirv(&other_k, Some(&sk), true, &new),
+                ObjectAdoptingAnotherSpirvEntry => {
+                    store.save_with_spirv(&k, Some(&other_sk), false, &new)
+                }
+            }
+            .expect("rewrite");
+
+            // Assert
+            let (kept, rewritten) = if rewrite_object {
+                (store.load_spirv(&sk), store.load(&k))
+            } else {
+                (store.load(&k), store.load_spirv(&sk))
+            };
+            assert_eq!(kept.as_ref(), Some(&old), "{case}: the other name");
+            assert_eq!(rewritten.as_ref(), Some(&new), "{case}: the rewritten name");
+            let also_new = match how {
+                ObjectInAPairSave | ObjectAdoptingAnotherSpirvEntry => Some(store.load_spirv(&other_sk)),
+                SpirvInAPairSave => Some(store.load(&other_k)),
+                ObjectAlone | SpirvAlone => None,
+            };
+            if let Some(loaded) = also_new {
+                assert_eq!(loaded.as_ref(), Some(&new), "{case}: the second name of the save");
+            }
+            let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
+            assert_ne!(inode(&object), inode(&spirv), "{case}");
+            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_replacing_pair_save_replaces_both_names() {
+        let (old, new) = (vec![0x5a; 64], vec![0xa5; 80]);
+        // (case, replace_spirv, binary saved, bytes the spirv entry holds after, spirv inode kept,
+        // object name on the spirv entry's inode)
+        let cases = [
+            ("replace with new bytes", true, &new, &new, false, true),
+            ("keep other bytes", false, &new, &old, true, false),
+            ("replace with equal bytes", true, &old, &old, true, true),
+        ];
+        for (case, replace, binary, want_spirv, keeps_inode, shared) in cases {
+            // Arrange
+            let scratch = Scratch::new("pair-replace");
+            let store = scratch.store();
+            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+            store.save_spirv(&sk, &old).expect("spirv entry");
+            let spirv = spirv_entry_path(&store, &sk);
+            let before = inode(&spirv);
+
+            // Act
+            store.save_with_spirv(&k, Some(&sk), replace, binary).expect("pair save");
+
+            // Assert
+            assert_eq!(store.load(&k).as_ref(), Some(binary), "{case}");
+            assert_eq!(store.load_spirv(&sk).as_ref(), Some(want_spirv), "{case}");
+            assert_eq!(inode(&spirv) == before, keeps_inode, "{case}: spirv inode");
+            assert_eq!(inode(&store.entry_path(&k)) == inode(&spirv), shared, "{case}: one inode");
+            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_linked_entry_is_repaired_for_both_names() {
+        // Arrange
+        let scratch = Scratch::new("pair-damaged");
+        let store = scratch.store();
+        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+        let binary = vec![0x5a; 256];
+        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
+        damage_in_place(&store.entry_path(&k), HEADER_LEN + 2);
+        assert_eq!(store.load(&k), None, "the damage is seen through the object name");
+        assert_eq!(store.load_spirv(&sk), None, "and through the SPIR-V name");
+
+        // Act
+        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("repairing save");
+
+        // Assert
+        assert_eq!(store.load(&k).as_ref(), Some(&binary));
+        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn removing_one_name_keeps_the_other() {
+        for remove_object_side in [true, false] {
+            // Arrange
+            let scratch = Scratch::new("pair-remove");
+            let store = scratch.store();
+            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+            let binary = vec![0x5a; 256];
+            store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
+
+            // Act
+            let gone = if remove_object_side { &store.root } else { &store.spirv_root };
+            std::fs::remove_dir_all(gone).expect("remove one identity directory");
+
+            // Assert
+            let kept = if remove_object_side { store.load_spirv(&sk) } else { store.load(&k) };
+            assert_eq!(kept.as_ref(), Some(&binary), "object side removed: {remove_object_side}");
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_pair_leave_whole_entries_and_no_tmp() {
+        // Arrange
+        let scratch = Scratch::new("pair-same-key");
+        let store = scratch.store();
+        let (k, sk) = (key(0xdd, 0x01), key(0xee, 0x02));
+        let binary = vec![0x5a; 4096];
+
+        // Act
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
+                    }
+                });
+            }
+        });
+
+        // Assert
+        assert_eq!(store.load(&k).as_ref(), Some(&binary));
+        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
+        assert_eq!(store.entry_count(), 1);
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_spirv_name_that_cannot_be_replaced_leaves_the_object_entry_whole() {
+        // Arrange
+        let scratch = Scratch::new("pair-spirv-blocked");
+        let store = scratch.store();
+        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+        let binary = vec![0x5a; 256];
+        std::fs::create_dir_all(spirv_entry_path(&store, &sk)).expect("a directory in the way");
+
+        // Act
+        let saved = store.save_with_spirv(&k, Some(&sk), true, &binary);
+
+        // Assert
+        saved.expect("the failed SPIR-V name is not an error");
+        assert_eq!(store.load(&k).as_ref(), Some(&binary));
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+        let stats = store.stats();
+        assert_eq!(stats.saves, 1, "only the object name is stored");
+        assert_eq!(stats.bytes_saved, entry_len(&binary));
+    }
+
+    #[test]
+    fn an_object_name_that_cannot_be_replaced_leaves_no_spirv_name_and_no_tmp() {
+        // Arrange
+        let scratch = Scratch::new("pair-object-blocked");
+        let store = scratch.store();
+        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+        let binary = vec![0x5a; 256];
+        std::fs::create_dir_all(store.entry_path(&k)).expect("a directory in the way");
+
+        // Act
+        let saved = store.save_with_spirv(&k, Some(&sk), true, &binary);
+
+        // Assert
+        assert!(saved.is_err(), "the object name is not stored");
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+        assert_eq!(store.load_spirv(&sk), None);
+        let stats = store.stats();
+        assert_eq!(stats.saves, 0);
+        assert_eq!(stats.bytes_saved, 0);
+    }
+
+    #[test]
+    fn an_existing_spirv_entry_is_adopted_only_when_equal() {
+        #[derive(Clone, Copy)]
+        enum Spirv {
+            Equal,
+            Other,
+            // One bit of the byte at this offset of the entry file is flipped.
+            Damaged(usize),
+            Linked,
+        }
+        use Spirv::*;
+        let binary = vec![0x5a; 128];
+        // (case, the spirv entry, the link works, the object shares the spirv entry's inode)
+        let cases = [
+            ("equal bytes", Equal, true, true),
+            ("different bytes", Other, true, false),
+            ("damaged in the header", Damaged(HEADER_LEN - 1), true, false),
+            ("damaged in the first payload byte", Damaged(HEADER_LEN), true, false),
+            ("damaged in the third payload byte", Damaged(HEADER_LEN + 2), true, false),
+            ("damaged in the last payload byte", Damaged(HEADER_LEN + binary.len() - 1), true, false),
+            ("refused link", Equal, false, false),
+            ("the same pair again", Linked, true, true),
+        ];
+        for (case, spirv_entry, link_works, adopted) in cases {
+            // Arrange
+            let scratch = Scratch::new("adopt");
+            let store = scratch.store();
+            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
+            let other = vec![0xa5; 128];
+            if matches!(spirv_entry, Linked) {
+                store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair");
+            } else {
+                let held = if matches!(spirv_entry, Other) { &other } else { &binary };
+                store.save_spirv(&sk, held).expect("spirv entry");
+            }
+            let spirv = spirv_entry_path(&store, &sk);
+            if let Damaged(at) = spirv_entry {
+                damage_in_place(&spirv, at);
+            }
+            let (spirv_before, spirv_inode) = (std::fs::read(&spirv).unwrap(), inode(&spirv));
+            let before = store.stats();
+
+            // Act
+            let real = |from: &Path, to: &Path| std::fs::hard_link(from, to);
+            let refused = refuse(std::io::ErrorKind::PermissionDenied);
+            let link: &dyn Fn(&Path, &Path) -> std::io::Result<()> =
+                if link_works { &real } else { &refused };
+            store.save_with_spirv_by(&k, Some(&sk), false, &binary, link).expect("save");
+
+            // Assert
+            assert_eq!(store.load(&k).as_ref(), Some(&binary), "{case}");
+            let spirv_now = std::fs::read(&spirv).unwrap();
+            assert_eq!(spirv_now, spirv_before, "{case}: spirv entry untouched");
+            assert_eq!(inode(&spirv), spirv_inode, "{case}");
+            assert_eq!(inode(&store.entry_path(&k)) == spirv_inode, adopted, "{case}");
+            let stats = store.stats();
+            assert_eq!(stats.saves, before.saves + 1, "{case}");
+            let written = if adopted { 0 } else { entry_len(&binary) };
+            assert_eq!(stats.bytes_saved, before.bytes_saved + written, "{case}");
+            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
+        }
+    }
+
+    /// A link that first leaves a second name of the entry at `stale` where the temporary name is
+    /// about to be made, as a killed process does, then links for real. `calls` counts its calls.
+    fn link_over_leftover<'a>(
+        stale: &'a Path,
+        calls: &'a std::cell::Cell<u32>,
+    ) -> impl Fn(&Path, &Path) -> std::io::Result<()> + 'a {
+        move |from, to| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::hard_link(stale, to).expect("the leftover");
+            }
+            std::fs::hard_link(from, to)
+        }
+    }
+
+    #[test]
+    fn a_leftover_temporary_name_that_links_a_stored_entry_is_replaced_not_written_through() {
+        // Arrange
+        let scratch = Scratch::new("tmp-leftover");
+        let store = scratch.store();
+        let (k, other) = (key(0xa1, 0x01), key(0xa2, 0x02));
+        store.save(&k, &[0x5a; 64]).expect("stored entry");
+        let entry = store.entry_path(&k);
+        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
+        let tmp = ObjectStore::tmp_beside(&entry, &other).expect("temporary name");
+        std::fs::hard_link(&entry, &tmp).expect("the leftover is a second name of the entry");
+        let binary = vec![0xa5; 48];
+
+        // Act
+        ObjectStore::write_tmp(&tmp, &entry_header(&binary), &binary).expect("write");
+
+        // Assert
+        assert_eq!(std::fs::read(&entry).unwrap(), held, "the stored entry keeps every byte");
+        assert_eq!(links(&entry), 1, "the leftover name is unlinked from it");
+        assert_ne!(inode(&tmp), held_inode, "the temporary name is another file");
+        let raw = std::fs::read(&tmp).unwrap();
+        assert_eq!((raw.len() as u64, &raw[HEADER_LEN..]), (entry_len(&binary), &binary[..]));
+    }
+
+    #[test]
+    fn a_temporary_name_that_cannot_be_unlinked_is_the_error_and_stays_as_it_was() {
+        // Arrange
+        let scratch = Scratch::new("tmp-blocked");
+        let store = scratch.store();
+        let (k, other) = (key(0xa1, 0x01), key(0xa2, 0x02));
+        store.save(&k, &[0x5a; 64]).expect("stored entry");
+        let entry = store.entry_path(&k);
+        let held = std::fs::read(&entry).unwrap();
+        let tmp = ObjectStore::tmp_beside(&entry, &other).expect("temporary name");
+        std::fs::create_dir(&tmp).expect("a directory in the way");
+        std::fs::write(tmp.join("inside"), b"x").expect("so that it is not empty");
+        let binary = vec![0xa5; 48];
+
+        // Act
+        let written = ObjectStore::write_tmp(&tmp, &entry_header(&binary), &binary);
+
+        // Assert
+        let err = written.expect_err("the second try fails as well");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(tmp.join("inside")).unwrap(), b"x", "the directory is untouched");
+        assert_eq!(std::fs::read(&entry).unwrap(), held);
+        assert_eq!(std::fs::read_dir(entry.parent().unwrap()).unwrap().count(), 2, "entry and directory");
+    }
+
+    #[test]
+    fn a_temporary_name_is_made_again_once_and_only_when_it_was_taken() {
+        use std::io::ErrorKind::*;
+        // (case, kind of the first failure, the second try works, calls, stale name still there)
+        let cases = [
+            ("taken, then free", AlreadyExists, true, 2, false),
+            ("taken twice", AlreadyExists, false, 2, false),
+            ("another error", PermissionDenied, true, 1, true),
+            ("a name that is not there", NotFound, true, 1, true),
+        ];
+        for (case, kind, second_works, want_calls, stale_stays) in cases {
+            let made_ok = second_works && want_calls == 2;
+            // Arrange
+            let scratch = Scratch::new("tmp-again");
+            std::fs::create_dir_all(&scratch.0).unwrap();
+            let tmp = scratch.0.join("x.tmp");
+            std::fs::write(&tmp, b"stale").unwrap();
+            let calls = std::cell::Cell::new(0);
+
+            // Act
+            let made = ObjectStore::make_tmp(&tmp, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 && second_works { Ok(()) } else { Err(kind.into()) }
+            });
+
+            // Assert
+            assert_eq!(made.as_ref().map_err(|err| err.kind()), if made_ok { Ok(&()) } else { Err(kind) }, "{case}");
+            assert_eq!(calls.get(), want_calls, "{case}: calls");
+            assert_eq!(tmp.exists(), stale_stays, "{case}: the stale name");
+        }
+    }
+
+    #[test]
+    fn an_adopting_save_replaces_a_leftover_link_name_and_leaves_its_entry_whole() {
+        // Arrange
+        let scratch = Scratch::new("adopt-leftover");
+        let store = scratch.store();
+        let (k, sk, other_k, bystander) = (key(0xa1, 0x01), key(0xb2, 0x02), key(0xa3, 0x03), key(0xa4, 0x04));
+        let binary = vec![0x5a; 64];
+        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
+        store.save(&bystander, &[0xa5; 32]).expect("the entry the leftover links to");
+        let (entry, spirv) = (store.entry_path(&bystander), spirv_entry_path(&store, &sk));
+        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
+        let calls = std::cell::Cell::new(0);
+
+        // Act
+        let link = link_over_leftover(&entry, &calls);
+        store.save_with_spirv_by(&other_k, Some(&sk), false, &binary, &link).expect("adopting save");
+
+        // Assert
+        assert_eq!(calls.get(), 2, "the link was made again");
+        assert_eq!(inode(&store.entry_path(&other_k)), inode(&spirv), "linked, not written");
+        assert_eq!(links(&spirv), 3);
+        assert_eq!((std::fs::read(&entry).unwrap(), inode(&entry), links(&entry)), (held, held_inode, 1));
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_pair_save_replaces_a_leftover_link_name_and_leaves_its_entry_whole() {
+        // Arrange
+        let scratch = Scratch::new("pair-leftover");
+        let store = scratch.store();
+        let (k, sk, bystander) = (key(0xa1, 0x01), key(0xb2, 0x02), key(0xa4, 0x04));
+        store.save(&bystander, &[0xa5; 32]).expect("the entry the leftover links to");
+        let entry = store.entry_path(&bystander);
+        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
+        let binary = vec![0x5a; 64];
+        let calls = std::cell::Cell::new(0);
+
+        // Act
+        let link = link_over_leftover(&entry, &calls);
+        store.save_with_spirv_by(&k, Some(&sk), true, &binary, &link).expect("pair save");
+
+        // Assert
+        let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
+        assert_eq!(calls.get(), 2, "the link was made again");
+        assert_eq!((inode(&object), links(&object)), (inode(&spirv), 2), "one inode under both names");
+        assert_eq!((std::fs::read(&entry).unwrap(), inode(&entry), links(&entry)), (held, held_inode, 1));
+        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
+    }
 }

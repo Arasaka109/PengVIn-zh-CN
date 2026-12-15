@@ -1100,13 +1100,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn native_buffers(&self) -> bool {
-        (matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
-            || (self.opts.target.gfx == HostGfx::Gfx11 && self.opts.target.gfx11_native_buffers))
-            && !self.opts.full_buffers
-            && !self.software_only
-            && !self.opts.strip_custom_ext_for_validation
-            && self.title_space()
-            && self.title_addresses_are_the_cards()
+        native_buffers_allowed(self.opts) && !self.software_only && self.title_space()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2965,7 +2959,7 @@ impl<'a> LoweringCtx<'a> {
         (self.b.load(f32_ty, up), self.b.load(f32_ty, sp))
     }
 
-    fn norm_divide(&mut self, value: u32, max: u32, inv: u32) -> u32 {
+    pub(super) fn norm_divide(&mut self, value: u32, max: u32, inv: u32) -> u32 {
         let f32_ty = self.b.ty_f32();
         let q = self.b.emit_res(OP_F_MUL, f32_ty, &[value, inv]);
         let nq = self.b.emit_res(OP_F_NEGATE, f32_ty, &[q]);
@@ -4978,6 +4972,18 @@ impl LoweringCtx<'_> {
         let merged = self.b.emit_res(OP_BITFIELD_INSERT, u32_ty, &[old, val, at, c16]);
         self.write_vgpr(reg, merged);
     }
+}
+
+/// Whether `opts` let a buffer access take the card's raw descriptor (`native_buffers`), the
+/// only path that adds a lane for ADD_TID_ENABLE (`with_lane_known`, or the card's own lane);
+/// the software path (`buffer_bounds`) adds none.
+pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
+    (matches!(opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+        || (opts.target.gfx == HostGfx::Gfx11 && opts.target.gfx11_native_buffers))
+        && !opts.full_buffers
+        && !opts.strip_custom_ext_for_validation
+        // The title's addresses are the card's.
+        && opts.target.addresses == super::Addresses::Identity
 }
 
 fn buffer_atomic_op_kind(name: &str) -> Option<u32> {

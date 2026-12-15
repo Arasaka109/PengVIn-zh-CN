@@ -1,0 +1,23 @@
+[package]
+name = "villain-wear"
+version = "0.1.0"
+edition.workspace = true
+authors = ["Villain <https://github.com/Villain-GH>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+cac-core = { path = "cac-menu/core" }
+cac-render = { path = "cac-menu/render" }
+cac-ui = { path = "cac-menu/ui" }
+cac-input-pure = { path = "cac-menu/input-pure" }
+cac-body-pure = { path = "cac-menu/body-pure" }
+pengvin-linux = { path = "../pengvin-linux" }
+pengvin-gpu = { path = "../pengvin-gpu" }
+pengvin-win32 = { path = "../pengvin-win32" }
+pengvin-hle = { path = "../pengvin-hle" }
+libc.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -258,18 +258,98 @@ fn another_present_s_done_leaves_the_present_being_made_its_plan_and_its_place_i
 }
 
 #[test]
+fn the_frames_on_the_card_follow_the_setting_and_no_more_than_the_swapchain_holds() {
+    let (policy, _) = policy_at(0);
+    assert_eq!(policy.frames_on_card(), 1, "the default: one frame on the card");
+    // (case, what the run asks for, frames allowed)
+    for (case, live, want) in [("two", 2, 2), ("more than the swapchain holds: two", 3, 2), ("one", 1, 1), ("the setting", 0, 1)] {
+        policy.set_live_latency(live);
+        assert_eq!(policy.frames_on_card(), want, "{case}");
+    }
+}
+
+#[test]
 fn anti_lag_2_holds_frame_beginnings_only_on_a_card_that_offers_it_and_present_timed_does_otherwise() {
     use crate::settings::FrameStart::{AntiLag, Off, PresentTimed};
-    // (case, the choice, the card offers Anti-Lag 2, what holds the frame beginnings)
+    // (case, the choice, the card offers Anti-Lag 2, frames on the card, what holds the frame beginnings)
     let cases = [
-        ("off", Off, true, Off),
-        ("present-timed", PresentTimed, false, PresentTimed),
-        ("Anti-Lag 2 on a card that offers it", AntiLag, true, AntiLag),
-        ("Anti-Lag 2 on a card without it: present-timed", AntiLag, false, PresentTimed),
+        ("off", Off, true, 1, Off),
+        ("present-timed", PresentTimed, false, 1, PresentTimed),
+        ("Anti-Lag 2 on a card that offers it", AntiLag, true, 1, AntiLag),
+        ("Anti-Lag 2 on a card without it: present-timed", AntiLag, false, 1, PresentTimed),
+        ("Anti-Lag 2 with two frames on the card: present-timed", AntiLag, true, 2, PresentTimed),
+        ("off with two frames on the card", Off, true, 2, Off),
     ];
-    for (case, start, offered, want) in cases {
-        assert_eq!(runs(start, offered), want, "{case}");
+    for (case, start, offered, frames, want) in cases {
+        assert_eq!(runs(start, offered, frames), want, "{case}");
     }
+}
+
+#[test]
+fn a_flip_wait_two_frames_on_the_card_waits_for_the_card_to_be_done_with_the_present_before() {
+    let (policy, _) = policy_at(1_000 * MS);
+    policy.set_live_latency(2);
+    let reached_at = std::sync::Mutex::new(None);
+    let reached = |point: (u64, u64), _: Option<u64>| {
+        *reached_at.lock().unwrap() = Some(point);
+        true
+    };
+    let five = policy.origin(0, POLL, || 5);
+    policy.present_done(five, true, Some((1, 2)));
+    let six = policy.origin(0, POLL, || 6);
+    policy.present_done(six, true, Some((1, 3)));
+    assert_eq!(policy.flip(six, INFINITE, 0, reached), S_OK);
+    assert_eq!(*reached_at.lock().unwrap(), Some((1, 2)), "the present before's point, not this frame's own");
+}
+
+#[test]
+fn a_token_whose_present_never_happened_is_passed_over_for_the_one_before_it() {
+    let (policy, _) = policy_at(1_000 * MS);
+    policy.set_live_latency(2);
+    let reached_at = std::sync::Mutex::new(None);
+    let five = policy.origin(0, POLL, || 5);
+    policy.present_done(five, true, Some((1, 2)));
+    policy.origin(0, POLL, || 6);
+    let seven = policy.origin(0, POLL, || 7);
+    policy.present_done(seven, true, Some((1, 3)));
+    let reached = |point: (u64, u64), _: Option<u64>| {
+        *reached_at.lock().unwrap() = Some(point);
+        true
+    };
+    assert_eq!(policy.flip(seven, INFINITE, 0, reached), S_OK);
+    assert_eq!(*reached_at.lock().unwrap(), Some((1, 2)), "five's point: six never presented");
+}
+
+#[test]
+fn a_flip_wait_two_frames_on_the_card_of_a_run_s_first_frame_ends_at_once() {
+    let (policy, _) = policy_at(1_000 * MS);
+    policy.set_live_latency(2);
+    let first = policy.origin(0, POLL, || 1);
+    policy.present_done(first, true, Some((1, 2)));
+    let mut called = false;
+    assert_eq!(policy.flip(first, INFINITE, 0, |_, _| { called = true; true }), S_OK, "no present behind it");
+    assert!(!called, "nothing of an older frame is on the card, so the card is not asked");
+}
+
+#[test]
+fn one_present_may_still_be_on_the_screen_when_two_frames_are_on_the_card_and_two_may_not() {
+    let (policy, _) = policy_at(1_000 * MS);
+    policy.set_live_latency(2);
+    let five = policy.origin(0, POLL, || 5);
+    policy.present_done(five, true, None);
+    let six = policy.origin(0, POLL, || 6);
+    policy.present_done(six, true, None);
+    // Its own present authorised and not settled: the frame before's may be too, and it is the only one that holds.
+    policy.authorize(0);
+    assert_eq!(policy.flip(six, INFINITE, 0, |_, _| true), S_OK, "one present on the screen does not hold it");
+    policy.authorize(0);
+    let (told, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| told.send(policy.flip(six, INFINITE, 0, |_, _| true)).unwrap());
+        assert!(ended.recv_timeout(std::time::Duration::from_millis(5)).is_err(), "two presents on the screen hold it");
+        policy.settled();
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_millis(200)), Ok(S_OK), "one left: it ends");
+    });
 }
 
 #[test]

@@ -177,6 +177,35 @@ impl PresetValue<bool> for Switch {
     }
 }
 
+/// Whether a configured override pushes GPU pool 2 / RT memory usage above the Series X preset.
+trait ExceedsSeriesX: Copy {
+    fn exceeds_series_x(self, series_x: Self) -> bool;
+}
+
+impl ExceedsSeriesX for Quality {
+    fn exceeds_series_x(self, series_x: Self) -> bool {
+        (self as i32) > (series_x as i32)
+    }
+}
+
+impl ExceedsSeriesX for bool {
+    fn exceeds_series_x(self, _series_x: Self) -> bool {
+        false
+    }
+}
+
+impl ExceedsSeriesX for f32 {
+    fn exceeds_series_x(self, _series_x: Self) -> bool {
+        false
+    }
+}
+
+impl ExceedsSeriesX for u32 {
+    fn exceeds_series_x(self, _series_x: Self) -> bool {
+        false
+    }
+}
+
 /// A member's help: its description, then what the title holds after loading each preset, set by it or not.
 macro_rules! preset_help {
     ($help:literal, $series_s:expr, $series_x:expr, $ps5:expr, $ps5_pro:expr) => {{
@@ -282,6 +311,30 @@ macro_rules! graphics {
                     }
                 )*
                 Ok(())
+            }
+
+            /// Whether this graphics configuration needs larger Pool 2 and transient page budgets than
+            /// the stock Series X preset (either `Preset::Ps5Pro` or overrides pushed above Series X).
+            pub fn needs_larger_pools(&self) -> bool {
+                use {Quality::{High, Low, Medium, Ultra}, Switch::{Off, On}};
+                if self.preset == Preset::Ps5Pro {
+                    return true;
+                }
+                if $(self.$key.is_some_and(|v| ExceedsSeriesX::exceeds_series_x(v, PresetValue::<$ty>::value($series_x))) ||)* false {
+                    return true;
+                }
+                self.rt_lod_light_shadows == Some(true)
+                    || self.shadow_long_shadows == Some(true)
+                    || self.tree_tessellation_enabled == Some(true)
+                    || self.volumetrics_raymarch_resolution_unclamped == Some(true)
+                    || self.water_reflection_res_x.is_some_and(|v| v > 512)
+                    || self.water_reflection_res_y.is_some_and(|v| v > 256)
+                    || self.vehicle_hd_count.is_some_and(|v| v > 2)
+                    || self.lod_scale.is_some_and(|v| v > 1.0)
+                    || self.grass_lod.is_some_and(|v| v > 1.0)
+                    || self.world_height_shadow_quality.is_some_and(|v| v > 0.0)
+                    || self.directional_screen_space_shadow_quality.is_some_and(|v| v > 0.0)
+                    || self.vehicle_lod_bias.is_some_and(|v| v > 0.0)
             }
 
             /// The members the set settings write, in the title's member order.
@@ -721,6 +774,39 @@ mod tests {
         // The call's target is parManager_DeserializeNode.
         let rel = i32::from_le_bytes(CALL.bytes[19..23].try_into().unwrap());
         assert_eq!((CALL_AT as i64 + 5 + rel as i64) as usize, DESERIALIZE);
+    }
+
+    #[test]
+    fn needs_larger_pools_tracks_ps5_pro_and_overrides_above_series_x() {
+        assert!(!Graphics::default().needs_larger_pools());
+
+        let mut pro = Graphics::default();
+        pro.preset = Preset::Ps5Pro;
+        assert!(pro.needs_larger_pools());
+
+        let mut lowered = Graphics::default();
+        lowered.motion_blur = Some(false);
+        lowered.sharpen_enabled = Some(false);
+        lowered.bvh_quality = Some(Quality::Low);
+        lowered.texture_quality = Some(Quality::High);
+        lowered.lod_scale = Some(1.0);
+        assert!(!lowered.needs_larger_pools());
+
+        let mut ultra_bvh = Graphics::default();
+        ultra_bvh.bvh_quality = Some(Quality::Ultra);
+        assert!(ultra_bvh.needs_larger_pools());
+
+        let mut rt_local = Graphics::default();
+        rt_local.rt_local_shadows = Some(Quality::High);
+        assert!(rt_local.needs_larger_pools());
+
+        let mut lod = Graphics::default();
+        lod.lod_scale = Some(2.0);
+        assert!(lod.needs_larger_pools());
+
+        let mut water = Graphics::default();
+        water.water_reflection_res_x = Some(1024);
+        assert!(water.needs_larger_pools());
     }
 
     #[test]

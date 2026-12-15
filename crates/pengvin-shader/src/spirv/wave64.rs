@@ -187,7 +187,7 @@ pub(crate) fn compute_lds_hazards(cfg: &Cfg, wave64: bool) -> (bool, Vec<(bool, 
     (needs_sync, in_state)
 }
 
-fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
+pub(crate) fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
     let n = cfg.blocks.len();
     if n <= 1 {
         return false;

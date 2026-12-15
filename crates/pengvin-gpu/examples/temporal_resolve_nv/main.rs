@@ -67,12 +67,12 @@ impl Slots {
     pub fn sampled(&mut self, view: VkImageView, dxgi: u32) -> [u32; 8] {
         let class = num_class(dxgi);
         let slot = self.take(sampled_binding(class, SDIM_2D), view);
-        encode_image_handle(SDIM_2D, class, false, false, slot, 0, 0)
+        encode_image_handle(SDIM_2D, class, false, false, slot, 0)
     }
     pub fn storage(&mut self, view: VkImageView, dxgi: u32) -> [u32; 8] {
         let class = num_class(dxgi);
         let slot = self.take(storage_binding(class, UDIM_2D), view);
-        encode_image_handle(SDIM_2D, class, true, false, 0, slot, 0)
+        encode_image_handle(SDIM_2D, class, true, false, slot, 0)
     }
     fn write(&self, ctx: &VkContext, set: VkDescriptorSet) {
         for &(binding, slot, view) in &self.views {

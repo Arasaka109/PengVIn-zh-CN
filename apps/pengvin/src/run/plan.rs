@@ -48,6 +48,13 @@ impl GameDir {
     pub fn exe(&self) -> PathBuf {
         self.0.join(GAME_EXE)
     }
+
+    #[cfg(feature = "profiling")]
+    pub fn build_hash(&self) -> std::io::Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(std::fs::File::open(self.exe())?)?;
+        Ok(hasher.finalize().to_hex().to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

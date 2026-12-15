@@ -2713,7 +2713,7 @@ impl Display {
             );
 
             let tl_ver = (wl.proxy_get_version)(xdg_toplevel);
-            let title = CString::new(name).unwrap_or_else(|_| c"PengVIn".to_owned());
+            let title = CString::new(name).unwrap_or_else(|_| c"PengVIn Title".to_owned());
             let mut title_args = [WlArgument { s: title.as_ptr() }];
             (wl.proxy_marshal_array_flags)(
                 xdg_toplevel,
@@ -2725,7 +2725,7 @@ impl Display {
             );
 
             let mut app_id_args = [WlArgument {
-                s: c"pengvin".as_ptr(),
+                s: c"pengvin-title".as_ptr(),
             }];
             (wl.proxy_marshal_array_flags)(
                 xdg_toplevel,

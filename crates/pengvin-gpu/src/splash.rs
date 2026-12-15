@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,10 +41,12 @@ struct Crop {
     frame: [u32; 2],
 }
 static CROP: Mutex<Option<Crop>> = Mutex::new(None);
-/// The images are leaked: a frame in flight may still be reading the last.
 static LAST_CROP: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-static LEAKED: AtomicU32 = AtomicU32::new(0);
-static SHOWN: Mutex<Option<(&'static NativeImage, [f32; 4], [u32; 2])>> = Mutex::new(None);
+static SHOWN: Mutex<Option<(Arc<NativeImage>, [f32; 4], [u32; 2])>> = Mutex::new(None);
+/// Replaced prompt-crop images wait to be handed to the swapchain's per-slot fence retirement.
+static PENDING_RETIRE: Mutex<Vec<Arc<NativeImage>>> = Mutex::new(Vec::new());
+/// True while a native modal (e.g. Exit Game confirmation) is up over the landing screen.
+static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static ASPECT: OnceLock<f32> = OnceLock::new();
 fn kept_place() -> &'static Mutex<Option<[f32; 4]>> {
     static PLACE: Mutex<Option<[f32; 4]>> = Mutex::new(None);
@@ -55,7 +57,7 @@ static LOADED_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static PROBING: AtomicBool = AtomicBool::new(false);
 static PROBE_TICK: AtomicU32 = AtomicU32::new(0);
 const PROBE_BOTTOM: f32 = 0.20;
-const PROBE_EVERY: u32 = 6;
+const PROBE_EVERY: u32 = 2;
 const VERSION_RGB: [u8; 3] = [78, 78, 84];
 /// The logo's red (`.cls-6` in splash.svg), also the load bar's fill.
 const LOGO_RED: [u8; 3] = [0xd0, 0x1b, 0x33];
@@ -66,10 +68,44 @@ pub fn loaded(bytes: u64) {
     LOADED_REQUESTS.fetch_add(1, Ordering::Relaxed);
 }
 
+fn replace_shown(next: Option<(Arc<NativeImage>, [f32; 4], [u32; 2])>) {
+    let prev = {
+        let mut shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *shown, next)
+    };
+    if let Some((old, _, _)) = prev {
+        PENDING_RETIRE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(old);
+    }
+}
+
+pub(crate) fn take_retired() -> Vec<Arc<NativeImage>> {
+    std::mem::take(&mut *PENDING_RETIRE.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+pub(crate) fn keep_retired(images: Vec<Arc<NativeImage>>) {
+    if !images.is_empty() {
+        PENDING_RETIRE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(images);
+    }
+}
+
+pub fn set_modal_open(open: bool) {
+    MODAL_OPEN.store(open, Ordering::Release);
+}
+
+pub fn modal_open() -> bool {
+    MODAL_OPEN.load(Ordering::Acquire)
+}
+
 pub fn first_screen(up: bool) {
     if up {
         arm();
-    } else if STATE.load(Ordering::Relaxed) == ARMED {
+    } else if STATE.load(Ordering::Relaxed) == ARMED && !MODAL_OPEN.load(Ordering::Acquire) {
         dismiss();
     }
 }
@@ -109,9 +145,11 @@ fn close() {
     if STATE
         .compare_exchange(CLOSING, CLOSED, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
-        && PICTURE.get().is_some_and(Option::is_some)
     {
-        tracing::info!("splash: no longer drawn");
+        replace_shown(None);
+        if PICTURE.get().is_some_and(Option::is_some) {
+            tracing::info!("splash: no longer drawn");
+        }
     }
 }
 
@@ -152,6 +190,7 @@ fn bar_images(ctx: &'static VkContext) -> Option<(&'static NativeImage, &'static
 pub(crate) fn planes<'a>(
     ctx: &'static VkContext,
     ui: Option<Plane<'a>>,
+    prompt_slot: &'a mut Option<Arc<NativeImage>>,
 ) -> Vec<Plane<'a>> {
     if STATE.load(Ordering::Relaxed) == CLOSING
         && CLOSING_AT
@@ -162,6 +201,9 @@ pub(crate) fn planes<'a>(
         close();
     }
     if STATE.load(Ordering::Relaxed) == CLOSED || !crate::settings::settings().splash {
+        return Vec::new();
+    }
+    if MODAL_OPEN.load(Ordering::Acquire) {
         return Vec::new();
     }
     let started = *STARTED.get_or_init(Instant::now);
@@ -183,7 +225,7 @@ pub(crate) fn planes<'a>(
     if STATE.load(Ordering::Relaxed) == CLOSED {
         return Vec::new();
     }
-    let whole = |image| Plane {
+    let whole = |image: &'a NativeImage| Plane {
         image,
         space: Space::Srgb,
         source: None,
@@ -247,22 +289,19 @@ pub(crate) fn planes<'a>(
     {
         if let Some(c) = CROP.lock().unwrap_or_else(|p| p.into_inner()).take() {
             match upload(ctx, c.size[0], c.size[1], &c.rgba) {
-                // shortcut: the images are leaked, so after 64 the last stays; upgrade to a retired list freed after a few frames.
-                Ok(image) if LEAKED.fetch_add(1, Ordering::Relaxed) < 64 => {
-                    let image: &'static NativeImage = Box::leak(Box::new(image));
-                    *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some((image, c.place, c.frame));
-                }
-                Ok(_) => {}
+                Ok(image) => replace_shown(Some((Arc::new(image), c.place, c.frame))),
                 Err(e) => tracing::warn!(error = %e, "splash: the prompts were not uploaded"),
             }
         }
-        let shown = *SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+        let shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match shown {
-            Some((image, place, size)) if size == [tw, th] => out.push(Plane {
-                placement: Some(place),
-                ..whole(image)
-            }),
+            Some((image, place, size)) if size == [tw, th] => {
+                let image: &'a NativeImage = &**prompt_slot.insert(image);
+                out.push(Plane {
+                    placement: Some(place),
+                    ..whole(image)
+                });
+            }
             // Keyed where the title will show it on this canvas, which may be wider than it. A PQ frame only once
             // its own first screen is seen: the title picks its UI white in HDR, so KEY_RGB may miss and veil the
             // picture.
@@ -288,7 +327,10 @@ pub(crate) fn planes<'a>(
 pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
     let frame = ui.image;
     let state = STATE.load(Ordering::Relaxed);
-    if !matches!(state, BOOT | ARMED | CLOSING) || !crate::settings::settings().splash {
+    if !matches!(state, BOOT | ARMED | CLOSING)
+        || !crate::settings::settings().splash
+        || MODAL_OPEN.load(Ordering::Acquire)
+    {
         return;
     }
     if !PROBE_TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY)
@@ -346,7 +388,7 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
         *kept = now;
         drop(kept);
         let Some(b) = found else {
-            *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            replace_shown(None);
             *LAST_CROP.lock().unwrap_or_else(|p| p.into_inner()) = None;
             PROBING.store(false, Ordering::Relaxed);
             return;
@@ -682,5 +724,22 @@ mod tests {
             assert_eq!(lay::corner_colour(&rgba, w, h), LOGO_BACKGROUND, "background at {height}");
             assert!(rgba.chunks(4).any(|p| p[..3] == LOGO_RED), "red at {height}");
         }
+    }
+
+    #[test]
+    fn modal_open_keeps_armed_splash_from_dismissing() {
+        let prev_state = STATE.swap(ARMED, Ordering::SeqCst);
+        let prev_modal = MODAL_OPEN.swap(true, Ordering::SeqCst);
+        first_screen(false);
+        assert_eq!(STATE.load(Ordering::SeqCst), ARMED);
+        assert!(modal_open());
+
+        set_modal_open(false);
+        assert!(!modal_open());
+        first_screen(false);
+        assert_eq!(STATE.load(Ordering::SeqCst), CLOSING);
+
+        MODAL_OPEN.store(prev_modal, Ordering::SeqCst);
+        STATE.store(prev_state, Ordering::SeqCst);
     }
 }

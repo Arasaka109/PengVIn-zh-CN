@@ -62,13 +62,14 @@ impl Card for CardViews {
     ) -> Option<ImageSlotWords> {
         let format = dxgi_format_info(view.key.dxgi_format).map_or(0, |f| f.vk_format as u32);
         self.set_0
-            .sampled_image_slot(host, view.key, format, view.desc.sample_count.max(1))
+            .sampled_image_slot(host, view.key, format, view.desc.sample_count.max(1), view.desc.width)
     }
 
     fn store(
         &self,
         at: u64,
         _: &HandleView,
+        _: Self::View,
         _: Option<&Arc<HostTexture>>,
         words: &[u32; 8],
         mut store: &mut dyn FnMut(),
@@ -254,6 +255,7 @@ mod tests {
             &self,
             _: u64,
             _: &HandleView,
+            _: Self::View,
             _: Option<&Arc<u32>>,
             _: &[u32; 8],
             store: &mut dyn FnMut(),

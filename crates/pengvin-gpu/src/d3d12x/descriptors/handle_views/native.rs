@@ -1,4 +1,7 @@
-//! Words name one handle: the slot map tells copies apart only by their words, so placeholders get distinct `MIN_LOD` clamps ([`Placeholders`]) lest two handles' views share copies.
+//! A table write with no known source identifies a handle only by its words.
+//! Placeholders therefore get distinct `MIN_LOD` clamps ([`Placeholders`]).
+//! Within one handle, several views can clamp to the same words. Follow the
+//! view at each slot we publish or copy so they can separate on the next show.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -14,7 +17,7 @@ use super::seam::{Card, Gone, HandleViews};
 use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::descriptors::native::NativeDescriptors;
 use crate::d3d12x::host_textures::{HostTexture, PreparedView};
-use crate::d3d12x::slot_map::FastMap;
+use crate::d3d12x::slot_map::{self, FastMap, HandleSlot, HeldSlot, HeldSlots};
 use crate::d3d12x::textures::ImageViewKey;
 use crate::resource::ResourceDesc;
 use crate::vk::NativeImage;
@@ -50,10 +53,8 @@ const COUNTS: usize = 10;
 
 const SWEEPS: usize = 2;
 
-type Holders = SmallVec<[u64; 4]>;
-
 struct Show {
-    by_words: Option<FastMap<[u32; 8], Holders>>,
+    holders: Option<HeldSlots>,
     moved: SmallVec<[Moved; 4]>,
     drained: bool,
 }
@@ -62,7 +63,7 @@ struct Show {
 struct Moved {
     view: VkImageView,
     words: [u32; 8],
-    now: Option<(ImageSlotWords, u32)>,
+    now: Option<HandleSlot>,
 }
 
 struct Pin {
@@ -130,7 +131,7 @@ impl NativeViews {
 
     /// Drains the title's table-write log before the holders are read, so a slot its writers filled since the last drain is a holder too.
     fn drain(&self) {
-        crate::d3d12x::slot_map::drain_table_log();
+        slot_map::drain_table_log();
     }
 
     fn prepare(&self, view: VkImageView) -> PreparedView {
@@ -138,12 +139,12 @@ impl NativeViews {
         PreparedView { view, words }
     }
 
-    fn holders(&self, handle: u64, words: &[u32; 8]) -> Holders {
+    fn holders(&self, handle: u64, words: &[u32; 8], view: VkImageView) -> HeldSlots {
         let (showing, already_drained) = {
             let mut shows = locked(&self.shows);
             if let Some(show) = shows.get_mut(&handle) {
-                if let Some(by) = show.by_words.as_mut() {
-                    return by.remove(words).unwrap_or_default();
+                if let Some(by) = show.holders.as_mut() {
+                    return slot_map::take_view(by, words, view);
                 }
                 (true, show.drained)
             } else {
@@ -153,19 +154,12 @@ impl NativeViews {
         if !already_drained {
             self.drain();
         }
-        let mut out = Holders::new();
-        let mut rest = FastMap::<_, Holders>::default();
-        for (at, held) in crate::d3d12x::slot_map::held_by(handle) {
-            if held == *words {
-                out.push(at);
-            } else if showing {
-                rest.entry(held).or_default().push(at);
-            }
-        }
+        let mut rest = slot_map::held_by(handle);
+        let out = slot_map::take_view(&mut rest, words, view);
         if showing {
             self.after_read();
             if let Some(show) = locked(&self.shows).get_mut(&handle) {
-                show.by_words = Some(rest);
+                show.holders = Some(rest);
             }
         }
         out
@@ -190,17 +184,16 @@ impl NativeViews {
     fn rewrite(
         &self,
         handle: u64,
-        holders: &[u64],
-        old: &[u32; 8],
-        now: Option<(ImageSlotWords, u32)>,
+        holders: &[HeldSlot],
+        now: Option<HandleSlot>,
     ) -> usize {
         let mut done = 0;
-        for &at in holders {
-            let slot = now.map_or([0; 8], |(w, _)| w.slot);
-            let wrote = crate::d3d12x::slot_map::rewrite_handle_slot(
-                at,
+        for old in holders {
+            let at = old.at;
+            let slot = now.map_or([0; 8], |s| s.words);
+            let wrote = slot_map::rewrite_handle_slot(
                 old,
-                now.map(|(w, first)| (w.slot, handle, first)),
+                now,
                 handle,
                 || {
                     // Guarded: the title may have made the holder's page read-only since it was
@@ -227,15 +220,20 @@ impl NativeViews {
     fn sweep(&self, handle: u64, targets: &[Moved]) -> HashSet<[u32; 8]> {
         for sweep in 0..=SWEEPS {
             self.drain();
-            let (holders, complete) = crate::d3d12x::slot_map::read_holders(handle);
+            let (holders, complete) = slot_map::read_holders(handle);
             if !complete {
                 return targets.iter().map(|m| m.words).collect();
             }
-            let found: SmallVec<[(u64, &Moved); 4]> = holders
+            let found: SmallVec<[(HeldSlot, &Moved); 2]> = holders
                 .into_iter()
-                .filter_map(|(at, held)| {
-                    let target = targets.iter().find(|m| m.words == held)?;
-                    Some((at, target))
+                .filter_map(|held| {
+                    // A late table copy can replace a direct store with different words.
+                    // Prefer its recorded view when both still agree.
+                    let target = targets
+                        .iter()
+                        .find(|m| m.words == held.words && m.view == held.view)
+                        .or_else(|| targets.iter().find(|m| m.words == held.words))?;
+                    Some((held, target))
                 })
                 .collect();
             self.after_read();
@@ -245,8 +243,8 @@ impl NativeViews {
             if sweep == SWEEPS {
                 return found.iter().map(|(_, m)| m.words).collect();
             }
-            for (at, m) in found {
-                let done = self.rewrite(handle, &[at], &m.words, m.now);
+            for (slot, m) in found {
+                let done = self.rewrite(handle, &[slot], m.now);
                 self.count(SWEPT, done as u64);
             }
         }
@@ -268,8 +266,8 @@ impl NativeViews {
         };
         let moved = targets.len();
         for pin in &mut pins {
-            if let Some((words, _)) = pin.moved.now
-                && let Some(next) = targets[..moved].iter().find(|m| m.words == words.slot)
+            if let Some(now) = pin.moved.now
+                && let Some(next) = targets[..moved].iter().find(|m| m.view == now.view)
             {
                 pin.moved.now = next.now;
             }
@@ -370,16 +368,15 @@ impl Card for NativeViews {
         &self,
         at: u64,
         view: &HandleView,
+        host: Self::View,
         texture: Option<&Arc<HostTexture>>,
         words: &[u32; 8],
         store: &mut dyn FnMut(),
     ) {
         let first = texture.map_or(0, |t| t.first());
-        crate::d3d12x::slot_map::publish_handle_view(
+        slot_map::publish_handle_view(
             at,
-            *words,
-            view.handle,
-            first,
+            HandleSlot { words: *words, view: host.view, first },
             view.handle,
             store,
         );
@@ -396,9 +393,9 @@ impl Card for NativeViews {
         let (Some(was), Some(now)) = (old.words, new.words) else {
             return 0;
         };
-        let now = Some((ImageSlotWords { slot: now }, texture.first()));
-        let holders = self.holders(handle, &was);
-        let done = self.rewrite(handle, &holders, &was, now);
+        let now = Some(HandleSlot { words: now, view: new.view, first: texture.first() });
+        let holders = self.holders(handle, &was, old.view);
+        let done = self.rewrite(handle, &holders, now);
         self.count(REWRITTEN, done as u64);
         self.moved(handle, Moved { view: old.view, words: was, now });
         done
@@ -411,8 +408,8 @@ impl Card for NativeViews {
         let (cached, already_drained) = {
             let mut shows = locked(&self.shows);
             if let Some(show) = shows.get_mut(&handle) {
-                if let Some(by) = show.by_words.as_mut() {
-                    (Some(by.remove(&was).unwrap_or_default()), show.drained)
+                if let Some(by) = show.holders.as_mut() {
+                    (Some(slot_map::take_view(by, &was, view.view)), show.drained)
                 } else {
                     (None, show.drained)
                 }
@@ -421,7 +418,7 @@ impl Card for NativeViews {
             }
         };
         if let Some(holders) = cached {
-            let done = self.rewrite(handle, &holders, &was, None);
+            let done = self.rewrite(handle, &holders, None);
             self.count(CLEARED, done as u64);
             self.moved(handle, Moved { view: view.view, words: was, now: None });
             return;
@@ -430,7 +427,7 @@ impl Card for NativeViews {
             self.drain();
         }
         let zero = [0u32; 8];
-        let (cleared, refused) = crate::d3d12x::slot_map::clear_handle_view(handle, &was, |at| {
+        let (cleared, refused) = slot_map::clear_handle_view(handle, &was, view.view, |at| {
             // SAFETY: a holder is a descriptor slot of the title's, never a Rust object.
             unsafe { title::write_unchecked(at as usize, zero.as_bytes()) }.is_ok()
         });
@@ -458,7 +455,7 @@ impl Card for NativeViews {
         locked(&self.shows).insert(
             handle,
             Show {
-                by_words: None,
+                holders: None,
                 moved: SmallVec::new(),
                 drained: false,
             },
@@ -469,7 +466,7 @@ impl Card for NativeViews {
         locked(&self.shows).insert(
             handle,
             Show {
-                by_words: None,
+                holders: None,
                 moved: SmallVec::new(),
                 drained: true,
             },
@@ -496,7 +493,7 @@ impl Card for NativeViews {
             }
             return;
         }
-        let id = crate::d3d12x::slot_map::handle_image(handle);
+        let id = slot_map::handle_image(handle);
         crate::d3d12x::release_slots::forget(&[id]);
     }
 

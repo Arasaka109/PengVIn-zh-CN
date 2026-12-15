@@ -6,6 +6,7 @@
 # Build output
 /target*/
 /tests/fixtures/*/target/
+/examples/*/target/
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -73,6 +74,7 @@ Thumbs.db
 # Fetched, built or written here
 /deps
 /local
+/LEND.md
 /probe/
 /bisect/
 /fix/

@@ -93,6 +93,11 @@ pub(crate) fn trim_heap(heap: u32, urgent: bool) -> bool {
     front().is_some_and(|front| front.trim_heap(heap, urgent))
 }
 
+/// The texture override's pass over its tracked masks; whether any is left for later.
+pub(crate) fn restage_overrides() -> bool {
+    front().is_some_and(|front| front.restage_overrides())
+}
+
 type Unmade = (u64, u64, Arc<HostTexture>);
 
 enum Maker {
@@ -978,6 +983,7 @@ pub(crate) trait Facade: Send + Sync {
     fn retry_pins(&self);
     fn heap_stats(&self) -> crate::vk::texture_heap::Stats;
     fn trim_heap(&self, heap: u32, urgent: bool) -> bool;
+    fn restage_overrides(&self) -> bool;
 }
 
 impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
@@ -1062,6 +1068,9 @@ impl<C: Card<Texture = HostTexture>> Facade for Front<C> {
     fn heap_stats(&self) -> crate::vk::texture_heap::Stats {
         self.hosts.heap().stats()
     }
+    fn restage_overrides(&self) -> bool {
+        Front::restage_overrides(self)
+    }
     fn trim_heap(&self, heap: u32, urgent: bool) -> bool {
         let mut freed = 0;
         while freed < 64 << 20 && self.hosts.heap().trim_one(heap, urgent) {
@@ -1085,6 +1094,7 @@ pub(crate) struct Front<C: Card<Texture = HostTexture>> {
     sender: Sender,
     maker: Maker,
     kept: OnceLock<fn(&HostTextures) -> Option<Room>>,
+    overrides: crate::d3d12x::texture_override::Tracker,
 }
 
 enum Sender {
@@ -1116,6 +1126,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             sender: Sender::Prologue,
             maker: Maker::Here,
             kept: OnceLock::new(),
+            overrides: Default::default(),
         }
     }
 
@@ -1147,6 +1158,24 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
     }
 
     pub(crate) fn hand_out_named(&self, range: &Range, content: Content) -> u64 {
+        // A texture the override recolours (a fur mask, an eye in scope) is never shared through
+        // the kept store: its bytes are read, cached and recoloured per handle.
+        if range.kind != Kind::Loaded
+            && content.name_hash != 0
+            && crate::d3d12x::texture_override::enabled()
+            && crate::d3d12x::texture_override::tracks_name(content.name_hash)
+        {
+            let handle = self.hand_out(range);
+            if handle != HANDLE {
+                let shaped = locked(&self.shaped)
+                    .get(&handle)
+                    .map(|s| (s.layout.clone(), s.shift, s.full.dxgi_format));
+                if let Some((layout, shift, dxgi)) = shaped {
+                    let _ = self.overrides.track(handle, content.name_hash, &layout, shift, dxgi);
+                }
+            }
+            return handle;
+        }
         // A name hash of 0 names nothing: treated as unnamed so nameless textures never share an entry.
         if range.kind == Kind::Loaded || self.kept.get().is_none() || content.name_hash == 0 {
             return self.hand_out(range);
@@ -1326,6 +1355,7 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
         }
         self.model.release(handle);
         self.views.release(handle);
+        self.overrides.forget(handle);
         let shaped = locked(&self.shaped).remove(&handle);
         let prefix = locked(&self.prefixes).remove(&handle);
         let c = &self.counts;
@@ -1543,10 +1573,78 @@ impl<C: Card<Texture = HostTexture>> Front<C> {
             Some((layout, shift)) => {
                 self.views
                     .make_ready(landed.handle, landed.texture.first(), &landed.texture);
-                self.hosts.stage(&self.model, landed, &layout, shift)
+                let handle = landed.handle;
+                if crate::d3d12x::texture_override::enabled() && self.overrides.tracks(handle) {
+                    let overrides = &self.overrides;
+                    self.hosts.stage_with(&self.model, landed, &layout, shift, |bytes, at, pieces| {
+                        overrides.landing(handle, bytes, at, pieces)
+                    })
+                } else {
+                    self.hosts.stage(&self.model, landed, &layout, shift)
+                }
             }
             None => self.model.detiled(landed, std::iter::empty(), None),
         }
+    }
+
+    /// Re-stages the tracked mask textures whose colours changed (the texture override's worker
+    /// thread). Gives whether any is left for a later pass.
+    pub(crate) fn restage_overrides(&self) -> bool {
+        let now = std::time::Instant::now();
+        let (due, mut later) = self.overrides.due(now);
+        for handle in due {
+            if !self.restage_override(handle, now) {
+                self.overrides.deferred(handle, now);
+                later = true;
+            }
+        }
+        later
+    }
+
+    /// A new texture for what `handle` shows, from the cached original bytes recoloured: staged,
+    /// then shown by the model's Upload and Shows. No read back, no wait; the texture shown is
+    /// never written.
+    fn restage_override(&self, handle: u64, now: std::time::Instant) -> bool {
+        let Some((first, _)) = self.model.shown(handle) else {
+            return false;
+        };
+        let Some(full) = locked(&self.shaped).get(&handle).map(|s| s.full) else {
+            return false;
+        };
+        let Some(restage) = self.overrides.build(handle, first) else {
+            return false;
+        };
+        let Some(pieces) = restage.pieces(first) else {
+            return false;
+        };
+        if restage.shift.checked_add(restage.layout.desc.mips) != Some(full.mip_levels.max(1)) {
+            return false;
+        }
+        let texture = match self.hosts.create(&full, first) {
+            Ok(texture) => texture,
+            Err(why) => {
+                tracing::debug!(%why, "texture override: the card refused a texture");
+                return false;
+            }
+        };
+        if texture.image().is_none() {
+            return false;
+        }
+        let Some(staged) =
+            self.hosts.stage_bytes(&restage.bytes, &restage.layout, restage.shift, &pieces)
+        else {
+            return false;
+        };
+        texture.make_retile_views(&staged);
+        self.views.make_ready(handle, first, &texture);
+        let done = {
+            let _gate = locked(&self.gate);
+            self.model.restage(handle, first, texture, staged)
+        };
+        if done {
+            self.overrides.applied(handle, restage.generation, now);
+        }
+        done
     }
 
     fn read(&self, read: Result<Plain, ReadError>) -> Result<Plain, ReadError> {

@@ -25,7 +25,13 @@ pub(crate) enum MenuGraphics {
     Disabled,
     Enabled {
         aspect: i32,
-        fov_scale: f32,
+        /// The old Player FOV Scale; recorded by runs before the per-camera FOV rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov_scale: Option<f32>,
+        /// The FOV rows (third person on foot, in a vehicle, first person on foot, in a vehicle): horizontal degrees
+        /// at 16:9, 0 = the title's own. None while every row is at Game default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov_degrees: Option<[u32; 4]>,
         hud_scale: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minimap_zoom: Option<i32>,
@@ -60,7 +66,12 @@ impl MenuGraphics {
         let fields = config::overrides();
         Self::Enabled {
             aspect: boot.map_or_else(config::aspect_ratio, |b| b.aspect),
-            fov_scale: config::fov_scale(),
+            fov_scale: None,
+            fov_degrees: {
+                use crate::pengvin_menu::gameplay_fov::Cam;
+                let rows = Cam::ALL.map(config::fov_degrees);
+                rows.iter().any(|&d| d != 0).then_some(rows)
+            },
             hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
             minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != config::DEFAULT_MINIMAP_ZOOM)
                 .then(config::minimap_zoom),
@@ -419,7 +430,7 @@ fn retired_rule(key: &str) -> Option<Rule> {
 fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
-        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu"
+        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu" | "title.villain_wear"
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
         "title.splash"
@@ -475,6 +486,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
         "display.frame_start" => Rule::Choice(&["off", "present_timed", "anti_lag"]),
+        "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
         "display.upscaler_quality" => Rule::Choice(&QUALITIES),

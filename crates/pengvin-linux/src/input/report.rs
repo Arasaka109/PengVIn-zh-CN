@@ -156,6 +156,8 @@ pub fn encode(effect: Trigger) -> [u8; 11] {
 pub struct Output {
     pub triggers: [Option<Trigger>; 2],
     pub light_bar: Option<[u8; 3]>,
+    /// DualSense player indicator LEDs `(mask, brightness)` where `brightness` is `0` (high), `1` (medium), `2` (low).
+    pub player_indicator: Option<(u8, u8)>,
 }
 
 pub const LIGHT_BAR_DEFAULT: [u8; 3] = [0, 0, 64];
@@ -177,6 +179,12 @@ fn common(out: &Output) -> [u8; 47] {
         c[44] = r;
         c[45] = g;
         c[46] = b;
+    }
+    if let Some((mask, brightness)) = out.player_indicator {
+        c[1] |= 0x10;
+        c[38] |= 0x01;
+        c[42] = brightness.min(2);
+        c[43] = mask & 0x1f;
     }
     c
 }

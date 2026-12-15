@@ -534,6 +534,8 @@ pub(crate) struct Shown<'a> {
     pub hud: Option<crate::hud::Held>,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
+    /// PengVIn's mod menu and hold-to-exit overlays.
+    pub overlays: [Option<PerfHud<'a>>; 2],
 }
 
 thread_local! {
@@ -634,8 +636,9 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 plane: hud.plane,
                 query: hud.query,
             });
+            let overlays = shown.map_or([None, None], |s| s.overlays);
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
-            composer.record_shown(cmd, source, (image, view, layout), extent, over, layered);
+            composer.record_shown(cmd, source, (image, view, layout), extent, over, layered, &overlays);
         }
         _ => {
             let shown = (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);

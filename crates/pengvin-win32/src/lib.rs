@@ -9,6 +9,7 @@ pub mod com;
 pub mod crt;
 pub mod d2d1;
 pub mod dwrite;
+pub mod file_hooks;
 pub mod fs;
 pub mod keys;
 pub mod loader;

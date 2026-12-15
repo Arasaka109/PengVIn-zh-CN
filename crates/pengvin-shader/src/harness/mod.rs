@@ -1,7 +1,6 @@
 pub mod asm;
 pub mod corpus;
 pub mod dispatch;
-pub mod draw;
 pub mod generate;
 pub mod instructions;
 pub mod silicon;

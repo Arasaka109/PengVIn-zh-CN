@@ -66,8 +66,8 @@ pub fn search(path: &Path, query: &str, level: Option<Level>, cancelled: &std::s
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "log line exceeds 1 MiB"));
         }
         let text = String::from_utf8_lossy(&bytes);
-        if !query.is_empty() && !text.to_lowercase().contains(&query) { continue; }
         let line = logging::line(text.trim_end_matches(['\r', '\n']));
+        if !query.is_empty() && !line.text.to_lowercase().contains(&query) { continue; }
         if level.is_some() && line.level != level { continue; }
         matches += 1;
         if lines.len() == SHOWN { lines.pop_front(); }
@@ -174,6 +174,34 @@ mod tests {
         ];
         for (name, query, level, want) in cases {
             assert_eq!(shown(output.lines(), query, level), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn search_matches_the_text_without_its_colour_codes() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("old.log");
+        // Codes between the field name, the "=" and the value, as the fmt layer wrote them.
+        std::fs::write(
+            &log,
+            "\x1b[2m2026-12-10T19:09:12.000000Z\x1b[0m \x1b[32m INFO\x1b[0m \
+             \x1b[3mcensus_ms\x1b[0m\x1b[2m=\x1b[0m0\n\
+             2026-12-10T19:09:13.000000Z ERROR other_ms=7\n",
+        )
+        .unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+
+        let cases = [
+            ("name=value across codes", "census_ms=0", Some(Level::Info), 1, "census_ms=0"),
+            ("case ignored", "CENSUS_MS=0", None, 1, "census_ms=0"),
+            ("an absent value", "census_ms=1", None, 0, ""),
+            ("a code is not text", "[2m", None, 0, ""),
+        ];
+        for (name, query, level, count, shown) in cases {
+            let (lines, matches) = search(&log, query, level, &cancelled).unwrap();
+            assert_eq!(matches, count, "case {name}");
+            assert!(lines.iter().all(|line| line.contains(shown)), "case {name}: {lines:?}");
+            assert_eq!(lines.len(), count, "case {name}");
         }
     }
 

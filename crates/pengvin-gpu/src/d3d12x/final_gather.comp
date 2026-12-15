@@ -76,7 +76,9 @@ uvec4 loadDesc(uint base, uint off) {
 }
 
 TSharp loadTSharp(uint base, uint off) {
-    return loadDesc(base, off);
+    uvec4 h = loadDesc(base, off);
+    if ((h.x & 0x40u) != 0u) return uvec4(h.x, 0u, h.y & 0x3fffu, 0u);
+    return uvec4(h.x, h.y & 0x3fffffffu, 0u, 0u);
 }
 
 uvec4 slot0Desc(uint off) { return loadDesc(root.p[4], off); }

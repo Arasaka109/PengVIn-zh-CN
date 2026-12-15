@@ -68,6 +68,9 @@ pub const NUM_U32: u32 = 1;
 pub const NUM_I32: u32 = 2;
 pub const NUM_COUNT: u32 = 3;
 
+/// A storage-only class for normalized RGBA accessed through an R16_UINT view.
+pub const UAV_B5G5R5A1: u32 = 3;
+
 pub const UFAM_F32_UNKNOWN: u32 = 0;
 pub const UFAM_U32_UNKNOWN: u32 = 1;
 pub const UFAM_I32_UNKNOWN: u32 = 2;
@@ -89,13 +92,17 @@ pub const IMG_MAGIC_HI: u32 = 0x4E56;
 
 /// Bit flags in the lower 16 bits of an indexed image handle's `w[0]`:
 /// - bits `0..4`: `sdim` (`0..=8`)
-/// - bits `4..6`: `num_class` (`0=f32, 1=u32, 2=i32`)
+/// - bits `4..6`: `num_class` (`0=f32, 1=u32, 2=i32, 3=B5G5R5A1 UAV`)
 /// - bit  `6`: `is_uav`
 /// - bit  `7`: `is_cube_array`
 /// - bit  `8`: `is_r32_atomic` (true when `atomic_slot` is populated)
 pub const IMG_FLAG_IS_UAV: u32 = 1 << 6;
 pub const IMG_FLAG_IS_CUBE_ARRAY: u32 = 1 << 7;
 pub const IMG_FLAG_IS_R32_ATOMIC: u32 = 1 << 8;
+
+/// Word 1 reserves bits 30–31 for WIDTH. Below them is a sampled slot or
+/// a storage slot in bits 0–13 and its optional atomic slot in bits 16–29.
+pub const IMG_SLOT_MASK: u32 = (1 << 30) - 1;
 
 pub const SAMP_MAGIC: u32 = 0x4E53_5052;
 
@@ -180,8 +187,7 @@ pub const fn encode_image_handle(
     num_class: u32,
     is_uav: bool,
     is_cube_array: bool,
-    srv_slot: u32,
-    uav_slot: u32,
+    slot: u32,
     atomic_slot: u32,
 ) -> [u32; 8] {
     let mut w0 = (IMG_MAGIC_HI << 16) | (sdim & 0xF) | ((num_class & 3) << 4);
@@ -194,7 +200,7 @@ pub const fn encode_image_handle(
     if atomic_slot != 0 {
         w0 |= IMG_FLAG_IS_R32_ATOMIC;
     }
-    [w0, srv_slot, uav_slot, atomic_slot, 0, 0, 0, 0]
+    [w0, slot | (atomic_slot << 16), 0, 0, 0, 0, 0, 0]
 }
 
 #[inline]
@@ -310,6 +316,7 @@ pub const fn gfx10_dim_to_udim(dim: u8) -> u32 {
 const _: () = {
     assert!(sampled_binding(NUM_COUNT - 1, SDIM_COUNT - 1) == BINDING_STORAGE_BASE - 1);
     assert!(storage_binding(UFAM_COUNT - 1, UDIM_COUNT - 1) == TOTAL_BINDINGS - 1);
+    assert!(MAX_STORAGE_IMAGES == 1 << 14);
     assert!(size_of::<RuntimeGlobals>() == 40);
     assert!(size_of::<CodeDirEntry>() == 16);
     assert!(CODE_DIR_CAPACITY.is_power_of_two());

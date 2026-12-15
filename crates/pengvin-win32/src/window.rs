@@ -543,60 +543,20 @@ fn fit(w: i32, h: i32, screen: (u16, u16)) -> (u16, u16) {
     )
 }
 
-static ICON: &[u8] = include_bytes!("../../pengvin-hle/src/icon.ico");
+const TITLE_ICON: &[u8] = include_bytes!("../../pengvin-gui/assets/title-256.png");
 
-/// `_NET_WM_ICON` cardinals: per 32-bit BMP image in [`ICON`], width, height, then ARGB pixels top row
-/// first; the 256 x 256 PNG image is left out.
+/// X11 expects width and height followed by top-down ARGB pixels.
 pub(crate) fn icon_cardinals() -> Vec<u32> {
-    icon_cardinals_from(ICON)
-}
-
-fn icon_cardinals_from(ico: &[u8]) -> Vec<u32> {
-    let word = |bytes: &[u8], at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let Ok(icon) = image::load_from_memory_with_format(TITLE_ICON, image::ImageFormat::Png) else {
+        return Vec::new();
     };
-    let count = ico
-        .get(4..6)
-        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-    let mut out = Vec::new();
-    for entry in (0..usize::from(count)).map(|i| 6 + 16 * i) {
-        let (Some(size), Some(offset)) = (word(ico, entry + 8), word(ico, entry + 12)) else {
-            break;
-        };
-        let Some(image) = ico.get(offset as usize..(offset as usize).saturating_add(size as usize))
-        else {
-            continue;
-        };
-        // A BITMAPINFOHEADER: 40 bytes, the width, twice the height (the colours, then a mask),
-        // 32 bits a pixel, no compression; the pixels follow it, the bottom row first.
-        let (Some(40), Some(width), Some(doubled)) =
-            (word(image, 0), word(image, 4), word(image, 8))
-        else {
-            continue;
-        };
-        let bits = image.get(14..16).map(|b| u16::from_le_bytes([b[0], b[1]]));
-        let (width, height) = (width as usize, doubled as usize / 2);
-        if bits != Some(32) || word(image, 16) != Some(0) || width == 0 || width > 256 {
-            continue;
-        }
-        if height == 0 || height > 256 || doubled % 2 != 0 {
-            continue;
-        }
-        let Some(pixels) = image.get(40..40 + width * height * 4) else {
-            continue;
-        };
-        out.extend([width as u32, height as u32]);
-        // Little-endian BGRA bytes are ARGB words.
-        for row in pixels.chunks_exact(width * 4).rev() {
-            out.extend(
-                row.as_chunks::<4>().0
-                    .iter()
-                    .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
-            );
-        }
-    }
+    let rgba = icon.into_rgba8();
+    let mut out = Vec::with_capacity(2 + rgba.len() / 4);
+    out.extend([rgba.width(), rgba.height()]);
+    out.extend(rgba.pixels().map(|pixel| {
+        let [r, g, b, a] = pixel.0;
+        u32::from_be_bytes([a, r, g, b])
+    }));
     out
 }
 
@@ -660,7 +620,7 @@ pub unsafe extern "win64" fn CreateWindowExA(
     };
     let fullscreen = crate::settings::settings().fullscreen;
     let (w, h) = fit(width, height, display.screen_size().unwrap_or((1920, 1080)));
-    let handle = match display.create_window(w, h, "PengVIn", fullscreen) {
+    let handle = match display.create_window(w, h, "PengVIn Title", fullscreen) {
         Ok(handle) => handle,
         Err(e) => {
             tracing::error!(e, "CreateWindowExA: native window not created");
@@ -1240,6 +1200,8 @@ static CLIPBOARD_TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static CLIPBOARD_OPEN: AtomicUsize = AtomicUsize::new(0);
 static FOREGROUND_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static INJECTED_KEYS: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static WINDOW_PROPS: LazyLock<Mutex<HashMap<usize, HashMap<String, usize>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 thread_local! {
     static KEY_PREV_DOWN: std::cell::RefCell<HashSet<u8>> = std::cell::RefCell::new(HashSet::new());
@@ -1260,6 +1222,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1412;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 
 fn virtual_present(hwnd: usize) -> bool {
     VIRTUAL_WINDOWS
@@ -1510,6 +1473,10 @@ fn destroy_virtual(hwnd: usize) -> bool {
     if FOREGROUND_WINDOW.load(Ordering::Relaxed) == hwnd {
         FOREGROUND_WINDOW.store(0, Ordering::Relaxed);
     }
+    WINDOW_PROPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&hwnd);
     if bump_layered {
         LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
@@ -2175,6 +2142,101 @@ pub unsafe extern "win64" fn GetAsyncKeyState(vkey: i32) -> i16 {
 
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn GetKeyState(vkey: i32) -> i16 {
+    if !(0..=0xFF).contains(&vkey) {
+        return 0;
+    }
+    if key_down(vkey as u8) { i16::MIN } else { 0 }
+}
+
+fn property_name(name: *const u16) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    if (name as usize) <= 0xFFFF {
+        return Some(format!("#{}", name as usize));
+    }
+    // SAFETY: caller passes a NUL-terminated UTF-16 string.
+    wide_name(name).map(|name| name.to_lowercase())
+}
+
+/// # Safety
+/// `name` is null, an atom, or a NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn GetPropW(hwnd: usize, name: *const u16) -> usize {
+    let Some(name) = property_name(name) else {
+        return 0;
+    };
+    WINDOW_PROPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hwnd)
+        .and_then(|props| props.get(&name))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `name` is null, an atom, or a NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn SetPropW(hwnd: usize, name: *const u16, data: usize) -> i32 {
+    let Some(name) = property_name(name) else {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !virtual_present(hwnd) && title(hwnd).is_none() {
+        crate::thread::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    let mut props = WINDOW_PROPS.lock().unwrap_or_else(|e| e.into_inner());
+    if data == 0 {
+        if let Some(window) = props.get_mut(&hwnd) {
+            window.remove(&name);
+        }
+    } else {
+        props.entry(hwnd).or_default().insert(name, data);
+    }
+    1
+}
+
+/// # Safety
+/// `procedure` is null or a readable `win64` window procedure.
+pub unsafe extern "win64" fn CallWindowProcW(
+    procedure: usize,
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if procedure == 0 {
+        return 0;
+    }
+    type WndProc = unsafe extern "win64" fn(usize, u32, usize, isize) -> isize;
+    // SAFETY: the caller passes the previous window procedure it stored.
+    let proc: WndProc = unsafe { std::mem::transmute(procedure) };
+    unsafe { proc(hwnd, message, wparam, lparam) }
+}
+
+/// # Safety
+/// `rect` is null or writable for a `RECT`.
+pub unsafe extern "win64" fn GetClipCursor(rect: *mut RECT) -> i32 {
+    let Some(rect) = (unsafe { rect.as_mut() }) else {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some((width, height)) = screen_size() else {
+        crate::thread::set_last_error(ERROR_NOT_SUPPORTED);
+        return 0;
+    };
+    *rect = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    1
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn MapVirtualKeyW(code: u32, map_type: u32) -> u32 {
     match map_type {
         0 => {
@@ -2599,6 +2661,11 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
             GetAsyncKeyState as *const () as usize,
             crate::stubs::pengvin_win_getasynckeystate_align as *const () as usize,
         ),
+        "GetKeyState" => GetKeyState as *const () as usize,
+        "CallWindowProcW" => CallWindowProcW as *const () as usize,
+        "GetPropW" => GetPropW as *const () as usize,
+        "SetPropW" => SetPropW as *const () as usize,
+        "GetClipCursor" => GetClipCursor as *const () as usize,
         "MapVirtualKeyW" => MapVirtualKeyW as *const () as usize,
         "ToUnicode" => ToUnicode as *const () as usize,
         "OpenClipboard" => OpenClipboard as *const () as usize,
@@ -3183,5 +3250,68 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         QUEUED_MESSAGES.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn window_properties_key_state_and_call_window_proc() {
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let class_name: Vec<u16> = "AsiPropClass".encode_utf16().chain([0]).collect();
+        let mut class_buf = [0u8; 72];
+        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
+        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
+        assert_ne!(
+            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
+            0
+        );
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                100,
+                80,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+
+        let prop: Vec<u16> = "tag".encode_utf16().chain([0]).collect();
+        assert_eq!(unsafe { GetPropW(hwnd, prop.as_ptr()) }, 0);
+        assert_eq!(unsafe { SetPropW(hwnd, prop.as_ptr(), 77) }, 1);
+        assert_eq!(unsafe { GetPropW(hwnd, prop.as_ptr()) }, 77);
+        assert_eq!(unsafe { SetPropW(hwnd, prop.as_ptr(), 0) }, 1);
+        assert_eq!(unsafe { GetPropW(hwnd, prop.as_ptr()) }, 0);
+
+        TEST_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let result =
+            unsafe { CallWindowProcW(test_wndproc as *const () as usize, hwnd, 0x8002, 1, 2) };
+        assert_eq!(result, 0);
+        assert!(
+            TEST_MSGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&0x8002),
+            "CallWindowProcW invokes the passed procedure"
+        );
+
+        let mut input = [0u8; 32];
+        input[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        input[8..10].copy_from_slice(&0x26u16.to_ne_bytes());
+        assert_eq!(unsafe { SendInput(1, input.as_ptr(), 32) }, 1);
+        assert!(unsafe { GetKeyState(0x26) } < 0);
+        input[12..16].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(unsafe { SendInput(1, input.as_ptr(), 32) }, 1);
+        assert_eq!(unsafe { GetKeyState(0x26) }, 0);
+        assert_eq!(unsafe { GetClipCursor(std::ptr::null_mut()) }, 0);
+        assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+
+        assert_eq!(unsafe { DestroyWindow(hwnd) }, 1);
+        assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
     }
 }

@@ -43,6 +43,8 @@ pub const BLOCK: usize = 2 << 20;
 pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
+/// Minimum evicted VRAM before `Pressure::Drain` evicts slabs (matches `slot_map`'s threshold).
+const EVICTED_DRAIN: u64 = SLAB as u64;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
@@ -67,21 +69,30 @@ impl Budget {
     fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64) {
         let cold = self.sampled.replace(now).is_none();
         self.ceiling = issued;
-        let (room, urgent) = heap.map_or((0, false), |heap| {
+        let (room, urgent, evicting) = heap.map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
             } else {
                 heap.free.min(sample.vram_total.saturating_sub(sample.vram_used))
             };
-            (free.saturating_sub(heap.reserve), free < heap.headroom + GROWTH)
+            let room = free.saturating_sub(heap.reserve);
+            let urgent = free < heap.headroom + GROWTH;
+            // Cold evicted BOs can stay non-zero on TTM even with gigabytes of free VRAM;
+            // only drain slabs for evictions while VRAM is below its reserve and above the slab floor.
+            let evicting = sample.evicted_vram >= EVICTED_DRAIN && free < heap.reserve;
+            (room, urgent, evicting)
         });
-        if sample.evicted_vram != 0 || urgent {
+        if urgent || evicting {
             self.pressure = Pressure::Drain;
             self.recovering = None;
             return;
         }
         let restart = !cold && self.pressure != Pressure::Open;
-        if room < BLOCK as u64 || sample.gtt_deficit() != 0 || (restart && room / GROWTH <= 2) {
+        if room < BLOCK as u64
+            || sample.evicted_vram != 0
+            || sample.gtt_deficit() != 0
+            || (restart && room / GROWTH <= 2)
+        {
             self.pressure = Pressure::Tight;
             self.recovering = None;
             return;
@@ -124,6 +135,8 @@ struct Slab {
     /// Given back to the driver ([`release_free_slabs`]): its memory and buffer are gone and none
     /// of its blocks is free, bound or retiring.
     gone: bool,
+    /// A bind or unbind in this slab was refused by the driver, so its card memory can never be freed.
+    stuck: bool,
 }
 
 const _: () = assert!(BLOCKS_PER_SLAB <= u32::BITS, "a bit of `Slab::faulted` per block");
@@ -273,6 +286,9 @@ struct Store {
     parked: Vec<(Grant, u64)>,
     /// Staging buffers free for the next upload.
     staging: Vec<crate::vk::VkBufferAlloc>,
+    /// Slab currently being evacuated under `Pressure::Drain`, one slab at a time so we wait for
+    /// it to retire and free before touching another.
+    draining_slab: Option<u32>,
     counts: Counts,
 }
 
@@ -355,8 +371,61 @@ impl Store {
             assert!(self.bound.insert(b, g).is_none(), "pager vram: {b:#x} bound twice");
             self.counts.binds += 1;
         } else {
+            self.slabs[g.slab as usize].stuck = true;
             self.counts.refused += 1;
         }
+    }
+
+    /// Window-B addresses of bound blocks in the one slab currently chosen for evacuation under
+    /// `Pressure::Drain`. Picks the sparsest cleanly-drainable slab (fewest bound blocks, no stuck
+    /// blocks, preferring slabs with no pending title writes) and holds onto it until its blocks
+    /// have all been unbound, then waits while it retires and is freed before picking another.
+    fn drain_slab_blocks(&mut self) -> Vec<usize> {
+        if self.budget.pressure != Pressure::Drain {
+            self.draining_slab = None;
+            return Vec::new();
+        }
+        if let Some(id) = self.draining_slab {
+            let slab = &self.slabs[id as usize];
+            if slab.gone || slab.stuck {
+                self.draining_slab = None;
+            } else {
+                let bound: Vec<usize> = self.bound.iter().filter(|&(_, g)| g.slab == id).map(|(&b, _)| b).collect();
+                // Still draining this slab, or waiting for its unbound blocks to finish retiring and free.
+                return bound;
+            }
+        }
+        if self.counts.retiring != 0 {
+            return Vec::new();
+        }
+        // If any slab is already completely free, `release_free_slabs` can return it with zero live evictions.
+        if self.slabs.iter().enumerate().any(|(id, slab)| {
+            !slab.gone && self.free.range((id as u32, 0)..(id as u32 + 1, 0)).count() == slab.blocks as usize
+        }) {
+            return Vec::new();
+        }
+        let mut bound_counts = vec![0u32; self.slabs.len()];
+        for g in self.bound.values() {
+            bound_counts[g.slab as usize] += 1;
+        }
+        let mut best: Option<(bool, u32, std::cmp::Reverse<u32>, u32)> = None;
+        for (id, slab) in self.slabs.iter().enumerate() {
+            let n = bound_counts[id];
+            if slab.gone || slab.stuck || n == 0 {
+                continue;
+            }
+            let id = id as u32;
+            let has_staged_write = self.pending.iter().any(|w| w.slab == id && !w.is_title());
+            let rank = (has_staged_write, n, std::cmp::Reverse(id), id);
+            if best.is_none_or(|cur| rank < cur) {
+                best = Some(rank);
+            }
+        }
+        let Some((_, _, _, id)) = best else {
+            return Vec::new();
+        };
+        self.draining_slab = Some(id);
+        self.bound.iter().filter(|&(_, g)| g.slab == id).map(|(&b, _)| b).collect()
     }
 
     fn give(&mut self, g: Grant) {
@@ -550,7 +619,7 @@ fn make_slab(bytes: usize) -> Option<Slab> {
     let (memory, cpu) = crate::um::pager_memory(bytes)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false }),
+        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
         None => {
             crate::um::free_card_memory_for_keep_cpu(memory);
             None
@@ -579,8 +648,15 @@ pub fn refresh_budget() -> Pressure {
     let heap = crate::um::pager_heap();
     store(|s| {
         s.budget.update(Instant::now(), sample, heap, issued);
+        if s.budget.pressure != Pressure::Drain {
+            s.draining_slab = None;
+        }
         s.budget.pressure
     })
+}
+
+pub fn drain_slab_blocks() -> Vec<usize> {
+    store(Store::drain_slab_blocks)
 }
 
 pub fn can_pregrow() -> bool {
@@ -690,6 +766,9 @@ fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
         }
         let slab = &mut s.slabs[id as usize];
         slab.gone = true;
+        if s.draining_slab == Some(id) {
+            s.draining_slab = None;
+        }
         out.push((slab.memory, slab.buffer));
         s.counts.slabs_freed += 1;
         s.counts.slab_bytes -= u64::from(blocks) * BLOCK as u64;
@@ -738,24 +817,27 @@ pub enum Unbound {
 /// card memory is reused once the submissions active now have finished and the uploads taken by
 /// now are done. A refused unbind is counted and logged.
 pub fn unbind(b: usize) -> Unbound {
-    let Some(g) = store(|s| {
+    // Keep `b` in `bound` until `restore_gpu_identity` finishes so concurrent `place()` / `stage()`
+    // on a live block continues mirroring to VRAM while window B still points there.
+    if !store(|s| s.bound.contains_key(&b)) {
+        return Unbound::NotBound;
+    }
+    let restored = crate::um::restore_gpu_identity(b, BLOCK);
+    let Some((g, upto)) = store(|s| {
         let g = s.bound.remove(&b)?;
         s.cancel(b, BLOCK);
         STAGED.store(!s.pending.is_empty(), Ordering::Release);
-        Some(g)
-    }) else {
-        return Unbound::NotBound;
-    };
-    let restored = crate::um::restore_gpu_identity(b, BLOCK);
-    let upto = store(|s| {
         s.counts.unbinds += 1;
         if restored {
             s.counts.retiring += 1;
         } else {
+            s.slabs[g.slab as usize].stuck = true;
             s.counts.stuck += 1;
         }
-        s.next_upload
-    });
+        Some((g, s.next_upload))
+    }) else {
+        return Unbound::NotBound;
+    };
     if restored {
         crate::d3d12x::sync::retire_after_active_submits(Retired(g, upto));
         Unbound::Restored
@@ -1096,9 +1178,13 @@ mod tests {
 
     const B: usize = 0x1_8000_0000;
 
+    fn slab(memory: u64, buffer: u64) -> Slab {
+        Slab { blocks: BLOCKS_PER_SLAB, memory, cpu: 0x7000_0000, buffer, faulted: 0, gone: false, stuck: false }
+    }
+
     fn store_with(bound: &[usize]) -> Store {
         let mut s = Store::default();
-        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 1, cpu: 0x7000_0000, buffer: 9, faulted: 0, gone: false });
+        s.add_slab(slab(1, 9));
         for &b in bound {
             let g = s.take(Pressure::Open).unwrap();
             s.bound.insert(b, g);
@@ -1110,7 +1196,7 @@ mod tests {
     fn a_bind_takes_a_block_of_the_fullest_slab() {
         let mut s = Store::default();
         for m in 1..=3 {
-            s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: m, cpu: 0x7000_0000, buffer: m + 100, faulted: 0, gone: false });
+            s.add_slab(slab(m, m + 100));
         }
         let per = BLOCKS_PER_SLAB;
         // Slab 1 with 2 blocks left, slab 2 with 1, slab 0 all free.
@@ -1131,10 +1217,9 @@ mod tests {
 
     #[test]
     fn only_slabs_with_every_block_free_go_back_and_the_kept_free_blocks_stay() {
-        let slab = |memory| Slab { blocks: BLOCKS_PER_SLAB, memory, cpu: 0x7000_0000, buffer: memory + 100, faulted: 0, gone: false };
         let mut s = Store::default();
         for m in 1..=3 {
-            s.add_slab(slab(m));
+            s.add_slab(slab(m, m + 100));
         }
         let per = BLOCKS_PER_SLAB as usize;
         // A block of slab 0 bound, one of slab 2 retiring (out of the free list): only slab 1 is
@@ -1168,7 +1253,7 @@ mod tests {
         // A second slab with a block bound: free blocks are then plenty to give a slab back, so only
         // the rule that a slab goes with every block free decides. Slab 0 lacks only the refused
         // block, whose redirect may still land under B, and stays.
-        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false });
+        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false, stuck: false });
         assert!(s.free.remove(&(1, 0)));
         s.after_bind(B + BLOCK, Grant { slab: 1, index: 0 }, true);
         assert!(take_free_slabs(&mut s, 0, 8).is_empty());
@@ -1443,5 +1528,89 @@ mod tests {
         assert!(s.done_through(6));
         s.outstanding.insert(6);
         assert!(s.done_through(6), "an upload taken after does not hold it");
+    }
+
+    #[test]
+    fn budget_pressure_drains_on_urgent_or_significant_tight_evictions_and_stays_tight_on_cold_or_small_evictions() {
+        const MIB: u64 = 1 << 20;
+        let now = Instant::now();
+        let heap = |free_mib: u64| Some(PagerHeap { free: free_mib * MIB, reserve: 2048 * MIB, headroom: 512 * MIB });
+        let sample = |evicted_mib: u64| BudgetSample {
+            vram_used: 0,
+            vram_total: 0,
+            gtt_used: 0,
+            gtt_total: 0,
+            evicted_vram: evicted_mib * MIB,
+        };
+        let cases = [
+            ("low free below headroom + slab", 500, 0, Pressure::Drain),
+            ("evicting >= slab while below reserve", 1000, 128, Pressure::Drain),
+            ("small transient eviction below slab floor", 1000, 32, Pressure::Tight),
+            ("cold eviction with VRAM above reserve", 3000, 128, Pressure::Tight),
+            ("below reserve with zero eviction", 1000, 0, Pressure::Tight),
+            ("plenty of free VRAM and zero eviction", 3000, 0, Pressure::Open),
+        ];
+        for (name, free_mib, evicted_mib, want) in cases {
+            let mut b = Budget::default();
+            b.update(now, sample(evicted_mib), heap(free_mib), 0);
+            assert_eq!(b.pressure, want, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn drain_picks_the_sparsest_clean_slab_and_waits_for_retirement_before_starting_another() {
+        let mut s = Store::default();
+        for m in 1..=3 {
+            s.add_slab(slab(m, m + 100));
+        }
+        s.budget.pressure = Pressure::Drain;
+
+        // Slab 0: 1 bound + 1 stuck (cannot ever be freed).
+        // Slab 1: 3 bound blocks.
+        // Slab 2: 2 bound blocks (sparsest cleanly-drainable slab).
+        let bind_from = |s: &mut Store, slab_id: u32, idx: u32, addr: usize| {
+            assert!(s.free.remove(&(slab_id, idx)));
+            s.after_bind(addr, Grant { slab: slab_id, index: idx }, true);
+        };
+        bind_from(&mut s, 0, 0, B);
+        assert!(s.free.remove(&(0, 1)));
+        s.after_bind(B + BLOCK, Grant { slab: 0, index: 1 }, false); // marks slab 0 stuck
+        for i in 0..3 {
+            bind_from(&mut s, 1, i, B + (2 + i as usize) * BLOCK);
+        }
+        for i in 0..2 {
+            bind_from(&mut s, 2, i, B + (10 + i as usize) * BLOCK);
+        }
+
+        // Picks slab 2 (2 bound), skipping stuck slab 0 (1 bound) and fuller slab 1 (3 bound).
+        let first = s.drain_slab_blocks();
+        assert_eq!(first, vec![B + 10 * BLOCK, B + 11 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(2));
+
+        // Unbind one block of slab 2 (chunked reclaim): still returns the remaining block of slab 2.
+        let g0 = s.bound.remove(&(B + 10 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert_eq!(s.drain_slab_blocks(), vec![B + 11 * BLOCK]);
+
+        // Unbind the second block of slab 2: now slab 2 has 0 bound blocks and is retiring.
+        // Must wait rather than starting slab 1.
+        let g1 = s.bound.remove(&(B + 11 * BLOCK)).unwrap();
+        s.counts.retiring += 1;
+        assert!(s.drain_slab_blocks().is_empty(), "waits while slab 2 retires");
+
+        // Both blocks retire to free: slab 2 is 100% free, still waits for `take_free_slabs`.
+        s.counts.retiring = 0;
+        s.give(g0);
+        s.give(g1);
+        assert!(s.drain_slab_blocks().is_empty(), "waits for free slab 2 to be released");
+
+        // Release slab 2: frees 64 MiB and clears `draining_slab`.
+        assert_eq!(take_free_slabs(&mut s, 0, 8), [(3, 103)]);
+        assert_eq!(s.draining_slab, None);
+
+        // If still in Drain after budget refresh, now picks slab 1 (never stuck slab 0).
+        let next = s.drain_slab_blocks();
+        assert_eq!(next, vec![B + 2 * BLOCK, B + 3 * BLOCK, B + 4 * BLOCK]);
+        assert_eq!(s.draining_slab, Some(1));
     }
 }

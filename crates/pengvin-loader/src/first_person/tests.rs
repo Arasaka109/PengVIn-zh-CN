@@ -436,7 +436,7 @@ fn the_hook_reads_the_context_at_the_title_s_offsets_and_asks_the_title_s_own_fu
     for (name, mut context, down, want) in cases {
         // SAFETY: the title's arguments as the stub hands them on (the actions pressed, the
         // context being updated), and the test's stand-ins for its functions.
-        let answer = unsafe { toggle_pressed_with(calls(), down.len() as u32, down.as_ptr(), TOGGLE, context.at()) };
+        let answer = unsafe { toggle_pressed_with(calls(), None, down.len() as u32, down.as_ptr(), TOGGLE, context.at()) };
         assert_eq!(answer, want, "{name}");
     }
 }
@@ -459,7 +459,7 @@ fn nothing_is_read_through_0x18_where_the_title_would_not_read_it() {
     for (name, context) in presses {
         let mut context = poisoned(context);
         // SAFETY: the title's arguments as the stub hands them on, the test's stand-ins.
-        let answer = unsafe { toggle_pressed_with(calls(), 1, view.as_ptr(), TOGGLE, context.at()) };
+        let answer = unsafe { toggle_pressed_with(calls(), None, 1, view.as_ptr(), TOGGLE, context.at()) };
         assert_eq!(answer, 0, "{name}");
     }
     // A fill, what the title lists, and what keeps first person's entry out before the flag.
@@ -495,4 +495,148 @@ fn each_press_that_asks_nothing_is_logged_once_and_only_the_first_few() {
     }
     assert_eq!(logged.len(), PROBED);
     assert!(!first_time(&mut logged, at(100)), "no room left");
+}
+
+/// The manager's two fields at their retail offsets. The title sets each independently.
+#[repr(C)]
+struct Cameras {
+    before_group: [u8; 0x940],
+    group: Cell<u32>,
+    before_aim: [u8; 0xa93 - 0x944],
+    aiming: Cell<u8>,
+}
+
+impl Cameras {
+    fn new() -> Self {
+        Self {
+            before_group: [0; 0x940],
+            group: Cell::new(0x25dc_bacc),
+            before_aim: [0; 0xa93 - 0x944],
+            aiming: Cell::new(0),
+        }
+    }
+}
+
+/// A pool update through the actual pressed-action query, with the title's state set by the test.
+fn pool_query(table: &pool::Table, context: &mut Context, down: &[usize]) -> u8 {
+    // SAFETY: the same view context and stand-ins as the other toggle queries above.
+    unsafe { toggle_pressed_with(calls(), Some(table), down.len() as u32, down.as_ptr(), TOGGLE, context.at()) }
+}
+
+thread_local! {
+    static EFFECT: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
+
+unsafe extern "win64" fn record_effect(effect: u32, duration: u32) {
+    EFFECT.set(Some((effect, duration)));
+}
+
+fn play_effect(table: &pool::Table, effect: u32, duration: u32) {
+    // SAFETY: record_effect takes exactly the two arguments of the script's timed effect.
+    unsafe { table.timed(effect, duration) };
+    assert_eq!(EFFECT.take(), Some((effect, duration)), "pass the effect through");
+}
+
+#[test]
+fn pool_waits_for_the_cut_to_the_cue_and_returns_on_release() {
+    let manager = Cameras::new();
+    let ptr = &raw const manager as usize;
+    let table = pool::Table::new(&raw const ptr as usize, record_effect);
+    let mut context = Context::new(2, 2);
+
+    manager.group.set(0x5595_784f);
+    manager.aiming.set(1);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "another camera group");
+    manager.group.set(0x25dc_bacc);
+    manager.aiming.set(0);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "holding the cue");
+    manager.aiming.set(1);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "walking into position");
+    play_effect(&table, 0xe10c_9173, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "unrelated effect");
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 1, "line up the shot");
+    context.put(0x98, 0);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "keep aiming");
+    manager.aiming.set(0);
+    assert_eq!(pool_query(&table, &mut context, &[]), 1, "back to first person");
+    context.put(0x98, 2);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "the fade after a stroke");
+    assert_eq!(pool_query(&table, &mut context, &[VIEW[0] as usize]), 1, "manual switch");
+}
+
+#[test]
+fn the_pool_cut_waits_for_the_latch_only_for_the_same_aim_and_view() {
+    let manager = Cameras::new();
+    let ptr = &raw const manager as usize;
+    let table = pool::Table::new(&raw const ptr as usize, record_effect);
+    let mut context = Context::new(2, 2).flag(0xe9);
+    manager.aiming.set(1);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "the title takes no press yet");
+    context.0[0xe9] = 0;
+    assert_eq!(pool_query(&table, &mut context, &[]), 1, "line up as the latch clears");
+    context.put(0x98, 0);
+    manager.aiming.set(0);
+    context.0[0xe9] = 1;
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "restore also waits");
+    context.0[0xe9] = 0;
+    assert_eq!(pool_query(&table, &mut context, &[]), 1, "return to first person");
+
+    context.put(0x98, 2);
+    context.0[0xe9] = 1;
+    manager.aiming.set(1);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0);
+    let mut other = Context::new(2, 2);
+    assert_eq!(pool_query(&table, &mut other, &[]), 0, "another view cannot take the cut");
+    context.0[0xe9] = 0;
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "the old view lost its turn");
+
+    context.0[0xe9] = 1;
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0);
+    manager.aiming.set(0);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "released during the latch");
+    context.0[0xe9] = 0;
+    manager.aiming.set(1);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0, "a new shot needs its own fade");
+}
+
+#[test]
+fn releasing_aim_cannot_override_a_new_view_or_switch_a_normal_player_into_first_person() {
+    let manager = Cameras::new();
+    let ptr = &raw const manager as usize;
+    let table = pool::Table::new(&raw const ptr as usize, record_effect);
+    let mut context = Context::new(0, 0);
+
+    manager.aiming.set(1);
+    play_effect(&table, 0xb3bb_5c45, 500);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0);
+    manager.aiming.set(0);
+    assert_eq!(pool_query(&table, &mut context, &[]), 0);
+
+    for interrupt in ["View", "phone", "forced", "another context", "left the table"] {
+        manager.aiming.set(1);
+        context.put(0x98, 2);
+        play_effect(&table, 0xb3bb_5c45, 500);
+        assert_eq!(pool_query(&table, &mut context, &[]), 1);
+        context.put(0x98, 0);
+        let mut other = Context::new(0, 0);
+        context.0[0xd7] = u8::from(interrupt == "phone");
+        context.0[0xd0] = u8::from(interrupt == "forced");
+        if interrupt == "left the table" { manager.group.set(0x5595_784f); }
+        let update = if interrupt == "another context" { &mut other } else { &mut context };
+        let view = [VIEW[0] as usize];
+        let pressed = if interrupt == "View" { &view[..] } else { &[] };
+        assert_eq!(pool_query(&table, update, pressed), 0, "{interrupt}");
+        context.0[0xd7] = 0;
+        context.0[0xd0] = 0;
+        manager.group.set(0x25dc_bacc);
+        manager.aiming.set(0);
+        assert_eq!(pool_query(&table, &mut context, &[]), 0, "stale restoration after {interrupt}");
+    }
 }

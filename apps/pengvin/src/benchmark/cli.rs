@@ -642,6 +642,7 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && settings.dev.present_limit.is_none()
         && settings.title.mod_menu.is_none()
         && settings.title.mods.is_none()
+        && settings.title.villain_wear.is_none()
         && settings.dev.script.geometry_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()

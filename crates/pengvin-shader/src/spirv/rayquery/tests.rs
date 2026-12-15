@@ -1682,7 +1682,7 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
             (OP_VARIABLE, [_, id, SC_FUNCTION, ..]) => { fn_vars.insert(*id); }
             (OP_STORE, [ptr, value, ..]) => stores.entry(*ptr).or_default().push((idx, *value)),
             (OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, [_, _, address, ..]) => converts.push((idx, *address)),
-            (OP_LOAD | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
+            (OP_LOAD | OP_PHI | OP_BITWISE_AND | OP_BITWISE_OR | OP_SHIFT_LEFT_LOGICAL | OP_U_CONVERT
             | OP_I_ADD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT | OP_SELECT, [_, id, operands @ ..]) => {
                 defs.insert(*id, (op, operands.to_vec(), idx));
             }
@@ -1705,6 +1705,52 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
             }
         }
         None
+    };
+
+    // When `mem2reg` promotes VGPR `Function` variables to SSA, trace the SSA value directly
+    // (through `OpPhi` / `OpUConvert` / `OpBitcast` / `OpBitwiseAnd`) to verify it is non-zero
+    // and whether it carries an `OpSelect` EXEC-masking write.
+    let inspect_ssa_value = |root: u32| -> (bool, bool) {
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        let mut has_nonzero = false;
+        let mut has_select = false;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(&val) = const_u32.get(&id) {
+                if val != 0 {
+                    has_nonzero = true;
+                }
+                continue;
+            }
+            let Some(&(op, ref ops, _)) = defs.get(&id) else {
+                // Non-constant external/parameter/load value (not literal 0).
+                has_nonzero = true;
+                continue;
+            };
+            match op {
+                OP_SELECT => {
+                    has_nonzero = true;
+                    has_select = true;
+                }
+                OP_PHI => {
+                    for w in ops.iter().step_by(2) {
+                        stack.push(*w);
+                    }
+                }
+                OP_U_CONVERT | OP_BITCAST | OP_BITWISE_AND => {
+                    if let Some(&inner) = ops.first() {
+                        stack.push(inner);
+                    }
+                }
+                _ => {
+                    has_nonzero = true;
+                }
+            }
+        }
+        (has_nonzero, has_select)
     };
 
     let count_nonzero_before = |var: u32, load_idx: usize| -> usize {
@@ -1761,13 +1807,21 @@ fn inspect_tlas_key_stores(words: &[u32]) -> Vec<TlasKeyCheck> {
         };
 
         let (base_lo_var, base_lo_stores_before_load, base_lo_select_stores_before_load) =
-            unwrap_to_fn_var(lo_src).map_or((None, 0, 0), |(v, li)| {
-                (Some(v), count_nonzero_before(v, li), count_select_before(v, li))
-            });
+            unwrap_to_fn_var(lo_src).map_or_else(
+                || {
+                    let (nz, sel) = inspect_ssa_value(lo_src);
+                    (nz.then_some(lo_src), usize::from(nz), usize::from(sel))
+                },
+                |(v, li)| (Some(v), count_nonzero_before(v, li), count_select_before(v, li)),
+            );
         let (base_hi_var, base_hi_stores_before_load, base_hi_select_stores_before_load) =
-            unwrap_to_fn_var(hi_src).map_or((None, 0, 0), |(v, li)| {
-                (Some(v), count_nonzero_before(v, li), count_select_before(v, li))
-            });
+            unwrap_to_fn_var(hi_src).map_or_else(
+                || {
+                    let (nz, sel) = inspect_ssa_value(hi_src);
+                    (nz.then_some(hi_src), usize::from(nz), usize::from(sel))
+                },
+                |(v, li)| (Some(v), count_nonzero_before(v, li), count_select_before(v, li)),
+            );
 
         out.push(TlasKeyCheck {
             query_idx,
@@ -2602,7 +2656,9 @@ fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
         let defs: HashMap<u32, (u32, &[u32])> = ins
             .iter()
             .filter_map(|(op, o)| match *op {
-                OP_UNDEF | OP_LOAD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT if o.len() >= 2 => {
+                OP_UNDEF | OP_LOAD | OP_PHI | OP_SELECT | OP_BITCAST | OP_COMPOSITE_CONSTRUCT
+                    if o.len() >= 2 =>
+                {
                     Some((o[1], (*op, *o)))
                 }
                 _ => None,
@@ -2618,23 +2674,52 @@ fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
         assert_eq!(op_cc, OP_COMPOSITE_CONSTRUCT);
         let &(op_bc, bc_ops) = defs.get(&cc_ops[2]).expect("origin.x bitcast def");
         assert_eq!(op_bc, OP_BITCAST);
-        let &(op_ld, ld_ops) = defs.get(&bc_ops[2]).expect("origin.x load def");
-        assert_eq!(op_ld, OP_LOAD);
-        let orig_x_var = ld_ops[2];
-
-        let undef_stores = ins
-            .iter()
-            .filter(|(op, o)| {
-                *op == OP_STORE
-                    && o.len() >= 2
-                    && o[0] == orig_x_var
-                    && defs.get(&o[1]).is_some_and(|&(dop, _)| dop == OP_UNDEF)
-            })
-            .count();
-        assert_eq!(
-            undef_stores, 0,
-            "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs stored OpUndef into live origin.x var %{orig_x_var}"
-        );
+        match defs.get(&bc_ops[2]).copied() {
+            Some((OP_LOAD, ld_ops)) => {
+                let orig_x_var = ld_ops[2];
+                let undef_stores = ins
+                    .iter()
+                    .filter(|(op, o)| {
+                        *op == OP_STORE
+                            && o.len() >= 2
+                            && o[0] == orig_x_var
+                            && defs.get(&o[1]).is_some_and(|&(dop, _)| dop == OP_UNDEF)
+                    })
+                    .count();
+                assert_eq!(
+                    undef_stores, 0,
+                    "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs stored OpUndef into live origin.x var %{orig_x_var}"
+                );
+            }
+            _ => {
+                // Promoted to SSA on NVIDIA: verify no OpUndef flows into origin.x through Phis/Selects.
+                let mut stack = vec![bc_ops[2]];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(id) = stack.pop() {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some(&(dop, dops)) = defs.get(&id) {
+                        assert_ne!(
+                            dop, OP_UNDEF,
+                            "nvidia_shapes={nvidia_shapes}: clobber_dead_loop_vgprs fed OpUndef into live origin.x SSA value %{id}"
+                        );
+                        match dop {
+                            OP_PHI => {
+                                for &v in dops[2..].iter().step_by(2) {
+                                    stack.push(v);
+                                }
+                            }
+                            OP_SELECT if dops.len() >= 5 => {
+                                stack.push(dops[3]);
+                                stack.push(dops[4]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

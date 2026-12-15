@@ -53,7 +53,7 @@ pub(crate) fn pq(c: [f32; 3], white: f32) -> [f32; 3] {
 
 /// Premultiplied RGBA at `opacity`, times each pixel's own alpha where the canvas has one. On a panel that
 /// tells its background apart (`Canvas::surface`), the background's share of a pixel is also times `background`.
-pub(super) fn plane_pixels(
+pub(crate) fn plane_pixels(
     canvas: &super::paint::Canvas,
     opacity: u8,
     background: u8,

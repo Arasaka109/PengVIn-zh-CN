@@ -280,6 +280,10 @@ static POOL: Pool = Pool {
     ready: Condvar::new(),
 };
 
+/// Tests only: while set, no pool worker takes a task, so a test can keep one in the queue (see `tests::WorkersShut`).
+#[cfg(test)]
+static WORKERS_SHUT: AtomicBool = AtomicBool::new(false);
+
 impl Pool {
     fn submit(&'static self, task: Task) {
         let mut state = lock(&self.state);
@@ -302,6 +306,10 @@ impl Pool {
                 state.1 += 1;
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 state.1 -= 1;
+            }
+            #[cfg(test)]
+            while WORKERS_SHUT.load(Ordering::SeqCst) {
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             let task = state.0.pop_front();
             drop(state);
@@ -2098,6 +2106,7 @@ mod tests {
 
     #[test]
     fn terminate_ends_a_waiting_dispatch() {
+        let _scan = lock(&PORT_SCAN);
         extern "win64" fn ran(context: *mut c_void, _: bool) {
             // SAFETY: the context is the test's sender, which outlives the callbacks it waits for.
             let _ = unsafe { &*context.cast::<std::sync::mpsc::Sender<()>>() }.send(());
@@ -2180,6 +2189,7 @@ mod tests {
 
     #[test]
     fn terminating_composite_preserves_parent_port_tasks() {
+        let _scan = lock(&PORT_SCAN);
         static A_CANCELED: AtomicBool = AtomicBool::new(true);
         static B_CANCELED: AtomicBool = AtomicBool::new(false);
         extern "win64" fn record(context: *mut c_void, canceled: bool) {
@@ -2379,30 +2389,55 @@ mod tests {
         XTaskQueueCloseHandle(q);
     }
 
+    /// Puts a task in the pool's queue and keeps every worker, also the ones other tests left, from taking it until this is dropped.
+    struct WorkersShut;
+
+    impl WorkersShut {
+        fn with(task: Task) -> WorkersShut {
+            let mut state = lock(&POOL.state);
+            WORKERS_SHUT.store(true, Ordering::SeqCst);
+            state.0.push_back(task);
+            WorkersShut
+        }
+    }
+
+    impl Drop for WorkersShut {
+        fn drop(&mut self) {
+            let _state = lock(&POOL.state);
+            WORKERS_SHUT.store(false, Ordering::SeqCst);
+            POOL.ready.notify_all();
+        }
+    }
+
     #[test]
     fn terminate_cancels_pool_tasks_that_have_not_started() {
         static CANCELED: AtomicBool = AtomicBool::new(false);
-        static TERMINATED: AtomicBool = AtomicBool::new(false);
+        static TERMINATED: Flag = Flag::new();
         extern "win64" fn queued(context: *mut c_void, canceled: bool) {
             // SAFETY: test passes a pointer to its atomic flag.
             unsafe { &*context.cast::<AtomicBool>() }.store(canceled, Ordering::SeqCst);
         }
         extern "win64" fn terminated(_: *mut c_void) {
-            TERMINATED.store(true, Ordering::SeqCst);
+            TERMINATED.raise();
         }
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
         let queue = queue(q).unwrap();
         let task = Task::new((&CANCELED as *const AtomicBool).cast_mut().cast(), queued);
         let task = queue.lifecycle.accept(task).expect("queue is open");
-        lock(&POOL.state).0.push_back(task);
+        let workers = WorkersShut::with(task);
 
+        // Without waiting: a task the termination left in the queue could not run, so a waiting call would never return.
         assert_eq!(
-            XTaskQueueTerminate(q, true, std::ptr::null_mut(), Some(terminated)),
+            XTaskQueueTerminate(q, false, std::ptr::null_mut(), Some(terminated)),
             S_OK
         );
-        assert!(CANCELED.load(Ordering::SeqCst));
-        assert!(TERMINATED.load(Ordering::SeqCst));
+        assert!(
+            CANCELED.load(Ordering::SeqCst),
+            "the task was not canceled by the termination"
+        );
+        drop(workers);
+        assert!(TERMINATED.wait());
         XTaskQueueCloseHandle(q);
     }
 
@@ -2768,6 +2803,11 @@ mod tests {
         }
     }
 
+    /// `port` holds a strong reference to every live queue while it looks, so a queue closed in that
+    /// moment is still found. A test that builds a composite, or checks that a closed handle is
+    /// refused, holds this for its whole length.
+    static PORT_SCAN: Mutex<()> = Mutex::new(());
+
     /// A one-way signal, waited for with a bound so a lost wake fails instead of hanging.
     struct Flag(Mutex<bool>, Condvar);
 
@@ -2806,6 +2846,7 @@ mod tests {
 
     #[test]
     fn delayed_async_work_after_the_last_close_completes_on_the_completion_port() {
+        let _scan = lock(&PORT_SCAN);
         static ROUTINE: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
         extern "win64" fn routine(_: *mut AsyncBlock) {
             *lock(&ROUTINE) = Some(std::thread::current().id());
@@ -2843,6 +2884,7 @@ mod tests {
 
     #[test]
     fn a_monitor_can_use_its_queue_after_the_last_close() {
+        let _scan = lock(&PORT_SCAN);
         static RAN: AtomicU32 = AtomicU32::new(0);
         static DISPATCHED: Flag = Flag::new();
         static SWEPT: Flag = Flag::new();
@@ -2878,6 +2920,7 @@ mod tests {
 
     #[test]
     fn a_closed_queue_handle_is_refused_and_never_reused() {
+        let _scan = lock(&PORT_SCAN);
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
         let mut port = std::ptr::null();
@@ -2903,6 +2946,7 @@ mod tests {
 
     #[test]
     fn a_completion_from_another_thread_after_the_last_close_goes_to_the_completion_port() {
+        let _scan = lock(&PORT_SCAN);
         static ROUTINE: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
         extern "win64" fn routine(_: *mut AsyncBlock) {
             *lock(&ROUTINE) = Some(std::thread::current().id());

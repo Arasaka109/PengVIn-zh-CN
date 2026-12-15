@@ -53,7 +53,7 @@ impl Canvas {
         }
     }
 
-    pub(super) fn blend(&mut self, at: usize, c: Colour, coverage: u32) {
+    pub(crate) fn blend(&mut self, at: usize, c: Colour, coverage: u32) {
         let a = u32::from(c.3) * coverage / 255;
         let under = &mut self.pixels[at];
         for (under, over) in under.iter_mut().zip([c.0, c.1, c.2]) {
@@ -86,7 +86,7 @@ impl Canvas {
         }
     }
 
-    pub(super) fn fit_text(&self, font: Font, text: &str, width: i32) -> String {
+    pub(crate) fn fit_text(&self, font: Font, text: &str, width: i32) -> String {
         if self.text_width(font, text, 0) <= width {
             return text.into();
         }

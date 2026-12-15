@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use pengvin_core::logging;
 use serde::Serialize;
 
 use super::channel::{self, Message};
@@ -19,6 +20,39 @@ static SIGNALLED: AtomicBool = AtomicBool::new(false);
 static STOPS: AtomicI32 = AtomicI32::new(0);
 static WATCHES: AtomicUsize = AtomicUsize::new(0);
 const WATCHED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const MAX_LOG_LINE: usize = 1 << 20;
+
+/// Writes the title's output to the run log a line at a time with the colour codes removed,
+/// so a code cut by the end of one read is not left half in the file.
+struct PlainLog<W: Write> {
+    out: W,
+    pending: Vec<u8>,
+    /// A line longer than this is written before it ends.
+    limit: usize,
+}
+
+impl<W: Write> PlainLog<W> {
+    fn new(out: W) -> Self {
+        Self { out, pending: Vec::new(), limit: MAX_LOG_LINE }
+    }
+
+    fn write(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        let end = self.pending.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        let end = if end == 0 && self.pending.len() > self.limit {
+            self.pending.len()
+        } else {
+            end
+        };
+        let _ = self.out.write_all(&logging::without_codes(&self.pending[..end]));
+        self.pending.drain(..end);
+    }
+
+    fn finish(mut self) -> W {
+        let _ = self.out.write_all(&logging::without_codes(&self.pending));
+        self.out
+    }
+}
 
 pub fn stop() {
     STOPPED.store(true, Ordering::SeqCst);
@@ -253,7 +287,7 @@ fn supervise<H: Serialize>(
     let mut said = Vec::new();
     let mut transport_errors = 0;
     let waited = std::thread::scope(|scope| {
-        let mut log = log.and_then(|file| file.try_clone().ok());
+        let mut log = log.and_then(|file| file.try_clone().ok()).map(PlainLog::new);
         scope.spawn(move || {
             let mut chunk = [0u8; 16384];
             loop {
@@ -261,13 +295,16 @@ fn supervise<H: Serialize>(
                     Ok(0) => break,
                     Ok(read) => {
                         if let Some(log) = &mut log {
-                            let _ = log.write_all(&chunk[..read]);
+                            log.write(&chunk[..read]);
                         }
                         reporter.output(&chunk[..read]);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
+            }
+            if let Some(log) = log {
+                log.finish();
             }
         });
         let heard = listened.map(|reader| {
@@ -358,6 +395,44 @@ mod tests {
         crate::run::TEST_SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn the_run_log_holds_no_colour_codes_however_the_reads_are_cut() {
+        let text: &[u8] = b"\x1b[2m2026Z\x1b[0m \x1b[3mcensus_ms\x1b[0m\x1b[2m=\x1b[0m0\n\
+            plain\n\x1b[1;32mlast, no newline\x1b[0m";
+        let want: &[u8] = b"2026Z census_ms=0\nplain\nlast, no newline";
+        for size in [1, 2, 3, 5, 7, 16, text.len()] {
+            let mut log = PlainLog::new(Vec::new());
+            for chunk in text.chunks(size) {
+                log.write(chunk);
+            }
+            let written = log.finish();
+            assert!(!written.contains(&0x1b), "reads of {size}: an escape byte is left");
+            assert_eq!(written, want, "reads of {size}");
+        }
+    }
+
+    #[test]
+    fn a_stray_escape_before_a_line_end_costs_no_line() {
+        let text: &[u8] = b"one\x1b\ntwo \x1b[38;5\nthree\n\x1b[0mfour\n";
+        for size in [1, 4, text.len()] {
+            let mut log = PlainLog::new(Vec::new());
+            for chunk in text.chunks(size) {
+                log.write(chunk);
+            }
+            let written = log.finish();
+            assert_eq!(written, b"one\ntwo \nthree\nfour\n", "reads of {size}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_newline_is_written_once_it_outgrows_the_limit() {
+        let mut log = PlainLog { limit: 8, ..PlainLog::new(Vec::new()) };
+        log.write(b"12345678");
+        assert!(log.out.is_empty(), "a line at the limit is still held");
+        log.write(b"9");
+        assert_eq!(log.out, b"123456789", "written before the end of the stream");
     }
 
     #[test]

@@ -9,10 +9,6 @@ use pengvin_loader::resolution::{self, Fsr4Preset};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-const FOV_HOOK_RVA: usize = 0x416324C;
-const FOV_BACK_RVA: usize = 0x4163254;
-const FOV_MIN_CLAMP_RVA: usize = 0x5FC6ED8;
-
 const FN_SET_VIEWPORT_RVA: usize = 0x13CBCA0;
 const MOVIE_TABLE_RVA: usize = 0x74E4070;
 const MOVIE_REC: usize = 0x1350;
@@ -42,7 +38,6 @@ const VT_FSR_GET_RENDER_SIZE_SLOT_RVA: usize = 0x6300BA0;
 const FN_FSR_GET_RENDER_SIZE_RVA: usize = 0x028EF680;
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
-static FOV_FLOAT_ADDR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_VIEWPORT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FSR_GET_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -145,13 +140,6 @@ unsafe extern "win64" fn hk_set_viewport(movie: usize, vp_ptr: *const SfViewport
     orig(movie, vp_ptr);
 }
 
-pub fn apply_fov_scale(scale: f32) {
-    let addr = FOV_FLOAT_ADDR.load(Ordering::Acquire);
-    if addr != 0 {
-        unsafe { std::ptr::write_volatile(addr as *mut f32, scale.clamp(0.5, 2.0)); }
-    }
-}
-
 pub fn apply_hud_scale(scale: f32) {
     let base = GAME_BASE.load(Ordering::Relaxed);
     if base == 0 {
@@ -177,62 +165,6 @@ pub fn apply_hud_scale(scale: f32) {
     super::log(&format!(
         "ultrawide: HUD scale set to {:.2}x (dirtied {dirtied} HUD/minimap wrappers)",
         scale.clamp(0.8, 1.5)
-    ));
-}
-
-fn install_fov_hook(base: usize, cave_cursor: &mut usize) {
-    let target = base + FOV_HOOK_RVA;
-    let Some(cur) = sys::peek(target, 8) else {
-        return;
-    };
-    const STOCK: [u8; 8] = [0xc5, 0xf8, 0x2e, 0x3d, 0x84, 0x3c, 0xe6, 0x01];
-    if cur != STOCK {
-        super::log(&format!("ultrawide: FOV_HOOK mismatch: {:02x?}", cur));
-        return;
-    }
-
-    let cave = *cave_cursor;
-    *cave_cursor += 32;
-    let float_addr = cave + 24;
-
-    let rel_clamp = (base + FOV_MIN_CLAMP_RVA) as isize - (cave + 16) as isize;
-    let rel_back = (base + FOV_BACK_RVA) as isize - (cave + 21) as isize;
-    let rel_to_cave = cave as isize - (target + 5) as isize;
-    if rel_clamp < i32::MIN as isize
-        || rel_clamp > i32::MAX as isize
-        || rel_back < i32::MIN as isize
-        || rel_back > i32::MAX as isize
-        || rel_to_cave < i32::MIN as isize
-        || rel_to_cave > i32::MAX as isize
-    {
-        return;
-    }
-
-    let mut cbuf = [0x90u8; 28];
-    cbuf[0..8].copy_from_slice(&[0xc5, 0xc2, 0x59, 0x3d, 16, 0, 0, 0]);
-    cbuf[8..12].copy_from_slice(&[0xc5, 0xf8, 0x2e, 0x3d]);
-    cbuf[12..16].copy_from_slice(&(rel_clamp as i32).to_le_bytes());
-    cbuf[16] = 0xe9;
-    cbuf[17..21].copy_from_slice(&(rel_back as i32).to_le_bytes());
-    cbuf[24..28].copy_from_slice(&config::fov_scale().to_le_bytes());
-
-    unsafe {
-        std::ptr::copy_nonoverlapping(cbuf.as_ptr(), cave as *mut u8, cbuf.len());
-    }
-
-    let mut patch = [0x90u8; 8];
-    patch[0] = 0xe9;
-    patch[1..5].copy_from_slice(&(rel_to_cave as i32).to_le_bytes());
-
-    // The site is only 4-byte aligned, so it takes a byte copy, not a `u64` store.
-    if !write_code_bytes(target, &patch) {
-        return;
-    }
-
-    FOV_FLOAT_ADDR.store(float_addr, Ordering::Release);
-    super::log(&format!(
-        "ultrawide: installed live FOV hook at {target:#x} -> cave {cave:#x} (init={:.2}x)",
-        config::fov_scale()
     ));
 }
 
@@ -362,6 +294,25 @@ pub fn running_upscaler() -> Option<(i32, i32)> {
     super::boot_state().map(|st| (st.upscaler, st.quality))
 }
 
+/// Whether the boot pool is smaller than a native render at `(st.rx, st.ry)` requires.
+fn boot_small_pool(st: super::BootAppliedState, heavy_graphics: bool) -> bool {
+    if st.native_pool {
+        return false;
+    }
+    if st.use_vi_ultrawide {
+        return true;
+    }
+    let boot_scale = if external(st.upscaler) {
+        super::shared::quality_of(st.quality).scale()
+    } else {
+        internal_scale(st.upscaler, st.quality)
+    };
+    let native_need = pengvin_loader::pool_sizes::desired_pool_2_mb(Some((st.rx, st.ry)), heavy_graphics);
+    let boot_render = pengvin_loader::pool_sizes::render_size((st.rx, st.ry), boot_scale);
+    let boot_need = pengvin_loader::pool_sizes::desired_pool_2_mb(Some(boot_render), heavy_graphics);
+    native_need > boot_need
+}
+
 /// Whether a pick of `picked` at `quality` would switch the running title now.
 pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     let Some(st) = super::boot_state() else { return false };
@@ -369,12 +320,14 @@ pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
         || matches!(UpscalerBackend::from_i32(st.upscaler), UpscalerBackend::Dlss | UpscalerBackend::XeSS)) {
         return false;
     }
+    let heavy_graphics = crate::settings::get().graphics.needs_larger_pools();
+    let small_pool = boot_small_pool(st, heavy_graphics);
     GAME_BASE.load(Ordering::Relaxed) != 0
         // A `display.render_scale` the user gave wins over the menu (not the 1.0 the loader takes for Off), and a
         // mismatched OWN_SCALE left it at 0.
         && BOOT_SCALE_BITS.load(Ordering::Acquire) != 0
         && crate::settings::get().display.render_scale.is_none()
-        && upscaler_swaps_live(pengvin_hle::modules::fidelityfx::serving(), st.use_vi_ultrawide && !st.native_pool, picked, quality)
+        && upscaler_swaps_live(pengvin_hle::modules::fidelityfx::serving(), small_pool, picked, quality)
 }
 
 /// Switches the running title to the menu's upscaler when it can (`picked_upscaler_swaps_live`). The title's reset
@@ -753,7 +706,7 @@ fn install_upscaler_disable_patches(base: usize) {
 
 pub fn install(base: usize, cave_cursor: &mut usize) {
     GAME_BASE.store(base, Ordering::SeqCst);
-    install_fov_hook(base, cave_cursor);
+    super::gameplay_fov::install(base);
     install_upscaler_disable_patches(base);
 
     // If vi_ultrawide already installed menu_cave at SetViewport (0x13CBCA0 -> 0xe9 ...),
@@ -906,5 +859,37 @@ mod tests {
         assert!(!logged.first_time(ninth), "no slot is left: it is not logged");
         assert!(!logged.first_time(ninth), "and not on a later call either");
         assert!(!logged.first_time(1), "the answers that have a slot stay known");
+    }
+
+    #[test]
+    fn scaled_builtin_taau_at_4k_blocks_live_native_switch_when_boot_pool_is_smaller() {
+        let mk = |upscaler: UpscalerBackend, quality: i32, (rx, ry): (u32, u32), native_pool: bool| {
+            super::super::BootAppliedState {
+                upscaler: upscaler as i32,
+                fsr_missing: false,
+                quality,
+                aspect: 0,
+                rx,
+                ry,
+                sized: true,
+                aspect_override: None,
+                use_vi_ultrawide: false,
+                hud_scale: 1.0,
+                native_pool,
+            }
+        };
+        // 4K + Built-in TAAU Performance (0.5x -> 1080p) + Ultra overrides: boot pool is 3,840 MiB,
+        // native needs 5,888 MiB, so live switch to Off/Native must be deferred to restart.
+        let st = mk(UpscalerBackend::BuiltIn, 4, (3840, 2160), false);
+        assert!(boot_small_pool(st, true));
+        assert!(!upscaler_swaps_live(false, boot_small_pool(st, true), UpscalerBackend::Native as i32, 0));
+
+        // Same at 1440p: both boot and native need 3,840 MiB, so live switch is still safe.
+        let qhd = mk(UpscalerBackend::BuiltIn, 4, (2560, 1440), false);
+        assert!(!boot_small_pool(qhd, true));
+
+        // 4K + Built-in TAAU Native: booted with native_pool=true.
+        let native_boot = mk(UpscalerBackend::BuiltIn, 0, (3840, 2160), true);
+        assert!(!boot_small_pool(native_boot, true));
     }
 }

@@ -20,6 +20,7 @@ pub struct Settings {
     pub first_person: bool,
     pub mod_menu: Option<Place>,
     pub asi: Option<Place>,
+    pub discord: Option<crate::presence::Show>,
     pub script: Option<Script>,
     pub benchmark_session: Option<Place>,
     pub geometry_probe: Option<Place>,

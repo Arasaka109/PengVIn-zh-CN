@@ -416,6 +416,11 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) pending_rfl: Vec<(u8, u32)>,
     pub(crate) coop_inline_depth: u32,
     pub(crate) w64_local_half: bool,
+    /// The flat `LocalSize` the group was given (`super::flat_local_size`), if any.
+    pub(crate) flat_lanes: Option<u32>,
+    /// The wave plan (`super::wave_plan`) runs this 64-lane program as two 32-lane subgroups:
+    /// the lowering is `Wave64::Native`'s, but a subgroup is 32 lanes, not 64.
+    pub(crate) wave_halves: bool,
 
     pub(crate) rq: &'a super::rayquery::Plan,
     pub(crate) rq_vars: Vec<Option<u32>>,
@@ -670,6 +675,8 @@ pub(crate) fn lower_program<'a>(
     opts: &'a ShaderOptions,
     plan: &'a super::task::Plan,
     rq: &'a super::rayquery::Plan,
+    flat: Option<u32>,
+    wave_halves: bool,
 ) -> Result<CompiledShader, SpirvError> {
     let code = &plan.code;
     let vgpr_count = cfg.max_vgpr.max(opts.vgprs).clamp(1, 256);
@@ -717,7 +724,7 @@ pub(crate) fn lower_program<'a>(
 
     let wg = if harness.is_some() {
         [if opts.wave64 { 64 } else { 32 }, 1, 1]
-    } else if let Some(lanes) = super::flat_local_size(opts) {
+    } else if let Some(lanes) = flat {
         [lanes, 1, 1]
     } else {
         [
@@ -788,6 +795,7 @@ pub(crate) fn lower_program<'a>(
     let plain_build = harness.is_none() && opts.probe.is_none();
     let native_gfx12 = opts.target.gfx == super::HostGfx::Gfx12
         && opts.target.native_lanes()
+        && !wave_halves
         && plain_build
         && !rq.is_active()
         && opts.card_check.is_none()
@@ -1090,6 +1098,8 @@ pub(crate) fn lower_program<'a>(
         pending_rfl: Vec::new(),
         coop_inline_depth: 0,
         w64_local_half: false,
+        flat_lanes: flat,
+        wave_halves,
         w64_local_scc64: HashSet::new(),
         w64_guarded_waterfalls: HashSet::new(),
         w64_local_vcc_branches: HashSet::new(),
@@ -1144,6 +1154,7 @@ pub(crate) fn lower_program<'a>(
 
     let native_lanes = plain_build
         && opts.target.native_lanes()
+        && !ctx.wave_halves
         && !ctx.w64.active()
         && !ctx.rq.is_active();
     let s36_pixel_direct_returns = is_s36_light_proxy_ps(&plan.program, opts, native_lanes);
@@ -4148,7 +4159,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn load_local_invocation_id(&mut self) -> u32 {
-        if super::flat_local_size(self.opts).is_some() {
+        if self.flat_lanes.is_some() {
             let u32_ty = self.b.ty_u32();
             let index = self.load_local_invocation_index();
             let [x, y, _] = self.opts.workgroup_size.map(|t| t.max(1));

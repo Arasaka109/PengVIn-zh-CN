@@ -144,19 +144,22 @@ unsafe fn compact<const N: u32>(
             let inside = _mm256_cmp_ps::<_CMP_LE_OS>(d2, radius);
             let valid = _mm256_and_ps(inside, _mm256_castsi256_ps(_mm256_cmpgt_epi32(count, ids)));
             let mask = _mm256_movemask_ps(valid) as u8;
-            let order =
-                _mm256_cvtepu8_epi32(_mm_loadl_epi64(PACK.0[usize::from(mask)].as_ptr().cast()));
-            let positions = _mm256_and_si256(ids, _mm256_castps_si256(valid));
-            let values = _mm256_and_ps(d2, valid);
-            _mm256_storeu_si256(
-                indices.add(written as usize).cast(),
-                _mm256_permutevar8x32_epi32(positions, order),
-            );
-            _mm256_storeu_ps(
-                distances.add(written as usize),
-                _mm256_permutevar8x32_ps(values, order),
-            );
-            written = written.wrapping_add(mask.count_ones());
+            if mask != 0 {
+                let order = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    PACK.0[usize::from(mask)].as_ptr().cast(),
+                ));
+                let positions = _mm256_and_si256(ids, _mm256_castps_si256(valid));
+                let values = _mm256_and_ps(d2, valid);
+                _mm256_storeu_si256(
+                    indices.add(written as usize).cast(),
+                    _mm256_permutevar8x32_epi32(positions, order),
+                );
+                _mm256_storeu_ps(
+                    distances.add(written as usize),
+                    _mm256_permutevar8x32_ps(values, order),
+                );
+                written = written.wrapping_add(mask.count_ones());
+            }
             ids = _mm256_add_epi32(ids, _mm256_set1_epi32(8));
         }
     }

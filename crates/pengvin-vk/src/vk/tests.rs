@@ -637,6 +637,7 @@ fn present_compose_rgba_to_bgra() {
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             true,
             None,
+            &[],
         );
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
@@ -812,6 +813,7 @@ fn upload_hdr_test_image(
             target_view,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             None,
+            &[],
         );
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,

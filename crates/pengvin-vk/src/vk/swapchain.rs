@@ -404,6 +404,8 @@ pub struct SwapchainPresenter {
     composition_queries: [Option<Arc<CompositionQuery>>; FRAMES_IN_FLIGHT],
     frame_index: usize,
     hud: crate::hud::Hud,
+    mod_overlays: crate::mod_overlay::ModOverlays,
+    menu_overlay: crate::menu_overlay::Overlay,
     layered_uploaded: Option<(u64, Arc<NativeImage>, i32, i32, u32, u32)>,
     layered_scan_gen: u64,
     layered_retired: [Vec<Arc<NativeImage>>; FRAMES_IN_FLIGHT],
@@ -565,6 +567,8 @@ impl SwapchainPresenter {
             composition_queries: Default::default(),
             frame_index: 0,
             hud: crate::hud::Hud::new(FRAMES_IN_FLIGHT),
+            mod_overlays: crate::mod_overlay::ModOverlays::new(FRAMES_IN_FLIGHT),
+            menu_overlay: crate::menu_overlay::Overlay::new(FRAMES_IN_FLIGHT),
             layered_uploaded: None,
             layered_scan_gen: 0,
             layered_retired: [Vec::new(), Vec::new(), Vec::new()],
@@ -586,9 +590,7 @@ impl SwapchainPresenter {
     /// buffer rotates with the frame slot: slot `s` is only rewritten after
     /// fence `s` was waited on above, so an in-flight copy never tears.
     fn layered_upload(&mut self, cmd: VkCommandBuffer, slot: usize) {
-        // Fence `slot` signaled above, so resized images retired on this slot's
-        // previous cycle are no longer sampled by the GPU.
-        self.layered_retired[slot].clear();
+        // `self.layered_retired[slot]` was cleared in `present_sampled` after `wait_fence(fence)`.
         // No overlay has ever published: skip the per-present scan.
         if !pengvin_win32::window::layered_ever_published() {
             return;
@@ -1366,7 +1368,7 @@ impl SwapchainPresenter {
 
     /// `title_frame` is the title's frame current at its PresentX, for Anti-Lag's PRESENT update.
     pub fn present(&mut self, planes: &[Plane], title_frame: u64) -> Result<bool, VkError> {
-        self.present_sampled(planes, Output::for_planes(planes), title_frame, &mut None)
+        self.present_sampled(planes, Output::for_planes(planes), title_frame, &mut None, &mut Vec::new())
     }
 
     fn composition_query(
@@ -1404,6 +1406,7 @@ impl SwapchainPresenter {
         output: Output,
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
+        retired: &mut Vec<Arc<NativeImage>>,
     ) -> Result<bool, VkError> {
         if planes.is_empty() {
             return Ok(false);
@@ -1458,6 +1461,8 @@ impl SwapchainPresenter {
         let wait = crate::light::start();
         self.ctx.wait_fence(fence)?;
         crate::light::Counter::Fence.since(wait);
+        // Fence `slot` signaled above, so images retired on this slot's previous cycle are no longer sampled.
+        self.layered_retired[slot].clear();
 
         let layer = crate::hud::BenchmarkLayer::for_present();
         let allow_dlssg = self.framegen.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
@@ -1598,6 +1603,36 @@ impl SwapchainPresenter {
             Some(fg) => fg.present(),
             None => self.ctx.dev.queue_present_khr.unwrap(),
         };
+        if self.composer.is_some() {
+            self.layered_upload(cmd, slot);
+            self.menu_overlay.prepare(self.ctx, cmd, slot, self.extent);
+        }
+        let mod_overlay = self
+            .composer
+            .is_some()
+            .then(|| self.mod_overlays.prepare(self.ctx, cmd, slot, self.extent))
+            .flatten();
+        let combined_planes: Vec<Plane<'_>>;
+        let (planes, hdr_composition) = if let Some(overlay) = mod_overlay {
+            combined_planes = planes
+                .iter()
+                .copied()
+                .chain(std::iter::once(overlay))
+                .collect();
+            let hdr_comp = if hdr10 {
+                Some(
+                    self.composer
+                        .as_ref()
+                        .expect("created with swapchain")
+                        .prepare_hdr10(&combined_planes, self.extent)?,
+                )
+            } else {
+                hdr_composition
+            };
+            (combined_planes.as_slice(), hdr_comp)
+        } else {
+            (planes, hdr_composition)
+        };
         let amd_over = self.framegen.as_ref().is_some_and(|fg| fg.shows_over());
         let over = self.composer.as_ref().filter(|_| amd_over || generation.is_some()).and_then(|composer| {
             let mut over = composer.split(planes, self.extent, sdr_output)?;
@@ -1615,9 +1650,6 @@ impl SwapchainPresenter {
         let mut shown_hud = None;
         let mut recorded = None;
         let mut dlssg_timed = false;
-        if self.composer.is_some() {
-            self.layered_upload(cmd, slot);
-        }
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
             let level = pengvin_core::hud::level();
@@ -1645,27 +1677,32 @@ impl SwapchainPresenter {
             } else {
                 None
             };
+            let overlays = self.menu_overlay.planes();
             let drawn = if let Some(over) = &over {
                 composer.record_scene(cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 composer.record_layer(cmd, self.extent, over, plane,
                     Self::layered_perf(&self.layered_uploaded, picture.extent),
+                    &overlays,
                 )
             } else if let Some(plane) = plane {
                 composer.record_with_perf_hud(
                     cmd, planes, picture.image, self.views[image], picture.extent,
                     sdr_output, hdr_composition.as_ref(), plane,
                     Self::layered_perf(&self.layered_uploaded, picture.extent),
+                    &overlays,
                 )
             } else {
                 if let Some(composition) = &hdr_composition {
                     composer.record_prepared_hdr10(
                         cmd, composition, picture.image, self.views[image], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                         Self::layered_perf(&self.layered_uploaded, picture.extent),
+                        &overlays,
                     );
                 } else {
                     composer.record(
                         cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, sdr_output,
                         Self::layered_perf(&self.layered_uploaded, picture.extent),
+                        &overlays,
                     );
                 }
                 None
@@ -1706,7 +1743,10 @@ impl SwapchainPresenter {
         crate::vk::probe::ending(cmd);
         VkError::check("vkEndCommandBuffer(present)", unsafe {
             (self.ctx.dev.end_command_buffer)(cmd)
-        }).inspect_err(|_| self.hud.invalidate_upload())?;
+        }).inspect_err(|_| {
+            self.hud.invalidate_upload();
+            self.menu_overlay.invalidate_upload(slot);
+        })?;
 
         let render_done_sem = self.render_finished_semaphores[image_index as usize];
         let wait_info = VkSemaphoreSubmitInfo {
@@ -1784,7 +1824,11 @@ impl SwapchainPresenter {
             None => CompositionTiming::Unavailable,
         };
         self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
-            .inspect_err(|_| self.hud.invalidate_upload())?;
+            .inspect_err(|_| {
+                self.hud.invalidate_upload();
+                self.menu_overlay.invalidate_upload(slot);
+            })?;
+        self.layered_retired[slot].extend(retired.drain(..));
 
         if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
             crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
@@ -1844,6 +1888,7 @@ impl SwapchainPresenter {
             let q = *self.ctx.graphics_queue().lock();
             let shown = super::framegen::Shown { composer: self.composer.as_ref(), over, hud: shown_hud,
                 layered: Self::layered_perf(&self.layered_uploaded, self.extent),
+                overlays: self.menu_overlay.planes(),
             };
             super::framegen::presenting(&shown, || unsafe { present_fn(q, &present_info) })
         } else {
@@ -1988,6 +2033,8 @@ impl Drop for SwapchainPresenter {
         }
         let _retiring = super::shown::retiring();
         self.hud.destroy(self.ctx);
+        self.mod_overlays.destroy(self.ctx);
+        self.menu_overlay.destroy(self.ctx);
         for slot in &mut self.layered_staging {
             if let Some(buffer) = slot.take() {
                 self.ctx.destroy_buffer_alloc(buffer);

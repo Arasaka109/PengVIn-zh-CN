@@ -68,6 +68,7 @@ use pengvin_loader::detour::DetourError;
 /// The registers as the observer saved them, from its frame pointer + 8. Above them: the stub's
 /// return, the kind, then the site's stack (for a `call` site, the call's return first).
 #[repr(C)]
+#[cfg_attr(test, derive(Default))]
 struct Saved {
     rsi: usize,
     r11: usize,
@@ -271,6 +272,17 @@ thread_local! {
     static TOLD: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITEBACKS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn announce_writeback(at: u64, len: u64) {
+    pengvin_gpu::um::writeback(at, len);
+    #[cfg(test)]
+    WRITEBACKS.with_borrow_mut(|ranges| ranges.push((at, len)));
+}
+
 extern "win64" fn seen(kind: usize, saved: *const Saved) {
     let Some(&(span, resume)) = SPANS.get(kind).and_then(OnceLock::get) else {
         return;
@@ -297,6 +309,11 @@ extern "win64" fn seen(kind: usize, saved: *const Saved) {
     if let Outcome::Told(at, len) = outcome {
         #[cfg(test)]
         TOLD.with_borrow_mut(|told| told.push((at, len)));
+        // The title also flushes indirect argument buffers outside the pager. Their
+        // resets can match the last CPU copy even after the GPU advanced the counts.
+        if span == Span::RcxCount {
+            announce_writeback(at as u64, len as u64);
+        }
         let unplaced = super::vram::written(at, len);
         if unplaced != 0 {
             let [n, bytes] = &UNPLACED[WRITER_OF[kind]];
@@ -791,6 +808,20 @@ mod tests {
         g.component[4] = 0;
         assert_eq!(f(g.component(), 1), 1);
         assert_eq!(told(), []);
+    }
+
+    #[test]
+    fn only_explicit_writebacks_announce_the_written_bytes_to_the_arena() {
+        let w = sites();
+        SPANS[0].get_or_init(|| (w.explicit_writeback.span, w.explicit_writeback.resume));
+        SPANS[1].get_or_init(|| (w.entity_transform.span, w.entity_transform.resume));
+        let saved = Saved { rcx: 0x7000_0000, rdx: 8, ..Default::default() };
+        WRITEBACKS.take();
+
+        seen(1, &saved);
+        seen(0, &saved);
+
+        assert_eq!(WRITEBACKS.take(), [(0x7000_0000, 8)]);
     }
 
     #[test]

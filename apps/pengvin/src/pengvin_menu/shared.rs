@@ -14,6 +14,7 @@ use super::gpu_caps::UpscalerBackend;
 use crate::settings::FrameGeneration;
 
 pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
+pub const LIGHT_BAR_BRIGHTNESS: &str = "input.light_bar_brightness";
 pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
 pub const FULLSCREEN: &str = "display.fullscreen";
 pub const OUTPUT: &str = "display.output";
@@ -65,6 +66,7 @@ pub const KEYS: &[&str] = &[
     MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,
+    LIGHT_BAR_BRIGHTNESS,
     CONTROLLER_SPEAKER,
     FRAME_START,
     VIGNETTE,

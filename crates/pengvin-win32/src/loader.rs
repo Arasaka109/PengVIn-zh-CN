@@ -15,10 +15,25 @@ pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// One mapped PE image, as module enumeration reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleImage {
+    pub base: usize,
+    pub size: u32,
+    pub entry: u32,
+    pub name: String,
+}
+
 pub trait Modules: Sync {
     fn main(&self) -> Option<usize>;
     fn at(&self, address: usize) -> Option<usize>;
     fn named(&self, file: &str) -> Option<usize>;
+    /// Every mapped PE image.
+    fn images(&self) -> Vec<ModuleImage>;
+    /// One mapped PE image by base address.
+    fn image(&self, base: usize) -> Option<ModuleImage> {
+        self.images().into_iter().find(|image| image.base == base)
+    }
 }
 
 static MODULES: OnceLock<&'static dyn Modules> = OnceLock::new();
@@ -77,6 +92,20 @@ pub fn forget_module_path(base: usize) {
 
 pub fn set_modules(modules: &'static dyn Modules) -> bool {
     MODULES.set(modules).is_ok()
+}
+
+/// The registered mapped images, or `None` when no loader registry is attached.
+pub fn images() -> Option<Vec<ModuleImage>> {
+    Some(MODULES.get()?.images())
+}
+
+pub fn main() -> Option<usize> {
+    MODULES.get()?.main()
+}
+
+/// One registered mapped image by base, when a loader registry is attached.
+pub fn image(base: usize) -> Option<ModuleImage> {
+    MODULES.get()?.image(base)
 }
 
 fn module_file(name: &str) -> String {

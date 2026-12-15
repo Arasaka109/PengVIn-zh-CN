@@ -85,10 +85,10 @@ impl Default for Benchmark {
 }
 
 impl Benchmark {
-    fn row(&self) -> String {
+    fn disabled_reason(&self) -> Option<&str> {
         match self {
-            Self::Available => "Run benchmark".into(),
-            Self::Unavailable(why) => format!("Run benchmark: {why}"),
+            Self::Available => None,
+            Self::Unavailable(why) => Some(why),
         }
     }
 
@@ -113,12 +113,23 @@ const INPUT_KEYS: [u8; 8] = [
 /// Ctrl and Shift keys (generic, left and right).
 const NOCLIP_MOVE_KEYS: [u8; 11] = [0x57, 0x53, 0x41, 0x44, 0x20, 0x11, 0xA2, 0xA3, 0x10, 0xA0, 0xA1];
 
-const MAIN_TITLE: &str = "MOD MENU";
+/// Pad button bits accepted by [`poll_pad`].
+pub const PAD_A: u32 = 1 << 0;
+pub const PAD_B: u32 = 1 << 1;
+pub const PAD_Y: u32 = 1 << 2;
+pub const PAD_UP: u32 = 1 << 3;
+pub const PAD_DOWN: u32 = 1 << 4;
+pub const PAD_LEFT: u32 = 1 << 5;
+pub const PAD_RIGHT: u32 = 1 << 6;
+
+const MAIN_TITLE: &str = "Mod Menu";
 const MAIN_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   F10 NOCLIP   F11 CLOSE";
+const MAIN_HINT_PAD: &str = "DPAD MOVE/CHANGE   A RUN   B / DOWN+Y CLOSE";
 const SUBMENU_HINT: &str = "UP/DOWN MOVE   ENTER SPAWN   LEFT/BS BACK   F11 CLOSE";
+const SUBMENU_HINT_PAD: &str = "DPAD MOVE   A SPAWN   B BACK   DOWN+Y CLOSE";
 const SUBMENU_WINDOW: usize = 11;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Row {
     #[default]
     Time,
@@ -130,6 +141,7 @@ enum Row {
     God,
     VehicleGod,
     Noclip,
+    PerfHud,
     Wanted,
     NeverWanted,
     RepairVehicle,
@@ -138,7 +150,7 @@ enum Row {
     Hold(Switch),
 }
 
-const ROWS: [Row; 17] = [
+const ROWS: [Row; 18] = [
     Row::Time,
     Row::Weather,
     Row::Teleport,
@@ -148,6 +160,7 @@ const ROWS: [Row; 17] = [
     Row::God,
     Row::VehicleGod,
     Row::Noclip,
+    Row::PerfHud,
     Row::Wanted,
     Row::NeverWanted,
     Row::RepairVehicle,
@@ -158,12 +171,50 @@ const ROWS: [Row; 17] = [
     Row::Hold(Switch::HidePlayer),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    /// `< value >` cycled with Left/Right; `enter_label` when Enter also runs an action.
+    Choice {
+        value: String,
+        enter_label: Option<&'static str>,
+    },
+    Toggle(bool),
+    Action {
+        disabled_reason: Option<String>,
+    },
+    Back,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub section: Option<&'static str>,
+    pub label: String,
+    pub key_badge: Option<&'static str>,
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Main {
+        noclip: bool,
+    },
+    Submenu {
+        category: &'static str,
+        position: String,
+        /// `(start, window, total)` when the list scrolls.
+        scroll: Option<(usize, usize, usize)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
+    pub screen: Screen,
     pub title: String,
     pub hint: String,
+    pub pad_hint: bool,
     pub selected: usize,
     pub status: String,
-    pub rows: Vec<String>,
+    pub items: Vec<Item>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +229,9 @@ struct State {
     visible: bool,
     suspended: bool,
     held: [bool; INPUT_KEYS.len()],
+    pad_held: u32,
+    chord_held: bool,
+    pad_hint: bool,
     selected: usize,
     destination: usize,
     category: usize,
@@ -209,60 +263,114 @@ impl State {
             } else {
                 0
             };
-            let mut rows = Vec::with_capacity(window);
+            let mut items = Vec::with_capacity(window);
             for idx in start..(start + window) {
                 if idx == 0 {
-                    rows.push("< Back".into());
+                    items.push(Item {
+                        section: None,
+                        label: "Back".into(),
+                        key_badge: None,
+                        kind: ItemKind::Back,
+                    });
                 } else {
-                    rows.push(list[idx - 1].name.into());
+                    items.push(Item {
+                        section: None,
+                        label: list[idx - 1].name.into(),
+                        key_badge: None,
+                        kind: ItemKind::Action { disabled_reason: None },
+                    });
                 }
             }
             let pos = if selected == 0 {
                 format!("{} vehicles", list.len())
             } else {
-                format!("{selected}/{}", list.len())
+                format!("{selected} / {}", list.len())
             };
             return Shown {
-                title: format!("SPAWN: {} ({pos})", sub.category.label()),
-                hint: SUBMENU_HINT.into(),
+                screen: Screen::Submenu {
+                    category: sub.category.label(),
+                    position: pos,
+                    scroll: (total > window).then_some((start, window, total)),
+                },
+                title: sub.category.label().into(),
+                hint: if self.pad_hint { SUBMENU_HINT_PAD } else { SUBMENU_HINT }.into(),
+                pad_hint: self.pad_hint,
                 selected: selected - start,
                 status: self.status.clone(),
-                rows,
+                items,
             };
         }
         let clock = self
             .clock
             .map_or_else(|| "--:--".into(), |(h, m)| format!("{h:02}:{m:02}"));
         let weather = self.weather.map_or("Live", |index| WEATHERS[index].0);
+        let noclip = noclip_on();
+        let choice = |section, label, key_badge, value: String, enter_label| Item {
+            section,
+            label: String::from(label),
+            key_badge,
+            kind: ItemKind::Choice { value, enter_label },
+        };
+        let action = |section, label, disabled_reason: Option<String>| Item {
+            section,
+            label: String::from(label),
+            key_badge: None,
+            kind: ItemKind::Action { disabled_reason },
+        };
+        let toggle = |section, label, key_badge, on| Item {
+            section,
+            label: String::from(label),
+            key_badge,
+            kind: ItemKind::Toggle(on),
+        };
         Shown {
+            screen: Screen::Main { noclip },
             title: MAIN_TITLE.into(),
-            hint: MAIN_HINT.into(),
+            hint: if self.pad_hint { MAIN_HINT_PAD } else { MAIN_HINT }.into(),
+            pad_hint: self.pad_hint,
             selected: self.selected,
             status: self.status.clone(),
-            rows: vec![
-                format!("Time: < {clock} >"),
-                format!("Weather: < {weather} >"),
-                format!("Teleport to: < {} >", DESTINATIONS[self.destination].1),
-                format!(
-                    "Spawn: < {} >",
-                    VEHICLE_CATEGORIES[self.category].label()
+            items: vec![
+                choice(Some("WORLD"), "Time", None, clock, None),
+                choice(None, "Weather", None, weather.into(), None),
+                choice(
+                    None,
+                    "Teleport to",
+                    None,
+                    DESTINATIONS[self.destination].1.into(),
+                    Some("Go"),
                 ),
-                "Add $1,000".into(),
-                "Save game".into(),
-                format!("God mode: {}", if self.god { "On" } else { "Off" }),
-                format!("Vehicle god mode: {}", if self.vehicle_god { "On" } else { "Off" }),
-                format!("Noclip (F10): {}", if noclip_on() { "On" } else { "Off" }),
-                "Clear wanted".into(),
-                format!(
-                    "Never wanted: {}",
-                    if self.never_wanted { "On" } else { "Off" }
+                choice(
+                    None,
+                    "Spawn vehicle",
+                    None,
+                    VEHICLE_CATEGORIES[self.category].label().into(),
+                    Some("Open"),
                 ),
-                "Repair vehicle".into(),
-                "Heal to full".into(),
-                self.benchmark.row(),
-                format!("Freeze world: {}", on_off(self.hold.freeze)),
-                format!("Empty streets: {}", on_off(self.hold.empty)),
-                format!("Hide player: {}", on_off(self.hold.hidden)),
+                action(Some("PLAYER & VEHICLE"), "Add $1,000", None),
+                action(None, "Save game", None),
+                toggle(None, "God mode", None, self.god),
+                toggle(None, "Vehicle god mode", None, self.vehicle_god),
+                toggle(None, "Noclip", Some("F10"), noclip),
+                choice(
+                    None,
+                    "Stats HUD",
+                    Some("F3"),
+                    crate::hud::level().label().into(),
+                    None,
+                ),
+                action(None, "Clear wanted", None),
+                toggle(None, "Never wanted", None, self.never_wanted),
+                action(None, "Repair vehicle", None),
+                action(None, "Heal to full", None),
+                action(
+                    Some("SESSION"),
+                    "Run benchmark",
+                    self.benchmark.disabled_reason().map(str::to_owned),
+                ),
+                toggle(None, "Freeze world", None, self.hold.freeze),
+                toggle(None, "Empty streets", None, self.hold.empty),
+                toggle(None, "Hide player", None, self.hold.hidden),
             ],
         }
     }
@@ -343,8 +451,16 @@ impl State {
             (KEY_ENTER, Row::Save) => Request::Save,
             (KEY_ENTER, Row::God) => Request::GodToggle,
             (KEY_ENTER, Row::VehicleGod) => Request::VehicleGodToggle,
-            (KEY_ENTER, Row::Noclip) => {
+            (KEY_LEFT | KEY_RIGHT | KEY_ENTER, Row::Noclip) => {
                 toggle_noclip();
+                return;
+            }
+            (KEY_LEFT | KEY_RIGHT, Row::PerfHud) => {
+                crate::hud::step(delta);
+                return;
+            }
+            (KEY_ENTER, Row::PerfHud) => {
+                crate::hud::step(1);
                 return;
             }
             (KEY_ENTER, Row::Wanted) => Request::ClearWanted,
@@ -361,6 +477,54 @@ impl State {
             self.requests.push(request);
         }
     }
+
+    fn poll_pad(&mut self, buttons: u32, chord: bool) -> PadMenuState {
+        let prev_buttons = std::mem::replace(&mut self.pad_held, buttons);
+        let prev_chord = std::mem::replace(&mut self.chord_held, chord);
+        if self.suspended {
+            return PadMenuState { open: false, suspended: true };
+        }
+        if chord && !prev_chord {
+            self.visible = !self.visible;
+            if self.visible {
+                self.pad_hint = true;
+            }
+            return PadMenuState { open: self.visible, suspended: false };
+        }
+        if !self.visible {
+            return PadMenuState { open: false, suspended: false };
+        }
+        let pressed = buttons & !prev_buttons;
+        if pressed & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B) != 0 {
+            self.pad_hint = true;
+        }
+        if pressed & PAD_B != 0 {
+            if self.submenu.is_some() {
+                self.submenu = None;
+            } else {
+                self.visible = false;
+            }
+            return PadMenuState { open: self.visible, suspended: false };
+        }
+        for (bit, key) in [
+            (PAD_UP, KEY_UP),
+            (PAD_DOWN, KEY_DOWN),
+            (PAD_LEFT, KEY_LEFT),
+            (PAD_RIGHT, KEY_RIGHT),
+            (PAD_A, KEY_ENTER),
+        ] {
+            if pressed & bit != 0 {
+                self.key(key);
+            }
+        }
+        PadMenuState { open: self.visible, suspended: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadMenuState {
+    pub open: bool,
+    pub suspended: bool,
 }
 
 static STORY_SAVES: AtomicU64 = AtomicU64::new(0);
@@ -419,6 +583,9 @@ pub fn poll_keys(down: &[u8]) {
         for (index, key) in INPUT_KEYS.into_iter().enumerate() {
             let pressed = down.contains(&key);
             if pressed && !state.held[index] {
+                if key == KEY_MENU || (state.visible && !state.suspended && key != KEY_NOCLIP) {
+                    state.pad_hint = false;
+                }
                 state.key(key);
             }
             state.held[index] = pressed;
@@ -426,6 +593,15 @@ pub fn poll_keys(down: &[u8]) {
         let held = if noclip_on() && !state.visible { noclip_bits(down) } else { 0 };
         NOCLIP_HELD.store(held, Ordering::Relaxed);
     });
+}
+
+/// Processes one host pad poll (`buttons` in [`PAD_A`]..[`PAD_RIGHT`], `chord` when a single pad
+/// holds D-pad down and Y together).
+pub fn poll_pad(buttons: u32, chord: bool) -> PadMenuState {
+    if !ON.load(Ordering::Relaxed) {
+        return PadMenuState::default();
+    }
+    with(|state| state.poll_pad(buttons, chord)).unwrap_or_default()
 }
 
 /// What the loader holds the world in.
@@ -436,9 +612,6 @@ pub struct Hold {
     pub hidden: bool,
 }
 
-fn on_off(on: bool) -> &'static str {
-    if on { "On" } else { "Off" }
-}
 
 /// Noclip: F10 or the menu's row. On foot the fly thread moves the player's figure through its
 /// memory along the camera, once a frame, through walls. In a vehicle it flies rather than clips:
@@ -706,8 +879,14 @@ mod tests {
         ] {
             let state = press(Benchmark::Unavailable(why.into()), KEY_ENTER);
             assert!(state.requests.is_empty(), "{why}");
-            let rendered = &state.shown().rows[state.selected];
-            assert!(rendered.contains(why), "{rendered}");
+            let item = &state.shown().items[state.selected];
+            assert_eq!(
+                item.kind,
+                ItemKind::Action {
+                    disabled_reason: Some(why.into()),
+                },
+                "{why}"
+            );
         }
     }
 
@@ -745,5 +924,156 @@ mod tests {
         assert!(state.view().is_none());
         state.suspended = false;
         assert!(state.view().is_some());
+    }
+
+    #[test]
+    fn pad_chord_toggles_menu_once_per_press_and_does_not_move_selection_on_open() {
+        let mut state = State::default();
+        assert!(!state.visible);
+
+        // Opening with D-pad down + Y held together toggles once and leaves selection on row 0.
+        assert_eq!(
+            state.poll_pad(PAD_DOWN | PAD_Y, true),
+            PadMenuState { open: true, suspended: false }
+        );
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.shown().hint, MAIN_HINT_PAD);
+
+        // Holding the chord across polls neither flickers nor moves the selection.
+        assert_eq!(
+            state.poll_pad(PAD_DOWN | PAD_Y, true),
+            PadMenuState { open: true, suspended: false }
+        );
+        assert_eq!(state.selected, 0);
+
+        // Releasing Y while keeping D-pad down held does not trigger a spurious down step.
+        assert_eq!(
+            state.poll_pad(PAD_DOWN, false),
+            PadMenuState { open: true, suspended: false }
+        );
+        assert_eq!(state.selected, 0);
+
+        // Pressing Y again while D-pad down is held re-fires the chord and closes the menu.
+        assert_eq!(
+            state.poll_pad(PAD_DOWN | PAD_Y, true),
+            PadMenuState { open: false, suspended: false }
+        );
+        assert!(!state.visible);
+    }
+
+    #[test]
+    fn pad_dpad_a_and_b_navigate_submenu_and_b_closes_top_level() {
+        let mut state = State::default();
+        state.poll_pad(PAD_DOWN | PAD_Y, true);
+        state.poll_pad(0, false);
+
+        // D-pad up/down/left/right and A mirror the keyboard controls.
+        state.poll_pad(PAD_RIGHT, false);
+        state.poll_pad(0, false);
+        assert_eq!(state.requests, [Request::ClockStep(1)]);
+        state.requests.clear();
+
+        // Move to Spawn (row 3) and step category with D-pad right/left, then open submenu with A.
+        for _ in 0..4 {
+            state.poll_pad(PAD_DOWN, false);
+            state.poll_pad(0, false);
+        }
+        state.poll_pad(PAD_UP, false);
+        state.poll_pad(0, false);
+        assert_eq!(ROWS[state.selected], Row::Spawn);
+        state.poll_pad(PAD_RIGHT, false);
+        state.poll_pad(0, false);
+        assert_eq!(state.category, 1);
+        state.poll_pad(PAD_LEFT, false);
+        state.poll_pad(0, false);
+        assert_eq!(state.category, 0);
+
+        state.poll_pad(PAD_A, false);
+        state.poll_pad(0, false);
+        assert!(state.submenu.is_some());
+        assert_eq!(state.shown().hint, SUBMENU_HINT_PAD);
+
+        // D-pad left inside the submenu also goes back to the top level without closing.
+        state.poll_pad(PAD_LEFT, false);
+        state.poll_pad(0, false);
+        assert!(state.submenu.is_none());
+        assert!(state.visible);
+
+        // Re-open submenu and verify B goes back without closing the menu.
+        state.poll_pad(PAD_A, false);
+        state.poll_pad(0, false);
+        assert!(state.submenu.is_some());
+        assert_eq!(
+            state.poll_pad(PAD_B, false),
+            PadMenuState { open: true, suspended: false }
+        );
+        assert!(state.submenu.is_none());
+        assert!(state.visible);
+
+        // Holding B does not close the top level until B is released and pressed again.
+        assert_eq!(
+            state.poll_pad(PAD_B, false),
+            PadMenuState { open: true, suspended: false }
+        );
+        state.poll_pad(0, false);
+        assert_eq!(
+            state.poll_pad(PAD_B, false),
+            PadMenuState { open: false, suspended: false }
+        );
+        assert!(!state.visible);
+    }
+
+    #[test]
+    fn pad_chord_is_ignored_while_suspended_and_keyboard_back_stays_unchanged() {
+        let mut state = State { suspended: true, ..State::default() };
+        assert_eq!(
+            state.poll_pad(PAD_DOWN | PAD_Y, true),
+            PadMenuState { open: false, suspended: true }
+        );
+        assert!(!state.visible);
+
+        // Resuming while the chord is still held does not open the menu.
+        state.suspended = false;
+        assert_eq!(
+            state.poll_pad(PAD_DOWN | PAD_Y, true),
+            PadMenuState { open: false, suspended: false }
+        );
+        assert!(!state.visible);
+
+        // Keyboard Backspace at top level still leaves the menu open.
+        state.key(KEY_MENU);
+        assert!(state.visible);
+        state.key(KEY_BACK);
+        assert!(state.visible);
+    }
+
+    #[test]
+    fn stats_hud_and_noclip_rows_cycle_with_left_right_and_accept() {
+        let saved_hud = crate::hud::level();
+        let saved_noclip = noclip_on();
+        crate::hud::set(crate::hud::Level::Off);
+        set_noclip(false);
+
+        let mut state = State { visible: true, ..State::default() };
+        select(&mut state, Row::PerfHud);
+        state.key(KEY_RIGHT);
+        assert_eq!(crate::hud::level(), crate::hud::Level::Mini);
+        state.key(KEY_ENTER);
+        assert_eq!(crate::hud::level(), crate::hud::Level::Fps);
+        state.key(KEY_LEFT);
+        assert_eq!(crate::hud::level(), crate::hud::Level::Mini);
+        state.key(KEY_LEFT);
+        assert_eq!(crate::hud::level(), crate::hud::Level::Off);
+        state.key(KEY_LEFT);
+        assert_eq!(crate::hud::level(), crate::hud::Level::Ultra);
+
+        select(&mut state, Row::Noclip);
+        state.key(KEY_RIGHT);
+        assert!(noclip_on());
+        state.key(KEY_LEFT);
+        assert!(!noclip_on());
+
+        crate::hud::set(saved_hud);
+        set_noclip(saved_noclip);
     }
 }

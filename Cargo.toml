@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+members = ["crates/*", "crates/villain-wear/cac-menu/*", "apps/*"]
 # Fixtures are standalone crates built on demand by integration tests.
 exclude = ["tests/fixtures"]
 
@@ -30,6 +30,7 @@ rico = { path = "crates/rico" }
 pengvin-probe = { path = "crates/pengvin-probe" }
 pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
+villain-wear = { path = "crates/villain-wear" }
 
 # External crates
 # Pure-Rust font outlines for the DirectWrite slice's text rasterization
@@ -39,7 +40,7 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = { version = "0.1.44", features = ["release_max_level_info"] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = "0.3.23"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.2"
 # config.toml is the player's file: an edit keeps its comments and order.

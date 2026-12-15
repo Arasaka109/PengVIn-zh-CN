@@ -1031,6 +1031,96 @@ index 163399e..2444595 100644
     }
  
     if (sampler_deref_instr || sampler_heap_offset) {
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c b/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
+index e95bf50..b01fa1b 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
+@@ -155,15 +155,35 @@ struct ray_query_vars {
+    nir_intrinsic_instr *initialize;
+ };
+ 
++#define PENGVIN_SEQUENTIAL_WALK "pengvin.sequential_walk"
++
++static bool
++pengvin_sequential_walk(const nir_variable *var)
++{
++   return var->name && strcmp(var->name, PENGVIN_SEQUENTIAL_WALK) == 0;
++}
++
+ static void
+ init_ray_query_vars(nir_shader *shader, const glsl_type *opaque_type, struct ray_query_vars *dst, const char *base_name,
+-                    const struct radv_compiler_info *compiler_info)
++                    const struct radv_compiler_info *compiler_info, struct ray_query_vars **shared_owner)
+ {
+    memset(dst, 0, sizeof(*dst));
+ 
++   bool pengvin_share =
++      shared_owner && shader->info.stage == MESA_SHADER_COMPUTE && !glsl_type_is_array(opaque_type);
++   if (pengvin_share && *shared_owner) {
++      dst->use_bvh_stack_rtn = (*shared_owner)->use_bvh_stack_rtn;
++      dst->shared_stack = true;
++      dst->shared_base = (*shared_owner)->shared_base;
++      dst->stack_entries = (*shared_owner)->stack_entries;
++      const glsl_type *type = glsl_type_wrap_in_arrays(radv_get_ray_query_type(), opaque_type);
++      dst->var = nir_variable_create(shader, nir_var_shader_temp, type, base_name);
++      return;
++   }
++
+    uint32_t workgroup_size =
+       shader->info.workgroup_size[0] * shader->info.workgroup_size[1] * shader->info.workgroup_size[2];
+-   uint32_t shared_stack_entries = shader->info.ray_queries == 1 ? 16 : 8;
++   uint32_t shared_stack_entries = pengvin_share || shader->info.ray_queries == 1 ? 16 : 8;
+    /* ds_bvh_stack* instructions use a fixed stride of 32 dwords. */
+    if (radv_use_bvh_stack_rtn(compiler_info))
+       workgroup_size = align(workgroup_size, 32);
+@@ -189,6 +209,8 @@ init_ray_query_vars(nir_shader *shader, const glsl_type *opaque_type, struct ray
+       dst->stack_entries = shared_stack_entries;
+ 
+       shader->info.shared_size = shared_offset + shared_stack_size;
++      if (pengvin_share)
++         *shared_owner = dst;
+    }
+ 
+    const glsl_type *type = glsl_type_wrap_in_arrays(radv_get_ray_query_type(), opaque_type);
+@@ -197,11 +219,12 @@ init_ray_query_vars(nir_shader *shader, const glsl_type *opaque_type, struct ray
+ 
+ static void
+ lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht,
+-                const struct radv_compiler_info *compiler_info)
++                const struct radv_compiler_info *compiler_info, struct ray_query_vars **shared_owner)
+ {
+    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
+ 
+-   init_ray_query_vars(shader, ray_query->type, vars, ray_query->name == NULL ? "" : ray_query->name, compiler_info);
++   init_ray_query_vars(shader, ray_query->type, vars, ray_query->name == NULL ? "" : ray_query->name, compiler_info,
++                       pengvin_sequential_walk(ray_query) ? shared_owner : NULL);
+ 
+    _mesa_hash_table_insert(ht, ray_query, vars);
+ }
+@@ -622,12 +645,13 @@ radv_nir_lower_ray_queries(struct nir_shader *shader, const struct radv_compiler
+ {
+    bool progress = false;
+    struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
++   struct ray_query_vars *shared_owner = NULL;
+ 
+    nir_foreach_variable_in_list (var, &shader->variables) {
+       if (!var->data.ray_query)
+          continue;
+ 
+-      lower_ray_query(shader, var, query_ht, compiler_info);
++      lower_ray_query(shader, var, query_ht, compiler_info, &shared_owner);
+ 
+       progress = true;
+    }
+@@ -639,7 +663,7 @@ radv_nir_lower_ray_queries(struct nir_shader *shader, const struct radv_compiler
+          if (!var->data.ray_query)
+             continue;
+ 
+-         lower_ray_query(shader, var, query_ht, compiler_info);
++         lower_ray_query(shader, var, query_ht, compiler_info, &shared_owner);
+ 
+          progress = true;
+       }
 diff --git a/src/amd/vulkan/nir/radv_nir_rt_common.c b/src/amd/vulkan/nir/radv_nir_rt_common.c
 index cca6e08..cd70843 100644
 --- a/src/amd/vulkan/nir/radv_nir_rt_common.c

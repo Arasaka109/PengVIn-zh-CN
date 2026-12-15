@@ -22,6 +22,11 @@ pub fn iso(at: libc::time_t) -> String {
     format(at, c"%Y-%m-%dT%H:%M:%S%z")
 }
 
+/// "Dec 14" this year, "Dec 14, 2025" before it.
+pub fn date(at: libc::time_t) -> String {
+    if format(at, c"%Y") == format(now(), c"%Y") { format(at, c"%b %-d") } else { format(at, c"%b %-d, %Y") }
+}
+
 pub fn journal(at: libc::time_t) -> String {
     format(at, c"%Y-%m-%d %H:%M:%S")
 }

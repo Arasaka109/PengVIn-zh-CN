@@ -3906,6 +3906,16 @@ struct ModuleSnap {
     path: String,
 }
 
+fn module_snap(image: crate::loader::ModuleImage) -> ModuleSnap {
+    let path = module_full_path(image.base).unwrap_or_else(|| image.name.clone());
+    ModuleSnap {
+        base: image.base,
+        size: image.size,
+        name: image.name,
+        path,
+    }
+}
+
 enum SnapshotData {
     Threads(Vec<u32>, usize),
     Modules(Vec<ModuleSnap>, usize),
@@ -3922,16 +3932,8 @@ pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H
         return usize::MAX as HANDLE;
     }
     let data = if flags & 0x8 != 0 {
-        // TH32CS_SNAPMODULE: PE images in this process (maps scan).
-        let regions = memory_regions();
-        let modules = module_bases(&regions)
-            .into_iter()
-            .filter_map(|base| {
-                let (size, _, _) = pe_info_at(base, &regions)?;
-                let (name, path) = module_display_name(base, &regions);
-                Some(ModuleSnap { base, size, name, path })
-            })
-            .collect();
+        // TH32CS_SNAPMODULE: PE images in this process.
+        let modules = module_images().into_iter().map(module_snap).collect();
         SnapshotData::Modules(modules, 0)
     } else {
         let mut tids: Vec<u32> = Vec::new();
@@ -4137,20 +4139,28 @@ fn memory_regions() -> Vec<(usize, usize, String)> {
             .unwrap_or_default();
         regions.push((start, end, path));
     }
+    regions.sort_unstable_by_key(|&(start, _, _)| start);
     regions
+}
+
+/// Whether `len` bytes from `addr` lie inside one region. `regions` is sorted by start and does
+/// not overlap, as `memory_regions` leaves it, so only the last region that starts at or before
+/// `addr` can hold them. A module scan asks this for every region, so searching the whole list
+/// each time made the scan quadratic.
+fn region_holds(regions: &[(usize, usize, String)], addr: usize, len: usize) -> bool {
+    let after = regions.partition_point(|&(start, _, _)| start <= addr);
+    after > 0
+        && addr
+            .checked_add(len)
+            .is_some_and(|last| last <= regions[after - 1].1)
 }
 
 fn pe_info_at(
     base: usize,
     regions: &[(usize, usize, String)],
 ) -> Option<(u32, u32, Option<String>)> {
-    fn readable(regions: &[(usize, usize, String)], addr: usize, len: usize) -> bool {
-        regions
-            .iter()
-            .any(|&(start, end, _)| addr >= start && addr + len <= end && addr + len >= addr)
-    }
     fn read<T: Copy>(regions: &[(usize, usize, String)], addr: usize) -> Option<T> {
-        if !readable(regions, addr, std::mem::size_of::<T>()) {
+        if !region_holds(regions, addr, std::mem::size_of::<T>()) {
             return None;
         }
         // process_vm_readv, not a direct deref: the maps snapshot can lag a
@@ -4238,15 +4248,76 @@ fn pe_info_at(
     Some((size_of_image, entry, pdb))
 }
 
+/// Windows places every image on a 64 KiB boundary and the loader maps them that way, so a region
+/// starting anywhere else is not worth a read: most regions are skipped without a system call.
+const IMAGE_ALIGNMENT: usize = 64 << 10;
+
 fn module_bases(regions: &[(usize, usize, String)]) -> Vec<usize> {
     let mut bases: Vec<usize> = regions
         .iter()
         .map(|&(start, _, _)| start)
-        .filter(|&start| pe_info_at(start, regions).is_some())
+        .filter(|&start| start % IMAGE_ALIGNMENT == 0 && pe_info_at(start, regions).is_some())
         .collect();
     bases.sort_unstable();
     bases.dedup();
     bases
+}
+
+fn module_images_with(
+    registered: Option<Vec<crate::loader::ModuleImage>>,
+    regions: &[(usize, usize, String)],
+) -> Vec<crate::loader::ModuleImage> {
+    let mut images: Vec<crate::loader::ModuleImage> = match registered {
+        Some(images) => images,
+        None => module_bases(regions)
+            .into_iter()
+            .filter_map(|base| {
+                let (size, entry, _) = pe_info_at(base, regions)?;
+                let (name, _) = module_display_name(base, regions);
+                Some(crate::loader::ModuleImage {
+                    base,
+                    size,
+                    entry,
+                    name,
+                })
+            })
+            .collect(),
+    };
+    images.sort_unstable_by_key(|image| image.base);
+    images.dedup_by_key(|image| image.base);
+    images
+}
+
+fn module_images() -> Vec<crate::loader::ModuleImage> {
+    let Some(images) = crate::loader::images() else {
+        return module_images_with(None, &memory_regions());
+    };
+    let mut images = module_images_with(Some(images), &[]);
+    if let Some(main) = crate::loader::main()
+        && let Some(at) = images.iter().position(|image| image.base == main)
+    {
+        images[..=at].rotate_right(1);
+    }
+    images
+}
+
+fn module_name(base: usize) -> Option<String> {
+    if let Some(image) = crate::loader::image(base)
+        && !image.name.is_empty()
+    {
+        return Some(image.name);
+    }
+    if let Some(path) = crate::loader::module_path(base)
+        && let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    let regions = memory_regions();
+    let (name, _) = module_display_name(base, &regions);
+    (!name.is_empty()).then_some(name)
 }
 
 /// # Safety
@@ -4261,7 +4332,10 @@ pub unsafe extern "win64" fn K32EnumProcessModules(
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    let bases = module_bases(&memory_regions());
+    let bases: Vec<usize> = module_images()
+        .into_iter()
+        .map(|image| image.base)
+        .collect();
     if !needed.is_null() {
         // SAFETY: the caller's promise.
         unsafe { *needed = (bases.len() * std::mem::size_of::<usize>()) as u32 };
@@ -4292,15 +4366,28 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
         return 0;
     }
     let base = module as usize;
-    let Some((image_size, entry_rva, _)) = pe_info_at(base, &memory_regions()) else {
+    let image = crate::loader::image(base).or_else(|| {
+        if crate::loader::images().is_some() {
+            return None;
+        }
+        let regions = memory_regions();
+        module_images_with(None, &regions)
+            .into_iter()
+            .find(|image| image.base == base)
+    });
+    let Some(image) = image else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
+    };
+    let entry = match image.entry {
+        0 => 0,
+        rva => base + rva as usize,
     };
     // SAFETY: the caller's promise.
     unsafe {
         (info as *mut usize).write_unaligned(base);
-        (info.add(8) as *mut u32).write_unaligned(image_size);
-        (info.add(16) as *mut u32).write_unaligned(entry_rva);
+        (info.add(8) as *mut u32).write_unaligned(image.size);
+        (info.add(16) as *mut usize).write_unaligned(entry);
     }
     1
 }
@@ -4452,8 +4539,7 @@ pub unsafe extern "win64" fn K32GetModuleBaseNameW(
         return 0;
     }
     let base = module as usize;
-    let regions = memory_regions();
-    let (name, _) = module_display_name(base, &regions);
+    let name = module_name(base).unwrap_or_default();
     let units: Vec<u16> = name.encode_utf16().collect();
     let count = ((nchars as usize).saturating_sub(1)).min(units.len());
     // SAFETY: the caller's promise.
@@ -4467,6 +4553,11 @@ pub unsafe extern "win64" fn K32GetModuleBaseNameW(
 fn module_full_path(base: usize) -> Option<String> {
     if let Some(path) = crate::loader::module_path(base) {
         return Some(crate::fs::host_to_win_path(&path));
+    }
+    if let Some(image) = crate::loader::image(base)
+        && !image.name.is_empty()
+    {
+        return Some(image.name);
     }
     let (_, path) = module_display_name(base, &memory_regions());
     (!path.is_empty()).then_some(path)
@@ -4548,7 +4639,7 @@ pub unsafe extern "win64" fn K32GetModuleBaseNameA(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let (name, _) = module_display_name(module as usize, &memory_regions());
+    let name = module_name(module as usize).unwrap_or_default();
     let bytes: Vec<u8> = name.bytes().collect();
     let count = ((nchars as usize).saturating_sub(1)).min(bytes.len());
     // SAFETY: the caller's promise.
@@ -4557,6 +4648,138 @@ pub unsafe extern "win64" fn K32GetModuleBaseNameA(
         *buffer.add(count) = 0;
     }
     count as u32
+}
+
+/// # Safety
+/// `buffer` holds `size` bytes and `base_address` is writable for `size`
+/// bytes in this process (the only process accepted).
+pub unsafe extern "win64" fn WriteProcessMemory(
+    process: HANDLE,
+    base_address: *mut c_void,
+    buffer: *const c_void,
+    size: usize,
+    bytes_written: *mut usize,
+) -> BOOL {
+    let current = GetCurrentProcess();
+    if process != current && process as usize != usize::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if base_address.is_null() || buffer.is_null() {
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    if size == 0 {
+        if !bytes_written.is_null() {
+            // SAFETY: caller passed a writable out-pointer.
+            unsafe { *bytes_written = 0 };
+        }
+        return 1;
+    }
+    let base = base_address as usize;
+    let mut copied = 0;
+    while copied < size {
+        let at = base.wrapping_add(copied);
+        let wrote = write_self_piece(at, buffer.wrapping_byte_add(copied), size - copied);
+        if wrote == 0 {
+            break;
+        }
+        copied += wrote;
+    }
+    if !bytes_written.is_null() {
+        // SAFETY: caller passed a writable out-pointer.
+        unsafe { *bytes_written = copied };
+    }
+    if copied < size {
+        tracing::warn!(
+            address = base,
+            size,
+            copied,
+            "WriteProcessMemory refused: the destination is not writable"
+        );
+        set_last_error(if copied == 0 { 998 } else { 299 });
+        return 0;
+    }
+    1
+}
+
+fn write_self(at: usize, from: *const c_void, len: usize) -> usize {
+    let local = libc::iovec {
+        iov_base: from.cast_mut(),
+        iov_len: len,
+    };
+    let remote = libc::iovec {
+        iov_base: at as *mut c_void,
+        iov_len: len,
+    };
+    let pid = unsafe { libc::getpid() };
+    loop {
+        // SAFETY: both `iovec` buffers have valid lengths; kernel validates remote range.
+        let n = unsafe { libc::process_vm_writev(pid, &local, 1, &remote, 1, 0) };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break n.max(0) as usize;
+    }
+}
+
+fn write_self_piece(at: usize, from: *const c_void, len: usize) -> usize {
+    use pengvin_linux::mem::{self, Access, PAGE, State};
+    let run = mem::query(at).filter(|run| run.state == State::Committed && run.run.end > at);
+    let Some(run) = run else {
+        return write_self(at, from, len);
+    };
+    let len = len.min(run.run.end - at);
+    if run.access != Access::ReadExecute {
+        return write_self(at, from, len);
+    }
+    let page = at - at % PAGE;
+    let span = (at + len).next_multiple_of(PAGE) - page;
+    if mem::protect(page, span, Access::ReadWriteExecute).is_err() {
+        return 0;
+    }
+    let wrote = write_self(at, from, len);
+    if let Err(why) = mem::protect(page, span, Access::ReadExecute) {
+        tracing::warn!(address = page, size = span, %why, "WriteProcessMemory left code writable");
+    }
+    wrote
+}
+
+/// # Safety
+/// None needed; `unsafe` matches `windows-sys`.
+pub unsafe extern "win64" fn CreateProcessW(
+    _application_name: *const u16,
+    _command_line: *mut u16,
+    _process_attributes: *const c_void,
+    _thread_attributes: *const c_void,
+    _inherit_handles: BOOL,
+    _creation_flags: u32,
+    _environment: *mut c_void,
+    _current_directory: *const u16,
+    _startup_info: *const c_void,
+    _process_information: *mut c_void,
+) -> BOOL {
+    // A mod spawning an arbitrary host process is not part of this runtime's
+    // guest contract; refuse explicitly rather than reporting success.
+    tracing::warn!("CreateProcessW refused: the host does not spawn guest processes");
+    set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}
+
+/// # Safety
+/// `exit_code` is null or writable.
+pub unsafe extern "win64" fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> BOOL {
+    if exit_code.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if process == GetCurrentProcess() || process as usize == usize::MAX {
+        // SAFETY: checked non-null; caller passes writable storage.
+        unsafe { exit_code.write_unaligned(STILL_ACTIVE) };
+        return 1;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
 }
 
 /// # Safety
@@ -4628,6 +4851,9 @@ pub unsafe extern "win64" fn ReadProcessMemory(
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "ReadProcessMemory" => ReadProcessMemory as *const () as usize,
+        "WriteProcessMemory" => WriteProcessMemory as *const () as usize,
+        "CreateProcessW" => CreateProcessW as *const () as usize,
+        "GetExitCodeProcess" => GetExitCodeProcess as *const () as usize,
         "CreateFiber" => CreateFiber as *const () as usize,
         "DeleteFiber" => DeleteFiber as *const () as usize,
         "SwitchToFiber" => SwitchToFiber as *const () as usize,
@@ -5361,6 +5587,65 @@ mod tests {
         drop(obj);
         assert_eq!(CloseHandle(th), TRUE);
         unsafe { DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
+    }
+
+    #[test]
+    fn a_range_is_held_only_by_one_region_whole() {
+        let regions: Vec<(usize, usize, String)> =
+            [(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)]
+                .map(|(start, end)| (start, end, String::new()))
+                .into();
+        let cases = [
+            ("the whole of a region", 0x1000, 0x1000, true),
+            ("up to a region's end", 0x1ff0, 0x10, true),
+            ("across two regions that touch", 0x1ff0, 0x11, false),
+            ("before the first", 0x0fff, 1, false),
+            ("in a gap", 0x3000, 1, false),
+            ("the last byte of the last", 0x5fff, 1, true),
+            ("past the last", 0x6000, 1, false),
+            ("nothing, inside a region", 0x2500, 0, true),
+            ("an address that wraps", usize::MAX - 1, 8, false),
+        ];
+        for (what, addr, len, want) in cases {
+            assert_eq!(region_holds(&regions, addr, len), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn only_images_on_a_64k_boundary_are_modules() {
+        const MAP: usize = 4 * IMAGE_ALIGNMENT;
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                MAP,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(map, libc::MAP_FAILED as usize);
+        let aligned = map.next_multiple_of(IMAGE_ALIGNMENT);
+        let off_boundary = aligned + IMAGE_ALIGNMENT + 0x1000;
+        for base in [aligned, off_boundary] {
+            // SAFETY: both lie inside the mapping above.
+            unsafe {
+                *(base as *mut u16) = 0x5A4D;
+                *((base + 0x3C) as *mut i32) = 0x80;
+                *((base + 0x80) as *mut u32) = 0x0000_4550;
+                *((base + 0x84) as *mut u16) = 0x8664;
+                // SizeOfImage, at 24 + 56 into the NT headers.
+                *((base + 0x80 + 24 + 56) as *mut u32) = 0x2000;
+            }
+        }
+        // A region of its own at each start, as the loader's per-section protections leave them.
+        for base in [aligned, off_boundary] {
+            unsafe { libc::mprotect(base as *mut c_void, 0x1000, libc::PROT_READ) };
+        }
+        let bases = module_bases(&memory_regions());
+        unsafe { libc::munmap(map as *mut c_void, MAP) };
+        assert!(bases.contains(&aligned), "the aligned image is a module");
+        assert!(!bases.contains(&off_boundary), "one off the boundary is not");
     }
 
     #[test]
@@ -6440,6 +6725,78 @@ mod tests {
     }
 
     #[test]
+    fn module_snapshot_path_uses_the_full_module_path() {
+        let base = 0x7ff0_1234_0000usize;
+        crate::loader::register_module_path(
+            base,
+            std::path::PathBuf::from("/mods/plugins/ViceHook.dll"),
+        );
+        let snap = module_snap(crate::loader::ModuleImage {
+            base,
+            size: 0x100,
+            entry: 0x10,
+            name: "ViceHook.dll".into(),
+        });
+        crate::loader::forget_module_path(base);
+        assert_eq!(snap.name, "ViceHook.dll");
+        assert_eq!(
+            snap.path,
+            crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/ViceHook.dll"))
+        );
+    }
+
+    #[test]
+    fn module_images_prefer_the_loader_registry_and_parse_mapped_pe_fallback() {
+        let registered = vec![
+            crate::loader::ModuleImage {
+                base: 0x2000,
+                size: 0x200,
+                entry: 0x20,
+                name: "two.dll".into(),
+            },
+            crate::loader::ModuleImage {
+                base: 0x1000,
+                size: 0x100,
+                entry: 0x10,
+                name: "one.dll".into(),
+            },
+        ];
+        let images = module_images_with(Some(registered), &[]);
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| (image.base, image.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0x1000, "one.dll"), (0x2000, "two.dll")],
+            "the loader registry is used without a maps scan"
+        );
+
+        let mut storage = vec![0u8; IMAGE_ALIGNMENT + 0x2000];
+        let base = (storage.as_ptr() as usize).next_multiple_of(IMAGE_ALIGNMENT);
+        let offset = base - storage.as_ptr() as usize;
+        let pe = &mut storage[offset..offset + 0x2000];
+        pe[0..2].copy_from_slice(&0x5A4D_u16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x80_i32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        pe[opt + 16..opt + 20].copy_from_slice(&0x4321_u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
+        let regions = vec![(base, base + 0x2000, "/tmp/fake.exe".to_owned())];
+        let fallback = module_images_with(None, &regions);
+        assert_eq!(
+            fallback,
+            vec![crate::loader::ModuleImage {
+                base,
+                size: 0x3000,
+                entry: 0x4321,
+                name: "fake.exe".into(),
+            }],
+            "without a loader registry the maps fallback still finds a mapped PE"
+        );
+    }
+
+    #[test]
     fn first_snapshot_entries_rewind_after_next() {
         let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let threads_handle = 0x7ff0_0000_1000usize as HANDLE;
@@ -6572,7 +6929,65 @@ mod tests {
         };
         assert_ne!(stack_ok, 0, "usable fiber stack must be readable");
         assert_eq!(read, 1);
+        let mut byte = 0u8;
+        let one = 1u8;
+        let mut written = 0usize;
+        // Usable stack is writable; the PROT_NONE guard refuses cleanly.
+        let write_ok = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                (&mut byte as *mut u8).cast(),
+                (&one as *const u8).cast(),
+                1,
+                &mut written,
+            )
+        };
+        assert_eq!(write_ok, 1);
+        assert_eq!((byte, written), (1, 1));
+        written = 0;
+        let guard_write = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                guard_base as *mut c_void,
+                (&one as *const u8).cast(),
+                1,
+                &mut written,
+            )
+        };
+        assert_eq!(guard_write, 0, "guard page must not be writable");
+        assert_eq!((last_error(), written), (998, 0));
         unsafe { DeleteFiber(handle) };
+    }
+
+    #[test]
+    fn create_process_is_refused_and_current_process_reports_still_active() {
+        let mut code = 0u32;
+        assert_eq!(
+            unsafe { GetExitCodeProcess(GetCurrentProcess(), &mut code) },
+            1
+        );
+        assert_eq!(code, STILL_ACTIVE);
+        assert_eq!(
+            unsafe { GetExitCodeProcess(GetCurrentProcess(), std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        let refused = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(refused, 0);
+        assert_eq!(last_error(), 120);
     }
 
     #[test]

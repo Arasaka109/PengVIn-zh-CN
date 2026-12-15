@@ -130,7 +130,7 @@ impl Composer {
             hdr,
             None,
             None,
-            false,
+            &[],
         );
     }
 
@@ -141,6 +141,7 @@ impl Composer {
         over: &Over,
         hud: Option<PerfHud>,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
         let onto = usize::from(self.output == Output::Hdr10);
@@ -158,11 +159,16 @@ impl Composer {
             let layered_cost = self.draw_perf_hud(cmd, onto, extent, layered);
             cost = Some(cost.map_or(layered_cost, |c| c + layered_cost));
         }
+        for overlay in overlays.iter().flatten() {
+            let overlay_cost = self.draw_perf_hud(cmd, onto, extent, *overlay);
+            cost = Some(cost.map_or(overlay_cost, |c| c + overlay_cost));
+        }
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         self.barrier(cmd, None, &[transition(layer.image, DRAWN, SAMPLED)]);
         cost
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_shown(
         &self,
         cmd: VkCommandBuffer,
@@ -171,6 +177,7 @@ impl Composer {
         extent: VkExtent2D,
         over: &Over,
         layered: Option<PerfHud<'_>>,
+        overlays: &[Option<PerfHud<'_>>],
     ) {
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
@@ -187,7 +194,10 @@ impl Composer {
         if let Some(layered) = layered {
             self.draw_perf_hud(cmd, 0, extent, layered);
         }
-        self.finish_frame(cmd, image, layout, extent);
+        for overlay in overlays.iter().flatten() {
+            self.draw_perf_hud(cmd, 0, extent, *overlay);
+        }
+        self.finish_frame(cmd, image, layout);
     }
 
     pub(crate) fn combine_layer(
@@ -224,7 +234,7 @@ impl Composer {
             &whole,
             None,
         );
-        self.finish_frame(cmd, image, layout, extent);
+        self.finish_frame(cmd, image, layout);
     }
 
     fn finish_frame(
@@ -232,9 +242,7 @@ impl Composer {
         cmd: VkCommandBuffer,
         image: VkImage,
         layout: VkImageLayout,
-        extent: VkExtent2D,
     ) {
-        crate::menu_overlay::draw(self.ctx, cmd, extent, self.output == Output::Hdr10);
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
         let shown = transition(
             image,

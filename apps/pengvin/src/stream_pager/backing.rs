@@ -52,6 +52,10 @@ pub(crate) trait Views {
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
     /// Shows the card the block's RAM again at `b`; false when the card memory would not go.
     fn unbind_vram(&mut self, b: usize) -> bool;
+    /// Window-B addresses of bound blocks in the slab chosen for evacuation under `Pressure::Drain`.
+    fn drain_vram_blocks(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 pub(crate) struct UnifiedMemory;
@@ -220,6 +224,10 @@ impl Views for UnifiedMemory {
                 true
             }
         }
+    }
+
+    fn drain_vram_blocks(&self) -> Vec<usize> {
+        pengvin_gpu::pager_vram::drain_slab_blocks()
     }
 }
 
@@ -618,6 +626,30 @@ impl<V: Views> ProviderBacking<V> {
                 self.blocks.get_mut(&index).unwrap().reclaimed = true;
                 self.counts.vram_reclaimed += 1;
                 done += 1;
+            }
+        }
+        // Under Drain, once no empty blocks remain, evacuate the bound live blocks of the
+        // sparsest slab back to RAM so `release_free_slabs` can actually return VRAM to the driver.
+        if pressure == Pressure::Drain && done < most {
+            for b in self.views.drain_vram_blocks() {
+                if done >= most {
+                    break;
+                }
+                if b < self.card.start || b >= self.card.end || !(b - self.card.start).is_multiple_of(GRAIN) {
+                    continue;
+                }
+                let index = (b - self.card.start) / GRAIN;
+                let Some(block) = self.blocks.get(&index) else {
+                    continue;
+                };
+                if !block.vram || block.stuck {
+                    continue;
+                }
+                if self.unbind_block(index) {
+                    self.blocks.get_mut(&index).unwrap().reclaimed = true;
+                    self.counts.vram_reclaimed += 1;
+                    done += 1;
+                }
             }
         }
         done
@@ -1699,6 +1731,8 @@ mod tests {
         /// Binds asked of the driver, refused or not.
         bind_asks: usize,
         refuse_unbind: bool,
+        /// Window-B addresses returned by `drain_vram_blocks` under `Pressure::Drain`.
+        drain_blocks: Vec<usize>,
     }
 
     impl Fake {
@@ -1777,6 +1811,10 @@ mod tests {
             }
             self.vram_calls.push((false, b));
             self.bound.remove(&b)
+        }
+
+        fn drain_vram_blocks(&self) -> Vec<usize> {
+            self.drain_blocks.iter().copied().filter(|b| self.bound.contains(b)).collect()
         }
     }
 
@@ -2330,6 +2368,40 @@ mod tests {
         assert_eq!(host.counts().vram_unbind_failed, 1);
         assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
         assert_eq!(host.counts().vram_unbind_failed, 1);
+    }
+
+    #[test]
+    fn vram_reclaim_under_drain_evacuates_live_blocks_of_draining_slab_and_leaves_them_in_ram_until_empty() {
+        let mut host = vram_backing(Fake::default());
+        let (b1, b2, b3) = (B + GRAIN, B + 2 * GRAIN, B + 3 * GRAIN);
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.commit(block(2), PAGE, Kind::Gpu));
+        assert!(host.commit(block(3), PAGE, Kind::Gpu));
+        host.views.drain_blocks = vec![b1, b2];
+
+        let now = Instant::now();
+        // Open and Tight never evict live blocks.
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Open), 0);
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Tight), 0);
+
+        // Drain evacuates the draining slab's live blocks, respecting `most`.
+        assert_eq!(host.reclaim_vram(now, 1, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b1));
+        assert!(host.views.bound.contains(&b2));
+        assert_eq!(host.reclaim_vram(now, 16, Pressure::Drain), 1);
+        assert!(!host.views.bound.contains(&b2));
+        assert!(host.views.bound.contains(&b3), "unrelated live block stays in VRAM");
+
+        // Another commit into a live evacuated block stays in RAM (does not rebind while live > 0).
+        assert!(host.commit(block(1) + PAGE, PAGE, Kind::Gpu));
+        assert!(!host.views.bound.contains(&b1));
+
+        // Once all live pages in that block are gone, a fresh commit rebinds it to VRAM.
+        assert!(host.decommit(block(1), PAGE));
+        assert!(host.decommit(block(1) + PAGE, PAGE));
+        assert!(host.commit(block(1), PAGE, Kind::Gpu));
+        assert!(host.views.bound.contains(&b1));
+        assert_eq!(host.counts().vram_rebound, 1);
     }
 
     #[test]

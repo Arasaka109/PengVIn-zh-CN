@@ -328,9 +328,16 @@ fn start_vram_reclaimer(runtime: &'static Runtime) {
         .name("pengvin-pager-reclaim".into())
         .spawn(move || {
             let mut tick = 0u32;
+            let mut prev_pressure = Pressure::Tight;
             loop {
                 std::thread::sleep(RESERVE_EVERY);
+                // Return slabs whose blocks finished retiring since the last tick before sampling
+                // VRAM, so `refresh_budget` sees the freed memory right away.
+                if prev_pressure != Pressure::Open {
+                    pager_vram::release_free_slabs(0, usize::MAX);
+                }
                 let pressure = pager_vram::refresh_budget();
+                prev_pressure = pressure;
                 let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;
                 if pressure != Pressure::Open || tick == 0 {

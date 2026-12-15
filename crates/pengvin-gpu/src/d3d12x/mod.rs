@@ -30,6 +30,7 @@ pub(crate) mod sample_mask;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;
+pub mod texture_override;
 pub(crate) mod kernels;
 pub(crate) mod pipeline;
 pub mod precompile;

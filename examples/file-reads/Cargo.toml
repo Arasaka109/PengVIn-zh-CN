@@ -1,0 +1,17 @@
+# An example native mod for the file hooks (ABI 2.6): it logs, and can save, the reads of the
+# files it claims. It is NOT a workspace member; build it on its own:
+#   cargo build --release --manifest-path examples/file-reads/Cargo.toml
+[package]
+name = "file-reads"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[workspace]

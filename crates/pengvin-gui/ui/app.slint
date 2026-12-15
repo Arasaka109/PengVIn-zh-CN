@@ -73,6 +73,9 @@ export global App {
     in property <string> last-detail;
     in property <bool> last-bad;
     in property <bool> has-last;
+    // The profile's time played and when it last ran, as Steam shows them.
+    in property <string> play-time;
+    in property <string> last-played;
     in property <[Place]> places;
     in property <[Override]> overrides;
     in property <[StepItem]> steps;
@@ -213,6 +216,15 @@ export global App {
     callback set-theme(Theme);
     callback open-run-log();
     callback edit-setting(string);
+}
+
+component PlayStat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 2px;
+    accessible-role: text; accessible-label: root.label + ": " + root.value;
+    Text { text: root.label; color: Ink.muted; font-size: Ink.caption-size; }
+    Text { text: root.value; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
 }
 
 component Dot inherits Rectangle { in property <color> colour; width: 8px; height: 8px; border-radius: 4px; background: colour; }
@@ -711,6 +723,26 @@ component HomePage inherits Rectangle {
                                 if App.activity != Activity.playing && App.gpus.length > 1: GpuPicker {}
                                 IconButton { icon: "sliders"; size: Ink.hero-height; accessible-label: "Settings"; activate => { App.navigate(Page.settings); } }
                             }
+                            HorizontalLayout {
+                                padding-top: Ink.space-4; alignment: start;
+                                Rectangle {
+                                    background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
+                                    border-radius: Ink.control-radius + 2px;
+                                    border-width: 1px;
+                                    border-color: Ink.line.transparentize(15%);
+                                    drop-shadow-blur: 24px;
+                                    drop-shadow-offset-y: 8px;
+                                    drop-shadow-color: #00000060;
+                                    HorizontalLayout {
+                                        padding-left: Ink.space-4; padding-right: Ink.space-4;
+                                        padding-top: Ink.space-3; padding-bottom: Ink.space-3;
+                                        spacing: Ink.space-5; alignment: start;
+                                        PlayStat { label: "Play time"; value: App.play-time; }
+                                        Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); }
+                                        PlayStat { label: "Last played"; value: App.last-played; }
+                                    }
+                                }
+                            }
                             if App.has-last && App.activity != Activity.playing: VerticalLayout {
                                 padding-top: Ink.space-4; spacing: 2px;
                                 Text { text: App.last-title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
@@ -728,8 +760,12 @@ component HomePage inherits Rectangle {
                     if App.activity != Activity.playing: Rise { t: root.card;
                         VerticalLayout {
                             if App.headline != "": Card {
-                                background: Ink.raised.transparentize(22%);
-                                border-color: Ink.line;
+                                background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
+                                border-radius: Ink.control-radius + 2px;
+                                border-color: Ink.line.transparentize(15%);
+                                drop-shadow-blur: 24px;
+                                drop-shadow-offset-y: 8px;
+                                drop-shadow-color: #00000060;
                                 VerticalLayout {
                                     padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
                                     HorizontalLayout { padding-bottom: Ink.space-1; SectionTitle { text: App.headline; } }
@@ -1007,7 +1043,7 @@ component SettingsPage inherits Rectangle {
                     // Searches every group shown below: a word of a setting's name, key or help line.
                     HorizontalLayout { padding-bottom: Ink.space-1;
                         TextField {
-                            text <=> App.settings-query; placeholder: "Search settings"; label: "Search settings"; horizontal-stretch: 1;
+                            text <=> App.settings-query; placeholder: "Search settings"; label: "Search settings"; search: true; horizontal-stretch: 1;
                             edited(text) => { root.appearance = false; App.search-settings(text); }
                         }
                     }
@@ -1724,7 +1760,7 @@ component BenchmarkPage inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "PengVIn";
+    title: "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;

@@ -1499,3 +1499,24 @@ fn title_destination_inside_global_span_skips_buffer_shards_whose_span_excludes_
     assert!(m.shelf.is_empty());
     assert_eq!(m.handles.record_count(), 0);
 }
+
+#[test]
+fn a_restage_shows_a_new_texture_only_on_a_quiet_handle_that_shows_its_levels() {
+    let m = Model::default();
+    let h = m.hand_out(&range(Kind::InPlace, 0, 1 << 12, 9), tex(1));
+    assert!(!m.restage(h, 0, Arc::new(Tex(2)), 2), "nothing shown yet, a change open");
+    let at = m.read_into(h, 0, 1 << 12) as usize;
+    m.issued(h);
+    land(&m, m.destination(at, 1 << 12), true);
+    assert_eq!(names(&m.take()), ["U1:1", "S1@0"]);
+
+    assert!(!m.restage(h, 1, Arc::new(Tex(2)), 2), "shown from another level");
+    assert!(m.restage(h, 0, Arc::new(Tex(2)), 2));
+    assert_eq!(names(&m.take()), ["U2:2", "S2@0"], "the upload into the new texture, then its show");
+    assert_eq!(m.shown(h), Some((0, Arc::new(Tex(2)))));
+
+    m.set_levels(h, 0, tex(3));
+    assert!(!m.restage(h, 0, Arc::new(Tex(4)), 4), "a change open: left for later");
+    assert!(m.take().is_empty());
+    m.release(h);
+}

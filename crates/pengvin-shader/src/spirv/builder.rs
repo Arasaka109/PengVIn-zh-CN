@@ -1678,6 +1678,8 @@ impl SpirvBuilder {
         super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
         super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
         if self.dominator_cse {
+            super::mem2reg::promote_function_vars(&mut out.words, owners.as_deref_mut());
+            super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
             super::gvn::eliminate_redundant_pure(&mut out.words, owners.as_deref_mut());
         }
         super::dead_code::drop_dead_code(&mut out.words, owners);

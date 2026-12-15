@@ -51,6 +51,7 @@ fn render(
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             mode,
             None,
+            &[],
         );
     })
 }
@@ -359,6 +360,7 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
                 extent,
                 &over,
                 None,
+                &[],
             );
         });
         unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
@@ -407,6 +409,17 @@ fn a_pq_plane_on_an_sdr_output_reads_as_the_srgb_it_shows_beside_sdr_planes() {
     }
 }
 
+fn image_fetches(shader: &[u32]) -> usize {
+    let mut words = &shader[5..];
+    let mut fetches = 0;
+    while let Some(&instruction) = words.first() {
+        assert_ne!(instruction >> 16, 0);
+        fetches += usize::from(instruction as u16 == op::IMAGE_FETCH);
+        words = &words[(instruction >> 16) as usize..];
+    }
+    fetches
+}
+
 #[test]
 fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
     let ctx = VkContext::global().unwrap();
@@ -423,14 +436,7 @@ fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
         let index = plane_filter(true, &image, &placed);
         let filter = plane_filters(true).nth(index).unwrap();
         let shader = fragment_spirv(false, false, filter, Transfer::DecodePq);
-        let mut words = &shader[5..];
-        let mut fetches = 0;
-        while let Some(&instruction) = words.first() {
-            assert_ne!(instruction >> 16, 0);
-            fetches += usize::from(instruction as u16 == op::IMAGE_FETCH);
-            words = &words[(instruction >> 16) as usize..];
-        }
-        assert_eq!(fetches, reads, "{placed:?}");
+        assert_eq!(image_fetches(&shader), reads, "{placed:?}");
     }
 }
 
@@ -452,6 +458,7 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
                 view,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 None,
+                &[],
             );
         })
     };
@@ -527,6 +534,7 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
             view,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             Some(overlay),
+            &[],
         );
     });
     let got = rgb10(&grid, W / 2);
@@ -561,6 +569,7 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
             view,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             Some(overlay),
+            &[],
         );
     });
     let got = rgb10(&unchanged, W / 2);
@@ -636,7 +645,7 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         );
         composer
-            .record_layer(cmd, extent, &over, None, Some(layered))
+            .record_layer(cmd, extent, &over, None, Some(layered), &[])
             .expect("cached layer");
         composer.combine_layer(
             cmd,
@@ -669,6 +678,7 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             extent,
             &direct_over,
             Some(layered),
+            &[],
         );
     });
     unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
@@ -736,6 +746,7 @@ fn a_layered_overlay_with_a_clipped_source_matches_the_normal_plane_render() {
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             true,
             Some(layered),
+            &[],
         );
     });
     assert_eq!(
@@ -778,20 +789,92 @@ fn three_to_two_preserves_both_phases_of_linear_light_coverage() {
 }
 
 #[test]
-fn fractional_origin_can_span_three_texels_even_at_three_to_two() {
-    let ctx = VkContext::global().unwrap();
-    let image = NativeImage::create(ctx, NativeImageDesc::tex2d(28, 3, 3, 1)).unwrap();
+fn aligned_reductions_fetch_only_texels_with_coverage() {
+    let shape = Shape { width: 3840, height: 2160, source: None, placement: None };
+    for (width, height, reads) in [
+        (1920, 1080, 4),
+        (1280, 720, 9),
+        (960, 540, 16),
+        (2560, 1440, 4),
+        (2880, 1620, 4),
+        (3072, 1728, 4),
+        (3200, 1800, 4),
+        // At 12:5 the third pixel covers [4.8, 7.2), which touches four texels.
+        (1600, 900, 16),
+    ] {
+        let placed = place(&[shape], VkExtent2D { width, height })[0].unwrap();
+        let index = reduction([shape.width, shape.height], &placed);
+        let shader = fragment_spirv(false, true, FILTERS[index], Transfer::Sdr);
+        assert_eq!(image_fetches(&shader), reads, "{width}x{height}");
+    }
+}
+
+#[test]
+fn cropped_or_misaligned_planes_keep_the_extra_tap() {
     let placed = Placed {
-        viewport: VkViewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0, minDepth: 0.0, maxDepth: 1.0 },
+        viewport: VkViewport { x: 0.0, y: 0.0, width: 10.0, height: 10.0, minDepth: 0.0, maxDepth: 1.0 },
         uv: [0.0, 0.0, 1.0, 1.0],
         footprint: [1.5, 1.5],
     };
-    for hdr in [false, true] {
-        let selected = |p: &Placed| plane_filters(hdr).nth(plane_filter(hdr, &image, p)).unwrap();
-        assert_eq!(selected(&placed), Filter::ThreeToTwo);
-        let mut shifted = placed;
-        shifted.viewport.x = 0.125;
-        assert_eq!(selected(&shifted), Filter::Area(3));
+    let mut shifted = placed;
+    shifted.viewport.x = 0.125;
+    let mut cropped = placed;
+    cropped.uv[2] = 0.75;
+    let uneven = Placed { footprint: [1.5, 1.4], ..placed };
+    for (size, p, want) in [
+        ([15, 15], placed, Filter::Aligned(2)),
+        ([15, 15], shifted, Filter::Area(3)),
+        ([20, 15], cropped, Filter::Area(3)),
+        ([15, 14], uneven, Filter::Area(3)),
+    ] {
+        let index = reduction(size, &p);
+        for hdr in [false, true] {
+            assert_eq!(plane_filters(hdr).nth(index), Some(want), "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn reduced_hud_coverage_matches_counting_equal_subpixels() {
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    let blue = [0, 0, 255, 255].repeat((W * H) as usize);
+    let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &blue);
+    let base = Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None };
+
+    for (m, d) in [(2, 1), (3, 1), (4, 1), (4, 3), (5, 4), (6, 5), (5, 2), (7, 2)] {
+        // Two groups in each direction exercise every phase and the next group's origin.
+        let alpha = |x: u32, y: u32| ((x * 71 + y * 113) % 256) as u8;
+        let marks: Vec<u8> = (0..2 * m)
+            .flat_map(|y| (0..2 * m).flat_map(move |x| {
+                let a = alpha(x, y);
+                [a, 0, 0, a]
+            }))
+            .collect();
+        let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, 2 * m, 2 * m, 1), &marks);
+        let side = (2 * d) as f32;
+        let placement = Some([0.0, 0.0, side / W as f32, side / H as f32]);
+        let planes = [base, Plane { image: &hud, placement, ..base }];
+
+        let pixels = render(ctx, &composer, &planes, Composition::PreserveNativeSdr, 28);
+
+        // Expand each texel to d x d identical subpixels, then average m x m per output pixel.
+        for y in 0..2 * d {
+            for x in 0..2 * d {
+                let mut sum = 0;
+                for j in y * m..(y + 1) * m {
+                    for i in x * m..(x + 1) * m {
+                        sum += u32::from(alpha(i / d, j / d));
+                    }
+                }
+                let red = ((sum + m * m / 2) / (m * m)) as u8;
+                let got = pixel(&pixels, x, y);
+                let want = [red, 0, 255 - red, 255];
+                assert!(got.into_iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{m}:{d} at {x},{y}: {got:?}, want {want:?}");
+            }
+        }
     }
 }
 

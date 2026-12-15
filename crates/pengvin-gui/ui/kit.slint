@@ -469,6 +469,9 @@ export component TextField inherits Rectangle {
     in property <string> label;
     in property <bool> mono;
     in property <InputType> input-type: InputType.text;
+    // A search box: a magnifier ahead of the text, a line around it while idle and a brighter placeholder, so it
+    // stands apart from a rail or card of the same colour.
+    in property <bool> search;
     callback edited(string);
     callback accepted(string);
     // The text the player settled on: Enter, or leaving the field after changing it. Settings save on this rather
@@ -479,12 +482,17 @@ export component TextField inherits Rectangle {
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }
     height: Ink.control-height; background: Ink.control;
-    border-width: Ink.focus-visible && field.has-focus ? 2px : root.error || root.active ? 1px : 0px;
-    border-color: Ink.focus-visible && field.has-focus ? Ink.focus : root.error ? Ink.warn : Ink.accent;
+    border-width: Ink.focus-visible && field.has-focus ? 2px : root.error || root.active || root.search ? 1px : 0px;
+    border-color: Ink.focus-visible && field.has-focus ? Ink.focus : root.error ? Ink.warn : root.active ? Ink.accent : Ink.line;
     border-radius: Ink.control-radius;
     accessible-role: text-input; accessible-label: Locale.t(root.label);
+    property <length> inset: Ink.space-3 + 2px;
+    property <length> lead: root.search ? Ink.icon-size + Ink.space-2 : 0px;
+    if root.search: Glyph {
+        name: "search"; colour: Ink.muted; x: root.inset; y: (parent.height - self.height) / 2;
+    }
     field := TextInput { accessible-role: AccessibleRole.none;
-        x: Ink.space-3 + 2px; width: parent.width - (Ink.space-3 + 2px) * 2; height: parent.height;
+        x: root.inset + root.lead; width: parent.width - root.inset * 2 - root.lead; height: parent.height;
         // Two-way: typing sets the input's own text, which would end a one-way binding, and a text the page sets
         // afterwards (a search cleared by Rust) would no longer show.
         text <=> root.text; color: root.enabled ? Ink.text : Ink.disabled;
@@ -499,7 +507,7 @@ export component TextField inherits Rectangle {
     }
     if root.text == "" && root.placeholder != "": Text {
         x: field.x; width: field.width; height: parent.height; text: Locale.t(root.placeholder);
-        color: Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide;
+        color: root.search ? Ink.muted : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide;
     }
 }
 

@@ -305,24 +305,38 @@ pub(crate) const FSR_SIZE: Site = Site {
 pub(crate) const EVEN: u8 = 0xfe;
 pub(crate) const WHOLE_TILES: u8 = 0xf0;
 
-/// The size the title's upscalers render at: `output` times `scale`, truncated, both directions even, and a wide output's width a multiple of 16.
+/// Both upscalers use even dimensions and a multiple of 16 columns on wide outputs.
+/// At 1090 and 1106 rows, dark tiles appear on skin near clothing. Both heights
+/// leave one row in the last eight-row tile at half resolution. Trim that row
+/// and keep other partial tiles. Keep this in sync with `render_size_stub`.
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     let first = if wide((width, height)) { WHOLE_TILES } else { EVEN };
     // The title's stub masks the low byte (`and al, mask`), so the higher bits of the size stay.
     let rounded = |length: u32, mask: u8| ((length as f32 * scale) as u32) & (u32::from(mask) | 0xFFFF_FF00);
-    (rounded(width, first), rounded(height, EVEN))
+    let height = rounded(height, EVEN);
+    let height = if height % 16 == 2 { height - 2 } else { height };
+    (rounded(width, first), height)
 }
 
 /// The stub reads nothing relative to where it runs.
 pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
-    let mut stub = Vec::with_capacity(site.bytes.len() + 4);
-    let mut mask = width;
+    let mut stub = Vec::with_capacity(site.bytes.len() + 10);
+    let mut width = Some(width);
     let mut i = 0;
     while i < site.bytes.len() {
         if site.bytes[i..].starts_with(&[0xc5, 0xfa, 0x2c]) {
             stub.extend(&site.bytes[i..i + 4]);
-            stub.extend([0x24, mask]);
-            mask = EVEN;
+            if let Some(mask) = width.take() {
+                stub.extend([0x24, mask]);
+            } else {
+                // After rounding to even, only remainders 0 and 2 have bits 2 and 3 clear.
+                stub.extend([
+                    0x24, EVEN,        // and al, 0xfe
+                    0xa8, 0x0c,        // test al, 0x0c
+                    0x75, 0x02,        // jnz past the last mask
+                    0x24, WHOLE_TILES, // and al, 0xf0
+                ]);
+            }
             i += 4;
         } else {
             stub.push(site.bytes[i]);
@@ -989,6 +1003,22 @@ mod tests {
             assert_eq!(sites.last().map(|(site, _)| site.at), Some(RENDERER.at), "the renderer is written last");
             let off = live_upscaler_code(None);
             assert_eq!(crate::ultrawide::changed_runs(&off[0].1, &sites.last().unwrap().1), vec![(1, 1)], "6 and 7 differ in the renderer only");
+        }
+    }
+
+    #[test]
+    fn render_height_trims_only_a_single_row_at_half_resolution() {
+        let scale = Fsr4Preset::UltraQuality.scale();
+        assert_eq!(render_size((3440, 1440), scale), (2640, 1104));
+        assert_eq!(render_size((2560, 1440), scale), (1968, 1104));
+        for height in 1088..1120 {
+            let even = height & !1;
+            let expected = match even {
+                1090 => 1088,
+                1106 => 1104,
+                _ => even,
+            };
+            assert_eq!(render_size((1920, height), 1.0).1, expected);
         }
     }
 

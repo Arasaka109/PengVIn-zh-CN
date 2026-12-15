@@ -1,9 +1,8 @@
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::gfx10::exec::{Count, EXEC, Host, Machine, OPAQUE, Origin, Program, Trap, Wave};
+use crate::gfx10::exec::{Count, EXEC, Host, Machine, Origin, Program, Trap, Wave};
 use crate::native::ComputeIo;
 
 pub const PAGE: usize = 4096;
@@ -61,35 +60,6 @@ impl Written {
     pub fn has(&self, at: usize) -> bool {
         self.set[at / 64] >> (at % 64) & 1 != 0
     }
-
-    /// Compare only written bytes that the interpreter actually knows.
-    /// A set bit corresponds to a byte in little-endian dword order.
-    pub fn compare_dword(&self, dword: usize, card: [u8; 4]) -> DwordComparison {
-        let start = dword * 4;
-        let mut out = DwordComparison { written: 0, known: 0, different: 0, expected: [0; 4] };
-        for (k, byte) in card.into_iter().enumerate() {
-            let at = start + k;
-            if self.has(at) {
-                out.written |= 1 << k;
-                if self.taint[at] & OPAQUE == 0 {
-                    out.known |= 1 << k;
-                    out.expected[k] = self.bytes[at];
-                    if byte != self.bytes[at] {
-                        out.different |= 1 << k;
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-pub struct DwordComparison {
-    pub written: u8,
-    pub known: u8,
-    pub different: u8,
-    /// Non-evidence bytes are zeroed, not copied from the card.
-    pub expected: [u8; 4],
 }
 
 pub struct Shadow<M: FnMut(u64, &mut [u8]) -> bool> {
@@ -277,112 +247,6 @@ impl<'a> Dispatch<'a> {
         }
         out.stuck = ended.err();
         out
-    }
-
-    pub fn run_all<M: Fn(u64, &mut [u8]) -> bool + Sync>(
-        self,
-        groups: [u32; 3],
-        memory: M,
-        steps: u64,
-        heads: &[usize],
-        until: std::time::Instant,
-        bytes: usize,
-    ) -> All {
-        let total = groups.iter().map(|&g| u64::from(g)).product::<u64>();
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 16);
-        let next = AtomicU64::new(0);
-        let late = AtomicBool::new(false);
-        let full = AtomicBool::new(false);
-        let pages: Mutex<(Pages, usize)> = Mutex::new((HashMap::new(), 0));
-        let ran: Mutex<HashMap<[u32; 3], GroupRun>> = Mutex::new(HashMap::new());
-        let wrote: Mutex<HashMap<u64, Wrote>> = Mutex::new(HashMap::new());
-        let read = |at: u64, out: &mut [u8]| {
-            let known = pages.lock().unwrap_or_else(|e| e.into_inner()).0.get(&at).cloned();
-            let page = match known {
-                Some(page) => page,
-                None => {
-                    let mut fresh = Box::new([0u8; PAGE]);
-                    let fresh = memory(at, &mut fresh[..]).then(|| Arc::<[u8; PAGE]>::from(fresh));
-                    let mut all = pages.lock().unwrap_or_else(|e| e.into_inner());
-                    if !all.0.contains_key(&at) {
-                        all.1 += PAGE;
-                        if all.1 > bytes {
-                            full.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    all.0.entry(at).or_insert(fresh).clone()
-                }
-            };
-            match page {
-                Some(page) => {
-                    out.copy_from_slice(&page[..out.len()]);
-                    true
-                }
-                None => false,
-            }
-        };
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        if std::time::Instant::now() >= until {
-                            late.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                        if full.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let n = next.fetch_add(1, Ordering::Relaxed);
-                        if n >= total {
-                            return;
-                        }
-                        let (x, y) = (u64::from(groups[0]), u64::from(groups[1]));
-                        let group = [(n % x) as u32, (n / x % y) as u32, (n / (x * y)) as u32];
-                        let mut shadow = Shadow::new(read);
-                        let one = self.run_group(group, &mut shadow, steps, heads);
-                        let outcome = match one.stuck {
-                            None => Outcome::Ended,
-                            Some((_, Trap::Limit { offset })) => Outcome::Limit(offset),
-                            Some((wave, trap)) => {
-                                let mut how = format!("wave {wave}: {trap}");
-                                if let Trap::Fault { origins, .. } = &trap {
-                                    let from: Vec<Origin> = origins.iter().filter_map(|&o| Origin::of(o)).collect();
-                                    how.push_str(&format!(", the address from {from:x?}"));
-                                }
-                                Outcome::Stuck(how)
-                            }
-                        };
-                        {
-                            let mut all = wrote.lock().unwrap_or_else(|e| e.into_inner());
-                            for (&page, w) in &shadow.written {
-                                let into = all.entry(page).or_insert_with(|| Wrote { set: Box::new([0; PAGE / 64]), groups: 0 });
-                                into.groups += 1;
-                                for (a, b) in into.set.iter_mut().zip(w.set.iter()) {
-                                    *a |= b;
-                                }
-                            }
-                        }
-                        let run = GroupRun {
-                            outcome,
-                            steps: one.steps,
-                            turns: one.turns,
-                            entries: one.entries,
-                            pages: shadow.before.keys().copied().collect(),
-                            wrote: shadow.written.keys().copied().collect(),
-                        };
-                        ran.lock().unwrap_or_else(|e| e.into_inner()).insert(group, run);
-                    }
-                });
-            }
-        });
-        All {
-            groups: ran.into_inner().unwrap_or_else(|e| e.into_inner()),
-            pages: pages.into_inner().unwrap_or_else(|e| e.into_inner()).0,
-            wrote: wrote.into_inner().unwrap_or_else(|e| e.into_inner()),
-            workers,
-            late: late.load(Ordering::Relaxed) && next.load(Ordering::Relaxed) < total,
-            full: full.load(Ordering::Relaxed),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]

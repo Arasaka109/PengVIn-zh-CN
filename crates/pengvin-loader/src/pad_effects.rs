@@ -1,7 +1,7 @@
 use pengvin_linux::input::report::{LIGHT_BAR_DEFAULT, Output, Trigger};
 
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const SLOT: usize = 0x65f_1cf0;
 const HANDLER: usize = 0xc1_6250;
@@ -19,19 +19,50 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHOW: AtomicBool = AtomicBool::new(false);
 /// The title's trigger effects reach the pad; off, both triggers are sent free of any effect.
 static ADAPTIVE: AtomicBool = AtomicBool::new(true);
+/// Light bar brightness scalar in `0.0..=1.0`, stored as `f32::to_bits`.
+static LIGHT_BAR_BRIGHTNESS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pengvin_core::bounded!(
+    /// DualSense and DualShock 4 light bar brightness: 0.0 turns it off, 1.0 leaves it at the title's level.
+    pub struct LightBarBrightness(f32) = 1.0,
+    level if (0.0..=1.0).contains(&level),
+    "a brightness from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
 static STATE: Mutex<State> = Mutex::new(State {
     records: [None, None],
     dirty: false,
+    raw_light_bar: None,
     out: Output {
         triggers: [None, None],
         light_bar: None,
+        player_indicator: None,
     },
 });
 
 struct State {
     records: [Option<Trigger>; 2],
     dirty: bool,
+    raw_light_bar: Option<[u8; 3]>,
     out: Output,
+}
+
+fn scale_light_bar(rgb: [u8; 3], brightness: f32) -> [u8; 3] {
+    let scale = brightness.clamp(0.0, 1.0);
+    rgb.map(|c| (f32::from(c) * scale).round().clamp(0.0, 255.0) as u8)
+}
+
+fn player_indicator_for(brightness: f32) -> (u8, u8) {
+    if brightness <= 0.0 {
+        (0x00, 2)
+    } else if brightness <= 0.33 {
+        (0x04, 2)
+    } else if brightness <= 0.66 {
+        (0x04, 1)
+    } else {
+        (0x04, 0)
+    }
 }
 
 impl State {
@@ -49,6 +80,17 @@ impl State {
         self.out.triggers = self.records.map(|r| Some(r.unwrap_or(Trigger::Off)));
         true
     }
+
+    fn apply_light_bar(&mut self, brightness: f32) {
+        self.out.light_bar = match self.raw_light_bar {
+            Some(rgb) => Some(scale_light_bar(rgb, brightness)),
+            None if brightness < 1.0 => Some(scale_light_bar(LIGHT_BAR_DEFAULT, brightness)),
+            None => None,
+        };
+        if brightness < 1.0 || self.out.player_indicator.is_some() {
+            self.out.player_indicator = Some(player_indicator_for(brightness));
+        }
+    }
 }
 
 fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
@@ -61,11 +103,11 @@ fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
     };
     let effect = match kind {
         1 if target == 4 => {
-            state.out.light_bar = Some([v[0], v[1], v[2]]);
+            state.raw_light_bar = Some([v[0], v[1], v[2]]);
             return;
         }
         2 if target == 4 => {
-            state.out.light_bar = Some(LIGHT_BAR_DEFAULT);
+            state.raw_light_bar = Some(LIGHT_BAR_DEFAULT);
             return;
         }
         2 => Trigger::Off,
@@ -122,6 +164,30 @@ pub fn set_adaptive_triggers(on: bool) {
     tracing::info!(on, "pad effects: adaptive triggers switched");
 }
 
+/// DualSense and DualShock 4 light bar brightness in `0.0..=1.0`.
+pub fn light_bar_brightness() -> LightBarBrightness {
+    let raw = f32::from_bits(LIGHT_BAR_BRIGHTNESS.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    LightBarBrightness::new(raw).unwrap_or_default()
+}
+
+/// Sets DualSense and DualShock 4 light bar brightness live. The title's latest color is kept so raising
+/// brightness back above 0 restores it.
+pub fn set_light_bar_brightness(brightness: LightBarBrightness) {
+    let level = brightness.get();
+    let prev = f32::from_bits(LIGHT_BAR_BRIGHTNESS.swap(level.to_bits(), Ordering::Relaxed));
+    if prev.to_bits() == level.to_bits() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let rgb = state.raw_light_bar.unwrap_or(LIGHT_BAR_DEFAULT);
+    state.out.light_bar = Some(scale_light_bar(rgb, level));
+    state.out.player_indicator = Some(player_indicator_for(level));
+    if SHOW.load(Ordering::Relaxed) {
+        crate::sony_pad::show(state.out);
+    }
+    tracing::info!(brightness = level, "pad effects: light bar brightness updated");
+}
+
 extern "win64" fn hook(pad: usize, list: *const EffectList) {
     // SAFETY: the title passes its effect list; each item is an object whose
     // table's second entry returns its kind (as the title's handler calls it),
@@ -147,6 +213,7 @@ extern "win64" fn hook(pad: usize, list: *const EffectList) {
                 apply(&mut state, kind, &fields);
             }
             state.send(ADAPTIVE.load(Ordering::Relaxed));
+            state.apply_light_bar(light_bar_brightness().get());
             if show {
                 crate::sony_pad::show(state.out);
             }
@@ -182,6 +249,11 @@ pub unsafe fn install_asked(base: usize, size: usize) {
     let show = crate::sony_pad::start();
     SHOW.store(show, Ordering::Relaxed);
     if show {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.apply_light_bar(light_bar_brightness().get());
+        if state.out != Output::default() {
+            crate::sony_pad::show(state.out);
+        }
         // SAFETY: same mapped, idle image as above.
         unsafe { crate::vehicle_notch::install(base, size) };
     }
@@ -197,6 +269,7 @@ mod tests {
         let mut state = State {
             records: [None, None],
             dirty: false,
+            raw_light_bar: None,
             out: Output::default(),
         };
         // The title's weapon effect (kind 4) on the right trigger (target 3): start 2, end 7, strength 8.
@@ -218,5 +291,38 @@ mod tests {
         };
         let restored = [Some(Trigger::Off), Some(weapon)];
         assert_eq!(state.out.triggers, restored, "on again: the title's effect");
+    }
+
+    #[test]
+    fn light_bar_dims_turns_off_and_restores_titles_color() {
+        let mut state = State {
+            records: [None, None],
+            dirty: false,
+            raw_light_bar: None,
+            out: Output::default(),
+        };
+        // Dimming or turning off before the title sends a color scales LIGHT_BAR_DEFAULT and updates player LEDs.
+        state.apply_light_bar(0.5);
+        assert_eq!(state.out.light_bar, Some([0, 0, 32]));
+        assert_eq!(state.out.player_indicator, Some((0x04, 1)));
+        state.apply_light_bar(0.0);
+        assert_eq!(state.out.light_bar, Some([0, 0, 0]));
+        assert_eq!(state.out.player_indicator, Some((0x00, 2)));
+
+        // Title sets light bar (kind 1, target 4) to [100, 200, 40].
+        let mut fields = [0u8; 24];
+        fields[0] = 4;
+        fields[8..11].copy_from_slice(&[100, 200, 40]);
+        apply(&mut state, 1, &fields);
+
+        state.apply_light_bar(0.5);
+        assert_eq!(state.out.light_bar, Some([50, 100, 20]));
+
+        state.apply_light_bar(0.0);
+        assert_eq!(state.out.light_bar, Some([0, 0, 0]));
+
+        state.apply_light_bar(1.0);
+        assert_eq!(state.out.light_bar, Some([100, 200, 40]));
+        assert_eq!(state.out.player_indicator, Some((0x04, 0)));
     }
 }

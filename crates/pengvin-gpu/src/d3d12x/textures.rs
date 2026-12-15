@@ -493,7 +493,7 @@ impl TrackedTexture {
         if image.owns_memory() {
             return Keep::Host;
         }
-        if !image.linear || self.desc.flags & 0x4 == 0 {
+        if !image.linear || self.desc.dimension != resource::TEXTURE_2D || self.desc.flags & 0x4 == 0 {
             return Keep::Card;
         }
         let format = image.format_info.vk_format;
@@ -3126,6 +3126,17 @@ fn make_view(
 ) -> Option<(VkImageView, VkFormat)> {
     let vk = backend::get()?;
     let (vk_format, aspect_mask) = crate::vk::image::view_format(&image.format_info, key.dxgi_format, attachment, stencil);
+    // A1R5G5B5 can be sampled even when the driver lacks storage support for it. Keep the
+    // same texel bytes and let the indexed shader pack and unpack the storage view.
+    let vk_format = if vk_format == crate::vk::ffi::VK_FORMAT_A1R5G5B5_UNORM_PACK16
+        && key.usage == crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT
+        && matches!(vk.descriptors, super::descriptors::DescriptorBackend::Indexed(_))
+        && crate::vk::image::view_usage(vk.ctx, vk_format, key.usage, image.linear) != key.usage
+    {
+        crate::vk::ffi::VK_FORMAT_R16_UINT
+    } else {
+        vk_format
+    };
     if !image.allows_view_format(vk_format) {
         tracing::warn!(
             res_dxgi = image.desc.dxgi_format,

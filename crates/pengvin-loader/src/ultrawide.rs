@@ -181,7 +181,7 @@ pub fn apply_live_size(base: usize, rx: u32, ry: u32, aspect_override: Option<f3
         tracing::warn!("ultrawide: {rx}x{ry} doesn't fit what boot allocated; it applies on the next launch");
         return false;
     }
-    patch_for_size(base, rx, ry, aspect_override, hud_scale, boot.native_render, boot.fsr_active, Some(boot))
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, boot.native_render, boot.fsr_active, None, Some(boot))
 }
 
 fn f32b(v: f64) -> [u8; 4] {
@@ -772,6 +772,7 @@ fn loading_art_cave() -> (Vec<u8>, usize) {
     (a.c, mode_at)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_boot_patches(
     base: usize,
     rx: u32,
@@ -780,18 +781,30 @@ pub fn apply_boot_patches(
     hud_scale: f64,
     native_render: bool,
     fsr_active: bool,
+    pool_min: Option<(u64, u64)>,
 ) -> bool {
-    patch_for_size(base, rx, ry, aspect_override, hud_scale, native_render, fsr_active, None)
+    patch_for_size(base, rx, ry, aspect_override, hud_scale, native_render, fsr_active, pool_min, None)
 }
 
 /// The patches that size the title's render heaps, 64K page pool and back-buffer pools: boot only, since the
 /// title allocates them once.
-fn boot_pools(base: usize, rx: u32, ry: u32, uw: u32, uh: u32, pool_px: Option<u64>, patches: &mut Vec<Patch>) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn boot_pools(
+    base: usize,
+    rx: u32,
+    ry: u32,
+    uw: u32,
+    uh: u32,
+    pool_px: Option<u64>,
+    pool_min: Option<(u64, u64)>,
+    patches: &mut Vec<Patch>,
+) -> bool {
     let heap = |row: usize| rva::RT_HEAP_TABLE + row + 8 + 2 * 8;
     let Some(x_cur) = read_img(base, heap(0x50), 8) else { return false };
-    let mut x_size = u64::from_le_bytes(x_cur.clone().try_into().unwrap());
+    let orig_x = u64::from_le_bytes(x_cur.clone().try_into().unwrap());
+    let mut x_size = orig_x;
+    const POOL_LIMIT: u64 = 0xfff0_0000;
     if let Some(px) = pool_px {
-        const POOL_LIMIT: u64 = 0xfff0_0000;
         let mut raw_size = (x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff;
         if raw_size >= POOL_LIMIT && resolution::native_tall((rx, ry))
             && let Some((mb, _)) = crate::pool_sizes::sized(u64::from(rx) * u64::from(ry))
@@ -799,20 +812,27 @@ fn boot_pools(base: usize, rx: u32, ry: u32, uw: u32, uh: u32, pool_px: Option<u
             raw_size = mb << 20;
         }
         x_size = raw_size.min(POOL_LIMIT);
-        patches.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
         // Only redirect RT allocator directly to title memory when > 4 GB (e.g. native 8K)
         if raw_size >= POOL_LIMIT {
             patches.push((rva::RT_ALLOC_BRANCH1, hex("7514"), hex("eb14")));
             patches.push((rva::RT_ALLOC_BRANCH2, hex("742c"), hex("9090")));
         }
     }
+    if let Some((min_pool_2_mb, _)) = pool_min {
+        x_size = x_size.max((min_pool_2_mb << 20).min(POOL_LIMIT));
+    }
+    if x_size != orig_x {
+        patches.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
+    }
     let Some(s_cur) = read_img(base, heap(0), 8) else { return false };
     if u64::from_le_bytes(s_cur.clone().try_into().unwrap()) < x_size {
         patches.push((heap(0), s_cur, x_size.to_le_bytes().to_vec()));
     }
 
+    let min_transient_pages = pool_min.map_or(0, |(_, mb)| mb * 16);
     if let Some(px) = pool_px {
-        let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(crate::transient_pages::ROOM_PAGES);
+        let pages = ((STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).max(min_transient_pages))
+            .min(crate::transient_pages::ROOM_PAGES);
         if pages > crate::transient_pages::room() {
             tracing::warn!("ultrawide: the title's page array has no room for the page pool's {pages} pages");
             return false;
@@ -829,6 +849,18 @@ fn boot_pools(base: usize, rx: u32, ry: u32, uw: u32, uh: u32, pool_px: Option<u
             c,
         ));
         tracing::info!("ultrawide: grew 64K page pool to {pages} pages ({} MB)", (pages as u64 * 64) / 1024);
+    } else if min_transient_pages > STOCK_POOL_PAGES as u64 {
+        if min_transient_pages > crate::transient_pages::room() {
+            tracing::warn!("ultrawide: the title's page array has no room for the page pool's {min_transient_pages} pages");
+            return false;
+        }
+        let mb = min_transient_pages / 16;
+        patches.push((
+            rva::PAGE_POOL_INIT,
+            crate::pool_sizes::TRANSIENT.bytes.to_vec(),
+            crate::pool_sizes::transient_code(mb),
+        ));
+        tracing::info!("ultrawide: grew 64K page pool to {min_transient_pages} pages ({mb} MB) for high graphics");
     } else if read_img(base, rva::PAGE_POOL_INIT, 5) == Some(hex("b890120000")) {
         patches.push((rva::PAGE_POOL_INIT, hex("b890120000"), hex("b8602c0000")));
     }
@@ -909,6 +941,7 @@ fn patch_for_size(
     hud_scale: f64,
     native_render: bool,
     fsr_active: bool,
+    pool_min: Option<(u64, u64)>,
     live: Option<Boot>,
 ) -> bool {
     let mut patches: Vec<Patch> = Vec::new();
@@ -938,7 +971,7 @@ fn patch_for_size(
     let ui_px = hud_k.map_or(0, |k| (w * k * h * k) as u64);
     let pool_px = (render_px > 3840 * 2160 || ui_px > 6450 * 2700).then_some(render_px.max(ui_px));
     let mut hud_addr = live.and_then(|b| b.hud_addr);
-    if live.is_none() && !boot_pools(base, rx, ry, uw, uh, pool_px, &mut patches) {
+    if live.is_none() && !boot_pools(base, rx, ry, uw, uh, pool_px, pool_min, &mut patches) {
         return false;
     }
 
@@ -1223,5 +1256,35 @@ mod tests {
         for (name, at_boot, (w, h, hud), want) in hud_cases {
             assert_eq!(fits(&at_boot, w, h, hud), want, "case {name}");
         }
+    }
+
+    /// When the page array could not be moved, the stock array holds fewer pages than the high-graphics minimum:
+    /// boot refuses to size the page pool past it instead of queueing a pool the array cannot index.
+    #[test]
+    fn a_high_graphics_page_pool_beyond_the_stock_array_is_refused() {
+        let (_, transient_mb) = crate::pool_sizes::high_graphics_minimum();
+        assert!(transient_mb * 16 > crate::transient_pages::room(), "the stock array must be too small");
+        // Zeroed pages up to the last site `boot_pools` reads, with the title's page pool code in place.
+        let mut image = vec![0u8; rva::RT_HEAP_TABLE + 0x100];
+        let init = crate::pool_sizes::TRANSIENT.bytes;
+        image[rva::PAGE_POOL_INIT..rva::PAGE_POOL_INIT + init.len()].copy_from_slice(init);
+
+        let mut patches = Vec::new();
+        let sized = boot_pools(
+            image.as_ptr() as usize,
+            1920,
+            1200,
+            3840,
+            2160,
+            None,
+            Some(crate::pool_sizes::high_graphics_minimum()),
+            &mut patches,
+        );
+
+        assert!(!sized, "an oversized page pool was accepted");
+        assert!(
+            patches.iter().all(|(at, _, _)| *at != rva::PAGE_POOL_INIT),
+            "the page pool was queued"
+        );
     }
 }

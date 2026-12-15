@@ -73,6 +73,21 @@ structs in Rust. Copyright (c) 2026 letilav0. The MIT permission notice
 reproduced above applies to this work with letilav0 as the copyright
 holder in place of the holder named there.
 
+## Discord status
+
+`crates/pengvin-loader/src/presence/missions.tsv` lists story mission scripts and their names from
+[VISE](https://github.com/letilav0/VISE)'s `plugins/vise-menu/src/mission_replay.hpp`
+(MIT License, Copyright (c) 2026 letilav0), and the script thread table layout follows VISE's
+`docs/re-deep/zones-pathfind-scripts-1.0.2.1.md`.
+
+`crates/pengvin-loader/src/presence/places.tsv` holds landmark positions and their districts from
+[Kerosene](https://github.com/ACDevkit/Kerosene)'s `data/locations.txt`
+(MIT License, Copyright (c) 2026 ACDevkit and the Kerosene contributors), reduced to position and district.
+Kerosene took the positions from the landmarks data by gtadb.org and contributors,
+https://map.gtadb.org, licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+
+The status names the title through Discord's own entry for it (application 1445160676522856458).
+
 ## Vignette and depth of field
 
 `apps/pengvin/src/vignette.rs` follows `crates/larp-hle/src/screenfx.rs` of

@@ -63,6 +63,7 @@ pub(crate) enum Native {
     GetWaterHeight,
     IsWaypointActive,
     GetWaypointCoords,
+    GetEntityModel,
     RequestScriptSave,
     GetWantedLevel,
     ClearWantedLevel,
@@ -256,9 +257,10 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
         0x3E9_20D0,
     ),
 ];
-const MENU_NATIVES: [(Native, &str, u64, usize); 23] = [
+const MENU_NATIVES: [(Native, &str, u64, usize); 24] = [
     (Native::IsWaypointActive, "IS_WAYPOINT_ACTIVE", 0x3954_A11B_DFD4_E440, 0x44C_0DE0),
     (Native::GetWaypointCoords, "_GET_WAYPOINT_COORDS", 0x3C08_78C4_D64C_F2F8, 0x44B_E440),
+    (Native::GetEntityModel, "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460),
     (Native::GetWeather, "GET_NEXT_WEATHER_TYPE_HASH_NAME", 0x09D5_557C_AEFD_E2C9, 0x3E8_6810),
     (Native::GetHeading, "GET_ENTITY_HEADING", 0x91D0_AAF8_3DCF_226A, 0x3C0_9ED0),
     (Native::GetWaterHeight, "GET_WATER_HEIGHT_NO_WAVES", 0x5D9D_3FC0_230C_96F5, 0x4A8_7930),
@@ -425,6 +427,14 @@ fn native_name(index: usize) -> &'static str {
         .map_or("?", |e| e.1)
 }
 
+/// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts, in order, with the id inside `code`.
+fn mov_rcx_id_sites(code: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    // A candidate at `i` needs 8 more bytes: `i + 10 <= code.len()`, so the search ends 8 bytes
+    // before the end of `code`.
+    let searched = &code[..code.len().saturating_sub(8)];
+    memchr::memmem::find_iter(searched, &[0x48, 0xB9])
+}
+
 /// An id counts when `48 B9 <id>` (`mov rcx, id`) is in `.text` exactly once, in a function that starts with the handlers' shape.
 pub(crate) fn find_handlers(
     image: &[u8],
@@ -434,19 +444,11 @@ pub(crate) fn find_handlers(
 ) -> Vec<Result<usize, String>> {
     let mut hits: Vec<Vec<usize>> = vec![Vec::new(); ids.len()];
     let code = &image[text.clone()];
-    let mut i = 0;
-    while i + 10 <= code.len() {
-        match code[i..code.len() - 9].iter().position(|&b| b == 0x48) {
-            None => break,
-            Some(k) => i += k,
+    for i in mov_rcx_id_sites(code) {
+        let value = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
+        if let Some(n) = ids.iter().position(|&id| id == value) {
+            hits[n].push(text.start + i);
         }
-        if code[i + 1] == 0xB9 {
-            let value = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
-            if let Some(n) = ids.iter().position(|&id| id == value) {
-                hits[n].push(text.start + i);
-            }
-        }
-        i += 1;
     }
     hits.into_iter()
         .zip(ids)
@@ -484,23 +486,15 @@ pub(crate) fn discover_all_handlers(
     };
     let mut sites: std::collections::HashMap<u64, Option<usize>> =
         std::collections::HashMap::new();
-    let mut i = 0;
-    while i + 10 <= code.len() {
-        match code[i..code.len() - 9].iter().position(|&b| b == 0x48) {
-            None => break,
-            Some(k) => i += k,
+    for i in mov_rcx_id_sites(code) {
+        let id = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
+        if id != 0 {
+            let site = text_start + i;
+            sites
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(site));
         }
-        if code[i + 1] == 0xB9 {
-            let id = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
-            if id != 0 {
-                let site = text_start + i;
-                sites
-                    .entry(id)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(site));
-            }
-        }
-        i += 1;
     }
     let mut handlers = std::collections::HashMap::new();
     for (id, site) in sites {
@@ -1197,6 +1191,9 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 crate::route::tour::tick(frame, ped != 0, &natives);
                 crate::route::scene::tick(frame, ped != 0, &natives);
             }
+            if hook.menu && tick_world {
+                crate::presence::tick(frame, ped != 0, &natives);
+            }
             if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) {
                 hook.stub.last_frame().store(frame, Ordering::Relaxed);
             }
@@ -1299,19 +1296,30 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     } else {
         None
     };
+    let presence = (!downtown && flight.is_none()).then(crate::presence::requested).flatten();
+    let presence_for_hook = match presence {
+        Some(show) if show.mission || show.location => Some(show),
+        Some(show) => {
+            crate::presence::start(show);
+            None
+        }
+        None => None,
+    };
+    // The Discord status reads the player through the menu's natives when mission or location is on.
+    let menu_natives = menu.is_some() || presence_for_hook.is_some();
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
     // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
-    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && asi.is_none()
+    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && !menu_natives && asi.is_none()
         && !camera;
-    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && menu.is_none() && asi.is_none()
+    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && !menu_natives && asi.is_none()
         && !session && !camera {
         return;
     }
     let route_natives = |flight: bool| {
         downtown
             || flight
-            || menu.is_some()
+            || menu_natives
             || asi.is_some()
             || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
             // A scene's weather step calls SET_WEATHER_TYPE, one of these.
@@ -1325,11 +1333,11 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             Modes {
                 downtown,
                 route_natives: route_natives(flight.is_some() || session),
-            menu: menu.is_some(),
+                menu: menu_natives,
                 asi: asi.is_some(),
                 flight: flight.is_some() || session,
-            camera,
-            held,
+                camera,
+                held,
             },
             probe,
         )
@@ -1347,7 +1355,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             install(base, info,
                 Modes {
                     downtown,
-                    route_natives: route_natives(false), menu: menu.is_some(),
+                    route_natives: route_natives(false), menu: menu_natives,
                     asi: asi.is_some(),
                     flight: false, camera,
                     held: false,
@@ -1373,8 +1381,11 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             if let Some(dir) = menu {
                 crate::mod_menu::start(dir);
             }
+            if let Some(show) = presence_for_hook {
+                crate::presence::start(show);
+            }
         }
-        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu.is_some(),
+        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu_natives,
             asi.is_some(),
         ) {
             InstallLoss::Flight => {
@@ -2189,6 +2200,145 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(found[6], Ok(c));
+    }
+    /// The `48 B9 <id>` count and site at the edges of the code (no `.pdata` here: an id found once
+    /// ends in "in no function" at its site).
+    #[test]
+    fn find_handlers_counts_each_id_at_the_edges_of_the_code() {
+        enum Want {
+            Times(usize),
+            At(usize),
+        }
+        use Want::{At, Times};
+        let id = 0x0102_0304_0506_0708u64;
+        let other = 0x1112_1314_1516_1718u64;
+        let mov = |id: u64| [&[0x48u8, 0xB9][..], &id.to_le_bytes()].concat();
+        let nops = |n: usize| vec![0x90u8; n];
+        let b9 = [&[0xB9u8][..], &id.to_le_bytes(), &[0x90]].concat();
+        // (name, image, text start, ids, wanted per id)
+        type Case = (&'static str, Vec<u8>, usize, Vec<u64>, Vec<Want>);
+        let cases: Vec<Case> = vec![
+            ("ends at the last byte", [nops(3), mov(id)].concat(), 0, vec![id], vec![At(3)]),
+            ("exactly one pattern", mov(id), 0, vec![id], vec![At(0)]),
+            ("a byte short", [nops(3), mov(id)[..9].into()].concat(), 0, vec![id], vec![Times(0)]),
+            ("twice", [mov(id), nops(4), mov(id)].concat(), 0, vec![id], vec![Times(2)]),
+            ("B9 at offset 0", b9, 0, vec![id], vec![Times(0)]),
+            ("48 before the prefix", [vec![0x48], mov(id)].concat(), 0, vec![id], vec![At(1)]),
+            (
+                "back to back",
+                [mov(id), mov(other)].concat(),
+                0,
+                vec![id, other],
+                vec![At(0), At(10)],
+            ),
+            (
+                "prefix inside the window of the one before",
+                [vec![0x48, 0xB9], mov(id)].concat(),
+                0,
+                vec![id],
+                vec![At(2)],
+            ),
+            ("empty", Vec::new(), 0, vec![id], vec![Times(0)]),
+            ("shorter than one pattern", vec![0x48, 0xB9, 1, 2, 3, 4, 5], 0, vec![id], vec![Times(0)]),
+            ("text after it", [mov(id), nops(4)].concat(), 10, vec![id], vec![Times(0)]),
+            ("sites count from the image", [nops(6), mov(id)].concat(), 2, vec![id], vec![At(6)]),
+        ];
+        for (name, image, start, ids, want) in cases {
+            let found = find_handlers(&image, start..image.len(), &[], &ids);
+            assert_eq!(found.len(), want.len(), "case {name}");
+            for (got, want) in found.iter().zip(&want) {
+                let err = got.as_ref().expect_err(name);
+                let needle = match want {
+                    Times(n) => format!("found {n} times"),
+                    At(site) => format!("at +{site:#x}: in no function"),
+                };
+                assert!(err.contains(&needle), "case {name}: {err}");
+            }
+        }
+    }
+    /// The ids `discover_all_handlers` takes from the code: each once, none zero, none that the text
+    /// range cuts off. The first function sits at `0x40`; the text range may start later or end earlier.
+    #[test]
+    fn discover_all_handlers_takes_each_id_once_at_the_edges_of_the_code() {
+        const PAD: usize = 0x40;
+        let (a, b) = (0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64);
+        let mov = |id: u64| [&[0x48u8, 0xB9][..], &id.to_le_bytes()].concat();
+        // A handler whose last byte is the last byte of its `mov rcx, id`.
+        let ending = |id: u64| {
+            let mut f = handler(id, true);
+            f.truncate(f.len() - 8);
+            f
+        };
+        let len = ending(a).len();
+        // `48 48 B9`: the byte before the `mov` is a `48` (the ModRM byte of the `mov rax, [rsi]` before it).
+        let mut doubled = ending(a);
+        doubled[len - 11] = 0x48;
+        // The `83 79 10 00` of the handler's shape is gone.
+        let mut headless = ending(a);
+        headless[6] = 0x90;
+        // (name, functions, bytes after them, text start skipped after the first function's start,
+        // text end cut from the image's end, wanted ids with their function's index)
+        type Case = (&'static str, Vec<Vec<u8>>, Vec<u8>, usize, usize, Vec<(u64, usize)>);
+        let cases: Vec<Case> = vec![
+            ("ends at the last byte", vec![ending(a)], vec![], 0, 0, vec![(a, 0)]),
+            ("text ends a byte short", vec![ending(a)], vec![], 0, 1, vec![]),
+            ("image ends a byte short", vec![ending(a)[..len - 1].into()], vec![], 0, 0, vec![]),
+            ("exactly one pattern", vec![ending(a)], vec![], len - 10, 0, vec![(a, 0)]),
+            ("text starts a byte late", vec![ending(a)], vec![], len - 9, 0, vec![]),
+            ("seven bytes of text", vec![ending(a)], vec![], len - 7, 0, vec![]),
+            ("empty text", vec![ending(a)], vec![], len, 0, vec![]),
+            ("48 after the id", vec![ending(a)], vec![0x48], 0, 0, vec![(a, 0)]),
+            ("48 B9 after the id", vec![ending(a)], vec![0x48, 0xB9], 0, 0, vec![(a, 0)]),
+            (
+                "48 B9 and seven bytes after the id",
+                vec![ending(a)],
+                vec![0x48, 0xB9, 1, 2, 3, 4, 5, 6, 7],
+                0,
+                0,
+                vec![(a, 0)],
+            ),
+            ("48 48 B9", vec![doubled], vec![], 0, 0, vec![(a, 0)]),
+            ("two ids", vec![ending(a), ending(b)], vec![], 0, 0, vec![(a, 0), (b, 1)]),
+            (
+                "a second site of an id",
+                vec![ending(a), ending(a), ending(b)],
+                vec![],
+                0,
+                0,
+                vec![(b, 2)],
+            ),
+            ("a second site in no function", vec![ending(a)], mov(a), 0, 0, vec![]),
+            (
+                "two sites back to back",
+                vec![[ending(a), mov(b)].concat(), ending(b)],
+                vec![],
+                0,
+                0,
+                vec![(a, 0)],
+            ),
+            ("id zero", vec![ending(0)], vec![], 0, 0, vec![]),
+            ("a function that does not start as a handler", vec![headless], vec![], 0, 0, vec![]),
+            ("id zero after another id", vec![ending(a), ending(0)], vec![], 0, 0, vec![(a, 0)]),
+            ("a site outside every function", vec![ending(a)[..len - 10].into()], mov(a), 0, 0, vec![]),
+        ];
+        for (name, parts, after, skip, cut, want) in cases {
+            let mut image = vec![0xCCu8; PAD];
+            let mut functions = Vec::new();
+            let mut starts = Vec::new();
+            for part in &parts {
+                starts.push(image.len());
+                functions.push((image.len() as u32, (image.len() + part.len()) as u32));
+                image.extend(part);
+            }
+            image.extend(after);
+            let found = discover_all_handlers(&image, PAD + skip..image.len() - cut, &functions);
+            let want: std::collections::HashMap<u64, usize> =
+                want.iter().map(|&(id, n)| (id, starts[n])).collect();
+            assert_eq!(found, want, "case {name}");
+        }
+        let image = ending(a);
+        let past = image.len() + 1..image.len() + 11;
+        assert!(discover_all_handlers(&image, past, &[(0, image.len() as u32)]).is_empty());
     }
     #[test]
     fn the_stub_ticks_on_a_new_frame_with_the_callers_rcx_and_goes_straight_on_otherwise() {

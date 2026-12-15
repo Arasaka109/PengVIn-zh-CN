@@ -55,6 +55,19 @@ impl HostTextures {
         layout: &Arc<Layout>,
         shift: u32,
     ) {
+        self.stage_with(model, landed, layout, shift, |_, _, _| None)
+    }
+
+    /// [`Self::stage`], staging what `replace` gives for the read (its bytes, its offset, the
+    /// whole pieces it holds) instead of its bytes; the same length, or the read's own bytes.
+    pub fn stage_with(
+        self: &Arc<Self>,
+        model: &Model,
+        landed: Landed<HostTexture>,
+        layout: &Arc<Layout>,
+        shift: u32,
+        replace: impl FnOnce(&[u8], u64, &[(u32, u32)]) -> Option<Vec<u8>>,
+    ) {
         if landed.texture.image().is_none() {
             return model.unstaged(landed);
         }
@@ -77,6 +90,9 @@ impl HostTextures {
         if held.pieces.is_empty() {
             return model.detiled(landed, std::iter::empty(), None);
         }
+        let replaced = replace(bytes, landed.offset, &held.pieces)
+            .filter(|r| r.len() == bytes.len());
+        let bytes = replaced.as_deref().unwrap_or(bytes);
         match self.staged(bytes, landed.offset, layout, shift, &held.pieces) {
             Some(staged) => {
                 landed.texture.make_retile_views(&staged);

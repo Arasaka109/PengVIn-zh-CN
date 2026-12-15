@@ -155,7 +155,10 @@ rows! {
     SID_FPS_CAP = 3: frame_rate_interval, set_frame_rate_interval, Interval, display().frame_interval => super::reset_frame_rate();
     SID_VSYNC = 4: vsync_enabled, set_vsync_enabled, bool, display().vsync => super::reset_vsync();
     SID_GAMMA = 5: gamma, set_gamma, f32, super::DEFAULT_GAMMA;
-    SID_FOV = 6: fov_scale, set_fov_scale, f32, super::DEFAULT_FOV_SCALE;
+    SID_FOV_THIRD_FOOT = 68: fov_third_foot, set_fov_third_foot, i32, 0;
+    SID_FOV_THIRD_VEHICLE = 69: fov_third_vehicle, set_fov_third_vehicle, i32, 0;
+    SID_FOV_FIRST_FOOT = 70: fov_first_foot, set_fov_first_foot, i32, 0;
+    SID_FOV_FIRST_VEHICLE = 71: fov_first_vehicle, set_fov_first_vehicle, i32, 0;
     SID_HUD = 7: hud_scale, set_hud_scale, f32, super::DEFAULT_HUD_SCALE;
     SID_MINIMAP_ZOOM = 9: minimap_zoom, set_minimap_zoom, i32, super::DEFAULT_MINIMAP_ZOOM;
     SID_PERF_HUD = 59: perf_hud, set_perf_hud, i32, shared::perf_hud_index(display().perf_hud) => super::reset_perf_hud();
@@ -179,6 +182,7 @@ rows! {
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, super::inherited_settings().input.adaptive_triggers => super::reset_adaptive_triggers();
+    SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, super::inherited_settings().input.light_bar_brightness.get() => super::reset_light_bar_brightness();
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, super::inherited_settings().audio.controller_speaker => super::reset_controller_speaker();
     SID_SOLID_ICON = 41: solid_unfocused_icon, set_solid_unfocused_icon, bool, super::DEFAULT_SOLID_UNFOCUSED;
     SID_STROKE_W = 42: icon_stroke_width, set_icon_stroke_width, f32, super::DEFAULT_STROKE_WIDTH;

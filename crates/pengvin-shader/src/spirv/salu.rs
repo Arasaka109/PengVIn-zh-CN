@@ -678,12 +678,13 @@ impl<'a> LoweringCtx<'a> {
                 self.write_sgpr(dst_code, res);
             }
             // GFX12 requests a 64-lane subgroup for this wave size, so a ballot bit search sees the pair in one operation;
-            // paired 32-lane host subgroups would see the low word alone.
+            // paired 32-lane host subgroups, and the wave plan's, would see the low word alone.
             "s_ff1_i32_b64" | "s_ff0_i32_b64" | "s_flbit_i32_b64"
                 if self.wave64
                     && self.opts.stage == super::ShaderStage::Compute
                     && self.opts.target.gfx == super::HostGfx::Gfx12
-                    && self.opts.target.wave64 == super::Wave64::Native =>
+                    && self.opts.target.wave64 == super::Wave64::Native
+                    && !self.wave_halves =>
             {
                 let a = self.read_op_u64(&src[0]);
                 let v = if name == "s_ff0_i32_b64" {

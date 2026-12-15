@@ -22,7 +22,7 @@ use crate::vk::ffi::{
     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_FILTER_NEAREST, VK_FORMAT_D16_UNORM_S8_UINT,
-    VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R8_UINT,
+    VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R8_UINT, VK_FORMAT_R16_UINT,
     VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT,
     VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
@@ -56,12 +56,12 @@ use crate::vk::host::TitleMemory;
 use crate::vk::{VkBufferAlloc, VkContext, VkError};
 use pengvin_shader::indexed_abi::{
     BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
-    IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI,
-    IMG_MIN_LOD_WORD, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_I32,
+    IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI, IMG_MIN_LOD_WORD,
+    IMG_SLOT_MASK, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_I32,
     NUM_U32, RuntimeGlobals, SDIM_1D, SDIM_1D_ARRAY, SDIM_2D_ARRAY, SDIM_2DMS, SDIM_2DMS_ARRAY,
-    SDIM_3D, SDIM_COUNT, SDIM_CUBE, SDIM_CUBE_ARRAY, TOTAL_BINDINGS, UDIM_1D, UDIM_1D_ARRAY,
-    UDIM_2D_ARRAY, UDIM_2DMS, UDIM_2DMS_ARRAY, UDIM_3D, UDIM_COUNT, UFAM_I32_UNKNOWN, UFAM_R32I,
-    UFAM_R32UI, UFAM_U32_UNKNOWN, dxgi_numeric_class, encode_image_handle, encode_sampler_handle,
+    SDIM_3D, SDIM_COUNT, SDIM_CUBE, SDIM_CUBE_ARRAY, TOTAL_BINDINGS, UAV_B5G5R5A1, UDIM_1D,
+    UDIM_1D_ARRAY, UDIM_2D_ARRAY, UDIM_2DMS, UDIM_2DMS_ARRAY, UDIM_3D, UDIM_COUNT, UFAM_I32_UNKNOWN,
+    UFAM_R32I, UFAM_R32UI, UFAM_U32_UNKNOWN, dxgi_numeric_class, encode_image_handle, encode_sampler_handle,
     encode_sampler_handle_lod, sampled_binding, sampled_binding_capacity, sampler_lod_words,
     sdim_to_udim, storage_binding, view_type_to_sdim,
 };
@@ -267,30 +267,87 @@ fn handle_format(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
     if stencil { 62 } else { key.dxgi_format }
 }
 
+fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat) -> (u32, u32) {
+    if key.dxgi_format == 86 && vk_format == VK_FORMAT_R16_UINT as u32 {
+        return (UAV_B5G5R5A1, UFAM_U32_UNKNOWN);
+    }
+    let class = dxgi_numeric_class(handle_format(key, vk_format));
+    (class, class)
+}
+
+// The title reads GFX10 T# fields directly for palette lookups and shadow depth reduction.
+fn set_extent(words: &mut [u32; 8], width: u64, height: u32, base_mip: u32) {
+    let last_x = width.clamp(1, 1 << 14) as u32 - 1;
+    let last_y = height.clamp(1, 1 << 14) - 1;
+    words[1] |= last_x << 30;
+    words[2] = (last_x >> 2) | (last_y << 14);
+    words[3] = base_mip.min(0xF) << 12;
+}
+
+fn storage_handle(
+    dim: u32,
+    class: u32,
+    slot: u32,
+    atomic: u32,
+    [width, height]: [u32; 2],
+    base_mip: u32,
+) -> [u32; 8] {
+    let mut words = encode_image_handle(dim, class, true, false, slot, atomic);
+    let height = if matches!(dim, SDIM_1D | SDIM_1D_ARRAY) { 1 } else { height };
+    set_extent(&mut words, u64::from(width), height, base_mip);
+    words
+}
+
+fn sampled_handle(dim: u32, class: u32, slot: u32, width: u64, key: ImageViewKey) -> [u32; 8] {
+    let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0);
+    if dim == SDIM_1D {
+        set_extent(&mut words, width, 1, key.base_mip);
+    }
+    let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
+    words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
+    words
+}
+
 pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
     let w0 = words[0];
     if w0 >> 16 != IMG_MAGIC_HI
         || w0 & 0xFE00 != 0
         || w0 & 0xF >= SDIM_COUNT
-        || (w0 >> 4) & 3 >= NUM_COUNT
         || words[5..] != [0; 3]
     {
         return false;
     }
-    let [_, srv, uav, atomic, min_lod, ..] = *words;
-    if w0 & IMG_FLAG_IS_UAV == 0 {
-        w0 & IMG_FLAG_IS_R32_ATOMIC == 0
-            && (1..MAX_SAMPLED_IMAGES).contains(&srv)
-            && uav == 0
-            && atomic == 0
-            && min_lod < 4096
+    let [_, slots, dimensions, mip, min_lod, ..] = *words;
+    let class = (w0 >> 4) & 3;
+    let dim = w0 & 0xF;
+    let storage = w0 & IMG_FLAG_IS_UAV != 0;
+    let slot = if storage || dim == SDIM_1D {
+        let mask = match dim {
+            SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
+            _ => 0x0FFF_CFFF,
+        };
+        if dimensions & !mask != 0 || mip & !0xF000 != 0 {
+            return false;
+        }
+        slots & IMG_SLOT_MASK
     } else {
+        if dimensions != 0 || mip != 0 {
+            return false;
+        }
+        slots
+    };
+    if storage {
+        let atomic = slot >> 16;
         w0 & IMG_FLAG_IS_CUBE_ARRAY == 0
-            && srv == 0
-            && (1..MAX_STORAGE_IMAGES).contains(&uav)
-            && atomic < MAX_STORAGE_IMAGES
+            && (1..MAX_STORAGE_IMAGES).contains(&(slot & 0xFFFF))
+            && (class != UAV_B5G5R5A1 || atomic == 0)
             && (w0 & IMG_FLAG_IS_R32_ATOMIC != 0) == (atomic != 0)
             && min_lod == 0
+    } else {
+        class < NUM_COUNT
+            && w0 & IMG_FLAG_IS_R32_ATOMIC == 0
+            && (1..MAX_SAMPLED_IMAGES).contains(&slot)
+            && min_lod < 4096
     }
 }
 
@@ -771,13 +828,12 @@ impl IndexedDescriptors {
         key: ImageViewKey,
         vk_format: crate::d3d12x::backend::VkFormat,
         samples: u32,
+        width: u64,
     ) -> Option<ImageSlotWords> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let class = dxgi_numeric_class(handle_format(key, vk_format));
         let slot = self.image_slot(view, sampled_binding(class, dim))?;
-        let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0, 0);
-        let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
-        words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
+        let words = sampled_handle(dim, class, slot, width, key);
         Some(ImageSlotWords { slot: words })
     }
 
@@ -788,20 +844,21 @@ impl IndexedDescriptors {
         key: ImageViewKey,
         vk_format: crate::d3d12x::backend::VkFormat,
         samples: u32,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let udim = sdim_to_udim(dim);
-        let class = dxgi_numeric_class(handle_format(key, vk_format));
-        let slot = self.image_slot(view, storage_binding(class, udim))?;
-        let family = if class == NUM_I32 {
+        let (class, family) = storage_class(key, vk_format);
+        let slot = self.image_slot(view, storage_binding(family, udim))?;
+        let atomic_family = if class == NUM_I32 {
             UFAM_R32I
         } else {
             UFAM_R32UI
         };
         let atomic = atomic_view
-            .and_then(|atomic| self.image_slot(atomic, storage_binding(family, udim)))
+            .and_then(|atomic| self.image_slot(atomic, storage_binding(atomic_family, udim)))
             .unwrap_or(0);
-        let words = encode_image_handle(dim, class, true, false, 0, slot, atomic);
+        let words = storage_handle(dim, class, slot, atomic, extent, key.base_mip);
         Some(ImageSlotWords { slot: words })
     }
 
@@ -1930,7 +1987,7 @@ mod tests {
 
     #[test]
     fn handles_carry_dimension_class_flags_and_slots() {
-        let sampled = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, false, true, 7, 0, 0);
+        let sampled = encode_image_handle(SDIM_CUBE_ARRAY, NUM_U32, false, true, 7, 0);
         assert_eq!(
             sampled,
             [
@@ -1944,27 +2001,20 @@ mod tests {
                 0
             ]
         );
-        let storage = encode_image_handle(SDIM_2D, NUM_F32, true, false, 0, 9, 11);
-        assert_eq!(
-            storage,
-            [
-                0x4E56_0000 | IMG_FLAG_IS_R32_ATOMIC | IMG_FLAG_IS_UAV | SDIM_2D,
-                0,
-                9,
-                11,
-                0,
-                0,
-                0,
-                0
-            ]
-        );
+        let storage = storage_handle(SDIM_2D, NUM_F32, 9, 11, [1024, 4096], 1);
+        let width = ((storage[2] & 0xFFF) << 2 | (storage[1] >> 30)) + 1;
+        let height = ((storage[2] >> 14) & 0x3FFF) + 1;
+        let mip = (storage[3] >> 12) & 15;
+        assert_eq!([width >> mip, height >> mip], [512, 2048]);
+        assert_eq!(storage[1] & IMG_SLOT_MASK, 9 | (11 << 16));
+        assert!(is_image_handle(&storage));
     }
 
     #[test]
     fn a_stencil_storage_handle_clears_the_stencil_plane() {
-        let depth = encode_image_handle(SDIM_2D, NUM_F32, true, false, 0, 7, 0);
-        let stencil = encode_image_handle(SDIM_2D, NUM_U32, true, false, 0, 9, 0);
-        let sampled_stencil = encode_image_handle(SDIM_2D, NUM_U32, false, false, 9, 0, 0);
+        let depth = encode_image_handle(SDIM_2D, NUM_F32, true, false, 7, 0);
+        let stencil = encode_image_handle(SDIM_2D, NUM_U32, true, false, 9, 0);
+        let sampled_stencil = encode_image_handle(SDIM_2D, NUM_U32, false, false, 9, 0);
         assert!(!stencil_handle(depth[0]));
         assert!(stencil_handle(stencil[0]));
         assert!(!stencil_handle(sampled_stencil[0]));
@@ -1973,38 +2023,64 @@ mod tests {
 
     #[test]
     fn only_handles_given_out_are_image_handles() {
-        let mut srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 262_143, 0, 0);
+        let palette = |width, base_mip| {
+            let view = ImageViewKey { base_mip, ..key(28, VK_IMAGE_VIEW_TYPE_1D) };
+            sampled_handle(SDIM_1D, NUM_F32, 7, width, view)
+        };
+        let line = palette(2048, 1);
+        for (words, fields) in [
+            (line, [0xC000_0007, 0x1FF, 0x1000]),
+            (palette(0, 0), [7, 0, 0]),
+            (palette(16_385, 16), [0xC000_0007, 0xFFF, 0xF000]),
+        ] {
+            assert_eq!(words[1..4], fields);
+            assert!(is_image_handle(&words));
+        }
+
+        let mut srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 262_143, 0);
         srv[IMG_MIN_LOD_WORD] = 4095;
         assert!(is_image_handle(&srv));
-        assert!(is_image_handle(&encode_image_handle(
-            SDIM_2DMS_ARRAY,
-            NUM_I32,
-            true,
-            false,
-            0,
-            16_383,
-            16_383
-        )));
-        assert!(is_image_handle(&encode_image_handle(
-            SDIM_2D, NUM_U32, true, false, 0, 1, 0
-        )));
+        let storage = storage_handle(SDIM_2DMS_ARRAY, NUM_I32, 16_383, 16_383, [16_384, 16_385], 0);
+        assert_eq!(storage[2], 0x0FFF_CFFF);
+        assert!(is_image_handle(&storage));
+        let row = storage_handle(SDIM_1D, NUM_U32, 1, 0, [8, 1], 0);
+        assert!(is_image_handle(&row));
+        for (mut stray, word, bit) in [
+            (line, 1, 29),
+            (line, 2, 12),
+            (line, 3, 11),
+            (line, 3, 16),
+            (row, 2, 14),
+            (storage, 1, 14),
+            (storage, 2, 12),
+            (storage, 2, 28),
+        ] {
+            stray[word] |= 1 << bit;
+            assert!(!is_image_handle(&stray), "{stray:x?}");
+        }
+
+        let (class, family) = storage_class(key(86, VK_IMAGE_VIEW_TYPE_2D), VK_FORMAT_R16_UINT as u32);
+        assert_eq!((class, family), (UAV_B5G5R5A1, UFAM_U32_UNKNOWN));
+        assert!(is_image_handle(&storage_handle(SDIM_2D, class, 7, 0, [8, 8], 0)));
 
         let sampler = [SAMP_MAGIC, LITERAL_SAMPLERS, 0, 0, 0, 0, 0, 0];
-        let unslotted = encode_image_handle(SDIM_2D, NUM_F32, false, false, 0, 0, 0);
-        let both = encode_image_handle(SDIM_2D, NUM_F32, true, false, 3, 4, 0);
-        let mut atomic_unflagged = encode_image_handle(SDIM_2D, NUM_U32, true, false, 0, 4, 0);
-        atomic_unflagged[3] = 5;
-        let mut tail = encode_image_handle(SDIM_2D, NUM_F32, false, false, 3, 0, 0);
+        let unslotted = encode_image_handle(SDIM_2D, NUM_F32, false, false, 0, 0);
+        let mut missing_atomic = row;
+        missing_atomic[0] |= IMG_FLAG_IS_R32_ATOMIC;
+        let mut atomic_unflagged = storage;
+        atomic_unflagged[0] &= !IMG_FLAG_IS_R32_ATOMIC;
+        let mut tail = encode_image_handle(SDIM_2D, NUM_F32, false, false, 3, 0);
         tail[7] = 1;
         for words in [
             [0; 8],
             sampler,
             unslotted,
-            both,
+            missing_atomic,
             atomic_unflagged,
             tail,
-            encode_image_handle(SDIM_COUNT, NUM_F32, false, false, 3, 0, 0),
-            encode_image_handle(SDIM_2D, NUM_COUNT, false, false, 3, 0, 0),
+            encode_image_handle(SDIM_COUNT, NUM_F32, false, false, 3, 0),
+            encode_image_handle(SDIM_2D, NUM_COUNT, false, false, 3, 0),
+            encode_image_handle(SDIM_2D, class, true, false, 7, 8),
         ] {
             assert!(!is_image_handle(&words), "{words:x?}");
         }

@@ -153,11 +153,12 @@ fn allow_look(state: &mut Capture, keyboard_mouse: bool) -> bool {
 }
 
 fn look(state: &mut Capture, now: Instant) -> Option<u8> {
-    let wheel = window::take_wheel();
-    if !window::focused() {
+    // A mod that owns the mouse (Villain Wear's menu) reads the wheel itself: take it only after that check.
+    if !window::focused() || crate::modules::gameinput::mod_captures_mouse() {
         release(state, "focus lost");
         return None;
     }
+    let wheel = window::take_wheel();
     if !allow_look(state, crate::settings::settings().keyboard_mouse) {
         return None;
     }
