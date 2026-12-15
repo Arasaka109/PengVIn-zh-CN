@@ -41,7 +41,7 @@ pub(super) struct GuardedFormat {
 }
 
 #[derive(Clone, Copy)]
-struct MeshIndexWindow {
+pub(super) struct MeshIndexWindow {
     label: u32,
     descriptor: [u32; 4],
     last_index: u32,
@@ -1096,7 +1096,8 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn compact_indexed_buffers(&self) -> bool {
-        self.opts.target.gfx == HostGfx::Gfx12 && matches!(self.opts.stage, ShaderStage::Compute | ShaderStage::Mesh)
+        matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+            && matches!(self.opts.stage, ShaderStage::Compute | ShaderStage::Mesh)
     }
 
     pub(super) fn native_buffers(&self) -> bool {
@@ -1233,17 +1234,20 @@ impl<'a> LoweringCtx<'a> {
                     let f = u32::from(f);
                     gfx11_buffer_format(f) != 0 && (gfx10_format_entry(f) >> 28 & 7) != 0
                 });
-            let window = if !self.guarded_formats.is_empty()
-                && idxen
+            let window = if idxen
                 && zero_offset
                 && !is_store
                 && !d16
                 && known.stride.is_none()
                 && known.oob_select.is_none()
-                && known_format.is_none()
                 && !(known.aligned_base && known.aligned_stride)
             {
-                self.mesh_index_window(v, stride, &typed, RAW_RECORDS)
+                let mesh_win = if !self.guarded_formats.is_empty() && known_format.is_none() {
+                    self.mesh_index_window(v, stride, &typed, RAW_RECORDS)
+                } else {
+                    None
+                };
+                mesh_win.or_else(|| self.block_index_window(rsrc, v, stride, &typed, (known_format, count), RAW_RECORDS))
             } else {
                 None
             };
@@ -1342,7 +1346,7 @@ impl<'a> LoweringCtx<'a> {
                     None => (offset & 3) != 0,
                 };
             let aligned = known.aligned_base && (no_index || known.aligned_stride) && !may_unalign_offset;
-            let (fits, unaligned_ctx) = if aligned || fold_alignment || typed.static_align_mask == Some(0) {
+            let (fits, unaligned_ctx) = if aligned || fold_alignment || window.is_some() || typed.static_align_mask == Some(0) {
                 (in_range_32, None)
             } else {
                 let check = if vertex { base_rem } else { disp32 };
@@ -1552,28 +1556,14 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    fn mesh_index_window(
+    fn compute_index_window(
         &mut self,
+        label: u32,
         descriptor: [u32; 4],
         stride: u32,
         typed: &TypedVSharp,
         raw_records: u32,
-    ) -> Option<MeshIndexWindow> {
-        let plan = self.guarded_formats.last()?;
-        if plan.uses.len() < 4
-            || self.last_block != Some(plan.next)
-            || !plan.uses.contains(&(self.at as usize))
-            || plan.value?.bytes != typed.bytes
-        {
-            return None;
-        }
-        let label = self.b.current_label();
-        if let Some(window) = plan.window
-            && window.label == label
-            && window.descriptor == descriptor
-        {
-            return Some(window);
-        }
+    ) -> MeshIndexWindow {
         let [base, _, records, _] = descriptor;
         let [unindexed, enabled] = self.indexed_constraints(descriptor, stride, None, typed);
         let ty = self.b.ty_u32();
@@ -1597,7 +1587,90 @@ impl<'a> LoweringCtx<'a> {
         let end = self.b.emit_res(OP_I_SUB, ty, &[end, bias]);
         let end = self.b.select(ty, valid, end, zero);
         let byte_end = self.b.emit_res(OP_U_CONVERT, wide, &[end]);
-        let window = MeshIndexWindow { label, descriptor, last_index, byte_end };
+        MeshIndexWindow { label, descriptor, last_index, byte_end }
+    }
+
+    fn block_index_window(
+        &mut self,
+        rsrc: u8,
+        descriptor: [u32; 4],
+        stride: u32,
+        typed: &TypedVSharp,
+        format_key: (Option<u8>, usize),
+        raw_records: u32,
+    ) -> Option<MeshIndexWindow> {
+        if !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+            || !self.opts.target.native_lanes()
+            || (self.wave64 && self.opts.stage != ShaderStage::Mesh)
+            || self.harness.is_some()
+            || self.opts.probe.is_some()
+        {
+            return None;
+        }
+        let label = self.b.current_label();
+        let key = (label, descriptor, format_key.0, format_key.1);
+        if let Some(&window) = self.block_index_windows.get(&key) {
+            return Some(window);
+        }
+        let block_id = self.last_block?;
+        let mut count = 0usize;
+        for inst in &self.cfg.blocks[block_id].insts {
+            let Some(name) = inst.name() else { continue };
+            if !name.starts_with("buffer_load_format_") && !name.starts_with("tbuffer_load_format_") {
+                continue;
+            }
+            if name.contains("_d16_") {
+                continue;
+            }
+            if matches!(
+                inst.fields(self.wave64),
+                crate::gfx10::Fields::Buffer {
+                    rsrc: Operand::Scalar { code, dwords: 4 },
+                    idxen: true,
+                    offen: false,
+                    offset: 0,
+                    lds: false,
+                    tfe: false,
+                    ..
+                } if code == rsrc
+            ) {
+                count += 1;
+                if count >= 4 {
+                    break;
+                }
+            }
+        }
+        if count < 4 {
+            return None;
+        }
+        let window = self.compute_index_window(label, descriptor, stride, typed, raw_records);
+        self.block_index_windows.insert(key, window);
+        Some(window)
+    }
+
+    fn mesh_index_window(
+        &mut self,
+        descriptor: [u32; 4],
+        stride: u32,
+        typed: &TypedVSharp,
+        raw_records: u32,
+    ) -> Option<MeshIndexWindow> {
+        let plan = self.guarded_formats.last()?;
+        if plan.uses.len() < 4
+            || self.last_block != Some(plan.next)
+            || !plan.uses.contains(&(self.at as usize))
+            || plan.value?.bytes != typed.bytes
+        {
+            return None;
+        }
+        let label = self.b.current_label();
+        if let Some(window) = plan.window
+            && window.label == label
+            && window.descriptor == descriptor
+        {
+            return Some(window);
+        }
+        let window = self.compute_index_window(label, descriptor, stride, typed, raw_records);
         self.guarded_formats.last_mut()?.window = Some(window);
         Some(window)
     }
@@ -1633,7 +1706,7 @@ impl<'a> LoweringCtx<'a> {
         let [unindexed, enabled] = self.indexed_constraints(v, stride, at, typed);
         let records = v[2];
         let bool_ty = self.b.ty_bool();
-        if self.opts.target.gfx != HostGfx::Gfx12 {
+        if !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12) {
             let ty = self.b.ty_u32();
             let zero = self.b.const_u32(0);
             let record = self.b.select(ty, unindexed, zero, index);
@@ -1743,7 +1816,7 @@ impl<'a> LoweringCtx<'a> {
         use super::cfg::{Region, Terminator};
         use crate::gfx10::Fields;
         if self.opts.stage != ShaderStage::Mesh
-            || self.opts.target.gfx != HostGfx::Gfx12
+            || !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
             || !self.wave64
             || !self.opts.target.native_lanes()
             || !self.native_buffers()
@@ -1890,6 +1963,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn inline_format_entry(&mut self, fmt: u32, entry_of: impl Fn(u32) -> u32) -> u32 {
+        const HOST_SHIFT: u32 = 7;
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let fallback = self.b.const_u32(entry_of(0));
@@ -1901,9 +1975,9 @@ impl<'a> LoweringCtx<'a> {
                 start += 1;
                 continue;
             }
-            let delta = entry.wrapping_sub(start << 10);
+            let delta = entry.wrapping_sub(start << HOST_SHIFT);
             let mut end = start + 1;
-            while end < 128 && entry_of(end).wrapping_sub(end << 10) == delta {
+            while end < 128 && entry_of(end).wrapping_sub(end << HOST_SHIFT) == delta {
                 end += 1;
             }
             let first = self.b.const_u32(start);
@@ -1919,7 +1993,7 @@ impl<'a> LoweringCtx<'a> {
             start = end;
         }
         let valid = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bias, fallback]);
-        let shift = self.b.const_u32(10);
+        let shift = self.b.const_u32(HOST_SHIFT);
         let scaled = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[fmt, shift]);
         let value = self.b.emit_res(OP_I_ADD, u32_ty, &[bias, scaled]);
         self.b.select(u32_ty, valid, value, fallback)
@@ -1940,7 +2014,8 @@ impl<'a> LoweringCtx<'a> {
         let c1 = self.b.const_u32(1);
         let c4 = self.b.const_u32(4);
         let is_gfx10_3 = self.opts.target.gfx == HostGfx::Gfx10_3;
-        let selector_table = self.opts.target.gfx == HostGfx::Gfx12 && self.opts.stage == ShaderStage::Compute;
+        let selector_table = matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+            && self.opts.stage == ShaderStage::Compute;
         let bytes_of = |f: u32| {
             let entry = gfx10_format_entry(f);
             (0..4).map(|channel| entry >> (6 * channel) & 0x3f).sum::<u32>() / 8
@@ -1963,8 +2038,7 @@ impl<'a> LoweringCtx<'a> {
             if selector_table {
                 let pass = (1u32 << (4 + channels)) - 1;
                 let fill = u32::from(channels < 4) << 23;
-                let align = bytes.min(4) - 1;
-                pass << 24 | fill | host << 10 | align << 8 | channels << 5 | bytes
+                pass << 24 | fill | host << 7 | channels << 4 | (bytes - 1)
             } else {
                 let (single, kind, nfmt) = Self::unaligned_split_info(f);
                 nfmt << 25 | kind << 23 | single << 19 | host << 12 | channels << 4 | (bytes - 1)
@@ -1977,7 +2051,7 @@ impl<'a> LoweringCtx<'a> {
         let entry = match static_fmt {
             Some(f) => self.b.const_u32(entry_of(u32::from(f))),
             None if selector_table
-                && self.pack_tsharp_late
+                && self.inline_gather_format
                 && !is_store
                 && load_channels == 1
                 && self.last_block == Some(0)
@@ -2009,11 +2083,7 @@ impl<'a> LoweringCtx<'a> {
                 self.b.load(u32_ty, ptr)
             }
         };
-        let (bytes, last_byte, align_mask, channels) = if selector_table {
-            let bytes = self.entry_field(entry, 0, 5);
-            let last = self.b.emit_res(OP_I_SUB, u32_ty, &[bytes, c1]);
-            (bytes, last, self.entry_field(entry, 8, 2), self.entry_field(entry, 5, 3))
-        } else {
+        let (bytes, last_byte, align_mask, channels) = {
             let last = self.entry_field(entry, 0, 4);
             let bytes = self.b.emit_res(OP_I_ADD, u32_ty, &[last, c1]);
             let mask = self.b.const_u32(3);
@@ -2035,15 +2105,15 @@ impl<'a> LoweringCtx<'a> {
         let host_w3 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w3, keep3]);
         let set3 = self.b.const_u32(self.raw_oob_level());
         let host_w3 = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, set3]);
-        let mut raw_w3 = if self.opts.target.gfx == HostGfx::Gfx12 {
-            // keep3 and the OOB setting both leave the six FORMAT bits clear.
+        let mut raw_w3 = if matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12) {
+            // keep3 and the OOB setting both leave the host FORMAT bits clear (7 on GFX10.3, 6 on GFX12).
             let shifted = if selector_table {
-                let two = self.b.const_u32(2);
-                self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[entry, two])
+                let five = self.b.const_u32(5);
+                self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[entry, five])
             } else {
                 entry
             };
-            let fmt_mask = self.b.const_u32(0x0003_F000);
+            let fmt_mask = self.b.const_u32(if is_gfx10_3 { 0x0007_F000 } else { 0x0003_F000 });
             let host_fmt = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, fmt_mask]);
             self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, host_fmt])
         } else {

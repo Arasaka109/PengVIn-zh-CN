@@ -13,7 +13,10 @@ pub(crate) mod host_thread;
 pub use pengvin_vk::hud;
 pub use pengvin_vk::light;
 pub use pengvin_vk::mod_overlay;
-pub use pengvin_vk::mod_overlay::{ExternalFrame, ExternalOverlayProvider, set_external_overlay_provider};
+pub use pengvin_vk::mod_overlay::{
+    ExternalFrame, ExternalOverlayProvider, register_external_overlay_provider,
+    set_external_overlay_provider,
+};
 pub use pengvin_vk::object;
 pub use pengvin_vk::pacing;
 pub use pengvin_vk::topology;

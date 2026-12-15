@@ -19,11 +19,116 @@ pub const WEATHERS: [(&str, &str); 17] = [
     ("Rain", "am_rain"),
     ("Heavy rain", "am_heavyrain"),
     ("Thunderstorm", "am_thunder_storm"),
-    ("Hail", "hail"),
     ("Tropical storm", "am_tropical_storm"),
     ("Hurricane", "am_hurricane"),
     ("Sandstorm", "sandstorm"),
+    ("Hail", "hail"),
 ];
+
+pub const DEFAULT_WEATHER_INTERVAL_HOURS: u32 = 3;
+pub const MAX_WEATHER_INTERVAL_HOURS: u32 = 24;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeatherMode {
+    #[default]
+    Default,
+    Random,
+    Fixed(usize),
+}
+
+impl WeatherMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Random => "Random",
+            Self::Fixed(index) => WEATHERS.get(index).map_or("Default", |weather| weather.0),
+        }
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        let index = match self {
+            Self::Default => 0,
+            Self::Random => 1,
+            Self::Fixed(index) => index + 2,
+        };
+        match cycle(index, delta, WEATHERS.len() + 2) {
+            0 => Self::Default,
+            1 => Self::Random,
+            index => Self::Fixed(index - 2),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WeatherSettings {
+    pub available: bool,
+    pub mode: WeatherMode,
+    pub interval_hours: u32,
+}
+
+impl Default for WeatherSettings {
+    fn default() -> Self {
+        Self {
+            available: false,
+            mode: WeatherMode::Default,
+            interval_hours: DEFAULT_WEATHER_INTERVAL_HOURS,
+        }
+    }
+}
+
+pub const PLAYER_SPEEDS: [(&str, f32); 10] = [
+    ("1x", 1.0),
+    ("2x", 2.0),
+    ("3x", 3.0),
+    ("4x", 4.0),
+    ("5x", 5.0),
+    ("6x", 6.0),
+    ("7x", 7.0),
+    ("8x", 8.0),
+    ("9x", 9.0),
+    ("10x", 10.0),
+];
+pub const DEFAULT_PLAYER_SPEED_INDEX: usize = 0;
+
+pub const JUMP_POWERS: [(&str, f32); 10] = [
+    ("1x", 1.0),
+    ("2x", 2.0),
+    ("3x", 3.0),
+    ("4x", 4.0),
+    ("5x", 5.0),
+    ("6x", 6.0),
+    ("7x", 7.0),
+    ("8x", 8.0),
+    ("9x", 9.0),
+    ("10x", 10.0),
+];
+
+pub const VEHICLE_SPEEDS: [(&str, f32); 10] = [
+    ("1x", 1.0),
+    ("2x", 2.0),
+    ("3x", 3.0),
+    ("4x", 4.0),
+    ("5x", 5.0),
+    ("6x", 6.0),
+    ("7x", 7.0),
+    ("8x", 8.0),
+    ("9x", 9.0),
+    ("10x", 10.0),
+];
+
+pub const NOCLIP_SPEEDS: [(&str, f32); 10] = [
+    ("1x", 1.0),
+    ("2x", 2.0),
+    ("3x", 3.0),
+    ("4x", 4.0),
+    ("5x", 5.0),
+    ("6x", 6.0),
+    ("7x", 7.0),
+    ("8x", 8.0),
+    ("9x", 9.0),
+    ("10x", 10.0),
+];
+const DEFAULT_NOCLIP_SPEED_INDEX: u8 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
@@ -48,11 +153,19 @@ pub const CASH_STEP: i64 = 1_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     GodToggle,
+    InfiniteStaminaToggle,
+    NoRagdollToggle,
+    PlayerSpeedStep(i32),
+    JumpPowerStep(i32),
     VehicleGodToggle,
+    VehicleSpeedStep(i32),
+    VehicleBoost,
+    VehicleGravityToggle,
     ClearWanted,
     NeverWantedToggle,
     ClockStep(i32),
     WeatherStep(i32),
+    WeatherIntervalStep(i32),
     Teleport(Destination),
     Spawn(&'static Vehicle),
     AddCash,
@@ -125,50 +238,93 @@ pub const PAD_RIGHT: u32 = 1 << 6;
 const MAIN_TITLE: &str = "Mod Menu";
 const MAIN_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   F10 NOCLIP   F11 CLOSE";
 const MAIN_HINT_PAD: &str = "DPAD MOVE/CHANGE   A RUN   B / DOWN+Y CLOSE";
-const SUBMENU_HINT: &str = "UP/DOWN MOVE   ENTER SPAWN   LEFT/BS BACK   F11 CLOSE";
-const SUBMENU_HINT_PAD: &str = "DPAD MOVE   A SPAWN   B BACK   DOWN+Y CLOSE";
+const SUBMENU_HINT: &str = "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER RUN   BS BACK   F11 CLOSE";
+const SUBMENU_HINT_PAD: &str = "DPAD MOVE/CHANGE   A RUN   B BACK   DOWN+Y CLOSE";
+const SPAWN_HINT: &str = "UP/DOWN MOVE   ENTER SPAWN   LEFT/BS BACK   F11 CLOSE";
+const SPAWN_HINT_PAD: &str = "DPAD MOVE   A SPAWN   B BACK   DOWN+Y CLOSE";
 const SUBMENU_WINDOW: usize = 11;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Row {
+enum MainRow {
     #[default]
+    PlayerMenu,
+    VehicleMenu,
+    Teleport,
+    Noclip,
     Time,
     Weather,
-    Teleport,
-    Spawn,
-    Cash,
-    Save,
-    God,
-    VehicleGod,
-    Noclip,
-    PerfHud,
-    Wanted,
-    NeverWanted,
-    RepairVehicle,
-    Heal,
-    Benchmark,
     Hold(Switch),
+    PerfHud,
+    Save,
+    Benchmark,
 }
 
-const ROWS: [Row; 18] = [
-    Row::Time,
-    Row::Weather,
-    Row::Teleport,
-    Row::Spawn,
-    Row::Cash,
-    Row::Save,
-    Row::God,
-    Row::VehicleGod,
-    Row::Noclip,
-    Row::PerfHud,
-    Row::Wanted,
-    Row::NeverWanted,
-    Row::RepairVehicle,
-    Row::Heal,
-    Row::Benchmark,
-    Row::Hold(Switch::Freeze),
-    Row::Hold(Switch::Empty),
-    Row::Hold(Switch::HidePlayer),
+const MAIN_ROWS: [MainRow; 11] = [
+    MainRow::PlayerMenu,
+    MainRow::VehicleMenu,
+    MainRow::Teleport,
+    MainRow::Noclip,
+    MainRow::Time,
+    MainRow::Weather,
+    MainRow::Hold(Switch::Freeze),
+    MainRow::Hold(Switch::Empty),
+    MainRow::PerfHud,
+    MainRow::Save,
+    MainRow::Benchmark,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerRow {
+    Back,
+    God,
+    Heal,
+    InfiniteStamina,
+    NoRagdoll,
+    MoveSpeed,
+    JumpPower,
+    Noclip,
+    NoclipSpeed,
+    ClearWanted,
+    NeverWanted,
+    AddCash,
+    HidePlayer,
+}
+
+const PLAYER_ROWS: [PlayerRow; 13] = [
+    PlayerRow::Back,
+    PlayerRow::God,
+    PlayerRow::Heal,
+    PlayerRow::InfiniteStamina,
+    PlayerRow::NoRagdoll,
+    PlayerRow::MoveSpeed,
+    PlayerRow::JumpPower,
+    PlayerRow::Noclip,
+    PlayerRow::NoclipSpeed,
+    PlayerRow::ClearWanted,
+    PlayerRow::NeverWanted,
+    PlayerRow::AddCash,
+    PlayerRow::HidePlayer,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VehicleRow {
+    Back,
+    Spawn,
+    VehicleGod,
+    RepairVehicle,
+    VehicleSpeed,
+    SpeedBoost,
+    VehicleGravity,
+}
+
+const VEHICLE_ROWS: [VehicleRow; 7] = [
+    VehicleRow::Back,
+    VehicleRow::Spawn,
+    VehicleRow::VehicleGod,
+    VehicleRow::RepairVehicle,
+    VehicleRow::VehicleSpeed,
+    VehicleRow::SpeedBoost,
+    VehicleRow::VehicleGravity,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +338,7 @@ pub enum ItemKind {
     Action {
         disabled_reason: Option<String>,
     },
+    Submenu,
     Back,
 }
 
@@ -199,8 +356,10 @@ pub enum Screen {
         noclip: bool,
     },
     Submenu {
+        parent: &'static str,
         category: &'static str,
         position: String,
+        action_label: &'static str,
         /// `(start, window, total)` when the list scrolls.
         scroll: Option<(usize, usize, usize)>,
     },
@@ -218,13 +377,18 @@ pub struct Shown {
 }
 
 #[derive(Clone, Copy)]
-struct VehicleSubmenu {
-    category: VehicleCategory,
-    /// 0 is "< Back"; 1..=len are vehicles in `category`.
-    selected: usize,
+enum ActiveSubmenu {
+    Player { selected: usize },
+    Vehicle { selected: usize },
+    Weather { selected: usize },
+    Spawn {
+        category: VehicleCategory,
+        /// 0 is "< Back"; 1..=len are vehicles in `category`.
+        selected: usize,
+        return_selected: usize,
+    },
 }
 
-#[derive(Default)]
 struct State {
     visible: bool,
     suspended: bool,
@@ -235,94 +399,262 @@ struct State {
     selected: usize,
     destination: usize,
     category: usize,
-    submenu: Option<VehicleSubmenu>,
+    submenu: Option<ActiveSubmenu>,
     god: bool,
+    infinite_stamina: bool,
+    no_ragdoll: bool,
+    player_speed: usize,
+    jump_power: usize,
     vehicle_god: bool,
+    vehicle_speed: usize,
+    vehicle_gravity: bool,
     never_wanted: bool,
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
+    weather_settings: WeatherSettings,
     benchmark: Benchmark,
     hold: Hold,
     status: String,
     requests: Vec<Request>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            suspended: false,
+            held: [false; INPUT_KEYS.len()],
+            pad_held: 0,
+            chord_held: false,
+            pad_hint: false,
+            selected: 0,
+            destination: 0,
+            category: 0,
+            submenu: None,
+            god: false,
+            infinite_stamina: false,
+            no_ragdoll: false,
+            player_speed: DEFAULT_PLAYER_SPEED_INDEX,
+            jump_power: 0,
+            vehicle_god: false,
+            vehicle_speed: 0,
+            vehicle_gravity: true,
+            never_wanted: false,
+            clock: None,
+            weather: None,
+            weather_settings: WeatherSettings::default(),
+            benchmark: Benchmark::default(),
+            hold: Hold::default(),
+            status: String::new(),
+            requests: Vec::new(),
+        }
+    }
+}
+
 pub fn cycle(index: usize, delta: i32, len: usize) -> usize {
     (index as i32 + delta).rem_euclid(len as i32) as usize
 }
 
+fn choice(
+    section: Option<&'static str>,
+    label: &str,
+    key_badge: Option<&'static str>,
+    value: String,
+    enter_label: Option<&'static str>,
+) -> Item {
+    Item {
+        section,
+        label: String::from(label),
+        key_badge,
+        kind: ItemKind::Choice { value, enter_label },
+    }
+}
+
+fn action(section: Option<&'static str>, label: &str, disabled_reason: Option<String>) -> Item {
+    Item {
+        section,
+        label: String::from(label),
+        key_badge: None,
+        kind: ItemKind::Action { disabled_reason },
+    }
+}
+
+fn toggle(
+    section: Option<&'static str>,
+    label: &str,
+    key_badge: Option<&'static str>,
+    on: bool,
+) -> Item {
+    Item {
+        section,
+        label: String::from(label),
+        key_badge,
+        kind: ItemKind::Toggle(on),
+    }
+}
+
+fn submenu_item(section: Option<&'static str>, label: &str) -> Item {
+    Item {
+        section,
+        label: String::from(label),
+        key_badge: None,
+        kind: ItemKind::Submenu,
+    }
+}
+
+fn back_item() -> Item {
+    Item {
+        section: None,
+        label: "Back".into(),
+        key_badge: None,
+        kind: ItemKind::Back,
+    }
+}
+
 impl State {
     fn shown(&self) -> Shown {
-        if let Some(sub) = self.submenu {
-            let list: Vec<&'static Vehicle> = vehicles_in(sub.category).collect();
-            let total = list.len() + 1;
-            let selected = sub.selected.min(total - 1);
-            let window = total.min(SUBMENU_WINDOW);
-            let start = if selected + 1 > window {
-                (selected + 1 - window).min(total - window)
-            } else {
-                0
-            };
-            let mut items = Vec::with_capacity(window);
-            for idx in start..(start + window) {
-                if idx == 0 {
-                    items.push(Item {
-                        section: None,
-                        label: "Back".into(),
-                        key_badge: None,
-                        kind: ItemKind::Back,
-                    });
+        let noclip = noclip_on();
+        match self.submenu {
+            Some(ActiveSubmenu::Spawn { category, selected, .. }) => {
+                let list: Vec<&'static Vehicle> = vehicles_in(category).collect();
+                let total = list.len() + 1;
+                let selected = selected.min(total - 1);
+                let window = total.min(SUBMENU_WINDOW);
+                let start = if selected + 1 > window {
+                    (selected + 1 - window).min(total - window)
                 } else {
-                    items.push(Item {
-                        section: None,
-                        label: list[idx - 1].name.into(),
-                        key_badge: None,
-                        kind: ItemKind::Action { disabled_reason: None },
-                    });
+                    0
+                };
+                let mut items = Vec::with_capacity(window);
+                for idx in start..(start + window) {
+                    if idx == 0 {
+                        items.push(back_item());
+                    } else {
+                        items.push(action(None, list[idx - 1].name, None));
+                    }
                 }
+                let pos = if selected == 0 {
+                    format!("{} vehicles", list.len())
+                } else {
+                    format!("{selected} / {}", list.len())
+                };
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: "PENGVIN  ·  SPAWN VEHICLE",
+                        category: category.label(),
+                        position: pos,
+                        action_label: "Spawn",
+                        scroll: (total > window).then_some((start, window, total)),
+                    },
+                    title: category.label().into(),
+                    hint: if self.pad_hint { SPAWN_HINT_PAD } else { SPAWN_HINT }.into(),
+                    pad_hint: self.pad_hint,
+                    selected: selected - start,
+                    status: self.status.clone(),
+                    items,
+                };
             }
-            let pos = if selected == 0 {
-                format!("{} vehicles", list.len())
-            } else {
-                format!("{selected} / {}", list.len())
-            };
-            return Shown {
-                screen: Screen::Submenu {
-                    category: sub.category.label(),
-                    position: pos,
-                    scroll: (total > window).then_some((start, window, total)),
-                },
-                title: sub.category.label().into(),
-                hint: if self.pad_hint { SUBMENU_HINT_PAD } else { SUBMENU_HINT }.into(),
-                pad_hint: self.pad_hint,
-                selected: selected - start,
-                status: self.status.clone(),
-                items,
-            };
+            Some(ActiveSubmenu::Weather { selected }) => {
+                let settings = self.weather_settings;
+                let mut items = vec![back_item()];
+                items.push(if settings.available {
+                    choice(None, "Weather", None, settings.mode.label().into(), None)
+                } else {
+                    action(None, "Weather", Some("Weather controls unavailable".into()))
+                });
+                if settings.mode == WeatherMode::Random {
+                    items.push(choice(None, "Change every", None,
+                        format!("{} in-game h", settings.interval_hours), None));
+                }
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: "PENGVIN  ·  MOD MENU",
+                        category: "Weather",
+                        position: self.weather.map_or("Live", |index| WEATHERS[index].0).into(),
+                        action_label: "Change",
+                        scroll: None,
+                    },
+                    title: "Weather".into(),
+                    hint: if self.pad_hint { SUBMENU_HINT_PAD } else { SUBMENU_HINT }.into(),
+                    pad_hint: self.pad_hint,
+                    selected: selected.min(items.len() - 1),
+                    status: self.status.clone(),
+                    items,
+                };
+            }
+            Some(ActiveSubmenu::Player { selected }) => {
+                let speed = PLAYER_SPEEDS[self.player_speed.min(PLAYER_SPEEDS.len() - 1)].0;
+                let jump = JUMP_POWERS[self.jump_power.min(JUMP_POWERS.len() - 1)].0;
+                let nc_speed = NOCLIP_SPEEDS[noclip_speed_index()].0;
+                let items = vec![
+                    back_item(),
+                    toggle(Some("SURVIVAL"), "God mode", None, self.god),
+                    action(None, "Heal to full", None),
+                    toggle(None, "Infinite stamina", None, self.infinite_stamina),
+                    toggle(None, "No ragdoll", None, self.no_ragdoll),
+                    choice(Some("MOVEMENT"), "Move speed", None, speed.into(), None),
+                    choice(None, "Jump power", None, jump.into(), None),
+                    toggle(None, "Noclip", Some("F10"), noclip),
+                    choice(None, "Noclip speed", None, nc_speed.into(), None),
+                    action(Some("CHARACTER"), "Clear wanted", None),
+                    toggle(None, "Never wanted", None, self.never_wanted),
+                    action(None, "Add $1,000", None),
+                    toggle(None, "Hide player", None, self.hold.hidden),
+                ];
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: "PENGVIN  ·  MOD MENU",
+                        category: "Player",
+                        position: if noclip { "NOCLIP".into() } else { "Player".into() },
+                        action_label: "Run",
+                        scroll: None,
+                    },
+                    title: "Player".into(),
+                    hint: if self.pad_hint { SUBMENU_HINT_PAD } else { SUBMENU_HINT }.into(),
+                    pad_hint: self.pad_hint,
+                    selected: selected.min(items.len() - 1),
+                    status: self.status.clone(),
+                    items,
+                };
+            }
+            Some(ActiveSubmenu::Vehicle { selected }) => {
+                let speed = VEHICLE_SPEEDS[self.vehicle_speed.min(VEHICLE_SPEEDS.len() - 1)].0;
+                let items = vec![
+                    back_item(),
+                    choice(
+                        Some("VEHICLE"),
+                        "Spawn vehicle",
+                        None,
+                        VEHICLE_CATEGORIES[self.category].label().into(),
+                        Some("Open"),
+                    ),
+                    toggle(None, "Vehicle god mode", None, self.vehicle_god),
+                    action(None, "Repair vehicle", None),
+                    choice(Some("TUNING"), "Vehicle speed", None, speed.into(), None),
+                    action(None, "Speed boost", None),
+                    toggle(None, "Vehicle gravity", None, self.vehicle_gravity),
+                ];
+                return Shown {
+                    screen: Screen::Submenu {
+                        parent: "PENGVIN  ·  MOD MENU",
+                        category: "Vehicle",
+                        position: if noclip { "NOCLIP".into() } else { "Vehicle".into() },
+                        action_label: "Run",
+                        scroll: None,
+                    },
+                    title: "Vehicle".into(),
+                    hint: if self.pad_hint { SUBMENU_HINT_PAD } else { SUBMENU_HINT }.into(),
+                    pad_hint: self.pad_hint,
+                    selected: selected.min(items.len() - 1),
+                    status: self.status.clone(),
+                    items,
+                };
+            }
+            None => {}
         }
         let clock = self
             .clock
             .map_or_else(|| "--:--".into(), |(h, m)| format!("{h:02}:{m:02}"));
-        let weather = self.weather.map_or("Live", |index| WEATHERS[index].0);
-        let noclip = noclip_on();
-        let choice = |section, label, key_badge, value: String, enter_label| Item {
-            section,
-            label: String::from(label),
-            key_badge,
-            kind: ItemKind::Choice { value, enter_label },
-        };
-        let action = |section, label, disabled_reason: Option<String>| Item {
-            section,
-            label: String::from(label),
-            key_badge: None,
-            kind: ItemKind::Action { disabled_reason },
-        };
-        let toggle = |section, label, key_badge, on| Item {
-            section,
-            label: String::from(label),
-            key_badge,
-            kind: ItemKind::Toggle(on),
-        };
         Shown {
             screen: Screen::Main { noclip },
             title: MAIN_TITLE.into(),
@@ -331,8 +663,8 @@ impl State {
             selected: self.selected,
             status: self.status.clone(),
             items: vec![
-                choice(Some("WORLD"), "Time", None, clock, None),
-                choice(None, "Weather", None, weather.into(), None),
+                submenu_item(Some("QUICK"), "Player"),
+                submenu_item(None, "Vehicle"),
                 choice(
                     None,
                     "Teleport to",
@@ -340,43 +672,53 @@ impl State {
                     DESTINATIONS[self.destination].1.into(),
                     Some("Go"),
                 ),
-                choice(
-                    None,
-                    "Spawn vehicle",
-                    None,
-                    VEHICLE_CATEGORIES[self.category].label().into(),
-                    Some("Open"),
-                ),
-                action(Some("PLAYER & VEHICLE"), "Add $1,000", None),
-                action(None, "Save game", None),
-                toggle(None, "God mode", None, self.god),
-                toggle(None, "Vehicle god mode", None, self.vehicle_god),
                 toggle(None, "Noclip", Some("F10"), noclip),
+                choice(Some("WORLD"), "Time", None, clock, None),
+                submenu_item(None, "Weather"),
+                toggle(None, "Freeze world", None, self.hold.freeze),
+                toggle(None, "Empty streets", None, self.hold.empty),
                 choice(
-                    None,
+                    Some("SESSION"),
                     "Stats HUD",
                     Some("F3"),
                     crate::hud::level().label().into(),
                     None,
                 ),
-                action(None, "Clear wanted", None),
-                toggle(None, "Never wanted", None, self.never_wanted),
-                action(None, "Repair vehicle", None),
-                action(None, "Heal to full", None),
+                action(None, "Save game", None),
                 action(
-                    Some("SESSION"),
+                    None,
                     "Run benchmark",
                     self.benchmark.disabled_reason().map(str::to_owned),
                 ),
-                toggle(None, "Freeze world", None, self.hold.freeze),
-                toggle(None, "Empty streets", None, self.hold.empty),
-                toggle(None, "Hide player", None, self.hold.hidden),
             ],
         }
     }
 
     fn view(&self) -> Option<Shown> {
         (self.visible && !self.suspended).then(|| self.shown())
+    }
+
+    fn push_request(&mut self, request: Request) {
+        // Input can arrive while the title has no running script tick.
+        if self.requests.len() < 64 {
+            self.requests.push(request);
+        }
+    }
+
+    fn step_back(&mut self) -> bool {
+        match self.submenu {
+            Some(ActiveSubmenu::Spawn { return_selected, .. }) => {
+                self.submenu = Some(ActiveSubmenu::Vehicle {
+                    selected: return_selected,
+                });
+                true
+            }
+            Some(ActiveSubmenu::Player { .. } | ActiveSubmenu::Vehicle { .. } | ActiveSubmenu::Weather { .. }) => {
+                self.submenu = None;
+                true
+            }
+            None => false,
+        }
     }
 
     fn key(&mut self, key: u8) {
@@ -391,91 +733,206 @@ impl State {
         if !self.visible || self.suspended {
             return;
         }
-        if let Some(mut sub) = self.submenu {
-            let count = vehicles_in(sub.category).count();
-            let total = count + 1;
-            match key {
-                KEY_UP => {
-                    sub.selected = cycle(sub.selected, -1, total);
-                    self.submenu = Some(sub);
-                }
-                KEY_DOWN => {
-                    sub.selected = cycle(sub.selected, 1, total);
-                    self.submenu = Some(sub);
-                }
-                KEY_LEFT | KEY_BACK => {
-                    self.submenu = None;
-                }
-                KEY_ENTER => {
-                    if sub.selected == 0 {
-                        self.submenu = None;
-                    } else if let Some(vehicle) = vehicles_in(sub.category).nth(sub.selected - 1)
-                        && self.requests.len() < 64
-                    {
-                        self.requests.push(Request::Spawn(vehicle));
+        let delta = if matches!(key, KEY_UP | KEY_LEFT) { -1 } else { 1 };
+        match self.submenu {
+            Some(ActiveSubmenu::Spawn {
+                category,
+                mut selected,
+                return_selected,
+            }) => {
+                let count = vehicles_in(category).count();
+                let total = count + 1;
+                match key {
+                    KEY_UP | KEY_DOWN => {
+                        selected = cycle(selected, delta, total);
+                        self.submenu = Some(ActiveSubmenu::Spawn {
+                            category,
+                            selected,
+                            return_selected,
+                        });
                     }
+                    KEY_LEFT | KEY_BACK => {
+                        self.step_back();
+                    }
+                    KEY_ENTER => {
+                        if selected == 0 {
+                            self.step_back();
+                        } else if let Some(vehicle) = vehicles_in(category).nth(selected - 1) {
+                            self.push_request(Request::Spawn(vehicle));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            return;
-        }
-        let delta = if matches!(key, KEY_UP | KEY_LEFT) {
-            -1
-        } else {
-            1
-        };
-        let row = ROWS[self.selected];
-        let request = match (key, row) {
-            (KEY_UP | KEY_DOWN, _) => {
-                self.selected = cycle(self.selected, delta, ROWS.len());
                 return;
             }
-            (KEY_LEFT | KEY_RIGHT, Row::Teleport) => {
+            Some(ActiveSubmenu::Weather { mut selected }) => {
+                let count = if self.weather_settings.mode == WeatherMode::Random { 3 } else { 2 };
+                selected = selected.min(count - 1);
+                if key == KEY_BACK || (selected == 0 && matches!(key, KEY_ENTER | KEY_LEFT)) {
+                    self.step_back();
+                    return;
+                }
+                if matches!(key, KEY_UP | KEY_DOWN) {
+                    self.submenu = Some(ActiveSubmenu::Weather { selected: cycle(selected, delta, count) });
+                    return;
+                }
+                if !self.weather_settings.available {
+                    return;
+                }
+                let request = match (key, selected) {
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, 1) => Request::WeatherStep(delta),
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, 2) => Request::WeatherIntervalStep(delta),
+                    _ => return,
+                };
+                self.push_request(request);
+                return;
+            }
+            Some(ActiveSubmenu::Player { mut selected }) => {
+                if key == KEY_BACK {
+                    self.step_back();
+                    return;
+                }
+                if matches!(key, KEY_UP | KEY_DOWN) {
+                    selected = cycle(selected, delta, PLAYER_ROWS.len());
+                    self.submenu = Some(ActiveSubmenu::Player { selected });
+                    return;
+                }
+                let row = PLAYER_ROWS[selected.min(PLAYER_ROWS.len() - 1)];
+                let request = match (key, row) {
+                    (KEY_ENTER | KEY_LEFT, PlayerRow::Back) => {
+                        self.step_back();
+                        return;
+                    }
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::God) => Request::GodToggle,
+                    (KEY_ENTER, PlayerRow::Heal) => Request::Heal,
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::InfiniteStamina) => {
+                        Request::InfiniteStaminaToggle
+                    }
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::NoRagdoll) => {
+                        Request::NoRagdollToggle
+                    }
+                    (KEY_LEFT | KEY_RIGHT, PlayerRow::MoveSpeed) => Request::PlayerSpeedStep(delta),
+                    (KEY_ENTER, PlayerRow::MoveSpeed) => Request::PlayerSpeedStep(1),
+                    (KEY_LEFT | KEY_RIGHT, PlayerRow::JumpPower) => Request::JumpPowerStep(delta),
+                    (KEY_ENTER, PlayerRow::JumpPower) => Request::JumpPowerStep(1),
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::Noclip) => {
+                        toggle_noclip();
+                        return;
+                    }
+                    (KEY_LEFT | KEY_RIGHT, PlayerRow::NoclipSpeed) => {
+                        step_noclip_speed(delta);
+                        return;
+                    }
+                    (KEY_ENTER, PlayerRow::NoclipSpeed) => {
+                        step_noclip_speed(1);
+                        return;
+                    }
+                    (KEY_ENTER, PlayerRow::ClearWanted) => Request::ClearWanted,
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::NeverWanted) => {
+                        Request::NeverWantedToggle
+                    }
+                    (KEY_ENTER, PlayerRow::AddCash) => Request::AddCash,
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::HidePlayer) => {
+                        Request::Hold(Switch::HidePlayer)
+                    }
+                    _ => return,
+                };
+                self.push_request(request);
+                return;
+            }
+            Some(ActiveSubmenu::Vehicle { mut selected }) => {
+                if key == KEY_BACK {
+                    self.step_back();
+                    return;
+                }
+                if matches!(key, KEY_UP | KEY_DOWN) {
+                    selected = cycle(selected, delta, VEHICLE_ROWS.len());
+                    self.submenu = Some(ActiveSubmenu::Vehicle { selected });
+                    return;
+                }
+                let row = VEHICLE_ROWS[selected.min(VEHICLE_ROWS.len() - 1)];
+                let request = match (key, row) {
+                    (KEY_ENTER | KEY_LEFT, VehicleRow::Back) => {
+                        self.step_back();
+                        return;
+                    }
+                    (KEY_LEFT | KEY_RIGHT, VehicleRow::Spawn) => {
+                        self.category = cycle(self.category, delta, VEHICLE_CATEGORIES.len());
+                        return;
+                    }
+                    (KEY_ENTER, VehicleRow::Spawn) => {
+                        let category = VEHICLE_CATEGORIES[self.category];
+                        let spawn_sel = usize::from(vehicles_in(category).next().is_some());
+                        self.submenu = Some(ActiveSubmenu::Spawn {
+                            category,
+                            selected: spawn_sel,
+                            return_selected: selected,
+                        });
+                        return;
+                    }
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, VehicleRow::VehicleGod) => {
+                        Request::VehicleGodToggle
+                    }
+                    (KEY_ENTER, VehicleRow::RepairVehicle) => Request::RepairVehicle,
+                    (KEY_LEFT | KEY_RIGHT, VehicleRow::VehicleSpeed) => {
+                        Request::VehicleSpeedStep(delta)
+                    }
+                    (KEY_ENTER, VehicleRow::VehicleSpeed) => Request::VehicleSpeedStep(1),
+                    (KEY_ENTER, VehicleRow::SpeedBoost) => Request::VehicleBoost,
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, VehicleRow::VehicleGravity) => {
+                        Request::VehicleGravityToggle
+                    }
+                    _ => return,
+                };
+                self.push_request(request);
+                return;
+            }
+            None => {}
+        }
+
+        let row = MAIN_ROWS[self.selected];
+        let request = match (key, row) {
+            (KEY_UP | KEY_DOWN, _) => {
+                self.selected = cycle(self.selected, delta, MAIN_ROWS.len());
+                return;
+            }
+            (KEY_ENTER | KEY_RIGHT, MainRow::PlayerMenu) => {
+                self.submenu = Some(ActiveSubmenu::Player { selected: 1 });
+                return;
+            }
+            (KEY_ENTER | KEY_RIGHT, MainRow::VehicleMenu) => {
+                self.submenu = Some(ActiveSubmenu::Vehicle { selected: 1 });
+                return;
+            }
+            (KEY_LEFT | KEY_RIGHT, MainRow::Teleport) => {
                 self.destination = cycle(self.destination, delta, DESTINATIONS.len());
                 return;
             }
-            (KEY_LEFT | KEY_RIGHT, Row::Spawn) => {
-                self.category = cycle(self.category, delta, VEHICLE_CATEGORIES.len());
-                return;
-            }
-            (KEY_ENTER, Row::Spawn) => {
-                let category = VEHICLE_CATEGORIES[self.category];
-                let selected = usize::from(vehicles_in(category).next().is_some());
-                self.submenu = Some(VehicleSubmenu { category, selected });
-                return;
-            }
-            (KEY_LEFT | KEY_RIGHT, Row::Time) => Request::ClockStep(delta),
-            (KEY_LEFT | KEY_RIGHT, Row::Weather) => Request::WeatherStep(delta),
-            (KEY_ENTER, Row::Teleport) => Request::Teleport(DESTINATIONS[self.destination].0),
-            (KEY_ENTER, Row::Cash) => Request::AddCash,
-            (KEY_ENTER, Row::Save) => Request::Save,
-            (KEY_ENTER, Row::God) => Request::GodToggle,
-            (KEY_ENTER, Row::VehicleGod) => Request::VehicleGodToggle,
-            (KEY_LEFT | KEY_RIGHT | KEY_ENTER, Row::Noclip) => {
+            (KEY_ENTER, MainRow::Teleport) => Request::Teleport(DESTINATIONS[self.destination].0),
+            (KEY_LEFT | KEY_RIGHT | KEY_ENTER, MainRow::Noclip) => {
                 toggle_noclip();
                 return;
             }
-            (KEY_LEFT | KEY_RIGHT, Row::PerfHud) => {
+            (KEY_LEFT | KEY_RIGHT, MainRow::Time) => Request::ClockStep(delta),
+            (KEY_ENTER | KEY_RIGHT, MainRow::Weather) => {
+                self.submenu = Some(ActiveSubmenu::Weather { selected: 1 });
+                return;
+            }
+            (KEY_LEFT | KEY_RIGHT | KEY_ENTER, MainRow::Hold(switch)) => Request::Hold(switch),
+            (KEY_LEFT | KEY_RIGHT, MainRow::PerfHud) => {
                 crate::hud::step(delta);
                 return;
             }
-            (KEY_ENTER, Row::PerfHud) => {
+            (KEY_ENTER, MainRow::PerfHud) => {
                 crate::hud::step(1);
                 return;
             }
-            (KEY_ENTER, Row::Wanted) => Request::ClearWanted,
-            (KEY_ENTER, Row::NeverWanted) => Request::NeverWantedToggle,
-            (KEY_ENTER, Row::RepairVehicle) => Request::RepairVehicle,
-            (KEY_ENTER, Row::Heal) => Request::Heal,
-            (KEY_ENTER, Row::Benchmark) if !self.benchmark.enabled() => return,
-            (KEY_ENTER, Row::Benchmark) => Request::RunBenchmark,
-            (KEY_ENTER, Row::Hold(switch)) => Request::Hold(switch),
+            (KEY_ENTER, MainRow::Save) => Request::Save,
+            (KEY_ENTER, MainRow::Benchmark) if !self.benchmark.enabled() => return,
+            (KEY_ENTER, MainRow::Benchmark) => Request::RunBenchmark,
             _ => return,
         };
-        // Input can arrive while the title has no running script tick.
-        if self.requests.len() < 64 {
-            self.requests.push(request);
-        }
+        self.push_request(request);
     }
 
     fn poll_pad(&mut self, buttons: u32, chord: bool) -> PadMenuState {
@@ -499,9 +956,7 @@ impl State {
             self.pad_hint = true;
         }
         if pressed & PAD_B != 0 {
-            if self.submenu.is_some() {
-                self.submenu = None;
-            } else {
+            if !self.step_back() {
                 self.visible = false;
             }
             return PadMenuState { open: self.visible, suspended: false };
@@ -578,21 +1033,24 @@ pub fn captures(key: u8) -> bool {
         && with(|state| key == KEY_MENU || (state.visible && !state.suspended)).unwrap_or(false)
 }
 
-pub fn poll_keys(down: &[u8]) {
-    with(|state| {
+impl State {
+    fn poll_keys(&mut self, down: &[u8]) -> u8 {
         for (index, key) in INPUT_KEYS.into_iter().enumerate() {
             let pressed = down.contains(&key);
-            if pressed && !state.held[index] {
-                if key == KEY_MENU || (state.visible && !state.suspended && key != KEY_NOCLIP) {
-                    state.pad_hint = false;
+            if pressed && !self.held[index] {
+                if key == KEY_MENU || (self.visible && !self.suspended && key != KEY_NOCLIP) {
+                    self.pad_hint = false;
                 }
-                state.key(key);
+                self.key(key);
             }
-            state.held[index] = pressed;
+            self.held[index] = pressed;
         }
-        let held = if noclip_on() && !state.visible { noclip_bits(down) } else { 0 };
-        NOCLIP_HELD.store(held, Ordering::Relaxed);
-    });
+        if noclip_on() && !self.suspended { noclip_bits(down) } else { 0 }
+    }
+}
+
+pub fn poll_keys(down: &[u8]) {
+    with(|state| NOCLIP_HELD.store(state.poll_keys(down), Ordering::Relaxed));
 }
 
 /// Processes one host pad poll (`buttons` in [`PAD_A`]..[`PAD_RIGHT`], `chord` when a single pad
@@ -612,23 +1070,25 @@ pub struct Hold {
     pub hidden: bool,
 }
 
-
-/// Noclip: F10 or the menu's row. On foot the fly thread moves the player's figure through its
-/// memory along the camera, once a frame, through walls. In a vehicle it flies rather than clips:
-/// the mod menu's tick gives the vehicle a velocity with its gravity off, so the title's physics
-/// still move it and it bumps off what it meets.
+/// Noclip: F10 or the menu's row. Managed on the title's script tick in `mod_menu.rs` for both on
+/// foot and in any vehicle, with keyboard and controller movement.
 static NOCLIP: AtomicBool = AtomicBool::new(false);
 /// The movement keys held, a bit each in [`NoclipHeld`]'s order.
 static NOCLIP_HELD: AtomicU8 = AtomicU8::new(0);
-/// Whether the player is in a vehicle, as the mod menu's tick last found while noclip is on.
-static NOCLIP_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+/// Analog gamepad axes for noclip (`forward`, `right`, `up`, `fast`), f32 bits + bool.
+static NOCLIP_PAD_AXES: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static NOCLIP_PAD_FAST: AtomicBool = AtomicBool::new(false);
+/// Index into [`NOCLIP_SPEEDS`].
+static NOCLIP_SPEED_IDX: AtomicU8 = AtomicU8::new(DEFAULT_NOCLIP_SPEED_INDEX);
+/// The script tick has prepared the on-foot physics before the fly thread may move it.
+static NOCLIP_ON_FOOT: AtomicBool = AtomicBool::new(false);
 /// The camera's facing (its second row), as the fly thread last read it: f32 bits.
 static NOCLIP_FACING: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0x3f80_0000), AtomicU32::new(0)];
 
-/// Noclip's metres a second on foot, how many times that with Shift, and how many times faster a vehicle flies.
-pub const NOCLIP_SPEED: f32 = 10.0;
+/// Noclip's base metres a second, Shift/RB boost multiplier, and vehicle scale.
+pub const NOCLIP_SPEED: f32 = 20.0;
 pub const NOCLIP_FAST: f32 = 4.0;
-pub const NOCLIP_VEHICLE: f32 = 4.0;
+pub const NOCLIP_VEHICLE: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoclipHeld {
@@ -641,19 +1101,70 @@ pub struct NoclipHeld {
     pub fast: bool,
 }
 
-/// Noclip's motion over `dt` seconds (with `dt` 1, its velocity): along `facing` made level,
-/// sideways (that turned right), and up or down; two keys at once no faster than one.
-pub fn noclip_motion(held: NoclipHeld, facing: [f32; 3], dt: f32) -> [f32; 3] {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NoclipInput {
+    pub forward: f32,
+    pub right: f32,
+    pub up: f32,
+    pub fast: bool,
+}
+
+impl From<NoclipHeld> for NoclipInput {
+    fn from(h: NoclipHeld) -> Self {
+        let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
+        Self {
+            forward: axis(h.forward, h.back),
+            right: axis(h.right, h.left),
+            up: axis(h.up, h.down),
+            fast: h.fast,
+        }
+    }
+}
+
+pub fn noclip_speed_index() -> usize {
+    (NOCLIP_SPEED_IDX.load(Ordering::Relaxed) as usize).min(NOCLIP_SPEEDS.len() - 1)
+}
+
+pub fn noclip_speed_multiplier() -> f32 {
+    NOCLIP_SPEEDS[noclip_speed_index()].1
+}
+
+fn step_noclip_speed(delta: i32) {
+    let cur = noclip_speed_index();
+    let next = cycle(cur, delta, NOCLIP_SPEEDS.len()) as u8;
+    NOCLIP_SPEED_IDX.store(next, Ordering::Relaxed);
+}
+
+/// Noclip's 3D motion over `dt` seconds (with `dt = 1`, its velocity): forward along the full 3D
+/// camera `facing` (so looking up/down flies up/down), strafe horizontally right, and vertical
+/// up/down; combined direction clamped to length 1 so diagonals are no faster.
+pub fn noclip_motion(input: impl Into<NoclipInput>, facing: [f32; 3], dt: f32) -> [f32; 3] {
+    let input = input.into();
+    let len3 = (facing[0] * facing[0] + facing[1] * facing[1] + facing[2] * facing[2]).sqrt();
+    let fwd = if len3 > 1e-3 {
+        facing.map(|c| c / len3)
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     let level = facing[0].hypot(facing[1]);
-    let (fx, fy) = if level > 1e-3 { (facing[0] / level, facing[1] / level) } else { (0.0, 1.0) };
-    let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
-    let (ahead, side, up) = (axis(held.forward, held.back), axis(held.right, held.left), axis(held.up, held.down));
-    let mut v = [ahead * fx + side * fy, ahead * fy - side * fx, up];
+    let (rx, ry) = if level > 1e-3 {
+        (facing[1] / level, -facing[0] / level)
+    } else {
+        (1.0, 0.0)
+    };
+    let mut v = [
+        input.forward * fwd[0] + input.right * rx,
+        input.forward * fwd[1] + input.right * ry,
+        input.forward * fwd[2] + input.up,
+    ];
     let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if length > 1.0 {
         v = v.map(|c| c / length);
     }
-    let speed = NOCLIP_SPEED * if held.fast { NOCLIP_FAST } else { 1.0 } * dt;
+    let speed = NOCLIP_SPEED
+        * noclip_speed_multiplier()
+        * if input.fast { NOCLIP_FAST } else { 1.0 }
+        * dt;
     v.map(|c| c * speed)
 }
 
@@ -678,10 +1189,19 @@ fn noclip_bits(down: &[u8]) -> u8 {
     .fold(0, |bits, (i, &on)| bits | (u8::from(on) << i))
 }
 
+fn clear_noclip_inputs() {
+    NOCLIP_ON_FOOT.store(false, Ordering::Release);
+    NOCLIP_HELD.store(0, Ordering::Relaxed);
+    for cell in &NOCLIP_PAD_AXES {
+        cell.store(0, Ordering::Relaxed);
+    }
+    NOCLIP_PAD_FAST.store(false, Ordering::Relaxed);
+}
+
 fn toggle_noclip() {
     let on = !NOCLIP.fetch_xor(true, Ordering::AcqRel);
     if !on {
-        NOCLIP_HELD.store(0, Ordering::Relaxed);
+        clear_noclip_inputs();
     }
 }
 
@@ -692,12 +1212,29 @@ pub fn noclip_on() -> bool {
 pub fn set_noclip(on: bool) {
     NOCLIP.store(on, Ordering::Release);
     if !on {
-        NOCLIP_HELD.store(0, Ordering::Relaxed);
+        clear_noclip_inputs();
     }
 }
 
-pub fn noclip_held() -> NoclipHeld {
-    held_from(NOCLIP_HELD.load(Ordering::Relaxed))
+pub fn set_noclip_pad(forward: f32, right: f32, up: f32, fast: bool) {
+    for (cell, v) in NOCLIP_PAD_AXES.iter().zip([forward, right, up]) {
+        cell.store(v.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    NOCLIP_PAD_FAST.store(fast, Ordering::Relaxed);
+}
+
+pub fn noclip_input() -> NoclipInput {
+    let kb: NoclipInput = held_from(NOCLIP_HELD.load(Ordering::Relaxed)).into();
+    let pad = NOCLIP_PAD_AXES
+        .each_ref()
+        .map(|c| f32::from_bits(c.load(Ordering::Relaxed)));
+    let pad_fast = NOCLIP_PAD_FAST.load(Ordering::Relaxed);
+    NoclipInput {
+        forward: (kb.forward + pad[0]).clamp(-1.0, 1.0),
+        right: (kb.right + pad[1]).clamp(-1.0, 1.0),
+        up: (kb.up + pad[2]).clamp(-1.0, 1.0),
+        fast: kb.fast || pad_fast,
+    }
 }
 
 fn held_from(bits: u8) -> NoclipHeld {
@@ -713,12 +1250,12 @@ fn held_from(bits: u8) -> NoclipHeld {
     }
 }
 
-pub fn noclip_in_vehicle() -> bool {
-    NOCLIP_IN_VEHICLE.load(Ordering::Acquire)
+pub fn noclip_on_foot() -> bool {
+    noclip_on() && NOCLIP_ON_FOOT.load(Ordering::Acquire)
 }
 
-pub fn set_noclip_in_vehicle(on: bool) {
-    NOCLIP_IN_VEHICLE.store(on, Ordering::Release);
+pub fn set_noclip_on_foot(ready: bool) {
+    NOCLIP_ON_FOOT.store(ready, Ordering::Release);
 }
 
 pub fn set_noclip_facing(facing: [f32; 3]) {
@@ -731,26 +1268,43 @@ pub fn noclip_facing() -> [f32; 3] {
     NOCLIP_FACING.each_ref().map(|cell| f32::from_bits(cell.load(Ordering::Relaxed)))
 }
 
-pub fn publish(
-    god: bool,
-    vehicle_god: bool,
-    never_wanted: bool,
-    clock: Option<(u32, u32)>,
-    weather: Option<usize>,
-    status: &str,
-    benchmark: Benchmark,
-    hold: Hold,
-) {
+#[derive(Clone, Debug)]
+pub struct Published<'a> {
+    pub god: bool,
+    pub infinite_stamina: bool,
+    pub no_ragdoll: bool,
+    pub player_speed: usize,
+    pub jump_power: usize,
+    pub vehicle_god: bool,
+    pub vehicle_speed: usize,
+    pub vehicle_gravity: bool,
+    pub never_wanted: bool,
+    pub clock: Option<(u32, u32)>,
+    pub weather: Option<usize>,
+    pub weather_settings: WeatherSettings,
+    pub status: &'a str,
+    pub benchmark: Benchmark,
+    pub hold: Hold,
+}
+
+pub fn publish(p: Published<'_>) {
     with(|state| {
-        state.hold = hold;
-        state.god = god;
-        state.vehicle_god = vehicle_god;
-        state.never_wanted = never_wanted;
-        state.clock = clock;
-        state.weather = weather;
-        state.benchmark = benchmark;
-        if state.status != status {
-            status.clone_into(&mut state.status);
+        state.hold = p.hold;
+        state.god = p.god;
+        state.infinite_stamina = p.infinite_stamina;
+        state.no_ragdoll = p.no_ragdoll;
+        state.player_speed = p.player_speed.min(PLAYER_SPEEDS.len() - 1);
+        state.jump_power = p.jump_power.min(JUMP_POWERS.len() - 1);
+        state.vehicle_god = p.vehicle_god;
+        state.vehicle_speed = p.vehicle_speed.min(VEHICLE_SPEEDS.len() - 1);
+        state.vehicle_gravity = p.vehicle_gravity;
+        state.never_wanted = p.never_wanted;
+        state.clock = p.clock;
+        state.weather = p.weather;
+        state.weather_settings = p.weather_settings;
+        state.benchmark = p.benchmark;
+        if state.status != p.status {
+            p.status.clone_into(&mut state.status);
         }
     });
 }
@@ -780,8 +1334,36 @@ pub fn take_requests() -> Vec<Request> {
 mod tests {
     use super::*;
 
-    fn select(state: &mut State, row: Row) {
-        state.selected = ROWS
+    #[test]
+    fn weather_submenu_gates_controls_and_exposes_the_interval_only_for_random() {
+        let mut state = State { visible: true, ..State::default() };
+        select(&mut state, MainRow::Weather);
+        state.key(KEY_ENTER);
+        state.key(KEY_RIGHT);
+        assert!(state.requests.is_empty());
+
+        state.weather_settings.available = true;
+        state.key(KEY_RIGHT);
+        assert_eq!(state.requests.pop(), Some(Request::WeatherStep(1)));
+        assert_eq!(state.shown().items.len(), 2);
+
+        state.weather_settings.mode = WeatherMode::Random;
+        assert_eq!(state.shown().items.len(), 3);
+        state.key(KEY_DOWN);
+        state.key(KEY_LEFT);
+        assert_eq!(state.requests.pop(), Some(Request::WeatherIntervalStep(-1)));
+
+        // A mode changed by the title while the interval is selected cannot leave a stale row.
+        state.weather_settings.mode = WeatherMode::Default;
+        state.key(KEY_RIGHT);
+        assert_eq!(state.requests.pop(), Some(Request::WeatherStep(1)));
+        state.poll_pad(PAD_B, false);
+        assert!(state.submenu.is_none());
+        assert_eq!(MAIN_ROWS[state.selected], MainRow::Weather);
+    }
+
+    fn select(state: &mut State, row: MainRow) {
+        state.selected = MAIN_ROWS
             .iter()
             .position(|candidate| *candidate == row)
             .expect("the row is listed");
@@ -793,7 +1375,7 @@ mod tests {
             visible: true,
             ..State::default()
         };
-        select(&mut state, Row::Benchmark);
+        select(&mut state, MainRow::Benchmark);
         state.key(key);
         state
     }
@@ -818,50 +1400,73 @@ mod tests {
 
     #[test]
     fn f10_toggles_noclip_with_the_menu_closed_and_noclip_keeps_its_keys_from_the_title() {
-        // The menu on without `start`, which would reset the state another test may be using.
         ON.store(true, Ordering::Release);
         set_noclip(false);
         let mut state = State::default();
         assert!(captures(KEY_NOCLIP), "F10 is ours even with noclip off");
         assert!(!captures(0x57), "W reaches the title while noclip is off");
-        state.key(KEY_NOCLIP);
-        assert!(noclip_on(), "F10 turned it on with the menu closed");
-        assert!(NOCLIP_MOVE_KEYS.iter().all(|&key| captures(key)), "every movement key is kept");
-        assert!(!captures(0x45), "a key noclip does not use still reaches the title");
-        state.key(KEY_NOCLIP);
+        let held = held_from(state.poll_keys(&[KEY_NOCLIP, 0x57]));
+        assert!(noclip_on());
+        assert!(held.forward, "closed menu accepts movement");
+        assert!(NOCLIP_MOVE_KEYS.iter().all(|&key| captures(key)));
+        let held = held_from(state.poll_keys(&[KEY_MENU, 0x57, 0x20]));
+        assert!(state.visible);
+        assert!(held.forward && held.up, "opening the menu keeps movement");
+        state.suspended = true;
+        assert_eq!(state.poll_keys(&[0x57]), 0, "suspension clears movement");
+        state.suspended = false;
+        state.poll_keys(&[KEY_NOCLIP]);
         assert!(!noclip_on());
         assert!(!captures(0x57));
     }
 
     #[test]
-    fn noclip_moves_along_the_level_camera_and_no_faster_on_a_diagonal() {
+    fn noclip_moves_in_3d_along_camera_and_no_faster_on_a_diagonal() {
         const NORTH: [f32; 3] = [0.0, 1.0, 0.0];
+        NOCLIP_SPEED_IDX.store(DEFAULT_NOCLIP_SPEED_INDEX, Ordering::Relaxed);
         let none = NoclipHeld::default();
         let s = NOCLIP_SPEED;
         let d = s / 2f32.sqrt();
+        let pitch_dir = [0.0f32, 0.6, -0.8];
         let cases = [
             ("forward, facing north", NoclipHeld { forward: true, ..none }, NORTH, [0.0, s, 0.0]),
             ("back", NoclipHeld { back: true, ..none }, NORTH, [0.0, -s, 0.0]),
             ("right of north is east", NoclipHeld { right: true, ..none }, NORTH, [s, 0.0, 0.0]),
             ("up", NoclipHeld { up: true, ..none }, NORTH, [0.0, 0.0, s]),
             ("forward and right", NoclipHeld { forward: true, right: true, ..none }, NORTH, [d, d, 0.0]),
-            ("a camera looking down still goes level", NoclipHeld { forward: true, ..none }, [0.0, 0.5, -0.8], [0.0, s, 0.0]),
-            ("a camera straight down goes north", NoclipHeld { forward: true, ..none }, [0.0, 0.0, -1.0], [0.0, s, 0.0]),
+            (
+                "camera pitched down flies down along facing",
+                NoclipHeld { forward: true, ..none },
+                pitch_dir,
+                [0.0, s * 0.6, s * -0.8],
+            ),
             ("Shift", NoclipHeld { forward: true, fast: true, ..none }, NORTH, [0.0, s * NOCLIP_FAST, 0.0]),
             ("nothing held", none, NORTH, [0.0, 0.0, 0.0]),
         ];
         for (what, held, facing, want) in cases {
             let got = noclip_motion(held, facing, 1.0);
-            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4), "{what}: {got:?}, want {want:?}");
+            assert!(
+                got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4),
+                "{what}: {got:?}, want {want:?}"
+            );
         }
     }
 
     #[test]
     fn noclip_heading_is_zero_north_and_counter_clockwise() {
-        let cases = [([0.0, 1.0, 0.0], 0.0), ([-1.0, 0.0, 0.0], 90.0), ([0.0, -1.0, 0.0], 180.0), ([1.0, 0.0, 0.0], -90.0)];
+        let cases = [
+            ([0.0, 1.0, 0.0], 0.0),
+            ([-1.0, 0.0, 0.0], 90.0),
+            ([0.0, -1.0, 0.0], 180.0),
+            ([1.0, 0.0, 0.0], -90.0),
+        ];
         for (facing, degrees) in cases {
             let got = noclip_heading(facing).to_degrees();
-            assert!((got - degrees).abs() < 1e-3 || (got.abs() - 180.0).abs() < 1e-3 && degrees == 180.0, "{facing:?}: {got}");
+            assert!(
+                (got - degrees).abs() < 1e-3
+                    || (got.abs() - 180.0).abs() < 1e-3 && degrees == 180.0,
+                "{facing:?}: {got}"
+            );
         }
     }
 
@@ -897,7 +1502,6 @@ mod tests {
         let mut request = None;
         resume_unless(|| {
             let flag = std::sync::Arc::clone(&preparing);
-            // The pause page asks for a run while the script thread is deciding.
             request = Some(std::thread::spawn(move || {
                 flag.store(true, Ordering::Release);
                 suspend();
@@ -905,9 +1509,15 @@ mod tests {
             preparing.load(Ordering::Acquire)
         });
         request.unwrap().join().unwrap();
-        assert!(with(|state| state.suspended).unwrap(), "the request's suspend lands after the decision");
+        assert!(
+            with(|state| state.suspended).unwrap(),
+            "the request's suspend lands after the decision"
+        );
         resume_unless(|| preparing.load(Ordering::Acquire));
-        assert!(with(|state| state.suspended).unwrap(), "no resume while the run prepares");
+        assert!(
+            with(|state| state.suspended).unwrap(),
+            "no resume while the run prepares"
+        );
     }
 
     #[test]
@@ -918,7 +1528,7 @@ mod tests {
             suspended: true,
             ..State::default()
         };
-        select(&mut state, Row::Benchmark);
+        select(&mut state, MainRow::Benchmark);
         state.key(KEY_ENTER);
         assert!(state.requests.is_empty());
         assert!(state.view().is_none());
@@ -931,7 +1541,6 @@ mod tests {
         let mut state = State::default();
         assert!(!state.visible);
 
-        // Opening with D-pad down + Y held together toggles once and leaves selection on row 0.
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
             PadMenuState { open: true, suspended: false }
@@ -939,21 +1548,18 @@ mod tests {
         assert_eq!(state.selected, 0);
         assert_eq!(state.shown().hint, MAIN_HINT_PAD);
 
-        // Holding the chord across polls neither flickers nor moves the selection.
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
             PadMenuState { open: true, suspended: false }
         );
         assert_eq!(state.selected, 0);
 
-        // Releasing Y while keeping D-pad down held does not trigger a spurious down step.
         assert_eq!(
             state.poll_pad(PAD_DOWN, false),
             PadMenuState { open: true, suspended: false }
         );
         assert_eq!(state.selected, 0);
 
-        // Pressing Y again while D-pad down is held re-fires the chord and closes the menu.
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
             PadMenuState { open: false, suspended: false }
@@ -962,60 +1568,51 @@ mod tests {
     }
 
     #[test]
-    fn pad_dpad_a_and_b_navigate_submenu_and_b_closes_top_level() {
+    fn pad_navigates_player_vehicle_and_spawn_submenus_and_b_steps_back() {
         let mut state = State::default();
         state.poll_pad(PAD_DOWN | PAD_Y, true);
         state.poll_pad(0, false);
 
-        // D-pad up/down/left/right and A mirror the keyboard controls.
-        state.poll_pad(PAD_RIGHT, false);
+        // Open Player submenu (row 0) with A.
+        assert_eq!(MAIN_ROWS[state.selected], MainRow::PlayerMenu);
+        state.poll_pad(PAD_A, false);
         state.poll_pad(0, false);
-        assert_eq!(state.requests, [Request::ClockStep(1)]);
-        state.requests.clear();
+        assert_eq!(state.shown().title, "Player");
+        assert_eq!(state.shown().hint, SUBMENU_HINT_PAD);
 
-        // Move to Spawn (row 3) and step category with D-pad right/left, then open submenu with A.
-        for _ in 0..4 {
-            state.poll_pad(PAD_DOWN, false);
-            state.poll_pad(0, false);
-        }
-        state.poll_pad(PAD_UP, false);
+        // Toggle God mode (row 1) with A, then go back to Main with B.
+        state.poll_pad(PAD_A, false);
         state.poll_pad(0, false);
-        assert_eq!(ROWS[state.selected], Row::Spawn);
+        assert_eq!(state.requests, [Request::GodToggle]);
+        state.requests.clear();
+        state.poll_pad(PAD_B, false);
+        state.poll_pad(0, false);
+        assert!(state.submenu.is_none());
+
+        // Move to Vehicle submenu (row 1) and open it.
+        state.poll_pad(PAD_DOWN, false);
+        state.poll_pad(0, false);
+        assert_eq!(MAIN_ROWS[state.selected], MainRow::VehicleMenu);
+        state.poll_pad(PAD_A, false);
+        state.poll_pad(0, false);
+        assert_eq!(state.shown().title, "Vehicle");
+
+        // Row 1 is Spawn vehicle: cycle category, then open Spawn list with A.
         state.poll_pad(PAD_RIGHT, false);
         state.poll_pad(0, false);
         assert_eq!(state.category, 1);
-        state.poll_pad(PAD_LEFT, false);
-        state.poll_pad(0, false);
-        assert_eq!(state.category, 0);
-
         state.poll_pad(PAD_A, false);
         state.poll_pad(0, false);
-        assert!(state.submenu.is_some());
-        assert_eq!(state.shown().hint, SUBMENU_HINT_PAD);
+        assert_eq!(state.shown().hint, SPAWN_HINT_PAD);
 
-        // D-pad left inside the submenu also goes back to the top level without closing.
-        state.poll_pad(PAD_LEFT, false);
+        // B from Spawn list returns to Vehicle submenu, B again returns to Main, B again closes.
+        state.poll_pad(PAD_B, false);
+        state.poll_pad(0, false);
+        assert_eq!(state.shown().title, "Vehicle");
+        state.poll_pad(PAD_B, false);
         state.poll_pad(0, false);
         assert!(state.submenu.is_none());
         assert!(state.visible);
-
-        // Re-open submenu and verify B goes back without closing the menu.
-        state.poll_pad(PAD_A, false);
-        state.poll_pad(0, false);
-        assert!(state.submenu.is_some());
-        assert_eq!(
-            state.poll_pad(PAD_B, false),
-            PadMenuState { open: true, suspended: false }
-        );
-        assert!(state.submenu.is_none());
-        assert!(state.visible);
-
-        // Holding B does not close the top level until B is released and pressed again.
-        assert_eq!(
-            state.poll_pad(PAD_B, false),
-            PadMenuState { open: true, suspended: false }
-        );
-        state.poll_pad(0, false);
         assert_eq!(
             state.poll_pad(PAD_B, false),
             PadMenuState { open: false, suspended: false }
@@ -1032,7 +1629,6 @@ mod tests {
         );
         assert!(!state.visible);
 
-        // Resuming while the chord is still held does not open the menu.
         state.suspended = false;
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
@@ -1040,7 +1636,6 @@ mod tests {
         );
         assert!(!state.visible);
 
-        // Keyboard Backspace at top level still leaves the menu open.
         state.key(KEY_MENU);
         assert!(state.visible);
         state.key(KEY_BACK);
@@ -1055,7 +1650,7 @@ mod tests {
         set_noclip(false);
 
         let mut state = State { visible: true, ..State::default() };
-        select(&mut state, Row::PerfHud);
+        select(&mut state, MainRow::PerfHud);
         state.key(KEY_RIGHT);
         assert_eq!(crate::hud::level(), crate::hud::Level::Mini);
         state.key(KEY_ENTER);
@@ -1067,7 +1662,7 @@ mod tests {
         state.key(KEY_LEFT);
         assert_eq!(crate::hud::level(), crate::hud::Level::Ultra);
 
-        select(&mut state, Row::Noclip);
+        select(&mut state, MainRow::Noclip);
         state.key(KEY_RIGHT);
         assert!(noclip_on());
         state.key(KEY_LEFT);

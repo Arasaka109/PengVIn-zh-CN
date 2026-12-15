@@ -177,31 +177,31 @@ impl PresetValue<bool> for Switch {
     }
 }
 
-/// Whether a configured override pushes GPU pool 2 / RT memory usage above the Series X preset.
-trait ExceedsSeriesX: Copy {
-    fn exceeds_series_x(self, series_x: Self) -> bool;
+/// Whether a configured override pushes GPU pool 2 / RT memory usage above a console preset.
+trait ExceedsPreset: Copy {
+    fn exceeds_preset(self, preset: Self) -> bool;
 }
 
-impl ExceedsSeriesX for Quality {
-    fn exceeds_series_x(self, series_x: Self) -> bool {
-        (self as i32) > (series_x as i32)
+impl ExceedsPreset for Quality {
+    fn exceeds_preset(self, preset: Self) -> bool {
+        (self as i32) > (preset as i32)
     }
 }
 
-impl ExceedsSeriesX for bool {
-    fn exceeds_series_x(self, _series_x: Self) -> bool {
+impl ExceedsPreset for bool {
+    fn exceeds_preset(self, _preset: Self) -> bool {
         false
     }
 }
 
-impl ExceedsSeriesX for f32 {
-    fn exceeds_series_x(self, _series_x: Self) -> bool {
+impl ExceedsPreset for f32 {
+    fn exceeds_preset(self, _preset: Self) -> bool {
         false
     }
 }
 
-impl ExceedsSeriesX for u32 {
-    fn exceeds_series_x(self, _series_x: Self) -> bool {
+impl ExceedsPreset for u32 {
+    fn exceeds_preset(self, _preset: Self) -> bool {
         false
     }
 }
@@ -320,7 +320,7 @@ macro_rules! graphics {
                 if self.preset == Preset::Ps5Pro {
                     return true;
                 }
-                if $(self.$key.is_some_and(|v| ExceedsSeriesX::exceeds_series_x(v, PresetValue::<$ty>::value($series_x))) ||)* false {
+                if $(self.$key.is_some_and(|v| ExceedsPreset::exceeds_preset(v, PresetValue::<$ty>::value($series_x))) ||)* false {
                     return true;
                 }
                 self.rt_lod_light_shadows == Some(true)
@@ -335,6 +335,22 @@ macro_rules! graphics {
                     || self.world_height_shadow_quality.is_some_and(|v| v > 0.0)
                     || self.directional_screen_space_shadow_quality.is_some_and(|v| v > 0.0)
                     || self.vehicle_lod_bias.is_some_and(|v| v > 0.0)
+            }
+
+            /// Whether this graphics configuration exceeds the stock Series S preset (a higher console
+            /// preset or overrides pushed above Series S).
+            pub fn exceeds_series_s(&self) -> bool {
+                use {Quality::{High, Low, Medium}, Switch::{Off, On}};
+                if self.needs_larger_pools() || matches!(self.preset, Preset::SeriesX | Preset::Ps5) {
+                    return true;
+                }
+                if $(self.$key.is_some_and(|v| ExceedsPreset::exceeds_preset(v, PresetValue::<$ty>::value($series_s))) ||)* false {
+                    return true;
+                }
+                self.shadow_alpha_tinted_shadows == Some(true)
+                    || self.decoration_resolution_shift == Some(0)
+                    || self.grass_lod.is_some_and(|v| v > 0.8)
+                    || self.vehicle_hd_count.is_some_and(|v| v > 0)
             }
 
             /// The members the set settings write, in the title's member order.
@@ -807,6 +823,30 @@ mod tests {
         let mut water = Graphics::default();
         water.water_reflection_res_x = Some(1024);
         assert!(water.needs_larger_pools());
+    }
+
+    #[test]
+    fn exceeds_series_s_tracks_presets_and_overrides_above_series_s() {
+        let cases: [(&str, fn(&mut Graphics), bool); 8] = [
+            ("default console preset", |_| {}, false),
+            ("explicit series_s preset", |g| g.preset = Preset::SeriesS, false),
+            ("harmless and matching overrides", |g| {
+                g.motion_blur = Some(false);
+                g.bvh_quality = Some(Quality::Low);
+                g.texture_quality = Some(Quality::Medium);
+                g.grass_lod = Some(0.8);
+            }, false),
+            ("series_x preset", |g| g.preset = Preset::SeriesX, true),
+            ("ps5 preset", |g| g.preset = Preset::Ps5, true),
+            ("quality override above series_s", |g| g.bvh_quality = Some(Quality::Medium), true),
+            ("grass_lod above series_s", |g| g.grass_lod = Some(1.0), true),
+            ("vehicle_hd_count above series_s", |g| g.vehicle_hd_count = Some(1), true),
+        ];
+        for (name, configure, want) in cases {
+            let mut graphics = Graphics::default();
+            configure(&mut graphics);
+            assert_eq!(graphics.exceeds_series_s(), want, "case {name}");
+        }
     }
 
     #[test]

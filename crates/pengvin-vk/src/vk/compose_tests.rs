@@ -917,3 +917,188 @@ fn three_to_two_places_translucent_hud_details_over_a_native_scene() {
         }
     }
 }
+
+#[test]
+fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
+    use std::sync::Arc;
+
+    fn provide_studio_frame(width: u32, height: u32) -> Option<crate::mod_overlay::ExternalFrame> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in height / 4..(height * 3) / 4 {
+            for x in width / 4..(width * 3) / 4 {
+                let i = ((y * width + x) * 4) as usize;
+                // Premultiplied translucent magenta panel over the center of the screen.
+                rgba[i..i + 4].copy_from_slice(&[128, 0, 128, 128]);
+            }
+        }
+        Some(crate::mod_overlay::ExternalFrame {
+            width,
+            height,
+            generation: 1,
+            rgba_premul: Arc::from(rgba),
+            placement: [0.0, 0.0, 1.0, 1.0],
+        })
+    }
+
+    fn provide_second_mod_frame(width: u32, height: u32) -> Option<crate::mod_overlay::ExternalFrame> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in (height * 7) / 8..height {
+            for x in 0..width / 8 {
+                let i = ((y * width + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[0, 128, 128, 128]);
+            }
+        }
+        Some(crate::mod_overlay::ExternalFrame {
+            width,
+            height,
+            generation: 1,
+            rgba_premul: Arc::from(rgba),
+            placement: [0.0, 0.0, 1.0, 1.0],
+        })
+    }
+
+    crate::mod_overlay::register_external_overlay_provider(provide_studio_frame);
+    crate::mod_overlay::register_external_overlay_provider(provide_second_mod_frame);
+    crate::mod_overlay::register_external_overlay_provider(provide_studio_frame); // dedup
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let mut mod_overlays = crate::mod_overlay::ModOverlays::new(2);
+
+    // SDR: verify AMD FSR FG (record_shown) and DLSS-G/Apex NR/XeFG (record_layer + combine_layer)
+    // both match non-FG composition, while record_scene excludes the mod overlay from interpolation.
+    let sdr = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let scene_bytes: Vec<_> = (0..H)
+        .flat_map(|y| (0..W).flat_map(move |x| [20u8, ((x + y) % 180) as u8, 60u8, 255]))
+        .collect();
+    let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &scene_bytes);
+    let mut hud_bytes = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H / 8 {
+        for x in 0..W / 8 {
+            let i = ((y * W + x) * 4) as usize;
+            hud_bytes[i..i + 4].copy_from_slice(&[0, 100, 0, 100]);
+        }
+    }
+    let hud_img = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &hud_bytes);
+    let base_planes = [
+        Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
+        Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
+    ];
+
+    let whole_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
+        assert_eq!(overlays.len(), 2, "both registered mod overlay planes must compose");
+        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+        sdr.record(cmd, &combined, output, view, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, None, &[]);
+    });
+
+    let scene_only = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
+        assert!(!overlays.is_empty(), "external mod overlay plane");
+        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+        sdr.record_scene(cmd, &combined, output, view, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    });
+    assert_ne!(
+        pixel(&scene_only, W / 2, H / 2),
+        pixel(&whole_sdr, W / 2, H / 2),
+        "scene fed to frame generation must not contain the mod overlay"
+    );
+
+    let (frame, frame_view) = target(ctx, &sdr, 87);
+    let amd_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
+        assert!(!overlays.is_empty(), "external mod overlay plane");
+        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+        let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
+        sdr.cache_layer(&mut over, extent, true).expect("AMD SDR cache_layer");
+        sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        sdr.record_layer(cmd, extent, &over, None, None, &[]);
+        sdr.record_shown(
+            cmd,
+            (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            extent,
+            &over,
+            None,
+            &[],
+        );
+    });
+    let within = |a: &[u8], b: &[u8], tol: u8, what: &str| {
+        for y in 0..H {
+            for x in 0..W {
+                let pa = pixel(a, x, y);
+                let pb = pixel(b, x, y);
+                assert!(
+                    pa.into_iter().zip(pb).all(|(u, v)| u.abs_diff(v) <= tol),
+                    "{what} mismatch at ({x},{y}): got={pa:?} want={pb:?}"
+                );
+            }
+        }
+    };
+    within(&amd_sdr, &whole_sdr, 1, "AMD FSR FG SDR shown frame");
+
+    let dlssg_sdr = render_with(ctx, &sdr, 87, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
+        assert!(!overlays.is_empty(), "external mod overlay plane");
+        let combined: Vec<_> = base_planes.into_iter().chain(overlays).collect();
+        let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
+        sdr.cache_layer(&mut over, extent, false).expect("DLSS-G/Apex NR/XeFG SDR cache_layer");
+        sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_GENERAL);
+        sdr.record_layer(cmd, extent, &over, None, None, &[]);
+        sdr.combine_layer(
+            cmd,
+            (frame_view, VK_IMAGE_LAYOUT_GENERAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            extent,
+            &over,
+        );
+    });
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
+    within(&dlssg_sdr, &whole_sdr, 1, "DLSS-G/Apex NR/XeFG SDR combined frame");
+
+    // HDR10: verify AMD FSR FG HDR10 (record_layer onto grid + record_shown) matches prepare_hdr10.
+    let hdr = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    let pq_scene = pq_columns(ctx, &runner, |_| [420, 420, 420]);
+    let hdr_base = [
+        Plane { image: &pq_scene, space: Space::Pq, source: None, placement: None, key: None },
+        Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
+    ];
+
+    let whole_hdr = render_with(ctx, &hdr, 24, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 0, extent);
+        assert!(!overlays.is_empty(), "external mod overlay plane");
+        let combined: Vec<_> = hdr_base.into_iter().chain(overlays).collect();
+        let comp = hdr.prepare_hdr10(&combined, extent).expect("HDR10 composition with mod overlay");
+        hdr.record_prepared_hdr10(cmd, &comp, output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, None, &[]);
+    });
+
+    let (hdr_frame, hdr_frame_view) = target(ctx, &hdr, 24);
+    let amd_hdr = render_with(ctx, &hdr, 24, |cmd, output, view, extent| {
+        let overlays = mod_overlays.prepare(ctx, cmd, 1, extent);
+        assert!(!overlays.is_empty(), "external mod overlay plane");
+        let combined: Vec<_> = hdr_base.into_iter().chain(overlays).collect();
+        let mut over = hdr.split(&combined, extent, false).expect("HDR10 split with mod overlay");
+        hdr.cache_layer(&mut over, extent, true).expect("AMD HDR10 cache_layer");
+        hdr.record_scene(cmd, &combined, hdr_frame.image, hdr_frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        hdr.record_layer(cmd, extent, &over, None, None, &[]);
+        hdr.record_shown(
+            cmd,
+            (hdr_frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            extent,
+            &over,
+            None,
+            &[],
+        );
+    });
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, hdr_frame_view, std::ptr::null()) };
+    for x in [W / 8, W / 2, (W * 7) / 8] {
+        let got = rgb10(&amd_hdr, x);
+        let want = rgb10(&whole_hdr, x);
+        assert!(
+            got.into_iter().zip(want).all(|(u, v)| u.abs_diff(v) <= 2),
+            "AMD FSR FG HDR10 mismatch at x={x}: got={got:?} want={want:?}"
+        );
+    }
+
+    mod_overlays.destroy(ctx);
+}

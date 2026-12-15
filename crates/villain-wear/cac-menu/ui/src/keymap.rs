@@ -234,6 +234,79 @@ impl StartTapHold {
     }
 }
 
+/// Outcome of one tick of [`ClickHold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickHoldEv<T> {
+    /// Normal left-click: pass `click = true` to the UI.
+    Click,
+    /// Left button was held on `T` for at least `A_HOLD_MS`: combine `T`.
+    Combine(T),
+}
+
+/// Left-click tap / hold separator for combinable clothing/item cards.
+///
+/// Only presses that start over a combinable target (`target.is_some()`) are deferred to release
+/// or `A_HOLD_MS`; presses anywhere else (tabs, buttons, sliders, colour wheels, scrollbars,
+/// stage drag, modals) pass through as `ClickHoldEv::Click` immediately on press.
+#[derive(Clone, Copy, Debug)]
+pub struct ClickHold<T> {
+    pending: Option<(u64, T)>,
+    fired: bool,
+}
+
+impl<T> Default for ClickHold<T> {
+    fn default() -> Self {
+        Self { pending: None, fired: false }
+    }
+}
+
+impl<T: Copy + PartialEq> ClickHold<T> {
+    /// Advance by one tick.
+    /// - `click`: fresh left-button down edge this tick.
+    /// - `down`: left button is currently held.
+    /// - `target`: combinable UI target currently under the pointer, if any.
+    pub fn step(&mut self, now: u64, click: bool, down: bool, target: Option<T>) -> Option<ClickHoldEv<T>> {
+        if click {
+            self.pending = None;
+            self.fired = false;
+            if down {
+                if let Some(t) = target {
+                    self.pending = Some((now, t));
+                    return None;
+                }
+            }
+            // Non-combinable target, or press+release completed within one tick: instant click.
+            return Some(ClickHoldEv::Click);
+        }
+        if down {
+            if let Some((since, orig)) = self.pending {
+                if target != Some(orig) {
+                    self.pending = None;
+                    self.fired = false;
+                    return None;
+                }
+                if !self.fired && now.saturating_sub(since) >= A_HOLD_MS {
+                    self.fired = true;
+                    return Some(ClickHoldEv::Combine(orig));
+                }
+            }
+            None
+        } else if let Some((_, orig)) = self.pending.take() {
+            let tap = !self.fired && target == Some(orig);
+            self.fired = false;
+            tap.then_some(ClickHoldEv::Click)
+        } else {
+            self.fired = false;
+            None
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.fired = false;
+    }
+}
+
 /// The camera keys `CamKeyTracker` acts on, with the text the hint shows for each (key label, what it does). The hint is
 /// built from this table, so it cannot name a key the tracker does not act on (a test walks both).
 pub const CAMERA_KEYS: [(u16, &str, &str); 6] = [
@@ -428,6 +501,41 @@ mod tests {
         assert!(r.step(3010, [false; 4]).is_empty());
         assert!(r.step(3020, down).is_empty());
         assert!(r.step(3300, down).is_empty());
+    }
+
+    #[test]
+    fn click_hold_separates_quick_click_hold_combine_and_instant_controls() {
+        let mut h = ClickHold::<usize>::default();
+        // Non-combinable target (slider, tab, button, drag): instant click on press, never delayed.
+        assert_eq!(h.step(100, true, true, None), Some(ClickHoldEv::Click));
+        assert_eq!(h.step(700, false, true, None), None);
+        assert_eq!(h.step(750, false, false, None), None);
+
+        // Quick click on a combinable card: suppressed on press, fires Click on release before A_HOLD_MS.
+        assert_eq!(h.step(1000, true, true, Some(3)), None);
+        assert_eq!(h.step(1200, false, true, Some(3)), None);
+        assert_eq!(h.step(1250, false, false, Some(3)), Some(ClickHoldEv::Click));
+
+        // Same-tick press+release on a combinable card: fires Click immediately.
+        assert_eq!(h.step(2000, true, false, Some(3)), Some(ClickHoldEv::Click));
+
+        // Hold on a combinable card past A_HOLD_MS: fires Combine once while held, no Click on release.
+        assert_eq!(h.step(3000, true, true, Some(7)), None);
+        assert_eq!(h.step(3000 + A_HOLD_MS - 1, false, true, Some(7)), None);
+        assert_eq!(h.step(3000 + A_HOLD_MS, false, true, Some(7)), Some(ClickHoldEv::Combine(7)));
+        assert_eq!(h.step(3000 + A_HOLD_MS + 200, false, true, Some(7)), None);
+        assert_eq!(h.step(3000 + A_HOLD_MS + 250, false, false, Some(7)), None);
+
+        // Press on a combinable card then drag off before A_HOLD_MS: cancels both Combine and Click.
+        assert_eq!(h.step(5000, true, true, Some(2)), None);
+        assert_eq!(h.step(5100, false, true, Some(4)), None);
+        assert_eq!(h.step(5600, false, true, Some(4)), None);
+        assert_eq!(h.step(5650, false, false, Some(4)), None);
+
+        // Menu close clears an in-progress hold so it never fires later.
+        assert_eq!(h.step(6000, true, true, Some(5)), None);
+        h.clear();
+        assert_eq!(h.step(6100, false, false, Some(5)), None);
     }
 
 }

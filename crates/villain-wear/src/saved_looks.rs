@@ -198,10 +198,23 @@ fn save_book_in(dir: &Path, name: &str, book: &SlotBook) -> Result<(), String> {
     write_atomic_path(&path, &book.serialize())
 }
 
+fn without_model_anatomy(look: &Appearance) -> Appearance {
+    let mut cleaned = look.clone();
+    cleaned.outfit = Outfit::from_pieces(
+        look.outfit
+            .pieces()
+            .iter()
+            .copied()
+            .filter(|p| !crate::probe_logic::is_model_anatomy_piece(p.item)),
+    );
+    cleaned
+}
+
 fn book_from_entries(looks: &[(String, Appearance)]) -> SlotBook {
     let mut book = SlotBook::new();
     for (name, look) in looks {
-        if !book.set(name, look.clone()) {
+        let cleaned = without_model_anatomy(look);
+        if !book.set(name, cleaned) {
             crate::log(&format!(
                 "saved_looks: skipped slot '{name}' (pieces={} face={} hair={} cw={} mat={})",
                 look.outfit.len(),
@@ -344,12 +357,15 @@ pub fn clear_quick_outfit(lead: Gender) {
     QUICK_LOADED[idx].store(true, Relaxed);
 }
 
-/// Splits an `Appearance`'s outfit pieces into `(items, vars)` while stripping mock `BASE_PIECES` and zeros.
+/// Splits an `Appearance`'s outfit pieces into `(items, vars)` while stripping mock `BASE_PIECES`, zeros, and model anatomy pieces.
 pub fn split_look_pieces(look: &Appearance) -> (Vec<u32>, Vec<(u32, u32)>) {
     let mut items = Vec::with_capacity(look.outfit.len());
     let mut vars = Vec::new();
     for p in look.outfit.pieces() {
-        if p.item == 0 || (0xB0D1_0001..=0xB0D1_0003).contains(&p.item) {
+        if p.item == 0
+            || (0xB0D1_0001..=0xB0D1_0003).contains(&p.item)
+            || crate::probe_logic::is_model_anatomy_piece(p.item)
+        {
             continue;
         }
         if !items.contains(&p.item) {
@@ -375,7 +391,12 @@ pub fn capture_live_appearance(
     mat_overrides: &MatOverrideBook,
 ) -> Appearance {
     let mut look = Appearance::new();
-    look.outfit = Outfit::from_pieces(pieces.iter().copied());
+    look.outfit = Outfit::from_pieces(
+        pieces
+            .iter()
+            .copied()
+            .filter(|p| !crate::probe_logic::is_model_anatomy_piece(p.item)),
+    );
     {
         let b = cac_body_pure::shared::lock();
         if b.enabled {

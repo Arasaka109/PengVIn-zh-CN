@@ -155,7 +155,7 @@ const PED_TASK_TYPE_HASH: u64 = 0x50C4_00F3_3D4A_0D55;
 
 const SPAWN_TIMEOUT_MS: u64 = 15_000;
 const HIDE_AGAIN_MS: u64 = 500;
-const RELEASE_WAIT_MS: u64 = 1_000;
+const RELEASE_WAIT_MS: u64 = 50;
 const SHOW_FOR_MS: u64 = 3_000;
 const OWNER_WAIT_LOG_MS: u64 = 5_000;
 /// The copy stays unseen (the player shown) until its first look went on, at most this long (owner 12-10: the default
@@ -1675,10 +1675,16 @@ pub fn tick() {
             }
         }
         St::Showing => {
-            if c.park && want && !c.hidden {
-                // opened again within the show time: the parked copy is taken up at once
-                c.park = false;
-                c.st = St::Parked;
+            if want && !c.hidden {
+                ensure_player_shown(c.player);
+                if c.park {
+                    // opened again within the show time: the parked copy is taken up at once
+                    c.park = false;
+                    c.st = St::Parked;
+                } else {
+                    // switching to another target while the menu is open: don't sleep SHOW_FOR_MS
+                    *c = NO_COPY;
+                }
                 return;
             }
             if !crate::target_logic::showing_should_unhide(

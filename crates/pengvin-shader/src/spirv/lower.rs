@@ -291,6 +291,7 @@ pub(crate) struct LoweringCtx<'a> {
     written_track: Vec<WrittenRegs>,
     pub(crate) sbuffer_vsharp_cache: HashMap<[u32; 3], CachedSBufferVSharp>,
     pub(super) pack_tsharp_late: bool,
+    pub(super) inline_gather_format: bool,
     pub(super) loop_format: Option<([usize; 2], u8, super::mem::TypedVSharp)>,
     pub(super) comparison_image: Option<(u8, [u32; 2])>,
     pub(super) loop_images: Option<[(usize, [u32; 2]); 2]>,
@@ -396,6 +397,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub card_fmt_var: [Option<u32>; 2],
     pub typed_fmt_var: Option<u32>,
     pub(super) guarded_formats: Vec<super::mem::GuardedFormat>,
+    pub(super) block_index_windows: HashMap<(u32, [u32; 4], Option<u8>, usize), super::mem::MeshIndexWindow>,
     half_rounds: HashMap<usize, super::rounding::Rounds>,
     pub(crate) half_by_variable: bool,
     round_half_var: Option<u32>,
@@ -636,7 +638,7 @@ fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
     opts.target.fast_shaders
         && program.len() == 4864
         && opts.stage == ShaderStage::Compute
-        && opts.target.gfx == super::HostGfx::Gfx12
+        && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
         && opts.target.native_lanes()
         && !opts.target.nvidia_shapes
         && opts.wave64
@@ -793,14 +795,24 @@ pub(crate) fn lower_program<'a>(
     }
 
     let plain_build = harness.is_none() && opts.probe.is_none();
-    let native_gfx12 = opts.target.gfx == super::HostGfx::Gfx12
+    let native_amd = matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
         && opts.target.native_lanes()
         && !wave_halves
         && plain_build
         && !rq.is_active()
         && opts.card_check.is_none()
         && opts.card_range.is_none();
+    let native_gfx12 = native_amd && opts.target.gfx == super::HostGfx::Gfx12;
     let plain_wave32 = !opts.wave64 && quad_derivatives.is_none();
+    let multi_mimg_compute = opts.stage == ShaderStage::Compute
+        && plain_wave32
+        && cfg
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter(|inst| inst.encoding == Encoding::Mimg)
+            .nth(1)
+            .is_some();
     let nvidia_shapes = opts.target.nvidia_shapes && plain_build;
     let scc_var = {
         let bool_ty = b.ty_bool();
@@ -918,15 +930,10 @@ pub(crate) fn lower_program<'a>(
         pack_tsharp_late: native_gfx12
             && match opts.stage {
                 ShaderStage::Pixel => opts.wave64,
-                ShaderStage::Compute if plain_wave32 => cfg
-                    .blocks
-                    .iter()
-                    .flat_map(|block| &block.insts)
-                    .filter(|inst| inst.encoding == Encoding::Mimg)
-                    .nth(1)
-                    .is_some(),
+                ShaderStage::Compute => multi_mimg_compute,
                 _ => false,
             },
+        inline_gather_format: native_amd && multi_mimg_compute,
         subgroup_local_id_var: None,
         workgroup_id_var: None,
         mesh_grid: None,
@@ -935,11 +942,11 @@ pub(crate) fn lower_program<'a>(
         lds_var: None,
         lds_dwords,
         s28_exposure: None,
-        s46_raymarch: native_gfx12 && plain_wave32 && !nvidia_shapes
+        s46_raymarch: native_amd && plain_wave32 && !nvidia_shapes
             && lds_dwords == 512 && is_s46_raymarch(&plan.program, opts),
-        s83_bloom: native_gfx12 && !nvidia_shapes && quad_derivatives.is_none()
+        s83_bloom: native_amd && !nvidia_shapes && quad_derivatives.is_none()
             && lds_dwords == 2048 && is_s83_bloom(&plan.program, opts),
-        s49_injection: native_gfx12 && plain_wave32 && !nvidia_shapes
+        s49_injection: native_amd && plain_wave32 && !nvidia_shapes
             && lds_dwords == 768 && is_s49_injection(&plan.program, opts),
         lds_sink: lds_dwords.max(1) < max_lds_bytes / 4,
         scratch_var: None,
@@ -1007,7 +1014,7 @@ pub(crate) fn lower_program<'a>(
         cur_elide_salu_bool: false,
         cur_cache_salu_bool: false,
         active_subgroup_mask: None,
-        native_lane_predicates: native_gfx12
+        native_lane_predicates: native_amd
             && match opts.stage {
                 ShaderStage::Pixel => true,
                 ShaderStage::Mesh => opts.wave64 && super::every_lane_on_host(opts),
@@ -1056,6 +1063,7 @@ pub(crate) fn lower_program<'a>(
         card_fmt_var: [None; 2],
         typed_fmt_var: None,
         guarded_formats: Vec::new(),
+        block_index_windows: HashMap::new(),
         half_by_variable: half_rounds.values().any(|&r| r == super::rounding::Rounds::ByVariable),
         half_rounds,
         round_half_var: None,
@@ -1069,7 +1077,7 @@ pub(crate) fn lower_program<'a>(
         table_cbv,
         table_cbv_slots,
         buffer_modes: if opts.stage == ShaderStage::Mesh
-            && opts.target.gfx == super::HostGfx::Gfx12
+            && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
             && opts.wave64
             && opts.target.native_lanes()
             && !opts.target.nvidia_shapes
@@ -1200,7 +1208,13 @@ pub(crate) fn lower_program<'a>(
             ctx.native_readfirstlane(),
         );
     }
-    if ctx.flush_f32_inputs {
+    let has_omod = !ctx.flush_f32_inputs
+        && cfg.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.fields(opts.wave64), Fields::Valu(v) if v.omod != 0))
+        });
+    if ctx.flush_f32_inputs || has_omod {
         ctx.fp_clean = super::fp_clean::analyze(
             cfg,
             &ctx.exec_in,
@@ -1242,11 +1256,11 @@ pub(crate) fn lower_program<'a>(
             );
         }
         ctx.vgpr_live_out = vgpr_out;
-        if nvidia_shapes && !ctx.rq.is_active() {
-            let (_, s_out, _, scc_out) = cfg.compute_sgpr_liveness(opts.wave64, |_, _, _| {});
-            ctx.sgpr_live_out = s_out;
-            ctx.scc_live_out = scc_out;
-        }
+    }
+    if (nvidia_shapes || ctx.amd_lane_elision()) && !ctx.rq.is_active() {
+        let (_, s_out, _, scc_out) = cfg.compute_sgpr_liveness(opts.wave64, |_, _, _| {});
+        ctx.sgpr_live_out = s_out;
+        ctx.scc_live_out = scc_out;
     }
 
     if native_gfx12
@@ -1508,13 +1522,23 @@ impl<'a> LoweringCtx<'a> {
         self.cache.clear();
         self.mbcnt_low = None;
         self.sbuffer_vsharp_cache.clear();
+        self.block_index_windows.clear();
         self.flushed_f32.clear();
         self.active_subgroup_mask = None;
     }
 
     #[inline]
+    pub(crate) fn amd_lane_elision(&self) -> bool {
+        self.opts.target.gfx == super::HostGfx::Gfx10_3
+            && self.opts.target.native_lanes()
+            && !self.wave_halves
+            && self.harness.is_none()
+            && self.opts.probe.is_none()
+    }
+
+    #[inline]
     pub(crate) fn lane_bool_elision_enabled(&self) -> bool {
-        self.nvidia_shapes
+        (self.nvidia_shapes || self.amd_lane_elision())
             && self.harness.is_none()
             && self.opts.probe.is_none()
             && !self.rq.is_active()
@@ -1563,6 +1587,7 @@ impl<'a> LoweringCtx<'a> {
         });
         self.cache = saved;
         self.sbuffer_vsharp_cache.clear();
+        self.block_index_windows.clear();
         self.flushed_f32.clear();
     }
 
@@ -1852,7 +1877,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn invariant_format(&mut self, body: &Region) -> Option<([usize; 2], u8, super::mem::TypedVSharp)> {
         if self.opts.stage != ShaderStage::Compute
-            || self.opts.target.gfx != super::HostGfx::Gfx12
+            || !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
             || !self.opts.target.native_lanes()
             || self.wave64
             || !self.native_buffers()
@@ -2568,7 +2593,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
-        if self.nvidia_shapes && self.in_region && mask_exec {
+        if (self.nvidia_shapes || self.amd_lane_elision()) && self.in_region && mask_exec {
             let zero = self.b.const_u32(0);
             let lo = self.b.emit_res(OP_COPY_OBJECT, u32_ty, &[zero]);
             let hi = if self.wave64 {
@@ -2624,7 +2649,7 @@ impl<'a> LoweringCtx<'a> {
                 ctx.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred_bool, act])
             }
         };
-        if self.nvidia_shapes {
+        if self.nvidia_shapes || self.amd_lane_elision() {
             match self.cur_lane_bool_mode {
                 LaneBoolMode::LocalOnly => {
                     let eff = eff_for_cache(self);
@@ -2757,6 +2782,7 @@ impl<'a> LoweringCtx<'a> {
         if let Some(ref s) = saved {
             self.cache = s.clone();
             self.sbuffer_vsharp_cache.clear();
+            self.block_index_windows.clear();
             self.flushed_f32.clear();
             self.push_written_track();
         } else {
@@ -4730,7 +4756,7 @@ impl<'a> LoweringCtx<'a> {
                 let enabled = self.opts.stage == ShaderStage::Mesh
                     && self.wave64
                     && self.cfg.modifies_exec
-                    && self.opts.target.gfx == super::HostGfx::Gfx12
+                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
                     && self.opts.target.native_lanes()
                     && self.harness.is_none()
                     && self.opts.probe.is_none()
@@ -4826,7 +4852,7 @@ impl<'a> LoweringCtx<'a> {
                     self.task.triangle = Some(source);
                 }
                 if matches!(self.opts.stage, ShaderStage::Mesh | ShaderStage::Compute)
-                    && self.opts.target.gfx == super::HostGfx::Gfx12
+                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
                     && self.opts.target.native_lanes()
                     && self.harness.is_none() && self.opts.probe.is_none()
                     && !self.w64.active() && !self.rq.is_active() && !self.nvidia_shapes
@@ -5028,6 +5054,7 @@ impl<'a> LoweringCtx<'a> {
         if let Some(s) = saved {
             self.cache = s.clone();
             self.sbuffer_vsharp_cache.clear();
+            self.block_index_windows.clear();
             self.flushed_f32.clear();
             self.push_written_track();
         } else {
@@ -5243,6 +5270,7 @@ impl<'a> LoweringCtx<'a> {
                     if let Some(ref s) = saved {
                         self.cache = s.clone();
                         self.sbuffer_vsharp_cache.clear();
+                        self.block_index_windows.clear();
                         self.flushed_f32.clear();
                         self.push_written_track();
                     } else {
@@ -5271,6 +5299,7 @@ impl<'a> LoweringCtx<'a> {
                     if let Some(ref s) = saved {
                         self.cache = s.clone();
                         self.sbuffer_vsharp_cache.clear();
+                        self.block_index_windows.clear();
                         self.flushed_f32.clear();
                         self.push_written_track();
                     } else {
@@ -5285,6 +5314,7 @@ impl<'a> LoweringCtx<'a> {
                     if let Some(ref s) = saved {
                         self.cache = s.clone();
                         self.sbuffer_vsharp_cache.clear();
+                        self.block_index_windows.clear();
                         self.flushed_f32.clear();
                         self.push_written_track();
                     } else {
@@ -5314,6 +5344,7 @@ impl<'a> LoweringCtx<'a> {
                     if let Some(ref s) = saved {
                         self.cache = s.clone();
                         self.sbuffer_vsharp_cache.clear();
+                        self.block_index_windows.clear();
                         self.flushed_f32.clear();
                         self.push_written_track();
                     } else {
@@ -6211,7 +6242,7 @@ impl<'a> LoweringCtx<'a> {
                     self.quads,
                     self.w64.plan.needs_lds_sync,
                     self.w64.active(),
-                    self.w64.active() || self.nvidia_shapes,
+                    self.w64.active() || self.nvidia_shapes || self.amd_lane_elision(),
                 )
                 && !(i..plan.end).any(|k| reductions.contains_key(&k))
                 && !each_probe.is_some_and(|p| insts[i..plan.end].iter().any(|inst| inst.offset == p.after as usize))
@@ -6363,6 +6394,7 @@ impl<'a> LoweringCtx<'a> {
         if let Some(ref s) = saved {
             self.cache = s.clone();
             self.sbuffer_vsharp_cache.clear();
+            self.block_index_windows.clear();
             self.flushed_f32.clear();
             self.push_written_track();
         } else {
@@ -6556,7 +6588,7 @@ impl<'a> LoweringCtx<'a> {
                         };
                         self.w64_ballot(eff)
                     } else {
-                        self.ballot_lane_bool(pred, !self.nvidia_shapes && remask)
+                        self.ballot_lane_bool(pred, !(self.nvidia_shapes || self.amd_lane_elision()) && remask)
                     };
                     ballots.insert((pred_val, is_local), b);
                     b

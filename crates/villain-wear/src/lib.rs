@@ -233,9 +233,46 @@ pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String
     }
 }
 
+pub(crate) fn builtin_data(name: &str) -> Option<&'static str> {
+    match name {
+        "catalog-kerosene.tsv" => Some(include_str!("../data/catalog-kerosene.tsv")),
+        "catalog-menyoo.tsv" => Some(include_str!("../data/catalog-menyoo.tsv")),
+        "catalog-modmee-extra.tsv" => Some(include_str!("../data/catalog-modmee-extra.tsv")),
+        "catalog-models.tsv" => Some(include_str!("../data/catalog-models.tsv")),
+        "catalog-basemesh.tsv" => Some(include_str!("../data/catalog-basemesh.tsv")),
+        "catalog-tattoo-zones.tsv" => Some(include_str!("../data/catalog-tattoo-zones.tsv")),
+        "catalog-owner-names.tsv" => Some(include_str!("../data/catalog-owner-names.tsv")),
+        "catalog-people.tsv" => Some(include_str!("../data/catalog-people.tsv")),
+        "catalog-people-models.tsv" => Some(include_str!("../data/catalog-people-models.tsv")),
+        "villain-wear-story-cast.tsv" => Some(include_str!("../data/villain-wear-story-cast.tsv")),
+        "villain-wear-furry.tsv" => Some(include_str!("../data/villain-wear-furry.tsv")),
+        "villain-wear-fur-palette.tsv" => Some(include_str!("../data/villain-wear-fur-palette.tsv")),
+        "villain-wear-anims.tsv" => Some(include_str!("../data/villain-wear-anims.tsv")),
+        "villain-wear-unavailable.tsv" => Some(include_str!("../data/villain-wear-unavailable.tsv")),
+        "villain-wear-pack-owners.tsv" => Some(include_str!("../data/villain-wear-pack-owners.tsv")),
+        "villain-wear-heights.tsv" => Some(include_str!("../data/villain-wear-heights.tsv")),
+        _ => None,
+    }
+}
+
+/// Reads `name` from the data folder when present, falling back to the embedded copy so
+/// Villain Wear works out of the box with zero external files on disk.
+pub(crate) fn read_data_or_builtin(name: &str, max: u64) -> Option<String> {
+    if let Some(path) = beside(name) {
+        if let Ok(text) = read_small(&path, max) {
+            return Some(text);
+        }
+    }
+    builtin_data(name).map(str::to_owned)
+}
+
 pub(crate) fn read_beside(name: &str, max: u64) -> Option<Result<String, String>> {
-    let path = beside(name)?;
-    path.exists().then(|| read_small(&path, max))
+    if let Some(path) = beside(name) {
+        if path.exists() {
+            return Some(read_small(&path, max));
+        }
+    }
+    builtin_data(name).map(|s| Ok(s.to_owned()))
 }
 
 pub(crate) fn write_beside_atomic(name: &str, text: &str) -> bool {
@@ -265,8 +302,7 @@ pub(crate) fn log(line: &str) {
 pub(crate) fn heights() -> cac_core::height::HeightBook {
     let Ok(mut g) = HEIGHTS.lock() else { return cac_core::height::HeightBook::new() };
     if g.is_none() {
-        let b = beside(cac_core::height::FILE)
-            .and_then(|p| read_small(&p, 4 * 1024 * 1024).ok())
+        let b = read_data_or_builtin(cac_core::height::FILE, 4 * 1024 * 1024)
             .map(|t| cac_core::height::HeightBook::parse(&t))
             .unwrap_or_default();
         *g = Some(b);
@@ -292,50 +328,38 @@ fn load_catalog() -> Catalog {
     let mut all = Catalog::new();
     // catalog-modmee-extra.tsv: Modmee 0.31.16 masks, face covers and head wraps no other catalog lists (12-13)
     for name in ["catalog-kerosene.tsv", "catalog-menyoo.tsv", "catalog-modmee-extra.tsv"] {
-        let Some(path) = beside(name) else { continue };
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
+        if let Some(text) = read_data_or_builtin(name, MAX_CATALOG_BYTES) {
             if let Ok(c) = Catalog::from_tsv(&text) {
                 log(&format!("{name}: {} items", c.len()));
                 all.merge(c);
             }
         }
     }
-    if let Some(path) = beside(cac_core::people::PIECES_FILE) {
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
-            // "People's Pieces" go under the worn slot the game's sweep found (people_slots.rs); the rest stay out
-            let slots = beside(cac_core::people::SLOTS_FILE)
-                .and_then(|p| read_small(&p, MAX_CATALOG_BYTES).ok())
-                .map(|t| cac_core::people::parse_slots(&t))
-                .unwrap_or_default();
-            if let Ok(p) = cac_core::people::load_pieces_slotted(&text, &slots, &mut all) {
-                log(&format!("{}: {} pieces, {} by worn slot ({} slot rows), {} unsorted", cac_core::people::PIECES_FILE, p.len(), p.slotted, slots.len(), p.unsorted.len()));
-                let _ = PEOPLE_PIECES.set(p);
-            }
+    if let Some(text) = read_data_or_builtin(cac_core::people::PIECES_FILE, MAX_CATALOG_BYTES) {
+        // "People's Pieces" go under the worn slot the game's sweep found (people_slots.rs); the rest stay out
+        let slots = read_data_or_builtin(cac_core::people::SLOTS_FILE, MAX_CATALOG_BYTES)
+            .map(|t| cac_core::people::parse_slots(&t))
+            .unwrap_or_default();
+        if let Ok(p) = cac_core::people::load_pieces_slotted(&text, &slots, &mut all) {
+            log(&format!("{}: {} pieces, {} by worn slot ({} slot rows), {} unsorted", cac_core::people::PIECES_FILE, p.len(), p.slotted, slots.len(), p.unsorted.len()));
+            let _ = PEOPLE_PIECES.set(p);
         }
     }
-    if let Some(path) = beside("catalog-basemesh.tsv") {
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
-            if let Ok(t) = BaseTable::from_tsv(&text) {
-                all.set_bases(t);
-            }
+    if let Some(text) = read_data_or_builtin("catalog-basemesh.tsv", MAX_CATALOG_BYTES) {
+        if let Ok(t) = BaseTable::from_tsv(&text) {
+            all.set_bases(t);
         }
     }
-    if let Some(path) = beside(STYLES_FILE) {
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
-            if let Ok(t) = cac_core::StyleTable::from_tsv(&text) {
-                all.set_styles(t);
-            }
+    if let Some(text) = read_data_or_builtin(STYLES_FILE, MAX_CATALOG_BYTES) {
+        if let Ok(t) = cac_core::StyleTable::from_tsv(&text) {
+            all.set_styles(t);
         }
     }
-    if let Some(path) = beside("catalog-tattoo-zones.tsv") {
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
-            let _ = all.set_tattoo_zones(&text);
-        }
+    if let Some(text) = read_data_or_builtin("catalog-tattoo-zones.tsv", MAX_CATALOG_BYTES) {
+        let _ = all.set_tattoo_zones(&text);
     }
-    if let Some(path) = beside("catalog-owner-names.tsv") {
-        if let Ok(text) = read_small(&path, MAX_CATALOG_BYTES) {
-            let _ = all.set_owner_names(&text);
-        }
+    if let Some(text) = read_data_or_builtin("catalog-owner-names.tsv", MAX_CATALOG_BYTES) {
+        let _ = all.set_owner_names(&text);
     }
     let fur = crate::characters::fur_list();
     let _ = all.set_unisex(&fur);
@@ -368,6 +392,17 @@ pub fn set_title_frame(f: fn() -> (u32, u32)) {
     let _ = input::hooks::TITLE_FRAME.set(f);
 }
 
+/// Registers a shared `script_interpret` tick dispatcher (e.g. PengVIn's `script_hook`) so
+/// `vise_link` chains cleanly when another subsystem already hooked `+0x3de_2550`.
+pub fn set_script_tick_registrar(registrar: fn(fn(usize) -> bool)) {
+    vise_link::set_script_tick_registrar(registrar);
+}
+
+/// Registers PengVIn's built-in 1.0.2.1 native table so `vise_link` works with zero external files.
+pub fn set_builtin_natives(table: &'static [(&'static str, u64, u32)]) {
+    vise_link::set_builtin_natives(table);
+}
+
 /// True while the Wear studio owns input (the menu is open). Read-only hook for the title's residency.
 pub fn studio_open() -> bool {
     input::hooks::studio_open()
@@ -391,6 +426,7 @@ pub unsafe fn install(game: usize, data_dir: PathBuf) {
     }
 
     GAME_BASE.store(game, std::sync::atomic::Ordering::Release);
+    ensure_default_render_config(&data_dir);
     addon_host::init_registered_addons(&data_dir);
     let rt = runtime::start(load_catalog(), load_slots());
     let _ = CATALOG.set(rt.catalog.clone());
@@ -485,6 +521,18 @@ pub unsafe fn install(game: usize, data_dir: PathBuf) {
     }
 }
 
+const DEFAULT_RENDER_CONFIG: &str = include_str!("../release-render.txt");
+
+fn ensure_default_render_config(data_dir: &std::path::Path) {
+    let path = data_dir.join("villain-wear-render.txt");
+    if !path.exists() {
+        match std::fs::write(&path, DEFAULT_RENDER_CONFIG) {
+            Ok(()) => log("created default villain-wear-render.txt from release defaults"),
+            Err(e) => log(&format!("could not create default villain-wear-render.txt: {e}")),
+        }
+    }
+}
+
 /// Whether the built-in Protagonist Swap (`pswap`) is enabled for this session.
 /// Disabled when `character_hooks = on`, or when `look_swap` / `protag_swap` is set to `off|0|false|no`
 /// (case-insensitive; last matching line wins).
@@ -542,5 +590,30 @@ mod builtin_swap_tests {
         assert!(parse_builtin_swap("# protag_swap = off\n", false));
         assert!(parse_builtin_swap("protag_swap = off\nprotag_swap = on\n", false));
         assert!(!parse_builtin_swap("look_swap = on\nprotag_swap = off\n", false));
+    }
+
+    #[test]
+    fn ensure_default_render_config_seeds_once_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "villain-wear-seed-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("villain-wear-render.txt");
+
+        super::ensure_default_render_config(&dir);
+        let seeded = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(seeded, super::DEFAULT_RENDER_CONFIG);
+        assert_eq!(
+            crate::wears_logic::parse_value(&seeded, "mode").as_deref(),
+            Some("canvas")
+        );
+
+        std::fs::write(&file, "mode = off\n").unwrap();
+        super::ensure_default_render_config(&dir);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mode = off\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

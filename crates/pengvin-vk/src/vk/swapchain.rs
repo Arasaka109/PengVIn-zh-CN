@@ -1607,17 +1607,17 @@ impl SwapchainPresenter {
             self.layered_upload(cmd, slot);
             self.menu_overlay.prepare(self.ctx, cmd, slot, self.extent);
         }
-        let mod_overlay = self
-            .composer
-            .is_some()
-            .then(|| self.mod_overlays.prepare(self.ctx, cmd, slot, self.extent))
-            .flatten();
+        let mod_overlays = if self.composer.is_some() {
+            self.mod_overlays.prepare(self.ctx, cmd, slot, self.extent)
+        } else {
+            Vec::new()
+        };
         let combined_planes: Vec<Plane<'_>>;
-        let (planes, hdr_composition) = if let Some(overlay) = mod_overlay {
+        let (planes, hdr_composition) = if !mod_overlays.is_empty() {
             combined_planes = planes
                 .iter()
                 .copied()
-                .chain(std::iter::once(overlay))
+                .chain(mod_overlays)
                 .collect();
             let hdr_comp = if hdr10 {
                 Some(

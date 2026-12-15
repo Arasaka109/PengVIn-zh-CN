@@ -2370,6 +2370,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerosene"
+version = "0.2.3"
+dependencies = [
+ "cc",
+ "object",
+ "pengvin-mod",
+ "serde_json",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,8 +3260,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "image",
  "libc",
  "libdeflater",
+ "object",
  "pengvin-core",
  "pengvin-game",
  "pengvin-gpu",
@@ -3264,7 +3276,9 @@ dependencies = [
  "pengvin-profile",
  "pengvin-shader",
  "pengvin-win32",
+ "pulldown-cmark",
  "rico",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha1",

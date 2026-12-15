@@ -49,12 +49,41 @@ const SERIES_X_POOL_2_MB: u64 = 2199;
 const POOL_2_HELD_MB: u64 = 3223;
 const SERIES_X_TRANSIENT_MB: u64 = 710;
 
-/// A Series S pool 2 (1,277 MiB) holds an output up to 1920x1080: at 2560x1440, with the 3840x2160 UI overlay,
-/// it refuses 8 MiB during Game Init (int3 at +0x2219650).
+/// A Series S pool 2 (1,277 MiB) holds the console's stock 1920x1080 output rendered at 2/3 scale
+/// (1280x720) with the Series S graphics preset. Above 1920x1080 output (with the 3840x2160 UI
+/// overlay), above 1280x720 internal render (e.g. Ultra Quality ~1476x830 or Native 1920x1080),
+/// or with graphics settings above Series S, it refuses allocations during Game Init (int3 at
+/// +0x2219650).
 const SERIES_S_OUTPUT_PIXELS: u64 = 1920 * 1080;
+const SERIES_S_RENDER_PIXELS: u64 = 1280 * 720;
 
-pub(crate) fn outgrows_series_s((width, height): (u32, u32)) -> bool {
-    u64::from(width) * u64::from(height) > SERIES_S_OUTPUT_PIXELS
+/// Why a boot's Series S pool 2 (1,277 MiB) needs to grow to the Series X stock (2,199 MiB), or
+/// `None` when the Series S stock size already holds it.
+pub fn series_s_growth_reason(
+    output: (u32, u32),
+    render: Option<(u32, u32)>,
+    series_s_heavy_graphics: bool,
+) -> Option<String> {
+    if u64::from(output.0) * u64::from(output.1) > SERIES_S_OUTPUT_PIXELS {
+        return Some(format!("for a {}x{} output", output.0, output.1));
+    }
+    if let Some((w, h)) = render
+        && u64::from(w) * u64::from(h) > SERIES_S_RENDER_PIXELS
+    {
+        return Some(format!("for a {w}x{h} render"));
+    }
+    if series_s_heavy_graphics {
+        return Some("for graphics settings above Series S".to_string());
+    }
+    None
+}
+
+pub fn outgrows_series_s(
+    output: (u32, u32),
+    render: Option<(u32, u32)>,
+    series_s_heavy_graphics: bool,
+) -> bool {
+    series_s_growth_reason(output, render, series_s_heavy_graphics).is_some()
 }
 
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
@@ -158,22 +187,34 @@ pub(crate) fn target_sizes(
     }
 }
 
+/// Boot display and graphics sizing inputs for [`apply`].
+#[derive(Debug, Clone, Copy)]
+pub struct BootSizing {
+    pub output: (u32, u32),
+    /// Render size used for >1440p / Series X pool growth (may be `Some(output)` when live
+    /// FidelityFX quality switching is active).
+    pub render: Option<(u32, u32)>,
+    /// Actual internal render size at boot, used so Series S keeps its stock 1,277 MiB pool 2 at
+    /// 1080p Quality (1280x720) and below.
+    pub boot_render: Option<(u32, u32)>,
+    pub heavy_graphics: bool,
+    pub series_s_heavy_graphics: bool,
+    pub slot2_demand: bool,
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
-pub unsafe fn apply(
-    base: usize,
-    size: usize,
-    output: (u32, u32),
-    render: Option<(u32, u32)>,
-    heavy_graphics: bool,
-    slot2_demand: bool,
-) {
-    let Some((pool_2_mb, transient_mb, why)) = target_sizes(render, heavy_graphics, slot2_demand) else {
+pub unsafe fn apply(base: usize, size: usize, sizing: BootSizing) {
+    let Some((pool_2_mb, transient_mb, why)) =
+        target_sizes(sizing.render, sizing.heavy_graphics, sizing.slot2_demand)
+    else {
         let code = pool_2_code(SERIES_X_POOL_2_MB);
         // SAFETY: the caller's promise.
-        if outgrows_series_s(output) && unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code)]) } {
-            let (w, h) = output;
-            println!("pool 2: {SERIES_X_POOL_2_MB} MiB as a Series S too for a {w}x{h} output, in place of 1277");
+        if let Some(why) =
+            series_s_growth_reason(sizing.output, sizing.boot_render, sizing.series_s_heavy_graphics)
+            && unsafe { write_all(base, size, "pool 2", &[(&POOL_2[0], code)]) }
+        {
+            println!("pool 2: {SERIES_X_POOL_2_MB} MiB as a Series S too {why}, in place of 1277");
         }
         return;
     };
@@ -199,16 +240,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_series_s_takes_the_series_x_pool_2_only_above_1920x1080() {
+    fn a_series_s_takes_the_series_x_pool_2_when_output_render_or_settings_outgrow_stock() {
+        use crate::resolution::Fsr4Preset;
+
         assert_eq!(pool_2_code(SERIES_X_POOL_2_MB), POOL_2[1].bytes, "the size a Series X holds");
-        for (output, want) in [
-            ((1280, 720), false),
-            ((1920, 1080), false),
-            ((1920, 1200), true),
-            ((2560, 1440), true),
-            ((3840, 2160), true),
-        ] {
-            assert_eq!(outgrows_series_s(output), want, "{output:?}");
+        let cases = [
+            ("720p_stock", (1280, 720), None, false, false),
+            ("720p_native", (1280, 720), Some((1280, 720)), false, false),
+            ("936p_ultra_quality_fits_720p", (1664, 936), Some(render_size((1664, 936), Fsr4Preset::UltraQuality.scale())), false, false),
+            ("936p_native_outgrows", (1664, 936), Some((1664, 936)), false, true),
+            ("1080p_stock_no_render_override", (1920, 1080), None, false, false),
+            ("1080p_ultra_performance", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::UltraPerformance.scale())), false, false),
+            ("1080p_performance", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Performance.scale())), false, false),
+            ("1080p_balanced", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Balanced.scale())), false, false),
+            ("1080p_quality_1280x720", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::Quality.scale())), false, false),
+            ("1080p_ultra_quality_1476x830", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::UltraQuality.scale())), false, true),
+            ("1080p_native_1920x1080", (1920, 1080), Some(render_size((1920, 1080), Fsr4Preset::NativeAA.scale())), false, true),
+            ("1080p_render_scale_0_75", (1920, 1080), Some(render_size((1920, 1080), 0.75)), false, true),
+            ("1080p_quality_with_series_s_heavy_graphics", (1920, 1080), Some((1280, 720)), true, true),
+            ("1200p_performance_output_outgrows", (1920, 1200), Some((960, 600)), false, true),
+            ("1440p_performance_output_outgrows", (2560, 1440), Some((1280, 720)), false, true),
+            ("4k_stock_output_outgrows", (3840, 2160), None, false, true),
+        ];
+        for (name, output, render, series_s_heavy, want) in cases {
+            assert_eq!(outgrows_series_s(output, render, series_s_heavy), want, "case {name}");
         }
     }
 

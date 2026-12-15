@@ -22,7 +22,7 @@ impl<'a> LoweringCtx<'a> {
         let lo = self.read_sgpr(126);
         let mask = if self.wave64
             && self.opts.stage == super::ShaderStage::Pixel
-            && self.opts.target.gfx == HostGfx::Gfx12
+            && matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
             && self.opts.probe.is_none()
             && self.opts.card_check.is_none()
             && self.opts.card_range.is_none()

@@ -256,16 +256,12 @@ pub fn run(args: Args) -> ExitCode {
     started(&asked, "pengvin run", &wanted, &reporter)
 }
 
-pub fn play(profile: Option<String>, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
-    let flags = match gpu.map(gpu_flags).transpose() {
-        Ok(flags) => flags.unwrap_or_default(),
+/// The launcher's Play: its config file, profile and one-run flags, on the picked card.
+pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
+    match gpu.map(gpu_flags).transpose() {
+        Ok(flags) => asked.flags.extend(flags.unwrap_or_default()),
         Err(failure) => return refused(reporter, &[failure]),
-    };
-    let asked = Asked {
-        file: None,
-        profile,
-        flags,
-    };
+    }
     started(&asked, "pengvin gui", &Wanted::default(), reporter)
 }
 
@@ -329,7 +325,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         shots
     });
     // Only the PengVIn page, its landing shortcut and the mod menu can ask for a run in play.
-    let in_game_benchmark = plan.settings.title.menu || plan.settings.title.mod_menu.is_some();
+    let in_game_benchmark = plan.settings.title.menu || plan.settings.title.mod_menu;
     let benchmark = match in_game_benchmark.then(|| session.interactive_benchmark(reporter)) {
         Some(Ok(benchmark)) => {
             benchmark.wire(&mut spec);

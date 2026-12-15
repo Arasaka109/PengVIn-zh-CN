@@ -26,31 +26,87 @@ fn regular(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
+/// A candidate on disk. Enabled means selected for discovery, not successfully loaded.
+#[derive(Debug)]
+pub struct ModFile {
+    pub path: PathBuf,
+    pub enabled: bool,
+    /// The manifest owns the switch for a packaged library.
+    pub packaged: bool,
+}
+
+pub struct Inventory {
+    pub files: Vec<ModFile>,
+    /// Keep the switches usable even when the dependency graph is broken.
+    pub problem: Option<String>,
+}
+
+/// The launcher's read-only view of both scans. Never opens a shared object.
+pub fn inventory(folder: &Path) -> Result<Inventory> {
+    let mut view = Inventory {
+        files: Vec::new(),
+        problem: None,
+    };
+    let pending = collect(folder, Some(&mut view))?;
+    if view.problem.is_none() {
+        view.problem = order(pending).err().map(|e| e.to_string());
+    }
+    view.files.extend(
+        super::pe::candidates(folder).map(|(path, enabled)| ModFile {
+            path,
+            enabled,
+            packaged: false,
+        }),
+    );
+    Ok(view)
+}
+
 pub(super) fn libraries(folder: &Path) -> Result<Vec<PathBuf>> {
+    order(collect(folder, None)?)
+}
+
+fn collect(folder: &Path, mut view: Option<&mut Inventory>) -> Result<BTreeMap<OsString, Package>> {
     let mut pending = BTreeMap::new();
-    discover(folder, &mut pending)?;
+    let mut scan = |dir: &Path| discover(dir, &mut pending, view.as_deref_mut());
+    scan(folder)?;
     let root_plugins = folder.join("plugins");
     if root_plugins.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        discover(&root_plugins, &mut pending)?;
+        scan(&root_plugins)?;
     }
     let vise = folder.join("vise");
     let plugins = vise.join("plugins");
     if vise.symlink_metadata().is_ok_and(|m| m.is_dir())
         && plugins.symlink_metadata().is_ok_and(|m| m.is_dir())
     {
-        discover(&plugins, &mut pending)?;
+        scan(&plugins)?;
     }
-    order(pending)
+    Ok(pending)
 }
 
-fn discover(folder: &Path, pending: &mut BTreeMap<OsString, Package>) -> Result<()> {
+fn discover(
+    folder: &Path,
+    pending: &mut BTreeMap<OsString, Package>,
+    mut view: Option<&mut Inventory>,
+) -> Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
-        let (id, package) = if kind.is_file() && path.extension() == Some(OsStr::new("so")) {
+        let mut enabled = true;
+        let (id, package) = if kind.is_file() {
+            let name = if view.is_some() && path.extension() == Some(OsStr::new("disabled")) {
+                enabled = false;
+                Path::new(path.file_stem().unwrap())
+            } else {
+                &path
+            };
+            if name.extension() != Some(OsStr::new("so"))
+                || (!enabled && name == Path::new("libvise_core.so"))
+            {
+                continue;
+            }
             (
-                path.file_stem().unwrap().to_owned(),
+                name.file_stem().unwrap().to_owned(),
                 Package {
                     path,
                     requires: Vec::new(),
@@ -72,7 +128,8 @@ fn discover(folder: &Path, pending: &mut BTreeMap<OsString, Package>) -> Result<
                     continue;
                 }
             };
-            if m.enabled == Some(false) {
+            enabled = m.enabled != Some(false);
+            if !enabled && view.is_none() {
                 continue;
             }
             let library = path.join(&m.library);
@@ -106,10 +163,20 @@ fn discover(folder: &Path, pending: &mut BTreeMap<OsString, Package>) -> Result<
         {
             continue;
         }
-        ensure!(
-            pending.insert(id.clone(), package).is_none(),
-            "duplicate mod {id:?}"
-        );
+        if let Some(view) = &mut view {
+            view.files.push(ModFile {
+                path: package.path.clone(),
+                enabled,
+                packaged: kind.is_dir(),
+            });
+        }
+        if enabled && pending.insert(id.clone(), package).is_some() {
+            let message = format!("duplicate mod {id:?}");
+            let Some(view) = &mut view else {
+                anyhow::bail!(message)
+            };
+            view.problem = Some(message);
+        }
     }
     Ok(())
 }
@@ -141,6 +208,68 @@ fn order(mut pending: BTreeMap<OsString, Package>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_keeps_disabled_files_out_of_both_loaders_and_reports_missing_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for folder in ["plugins", "vise/plugins", "consumer", "off"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for name in [
+            "a.so.disabled",
+            "b.so",
+            "off/lib.so",
+            "consumer/lib.so",
+            "vise/plugins/c.so",
+            "libvise_core.so.disabled",
+            "outside.asi",
+            "plugins/_foo.ASI",
+            "plugins/bar.dll",
+        ] {
+            fs::write(root.join(name), []).unwrap();
+        }
+        fs::write(
+            root.join("consumer/mod.toml"),
+            "library='lib.so'\nrequires=['a']",
+        )
+        .unwrap();
+        fs::write(root.join("off/mod.toml"), "library='lib.so'\nenabled=false").unwrap();
+        std::os::unix::fs::symlink(root.join("b.so"), root.join("alias.so.disabled")).unwrap();
+        let listing = inventory(root).unwrap();
+        assert!(listing.problem.is_some());
+        assert!(libraries(root).is_err());
+        let mut disabled: Vec<_> = listing
+            .files
+            .iter()
+            .filter(|f| !f.enabled)
+            .map(|f| (f.path.strip_prefix(root).unwrap(), f.packaged))
+            .collect();
+        disabled.sort();
+        assert_eq!(
+            disabled,
+            [
+                (Path::new("a.so.disabled"), false),
+                (Path::new("off/lib.so"), true),
+                (Path::new("plugins/_foo.ASI"), false),
+            ]
+        );
+        fs::rename(root.join("a.so.disabled"), root.join("a.so")).unwrap();
+        let listing = inventory(root).unwrap();
+        assert!(listing.problem.is_none());
+        let mut selected: Vec<_> = listing
+            .files
+            .into_iter()
+            .filter(|f| f.enabled)
+            .map(|f| f.path)
+            .collect();
+        let mut actual = libraries(root).unwrap();
+        actual.extend(super::super::pe::scan(root));
+        selected.sort();
+        actual.sort();
+        assert_eq!(actual, selected);
+        assert_eq!(selected.len(), 5);
+    }
 
     #[test]
     fn packages_order_dependencies_and_reject_ambiguous_or_missing_providers() {
@@ -201,7 +330,10 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("link.so")).unwrap();
         for file in ["../other.so", "link.so", outside.to_str().unwrap()] {
             fs::write(dir.join("mod.toml"), format!("library='{file}'")).unwrap();
-            assert_eq!(libraries(root.path()).unwrap(), std::slice::from_ref(&outside));
+            assert_eq!(
+                libraries(root.path()).unwrap(),
+                std::slice::from_ref(&outside)
+            );
         }
     }
 }

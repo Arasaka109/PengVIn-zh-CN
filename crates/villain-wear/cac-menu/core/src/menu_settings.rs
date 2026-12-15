@@ -44,11 +44,11 @@ pub const COUNT: usize = 9;
 const PERCENT: Kind = Kind::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" };
 
 pub const DEFS: [Def; COUNT] = [
-    Def { key: "furry_hostility_npc", label: "NPC aggro", help: "People who see you in fur react; some pick a fight", kind: Kind::Toggle, default: 1.0 },
+    Def { key: "furry_hostility_npc", label: "NPC aggro", help: "People who see you in fur react; some pick a fight", kind: Kind::Toggle, default: 0.0 },
     Def { key: "furry_hostility_npc_radius_m", label: "NPC radius", help: "How far people notice the fur (line of sight)", kind: RADIUS, default: 20.0 },
-    Def { key: "furry_hostility_police", label: "Law enforcement aggro", help: "Police who see you in fur harass you; one star", kind: Kind::Toggle, default: 1.0 },
+    Def { key: "furry_hostility_police", label: "Law enforcement aggro", help: "Police who see you in fur harass you; one star", kind: Kind::Toggle, default: 0.0 },
     Def { key: "furry_hostility_police_radius_m", label: "Law enforcement radius", help: "How far police notice the fur (line of sight)", kind: RADIUS, default: 30.0 },
-    Def { key: "furry_aggro", label: "Wildlife aggro", help: "Predators that see you in fur attack", kind: Kind::Toggle, default: 1.0 },
+    Def { key: "furry_aggro", label: "Wildlife aggro", help: "Predators that see you in fur attack", kind: Kind::Toggle, default: 0.0 },
     Def { key: "furry_aggro_radius_m", label: "Wildlife radius", help: "How far predators notice the fur (line of sight)", kind: RADIUS, default: 15.0 },
     Def { key: "mask_vignette", label: "Mask vignette", help: "In first person, a mask or mascot head narrows the view", kind: Kind::Toggle, default: 0.0 },
     Def { key: "mask_vignette_strength", label: "Mask vignette strength", help: "How dark the mask's edge is", kind: PERCENT, default: 60.0 },
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn defaults_are_the_owner_values() {
         let v = Values::default();
-        assert!(v.on(NPC) && v.on(POLICE) && v.on(WILDLIFE));
+        assert!(!v.on(NPC) && !v.on(POLICE) && !v.on(WILDLIFE));
         assert_eq!((v.get(NPC_RADIUS), v.get(POLICE_RADIUS), v.get(WILDLIFE_RADIUS)), (20.0, 30.0, 15.0));
         assert_eq!(DEFS[NPC].key, "furry_hostility_npc");
         assert_eq!(DEFS[POLICE_RADIUS].key, "furry_hostility_police_radius_m");
@@ -276,7 +276,7 @@ mod tests {
         let w = v.read("furry_hostility_police_radius_m = 400\nfurry_hostility_npc_radius_m = 1\nfurry_aggro = maybe\nfurry_aggro_radius_m = x\n");
         assert_eq!(w.len(), 4, "{w:?}");
         assert_eq!((v.get(POLICE_RADIUS), v.get(NPC_RADIUS)), (50.0, 5.0));
-        assert!(v.on(WILDLIFE), "refused value keeps the old one");
+        assert!(!v.on(WILDLIFE), "refused value keeps the old one");
         assert_eq!(v.get(WILDLIFE_RADIUS), 15.0);
         v.set(NPC, 7.0);
         assert_eq!(v.get(NPC), 1.0);
@@ -300,10 +300,10 @@ mod tests {
             v.step(NPC_RADIUS, -1);
         }
         assert_eq!(v.get(NPC_RADIUS), 5.0);
-        v.step(POLICE, -1);
-        assert!(!v.on(POLICE));
         v.step(POLICE, 1);
         assert!(v.on(POLICE));
+        v.step(POLICE, -1);
+        assert!(!v.on(POLICE));
     }
 
     #[test]
@@ -328,8 +328,8 @@ mod tests {
         let (_, v0) = snapshot();
         let v1 = ui_step(NPC, 1);
         assert_eq!(v1, v0 + 1);
-        assert!(!snapshot().0.on(NPC));
-        let v2 = ui_set(NPC, 0.0);
+        assert!(snapshot().0.on(NPC));
+        let v2 = ui_set(NPC, 1.0);
         assert_eq!(v2, v1, "no change, no new version");
         let v3 = ui_set(WILDLIFE_RADIUS, 99.0);
         assert_eq!(v3, v1 + 1);

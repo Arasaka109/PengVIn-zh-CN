@@ -3,11 +3,13 @@ use pengvin_gui::navigation::dispatch;
 use pengvin_gui::slint::platform::{Key, PointerEventButton, WindowEvent};
 use pengvin_gui::slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
-    App, AppWindow, BindingRow, ControllerFamily, Ink, Nav, Offscreen, Page, PreviousBuild,
+    App, AppWindow, BindingRow, BlockKind, ControllerFamily, Ink, ModEntry, Mods, Nav, Offscreen,
+    Page, PreviousBuild, ReadmeBlock,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+const UP: Action = Action::Move(Direction::Up);
 const DOWN: Action = Action::Move(Direction::Down);
 const RIGHT: Action = Action::Move(Direction::Right);
 
@@ -83,14 +85,63 @@ fn a_control_that_is_off_takes_no_activation() {
 }
 
 #[test]
+fn dpad_navigation_never_focuses_the_main_tabs() {
+    use i_slint_core::{items::AccessibleRole, window::WindowInner};
+
+    let (surface, ui) = launcher(Page::Home);
+    key(&surface, &ui, Key::Tab);
+    let focused = WindowInner::from_pub(ui.window())
+        .focus_item
+        .borrow()
+        .upgrade()
+        .unwrap();
+    assert_eq!(
+        focused.accessible_role(),
+        AccessibleRole::Tab,
+        "keyboard access"
+    );
+
+    for page in [Page::Home, Page::Settings, Page::Benchmark, Page::Mods] {
+        ui.global::<App>().set_page(page);
+        surface.frame();
+        press(&surface, &ui, &[DOWN]);
+        for action in [
+            UP,
+            Action::Move(Direction::Left),
+            Action::Move(Direction::Left),
+            Action::Move(Direction::Left),
+            Action::Move(Direction::Left),
+            RIGHT,
+            RIGHT,
+            RIGHT,
+            RIGHT,
+        ] {
+            press(&surface, &ui, &[action]);
+            let focused = WindowInner::from_pub(ui.window())
+                .focus_item
+                .borrow()
+                .upgrade()
+                .unwrap();
+            assert_ne!(
+                focused.accessible_role(),
+                AccessibleRole::Tab,
+                "{page:?}, {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shoulders_step_through_the_tabs_and_stop_at_both_ends() {
     let (surface, ui) = launcher(Page::Home);
     let steps = [
         (Action::PreviousTab, Page::Home),
         (Action::NextTab, Page::Settings),
         (Action::NextTab, Page::Benchmark),
-        (Action::NextTab, Page::Benchmark),
-        (Action::Cancel, Page::Benchmark),
+        (Action::NextTab, Page::Mods),
+        (Action::NextTab, Page::Mods),
+        (Action::Cancel, Page::Mods),
+        (Action::PreviousTab, Page::Benchmark),
         (Action::PreviousTab, Page::Settings),
         (Action::PreviousTab, Page::Home),
     ];
@@ -214,7 +265,7 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
     surface.frame();
 
     press(&surface, &ui, &[Action::Activate]);
-    press(&surface, &ui, &[DOWN; 12]);
+    press(&surface, &ui, &[DOWN; 11]);
     press(&surface, &ui, &[Action::Activate]);
     let after_selecting = restored.borrow().clone();
     press(&surface, &ui, &[RIGHT, Action::Activate]);
@@ -261,4 +312,63 @@ fn shoulder_hints_are_named_after_the_controller_family() {
             "{family:?}"
         );
     }
+}
+
+#[test]
+fn a_readme_is_read_to_its_end_before_the_focus_leaves_it() {
+    let (surface, ui) = launcher(Page::Mods);
+    let mods = ui.global::<Mods>();
+    let block = ReadmeBlock {
+        kind: BlockKind::Code,
+        plain: "line\n".repeat(20).into(),
+        ..Default::default()
+    };
+    mods.set_folder("/mods".into());
+    mods.set_in_profile(true);
+    mods.set_enabled_count(1);
+    mods.set_chosen(ModEntry {
+        file: "Mod.so".into(),
+        readme: "/mods/Mod.md".into(),
+        ..Default::default()
+    });
+    mods.set_items(ModelRc::new(VecModel::from(vec![mods.get_chosen()])));
+    mods.set_readme(ModelRc::new(VecModel::from(vec![block; 3])));
+    let launched = Rc::new(Cell::new(0));
+    let count = launched.clone();
+    mods.on_launch(move |_| count.set(count.get() + 1));
+    surface.frame();
+
+    // Keys scroll it once a click gives it the focus.
+    let position = LogicalPosition::new(700.0, 500.0);
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    key(&surface, &ui, Key::End);
+    let end = mods.get_scrolled();
+    key(&surface, &ui, Key::PageUp);
+    let page_up = mods.get_scrolled();
+    key(&surface, &ui, Key::Home);
+    assert!(end < page_up && page_up < 0.0, "{end} {page_up}");
+    assert_eq!(mods.get_scrolled(), 0.0);
+
+    // Less than a page at a time, so that no line goes by unseen.
+    let page = page_up - end;
+    let read = |direction: Action, until: f32| {
+        let mut places = vec![mods.get_scrolled()];
+        while *places.last().unwrap() != until && places.len() < 30 {
+            press(&surface, &ui, &[direction]);
+            places.push(mods.get_scrolled());
+        }
+        places
+    };
+    let down = read(DOWN, end);
+    assert!(down.is_sorted_by(|a, b| a > b && a - b < page), "{down:?}");
+    press(&surface, &ui, &[DOWN, Action::Activate]);
+    assert_eq!((mods.get_scrolled(), launched.get()), (end, 1));
+    press(&surface, &ui, &[UP]);
+    assert_eq!(mods.get_scrolled(), end);
+    let up = read(UP, 0.0);
+    assert!(up.is_sorted_by(|a, b| a < b && b - a < page), "{up:?}");
 }

@@ -596,6 +596,59 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
         rip_relative: &[],
     }),
+    // Cap the distances after the title applies its factors. Keep the
+    // earlier batch request separate so a fallback can be streamed in.
+    tree_lod: Some(TreeLod {
+        // Map streaming point query, before the 3D vegetation group exists.
+        approach: CallSite {
+            rva: 0x23D_4EEB,
+            bytes: &[0xE8, 0xE0, 0x4E, 0xCC, 0xFE],
+        },
+        // Per-job group filtering, before either layout is culled by distance.
+        activation: CallSite {
+            rva: 0x4F2_C0DF,
+            bytes: &[0xE8, 0xAC, 0x29, 0x00, 0x00],
+        },
+        // Initialization and refresh of the cached billboard distance.
+        model: CallSite {
+            rva: 0x68_DA29,
+            bytes: &[0xE8, 0x42, 0x97, 0x7D, 0x04],
+        },
+        refresh: CallSite {
+            rva: 0x4E6_6FC3,
+            bytes: &[0xE8, 0xA8, 0x01, 0x00, 0x00],
+        },
+        // Visibility range with the individual tree's size already applied.
+        instance: CallSite {
+            rva: 0xDE_1DE7,
+            bytes: &[0xE8, 0x44, 0xE7, 0x28, 0x04],
+        },
+        batches: CallSite {
+            rva: 0x556_436D,
+            bytes: &[0xE8, 0xDE, 0x2E, 0x90, 0xFF],
+        },
+        // The drawable's mesh thresholds and final fade use the same
+        // per-drawable scale getter. Both callers are shared with other props.
+        mesh: CallSite {
+            rva: 0x557_9D65,
+            bytes: &[0xE8, 0x76, 0xB9, 0x8E, 0xFF],
+        },
+        fade: CallSite {
+            rva: 0x4E6_538F,
+            bytes: &[0xE8, 0x4C, 0x03, 0x00, 0x00],
+        },
+        // Vtable +0x60 passes 1.0 in XMM3 for both ends of the view's mesh range.
+        selection: CallSite {
+            rva: 0x4EC_70D1,
+            bytes: &[0xE8, 0x0A, 0x6F, 0x1A, 0xFB],
+        },
+        // The visibility interval call after the imposter type check.
+        // Leave the non-imposter path at 0xDE_1ED9 alone.
+        coverage: CallSite {
+            rva: 0xDE_1E4B,
+            bytes: &[0xE8, 0x10, 0x21, 0x39, 0x04],
+        },
+    }),
     index_lookup: Some(Function {
         rva: 0x4_7DC0,
         entry: &[0x56, 0x83, 0x79, 0x1C, 0x00],

@@ -31,9 +31,9 @@ pub mod pad {
     pub const DPAD: u16 = UP | DOWN | LEFT | RIGHT;
 }
 
-/// Default keyboard key: N (0x4E). Not one of the larp host's stand-in pad keys (Esc Tab Enter Backspace X Y arrows Q E
-/// F H, sticks WASD IJKL, triggers Z C), not a key of ours, Menyoo, Kerosene, Vicky, ViceHook or larp.
-pub const DEFAULT_KEY: u16 = 0x4E;
+/// Default keyboard key: 6 (0x36). Not used by RICO (`KEYBINDS.txt` binds N to Emote wheel), not one of the larp
+/// host's stand-in pad keys, not a key of ours, Menyoo, Kerosene, Vicky, ViceHook or larp.
+pub const DEFAULT_KEY: u16 = 0x36;
 /// Default pad chord: hold LB, press D-pad Up (our menu's chord was LB + D-pad Down until 12-12, now RB + D-pad Left). LB held first opens the game's
 /// own weapon wheel, which closes as soon as the wheel takes input; the D-pad press is the only tap that reaches the
 /// game before that, and with the game's weapon wheel up it is expected to do nothing (UNVERIFIED in game).
@@ -189,9 +189,9 @@ impl Config {
                 c.key = None;
             } else {
                 match parse_key(v) {
-                    Some(k) if key_reserved(k) => w.push(format!("anim_wheel_key = {v:?}: used by the game, another tool or the wheel itself; N used")),
+                    Some(k) if key_reserved(k) => w.push(format!("anim_wheel_key = {v:?}: used by the game, another tool or the wheel itself; 6 used")),
                     Some(k) => c.key = Some(k),
-                    None => w.push(format!("anim_wheel_key = {v:?}: a letter, digit, F-key or 0x code; N used")),
+                    None => w.push(format!("anim_wheel_key = {v:?}: a letter, digit, F-key or 0x code; 6 used")),
                 }
             }
         }
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn config_defaults_off_with_n_and_lb_up() {
         let (c, w) = Config::parse("");
-        assert_eq!(c, Config { mode: Mode::Off, key: Some(0x4E), pad: Some(pad::LB | pad::UP) });
+        assert_eq!(c, Config { mode: Mode::Off, key: Some(0x36), pad: Some(pad::LB | pad::UP) });
         assert!(w.is_empty() && !c.on());
         let (c, w) = Config::parse("anim_wheel = on # yes\nanim_wheel_key = g\nanim_wheel_pad = RB + up\n");
         assert_eq!(c, Config { mode: Mode::Standalone, key: Some(0x47), pad: Some(pad::RB | pad::UP) });
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(hold_mask(pad::A | pad::B), pad::A | pad::B);
         assert!(!chord_down(0, 0xFFFF));
         assert_eq!(pad_name(DEFAULT_PAD), "LB + D-pad Up");
-        assert_eq!(key_name(DEFAULT_KEY), "N");
+        assert_eq!(key_name(DEFAULT_KEY), "6");
         assert_eq!(key_name(0x7C), "F13");
     }
 

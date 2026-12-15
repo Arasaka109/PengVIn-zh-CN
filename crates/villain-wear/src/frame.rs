@@ -303,6 +303,9 @@ unsafe extern "win64" fn tick(_regs: *mut Regs) {
             log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in the look work; it is not run again this session", fault.code, fault.address, fault.data));
             wears::tick_failed();
         }
+        if let Err(fault) = guard::guarded(crate::pswap::wears::tick_now) {
+            log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in pswap::wears::tick_now", fault.code, fault.address, fault.data));
+        }
         if let Some(rt) = runtime::get() {
             if !rt.is_off() {
                 match guard::guarded(|| rt.pump()) {

@@ -120,18 +120,13 @@ fn ui() -> &'static Mutex<Ui> {
 /// The item -> owner table beside the DLL (read once; missing file = empty table, logged).
 pub fn owners() -> &'static Owners {
     OWNERS.get_or_init(|| {
-        let Some(path) = crate::beside(phl::FILE) else { return Owners::new() };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let (t, bad) = phl::parse_owners(&text);
-                crate::log(&format!("pack_hold: {} owned items, {} owners from {}{}", t.len(), t.values().map(|o| o.key).collect::<HashSet<_>>().len(), phl::FILE, if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }));
-                t
-            }
-            Err(e) => {
-                crate::log(&format!("pack_hold: {} not read ({e}); no pack-only item is held", phl::FILE));
-                Owners::new()
-            }
-        }
+        let Some(text) = crate::read_data_or_builtin(phl::FILE, 4 * 1024 * 1024) else {
+            crate::log(&format!("pack_hold: {} not available; no pack-only item is held", phl::FILE));
+            return Owners::new();
+        };
+        let (t, bad) = phl::parse_owners(&text);
+        crate::log(&format!("pack_hold: {} owned items, {} owners from {}{}", t.len(), t.values().map(|o| o.key).collect::<HashSet<_>>().len(), phl::FILE, if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }));
+        t
     })
 }
 

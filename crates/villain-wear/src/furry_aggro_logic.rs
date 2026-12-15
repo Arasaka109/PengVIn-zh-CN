@@ -51,8 +51,8 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        // owner 12-11: on by default (Settings page "Wildlife aggro"; cac_core::menu_settings)
-        Config { on: true, radius_m: 15.0, source: Source::List, task: TaskKind::Charge }
+        // Off by default (Settings page "Wildlife aggro"; cac_core::menu_settings)
+        Config { on: false, radius_m: 15.0, source: Source::List, task: TaskKind::Charge }
     }
 }
 
@@ -424,14 +424,14 @@ mod tests {
         let (c, w) = Config::parse("");
         assert!(w.is_empty());
         assert_eq!(c, Config::default());
-        assert!(c.on, "on by default (owner 12-11)");
+        assert!(!c.on, "off by default");
         assert_eq!(c.radius_m, 15.0);
         let (c, w) = Config::parse("furry_aggro = ON # x\nfurry_aggro_radius_m = 99\nfurry_aggro_source = either\nfurry_aggro_task = combat\n");
         assert!(c.on);
         assert_eq!((c.radius_m, c.source, c.task), (50.0, Source::Either, TaskKind::Combat));
         assert_eq!(w.len(), 1, "{w:?}");
         let (c, w) = Config::parse("furry_aggro = yes\nfurry_aggro_radius_m = x\n");
-        assert!(c.on && c.radius_m == 15.0 && w.len() == 2);
+        assert!(!c.on && c.radius_m == 15.0 && w.len() == 2);
         let (c, _) = Config::parse("furry_aggro = off\n");
         assert!(!c.on);
     }

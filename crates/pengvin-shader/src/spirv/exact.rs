@@ -720,7 +720,10 @@ pub(crate) fn counts(
     if prove_exchange(cfg, *start, &transfer, entry, counts, opts).is_some() {
         return Some(Counts::Exact(triangle));
     }
-    if vs.body.len() != 1 || opts.target.gfx != super::HostGfx::Gfx12 || opts.target.uniform_mesh_outputs {
+    if vs.body.len() != 1
+        || !matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        || opts.target.uniform_mesh_outputs
+    {
         return None;
     }
     shared_counts(cfg, *start, &transfer, mask, counts)
@@ -815,7 +818,7 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
 impl super::lower::LoweringCtx<'_> {
     pub(super) fn triangle_load(&self, rest: &[Region]) -> Option<TriangleLoad> {
         use Operand::Literal;
-        if self.opts.target.gfx != super::HostGfx::Gfx12
+        if !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
             || !self.native_buffers()
             || self.opts.card_check.is_some()
             || self.opts.probe.is_some()
@@ -1136,7 +1139,7 @@ impl Meshlet {
 impl super::lower::LoweringCtx<'_> {
     pub(crate) fn meshlet_header(&mut self, rest: &[Region]) -> Option<Meshlet> {
         use super::ops::*;
-        if self.opts.target.gfx != super::HostGfx::Gfx12
+        if !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
             || !self.native_buffers()
             || self.opts.card_check.is_some()
         {

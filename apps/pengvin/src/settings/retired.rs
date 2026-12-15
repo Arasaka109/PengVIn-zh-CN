@@ -117,8 +117,16 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "display.dlss_frame_generation_frames", now: Now::Moved("display.frame_generation_frames") },
     Retired { key: "run.rest", now: Now::Gone("shaders no longer compile after the title exits; run.precompile = \"all\" compiles them before launch") },
     Retired { key: "dev.asi", now: Now::Moved("title.mods") },
-    Retired { key: "dev.mod_menu", now: Now::Moved("title.mod_menu") },
+    // Each was the folder itself, and unset meant off. The newer key wins over the one it replaced.
+    Retired { key: "title.mod_menu", now: Now::Computed { into: &["title.mod_menu", "title.mod_menu_dir"], from: mod_menu } },
+    Retired { key: "dev.mod_menu", now: Now::Computed { into: &["title.mod_menu", "title.mod_menu_dir"], from: mod_menu } },
+    Retired { key: "title.villain_wear", now: Now::Computed { into: &["title.villain_wear", "title.villain_wear_dir"], from: villain_wear } },
 ];
+
+fn mod_menu(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
+    let folder = value.as_str()?;
+    Some(vec![Assign::unless_set("title.mod_menu", true), Assign::unless_set("title.mod_menu_dir", folder)])
+}
 
 fn fsr4(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
     let preset = value.as_str()?;
@@ -145,6 +153,14 @@ fn portable(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
 
 fn affinity(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
     matches!(value.as_str()?, "ccd" | "title").then(|| vec![Assign::unless_set("title.affinity", "split")])
+}
+
+fn villain_wear(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
+    let dir = value.as_str()?;
+    Some(vec![
+        Assign::over("title.villain_wear", true),
+        Assign::unless_set("title.villain_wear_dir", dir),
+    ])
 }
 
 fn dlss(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {

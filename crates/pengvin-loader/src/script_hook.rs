@@ -82,6 +82,21 @@ pub(crate) enum Native {
     GetRightHeadlightDamaged,
     SetEntityVelocity,
     SetEntityHasGravity,
+    SetEntityRotation,
+    SetEntityAngularVelocity,
+    SetEntityCompletelyDisableCollision,
+    IsPedJumping,
+    SetTimecycleModifier,
+    SetTimecycleModifierStrength,
+    GetTimecycleModifierIndex,
+    ClearTimecycleModifier,
+    SetPedCanRagdoll,
+    RestorePedStamina,
+    ModifyVehicleTopSpeed,
+    SetVehicleCheatPowerIncrease,
+    SetVehicleGravity,
+    SetVehicleForwardSpeed,
+    GetEntitySpeed,
     SetCamActive,
     DoesCamExist,
     SetCamCoord,
@@ -257,7 +272,7 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
         0x3E9_20D0,
     ),
 ];
-const MENU_NATIVES: [(Native, &str, u64, usize); 24] = [
+const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
     (Native::IsWaypointActive, "IS_WAYPOINT_ACTIVE", 0x3954_A11B_DFD4_E440, 0x44C_0DE0),
     (Native::GetWaypointCoords, "_GET_WAYPOINT_COORDS", 0x3C08_78C4_D64C_F2F8, 0x44B_E440),
     (Native::GetEntityModel, "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460),
@@ -355,9 +370,36 @@ const MENU_NATIVES: [(Native, &str, u64, usize); 24] = [
         0xBC956B2BF73179A5,
         0x4A83900,
     ),
-    // Noclip's vehicle flight: ids and handlers as ScriptHook VI's NativeDB has them for 1.0.2.1.
+    // Noclip and Player/Vehicle submenus: ids and handlers verified in 1.0.2.1.
     (Native::SetEntityVelocity, "SET_ENTITY_VELOCITY", 0x9169_2E90_E366_4484, 0x3C1_4F10),
     (Native::SetEntityHasGravity, "SET_ENTITY_HAS_GRAVITY", 0x5EF7_C058_F312_48D7, 0x3C1_3B20),
+    (Native::SetEntityRotation, "SET_ENTITY_ROTATION", 0x0121_BBE1_6337_CEB2, 0x3C1_4D00),
+    (Native::SetEntityAngularVelocity, "SET_ENTITY_ANGULAR_VELOCITY", 0x6C02_4422_F1CA_C1EA, 0x3C1_2E90),
+    (
+        Native::SetEntityCompletelyDisableCollision,
+        "SET_ENTITY_COMPLETELY_DISABLE_COLLISION",
+        0xB7EC_78A5_1FA7_F137,
+        0x3C1_3540,
+    ),
+    (Native::IsPedJumping, "IS_PED_JUMPING", 0xFF5F_4068_3125_43A6, 0x4BD_0EA0),
+    (Native::SetPedCanRagdoll, "SET_PED_CAN_RAGDOLL", 0xA95A_B1D5_4ED7_C88F, 0x4BD_83B0),
+    (Native::RestorePedStamina, "_RESTORE_PED_STAMINA", 0x7640_5DE0_98A9_7F2F, 0x4BD_54C0),
+    (Native::ModifyVehicleTopSpeed, "MODIFY_VEHICLE_TOP_SPEED", 0x8B35_3295_CA52_6C73, 0x4A8_BE20),
+    (
+        Native::SetVehicleCheatPowerIncrease,
+        "SET_VEHICLE_CHEAT_POWER_INCREASE",
+        0xAD41_E5E7_3182_066B,
+        0x4A9_2630,
+    ),
+    (Native::SetVehicleGravity, "SET_VEHICLE_GRAVITY", 0x588A_DBCC_60B3_3179, 0x4A9_34E0),
+    (Native::SetVehicleForwardSpeed, "SET_VEHICLE_FORWARD_SPEED", 0x60ED_0918_0606_D50B, 0x4A9_33C0),
+    (Native::GetEntitySpeed, "GET_ENTITY_SPEED", 0x5ACC_207E_0494_5AEF, 0x3C0_A900),
+    // +0x3c16530 -> +0x3c23680 resolves the hash, installs its index immediately,
+    // and clears the pending transition. The transition native only queues it.
+    (Native::SetTimecycleModifier, "SET_TIMECYCLE_MODIFIER", 0xDF6B_189F_EBC2_F881, 0x3C1_6530),
+    (Native::SetTimecycleModifierStrength, "SET_TIMECYCLE_MODIFIER_STRENGTH", 0x3AB3_C0C8_0248_B363, 0x3C1_6580),
+    (Native::GetTimecycleModifierIndex, "GET_TIMECYCLE_MODIFIER_INDEX", 0x6C1D_4C2C_58FA_C6BD, 0x3C0_C9D0),
+    (Native::ClearTimecycleModifier, "CLEAR_TIMECYCLE_MODIFIER", 0x29CB_6E04_F1C0_B50D, 0x3C0_66F0),
 ];
 const FLIGHT_NATIVES: [(Native, &str, u64, usize); 8] = [
     (Native::SetCamActive, "SET_CAM_ACTIVE", 0x9EC7_FF37_78D6_A435, 0x3CD_64A0),
@@ -899,6 +941,47 @@ impl Natives<'_> {
     }
 }
 
+/// Callback invoked on `script_interpret` (`+0x3de_2550`) with the active title script `thread`.
+/// Return `true` once done for the current frame, or `false` to keep receiving subsequent script
+/// threads on the same frame until the desired script thread runs.
+pub type ModScriptTick = fn(usize) -> bool;
+
+static MOD_SCRIPT_TICKS: std::sync::RwLock<Vec<ModScriptTick>> = std::sync::RwLock::new(Vec::new());
+static HAS_MOD_SCRIPT_TICKS: AtomicBool = AtomicBool::new(false);
+
+/// Register a mod callback invoked on `script_interpret` (`+0x3de_2550`) entry with the
+/// active title script `thread` pointer. Multiple mods may register concurrently; duplicates are ignored.
+pub fn register_mod_script_tick(cb: ModScriptTick) {
+    let mut list = MOD_SCRIPT_TICKS.write().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&f| std::ptr::fn_addr_eq(f, cb)) {
+        list.push(cb);
+        HAS_MOD_SCRIPT_TICKS.store(true, Ordering::Release);
+    }
+}
+
+/// Whether `script_hook` installed its hook at `SCRIPT_INTERPRET` (`+0x3de_2550`).
+pub fn interpret_hook_active() -> bool {
+    HOOK.get().is_some_and(|h| h.downtown || h.menu || h.asi)
+}
+
+fn dispatch_mod_script_ticks(thread: usize) -> bool {
+    if !HAS_MOD_SCRIPT_TICKS.load(Ordering::Acquire) {
+        return true;
+    }
+    let callbacks: Vec<ModScriptTick> = MOD_SCRIPT_TICKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut all_done = true;
+    for cb in callbacks {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(thread))) {
+            Ok(done) => all_done &= done,
+            Err(_) => {}
+        }
+    }
+    all_done
+}
+
 extern "win64" fn script_tick(thread: usize) {
     let Some(hook) = HOOK.get() else { return };
     if BUSY.swap(true, Ordering::Acquire) {
@@ -1132,7 +1215,12 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         } else {
             false
         };
-        if !hook.menu && (!mods_ticking || mod_owns) {
+        let mod_ticks_done = if hook.downtown || hook.menu || hook.asi {
+            dispatch_mod_script_ticks(thread)
+        } else {
+            true
+        };
+        if !hook.menu && (!mods_ticking || mod_owns) && mod_ticks_done {
             hook.stub.last_frame().store(frame, Ordering::Relaxed);
         }
         if mods_ticking && mod_owns && MOD_TICK_FRAME.swap(frame, Ordering::Relaxed) != frame {
@@ -1194,7 +1282,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             if hook.menu && tick_world {
                 crate::presence::tick(frame, ped != 0, &natives);
             }
-            if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) {
+            if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) && mod_ticks_done {
                 hook.stub.last_frame().store(frame, Ordering::Relaxed);
             }
         }
@@ -1379,6 +1467,8 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
                 crate::route::scene::start(scene);
             }
             if let Some(dir) = menu {
+                // SAFETY: image is mapped and no title code has run yet.
+                unsafe { crate::mod_menu::install_movement(base, info.size_of_image as usize) };
                 crate::mod_menu::start(dir);
             }
             if let Some(show) = presence_for_hook {

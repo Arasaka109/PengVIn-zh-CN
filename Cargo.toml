@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/villain-wear/cac-menu/*", "apps/*"]
+members = ["crates/*", "crates/villain-wear/cac-menu/*", "apps/*", "mods/*"]
 # Fixtures are standalone crates built on demand by integration tests.
 exclude = ["tests/fixtures"]
 
@@ -92,6 +92,11 @@ let_underscore_future = "warn"
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
 # gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+
+# Kerosene's load test checks the library as it ships: only optimised code keeps a
+# thread-local's address across a script fiber's move to another thread.
+[profile.dev.package.kerosene]
 opt-level = 2
 
 [profile.release]

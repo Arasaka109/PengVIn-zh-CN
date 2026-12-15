@@ -129,9 +129,9 @@ fn same_file(source: &Path, destination: &Path) -> bool {
 }
 
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
-pub(super) fn run(profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
-    let cli = crate::benchmark::cli::from_gui(profile)?;
-    let resolved = crate::settings::resolve(None, profile, &[]).map_err(|e| e.to_string())?;
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+    let cli = crate::benchmark::cli::from_gui(config, profile)?;
+    let resolved = crate::settings::resolve(config, profile, &[]).map_err(|e| e.to_string())?;
     if let Some(why) = crate::benchmark::cli::blocker(&resolved.settings) { return Err(why.into()); }
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }

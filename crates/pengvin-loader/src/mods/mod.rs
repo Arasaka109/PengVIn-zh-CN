@@ -4,6 +4,7 @@ mod draw2d;
 mod events;
 mod file_hooks;
 mod input;
+mod last_load;
 mod natives;
 mod packages;
 mod patches;
@@ -12,7 +13,10 @@ mod shvi;
 mod vicehook;
 mod vise;
 mod world_hooks;
+pub use last_load::{LastLoad, last_loads};
 use packages::libraries;
+pub use packages::{Inventory, ModFile, inventory};
+pub use pe::plugins_dir;
 
 use std::ffi::{CStr, CString, c_char};
 use std::fs::OpenOptions;
@@ -43,6 +47,27 @@ static WEAR_ADDONS: Mutex<Vec<(PathBuf, WearAddonInitFn)>> = Mutex::new(Vec::new
 /// Registered Villain Wear extension mods discovered in `/mods`.
 pub fn wear_addons() -> Vec<(PathBuf, WearAddonInitFn)> {
     WEAR_ADDONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn register_wear_addon_if_present(path: &Path, library: &libloading::os::unix::Library) {
+    // SAFETY: `villain_wear_addon_v1` is an optional versioned extension entrypoint exported by Villain Wear addon mods.
+    let addon_init = unsafe {
+        library
+            .get::<WearAddonInitFn>(b"villain_wear_addon_v1\0")
+            .ok()
+            .map(|sym| *sym)
+    };
+    if let Some(init_fn) = addon_init {
+        let addon_dir = path.parent().unwrap_or(path).to_path_buf();
+        tracing::info!(
+            dir = %addon_dir.display(),
+            "mods: registered Villain Wear extension mod"
+        );
+        WEAR_ADDONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((addon_dir, init_fn));
+    }
 }
 
 pub fn install_pe_reloader(reloader: PeReloader) {
@@ -974,16 +999,20 @@ extern "C" fn world_ext_unregister_pre_upscale(handle: u64) -> bool {
     (mods.unregister_pre_upscale)(handle)
 }
 
-fn mod_data_dir(root: &Path, path: &Path) -> Result<CString> {
-    let data_root = root.join(".data");
+/// The folder the host gives the library at `path` (the name it loads under) in the mods folder
+/// `root`: `.data/<package folder>` for a packaged library, else `.data/<file stem>`.
+pub fn data_dir(root: &Path, path: &Path) -> Option<PathBuf> {
     let vise_plugins = root.join("vise/plugins");
     let id = match path.parent() {
-        Some(parent) if parent != root && parent != vise_plugins => parent
-            .file_name()
-            .context("mod package has no directory name")?,
-        _ => path.file_stem().context("mod library has no file stem")?,
+        Some(parent) if parent != root && parent != vise_plugins => parent.file_name()?,
+        _ => path.file_stem()?,
     };
-    let dir = data_root.join(id);
+    Some(root.join(".data").join(id))
+}
+
+fn mod_data_dir(root: &Path, path: &Path) -> Result<CString> {
+    let data_root = root.join(".data");
+    let dir = data_dir(root, path).context("mod library has no folder or file name")?;
     for candidate in [&data_root, &dir] {
         if !candidate.try_exists()? {
             std::fs::create_dir(candidate)?;
@@ -1243,6 +1272,7 @@ unsafe fn open(
         true
     };
     ensure!(accepted, "mod refused initialization");
+    register_wear_addon_if_present(path, &services.library);
     Ok(Loaded {
         services,
         callbacks,
@@ -1270,7 +1300,9 @@ pub unsafe fn load(
     configure_host_bridges(&draw2d);
     let paths =
         libraries(folder).with_context(|| format!("reading mods in {}", folder.display()))?;
+    let mut record = last_load::Record::new(folder);
     for path in paths {
+        record.loaded(&path);
         match unsafe {
             open(
                 folder,
@@ -1284,38 +1316,18 @@ pub unsafe fn load(
                 audio_host,
             )
         } {
-            Ok(mod_loaded) => {
-                // SAFETY: `villain_wear_addon_v1` is an optional versioned extension entrypoint exported by Villain Wear addon mods.
-                let addon_init = unsafe {
-                    mod_loaded
-                        .services
-                        .library
-                        .get::<WearAddonInitFn>(b"villain_wear_addon_v1\0")
-                        .ok()
-                        .map(|sym| *sym)
-                };
-                if let Some(init_fn) = addon_init {
-                    let addon_dir = path.parent().unwrap_or(folder).to_path_buf();
-                    tracing::info!(
-                        dir = %addon_dir.display(),
-                        "mods: registered Villain Wear extension mod"
-                    );
-                    WEAR_ADDONS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((addon_dir, init_fn));
-                }
-                loaded.push(mod_loaded);
-            }
+            Ok(mod_loaded) => loaded.push(mod_loaded),
             Err(why) => {
                 tracing::error!(
                     path = %path.display(),
                     %why,
                     "mods: failed to load native .so mod; skipping"
                 );
+                record.failed(&path, &why);
             }
         }
     }
+    record.write();
     let has_pe = !pe::scan(folder).is_empty();
     let default_draw2d = draw2d.client(folder.to_path_buf(), folder.to_path_buf());
     vicehook::configure_global_defaults(base, info.timestamp, default_draw2d.clone());
@@ -1453,6 +1465,8 @@ pub fn load_pe_mods() {
             let mut shvi_plugin = None;
             let mut vh_plugin = None;
             let mut outcome: Option<pe::PeAttachOutcome> = None;
+            // The manager recorded the image as loaded; a host init that fails replaces that.
+            let mut refused = None;
 
             // Probe VISE first so dual-export VISE/Luau plugins always bind
             // their VISE init and Luau directory watch before SHVI/ViceHook.
@@ -1485,6 +1499,7 @@ pub fn load_pe_mods() {
                         %why,
                         "pe: vise_plugin_init failed"
                     );
+                    refused = Some(why);
                 }
             }
 
@@ -1515,6 +1530,7 @@ pub fn load_pe_mods() {
                             %why,
                             "pe: shvi_plugin_load failed"
                         );
+                        refused = Some(why);
                     }
                 }
             }
@@ -1546,6 +1562,7 @@ pub fn load_pe_mods() {
                             %why,
                             "pe: vicehook_init failed"
                         );
+                        refused = Some(why);
                     }
                 }
             }
@@ -1564,6 +1581,10 @@ pub fn load_pe_mods() {
                 }));
                 Some(outcome)
             } else {
+                if let Some(why) = refused {
+                    let outcome = Err(format!("{why:#}"));
+                    last_load::update(root, LastLoad::now(root, real_path, outcome));
+                }
                 None
             }
         }),

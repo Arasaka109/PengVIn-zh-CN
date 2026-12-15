@@ -47,6 +47,8 @@ impl ExecState {
     fn value(&self, op: &Operand, lanes: u8) -> u8 {
         match *op {
             Operand::Scalar { code: 126, .. } => self.exec,
+            Operand::Const(193) => ALL,
+            Operand::Literal(u32::MAX) if lanes == 1 => ALL,
             Operand::Scalar { code, .. } if usize::from(code) + usize::from(lanes) <= 106 => {
                 let v = self.sgpr[usize::from(code)];
                 if (1..lanes).all(|k| self.sgpr[usize::from(code + k)] == v) {
@@ -112,6 +114,9 @@ impl ExecState {
             if copies_mask {
                 nonempty = 1u128 << dst;
             }
+            if base == Some("s_or_saveexec") && self.exec_nonempty() {
+                nonempty |= Self::EXEC;
+            }
             let v = |i: usize| src.get(i).map_or(UNKNOWN, |o| self.value(o, lanes));
             let result = match base {
                 Some("s_mov") => Some(v(0)),
@@ -155,6 +160,14 @@ impl ExecState {
                 } else if !name.contains("saveexec") || dst != 126 {
                     new_dst = Some((dst, r));
                 }
+            }
+            if new_exec == ALL {
+                nonempty |= Self::EXEC;
+            }
+            if let Some((d, ALL)) = new_dst
+                && usize::from(d) + usize::from(lanes) <= 106
+            {
+                nonempty |= 1u128 << d;
             }
         }
         for c in 0..106 {
@@ -1451,23 +1464,200 @@ fn apply_vgpr_effect(
     effect: &VgprEffect,
     live_curr: &mut VgprSet,
     live_after_widen: &mut VgprSet,
-    exec_all_here: bool,
+    live_cross: &mut VgprSet,
+    kill_widen: bool,
+    kill_cross: bool,
 ) -> VgprSet {
     if effect.full {
         *live_curr = VgprSet::FULL;
         *live_after_widen = VgprSet::FULL;
+        *live_cross = VgprSet::FULL;
         return VgprSet::default();
     }
     let VgprEffect { reads, cross_reads, kills, .. } = *effect;
     for i in 0..4 {
         live_curr.0[i] &= !kills.0[i];
-        if exec_all_here {
+        if kill_widen {
             live_after_widen.0[i] &= !kills.0[i];
         }
+        if kill_cross {
+            live_cross.0[i] &= !kills.0[i];
+        }
         live_curr.0[i] |= reads.0[i];
-        live_after_widen.0[i] |= cross_reads.0[i];
+        live_cross.0[i] |= cross_reads.0[i];
     }
     kills
+}
+
+/// Returns true when every `EXEC` mask reachable in `cfg` is provably a subset of the entry
+/// `LIVE` mask (no lane outside initial `LIVE` can ever become active in `EXEC`).
+fn exec_stays_within_live(cfg: &Cfg, wave64: bool, rq: &super::rayquery::Plan) -> bool {
+    let n = cfg.blocks.len();
+    let lanes = if wave64 { 2usize } else { 1 };
+    let suffix = if wave64 { "_b64" } else { "_b32" };
+    let rq_written: Vec<u128> = if rq.is_active() {
+        (0..n).map(|bi| rq_sgpr_write_mask(rq, bi, wave64)).collect()
+    } else {
+        Vec::new()
+    };
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct SubLive {
+        exec: bool,
+        sgpr: [bool; 106],
+    }
+
+    let mut ins: Vec<Option<SubLive>> = vec![None; n];
+    ins[0] = Some(SubLive { exec: true, sgpr: [false; 106] });
+    let mut work: Vec<usize> = vec![0];
+
+    while let Some(bi) = work.pop() {
+        let Some(mut st) = ins[bi].clone() else {
+            continue;
+        };
+        if let Some(&mask) = rq_written.get(bi) {
+            let mut rem = mask;
+            while rem != 0 {
+                let c = rem.trailing_zeros() as usize;
+                st.sgpr[c] = false;
+                rem &= rem - 1;
+            }
+        }
+        for inst in &cfg.blocks[bi].insts {
+            let name = inst.name().unwrap_or("");
+            let fields = inst.fields(wave64);
+            let mut read = [false; 128];
+            let mut written = [false; 128];
+            collect_sgpr_rw(&fields, name, &mut read, &mut written);
+            let exec_written = written[126]
+                || (wave64 && written[127])
+                || name.starts_with("v_cmpx_")
+                || name.contains("saveexec")
+                || name.contains("wrexec");
+            let base = name.strip_suffix(suffix);
+
+            let is_sub = |op: &Operand, st: &SubLive| -> bool {
+                match *op {
+                    Operand::Scalar { code: 126, .. } => st.exec,
+                    Operand::Const(128) | Operand::Literal(0) => true,
+                    Operand::Scalar { code, .. } if usize::from(code) + lanes <= 106 => {
+                        (0..lanes).all(|k| st.sgpr[usize::from(code) + k])
+                    }
+                    _ => false,
+                }
+            };
+
+            let mut new_exec = false;
+            let mut new_dst: Option<(u8, bool)> = None;
+
+            if name.starts_with("v_cmpx_") {
+                new_exec = st.exec;
+            } else if let Fields::Sop {
+                dst: Some(Operand::Scalar { code: dst, .. }),
+                src,
+                ..
+            } = &fields
+            {
+                let dst = *dst;
+                let s = |i: usize| src.get(i).is_some_and(|o| is_sub(o, &st));
+                match base {
+                    Some("s_mov") => {
+                        let r = s(0);
+                        if dst == 126 {
+                            new_exec = r;
+                        } else {
+                            new_dst = Some((dst, r));
+                        }
+                    }
+                    Some("s_and") => {
+                        let r = s(0) || s(1);
+                        if dst == 126 {
+                            new_exec = r;
+                        } else {
+                            new_dst = Some((dst, r));
+                        }
+                    }
+                    Some("s_andn2") => {
+                        let r = s(0);
+                        if dst == 126 {
+                            new_exec = r;
+                        } else {
+                            new_dst = Some((dst, r));
+                        }
+                    }
+                    Some("s_or") => {
+                        let r = s(0) && s(1);
+                        if dst == 126 {
+                            new_exec = r;
+                        } else {
+                            new_dst = Some((dst, r));
+                        }
+                    }
+                    Some("s_and_saveexec" | "s_andn1_saveexec") => {
+                        new_exec = st.exec;
+                        new_dst = Some((dst, st.exec));
+                    }
+                    Some("s_andn2_wrexec") => {
+                        new_exec = s(0);
+                        new_dst = Some((dst, st.exec));
+                    }
+                    Some("s_or_saveexec") => {
+                        new_exec = st.exec && s(0);
+                        new_dst = Some((dst, st.exec));
+                    }
+                    _ => {}
+                }
+            }
+
+            if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
+                st.sgpr.fill(false);
+            }
+            for c in 0..106 {
+                if written[c] {
+                    st.sgpr[c] = false;
+                }
+            }
+            if let Some((d, r)) = new_dst
+                && usize::from(d) + lanes <= 106
+            {
+                for k in 0..lanes {
+                    st.sgpr[usize::from(d) + k] = r;
+                }
+            }
+            if exec_written {
+                if !new_exec {
+                    return false;
+                }
+                st.exec = true;
+            }
+        }
+        for s in cfg.successors(bi) {
+            let changed = match &mut ins[s] {
+                None => {
+                    ins[s] = Some(st.clone());
+                    true
+                }
+                Some(cur) => {
+                    let mut ch = false;
+                    if cur.exec && !st.exec {
+                        cur.exec = false;
+                        ch = true;
+                    }
+                    for c in 0..106 {
+                        if cur.sgpr[c] && !st.sgpr[c] {
+                            cur.sgpr[c] = false;
+                            ch = true;
+                        }
+                    }
+                    ch
+                }
+            };
+            if changed {
+                work.push(s);
+            }
+        }
+    }
+    true
 }
 
 /// An instruction's part in [`vgpr_live_in`]'s walk, worked out once: the walk goes over a block
@@ -1504,7 +1694,7 @@ pub(crate) fn vgpr_live_in(
     let lanes = if wave64 { 2usize } else { 1 };
     let suffix = if wave64 { "_b64" } else { "_b32" };
 
-    const MAX_SAVED: usize = 32;
+    const MAX_SAVED: usize = 106;
     let mut exec_regs: Vec<u8> = Vec::new();
     let mut reg_to_slot: [Option<usize>; 106] = [None; 106];
     let mut add_slot = |code: u8| {
@@ -1534,18 +1724,36 @@ pub(crate) fn vgpr_live_in(
                                 add_slot(code);
                             }
                     }
-                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_wrexec" => {
+                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_wrexec" | "s_or_saveexec" => {
                         if let Some(Operand::Scalar { code, .. }) = dst {
                             add_slot(code);
+                        }
+                        if base == "s_or_saveexec"
+                            && let Some(Operand::Scalar { code, .. }) = src.first()
+                        {
+                            add_slot(*code);
                         }
                     }
                     "s_andn2" => {
                         if matches!(dst, Some(Operand::Scalar { code: 126, .. }))
+                            && let Some(Operand::Scalar { code, .. }) = src.first()
+                            && *code != 126
+                        {
+                            add_slot(*code);
+                        }
+                    }
+                    "s_and"
+                        if matches!(dst, Some(Operand::Scalar { code: 126, .. }))
                             && src.len() >= 2
-                            && matches!(src[1], Operand::Scalar { code: 126, .. })
-                            && let Operand::Scalar { code, .. } = src[0] {
-                                add_slot(code);
-                            }
+                            && !matches!(src[0], Operand::Scalar { code: 126, .. })
+                            && !matches!(src[1], Operand::Scalar { code: 126, .. }) =>
+                    {
+                        if let Operand::Scalar { code, .. } = src[0] {
+                            add_slot(code);
+                        }
+                        if let Operand::Scalar { code, .. } = src[1] {
+                            add_slot(code);
+                        }
                     }
                     _ => {}
                 }
@@ -1579,7 +1787,13 @@ pub(crate) fn vgpr_live_in(
     }
     let k_saved = exec_regs.len();
 
-    let mut inst_all: Vec<Vec<bool>> = Vec::with_capacity(n);
+    let stays_in_live = !pixel
+        && cfg.modifies_exec
+        && exec_in.first().is_some_and(|e| e.exec == LIVE)
+        && exec_stays_within_live(cfg, wave64, rq);
+
+    // Per-instruction kill flags: `(kill_widen, kill_cross)`.
+    let mut inst_kills: Vec<Vec<(bool, bool)>> = Vec::with_capacity(n);
     for (bi, blk) in cfg.blocks.iter().enumerate() {
         let mut st = if !cfg.modifies_exec {
             None
@@ -1588,16 +1802,16 @@ pub(crate) fn vgpr_live_in(
         };
         let mut flags = Vec::with_capacity(blk.insts.len());
         for inst in &blk.insts {
-            let all = match &st {
-                None => !pixel,
-                Some(s) => s.exec == ALL,
+            let (kw, kc) = match &st {
+                None => (!pixel, !pixel),
+                Some(s) => (s.exec == ALL || (stays_in_live && s.exec == LIVE), s.exec == ALL),
             };
-            flags.push(all);
+            flags.push((kw, kc));
             if let Some(s) = st.as_mut() {
                 s.step(inst, wave64, pixel);
             }
         }
-        inst_all.push(flags);
+        inst_kills.push(flags);
     }
 
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1609,6 +1823,7 @@ pub(crate) fn vgpr_live_in(
 
     let mut in_curr = vec![VgprSet::default(); n];
     let mut in_widen = vec![VgprSet::default(); n];
+    let mut in_cross = vec![VgprSet::default(); n];
     let mut in_saved: Vec<Vec<VgprSet>> = vec![vec![VgprSet::default(); k_saved]; n];
     let mut work: Vec<usize> = (0..n).rev().collect();
     let mut in_work = vec![true; n];
@@ -1664,12 +1879,14 @@ pub(crate) fn vgpr_live_in(
         in_work[bi] = false;
         let mut cur = VgprSet::default();
         let mut wid = VgprSet::default();
+        let mut crs = VgprSet::default();
         for s in &mut cur_saved {
             *s = VgprSet::default();
         }
         for s in cfg.successors(bi) {
             cur.union_with(in_curr[s]);
             wid.union_with(in_widen[s]);
+            crs.union_with(in_cross[s]);
             for slot in 0..k_saved {
                 cur_saved[slot].union_with(in_saved[s][slot]);
             }
@@ -1731,17 +1948,33 @@ pub(crate) fn vgpr_live_in(
                             }
                         handled_exec = true;
                     }
+                    Some("s_or_saveexec") => {
+                        let live_after = cur;
+                        if let Some(Operand::Scalar { code: d, .. }) = dst
+                            && let Some(slot) = reg_to_slot.get(usize::from(*d)).copied().flatten() {
+                                cur.union_with(cur_saved[slot]);
+                                cur_saved[slot] = VgprSet::default();
+                                handled_slot = Some(slot);
+                            }
+                        if let Some(Operand::Scalar { code: s, .. }) = src.first()
+                            && let Some(s_slot) = reg_to_slot.get(usize::from(*s)).copied().flatten()
+                        {
+                            cur_saved[s_slot].union_with(live_after);
+                            handled_exec = true;
+                        } else {
+                            wid.union_with(live_after);
+                            handled_exec = true;
+                        }
+                    }
                     Some("s_andn2") => {
                         if matches!(dst, Some(Operand::Scalar { code: 126, .. }))
-                            && src.len() >= 2
-                            && matches!(src[1], Operand::Scalar { code: 126, .. })
+                            && let Some(Operand::Scalar { code, .. }) = src.first()
+                            && *code != 126
+                            && let Some(slot) = reg_to_slot.get(usize::from(*code)).copied().flatten()
                         {
-                            if let Operand::Scalar { code, .. } = src[0]
-                                && let Some(slot) = reg_to_slot.get(usize::from(code)).copied().flatten() {
-                                    cur_saved[slot].union_with(cur);
-                                    cur = VgprSet::default();
-                                    handled_exec = true;
-                                }
+                            cur_saved[slot].union_with(cur);
+                            cur = VgprSet::default();
+                            handled_exec = true;
                         } else if let Some(Operand::Scalar { code: d, .. }) = dst
                             && let Some(slot) = reg_to_slot.get(usize::from(*d)).copied().flatten()
                                 && matches!(src.first(), Some(Operand::Scalar { code, .. }) if code == d) {
@@ -1749,7 +1982,25 @@ pub(crate) fn vgpr_live_in(
                                 }
                     }
                     Some("s_and") => {
-                        if let Some(Operand::Scalar { code: d, .. }) = dst
+                        if matches!(dst, Some(Operand::Scalar { code: 126, .. }))
+                            && src.len() >= 2
+                            && !matches!(src[0], Operand::Scalar { code: 126, .. })
+                            && !matches!(src[1], Operand::Scalar { code: 126, .. })
+                        {
+                            let s0 = match src[0] {
+                                Operand::Scalar { code, .. } => reg_to_slot.get(usize::from(code)).copied().flatten(),
+                                _ => None,
+                            };
+                            let s1 = match src[1] {
+                                Operand::Scalar { code, .. } => reg_to_slot.get(usize::from(code)).copied().flatten(),
+                                _ => None,
+                            };
+                            if let Some(slot) = s0.or(s1) {
+                                cur_saved[slot].union_with(cur);
+                                cur = VgprSet::default();
+                                handled_exec = true;
+                            }
+                        } else if let Some(Operand::Scalar { code: d, .. }) = dst
                             && let Some(slot) = reg_to_slot.get(usize::from(*d)).copied().flatten()
                                 && src.len() >= 2
                                     && (matches!(src[0], Operand::Scalar { code, .. } if code == *d)
@@ -1786,8 +2037,9 @@ pub(crate) fn vgpr_live_in(
                 }
             }
 
-            let kills = apply_vgpr_effect(&step.effect, &mut cur, &mut wid, inst_all[bi][ii]);
-            if inst_all[bi][ii] {
+            let (kill_widen, kill_cross) = inst_kills[bi][ii];
+            let kills = apply_vgpr_effect(&step.effect, &mut cur, &mut wid, &mut crs, kill_widen, kill_cross);
+            if kill_widen {
                 for saved in &mut cur_saved {
                     for i in 0..4 {
                         saved.0[i] &= !kills.0[i];
@@ -1810,7 +2062,9 @@ pub(crate) fn vgpr_live_in(
             cur.union_with(rq_reads);
             wid.union_with(rq_reads);
         }
-        let mut changed = in_curr[bi].union_with(cur) | in_widen[bi].union_with(wid);
+        let mut changed = in_curr[bi].union_with(cur)
+            | in_widen[bi].union_with(wid)
+            | in_cross[bi].union_with(crs);
         for slot in 0..k_saved {
             if in_saved[bi][slot].union_with(cur_saved[slot]) {
                 changed = true;
@@ -1828,7 +2082,7 @@ pub(crate) fn vgpr_live_in(
 
     (0..n)
         .map(|bi| {
-            let mut total = in_curr[bi].union(in_widen[bi]);
+            let mut total = in_curr[bi].union(in_widen[bi]).union(in_cross[bi]);
             for &saved in &in_saved[bi][..k_saved] {
                 total.union_with(saved);
             }

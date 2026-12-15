@@ -3009,6 +3009,82 @@ impl App {
         std::mem::take(&mut self.kept)
     }
 
+    /// If `pos` (canvas pixels) is over a clothing/item target that supports hold-left-click to
+    /// combine (a wearable item card, variation chip, strip swatch, or style pill), returns that
+    /// `Hit`; returns `None` for every other control (tabs, buttons, sliders, colour wheels,
+    /// scrollbars, stage, confirm dialogs, reset cards) so those respond immediately on press.
+    pub fn combinable_hit_at(&self, pos: Option<(f32, f32)>) -> Option<Hit> {
+        if self.wear_confirm.is_some()
+            || self.target_confirm.is_some()
+            || self.mb_confirm.is_some()
+            || self.panel_open
+            || self.mb_open
+            || self.scale <= 0.0
+        {
+            return None;
+        }
+        let p = pos?;
+        let hit = self.hit_test(p, self.scale);
+        match hit {
+            Hit::Card(i) => {
+                let &m = self.results.get(i)?;
+                let item = self.piece_for(m, Some(self.variant_of(m))).item;
+                if cac_core::wardrobe_reset::is_card(item)
+                    || cac_core::outfits::is_placeholder(item)
+                    || models::is_unwearable_card(&self.models[m])
+                {
+                    return None;
+                }
+                Some(hit)
+            }
+            Hit::CardChip(i, _) if self.results.get(i).is_some() => Some(hit),
+            Hit::Swatch(_) | Hit::Style(_) if self.strip_for.is_some() => Some(hit),
+            _ => None,
+        }
+    }
+
+    /// Commits the item targeted by a held left-click (for Combine). Works on single-variant
+    /// cards, multi-variant cards (commits the displayed variation without toggling the strip),
+    /// card variation chips, strip swatches, and strip style pills. Returns true when a commit
+    /// was queued (`take_kept_styled` will carry the item).
+    pub fn combine_hit(&mut self, hit: Hit) -> bool {
+        let before = self.kept.len();
+        self.device = Device::Mouse;
+        self.search_focus = false;
+        match hit {
+            Hit::Card(i) => {
+                if let Some(&m) = self.results.get(i) {
+                    self.focus = i;
+                    let v = self.variant_of(m);
+                    let p = self.piece_for(m, Some(v));
+                    self.request_commit(p, m);
+                }
+            }
+            Hit::Swatch(v) => {
+                if let Some(m) = self.strip_for {
+                    let p = self.piece_for(m, Some(v));
+                    self.variant_sel.insert(m, v);
+                    self.request_commit(p, m);
+                }
+            }
+            Hit::CardChip(i, v) => {
+                if let Some(&m) = self.results.get(i) {
+                    self.focus = i;
+                    let p = self.piece_for(m, Some(v));
+                    self.variant_sel.insert(m, v);
+                    self.request_commit(p, m);
+                }
+            }
+            Hit::Style(k) => {
+                if let Some(m) = self.strip_for {
+                    self.commit_style(m, k);
+                }
+            }
+            _ => {}
+        }
+        self.kept.len() > before
+    }
+
     /// None / Default changes since the last call, each (items off, (item, variant) on): one base change on the host's
     /// copy each, so that one Undo steps back over it as in the menu.
     pub fn take_kind_changes(&mut self) -> Vec<(Vec<u32>, Vec<(u32, u32)>)> {
@@ -5178,7 +5254,9 @@ impl App {
                                 let v = self.variant_of(m);
                                 self.variant_sel.insert(m, v);
                                 let p = self.piece_for(m, Some(v));
-                                self.request_commit(p, m);
+                                if !self.equipped_items().contains(&p.item) {
+                                    self.request_commit(p, m);
+                                }
                             }
                         }
                     } else {
@@ -7399,5 +7477,47 @@ mod saved_looks_tests {
         }
         assert_eq!(app.look_selected(), 7, "8th look (index 7) selectable via keyboard");
         assert!(app.scroll_target > 0.0, "page scrolled to follow 8th look");
+    }
+
+    #[test]
+    fn hold_click_combinable_hit_only_matches_item_cards_and_commits_without_toggling_strip() {
+        let tsv = "\
+33330001\tF\tJackets & Coats\tSolo Coat\tBlack\tkerosene
+44440001\tF\tJackets & Coats\tBiker Jacket\tRed\tkerosene
+44440002\tF\tJackets & Coats\tBiker Jacket\tBlue\tkerosene
+";
+        let cat = Arc::new(Catalog::from_tsv(tsv).expect("catalog"));
+        let backend = crate::mock::MockBackend::new(cat, &[], Gender::Female);
+        let mut app = App::new(Box::new(backend), Text::embedded().expect("embedded font"), Gender::Female);
+        app.set_tab(Tab::Clothing);
+        app.update(&Input { dt_ms: 16, ..Input::default() }, 1920.0, 1080.0, 1.0);
+
+        // Non-card controls (e.g. a rail tab and the empty stage) are never combinable -> zero delay.
+        let tab_r = app.geo().tabs[0];
+        let tab_mid = ((tab_r.x + tab_r.w * 0.5) * app.scale, (tab_r.y + tab_r.h * 0.5) * app.scale);
+        assert_eq!(app.combinable_hit_at(Some(tab_mid)), None, "tabs must stay instant");
+        let centre = app.geo().centre;
+        let stage_mid = ((centre.x + centre.w * 0.5) * app.scale, (centre.y + centre.h * 0.5) * app.scale);
+        assert_eq!(app.combinable_hit_at(Some(stage_mid)), None, "stage drag must stay instant");
+
+        // Find the laid-out Jacket card (multi-variant) and verify combinable_hit_at + combine_hit.
+        let (card_i, card_r) = app.geo().cards.iter().copied().find(|&(i, _)| {
+            app.results.get(i).is_some_and(|&m| app.models[m].items.contains(&0x4444_0001))
+        }).expect("jacket card laid out");
+        // Aim near the top plate of the card (above the bottom variation chips).
+        let card_pos = ((card_r.x + card_r.w * 0.5) * app.scale, (card_r.y + 40.0) * app.scale);
+        let hit = app.combinable_hit_at(Some(card_pos));
+        assert_eq!(hit, Some(Hit::Card(card_i)));
+
+        // Holding left-click combines the displayed variation without toggling the variation strip.
+        assert!(app.combine_hit(Hit::Card(card_i)));
+        assert!(app.strip_for.is_none(), "hold-combine must not toggle the variation strip");
+        let kept = app.take_kept_styled();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].0 == 0x4444_0001 || kept[0].0 == 0x4444_0002);
+
+        // While a confirm modal is open, combinable_hit_at returns None so modal buttons stay instant.
+        app.wear_confirm = Some(ConfirmButton::Apply);
+        assert_eq!(app.combinable_hit_at(Some(card_pos)), None);
     }
 }

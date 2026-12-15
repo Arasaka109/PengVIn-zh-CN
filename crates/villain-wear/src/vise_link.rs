@@ -141,12 +141,17 @@ unsafe fn title_tls_block() -> Option<usize> {
 }
 
 unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
+    let thread = unsafe { (*regs).rcx as usize };
+    let _ = on_interpret_thread(thread);
+}
+
+fn on_interpret_thread(thread: usize) -> bool {
     let base = BASE.load(Acquire);
     if base == 0 {
         CUTSCENE_ACTIVE.store(false, Relaxed);
-        return;
+        return true;
     }
-    let frame = ((base + FRAME_NUMBER) as *const u32).read_volatile();
+    let frame = unsafe { ((base + FRAME_NUMBER) as *const u32).read_volatile() };
     let loading = save_loading(base);
     let copy_owner = crate::preview_copy::owner_program();
     let swap_owner = crate::model_swap::owner_program();
@@ -159,16 +164,15 @@ unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
     };
     let loading_needs_run = loading && (!WAS_SAVE_LOADING.load(Acquire) || copy_owner != 0);
     if frame == 0 || (frame == LAST_FRAME.load(Relaxed) && !loading_needs_run) {
-        return;
+        return true;
     }
-    let thread = (*regs).rcx as usize;
     let pinned = PINNED.load(Relaxed);
     // While a preview copy or model swap stands, its owner script is looked for on every entry (below); otherwise one pinned script.
     if !loading && owner == 0 && pinned != 0 && pinned != thread && frame.wrapping_sub(PINNED_FRAME.load(Relaxed)) < PIN_STALE_FRAMES {
-        return;
+        return false;
     }
     if BUSY.swap(true, Acquire) {
-        return;
+        return false;
     }
     struct BusyGuard;
     impl Drop for BusyGuard {
@@ -179,17 +183,17 @@ unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
     }
     let _busy = BusyGuard;
 
-    let Some(block) = title_tls_block() else { return };
-    if thread < 0x1_0000 || ((block + TLS_VM_READY) as *const u8).read() == 0 {
-        return;
+    let Some(block) = (unsafe { title_tls_block() }) else { return false };
+    if thread < 0x1_0000 || unsafe { ((block + TLS_VM_READY) as *const u8).read() } == 0 {
+        return false;
     }
     // The caller made this script the current one; anything else is not a script entry we can tick in.
-    if ((block + TLS_SCRIPT_THREAD) as *const usize).read() != thread
+    if unsafe { ((block + TLS_SCRIPT_THREAD) as *const usize).read() } != thread
         || crate::mem::u8(thread + THREAD_VM_STATE) != Some(1)
     {
-        return;
+        return false;
     }
-    let Some((prog, _)) = crate::preview_copy::current() else { return };
+    let Some((prog, _)) = crate::preview_copy::current() else { return false };
     let was_loading = WAS_SAVE_LOADING.swap(loading, AcqRel);
     if loading {
         CUTSCENE_ACTIVE.store(false, Relaxed);
@@ -218,7 +222,7 @@ unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
         if crate::preview_copy::owner_program() == 0 {
             LAST_FRAME.store(frame, Relaxed);
         }
-        return;
+        return true;
     }
     if was_loading {
         let _ = std::panic::catch_unwind(crate::preview_copy::on_save_load_done);
@@ -241,12 +245,12 @@ unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
         && (prog != owner || (want_thread != 0 && thread != want_thread))
         && frame.wrapping_sub(OWNER_FRAME.load(Relaxed)) < PIN_STALE_FRAMES
     {
-        return;
+        return false;
     }
     if owner != 0 && prog == owner && (want_thread == 0 || thread == want_thread) {
         OWNER_FRAME.store(frame, Relaxed);
     } else if !crate::preview_copy::has_ped_task(prog) {
-        return;
+        return false;
     }
     if pinned != thread {
         PINNED.store(thread, Relaxed);
@@ -255,27 +259,69 @@ unsafe extern "win64" fn on_interpret(regs: *mut Regs) {
     PINNED_FRAME.store(frame, Relaxed);
     LAST_FRAME.store(frame, Relaxed);
     CURRENT_THREAD.store(thread, Relaxed);
-    tick(std::ptr::null_mut(), 0.0);
+    unsafe { tick(std::ptr::null_mut(), 0.0) };
+    true
+}
+
+static SCRIPT_TICK_REGISTRAR: OnceLock<fn(fn(usize) -> bool)> = OnceLock::new();
+static BUILTIN_NATIVES: OnceLock<&'static [(&'static str, u64, u32)]> = OnceLock::new();
+
+pub fn set_script_tick_registrar(registrar: fn(fn(usize) -> bool)) {
+    let _ = SCRIPT_TICK_REGISTRAR.set(registrar);
+}
+
+pub fn set_builtin_natives(table: &'static [(&'static str, u64, u32)]) {
+    let _ = BUILTIN_NATIVES.set(table);
+}
+
+fn native_map_from_builtin(table: &[(&str, u64, u32)]) -> NativeMap {
+    let mut by_hash = HashMap::with_capacity(table.len());
+    let mut by_name = HashMap::with_capacity(table.len());
+    for &(name, hash, rva) in table {
+        if hash != 0 && rva != 0 {
+            by_hash.insert(hash, rva as usize);
+            if !name.is_empty() {
+                by_name.insert(name.to_owned(), hash);
+            }
+        }
+    }
+    NativeMap { by_hash, by_name }
 }
 
 pub fn install_native_host(game: usize) {
-    let map = crate::read_beside("profiles/natives.1.0.2.1.json", 4 * 1024 * 1024)
+    let (map, source) = match crate::read_beside("profiles/natives.1.0.2.1.json", 4 * 1024 * 1024)
         .and_then(|r| r.ok())
-        .map(|text| parse_natives_json(&text));
-    let Some(map) = map else {
-        crate::log("vise_link: profiles/natives.1.0.2.1.json missing; script host stays off");
-        return;
+        .map(|text| parse_natives_json(&text))
+    {
+        Some(map) => (map, "profiles/natives.1.0.2.1.json"),
+        None => match BUILTIN_NATIVES.get() {
+            Some(table) => (native_map_from_builtin(table), "built-in PengVIn 1.0.2.1 native table"),
+            None => {
+                crate::log("vise_link: no native map available; script host stays off");
+                return;
+            }
+        },
     };
     let count = map.by_hash.len();
     let _ = NATIVES.set(map);
     BASE.store(game, Release);
+
+    if let Some(register) = SCRIPT_TICK_REGISTRAR.get() {
+        register(on_interpret_thread);
+        ATTACHED.store(true, Release);
+        crate::log(&format!(
+            "vise_link: PengVIn native script host active (chained via script_hook, {count} natives from {source})"
+        ));
+        crate::preview_copy::note("vise_attached", &format!("pengvin_native_chained natives={count}"));
+        return;
+    }
 
     match hook::hook_entry(game + SCRIPT_INTERPRET, &SCRIPT_INTERPRET_HEAD, on_interpret, "vw_script_interpret") {
         Ok(patch) => match hook::write_live(&[patch]) {
             Ok(_) => {
                 ATTACHED.store(true, Release);
                 crate::log(&format!(
-                    "vise_link: PengVIn native script host active ({count} natives from profiles/natives.1.0.2.1.json)"
+                    "vise_link: PengVIn native script host active ({count} natives from {source})"
                 ));
                 crate::preview_copy::note("vise_attached", &format!("pengvin_native natives={count}"));
             }

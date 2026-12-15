@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::vk::compose::{Plane, Space};
 use crate::vk::context::{VkBufferAlloc, VkContext};
@@ -26,10 +27,22 @@ pub struct ExternalFrame {
 
 pub type ExternalOverlayProvider = fn(u32, u32) -> Option<ExternalFrame>;
 
-static EXTERNAL_PROVIDER: OnceLock<ExternalOverlayProvider> = OnceLock::new();
+static EXTERNAL_PROVIDERS: RwLock<Vec<ExternalOverlayProvider>> = RwLock::new(Vec::new());
+static HAS_EXTERNAL_PROVIDERS: AtomicBool = AtomicBool::new(false);
 
+/// Register an external mod overlay provider. Multiple mods may register concurrently;
+/// duplicate function pointers are ignored, and planes composite in registration order.
+pub fn register_external_overlay_provider(provider: ExternalOverlayProvider) {
+    let mut list = EXTERNAL_PROVIDERS.write().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&p| std::ptr::fn_addr_eq(p, provider)) {
+        list.push(provider);
+        HAS_EXTERNAL_PROVIDERS.store(true, Ordering::Release);
+    }
+}
+
+/// Alias for [`register_external_overlay_provider`], kept for compatibility.
 pub fn set_external_overlay_provider(provider: ExternalOverlayProvider) {
-    let _ = EXTERNAL_PROVIDER.set(provider);
+    register_external_overlay_provider(provider);
 }
 
 struct LayerSlot {
@@ -175,13 +188,15 @@ fn record_copy(
 }
 
 pub(crate) struct ModOverlays {
-    external_slot: LayerSlot,
+    slots: Vec<LayerSlot>,
+    frames_in_flight: usize,
 }
 
 impl ModOverlays {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
-            external_slot: LayerSlot::new(slots),
+            slots: Vec::new(),
+            frames_in_flight: slots,
         }
     }
 
@@ -191,31 +206,51 @@ impl ModOverlays {
         cmd: VkCommandBuffer,
         slot: usize,
         extent: VkExtent2D,
-    ) -> Option<Plane<'a>> {
-        if extent.width == 0 || extent.height == 0 {
-            return None;
+    ) -> Vec<Plane<'a>> {
+        if extent.width == 0 || extent.height == 0 || !HAS_EXTERNAL_PROVIDERS.load(Ordering::Acquire) {
+            return Vec::new();
         }
-        let provider = EXTERNAL_PROVIDER.get()?;
-        let frame = provider(extent.width, extent.height)?;
-        let img = self.external_slot.upload(
-            ctx,
-            cmd,
-            slot,
-            frame.width,
-            frame.height,
-            frame.generation,
-            &frame.rgba_premul,
-        )?;
-        Some(Plane {
-            image: img,
-            space: Space::Srgb,
-            source: None,
-            placement: Some(frame.placement),
-            key: None,
-        })
+        let providers: Vec<ExternalOverlayProvider> = EXTERNAL_PROVIDERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if providers.is_empty() {
+            return Vec::new();
+        }
+        while self.slots.len() < providers.len() {
+            self.slots.push(LayerSlot::new(self.frames_in_flight));
+        }
+        let mut planes = Vec::new();
+        for (layer, provider) in self.slots.iter_mut().zip(providers.into_iter()) {
+            let Some(frame) = provider(extent.width, extent.height) else {
+                continue;
+            };
+            let Some(img) = layer.upload(
+                ctx,
+                cmd,
+                slot,
+                frame.width,
+                frame.height,
+                frame.generation,
+                &frame.rgba_premul,
+            ) else {
+                continue;
+            };
+            planes.push(Plane {
+                image: img,
+                space: Space::Srgb,
+                source: None,
+                placement: Some(frame.placement),
+                key: None,
+            });
+        }
+        planes
     }
 
     pub(crate) fn destroy(&mut self, ctx: &VkContext) {
-        self.external_slot.destroy(ctx);
+        for layer in &mut self.slots {
+            layer.destroy(ctx);
+        }
+        self.slots.clear();
     }
 }

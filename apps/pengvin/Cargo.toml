@@ -23,6 +23,11 @@ pengvin-gui.workspace = true
 villain-wear.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+object = { workspace = true, features = ["elf"] }
+rustix = { version = "1", features = ["fs"] }
+# A mod's README on the Mods page.
+pulldown-cmark = { version = "0.13", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true

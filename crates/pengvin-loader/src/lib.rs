@@ -41,6 +41,11 @@ pub mod resolve;
 pub mod script_heap;
 pub mod route;
 mod asi_natives;
+
+/// Verified build 1.0.2.1 native table `(name, hash, handler_rva)` (from VISE, MIT).
+pub fn builtin_natives() -> &'static [(&'static str, u64, u32)] {
+    asi_natives::NATIVES
+}
 pub mod mods;
 pub mod script_hook;
 pub mod settings;

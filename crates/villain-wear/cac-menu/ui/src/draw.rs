@@ -80,7 +80,7 @@ impl App {
         let open = self.strip_for.is_some() && self.area().is_some();
         let keep = if in_strip { "Keep" } else if on_variations || mouse_on_variations { "Variations" } else { "Keep" };
         let back = if in_strip || open { "Close" } else { "Revert" };
-        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Shift+Enter", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs"), ("F3", "Close")];
+        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Hold click", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs"), ("F5", "Close")];
         let b = |x: PadButton| pad_label(self.pad_style, x);
         let close = format!("{}+Down", b(PadButton::Lb));
         let tabs = format!("{} {}", b(PadButton::Lb), b(PadButton::Rb));

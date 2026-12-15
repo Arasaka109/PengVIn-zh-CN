@@ -76,8 +76,11 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 /// The benchmark `pengvin gui` starts: the checkout's own benchmark, on the profile the window shows.
-pub(crate) fn from_gui(profile: Option<&str>) -> Result<Cli, String> {
+pub(crate) fn from_gui(config: Option<&std::path::Path>, profile: Option<&str>) -> Result<Cli, String> {
     let mut args = vec!["pengvin benchmark".to_owned()];
+    if let Some(config) = config {
+        args.push(format!("--config={}", config.display()));
+    }
     if let Some(profile) = profile {
         args.push(format!("--profile={profile}"));
     }
@@ -640,9 +643,8 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && !settings.dev.hold_watchdog
         && !settings.dev.marks
         && settings.dev.present_limit.is_none()
-        && settings.title.mod_menu.is_none()
+        && !settings.title.mod_menu
         && settings.title.mods.is_none()
-        && settings.title.villain_wear.is_none()
         && settings.dev.script.geometry_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()
@@ -769,11 +771,13 @@ mod tests {
     }
 
     #[test]
-    fn the_gui_can_benchmark_a_profile_with_a_leading_hyphen() {
-        let cli = from_gui(Some("-fixture")).unwrap();
+    fn the_gui_benchmarks_its_own_config_file_and_a_profile_with_a_leading_hyphen() {
+        let file = std::path::Path::new("/bundle/-mods/pengvin.toml");
+        let cli = from_gui(Some(file), Some("-fixture")).unwrap();
         let asked = cli.config.asked(None, None).unwrap();
 
         assert_eq!(asked.profile.as_deref(), Some("-fixture"));
+        assert_eq!(asked.file.as_deref(), Some(file));
     }
 
     #[test]

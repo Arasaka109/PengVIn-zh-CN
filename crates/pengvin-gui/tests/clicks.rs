@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pengvin_gui::slint::platform::{Key, PointerEventButton, WindowEvent};
-use pengvin_gui::slint::{ComponentHandle, LogicalPosition};
-use pengvin_gui::{App, AppWindow, Ink, Offscreen, Page};
+use pengvin_gui::slint::{ComponentHandle, LogicalPosition, ModelRc, StyledText, VecModel};
+use pengvin_gui::{App, AppWindow, BlockKind, Ink, ModEntry, Mods, Offscreen, Page, ReadmeBlock};
 
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
@@ -106,4 +106,30 @@ fn play_works_from_the_first_frame_of_the_opening() {
     click(&ui, 100.0, 269.0);
     assert_eq!(*played.borrow(), 1, "one click on Play starts the game while the opening still plays");
     assert!(ui.get_intro_over(), "and ends the opening");
+}
+
+#[test]
+fn a_click_on_a_link_in_a_readme_opens_it() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_page(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
+    let text = StyledText::from_markdown(&format!("[{}](<https://example.com>)", "link ".repeat(300).trim())).unwrap();
+    let block = ReadmeBlock { kind: BlockKind::Paragraph, text, ..Default::default() };
+    mods.set_readme(ModelRc::new(VecModel::from(vec![block])));
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    mods.on_open_link(move |link| seen.borrow_mut().push(link.to_string()));
+    ui.show().expect("show");
+    surface.frame();
+
+    // Its last line in view, above the card's foot.
+    for _ in 0..2 {
+        click(&ui, 700.0, 590.0);
+    }
+
+    assert_eq!(*opened.borrow(), ["https://example.com", "https://example.com"]);
 }

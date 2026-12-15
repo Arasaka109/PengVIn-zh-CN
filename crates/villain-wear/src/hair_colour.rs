@@ -268,6 +268,7 @@ struct St {
     writes: u32,
     writes_since: u64,
     last_lead: [Option<usize>; 2],
+    active_key: [u64; hc::LEADS],
     last_player: usize,
     last_copy: usize,
     /// Other peds of the player's model (the mirror's / cutscene clones), partner lead peds, and when they were last looked up.
@@ -435,17 +436,46 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
     writes
 }
 
+fn char_file_name(lead: usize, key: u64) -> String {
+    if key == 0 || key == hc::LUCIA_MODEL || key == hc::JASON_MODEL {
+        hc::file_name(lead)
+    } else {
+        format!("villain-wear-haircol-{key:016x}.txt")
+    }
+}
+
+fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
+    let fname = char_file_name(lead, key);
+    let text = crate::beside(&fname)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|t| t.len() < 64 * 1024);
+    if let Some(t) = text {
+        let (l, bad) = hc::lead_from_text(&t);
+        if bad > 0 {
+            note("refused", &format!("{}: {bad} unreadable lines in {fname}", hc::lead_name(lead)));
+        }
+        l
+    } else {
+        hc::LeadLook::default()
+    }
+}
+
+fn save_char_look(lead: usize, key: u64, l: &hc::LeadLook) {
+    let fname = char_file_name(lead, key);
+    if let Some(p) = crate::beside(&fname) {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, hc::lead_to_text(l)).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 fn load_files(st: &mut St) {
     let mut g = hc::lock();
     for lead in 0..hc::LEADS {
-        let text = crate::beside(&hc::file_name(lead)).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 64 * 1024);
-        if let Some(t) = text {
-            let (l, bad) = hc::lead_from_text(&t);
-            g.leads[lead] = l;
-            if bad > 0 {
-                note("refused", &format!("{}: {bad} unreadable lines in {}", hc::lead_name(lead), hc::file_name(lead)));
-            }
-        }
+        let key = if lead == hc::LUCIA { hc::LUCIA_MODEL } else { hc::JASON_MODEL };
+        st.active_key[lead] = key;
+        g.leads[lead] = load_char_look(lead, key);
     }
     g.loaded = true;
     st.saved_rev = g.rev;
@@ -466,12 +496,7 @@ fn save_files(st: &mut St, now: u64) {
         return;
     }
     for (lead, l) in leads.iter().enumerate() {
-        if let Some(p) = crate::beside(&hc::file_name(lead)) {
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, hc::lead_to_text(l)).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
-        }
+        save_char_look(lead, st.active_key[lead], l);
     }
     st.saved_rev = rev;
     st.dirty_at = None;
@@ -897,6 +922,7 @@ pub fn tick() {
         writes: 0,
         writes_since: 0,
         last_lead: [None, None],
+        active_key: [hc::JASON_MODEL, hc::LUCIA_MODEL],
         last_player: 0,
         last_copy: 0,
         twins: Vec::new(),
@@ -1007,6 +1033,49 @@ pub fn tick() {
     let player_model = (player != 0).then(|| model_of(player)).flatten().unwrap_or(0);
     let copy_lead = (copy != 0 && copy != player).then(|| lead_of(copy, crate::probe_logic::edited_body())).flatten();
     let player_lead = (player != 0).then(|| lead_of(player, crate::add_items::player_body())).flatten();
+    // Each character (story-cast swap or NPC model swap) keeps its own hair-colour file instead of inheriting the
+    // lead's custom colour values.
+    let resolve_key = |ped: usize, lead: usize| -> u64 {
+        let mut ck = model_of(ped).unwrap_or(0);
+        if ck == 0 || ck == hc::LUCIA_MODEL || ck == hc::JASON_MODEL {
+            let pswap_lead = if lead == hc::LUCIA { 0 } else { 1 };
+            let pk = crate::pswap::settings::character(pswap_lead).key;
+            if pk != 0 && !crate::pswap::settings::restore() {
+                ck = pk;
+            }
+        }
+        if ck == 0 {
+            if lead == hc::LUCIA { hc::LUCIA_MODEL } else { hc::JASON_MODEL }
+        } else {
+            ck
+        }
+    };
+    let mut target_keys = st.active_key;
+    if let Some(l) = player_lead {
+        target_keys[l] = resolve_key(player, l);
+    }
+    if let Some(l) = copy_lead {
+        target_keys[l] = resolve_key(copy, l);
+    }
+    if target_keys != st.active_key {
+        let mut g = hc::lock();
+        if g.rev != st.saved_rev {
+            for (i, l) in g.leads.iter().enumerate() {
+                save_char_look(i, st.active_key[i], l);
+            }
+            st.saved_rev = g.rev;
+            st.dirty_at = None;
+        }
+        for l in 0..hc::LEADS {
+            if target_keys[l] != st.active_key[l] {
+                st.active_key[l] = target_keys[l];
+                g.leads[l] = load_char_look(l, target_keys[l]);
+                if g.edit_lead == Some(l) {
+                    g.trial = None;
+                }
+            }
+        }
+    }
     let partner = match player_model {
         hc::LUCIA_MODEL => Some((hc::JASON, hc::JASON_MODEL)),
         hc::JASON_MODEL => Some((hc::LUCIA, hc::LUCIA_MODEL)),

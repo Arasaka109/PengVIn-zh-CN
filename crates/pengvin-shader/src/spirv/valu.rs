@@ -85,14 +85,15 @@ impl<'a> LoweringCtx<'a> {
         let bool_ty = self.b.ty_bool();
         let uvec4_ty = self.b.ty_uvec4();
         let cur_lbl = self.b.current_label();
+        let cache_mask = self.opts.target.nvidia_shapes || self.amd_lane_elision();
         let mask = match self.active_subgroup_mask {
-            Some((lbl, m)) if lbl == cur_lbl && self.opts.target.nvidia_shapes => m,
+            Some((lbl, m)) if lbl == cur_lbl && cache_mask => m,
             _ => {
                 let yes = self.b.const_bool(true);
                 let m = self
                     .b
                     .emit_res(OP_GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[scope, yes]);
-                if self.opts.target.nvidia_shapes {
+                if cache_mask {
                     self.active_subgroup_mask = Some((cur_lbl, m));
                 }
                 m
@@ -141,9 +142,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn native_readfirstlane(&self) -> bool {
-        (self.opts.stage == super::ShaderStage::Compute
-            || (self.opts.stage == super::ShaderStage::Pixel && self.wave64))
-            && self.opts.target.gfx == super::HostGfx::Gfx12
+        matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
             && self.opts.target.native_lanes()
             && !self.wave_halves
             && self.harness.is_none()
@@ -228,22 +227,41 @@ impl<'a> LoweringCtx<'a> {
                     self.b.add_capability(CAP_GROUP_NON_UNIFORM);
                     self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
                     let u32_ty = self.b.ty_u32();
-                    let lane = self.first_exec_lane();
                     let scope = self.b.const_u32(SCOPE_SUBGROUP);
-                    if self.opts.stage == super::ShaderStage::Compute
-                        && self.opts.target.partial_hw_f32_flush
-                        && (!self.wave64 || self.wave_halves)
-                        && !self.exec_all
+                    let exec_is_all = if self.cfg.modifies_exec {
+                        self.exec_all
+                    } else {
+                        !(self.opts.dispatch_threads && self.opts.stage == super::ShaderStage::Compute)
+                            && super::whole_waves(self.opts).is_none()
+                    };
+                    if self.native_readfirstlane()
+                        && self.opts.stage != super::ShaderStage::Pixel
+                        && exec_is_all
+                        && !self.in_region
+                        && self.lane_gate.is_none()
                     {
-                        // SM89 can branch around the broadcast's warp sync after a masked write.
-                        let none = self.b.const_u32(0);
-                        self.b.emit(OP_CONTROL_BARRIER, &[scope, scope, none]);
+                        self.b.emit_res(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            u32_ty,
+                            &[scope, src0],
+                        )
+                    } else {
+                        let lane = self.first_exec_lane();
+                        if self.opts.stage == super::ShaderStage::Compute
+                            && self.opts.target.partial_hw_f32_flush
+                            && (!self.wave64 || self.wave_halves)
+                            && !self.exec_all
+                        {
+                            // SM89 can branch around the broadcast's warp sync after a masked write.
+                            let none = self.b.const_u32(0);
+                            self.b.emit(OP_CONTROL_BARRIER, &[scope, scope, none]);
+                        }
+                        self.b.emit_res(
+                            OP_GROUP_NON_UNIFORM_BROADCAST,
+                            u32_ty,
+                            &[scope, src0, lane],
+                        )
                     }
-                    self.b.emit_res(
-                        OP_GROUP_NON_UNIFORM_BROADCAST,
-                        u32_ty,
-                        &[scope, src0, lane],
-                    )
                 };
                 if let Some(Operand::Scalar { code, .. }) = v.dst {
                     self.write_sgpr(code, res);
@@ -464,17 +482,16 @@ impl<'a> LoweringCtx<'a> {
                 let zero = self.b.const_u32(0);
                 let c32 = self.b.const_u32(32);
                 if self.opts.target.native_lanes() && self.b.const_u32_val(s0) == Some(u32::MAX) {
-                    let mesh = self.opts.target.gfx == super::HostGfx::Gfx12
-                        && self.opts.stage == super::ShaderStage::Mesh
+                    let collapse = matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
                         && !self.w64.active();
                     let result = if name == "v_mbcnt_lo_u32_b32" {
                         let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
                         let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[s1, low]);
-                        if mesh {
+                        if collapse {
                             self.mbcnt_low = Some((self.b.current_label(), sum, s1));
                         }
                         sum
-                    } else if mesh
+                    } else if collapse
                         && let Some((label, low, base)) = self.mbcnt_low
                         && label == self.b.current_label()
                         && low == s1
@@ -819,7 +836,7 @@ impl<'a> LoweringCtx<'a> {
                 let b = self.read_valu_f32(v, 1);
                 let c = self.read_valu_f32(v, 2);
                 let fma = self.b.glsl(f32_ty, GLSL_FMA, &[a, b, c]);
-                let vcc = if self.opts.target.nvidia_shapes || self.w64.active() {
+                let vcc = if self.opts.target.nvidia_shapes || self.amd_lane_elision() || self.w64.active() {
                     self.read_lane_mask_bit(&Operand::Scalar {
                         code: 106,
                         dwords: 1 + u8::from(self.wave64),
@@ -3861,6 +3878,7 @@ impl<'a> LoweringCtx<'a> {
                 if self.in_region
                     && (self.w64.active()
                         || self.opts.target.nvidia_shapes
+                        || self.amd_lane_elision()
                         || self.native_lane_predicates && !self.quads && self.exec_all && code <= 106)
                     && let Some(&(pred, 0, _, _)) = self.region_pending.get(&c)
                     && (!self.wave64
@@ -4657,43 +4675,59 @@ impl<'a> LoweringCtx<'a> {
         let f32_ty = self.b.ty_f32();
         let u32_ty = self.b.ty_u32();
         if v.omod != 0 {
-            let bool_ty = self.b.ty_bool();
-            let u = match bits {
-                Some(u) => u,
-                None => self.b.bitcast(u32_ty, f),
-            };
-            // Whatever the instruction, a denormal flushes before omod scales it.
-            let u = self.flush_f32_input(u);
-            let neg_zero = self.b.const_u32((-0.0_f32).to_bits());
-            let zero = self.b.const_u32(0);
-            let is_neg_zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[u, neg_zero]);
-            let u = self.b.select(u32_ty, is_neg_zero, zero, u);
-            f = self.b.bitcast(f32_ty, u);
             let factor = match v.omod {
                 1 => self.b.const_f32(2.0),
                 2 => self.b.const_f32(4.0),
                 _ => self.b.const_f32(0.5),
             };
-            f = self.b.emit_res(OP_F_MUL, f32_ty, &[f, factor]);
-            bits = None;
-            if v.omod == 3 && self.flush_f32 {
-                let magnitude = self.b.const_u32(0x7fff_ffff);
-                let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, magnitude]);
-                let two = self.b.const_u32(0x0100_0000);
-                let tiny = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[m, two]);
-                let s = self.b.bitcast(u32_ty, f);
-                bits = Some(self.zero_where(tiny, s));
-            }
-            if !self.opts.target.keeps_nan_payloads {
-                // On hosts that canonicalize NaN payloads across `OpFMul`, preserve an input NaN's bits across `omod` scaling.
-                let s = bits.unwrap_or_else(|| self.b.bitcast(u32_ty, f));
-                let magnitude = self.b.const_u32(0x7fff_ffff);
-                let inf = self.b.const_u32(0x7f80_0000);
-                let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, magnitude]);
-                let is_nan = self.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[m, inf]);
-                let kept = self.b.select(u32_ty, is_nan, u, s);
-                f = self.b.bitcast(f32_ty, kept);
-                bits = Some(kept);
+            let no_zero_sign = self.fp_clean.dst_no_zero_sign(self.at as usize);
+            if !self.flush_f32_inputs
+                && !self.flush_f32
+                && self.opts.target.keeps_nan_payloads
+                && no_zero_sign
+            {
+                if let Some(u) = bits.take() {
+                    f = self.b.bitcast(f32_ty, u);
+                }
+                f = self.b.emit_res(OP_F_MUL, f32_ty, &[f, factor]);
+            } else {
+                let bool_ty = self.b.ty_bool();
+                let u = match bits {
+                    Some(u) => u,
+                    None => self.b.bitcast(u32_ty, f),
+                };
+                // Whatever the instruction, a denormal flushes before omod scales it.
+                let u = self.flush_f32_input(u);
+                let u = if no_zero_sign {
+                    u
+                } else {
+                    let neg_zero = self.b.const_u32((-0.0_f32).to_bits());
+                    let zero = self.b.const_u32(0);
+                    let is_neg_zero = self.b.emit_res(OP_I_EQUAL, bool_ty, &[u, neg_zero]);
+                    self.b.select(u32_ty, is_neg_zero, zero, u)
+                };
+                f = self.b.bitcast(f32_ty, u);
+                f = self.b.emit_res(OP_F_MUL, f32_ty, &[f, factor]);
+                bits = None;
+                if v.omod == 3 && self.flush_f32 {
+                    let magnitude = self.b.const_u32(0x7fff_ffff);
+                    let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, magnitude]);
+                    let two = self.b.const_u32(0x0100_0000);
+                    let tiny = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[m, two]);
+                    let s = self.b.bitcast(u32_ty, f);
+                    bits = Some(self.zero_where(tiny, s));
+                }
+                if !self.opts.target.keeps_nan_payloads {
+                    // On hosts that canonicalize NaN payloads across `OpFMul`, preserve an input NaN's bits across `omod` scaling.
+                    let s = bits.unwrap_or_else(|| self.b.bitcast(u32_ty, f));
+                    let magnitude = self.b.const_u32(0x7fff_ffff);
+                    let inf = self.b.const_u32(0x7f80_0000);
+                    let m = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[u, magnitude]);
+                    let is_nan = self.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[m, inf]);
+                    let kept = self.b.select(u32_ty, is_nan, u, s);
+                    f = self.b.bitcast(f32_ty, kept);
+                    bits = Some(kept);
+                }
             }
         }
         if v.clamp && self.flush_f32_inputs && !self.fp_clean.dst_no_zero_sign(self.at as usize) {

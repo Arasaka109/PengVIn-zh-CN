@@ -135,12 +135,17 @@ pengvin_core::section! {
         #[title = "Mods folder"]
         #[help = "Loads .asi, .dll, .so and .luau mods from this folder and its plugins folder."]
         pub mods: Option<Place> = None,
-        #[title = "Mod menu folder"]
+        #[title = "Mod menu"]
         #[help = "F11 opens the mod menu in the title."]
-        pub mod_menu: Option<Place> = None,
-        #[title = "Villain Wear folder"]
+        pub mod_menu: bool = false,
+        #[title = "Mod menu folder"]
+        pub mod_menu_dir: Place = Place::new(paths::state_home().join("mod-menu")),
+        #[title = "Villain Wear"]
         #[help = "F5 opens Villain Wear in the title."]
-        pub villain_wear: Option<Place> = None,
+        pub villain_wear: bool = true,
+        #[title = "Villain Wear folder"]
+        #[help = "Optional custom folder for Villain Wear data (defaults to saves/villain-wear)."]
+        pub villain_wear_dir: Option<Place> = None,
     }
 }
 
@@ -1234,6 +1239,15 @@ fn with_profile(text: &str, name: &str, saves: Option<&Path>) -> Result<String, 
 }
 
 impl Flag {
+    /// One run with no mods: `title.mods` unset and the built-in ones off, over the file and any profile.
+    pub fn without_mods() -> Self {
+        let mut layer = SettingsLayer::default();
+        layer.title.mods = Some(None);
+        layer.title.mod_menu = Some(false);
+        layer.title.villain_wear = Some(false);
+        Self { name: "Play without mods".to_owned(), layer }
+    }
+
     pub fn set(pair: &str) -> Result<Self, Failure> {
         let (key, raw) = pair.split_once('=').ok_or_else(|| {
             Failure::Config(format!("--set {pair}: expected KEY=VALUE, like display.output=1920x1080"))
@@ -1372,7 +1386,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
         first_person: s.title.first_person,
-        mod_menu: s.title.mod_menu.clone(),
+        mod_menu: s.title.mod_menu.then(|| s.title.mod_menu_dir.clone()),
         asi: s.title.mods.clone(),
         discord: s.discord.status.then(|| pengvin_loader::presence::Show {
             mission: s.discord.mission,
@@ -1406,6 +1420,11 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
 }
 
 impl Settings {
+    /// Where Villain Wear keeps its files.
+    pub fn villain_wear_folder(&self) -> PathBuf {
+        self.title.villain_wear_dir.as_deref().map_or_else(|| self.paths.saves.join("villain-wear"), Path::to_path_buf)
+    }
+
     pub fn dlss_files(&self) -> dlss::Files {
         dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction)
     }
@@ -1643,6 +1662,55 @@ mod tests {
     fn resolved(text: &str, profile: Option<&str>, flags: &[Flag]) -> Resolved {
         let (_dir, file) = config(text);
         resolve(Some(&file), profile, flags).expect("the config resolves")
+    }
+
+    #[test]
+    fn playing_without_mods_turns_off_every_mod_of_the_file_and_the_profile() {
+        let on = "mods = \"/mods\"\nmod_menu = true\nvillain_wear = true\n";
+        let text = format!("game = \"/games/title\"\n[title]\n{on}\n[profile.modded.title]\n{on}");
+        let mods = |profile, flags: &[Flag]| {
+            let title = resolved(&text, profile, flags).settings.title;
+            (title.mods.is_some(), title.mod_menu, title.villain_wear)
+        };
+        for profile in [None, Some("modded")] {
+            assert_eq!(mods(profile, &[]), (true, true, true), "{profile:?}");
+            assert_eq!(mods(profile, &[Flag::without_mods()]), (false, false, false), "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_mod_set_by_its_folder_is_on_with_that_folder() {
+        let menu = |settings: &Settings| (settings.title.mod_menu, settings.title.mod_menu_dir.to_path_buf());
+        let wear = |settings: &Settings| (settings.title.villain_wear, settings.villain_wear_folder());
+        type Read = fn(&Settings) -> (bool, PathBuf);
+        let cases: [(&str, &str, Read, (bool, &str)); 4] = [
+            ("title.mod_menu", "\"/menu\"", menu, (true, "/menu")),
+            ("dev.mod_menu", "\"/menu\"", menu, (true, "/menu")),
+            ("title.villain_wear", "\"/wear\"", wear, (true, "/wear")),
+            ("title.villain_wear", "false", wear, (false, "/saves/villain-wear")),
+        ];
+        let top = "game = \"/games/title\"\n[paths]\nsaves = \"/saves\"\n";
+        for (key, value, read, (on, folder)) in cases {
+            let (table, name) = key.split_once('.').unwrap();
+            let set = Flag::set(&format!("{key}={value}")).unwrap();
+            let places = [
+                ("file", resolved(&format!("{top}[{table}]\n{name} = {value}\n"), None, &[])),
+                ("profile", resolved(&format!("{top}[profile.modded.{table}]\n{name} = {value}\n"), Some("modded"), &[])),
+                ("--set", resolved(top, None, &[set])),
+            ];
+            for (place, resolved) in places {
+                assert_eq!(read(&resolved.settings), (on, folder.into()), "{key} = {value} in {place}");
+            }
+        }
+        // The newer key wins over dev.mod_menu, and an explicit boolean is not overwritten by a legacy folder.
+        let precedence = [
+            ("both folders", "[title]\nmod_menu = \"/newer\"\n[dev]\nmod_menu = \"/older\"\n", (true, "/newer")),
+            ("explicit off over legacy", "[title]\nmod_menu = false\n[dev]\nmod_menu = \"/older\"\n", (false, "/older")),
+        ];
+        for (name, extra, (on, folder)) in precedence {
+            let r = resolved(&format!("{top}{extra}"), None, &[]);
+            assert_eq!(menu(&r.settings), (on, folder.into()), "{name}");
+        }
     }
 
     #[test]
@@ -1987,5 +2055,20 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(child.dev.marks);
         assert!(gpu_settings(&child).marks);
+    }
+
+    #[test]
+    fn legacy_string_villain_wear_folds_to_bool_and_dir() {
+        let r = resolved("[title]\nvillain_wear = \"/some/folder\"\n", None, &[]);
+        assert!(r.settings.title.villain_wear);
+        assert_eq!(r.settings.title.villain_wear_dir.as_deref(), Some(Path::new("/some/folder")));
+
+        let r2 = resolved("[title]\nvillain_wear = \"/old/folder\"\nvillain_wear_dir = \"/new/folder\"\n", None, &[]);
+        assert!(r2.settings.title.villain_wear);
+        assert_eq!(r2.settings.title.villain_wear_dir.as_deref(), Some(Path::new("/new/folder")));
+
+        let r3 = resolved("[title]\nvillain_wear = false\n", None, &[]);
+        assert!(!r3.settings.title.villain_wear);
+        assert_eq!(r3.settings.title.villain_wear_dir, None);
     }
 }

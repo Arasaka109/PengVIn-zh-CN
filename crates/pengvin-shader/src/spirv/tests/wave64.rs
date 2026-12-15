@@ -2576,16 +2576,24 @@ fn wave32_lane_bool_elides_ballots_salu_masks_and_carry_chains_under_exec_change
 
     let code = words_to_bytes(&words);
     let want = interpret_wave_v(&code, false, 32, &[], &[1]);
-    let base_opts = ShaderOptions {
+    let gfx11_opts = ShaderOptions {
         stage: ShaderStage::Compute,
         wave64: false,
         workgroup_size: [32, 1, 1],
         vgprs: 10,
         target: Target {
+            gfx: crate::HostGfx::Gfx11,
             nvidia_shapes: false,
             ..Target::default()
         },
         ..ShaderOptions::default()
+    };
+    let base_opts = ShaderOptions {
+        target: Target {
+            gfx: crate::HostGfx::Gfx10_3,
+            ..gfx11_opts.target
+        },
+        ..gfx11_opts.clone()
     };
     let nv_opts = ShaderOptions {
         target: Target {
@@ -2594,22 +2602,42 @@ fn wave32_lane_bool_elides_ballots_salu_masks_and_carry_chains_under_exec_change
         },
         ..base_opts.clone()
     };
+    let gfx11 = translate_gfx10_to_spirv(&code, &gfx11_opts).unwrap();
     let base = translate_gfx10_to_spirv(&code, &base_opts).unwrap();
     let nv = translate_gfx10_to_spirv(&code, &nv_opts).unwrap();
+    assert_spirv_valid(&base.as_bytes());
     assert_spirv_valid(&nv.as_bytes());
-    // Only the initial EXEC ballot + `v_cmpx_gt_u32` need ballots; all 4 lane-only masks vanish.
+    // Only the initial EXEC ballot + `v_cmpx_gt_u32` need ballots; all 4 lane-only masks vanish
+    // on both `nvidia_shapes` and native GFX10.3.
     assert!(
         count_op(&nv.words, ops::OP_GROUP_NON_UNIFORM_BALLOT) + 4
-            <= count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_BALLOT),
-        "elided v_cmp/carry chain must drop at least 4 ballots (nv={}, base={})",
+            <= count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_BALLOT),
+        "elided v_cmp/carry chain must drop at least 4 ballots (nv={}, gfx11={})",
         count_op(&nv.words, ops::OP_GROUP_NON_UNIFORM_BALLOT),
-        count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_BALLOT)
+        count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_BALLOT)
+    );
+    assert!(
+        count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_BALLOT) + 4
+            <= count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_BALLOT),
+        "native GFX10.3 lane-bool elision must drop at least 4 ballots (gfx10_3={}, gfx11={})",
+        count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_BALLOT),
+        count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_BALLOT)
+    );
+    assert!(
+        count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_INVERSE_BALLOT) + 3
+            <= count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_INVERSE_BALLOT),
+        "native GFX10.3 lane-bool elision must drop all 3 consumer inverse ballots"
     );
     assert!(
         count_op(&nv.words, ops::OP_GROUP_NON_UNIFORM_INVERSE_BALLOT) + 3
-            <= count_op(&base.words, ops::OP_GROUP_NON_UNIFORM_INVERSE_BALLOT),
+            <= count_op(&gfx11.words, ops::OP_GROUP_NON_UNIFORM_INVERSE_BALLOT),
         "cached lane bools must drop all 3 consumer inverse ballots"
     );
+
+    let mut base_mem = HashMap::new();
+    simt::run_workgroup(&base.words, 32, &mut base_mem);
+    let base_got: Vec<u32> = (0..32u64).map(|lane| base_mem[&(OUT + lane * 4)]).collect();
+    assert_eq!(base_got, want[0], "GFX10.3 native_lane_predicates diverged from GFX10 interpreter");
 
     let mut mem = HashMap::new();
     simt::run_workgroup(&nv.words, 32, &mut mem);
@@ -2783,6 +2811,7 @@ fn wave32_divergent_region_omits_duplicate_ballot_and_promotes_lane_only_phi() {
         workgroup_size: [32, 1, 1],
         vgprs: 10,
         target: Target {
+            gfx: crate::HostGfx::Gfx11,
             nvidia_shapes: false,
             ..Target::default()
         },
@@ -2962,6 +2991,7 @@ fn guarded_lane_shuffle_caches_active_subgroup_mask_per_block() {
         workgroup_size: [32, 1, 1],
         vgprs: 10,
         target: Target {
+            gfx: crate::HostGfx::Gfx11,
             guarded_lane_shuffle: true,
             nvidia_shapes: false,
             ..Target::default()
@@ -3169,6 +3199,7 @@ fn elided_v_cmp_under_narrowed_exec_masks_inactive_lanes_after_exec_widens() {
             workgroup_size: [32, 1, 1],
             vgprs: 8,
             target: Target {
+                gfx: crate::HostGfx::Gfx11,
                 nvidia_shapes: false,
                 ..Target::default()
             },
@@ -3579,6 +3610,7 @@ fn paired_barrier_slice_vccz_data_loop_and_dispatch_threads_match_interpreter() 
             workgroup_size: [32, 1, 1],
             vgprs: 10,
             target: Target {
+                gfx: crate::HostGfx::Gfx11,
                 nvidia_shapes: false,
                 ..Target::default()
             },

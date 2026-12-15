@@ -28,24 +28,47 @@ const KEYBOARD_KIND: u32 = 0x10;
 pub type ModPadHook = fn(u32, f32, f32, f32, f32, f32, f32, bool) -> bool;
 pub type ModKeyHook = fn(&[u8]) -> bool;
 
-static MOD_PAD_HOOK: std::sync::OnceLock<ModPadHook> = std::sync::OnceLock::new();
-static MOD_KEY_HOOK: std::sync::OnceLock<ModKeyHook> = std::sync::OnceLock::new();
-static MOD_CAPTURES_MOUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOD_PAD_HOOKS: std::sync::RwLock<Vec<ModPadHook>> = std::sync::RwLock::new(Vec::new());
+static HAS_MOD_PAD_HOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOD_KEY_HOOKS: std::sync::RwLock<Vec<ModKeyHook>> = std::sync::RwLock::new(Vec::new());
+static HAS_MOD_KEY_HOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOD_MOUSE_CAPTURE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Ref-counted mouse capture for mod overlays: each mod calls `true` once when opening
+/// and `false` once when closing so overlapping mod UIs do not release each other's cursor.
 pub fn set_mod_captures_mouse(captures: bool) {
-    MOD_CAPTURES_MOUSE.store(captures, std::sync::atomic::Ordering::Release);
+    use std::sync::atomic::Ordering;
+    if captures {
+        MOD_MOUSE_CAPTURE_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        let _ = MOD_MOUSE_CAPTURE_COUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            Some(c.saturating_sub(1))
+        });
+    }
 }
 
 pub(crate) fn mod_captures_mouse() -> bool {
-    MOD_CAPTURES_MOUSE.load(std::sync::atomic::Ordering::Acquire)
+    MOD_MOUSE_CAPTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
+/// Register a mod gamepad hook. Multiple mods may register concurrently; duplicate function
+/// pointers are ignored, and game pad input is suppressed if any hook returns `true`.
 pub fn set_mod_pad_hook(hook: ModPadHook) {
-    let _ = MOD_PAD_HOOK.set(hook);
+    let mut list = MOD_PAD_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&h| std::ptr::fn_addr_eq(h, hook)) {
+        list.push(hook);
+        HAS_MOD_PAD_HOOKS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
+/// Register a mod keyboard hook. Multiple mods may register concurrently; duplicate function
+/// pointers are ignored, and game key input is suppressed if any hook returns `true`.
 pub fn set_mod_key_hook(hook: ModKeyHook) {
-    let _ = MOD_KEY_HOOK.set(hook);
+    let mut list = MOD_KEY_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&h| std::ptr::fn_addr_eq(h, hook)) {
+        list.push(hook);
+        HAS_MOD_KEY_HOOKS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 const GAMEPAD_KIND: u32 = 0x4_0000;
@@ -2804,15 +2827,44 @@ impl ModMenuPadFilter {
         pads: &mut [Option<PadState>; PADS],
         own: &mut [u32; PADS],
         active: bool,
+        noclip: bool,
         now: Instant,
         poll_menu: impl FnOnce(u32, bool) -> pengvin_core::menu::PadMenuState,
-    ) {
+    ) -> pengvin_core::menu::NoclipInput {
         let raw: [u32; PADS] = std::array::from_fn(|i| {
             if active && pads[i].is_some() { own[i] } else { 0 }
         });
         let any_buttons = raw.iter().fold(0u32, |acc, &b| acc | b);
         let any_chord = raw.iter().any(|&b| b & MOD_MENU_CHORD == MOD_MENU_CHORD);
         let menu = poll_menu(mod_menu_pad_bits(any_buttons), any_chord);
+        let moving = active && !menu.suspended && noclip;
+        // Read movement before the open menu masks buttons and triggers.
+        let motion = if moving {
+            let deadzone = |v: f32, dz: f32| {
+                if v.abs() <= dz {
+                    0.0
+                } else {
+                    ((v.abs() - dz) / (1.0 - dz)).copysign(v)
+                }
+            };
+            let (mut fwd, mut right, mut up, mut fast) = (0.0f32, 0.0f32, 0.0f32, false);
+            for i in 0..PADS {
+                let Some(pad) = &pads[i] else { continue };
+                let py = deadzone(pad.left_y, 0.15);
+                let px = deadzone(pad.left_x, 0.15);
+                let pu = deadzone(pad.right_trigger, 0.05) - deadzone(pad.left_trigger, 0.05);
+                if py.abs() > fwd.abs() { fwd = py; }
+                if px.abs() > right.abs() { right = px; }
+                if pu.abs() > up.abs() { up = pu; }
+                if pad.buttons & RIGHT_SHOULDER != 0 {
+                    fast = true;
+                }
+            }
+            pengvin_core::menu::NoclipInput { forward: fwd, right, up, fast }
+        } else {
+            pengvin_core::menu::NoclipInput::default()
+        };
+
         let closed_this_poll = self.was_open && !menu.open;
         self.was_open = menu.open;
 
@@ -2887,6 +2939,20 @@ impl ModMenuPadFilter {
                 own[i] |= rbtn;
             }
         }
+
+        if moving {
+            for i in 0..PADS {
+                if let Some(pad) = &mut pads[i] {
+                    pad.left_x = 0.0;
+                    pad.left_y = 0.0;
+                    pad.left_trigger = 0.0;
+                    pad.right_trigger = 0.0;
+                    pad.buttons &= !RIGHT_SHOULDER;
+                    own[i] &= !RIGHT_SHOULDER;
+                }
+            }
+        }
+        motion
     }
 }
 
@@ -3016,16 +3082,50 @@ mod x11_host {
                 (pads, own)
             };
             if pengvin_core::menu::ready() {
-                self.mod_menu_pad.apply(
+                let motion = self.mod_menu_pad.apply(
                     &mut filtered,
                     &mut own,
                     focused && !results,
+                    pengvin_core::menu::noclip_on(),
                     Instant::now(),
                     pengvin_core::menu::poll_pad,
                 );
+                pengvin_core::menu::set_noclip_pad(motion.forward, motion.right, motion.up, motion.fast);
             }
+            self.own = own;
+            let out = if !results && HAS_MOD_PAD_HOOKS.load(std::sync::atomic::Ordering::Acquire) {
+                let hooks = MOD_PAD_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+                let sony_slots: [bool; PADS] =
+                    std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_sony(id)));
+                let mut swallow = false;
+                for &hook in hooks.iter() {
+                    for (i, pad) in filtered.iter().enumerate() {
+                        if let Some(p) = pad {
+                            if hook(
+                                p.buttons,
+                                p.left_trigger,
+                                p.right_trigger,
+                                p.left_x,
+                                p.left_y,
+                                p.right_x,
+                                p.right_y,
+                                sony_slots[i],
+                            ) {
+                                swallow = true;
+                            }
+                        }
+                    }
+                }
+                if swallow {
+                    filtered.map(|pad| pad.map(|_| PadState::default()))
+                } else {
+                    filtered
+                }
+            } else {
+                filtered
+            };
             if pengvin_win32::xinput::is_active() {
-                for (slot, pad) in filtered.iter().take(4).enumerate() {
+                for (slot, pad) in out.iter().take(4).enumerate() {
                     let snap = pad
                         .filter(|_| focused && self.pad_slots[slot].is_some())
                         .map(|p| {
@@ -3042,35 +3142,7 @@ mod x11_host {
                     pengvin_win32::xinput::set_pad_state(slot, snap);
                 }
             }
-            self.own = own;
-            if results {
-                return filtered;
-            }
-            if let Some(hook) = MOD_PAD_HOOK.get() {
-                let sony_slots: [bool; PADS] =
-                    std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_sony(id)));
-                let mut swallow = false;
-                for (i, pad) in filtered.iter().enumerate() {
-                    if let Some(p) = pad {
-                        if hook(
-                            p.buttons,
-                            p.left_trigger,
-                            p.right_trigger,
-                            p.left_x,
-                            p.left_y,
-                            p.right_x,
-                            p.right_y,
-                            sony_slots[i],
-                        ) {
-                            swallow = true;
-                        }
-                    }
-                }
-                if swallow {
-                    return filtered.map(|pad| pad.map(|_| PadState::default()));
-                }
-            }
-            filtered
+            out
         }
 
         fn own_buttons(&mut self) -> [u32; PADS] {
@@ -3104,8 +3176,18 @@ mod x11_host {
             pengvin_core::hud::poll_keys(&real);
             let results = results_keys(&real, self.results_pad, &mut self.results_nav);
             let report_open = pengvin_loader::script_hook::poll_benchmark_results_keys(&results);
-            let mod_swallowed_keys =
-                !report_open && MOD_KEY_HOOK.get().is_some_and(|hook| hook(&real));
+            let mod_swallowed_keys = !report_open
+                && HAS_MOD_KEY_HOOKS.load(std::sync::atomic::Ordering::Acquire)
+                && {
+                    let hooks = MOD_KEY_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+                    let mut swallowed = false;
+                    for &hook in hooks.iter() {
+                        if hook(&real) {
+                            swallowed = true;
+                        }
+                    }
+                    swallowed
+                };
             if mod_swallowed_keys {
                 real.clear();
             }
@@ -4460,6 +4542,35 @@ mod mod_menu_pad_tests {
     }
 
     #[test]
+    fn noclip_keeps_movement_while_open_without_leaking_it_to_the_title() {
+        for open in [false, true] {
+            let mut filter = ModMenuPadFilter::default();
+            let mut pads = [Some(full_pad(RIGHT_SHOULDER)), None, None, None];
+            let mut own = [RIGHT_SHOULDER, 0, 0, 0];
+            let motion = filter.apply(&mut pads, &mut own, true, true, Instant::now(), |_, _| {
+                PadMenuState { open, suspended: false }
+            });
+            assert!((motion.forward - 0.7647059).abs() < 0.00001);
+            assert!((motion.right + 0.5294118).abs() < 0.00001);
+            assert!((motion.up + 0.2631579).abs() < 0.00001);
+            assert!(motion.fast);
+            let pad = pads[0].unwrap();
+            assert_eq!([pad.left_x, pad.left_y, pad.left_trigger, pad.right_trigger], [0.0; 4]);
+            assert_eq!(pad.buttons & RIGHT_SHOULDER, 0);
+            assert_eq!(own[0] & RIGHT_SHOULDER, 0);
+            assert_eq!([pad.right_x, pad.right_y], [0.4, -0.25], "camera stays live");
+        }
+        for (active, suspended, noclip) in [(false, false, true), (true, true, true), (true, false, false)] {
+            let mut pads = [Some(full_pad(RIGHT_SHOULDER)), None, None, None];
+            let mut own = [RIGHT_SHOULDER, 0, 0, 0];
+            let motion = ModMenuPadFilter::default().apply(&mut pads, &mut own, active, noclip, Instant::now(), |_, _| {
+                PadMenuState { open: false, suspended }
+            });
+            assert_eq!(motion, pengvin_core::menu::NoclipInput::default());
+        }
+    }
+
+    #[test]
     fn chord_opens_without_leaking_and_blocks_everything_except_both_analog_sticks() {
         let mut filter = ModMenuPadFilter::default();
         let mut menu = FakeMenu::default();
@@ -4468,7 +4579,7 @@ mod mod_menu_pad_tests {
         // Simultaneous D-pad down + Y opens the menu and leaks neither button; sticks stay live.
         let mut pads = [Some(full_pad(DOWN | Y | A | LEFT_SHOULDER | MENU)), None, None, None];
         let mut own = [DOWN | Y | A | LEFT_SHOULDER | MENU, 0, 0, 0];
-        filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+        filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
         assert!(menu.open);
         assert_eq!(own[0], 0);
         assert_eq!(
@@ -4489,7 +4600,7 @@ mod mod_menu_pad_tests {
             | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK;
         let mut pads = [Some(full_pad(all_buttons & !Y)), None, None, None];
         let mut own = [all_buttons & !Y, 0, 0, 0];
-        filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(16), |b, c| {
+        filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(16), |b, c| {
             // Keep open (skip FakeMenu's B close for this check).
             menu.prev_buttons = b;
             menu.prev_chord = c;
@@ -4518,7 +4629,7 @@ mod mod_menu_pad_tests {
             // Press first button alone (alongside A, which must keep passing through).
             let mut pads = [Some(full_pad(first | A)), None, None, None];
             let mut own = [first | A, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+            filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
             assert!(!menu.open, "{name}: first alone does not open");
             assert_eq!(pads[0].unwrap().buttons, A, "{name}: first button held back, A passes");
             assert_eq!(own[0], A, "{name}: own strips first button");
@@ -4526,7 +4637,7 @@ mod mod_menu_pad_tests {
             // Join second button within the chord window: menu opens with zero leak of either.
             let mut pads = [Some(full_pad(first | second | A)), None, None, None];
             let mut own = [first | second | A, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(40), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(40), |b, c| {
                 menu.poll(b, c)
             });
             assert!(menu.open, "{name}: chord opened menu");
@@ -4545,12 +4656,12 @@ mod mod_menu_pad_tests {
             // Quick tap released before the chord window replays the button to the title.
             let mut pads = [Some(PadState { buttons: button, ..Default::default() }), None, None, None];
             let mut own = [button, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+            filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
             assert_eq!(pads[0].unwrap().buttons, 0, "{name}: held back during window");
 
             let mut pads = [Some(PadState::default()), None, None, None];
             let mut own = [0; PADS];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(30), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(30), |b, c| {
                 menu.poll(b, c)
             });
             assert_eq!(pads[0].unwrap().buttons, button, "{name}: quick tap replayed on release");
@@ -4558,7 +4669,7 @@ mod mod_menu_pad_tests {
 
             let mut pads = [Some(PadState::default()), None, None, None];
             let mut own = [0; PADS];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(90), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(90), |b, c| {
                 menu.poll(b, c)
             });
             assert_eq!(pads[0].unwrap().buttons, 0, "{name}: replay ends cleanly");
@@ -4567,12 +4678,12 @@ mod mod_menu_pad_tests {
             let t1 = t0 + Duration::from_millis(200);
             let mut pads = [Some(PadState { buttons: button, ..Default::default() }), None, None, None];
             let mut own = [button, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t1, |b, c| menu.poll(b, c));
+            filter.apply(&mut pads, &mut own, true, false, t1, |b, c| menu.poll(b, c));
             assert_eq!(pads[0].unwrap().buttons, 0, "{name}: hold suppressed initially");
 
             let mut pads = [Some(PadState { buttons: button, ..Default::default() }), None, None, None];
             let mut own = [button, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t1 + MOD_MENU_CHORD_WINDOW, |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t1 + MOD_MENU_CHORD_WINDOW, |b, c| {
                 menu.poll(b, c)
             });
             assert_eq!(pads[0].unwrap().buttons, button, "{name}: hold passes through after window");
@@ -4593,13 +4704,13 @@ mod mod_menu_pad_tests {
             // Prime filter in open state with no buttons held.
             let mut pads = [Some(PadState::default()), None, None, None];
             let mut own = [0; PADS];
-            filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+            filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
             assert!(menu.open);
 
             // Close the menu: close buttons must not leak on the close poll.
             let mut pads = [Some(full_pad(close_buttons)), None, None, None];
             let mut own = [close_buttons, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(16), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(16), |b, c| {
                 menu.poll(b, c)
             });
             assert!(!menu.open, "{name}: menu closed");
@@ -4609,7 +4720,7 @@ mod mod_menu_pad_tests {
             // While one close button lingers held, it stays suppressed.
             let mut pads = [Some(PadState { buttons: linger, ..Default::default() }), None, None, None];
             let mut own = [linger, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(120), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(120), |b, c| {
                 menu.poll(b, c)
             });
             assert_eq!(pads[0].unwrap().buttons, 0, "{name}: lingering button stays latched");
@@ -4617,12 +4728,12 @@ mod mod_menu_pad_tests {
             // Once released, a fresh press passes through again.
             let mut pads = [Some(PadState::default()), None, None, None];
             let mut own = [0; PADS];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(140), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(140), |b, c| {
                 menu.poll(b, c)
             });
             let mut pads = [Some(PadState { buttons: A, ..Default::default() }), None, None, None];
             let mut own = [A, 0, 0, 0];
-            filter.apply(&mut pads, &mut own, true, t0 + Duration::from_millis(160), |b, c| {
+            filter.apply(&mut pads, &mut own, true, false, t0 + Duration::from_millis(160), |b, c| {
                 menu.poll(b, c)
             });
             assert_eq!(pads[0].unwrap().buttons, A, "{name}: fresh press works after release");
@@ -4643,7 +4754,7 @@ mod mod_menu_pad_tests {
             None,
         ];
         let mut own = [DOWN, Y, 0, 0];
-        filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+        filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
         assert!(!menu.open, "buttons on two different pads must not form a chord");
 
         // While suspended, DOWN and Y pass through immediately with no chord window.
@@ -4651,7 +4762,7 @@ mod mod_menu_pad_tests {
         let mut menu = FakeMenu { suspended: true, ..Default::default() };
         let mut pads = [Some(PadState { buttons: DOWN, ..Default::default() }), None, None, None];
         let mut own = [DOWN, 0, 0, 0];
-        filter.apply(&mut pads, &mut own, true, t0, |b, c| menu.poll(b, c));
+        filter.apply(&mut pads, &mut own, true, false, t0, |b, c| menu.poll(b, c));
         assert!(!menu.open);
         assert_eq!(pads[0].unwrap().buttons, DOWN);
     }
@@ -4672,5 +4783,44 @@ mod mod_menu_pad_tests {
         for (name, input, want) in cases {
             assert_eq!(mod_menu_pad_bits(input), want, "case {name}");
         }
+    }
+
+    #[test]
+    fn multiple_mod_hooks_register_dedup_and_refcount_mouse_capture() {
+        fn key_a(_: &[u8]) -> bool { false }
+        fn key_b(_: &[u8]) -> bool { true }
+        fn pad_a(_: u32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: bool) -> bool { false }
+        fn pad_b(_: u32, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32, _: bool) -> bool { true }
+
+        set_mod_key_hook(key_a);
+        set_mod_key_hook(key_b);
+        set_mod_key_hook(key_a);
+        {
+            let hooks = MOD_KEY_HOOKS.read().unwrap();
+            assert!(hooks.len() >= 2);
+            assert_eq!(hooks.iter().filter(|&&h| std::ptr::fn_addr_eq(h, key_a as ModKeyHook)).count(), 1);
+            assert_eq!(hooks.iter().filter(|&&h| std::ptr::fn_addr_eq(h, key_b as ModKeyHook)).count(), 1);
+        }
+
+        set_mod_pad_hook(pad_a);
+        set_mod_pad_hook(pad_b);
+        set_mod_pad_hook(pad_a);
+        {
+            let hooks = MOD_PAD_HOOKS.read().unwrap();
+            assert!(hooks.len() >= 2);
+            assert_eq!(hooks.iter().filter(|&&h| std::ptr::fn_addr_eq(h, pad_a as ModPadHook)).count(), 1);
+            assert_eq!(hooks.iter().filter(|&&h| std::ptr::fn_addr_eq(h, pad_b as ModPadHook)).count(), 1);
+        }
+
+        assert!(!mod_captures_mouse());
+        set_mod_captures_mouse(true);
+        set_mod_captures_mouse(true);
+        assert!(mod_captures_mouse());
+        set_mod_captures_mouse(false);
+        assert!(mod_captures_mouse(), "second mod must still hold mouse capture");
+        set_mod_captures_mouse(false);
+        assert!(!mod_captures_mouse());
+        set_mod_captures_mouse(false);
+        assert!(!mod_captures_mouse());
     }
 }

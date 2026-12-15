@@ -123,7 +123,7 @@ fn pack(local: [f32; 3], cell: [i16; 2]) -> [u8; 16] {
 /// After noclip on foot the fall is held until the figure stood this many steps (within 2 cm), at most [`LANDING_MOST`].
 const LANDED_STEPS: u32 = 30;
 const LANDING_MOST: Duration = Duration::from_secs(10);
-/// Noclip on foot waits for the title's next frame this often, and steps anyway after [`NOCLIP_LONGEST`].
+/// How often noclip polls for the next present and refreshes camera facing.
 const NOCLIP_POLL: Duration = Duration::from_millis(2);
 const NOCLIP_LONGEST: Duration = Duration::from_millis(50);
 
@@ -313,16 +313,13 @@ mod title {
         }
     }
 
-    /// Noclip (the mod menu's F10): on foot the figure is put every [`STEP`] where the keys take it
-    /// along the camera; in a vehicle only the vehicle's next place is worked out here, and the mod
-    /// menu's tick puts it. Off, the fall is held until the figure stands.
+    /// Noclip's camera-facing publisher and on-foot mover (direct figure position write, once per
+    /// present, avoiding `SET_ENTITY_COORDS_NO_OFFSET` deadlocks). In a vehicle `mod_menu.rs`
+    /// drives velocity instead.
     pub(super) fn noclip(base: usize) {
         use pengvin_core::menu;
         let mut target = None::<([f32; 3], usize)>;
         let mut landing = None::<(Instant, f32, u32)>;
-        // Steps noclip has been on: the figure is first put after a few, once the mod menu's tick
-        // has said whether the player is in a vehicle (then the vehicle flies, not the figure).
-        let mut on_steps = 0u32;
         let mut last = Instant::now();
         let mut frame = pengvin_gpu::presents();
         loop {
@@ -332,8 +329,6 @@ mod title {
                 continue;
             }
             std::thread::sleep(NOCLIP_POLL);
-            // One step a frame: put between two frames, a figure the camera follows moves in
-            // uneven jumps.
             let now = Instant::now();
             let presents = pengvin_gpu::presents();
             if presents == frame && now.duration_since(last) < NOCLIP_LONGEST {
@@ -348,8 +343,7 @@ mod title {
                 (target, landing) = (None, None);
                 continue;
             };
-            on_steps = if menu::noclip_on() { on_steps.saturating_add(1) } else { 0 };
-            if !menu::noclip_on() || menu::noclip_in_vehicle() || on_steps < 6 {
+            if !menu::noclip_on_foot() {
                 if target.take().is_some() {
                     landing = Some((now, f32::NAN, 0));
                     tracing::info!("noclip: off; the fall is held until the figure stands");
@@ -377,7 +371,7 @@ mod title {
                     at
                 }
             };
-            let step = menu::noclip_motion(menu::noclip_held(), facing, dt);
+            let step = menu::noclip_motion(menu::noclip_input(), facing, dt);
             let next = [at[0] + step[0], at[1] + step[1], at[2] + step[2]];
             place(figure, next);
             target = Some((next, figure));

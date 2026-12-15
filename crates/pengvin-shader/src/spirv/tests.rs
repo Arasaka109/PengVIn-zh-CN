@@ -4640,10 +4640,10 @@ fn native_typed_unaligned_offset_lowering() {
                     constants.insert(args[1], args[2]);
                 }
                 OP_CONSTANT_COMPOSITE => tables.push(args[2..].iter().map(|id| constants.get(id).copied()).collect()),
-                // FORMAT starts at bit 12. GFX12 compute shifts the selector table's
-                // field from bit 10 and masks it before merging the descriptor.
+                // FORMAT starts at bit 12. GFX10.3/GFX12 compute shifts the selector table's
+                // field from bit 7 and masks it before merging the descriptor.
                 OP_BITFIELD_INSERT if constants.get(&args[4]) == Some(&12) => formats.push(constants[&args[5]]),
-                OP_SHIFT_LEFT_LOGICAL if constants.get(&args[3]) == Some(&2) => {
+                OP_SHIFT_LEFT_LOGICAL if constants.get(&args[3]) == Some(&5) => {
                     shifted.insert(args[1]);
                 }
                 OP_BITWISE_AND if shifted.contains(&args[2]) => {
@@ -4718,6 +4718,54 @@ fn native_typed_unaligned_offset_lowering() {
             assert_eq!(atomics, 1, "{label}: card_check keeps 1 atomic site per access");
         }
     }
+}
+
+#[test]
+fn block_index_window_shares_bounds_across_four_typed_loads() {
+    let load_xyz = |vdata: u32, vidx: u32| -> [u32; 2] {
+        let w0 = 0xE000_0000 | (2 << 18) | (1 << 13); // buffer_load_format_xyz idxen, offset 0
+        let w1 = (128u32 << 24) | (1 << 16) | ((vdata & 0xff) << 8) | (vidx & 0xff); // srsrc=s[4:7], soff=0
+        [w0, w1]
+    };
+    let mut one = Vec::new();
+    one.extend(load_xyz(4, 0));
+    one.push(S_ENDPGM);
+    let mut four = Vec::new();
+    for k in 0..4u32 {
+        four.extend(load_xyz(4 + k * 4, k));
+    }
+    four.push(S_ENDPGM);
+
+    let count_u64_muls_and_find_umsb = |words: &[u32]| {
+        let mut u64_ty = None;
+        let mut u64_muls = 0usize;
+        let mut find_umsb = 0usize;
+        for (op, a) in spirv_insts(words) {
+            if op == OP_TYPE_INT && a.get(1) == Some(&64) && a.get(2) == Some(&0) {
+                u64_ty = Some(a[0]);
+            } else if op == OP_I_MUL && u64_ty.is_some_and(|t| a.first() == Some(&t)) {
+                u64_muls += 1;
+            } else if op == OP_EXT_INST && a.get(3) == Some(&GLSL_FIND_U_MSB) {
+                find_umsb += 1;
+            }
+        }
+        (u64_muls, find_umsb)
+    };
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        workgroup_size: [32, 1, 1],
+        vgprs: 20,
+        target: Target { gfx: HostGfx::Gfx10_3, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    let s1 = translate_gfx10_to_spirv(&words_to_bytes(&one), &opts).unwrap();
+    let s4 = translate_gfx10_to_spirv(&words_to_bytes(&four), &opts).unwrap();
+    let (muls1, umsb1) = count_u64_muls_and_find_umsb(&s1.words);
+    let (muls4, umsb4) = count_u64_muls_and_find_umsb(&s4.words);
+    assert_eq!((muls1, umsb1), (1, 0), "single load should keep 64-bit mul without window setup");
+    assert_eq!((muls4, umsb4), (0, 1), "four loads on one V# must share one 32-bit index window");
 }
 
 /// A structured `V#` turned into a raw view (`s_and_b32 w1, 0xc000ffff`,

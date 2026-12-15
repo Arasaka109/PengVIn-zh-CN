@@ -1,5 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { ModsPage, Mods, ModEntry, KeroseneSettings, BlockKind, ReadmeBlock } from "mods.slint";
+export { Mods, ModEntry, KeroseneSettings, BlockKind, ReadmeBlock }
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
 import { ShaderCard } from "shaders.slint";
@@ -7,7 +9,7 @@ export { Ink, Theme, Locale, RunStat, RunFact, FrameBand }
 export { AskWindow } from "ask.slint";
 export { ShaderWindow } from "shaders.slint";
 
-export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
+export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
 export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
@@ -49,7 +51,7 @@ export global App {
     callback save-bindings();
     callback discard-bindings();
     in-out property <Page> page;
-    out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 2 : 1;
+    out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 2 : root.page == Page.mods ? 3 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
     out property <bool> free: root.activity == Activity.idle && !root.switching-profile;
@@ -420,12 +422,13 @@ component Header inherits Rectangle {
         HorizontalLayout {
             spacing: 0px; horizontal-stretch: 0;
             tab-home := Tab { label: "Play"; selected: App.page == Page.home; activate => { App.navigate(Page.home); } }
-            tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; selected: !tab-home.selected && !tab-benchmark.selected; activate => { App.navigate(Page.settings); } }
+            tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; selected: !tab-home.selected && !tab-benchmark.selected && !tab-mods.selected; activate => { App.navigate(Page.settings); } }
             tab-benchmark := Tab { label: "Benchmark"; selected: App.page == Page.benchmark || App.page == Page.details; activate => { App.navigate(Page.benchmark); } }
+            tab-mods := Tab { label: "Mods"; selected: App.page == Page.mods; activate => { App.navigate(Page.mods); } }
             if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
                 padding-left: Ink.space-3; spacing: Ink.space-1;
                 VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: App.main-tab > 0; } }
-                VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: App.main-tab < 2; } }
+                VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: App.main-tab < 3; } }
             }
         }
         Rectangle { horizontal-stretch: 1; min-width: 0px; }
@@ -433,10 +436,10 @@ component Header inherits Rectangle {
         if App.page != Page.bindings: VerticalLayout { alignment: center; ProfileSwitcher {} }
     }
     // One accent underline that slides to the chosen tab.
-    property <length> tab-x: (tab-home.selected ? tab-home.absolute-position.x : tab-settings.selected ? tab-settings.absolute-position.x : tab-benchmark.absolute-position.x) - root.absolute-position.x;
-    property <length> tab-label-x: tab-home.selected ? tab-home.label-x : tab-settings.selected ? tab-settings.label-x : tab-benchmark.label-x;
+    property <length> tab-x: (tab-home.selected ? tab-home.absolute-position.x : tab-settings.selected ? tab-settings.absolute-position.x : tab-mods.selected ? tab-mods.absolute-position.x : tab-benchmark.absolute-position.x) - root.absolute-position.x;
+    property <length> tab-label-x: tab-home.selected ? tab-home.label-x : tab-settings.selected ? tab-settings.label-x : tab-mods.selected ? tab-mods.label-x : tab-benchmark.label-x;
     Rectangle {
-        x: root.tab-x + root.tab-label-x; width: tab-home.selected ? tab-home.label-width : tab-settings.selected ? tab-settings.label-width : tab-benchmark.label-width;
+        x: root.tab-x + root.tab-label-x; width: tab-home.selected ? tab-home.label-width : tab-settings.selected ? tab-settings.label-width : tab-mods.selected ? tab-mods.label-width : tab-benchmark.label-width;
         y: parent.height - 2px; height: 2px; border-radius: 1px; background: Ink.accent;
         animate x, width { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
     }
@@ -1760,7 +1763,7 @@ component BenchmarkPage inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "PengVIn Launcher";
+    title: App.page == Page.mods ? "PengVIn Launcher · Mods" : "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;
@@ -1814,6 +1817,12 @@ export component AppWindow inherits Window {
             if App.page == Page.home: PageIn { HomePage {
                 sun: Motion.intro-from + (1 - Motion.intro-from) * root.part(root.sun-run); penguin: root.part(root.penguin-run); bands: root.part(root.bands-run); words: root.part(root.words-run);
                 actions: root.part(root.actions-run); card: root.part(root.card-run); links: root.part(root.links-run);
+            } }
+            if App.page == Page.mods: PageIn { ModsPage {
+                ready: App.ready; free: App.free && !App.switching-profile; playing: App.activity == Activity.playing;
+                setup => { App.navigate(Page.home); }
+                logs => { App.navigate(Page.logs); }
+                if App.activity == Activity.playing: StopAction { verb: "Stop"; target-height: 52px; }
             } }
             if App.page == Page.profiles: PageIn { ProfilesPage {} }
             if App.page == Page.bindings: PageIn { BindingsPage {} }

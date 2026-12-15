@@ -8,6 +8,8 @@ use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::setup::tool;
 
+pub mod kerosene;
+
 const EXE: &str = "pengvin";
 const ENTRY: &str = "applications/pengvin.desktop";
 const TITLE_ENTRY: &str = "applications/pengvin-title.desktop";
@@ -24,6 +26,19 @@ fn versions() -> PathBuf {
 
 pub fn current() -> PathBuf {
     paths::data_home().join("current")
+}
+
+/// The mods folder the install fills: the launcher shows it while `title.mods` is unset.
+pub fn mods() -> PathBuf {
+    paths::data_home().join("mods")
+}
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Also put Kerosene, built beside this program, in the default mods folder; this is
+    /// its source folder (mods/kerosene). An update keeps whether it is on.
+    #[arg(long, value_name = "FOLDER")]
+    pub kerosene: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

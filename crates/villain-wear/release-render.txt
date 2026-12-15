@@ -2,6 +2,8 @@
 # Author: Villain (https://github.com/Villain-GH), GPL-3.0-or-later
 mode = canvas
 frame_hook = on
+# live studio dressing uses the VISE native script host (profiles/natives.1.0.2.1.json), not frame_work;
+# frame_work stays off (legacy vicky-swap frame-hook path only)
 probe_scene = on
 probe_capture = off
 probe_takeover = on
@@ -12,7 +14,7 @@ noon = off
 body_shape = on
 face_sculpt = off
 jiggle = off
-furry_aggro = on
+furry_aggro = off
 add_items = on
 # hides items that do not load for the body (written to villain-wear-dropped.tsv in the data folder)
 auto_hide = on
@@ -32,3 +34,4 @@ recolor_test = off
 texture_override = on
 eye_tint_scope = lead
 mesh_patch_strands = on
+anim_wheel = on

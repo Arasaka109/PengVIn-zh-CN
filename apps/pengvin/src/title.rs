@@ -629,6 +629,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let mut mips_hooks = None;
     let mut vignette = None;
     let mut heat_haze = None;
+    let mut tree_lod = None;
     let mut depth_of_field = None;
     let mut glass_scene = None;
     let mut slot2_hooks = None;
@@ -641,6 +642,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         mips_hooks = hooks.mips.as_ref();
         vignette = hooks.vignette;
         heat_haze = hooks.heat_haze;
+        tree_lod = hooks.tree_lod;
         depth_of_field = hooks.depth_of_field;
         glass_scene = hooks.glass_scene;
         slot2_hooks = hooks.slot2.as_ref();
@@ -829,13 +831,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let menu_scale = crate::pengvin_menu::enabled()
         .then(crate::pengvin_menu::boot_render_scale)
         .flatten();
-    let asked_scale = crate::settings::get().display.render_scale.map(|s| s.get());
+    let asked_scale = crate::settings::get().display.own_scale().map(|s| s.get());
     // A preset that did not apply leaves the title's own upscaler in charge of the render size.
     let active_fsr4 = fsr4.filter(|_| fsr4_applied);
+    let boot_render = boot_render_size(output, active_fsr4, menu_scale, asked_scale);
     let render = if shared && fsr4_applied {
         Some(output)
     } else {
-        boot_render_size(output, active_fsr4, menu_scale, asked_scale)
+        boot_render
     };
     // Frame generation rides on the FSR 4 patch: a requested preset that did not apply never
     // generates frames, whatever the settings and the DLL say.
@@ -864,10 +867,26 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         )
     };
     let slot2_active = use_slot2 && slot2_hooks.is_some();
+    let series_s_heavy_graphics = crate::settings::get().title.console
+        == pengvin_gpu::console::Console::SeriesS
+        && graphics.exceeds_series_s();
     // The ultrawide boot sizes its own pools (including the high-graphics minimum) in one pass.
     if !ultrawide {
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { pengvin_loader::pool_sizes::apply(base, size, output, render, heavy_graphics, slot2_active) };
+        unsafe {
+            pengvin_loader::pool_sizes::apply(
+                base,
+                size,
+                pengvin_loader::pool_sizes::BootSizing {
+                    output,
+                    render,
+                    boot_render,
+                    heavy_graphics,
+                    series_s_heavy_graphics,
+                    slot2_demand: slot2_active,
+                },
+            );
+        }
     }
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::constant_heap::install(base, size) };
@@ -929,6 +948,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         Some(Ok(())) => println!("frames         the title's frame beginnings are paced at its pace wait"),
         Some(Err(refused)) => println!("frames         the title's pace wait is not hooked, its presents are paced: {refused}"),
         None => println!("frames         its presents are paced: pacing the title's frame beginnings needs the retail build"),
+    }
+    // SAFETY: the retail hook table was checked above, before starting title threads.
+    match tree_lod.map(|site| unsafe { crate::tree_lod::place(base, site) }) {
+        Some(Ok(())) => println!("tree LOD       tree transition distance control available"),
+        Some(Err(refused)) => println!("tree LOD       control unavailable: {refused}"),
+        None => println!("tree LOD       control needs the retail build"),
     }
     let display = &crate::settings::get().display;
     crate::vignette::set(display.vignette);
@@ -1062,27 +1087,36 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             }
         }
     }
-    if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
-        && let Some(folder) = &crate::settings::get().title.villain_wear
+    if execute
+        && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
+        && crate::settings::get().title.villain_wear
     {
+        let folder = crate::settings::get().villain_wear_folder();
         if route_run {
             tracing::info!(
                 folder = %folder.display(),
                 "villain-wear: skipped on downtown/flight route run"
             );
-        } else if !folder.is_dir() {
+        } else if !folder.is_dir() && let Err(why) = std::fs::create_dir_all(&folder) {
             tracing::warn!(
                 folder = %folder.display(),
-                "villain-wear: configured folder does not exist; skipping"
+                %why,
+                "villain-wear: could not create data folder; skipping"
             );
         } else {
             villain_wear::set_title_wrote(crate::stream_pager::vram::written);
             villain_wear::set_title_frame(pengvin_loader::resolution::output);
+            villain_wear::set_builtin_natives(pengvin_loader::builtin_natives());
+            if pengvin_loader::script_hook::interpret_hook_active() {
+                villain_wear::set_script_tick_registrar(
+                    pengvin_loader::script_hook::register_mod_script_tick,
+                );
+            }
             for (dir, init_fn) in pengvin_loader::mods::wear_addons() {
                 villain_wear::register_addon(dir, init_fn);
             }
             // SAFETY: title image is mapped and patched, and no title thread has started yet.
-            unsafe { villain_wear::install(base, folder.to_path_buf()) };
+            unsafe { villain_wear::install(base, folder) };
         }
     }
     let entry = base + title.main.info.entry_rva as usize;

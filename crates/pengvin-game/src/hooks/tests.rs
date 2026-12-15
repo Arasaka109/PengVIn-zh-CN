@@ -72,6 +72,67 @@ fn bytes_the_image_does_not_have_are_a_mismatch() {
 }
 
 #[test]
+#[ignore = "reads the configured retail executable"]
+fn tree_lod_matches_the_configured_retail_image() {
+    let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+    let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
+    let image = FileImage::parse(&data).expect("a PE32+ image");
+    let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
+    let sites = hooks.tree_lod.unwrap();
+    assert_eq!(sites.approach.target(), 0x109_9DD0);
+    assert_eq!(sites.activation.target(), 0x4F2_EA90);
+    assert_eq!(sites.model.rva, 0x68_DA29);
+    assert_eq!(sites.batches.rva, 0x556_436D);
+    assert_eq!(sites.model.target(), 0x4E6_7170);
+    assert_eq!(sites.refresh.target(), sites.model.target());
+    assert_eq!(sites.instance.target(), 0x507_0530);
+    assert_eq!(sites.batches.target(), 0x4E6_7250);
+    assert_eq!(sites.mesh.target(), 0x4E6_56E0);
+    assert_eq!(sites.fade.target(), sites.mesh.target());
+    assert_eq!(sites.coverage.target(), 0x517_3F60);
+    assert_eq!(sites.selection.target(), 0x6_DFE0);
+    // The drawable guard in tree_lod.rs must identify the class whose
+    // mesh and fade methods call the two verified scale sites.
+    for (slot, method) in [
+        (0x60, 0x4EC_70C0),
+        (0x178, 0x4E6_5350),
+        (0x180, sites.mesh.target()),
+        (0x188, 0x557_9CE0),
+    ] {
+        let bytes = image.bytes_at(0x646_D6D0 + slot, 8).unwrap();
+        assert_eq!(bytes, (0x140000000_u64 + method as u64).to_le_bytes());
+    }
+}
+
+#[test]
+fn tree_lod_checks_each_transition_call() {
+    let hooks = retail();
+    let sites = hooks.tree_lod.unwrap();
+    for (name, site, target) in [
+        ("approach", sites.approach, 0x109_9DD0),
+        ("activation", sites.activation, 0x4F2_EA90),
+        ("model", sites.model, 0x4E6_7170),
+        ("refresh", sites.refresh, 0x4E6_7170),
+        ("instance", sites.instance, 0x507_0530),
+        ("batches", sites.batches, 0x4E6_7250),
+        ("mesh", sites.mesh, 0x4E6_56E0),
+        ("fade", sites.fade, 0x4E6_56E0),
+        ("coverage", sites.coverage, 0x517_3F60),
+        ("selection", sites.selection, 0x6_DFE0),
+    ] {
+        assert_eq!(site.target(), target);
+        let mut image = Synthetic::of(hooks);
+        image.0[site.rva + 1] ^= 1;
+        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
+            panic!("a mismatch")
+        };
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].group, "tree_lod");
+        assert_eq!(all[0].entry, name);
+    }
+}
+
+#[test]
 fn a_call_site_that_differs_is_named() {
     let hooks = retail();
     let mut image = Synthetic::of(hooks);

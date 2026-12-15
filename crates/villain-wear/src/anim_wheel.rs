@@ -5,7 +5,7 @@
 //! natives):
 //! ```text
 //! anim_wheel     = on | off          (default off)
-//! anim_wheel_key = N                 (default N; a letter, digit, F13..F24 or 0x code; off = no key)
+//! anim_wheel_key = 6                 (default 6; a letter, digit, F13..F24 or 0x code; off = no key)
 //! anim_wheel_pad = lb+up             (default LB + D-pad Up; buttons joined by +; off = no chord)
 //! ```
 //! Keys and chords other tools use are refused (F1..F12, Kerosene's and ViceHook's keys, the larp host's stand-in pad
@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cac_core::anim_wheel::{self as aw, Config, GameEv, Mode, Outcome, Page, Sel, Wheel};
 use cac_core::anims::{self, AnimHost, Clip, Entry, Machine, Phase, Unfreeze};
-use cac_input_pure::{shape, InputSink, BTN_LEFT, BTN_RIGHT};
+use cac_input_pure::{shape, InputSink};
 use cac_ui::anim_wheel::{game_hints, hints, WheelView};
 use cac_ui::presenter::Presenter;
 
@@ -111,6 +111,24 @@ fn ask(r: Req) {
     }
 }
 
+/// True when the standalone animation wheel is enabled and its configured gamepad opener chord is currently held.
+pub fn opener_pad_down(buttons: u16) -> bool {
+    if !ON.load(Acquire) {
+        return false;
+    }
+    CFG.get()
+        .is_some_and(|c| c.mode == Mode::Standalone && c.pad.is_some_and(|chord| aw::chord_down(chord, buttons)))
+}
+
+/// True when the animation wheel is enabled and its configured keyboard opener key is currently held.
+pub fn opener_key_down(down: &[u8]) -> bool {
+    if !ON.load(Acquire) {
+        return false;
+    }
+    CFG.get()
+        .is_some_and(|c| c.key.is_some_and(|vk| vk <= 255 && down.contains(&(vk as u8))))
+}
+
 /// Worker thread, from overlay::start: reads the config and logs it. `canvas`: the overlay and the input hooks run.
 pub fn configure(cfg_text: &str, canvas: bool) {
     let (cfg, warnings) = Config::parse(cfg_text);
@@ -163,12 +181,13 @@ pub struct Driver {
     /// The HUD read worked at least once (else the pad alone tracks the tab).
     hud_ok: bool,
     hud_logged: Option<Option<bool>>,
+    mouse: hooks::WheelMouse,
 }
 
 impl Driver {
     pub fn new() -> Driver {
         // the prev states start "held": a key or chord already down when the game starts does not open the wheel
-        Driver { cfg: CFG.get().copied().unwrap_or_default(), open: None, key_prev: true, chord_prev: true, pad_prev: 0, watch: aw::MoveWatch::default(), shown: None, y: aw::HoldTap::default(), hud_ok: false, hud_logged: None }
+        Driver { cfg: CFG.get().copied().unwrap_or_default(), open: None, key_prev: true, chord_prev: true, pad_prev: 0, watch: aw::MoveWatch::default(), shown: None, y: aw::HoldTap::default(), hud_ok: false, hud_logged: None, mouse: hooks::WheelMouse::default() }
     }
 
     /// Every UI tick while the studio menu is open: nothing of the wheel runs, and a key or chord held when the menu
@@ -201,6 +220,7 @@ impl Driver {
             return;
         }
         hooks::on_open();
+        self.mouse.reset(sink);
         hooks::WHEEL_STICKS.store(true, Relaxed);
         UI_OPEN.store(true, Relaxed);
         let _ = sink.take_sdl_presses();
@@ -285,13 +305,13 @@ impl Driver {
         };
         let (l, r) = (shape::stick(pad.lx, pad.ly, shape::STICK_DEAD_ZONE), shape::stick(pad.rx, pad.ry, shape::STICK_DEAD_ZONE));
         i.stick = if l.0.hypot(l.1) >= r.0.hypot(r.1) { l } else { r };
-        let d = sink.drain();
-        i.mouse = (d.dx, d.dy);
-        i.accept |= d.down & BTN_LEFT != 0;
-        i.cancel |= d.down & BTN_RIGHT != 0;
+        let m = self.mouse.drain(sink);
+        i.mouse = (m.dx, m.dy);
+        i.accept |= m.left_down;
+        i.cancel |= m.right_down;
         // a turn away from the user is the previous page
-        i.prev |= d.wheel > 0;
-        i.next |= d.wheel < 0;
+        i.prev |= m.wheel > 0;
+        i.next |= m.wheel < 0;
         while let Some(e) = sink.pop_key() {
             if !e.down {
                 continue;

@@ -40,6 +40,20 @@ pub struct Function {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct TreeLod {
+    pub approach: CallSite,
+    pub model: CallSite,
+    pub refresh: CallSite,
+    pub instance: CallSite,
+    pub batches: CallSite,
+    pub mesh: CallSite,
+    pub fade: CallSite,
+    pub coverage: CallSite,
+    pub selection: CallSite,
+    pub activation: CallSite,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     pub blake3: &'static str,
     pub pieces: Option<Pieces>,
@@ -50,6 +64,7 @@ pub struct Hooks {
     pub bvh: Option<Bvh>,
     pub vignette: Option<Vignette>,
     pub heat_haze: Option<Function>,
+    pub tree_lod: Option<TreeLod>,
     pub index_lookup: Option<Function>,
     pub sphere_select: Option<Function>,
     pub recycle_buckets: Option<Function>,
@@ -226,6 +241,18 @@ impl Hooks {
         }
         if let Some(g) = &self.heat_haze {
             g.push("heat_haze", "active", &mut out);
+        }
+        if let Some(g) = &self.tree_lod {
+            g.refresh.push("tree_lod", "refresh", &mut out);
+            g.instance.push("tree_lod", "instance", &mut out);
+            g.model.push("tree_lod", "model", &mut out);
+            g.batches.push("tree_lod", "batches", &mut out);
+            g.mesh.push("tree_lod", "mesh", &mut out);
+            g.fade.push("tree_lod", "fade", &mut out);
+            g.coverage.push("tree_lod", "coverage", &mut out);
+            g.approach.push("tree_lod", "approach", &mut out);
+            g.activation.push("tree_lod", "activation", &mut out);
+            g.selection.push("tree_lod", "selection", &mut out);
         }
         if let Some(g) = &self.depth_of_field {
             g.checks("depth_of_field", &mut out);

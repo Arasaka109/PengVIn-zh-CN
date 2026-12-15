@@ -137,7 +137,7 @@ pub fn configure(cfg_text: &str) {
     }
     // owner 12-11: the Settings page switches it live (cac_core::menu_settings "Wildlife aggro"), so the list is read
     // whatever the config says; `furry_aggro = off` only makes off the starting value.
-    let text = crate::beside(LIST_FILE).and_then(|p| std::fs::read_to_string(p).ok());
+    let text = crate::read_data_or_builtin(LIST_FILE, 1024 * 1024);
     let (set, warn) = text.as_deref().map(fl::parse_furry_list).unwrap_or_default();
     for w in warn.iter().take(10) {
         crate::log(&format!("furry_aggro_list: {LIST_FILE} {w}"));

@@ -379,7 +379,7 @@ pub(crate) fn paint_menu(shown: &menu::Shown, extent: VkExtent2D) -> Option<Surf
     let title_x = ix + icon_sz + px(12.0);
     let cap_text = match &shown.screen {
         menu::Screen::Main { .. } => "PENGVIN",
-        menu::Screen::Submenu { .. } => "PENGVIN  ·  SPAWN VEHICLE",
+        menu::Screen::Submenu { parent, .. } => parent,
     };
     canvas.text(
         title_x,
@@ -579,7 +579,10 @@ pub(crate) fn paint_menu(shown: &menu::Shown, extent: VkExtent2D) -> Option<Surf
                             true,
                         )
                 } else if is_selected {
-                    let label = if is_submenu { "Spawn" } else { "Run" };
+                    let label = match &shown.screen {
+                        menu::Screen::Submenu { action_label, .. } => action_label,
+                        menu::Screen::Main { .. } => "Run",
+                    };
                     let w = draw_action_pill(&mut canvas, &mut alpha, row_right, y + row_h / 2, label, scale);
                     row_right - w
                 } else {
@@ -592,6 +595,24 @@ pub(crate) fn paint_menu(shown: &menu::Shown, extent: VkExtent2D) -> Option<Surf
                         Dir::Right,
                         1.4 * scale,
                         DISABLED,
+                    );
+                    row_right - px(14.0)
+                }
+            }
+            menu::ItemKind::Submenu => {
+                if is_selected {
+                    let w = draw_action_pill(&mut canvas, &mut alpha, row_right, y + row_h / 2, "Open", scale);
+                    row_right - w
+                } else {
+                    draw_chevron(
+                        &mut canvas,
+                        &mut alpha,
+                        (row_right - px(6.0)) as f32,
+                        (y + row_h / 2) as f32,
+                        px(4.0) as f32,
+                        Dir::Right,
+                        1.4 * scale,
+                        MUTED,
                     );
                     row_right - px(14.0)
                 }
@@ -697,7 +718,11 @@ pub(crate) fn paint_menu(shown: &menu::Shown, extent: VkExtent2D) -> Option<Surf
     // Footer keybind bar
     canvas.rect(cx + hair, footer_y, card_w - 2 * hair, hair, LINE);
     let foot_cy = footer_y + footer_h / 2;
-    draw_footer_hints(&mut canvas, &mut alpha, ix, right, foot_cy, is_submenu, shown.pad_hint, scale);
+    let action_label = match &shown.screen {
+        menu::Screen::Submenu { action_label, .. } => *action_label,
+        menu::Screen::Main { .. } => "Run",
+    };
+    draw_footer_hints(&mut canvas, &mut alpha, ix, right, foot_cy, is_submenu, action_label, shown.pad_hint, scale);
 
     let x = ((extent.width as i32) / 32).max(px(24.0)).clamp(0, (extent.width as i32 - total_w).max(0));
     let y = ((extent.height as i32 - total_h) / 2).max(0);
@@ -953,7 +978,6 @@ enum FooterGlyph {
     UpDown,
     LeftRight,
     Enter,
-    Left,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,6 +988,7 @@ fn draw_footer_hints(
     right: i32,
     cy: i32,
     is_submenu: bool,
+    action_label: &str,
     pad_hint: bool,
     scale: f32,
 ) {
@@ -975,7 +1000,7 @@ fn draw_footer_hints(
     let items: &[(Key<'_>, &str)] = match (is_submenu, pad_hint) {
         (true, true) => &[
             (Key::Text("DPAD"), "Move"),
-            (Key::Text("A"), "Spawn"),
+            (Key::Text("A"), action_label),
             (Key::Text("B"), "Back"),
             (Key::Text("DOWN+Y"), "Close"),
         ],
@@ -983,12 +1008,11 @@ fn draw_footer_hints(
             (Key::Text("DPAD"), "Move/Change"),
             (Key::Text("A"), "Run"),
             (Key::Text("B"), "Close"),
-            (Key::Text("DOWN+Y"), "Close"),
         ],
         (true, false) => &[
             (Key::Glyph(FooterGlyph::UpDown), "Move"),
-            (Key::Glyph(FooterGlyph::Enter), "Spawn"),
-            (Key::Glyph(FooterGlyph::Left), "Back"),
+            (Key::Glyph(FooterGlyph::Enter), action_label),
+            (Key::Text("BS"), "Back"),
             (Key::Text("F11"), "Close"),
         ],
         (false, false) => &[
@@ -1006,7 +1030,7 @@ fn draw_footer_hints(
     for (key, desc) in items {
         let cap_w = match key {
             Key::Glyph(FooterGlyph::UpDown | FooterGlyph::LeftRight) => px(22.0),
-            Key::Glyph(FooterGlyph::Enter | FooterGlyph::Left) => px(18.0),
+            Key::Glyph(FooterGlyph::Enter) => px(18.0),
             Key::Text(t) => canvas.text_width(Font::Caps, t, 0) + px(10.0),
         };
         let label_w = canvas.text_width(Font::Label, desc, 0);
@@ -1046,9 +1070,6 @@ fn draw_footer_glyph(
         FooterGlyph::LeftRight => {
             draw_chevron(canvas, alpha, cx - 2.8 * scale, cy, 2.5 * scale, Dir::Left, t, colour);
             draw_chevron(canvas, alpha, cx + 2.8 * scale, cy, 2.5 * scale, Dir::Right, t, colour);
-        }
-        FooterGlyph::Left => {
-            draw_chevron(canvas, alpha, cx + 1.0 * scale, cy, 3.0 * scale, Dir::Left, t, colour);
         }
         FooterGlyph::Enter => {
             // Return-key hook: vertical stem down on right, horizontal bar left, arrowhead at left.
@@ -1622,8 +1643,10 @@ mod tests {
         let extent = VkExtent2D { width: 1920, height: 1080 };
         let sub = menu::Shown {
             screen: menu::Screen::Submenu {
+                parent: "PENGVIN  ·  SPAWN VEHICLE",
                 category: "Sports",
                 position: "3 / 18".into(),
+                action_label: "Spawn",
                 scroll: Some((1, 11, 19)),
             },
             title: "Sports".into(),

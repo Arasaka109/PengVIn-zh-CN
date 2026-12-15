@@ -44,6 +44,8 @@ pub struct Loaded {
 
 pub struct Snapshot {
     pub profile: Option<String>,
+    /// The file asked for; None is the usual one.
+    requested: Option<PathBuf>,
     pub loaded: Result<Loaded, Failure>,
     pub repair: Option<(String, String)>,
     pub installed: Option<Installed>,
@@ -54,11 +56,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn read(profile: Option<String>) -> Self {
-        Self::read_from(None, profile)
-    }
-
-    /// As `read`, from this config file instead of the usual one.
+    /// Reads this config file, or the usual one when None.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
         let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
             let gpus = driver::gpus();
@@ -84,6 +82,7 @@ impl Snapshot {
             }).flatten(),
             played: crate::playtime::read(profile.as_deref()),
             profile,
+            requested: file.map(Path::to_path_buf),
             loaded,
             installed: install::installed(),
             runs_installed: install::runs_installed(),
@@ -95,7 +94,7 @@ impl Snapshot {
     pub fn file(&self) -> PathBuf {
         match &self.loaded {
             Ok(loaded) => loaded.resolved.file.clone(),
-            Err(_) => pengvin_core::paths::config_file(),
+            Err(_) => self.requested.clone().unwrap_or_else(pengvin_core::paths::config_file),
         }
     }
 
@@ -114,6 +113,12 @@ impl Snapshot {
 
     pub fn entry(&self, key: &str) -> Option<&Entry> {
         self.loaded.as_ref().ok()?.entries.iter().find(|entry| entry.key == key)
+    }
+
+    /// Whether the open profile sets `key` itself, rather than inherits it.
+    pub fn sets(&self, key: &str) -> bool {
+        let own = self.own();
+        self.loaded.iter().flat_map(|loaded| loaded.resolved.entries()).any(|entry| entry.key == key && entry.source == own)
     }
 
     pub fn reset(&self, group: &str) -> Vec<String> {
@@ -152,7 +157,7 @@ fn group(entry: &Entry) -> &'static str {
     match entry.key.as_str() {
         "audio.controller_speaker" => "Input",
         "audio.speakers" | "audio.mute" => "General",
-        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "title.mods" | "title.mod_menu" | "title.villain_wear" | "run.precompile" | "run.warm_objects" => "General",
+        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" => "General",
         "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
         | "display.dlss_preset" | "display.ray_reconstruction" | "display.frame_generation_frames" | "display.fsr4_model" | "display.fsr_sharpness"
         | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
@@ -170,6 +175,8 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     let display = &resolved.settings.display;
     entries.retain(|entry| match entry.key.as_str() {
         "input.style" | "driver.gpu" | "driver.vulkan" => false,
+        // On the Mods page.
+        "title.mods" | "title.mod_menu" | "title.mod_menu_dir" | "title.villain_wear" | "title.villain_wear_dir" => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
@@ -492,14 +499,19 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_)))
     {
-        let driver = match loaded.driver.family {
-            settings::Family::Radv => "RADV",
-            settings::Family::Nvidia => "NVIDIA",
-        };
-        checks.push(check("Vulkan driver", driver.to_owned(), Mark::Ok, CheckAction::None));
+        let (driver, mark) = driver(loaded.driver.family);
+        checks.push(check("Vulkan driver", driver.to_owned(), mark, CheckAction::None));
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
+}
+
+/// The Vulkan driver row. NVIDIA runs, but far from playable, so it is a warning rather than a tick.
+fn driver(family: settings::Family) -> (&'static str, Mark) {
+    match family {
+        settings::Family::Radv => ("RADV", Mark::Ok),
+        settings::Family::Nvidia => ("NVIDIA: not playable yet, with very low frame rates and visual errors.", Mark::Note),
+    }
 }
 
 /// The card's row: resizable BAR and PCIe lanes. Either one short makes it a warning that opens to the fix.
@@ -632,7 +644,6 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 /// shows under Other, and the other groups show as one section with the group's name.
 const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
-    ("General", "Mods", &["title.mods", "title.mod_menu", "title.villain_wear"]),
     ("General", "Shader compilation", &["run.precompile", "run.warm_objects"]),
     ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.frame_latency", "display.vsync"]),
     (
@@ -932,6 +943,12 @@ pub fn live_item() -> LogItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nvidia_driver_is_a_warning() {
+        assert_eq!(driver(settings::Family::Radv).1, Mark::Ok);
+        assert_eq!(driver(settings::Family::Nvidia).1, Mark::Note);
+    }
 
     #[test]
     fn ray_tracing_and_its_parts_are_unavailable_until_what_they_need_is_set() {

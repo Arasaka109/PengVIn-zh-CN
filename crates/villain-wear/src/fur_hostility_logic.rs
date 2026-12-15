@@ -522,6 +522,9 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert!(!c.npc_on() && !c.police_on(), "master off turns both off");
         let mut v = cac_core::menu_settings::Values::default();
+        let l0 = Config::default().with_live(&v);
+        assert!(!l0.npc_on() && !l0.police_on());
+        v.set(cac_core::menu_settings::NPC, 1.0);
         v.set(cac_core::menu_settings::POLICE, 0.0);
         v.set(cac_core::menu_settings::NPC_RADIUS, 35.0);
         let l = Config::default().with_live(&v);

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
+use crate::tree_lod;
 use crate::graphics_ui::{GROUPS, KEYS};
 use crate::revision::{BRANCH as GIT_BRANCH, COUNT as GIT_COUNT, DATE as COMMIT_DATE, SHORT as GIT_HASH};
 
@@ -214,6 +215,8 @@ const H_DESC_RT_SHADOWS: u32 = 0x5056_0437;
 const H_GEOMETRY: [(u32, u32); 3] = [(0x5056_0438, 0x5056_0439), (0x5056_043a, 0x5056_043b), (0x5056_043c, 0x5056_043d)];
 const H_OPT_VIEW_DIST: u32 = 0x5056_0419;
 const H_DESC_VIEW_DIST: u32 = 0x5056_041A;
+const H_OPT_TREE_LOD: u32 = 0x5056_041D;
+const H_DESC_TREE_LOD: u32 = 0x5056_041E;
 const H_OPT_HEAT_HAZE: u32 = 0x5056_041B;
 const H_DESC_HEAT_HAZE: u32 = 0x5056_041C;
 const H_OPT_ADAPTIVE_TRIGGERS: u32 = 0x5056_0461;
@@ -377,6 +380,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_MBLUR, b"Adds blur to moving objects and camera movement. Changes at once; a Motion Blur set on the Image and Performance tab replaces it at the next launch.\0"),
     (H_OPT_VIEW_DIST, b"View Distance (Live)\0"),
     (H_DESC_VIEW_DIST, b"How far buildings and objects keep their detailed models. A lower value takes effect at once, a higher one at the next launch. A Level of Detail set on the World tab replaces it at the next launch.\0"),
+    (H_OPT_TREE_LOD, b"Tree LOD Distance\0"),
+    (H_DESC_TREE_LOD, b"Higher values keep trees detailed farther away.\0"),
     (H_OPT_MBLUR_SCALE, b"Motion Blur Intensity (Live)\0"),
     (H_DESC_MBLUR_SCALE, b"Changes at once; a Motion Blur Strength set on the Image and Performance tab replaces it at the next launch.\0"),
     (H_OPT_VIGNETTE, b"Vignette\0"),
@@ -1490,6 +1495,7 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_SHARPNESS => draft::fsr_sharpness(),
             SID_MBLUR_SCALE => draft::motion_blur_scale(),
             SID_VIEW_DIST => draft::view_distance(),
+            SID_TREE_LOD => draft::tree_lod_distance(),
             SID_FPS_CAP => draft::frame_rate_fps(),
             SID_STROKE_W => draft::icon_stroke_width(),
             SID_OPACITY => draft::icon_opacity(),
@@ -1616,6 +1622,7 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_SHARPNESS => { draft::set_fsr_sharpness(v); "FSR Sharpness" }
         SID_MBLUR_SCALE => { draft::set_motion_blur_scale(v); "Motion Blur Intensity" }
         SID_VIEW_DIST => { draft::set_view_distance(v); "View Distance" }
+        SID_TREE_LOD => { draft::set_tree_lod_distance(v); "Tree LOD Distance" }
         SID_FPS_CAP => {
             draft::set_frame_rate_fps(v);
             super::log(&format!("[PengVIn] Setting changed: Frame Rate Limit = {}", shared::rate_name(draft::frame_rate_interval())));
@@ -3033,6 +3040,9 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 }
                 let (desc, reason) = live_slider(SID_VIEW_DIST);
                 push_item_to_section(base, s1, new_float_item(H_OPT_VIEW_DIST, desc, SID_VIEW_DIST, draft::view_distance(), 1.0, 3.0, 0.25, reason != 0, reason));
+                if tree_lod::available() {
+                    push_item_to_section(base, s1, new_float_item(H_OPT_TREE_LOD, H_DESC_TREE_LOD, SID_TREE_LOD, draft::tree_lod_distance(), tree_lod::MIN, tree_lod::MAX, tree_lod::STEP, false, 0));
+                }
                 push_item_to_section(base, s1, new_bool_item(H_OPT_MBLUR, H_DESC_MBLUR, SID_MBLUR, draft::motion_blur(), false, 0));
                 let (desc, reason) = live_slider(SID_MBLUR_SCALE);
                 push_item_to_section(base, s1, new_float_item(H_OPT_MBLUR_SCALE, desc, SID_MBLUR_SCALE, draft::motion_blur_scale(), 0.25, 2.0, 0.25, reason != 0, reason));

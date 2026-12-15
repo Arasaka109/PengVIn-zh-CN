@@ -20,7 +20,7 @@ dispatch on the script thread, and `invoke_native` by hash.
    <asi-root>/scripts/            (for .luau mods; may stay empty)
    ```
 
-2. Set it in the launcher (**Settings → Mods folder**) or in
+2. Choose it on the launcher's **Mods** page or in
    `~/.config/PengVIn/config.toml`:
 
    ```toml

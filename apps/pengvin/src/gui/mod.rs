@@ -4,6 +4,7 @@ mod captures;
 mod benchmark;
 mod details;
 mod logs;
+mod mods;
 mod notices;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
@@ -44,6 +45,9 @@ pub struct Args {
     /// Open on this [profile.NAME] of the config file.
     #[arg(short, long, value_name = "NAME")]
     profile: Option<String>,
+    /// Read and write another config file than ~/.config/PengVIn/config.toml, for play and setup too.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[arg(long, hide = true, value_name = "DIR")]
     screenshot: Option<PathBuf>,
     #[arg(long, hide = true, value_name = "NAME")]
@@ -110,6 +114,8 @@ struct State {
     gpus: Vec<Adapter>,
     gpu: usize,
     closing: bool,
+    /// The next Play leaves `title.mods` unset for that run only (Play without mods).
+    without_mods: bool,
 }
 
 #[derive(Default)]
@@ -126,6 +132,7 @@ struct App {
     settings: Rc<VecModel<SettingItem>>,
     bindings: RefCell<Option<bindings::Editor>>,
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
+    mods: RefCell<mods::Shelf>,
 }
 
 thread_local! {
@@ -259,6 +266,7 @@ impl App {
             state.snapshot = Some(snapshot);
         }
         self.fill();
+        self.fill_mods(None);
     }
 
     fn fill(&self) {
@@ -836,6 +844,7 @@ impl App {
     fn start_job(&self, activity: Activity, restore: Option<String>) {
         let profile = {
             let mut state = self.state.borrow_mut();
+            let without_mods = std::mem::take(&mut state.without_mods);
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
                 return;
             }
@@ -855,9 +864,9 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)))
+            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)), state.config.clone(), without_mods)
         };
-        let (profile, gpu) = profile;
+        let (profile, gpu, config, without_mods) = profile;
         if activity == Activity::Playing
             && let Some((vendor, device)) = gpu
             && let Err(error) = self.state.borrow_mut().preferences.set_gpu(format!("{vendor:04x}:{device:04x}"))
@@ -881,7 +890,8 @@ impl App {
         match activity {
             Activity::Idle => {}
             Activity::Playing => work(move || {
-                let _ = run::play(profile, gpu, &reporter);
+                let flags = if without_mods { vec![settings::Flag::without_mods()] } else { Vec::new() };
+                let _ = run::play(Asked { file: config, profile, flags }, gpu, &reporter);
                 Done::Played
             }),
             Activity::SettingUp(step) => {
@@ -889,7 +899,7 @@ impl App {
                 work(move || {
                     let _watch = child::watch();
                     let asked = Asked {
-                        file: None,
+                        file: config,
                         profile,
                         flags: Vec::new(),
                     };
@@ -910,7 +920,7 @@ impl App {
             Activity::Benchmarking => {
                 app.set_page(Page::Benchmark);
                 app.set_benchmark_status(s("Starting benchmark…"));
-                work(move || Done::Benchmarked(benchmark::run(profile.as_deref(), &reporter)));
+                work(move || Done::Benchmarked(benchmark::run(config.as_deref(), profile.as_deref(), &reporter)));
             }
         }
     }
@@ -1412,6 +1422,7 @@ impl App {
 
     fn wire(self: &Rc<Self>) {
         self.wire_bindings();
+        self.wire_mods();
         let app = self.app();
         let me = self.clone();
         app.on_navigate(move |page| {
@@ -1424,6 +1435,7 @@ impl App {
             me.app().set_page(page);
             match page {
                 Page::Logs => me.fill_logs(),
+                Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
                 Page::Setup | Page::Updates => me.show_output(),
                 Page::Benchmark => {
@@ -1640,10 +1652,12 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("setup", Page::Setup),
         ("updates", Page::Updates),
         ("benchmark", Page::Benchmark),
+        ("mods", Page::Mods),
     ];
     for (name, page) in pages {
         app.app().set_page(page);
         if page == Page::Captures { app.fill_captures(true); }
+        if page == Page::Mods { app.fill_mods_now(); }
         if page == Page::Benchmark {
             app.show_history(benchmark::history(&benchmark::folder()));
         }
@@ -1676,7 +1690,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
 }
 
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
-fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, group: Option<String>) -> Rc<App> {
+fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, profile: Option<String>, group: Option<String>) -> Rc<App> {
     ui.global::<Ink>().set_theme(preferences.theme());
     let notices = Notices {
         enabled: preferences.notify_updates(),
@@ -1686,10 +1700,11 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
     };
     let app = Rc::new(App {
         bindings: RefCell::default(),
+        mods: RefCell::new(mods::Shelf::new(crate::install::mods())),
         capture: RefCell::default(),
         ui,
         state: RefCell::new(State {
-            config: None,
+            config,
             profile,
             snapshot: None,
             reading: 0,
@@ -1718,6 +1733,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, profile: Option<String>, gr
             gpus: Vec::new(),
             gpu: 0,
             closing: false,
+            without_mods: false,
         }),
         feed: Arc::new(Feed::default()),
         update_timer: slint::Timer::default(),
@@ -1741,10 +1757,12 @@ fn opened(args: Args) -> Result<(), String> {
         Ok(preferences) => (preferences, None),
         Err(failure) => (Preferences::fresh(preferences::file()), Some(failure)),
     };
+    // A relative --config stays the same file for the threads that read and write it.
+    let config = args.config.map(|file| std::path::absolute(&file).unwrap_or(file));
     let profile = args.profile.or_else(|| preferences.profile().filter(|name| {
-        settings::resolve(None, None, &[]).is_ok_and(|base| base.profiles.contains(name))
+        settings::resolve(config.as_deref(), None, &[]).is_ok_and(|base| base.profiles.contains(name))
     }));
-    let app = assemble(ui, preferences, profile, args.group);
+    let app = assemble(ui, preferences, config, profile, args.group);
     let ui = app.app();
     if let Some(failure) = refused {
         ui.set_message(s(failure.message()));
@@ -1757,8 +1775,8 @@ fn opened(args: Args) -> Result<(), String> {
         });
     }
     if let (Some(surface), Some(folder)) = (&surface, &args.screenshot) {
-        let profile = app.state.borrow().profile.clone();
-        app.state.borrow_mut().snapshot = Some(Snapshot::read(profile));
+        let (config, profile) = { let state = app.state.borrow(); (state.config.clone(), state.profile.clone()) };
+        app.state.borrow_mut().snapshot = Some(Snapshot::read_from(config.as_deref(), profile));
         app.fill();
         // Captures show settled frames: no opening, no transition caught halfway.
         app.ui.global::<Ink>().set_motion(false);
@@ -1865,7 +1883,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("config.toml");
         std::fs::write(&file, "").unwrap();
-        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None);
+        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None, None);
         app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
         app.ui.global::<Ink>().set_motion(false);
         app.ui.invoke_skip_intro();
@@ -1944,7 +1962,7 @@ mod tests {
         let file = folder.path().join("config.toml");
         std::fs::write(&file, config).unwrap();
         let preferences = Preferences::fresh(folder.path().join("gui.json"));
-        let app = assemble(AppWindow::new().unwrap(), preferences, profile.map(str::to_owned), Some(group.to_owned()));
+        let app = assemble(AppWindow::new().unwrap(), preferences, None, profile.map(str::to_owned), Some(group.to_owned()));
         app.state.borrow_mut().config = Some(file.clone());
         refreshed(&app, &file);
         app.ui.global::<Ink>().set_motion(false);
@@ -2394,7 +2412,7 @@ mod tests {
         let _surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("config.toml");
-        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None);
+        let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None, None);
         app.state.borrow_mut().group = "Display".to_owned();
         app.app().set_page(Page::Settings);
 

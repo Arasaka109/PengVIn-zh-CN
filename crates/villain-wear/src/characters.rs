@@ -84,12 +84,7 @@ pub fn import(catalog: &Catalog) -> (Vec<(String, Appearance)>, Vec<String>) {
 /// locally by tools/furmat/tint_palettes.py --menu from the user's own files). Missing or unreadable: empty table.
 pub fn fur_palettes() -> cac_core::fur_palette::PaletteTable {
     const FILE: &str = "villain-wear-fur-palette.tsv";
-    let Some(path) = beside(FILE) else { return Default::default() };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() <= 1024 * 1024 => {}
-        _ => return Default::default(),
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else { return Default::default() };
+    let Some(text) = crate::read_data_or_builtin(FILE, 1024 * 1024) else { return Default::default() };
     let (t, bad) = cac_core::fur_palette::PaletteTable::parse(&text);
     log(&format!("fur tab: {} palettes from {FILE}{}", t.palettes().len(), if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }));
     t
@@ -97,12 +92,7 @@ pub fn fur_palettes() -> cac_core::fur_palette::PaletteTable {
 
 /// The Fur tab's items: villain-wear-furry.tsv beside the DLL (the furry aggro list), sorted. Missing: empty (no tab).
 pub fn fur_list() -> Vec<u32> {
-    let Some(path) = beside(crate::furry_aggro::LIST_FILE) else { return Vec::new() };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() <= 1024 * 1024 => {}
-        _ => return Vec::new(),
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let Some(text) = crate::read_data_or_builtin(crate::furry_aggro::LIST_FILE, 1024 * 1024) else { return Vec::new() };
     let (v, warn) = crate::furry_aggro_logic::parse_furry_list(&text);
     log(&format!("fur tab: {} items from {}{}", v.len(), crate::furry_aggro::LIST_FILE, if warn.is_empty() { String::new() } else { format!("; {}", warn.join("; ")) }));
     v
@@ -112,12 +102,7 @@ pub fn fur_list() -> Vec<u32> {
 /// Missing: none (every card shown and previewable as before).
 pub fn unavailable_list() -> cac_core::unavailable::Unavailable {
     let file = cac_core::unavailable::FILE;
-    let Some(path) = beside(file) else { return Default::default() };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() <= 1024 * 1024 => {}
-        _ => return Default::default(),
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else { return Default::default() };
+    let Some(text) = crate::read_data_or_builtin(file, 1024 * 1024) else { return Default::default() };
     let (t, bad) = cac_core::unavailable::parse(&text);
     let mut ids: Vec<u32> = t.keys().copied().collect();
     ids.sort_unstable();

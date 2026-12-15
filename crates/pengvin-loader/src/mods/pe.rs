@@ -50,7 +50,7 @@ fn is_binary_extension(path: &Path) -> bool {
 
 /// Resolve the flat PE discovery directory for `root`: `<root>/plugins` when it
 /// exists as a real directory, otherwise `root` itself.
-pub(crate) fn plugins_dir(root: &Path) -> PathBuf {
+pub fn plugins_dir(root: &Path) -> PathBuf {
     let plugins = root.join("plugins");
     if plugins
         .symlink_metadata()
@@ -62,6 +62,22 @@ pub(crate) fn plugins_dir(root: &Path) -> PathBuf {
     }
 }
 
+/// Include underscore-prefixed entries for the launcher's disabled list.
+pub(super) fn candidates(root: &Path) -> impl Iterator<Item = (PathBuf, bool)> {
+    fs::read_dir(plugins_dir(root)).into_iter().flatten().flatten().filter_map(|entry| {
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        if !is_pe_mod(&path) || name.starts_with('.') {
+            return None;
+        }
+        let enabled = !name.starts_with('_');
+        Some((path, enabled))
+    })
+}
+
 /// Discover loadable Windows PE mods in `plugins_dir(root)` (flat; never
 /// descending into `.shadow/`, `.data/`, or nested subdirectories).
 ///
@@ -70,29 +86,9 @@ pub(crate) fn plugins_dir(root: &Path) -> PathBuf {
 /// case-insensitively by filename, then path). Hidden (`.`-prefixed),
 /// disabled (`_`-prefixed), non-file, and symlink entries are skipped.
 pub(crate) fn scan(root: &Path) -> Vec<PathBuf> {
-    let dir = plugins_dir(root);
-    let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_file() || kind.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_pe_mod(&path) {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || name.starts_with('_') {
-                continue;
-            }
-            files.push(path);
-        }
-    }
+    let mut files: Vec<_> = candidates(root)
+        .filter_map(|(path, enabled)| enabled.then_some(path))
+        .collect();
 
     fn sort_key(path: &Path) -> (u8, String, &Path) {
         let rank: u8 = if is_dll(path) { 0 } else { 1 };
@@ -645,6 +641,7 @@ impl Manager {
                     "mods/pe: cannot shadow-copy {}: {why}",
                     real.display()
                 );
+                self.record(real, Err(format!("cannot shadow-copy: {why}")));
                 return false;
             }
         };
@@ -656,6 +653,7 @@ impl Manager {
                 }
                 if info.base == 0 {
                     tracing::warn!("mods/pe: {} returned null image base", real.display());
+                    self.record(real, Err("returned a null image base".to_owned()));
                     remove_shadow(&shadow.dir);
                     return false;
                 }
@@ -676,6 +674,8 @@ impl Manager {
                     is_core: is_dll(real),
                     cooperative_shutdown: false,
                 });
+                // Before the host starts it, so a failed plug-in init is recorded over this.
+                self.record(real, Ok(()));
                 let attached = (self.hooks.on_attached)(info.base, size, real, &self.root);
                 if let Some(entry) = self.loaded.get_mut(slot_idx) {
                     entry.cooperative_shutdown = !entry.is_core
@@ -706,6 +706,7 @@ impl Manager {
                     "mods/pe: {} not found after shadow copy",
                     real.display()
                 );
+                self.record(real, Err("not found after the shadow copy".to_owned()));
                 remove_shadow(&shadow.dir);
                 false
             }
@@ -714,10 +715,17 @@ impl Manager {
                     "mods/pe: refusing {}: {why}",
                     real.display()
                 );
+                self.record(real, Err(why));
                 remove_shadow(&shadow.dir);
                 false
             }
         }
+    }
+
+    /// For the launcher's Mods page, beside the native mods of the same start.
+    fn record(&self, real: &Path, outcome: Result<(), String>) {
+        let entry = super::last_load::LastLoad::now(&self.root, real, outcome);
+        super::last_load::update(&self.root, entry);
     }
 
     /// Full ordered PE teardown:
@@ -1610,5 +1618,70 @@ mod tests {
             "plugin without shutdown export must not hot-unload"
         );
         assert_eq!(mgr.loaded_count(), 1);
+    }
+
+    #[test]
+    fn a_start_records_every_native_and_pe_library_once_and_forgets_the_last_start() {
+        use super::super::{last_load::{LastLoad, Record}, last_loads};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let start = |native: &[(&str, bool)]| {
+            let mut record = Record::new(root);
+            for (name, loads) in native {
+                let path = root.join(name);
+                record.loaded(&path);
+                if !loads {
+                    let why = anyhow::anyhow!("inner cause").context("outer context");
+                    record.failed(&path, &why);
+                }
+            }
+            record.write();
+        };
+        start(&[("Gone.so", true)]);
+        start(&[("Broken.so", false), ("Native.so", true)]);
+        for name in ["Good.asi", "Refused.asi", "Init.asi"] {
+            fs::write(root.join(name), b"pe").unwrap();
+        }
+        let trace = Trace::default();
+        let refuse = HashSet::from(["Refused.asi".to_owned()]);
+        let mut mgr = make_mock_manager(root, &trace, refuse, HashSet::new());
+        // As the host does when a plug-in's own init fails once its image is mapped.
+        mgr.hooks.on_attached = Arc::new(|_base, _size, real, root| {
+            if real.ends_with("Init.asi") {
+                let failed = LastLoad::now(root, real, Err("init failed".to_owned()));
+                super::super::last_load::update(root, failed);
+            }
+            None
+        });
+        assert_eq!(mgr.load_all(), 2);
+
+        let record = last_loads(root);
+        let mut outcomes: Vec<_> = record
+            .iter()
+            .map(|entry| (entry.file.as_str(), entry.error.is_some()))
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [
+                ("Broken.so", true),
+                ("Good.asi", false),
+                ("Init.asi", true),
+                ("Native.so", false),
+                ("Refused.asi", true),
+            ]
+        );
+        let broken = record
+            .iter()
+            .find(|entry| entry.file == "Broken.so")
+            .unwrap();
+        assert!(
+            broken
+                .error
+                .as_ref()
+                .is_some_and(|why| why.contains("inner cause")),
+            "the whole chain, not only its last context: {broken:?}"
+        );
+        mgr.shutdown_all();
     }
 }

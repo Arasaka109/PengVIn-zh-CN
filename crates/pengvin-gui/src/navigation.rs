@@ -31,6 +31,20 @@ impl Rect {
         }
     }
 
+    /// The part of it `view` shows, when it is longer than the view.
+    fn seen_in(self, view: Rect) -> Self {
+        if self.height <= view.height {
+            return self;
+        }
+        let y = self.y.clamp(view.y, view.y + view.height);
+        let end = (self.y + self.height).clamp(view.y, view.y + view.height);
+        Self {
+            y,
+            height: end - y,
+            ..self
+        }
+    }
+
     fn overlaps(&self, other: &Rect) -> bool {
         self.x < other.x + other.width
             && other.x < self.x + self.width
@@ -84,9 +98,25 @@ impl Control {
         };
         Some(Self {
             item: item.clone(),
-            rect,
+            rect: scrollers
+                .iter()
+                .fold(rect, |rect, view| rect.seen_in(Rect::of(view))),
             scrollers,
             scrolled_out_of,
+        })
+    }
+
+    /// The view it is longer than, when there is more of it in `direction`.
+    fn continues(&self, direction: Direction) -> Option<(&ItemRc, f32)> {
+        let whole = Rect::of(&self.item);
+        self.scrollers.iter().find_map(|scroller| {
+            let view = Rect::of(scroller);
+            let more = match direction {
+                Direction::Up => view.y - whole.y,
+                Direction::Down => whole.y + whole.height - (view.y + view.height),
+                _ => 0.0,
+            };
+            (whole.height > view.height && more > 0.5).then_some((scroller, view.height))
         })
     }
 
@@ -100,7 +130,10 @@ impl Control {
 fn takes_focus(item: &ItemRc) -> bool {
     if let Some(scope) = item.downcast::<FocusScope>() {
         let scope = scope.as_pin_ref();
-        return scope.enabled() && scope.focus_on_tab_navigation();
+        // Main tabs use the shoulders; retain their normal keyboard and mouse focus.
+        return scope.enabled()
+            && scope.focus_on_tab_navigation()
+            && item.accessible_role() != AccessibleRole::Tab;
     }
     item.downcast::<TextInput>().is_some_and(|input| {
         let input = input.as_pin_ref();
@@ -294,6 +327,12 @@ fn step(ui: &AppWindow, scope: &Scope, direction: Direction) {
     {
         return press(ui, arrow(direction));
     }
+    // A README is read to its end before the focus leaves it.
+    if let Some((view, height)) = current.continues(direction)
+        && scroll(view, direction, height / 2.0)
+    {
+        return;
+    }
     let target = scope.neighbor(current, direction);
     let stays_in = |scroller: &ItemRc| target.is_some_and(|t| t.scrollers.contains(scroller));
     let scrolled = current.scrollers.iter().find(|scroller| {
@@ -369,7 +408,7 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::PreviousTab | Action::NextTab => {
             let app = ui.global::<App>();
             let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
-            let pages = [Page::Home, Page::Settings, Page::Benchmark];
+            let pages = [Page::Home, Page::Settings, Page::Benchmark, Page::Mods];
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
                 app.invoke_navigate(*page);
             }

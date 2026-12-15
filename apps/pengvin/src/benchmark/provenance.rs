@@ -41,6 +41,8 @@ pub(crate) enum MenuGraphics {
         blur_scale: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view_distance: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree_lod_distance: Option<f32>,
         vignette: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heat_haze: Option<bool>,
@@ -79,6 +81,8 @@ impl MenuGraphics {
             taa: (fields & config::TAA != 0).then(config::taa_mode),
             motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
             view_distance: (config::running_view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::running_view_distance),
+            tree_lod_distance: (crate::tree_lod::available() && config::tree_lod_distance() != crate::tree_lod::DEFAULT)
+                .then(config::tree_lod_distance),
             blur_scale: (fields & config::BLUR_SCALE != 0).then(config::running_motion_blur_scale),
             vignette: config::vignette(),
             heat_haze: crate::heat_haze::available().then(crate::heat_haze::enabled),
@@ -421,6 +425,10 @@ fn retired_rule(key: &str) -> Option<Rule> {
         pengvin_core::config::Section::entries(&Settings::default(), "", &pengvin_core::config::Origins::default(), &mut entries);
         entries.into_iter().map(|entry| (entry.key, entry.shape)).collect()
     });
+    // Exports from when these were folders carry "set" or "unset"; they stay readable.
+    if matches!(key, "title.mod_menu" | "title.villain_wear") {
+        return Some(Rule::Path);
+    }
     match &retired::source(key)?.now {
         Now::Moved(from) => setting_rule(from),
         _ => SHAPES.get(key).map(Rule::Shaped),
@@ -430,11 +438,13 @@ fn retired_rule(key: &str) -> Option<Rule> {
 fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
-        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu" | "title.villain_wear"
+        | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu_dir" | "title.villain_wear_dir"
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
         "title.splash"
         | "title.menu"
+        | "title.mod_menu"
+        | "title.villain_wear"
         | "display.fullscreen"
         | "display.vsync"
         | "display.vignette"
@@ -1009,6 +1019,9 @@ mod tests {
                 assert!(rule.accepts(&value), "a benchmark refuses {key} = {value}");
             }
         }
+        let vw_rule = setting_rule("title.villain_wear").unwrap();
+        assert_eq!(vw_rule.setting(Some(toml::Value::Boolean(true))), Some(Value::Bool(true)));
+        assert_eq!(vw_rule.setting(Some(toml::Value::Boolean(false))), Some(Value::Bool(false)));
     }
 
     #[test]
@@ -1193,6 +1206,11 @@ mod tests {
             ("dev.anti_lag", serde_json::json!("on"), false),
             ("display.hdr_paper_white", serde_json::json!(203.0), true),
             ("display.hdr_paper_white", serde_json::json!("bright"), false),
+            ("title.mod_menu", serde_json::json!("unset"), true),
+            ("title.mod_menu", serde_json::json!(false), true),
+            ("title.mod_menu", serde_json::json!("/home/ann/menu"), false),
+            ("title.villain_wear", serde_json::json!("set"), true),
+            ("title.villain_wear", serde_json::json!(false), true),
         ];
         for (key, value, shareable) in cases {
             let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);

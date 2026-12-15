@@ -2627,7 +2627,14 @@ unsafe extern "win64" fn create_entered(_regs: *mut Regs) {
 /// Before the game's every-frame removal of peds, on its own thread: acts on a change of a
 /// lead's character or look, or of the mod on/off.
 unsafe extern "win64" fn tick(_regs: *mut Regs) {
-    if crate::vise_link::save_loading(BASE.load(Relaxed)) {
+    tick_now();
+}
+
+/// Runs one Protagonist Swap tick on the game's frame thread (safe to call from `frame.rs`
+/// every frame so story-cast swaps apply immediately instead of waiting for a ped removal).
+pub(crate) fn tick_now() {
+    let base = BASE.load(Relaxed);
+    if base == 0 || crate::vise_link::save_loading(base) {
         return;
     }
     if TICKS.fetch_add(1, Relaxed) == 0 {

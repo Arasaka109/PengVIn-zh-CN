@@ -1,0 +1,21 @@
+# Villain Wear: items the game does not load by default (findings/DO-fur-on-lucia.md, findings/DQ-unloaded-packs.md).
+# Their metaped records exist only in packs.rpf "0DRP" content packs, streamed on demand; never read in run 38, so the
+# fit lookup and INSERT_OUTFIT_COLLECTION_ITEM refuse them on both bodies. The menu hides them unless "Show unavailable"
+# is on. Columns: item<TAB>reason<TAB>owner_model_key. Delete a line once an item loads (pack registration, DQ s5).
+# owner_model_key (DQ s8.1): the model whose wardrobe is the pack; with pack_hold on its look is held so the item loads (DW).
+7fe398da	pack 2571, wardrobe ie_polcc_m_00 (tail colour 7)	c10b46c5b409c8e8
+5424b945	pack 2571, wardrobe ie_polcc_m_00 (tail tan)	c10b46c5b409c8e8
+ae55c064	pack 2013+2016, wardrobes csc_eco_moint_m_00 / csc_eco_monk_m_00 (animal onesie)	5832af6e24bbd246
+83350801	pack 2174, wardrobe ex_discohs_m_00 (animal onesie colour 2)	a49b6fa4011a1447
+6515cecd	pack 972, wardrobe ag_beu_m_00 (animal suit pink)	840523a8d5e06b7f
+408405aa	pack 2571, wardrobe ie_polcc_m_00 (animal suit orange)	c10b46c5b409c8e8
+1a63cd8e	pack 2571, wardrobe ie_polcc_m_00 (animal bodysuit)	c10b46c5b409c8e8
+d33c31b3	pack 2571, wardrobe ie_polcc_m_00 (gloves colour 1)	c10b46c5b409c8e8
+23a0040f	pack 972, wardrobe ag_beu_m_00 (gloves colour 6)	840523a8d5e06b7f
+31e1a092	pack 2571, wardrobe ie_polcc_m_00 (gloves colour 7)	c10b46c5b409c8e8
+5275975e	pack 2527, wardrobe ie_ha_m_00 (antlers)	a51c09b92e9a7b53
+ed18ae9d	hidden non-recolorable Animal head mask (costume)	
+07e75ff4	pack 2571, wardrobe ie_polcc_m_00 (shoes colour 1)	c10b46c5b409c8e8
+8c896b7a	pack 972, wardrobe ag_beu_m_00 (shoes colour 6)	840523a8d5e06b7f
+a839d1ac	pack 2571, wardrobe ie_polcc_m_00 (shoes model 3)	c10b46c5b409c8e8
+ef7eb545	hidden duplicate M1 Fox mask	

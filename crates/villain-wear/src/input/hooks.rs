@@ -13,6 +13,8 @@ pub static WHEEL_STICKS: AtomicBool = AtomicBool::new(false);
 static PLAYSTATION: AtomicBool = AtomicBool::new(false);
 static CANCEL_UNTIL: AtomicU64 = AtomicU64::new(0);
 static PENDING_OPEN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static POST_CLOSE_PAD_UNTIL: AtomicU64 = AtomicU64::new(0);
+static POST_CLOSE_KEY_UNTIL: AtomicU64 = AtomicU64::new(0);
 static FOCUS: OnceLock<&'static Focus> = OnceLock::new();
 static SINK: OnceLock<&'static InputSink> = OnceLock::new();
 /// The title's frame size (`set_title_frame`).
@@ -56,12 +58,18 @@ pub fn poll_toggle() {
 
 pub fn poll_sdl_pad() {}
 
+static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
+
 pub fn on_open() {
     PENDING_OPEN_UNTIL.store(0, Relaxed);
+    POST_CLOSE_PAD_UNTIL.store(0, Relaxed);
+    POST_CLOSE_KEY_UNTIL.store(0, Relaxed);
     crate::body_shape::reload_on_open();
     crate::face_sculpt::reload_on_open();
     crate::fitness::reload_on_open();
-    pengvin_hle::set_mod_captures_mouse(true);
+    if !MOUSE_CAPTURED.swap(true, Relaxed) {
+        pengvin_hle::set_mod_captures_mouse(true);
+    }
     pengvin_win32::window::set_pointer_locked(false);
     // the desktop cursor is the menu's pointer (overlay.rs draws none of its own): shown, not hidden (owner 12-12
     // run 39814: "Cursor isn't appearing on menu")
@@ -69,7 +77,12 @@ pub fn on_open() {
 }
 
 pub fn on_close() {
-    pengvin_hle::set_mod_captures_mouse(false);
+    let until = now_ms().saturating_add(400);
+    POST_CLOSE_PAD_UNTIL.store(until, Relaxed);
+    POST_CLOSE_KEY_UNTIL.store(until, Relaxed);
+    if MOUSE_CAPTURED.swap(false, Relaxed) {
+        pengvin_hle::set_mod_captures_mouse(false);
+    }
     pengvin_win32::window::hide_cursor(false);
 }
 
@@ -128,13 +141,24 @@ fn on_pad(
     };
     sink.set_pad(state);
     let studio_owns = focus.owner(now) == Owner::Studio;
-    if !studio_owns && now < PENDING_OPEN_UNTIL.load(Relaxed) {
-        return true;
-    }
-    if !studio_owns && WHEEL_STICKS.load(Relaxed) {
+    if !studio_owns {
+        if crate::anim_wheel::opener_pad_down(xb) {
+            PENDING_OPEN_UNTIL.store(now.saturating_add(500), Relaxed);
+            return true;
+        }
+        if now < PENDING_OPEN_UNTIL.load(Relaxed) {
+            return true;
+        }
+        if now < POST_CLOSE_PAD_UNTIL.load(Relaxed) {
+            if xb == 0 {
+                POST_CLOSE_PAD_UNTIL.store(0, Relaxed);
+            } else {
+                return true;
+            }
+        }
         return false;
     }
-    studio_owns
+    true
 }
 
 fn on_keys(down: &[u8]) -> bool {
@@ -145,6 +169,20 @@ fn on_keys(down: &[u8]) -> bool {
     if focus.owner(now) == Owner::Studio {
         sink.scan_keys(now, |vk| down.contains(&vk));
         return true;
+    }
+    if crate::anim_wheel::opener_key_down(down) {
+        PENDING_OPEN_UNTIL.store(now.saturating_add(500), Relaxed);
+        return true;
+    }
+    if now < PENDING_OPEN_UNTIL.load(Relaxed) {
+        return true;
+    }
+    if now < POST_CLOSE_KEY_UNTIL.load(Relaxed) {
+        if down.is_empty() {
+            POST_CLOSE_KEY_UNTIL.store(0, Relaxed);
+        } else {
+            return true;
+        }
     }
     false
 }
@@ -218,5 +256,124 @@ pub fn drain_into_pointer(sink: &InputSink, p: &mut cac_render::cursor::Pointer)
     }
     while let Some(c) = sink.pop_char() {
         p.typed(c);
+    }
+}
+
+/// Mouse delta, click edges and wheel notches for the animation wheel on one UI tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WheelMouseInput {
+    pub dx: i32,
+    pub dy: i32,
+    pub left_down: bool,
+    pub right_down: bool,
+    pub wheel: i32,
+}
+
+/// Tracks window pointer position and button state while the animation wheel is open,
+/// producing relative deltas and press edges (since the native port reads `window::pointer()`
+/// rather than Win32 raw input).
+#[derive(Default)]
+pub struct WheelMouse {
+    prev_pos: Option<(i32, i32)>,
+    prev_btn: u8,
+}
+
+impl WheelMouse {
+    pub fn reset(&mut self, sink: &InputSink) {
+        let _ = sink.drain();
+        let _ = pengvin_win32::window::take_wheel();
+        if let Some(ptr) = pengvin_win32::window::pointer() {
+            self.prev_pos = ptr.same_screen.then_some((ptr.x, ptr.y));
+            self.prev_btn = (ptr.buttons[0] as u8) | ((ptr.buttons[1] as u8) << 1);
+        } else {
+            self.prev_pos = None;
+            self.prev_btn = 0;
+        }
+    }
+
+    pub fn drain(&mut self, sink: &InputSink) -> WheelMouseInput {
+        let raw = sink.drain();
+        let ptr = pengvin_win32::window::pointer()
+            .filter(|p| p.same_screen)
+            .map(|p| (p.x, p.y, p.buttons[0], p.buttons[1]));
+        let wheel = pengvin_win32::window::take_wheel();
+        self.sample_pointer(ptr, wheel, &raw)
+    }
+
+    fn sample_pointer(
+        &mut self,
+        ptr: Option<(i32, i32, bool, bool)>,
+        wheel: i32,
+        raw: &cac_input_pure::Drain,
+    ) -> WheelMouseInput {
+        use cac_input_pure::{BTN_LEFT, BTN_RIGHT};
+        let (dx, dy, left_down, right_down) = if let Some((x, y, left, right)) = ptr {
+            let (pdx, pdy) = match self.prev_pos {
+                Some((px, py)) => (x.saturating_sub(px), y.saturating_sub(py)),
+                None => (0, 0),
+            };
+            self.prev_pos = Some((x, y));
+            let cur = (left as u8) | ((right as u8) << 1);
+            let pressed = cur & !self.prev_btn;
+            self.prev_btn = cur;
+            let (dx, dy) = if pdx != 0 || pdy != 0 { (pdx, pdy) } else { (raw.dx, raw.dy) };
+            (
+                dx,
+                dy,
+                (pressed & 1) != 0 || (raw.down & BTN_LEFT != 0),
+                (pressed & 2) != 0 || (raw.down & BTN_RIGHT != 0),
+            )
+        } else {
+            self.prev_pos = None;
+            self.prev_btn = 0;
+            (raw.dx, raw.dy, raw.down & BTN_LEFT != 0, raw.down & BTN_RIGHT != 0)
+        };
+        WheelMouseInput {
+            dx,
+            dy,
+            left_down,
+            right_down,
+            wheel: if wheel != 0 { wheel } else { raw.wheel },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_mouse_tracks_relative_deltas_click_edges_and_wheel() {
+        let mut m = WheelMouse::default();
+        let empty = cac_input_pure::Drain::default();
+        // First sample seeds position without a jump; an already-held left button does not fire if seeded via prev_btn.
+        let s0 = m.sample_pointer(Some((500, 400, false, false)), 0, &empty);
+        assert_eq!(s0, WheelMouseInput::default());
+
+        // Moving right+up produces (dx=+80, dy=-60); pressing left fires once.
+        let s1 = m.sample_pointer(Some((580, 340, true, false)), 1, &empty);
+        assert_eq!(s1, WheelMouseInput { dx: 80, dy: -60, left_down: true, right_down: false, wheel: 1 });
+
+        // Holding left on the next tick does not re-fire left_down; pressing right fires right_down.
+        let s2 = m.sample_pointer(Some((580, 340, true, true)), -1, &empty);
+        assert_eq!(s2, WheelMouseInput { dx: 0, dy: 0, left_down: false, right_down: true, wheel: -1 });
+
+        // Releasing both buttons fires nothing.
+        let s3 = m.sample_pointer(Some((580, 340, false, false)), 0, &empty);
+        assert_eq!(s3, WheelMouseInput::default());
+    }
+
+    #[test]
+    fn wheel_mouse_falls_back_to_raw_sink_when_no_pointer() {
+        let mut m = WheelMouse::default();
+        let raw = cac_input_pure::Drain {
+            dx: 12,
+            dy: -34,
+            down: cac_input_pure::BTN_LEFT,
+            wheel: 120,
+            ..cac_input_pure::Drain::default()
+        };
+        let s = m.sample_pointer(None, 0, &raw);
+        assert_eq!(s, WheelMouseInput { dx: 12, dy: -34, left_down: true, right_down: false, wheel: 120 });
     }
 }

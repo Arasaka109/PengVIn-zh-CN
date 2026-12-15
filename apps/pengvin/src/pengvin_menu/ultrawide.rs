@@ -313,6 +313,34 @@ fn boot_small_pool(st: super::BootAppliedState, heavy_graphics: bool) -> bool {
     native_need > boot_need
 }
 
+/// Whether switching live on Series S from the boot upscaler to `(picked, quality)` would outgrow
+/// the Series S stock Pool 2 (1,277 MiB) that stayed unpatched at boot.
+fn series_s_live_outgrows_pool(
+    st: super::BootAppliedState,
+    series_s_heavy_graphics: bool,
+    picked: i32,
+    quality: i32,
+) -> bool {
+    if st.use_vi_ultrawide {
+        return false;
+    }
+    let output = (st.rx, st.ry);
+    let render_for = |backend, qual| {
+        let scale = if external(backend) {
+            super::shared::quality_of(qual).scale()
+        } else {
+            internal_scale(backend, qual)
+        };
+        pengvin_loader::pool_sizes::render_size(output, scale)
+    };
+    let boot_render = render_for(st.upscaler, st.quality);
+    if pengvin_loader::pool_sizes::outgrows_series_s(output, Some(boot_render), series_s_heavy_graphics) {
+        return false;
+    }
+    let picked_render = render_for(picked, quality);
+    pengvin_loader::pool_sizes::outgrows_series_s(output, Some(picked_render), series_s_heavy_graphics)
+}
+
 /// Whether a pick of `picked` at `quality` would switch the running title now.
 pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     let Some(st) = super::boot_state() else { return false };
@@ -320,13 +348,20 @@ pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
         || matches!(UpscalerBackend::from_i32(st.upscaler), UpscalerBackend::Dlss | UpscalerBackend::XeSS)) {
         return false;
     }
-    let heavy_graphics = crate::settings::get().graphics.needs_larger_pools();
+    let settings = crate::settings::get();
+    let heavy_graphics = settings.graphics.needs_larger_pools();
+    if settings.title.console == pengvin_gpu::console::Console::SeriesS
+        && !heavy_graphics
+        && series_s_live_outgrows_pool(st, settings.graphics.exceeds_series_s(), picked, quality)
+    {
+        return false;
+    }
     let small_pool = boot_small_pool(st, heavy_graphics);
     GAME_BASE.load(Ordering::Relaxed) != 0
         // A `display.render_scale` the user gave wins over the menu (not the 1.0 the loader takes for Off), and a
         // mismatched OWN_SCALE left it at 0.
         && BOOT_SCALE_BITS.load(Ordering::Acquire) != 0
-        && crate::settings::get().display.render_scale.is_none()
+        && settings.display.render_scale.is_none()
         && upscaler_swaps_live(pengvin_hle::modules::fidelityfx::serving(), small_pool, picked, quality)
 }
 
@@ -891,5 +926,40 @@ mod tests {
         // 4K + Built-in TAAU Native: booted with native_pool=true.
         let native_boot = mk(UpscalerBackend::BuiltIn, 0, (3840, 2160), true);
         assert!(!boot_small_pool(native_boot, true));
+    }
+
+    #[test]
+    fn series_s_live_switch_blocks_only_when_boot_kept_stock_pool() {
+        let mk = |upscaler: UpscalerBackend, quality: i32, (rx, ry): (u32, u32)| {
+            super::super::BootAppliedState {
+                upscaler: upscaler as i32,
+                fsr_missing: false,
+                quality,
+                aspect: 0,
+                rx,
+                ry,
+                sized: true,
+                aspect_override: None,
+                use_vi_ultrawide: false,
+                hud_scale: 1.0,
+                native_pool: true,
+            }
+        };
+        let cases = [
+            // Booted 1080p FSR4 Quality (1280x720 -> stock 1,277 MiB pool 2):
+            ("1080p_quality_to_balanced", mk(UpscalerBackend::Fsr4, 2, (1920, 1080)), false, UpscalerBackend::Fsr4, 3, false),
+            ("1080p_quality_to_ultra_quality", mk(UpscalerBackend::Fsr4, 2, (1920, 1080)), false, UpscalerBackend::Fsr4, 1, true),
+            ("1080p_quality_to_native", mk(UpscalerBackend::Fsr4, 2, (1920, 1080)), false, UpscalerBackend::Fsr4, 0, true),
+            ("1080p_quality_to_off", mk(UpscalerBackend::Fsr4, 2, (1920, 1080)), false, UpscalerBackend::Native, 0, true),
+            // Booted 1080p FSR4 Ultra Quality (1476x830 -> 2,199 MiB pool 2): live switch to Native is safe.
+            ("1080p_ultra_quality_to_native", mk(UpscalerBackend::Fsr4, 1, (1920, 1080)), false, UpscalerBackend::Fsr4, 0, false),
+            // Booted 1080p Quality with graphics above Series S (2,199 MiB pool 2): live switch is safe.
+            ("1080p_quality_heavy_to_native", mk(UpscalerBackend::Fsr4, 2, (1920, 1080)), true, UpscalerBackend::Fsr4, 0, false),
+            // Booted 1440p Performance (output > 1080p -> 2,199 MiB pool 2): live switch is safe.
+            ("1440p_perf_to_native", mk(UpscalerBackend::Fsr4, 4, (2560, 1440)), false, UpscalerBackend::Fsr4, 0, false),
+        ];
+        for (name, st, s_heavy, picked, quality, want) in cases {
+            assert_eq!(series_s_live_outgrows_pool(st, s_heavy, picked as i32, quality), want, "case {name}");
+        }
     }
 }

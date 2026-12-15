@@ -682,7 +682,7 @@ impl<'a> LoweringCtx<'a> {
             "s_ff1_i32_b64" | "s_ff0_i32_b64" | "s_flbit_i32_b64"
                 if self.wave64
                     && self.opts.stage == super::ShaderStage::Compute
-                    && self.opts.target.gfx == super::HostGfx::Gfx12
+                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
                     && self.opts.target.wave64 == super::Wave64::Native
                     && !self.wave_halves =>
             {

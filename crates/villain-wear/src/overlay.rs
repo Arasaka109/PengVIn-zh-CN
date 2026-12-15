@@ -20,7 +20,7 @@
 //!             answered "Not available: live game operations are disabled"; the camera shows "requested" because no
 //!             read-back exists; `studio_active` is true only if the machine's real phase is Active (never forced).
 //! anim_wheel = off | on                     (default off; needs mode = canvas; see anim_wheel.rs)
-//!   on      : holding `anim_wheel_key` (default N) or `anim_wheel_pad` (default LB + D-pad Up) with the menu closed
+//!   on      : holding `anim_wheel_key` (default 6) or `anim_wheel_pad` (default LB + D-pad Up) with the menu closed
 //!             shows the animation wheel; what is picked plays on the PLAYER.
 //! anim_wheel_mode = off | standalone | game_wheel   (wins over anim_wheel; game_wheel: hold LB, RB, RB shows an
 //!             Animations page in the game's own wheel, letting go of LB plays; see anim_wheel.rs)
@@ -84,19 +84,11 @@ fn read_studio_ui() -> bool {
 /// unparsable: only the two leads are listed, and the log says why.
 fn load_model_catalog() -> ModelCatalog {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
-    let Some(path) = beside("catalog-models.tsv") else { return ModelCatalog::new() };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_BYTES => {
-            log(&format!("studio_ui: catalog-models.tsv is {} bytes (limit {MAX_BYTES}); skipped, only the two leads are listed", m.len()));
-            return ModelCatalog::new();
-        }
-        Err(_) => {
-            log("studio_ui: catalog-models.tsv not found beside the DLL; the model browser lists only the two leads");
-            return ModelCatalog::new();
-        }
-        Ok(_) => {}
-    }
-    match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| ModelCatalog::from_tsv(&t).map_err(|e| format!("line {}: {}", e.line, e.what))) {
+    let Some(text) = crate::read_data_or_builtin("catalog-models.tsv", MAX_BYTES) else {
+        log("studio_ui: catalog-models.tsv not available; the model browser lists only the two leads");
+        return ModelCatalog::new();
+    };
+    match ModelCatalog::from_tsv(&text).map_err(|e| format!("line {}: {}", e.line, e.what)) {
         Ok(mut c) => {
             log(&format!("studio_ui: catalog-models.tsv: {} models", c.len()));
             // child models are never offered (owner 12-11): the child list and the child-word rule
@@ -164,13 +156,10 @@ fn add_people(c: &mut ModelCatalog) {
         let n = l.map_or(0, |l| l.apply(c));
         return log(&format!("studio_ui: {file}: Any person list applied again ({n} new)"));
     }
-    let Some(path) = beside(file) else { return };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() <= 2 * 1024 * 1024 => {}
-        Ok(_) => return log(&format!("studio_ui: {file} too big; no Any person list")),
-        Err(_) => return log(&format!("studio_ui: no {file} beside the DLL; no Any person list")),
-    }
-    match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| cac_core::people::PeopleList::from_tsv(&t).map_err(|e| format!("line {}: {}", e.line, e.what))) {
+    let Some(text) = crate::read_data_or_builtin(file, 2 * 1024 * 1024) else {
+        return log(&format!("studio_ui: no {file} available; no Any person list"));
+    };
+    match cac_core::people::PeopleList::from_tsv(&text).map_err(|e| format!("line {}: {}", e.line, e.what)) {
         Ok(l) => {
             let added = l.apply(c);
             log(&format!(
@@ -290,7 +279,7 @@ fn pad_keys(prev: u16, cur: u16, lt: (u8, u8), rt: (u8, u8)) -> Vec<Key> {
 /// The menu's try-on goes to the mock game as before, and each garment hovered or committed is also handed to the
 /// wardrobe takeover (`probe_logic::TAKEOVER_PICK`), which dresses the home wardrobe's copy with it when
 /// `probe_takeover = on` (otherwise nobody reads the pick).
-/// Set for the frame in which a held A (or Shift+Enter) raised Accept: the commit it causes combines.
+/// Set for the frame in which a held A or held left-click raised a combine commit.
 static COMBINE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The pick sequence (`TAKEOVER_PICK` >> 32) of the last kept piece (UI thread): a trial that ends must not clear it,
 /// since its preview is the base already and a ClearPick would drop its pending keep.
@@ -490,7 +479,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     let mut last_whose: Option<&'static str> = None;
     let mut last_outfits_ver = u32::MAX;
     let mut last_heights = 0u64;
-    log("overlay: UI thread running (F3 or RB + D-pad Left opens the studio; the try-on shows a MOCK game, the look controls are the real settings)");
+    log("overlay: UI thread running (F5 or RB + D-pad Left opens the studio; the try-on shows a MOCK game, the look controls are the real settings)");
     let (mut last, mut was_open) = (hooks::now_ms(), false);
     let (mut pad_prev, mut lt_prev, mut rt_prev) = (0u16, 0u8, 0u8);
     let mut compare_key = false;
@@ -501,6 +490,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     // A: a tap keeps (on release), a hold past A_HOLD_MS combines (once, while still held)
     let mut a_down_at: Option<u64> = None;
     let mut a_fired = false;
+    // Left-click on a combinable clothing card: quick click keeps (on release), hold past A_HOLD_MS combines
+    let mut mouse_hold: keymap::ClickHold<cac_ui::app::Hit> = keymap::ClickHold::default();
     // Start: a tap saves, a hold asks to Wear the look on the player (keymap::StartTapHold)
     let mut start_hold = keymap::StartTapHold::default();
     // L3: a tap is StudioFocus (on release), a hold switches the section camera off / on (keymap::TapHold)
@@ -865,6 +856,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             arrows_held = [false; 4];
             a_down_at = None;
             a_fired = false;
+            mouse_hold.clear();
             start_hold.clear();
             l3_hold.clear();
             if !crate::section_cam::user_on() {
@@ -906,9 +898,6 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             }
             if e.down {
                 if let Some(k) = key_of(e.vk, shift) {
-                    if k == Key::Accept && shift {
-                        COMBINE_NEXT.store(true, Relaxed);
-                    }
                     keys.push(k);
                 }
             }
@@ -989,7 +978,24 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             }
         }
         let (cam_stick, cam_trigger) = if section { ((0.0, 0.0), 0.0) } else { (stick, trig) };
-        let raw = RawFrame { pointer: presenter.pointer_mut().drain(), keys, compare_held: compare_key || (r3_down && !wheel_selected), pad: pad_used, cam_keys: cam_keys.keys(), cam_stick, cam_trigger };
+        let mut pointer = presenter.pointer_mut().drain();
+        let combinable = presenter.app().combinable_hit_at(pointer.pos);
+        match mouse_hold.step(now, pointer.click, pointer.left_down, combinable) {
+            Some(keymap::ClickHoldEv::Click) => {
+                pointer.click = true;
+            }
+            Some(keymap::ClickHoldEv::Combine(hit)) => {
+                pointer.click = false;
+                if presenter.app_mut().combine_hit(hit) {
+                    COMBINE_NEXT.store(true, Relaxed);
+                }
+                presenter.wake();
+            }
+            None => {
+                pointer.click = false;
+            }
+        }
+        let raw = RawFrame { pointer, keys, compare_held: compare_key || (r3_down && !wheel_selected), pad: pad_used, cam_keys: cam_keys.keys(), cam_stick, cam_trigger };
         let owner_input = crate::card_capture::owner_input(&raw);
         if let Some(h) = host.as_mut() {
             // the studio bridge: read-only (the adapter's World answers every write with Unsupported), never an Open
@@ -1078,7 +1084,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             let raw = pengvin_win32::window::pointer().map_or(String::new(), |p| format!(" raw {},{} of {}x{}", p.x, p.y, p.width, p.height));
             crate::preview_copy::note("click", &format!("{}{raw}", presenter.app().hit_debug()).replace(' ', "_"));
         }
-        // A / click / Enter keeps it on the copy; a held A or Shift+Enter combines
+        // A / click / Enter keeps it on the copy; a held A or held left-click combines
         let combine = COMBINE_NEXT.load(Relaxed);
         for (item, style) in presenter.app_mut().take_kept_styled() {
             use crate::probe_logic::{push_takeover_cmd, set_takeover_pick_styled, TakeoverCmd};
@@ -1287,6 +1293,19 @@ fn model_preview(app: &mut App, select: Option<u64>) {
             (_, Kind::Create(_)) => Kind::Me,
             (_, w) => w,
         };
+        // If the selected model is the played lead, switch preview target to Me (spawning a
+        // standalone Create ped of the played lead has worn=0 and renders invisible).
+        let is_own_lead = match crate::add_items::player_body() {
+            Some(cac_core::Gender::Female) => key == 0x6b13_b6b4_3f95_9856,
+            Some(cac_core::Gender::Male) => key == 0xfbf1_dae4_1545_b75d,
+            _ => false,
+        };
+        if is_own_lead {
+            log(&format!("model: preview {key:#x} is own lead (target Me)"));
+            crate::target::ask(Kind::Me);
+            *pv = Some((prior, key));
+            return;
+        }
         log(&format!("model: preview {key:#x} (back to {} on close)", prior.tag()));
         crate::target::ask(Kind::Create(key));
         *pv = Some((prior, key));

@@ -1,0 +1,443 @@
+import { TextField, Ink, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+
+// Kerosene's own settings.ini, for its row: the choices and what each is now.
+export struct KeroseneSettings {
+    banner: image, file: bool,
+    languages: [string], language: int,
+    keys: [string], key: int,
+    first: int, second: int,
+}
+
+export struct ModEntry {
+    file: string, title: string, label: string, byline: string, description: string,
+    problem: string, enabled: bool, switchable: bool, last-load: string, load-error: string,
+    // Part of PengVIn: switched in the profile, with a folder of its own.
+    built-in: bool, folder: string,
+    kerosene: bool, settings: KeroseneSettings,
+    // Where its README is, if it has one.
+    readme: string,
+}
+
+// One part of a mod's README, as readme.rs reads it.
+export enum BlockKind { paragraph, heading, item, code, rule, picture, row }
+export struct ReadmeBlock {
+    kind: BlockKind,
+    // A heading's level, or how many lists a part is in.
+    level: int, quote: int,
+    // A table's heading row.
+    head: bool,
+    centred: bool,
+    mark: string, text: styled-text, cells: [styled-text], picture: image,
+    // A picture's width in pixels, or its share of the page's when that is not zero.
+    width: float, share: float,
+    // A code block's text, or a picture's description.
+    plain: string,
+}
+
+export global Mods {
+    in property <string> folder;
+    // The open profile names the folder itself, so it can also stop naming it.
+    in property <bool> own-folder;
+    // The folder is the profile's title.mods, not the default one listed while it is unset.
+    in property <bool> in-profile;
+    in property <string> problem;
+    in property <bool> busy;
+    in property <[ModEntry]> items;
+    in-out property <ModEntry> chosen;
+    in property <int> enabled-count;
+    in property <int> installed-count;
+    // The mods folder holds no mod.
+    in property <bool> no-files;
+    in property <bool> built-in-on;
+    in-out property <string> query;
+    // The chosen mod's README, in place of its description.
+    in property <[ReadmeBlock]> readme;
+    in-out property <length> scrolled;
+    callback chose();
+    callback open-link(string);
+    callback filter();
+    callback install();
+    callback refresh();
+    callback toggle(string, bool);
+    // A row's own folder, or the mods folder for "".
+    callback choose-folder(string);
+    callback browse(string);
+    callback drop-folder();
+    callback launch(bool);
+    // Kerosene's pad buttons, and its settings for the row with this file.
+    in property <[string]> buttons;
+    callback set-language(string, string);
+    callback set-menu-key(string, string);
+    callback set-menu-pad(string, int, string);
+    callback open-settings(string);
+}
+
+component Rule inherits Rectangle { height: 1px; background: Ink.line; }
+component ModRow inherits Rectangle {
+    in property <ModEntry> entry;
+    in property <bool> editable;
+    // The first built-in row carries the heading of that part of the list.
+    in property <bool> headed;
+    property <bool> selected: Mods.chosen.file == root.entry.file;
+    property <length> heading: root.headed ? 36px : 0px;
+    height: 80px + root.heading;
+    if root.headed: SectionTitle { x: Ink.space-1; y: 0; height: root.heading; text: "Built in"; vertical-alignment: center; }
+    Rectangle {
+        x: 4px; y: root.heading; width: parent.width - 8px; height: 76px;
+        border-radius: Ink.control-radius;
+        background: root.selected ? Ink.selected : choose.hovered ? Ink.control : transparent;
+        border-width: root.selected ? 1px : 0px;
+        border-color: Ink.accent.transparentize(50%);
+        choose := Pressable {
+            accessible-role: button; accessible-label: root.entry.title;
+            feedback: false; activate => { Mods.chosen = root.entry; Mods.scrolled = 0px; Mods.chose(); }
+        }
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 14px; spacing: Ink.space-3;
+            VerticalLayout { alignment: center;
+                Rectangle { width: 40px; height: 40px; border-radius: 9px;
+                    background: Ink.control-hover;
+                    // Kerosene's banner, cut to its first letter.
+                    if root.entry.kerosene && root.entry.settings.banner.width > 0: Image {
+                        width: 30px; height: 35px; source: root.entry.settings.banner; image-fit: contain;
+                        source-clip-width: Math.min(self.source.width, Math.round(self.source.height * 0.71));
+                    }
+                    if !root.entry.kerosene || root.entry.settings.banner.width == 0: Glyph {
+                        name: root.entry.problem != "" ? "alert" : root.entry.built-in ? "layers" : "box";
+                        colour: root.entry.problem != "" ? Ink.warn : root.selected ? Ink.accent : Ink.muted;
+                        width: 21px; height: 21px;
+                    }
+                }
+            }
+            VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 4px;
+                Text { text: root.entry.title; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
+                Caption { text: root.entry.built-in ? root.entry.byline : root.entry.label;
+                    color: root.entry.problem != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
+                if root.entry.last-load != "": Caption { text: root.entry.last-load;
+                    color: root.entry.load-error != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
+            }
+            VerticalLayout { alignment: center;
+                if root.entry.switchable: Toggle {
+                    label: root.entry.title; checked: root.entry.enabled; enabled: root.editable;
+                    toggled(on) => { Mods.toggle(root.entry.file, on); }
+                }
+                if !root.entry.switchable: Glyph { name: "folder"; colour: Ink.muted; }
+            }
+        }
+    }
+}
+
+component Library inherits Card {
+    in property <bool> editable;
+    callback logs();
+    VerticalLayout {
+        padding: Ink.space-3; spacing: Ink.space-2;
+        HorizontalLayout { padding-left: Ink.space-1; padding-right: Ink.space-1; spacing: Ink.space-2;
+            SectionTitle { text: "Installed"; vertical-alignment: center; horizontal-stretch: 1; }
+            IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: "Refresh list";
+                enabled: !Mods.busy; activate => { Mods.refresh(); } }
+        }
+        if Mods.installed-count > 4 || Mods.query != "": TextField {
+            label: "Search mods"; placeholder: "Search by mod, author or API";
+            text <=> Mods.query;
+            edited(value) => { Mods.filter(); }
+        }
+        if Mods.items.length == 0 || (Mods.no-files && Mods.query == ""): VerticalLayout {
+            vertical-stretch: Mods.items.length == 0 ? 1 : 0; padding: 12px; alignment: start;
+            Caption { text: Mods.query != "" ? "No matching mods" : Mods.busy ? "Reading mods…" : Mods.folder == "" ? "No folder selected." : "No mods found."; }
+        }
+        if Mods.items.length > 0: ListView { vertical-stretch: 1; min-height: 85px;
+            for item[i] in Mods.items: ModRow { entry: item; editable: root.editable;
+                headed: item.built-in && (i == 0 || !Mods.items[i - 1].built-in); }
+        }
+        VerticalLayout { padding: Ink.space-3; spacing: 12px;
+            Rule {}
+            HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                VerticalLayout { alignment: center; Glyph { name: "folder"; colour: Ink.muted; } }
+                TextLink { label: Mods.in-profile ? "Change folder" : "Choose folder"; enabled: root.editable;
+                    activate => { Mods.choose-folder(""); } }
+                if Mods.own-folder: HorizontalLayout { padding-left: Ink.space-2;
+                    TextLink { label: "Stop using folder"; enabled: root.editable; activate => { Mods.drop-folder(); } }
+                }
+            }
+            HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                VerticalLayout { alignment: center; Glyph { name: "terminal"; colour: Ink.muted; } }
+                TextLink { label: "Run logs"; activate => { root.logs(); } }
+            }
+        }
+    }
+}
+
+component Hero inherits Rectangle {
+    // Lower over a README, to leave it the room.
+    min-height: 112px; max-height: Mods.chosen.readme != "" ? 132px : 242px; vertical-stretch: 1;
+    border-radius: Ink.card-radius; clip: true;
+    background: @linear-gradient(112deg, #1e1125 0%, #391433 50%, #792143 100%);
+    Image {
+        x: parent.width - self.width + 28px; y: parent.height * 0.10;
+        height: max(parent.height * 1.36, 220px); width: self.height * 1860 / 1274;
+        source: @image-url("../assets/brand/lockup-sun.svg"); image-fit: contain;
+        colorize: #f95871; opacity: 0.74;
+    }
+    Rectangle { background: @linear-gradient(90deg, #1e1125 0%, #29112c99 52%, #380d2411 85%); }
+    property <image> banner: Mods.chosen.kerosene ? Mods.chosen.settings.banner : @image-url("");
+    if root.banner.width > 0: Image {
+        x: 28px; y: (parent.height - self.height - 27px) / 2;
+        width: min(parent.width * 0.5, (parent.height - 44px) * root.banner.width / root.banner.height);
+        height: self.width * root.banner.height / root.banner.width;
+        source: root.banner; image-fit: contain;
+        accessible-role: text; accessible-label: Mods.chosen.title;
+    }
+    if root.banner.width == 0: Text {
+        x: 32px; width: parent.width - 64px; y: parent.height / 2 - 38px;
+        text: Mods.chosen.title; font-size: 32px; color: #fff5fb; font-weight: Ink.bold; overflow: elide;
+    }
+    Text {
+        x: 32px; y: parent.height - max(13px, parent.height * 0.12) - self.height;
+        width: parent.width - 64px; overflow: elide;
+        text: Mods.chosen.byline != "" ? Mods.chosen.byline : Mods.chosen.label;
+        font-size: Ink.label-size; font-weight: Ink.medium; color: #efd6e9;
+    }
+}
+
+component SettingLine inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> title;
+    spacing: 12px; height: Ink.control-height;
+    VerticalLayout { alignment: center; Glyph { name: root.icon; colour: Ink.muted; } }
+    Text { text: root.title; font-size: Ink.body-size; color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    @children
+}
+
+component ReadmeText inherits StyledText {
+    default-color: Ink.text; default-font-size: Ink.body-size; link-color: Ink.link;
+    link-clicked(url) => { Mods.open-link(url); }
+}
+
+component ReadmePart inherits Rectangle {
+    in property <ReadmeBlock> block;
+    in property <bool> first;
+    in property <ReadmeBlock> before;
+    property <BlockKind> kind: root.block.kind;
+    property <bool> follows: !root.first && root.before.kind == root.kind;
+    property <length> gap: root.first || (root.follows && root.kind == BlockKind.row && !root.block.head) ? 0px
+        : root.follows && root.kind == BlockKind.item ? 6px
+        : root.kind == BlockKind.heading ? (root.block.level < 3 ? Ink.space-5 : Ink.space-4)
+        : root.kind == BlockKind.rule ? Ink.space-4 : Ink.space-3;
+    property <length> step: 22px;
+    property <TextHorizontalAlignment> side: root.block.centred ? TextHorizontalAlignment.center : TextHorizontalAlignment.start;
+    property <length> quoted: root.block.quote * 18px;
+    for level in root.block.quote: Rectangle {
+        // Unbroken from one part of a quote to the next.
+        y: root.before.quote > level && !root.first ? 0px : root.gap;
+        x: level * 18px; width: 3px; height: parent.height - self.y;
+        background: Ink.line;
+    }
+    VerticalLayout {
+        padding-top: root.gap; padding-left: root.quoted + (root.kind == BlockKind.heading ? 0px : root.block.level * root.step);
+        if root.kind == BlockKind.paragraph: ReadmeText { text: root.block.text; horizontal-alignment: root.side;
+            default-color: root.block.quote > 0 ? Ink.muted : Ink.text; }
+        if root.kind == BlockKind.heading: ReadmeText { text: root.block.text; horizontal-alignment: root.side;
+            default-font-size: root.block.level == 1 ? 22px : root.block.level == 2 ? Ink.section-size : Ink.body-size; }
+        if root.kind == BlockKind.item: HorizontalLayout {
+            spacing: 4px;
+            Text { text: root.block.mark; min-width: root.step - 4px; color: Ink.muted; font-size: Ink.body-size; horizontal-stretch: 0; }
+            ReadmeText { text: root.block.text; horizontal-stretch: 1;
+                default-color: root.block.quote > 0 ? Ink.muted : Ink.text; }
+        }
+        if root.kind == BlockKind.code: Rectangle {
+            background: Ink.well; border-radius: Ink.control-radius; border-width: 1px; border-color: Ink.line-soft;
+            VerticalLayout { padding: Ink.space-3;
+                Text { text: root.block.plain; wrap: word-wrap; color: Ink.text; font-family: Ink.mono-family; font-size: Ink.mono-size; }
+            }
+        }
+        if root.kind == BlockKind.rule: Rule {}
+        if root.kind == BlockKind.picture: Rectangle {
+            min-width: 0px; preferred-width: 0px; height: shown.height;
+            shown := Rectangle {
+                x: root.block.centred ? (parent.width - self.width) / 2 : 0px; y: 0px;
+                width: min(root.block.share > 0 ? root.block.share * parent.width : root.block.width * 1px, parent.width);
+                height: self.width * picture.source.height / max(1, picture.source.width);
+                border-radius: min(Ink.control-radius, self.height / 8); clip: true;
+                picture := Image { width: 100%; height: 100%; source: root.block.picture; image-fit: fill;
+                    accessible-role: AccessibleRole.image; accessible-label: root.block.plain; }
+            }
+        }
+        if root.kind == BlockKind.row: Rectangle {
+            background: root.block.head ? Ink.control : transparent;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line; }
+            HorizontalLayout {
+                for cell in root.block.cells: VerticalLayout { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                    padding: Ink.space-2; padding-left: Ink.space-3; alignment: start;
+                    ReadmeText { text: cell; default-font-size: Ink.label-size; }
+                }
+            }
+        }
+    }
+}
+
+component Detail inherits Card {
+    in property <bool> editable;
+    property <KeroseneSettings> kerosene: Mods.chosen.settings;
+    VerticalLayout { padding: 24px; spacing: 14px;
+        HorizontalLayout { spacing: 12px; height: 32px;
+            SectionTitle { text: Mods.chosen.built-in ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            if Mods.chosen.kerosene && root.kerosene.file: VerticalLayout { alignment: center;
+                TextLink { label: "Open settings.ini"; activate => { Mods.open-settings(Mods.chosen.file); } }
+            }
+            VerticalLayout { alignment: center;
+                Pill { label: Mods.chosen.enabled ? "Enabled" : "Disabled";
+                    variant: Mods.chosen.enabled ? PillVariant.ok : PillVariant.accent; }
+            }
+        }
+        Rule {}
+        body := Rectangle { vertical-stretch: 1;
+            // As far as the view scrolls: a content-y of zero is the top.
+            property <length> end: min(0px, view.visible-height - view.content-height);
+            function scroll-to(y: length) { view.content-y = max(self.end, min(0px, y)); }
+            view := ScrollView {
+                content-width: self.visible-width;
+                content-y <=> Mods.scrolled;
+                VerticalLayout { alignment: start; spacing: 14px; padding-right: Ink.space-4;
+                    if !Mods.chosen.built-in && Mods.readme.length == 0: BodyText { text: Mods.chosen.label; font-weight: Ink.semibold; }
+                    if Mods.chosen.last-load != "": BodyText {
+                        text: Mods.chosen.load-error != "" ? Mods.chosen.last-load + ": " + Mods.chosen.load-error : Mods.chosen.last-load;
+                        color: Mods.chosen.load-error != "" ? Ink.warn-text : Ink.muted; }
+                    if Mods.chosen.problem != "" || (Mods.chosen.description != "" && Mods.readme.length == 0): BodyText {
+                        text: Mods.chosen.problem != "" ? Mods.chosen.problem : Mods.chosen.description;
+                        color: Mods.chosen.problem != "" ? Ink.warn-text : Mods.chosen.built-in ? Ink.text : Ink.muted; }
+                    if Mods.chosen.built-in: HorizontalLayout { spacing: Ink.space-3;
+                        VerticalLayout { alignment: center; Glyph { name: "folder"; colour: Ink.muted; } }
+                        Caption { text: Mods.chosen.folder; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+                        VerticalLayout { alignment: center; TextLink { label: "Open folder"; activate => { Mods.browse(Mods.chosen.file); } } }
+                        VerticalLayout { alignment: center; TextLink { label: "Change folder"; enabled: root.editable;
+                            activate => { Mods.choose-folder(Mods.chosen.file); } } }
+                    }
+                    if Mods.chosen.kerosene: VerticalLayout { spacing: 4px;
+                        SettingLine { icon: "sliders"; title: "Language";
+                            VerticalLayout { alignment: center;
+                                Select { width: 232px; enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
+                                    picked(i) => { Mods.set-language(Mods.chosen.file, root.kerosene.languages[i]); } }
+                            }
+                        }
+                        SettingLine { icon: "keyboard"; title: "Menu on the keyboard";
+                            VerticalLayout { alignment: center;
+                                Select { width: 232px; enabled: root.editable; model: root.kerosene.keys; current-index: root.kerosene.key;
+                                    picked(i) => { Mods.set-menu-key(Mods.chosen.file, root.kerosene.keys[i]); } }
+                            }
+                        }
+                        SettingLine { icon: "gamepad"; title: "Menu on a controller";
+                            HorizontalLayout { width: 232px; spacing: 8px;
+                                VerticalLayout { alignment: center;
+                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.first;
+                                        picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 0, Mods.buttons[i]); } }
+                                }
+                                BodyText { text: "+"; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 0; }
+                                VerticalLayout { alignment: center;
+                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.second;
+                                        picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 1, Mods.buttons[i]); } }
+                                }
+                            }
+                        }
+                    }
+                    if Mods.chosen.kerosene && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
+                    readme := FocusScope {
+                        max-width: 860px;
+                        enabled: Mods.readme.length > 0 && body.end < 0px;
+                        focus-gained(reason) => {
+                            if reason == FocusReason.pointer-click { Ink.focus-visible = false; Ink.controller-active = false; }
+                            else if self.y + view.content-y > view.visible-height / 2 { body.scroll-to(-self.y); }
+                        }
+                        key-pressed(event) => {
+                            if event.text == Key.UpArrow { body.scroll-to(view.content-y + 60px); return accept; }
+                            if event.text == Key.DownArrow { body.scroll-to(view.content-y - 60px); return accept; }
+                            if event.text == Key.PageUp { body.scroll-to(view.content-y + view.visible-height * 0.9); return accept; }
+                            if event.text == Key.PageDown || event.text == " " { body.scroll-to(view.content-y - view.visible-height * 0.9); return accept; }
+                            if event.text == Key.Home { body.scroll-to(0px); return accept; }
+                            if event.text == Key.End { body.scroll-to(body.end); return accept; }
+                            reject
+                        }
+                        VerticalLayout { alignment: start;
+                            for block[i] in Mods.readme: ReadmePart { block: block; first: i == 0; before: Mods.readme[max(0, i - 1)]; }
+                        }
+                    }
+                }
+            }
+            if Ink.focus-visible && readme.has-focus: Rectangle {
+                x: -8px; width: parent.width + 16px;
+                y: max(0px, readme.y + view.content-y) - 6px; height: parent.height + 6px - self.y;
+                border-radius: Ink.control-radius; border-width: 2px; border-color: Ink.focus;
+            }
+        }
+        // A README runs on under this line.
+        if Mods.readme.length > 0: Rule {}
+        if !Mods.chosen.built-in: Caption { text: "Only enable mods you trust."; }
+    }
+}
+
+export component ModsPage inherits Rectangle {
+    in property <bool> ready;
+    in property <bool> playing;
+    in property <bool> free;
+    callback setup();
+    callback logs();
+    property <bool> editable: root.free && !Mods.busy;
+    // A folder is listed; mods load only from the profile's.
+    property <bool> listed: Mods.folder != "";
+    property <bool> configured: Mods.in-profile;
+    // A start can load mods: from the folder, or a built-in one that is on.
+    property <bool> modded: root.configured || Mods.built-in-on;
+    property <length> gap: root.height < 650px ? 12px : 20px;
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: root.gap + 6px;
+        padding-bottom: root.gap + 4px; spacing: root.gap;
+        HorizontalLayout { height: Ink.control-height; spacing: Ink.space-3;
+            PageTitle { text: "Mods"; vertical-alignment: center; }
+            Text { text: Mods.busy ? "Working…" : Mods.enabled-count + " enabled  /  " + Mods.installed-count + " installed";
+                font-size: Ink.body-size; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 1; }
+            if root.listed: Action { label: "Open folder"; icon: "folder"; activate => { Mods.browse(""); } }
+            if root.listed: Action { label: "Add mod"; icon: "plus"; enabled: root.editable; activate => { Mods.install(); } }
+            if !root.listed: Action { label: "Choose folder"; icon: "folder"; enabled: root.editable; activate => { Mods.choose-folder(""); } }
+        }
+        HorizontalLayout { vertical-stretch: 1; spacing: 20px;
+            Library { width: min(404px, max(312px, root.width * 0.28)); editable: root.editable; logs => { root.logs(); } }
+            if Mods.items.length > 0: VerticalLayout { spacing: 14px; horizontal-stretch: 1;
+                Hero { preferred-height: min(232px, max(112px, root.height * 0.27)); }
+                Detail { vertical-stretch: 1; editable: root.editable; }
+            }
+            if Mods.items.length == 0: Card { horizontal-stretch: 1;
+                VerticalLayout { alignment: center; spacing: 14px; padding: 32px;
+                    PageTitle { text: Mods.query != "" ? "No matching mods" : "Check your settings"; horizontal-alignment: center; }
+                    BodyText { text: Mods.query != "" ? "Try a different name or author." : "Fix the config file to manage mods."; color: Ink.muted; horizontal-alignment: center; }
+                    HorizontalLayout { alignment: center;
+                        if Mods.query != "": Action { label: "Clear search"; activate => { Mods.query = ""; Mods.filter(); } }
+                        if Mods.query == "": Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
+                    }
+                }
+            }
+        }
+        Rule {}
+        HorizontalLayout { spacing: Ink.space-3; height: 54px;
+            VerticalLayout { alignment: center; spacing: 5px; horizontal-stretch: 1;
+                Text { text: root.playing ? "Title running" : Mods.problem != "" ? "Check mods" : "Story mode";
+                    color: Mods.problem != "" ? Ink.warn-text : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
+                Caption { text: Mods.problem != "" ? Mods.problem : root.playing ? "Close the title to change mods." :
+                    root.configured ? Mods.folder : root.modded ? "Only built-in mods are on." : "Mods are off for this profile.";
+                    wrap: no-wrap; overflow: elide; }
+            }
+            if !root.playing && !root.ready: Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
+            if !root.playing && root.ready && root.modded: Action {
+                label: "Play without mods"; target-height: 52px; horizontal-padding: 22px;
+                enabled: root.editable; activate => { Mods.launch(false); }
+            }
+            if !root.playing && root.ready: Action {
+                label: root.modded ? "Play with mods" : "Play";
+                icon: "play"; kind: ActionKind.primary; nudge: true; target-height: 52px; horizontal-padding: 26px;
+                enabled: root.editable && (!root.configured || (Mods.problem == "" && Mods.enabled-count > 0));
+                activate => { Mods.launch(root.modded); }
+            }
+            @children
+        }
+    }
+}

@@ -23,6 +23,7 @@ mod shaders;
 mod slot2;
 mod stream_pager;
 mod title;
+mod tree_lod;
 mod vignette;
 
 use std::os::fd::RawFd;
@@ -59,7 +60,7 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     Gui(gui::Args),
     /// Make this build the installed one: a copy under ~/.local/share/PengVIn/versions, the
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
-    Install,
+    Install(install::Args),
     #[command(about = "Build and install the latest signed source from Radicle.")]
     #[command(after_help = "\
 Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
@@ -256,9 +257,19 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Gui(args) => return Ok(gui::run(args)),
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
         Command::ShadersProgress => return Ok(gui::shaders::window()),
-        Command::Install => return Ok(installed(install::install().map(|installed| {
-            println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
-        }))),
+        Command::Install(args) => {
+            let done = install::install().map(|installed| {
+                println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
+            });
+            // Kerosene is extra: whatever happens to it, the install stands.
+            if let (Ok(()), Some(source)) = (&done, &args.kerosene) {
+                match install::kerosene::from_build(source, &install::mods()) {
+                    Ok(_) => println!("installed Kerosene in {}", install::mods().display()),
+                    Err(why) => eprintln!("pengvin: Kerosene was not installed: {why:#}"),
+                }
+            }
+            return Ok(installed(done));
+        }
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
                 .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel(), None))

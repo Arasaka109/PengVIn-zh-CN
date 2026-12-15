@@ -43,6 +43,9 @@
 //! `_RESET_WEATHER_OVERRIDES` (empty in the title), the season moved to the story's stage, and the
 //! watchdog that lets go of locks on timers, none of which the title does.
 
+pub(crate) mod random;
+pub(crate) mod hail;
+
 use crate::frame_rate::Patched;
 use crate::resolution::{Site, matches, write};
 
@@ -441,6 +444,8 @@ pub unsafe fn apply(base: usize, size: usize) {
     if patch(&SCALED_BLEND, SCALED_BLEND_FIXED) == Patched::Done {
         patch(&BLEND, BLEND_FIXED);
     }
+    // SAFETY: the same idle title image, with its weather release fixes installed.
+    unsafe { random::install(base, size) };
 }
 
 /// Places the stubs and points the title's calls at them.

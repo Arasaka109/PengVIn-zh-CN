@@ -178,6 +178,7 @@ rows! {
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::DEFAULT_MOTION_BLUR;
     SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, super::DEFAULT_MOTION_BLUR_SCALE;
     SID_VIEW_DIST = 50: view_distance, set_view_distance, f32, super::DEFAULT_VIEW_DISTANCE => super::reset_view_distance();
+    SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, crate::tree_lod::DEFAULT;
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, i32::from(display().texture_detail.drop()) => super::reset_texture_detail();
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
@@ -337,4 +338,48 @@ pub fn finish() {
     if pacing != (super::frame_rate_interval(), super::vsync_enabled()) {
         engine::sync_gpu_pacing();
     }
+}
+
+#[test]
+fn tree_lod_applies_on_exit_and_round_trips_independently_of_view_distance() {
+    use crate::pengvin_menu::config;
+    use std::sync::atomic::Ordering;
+
+    let _guard = config::INI_LOCK.lock().unwrap();
+    let world = config::view_distance();
+    let was_dirty = config::CONFIG_DIRTY.load(Ordering::Acquire);
+    // Apply just the draft. The display callbacks in finish need a running title.
+    let apply = || {
+        let pending = DRAFT.lock().unwrap().take().unwrap();
+        pending.apply();
+    };
+    for (asked, expected) in [
+        (0.25, 1.0),
+        (1.25, 1.0),
+        (1.5, 2.0),
+        (9.75, 10.0),
+        (20.0, 10.0),
+    ] {
+        config::set_tree_lod_distance(asked);
+        assert_eq!(config::tree_lod_distance(), expected);
+    }
+    for multiplier in 1..=10 {
+        let previous = config::tree_lod_distance();
+        let scale = multiplier as f32;
+        begin();
+        set_tree_lod_distance(scale);
+        assert_eq!(tree_lod_distance(), scale);
+        assert_eq!(config::tree_lod_distance(), previous);
+        apply();
+        assert_eq!(config::tree_lod_distance(), scale);
+        assert_eq!(config::tree_distance_from_ini(&config::format_ini()), scale);
+    }
+    begin();
+    reset_single(ids::SID_TREE_LOD);
+    apply();
+    assert_eq!(config::tree_lod_distance(), 1.0);
+    assert!(!config::format_ini().contains("tree_lod_distance"));
+    assert_eq!(config::view_distance(), world);
+    assert!(!config::picked_view_distance());
+    config::CONFIG_DIRTY.store(was_dirty, Ordering::Release);
 }

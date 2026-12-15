@@ -4,10 +4,10 @@
 
 Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's
 script-thread election and vehicle spawn implementation
-(<https://github.com/0x000NULL/vicehook>, MIT). ViceHook itself is not
+(<https://github.com/0x000NULL/vicehook>, MIT). ViceHook's core is not
 shipped or redistributed by PengVIn: users supply their own core and
-plugins, and the entry below covers only the downtown route code adapted
-here.
+plugins. The entry below covers the downtown route code adapted here and
+ViceHook's SDK headers that Kerosene carries (see *Kerosene*).
 
 MIT License
 
@@ -31,6 +31,55 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Kerosene
+
+`mods/kerosene/upstream/` is Kerosene 0.12.0-alpha
+(<https://github.com/ACDevkit/Kerosene>, tag `v0.12.0-alpha`, commit
+`b7ab6d319d63040d505060cc14e0655363188218`), MIT, copyright (c) 2026 ACDevkit
+and the Kerosene contributors; its licence is
+`mods/kerosene/upstream/LICENSE`. Its `include/` and `sdk/` are the tag's,
+and so is `data/` but for the line of each locale that names the menu's pad
+buttons; 28 files of its `src/` carry the Linux changes listed in
+`mods/kerosene/README.md` (*Linux changes to Kerosene's sources*).
+`mods/kerosene/compat/include/windows.h` follows the declarations of
+Kerosene's `tests/sim/shim/windows.h` (MIT).
+
+Kerosene's own third-party notes are kept unchanged in
+`mods/kerosene/upstream/release/THIRD-PARTY.txt`, as its README asks of
+rebuilds. They carry their own terms, among them:
+
+- CC BY 4.0 attribution for ScriptHook VI's GTA VI NativeDB (native names) and
+  for the GTA VI Landmarks Data by GTADB.ORG and contributors
+  (<https://map.gtadb.org>), the positions in `data/locations.txt`.
+- The attribution notice of Z-ROX (GPL-3.0-or-later), which Body Shape
+  (`src/bodyshape.cpp`) builds on through the Modmee Character Editor. Its
+  additional term under GPL-3.0 section 7(b) asks every work that takes its
+  code, tables, addresses or texts to keep the notice and to credit "KLVS and
+  Z-ROX" in its documentation and credits. PengVIn credits KLVS and Z-ROX here;
+  the notice, as Kerosene keeps it:
+
+  > Z-ROX (this menu, its features, its loader and settings window, and the
+  > tables and addresses worked out for it) is by KLVS and the Z-ROX
+  > contributors. It is built on an upstream open framework, whose own
+  > copyright and licence notices stay in place. Licence: GPL-3.0-or-later.
+  > Additional term (GPL-3.0 section 7(b): preservation of author
+  > attributions): every copy, port, translation, adaptation or other work that
+  > takes code, tables, addresses or texts from this source must keep this
+  > notice and must visibly credit "KLVS and Z-ROX" in its documentation and in
+  > its about/credits text. No exceptions.
+
+`mods/kerosene/upstream/sdk/vicehook/` is ViceHook's plug-in SDK (`inc/main.h`,
+`nativecaller.h`, `natives.h`, `types.h`, `ViceHook.def`) as Kerosene carries
+it. ViceHook's code is MIT, copyright (c) 2026 Ethan Aldrich (the text above,
+and `LICENSE` beside it); `inc/natives.h` is generated from ScriptHook VI's
+NativeDB and is CC BY 4.0 (its `NOTICE.md`; see *Native database* below).
+
+`mods/kerosene/upstream/data/pricedown/` holds PNG images of letters and their
+`metrics.txt`. Kerosene's repository says its `tools/make_pricedown_glyphs.py`
+rendered them from an installed copy of the Pricedown font (`Pricedown
+Bl.otf`). It gives no licence for the font or for the images other than the
+repository's MIT licence, so their licence status is unclear.
+
 ## Native database
 
 The native ids, names and argument layouts in `route/downtown.rs` follow the
@@ -46,8 +95,11 @@ The menu uses vehicle keys and native signatures documented by ScriptHook VI's N
 the categorized 1.0.2.1 vehicle catalog compiled by `ragetools/vi-data` and
 [VISE](https://github.com/letilav0/VISE),
 the autosave native identified by VISE,
-weather IDs and an airport waypoint documented by [Kerosene](https://github.com/ACDevkit/Kerosene),
-and the story wallet inventory layout documented by
+weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene](https://github.com/ACDevkit/Kerosene)
+(MIT, Copyright (c) 2026 ACDevkit and the Kerosene contributors). Hail follows
+[`src/weather.cpp` at `ba9169ab`](https://github.com/ACDevkit/Kerosene/blob/ba9169ab45012678344d6495597385c6962bf197/src/weather.cpp):
+`w_mod_misc_hail` over rainy weather, releasing only the modifier we own; no source code copied.
+The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
 ## VISE native catalog and ASI host ABI header

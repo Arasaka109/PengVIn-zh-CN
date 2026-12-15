@@ -12,6 +12,8 @@ use pengvin_gpu::settings::FrameStart;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::FrameGeneration;
+use crate::tree_lod;
+pub use crate::tree_lod::{scale as tree_lod_distance, set as set_tree_lod_distance};
 
 use super::gameplay_fov::{self, Cam};
 use super::shared::{self, Rows};
@@ -1236,6 +1238,15 @@ pub fn reload_if_changed_on_disk() {
     }
 }
 
+fn tree_distance_from_ini(text: &str) -> f32 {
+    entries(text)
+        .filter_map(|(k, v)| (k == "tree_lod_distance").then_some(v))
+        .last()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(tree_lod::DEFAULT)
+}
+
 pub fn load() {
     seed();
     let _g = INI_LOCK.lock();
@@ -1292,6 +1303,7 @@ pub fn load() {
     }
     OVERRIDES.store(fields, Ordering::Release);
     set_minimap_zoom(zoom);
+    set_tree_lod_distance(tree_distance_from_ini(&text));
     super::icon::mark_style_dirty();
     super::log(&format!("config: loaded {} -> {}", path.display(), summary()));
 }
@@ -1382,6 +1394,7 @@ fn format_ini() -> String {
     if fields & TAA != 0 { let _ = writeln!(ini, "taa_mode = {}", taa_mode()); }
     if fields & BLUR != 0 { let _ = writeln!(ini, "motion_blur = {}", u8::from(saved_motion_blur())); }
     if saved_view_distance() != DEFAULT_VIEW_DISTANCE { let _ = writeln!(ini, "view_distance = {:.2}", saved_view_distance()); }
+    if tree_lod_distance() != tree_lod::DEFAULT { let _ = writeln!(ini, "tree_lod_distance = {:.2}", tree_lod_distance()); }
     if fields & BLUR_SCALE != 0 { let _ = writeln!(ini, "motion_blur_scale = {:.2}", saved_motion_blur_scale()); }
     ini
 }
@@ -1728,7 +1741,7 @@ fn reset_controller_speaker() {
 
 pub fn summary() -> String {
     format!(
-        "win={} res={} fps={} vsync={} fov={}/{}/{}/{} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} icon=({},{:.1},{},{},{:.1})",
+        "win={} res={} fps={} vsync={} fov={}/{}/{}/{} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} tree_lod={:.2} icon=({},{:.1},{},{},{:.1})",
         super::display::mode_name(window_mode()),
         output_res_name(output_res_preset()),
         frame_rate_name(),
@@ -1745,6 +1758,7 @@ pub fn summary() -> String {
         frame_gen_backend_name(frame_gen_backend()),
         hdr_mode(),
         frame_start_name(frame_start()),
+        tree_lod_distance(),
         u8::from(solid_unfocused_icon()),
         icon_stroke_width(),
         icon_color_name(icon_color()),
@@ -1757,6 +1771,15 @@ pub fn summary() -> String {
 mod tests {
     use super::*;
     use crate::settings::TextureDetail;
+
+    #[test]
+    fn tree_lod_ini_defaults_to_stock_for_missing_or_invalid_values() {
+        for value in ["NaN", "inf", "-inf", "", "invalid"] {
+            assert_eq!(tree_distance_from_ini(&format!("tree_lod_distance = {value}")), 1.0);
+        }
+        assert_eq!(tree_distance_from_ini("view_distance = 2.5"), 1.0);
+        assert_eq!(tree_distance_from_ini("tree_lod_distance = 1.75 # test"), 1.75);
+    }
 
     const BOOT: Applied = Applied { window: 0, interval: Interval::Ms(16.0), vsync: false };
 
@@ -1926,6 +1949,7 @@ mod tests {
 
     #[test]
     fn a_menu_save_before_the_move_keeps_the_old_keys_for_the_next_run() {
+        let _guard = INI_LOCK.lock().unwrap();
         // A run whose move failed launches; the menu saves gamma; the next run moves the old keys after all.
         let old = "window_mode = 1\noutput_res_preset = 4\ngamma = 12\nframe_rate_preset = 6\n";
         let tree = tree("", true, old);

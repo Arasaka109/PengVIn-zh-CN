@@ -35,6 +35,9 @@
 # warm_objects = false           # Prepare previously used shader objects from cached binaries during startup. Default: true.
 #
 # [title]
-# mod_menu = "/path/to/mod-menu-folder"   # enables the F11 in-game mod menu; that folder also receives cmd-*.txt commands and status.txt; default: unset
+# mod_menu = true                         # enables the F11 in-game mod menu; default: false
+# mod_menu_dir = "/path/to/folder"        # receives the mod menu's cmd-*.txt commands and status.txt; default: ~/.local/state/PengVIn/mod-menu
+# villain_wear = false                    # turns off Villain Wear, opened with F5; default: true
+# villain_wear_dir = "/path/to/folder"    # holds Villain Wear's settings and saved looks; default: villain-wear in the saves folder
 # mods = "/path/to/asi-root"              # enables ASI mod loading; .dll cores load before .asi plugins from <root>/plugins/ (see docs/asi-mods.md); default: unset
 #                                           # shadows load from <root>/.shadow/ (auto-created; do not edit)

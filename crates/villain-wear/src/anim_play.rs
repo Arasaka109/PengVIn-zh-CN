@@ -83,15 +83,18 @@ pub fn configure(cfg_text: &str, copy_on: bool) {
         m.unfreeze = unfreeze;
     }
     let name = v("anims_file").filter(|s| !s.is_empty()).unwrap_or(LIST_FILE);
-    let path = if std::path::Path::new(name).is_absolute() { Some(std::path::PathBuf::from(name)) } else { crate::beside(name) };
-    let (entries, list_note) = match path.as_ref().map(std::fs::read_to_string) {
-        Some(Ok(t)) if t.len() <= 4 << 20 => {
+    let loaded = if std::path::Path::new(name).is_absolute() {
+        std::fs::read_to_string(name).ok().filter(|t| t.len() <= 4 << 20)
+    } else {
+        crate::read_data_or_builtin(name, 4 << 20)
+    };
+    let (entries, list_note) = match loaded {
+        Some(t) => {
             let (e, w) = anims::parse_tsv(&t);
             let n = if w.is_empty() { String::new() } else { format!("{} rows skipped ({})", w.len(), w[0]) };
             (e, n)
         }
-        Some(Ok(_)) => (vec![], format!("{name} is too large")),
-        _ => (vec![], format!("No animation list: put the list beside the DLL as {LIST_FILE} (or set anims_file).")),
+        None => (vec![], format!("No animation list: put the list beside the DLL as {LIST_FILE} (or set anims_file).")),
     };
     crate::log(&format!("anims: {} entries from {name}, extra {}, unfreeze {unfreeze:?}{}", entries.len(), if extra { "on" } else { "off" }, if list_note.is_empty() { String::new() } else { format!("; {list_note}") }));
     anims::install(entries, list_note, crate::beside(FAV_FILE), extra);
