@@ -47,6 +47,8 @@ fn progress(p: &precompile::Progress) -> Progress {
         cached: wide(p.cached),
         failed: wide(p.failed),
         seconds: p.elapsed.as_secs(),
+        work_done: p.work_done,
+        work_total: p.work_total,
     }
 }
 

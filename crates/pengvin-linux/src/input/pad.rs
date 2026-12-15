@@ -508,7 +508,7 @@ impl Pad {
     }
 
     /// Whether the touchpad's click can be read, from its own node or from the pad's hidraw reports, so it
-    /// can stand for View.
+    /// can stand for View beside Create.
     pub fn has_touchpad(&self) -> bool {
         self.touchpad.is_some() || self.raw_touchpad.is_some()
     }

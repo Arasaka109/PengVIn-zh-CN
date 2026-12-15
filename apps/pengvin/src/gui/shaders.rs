@@ -21,7 +21,8 @@ pub(super) struct Preparation {
     total: u64,
     done: u64,
     failed: u64,
-    samples: VecDeque<(u64, u64)>,
+    /// Seconds, shaders done and work done, over the last 12 seconds.
+    samples: VecDeque<(u64, u64, u64)>,
 }
 
 fn count(value: u64) -> String {
@@ -41,23 +42,32 @@ impl Preparation {
         app.set_shader_percent(s(""));
     }
 
-    fn remaining(&mut self, seconds: u64, done: u64) -> Option<u64> {
-        if let Some(&(last, _)) = self.samples.back() && seconds < last {
+    /// The seconds left at the recent rate: of the shaders' estimated work where the run sends it,
+    /// since the heavy shaders compile first, and of their count otherwise.
+    fn remaining(&mut self, p: &Progress, done: u64) -> Option<u64> {
+        let seconds = p.seconds;
+        let work = p.work_done.min(p.work_total);
+        if let Some(&(last, ..)) = self.samples.back() && seconds < last {
             self.samples.clear();
         }
-        if self.samples.back().is_none_or(|&(last, _)| seconds > last) {
-            self.samples.push_back((seconds, done));
+        if self.samples.back().is_none_or(|&(last, ..)| seconds > last) {
+            self.samples.push_back((seconds, done, work));
         }
-        while self.samples.front().is_some_and(|&(at, _)| seconds - at > 12) {
+        while self.samples.front().is_some_and(|&(at, ..)| seconds - at > 12) {
             self.samples.pop_front();
         }
-        let &(start, first) = self.samples.front()?;
+        let &(start, first, first_work) = self.samples.front()?;
         let span = seconds - start;
         let advanced = done.saturating_sub(first);
-        if span < 5 || advanced < 16 || self.samples.iter().any(|&(at, n)| seconds - at >= 3 && n == done) {
+        if span < 5 || advanced < 16 || self.samples.iter().any(|&(at, n, _)| seconds - at >= 3 && n == done) {
             return None;
         }
-        Some(((self.total - done) * span).div_ceil(advanced))
+        let (left, advanced) = if p.work_total > 0 {
+            (p.work_total - work, work.saturating_sub(first_work))
+        } else {
+            (self.total - done, advanced)
+        };
+        (advanced > 0).then(|| (left * span).div_ceil(advanced))
     }
 
     pub fn finish(&self, app: &App<'_>, incomplete: bool) {
@@ -92,8 +102,8 @@ impl Preparation {
         let time = if resuming || done == self.total {
             String::new()
         } else {
-            match self.remaining(p.seconds, done) {
-                Some(1..=9) => "Less than 10s left".to_owned(),
+            match self.remaining(&p, done) {
+                Some(0..=9) => "Less than 10s left".to_owned(),
                 Some(left @ 10..=59) => format!("About {}s left", left.div_ceil(5) * 5),
                 Some(left) => format!("About {} min left", ((left + 30) / 60).max(1)),
                 None => format!("{}:{:02} elapsed", p.seconds / 60, p.seconds % 60),
@@ -198,6 +208,25 @@ mod tests {
             cached: 0,
             failed,
             seconds,
+            work_done: 0,
+            work_total: 0,
+        }
+    }
+
+    #[test]
+    fn the_time_left_follows_the_work_left_where_the_run_sends_it() {
+        // Ten seconds in, the heavy shaders first: 20 of 10,000 shaders are done.
+        let cases = [
+            ("a quarter of the work is done", 250, 1000, Some(30)),
+            ("a revision that sends no work", 0, 0, Some(4990)),
+            ("no shader done had an estimate", 0, 1000, None),
+        ];
+        for (name, work_done, work_total, want) in cases {
+            let mut prep = Preparation { total: 10_000, ..Preparation::default() };
+            let start = Progress { work_total, ..progress(0, 10_000, 0, 0) };
+            assert_eq!(prep.remaining(&start, 0), None, "case {name}, at the start");
+            let later = Progress { work_done, work_total, ..progress(20, 10_000, 0, 10) };
+            assert_eq!(prep.remaining(&later, 20), want, "case {name}");
         }
     }
 

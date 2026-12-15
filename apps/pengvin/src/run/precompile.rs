@@ -299,6 +299,8 @@ mod tests {
             cached: 0,
             failed: 0,
             seconds: 1,
+            work_done: 0,
+            work_total: 0,
         };
 
         let mut eof_cmd = Command::new("sh");

@@ -487,7 +487,7 @@ impl Pad {
         if let Some(node) = pad.found.touchpad.as_ref().filter(|_| !pad.has_touchpad()) {
             tracing::warn!(
                 node = %node.display(),
-                "evdev: neither the pad's touchpad node nor its hidraw node can be read, so the touchpad press is not View and Create stays the map"
+                "evdev: neither the pad's touchpad node nor its hidraw node can be read, so only Create opens the map"
             );
         }
         Ok(Pad {
@@ -545,12 +545,8 @@ impl Pad {
             }
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
-        if self.pad.has_touchpad() {
-            // As on a PS5: the touchpad press is the map (View), and Create is the system's share button.
-            self.last.buttons &= !VIEW;
-            if self.pad.touchpad_clicked() {
-                self.last.buttons |= VIEW;
-            }
+        if self.pad.touchpad_clicked() {
+            self.last.buttons |= VIEW;
         }
         Some(self.last)
     }

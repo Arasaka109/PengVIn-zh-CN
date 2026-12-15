@@ -386,6 +386,8 @@ mod tests {
             cached: 2,
             failed: 0,
             seconds: 3,
+            work_done: 0,
+            work_total: 0,
         };
         let sub = reporter.subscribe_shaders(tx);
         reporter.event(Event::Shaders(sample));

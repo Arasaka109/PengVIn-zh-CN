@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -198,6 +198,8 @@ struct Counts {
     carried: AtomicUsize,
     carried_cached: AtomicUsize,
     carried_rebuilt: AtomicUsize,
+    work_done: AtomicU64,
+    work_total: AtomicU64,
 }
 
 pub struct Progress {
@@ -207,6 +209,10 @@ pub struct Progress {
     pub compiled: usize,
     pub failed: usize,
     pub elapsed: Duration,
+    /// The [`job_work`] of the jobs done and of all of them: the heavy jobs run first, so the time
+    /// left follows these, not the counts. Both 0 where no job has an estimate.
+    pub work_done: u64,
+    pub work_total: u64,
 }
 
 pub struct Poisoned {
@@ -1172,6 +1178,22 @@ fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
                 estimated_spirv_words: 0,
             }),
     }
+}
+
+/// What a word of a compute program takes to build against a graphics program's. Measured over four
+/// cold precompiles on an RX 7900 XT (RADV): 4.1 to 5.0, the heavy compute programs most of it.
+const COMPUTE_WORK: u64 = 5;
+
+/// A job's share of the precompile's time, in graphics words: its estimate, scaled by [`COMPUTE_WORK`]
+/// where it builds a compute program.
+fn job_work(uses: &[Use], job: Job, estimated_words: usize) -> u64 {
+    let compute = match job {
+        Job::Bvh(_) | Job::Compute(..) | Job::Merged(..) | Job::ComputeGuess(..) => true,
+        Job::Graphics(_) | Job::Files(..) | Job::Pair(..) | Job::Shadow(_) => false,
+        // As [`prepare`] builds it: every kind but graphics as a compute pipeline.
+        Job::Use(i) => uses.get(i).is_some_and(|u| u.kind != first_use::GRAPHICS),
+    };
+    (estimated_words as u64).saturating_mul(if compute { COMPUTE_WORK } else { 1 })
 }
 
 struct QueueState<T> {
@@ -3038,7 +3060,7 @@ fn run_worker(shared: &Shared) {
             while let Some(d) = sched.pop(heavy_sem) {
                 let (job, estimated_words, _) = d.item.job;
                 let build = JobBuild {
-                    guard: BuildGuard::new(shared, job),
+                    guard: BuildGuard::new(shared, job, estimated_words),
                     estimated_words,
                 };
                 run_item(sched, heavy_sem, d, build);
@@ -3151,8 +3173,18 @@ fn build_or_fail(shared: &Shared, job: Job, estimated_words: usize) {
 struct BuildGuard<'a> {
     shared: &'a Shared,
     job: Job,
+    /// Its [`job_work`], counted with it.
+    work: u64,
     started_key: Option<[u8; 32]>,
     finished: bool,
+}
+
+impl Counts {
+    /// One more job done, built or not, and its [`job_work`] with it.
+    fn finish(&self, work: u64) {
+        self.work_done.fetch_add(work, Ordering::Relaxed);
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for BuildGuard<'_> {
@@ -3173,22 +3205,23 @@ impl Drop for BuildGuard<'_> {
                 .insert(key, false);
         }
         self.shared.counts.failed.fetch_add(1, Ordering::Relaxed);
-        self.shared.counts.done.fetch_add(1, Ordering::Relaxed);
+        self.shared.counts.finish(self.work);
         self.shared.tick.1.notify_all();
     }
 }
 
 fn build(shared: &Shared, job: Job, estimated_words: usize) -> bool {
-    let guard = BuildGuard::new(shared, job);
+    let guard = BuildGuard::new(shared, job, estimated_words);
     build_prepared(guard, prepare(&shared.programs, job), estimated_words)
 }
 
 impl<'a> BuildGuard<'a> {
     /// Taken before the job is prepared: a panic from then on counts it as failed.
-    fn new(shared: &'a Shared, job: Job) -> Self {
+    fn new(shared: &'a Shared, job: Job, estimated_words: usize) -> Self {
         Self {
             shared,
             job,
+            work: job_work(&shared.programs.uses, job, estimated_words),
             started_key: None,
             finished: false,
         }
@@ -3318,7 +3351,7 @@ fn build_prepared(
         },
     };
     tally.fetch_add(1, Ordering::Relaxed);
-    c.done.fetch_add(1, Ordering::Relaxed);
+    c.finish(guard.work);
     shared.tick.1.notify_all();
     guard.finished = true;
     warmed
@@ -4266,6 +4299,10 @@ pub fn run(
             (tier, job, complexity)
         })
         .collect();
+    let work_total: u64 = classified
+        .iter()
+        .map(|&(_, job, cx)| job_work(&programs.uses, job, cx.estimated_spirv_words))
+        .sum();
     let mut sizes = Sizes::new();
     let mut failed_sizing = Vec::new();
     let (queue, heavy_jobs) = match policy.precompile_buckets {
@@ -4284,7 +4321,9 @@ pub fn run(
                         let heavy = size.is_some_and(|s| s.heavy);
                         items.push((tier, (job, cx.estimated_spirv_words, heavy)));
                     }
-                    Sizing::Failed(why) => failed_sizing.push((job, why)),
+                    Sizing::Failed(why) => {
+                        failed_sizing.push((job, why, job_work(&programs.uses, job, cx.estimated_spirv_words)));
+                    }
                 }
             }
             let heavy_jobs = items.iter().filter(|(_, (_, _, heavy))| *heavy).count();
@@ -4380,12 +4419,13 @@ pub fn run(
         failures: Mutex::new(Vec::new()),
         refused_now: Mutex::new(Vec::new()),
     });
-    for (job, why) in failed_sizing {
+    shared.counts.work_total.store(work_total, Ordering::Relaxed);
+    for (job, why, work) in failed_sizing {
         let what = describe(&shared.programs.uses, &shared.programs.origins, job);
         tracing::error!(job = %what, "{why}: counted as failed");
         shared.failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!("failed ({what}): sizing: {why}"));
         shared.counts.failed.fetch_add(1, Ordering::Relaxed);
-        shared.counts.done.fetch_add(1, Ordering::Relaxed);
+        shared.counts.finish(work);
     }
     let snapshot = |shared: &Shared, total| {
         let c = &shared.counts;
@@ -4396,6 +4436,8 @@ pub fn run(
             compiled: c.compiled.load(Ordering::Relaxed),
             failed: c.failed.load(Ordering::Relaxed) + c.poisoned.load(Ordering::Relaxed),
             elapsed: t0.elapsed(),
+            work_done: c.work_done.load(Ordering::Relaxed),
+            work_total: c.work_total.load(Ordering::Relaxed),
         }
     };
     let deferred = |shared: &Shared| shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -4497,6 +4539,11 @@ pub fn run(
     // The parallel queue has drained. Admit one fallback at a time under its own
     // checkpoint key, even if the group died during sizing or a previous build.
     let total = total + fallback.len();
+    let fallback_work: u64 = fallback
+        .iter()
+        .map(|&job| job_work(&shared.programs.uses, job, classify_job(&shared.programs, job).estimated_spirv_words))
+        .sum();
+    shared.counts.work_total.fetch_add(fallback_work, Ordering::Relaxed);
     for job in fallback {
         run_serial(job, total);
     }
@@ -6157,6 +6204,27 @@ mod tests {
             let (journaled, built_as) = journal_key(own_key, &in_group, &made, &built, job).unwrap();
             assert_eq!(journaled, key);
             assert_eq!(built.get(&built_as), Some(&warm));
+        }
+    }
+
+    #[test]
+    fn only_a_job_building_a_compute_program_is_more_work_than_its_words() {
+        let used = |kind| Use { kind, key: [0; 32], origin: None, targets: Targets::default() };
+        let uses = [used(first_use::GRAPHICS), used(first_use::COMPUTE), used(first_use::COUNTED), used(9)];
+        let cases = [
+            ("a graphics pipeline", Job::Graphics(0), false),
+            ("a compute pipeline", Job::Compute(0, false), true),
+            ("a ray tracing structure build", Job::Bvh(0), true),
+            ("a graphics first use", Job::Use(0), false),
+            ("a compute first use", Job::Use(1), true),
+            ("a counted compute first use", Job::Use(2), true),
+            ("a first use of a kind the journal does not write", Job::Use(3), true),
+            ("a first use the journal does not hold", Job::Use(4), false),
+            ("a shadow batch of a graphics first use", Job::Shadow(0), false),
+        ];
+        for (name, job, more) in cases {
+            let work = job_work(&uses, job, 100);
+            assert!(if more { work > 100 } else { work == 100 }, "case {name}: {work}");
         }
     }
 }

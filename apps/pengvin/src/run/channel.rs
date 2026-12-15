@@ -39,6 +39,12 @@ pub struct Progress {
     pub cached: u64,
     pub failed: u64,
     pub seconds: u64,
+    /// The estimated work of the shaders done and of all of them: the heavy ones compile first, so
+    /// the time left follows these. Both 0 from a revision that does not send them.
+    #[serde(default)]
+    pub work_done: u64,
+    #[serde(default)]
+    pub work_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
