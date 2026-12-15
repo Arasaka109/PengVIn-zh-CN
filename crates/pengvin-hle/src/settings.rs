@@ -20,8 +20,6 @@ pub struct Settings {
     pub mouse_aim_sensitivity: Sensitivity,
     pub fly: Option<Fly>,
     pub fly_where: bool,
-    /// `dev.fsr_sharpness`: the sharpening AMD's upscaler gets in place of the title's (none: the title's).
-    pub fsr_sharpness: Option<FsrSharpness>,
     pub keys: Keys,
 }
 
@@ -63,9 +61,10 @@ pub struct Keys {
 
 pengvin_core::bounded!(
     /// FSR's RCAS strength: 0 sharpens nothing, 1 the most.
-    pub struct FsrSharpness(f32),
+    pub struct FsrSharpness(f32) = 0.0,
     strength if (0.0..=1.0).contains(&strength),
-    "a strength from 0.0 to 1.0"
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
 );
 
 pengvin_core::bounded!(

@@ -4,8 +4,8 @@
 //! Add `--random 2048` for the larger sweep, `--mip 1` for nonzero
 //! input mip levels, or `--time` for isolated synthetic timings.
 //! `--random 4096 --edges` biases the sweep toward rejection and packing boundaries.
-//! Supply PENGVIN_S22_STOCK_MODULE from an independent translator checkout.
-//! Timing also requires PENGVIN_S22_EXPECTED_MODULE from the production
+//! Supply `--stock-module` from an independent translator checkout.
+//! Timing also requires `--expected-module` from the production
 //! candidate export. Both are checked against the production callback and
 //! the normal build's raw-descriptor FTZ module before dispatch.
 //! Repeat timings with --candidate-first to reverse pipeline creation order.
@@ -22,7 +22,7 @@ use pengvin_gpu::{
 };
 use pengvin_shader::{HostGfx, Target};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const BASE: u64 = 0x2000_0000;
@@ -41,7 +41,14 @@ fn module(bytes: &[u8]) -> Vec<u32> {
     words.iter().copied().map(u32::from_le_bytes).collect()
 }
 
-fn programs(game: &Path, target: Target, timing: bool) -> [Vec<u32>; 2] {
+#[derive(Default)]
+struct Modules {
+    stock: Option<PathBuf>,
+    expected: Option<PathBuf>,
+    candidate: Option<PathBuf>,
+}
+
+fn programs(game: &Path, target: Target, timing: bool, modules: &Modules) -> [Vec<u32>; 2] {
     assert!(
         (target.gfx == HostGfx::Gfx12
             || (target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers))
@@ -72,7 +79,7 @@ fn programs(game: &Path, target: Target, timing: bool) -> [Vec<u32>; 2] {
     });
     let selected = reference == built;
     println!("production callback selected candidate: {selected}");
-    if let Some(path) = std::env::var_os("PENGVIN_S22_STOCK_MODULE") {
+    if let Some(path) = &modules.stock {
         let stock = module(&std::fs::read(path).unwrap());
         if !selected {
             assert_eq!(reference, stock, "production stock module changed");
@@ -81,10 +88,10 @@ fn programs(game: &Path, target: Target, timing: bool) -> [Vec<u32>; 2] {
     } else {
         assert!(
             !selected,
-            "provide PENGVIN_S22_STOCK_MODULE from the independent control checkout"
+            "provide --stock-module from the independent control checkout"
         );
     }
-    if let Some(path) = std::env::var_os("PENGVIN_S22_EXPECTED_MODULE") {
+    if let Some(path) = &modules.expected {
         assert_eq!(
             built,
             module(&std::fs::read(path).unwrap()),
@@ -93,11 +100,10 @@ fn programs(game: &Path, target: Target, timing: bool) -> [Vec<u32>; 2] {
     }
     if timing {
         assert!(selected, "timing requires actual registry selection");
-        for key in ["PENGVIN_S22_STOCK_MODULE", "PENGVIN_S22_EXPECTED_MODULE"] {
-            assert!(std::env::var_os(key).is_some(), "timing requires {key}");
-        }
+        assert!(modules.stock.is_some(), "timing requires --stock-module");
+        assert!(modules.expected.is_some(), "timing requires --expected-module");
     }
-    let candidate = if let Some(path) = std::env::var_os("PENGVIN_S22_MODULE") {
+    let candidate = if let Some(path) = &modules.candidate {
         assert!(
             !timing,
             "module overrides are only for parity and mutation controls"
@@ -114,7 +120,7 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let root = args
         .next()
-        .expect("GAME_DIR [--random N] [--edges] [--mip N] [--time]");
+        .expect("GAME_DIR [--random N] [--edges] [--mip N] [--time] [--stock-module FILE] [--expected-module FILE] [--module FILE]");
     let mut count = 32;
     let mut mip = 0;
     let mut timing = false;
@@ -125,6 +131,7 @@ fn main() {
     let mut candidate_first = false;
     let mut large = false;
     let mut fixture = None;
+    let mut modules = Modules::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--random") => count = args.next().unwrap().to_str().unwrap().parse().unwrap(),
@@ -137,6 +144,9 @@ fn main() {
             Some("--candidate-first") => candidate_first = true,
             Some("--large") => large = true,
             Some("--case") => fixture = Some(args.next().unwrap().into_string().unwrap()),
+            Some("--stock-module") => modules.stock = Some(args.next().unwrap().into()),
+            Some("--expected-module") => modules.expected = Some(args.next().unwrap().into()),
+            Some("--module") => modules.candidate = Some(args.next().unwrap().into()),
             _ => panic!("unknown argument {arg:?}"),
         }
     }
@@ -151,7 +161,7 @@ fn main() {
     let runner = Runner::new(ctx).unwrap();
     runner.declare((4 << 20, 1 << 37)).unwrap();
     runner.place(&[(BASE, vec![0; 65536])]).unwrap();
-    let shaders = programs(Path::new(&root), target, timing);
+    let shaders = programs(Path::new(&root), target, timing, &modules);
     if stock_mip_witness {
         assert!(!timing && target.gfx == HostGfx::Gfx11);
         let words = &shaders[0];

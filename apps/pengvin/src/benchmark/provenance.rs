@@ -422,7 +422,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "profiling.deep_slow_ms"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
-        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" => Rule::Number,
+        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" => Rule::Number,
         // Exports from before HDR10 passed through carry this key; they stay readable.
         "display.hdr_paper_white" => Rule::Number,
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {

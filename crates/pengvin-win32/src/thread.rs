@@ -687,17 +687,37 @@ pub unsafe extern "win64" fn CreateThread(
     dwCreationFlags: u32,
     lpThreadId: *mut u32,
 ) -> HANDLE {
-    // SAFETY: forwarding the caller's arguments.
-    unsafe {
-        create_thread_with(
-            lpThreadAttributes,
-            dwStackSize,
-            lpStartAddress,
-            lpParameter,
-            dwCreationFlags,
-            lpThreadId,
-            ThreadStartAttrs::default(),
-        )
+    let mut attempt = 0u32;
+    loop {
+        // SAFETY: forwarding the caller's arguments.
+        let handle = unsafe {
+            create_thread_with(
+                lpThreadAttributes,
+                dwStackSize,
+                lpStartAddress,
+                lpParameter,
+                dwCreationFlags,
+                lpThreadId,
+                ThreadStartAttrs::default(),
+            )
+        };
+        if !handle.is_null() {
+            return handle;
+        }
+        let error = last_error();
+        if error != ERROR_NOT_ENOUGH_MEMORY || attempt >= 2 {
+            if attempt > 0 || error == ERROR_NOT_ENOUGH_MEMORY {
+                tracing::error!(
+                    error,
+                    stack = dwStackSize,
+                    attempt,
+                    "CreateThread: the title's thread could not be started"
+                );
+            }
+            return handle;
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -1059,6 +1079,23 @@ fn set_affinity_mask_tid(tid: libc::pid_t, mask: usize) -> bool {
     }
     let mut set: pengvin_linux::sys::CpuMask = [0; _];
     set[0] = mask as u64;
+    if pengvin_linux::sys::set_affinity(tid, &set).is_ok() {
+        return true;
+    }
+    let allowed = pengvin_linux::cpu::host()
+        .1
+        .all()
+        .iter()
+        .filter(|&cpu| cpu < 64)
+        .fold(0u64, |bits, cpu| bits | 1 << cpu);
+    let chosen = match allowed & mask as u64 {
+        0 => allowed,
+        some => some,
+    };
+    if chosen == 0 {
+        return false;
+    }
+    set[0] = chosen;
     pengvin_linux::sys::set_affinity(tid, &set).is_ok()
 }
 
@@ -6536,5 +6573,19 @@ mod tests {
         assert_ne!(stack_ok, 0, "usable fiber stack must be readable");
         assert_eq!(read, 1);
         unsafe { DeleteFiber(handle) };
+    }
+
+    #[test]
+    fn an_affinity_mask_naming_only_absent_processors_keeps_the_thread_alive() {
+        let _hooks = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if pengvin_linux::cpu::allowed().contains(63) {
+            return;
+        }
+        let before = get_affinity_mask_tid(0).expect("the calling thread has an affinity");
+        assert!(set_affinity_mask_tid(0, 1usize << 63), "the mask falls back to allowed processors");
+        let after = get_affinity_mask_tid(0).expect("the calling thread still has an affinity");
+        assert_ne!(after, 0);
+        assert_eq!(after & (1usize << 63), 0, "an absent processor was selected");
+        assert!(set_affinity_mask_tid(0, before), "the previous mask is restored");
     }
 }

@@ -6,15 +6,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pengvin_linux::input::pad::{
+use crate::input::pad::{
     self, ABS_BYTES, AbsInfo, Found, KEY_BYTES, Kind, Pad as LinuxPad,
 };
-use pengvin_linux::input::steam;
+use crate::input::steam;
 
 use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 
@@ -141,7 +141,7 @@ fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) ->
     }
 }
 
-fn steam_state(report: steam::Report) -> PadState {
+fn steam_state(report: steam::Report) -> ControllerState {
     let [left_x, left_y, right_x, right_y] =
         report.sticks.map(|v| (f32::from(v) / 32767.0).max(-1.0));
     let [left_trigger, right_trigger] = report.triggers.map(|v| f32::from(v.max(0)) / 32767.0);
@@ -164,7 +164,7 @@ fn steam_state(report: steam::Report) -> PadState {
     .into_iter()
     .filter(|(bit, _)| report.buttons & (1 << bit) != 0)
     .fold(0, |all, (_, button)| all | button);
-    PadState {
+    ControllerState {
         buttons,
         left_trigger,
         right_trigger,
@@ -204,7 +204,7 @@ impl Snapshot<'_> {
     }
 }
 
-fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
+fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
     if layout == Layout::Joystick {
         return joystick(s, rx_ry_triggers);
     }
@@ -288,7 +288,7 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> PadState {
         s.pedal(axis)
             .unwrap_or(if s.held(button) { 1.0 } else { 0.0 })
     };
-    PadState {
+    ControllerState {
         buttons,
         left_trigger: trigger(triggers.0, BTN_TL2),
         right_trigger: trigger(triggers.1, BTN_TR2),
@@ -315,7 +315,7 @@ fn gamepad_axes(s: &Snapshot) -> ((u16, u16), (u16, u16)) {
 }
 
 /// `BTN_JOYSTICK` + n is HID button n + 1 (hid-input's numbering).
-fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> PadState {
+fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
     let hat = match s.hat() {
         (0, -1) => Some(0),
         (1, -1) => Some(1),
@@ -381,13 +381,14 @@ fn resting_stick(
 /// Why a device that has pad buttons is not seated.
 enum NotSeated {
     Unreadable,
+    Io(std::io::Error),
     /// A device with this stick axis resting at an end.
     Resting(u16),
 }
 
 impl NotSeated {
-    fn unreadable(_: std::io::Error) -> NotSeated {
-        NotSeated::Unreadable
+    fn unreadable(error: std::io::Error) -> NotSeated {
+        NotSeated::Io(error)
     }
 }
 
@@ -403,7 +404,8 @@ struct Pad {
     /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
     sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
     motors: (u16, u16),
-    last: PadState,
+    last: ControllerState,
+    read_failure: Option<std::io::ErrorKind>,
 }
 
 impl Pad {
@@ -498,7 +500,8 @@ impl Pad {
             nintendo,
             sdl,
             motors: (0, 0),
-            last: PadState::default(),
+            last: ControllerState::default(),
+            read_failure: None,
         })
     }
 
@@ -507,12 +510,17 @@ impl Pad {
     }
 
     /// The pad's state now; `None` once the device is gone (`ENODEV`). Any other failure keeps the last state, so the title sees no disconnect.
-    fn state(&mut self) -> Option<PadState> {
+    fn state(&mut self) -> Option<ControllerState> {
         let mut keys = [0u8; KEY_BYTES];
         if let Err(err) = self.pad.read_keys(&mut keys) {
             let gone = err.raw_os_error() == Some(libc::ENODEV);
+            if !gone && self.read_failure != Some(err.kind()) {
+                tracing::warn!(path = %self.path().display(), %err, "evdev pad could not be read");
+            }
+            self.read_failure = Some(err.kind());
             return (!gone).then_some(self.last);
         }
+        self.read_failure = None;
         let steam = self.pad.found.driver == "hid-steam";
         let right_pad_up = steam
             && self.pad.found.kind == Kind::SteamController2015
@@ -584,7 +592,7 @@ fn parse_ignored(list: &str) -> Vec<(u16, u16)> {
 }
 
 #[derive(Default)]
-pub(super) struct Pads {
+pub struct Controllers {
     pads: Vec<Pad>,
     steam: Vec<(u64, steam::Controller)>,
     manual: Vec<PathBuf>,
@@ -592,10 +600,11 @@ pub(super) struct Pads {
     scanned: Option<Instant>,
     next_id: u64,
     left_out: Vec<PathBuf>,
+    failures: std::collections::HashMap<PathBuf, std::io::ErrorKind>,
 }
 
-impl Pads {
-    pub fn connected(&mut self, focused: bool) -> Vec<(u64, PadState)> {
+impl Controllers {
+    pub fn connected(&mut self, focused: bool) -> Vec<(u64, ControllerState)> {
         if self.focused != focused {
             self.focused = focused;
             self.steam.clear();
@@ -638,6 +647,7 @@ impl Pads {
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
         self.manual.retain(|node| node.exists());
+        self.failures.retain(|node, _| found.iter().any(|f| f.event == *node || f.steam_client() == Some(node.as_path())));
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
         // A receiver's joystick interface can show up a scan before its keyboard one: let it go once it is known.
@@ -681,6 +691,7 @@ impl Pads {
                 }
                 match steam::Controller::open(&entry) {
                     Ok(controller) => {
+                        self.failures.remove(node);
                         tracing::info!(path = %node.display(), "Steam Controller connected");
                         let id = if let Some(index) = seated {
                             self.pads.remove(index).id
@@ -692,7 +703,7 @@ impl Pads {
                         self.steam.push((id, controller));
                         continue;
                     }
-                    Err(error) if seated.is_none() => {
+                    Err(error) if seated.is_none() && self.failures.insert(node.to_path_buf(), error.kind()) != Some(error.kind()) => {
                         tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
                     }
                     Err(_) => {}
@@ -705,6 +716,7 @@ impl Pads {
             match Pad::open(entry, self.next_id) {
                 Ok(pad) => {
                     self.next_id += 1;
+                    self.failures.remove(&event);
                     self.pads.push(pad);
                     self.left_out.retain(|p| *p != event);
                 }
@@ -719,9 +731,20 @@ impl Pads {
                     );
                     self.left_out.push(event);
                 }
+                Err(NotSeated::Io(error)) => {
+                    if self.failures.insert(event.clone(), error.kind()) != Some(error.kind()) {
+                        tracing::warn!(path = %event.display(), %error, "evdev pad could not be opened");
+                    }
+                }
                 Err(_) => {}
             }
         }
+    }
+
+    /// The title retains its last snapshot on a transient read failure. UI consumers
+    /// can instead release navigation ownership until the device is readable again.
+    pub fn is_readable(&self, id: u64) -> bool {
+        self.pads.iter().find(|pad| pad.id == id).is_none_or(|pad| pad.read_failure.is_none())
     }
 
     pub fn is_sony(&self, id: u64) -> bool {
@@ -753,7 +776,7 @@ mod tests {
         k
     }
 
-    fn snapshot_read(layout: Layout, held: &[u16], axes: &[(u16, i32, i32, i32)]) -> PadState {
+    fn snapshot_read(layout: Layout, held: &[u16], axes: &[(u16, i32, i32, i32)]) -> ControllerState {
         let k = keys(held);
         let abs = |code: u16| {
             axes.iter()

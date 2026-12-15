@@ -237,7 +237,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings) -> 
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    field(env!("PENGVIN_SHADER_INPUTS").as_bytes());
+    field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
     if settings.dev.shadow_batch {
         field(b"shadow_batch");

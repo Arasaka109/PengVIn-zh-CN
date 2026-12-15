@@ -56,6 +56,7 @@ mod mod_menu;
 mod mod_menu_wallet;
 pub use route::tour::{TourPad, tour_pad, tour_stick};
 pub mod pool_sizes;
+pub mod transient_pages;
 pub mod table_copies;
 pub mod title_frees;
 pub mod at_pool;

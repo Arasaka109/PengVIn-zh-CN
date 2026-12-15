@@ -2787,15 +2787,6 @@ impl VkBackend {
         self.queue_submit_batches(lane, cmds, waits, signals, card_waits, ordered_completion, title, mark)
     }
 
-    fn merge_inline_prologue() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("PENGVIN_INLINE_PROLOGUE_MERGE")
-                .map(|v| v != "0")
-                .unwrap_or(true)
-        })
-    }
-
     fn merge_prologue_submission(
         prologue_cmds: &[VkCommandBuffer],
         prologue_waits: &[(VkSemaphore, u64)],
@@ -2847,7 +2838,7 @@ impl VkBackend {
         title: bool,
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
-        if Self::merge_inline_prologue() && !super::queue::card_waits_running() {
+        if !super::queue::card_waits_running() {
             let (merged_cmds, merged_waits, merged_signals) = Self::merge_prologue_submission(
                 prologue_cmds,
                 prologue_waits,

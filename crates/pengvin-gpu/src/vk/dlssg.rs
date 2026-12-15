@@ -999,6 +999,9 @@ struct Prepared<T> {
     // When the title records ahead of presentation, only queue order
     // identifies the present that consumes this submission.
     awaiting_present: Option<usize>,
+    /// When it was enqueued on `awaiting_present`'s queue, counted across the ring: the next present on that queue
+    /// takes the one enqueued first.
+    enqueued_at: u64,
     producer: Option<(VkCommandBuffer, u64)>,
     ready: Option<(VkSemaphore, u64)>,
     title_frame: u64,
@@ -1019,11 +1022,13 @@ struct Ring<T> {
     frames: Vec<Prepared<T>>,
     /// Frames whose inputs were taken back before their present asked for them.
     lost: u64,
+    /// Recordings enqueued so far, which orders those waiting on one queue.
+    enqueues: u64,
 }
 
 impl<T> Ring<T> {
     const fn new() -> Self {
-        Self { slots: [const { None }; RING], next: 0, frames: Vec::new(), lost: 0 }
+        Self { slots: [const { None }; RING], next: 0, frames: Vec::new(), lost: 0, enqueues: 0 }
     }
 
     /// The images to copy `title_frame`'s inputs into: the next slot's, when they `fit` and nothing else names
@@ -1054,35 +1059,44 @@ impl<T> Ring<T> {
         // The title can record its next upscale while a worker is still processing
         // this origin. Keep the submitted copy until the matching present consumes it.
         self.frames.retain(|p| p.title_frame + 8 > title_frame);
-        self.frames.push(Prepared { title_frame, awaiting_present: None, producer: None, ready: None, inputs: Arc::clone(&inputs), values });
+        self.frames.push(Prepared { title_frame, awaiting_present: None, enqueued_at: 0, producer: None, ready: None, inputs: Arc::clone(&inputs), values });
         Ok(inputs)
     }
 
-    fn enqueued(&mut self, queue: usize, cmds: &[VkCommandBuffer]) {
-        let mut latest = None;
-        for (index, frame) in self.frames.iter_mut().enumerate() {
-            let Some((cmd, _)) = frame.producer else { continue };
-            let Some(position) = cmds.iter().rposition(|&c| c == cmd) else { continue };
+    /// `cmds` were enqueued on `queue`, in order: each recording they carry waits for a present on that queue. A
+    /// recording already waiting keeps its place, so a title that enqueues its next frame's work before this frame's
+    /// present still has each present take its own frame's recording.
+    fn enqueued(&mut self, queue: usize, cmds: &[VkCommandBuffer], live: impl Fn(VkCommandBuffer, u64) -> bool) {
+        let mut found: Vec<(usize, usize)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.awaiting_present.is_none())
+            .filter_map(|(index, frame)| {
+                let (cmd, turn) = frame.producer?;
+                let position = cmds.iter().rposition(|&c| c == cmd)?;
+                live(cmd, turn).then_some((position, index))
+            })
+            .collect();
+        found.sort_unstable();
+        for (_, index) in found {
+            self.enqueues += 1;
+            let frame = &mut self.frames[index];
             frame.awaiting_present = Some(queue);
-            latest = latest.max(Some((position, index)));
-        }
-        if let Some((_, index)) = latest {
-            let winner = self.frames.remove(index);
-            self.frames.retain(|p| p.awaiting_present != Some(queue));
-            self.frames.push(winner);
+            frame.enqueued_at = self.enqueues;
         }
     }
 
+    /// A present of `title_frame` was enqueued on `queue`: it takes the recording enqueued first on that queue.
     fn presented_on(&mut self, queue: usize, title_frame: u64) {
-        for p in &mut self.frames {
-            if p.awaiting_present == Some(queue) {
-                if p.title_frame != title_frame {
-                    once!(info, recorded = p.title_frame, title_frame, "Frame generation: paired a recording with its queued present");
-                }
-                p.awaiting_present = None;
-                p.title_frame = title_frame;
-            }
+        let Some(p) = self.frames.iter_mut().filter(|p| p.awaiting_present == Some(queue)).min_by_key(|p| p.enqueued_at) else {
+            return;
+        };
+        if p.title_frame != title_frame {
+            once!(info, recorded = p.title_frame, title_frame, "Frame generation: paired a recording with its queued present");
         }
+        p.awaiting_present = None;
+        p.title_frame = title_frame;
     }
 
     /// `title_frame`'s inputs for its present, taken out of the ring with every older frame's.
@@ -1225,7 +1239,10 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::external::Image, motion: &cr
 
 pub(crate) fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
     if RECORDING.load(Ordering::Acquire) {
-        RING_STATE.lock().unwrap_or_else(|e| e.into_inner()).enqueued(queue, cmds);
+        RING_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueued(queue, cmds, |cmd, turn| crate::d3d12x::sync::turn(cmd) == turn);
     }
 }
 
@@ -1450,7 +1467,11 @@ unsafe impl Send for Feature {}
 // ---------------------------------------------------------------------------------------------- pacing
 
 struct Pending {
-    timing: Option<u64>,
+    /// The swapchain's present-timing domain, when it has one: the present carries timing info on it, which has Mesa
+    /// ask the compositor when it was shown and so learn the screen's refresh.
+    domain: Option<u64>,
+    /// The present also asks for its timing record (the performance HUD's shown count).
+    timed: bool,
     generated: bool,
     swapchain: VkSwapchainKHR,
     index: u32,
@@ -1459,10 +1480,93 @@ struct Pending {
     /// `delay` is added to the batch base time once `sem >= val` to compute `due`.
     ready: Option<(VkSemaphore, u64)>,
     delay: Duration,
-    /// Pacing step for this frame's batch; carried across batch boundaries as the minimum gap after this frame.
+    /// The gap kept after this frame before the next one is presented, carried across batch boundaries: its batch's
+    /// step, or zero for a frame that gets no refresh of its own and goes out just before the frame after it.
     step: Duration,
     due: Instant,
 }
+
+/// What the pacing thread did, told every [`STATS_EVERY`].
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    presents: u64,
+    generated: u64,
+    /// Real frames of a title frame that generated nothing (warming up after a reset, or no inputs).
+    plain: u64,
+    /// Frames that got no refresh of their own: the title's frame interval holds fewer refreshes than frames.
+    squeezed: u64,
+    /// Frames presented ahead of their time, complete and a refresh after the one before, while the title's thread
+    /// waited for a swapchain image.
+    forced: u64,
+    /// Frames presented at once, complete or not: the swapchain goes, generation stops, or the title's thread waited
+    /// [`RESERVE_PATIENCE`] for an image.
+    flushed: u64,
+    held: Gaps,
+    /// Presents that asked for their timing record (the HUD's shown count), and those that could not, because too
+    /// many records were still unread.
+    asked: u64,
+    unasked: u64,
+    /// Presents whose timing record was asked for and not read yet: id, when the present began, generated.
+    inflight: std::collections::VecDeque<(u64, Instant, bool)>,
+    /// Read records: not shown, by kind; and for those shown, the time from the present call to the first pixel.
+    not_shown_generated: u64,
+    not_shown_real: u64,
+    to_screen_generated: Gaps,
+    to_screen_real: Gaps,
+    /// Consecutive shown frames, by first pixel: the gaps on the screen itself.
+    last_out: Option<Instant>,
+    on_screen: Gaps,
+    /// From the present's start to holding both locks it presents under (`shown::presenting`, the graphics queue),
+    /// and the `vkQueuePresentKHR` call itself, by kind.
+    locks_generated: Gaps,
+    locks_real: Gaps,
+    call_generated: Gaps,
+    call_real: Gaps,
+    /// The last frame with a refresh of its own: when its present began, and whether it was generated.
+    last: Option<Instant>,
+    to_generated: Gaps,
+    to_real: Gaps,
+    step: Duration,
+}
+
+/// Gaps between the starts of consecutive presents that each have a refresh of their own.
+#[derive(Default, Clone, Copy)]
+struct Gaps {
+    count: u64,
+    sum: Duration,
+    min: Option<Duration>,
+    max: Duration,
+    /// Shorter than a refresh: one of the two is replaced before the screen shows it.
+    within_refresh: u64,
+}
+
+impl Gaps {
+    fn add(&mut self, gap: Duration, refresh: Option<Duration>) {
+        self.count += 1;
+        self.sum += gap;
+        self.min = Some(self.min.map_or(gap, |m| m.min(gap)));
+        self.max = self.max.max(gap);
+        if refresh.is_some_and(|r| gap < r) {
+            self.within_refresh += 1;
+        }
+    }
+
+    fn mean_ms(&self) -> f64 {
+        if self.count == 0 { 0.0 } else { self.sum.as_secs_f64() * 1e3 / self.count as f64 }
+    }
+}
+
+const STATS_EVERY: Duration = Duration::from_secs(5);
+
+/// Presents that had no prepared inputs, and generations that started from a reset, since the last [`Stats`] line.
+static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
+static RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// A present is kept this much past a refresh after the one before, so the two never share a refresh.
+const REFRESH_MARGIN: Duration = Duration::from_micros(300);
+
+const RESERVE_PATIENCE: Duration = Duration::from_millis(500);
 
 struct PacerState {
     /// In presentation order: a title frame's later generated frames, then its real frame.
@@ -1470,8 +1574,54 @@ struct PacerState {
     /// Earliest instant the next paced frame should be presented, carrying the pacing deadline across
     /// batch boundaries.
     next_due: Option<Instant>,
+    apart: Option<Instant>,
+    room: Option<usize>,
     /// First Vulkan error returned by `vkWaitSemaphores` on the pacing thread, surfaced to the presenter.
     wait_error: Option<VkError>,
+    /// The screen's refresh period on a swapchain, as the window system learned it from the compositor.
+    refresh: Option<(VkSwapchainKHR, Duration)>,
+    /// Presents since the refresh was last read.
+    unread: u32,
+    stats: Stats,
+}
+
+impl PacerState {
+    fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            next_due: None,
+            apart: None,
+            room: None,
+            wait_error: None,
+            refresh: None,
+            unread: 0,
+            stats: Stats::default(),
+        }
+    }
+
+    fn refresh(&self, swapchain: VkSwapchainKHR) -> Option<Duration> {
+        self.refresh.filter(|&(on, _)| on == swapchain).map(|(_, period)| period)
+    }
+
+    /// The least time between two presents on `swapchain` that each get a refresh of their own.
+    fn min_gap(&self, swapchain: VkSwapchainKHR) -> Duration {
+        self.refresh(swapchain).map_or(Duration::ZERO, |r| r + REFRESH_MARGIN)
+    }
+}
+
+/// How many of a title frame's `shown` frames get a refresh of their own when the title's frame takes `interval` and
+/// two presents must be `min_gap` apart: all of them, or as many as fit, at least the real frame.
+fn kept_frames(interval: Duration, min_gap: Duration, shown: usize) -> usize {
+    if min_gap.is_zero() {
+        return shown;
+    }
+    ((interval.as_secs_f64() / min_gap.as_secs_f64()).floor() as usize).clamp(1, shown)
+}
+
+/// Which of `kept` evenly spread refreshes frame `k` of `shown` goes out on (from 0). The last frame of each group, a
+/// later one, is the one shown; the frames before it are presented just before it and replaced.
+fn kept_slot(k: usize, shown: usize, kept: usize) -> usize {
+    ((k + 1) * kept).div_ceil(shown) - 1
 }
 
 struct Pacer {
@@ -1479,6 +1629,7 @@ struct Pacer {
     ctx: Option<&'static VkContext>,
     state: Mutex<PacerState>,
     wake: Condvar,
+    gone: Condvar,
     /// A paced present came back out of date or suboptimal: the swapchain is made again at the next present.
     stale: AtomicBool,
     #[cfg(test)]
@@ -1495,12 +1646,9 @@ impl Pacer {
     fn start(ctx: Option<&'static VkContext>) -> Result<(Arc<Self>, std::thread::JoinHandle<()>), String> {
         let pacer = Arc::new(Self {
             ctx,
-            state: Mutex::new(PacerState {
-                queue: std::collections::VecDeque::new(),
-                next_due: None,
-                wait_error: None,
-            }),
+            state: Mutex::new(PacerState::new()),
             wake: Condvar::new(),
+            gone: Condvar::new(),
             stale: AtomicBool::new(false),
             #[cfg(test)]
             flushed: AtomicU64::new(0),
@@ -1562,94 +1710,89 @@ impl Pacer {
         }
     }
 
+    /// Waits until `frames` more images can be acquired out of `acquirable`: an image is given back only by
+    /// presenting it. While the title's thread waits here the pacing thread presents the oldest frames ahead of
+    /// their time, each once its batch completed and a refresh after the frame before it, so none goes out
+    /// unfinished and no two share a refresh.
     fn reserve(&self, acquirable: usize, frames: usize) -> bool {
-        let keep = acquirable.saturating_sub(frames);
+        let room = acquirable.saturating_sub(frames);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.queue.len() > keep {
-            if let Some(frame) = state.queue.pop_front() {
-                self.present(&frame);
-                state.next_due = Some(Instant::now() + frame.step);
+        if state.queue.len() > room {
+            let began = Instant::now();
+            state.room = Some(room);
+            self.wake.notify_all();
+            while state.queue.len() > room {
+                let Some(left) = RESERVE_PATIENCE.checked_sub(began.elapsed()).filter(|left| !left.is_zero()) else {
+                    once!(warn, queued = state.queue.len(), room, "Frame generation: the pacing thread gave back no swapchain image in time; the frames in the way are presented at once");
+                    while state.queue.len() > room {
+                        if let Some(frame) = state.queue.pop_front() {
+                            state.stats.flushed += 1;
+                            self.present(&mut state, &frame);
+                        }
+                    }
+                    state.next_due = None;
+                    state.apart = None;
+                    break;
+                };
+                state = self.gone.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
             }
-        }
-        if keep == 0 {
-            state.next_due = None;
+            state.room = None;
+            state.stats.held.add(began.elapsed(), None);
         }
         self.stale.swap(false, Ordering::AcqRel)
     }
 
+    fn flush(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.present_all_now(&mut state);
+        self.stale.swap(false, Ordering::AcqRel)
+    }
+
+    /// Hands a title frame's frames to the pacing thread: its `generated` frames, then the `real` one, `step` apart
+    /// from when the GPU batch `batch_done` completes (at once without one). Two presents are never closer than a
+    /// refresh: when the title's frame interval holds fewer refreshes than frames, the later frame of each group that
+    /// does not fit is the one shown and the ones before it go out just before it, so the real frame is never the one
+    /// replaced. A title frame that generated nothing is queued like the others, never presented ahead of them.
     fn enqueue(
         &self,
         swapchain: VkSwapchainKHR,
         generated: &[(u32, VkSemaphore)],
         made: usize,
         real: (u32, VkSemaphore),
-        timing: Option<u64>,
+        (domain, timed): (Option<u64>, bool),
         batch_done: Option<(VkSemaphore, u64)>,
         step: Duration,
         now: Instant,
     ) -> VkResult {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let r = if self.stale.swap(false, Ordering::AcqRel) { VK_SUBOPTIMAL_KHR } else { VK_SUCCESS };
+        let shown = generated.len() + 1;
+        let kept = kept_frames(step * shown as u32, state.min_gap(swapchain), shown);
+        let kept_step = step * shown as u32 / kept as u32;
+        state.stats.step = step;
+        state.stats.squeezed += (shown - kept) as u64;
         if generated.is_empty() {
-            self.present_all_now(&mut state);
-            let pres = self.present(&Pending {
-                timing,
-                generated: false,
-                swapchain,
-                index: real.0,
-                wait: real.1,
-                ready: None,
-                delay: Duration::ZERO,
-                step: Duration::ZERO,
-                due: now,
-            });
-            return if self.stale.swap(false, Ordering::AcqRel) && pres == VK_SUCCESS {
-                VK_SUBOPTIMAL_KHR
-            } else {
-                pres
-            };
+            state.stats.plain += 1;
         }
-        let immediate = state.queue.is_empty() && state.next_due.is_none_or(|d| now >= d);
-        let mut r = if self.stale.swap(false, Ordering::AcqRel) {
-            VK_SUBOPTIMAL_KHR
-        } else {
-            VK_SUCCESS
-        };
         let base = state.next_due.map_or(now, |d| now.max(d));
-        for (k, &(index, wait)) in generated.iter().enumerate() {
-            let delay = step * k as u32;
-            let p = Pending {
-                timing,
-                generated: k < made,
+        let frames = generated.iter().enumerate().map(|(k, &(index, wait))| (index, wait, k < made)).chain([(real.0, real.1, false)]);
+        for (k, (index, wait, made)) in frames.enumerate() {
+            let slot = kept_slot(k, shown, kept);
+            let own = k + 1 == shown || kept_slot(k + 1, shown, kept) != slot;
+            let delay = kept_step * slot as u32;
+            state.queue.push_back(Pending {
+                domain,
+                timed,
+                generated: made,
                 swapchain,
                 index,
                 wait,
                 ready: batch_done,
                 delay,
-                step,
+                step: if own { kept_step } else { Duration::ZERO },
                 due: base + delay,
-            };
-            if k == 0 && immediate {
-                let pres = self.present(&p);
-                state.next_due = Some(now + step);
-                if pres != VK_SUCCESS {
-                    r = pres;
-                }
-            } else {
-                state.queue.push_back(p);
-            }
+            });
         }
-        let real_delay = step * generated.len() as u32;
-        state.queue.push_back(Pending {
-            timing,
-            generated: false,
-            swapchain,
-            index: real.0,
-            wait: real.1,
-            ready: batch_done,
-            delay: real_delay,
-            step,
-            due: base + real_delay,
-        });
         drop(state);
         self.wake.notify_one();
         r
@@ -1680,21 +1823,113 @@ impl Pacer {
                 }
                 continue;
             }
-            let due = state.next_due.map_or(front.due, |next| front.due.max(next));
             let now = Instant::now();
+            let ahead = state.room.is_some_and(|room| state.queue.len() > room);
+            let due = if ahead { state.apart.unwrap_or(now) } else { state.next_due.map_or(front.due, |next| front.due.max(next)) };
             if now < due {
                 state = self.wake.wait_timeout(state, due - now).unwrap_or_else(|e| e.into_inner()).0;
             } else if let Some(p) = state.queue.pop_front() {
-                self.present(&p);
-                state.next_due = Some(Instant::now() + p.step);
+                let start = Instant::now();
+                state.stats.forced += u64::from(ahead);
+                self.present(&mut state, &p);
+                // The next frame keeps to the schedule (a late wake does not push every later frame back), but never
+                // goes out within a refresh of this one.
+                let apart = start + state.min_gap(p.swapchain).min(p.step);
+                state.apart = Some(apart);
+                state.next_due = Some(if ahead { apart } else { (due + p.step).max(apart) });
+                self.gone.notify_all();
             }
         }
     }
 
     /// Presents `p` on the graphics queue. Callers hold `state`, so presents keep their order.
-    fn present(&self, p: &Pending) -> VkResult {
+    fn present(&self, state: &mut PacerState, p: &Pending) -> VkResult {
+        let start = Instant::now();
+        let r = self.present_now(state, p, start);
+        let refresh = state.refresh(p.swapchain);
+        Self::settle_outcomes(&mut state.stats, refresh);
+        let stats = &mut state.stats;
+        stats.presents += 1;
+        stats.generated += u64::from(p.generated);
+        if !p.step.is_zero() {
+            if let Some(last) = stats.last.replace(start) {
+                let gap = start.saturating_duration_since(last);
+                if p.generated { stats.to_generated.add(gap, refresh) } else { stats.to_real.add(gap, refresh) }
+            }
+        }
+        let since = *stats.since.get_or_insert(start);
+        if start.saturating_duration_since(since) >= STATS_EVERY {
+            let mut s = std::mem::take(stats);
+            state.stats.since = Some(start);
+            state.stats.last = s.last;
+            state.stats.last_out = s.last_out;
+            state.stats.inflight = std::mem::take(&mut s.inflight);
+            let ms = |g: &Gaps| format!("{:.2} [{:.2}, {:.2}] n={}", g.mean_ms(), g.min.unwrap_or_default().as_secs_f64() * 1e3,
+                g.max.as_secs_f64() * 1e3, g.count);
+            tracing::info!(
+                presents = s.presents,
+                generated = s.generated,
+                plain = s.plain,
+                squeezed = s.squeezed,
+                forced = s.forced,
+                flushed = s.flushed,
+                title_waits_ms = ms(&s.held),
+                timed = s.asked,
+                untimed = s.unasked,
+                not_shown_generated = s.not_shown_generated,
+                not_shown_real = s.not_shown_real,
+                present_to_screen_generated_ms = ms(&s.to_screen_generated),
+                present_to_screen_real_ms = ms(&s.to_screen_real),
+                on_screen_gaps_ms = ms(&s.on_screen),
+                on_screen_within_refresh = s.on_screen.within_refresh,
+                lock_wait_generated_ms = ms(&s.locks_generated),
+                lock_wait_real_ms = ms(&s.locks_real),
+                present_call_generated_ms = ms(&s.call_generated),
+                present_call_real_ms = ms(&s.call_real),
+                no_inputs = NO_INPUTS.swap(0, Ordering::Relaxed),
+                resets = RESETS.swap(0, Ordering::Relaxed),
+                refresh_ms = refresh.map_or(0.0, |r| r.as_secs_f64() * 1e3),
+                step_ms = s.step.as_secs_f64() * 1e3,
+                to_generated_ms = format_args!("{:.2} [{:.2}, {:.2}] n={} within_refresh={}", s.to_generated.mean_ms(),
+                    s.to_generated.min.unwrap_or_default().as_secs_f64() * 1e3, s.to_generated.max.as_secs_f64() * 1e3,
+                    s.to_generated.count, s.to_generated.within_refresh),
+                to_real_ms = format_args!("{:.2} [{:.2}, {:.2}] n={} within_refresh={}", s.to_real.mean_ms(),
+                    s.to_real.min.unwrap_or_default().as_secs_f64() * 1e3, s.to_real.max.as_secs_f64() * 1e3,
+                    s.to_real.count, s.to_real.within_refresh),
+                "Frame generation: last 5 s of paced presents (gaps between present calls: mean [min, max])"
+            );
+        }
+        r
+    }
+
+    /// Matches the timing records read back since the last present with the presents that asked for them.
+    fn settle_outcomes(stats: &mut Stats, refresh: Option<Duration>) {
+        for (id, outcome) in super::shown::outcomes() {
+            while stats.inflight.front().is_some_and(|&(asked, _, _)| asked < id) {
+                stats.inflight.pop_front();
+            }
+            let Some((_, start, generated)) = stats.inflight.pop_front().filter(|&(asked, _, _)| asked == id) else {
+                continue;
+            };
+            match outcome {
+                None if generated => stats.not_shown_generated += 1,
+                None => stats.not_shown_real += 1,
+                Some(None) => {}
+                Some(Some(out)) => {
+                    let late = out.saturating_duration_since(start);
+                    if generated { stats.to_screen_generated.add(late, None) } else { stats.to_screen_real.add(late, None) }
+                    if let Some(last) = stats.last_out.replace(out) {
+                        stats.on_screen.add(out.saturating_duration_since(last), refresh.map(|r| r.saturating_sub(REFRESH_MARGIN)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn present_now(&self, state: &mut PacerState, p: &Pending, start: Instant) -> VkResult {
         #[cfg(test)]
         {
+            let _ = &state;
             self.flushed.fetch_add(1, Ordering::Relaxed);
             self.presented.lock().unwrap_or_else(|e| e.into_inner()).push((p.index, Instant::now()));
             if self.ctx.is_none() {
@@ -1706,8 +1941,15 @@ impl Pacer {
             }
         }
         let guard = super::shown::presenting();
-        let timed = p.timing.is_some() && super::shown::may_time(p.swapchain);
-        let timing = super::swapchain::present_timing(None, p.timing.unwrap_or_default(), |_| None);
+        let asked = p.timed && p.domain.is_some() && super::shown::may_time(p.swapchain);
+        state.stats.asked += u64::from(asked);
+        state.stats.unasked += u64::from(p.timed && p.domain.is_some() && !asked);
+        let mut timing = super::swapchain::present_timing(None, p.domain.unwrap_or_default(), |_| None);
+        if !asked {
+            // Timing info without a record to fill: Mesa still asks the compositor when the frame was shown, which
+            // is how the screen's refresh becomes known.
+            timing.presentStageQueries = 0;
+        }
         let timings = VkPresentTimingsInfoEXT {
             sType: VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
             pNext: std::ptr::null(),
@@ -1716,7 +1958,7 @@ impl Pacer {
         };
         let info = VkPresentInfoKHR {
             sType: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            pNext: if timed { (&raw const timings).cast() } else { std::ptr::null() },
+            pNext: if p.domain.is_some() { (&raw const timings).cast() } else { std::ptr::null() },
             waitSemaphoreCount: 1,
             pWaitSemaphores: &p.wait,
             swapchainCount: 1,
@@ -1728,12 +1970,42 @@ impl Pacer {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
         let q = ctx.graphics_queue().lock();
+        let locked = Instant::now();
         // SAFETY: an image of a live swapchain (swapchains are made again or destroyed only after `flush`), acquired
         // and rendered to, waiting on its render semaphore.
         let r = unsafe { present(*q, &info) };
         drop(q);
-        if timed {
-            super::shown::time_asked(&guard, p.swapchain, super::shown::next_id(), r);
+        let called = locked.elapsed();
+        // From the present's start: the waits for `presenting` and the queue lock (the work between is a few struct fills).
+        let waited = locked.saturating_duration_since(start);
+        let stats = &mut state.stats;
+        if p.generated {
+            stats.locks_generated.add(waited, None);
+            stats.call_generated.add(called, None);
+        } else {
+            stats.locks_real.add(waited, None);
+            stats.call_real.add(called, None);
+        }
+        if asked {
+            let id = super::shown::next_id();
+            if super::shown::time_asked(&guard, p.swapchain, id, r) {
+                let inflight = &mut state.stats.inflight;
+                if inflight.len() >= 512 {
+                    inflight.pop_front();
+                }
+                inflight.push_back((id, start, p.generated));
+            }
+        }
+        // The refresh is read until known on this swapchain, then now and then in case it changes.
+        state.unread += 1;
+        if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256) {
+            state.unread = 0;
+            if let Some(period) = super::shown::refresh_period(&guard, ctx, p.swapchain) {
+                if state.refresh(p.swapchain) != Some(period) {
+                    tracing::info!(refresh = ?period, "Frame generation: the screen's refresh, which paced presents keep apart");
+                }
+                state.refresh = Some((p.swapchain, period));
+            }
         }
         if matches!(r, VK_SUCCESS | VK_SUBOPTIMAL_KHR) {
             crate::upscaler::paced();
@@ -1753,9 +2025,12 @@ impl Pacer {
     /// it, so a late generated frame is shown (briefly) rather than dropped.
     fn present_all_now(&self, state: &mut PacerState) {
         while let Some(p) = state.queue.pop_front() {
-            self.present(&p);
+            state.stats.flushed += 1;
+            self.present(state, &p);
         }
         state.next_due = None;
+        state.apart = None;
+        self.gone.notify_all();
     }
 }
 
@@ -1769,6 +2044,15 @@ pub(crate) struct Generation {
     pub(crate) values: Prepare,
     camera: Camera,
     reset: bool,
+}
+
+/// Swapchain images beyond the surface's minimum plus one, for a title frame of `frames` generated frames. A title
+/// frame's GPU batch completes about a title frame after it is queued (the title records a frame ahead of the GPU), so
+/// when the next title frame presents, the pacer still holds most of the frames of the one before: the acquirable
+/// images (this plus one) less the `frames` acquired next leave room for two title frames of queued frames. With
+/// fewer, the title's thread waits in `Pacer::reserve` every frame and queued frames go out ahead of their time.
+fn extra_images(frames: usize) -> u32 {
+    (3 * frames as u32 + 1).max(4)
 }
 
 pub(crate) struct Generator {
@@ -1890,7 +2174,7 @@ impl Generator {
     }
 
     pub(crate) fn flush(&self) -> bool {
-        self.reserve(0)
+        self.pacer.flush()
     }
 
     pub(crate) fn reserve(&self, acquirable: usize) -> bool {
@@ -1915,7 +2199,7 @@ impl Generator {
     }
 
     pub(crate) fn extra_swapchain_images(&self) -> u32 {
-        (2 * self.frames as u32 + 1).max(4)
+        extra_images(self.frames)
     }
 
     pub(crate) fn next_signal(&mut self) -> (VkSemaphore, u64) {
@@ -1942,6 +2226,7 @@ impl Generator {
             return None;
         }
         let Some((inputs, values, ready)) = prepared(title_frame) else {
+            NO_INPUTS.fetch_add(1, Ordering::Relaxed);
             once!(info, title_frame, "Frame generation: a present with no prepared frame (no upscaling this frame); presented as it is");
             self.last = None;
             return None;
@@ -1965,6 +2250,9 @@ impl Generator {
         let previous = self.last.take();
         let before = previous.as_ref().filter(|(f, _)| f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
         let reset = before.is_none();
+        if reset {
+            RESETS.fetch_add(1, Ordering::Relaxed);
+        }
         let camera = if self.mode == Mode::Xefg { IDENTITY_CAMERA } else { camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32) };
         Some(Generation { ready, title_frame, inputs, values, camera, reset })
     }
@@ -2178,7 +2466,7 @@ impl Generator {
         generated: &[(u32, VkSemaphore)],
         made: usize,
         real: (u32, VkSemaphore),
-        timing: Option<u64>,
+        timing: (Option<u64>, bool),
         batch_done: Option<(VkSemaphore, u64)>,
     ) -> VkResult {
         let now = Instant::now();
@@ -2308,7 +2596,7 @@ mod tests {
         ring.frames.last_mut().unwrap().producer = Some((2, 229355));
         let (inputs, _, _) = ring.take(60328).unwrap();
         assert!(Arc::ptr_eq(&inputs, &first));
-        ring.enqueued(7, &[2]);
+        ring.enqueued(7, &[2], |_, _| true);
         let pending = ring.frames.last_mut().expect("next producer still available");
         pending.ready = Some((1, 421903));
         pending.producer = None;
@@ -2326,7 +2614,7 @@ mod tests {
         let recording = ring.frames.last_mut().unwrap();
         recording.producer = Some((17, 154188));
         recording.ready = None;
-        ring.enqueued(3, &[17]);
+        ring.enqueued(3, &[17], |_, _| true);
         let submitted = ring.frames.last_mut().unwrap();
         submitted.ready = Some((1, 308909));
         submitted.producer = None;
@@ -2411,7 +2699,8 @@ mod tests {
         let (pacer, thread) = Pacer::start(None).unwrap();
         let later = Instant::now() + Duration::from_secs(3600);
         pacer.state.lock().unwrap().queue.push_back(Pending {
-            timing: None,
+            domain: None,
+            timed: false,
             generated: false,
             swapchain: 0,
             index: 0,
@@ -2431,66 +2720,117 @@ mod tests {
         assert_eq!((left, late_real), (0, 1), "the pending real frame is presented before the thread ends");
     }
 
-    #[test]
-    fn batch_boundary_carries_pacing_deadline_for_ready_and_late_batches() {
-        let pacer = Pacer {
+    /// A pacer with no thread: the test moves its queue by hand.
+    fn idle_pacer() -> Pacer {
+        Pacer {
             ctx: None,
-            state: Mutex::new(PacerState {
-                queue: std::collections::VecDeque::new(),
-                next_due: None,
-                wait_error: None,
-            }),
+            state: Mutex::new(PacerState::new()),
             wake: Condvar::new(),
+            gone: Condvar::new(),
             stale: AtomicBool::new(false),
             flushed: AtomicU64::new(0),
             test_result: AtomicI32::new(VK_SUCCESS),
             presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
-        };
+        }
+    }
+
+    #[test]
+    fn batch_boundary_carries_pacing_deadline_for_ready_and_late_batches() {
+        let pacer = idle_pacer();
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let step = Duration::from_millis(8);
 
-        // Batch A submitted at 0 ms (immediate A.gen[0], queued A.real with delay 8 ms).
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, Some((1, 1)), step, ms(0)), VK_SUCCESS);
-        // Batch B submitted at 16 ms while A.real is still pending.
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, Some((1, 2)), step, ms(16)), VK_SUCCESS);
+        // Batch A submitted at 0 ms, batch B at 16 ms while A is still pending.
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), Some((1, 1)), step, ms(0)), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), Some((1, 2)), step, ms(16)), VK_SUCCESS);
 
         let mut state = pacer.state.lock().unwrap();
-        // A completes on GPU at 25 ms -> A.real is due at 33 ms.
+        // A completes on the GPU at 25 ms: its frames are due at 25 and 33 ms.
         Pacer::schedule_ready(&mut state, (1, 1), ms(25));
-        assert_eq!(state.queue[0].index, 1);
-        assert_eq!(state.queue[0].ready, None);
-        assert_eq!(state.queue[0].due, ms(33));
+        assert_eq!((state.queue[0].index, state.queue[0].due), (0, ms(25)));
+        assert_eq!((state.queue[1].index, state.queue[1].due), (1, ms(33)));
 
-        // Present A.real at 33 ms -> carries next_due = 41 ms across the batch boundary.
+        // A drains on time: the deadline after it carries across the batch boundary.
+        state.queue.pop_front();
         let a_real = state.queue.pop_front().unwrap();
         state.next_due = Some(ms(33) + a_real.step);
 
-        // Already-ready Batch B (completed at 31 ms, observed at 33 ms): must pace at 41 ms and 49 ms, not 33 ms.
+        // B, already complete when seen at 33 ms, paces at 41 and 49 ms, not at once.
         Pacer::schedule_ready(&mut state, (1, 2), ms(33));
-        assert_eq!(state.queue[0].index, 2);
-        assert_eq!(state.queue[0].ready, None);
-        assert_eq!(state.queue[0].due, ms(41));
-        assert_eq!(state.queue[1].index, 3);
-        assert_eq!(state.queue[1].ready, None);
-        assert_eq!(state.queue[1].due, ms(49));
-
-        // Drain B at 41 ms and 49 ms -> next_due = 57 ms.
-        let _b_gen = state.queue.pop_front().unwrap();
-        let b_real = state.queue.pop_front().unwrap();
-        state.next_due = Some(ms(49) + b_real.step);
+        assert_eq!((state.queue[0].index, state.queue[0].due), (2, ms(41)));
+        assert_eq!((state.queue[1].index, state.queue[1].due), (3, ms(49)));
+        state.queue.clear();
+        state.next_due = Some(ms(57));
         drop(state);
 
-        // Batch C submitted at 50 ms while queue is empty but now < next_due (57 ms): must NOT present immediately.
-        assert_eq!(pacer.enqueue(0, &[(4, 0)], 1, (5, 0), None, Some((1, 3)), step, ms(50)), VK_SUCCESS);
+        // C, late (complete at 61 ms, past 57 ms), goes at 61 and 69 ms with no extra wait.
+        assert_eq!(pacer.enqueue(0, &[(4, 0)], 1, (5, 0), (None, false), Some((1, 3)), step, ms(50)), VK_SUCCESS);
         let mut state = pacer.state.lock().unwrap();
-        assert_eq!(state.queue.len(), 2, "C.gen[0] must queue behind next_due instead of presenting immediately");
-
-        // Late Batch C completes at 61 ms (> 57 ms): schedules immediately at 61 ms and 69 ms with no extra wait.
         Pacer::schedule_ready(&mut state, (1, 3), ms(61));
         assert_eq!(state.queue[0].due, ms(61));
         assert_eq!(state.queue[1].due, ms(69));
+    }
+
+    /// A title frame that generated nothing waits its turn behind the frames before it instead of going out beside
+    /// them, where it would replace them before the screen showed them.
+    #[test]
+    fn a_frame_with_nothing_generated_is_paced_behind_the_frames_before_it() {
+        let pacer = idle_pacer();
+        let t0 = Instant::now();
+        let step = Duration::from_millis(8);
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, t0), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step * 2, t0), VK_SUCCESS);
+        let state = pacer.state.lock().unwrap();
+        let queued: Vec<u32> = state.queue.iter().map(|p| p.index).collect();
+        assert_eq!(queued, [0, 1, 2]);
+        assert_eq!(pacer.flushed.load(Ordering::Acquire), 0, "nothing is presented by the title's thread");
+    }
+
+    /// At 165 Hz (6.06 ms), how many of a title frame's frames get a refresh of their own, and which refresh each
+    /// goes out on: the real frame (the last) always has its own, and a frame that does not fit goes out with the
+    /// frame after it, which replaces it.
+    #[test]
+    fn frames_that_do_not_fit_the_refresh_go_out_just_before_the_frame_after_them() {
+        let gap = Duration::from_nanos(6_060_606) + REFRESH_MARGIN;
+        let ms = |n: f64| Duration::from_secs_f64(n / 1e3);
+        let cases: [(&str, Duration, usize, &[usize]); 6] = [
+            ("2x at 30 fps", ms(33.3), 2, &[0, 1]),
+            ("2x at 75 fps", ms(13.3), 2, &[0, 1]),
+            ("2x at 100 fps", ms(10.0), 2, &[0, 0]),
+            ("3x at 60 fps", ms(16.7), 3, &[0, 1, 1]),
+            ("4x at 60 fps", ms(16.7), 4, &[0, 0, 1, 1]),
+            ("4x at 30 fps", ms(33.3), 4, &[0, 1, 2, 3]),
+        ];
+        for (name, interval, shown, slots) in cases {
+            let kept = kept_frames(interval, gap, shown);
+            let got: Vec<usize> = (0..shown).map(|k| kept_slot(k, shown, kept)).collect();
+            assert_eq!(got, slots, "{name}");
+            assert_eq!(got.last(), Some(&(kept - 1)), "{name}: the real frame goes out on the last refresh");
+        }
+        assert_eq!(kept_frames(ms(16.7), Duration::ZERO, 4), 4, "an unknown refresh keeps every frame");
+    }
+
+    /// With the refresh known, no two frames that each count as shown are queued closer than a refresh apart.
+    #[test]
+    fn paced_frames_with_their_own_refresh_are_a_refresh_apart() {
+        let pacer = idle_pacer();
+        let refresh = Duration::from_nanos(6_060_606);
+        pacer.state.lock().unwrap().refresh = Some((0, refresh));
+        let t0 = Instant::now();
+        // 3x at 100 fps: a 3.3 ms step, two refreshes in the title's frame.
+        let step = Duration::from_micros(3333);
+        assert_eq!(pacer.enqueue(0, &[(0, 0), (1, 0)], 2, (2, 0), (None, false), None, step, t0), VK_SUCCESS);
+        let state = pacer.state.lock().unwrap();
+        let own: Vec<Duration> = state.queue.iter().filter(|p| !p.step.is_zero()).map(|p| p.delay).collect();
+        assert_eq!(state.queue.back().map(|p| p.step.is_zero()), Some(false), "the real frame has its own refresh");
+        for pair in own.windows(2) {
+            assert!(pair[1] - pair[0] >= refresh, "own frames {:?} apart", pair[1] - pair[0]);
+        }
+        for p in state.queue.iter().filter(|p| !p.step.is_zero()) {
+            assert!(p.step >= refresh, "a step of {:?} keeps the next frame within a refresh", p.step);
+        }
     }
 
     #[test]
@@ -2498,8 +2838,8 @@ mod tests {
         let (pacer, thread) = Pacer::start(None).unwrap();
         let step = Duration::from_millis(20);
         let now = Instant::now();
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, now), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, now), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, now), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), None, step, now), VK_SUCCESS);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -2522,58 +2862,46 @@ mod tests {
     }
 
     #[test]
-    fn image_pressure_reserve_flushes_immediately_without_waiting() {
-        let (pacer, thread) = Pacer::start(None).unwrap();
-        let step = Duration::from_secs(60);
-        let now = Instant::now();
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, now), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, now), VK_SUCCESS);
-        // Queue holds [1, 2, 3]; reserving with acquirable=3, frames=1 keeps 2 and flushes frame 1 immediately.
-        assert!(!pacer.reserve(3, 1));
-        assert_eq!(pacer.state.lock().unwrap().queue.len(), 2);
-        assert_eq!(pacer.flushed.load(Ordering::Acquire), 2);
-        // Full flush (reserve 0) drains everything and clears next_due.
-        assert!(!pacer.reserve(0, 1));
-        let state = pacer.state.lock().unwrap();
-        assert!(state.queue.is_empty());
-        assert!(state.next_due.is_none());
-        drop(state);
-        pacer.stop(thread);
+    fn the_swapchain_holds_two_title_frames_of_queued_frames_before_the_next_is_acquired() {
+        for frames in 1..=4usize {
+            let acquirable = 1 + extra_images(frames) as usize;
+            let keep = acquirable - frames;
+            assert_eq!(keep, 2 * (frames + 1), "{frames} generated frames");
+        }
     }
 
     #[test]
-    fn immediate_present_preserves_stale_without_masking_new_errors() {
+    fn image_pressure_reserve_waits_for_the_pacing_thread_to_present_the_frames_in_the_way() {
         let (pacer, thread) = Pacer::start(None).unwrap();
         let step = Duration::from_millis(8);
-
-        // Stale flag set before an immediate present that returns VK_SUCCESS must still return VK_SUBOPTIMAL_KHR.
-        pacer.stale.store(true, Ordering::Release);
-        pacer.test_result.store(VK_SUCCESS, Ordering::Release);
-        let r = pacer.enqueue(0, &[(0, 0)], 1, (1, 0), None, None, step, Instant::now());
-        assert_eq!(r, VK_SUBOPTIMAL_KHR);
-        assert!(!pacer.stale.load(Ordering::Acquire));
-
-        // Clear queue for the next immediate check.
-        let _ = pacer.reserve(0, 1);
-
-        // Stale flag set before an immediate present that fails must NOT mask the new error.
-        pacer.stale.store(true, Ordering::Release);
-        pacer.test_result.store(VK_ERROR_DEVICE_LOST, Ordering::Release);
-        let r = pacer.enqueue(0, &[(2, 0)], 1, (3, 0), None, None, step, Instant::now());
-        assert_eq!(r, VK_ERROR_DEVICE_LOST);
-
-        // Stale flag set on the non-immediate path must return VK_SUBOPTIMAL_KHR.
-        pacer.stale.store(true, Ordering::Release);
-        pacer.test_result.store(VK_SUCCESS, Ordering::Release);
-        let r = pacer.enqueue(0, &[(4, 0)], 1, (5, 0), None, None, step, Instant::now());
-        assert_eq!(r, VK_SUBOPTIMAL_KHR);
-
-        // Stale flag on the empty-generated (warmup) path must also propagate on VK_SUCCESS.
-        pacer.stale.store(true, Ordering::Release);
-        let r = pacer.enqueue(0, &[], 0, (6, 0), None, None, step, Instant::now());
-        assert_eq!(r, VK_SUBOPTIMAL_KHR);
-
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, later), VK_SUCCESS);
+        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), None, step, later), VK_SUCCESS);
+        // Queue holds [0, 1, 2, 3], due in an hour; reserving with acquirable=3, frames=1 keeps 2.
+        assert!(!pacer.reserve(3, 1));
+        assert_eq!(pacer.state.lock().unwrap().queue.len(), 2);
+        let presented: Vec<u32> = pacer.presented.lock().unwrap().iter().map(|&(i, _)| i).collect();
+        assert_eq!(presented, [0, 1], "the pacing thread presented the frames in the way, in order");
+        // A flush drains everything and clears next_due.
+        assert!(!pacer.flush());
+        {
+            let state = pacer.state.lock().unwrap();
+            assert!(state.queue.is_empty());
+            assert!(state.next_due.is_none());
+        }
         pacer.stop(thread);
+    }
+
+    /// A paced present that found the swapchain out of date is told at the next present handed over, once.
+    #[test]
+    fn a_stale_swapchain_is_told_once_at_the_next_enqueue() {
+        let pacer = idle_pacer();
+        let step = Duration::from_millis(8);
+        pacer.stale.store(true, Ordering::Release);
+        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, Instant::now()), VK_SUBOPTIMAL_KHR);
+        assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
+        pacer.test_result.store(VK_ERROR_OUT_OF_DATE_KHR, Ordering::Release);
+        assert!(pacer.flush(), "a flushed present that came back out of date asks for a new swapchain");
     }
 
     #[test]
@@ -2583,7 +2911,8 @@ mod tests {
         {
             let mut state = pacer.state.lock().unwrap();
             state.queue.push_back(Pending {
-                timing: None,
+                domain: None,
+                timed: false,
                 generated: true,
                 swapchain: 0,
                 index: 10,
@@ -2594,7 +2923,8 @@ mod tests {
                 due: later,
             });
             state.queue.push_back(Pending {
-                timing: None,
+                domain: None,
+                timed: false,
                 generated: false,
                 swapchain: 0,
                 index: 11,

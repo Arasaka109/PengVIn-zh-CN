@@ -145,6 +145,11 @@ fn container_dir(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{readable}~{hash:016x}"))
 }
 
+fn story_save(name: &str) -> bool {
+    name.strip_prefix("SARC")
+        .is_some_and(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn valid_container(name: &str) -> bool {
     let (path, file) = name.rsplit_once('/').unwrap_or(("", name));
     name.len() <= 256
@@ -557,7 +562,9 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
-        pengvin_core::menu::story_save_committed(&self.name);
+        if story_save(&self.name) {
+            pengvin_core::menu::story_save_committed();
+        }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -983,6 +990,13 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
+    if story_save(&update.name) && pengvin_loader::script_hook::benchmark_holds_story_saves() {
+        tracing::info!(
+            container = %update.name,
+            "game save: a story save made while the benchmark has the player is not written"
+        );
+        return xasync::finished(block, identity, S_OK);
+    }
     let Some(deferral) = pengvin_win32::psm::defer_exit() else {
         return xasync::E_ABORT;
     };

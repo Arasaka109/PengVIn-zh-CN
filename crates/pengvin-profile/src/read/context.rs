@@ -7,7 +7,7 @@ use super::Recording;
 use super::text::length;
 
 const NAME_CONTEXT: u64 = 16 + pengvin_probe::NAME_CONTEXT as u64;
-const MOVES: [&str; 24] = [
+const MOVES: [&str; 25] = [
     "display.output",
     "display.render_scale",
     // Recordings from before display.upscaler have this one instead.
@@ -24,6 +24,7 @@ const MOVES: [&str; 24] = [
     "title.affinity",
     "title.console",
     "driver.vulkan",
+    "driver.gpu",
     "driver.env",
     "run.rest",
     "audio.mute",

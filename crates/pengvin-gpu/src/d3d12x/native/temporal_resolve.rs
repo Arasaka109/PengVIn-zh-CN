@@ -35,7 +35,12 @@ pub(super) fn matches_options(opts: &ShaderOptions) -> bool {
     opts.target.native_lanes()
         && opts.target.f2i_sat
         && opts.target.declares_f32_flush()
-        && !opts.wave64
+        && matches_abi(opts)
+}
+
+/// The program's own ABI, whatever the target.
+pub(super) fn matches_abi(opts: &ShaderOptions) -> bool {
+    !opts.wave64
         && opts.vgprs == 64
         && opts.float_mode == 0xc0
         && opts.user_sgpr_count == 6

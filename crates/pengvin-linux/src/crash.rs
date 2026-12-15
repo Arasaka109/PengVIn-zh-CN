@@ -503,8 +503,8 @@ mod tests {
     #[test]
     fn the_core_filter_loses_only_the_shared_memory_bit() {
         // The filter belongs to the process, so the change happens in a child.
-        const CHILD: &str = "PENGVIN_TEST_CORE_FILTER_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        const CHILD: &str = "own-process";
+        if std::env::args().any(|a| a == CHILD) {
             std::fs::write(CORE_FILTER, "0x33").unwrap();
             assert_eq!(core_filter(), 0x33);
             leave_shared_memory_out_of_cores().unwrap();
@@ -516,8 +516,8 @@ mod tests {
                 "--exact",
                 "crash::tests::the_core_filter_loses_only_the_shared_memory_bit",
                 "--test-threads=1",
+                CHILD,
             ])
-            .env(CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

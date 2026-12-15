@@ -1,5 +1,5 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
-import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
 import { ShaderCard } from "shaders.slint";
@@ -9,6 +9,13 @@ export { ShaderWindow } from "shaders.slint";
 
 export enum Page { home, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
+export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
+export global Nav {
+    in property <ControllerFamily> controller-family;
+    in-out property <int> cancel;
+    out property <string> left-shoulder: root.controller-family == ControllerFamily.play-station ? "L1" : root.controller-family == ControllerFamily.nintendo ? "L" : "LB";
+    out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
+}
 export struct PreviousBuild { id: string, short: string, date: string, subject: string }
 export enum UpdateStage { sync, verify, build, install }
 export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
@@ -16,14 +23,14 @@ export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
 export enum Component { mesa, fsr4, dlss, dlssg, xess, xefg, apex-nr }
-export enum SettingKind { toggle, choice, text, path, bindings }
+export enum SettingKind { toggle, choice, text, path, bindings, slider }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
 // One of the things a check row sums up, shown when the row is opened.
 export struct CheckPart { title: string, detail: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart] }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
-export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool, warn: bool }
+export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
@@ -42,6 +49,7 @@ export global App {
     callback save-bindings();
     callback discard-bindings();
     in-out property <Page> page;
+    out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
     out property <bool> free: root.activity == Activity.idle && !root.switching-profile;
@@ -81,6 +89,8 @@ export global App {
     in property <string> shader-percent;
     out property <bool> preparing: root.shader-stage != "";
     in property <string> installed;
+    // The installed build came from the unstable channel: the home page shows a moon in place of the sun.
+    in property <bool> on-unstable;
     in property <string> running;
     in property <bool> restart-offered;
     in property <bool> has-install;
@@ -188,6 +198,7 @@ export global App {
     callback choose-game();
     callback set-switch(string, bool);
     callback set-text(string, string);
+    callback set-number(string, float);
     callback choose(string, int);
     callback clear(string);
     in property <bool> group-reset;
@@ -364,6 +375,24 @@ component Wordmark inherits Image {
     image-fit: contain;
 }
 
+component ShoulderHint inherits Rectangle {
+    in property <string> label;
+    in property <bool> right;
+    in property <bool> available: true;
+    property <color> ink: root.available ? Ink.muted : Ink.disabled;
+    width: 32px; height: 24px;
+    accessible-role: text;
+    accessible-label: Locale.t(root.right ? "Next tab" : "Previous tab") + ": " + root.label;
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 32; viewbox-height: 24;
+        commands: root.right ? "M 2 6 Q 2 2 6 2 L 24 4 Q 30 5 30 11 V 21 H 2 Z"
+            : "M 2 11 Q 2 5 8 4 L 26 2 Q 30 2 30 6 V 21 H 2 Z";
+        fill: Ink.control; stroke: root.ink; stroke-width: 1px; stroke-line-join: round;
+    }
+    Text { y: 2px; height: parent.height - 2px; text: root.label; color: root.ink; font-size: 11px; font-weight: Ink.semibold; horizontal-alignment: center; vertical-alignment: center; }
+}
+
 component Header inherits Rectangle {
     height: Ink.header-height; background: Ink.page;
     property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
@@ -381,6 +410,11 @@ component Header inherits Rectangle {
             tab-home := Tab { label: "Play"; selected: App.page == Page.home; activate => { App.navigate(Page.home); } }
             tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; selected: !tab-home.selected && !tab-benchmark.selected; activate => { App.navigate(Page.settings); } }
             tab-benchmark := Tab { label: "Benchmark"; selected: App.page == Page.benchmark || App.page == Page.details; activate => { App.navigate(Page.benchmark); } }
+            if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
+                padding-left: Ink.space-3; spacing: Ink.space-1;
+                VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: App.main-tab > 0; } }
+                VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: App.main-tab < 2; } }
+            }
         }
         Rectangle { horizontal-stretch: 1; min-width: 0px; }
         if App.job != "" && !root.showing-job: VerticalLayout { alignment: center; JobPill {} }
@@ -577,7 +611,8 @@ component HomePage inherits Rectangle {
                 y: (1 - root.sun) * Motion.intro-rise; width: parent.width; height: parent.height;
                 Image {
                     x: scene.art-x; y: scene.art-y; width: scene.art-width; height: scene.art-height;
-                    source: @image-url("../assets/brand/lockup-sun.svg");
+                    // The moon keeps the sun's outline, so the horizon and the wash fit either.
+                    source: App.on-unstable ? @image-url("../assets/brand/lockup-moon.svg") : @image-url("../assets/brand/lockup-sun.svg");
                     image-fit: contain;
                     accessible-role: AccessibleRole.none;
                 }
@@ -617,8 +652,10 @@ component HomePage inherits Rectangle {
                     x: -parent.x; y: scene.art-y; width: scene.art-x + scene.art-width; height: scene.art-height;
                     opacity: root.bands;
                     viewbox-x: self.x0; viewbox-y: 78; viewbox-width: 1860 + 480 - self.x0; viewbox-height: 1274;
-                    fill: @linear-gradient(90deg, #d11430.transparentize(96%) 0%, #d11430.transparentize(80%) self.arc * 45%,
-                        #d11430.transparentize(86%) self.arc * 100%, #d11430.transparentize(86%) 100%);
+                    // The colour of the sun, or of the moon's darker side.
+                    property <color> tone: App.on-unstable ? #8495b8 : #d11430;
+                    fill: @linear-gradient(90deg, self.tone.transparentize(96%) 0%, self.tone.transparentize(80%) self.arc * 45%,
+                        self.tone.transparentize(86%) self.arc * 100%, self.tone.transparentize(86%) 100%);
                     commands: self.band(625.56, 737.55) + self.band(777.44, 876.51) + self.band(936.35, 1035.42)
                         + self.band(1112.99, 1183.1) + self.band(1273.9, 1344);
                     // A band from y1 to y2, ending on the ring's left side.
@@ -719,6 +756,8 @@ component HomePage inherits Rectangle {
 
 component ProfilesPage inherits Rectangle {
     property <bool> adding;
+    property <int> cancel: Nav.cancel;
+    changed cancel => { root.adding = false; App.new-profile-name = ""; }
     // A profile that was added closes the name field.
     property <int> count: App.profiles.length;
     changed count => { root.adding = false; }
@@ -827,6 +866,8 @@ component SettingRow inherits Rectangle {
     in property <bool> divider: true;
     in property <bool> picked;
     property <bool> custom;
+    property <int> cancel: Nav.cancel;
+    changed cancel => { root.custom = false; }
     property <bool> wide: root.item.kind == SettingKind.path || root.item.kind == SettingKind.bindings;
     property <bool> editable: App.free && !root.item.unavailable;
     property <length> control-width: root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
@@ -889,6 +930,11 @@ component SettingRow inherits Rectangle {
                 IconButton { icon: "x"; quiet: true; accessible-label: "Cancel"; activate => { root.custom = false; } }
             }
             if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.item.on; label: root.item.title; enabled: root.editable; toggled(on) => { App.set-switch(root.item.key, on); } } }
+            if root.item.kind == SettingKind.slider: Slider {
+                value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
+                label: root.item.title; enabled: root.editable;
+                committed(value) => { App.set-number(root.item.key, value); }
+            }
             if root.item.kind == SettingKind.text: SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable; committed(value) => { App.set-text(root.item.key, value); } }
             if root.item.kind == SettingKind.path: HorizontalLayout { spacing: Ink.space-2;
                 SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; mono: true; enabled: root.editable; horizontal-stretch: 1; committed(value) => { App.set-text(root.item.key, value); } }
@@ -1449,7 +1495,9 @@ component UpdatesPage inherits Rectangle {
                         if !root.busy && App.restart-offered: Action { label: "Restart PengVIn"; icon: "refresh"; kind: ActionKind.primary; enabled: App.free; activate => { App.restart(); } }
                         if root.restoring: HorizontalLayout {
                             spacing: Ink.space-3;
-                            Action { label: "Cancel"; activate => { root.selected = -1; } }
+                            Action { label: "Cancel"; activate => { root.selected = -1; }
+                                init => { if Ink.controller-active { self.focus(); } }
+                            }
                             Action { label: "Restore and restart"; icon: "undo"; kind: ActionKind.primary; enabled: App.free;
                                 activate => { App.restore-build(root.selected); }
                             }
@@ -1481,9 +1529,9 @@ component UpdatesPage inherits Rectangle {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
                 Row { title: "Update channel"; divider: App.has-install;
-                    help: "Unstable gets more frequent updates and may introduce bugs or regressions.";
+                    help: "Nightly gets more frequent updates and may introduce bugs or regressions.";
                     Segmented {
-                        label: "Update channel"; model: ["Stable", "Unstable"];
+                        label: "Update channel"; model: ["Stable", "Nightly"];
                         current: App.unstable-updates ? 1 : 0; enabled: App.free;
                         picked(index) => { App.set-unstable-updates(index == 1); }
                     }
@@ -1721,7 +1769,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
         if App.notify-updates && App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
-            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Unstable update available" : "Update available"; detail: "Build " + App.update-offer;
+            icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Nightly update available" : "Update available"; detail: "Build " + App.update-offer;
             VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismiss-update-notice(); } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
         }

@@ -680,15 +680,7 @@ mod preload {
     use pengvin_probe::Mutex;
     use super::super::objects::warm;
 
-    const DEFAULT_CAP_MIB: u64 = 1024;
-
-    fn cap_bytes() -> u64 {
-        std::env::var("PENGVIN_SHADER_PRELOAD_MIB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_CAP_MIB)
-            << 20
-    }
+    const CAP_BYTES: u64 = 1024 << 20;
 
     // A worker can consume a binary before preload reaches it. Suppress the redundant
     // read in this process only. The title's successful asks alone update made.inputs.
@@ -756,7 +748,7 @@ mod preload {
         let listed = listed_keys(&root);
         super::report_cache_opened(&root, || listed.len());
         let started = std::time::Instant::now();
-        let cap = cap_bytes();
+        let cap = CAP_BYTES;
         let (mut read, mut bytes) = (0u64, 0u64);
         // Preload most recently used shader objects first so recent gameplay areas never miss
         // into synchronous title-thread disk reads if the RAM cap is reached.

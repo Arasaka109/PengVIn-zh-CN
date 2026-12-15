@@ -3,6 +3,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef REBASED
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
 
 // Screen probe temporal resolve with reflective caustics (845c3237).
 // Each invocation owns one pixel. Even rows and columns also update
@@ -17,6 +22,139 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     uvec4 data[];
 };
 
+#ifdef REBASED
+// Indexed descriptors and rebased addresses: the same operations on the
+// translator's set 0 layout, with its handle class switch and slot clamps.
+layout(set = 0, binding = 0, std140) uniform Globals {
+    uint64_t arena;
+    uint64_t size;
+} globals;
+
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 3) uniform texture2D sampledF[];
+layout(set = 0, binding = 12) uniform utexture2D sampledU[];
+layout(set = 0, binding = 21) uniform itexture2D sampledI[];
+layout(set = 0, binding = 30) uniform image2D storageF[];
+layout(set = 0, binding = 37) uniform uimage2D storageU[];
+layout(set = 0, binding = 44) uniform iimage2D storageI[];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Pair {
+    uvec2 v;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Row {
+    uvec4 v;
+};
+
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
+
+#define TSharp uvec4
+#define Sampler uint
+
+uint64_t arenaAddress(uint64_t addr, uint64_t bytes) {
+    return globals.arena + (globals.size >= bytes && addr <= globals.size - bytes ? addr : 0ul);
+}
+
+// A handle: word 0 holds the magic, the class and the UAV flag; words 1
+// and 2 hold the sampled and storage slots.
+bool handleValid(TSharp h) { return (h.x >> 16) == 0x4E56u; }
+uint handleClass(TSharp h) { return handleValid(h) ? (h.x >> 4) & 3u : 0u; }
+
+uint bufferBytes(uvec4 d) {
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    return stride > 1u ? d.z * stride : d.z;
+}
+
+uint64_t bufferBase(uvec4 d) {
+    return uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+}
+
+uint rawWord(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    if (size < 4u || off > size - 4u) return 0u;
+    return Words(arenaAddress((bufferBase(d) + uint64_t(off)) & ~3ul, 4ul)).w[0];
+}
+
+uvec2 rawPair(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    uint64_t addr = (bufferBase(d) + uint64_t(off)) & ~3ul;
+    if (size >= 8u && off <= size - 8u) return Pair(arenaAddress(addr, 8ul)).v;
+    uint w0 = (size >= 4u && off <= size - 4u) ? Words(arenaAddress(addr, 4ul)).w[0] : 0u;
+    uint w1 = (size >= 4u && off <= 0xfffffffbu && off + 4u <= size - 4u) ? Words(arenaAddress(addr + 4ul, 4ul)).w[0] : 0u;
+    return uvec2(w0, w1);
+}
+
+uvec4 rawRow(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    uint64_t addr = (bufferBase(d) + uint64_t(off)) & ~3ul;
+    if (size >= 16u && off <= size - 16u) return Row(arenaAddress(addr, 16ul)).v;
+    uvec2 lo = rawPair(flags, d, vo, so, ix, base);
+    uvec2 hi = off <= 0xfffffff7u ? rawPair(flags, d, vo, so + 8u, ix, base) : uvec2(0u);
+    return uvec4(lo, hi);
+}
+
+vec4 read2D(uint flags, TSharp h, ivec4 pixel, int lod) {
+    uint kind = handleClass(h);
+    if (handleValid(h) && (h.x & 0x40u) != 0u) {
+        uint slot = min(h.z, 16383u);
+        if (kind == 1u) return uintBitsToFloat(imageLoad(storageU[slot], pixel.xy));
+        if (kind == 2u) return intBitsToFloat(imageLoad(storageI[slot], pixel.xy));
+        return imageLoad(storageF[slot], pixel.xy);
+    }
+    uint slot = handleValid(h) ? h.y : 0u;
+    if (kind == 1u) return uintBitsToFloat(texelFetch(sampledU[min(slot, 32767u)], pixel.xy, 0));
+    if (kind == 2u) return intBitsToFloat(texelFetch(sampledI[min(slot, 32767u)], pixel.xy, 0));
+    return texelFetch(sampledF[min(slot, 262143u)], pixel.xy, 0);
+}
+
+void write2D(uint flags, TSharp h, ivec4 pixel, int lod, vec4 value) {
+    uint slot = handleValid(h) ? min(h.z, 16383u) : 0u;
+    if (slot == 0u) return;
+    uint kind = handleClass(h);
+    if (kind == 1u) imageStore(storageU[slot], pixel.xy, floatBitsToUint(value));
+    else if (kind == 2u) imageStore(storageI[slot], pixel.xy, floatBitsToInt(value));
+    else imageStore(storageF[slot], pixel.xy, value);
+}
+
+// Only zero is stored through the 16-bit path.
+void write16(uint flags, TSharp h, ivec4 pixel, int lod, uvec2 value) {
+    write2D(flags, h, pixel, lod, vec4(0));
+}
+
+// Flags 0x11 sample at level 0; 0x41 gathers the component in bits 12-13.
+vec4 sample2D(uint flags, TSharp h, Sampler s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off) {
+    uint slot = handleValid(h) ? h.y : 0u;
+    if ((flags & 0x70u) != 0x40u)
+        return textureLod(sampler2D(sampledF[min(slot, 262143u)], samplers[s]), uv.xy, 0.0);
+    uint kind = handleClass(h), comp = (flags >> 12) & 3u;
+#define GATHER(T) (comp == 0u ? textureGather(T, uv.xy, 0) : comp == 1u ? textureGather(T, uv.xy, 1) : textureGather(T, uv.xy, 2))
+    if (kind == 1u)
+        return uintBitsToFloat(GATHER(usampler2D(sampledU[min(slot, 32767u)], samplers[s])));
+    if (kind == 2u)
+        return intBitsToFloat(GATHER(isampler2D(sampledI[min(slot, 32767u)], samplers[s])));
+    return GATHER(sampler2D(sampledF[min(slot, 262143u)], samplers[s]));
+#undef GATHER
+}
+
+uint toUint(float a) {
+    if (isnan(a)) return 0u;
+    float hi = uintBitsToFloat(0x4f800000u);
+    float prev = uintBitsToFloat(0x4f7fffffu);
+    float safe = nclamp(a, 0.0, prev);
+    return (a >= hi) ? 0xffffffffu : uint(safe);
+}
+
+uint toSignedBits(float a) {
+    if (isnan(a)) return 0u;
+    float lo = uintBitsToFloat(0xcf000000u);
+    float hi = uintBitsToFloat(0x4f000000u);
+    float prev = uintBitsToFloat(0x4effffffu);
+    float safe = nclamp(a, lo, prev);
+    return (a >= hi) ? 0x7fffffffu : uint(int(safe));
+}
+#else
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeImage(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 sample2D(uint flags, TSharp desc, uvec4 s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off);
@@ -29,10 +167,17 @@ spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 rawRow(uint flags, uvec4 
 spirv_instruction(set = "RADV.alu", id = 8) uint toUint(float x);
 spirv_instruction(set = "RADV.alu", id = 7) uint toSignedBits(float x);
 
+#define Sampler uvec4
+#endif
+
 const uint scene = 4, pass = 5;
 
 Table table(uint slot, uint off) {
+#ifdef REBASED
+    return Table(arenaAddress(uint64_t(root.word[slot] & ~3u) + off, 16ul));
+#else
     return Table(uint64_t(root.word[slot] & ~3u) + off);
+#endif
 }
 
 uvec4 constants(uint slot, uint off) {
@@ -60,6 +205,9 @@ vec4 row(uvec4 d, uint off) {
 // Restore the GFX12 fields. Word 1 [25:29] holds the displaced three
 // bits of word 3 followed by the high bits of the base and last mip.
 TSharp imageView(uint slot, uint off) {
+#ifdef REBASED
+    return table(slot, off).data[0];
+#else
     Table t = table(slot, off);
     uvec4 a = t.data[0], b = t.data[1];
 #ifndef PENGVIN_GFX11
@@ -70,6 +218,7 @@ TSharp imageView(uint slot, uint off) {
     a.w = (a.w & 0xfff00fffu) | ((bitfieldExtract(y, 25, 3) + (last << 3)) << 12);
 #endif
     return makeImage(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+#endif
 }
 
 vec4 texel(uint slot, uint off, ivec2 pixel) {
@@ -84,7 +233,10 @@ void zero(uint off, ivec2 pixel) {
     write16(0x200001u, imageView(pass, off), ivec4(pixel, 0, 0), 0, uvec2(0));
 }
 
-#ifdef PENGVIN_GFX11
+#ifdef REBASED
+layout(constant_id = 0) const uint nearestClamp = 0u;
+layout(constant_id = 1) const uint linearClamp = 0u;
+#elif defined(PENGVIN_GFX11)
 const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x04000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x04500000u, 0);
 #else
@@ -98,11 +250,11 @@ vec2 motion(vec2 uv) {
 
 // Keep the raw sample flags constant. Gather returns BL, BR, TR, TL.
 // The temporal filter visits TL, TR, BL, BR.
-vec4 red(uint off, vec2 uv, uvec4 filterMode) {
+vec4 red(uint off, vec2 uv, Sampler filterMode) {
     return sample2D(0x41u, imageView(pass, off), filterMode, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).wzxy;
 }
 
-vec4 green(uint off, vec2 uv, uvec4 filterMode) {
+vec4 green(uint off, vec2 uv, Sampler filterMode) {
     return sample2D(0x1041u, imageView(pass, off), filterMode, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).wzxy;
 }
 
@@ -117,6 +269,17 @@ int toInt(float x) {
 float sat(float v) {
     return clamp(v, 0.0, 1.0);
 }
+
+#ifdef REBASED
+// The card's fract stays below one; NVIDIA's rounds a tiny negative input up to it.
+vec2 frc(vec2 x) {
+    vec2 f = fract(x);
+    const float below = uintBitsToFloat(0x3f7fffffu);
+    return mix(f, vec2(below), greaterThan(f, vec2(below)));
+}
+#else
+#define frc fract
+#endif
 
 // Normalize in the order used for both reconstructed normals and view rays.
 precise vec3 unitVector(vec3 v) {
@@ -226,7 +389,7 @@ precise float localConfidence(vec2 uv, vec2 extent, float depth) {
     vec4 prior = green(0xe0, uv, linearClamp);
     vec4 delta = abs(prior - depth) * (1.0 / max(0.001, depth));
     vec4 valid = mix(vec4(0), vec4(1), lessThan(delta, vec4(0.05)));
-    vec2 f = fract(fma(extent, uv, vec2(-0.5)));
+    vec2 f = frc(fma(extent, uv, vec2(-0.5)));
     vec2 inv = 1.0 - f;
     vec2 top = valid.xy * vec2(inv.x, f.x);
     vec4 w = vec4(top * inv.y, valid.z * f.y * inv.x, valid.w * f.x * f.y);
@@ -276,7 +439,7 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     precise float invDepth = 1.0 / max(0.00001, depth);
     ivec2 start = ivec2(toInt(oldPixel.x), toInt(oldPixel.y));
     ivec2 end = ivec2(toInt(limit.x), toInt(limit.y));
-    vec2 f = fract(oldPixel);
+    vec2 f = frc(oldPixel);
     precise vec4 bilinear = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)
                          * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
 

@@ -13,14 +13,13 @@ s09_export TITLE_DIR NATIVE_ROOTS OUT_DIR
 Export the control on a checkout without this registry entry and the candidate on this branch. `production.spv` comes from the production `translation_requests_asked` / `compute_translation` path, using recorded roots, patched code, compute options and actual host target. Verify GFX11, raw descriptors, identity addresses and native buffers. Preserve both exports separately. `stock.spv` is the direct-translation cross-check with the runtime's table CBVs; it must match the control production export. Keep title code and resources private.
 
 ```
-export PENGVIN_S09_STOCK_MODULE=/path/to/control/production.spv
-export PENGVIN_S09_EXPECTED_MODULE=/path/to/candidate/production.spv
-ped_skinning_parity --game TITLE_DIR --parity-only
-ped_skinning_parity --game TITLE_DIR
-ped_skinning_parity --game TITLE_DIR --reverse-create
+modules="--stock-module /path/to/control/production.spv --expected-module /path/to/candidate/production.spv"
+ped_skinning_parity --game TITLE_DIR $modules --parity-only
+ped_skinning_parity --game TITLE_DIR $modules
+ped_skinning_parity --game TITLE_DIR $modules --reverse-create
 ```
 
-Run these sequentially. The replay compares its stock bytes with the production control and its compiled registry variant with the production candidate before dispatch. A mismatch fails the run. Timing requires the expected production candidate, and any parity failure prevents timing. `PENGVIN_S09_MODULE` can supply a deliberately mutated module for a parity-only negative control; do not use mutated modules for performance claims.
+Run these sequentially. The replay compares its stock bytes with the production control and its compiled registry variant with the production candidate before dispatch. A mismatch fails the run. Timing requires the expected production candidate, and any parity failure prevents timing. `--module FILE` can supply a deliberately mutated module for a parity-only negative control; do not use mutated modules for performance claims.
 
 Coverage includes mixed batches, dual-quaternion skinning, distinct current/previous palettes, equal and unequal R16 remaps, output/remap formats, motion tags, zero/NaN/infinite velocity, subnormal behavior, a 65,536-vertex angle sweep, six batch layouts, and 46 partial bone-palette/output byte limits. Both output streams and guards are compared byte for byte. In the 12-byte store with only eight bytes available, stock writes two dwords and leaves the following sentinel intact. A mutation that skips only that partial store fails this exact case.
 

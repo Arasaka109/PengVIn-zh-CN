@@ -24,7 +24,6 @@ pub const DEFAULT_MINIMAP_ZOOM: i32 = 5;
 pub const DEFAULT_FOV_SCALE: f32 = 1.0;       // 0.50..=2.00
 pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
 
-pub const DEFAULT_SHARPNESS: f32 = 0.5;       // 0.0..=1.0
 pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: index + 2, up to 6x
 pub const DEFAULT_FG_BACKEND: i32 = 0;
 pub const DEFAULT_REFLEX: i32 = 0;            // 0=Off, 1=On, 2=On+Boost
@@ -193,7 +192,6 @@ static UPSCALER_BACKEND: AtomicI32 = AtomicI32::new(6);
 static UPSCALER_QUALITY: AtomicI32 = AtomicI32::new(2);
 static FSR4_MODEL: AtomicI32 = AtomicI32::new(0);
 static DLSS_MODEL: OnceLock<Mutex<(Preset, Reconstruction)>> = OnceLock::new();
-static SHARPNESS_BITS: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static FG_MODE: AtomicI32 = AtomicI32::new(DEFAULT_FG_MODE);
 static FG_BACKEND: AtomicI32 = AtomicI32::new(DEFAULT_FG_BACKEND);
 static REFLEX_MODE: AtomicI32 = AtomicI32::new(DEFAULT_REFLEX);
@@ -716,10 +714,16 @@ fn reset_dlss_preset() {
     queue::<bool>(shared::RECONSTRUCTION, None);
 }
 
-pub fn upscaler_sharpness() -> f32 { f32::from_bits(SHARPNESS_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0) }
-pub fn set_upscaler_sharpness(v: f32) {
-    let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
-    SHARPNESS_BITS.store(snapped.to_bits(), Ordering::SeqCst);
+pub fn fsr_sharpness() -> f32 { pengvin_hle::modules::fidelityfx::sharpness().get() }
+pub fn set_fsr_sharpness(v: f32) {
+    let strength = pengvin_hle::settings::FsrSharpness::new(((v * 20.0).round() / 20.0).clamp(0.0, 1.0)).unwrap_or_default();
+    pengvin_hle::modules::fidelityfx::set_sharpness(strength);
+    queue(shared::FSR_SHARPNESS, Some(to_step(strength.get())));
+}
+
+fn reset_fsr_sharpness() {
+    pengvin_hle::modules::fidelityfx::set_sharpness(inherited_settings().display.fsr_sharpness);
+    queue::<bool>(shared::FSR_SHARPNESS, None);
 }
 
 fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
@@ -1290,7 +1294,6 @@ pub fn load() {
             "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); fields |= GAMMA; },
             "fov_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { FOV_SCALE_BITS.store(f.clamp(0.5, 2.0).to_bits(), Ordering::SeqCst); },
             "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
-            "upscaler_sharpness" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { SHARPNESS_BITS.store(f.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst); },
             "reflex_mode" => if let Ok(i) = v.parse::<i32>() { REFLEX_MODE.store(i.clamp(0, 2), Ordering::SeqCst); },
             "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); fields |= TAA; },
             "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); fields |= BLUR; },
@@ -1353,7 +1356,6 @@ fn format_ini() -> String {
          hud_scale = {:.2}\n\
          \n\
          // Upscaling & Frame Gen (CrossScaler)\n\
-         upscaler_sharpness = {:.2}\n\
          reflex_mode = {}\n\
          \n\
          // Graphics & Controls\n\
@@ -1375,7 +1377,6 @@ fn format_ini() -> String {
         minimap_zoom(),
         fov_scale(),
         hud_scale(),
-        upscaler_sharpness(),
         reflex_mode(),
         hdr_tonemapper(),
         hdr_peak_nits(),

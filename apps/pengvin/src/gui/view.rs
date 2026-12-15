@@ -10,6 +10,7 @@ use pengvin_gui::{
 
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_loader::frame_rate::Interval;
+use pengvin_loader::graphics_settings::Preset;
 use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
 
 use crate::graphics_ui;
@@ -151,7 +152,7 @@ fn group(entry: &Entry) -> &'static str {
         "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" | "run.rest" => "General",
         "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
         | "display.dlss" | "display.dlss_preset" | "display.ray_reconstruction" | "display.dlss_frame_generation" | "display.dlss_frame_generation_frames"
-        | "display.xefg" | "display.apex_nr" | "display.fsr4_model"
+        | "display.xefg" | "display.apex_nr" | "display.fsr4_model" | "display.fsr_sharpness"
         | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
         | "display.texture_detail" | "display.load_ray_tracing"
         | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
@@ -168,8 +169,10 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
     let generation_source = entries.iter().find(|e| e.key == if display.apex_nr { "display.apex_nr" } else if display.xefg { "display.xefg" } else { "display.dlss_frame_generation" }).map(|e| e.source.clone());
     entries.retain(|entry| match entry.key.as_str() {
         "input.style" | "display.dlss" | "display.dlss_frame_generation" | "display.xefg" | "display.apex_nr"
-        | "display.fsr4_model" => false,
+        | "driver.gpu" => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.selected_upscaler() == Upscaler::Dlss,
+        "display.fsr4_model" => display.selected_upscaler() == Upscaler::Fsr4,
+        "display.fsr_sharpness" => matches!(display.selected_upscaler(), Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.dlss_frame_generation_frames" => display.apex_nr || display.xefg || display.frame_generation || display.dlss_frame_generation != Mode::Off,
         _ => true,
     });
@@ -277,7 +280,7 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
         }
     }
     entries.retain(|entry| !matches!(entry.key.as_str(),
-        "dev.lod_scale" | "dev.mip_bias" | "dev.fsr_sharpness" | "dev.lighting_first" | "dev.shadow_batch" | "dev.shared_tables" | "dev.linear_readback" | "dev.title_set" | "dev.audio_capture" | "dev.recording_threads" | "dev.recording_async_compute"
+        "dev.lod_scale" | "dev.mip_bias" | "dev.lighting_first" | "dev.shadow_batch" | "dev.shared_tables" | "dev.linear_readback" | "dev.title_set" | "dev.audio_capture" | "dev.recording_threads" | "dev.recording_async_compute"
     ));
     entries
 }
@@ -534,15 +537,17 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
     }
 }
 
-/// Home's caption: the profile, the console and the output size Play will use.
+/// Home's caption: the profile, the graphics preset and the output size Play will use.
 pub fn caption(snapshot: &Snapshot) -> String {
     if snapshot.loaded.is_err() {
         return String::new();
     }
     let profile = format!("Profile {}", snapshot.profile.as_deref().unwrap_or("default"));
-    let console = snapshot.entry("title.console").map(label);
+    let follows_console = pengvin_core::config::shown(&Preset::Console);
+    let preset = snapshot.entry("graphics.preset").filter(|entry| entry.value.is_some() && entry.value != follows_console);
+    let graphics = preset.or_else(|| snapshot.entry("title.console")).map(label);
     let output = snapshot.entry(shared::OUTPUT).and_then(|entry| entry.value.as_ref().map(|_| label(entry)));
-    std::iter::once(profile).chain(console).chain(output).collect::<Vec<_>>().join(" · ")
+    std::iter::once(profile).chain(graphics).chain(output).collect::<Vec<_>>().join(" · ")
 }
 
 pub struct LastRun {
@@ -631,7 +636,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
+    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.fsr4_model", "display.fsr_sharpness", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.dlss", "display.dlss_frame_generation", "display.dlss_frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
     ("Graphics", "Detail", &["display.texture_detail", "display.detail_distance", "display.grass_distance", "display.small_objects"]),
     (
         "Graphics",
@@ -728,12 +733,18 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         Shape::Switch => (SettingKind::Toggle, Vec::new(), -1, false),
         Shape::Text => (SettingKind::Text, Vec::new(), -1, false),
         Shape::Path => (SettingKind::Path, Vec::new(), -1, false),
+        Shape::Slider { .. } => (SettingKind::Slider, Vec::new(), -1, false),
         Shape::Choice { options, open } => {
             let chosen = options.iter().position(|option| Some(&option.value) == entry.value.as_ref());
             let labels = options.iter().map(|option| option.label).collect();
             (SettingKind::Choice, labels, chosen.map_or(-1, |index| index as i32), *open)
         }
     };
+    let (low, high, step) = match entry.shape {
+        Shape::Slider { min, max, step } => (min, max, step),
+        _ => (0.0, 0.0, 0.0),
+    };
+    let number = entry.value.as_ref().and_then(|value| value.as_float().or_else(|| value.as_integer().map(|n| n as f64)));
     SettingItem {
         key: s(&entry.key),
         section: s(section),
@@ -743,6 +754,10 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         problem: s(""),
         kind,
         on: entry.value == Some(toml::Value::Boolean(true)),
+        number: number.unwrap_or(low) as f32,
+        low: low as f32,
+        high: high as f32,
+        step: step as f32,
         text: s(text),
         placeholder: s(match entry.key.as_str() {
             shared::FRAME_INTERVAL => "0",

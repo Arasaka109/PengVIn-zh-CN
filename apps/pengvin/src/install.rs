@@ -24,6 +24,8 @@ pub fn current() -> PathBuf {
 pub struct Installed {
     pub commit: String,
     pub exe: PathBuf,
+    /// The channel whose update installed this build; Stable when no update recorded one, as for a local build.
+    pub channel: Channel,
 }
 
 pub fn installed() -> Option<Installed> {
@@ -31,7 +33,21 @@ pub fn installed() -> Option<Installed> {
     let exe = folder.join(EXE);
     let name = folder.file_name()?.to_str()?;
     let commit = name.split_once('-').map_or(name, |(commit, _)| commit).to_owned();
-    exe.is_file().then_some(Installed { commit, exe })
+    let channel = channel_of(&folder, &commit);
+    exe.is_file().then_some(Installed { commit, exe, channel })
+}
+
+/// What install.sh recorded in the build's folder: the branch and the full commit it installed. A record for
+/// another commit belongs to an earlier install and does not count.
+fn recorded_channel(record: &str, commit: &str) -> Channel {
+    match record.trim().split_once(' ') {
+        Some(("unstable", full)) if full.len() == 40 && short(full) == commit => Channel::Unstable,
+        _ => Channel::Stable,
+    }
+}
+
+fn channel_of(folder: &Path, commit: &str) -> Channel {
+    std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
 pub fn runs_installed() -> bool {
@@ -86,8 +102,10 @@ pub fn install() -> Result<Installed, Failure> {
     shortcut(&link.join(EXE))?;
     std::fs::rename(&next, &link).at(link.display())?;
     prune(&folder);
+    let commit = short(revision::COMMIT).to_owned();
     Ok(Installed {
-        commit: short(revision::COMMIT).to_owned(),
+        channel: channel_of(&folder, &commit),
+        commit,
         exe: to,
     })
 }
@@ -253,9 +271,31 @@ pub fn update(
             "The installed build does not match the selected commit".into(),
         ));
     }
-    Ok(if previous.as_ref() == Some(&current) {
+    // A switch of channel onto the build already installed is no new build.
+    Ok(if previous.is_some_and(|previous| previous.commit == current.commit && previous.exe == current.exe) {
         Updated::Already(current.commit)
     } else {
         Updated::To(current.commit)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unstable_record_of_this_build_counts_as_unstable() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        let cases = [
+            ("unstable, this build", format!("unstable {full}\n"), Channel::Unstable),
+            ("main, this build", format!("main {full}\n"), Channel::Stable),
+            ("unstable, an earlier build", format!("unstable {other}\n"), Channel::Stable),
+            ("unstable, short commit", "unstable 0123456789ab\n".to_owned(), Channel::Stable),
+            ("empty", String::new(), Channel::Stable),
+        ];
+        for (name, record, expected) in cases {
+            assert_eq!(recorded_channel(&record, short(full)), expected, "{name}");
+        }
+    }
 }

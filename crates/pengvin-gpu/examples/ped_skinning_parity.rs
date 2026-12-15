@@ -71,6 +71,14 @@ struct Cli {
     trace_interp: bool,
     parity_only: bool,
     reverse_create: bool,
+    modules: Modules,
+}
+
+#[derive(Default)]
+struct Modules {
+    stock: Option<PathBuf>,
+    expected: Option<PathBuf>,
+    candidate: Option<PathBuf>,
 }
 
 fn parse_cli() -> Cli {
@@ -79,6 +87,7 @@ fn parse_cli() -> Cli {
     let mut trace_interp = false;
     let mut parity_only = false;
     let mut reverse_create = false;
+    let mut modules = Modules::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -87,6 +96,18 @@ fn parse_cli() -> Cli {
                 game = PathBuf::from(args.get(i).expect("--game needs a directory"));
             }
             "--reverse-create" => reverse_create = true,
+            "--stock-module" => {
+                i += 1;
+                modules.stock = Some(PathBuf::from(args.get(i).expect("--stock-module needs a file")));
+            }
+            "--expected-module" => {
+                i += 1;
+                modules.expected = Some(PathBuf::from(args.get(i).expect("--expected-module needs a file")));
+            }
+            "--module" => {
+                i += 1;
+                modules.candidate = Some(PathBuf::from(args.get(i).expect("--module needs a file")));
+            }
             "--trace-interp" => {
                 trace_interp = true;
             }
@@ -95,7 +116,7 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: ped_skinning_parity [--game DIR] [--trace-interp] [--parity-only] [--reverse-create]"
+                    "Usage: ped_skinning_parity [--game DIR] [--stock-module FILE] [--expected-module FILE] [--module FILE] [--trace-interp] [--parity-only] [--reverse-create]"
                 );
                 std::process::exit(0);
             }
@@ -111,6 +132,7 @@ fn parse_cli() -> Cli {
         trace_interp,
         parity_only,
         reverse_create,
+        modules,
     }
 }
 
@@ -1389,16 +1411,18 @@ fn verify_cull_sentinels(
     Ok(())
 }
 
-fn registry_variant_words(addresses: Addresses, ftz: bool) -> Vec<u32> {
+fn registry_variant_words(addresses: Addresses, ftz: bool, modules: &Modules) -> Vec<u32> {
     assert_eq!(addresses, Addresses::Identity, "this replay targets GFX11");
     assert!(ftz, "S09 requires the host flush mode");
-    let custom = std::env::var_os("PENGVIN_S09_MODULE")
+    let custom = modules
+        .candidate
+        .as_ref()
         .map(|path| std::fs::read(path).expect("read diagnostic module"));
     let bytes: &[u8] = custom.as_deref().unwrap_or(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/ped_skinning_gfx11.identity.ftz.spv"
     )));
-    if let Some(path) = std::env::var_os("PENGVIN_S09_EXPECTED_MODULE") {
+    if let Some(path) = &modules.expected {
         assert_eq!(
             bytes,
             std::fs::read(path).expect("read production candidate module")
@@ -1418,6 +1442,7 @@ fn registry_variant_words(addresses: Addresses, ftz: bool) -> Vec<u32> {
 fn production_stock_words(
     code: &[u8],
     opts: &ShaderOptions,
+    modules: &Modules,
 ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     let compiled = translate_gfx10_to_spirv(code, opts)?;
     let bytes: Vec<u8> = compiled
@@ -1425,8 +1450,10 @@ fn production_stock_words(
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect();
-    let path = std::env::var_os("PENGVIN_S09_STOCK_MODULE")
-        .ok_or("PENGVIN_S09_STOCK_MODULE must name the control's production export")?;
+    let path = modules
+        .stock
+        .as_ref()
+        .ok_or("--stock-module must name the control's production export")?;
     if bytes != std::fs::read(path)? {
         return Err(
             "replay stock differs from the production export; do not time this pair".into(),
@@ -2839,14 +2866,15 @@ fn verify_target_suites(
     base_opts: &ShaderOptions,
     target: &Target,
     reverse_create: bool,
+    modules: &Modules,
 ) -> Result<(VkPipeline, VkPipeline), Box<dyn std::error::Error>> {
     let ftz = target.declares_f32_flush();
     let opts = ShaderOptions {
         target: *target,
         ..base_opts.clone()
     };
-    let ref_words = production_stock_words(code, &opts)?;
-    let nat_words = registry_variant_words(target.addresses, ftz);
+    let ref_words = production_stock_words(code, &opts, modules)?;
+    let nat_words = registry_variant_words(target.addresses, ftz, modules);
     let (ref_pipe, nat_pipe) = if reverse_create {
         let nat_pipe = arena
             .runner()
@@ -3124,10 +3152,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_cli();
     if !cli.parity_only
         && !cli.trace_interp
-        && std::env::var_os("PENGVIN_S09_EXPECTED_MODULE").is_none()
+        && cli.modules.expected.is_none()
     {
         return Err(
-            "timing requires PENGVIN_S09_EXPECTED_MODULE from the production candidate export"
+            "timing requires --expected-module from the production candidate export"
                 .into(),
         );
     }
@@ -3173,8 +3201,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         target: amd_target,
         ..base_opts.clone()
     };
-    let ref_amd = production_stock_words(&code, &amd_opts)?;
-    let nat_amd_words = registry_variant_words(Addresses::Identity, true);
+    let ref_amd = production_stock_words(&code, &amd_opts, &cli.modules)?;
+    let nat_amd_words = registry_variant_words(Addresses::Identity, true, &cli.modules);
     if let (Some(r), Some(n)) = (
         inspect_radv_isa(ctx, &ref_amd, &[]),
         inspect_radv_isa(ctx, &nat_amd_words, &[]),
@@ -3205,6 +3233,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &base_opts,
         &amd_target,
         cli.reverse_create,
+        &cli.modules,
     ) {
         Ok(pipes) => pipes,
         Err(e) => {

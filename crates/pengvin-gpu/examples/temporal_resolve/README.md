@@ -24,8 +24,8 @@ Shared build artifacts can leave an exporter linked to the other checkout's
 registry; the production selection and digest checks must pass before timing.
 
 Set `VK_ICD_FILENAMES` to the patched RADV ICD and
-`VK_LOADER_LAYERS_DISABLE='~implicit~'`. Set `PENGVIN_S22_STOCK_MODULE` to the
-independent stock export and `PENGVIN_S22_EXPECTED_MODULE` to the candidate export.
+`VK_LOADER_LAYERS_DISABLE='~implicit~'`. Pass the independent stock export as
+`--stock-module STOCK` and the candidate export as `--expected-module CANDIDATE`.
 The replay requires the normal-build candidate to match that export. Timing also
 requires the production callback to select the candidate. The stock and candidate
 must differ. Any digest mismatch invalidates the timing qualification.
@@ -33,15 +33,16 @@ must differ. Any digest mismatch invalidates the timing qualification.
 Run these sequentially, with no concurrent GPU workload:
 
 ```sh
-temporal_resolve TITLE_DIR --mip-witness
-temporal_resolve TITLE_DIR --descriptor-witnesses
-temporal_resolve TITLE_DIR --random 1024 --edges
-temporal_resolve TITLE_DIR --random 128 --mip 1
-temporal_resolve TITLE_DIR --random 128 --mip 2
-temporal_resolve TITLE_DIR --random 128 --mip 3
-temporal_resolve TITLE_DIR --large
-temporal_resolve TITLE_DIR --time
-temporal_resolve TITLE_DIR --time --candidate-first
+modules="--stock-module STOCK --expected-module CANDIDATE"
+temporal_resolve TITLE_DIR $modules --mip-witness
+temporal_resolve TITLE_DIR $modules --descriptor-witnesses
+temporal_resolve TITLE_DIR $modules --random 1024 --edges
+temporal_resolve TITLE_DIR $modules --random 128 --mip 1
+temporal_resolve TITLE_DIR $modules --random 128 --mip 2
+temporal_resolve TITLE_DIR $modules --random 128 --mip 3
+temporal_resolve TITLE_DIR $modules --large
+temporal_resolve TITLE_DIR $modules --time
+temporal_resolve TITLE_DIR $modules --time --candidate-first
 ```
 
 The mip witness uses one 8×4 group and a 32×32 RGB9E5 image with five levels:
@@ -55,7 +56,7 @@ change exposure, relocate its address, vary normalized descriptor fields, and
 test byte bounds 0/1/3/4/5/7/8/9/16. Each case compares all outputs and guards
 and checks that the shader did not modify descriptor or constant-buffer memory.
 
-`PENGVIN_S22_MODULE` overrides only the candidate used for parity, allowing
+`--module FILE` overrides only the candidate used for parity, allowing
 negative controls. Timing rejects this override. In the qualified candidate,
 changing the single `OpConstant` value `0x04000000` to `0x04500000` changes point
 motion sampling to linear and fails the sampler witness. Changing the constant

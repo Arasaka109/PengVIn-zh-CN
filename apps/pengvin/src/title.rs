@@ -402,6 +402,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let settings = crate::settings::get();
     let display = &settings.display;
     pengvin_hle::modules::fidelityfx::models::choose(display.fsr4_model);
+    pengvin_hle::modules::fidelityfx::set_sharpness(display.fsr_sharpness);
     let xess = execute && display.upscaler == pengvin_loader::resolution::Upscaler::Xess;
     let shared = execute && settings.live_upscaling()
         && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
@@ -741,6 +742,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .filter(|state| state.sized)
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
+    unsafe { pengvin_loader::transient_pages::install(base, size) };
     let ultrawide = if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some())
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)

@@ -66,7 +66,6 @@ fn main() {
     let root = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(|dir| Path::new(&dir).join("..").join(".."))
         .unwrap_or_else(|| Path::new(".").to_path_buf());
-    println!("cargo:rustc-env=PENGVIN_SHADER_INPUTS={}", shader_inputs(&root));
     // Baked beside the revision: a copied install has no tree to ask, and the tree it came from
     // may have moved on. `None` says git could not tell, which is not the same as clean.
     let dirty = match dirty(&root) {
@@ -75,9 +74,10 @@ fn main() {
         None => "None",
     };
 
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("git.rs");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("shader_inputs"), shader_inputs(&root).to_hex().as_str()).unwrap();
     std::fs::write(
-        out,
+        out.join("git.rs"),
         format!(
             "const GIT_HASH: &str = {hash:?};\nconst GIT_COMMIT: &str = {commit:?};\nconst GIT_BRANCH: &str = {branch:?};\nconst GIT_COUNT: &str = {count:?};\nconst COMMIT_DATE: &str = {commit_date:?};\nconst GIT_DIRTY: Option<bool> = {dirty};\n"
         ),

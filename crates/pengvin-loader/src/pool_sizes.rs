@@ -17,10 +17,6 @@ pub(crate) const TRANSIENT: Site = Site {
 /// Pool 2's allocator hands out 32-bit offsets (0xffffffff for none): it takes less than 4 GiB.
 const POOL_2_LARGEST_MB: u64 = 4095;
 
-/// The title's transient page array (+0x75eaee0) holds 0x2c60 entries, with live globals right after it
-/// (+0x76011e0; Hufflez's Linux build, graphics.dlss-rt-pool-readers): any more pages need the moved array.
-const ARRAY_PAGES: u64 = 0x2c60;
-
 /// `graphics.preset = "ps5_pro"`: the PS5 Pro preset (Ultra BVH, RT sun and local shadows) needs pool 2 above the
 /// Series X 2,199 MiB (its allocator asserts at +0x2219650) and about 835 MiB of transient (RT pool) pages at
 /// 1440p, above Series X's 710; Hufflez's Linux build gives it 896 MiB of those (rt_pool_frames 0x3800). Its
@@ -29,13 +25,6 @@ const ARRAY_PAGES: u64 = 0x2c60;
 /// Physical: 2841000192/2952790016", the assert above on a 2.6 MiB request).
 const PS5_PRO_POOL_2_MB: u64 = 3840;
 const PS5_PRO_TRANSIENT_MB: u64 = 896;
-
-pub(crate) const ARRAY_USES: [Site; 4] = [
-    Site { at: 0x2473fa1, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x38, 0x6f, 0x17, 0x05] },
-    Site { at: 0x2474079, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x60, 0x6e, 0x17, 0x05] },
-    Site { at: 0x24740ec, what: "the transient page array (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0xed, 0x6d, 0x17, 0x05] },
-    Site { at: 0x5eb278d, what: "the transient page array (lea r8)", bytes: &[0x4c, 0x8d, 0x05, 0x4c, 0x87, 0x73, 0x01] },
-];
 
 const TRANSIENT_LARGEST_MB: u64 = 4095;
 
@@ -77,14 +66,6 @@ pub(crate) fn transient_code(mb: u64) -> Vec<u8> {
     code.push(0xbe);
     code.extend(pages.to_le_bytes());
     code
-}
-
-pub(crate) fn lea_code(site: &Site, base: usize, to: usize) -> Option<Vec<u8>> {
-    let end = (base + site.at + site.bytes.len()) as i128;
-    let disp = i32::try_from(to as i128 - end).ok()?;
-    let mut code = site.bytes[..3].to_vec();
-    code.extend(disp.to_le_bytes());
-    Some(code)
 }
 
 /// # Safety
@@ -130,33 +111,14 @@ pub unsafe fn apply(base: usize, size: usize, render: Option<(u32, u32)>, ps5_pr
         println!("pool 2: {pool_2_mb} MiB on either console {why}, in place of 2199 (Series X) and 1277 (Series S)");
     }
     let pages = transient_mb * 16;
-    let mut asked = vec![(&TRANSIENT, transient_code(transient_mb))];
-    let mut moved = None;
-    if pages > ARRAY_PAGES {
-        let first = base + ARRAY_USES[0].at;
-        let last = base + ARRAY_USES[3].at + ARRAY_USES[3].bytes.len();
-        let Ok(array) = pengvin_linux::mem::near(first..last, (pages * 8) as usize) else {
-            println!("transient pages: not applied: no memory in reach of the array's users for {pages} pages");
-            return;
-        };
-        let to = array.as_ptr() as usize;
-        let codes: Option<Vec<_>> = ARRAY_USES.iter().map(|site| lea_code(site, base, to)).collect();
-        let Some(codes) = codes else {
-            println!("transient pages: not applied: the array at {to:#x} is out of reach");
-            pengvin_linux::mem::unmap_near(array);
-            return;
-        };
-        asked.extend(ARRAY_USES.iter().zip(codes));
-        moved = Some(array);
+    let room = crate::transient_pages::room();
+    if pages > room {
+        println!("transient pages: not applied: the title's page array holds {room} pages, not {pages}");
+        return;
     }
     // SAFETY: the caller's promise.
-    if unsafe { write_all(base, size, "transient pages", &asked) } {
-        let array = moved.map_or("the title's array".to_string(), |array| format!("{pages} pages' array at {:#x}", array.as_ptr() as usize));
-        println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S); {array}");
-    } else if let Some(array) = moved {
-        // Another boot patch already sized these pages: leave the title's code alone and the
-        // mapping we never wired up goes back.
-        pengvin_linux::mem::unmap_near(array);
+    if unsafe { write_all(base, size, "transient pages", &[(&TRANSIENT, transient_code(transient_mb))]) } {
+        println!("transient pages: {transient_mb} MiB on either console {why}, in place of 710 (Series X) and 297 (Series S)");
     }
 }
 
@@ -165,23 +127,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_array_uses_aim_at_the_array_and_can_be_aimed_elsewhere() {
-        const IMAGE: usize = 0x1_4000_0000;
-        for site in &ARRAY_USES {
-            assert_eq!(lea_code(site, IMAGE, IMAGE + 0x75eaee0).as_deref(), Some(site.bytes), "{:#x}", site.at);
-            let moved = lea_code(site, IMAGE, IMAGE + 0x7000_0000).unwrap();
-            assert_eq!(moved[..3], site.bytes[..3]);
-            let disp = i32::from_le_bytes(moved[3..].try_into().unwrap()) as i64;
-            assert_eq!((IMAGE + site.at + 7) as i64 + disp, (IMAGE + 0x7000_0000) as i64);
-        }
-        assert_eq!(lea_code(&ARRAY_USES[0], IMAGE, IMAGE + 0x2473fa8 + (1 << 31)), None);
-    }
-
-    #[test]
-    #[ignore = "title: needs PENGVIN_TITLE_EXE, the title's game_scarlett_master.exe"]
+    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
     fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image().expect("PENGVIN_TITLE_EXE names the title's exe");
-        for site in POOL_2.iter().chain([&TRANSIENT]).chain(ARRAY_USES.iter()) {
+        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
+        for site in POOL_2.iter().chain([&TRANSIENT]) {
             // SAFETY: a buffer holding the image.
             assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
         }

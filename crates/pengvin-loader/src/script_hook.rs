@@ -1211,7 +1211,7 @@ pub use crate::route::flight::{
     BenchmarkResults, BenchmarkResultsAction, BenchmarkResultsHooks, BenchmarkRunOutcome,
     BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart, activate as arm_benchmark,
     benchmark_availability,
-    benchmark_curtain_active, benchmark_menu_accept, benchmark_preparation_error, benchmark_results_key, benchmark_route_hash,
+    benchmark_curtain_active, benchmark_holds_story_saves, benchmark_menu_accept, benchmark_preparation_error, benchmark_results_key, benchmark_route_hash,
     benchmark_title_build_id, builtin_benchmark_route_hash, install_benchmark_flight_hooks,
     install_benchmark_present_id_reader, install_benchmark_results_hooks,
     install_benchmark_session_hooks, poll_benchmark_results_keys, request_benchmark,

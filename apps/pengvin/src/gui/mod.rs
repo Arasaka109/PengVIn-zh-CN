@@ -271,6 +271,7 @@ impl App {
             app.set_settings_place(s(view::settings_place(snapshot)));
             app.set_has_install(snapshot.installed.is_some());
             app.set_installed(s(snapshot.installed.as_ref().map_or("", |installed| installed.commit.as_str())));
+            app.set_on_unstable(snapshot.installed.as_ref().is_some_and(|installed| installed.channel == Channel::Unstable));
             app.set_running(s(view::running()));
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
@@ -1043,6 +1044,8 @@ impl App {
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
                     app.set_restart_offered(!install::runs_installed());
+                    // Also when the build stayed: a switch onto the build already installed changes its channel.
+                    app.set_on_unstable(install::installed().is_some_and(|installed| installed.channel == Channel::Unstable));
                     if let Updated::To(commit) = updated {
                         app.set_installed(s(commit));
                         app.set_update_message(s("Update installed"));
@@ -1526,6 +1529,8 @@ impl App {
         let me = self.clone();
         app.on_set_text(move |key, raw| me.set_text(&key, &raw));
         let me = self.clone();
+        app.on_set_number(move |key, value| me.set_text(&key, &((f64::from(value) * 1e4).round() / 1e4).to_string()));
+        let me = self.clone();
         app.on_choose(move |key, index| me.choose(&key, usize::try_from(index).unwrap_or(usize::MAX)));
         let me = self.clone();
         app.on_clear(move |key| me.write(&key, None));
@@ -1582,6 +1587,7 @@ impl App {
         app.on_search_log(move |_| me.show_log());
         let me = self.clone();
         self.ui.window().on_winit_window_event(move |_, event| {
+            pengvin_gui::controller::window_event(&me.ui, event);
             me.window_event(event);
             EventResult::Propagate
         });
@@ -1631,6 +1637,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
+    // Home on a build from the unstable channel, with the moon.
+    app.app().set_page(Page::Home);
+    let was = app.app().get_on_unstable();
+    app.app().set_on_unstable(true);
+    let path = folder.join("home-unstable.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_on_unstable(was);
     // The new-profile form, open with a name typed in.
     app.app().set_page(Page::Profiles);
     app.app().set_new_profile_name(s("home"));
@@ -1759,7 +1773,22 @@ fn opened(args: Args) -> Result<(), String> {
     if notified.is_err() {
         app.ui.invoke_play_intro();
     }
+    let controllers = Rc::new(RefCell::new(None));
+    let running = controllers.clone();
+    let window = app.ui.as_weak();
+    let startup = slint::spawn_local(async move {
+        let Some(ui) = window.upgrade() else {
+            return;
+        };
+        match pengvin_gui::controller::ControllerWorker::start(&ui).await {
+            Ok(worker) => *running.borrow_mut() = Some(worker),
+            Err(error) => tracing::warn!(%error, "launcher controller worker could not start"),
+        }
+    })
+    .map_err(|error| error.to_string())?;
     let ran = slint::run_event_loop_until_quit().map_err(failed);
+    startup.abort();
+    drop(controllers.borrow_mut().take());
     APP.with(|slot| slot.borrow_mut().take());
     ran
 }
@@ -1784,6 +1813,36 @@ mod tests {
     fn settled(surface: &pengvin_gui::Offscreen) -> Vec<slint::Rgb8Pixel> {
         surface.frame();
         surface.frame()
+    }
+
+    #[test]
+    fn shoulder_tabs_keep_dirty_bindings_and_running_jobs() {
+        use pengvin_gui::{controller::Action, navigation::dispatch};
+        let (surface, _folder, _file, app) = settings_window("", None, "Graphics");
+        app.app().invoke_edit_bindings();
+        settled(&surface);
+        let row = app.app().get_binding_rows().row_data(0).unwrap();
+        app.app().invoke_rebind(row.index, if row.choice == 1 { 2 } else { 1 });
+        let mut pages = Vec::new();
+
+        for action in [Action::PreviousTab, Action::NextTab, Action::Cancel] {
+            dispatch(&app.ui, action);
+            settled(&surface);
+            pages.push(app.app().get_page());
+        }
+        let dirty = app.app().get_bindings_dirty();
+        app.app().invoke_discard_bindings();
+        app.state.borrow_mut().activity = Activity::Playing;
+        for action in [Action::PreviousTab, Action::Cancel] {
+            dispatch(&app.ui, action);
+            settled(&surface);
+            pages.push(app.app().get_page());
+        }
+
+        assert_eq!(pages, [Page::Bindings, Page::Bindings, Page::Bindings, Page::Home, Page::Home]);
+        assert!(dirty);
+        assert_eq!(app.state.borrow().activity, Activity::Playing);
+        assert!(!app.state.borrow().closing);
     }
 
     #[test]

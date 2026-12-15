@@ -278,7 +278,7 @@ fn gpu_flags((vendor, device): (u32, u32)) -> Result<Vec<Flag>, Failure> {
     let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
     Ok(vec![
         Flag::set(&format!("driver.vulkan={vulkan}"))?,
-        Flag::set(&format!("driver.env.{}={vendor:04x}:{device:04x}", pengvin_gpu::vk::context::GPU_ENV))?,
+        Flag::set(&format!("driver.gpu={vendor:04x}:{device:04x}"))?,
     ])
 }
 
@@ -657,12 +657,11 @@ mod chosen_tests {
             let asked = super::Asked { file: Some(std::path::PathBuf::from("/dev/null")), profile: None, flags: gpu_flags(gpu).unwrap() };
             asked.resolve().unwrap().settings.driver
         };
+        let card = |vendor, device| Some(pengvin_gpu::settings::Card { vendor, device });
         let amd = resolve((0x1002, 0x744c));
-        assert_eq!(amd.vulkan, crate::settings::Vulkan::Radv);
-        assert_eq!(amd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("PENGVIN_GPU", "1002:744c")]);
+        assert_eq!((amd.vulkan, amd.gpu), (crate::settings::Vulkan::Radv, card(0x1002, 0x744c)));
         let nvidia = resolve((0x10de, 0x2487));
-        assert_eq!(nvidia.vulkan, crate::settings::Vulkan::Host);
-        assert_eq!(pengvin_gpu::vk::context::parse_gpu(&nvidia.env.values().next().unwrap()), Some((0x10de, 0x2487)));
+        assert_eq!((nvidia.vulkan, nvidia.gpu), (crate::settings::Vulkan::Host, card(0x10de, 0x2487)));
     }
 
     #[test]

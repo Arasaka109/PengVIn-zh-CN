@@ -1097,41 +1097,11 @@ fn push_retired(item: Retired) {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static BEFORE_LANE_LOCKS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Set `PENGVIN_LOCKFREE_LANE_POINTS=0` to revert to locking every lane's submit mutex
-/// in `active_lane_points`. Default ON: reads `lane.claimed` lock-free so simulation and
-/// `pengvin-retire` never stall behind a blocked `vkQueueSubmit2`.
-fn lockfree_lane_points() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PENGVIN_LOCKFREE_LANE_POINTS").as_deref() != Ok("0"))
-}
-
-fn active_lane_points_lockfree(lanes: &[LaneState]) -> [u64; LANES] {
+/// Reads `lane.claimed` lock-free so simulation and `pengvin-retire` never stall behind a blocked
+/// `vkQueueSubmit2`.
+fn active_lane_points(lanes: &[LaneState]) -> [u64; LANES] {
     std::array::from_fn(|k| match lanes.get(k) {
         Some(lane) => lane.claimed.load(Ordering::Acquire),
-        None => LAST[k].load(Ordering::Acquire),
-    })
-}
-
-fn active_lane_points(lanes: &[LaneState]) -> [u64; LANES] {
-    #[cfg(test)]
-    if let Some(reached) = BEFORE_LANE_LOCKS.with(|tx| tx.borrow_mut().take()) {
-        let _ = reached.send(());
-        return active_lane_points_locked(lanes);
-    }
-    if lockfree_lane_points() {
-        return active_lane_points_lockfree(lanes);
-    }
-    active_lane_points_locked(lanes)
-}
-
-fn active_lane_points_locked(lanes: &[LaneState]) -> [u64; LANES] {
-    std::array::from_fn(|k| match lanes.get(k) {
-        Some(lane) => *lane.lock.lock().unwrap_or_else(|e| e.into_inner()),
         None => LAST[k].load(Ordering::Acquire),
     })
 }
@@ -2945,18 +2915,12 @@ fn submit_inner(
             let done = completed_lanes(clocks);
             let must_graphics = zeros.iter().any(|z| needs_graphics(z));
             let lane_idle = done[lane] >= LAST[lane].load(Ordering::Acquire);
-            static INLINE_ALWAYS: OnceLock<bool> = OnceLock::new();
-            let inline_always = *INLINE_ALWAYS.get_or_init(|| {
-                std::env::var("PENGVIN_INLINE_PROLOGUE_ALWAYS")
-                    .map(|v| v != "0")
-                    .unwrap_or(true)
-            });
             let can_inline = can_inline_prologue(
                 vk.lane_is_dma(lane),
                 lane,
                 must_graphics,
                 lane_idle,
-                inline_always && !super::queue::card_waits_running(),
+                !super::queue::card_waits_running(),
             );
             if can_inline {
                 if let Some(rec) = record_prologue_cmd(vk, &mut p, lane, done[lane], inits, zeros, pending, compacts, Tail::Prologue) {
@@ -3484,33 +3448,20 @@ mod tests {
 
     #[test]
     fn a_sweep_promotes_behind_a_submit_in_flight_when_the_thing_was_let_go() {
-        let lanes = Arc::new(vec![
+        let lanes = vec![
             LaneState::new(0, 4),
             LaneState::new(0, 9),
-        ]);
-        let pending = Arc::new(Mutex::new(Vec::new()));
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut in_flight = lanes[0].lock.lock().unwrap();
+        ];
+        let pending = Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
+        let _in_flight = lanes[0].lock.lock().unwrap();
+        lanes[0].claimed.store(5, Ordering::Release);
         let freed = Arc::new(AtomicBool::new(false));
         pending.lock().unwrap().push(PendingSince { born: 0, max_turn: 0, thing: Box::new(Held(freed.clone())) });
         count.store(1, Ordering::SeqCst);
-        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-        let sweep = {
-            let (lanes, pending, count) = (Arc::clone(&lanes), Arc::clone(&pending), Arc::clone(&count));
-            std::thread::spawn(move || {
-                BEFORE_LANE_LOCKS.with(|tx| *tx.borrow_mut() = Some(reached_tx));
-                let snapshot = OpenSnapshot { watermark: 0, entries: Vec::new() };
-                let mut promoted = Vec::new();
-                promote_clear(&pending, &count, &snapshot, &lanes, &mut promoted);
-                promoted
-            })
-        };
-        reached_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the sweep reached the lane locks");
-        assert!(!sweep.is_finished(), "promoted before the submission in flight published its point");
-        assert!(pending.try_lock().is_ok(), "the sweep waits for a lane holding the pending list");
-        *in_flight = 5;
-        drop(in_flight);
-        let mut promoted = sweep.join().unwrap();
+        let snapshot = OpenSnapshot { watermark: 0, entries: Vec::new() };
+        let mut promoted = Vec::new();
+        promote_clear(&pending, &count, &snapshot, &lanes, &mut promoted);
         assert_eq!(promoted.len(), 1);
         assert_eq!(promoted[0].points[0], 5, "promoted behind the point the submission in flight signals");
         assert_eq!(promoted[0].points[1], 9);
@@ -3694,29 +3645,7 @@ mod submission_observer_tests {
     use super::*;
 
     #[test]
-    fn active_lane_points_serializes_past_in_flight_submit_lock() {
-        let lanes = Arc::new(vec![
-            LaneState::new(0, 4),
-            LaneState::new(0, 9),
-        ]);
-        let mut guard = lanes[0].lock.lock().unwrap();
-        let reader_lanes = Arc::clone(&lanes);
-        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            BEFORE_LANE_LOCKS.with(|tx| *tx.borrow_mut() = Some(reached_tx));
-            active_lane_points(&reader_lanes)
-        });
-        reached_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the reader reached the lane locks");
-        assert!(!reader.is_finished(), "must wait for in-flight submit holding lane lock");
-        *guard = 5;
-        drop(guard);
-        let points = reader.join().unwrap();
-        assert_eq!(points[0], 5);
-        assert_eq!(points[1], 9);
-    }
-
-    #[test]
-    fn active_lane_points_lockfree_observes_claimed_without_blocking() {
+    fn active_lane_points_observes_claimed_without_blocking() {
         let lanes = vec![
             LaneState::new(0, 4),
             LaneState::new(0, 9),
@@ -3724,7 +3653,7 @@ mod submission_observer_tests {
         let _guard = lanes[0].lock.lock().unwrap();
         lanes[0].claimed.store(5, Ordering::Release);
         // Must return immediately while lane[0].lock is still held, and see the claimed point 5.
-        let points = active_lane_points_lockfree(&lanes);
+        let points = active_lane_points(&lanes);
         assert_eq!(points[0], 5);
         assert_eq!(points[1], 9);
     }

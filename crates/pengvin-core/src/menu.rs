@@ -365,14 +365,8 @@ impl State {
 
 static STORY_SAVES: AtomicU64 = AtomicU64::new(0);
 
-pub fn story_save_committed(name: &str) {
-    if !ON.load(Ordering::Relaxed) {
-        return;
-    }
-    if name
-        .strip_prefix("SARC")
-        .is_some_and(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_digit()))
-    {
+pub fn story_save_committed() {
+    if ON.load(Ordering::Relaxed) {
         STORY_SAVES.fetch_add(1, Ordering::Release);
     }
 }

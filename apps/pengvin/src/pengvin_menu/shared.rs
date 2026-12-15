@@ -31,6 +31,7 @@ pub const MULTIPLIER: &str = "display.dlss_frame_generation_frames";
 pub const HDR: &str = "display.hdr";
 pub const TEXTURE_DETAIL: &str = "display.texture_detail";
 pub const FSR4_MODEL: &str = "display.fsr4_model";
+pub const FSR_SHARPNESS: &str = "display.fsr_sharpness";
 pub const RAY_TRACING: &str = "display.ray_tracing";
 /// The Custom ray tracing parts, in `host_rt::parts::Part::ALL`'s order.
 pub const RAY_TRACED: [&str; 3] = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
@@ -60,6 +61,7 @@ pub const KEYS: &[&str] = &[
     UPSCALER,
     UPSCALER_QUALITY,
     FSR4_MODEL,
+    FSR_SHARPNESS,
     FRAME_GENERATION,
     DLSS,
     DLSS_PRESET,

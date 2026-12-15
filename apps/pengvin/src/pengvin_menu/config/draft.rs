@@ -167,7 +167,7 @@ rows! {
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, shared::quality_index(display().upscaler_quality) => super::reset_upscaler_quality();
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, display().fsr4_model.row() => super::reset_fsr4_model();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, super::dlss_index(display()) => super::reset_dlss_preset();
-    SID_SHARPNESS = 13: upscaler_sharpness, set_upscaler_sharpness, f32, super::DEFAULT_SHARPNESS;
+    SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, display().fsr_sharpness.get() => super::reset_fsr_sharpness();
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, inherited_generation() => super::reset_frame_generation();
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
     SID_REFLEX = 22: reflex_mode, set_reflex_mode, i32, super::DEFAULT_REFLEX;
@@ -332,7 +332,7 @@ pub fn finish() {
         super::apply_ray_tracing();
     }
     if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection()) {
-        ultrawide::sync_upscaler_scale();
+        ultrawide::ask_upscaler();
     }
     if generation != (super::frame_gen_backend(), super::frame_gen_mode()) {
         super::apply_generation();

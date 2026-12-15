@@ -45,7 +45,33 @@ pub struct Settings {
     pub mip_bias: MipBias,
     /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
     pub fg_capture: Option<FgCapture>,
+    pub card: Option<Card>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Card {
+    pub vendor: u32,
+    pub device: u32,
+}
+
+impl From<Card> for String {
+    fn from(card: Card) -> Self {
+        format!("{:04x}:{:04x}", card.vendor, card.device)
+    }
+}
+
+impl TryFrom<String> for Card {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (vendor, device) = crate::vk::context::parse_gpu(&text)
+            .ok_or_else(|| format!("`{text}` is not vendor:device in hex, as 1002:744c"))?;
+        Ok(Self { vendor, device })
+    }
+}
+
+pengvin_core::text!(Card);
 
 #[derive(Debug, Clone)]
 pub struct FgCapture {
@@ -274,6 +300,7 @@ impl Settings {
             fast_shaders: true,
             mip_bias: MipBias::default(),
             fg_capture: None,
+            card: None,
         }
     }
 }

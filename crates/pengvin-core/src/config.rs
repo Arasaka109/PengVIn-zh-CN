@@ -66,6 +66,7 @@ pub enum Shape {
     Text,
     Path,
     Choice { options: Vec<Choice>, open: bool },
+    Slider { min: f64, max: f64, step: f64 },
 }
 
 pub trait Setting {
@@ -430,9 +431,20 @@ macro_rules! section {
 
 #[macro_export]
 macro_rules! bounded {
+    (@shape $name:ident) => {
+        $crate::text!($name);
+    };
+    (@shape $name:ident, $min:literal, $max:literal, $step:literal) => {
+        impl $crate::config::Setting for $name {
+            fn shape() -> $crate::config::Shape {
+                $crate::config::Shape::Slider { min: $min, max: $max, step: $step }
+            }
+        }
+    };
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident($ty:ty) $(= $default:expr)?, $value:ident if $check:expr, $expected:literal
+        $(, slider $min:literal ..= $max:literal by $step:literal)?
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize)]
@@ -461,7 +473,7 @@ macro_rules! bounded {
             }
         )?
 
-        $crate::text!($name);
+        $crate::bounded!(@shape $name $(, $min, $max, $step)?);
 
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {

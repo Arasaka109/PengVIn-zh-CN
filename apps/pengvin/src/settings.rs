@@ -10,7 +10,7 @@ use pengvin_gpu::console::Console;
 use pengvin_gpu::external::dlss::{self, Dlss};
 use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
-use pengvin_gpu::settings::{CardDetail, DiscardPoison, DiscardZero, FrameStart, KeptMb, MipBias, TargetsOnCard};
+use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameStart, KeptMb, MipBias, TargetsOnCard};
 use pengvin_gpu::topology::Affinity;
 use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
@@ -158,6 +158,8 @@ pengvin_core::section! {
         #[title = "FSR 4 model"]
         #[help = "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards without FP8."]
         pub fsr4_model: pengvin_hle::modules::fidelityfx::models::Fsr4Model = pengvin_hle::modules::fidelityfx::models::Fsr4Model::Auto,
+        #[title = "FSR sharpness"]
+        pub fsr_sharpness: FsrSharpness = FsrSharpness::default(),
         #[title = "Frame generation"]
         #[help = "Disabled during benchmarks."]
         pub frame_generation: bool = false,
@@ -333,6 +335,9 @@ pengvin_core::section! {
         #[title = "Vulkan driver"]
         #[help = "Auto uses patched RADV on AMD and the system driver on NVIDIA."]
         pub vulkan: Vulkan = Vulkan::Auto,
+        #[title = "Graphics card"]
+        #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
+        pub gpu: Option<Card> = None,
     }
     maps {
         pub env: BTreeMap<EnvName, String>,
@@ -710,8 +715,6 @@ pengvin_core::section! {
         pub shadow_batch: bool = false,
         #[help = "Mip levels added to the title's texture LOD bias, -3 to 1. Below 0 is sharper, with more shimmer."]
         pub mip_bias: MipBias = MipBias::default(),
-        #[help = "AMD FSR's sharpening in place of the title's: 0 (none) to 1 (most). Empty keeps the title's."]
-        pub fsr_sharpness: Option<FsrSharpness> = None,
         #[help = "The title's view distance, 1 to 3, over the pause menu's View Distance. Empty keeps the menu's."]
         pub lod_scale: Option<LodScale> = None,
         #[help = "Automatic: GFX12 cards with >= 14 GiB local VRAM compress targets in card-only memory (about 3 GB more at 4K); others keep them in title memory for the pager."]
@@ -1060,6 +1063,31 @@ fn each_anti_lag(table: &mut toml::Table) -> bool {
     folded
 }
 
+fn fold_fsr_sharpness(part: &mut toml::Table) -> bool {
+    let Some(toml::Value::Table(dev)) = part.get_mut("dev") else {
+        return false;
+    };
+    let Some(strength) = dev.remove("fsr_sharpness") else {
+        return false;
+    };
+    if let toml::Value::Table(display) = part.entry("display").or_insert_with(|| toml::Table::new().into()) {
+        display.entry("fsr_sharpness").or_insert(strength);
+    }
+    true
+}
+
+fn each_part(table: &mut toml::Table, mut fold: impl FnMut(&mut toml::Table) -> bool) -> bool {
+    let mut folded = fold(table);
+    if let Some(toml::Value::Table(profiles)) = table.get_mut("profile") {
+        for (_, part) in profiles.iter_mut() {
+            if let toml::Value::Table(part) = part {
+                folded |= fold(part);
+            }
+        }
+    }
+    folded
+}
+
 /// A config file's layer. A file that still has a key a later one replaced is read as that one.
 fn layer_of(text: &str) -> Result<SettingsLayer, String> {
     toml::from_str(text).or_else(|error: toml::de::Error| {
@@ -1068,7 +1096,10 @@ fn layer_of(text: &str) -> Result<SettingsLayer, String> {
             return Err(error.to_string());
         };
         // Every old key folds: `|`, not `||`.
-        if !(each_display(&mut table, |display| fold_fsr4(display) | drop_paper_white(display)) | each_anti_lag(&mut table)) {
+        if !(each_display(&mut table, |display| fold_fsr4(display) | drop_paper_white(display))
+            | each_anti_lag(&mut table)
+            | each_part(&mut table, fold_fsr_sharpness))
+        {
             return Err(error.to_string());
         }
         toml::Value::Table(table).try_into().map_err(|error: toml::de::Error| error.to_string())
@@ -1123,7 +1154,25 @@ fn fold_anti_lag_kept(part: &mut dyn toml_edit::TableLike, above: Option<&str>) 
     }
 }
 
+fn fold_fsr_sharpness_kept(part: &mut dyn toml_edit::TableLike) {
+    let Some(dev) = part.get_mut("dev").and_then(toml_edit::Item::as_table_like_mut) else {
+        return;
+    };
+    let Some(strength) = dev.remove("fsr_sharpness") else {
+        return;
+    };
+    if !part.contains_key("display") {
+        part.insert("display", implicit());
+    }
+    if let Some(display) = part.get_mut("display").and_then(toml_edit::Item::as_table_like_mut)
+        && !display.contains_key("fsr_sharpness")
+    {
+        display.insert("fsr_sharpness", strength);
+    }
+}
+
 fn fold_kept(document: &mut toml_edit::DocumentMut) {
+    fold_fsr_sharpness_kept(document.as_table_mut());
     if let Some(display) = document.get_mut("display").and_then(toml_edit::Item::as_table_like_mut) {
         fold_display_kept(display);
     }
@@ -1143,6 +1192,7 @@ fn fold_kept(document: &mut toml_edit::DocumentMut) {
                 fold_display_kept(display);
             }
             if let Some(layer) = layer.as_table_like_mut() {
+                fold_fsr_sharpness_kept(layer);
                 fold_anti_lag_kept(layer, above.as_deref());
             }
         }
@@ -1689,6 +1739,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         },
         marks: s.dev.marks,
         fast_shaders: s.display.fast_shaders,
+        card: s.driver.gpu,
     }
 }
 
@@ -1726,7 +1777,6 @@ pub fn install(settings: &Settings) {
         mouse_aim_sensitivity: s.input.mouse_aim_sensitivity,
         fly,
         fly_where: s.dev.fly_where,
-        fsr_sharpness: s.dev.fsr_sharpness,
         keys: pengvin_hle::settings::Keys {
             always: s.dev.keys.always.clone(),
             menu: if s.dev.script.benchmark_flight.is_none() {

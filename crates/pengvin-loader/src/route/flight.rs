@@ -1472,6 +1472,28 @@ struct PlayerPosition {
     clock: Option<(u32, u32)>,
     weather: Option<std::num::NonZeroU32>,
     conditions_applied: bool,
+    _story_saves: StorySaveHold,
+}
+
+static STORY_SAVE_HOLDS: AtomicU32 = AtomicU32::new(0);
+
+struct StorySaveHold;
+
+impl StorySaveHold {
+    fn take() -> Self {
+        STORY_SAVE_HOLDS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for StorySaveHold {
+    fn drop(&mut self) {
+        STORY_SAVE_HOLDS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn benchmark_holds_story_saves() -> bool {
+    STORY_SAVE_HOLDS.load(Ordering::Acquire) != 0
 }
 
 impl PlayerPosition {
@@ -1493,6 +1515,7 @@ impl PlayerPosition {
                 n.call(Native::GetWeather, &mut cells(&[]), 0, 1).0[0] as u32,
             ),
             conditions_applied: false,
+            _story_saves: StorySaveHold::take(),
         }
     }
 
@@ -3043,6 +3066,7 @@ mod tests {
             clock: None,
             weather: None,
             conditions_applied: false,
+            _story_saves: StorySaveHold::take(),
         };
         let mut calls = Vec::new();
         saved.restore_transform(|native, args| calls.push((native, args.to_vec())));
@@ -3236,6 +3260,7 @@ mod tests {
                 clock: Some((8, 15)),
                 weather: std::num::NonZeroU32::new(1),
                 conditions_applied: true,
+                _story_saves: StorySaveHold::take(),
             });
             let first_id = flight.finish(BenchmarkEnd::Interrupted).unwrap().run_id;
             let mut slot = Some(flight);

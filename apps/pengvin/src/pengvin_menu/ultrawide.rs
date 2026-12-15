@@ -343,6 +343,10 @@ static UPSCALER_ASKED: AtomicBool = AtomicBool::new(false);
 static LAST_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
 const SWITCH_SETTLE_MS: u64 = 5000;
 
+pub fn ask_upscaler() {
+    UPSCALER_ASKED.store(true, Ordering::Release);
+}
+
 /// Switches to the menu's upscaler once settings have closed: called on the title's settings poll.
 pub fn flush_upscaler() {
     if UPSCALER_ASKED.load(Ordering::Acquire) && !super::page::is_active() && UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
@@ -379,7 +383,7 @@ pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
 /// destroyed and made again, so FidelityFX's context and its FSR 3 or 4 come anew), and another (`+0x26192a0`)
 /// re-runs the size routine (`+0x7e92f0`) and with it the render size and the largest render size the targets
 /// follow (writing `+0x90` alone left those behind, #1990).
-pub fn sync_upscaler_scale() {
+fn sync_upscaler_scale() {
     let picked = config::upscaler_backend();
     // Off renders at 1.0 whatever the quality row says: a change there switches nothing.
     let quality = if picked == UpscalerBackend::Native as i32 { 0 } else { config::upscaler_quality() };

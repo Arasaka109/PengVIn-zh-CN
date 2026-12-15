@@ -1,3 +1,5 @@
+pub mod controller;
+pub mod navigation;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,14 +17,17 @@ pub use ui::*;
 pub const ICON: &[u8] = include_bytes!("../assets/icon-256.png");
 
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    let _suspended = controller::NativeDialog::suspend();
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
 pub fn pick_file(title: &str) -> Option<PathBuf> {
+    let _suspended = controller::NativeDialog::suspend();
     rfd::FileDialog::new().set_title(title).pick_file()
 }
 
 pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
+    let _suspended = controller::NativeDialog::suspend();
     rfd::FileDialog::new().set_title(title).set_file_name(name).save_file()
 }
 

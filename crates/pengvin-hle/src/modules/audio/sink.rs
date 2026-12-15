@@ -418,23 +418,13 @@ impl PcmRing {
     }
 }
 
-/// The reserve each sink keeps beneath what the title sees ([`PcmRing::with_reserve`]): 40 ms, or
-/// `PENGVIN_AUDIO_RESERVE_MS` (0 to 200). The title keeps only a few ms queued ahead of the device;
-/// a write a few ms late was a gap (a crackle) before, and in a busy scene its mixing runs a few
-/// periods behind for a while, which 25 ms did not cover.
-const DEFAULT_RESERVE_MS: u32 = 40;
+/// The reserve each sink keeps beneath what the title sees ([`PcmRing::with_reserve`]). The title keeps
+/// only a few ms queued ahead of the device; a write a few ms late was a gap (a crackle) before, and in
+/// a busy scene its mixing runs a few periods behind for a while, which 25 ms did not cover.
+const RESERVE_MS: u32 = 40;
 
 pub(crate) fn reserve_frames(sample_rate: u32) -> usize {
-    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let ms = *MS.get_or_init(|| {
-        let ms = std::env::var("PENGVIN_AUDIO_RESERVE_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(DEFAULT_RESERVE_MS, |ms| ms.min(200));
-        tracing::info!(reserve_ms = ms, "audio sink: a reserve beneath what the title sees (PENGVIN_AUDIO_RESERVE_MS)");
-        ms
-    });
-    (u64::from(sample_rate) * u64::from(ms) / 1000) as usize
+    (u64::from(sample_rate) * u64::from(RESERVE_MS) / 1000) as usize
 }
 
 trait AudioBackend: Send {

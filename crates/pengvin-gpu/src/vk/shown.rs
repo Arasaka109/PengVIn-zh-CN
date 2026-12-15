@@ -168,6 +168,19 @@ fn timed_on(swapchain: VkSwapchainKHR) -> pengvin_probe::MutexGuard<'static, Tim
     t
 }
 
+/// Timing records read back since [`outcomes`] was last asked, by present id: when the present's first pixel went out
+/// (on this host's clock where the record's time maps to it), or `None` where the window system said it did not.
+static OUTCOMES: std::sync::Mutex<VecDeque<(u64, Record)>> = std::sync::Mutex::new(VecDeque::new());
+const OUTCOMES_KEPT: usize = 1024;
+
+pub(crate) fn outcomes() -> Vec<(u64, Option<Option<Instant>>)> {
+    let mut outcomes = OUTCOMES.lock().unwrap_or_else(|e| e.into_inner());
+    outcomes
+        .drain(..)
+        .map(|(id, record)| (id, match record { Record::Out(at) => Some(at), Record::NotOut => None }))
+        .collect()
+}
+
 pub(crate) fn may_time(swapchain: VkSwapchainKHR) -> bool {
     let t = timed_on(swapchain);
     !t.off && t.asked.len() < TIMING_ASKED_MOST
@@ -231,6 +244,11 @@ impl Timed {
             if matches!(record, Record::Out(_)) {
                 crate::light::Counter::Confirmed.add(1);
             }
+            let mut outcomes = OUTCOMES.lock().unwrap_or_else(|e| e.into_inner());
+            if outcomes.len() >= OUTCOMES_KEPT {
+                outcomes.pop_front();
+            }
+            outcomes.push_back((id, record));
             self.read.push_back((id, record));
         }
     }
@@ -452,6 +470,12 @@ fn placed(time: Duration, now: Duration, instant: Instant) -> Option<Instant> {
 /// is read from its first present on, and one whose refresh is not known has none. The window system learns it from
 /// the presents it shows (Mesa's Wayland swapchain from the compositor's feedback), and Mesa reads it back under a
 /// lock, as two values.
+/// The refresh period [`read_refresh`] gives, read under [`presenting`] by a presenter that does not wait on its presents
+/// (frame generation's pacing thread): the shortest period where the refresh is variable.
+pub(crate) fn refresh_period(_: &Presenting, ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Duration> {
+    read_refresh(ctx, swapchain).map(|r| r.period)
+}
+
 fn read_refresh(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Refresh> {
     let get = ctx.dev.get_swapchain_timing_properties_ext?;
     let mut props = VkSwapchainTimingPropertiesEXT {

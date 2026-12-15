@@ -543,11 +543,11 @@ pub unsafe fn apply(base: usize, size: usize, fields: Vec<Field>) {
     }
 }
 
-/// The title image laid out at its RVAs, from `PENGVIN_TITLE_EXE` (game_scarlett_master.exe 1.0.2.1), for offline
+/// The title image laid out at its RVAs, from config.toml's game (game_scarlett_master.exe 1.0.2.1), for offline
 /// checks of patch sites.
 #[cfg(test)]
 pub(crate) fn title_image() -> Option<Vec<u8>> {
-    let path = std::env::var_os("PENGVIN_TITLE_EXE")?;
+    let path = pengvin_core::paths::configured("game")?.join("game_scarlett_master.exe");
     let file = std::fs::read(path).ok()?;
     let info = pengvin_pe::ImageInfo::parse(&file).ok()?;
     let end = info.sections.iter().map(|s| (s.rva + s.virtual_size.max(s.file_size)) as usize).max()?;
@@ -706,9 +706,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "title: needs PENGVIN_TITLE_EXE, the title's game_scarlett_master.exe"]
+    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
     fn every_site_and_member_checks_out_on_the_title() {
-        let image = title_image().expect("PENGVIN_TITLE_EXE names the title's exe");
+        let image = title_image().expect("game in config.toml holds the title's exe");
         let (base, size) = (image.as_ptr() as usize, image.len());
         for site in [&CALL, &GRAPHICS_READS[0], &GRAPHICS_READS[1], &SYSTEM_DESCRIPTOR, &CONTAINER_OFFSETS] {
             // SAFETY: a buffer holding the image.

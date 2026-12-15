@@ -12,8 +12,6 @@ mod rva {
     pub const RT_ALLOC_BRANCH2: usize = 0x193E202;
     pub const PAGE_POOL_INIT: usize = 0x1D488AC;
     pub const PAGE_POOL_RESERVE: usize = 0x5EB2780;
-    pub const PAGE_ARRAY_OLD: usize = 0x75EAEE0;
-    pub const PAGE_ARRAY_USERS: [usize; 4] = [0x2473FA4, 0x247407C, 0x24740EF, 0x5EB2790];
 
     pub const UI_PROJ_HOOK: usize = 0x4FA3227;
     pub const UI_PROJ_BACK_CMP: usize = 0x4FA322C;
@@ -126,7 +124,6 @@ mod rva {
 
 const HUD_SIZE_OFFSET: usize = 0x20;
 const HUD_MEM: usize = 0x2000;
-const PAGES_MEM: usize = 0x10_0000;
 pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -815,34 +812,23 @@ fn boot_pools(base: usize, rx: u32, ry: u32, uw: u32, uh: u32, pool_px: Option<u
     }
 
     if let Some(px) = pool_px {
-        if let Some(pages_addr) = alloc_near_image(base, PAGES_MEM) {
-            let pages_rva = pages_addr.wrapping_sub(base);
-            let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
-            let mut c = vec![0x90; 7];
-            c.push(0xbe);
-            c.extend(pages.to_le_bytes());
-            c.extend(hex("4889f148c1e110e8"));
-            c.extend(rel(rva::PAGE_POOL_RESERVE, rva::PAGE_POOL_INIT + c.len() + 4));
-            patches.push((
-                rva::PAGE_POOL_INIT,
-                hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"),
-                c,
-            ));
-            for d in rva::PAGE_ARRAY_USERS {
-                patches.push((
-                    d,
-                    rel(rva::PAGE_ARRAY_OLD, d + 4).to_vec(),
-                    rel(pages_rva, d + 4).to_vec(),
-                ));
-            }
-            tracing::info!(
-                "ultrawide: grew 64K page pool to {pages} pages ({} MB) @ {pages_addr:#x}",
-                (pages as u64 * 64) / 1024
-            );
-        } else {
-            tracing::warn!("ultrawide: alloc_near_image failed for page pool expansion");
+        let pages = (STOCK_POOL_PAGES as u64 * px / (3840 * 2160)).min(crate::transient_pages::ROOM_PAGES);
+        if pages > crate::transient_pages::room() {
+            tracing::warn!("ultrawide: the title's page array has no room for the page pool's {pages} pages");
             return false;
         }
+        let pages = pages as u32;
+        let mut c = vec![0x90; 7];
+        c.push(0xbe);
+        c.extend(pages.to_le_bytes());
+        c.extend(hex("4889f148c1e110e8"));
+        c.extend(rel(rva::PAGE_POOL_RESERVE, rva::PAGE_POOL_INIT + c.len() + 4));
+        patches.push((
+            rva::PAGE_POOL_INIT,
+            hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"),
+            c,
+        ));
+        tracing::info!("ultrawide: grew 64K page pool to {pages} pages ({} MB)", (pages as u64 * 64) / 1024);
     } else if read_img(base, rva::PAGE_POOL_INIT, 5) == Some(hex("b890120000")) {
         patches.push((rva::PAGE_POOL_INIT, hex("b890120000"), hex("b8602c0000")));
     }

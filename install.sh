@@ -203,6 +203,14 @@ installed_commit() {
   [[ $current =~ ^[a-f0-9]{12}$ ]] && git -C "$src" rev-parse --verify -q "$current^{commit}"
 }
 
+# The installed build keeps the channel that put it there, with its commit, so the launcher knows which one it is on.
+# Only how it looks depends on this, so a failure to write it leaves the update installed.
+record_channel() {
+  local folder
+  folder=$(readlink -f "$data/current") || return 0
+  printf '%s %s\n' "$branch" "$release" >"$folder/.channel" && mv -f "$folder/.channel" "$folder/channel" || :
+}
+
 installed() {
   local current
   current=$(readlink -f "$data/current") || return 1
@@ -271,6 +279,7 @@ main() {
     progress confirm
     installed || stop "The installed version does not match the signed release." 40
   fi
+  record_channel
   [[ $mode == install ]] || return 0
   exec 9>&-
   if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then

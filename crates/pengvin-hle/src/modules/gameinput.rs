@@ -16,12 +16,6 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-mod hid;
-
-mod evdev;
-
-mod sdl_map;
-
 pub(super) mod mouse;
 
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -361,6 +355,20 @@ struct KeyState {
     code_point: u32,
     virtual_key: u8,
     dead_key: bool,
+}
+
+/// Keep the host representation separate from the public mod/GameInput ABI.
+fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
+    use pengvin_linux::input as host;
+    let buttons = [(host::MENU, MENU), (host::VIEW, VIEW), (host::A, A), (host::B, B),
+        (host::X, X), (host::Y, Y), (host::UP, UP), (host::DOWN, DOWN),
+        (host::LEFT, LEFT), (host::RIGHT, RIGHT), (host::LEFT_SHOULDER, LEFT_SHOULDER),
+        (host::RIGHT_SHOULDER, RIGHT_SHOULDER), (host::LEFT_STICK, LEFT_STICK),
+        (host::RIGHT_STICK, RIGHT_STICK)].into_iter()
+        .filter(|(source, _)| state.buttons & source != 0)
+        .fold(0, |all, (_, target)| all | target);
+    PadState { buttons, left_trigger: state.left_trigger, right_trigger: state.right_trigger,
+        left_x: state.left_x, left_y: state.left_y, right_x: state.right_x, right_y: state.right_y }
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -1825,14 +1833,17 @@ extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState
     n as u32
 }
 extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
-    match &reading(this).value {
-        Value::Pad(state) if !out.is_null() => {
-            // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
-            true
-        }
-        _ => false,
+    if out.is_null() {
+        return false;
     }
+    let Value::Pad(state) = &reading(this).value else {
+        // SAFETY: the caller provides a writable PadState even for a keyboard reading.
+        unsafe { out.write(PadState::default()) };
+        return false;
+    };
+    // SAFETY: the caller provides a writable PadState.
+    unsafe { out.write(*state) };
+    true
 }
 extern "win64" fn nothing(_: *const c_void) -> usize {
     0
@@ -2734,7 +2745,7 @@ mod x11_host {
 
     #[derive(Default)]
     pub(super) struct Host {
-        pads: super::evdev::Pads,
+        pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
         own: [u32; PADS],
         results_pad: PadState,
@@ -2776,7 +2787,8 @@ mod x11_host {
     impl Source for Host {
         fn pads(&mut self) -> [Option<PadState>; PADS] {
             let focused = window::focused();
-            let connected = self.pads.connected(focused);
+            let connected: Vec<_> = self.pads.connected(focused).into_iter()
+                .map(|(id, state)| (id, title_pad(state))).collect();
             self.held_exit(&connected);
             let touring = pengvin_loader::tour_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
@@ -2954,6 +2966,30 @@ mod x11_host {
                 self.pads.rumble(id, low, high);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod host_snapshot_tests {
+    use super::*;
+    #[test]
+    fn host_conversion_preserves_gameinput_and_mod_abi() {
+        use pengvin_linux::input as host;
+        // External GameInputGamepadState/Pad C layout: seven consecutive 32-bit fields.
+        assert_eq!(size_of::<PadState>(), 28);
+        assert_eq!(align_of::<PadState>(), 4);
+        assert_eq!(std::mem::offset_of!(PadState, buttons), 0);
+        assert_eq!(std::mem::offset_of!(PadState, right_y), 24);
+        for (button, expected) in [(host::MENU, 1), (host::VIEW, 2), (host::A, 4), (host::B, 8),
+            (host::X, 16), (host::Y, 32), (host::UP, 64), (host::DOWN, 128),
+            (host::LEFT, 256), (host::RIGHT, 512), (host::LEFT_SHOULDER, 1024),
+            (host::RIGHT_SHOULDER, 2048), (host::LEFT_STICK, 4096), (host::RIGHT_STICK, 8192)] {
+            assert_eq!(title_pad(host::ControllerState { buttons: button, ..Default::default() }).buttons, expected);
+        }
+        let pad = title_pad(host::ControllerState { buttons: u32::MAX, left_trigger: 0.25, right_trigger: 0.75,
+            left_x: -0.5, left_y: 0.5, right_x: -1.0, right_y: 1.0 });
+        assert_eq!(pad.buttons, 0x3fff);
+        assert_eq!([pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y], [0.25, 0.75, -0.5, 0.5, -1.0, 1.0]);
     }
 }
 
@@ -3662,6 +3698,11 @@ mod tests {
         let mut got = [KeyState::default(); 8];
         assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
         assert_eq!(got[..4], keys[..]);
+        let get = slot::<extern "win64" fn(*const Reading, *mut PadState) -> bool, _>(r, 0xb0);
+        let mut stale = PadState { buttons: A, left_y: 1.0, ..Default::default() };
+        assert!(!get(r, &mut stale));
+        assert_eq!(stale, PadState::default());
+        assert!(!get(r, std::ptr::null_mut()));
         release(r);
 
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();

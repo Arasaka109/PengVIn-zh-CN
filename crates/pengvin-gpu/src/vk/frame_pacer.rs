@@ -245,6 +245,8 @@ struct FrameRecord {
 struct QuerySlot {
     query_idx: u32,
     submit_ts: u64,
+    /// The title's command buffers in the submit it times.
+    cmds: u32,
 }
 
 struct PacerState {
@@ -569,11 +571,12 @@ impl GpuPacer {
             (self.ctx.dev.queue_submit2)(queue, wrapped.len() as u32, wrapped.as_ptr(), fence)
         };
         if result == VK_SUCCESS {
-            for _ in 0..pairs {
+            for batch in submits.iter().filter(|s| s.commandBufferInfoCount != 0) {
                 let query_idx = st.next_query;
                 st.queries.push_back(QuerySlot {
                     query_idx,
                     submit_ts,
+                    cmds: batch.commandBufferInfoCount,
                 });
                 st.next_query = (query_idx + 2) % MAX_QUERIES as u32;
             }
@@ -650,7 +653,10 @@ impl GpuPacer {
             }
             if valid
                 && let Some((duration, delay)) =
-                    compute_frame_metrics(&slots, &gpu_ts[..frame.pairs * 2], &calibration)
+                    {
+                        submit_stats(&slots, &gpu_ts[..frame.pairs * 2], calibration.timestamp_period_ns);
+                        compute_frame_metrics(&slots, &gpu_ts[..frame.pairs * 2], &calibration)
+                    }
             {
                 crate::light::pacer(duration, delay);
                 ctrl.on_frame(duration, delay);
@@ -736,6 +742,72 @@ fn read_calibrated_pair(ctx: &VkContext) -> Option<(u64, u64)> {
         )
     };
     (res == VK_SUCCESS && deviation <= super::shown::CALIBRATED_MOST).then_some((ts[0], ts[1]))
+}
+
+/// What the title's graphics submits did on the GPU, told every 5 s: how many a title frame had, how long the longest
+/// ran, and how long a frame kept the GPU busy. Another process's GPU work (the compositor's) queued behind a submit waits
+/// for it to end.
+fn submit_stats(slots: &[QuerySlot], gpu_ts: &[u64], period_ns: f64) {
+    struct Acc {
+        since: Option<std::time::Instant>,
+        frames: u64,
+        submits: u64,
+        longest: f64,
+        over_4ms: u64,
+        busy: f64,
+        span: f64,
+        /// Where in its frame each long submit was, counted from the last (0 = the frame's last submit): how often.
+        long_at_from_end: [u64; 8],
+        long_ms: [f64; 8],
+        /// Command buffers in the long submits: fewest, most, and in all.
+        long_cmds: (u32, u32, u64),
+    }
+    static ACC: Mutex<Acc> = Mutex::new(Acc { since: None, frames: 0, submits: 0, longest: 0.0, over_4ms: 0, busy: 0.0, span: 0.0,
+        long_at_from_end: [0; 8], long_ms: [0.0; 8], long_cmds: (u32::MAX, 0, 0) });
+    let pairs = gpu_ts.as_chunks::<2>().0;
+    let lengths: Vec<f64> = pairs.iter().map(|p| if p[1] > p[0] { (p[1] - p[0]) as f64 * period_ns / 1e6 } else { 0.0 }).collect();
+    let mut acc = ACC.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = *acc.since.get_or_insert(now);
+    acc.frames += 1;
+    for (i, &ms) in lengths.iter().enumerate() {
+        let from_end = (lengths.len() - 1 - i).min(7);
+        if ms > 4.0 {
+            let cmds = slots.get(i).map_or(0, |s| s.cmds);
+            acc.long_cmds = (acc.long_cmds.0.min(cmds), acc.long_cmds.1.max(cmds), acc.long_cmds.2 + u64::from(cmds));
+            acc.long_at_from_end[from_end] += 1;
+            acc.long_ms[from_end] += ms;
+        }
+        if ms == 0.0 {
+            continue;
+        }
+        acc.submits += 1;
+        acc.longest = acc.longest.max(ms);
+        acc.over_4ms += u64::from(ms > 4.0);
+        acc.busy += ms;
+    }
+    let first = pairs.iter().map(|p| p[0]).filter(|&t| t != 0).min();
+    let last = pairs.iter().map(|p| p[1]).max();
+    if let (Some(first), Some(last)) = (first, last) && last > first {
+        acc.span += (last - first) as f64 * period_ns / 1e6;
+    }
+    if now.duration_since(since) >= std::time::Duration::from_secs(5) && acc.frames > 0 {
+        let frames = acc.frames as f64;
+        tracing::info!(
+            frames = acc.frames,
+            submits_per_frame = format_args!("{:.1}", acc.submits as f64 / frames),
+            longest_submit_ms = format_args!("{:.2}", acc.longest),
+            submits_over_4ms = acc.over_4ms,
+            gpu_busy_per_frame_ms = format_args!("{:.2}", acc.busy / frames),
+            first_to_last_per_frame_ms = format_args!("{:.2}", acc.span / frames),
+            long_submit_cmds_fewest_most = ?(acc.long_cmds.0, acc.long_cmds.1),
+            long_submit_cmds_mean = format_args!("{:.1}", acc.long_cmds.2 as f64 / acc.over_4ms.max(1) as f64),
+            long_submits_by_place_from_end = ?acc.long_at_from_end.iter().zip(acc.long_ms).map(|(&n, ms)| (n, if n == 0 { 0.0 } else { (ms / n as f64 * 100.0).round() / 100.0 })).collect::<Vec<_>>(),
+            "title frame GPU work: the graphics submits of the last 5 s"
+        );
+        *acc = Acc { since: Some(now), frames: 0, submits: 0, longest: 0.0, over_4ms: 0, busy: 0.0, span: 0.0,
+            long_at_from_end: [0; 8], long_ms: [0.0; 8], long_cmds: (u32::MAX, 0, 0) };
+    }
 }
 
 fn compute_frame_metrics(

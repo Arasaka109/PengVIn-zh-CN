@@ -384,6 +384,16 @@ pub fn serving() -> bool {
     DIR.get().is_some()
 }
 
+static SHARPNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn sharpness() -> crate::settings::FsrSharpness {
+    crate::settings::FsrSharpness::new(f32::from_bits(SHARPNESS.load(std::sync::atomic::Ordering::Relaxed))).unwrap_or_default()
+}
+
+pub fn set_sharpness(strength: crate::settings::FsrSharpness) {
+    SHARPNESS.store(strength.get().to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// An import nothing answers is refused here rather than aborting the title when AMD's code first calls it.
 ///
 /// # Safety
@@ -760,9 +770,9 @@ fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -
     base * TITLE_EXPOSURE_PRE_SCALE
 }
 
-/// The dispatch's first settings word with its `enableSharpening` byte set to `on`, the padding bytes after it kept.
-fn sharpened(word: u32, on: bool) -> u32 {
-    word & !0xff | u32::from(on)
+/// The dispatch's first settings word with its `enableSharpening` byte on, the padding bytes after it kept.
+fn sharpened(word: u32) -> u32 {
+    word & !0xff | 1
 }
 
 impl Session {
@@ -991,9 +1001,10 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 dispatch.settings[4] |= 1;
             }
             dispatch.settings[3] = pre_exposure.to_bits();
-            if let Some(strength) = crate::settings::settings().fsr_sharpness {
-                dispatch.settings[0] = sharpened(dispatch.settings[0], strength.get() > 0.0);
-                dispatch.settings[1] = strength.get().to_bits();
+            let strength = sharpness().get();
+            if strength > 0.0 && matches!(fsr, pengvin_gpu::upscaler::Provider::Fsr3 | pengvin_gpu::upscaler::Provider::Fsr4) {
+                dispatch.settings[0] = sharpened(dispatch.settings[0]);
+                dispatch.settings[1] = strength.to_bits();
             }
             dispatch.header.next = null_mut();
             pengvin_gpu::external::hold_upscaler(u.cmd, &amd_lifetime);

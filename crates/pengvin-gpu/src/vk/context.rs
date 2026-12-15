@@ -2876,10 +2876,7 @@ fn enumerate_device_extensions(
         .collect())
 }
 
-/// Names the one card a run plays on, as `vendor:device` in hex (`1002:744c`).
-pub const GPU_ENV: &str = "PENGVIN_GPU";
-
-/// `vendor:device` in hex, as `GPU_ENV` holds it.
+/// `vendor:device` in hex (`1002:744c`), as `driver.gpu` holds it.
 pub fn parse_gpu(text: &str) -> Option<(u32, u32)> {
     let (vendor, device) = text.trim().split_once(':')?;
     let hex = |part: &str| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok();
@@ -2959,12 +2956,12 @@ pub fn adapters() -> Vec<Adapter> {
     found
 }
 
-/// The adapter matching `PENGVIN_GPU` (if set), else the best-ranked adapter by `Adapter::preference`.
+/// The adapter `driver.gpu` names (if set), else the best-ranked adapter by `Adapter::preference`.
 pub fn selected_adapter() -> Option<Adapter> {
-    let wanted = std::env::var(GPU_ENV).ok().and_then(|t| parse_gpu(&t));
+    let wanted = crate::settings::settings().card;
     adapters()
         .into_iter()
-        .filter(|adapter| wanted.is_none_or(|ids| ids == (adapter.vendor, adapter.device)))
+        .filter(|adapter| wanted.is_none_or(|card| (card.vendor, card.device) == (adapter.vendor, adapter.device)))
         .max_by_key(|adapter| adapter.preference)
 }
 
@@ -2984,13 +2981,13 @@ fn select_physical_device(
         (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr())
     })?;
 
-    // The launcher's GPU picker names one card as `vendor:device` in hex; the rest are passed over.
-    let wanted = std::env::var(GPU_ENV).ok().and_then(|text| parse_gpu(&text));
+    // The launcher's GPU picker names one card through `driver.gpu`; the rest are passed over.
+    let wanted = crate::settings::settings().card;
     let mut best: Option<(u64, VkPhysicalDevice, VkPhysicalDeviceProperties)> = None;
     for &phys in &devices {
         let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
-        if p.apiVersion < VK_API_VERSION_1_3 || wanted.is_some_and(|ids| ids != (p.vendorID, p.deviceID)) {
+        if p.apiVersion < VK_API_VERSION_1_3 || wanted.is_some_and(|card| (card.vendor, card.device) != (p.vendorID, p.deviceID)) {
             continue;
         }
         let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };

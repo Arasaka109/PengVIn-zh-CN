@@ -248,10 +248,12 @@ fn compute_frame_metrics_excludes_idle_bubbles_between_submits() {
         QuerySlot {
             query_idx: 0,
             submit_ts: 0,
+            cmds: 1,
         },
         QuerySlot {
             query_idx: 2,
             submit_ts: 44 * MS,
+            cmds: 1,
         },
     ];
     let gpu_ts = [0, 44 * MS, 50 * MS, 53 * MS];

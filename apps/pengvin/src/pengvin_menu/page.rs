@@ -275,7 +275,7 @@ const H_DIS_RT_NOT_LOADED: u32 = 0x5056_0710;
 const H_DIS_NEED_RT_CUSTOM: u32 = 0x5056_0711;
 
 const H_DIS_NEED_DLSS_ACTIVE: u32 = 0x5056_0704;
-const H_DIS_XESS_NO_SHARP: u32 = 0x5056_0705;
+const H_DIS_NEED_FSR: u32 = 0x5056_0705;
 const H_DIS_NEED_NVIDIA: u32 = 0x5056_0707;
 const H_DIS_NEED_MBLUR: u32 = 0x5056_0708;
 const H_DIS_BUILTIN_FIXED: u32 = 0x5056_0709;
@@ -377,7 +377,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_FSR4_MODEL, b"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8.\0"),
     (H_OPT_DLSS_PRESET, b"DLSS Model Preset\0"),
     (H_DESC_DLSS_PRESET, b"Installed models only. Ray Reconstruction is experimental.\0"),
-    (H_OPT_SHARPNESS, b"Upscaler Sharpness\0"),
+    (H_OPT_SHARPNESS, b"FSR Sharpness\0"),
     (H_DESC_SHARPNESS, b"Sharpens the upscaled image.\0"),
 
     (H_OPT_FG_MODE, b"Multiplier\0"),
@@ -468,7 +468,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_DIAG, b"Writes system and settings details to pengvin-menu.log.\0"),
 
     (H_DIS_NEED_DLSS_ACTIVE, b"Requires NVIDIA DLSS.\0"),
-    (H_DIS_XESS_NO_SHARP, b"Unavailable with Intel XeSS.\0"),
+    (H_DIS_NEED_FSR, b"Requires AMD FSR.\0"),
     (H_DIS_NEED_NVIDIA, b"Requires an NVIDIA GPU.\0"),
     (H_DIS_NEED_MBLUR, b"Requires Motion Blur.\0"),
     (H_DIS_BUILTIN_FIXED, b"Requires upscaling.\0"),
@@ -1514,7 +1514,7 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_GAMMA => draft::gamma(),
             SID_FOV => draft::fov_scale(),
             SID_HUD => draft::hud_scale(),
-            SID_SHARPNESS => draft::upscaler_sharpness(),
+            SID_SHARPNESS => draft::fsr_sharpness(),
             SID_MBLUR_SCALE => draft::motion_blur_scale(),
             SID_VIEW_DIST => draft::view_distance(),
             SID_HDR_PEAK => draft::hdr_peak_nits(),
@@ -1646,7 +1646,7 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_GAMMA => { draft::set_gamma(v); "Gamma" }
         SID_FOV => { draft::set_fov_scale(v); "Player FOV Scale" }
         SID_HUD => { draft::set_hud_scale(v); "HUD and Minimap Size" }
-        SID_SHARPNESS => { draft::set_upscaler_sharpness(v); "Upscaler Sharpness" }
+        SID_SHARPNESS => { draft::set_fsr_sharpness(v); "FSR Sharpness" }
         SID_MBLUR_SCALE => { draft::set_motion_blur_scale(v); "Motion Blur Intensity" }
         SID_VIEW_DIST => { draft::set_view_distance(v); "View Distance" }
         SID_HDR_PEAK => { draft::set_hdr_peak_nits(v); "HDR Peak Brightness" }
@@ -2177,6 +2177,10 @@ fn fsr4_model_open(backend: i32) -> bool {
     backend == UpscalerBackend::Fsr4 as i32
 }
 
+fn sharpness_open(backend: i32) -> bool {
+    backend == UpscalerBackend::Fsr4 as i32 || backend == UpscalerBackend::Fsr3 as i32
+}
+
 fn sync_dependent_rows_in_place() {
     let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
         .lock()
@@ -2231,9 +2235,9 @@ fn sync_dependent_rows_in_place() {
                 }
                 (SID_SHARPNESS, ItemKind::Float) => {
                     let item = &mut *(ptr as *mut PengFloatItem);
-                    let disabled = ups == UpscalerBackend::XeSS as i32;
+                    let disabled = !sharpness_open(ups);
                     item.hdr.state = u8::from(disabled);
-                    item.hdr.disabled_hash = if disabled { H_DIS_XESS_NO_SHARP } else { 0 };
+                    item.hdr.disabled_hash = if disabled { H_DIS_NEED_FSR } else { 0 };
                     push_item_in_place(ptr, kind);
                 }
                 (SID_FG_BACKEND, ItemKind::Int) => {
@@ -3036,6 +3040,8 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     push_item_to_section(base, s1, new_int_item(H_OPT_FSR4_MODEL, H_DESC_FSR4_MODEL, SID_FSR4_MODEL, draft::fsr4_model(),
                         0, LBL_FSR4_MODEL.len() as i32 - 1, 1, !fsr4_model_open(active_ups), H_DIS_NEED_FSR4));
                 }
+                push_item_to_section(base, s1, new_float_item(H_OPT_SHARPNESS, H_DESC_SHARPNESS, SID_SHARPNESS, draft::fsr_sharpness(),
+                    0.0, 1.0, 0.05, !sharpness_open(active_ups), H_DIS_NEED_FSR));
                 if cc.upscalers.contains(&UpscalerBackend::Dlss) && config::dlss_last() > 0 {
                     push_item_to_section(base, s1, new_int_item(H_OPT_DLSS_PRESET, H_DESC_DLSS_PRESET, SID_DLSS_PRESET,
                         draft::dlss_preset(), 0, config::dlss_last(), 1, active_ups != UpscalerBackend::Dlss as i32, H_DIS_NEED_DLSS_ACTIVE));

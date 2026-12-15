@@ -176,6 +176,18 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    temporal_resolve_nvidia("temporal_resolve.comp", []) {
+        stage: Compute(Rebased, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+        ],
+        matches: temporal_resolve_nvidia::matches,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
     ped_skinning_gfx103("ped_skinning.comp", ["-DPED_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: ped_skinning_gfx103::matches,

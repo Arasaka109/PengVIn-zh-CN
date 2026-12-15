@@ -9839,3 +9839,63 @@ index f116e85..605eab2 100644
                            (double)frame_pacer->calibration.timestamp_period;
        /* Cap the measured frame time at 10 FPS, in order to keep the application
         * usable if anything went wrong.
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index f40f078..19aabd1 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -504,6 +504,8 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+    vk_object_base_init(device, &chain->base, VK_OBJECT_TYPE_SWAPCHAIN_KHR);
+ 
+    chain->create_flags = pCreateInfo->flags;
++   chain->images_listed_by_use =
++      __vk_find_struct((void *)pCreateInfo->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN) != NULL;
+    chain->wsi = wsi;
+    chain->device = _device;
+    chain->alloc = *pAllocator;
+@@ -1603,7 +1605,7 @@ wsi_ReleaseSwapchainImagesKHR(VkDevice _device,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (swapchain->wsi->set_memory_ownership) {
++   if (swapchain->wsi->set_memory_ownership && !swapchain->images_listed_by_use) {
+       for (uint32_t i = 0; i < pReleaseInfo->imageIndexCount; i++) {
+          uint32_t image_index = pReleaseInfo->pImageIndices[i];
+          VkDeviceMemory mem = swapchain->get_wsi_image(swapchain, image_index)->memory;
+@@ -2307,7 +2309,7 @@ wsi_common_acquire_next_image2(const struct wsi_device *wsi,
+          return signal_result;
+    }
+ 
+-   if (wsi->set_memory_ownership)
++   if (wsi->set_memory_ownership && !swapchain->images_listed_by_use)
+       wsi->set_memory_ownership(swapchain->device, image->memory, true);
+ 
+    return result;
+@@ -2901,7 +2903,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       if (results[i] != VK_SUCCESS && results[i] != VK_SUBOPTIMAL_KHR)
+          continue;
+ 
+-      if (wsi->set_memory_ownership) {
++      if (wsi->set_memory_ownership && !swapchain->images_listed_by_use) {
+          VkDeviceMemory mem = swapchain->get_wsi_image(swapchain, image_index)->memory;
+          wsi->set_memory_ownership(swapchain->device, mem, false);
+       }
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 3d2cd7d..fd0a692 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -220,12 +220,15 @@ struct wsi_image_timing_request {
+    VkPresentStageFlagsEXT      feedback;
+ };
+ 
++#define VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN ((VkStructureType)1000999004)
++
+ struct wsi_swapchain {
+    struct vk_object_base base;
+ 
+    const struct wsi_device *wsi;
+ 
+    VkSwapchainCreateFlagsKHR create_flags;
++   bool images_listed_by_use;
+ 
+    VkDevice device;
+    VkAllocationCallbacks alloc;

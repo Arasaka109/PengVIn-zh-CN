@@ -1,5 +1,5 @@
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 
@@ -56,7 +56,7 @@ const DIRECTINPUT: [u16; 12] = [2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 /// X and Y the left stick; Z and Rz the right one when both are there (then Rx and Ry are the triggers), else Rx and Ry;
 /// a pad that names its pedals (Brake, Accelerator) has those as its triggers.
-pub(super) fn generic(g: &Generic) -> PadState {
+pub(super) fn generic(g: &Generic) -> ControllerState {
     let [x, y, z, rx, ry, rz] = g.axes;
     let held = |n: u16| g.buttons.contains(&n);
     let mut buttons = g.hat.map_or(0, hat);
@@ -93,7 +93,7 @@ pub(super) fn generic(g: &Generic) -> PadState {
     };
     let left_trigger = g.pedals[0].unwrap_or(guess_left);
     let right_trigger = g.pedals[1].unwrap_or(guess_right);
-    PadState {
+    ControllerState {
         buttons,
         left_trigger: left_trigger.max(pressed(DIRECTINPUT[6])),
         right_trigger: right_trigger.max(pressed(DIRECTINPUT[7])),

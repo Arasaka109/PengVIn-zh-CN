@@ -287,16 +287,15 @@ fn the_first_every_watch_reset_preserves_an_outstanding_kernel_write() {
 }
 
 fn in_fresh_watch_process(test: &str) -> bool {
-    const CHILD: &str = "PENGVIN_TEST_FRESH_EVERY_WATCH";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
+    const CHILD: &str = "own-process";
+    if std::env::args().any(|a| a == CHILD) {
         assert!(!faults::every_activated());
         return true;
     }
 
     let test_path = format!("mem::dirty::tests::{test}");
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test_path, "--ignored", "--test-threads=1"])
-        .env(CHILD, test)
+        .args(["--exact", &test_path, "--ignored", "--test-threads=1", CHILD])
         .output()
         .unwrap();
     assert!(

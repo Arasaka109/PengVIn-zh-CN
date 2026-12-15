@@ -352,7 +352,7 @@ fn offered(entry: &Entry) -> Vec<toml::Value> {
             options.iter().map(|option| option.value.clone()).collect()
         }
         Shape::Switch => vec![toml::Value::Boolean(false), toml::Value::Boolean(true)],
-        Shape::Text | Shape::Path => {
+        Shape::Text | Shape::Path | Shape::Slider { .. } => {
             let floats = FLOAT_STEPS
                 .iter()
                 .filter(|(at, _)| *at == key)

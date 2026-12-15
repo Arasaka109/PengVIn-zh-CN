@@ -16,14 +16,14 @@
 
 use std::sync::LazyLock;
 
-use pengvin_linux::input::pad::AbsInfo;
+use crate::input::pad::AbsInfo;
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X,
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X,
     Y,
 };
 
-const DATABASE: &str = include_str!("../../../../../config/gamecontrollerdb.txt");
+const DATABASE: &str = include_str!("../../../../config/gamecontrollerdb.txt");
 
 const BTN_JOYSTICK: u16 = 0x120;
 const KEY_MAX: u16 = 0x2ff;
@@ -268,8 +268,8 @@ pub(super) fn apply(
     numbering: &Numbering,
     held: impl Fn(u16) -> bool,
     axis: impl Fn(u16) -> Option<f32>,
-) -> PadState {
-    let mut pad = PadState::default();
+) -> ControllerState {
+    let mut pad = ControllerState::default();
     let mut sticks = [0.0f32; 4];
     for &(output, input) in &mapping.binds {
         // The input as 0..1 (a button, a hat direction, an axis's half) or -1..1 (a whole axis).

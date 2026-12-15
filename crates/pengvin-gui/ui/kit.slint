@@ -164,6 +164,7 @@ export component Pressable inherits FocusScope {
     // shape is not a rounded rectangle, and text links, turn it off and give their own feedback.
     in property <bool> feedback: true;
     in property <length> feedback-radius: Ink.control-radius;
+    in property <bool> focus-ring: true;
     callback activate();
     key-pressed(event) => {
         if root.enabled && (event.text == Key.Return || event.text == " ") { root.activate(); return accept; }
@@ -182,6 +183,7 @@ export component Pressable inherits FocusScope {
         opacity: !root.enabled ? 0 : root.pressed ? 0.14 : root.hovered ? 0.04 : 0;
         animate opacity { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     }
+    if root.focus-ring && Ink.focus-visible && root.has-focus: Rectangle { border-radius: root.feedback-radius; border-width: 2px; border-color: Ink.focus; }
 }
 
 // Line icons on a 24-unit grid, 16 px by default. Paths follow Lucide (lucide.dev, ISC licence).
@@ -257,6 +259,7 @@ export component Action inherits Pressable {
     accessible-role: button;
     accessible-label: Locale.t(root.label);
     feedback-radius: Ink.control-radius;
+    focus-ring: false;
     Rectangle {
         border-radius: Ink.control-radius;
         transform-scale: root.pressed && root.enabled ? Motion.press-scale : 1;
@@ -302,6 +305,7 @@ export component IconButton inherits Pressable {
     in property <color> colour: Ink.text;
     width: root.size; height: root.size;
     accessible-role: button;
+    focus-ring: false;
     Rectangle {
         border-radius: Ink.control-radius;
         background: root.quiet ? (root.hovered && root.enabled ? Ink.control : transparent) : (root.hovered && root.enabled ? Ink.control-hover : Ink.control);
@@ -364,7 +368,7 @@ export component Tab inherits Pressable {
     height: Ink.header-height;
     min-width: caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + Ink.space-3 * 2;
     preferred-width: self.min-width;
-    feedback: false;
+    feedback: false; focus-ring: false;
     accessible-role: tab; accessible-label: Locale.t(root.label); accessible-item-selected: root.selected;
     caption := Text {
         x: Ink.space-3;
@@ -390,6 +394,7 @@ export component Toggle inherits Pressable {
     property <length> inset: 3px;
     width: 44px; height: 24px;
     feedback-radius: root.height / 2;
+    focus-ring: false;
     accessible-role: AccessibleRole.checkbox; accessible-label: Locale.t(root.label); accessible-checked: checked;
     Rectangle {
         border-radius: root.height / 2;
@@ -434,7 +439,7 @@ export component Segmented inherits Rectangle {
         for option[i] in root.model: Pressable {
             horizontal-stretch: 1;
             enabled: root.enabled;
-            feedback: false;
+            feedback: false; focus-ring: false;
             accessible-role: AccessibleRole.tab; accessible-label: Locale.t(option); accessible-item-selected: i == root.current;
             activate => { root.picked(i); }
             Rectangle {
@@ -474,8 +479,8 @@ export component TextField inherits Rectangle {
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }
     height: Ink.control-height; background: Ink.control;
-    border-width: root.error || root.active ? 1px : 0px;
-    border-color: root.error ? Ink.warn : Ink.accent;
+    border-width: Ink.focus-visible && field.has-focus ? 2px : root.error || root.active ? 1px : 0px;
+    border-color: Ink.focus-visible && field.has-focus ? Ink.focus : root.error ? Ink.warn : Ink.accent;
     border-radius: Ink.control-radius;
     accessible-role: text-input; accessible-label: Locale.t(root.label);
     field := TextInput { accessible-role: AccessibleRole.none;
@@ -508,7 +513,8 @@ export component Select inherits Rectangle {
     in property <string> display-value: root.current-index >= 0 ? root.model[root.current-index] : "";
     callback picked(int);
     height: Ink.control-height; background: hover.has-hover && root.enabled ? Ink.control-hover : Ink.control; border-radius: Ink.control-radius;
-    border-width: box.has-focus ? 1px : 0px; border-color: Ink.accent;
+    border-width: Ink.focus-visible && box.has-focus ? 2px : box.has-focus ? 1px : 0px;
+    border-color: Ink.focus-visible && box.has-focus ? Ink.focus : Ink.accent;
     animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     changed current-index => { box.current-index = root.current-index; }
     box := ComboBox { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; opacity: 0; enabled: root.enabled; model: root.model; current-index: root.current-index;
@@ -518,6 +524,102 @@ export component Select inherits Rectangle {
     hover := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { box.focus(); box.accessible-action-expand(); } }
     Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
     Glyph { x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: Ink.muted; }
+}
+
+export component Slider inherits FocusScope {
+    in property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> step: 0.1;
+    in property <string> label;
+    callback committed(float);
+    property <bool> dragging;
+    property <float> held;
+    property <float> shown: root.dragging ? root.held : root.value;
+    property <int> decimals: root.step >= 1 ? 0 : root.step >= 0.1 ? 1 : 2;
+    property <length> knob-size: 18px;
+    property <length> travel: groove.width - root.knob-size;
+    property <float> fraction: clamp((root.shown - root.minimum) / max(root.maximum - root.minimum, 0.0001), 0, 1);
+    pure function snap(raw: float) -> float {
+        return clamp(root.minimum + round((raw - root.minimum) / root.step) * root.step, root.minimum, root.maximum);
+    }
+    pure function at(x: length) -> float {
+        return root.snap(root.minimum + (x - root.knob-size / 2) / max(root.travel, 1px) * (root.maximum - root.minimum));
+    }
+    function pick(next: float) {
+        if root.enabled && next != root.value { root.committed(next); }
+    }
+    height: Ink.control-height;
+    accessible-role: slider;
+    accessible-label: Locale.t(root.label);
+    accessible-value: root.shown.to-fixed(root.decimals);
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => { root.pick(root.snap(root.value + root.step)); }
+    accessible-action-decrement => { root.pick(root.snap(root.value - root.step)); }
+    accessible-action-set-value(text) => { if text.is-float() { root.pick(root.snap(text.to-float())); } }
+    key-pressed(event) => {
+        if !root.enabled { return reject; }
+        if event.text == Key.RightArrow || event.text == Key.UpArrow { root.pick(root.snap(root.value + root.step)); return accept; }
+        if event.text == Key.LeftArrow || event.text == Key.DownArrow { root.pick(root.snap(root.value - root.step)); return accept; }
+        if event.text == Key.Home { root.pick(root.minimum); return accept; }
+        if event.text == Key.End { root.pick(root.maximum); return accept; }
+        reject
+    }
+    HorizontalLayout {
+        spacing: Ink.space-3;
+        groove := Rectangle {
+            horizontal-stretch: 1;
+            Rectangle {
+                x: root.knob-size / 2; y: (parent.height - self.height) / 2; width: root.travel; height: 4px; border-radius: 2px;
+                background: root.enabled ? Ink.control-hover : Ink.well;
+                border-width: root.enabled ? 0px : 1px; border-color: Ink.line;
+            }
+            Rectangle {
+                x: root.knob-size / 2; y: (parent.height - self.height) / 2; width: root.fraction * root.travel; height: 4px; border-radius: 2px;
+                background: root.enabled ? Ink.accent : Ink.disabled;
+            }
+            if Ink.focus-visible && root.has-focus: Rectangle {
+                x: root.fraction * root.travel - 3px; y: (parent.height - self.height) / 2;
+                width: root.knob-size + 6px; height: self.width; border-radius: self.width / 2;
+                border-width: 2px; border-color: Ink.focus;
+            }
+            Rectangle {
+                x: root.fraction * root.travel; y: (parent.height - self.height) / 2;
+                width: root.knob-size; height: root.knob-size; border-radius: root.knob-size / 2;
+                background: !root.enabled ? Ink.disabled : touch.has-hover || root.dragging ? Ink.accent-hover : Ink.accent;
+                border-width: 2px; border-color: Ink.raised;
+                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.cancel {
+                        root.dragging = false;
+                    } else if event.button != PointerEventButton.left {
+                        return;
+                    } else if event.kind == PointerEventKind.down {
+                        Ink.focus-visible = false;
+                        Ink.controller-active = false;
+                        root.focus();
+                        root.held = root.at(self.mouse-x);
+                        root.dragging = true;
+                    } else if event.kind == PointerEventKind.up && root.dragging {
+                        root.pick(root.held);
+                        root.dragging = false;
+                    }
+                }
+                moved => { if root.dragging { root.held = root.at(self.mouse-x); } }
+            }
+        }
+        Text {
+            width: 40px; text: root.shown.to-fixed(root.decimals);
+            color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.label-size;
+            horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none;
+        }
+    }
 }
 
 // Compact status badge: tinted background, coloured label.
@@ -554,7 +656,7 @@ export component TextLink inherits Pressable {
     in property <string> label;
     in property <length> size: Ink.label-size;
     height: link-text.preferred-height + Ink.space-1; accessible-role: button; accessible-label: Locale.t(label);
-    feedback: false;
+    feedback: false; focus-ring: false;
     // Without a width of its own, the link is as wide as its text, so it starts where its column does.
     preferred-width: link-text.preferred-width;
     link-text := Text {

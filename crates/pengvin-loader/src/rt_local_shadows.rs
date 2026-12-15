@@ -455,9 +455,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "title: needs PENGVIN_TITLE_EXE, the title's game_scarlett_master.exe"]
+    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
     fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image().expect("PENGVIN_TITLE_EXE names the title's exe");
+        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
         for site in [&DENOISE_END, &BIND, &BIND_SECONDARY, &ENABLED_WRITE, &PAIRING_READ, &OPEN_LIST] {
             // SAFETY: a buffer holding the image.
             assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);

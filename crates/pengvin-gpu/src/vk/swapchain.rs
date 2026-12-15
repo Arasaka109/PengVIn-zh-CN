@@ -1180,6 +1180,13 @@ impl SwapchainPresenter {
                         if timing_surface.is_ok() {
                             ci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
                         }
+                        let listed_by_use = VkSwapchainImagesListedByUsePENGVIN {
+                            sType: VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN,
+                            pNext: ci.pNext,
+                        };
+                        if self.ctx.driver_id == VK_DRIVER_ID_MESA_RADV {
+                            ci.pNext = (&raw const listed_by_use).cast();
+                        }
                         let created = unsafe { create_sc(self.ctx.device, &ci, std::ptr::null(), &mut new_swapchain) };
                         if old_swapchain != VK_NULL_HANDLE {
                             unsafe { destroy_sc(self.ctx.device, old_swapchain, std::ptr::null()) };
@@ -1607,7 +1614,7 @@ impl SwapchainPresenter {
         let mut hud_query = false;
         let mut shown_hud = None;
         let mut recorded = None;
-        let mut dlssg_timing = None;
+        let mut dlssg_timed = false;
         if self.composer.is_some() {
             self.layered_upload(cmd, slot);
         }
@@ -1615,7 +1622,7 @@ impl SwapchainPresenter {
             let started = attempt.is_some().then(std::time::Instant::now);
             let level = pengvin_core::hud::level();
             if generation.is_some() && (crate::hud::enabled(level) || crate::light::capturing()) {
-                dlssg_timing = self.present_timing.ok();
+                dlssg_timed = self.present_timing.is_ok();
             }
             let picture = crate::hud::Picture {
                 image: self.images[image],
@@ -1624,7 +1631,7 @@ impl SwapchainPresenter {
                 pq: hdr10,
                 shown: if self.framegen.is_some() {
                     Some(pengvin_win32::vk_thunk::dll_presents())
-                } else if dlssg_timing.is_some() {
+                } else if dlssg_timed {
                     self.dlssg.as_mut().and_then(|g| g.displayed(self.swapchain))
                 } else {
                     None
@@ -1782,9 +1789,6 @@ impl SwapchainPresenter {
         if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
             crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
         }
-        if recorded.is_none() && let Some(dlssg) = &self.dlssg {
-            self.needs_recreate |= dlssg.flush();
-        }
 
         let present_id = self.present_ids.is_ok().then(super::shown::next_id);
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(self.swapchain);
@@ -1818,13 +1822,22 @@ impl SwapchainPresenter {
             pResults: std::ptr::null_mut(),
         };
         super::anti_lag::present(title_frame);
-        let guard = recorded.is_none().then(super::shown::presenting);
+        // A title frame that generated nothing goes out through the pacing thread too, after the frames it still
+        // holds and paced like them: presented here at once, it would go out beside them and they would not be shown.
+        // The pacing thread presents under `shown::presenting` itself, so it is not held here.
+        let paced_plain = recorded.is_none() && allow_dlssg && self.dlssg.is_some();
+        let guard = (recorded.is_none() && !paced_plain).then(super::shown::presenting);
         // No first pixel of this present goes out before its call begins: the lower bound of when it went out.
         let handed = std::time::Instant::now();
-        let direct = recorded.is_none() && self.framegen.is_none();
+        let direct = recorded.is_none() && self.framegen.is_none() && !paced_plain;
+        let timing = (self.present_timing.ok(), dlssg_timed);
         let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
-            let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), dlssg_timing, batch_done);
+            let result = dlssg.present(self.swapchain, &generated, made, (image_index, render_done_sem), timing, batch_done);
             dlssg.recorded(title_frame, present_accepted(result).then_some((values, made + 1)));
+            result
+        } else if let Some(dlssg) = self.dlssg.as_mut().filter(|_| paced_plain) {
+            let result = dlssg.present(self.swapchain, &[], 0, (image_index, render_done_sem), (timing.0, false), None);
+            dlssg.recorded(title_frame, None);
             result
         } else if self.framegen.is_some() {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
