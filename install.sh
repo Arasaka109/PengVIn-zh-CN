@@ -3,6 +3,14 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
+key=MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=
+identity=d46a0e37432b76d7589eca41e84a4f349a6ab68d
+floor=db2be06c271ad0ac34a8b0516d107f023cd7da4c
+stable_base=23376d0b1deb0dfa6a8473d3ac7fa60f442c3153
+seeds=(
+  iris.radicle.network seed.radicle.garden seed.pipapo.org radicle.jarg.io
+  radicle.jobby.work seed.mandos.site seed.clem.gleeze.com
+)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -49,43 +57,32 @@ require_build_tools() {
   fi
 }
 
-fetch_release() {
-  local seeds=(
-    z6MkmXdBVkNiieUuEAgS6Td4qMzqP969tFfTpe3Lx79iS2Wf@seed.pipapo.org:8776
-    z6MkwfrBy9mKTfcVELcV4wc6zfN379FPMnAqsxnwt4j2TdQ2@radicle.jarg.io:8776
-    z6MkhjKqmc1DUydGfKmGZfbQVNeyzQpaE8FW1NcFwx8WitBz@radicle.jobby.work:8776
-    z6MkuMHNamtDv1RHB4852iq4DZVr9ysWCQyC5zNEaywERwDq@37.156.44.41:8443
-  )
-  local count=${#seeds[@]} retries limit=12 deadline=$((SECONDS + 90))
-  local start=$((RANDOM % count)) peer output status
-  local preferred=()
-  for ((retries = 0; retries <= limit && SECONDS < deadline; retries++)); do
-    if (( retries > 0 )); then
-      progress waiting "$retries" "$limit"
-      if (( retries <= count )); then
-        peer=${seeds[(start + retries - 1) % count]}
-        printf 'Trying PengVIn seed %s…\n' "${peer#*@}" >&2
-        if ! timeout --foreground -k 1 6 rad node connect --timeout 4s "$peer" >/dev/null 2>&1; then
-          continue
-        fi
-        preferred=(--seed "${peer%@*}")
-      else
-        preferred=()
-        timeout --foreground -k 1 5 rad node events 2>/dev/null | grep -Fm1 "rad:$rid" >/dev/null || :
-      fi
+fetch_https() {
+  local repo=$1 url=$2 limit=$3
+  shift 3
+  timeout --foreground -k 3 "$limit" git -C "$repo" -c fetch.fsckObjects=true -c http.lowSpeedLimit=1024 \
+    -c http.lowSpeedTime=10 fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules --no-auto-maintenance \
+    "$url" "$@" 2>/dev/null
+}
+
+signed_ref() {
+  local oid name
+  while read -r oid name; do
+    if [[ $name == "$2" && $oid =~ ^[a-f0-9]{40}$ ]]; then
+      echo "$oid"
+      return
     fi
-    progress "$1"
-    if output=$(timeout --foreground -k 3 40 rad "$@" "${preferred[@]}" 2>&1); then
-      return 0
-    else
-      status=$?
-    fi
-    case $status:$output in
-      124:* | *'no candidate seeds'* | *'no seeds found'* | *'Target not met'*) ;;
-      *) stop "${output:-Could not fetch PengVIn from Radicle.}" 20 ;;
-    esac
-  done
-  stop "No PengVIn seed is reachable. Check your connections with 'rad node status' and try again." 20
+  done <"$1"
+  return 1
+}
+
+verify_refs() {
+  local tip=refs/seeds/$1 file=$tmp/$1
+  git -C "$tmp/git" cat-file blob "$tip:refs" >"$file" &&
+    git -C "$tmp/git" cat-file blob "$tip:signature" >"$file.sig" &&
+    openssl pkeyutl -verify -rawin -pubin -inkey "$tmp/delegate.pem" -sigfile "$file.sig" -in "$file" >/dev/null &&
+    [[ $(signed_ref "$file" refs/rad/root) == "$identity" ]] &&
+    signed_ref "$file" refs/rad/sigrefs-parent
 }
 
 repository() {
@@ -99,45 +96,71 @@ sound() {
 }
 
 sync_release() {
-  command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
-  rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
-  local fresh=false kept
-  if [[ $mode != --check ]]; then
-    if [[ -e $src || -L $src ]] && ! sound; then
-      kept=$src.$(date +%Y%m%d-%H%M%S)
-      mv -T "$src" "$kept" || stop "Cannot move $src out of the way." 30
-      printf 'Downloading the source again, because the copy on disk is damaged. The old one is in %s\n' "$kept" >&2
+  local host parent newest='' kept i
+  local jobs=() verified=()
+  [[ $(openssl version 2>/dev/null) =~ ^OpenSSL\ ([0-9]+) && ${BASH_REMATCH[1]} -ge 3 ]] || stop "Install OpenSSL 3 first."
+  tmp=$(mktemp -d "$data/release.XXXXXXXX")
+  trap "$(printf 'rm -rf -- %q' "$tmp")" EXIT
+  printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$key" '-----END PUBLIC KEY-----' >"$tmp/delegate.pem"
+  progress sync
+  git init -q --bare "$tmp/git"
+  for host in "${seeds[@]}"; do
+    fetch_https "$tmp/git" "https://$host/$rid.git" 15 "+refs/namespaces/$delegate/refs/rad/sigrefs:refs/seeds/$host" &
+    jobs+=($!)
+  done
+  for i in "${!seeds[@]}"; do
+    host=${seeds[i]}
+    wait "${jobs[i]}" || continue
+    parent=$(verify_refs "$host" 2>/dev/null) || continue
+    git -C "$tmp/git" merge-base --is-ancestor "$floor" "$parent" 2>/dev/null || continue
+    verified+=("$host")
+    if [[ $parent == "$newest" ]]; then
+      cmp -s "$tmp/$host" "$signed" || stop "The seeds serve conflicting signed releases." 20
+    elif [[ -z $newest ]] || git -C "$tmp/git" merge-base --is-ancestor "$newest" "$parent"; then
+      newest=$parent
+      signed=$tmp/$host
+    elif ! git -C "$tmp/git" merge-base --is-ancestor "$parent" "$newest"; then
+      stop "The seeds serve conflicting signed releases." 20
     fi
-    if [[ ! -e $src ]]; then
-      fetch_release clone --timeout 30s --signed-refs-feature-level parent "rad:$rid" "$src"
-      fresh=true
+  done
+  [[ -n $newest ]] || stop "No mirror returned a recent signed release. Try again later." 20
+  release=$(signed_ref "$signed" "refs/heads/$branch") || stop "The $branch branch is unavailable on Radicle." 20
+  for host in "${verified[@]}"; do
+    if [[ $(signed_ref "$tmp/$host" "refs/heads/$branch") == "$release" ]]; then
+      sources+=("https://$host/$rid.git")
     fi
+  done
+  [[ $mode != --check ]] || return 0
+  if [[ -e $src || -L $src ]] && ! sound; then
+    kept=$src.$(date +%Y%m%d-%H%M%S)
+    mv -T "$src" "$kept" || stop "Cannot move $src out of the way." 30
+    printf 'Downloading the source again, because the copy on disk is damaged. The old one is in %s\n' "$kept" >&2
   fi
-  if [[ $fresh == false || $mode != install || -e $data/current ]]; then
-    fetch_release sync --fetch --replicas 1 --timeout 30s --signed-refs-feature-level parent "rad:$rid"
+  if [[ ! -e $src ]]; then
+    git init -q "$src" || stop "Cannot create $src" 30
   fi
-  release=$(revision "$remote" "$branch")
-}
-
-revision() {
-  local ref commit
-  ref=$(git ls-remote --exit-code "$1" "refs/heads/$2") || stop "The $2 branch is unavailable on Radicle." 20
-  commit=${ref%%[[:space:]]*}
-  [[ $commit =~ ^[a-f0-9]{40}$ && $ref == "$commit"$'\t'"refs/heads/$2" ]] || stop "Invalid Radicle revision." 20
-  echo "$commit"
 }
 
 fetch_commit() {
-  if ! git -C "$src" cat-file -e "$2^{commit}" 2>/dev/null; then
-    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
-      "$1" "$2" || stop "Could not read the signed source from Radicle." 20
-  fi
+  git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  local count=${#sources[@]} start i source
+  start=$((RANDOM % count))
+  for ((i = 0; i < count; i++)); do
+    source=${sources[(start + i) % count]}
+    [[ $mode != install ]] || step "Downloading PengVIn from ${source%/*}"
+    fetch_https "$src" "$source" 600 "$1" &&
+      git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  done
+  stop "Could not fetch the signed source." 20
 }
 
 fetch_source() {
   local target=${restore:-$release}
   progress verify "${target:0:12}"
-  fetch_commit "$remote" "$release"
+  fetch_commit "$release"
+  if [[ $branch == main ]]; then
+    git -C "$src" merge-base --is-ancestor "$stable_base" "$release" 2>/dev/null || stop "The stable mirrors are out of date. Try again later." 20
+  fi
   local head previous other
   previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch") || previous=
   if [[ -n $previous ]]; then
@@ -149,8 +172,8 @@ fetch_source() {
   fi
   if [[ $branch == unstable ]]; then
     if ! other=$(git -C "$src" rev-parse --verify -q refs/pengvin/main); then
-      other=$(revision "rad://$rid" main)
-      fetch_commit "rad://$rid" "$other"
+      other=$(signed_ref "$signed" refs/heads/main) || stop "The main branch is unavailable on Radicle." 20
+      fetch_commit "$other"
       git -C "$src" merge-base --is-ancestor "$head" "$other" || stop "The installed build is not in the stable history." 30
       other=$head
     fi
@@ -181,11 +204,11 @@ check_out() {
 }
 
 build_release() {
-  require_build_tools
   if ! check_out; then
     rm -rf "$build"
     git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
   fi
+  require_build_tools
   save_revision
   progress build
   step "Building PengVIn"
@@ -224,10 +247,11 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=${1:-install} report= tool release
-  local branch=main remote=rad://$rid option tip stable restore= history=false known=false
+  local branch=main option tip stable restore= history=false known=false tmp signed
+  local sources=()
   for option in "${@:2}"; do
     case $option in
-      --unstable) branch=unstable; remote=rad://$rid/$delegate ;;
+      --unstable) branch=unstable ;;
       --progress) report=--progress ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
       --restore=*)
@@ -237,8 +261,7 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
-  PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
-  for tool in git timeout flock; do
+  for tool in timeout flock sha256sum; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
   mkdir -p "$data"
@@ -249,6 +272,9 @@ main() {
       mv -T "$src/target" "$data/target" 2>/dev/null || :
     fi
   fi
+  PATH=${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+  command -v git >/dev/null || stop "Install git first."
+  [[ $mode != install ]] || step "Looking for the latest signed release"
   sync_release
   if [[ $mode == --check ]]; then
     if sound; then
