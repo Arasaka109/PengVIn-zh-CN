@@ -203,6 +203,20 @@ check_out() {
     git -C "$build" clean -qfdx
 }
 
+# Kerosene ships beside PengVIn, switched off. It needs a C++ compiler, which PengVIn itself
+# does not: without one, or when Kerosene does not build, the install goes on without it.
+build_kerosene() {
+  local cxx=${CXX:-c++}
+  if ! command -v "${cxx%% *}" >/dev/null; then
+    printf 'No C++ compiler found, so Kerosene is not installed.\n' >&2
+    return 1
+  fi
+  step "Building Kerosene"
+  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p kerosene) && return
+  printf 'Kerosene did not build, so it is not installed.\n' >&2
+  return 1
+}
+
 build_release() {
   if ! check_out; then
     rm -rf "$build"
@@ -214,8 +228,12 @@ build_release() {
   step "Building PengVIn"
   (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
   "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
+  local kerosene=()
+  if build_kerosene; then
+    kerosene=(--kerosene "$build/mods/kerosene")
+  fi
   progress install
-  "$data/target/release/pengvin" install || stop "Installation failed." 40
+  "$data/target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
 }
 
 installed_commit() {
