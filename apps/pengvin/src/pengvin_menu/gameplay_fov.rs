@@ -91,7 +91,7 @@ impl Cam {
         }
     }
 
-    /// The key in pengvin-menu.ini.
+    /// The key the old pengvin-menu.ini kept this camera under, which the move to config.toml reads.
     pub fn key(self) -> &'static str {
         match self {
             Cam::ThirdFoot => "fov_third_person_foot",
@@ -403,8 +403,8 @@ pub fn stepper_label(index: usize) -> Option<&'static [u8]> {
         (0..OPTIONS)
             .map(|i| {
                 let text = match degrees_of_index(i as i32) {
-                    0 => format!("Game default   {}\0", i + 1),
-                    d => format!("{d}{DEG}   {}\0", i + 1),
+                    0 => "Title default\0".to_owned(),
+                    d => format!("{d}{DEG}\0"),
                 };
                 text.into_bytes().into_boxed_slice()
             })
@@ -751,9 +751,9 @@ mod tests {
         }
         assert_eq!(text(H_TEXT_BASE + 8), None);
         assert_eq!(text(H_TEXT_BASE - 1), None);
-        assert_eq!(stepper_label(0), Some(&b"Game default   1\0"[..]));
-        assert_eq!(stepper_label(1), Some("60\u{b0}   2\0".as_bytes()));
-        assert_eq!(stepper_label(OPTIONS - 1), Some(format!("130\u{b0}   {OPTIONS}\0").as_bytes()));
+        assert_eq!(stepper_label(0), Some(&b"Title default\0"[..]));
+        assert_eq!(stepper_label(1), Some("60\u{b0}\0".as_bytes()));
+        assert_eq!(stepper_label(OPTIONS - 1), Some("130\u{b0}\0".as_bytes()));
         assert_eq!(stepper_label(OPTIONS), None);
         assert!(description(Cam::ThirdFoot, None).contains("about 79"));
         assert!(description(Cam::ThirdVehicle, Some(hfov_to_vfov(70.0))).contains("about 70"));

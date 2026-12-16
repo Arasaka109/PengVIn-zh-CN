@@ -154,6 +154,11 @@ pub enum End {
 static LISTENER: OnceLock<fn(&End)> = OnceLock::new();
 static ENDED: AtomicBool = AtomicBool::new(false);
 
+/// The aim presses the running route has made so far (0 without one).
+pub fn aim_presses() -> u64 {
+    tour::AIM_PRESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn on_end(listener: fn(&End)) {
     let _ = LISTENER.set(listener);
 }

@@ -229,6 +229,7 @@ struct Producer {
     origin: BenchmarkOrigin,
     lost: u64,
     presents: Vec<PresentSample>,
+    shown_presents: Vec<pengvin_gpu::frame::ShownPresent>,
     hud_samples: Vec<pengvin_gpu::frame::HudSample>,
     hud_sampler_incomplete: bool,
     boundaries: Vec<SegmentBoundary>,
@@ -432,6 +433,7 @@ fn absorb(run: &mut Producer, batch: Option<PresentSamples>) {
     run.lost += batch.newly_lost_events;
     run.hud_samples.extend(batch.hud_samples);
     run.hud_sampler_incomplete |= batch.hud_sampler_incomplete;
+    run.shown_presents.extend(batch.shown_presents);
     for sample in batch.samples {
         run.presents.push(sample);
         run.unsent.push(Message::BenchmarkEvent { event: sample.into() });
@@ -447,6 +449,7 @@ impl Producer {
             generated: None,
             lost: u64::from(!sampling),
             presents: Vec::new(),
+            shown_presents: Vec::new(),
             hud_samples: Vec::new(),
             hud_sampler_incomplete: !sampling,
             boundaries: Vec::new(),
@@ -749,6 +752,9 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentEnded { segment } => Some((segment, false)),
                 _ => None,
             } {
+                if matches!(segment, BenchmarkSegment::Measured) {
+                    pengvin_gpu::frame::set_benchmark_measured(started);
+                }
                 run.boundaries.push(SegmentBoundary {
                     segment: match segment {
                         BenchmarkSegment::Warmup => bench_stats::Segment::Warmup,
@@ -1128,6 +1134,28 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
             }).collect()
         });
         sink.event(&mut run, sink.elapsed(), EventKind::HudRun { levels, sampler });
+        if !run.shown_presents.is_empty() {
+            let mut timestamps_ns: Vec<u64> = Vec::new();
+            let mut generated_count = 0u64;
+            let mut generated_known = true;
+            for sp in &run.shown_presents {
+                if sp.at_ns >= window.start_ns && sp.at_ns < window.end_ns {
+                    timestamps_ns.push(sp.at_ns);
+                    match sp.generated {
+                        Some(true) => generated_count += 1,
+                        Some(false) => {}
+                        None => generated_known = false,
+                    }
+                }
+            }
+            if !timestamps_ns.is_empty() {
+                timestamps_ns.sort_unstable();
+                sink.event(&mut run, sink.elapsed(), EventKind::ShownRun {
+                    timestamps_ns,
+                    generated_count: generated_known.then_some(generated_count),
+                });
+            }
+        }
     }
     let results = frozen_results(&run_id, run.origin, &mut run.presents, &run.boundaries, hud_changes);
     tracing::info!(
@@ -1439,7 +1467,7 @@ mod tests {
     }
 
     fn no_samples() -> PresentSamples {
-        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, newly_lost_events: 0 }
+        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, shown_presents: Vec::new(), newly_lost_events: 0 }
     }
 
     #[test]

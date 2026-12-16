@@ -127,6 +127,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The same tables for fast-bcpack, when they parse there.
+    fast: Option<fast_bcpack::Tables>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -143,6 +145,18 @@ impl Reader<'_> {
     fn u16(&mut self) -> u16 {
         u16::from_le_bytes(self.bytes())
     }
+}
+
+/// What decides this decoder's output: its sources and tables. A store of decoded results is
+/// valid only for the decoder that filled it (as larp's, GPL-3.0-or-later).
+pub fn identity() -> [&'static [u8]; 5] {
+    [
+        include_bytes!("bcpack.rs"),
+        include_bytes!("bcpack/avx2.rs"),
+        include_bytes!("bcpack_bc2_tables.rs"),
+        include_bytes!("bcpack-tables.bin"),
+        if FAST.load(std::sync::atomic::Ordering::Relaxed) { b"fast-bcpack=0.2.0" } else { b"builtin" },
+    ]
 }
 
 impl Tables {
@@ -302,6 +316,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            fast: fast_bcpack::Tables::parse(bytes).ok(),
         })
     }
 }
@@ -310,7 +325,23 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if bc != 2
+        && FAST.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(fast) = &tables.fast
+        && fast_bcpack::decode(bc, src, dst, fast).is_ok()
+    {
+        return Ok(());
+    }
     decode_impl(bc, src, dst, tables, avx2::usable())
+}
+
+static FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Decodes with Sergey Aksenov's fast-bcpack (MIT OR Apache-2.0), as VODKA does (vodka#470),
+/// where it decodes: about a quarter less cpu for the same bytes on the title's BC1 and BC7
+/// (#1985). BC2, which it does not read, and a stream it refuses go through this decoder.
+pub fn use_fast(on: bool) {
+    FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -2131,6 +2162,26 @@ mod tests {
                     BOUNDARY_HASHES[row][col],
                     "BC{bc}, {blocks} blocks"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_bcpack_decodes_as_this_decoder_with_the_builtin_tables() {
+        let t = Tables::builtin().unwrap();
+        let fast = t.fast.as_ref().expect("the builtin tables parse for fast-bcpack");
+        for (bc, widths, per) in BOUNDARY_LAYOUTS {
+            if bc == 2 {
+                continue;
+            }
+            for blocks in BOUNDARY_BLOCKS {
+                let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+                let src = boundary_stream(&t, bc, widths, per, blocks);
+                let (mut ours, mut theirs) = (vec![0u8; blocks * block], vec![0u8; blocks * block]);
+                let mine = decode_impl(bc, &src, &mut ours, &t, avx2::usable());
+                let other = fast_bcpack::decode(bc, &src, &mut theirs, fast);
+                assert_eq!(mine.is_ok(), other.is_ok(), "BC{bc}, {blocks} blocks");
+                assert!(ours == theirs, "BC{bc}, {blocks} blocks");
             }
         }
     }

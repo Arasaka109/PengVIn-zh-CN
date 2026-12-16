@@ -2,6 +2,7 @@
 
 mod exclusive;
 mod listen;
+mod screen;
 mod typing;
 
 pub(crate) use typing::{left as typing_left, on as typing_on, screen as typing_screen_up};
@@ -803,6 +804,169 @@ static STEER_RAMP: pengvin_probe::Mutex<SteerRamp> = pengvin_probe::Mutex::new(S
 
 static RELAY_TARGET: pengvin_probe::Mutex<Option<(usize, Handler)>> = pengvin_probe::Mutex::new(None);
 
+const MAP_ACTION: u32 = joaat("INPUT_MAP");
+static MAP_SHORTCUT: AtomicU32 = AtomicU32::new(0);
+static MAP_KEY_TAKEN: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MapVia {
+    Idle,
+    Pause { since: std::time::Instant },
+    Menu { since: std::time::Instant },
+    Accept { shown: std::time::Instant, tap: std::time::Instant, down: bool, taps: u32 },
+    /// The list took the accept; the map is coming.
+    Opening { since: std::time::Instant },
+    /// The map is up; when it closes back to the pause list, that list is closed too.
+    Map,
+    Closing { since: std::time::Instant },
+    /// Back on the pause list: Esc tapped like Enter on the way in, until the list goes.
+    Back { shown: std::time::Instant, tap: std::time::Instant, down: bool, taps: u32 },
+}
+
+impl MapVia {
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+    const TAP: std::time::Duration = std::time::Duration::from_millis(150);
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    const TAPS: u32 = 6;
+}
+
+struct MapShortcut {
+    step: MapVia,
+    pause: u32,
+    accept: u32,
+    back: u32,
+}
+
+impl MapShortcut {
+    fn cancel(&self, object: usize, handler: Handler) {
+        let code = match self.step {
+            MapVia::Pause { .. } => self.pause,
+            MapVia::Accept { down: true, .. } => self.accept,
+            MapVia::Back { down: true, .. } => self.back,
+            _ => return,
+        };
+        send_pad_event_now(object, handler, code, 11, 0.0);
+    }
+}
+
+static MAP_VIA: pengvin_probe::Mutex<Option<MapShortcut>> = pengvin_probe::Mutex::new(None);
+
+fn map_via_pause(me: &Relay, key: u32, kind: u32) -> bool {
+    if key == 0 {
+        return false;
+    }
+    if kind == 11 {
+        return MAP_KEY_TAKEN.compare_exchange(key, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    }
+    if kind != 7 {
+        return false;
+    }
+    if MAP_KEY_TAKEN.load(Ordering::Relaxed) == key {
+        return true;
+    }
+    let shortcut = MAP_SHORTCUT.load(Ordering::Relaxed);
+    if shortcut == 0 {
+        return false;
+    }
+    let mut via = MAP_VIA.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(active) = via.as_ref() {
+        if !matches!(active.step, MapVia::Map | MapVia::Opening { .. }) {
+            active.cancel(me.object as usize, me.handler);
+            *via = None;
+        }
+        return false;
+    }
+    if key != shortcut || IN_MENU.load(Ordering::Relaxed) || IN_MAP.load(Ordering::Relaxed)
+        || IN_WHEEL.load(Ordering::Relaxed) || IN_MINIGAME.load(Ordering::Relaxed) || IN_HOTWIRE.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let code = |id| deep_codes(first_key_of(id)?).first().copied();
+    let (Some(pause), Some(accept), Some(back)) = (
+        code(joaat("INPUT_FRONTEND_PAUSE")),
+        code(joaat("INPUT_GAME_MENU_ACCEPT")),
+        code(joaat("INPUT_GAME_MENU_CANCEL")),
+    ) else {
+        return false;
+    };
+    send_pad_event_now(me.object as usize, me.handler, pause, 7, 1.0);
+    *via = Some(MapShortcut { step: MapVia::Pause { since: std::time::Instant::now() }, pause, accept, back });
+    MAP_KEY_TAKEN.store(key, Ordering::Relaxed);
+    true
+}
+
+fn map_via_pause_poll(object: usize, handler: Handler) {
+    let mut via = MAP_VIA.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(active) = via.as_mut() else { return };
+    if SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || pad_first() || MAP_SHORTCUT.load(Ordering::Relaxed) == 0 {
+        active.cancel(object, handler);
+        *via = None;
+        return;
+    }
+    let send = |code, kind| send_pad_event_now(object, handler, code, kind, if kind == 7 { 1.0 } else { 0.0 });
+    let now = std::time::Instant::now();
+    let (menu, map) = (IN_MENU.load(Ordering::Relaxed), IN_MAP.load(Ordering::Relaxed));
+    let after = |since: std::time::Instant, wait: std::time::Duration| now.saturating_duration_since(since) >= wait;
+    active.step = match active.step {
+        MapVia::Idle => MapVia::Idle,
+        MapVia::Pause { since } if after(since, MapVia::HOLD) => {
+            send(active.pause, 11);
+            MapVia::Menu { since }
+        }
+        MapVia::Menu { .. } if menu => MapVia::Accept { shown: now, tap: now, down: false, taps: 0 },
+        MapVia::Menu { since } if after(since, MapVia::WAIT) => {
+            tracing::info!(target: "keyboard_events", "map shortcut: the pause menu did not open");
+            MapVia::Idle
+        }
+        MapVia::Accept { shown, tap, down: true, taps } if after(tap, MapVia::HOLD) => {
+            send(active.accept, 11);
+            MapVia::Accept { shown, tap: now, down: false, taps }
+        }
+        MapVia::Accept { down: false, .. } if map => MapVia::Map,
+        MapVia::Accept { down: false, .. } if !menu => MapVia::Opening { since: now },
+        MapVia::Accept { down: false, taps, .. } if taps >= MapVia::TAPS => {
+            tracing::info!(target: "keyboard_events", taps, "map shortcut: the pause menu's Map row was not taken");
+            MapVia::Idle
+        }
+        MapVia::Accept { shown, tap, down: false, taps }
+            if after(shown, MapVia::SETTLE) && (taps == 0 || after(tap, MapVia::TAP)) =>
+        {
+            send(active.accept, 7);
+            MapVia::Accept { shown, tap: now, down: true, taps: taps + 1 }
+        }
+        MapVia::Opening { .. } if map => MapVia::Map,
+        MapVia::Opening { since } if menu || after(since, MapVia::WAIT) => {
+            tracing::info!(target: "keyboard_events", menu, "map shortcut: the map did not open");
+            MapVia::Idle
+        }
+        MapVia::Map if !map => MapVia::Closing { since: now },
+        MapVia::Closing { .. } if map => MapVia::Map,
+        // Closed back to the pause list M opened: close that too, back to play.
+        MapVia::Closing { .. } if menu => MapVia::Back { shown: now, tap: now, down: false, taps: 0 },
+        MapVia::Closing { since } if after(since, MapVia::WAIT) => MapVia::Idle,
+        MapVia::Back { shown, tap, down: true, taps } if after(tap, MapVia::HOLD) => {
+            send(active.back, 11);
+            MapVia::Back { shown, tap: now, down: false, taps }
+        }
+        MapVia::Back { down: false, .. } if !menu => MapVia::Idle,
+        MapVia::Back { down: false, taps, .. } if taps >= MapVia::TAPS => {
+            tracing::info!(target: "keyboard_events", taps, "map shortcut: the pause menu did not close");
+            MapVia::Idle
+        }
+        MapVia::Back { shown, tap, down: false, taps }
+            if after(shown, MapVia::SETTLE) && (taps == 0 || after(tap, MapVia::TAP)) =>
+        {
+            send(active.back, 7);
+            MapVia::Back { shown, tap: now, down: true, taps: taps + 1 }
+        }
+        same => same,
+    };
+    if active.step == MapVia::Idle {
+        *via = None;
+    }
+}
+
 /// How long a weapon wheel key's hold counts as the wheel before the wheel's own actions say so.
 /// They come on a frame or two after the key; while the phone rings they never do (no wheel), and the
 /// mouse, taken for the wheel's pointer, showed the cursor and pushed a stick for as long as Tab was
@@ -948,6 +1112,7 @@ fn watch_menus(base: usize) {
     let mut menu_ptrs = [0usize; MENU_ACTIONS.len()];
     let mut was_veh = false;
     let mut retranslate_tick = 0u32;
+    let mut screen_watch = screen::Watch::new();
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running {
@@ -1110,6 +1275,21 @@ fn watch_menus(base: usize) {
             }
         }
         was_veh = veh;
+        if crate::settings::settings().rico.listen {
+            let legacy = screen::Legacy {
+                menu,
+                map,
+                free_move,
+                wheel,
+                phone: phone_up(),
+                hotwire,
+                rotate,
+                gym: typing::screen(),
+                vehicle: veh,
+                walking: action_active(play),
+            };
+            screen_watch.poll(base, &legacy);
+        }
     }
 }
 
@@ -2181,6 +2361,7 @@ fn camera_step_poll(object: usize, handler: Handler) {
 /// Each poll of the stand-in pad (the title's thread): a camera change's inputs go up when its tap is over.
 pub fn camera_key_poll() {
     if let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) {
+        map_via_pause_poll(object, handler);
         camera_step_poll(object, handler);
         let mut tap = VIEW_CAMERA_TAP.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, button)) = *tap
@@ -3854,6 +4035,9 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
         return;
     }
+    if map_via_pause(me, key, e.kind) {
+        return;
+    }
     let menu_native = menu_native_key(key, e.kind, || {
         let base = IMAGE.load(Ordering::Relaxed);
         in_menu_now(base)
@@ -4170,7 +4354,12 @@ unsafe fn add_to(action: usize) {
         .filter(|b| b.0 == id)
         .map(|b| (b.1, b.2))
         .collect();
-    if read32(action + 4) == 0 || read(action + 8) == 0 {
+    let unbound = read32(action + 4) == 0 || read(action + 8) == 0;
+    if id == MAP_ACTION {
+        let key = wanted.iter().find(|(key, _)| key & DEEP_MARK != 0).map(|(key, _)| real_key(key & 0xff));
+        MAP_SHORTCUT.store(if unbound { key.unwrap_or(0) } else { 0 }, Ordering::Relaxed);
+    }
+    if unbound {
         return;
     }
     let entry = read(read(action + 8));

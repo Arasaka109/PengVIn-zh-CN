@@ -57,6 +57,9 @@ pub enum Mode {
     Xefg,
     #[serde(skip)]
     Apex,
+    /// AMD's frame generation with the FSR multi-frame generation shim, 3x and up ([`super::framegen::mfg`]).
+    #[serde(skip)]
+    Fsr,
 }
 
 pengvin_core::choices!(Mode {
@@ -132,7 +135,10 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let choice = match mode {
+        // AMD's at 3x and up, with the shim: PengVIn's own presenter generates and paces them.
+        Mode::Off if amd && shown.get() >= 3 && super::framegen::mfg::available() => 0x50 | shown.get() as usize,
         Mode::Off => if amd { 2 } else { 1 },
+        Mode::Fsr => 0x50 | shown.get() as usize,
         Mode::Xefg => 0x30 | shown.get() as usize,
         Mode::Apex => 0x40 | shown.get() as usize,
         Mode::Lite => 0x10 | shown.get() as usize,
@@ -160,12 +166,14 @@ pub(crate) fn apply_switch() -> bool {
     old != new
 }
 
-fn mode() -> Option<Mode> {
+pub(crate) fn mode() -> Option<Mode> {
     match LIVE.load(Ordering::Acquire) {
         0 if crate::settings::settings().xefg.as_ref().is_some_and(|a| a.enabled) => Some(Mode::Xefg),
         0x32..=0x36 => Some(Mode::Xefg),
         0 if crate::settings::settings().apex_nr.as_ref().is_some_and(|a| a.mode == Mode::Apex) => Some(Mode::Apex),
         0x42..=0x46 => Some(Mode::Apex),
+        0 if crate::settings::settings().fsr_frames.is_some() && super::framegen::mfg::available() => Some(Mode::Fsr),
+        0x53..=0x56 => Some(Mode::Fsr),
         0 => crate::settings::settings().dlssg.as_ref().map(|a| a.mode).filter(|m| *m != Mode::Off),
         0x12..=0x16 => Some(Mode::Lite),
         0x22..=0x26 => Some(Mode::Full),
@@ -202,6 +210,7 @@ pub fn wanted() -> bool {
     match mode() {
         Some(Mode::Xefg) => xefg::available(),
         Some(Mode::Apex) => apex::available(),
+        Some(Mode::Fsr) => super::framegen::mfg::available(),
         Some(_) => !GAVE_UP.load(Ordering::Acquire),
         None => false,
     }
@@ -210,6 +219,7 @@ pub fn wanted() -> bool {
 pub(crate) fn give_up(why: &str) {
     if mode() == Some(Mode::Xefg) { return xefg::failed(why); }
     if mode() == Some(Mode::Apex) { return apex::failed(why); }
+    if mode() == Some(Mode::Fsr) { return super::framegen::mfg::failed(why); }
     nv_unavailable(why);
 }
 
@@ -229,7 +239,7 @@ pub(crate) fn state() -> Option<(super::framegen::FrameGen, u64)> {
     mode()?;
     let state = if !active() {
         FrameGen::Wanted
-    } else if crate::frame::samples_presents() {
+    } else if crate::frame::pauses_frame_generation() {
         FrameGen::Paused
     } else {
         FrameGen::Served
@@ -243,14 +253,14 @@ pub(crate) fn serving() -> bool {
 
 pub fn current() -> Option<(Mode, usize)> {
     let shown = PRESENTED.load(Ordering::Acquire);
-    if shown < 2 || !active() || crate::frame::samples_presents() {
+    if shown < 2 || !active() || crate::frame::pauses_frame_generation() {
         return None;
     }
     Some((mode()?, shown))
 }
 
 fn active() -> bool {
-    wanted() && (matches!(mode(), Some(Mode::Xefg | Mode::Apex)) || DEVICE_READY.load(Ordering::Acquire))
+    wanted() && (matches!(mode(), Some(Mode::Xefg | Mode::Apex | Mode::Fsr)) || DEVICE_READY.load(Ordering::Acquire))
 }
 
 /// Generating frames: asked for, the device made for it, and not given up on.
@@ -323,6 +333,7 @@ pub(crate) fn device_made(extensions_enabled: bool) {
 /// Generated frames a title frame as asked for; the generator may give fewer ([`Generator::frames`]).
 pub(crate) fn requested_frames() -> usize {
     match LIVE.load(Ordering::Acquire) {
+        0 if mode() == Some(Mode::Fsr) => crate::settings::settings().fsr_frames.map_or(1, |s| s.get() as usize - 1),
         0 if mode() == Some(Mode::Apex) => crate::settings::settings().apex_nr.as_ref().map_or(1, |a| a.shown.get() as usize - 1),
         0 => {
             let settings = crate::settings::settings();
@@ -746,11 +757,11 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
 
 // ---------------------------------------------------------------------------------------------- images of ours
 
-struct OwnImage {
+pub struct OwnImage {
     ctx: &'static VkContext,
-    image: VkImage,
+    pub image: VkImage,
     memory: VkDeviceMemory,
-    view: VkImageView,
+    pub view: VkImageView,
     format: VkFormat,
     size: [u32; 2],
     aspect: VkFlags,
@@ -764,7 +775,7 @@ unsafe impl Send for OwnImage {}
 unsafe impl Sync for OwnImage {}
 
 impl OwnImage {
-    fn new(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, aspect: VkFlags, what: &str) -> Result<Self, String> {
+    pub fn new(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, aspect: VkFlags, what: &str) -> Result<Self, String> {
         Self::layers(ctx, size, format, usage, aspect, what, 1)
     }
 
@@ -829,7 +840,7 @@ impl OwnImage {
         Ok(this)
     }
 
-    fn range(&self) -> VkImageSubresourceRange {
+    pub fn range(&self) -> VkImageSubresourceRange {
         VkImageSubresourceRange { aspectMask: self.aspect, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: self.layers }
     }
 
@@ -846,7 +857,7 @@ impl OwnImage {
     }
 
     /// The barrier that brings a fresh image to GENERAL; none once it is there.
-    fn to_general(&self) -> Option<VkImageMemoryBarrier2> {
+    pub fn to_general(&self) -> Option<VkImageMemoryBarrier2> {
         self.fresh.swap(false, Ordering::AcqRel).then(|| image_barrier(self.image, self.range(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL))
     }
 }
@@ -867,7 +878,7 @@ impl Drop for OwnImage {
     }
 }
 
-fn image_barrier(image: VkImage, range: VkImageSubresourceRange, old: VkImageLayout, new: VkImageLayout) -> VkImageMemoryBarrier2 {
+pub fn image_barrier(image: VkImage, range: VkImageSubresourceRange, old: VkImageLayout, new: VkImageLayout) -> VkImageMemoryBarrier2 {
     VkImageMemoryBarrier2 {
         sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         pNext: std::ptr::null(),
@@ -884,11 +895,11 @@ fn image_barrier(image: VkImage, range: VkImageSubresourceRange, old: VkImageLay
     }
 }
 
-const COLOUR: VkImageSubresourceRange =
+pub const COLOUR: VkImageSubresourceRange =
     VkImageSubresourceRange { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1 };
 
 /// A full memory barrier plus `images`' layout changes.
-fn barrier(ctx: &VkContext, cmd: VkCommandBuffer, images: &[VkImageMemoryBarrier2]) {
+pub fn barrier(ctx: &VkContext, cmd: VkCommandBuffer, images: &[VkImageMemoryBarrier2]) {
     let memory = VkMemoryBarrier2 {
         sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         pNext: std::ptr::null(),
@@ -1004,11 +1015,16 @@ pub struct Prepare {
     pub upscaler_flags: u32,
     /// The title's rendered camera (position, up, right, forward, world metres) when the script hook reads it.
     pub camera: Option<[[f32; 3]; 4]>,
+    /// The title's frame time and world units a metre, as it gives its upscaler (FSR frame generation takes them).
+    pub frame_ms: f32,
+    pub metres: f32,
 }
 
 struct Inputs {
     depth: OwnImage,
     motion: OwnImage,
+    /// The title's FidelityFX descriptions of the images copied, for FSR frame generation.
+    descriptions: [[u32; 8]; 2],
 }
 
 struct Prepared<T> {
@@ -1189,7 +1205,7 @@ fn release_inputs() {
 /// buffer right after the upscaling, for the present of this title frame. The images are the title's, in GENERAL.
 /// The copies run in the title's list, before the present that reads them waits for that frame's work.
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
-    if !active() || crate::frame::samples_presents() {
+    if !active() || crate::frame::pauses_frame_generation() {
         return;
     }
     let Some(ctx) = crate::console_side::made_context() else {
@@ -1201,6 +1217,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         return;
     };
     let depth_size = [depth.description[2], depth.description[3]];
+    let (depth_description, motion_description) = (depth.description, motion.description);
     let motion_size = [motion.description[2], motion.description[3]];
     let title_frame = crate::frame::current();
     free_retired(title_frame);
@@ -1222,7 +1239,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
             let depth = OwnImage::new(ctx, depth_size, depth_format, usage, depth_aspect, "depth copy")?;
             let motion = OwnImage::new(ctx, motion_size, motion_format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "motion vector copy")?;
             tracing::debug!(?depth_size, depth_format, ?motion_size, motion_format, "Frame generation: copies of the upscaler's depth and motion vectors are made");
-            Ok(Inputs { depth, motion })
+            Ok(Inputs { depth, motion, descriptions: [depth_description, motion_description] })
         },
         retire,
     );
@@ -2096,6 +2113,7 @@ impl Pacer {
         }
         if matches!(r, VK_SUCCESS | VK_SUBOPTIMAL_KHR) {
             crate::upscaler::paced();
+            crate::frame::record_shown_present(Some(p.generated));
             if p.generated {
                 GENERATED.fetch_add(1, Ordering::Relaxed);
             }
@@ -2147,6 +2165,9 @@ pub(crate) struct Generator {
     ctx: &'static VkContext,
     library: Option<&'static Library>,
     xe: Option<xefg::Engine>,
+    fsr: Option<super::framegen::mfg::Engine>,
+    /// FSR's generated frames past the first, which goes to `output`.
+    more: Vec<OwnImage>,
     mode: Mode,
     feature: Option<Feature>,
     backbuffer: Option<OwnImage>,
@@ -2183,7 +2204,7 @@ impl Generator {
     /// frames in flight.
     pub(crate) fn new(ctx: &'static VkContext, slots: usize) -> Option<Self> {
         let mode = mode().filter(|_| active())?;
-        let library = if mode == Mode::Xefg {
+        let library = if matches!(mode, Mode::Xefg | Mode::Fsr) {
             None
         } else if mode == Mode::Apex {
             match apex::library(ctx) {
@@ -2206,6 +2227,7 @@ impl Generator {
         let requested = requested_frames();
         let frames = match library {
             Some(l) => requested.min(l.multi_frame_max.unwrap_or(1).max(1) as usize),
+            None if mode == Mode::Fsr => requested.min(super::framegen::mfg::max().unwrap_or(1).max(1) as usize),
             None => requested,
         };
         tracing::info!(?mode, requested, generated = frames, "Frame generation enabled");
@@ -2243,6 +2265,8 @@ impl Generator {
             library,
             mode,
             xe: None,
+            fsr: None,
+            more: Vec::new(),
             feature: None,
             backbuffer: None,
             output: None,
@@ -2311,7 +2335,7 @@ impl Generator {
         }
         self.in_flight[slot] = None;
         free_retired(title_frame);
-        if !active() || crate::frame::samples_presents() {
+        if !active() || crate::frame::pauses_frame_generation() {
             self.last = None;
             return None;
         }
@@ -2322,7 +2346,7 @@ impl Generator {
             return None;
         };
         let size = [extent.width, extent.height];
-        let pq = self.mode == Mode::Apex && surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        let pq = matches!(self.mode, Mode::Apex | Mode::Fsr) && surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
         let format = match surface.format {
             VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_A2R10G10B10_UNORM_PACK32 => VK_FORMAT_A2B10G10R10_UNORM_PACK32,
             _ => VK_FORMAT_R8G8B8A8_UNORM,
@@ -2354,9 +2378,12 @@ impl Generator {
     }
 
     fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> Result<(), String> {
-        let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, format)) && self.output.as_ref().is_some_and(|o| o.fits(size, format));
+        let more = if self.mode == Mode::Fsr { self.frames.saturating_sub(1) } else { 0 };
+        let images_fit = self.backbuffer.as_ref().is_some_and(|b| b.fits(size, format)) && self.output.as_ref().is_some_and(|o| o.fits(size, format))
+            && self.more.len() == more && self.more.iter().all(|m| m.fits(size, format));
         let feature_fits = self.feature.as_ref().is_some_and(|f| f.fits(size, format, render, pq))
-            || self.xe.as_ref().is_some_and(|xe| xe.fits(render, flags));
+            || self.xe.as_ref().is_some_and(|xe| xe.fits(render, flags))
+            || self.fsr.as_ref().is_some_and(|e| e.fits(size, format, render, pq));
         if images_fit && feature_fits {
             return Ok(());
         }
@@ -2366,16 +2393,23 @@ impl Generator {
         // Whatever the presenter's earlier frames recorded with the old ones has finished.
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         self.feature = None;
+        self.fsr = None;
         drain_retired();
         if !images_fit {
             self.backbuffer = None;
             self.output = None;
+            self.more.clear();
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             self.backbuffer = Some(OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy")?);
             let drawn = if self.mode == Mode::Apex { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT } else { 0 };
             self.output = Some(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame")?);
+            for _ in 0..more {
+                self.more.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame")?);
+            }
         }
-        if let Some(library) = self.library {
+        if self.mode == Mode::Fsr {
+            self.fsr = Some(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq)?);
+        } else if let Some(library) = self.library {
             self.feature = Some(Feature::create(self.ctx, library, self.mode, size, format, render, pq)?);
         } else {
             self.xe = None;
@@ -2398,7 +2432,8 @@ impl Generator {
             return 0;
         };
         let size = back.size;
-        let mut first: Vec<_> = [back.to_general(), out.to_general()].into_iter().flatten().collect();
+        let mut first: Vec<_> = [back.to_general(), out.to_general()].into_iter()
+            .chain(self.more.iter().map(OwnImage::to_general)).flatten().collect();
         first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
         if compose.is_none() {
             for &image in generated {
@@ -2412,9 +2447,8 @@ impl Generator {
             cap.record(cmd, slot, back, &g.inputs, g.values, g.title_frame);
         }
 
-        let emit = |k: usize, image: VkImage, made: bool| {
+        let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
             barrier(ctx, cmd, &[]);
-            let source = if made { out } else { &*back };
             if let Some(compose) = compose {
                 compose(k, source.view);
             } else {
@@ -2422,7 +2456,39 @@ impl Generator {
             }
             barrier(ctx, cmd, &[]);
         };
-        let made = if let Some(xe) = &mut self.xe {
+        let emit = |k: usize, image: VkImage, made: bool| emit_from(k, image, if made { out } else { &*back });
+        let made = if let Some(engine) = &mut self.fsr {
+            let sources: Vec<&OwnImage> = std::iter::once(out).chain(self.more.iter()).take(generated.len()).collect();
+            let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
+            let v = &g.values;
+            let frame = super::framegen::mfg::Frame {
+                depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
+                motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
+                render: v.render,
+                jitter: v.jitter,
+                motion_scale: v.motion_scale,
+                frame_ms: v.frame_ms,
+                near: v.near,
+                far: v.far,
+                fov: v.fov,
+                metres: v.metres,
+                camera: v.camera.unwrap_or_default(),
+                reset: g.reset,
+                back: back.image,
+                outputs: &images,
+            };
+            let made = match engine.generate(cmd, &frame) {
+                Ok(()) => images.len(),
+                Err(why) => {
+                    super::framegen::mfg::failed(&why);
+                    0
+                }
+            };
+            for (k, &image) in generated.iter().enumerate() {
+                emit_from(k, image, sources.get(k).filter(|_| k < made).copied().unwrap_or(&*back));
+            }
+            made
+        } else if let Some(xe) = &mut self.xe {
             let mut made = 0;
             if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
                 emit(made, generated[made], true);
@@ -2664,7 +2730,7 @@ mod tests {
     struct Written(std::sync::atomic::AtomicU64);
 
     fn prepare_into(ring: &mut Ring<Written>, title_frame: u64, made: &mut u32) -> Arc<Written> {
-        let values = Prepare { render: [64, 64], jitter: [0.0; 2], motion_scale: [1.0; 2], near: 0.1, far: 100.0, fov: 1.0, upscaler_flags: 0, camera: None };
+        let values = Prepare { render: [64, 64], jitter: [0.0; 2], motion_scale: [1.0; 2], near: 0.1, far: 100.0, fov: 1.0, upscaler_flags: 0, camera: None, frame_ms: 16.7, metres: 1.0 };
         let inputs = ring
             .prepare(title_frame, values, |_| true, || {
                 *made += 1;
@@ -3138,6 +3204,8 @@ mod tests {
             fov: 1.0,
             upscaler_flags: FFX_DEPTH_INVERTED,
             camera,
+            frame_ms: 16.7,
+            metres: 1.0,
         }
     }
 
@@ -3204,6 +3272,7 @@ mod tests {
         let inputs = Arc::new(Inputs {
             depth: OwnImage::new(ctx, [rw, rh], VK_FORMAT_D32_SFLOAT, transfer, VK_IMAGE_ASPECT_DEPTH_BIT, "depth").unwrap(),
             motion: OwnImage::new(ctx, [rw, rh], VK_FORMAT_R16G16_SFLOAT, transfer, colour, "motion").unwrap(),
+            descriptions: [[0; 8]; 2],
         });
         // Stand-ins for swapchain images, in the swapchain's SDR format.
         let real = OwnImage::new(ctx, [w, h], VK_FORMAT_B8G8R8A8_UNORM, transfer, colour, "real").unwrap();
@@ -3223,6 +3292,8 @@ mod tests {
             fov: 1.0,
             upscaler_flags: 0,
             camera: None,
+            frame_ms: 16.7,
+            metres: 1.0,
         };
         let frames = 4u32;
         let (side, speed, top) = (160.0f32, 24.0f32, 280.0f32);

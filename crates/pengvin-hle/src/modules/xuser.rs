@@ -199,12 +199,69 @@ extern "win64" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> H
 
 pub(crate) const FAILED_TO_GET_TOKEN: HRESULT = 0x8924_5111_u32 as i32;
 
+#[repr(C)]
+struct TokenAndSignatureData {
+    token_size: usize,
+    signature_size: usize,
+    token: *const u8,
+    signature: *const u8,
+}
+
+const OFFLINE_ACHIEVEMENTS_TOKEN: &[u8] = b"XBL3.0 x=0;offline\0";
+const OFFLINE_ACHIEVEMENTS_SIG: &[u8] = b"\0";
+const TOKEN_DATA_SIZE: usize =
+    size_of::<TokenAndSignatureData>() + OFFLINE_ACHIEVEMENTS_TOKEN.len() + OFFLINE_ACHIEVEMENTS_SIG.len();
+
+extern "win64" fn token_provider(op: u32, data: *const ProviderData) -> HRESULT {
+    const BEGIN: u32 = 0;
+    const GET_RESULT: u32 = 2;
+    const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
+    // SAFETY: the async runtime passes valid provider data.
+    let data = unsafe { &*data };
+    match op {
+        BEGIN => xasync::XAsyncComplete(data.block, S_OK, TOKEN_DATA_SIZE),
+        GET_RESULT => {
+            if data.buffer.is_null() || data.buffer_size < TOKEN_DATA_SIZE {
+                return E_NOT_SUFFICIENT_BUFFER;
+            }
+            let base = data.buffer.cast::<u8>();
+            // SAFETY: caller buffer is at least `TOKEN_DATA_SIZE` bytes.
+            unsafe {
+                let tok_ptr = base.add(size_of::<TokenAndSignatureData>());
+                let sig_ptr = tok_ptr.add(OFFLINE_ACHIEVEMENTS_TOKEN.len());
+                std::ptr::copy_nonoverlapping(
+                    OFFLINE_ACHIEVEMENTS_TOKEN.as_ptr(),
+                    tok_ptr,
+                    OFFLINE_ACHIEVEMENTS_TOKEN.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    OFFLINE_ACHIEVEMENTS_SIG.as_ptr(),
+                    sig_ptr,
+                    OFFLINE_ACHIEVEMENTS_SIG.len(),
+                );
+                data.buffer.cast::<TokenAndSignatureData>().write(TokenAndSignatureData {
+                    token_size: OFFLINE_ACHIEVEMENTS_TOKEN.len(),
+                    signature_size: OFFLINE_ACHIEVEMENTS_SIG.len(),
+                    token: tok_ptr,
+                    signature: sig_ptr,
+                });
+            }
+        }
+        _ => {}
+    }
+    S_OK
+}
+
+fn is_achievements_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("achievements.xboxlive.com")
+}
+
 #[allow(clippy::too_many_arguments)]
 extern "win64" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
@@ -212,10 +269,22 @@ extern "win64" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url_str = text(url).unwrap_or_default();
+    if is_achievements_url(&url_str) {
+        tracing::info!(
+            method = text(method).unwrap_or_default(),
+            url = url_str,
+            "token and signature: local achievements responder"
+        );
+        return xasync::XAsyncBegin(
+            block,
+            std::ptr::null_mut(),
+            (&raw const TOKEN).cast(),
+            std::ptr::null(),
+            Some(token_provider),
+        );
+    }
+    tracing::info!(url = url_str, "token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "win64" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
@@ -226,10 +295,15 @@ extern "win64" fn token_result(
     block: *mut AsyncBlock,
     size: usize,
     buffer: *mut c_void,
-    _data: *mut *const c_void,
+    data: *mut *const c_void,
     used: *mut usize,
 ) -> HRESULT {
-    xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
+    let hr = xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used);
+    if hr >= 0 && !data.is_null() {
+        // SAFETY: caller's output pointer.
+        unsafe { data.write(buffer.cast_const()) };
+    }
+    hr
 }
 
 extern "win64" fn register(

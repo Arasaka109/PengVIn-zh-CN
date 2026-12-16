@@ -229,9 +229,11 @@ pub fn prepare_boot_output(data_dir: &Path) {
 }
 
 pub fn install_graphics(image_base: usize) {
-    config::seed_graphics(&crate::settings::get().display);
-    if config::geometry_scales() != [1.0; 3] || config::title_gi_off() {
+    // Without the page, config.toml's values still reach the title's settings.
+    config::seed();
+    if config::small_objects_scale() != 1.0 || config::title_gi_off() || config::overrides() != 0 {
         engine::install(image_base);
+        engine::mark_engine_dirty(config::overrides());
     }
 }
 
@@ -239,7 +241,7 @@ pub fn install(image_base: usize, data_dir: &Path) {
     let _ = START_TIME.set(Instant::now());
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     config::load();
-    engine::mark_engine_dirty(config::boot_fields());
+    engine::mark_engine_dirty(config::overrides());
     log(&format!(
         "pengvin-menu native (PengVIn fast) installing at image_base={image_base:#x}; data_dir={} ({})",
         data_dir.display(),

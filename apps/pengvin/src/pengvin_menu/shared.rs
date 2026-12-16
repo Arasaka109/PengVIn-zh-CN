@@ -33,12 +33,30 @@ pub const FSR_SHARPNESS: &str = "display.fsr_sharpness";
 pub const RAY_TRACING: &str = "display.ray_tracing";
 /// The Custom ray tracing parts, in `host_rt::parts::Part::ALL`'s order.
 pub const RAY_TRACED: [&str; 3] = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
-/// The Detail Distance, Grass Distance and Small Objects rows' keys.
-pub const GEOMETRY: [&str; 3] = ["display.detail_distance", "display.grass_distance", "display.small_objects"];
+pub const SMALL_OBJECTS: &str = "display.small_objects";
+pub const LOD_SCALE: &str = "graphics.lod_scale";
+pub const GRASS_LOD: &str = "graphics.grass_lod";
+pub const MOTION_BLUR: &str = "graphics.motion_blur";
+pub const MOTION_BLUR_SCALE: &str = "graphics.motion_blur_scale";
+pub const ASPECT_RATIO: &str = "display.aspect_ratio";
+pub const GAMMA: &str = "display.gamma";
+pub const ANTI_ALIASING: &str = "display.anti_aliasing";
+pub const HUD_SCALE: &str = "display.hud_scale";
+pub const MINIMAP_ZOOM: &str = "display.minimap_zoom";
+pub const MENU_VERBOSE: &str = "dev.menu_verbose";
+/// The field of view rows' keys, in `gameplay_fov::Cam::ALL`'s order.
+pub const FOV: [&str; 4] = [
+    "display.fov_third_person_foot",
+    "display.fov_third_person_vehicle",
+    "display.fov_first_person_foot",
+    "display.fov_first_person_vehicle",
+];
 pub const FRAME_START: &str = "display.frame_start";
 pub const VIGNETTE: &str = "display.vignette";
+pub const ADVANCED_GRAPHICS: &str = "display.advanced_graphics";
 pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
 pub const HEAT_HAZE: &str = "display.heat_haze";
+pub const TREE_LOD: &str = "display.tree_lod_distance";
 pub const REFRESH_SLOTS: &str = "display.refresh_slots";
 pub const PERF_HUD: &str = "display.perf_hud";
 pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
@@ -71,17 +89,31 @@ pub const KEYS: &[&str] = &[
     CONTROLLER_SPEAKER,
     FRAME_START,
     VIGNETTE,
+    ADVANCED_GRAPHICS,
     DEPTH_OF_FIELD,
     TEXTURE_DETAIL,
     RAY_TRACING,
     RAY_TRACED[0],
     RAY_TRACED[1],
     RAY_TRACED[2],
-    GEOMETRY[0],
-    GEOMETRY[1],
-    GEOMETRY[2],
+    SMALL_OBJECTS,
     HEAT_HAZE,
+    LOD_SCALE,
+    GRASS_LOD,
+    MOTION_BLUR,
+    MOTION_BLUR_SCALE,
+    ASPECT_RATIO,
+    GAMMA,
+    ANTI_ALIASING,
+    HUD_SCALE,
+    MINIMAP_ZOOM,
+    MENU_VERBOSE,
+    FOV[0],
+    FOV[1],
+    FOV[2],
+    FOV[3],
     REFRESH_SLOTS,
+    TREE_LOD,
 ];
 
 /// The Performance Overlay row: one step a level, in F3's order.
@@ -306,18 +338,15 @@ impl<T: Copy> Rows<T> {
     }
 }
 
-/// The output rows: the monitor's, the common sizes of `aspect`, then None (the config's default: the monitor's size),
-/// then each of `configs` (the run's value, and what a reset goes back to) as a row of its own when it is none of
-/// those.
+/// The output rows: None (the monitor's size), the common sizes of `aspect`, then each of `configs` (the run's value,
+/// and what a reset goes back to) as a row of its own when it is none of those.
 pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
-    let mut values: Vec<Option<Output>> = vec![Some(Output::Monitor)];
+    let mut values: Vec<Option<Output>> = vec![None];
     values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
-    let mut labels: Vec<String> = vec!["Native".to_owned()];
+    let mut labels: Vec<String> = vec!["Match monitor".to_owned()];
     labels.extend(values[1..].iter().flatten().map(Output::to_string));
-    values.push(None);
-    labels.push("Default".to_owned());
     for &config in configs {
-        if let Some(output) = config
+        if let Some(output @ Output::Size(..)) = config
             && !values.contains(&config)
         {
             values.push(config);
@@ -347,8 +376,9 @@ pub fn rate_waits_for_restart(picked: Interval, booted: Interval) -> bool {
     matches!((picked, booted), (Interval::Title, Interval::Ms(_)))
 }
 
+/// The row of `output`; an older "monitor" value stands on Match monitor.
 pub fn output_index(rows: &Rows<Option<Output>>, output: Option<Output>) -> usize {
-    rows.index(output, |a, b| a == b)
+    rows.index(output.filter(|output| *output != Output::Monitor), |a, b| a == b)
 }
 
 /// The rate the title's own setting is told for `interval`: 60, 45 or 30 when the cap is one of those, else 0
@@ -376,16 +406,15 @@ pub fn backend_of(upscaler: Upscaler) -> UpscalerBackend {
     }
 }
 
-/// The config's upscaler for a menu backend. None for backends the config has no value for.
-pub fn upscaler_of(backend: UpscalerBackend) -> Option<Upscaler> {
+/// The config's upscaler for a menu backend.
+pub fn upscaler_of(backend: UpscalerBackend) -> Upscaler {
     match backend {
-        UpscalerBackend::BuiltIn => Some(Upscaler::Title),
-        UpscalerBackend::Fsr4 => Some(Upscaler::Fsr4),
-        UpscalerBackend::Fsr3 => Some(Upscaler::Fsr3),
-        UpscalerBackend::Native => Some(Upscaler::Off),
-        UpscalerBackend::Dlss => Some(Upscaler::Dlss),
-        UpscalerBackend::XeSS => Some(Upscaler::Xess),
-        UpscalerBackend::Sgsr2 => None,
+        UpscalerBackend::BuiltIn => Upscaler::Title,
+        UpscalerBackend::Fsr4 => Upscaler::Fsr4,
+        UpscalerBackend::Fsr3 => Upscaler::Fsr3,
+        UpscalerBackend::Native => Upscaler::Off,
+        UpscalerBackend::Dlss => Upscaler::Dlss,
+        UpscalerBackend::XeSS => Upscaler::Xess,
     }
 }
 
@@ -405,16 +434,88 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
     let mut found = Vec::new();
     let mut quality = None;
     let mut upscaler = None;
+    // The first pause menus saved every row, gamma, anti-aliasing and motion blur at their defaults too: those mean
+    // the title's own.
+    let every_row = text.starts_with("// PengVIn native pause-menu options.") && text.contains("log_forwarders = ");
+    let mut old_fov_scale = None;
+    let mut fov_rows = false;
     for (key, value) in super::config::entries(text) {
         let number = value.parse::<i32>().ok();
+        let float = value.parse::<f64>().ok().filter(|f| f.is_finite());
+        let round = |f: f64| (f * 1000.0).round() / 1000.0;
         match key {
+            "aspect_ratio" => {
+                if let Some(aspect) = number.and_then(|at| crate::settings::AspectRatio::ALL.get(usize::try_from(at).ok()?))
+                    && *aspect != crate::settings::AspectRatio::Auto
+                {
+                    found.push((ASPECT_RATIO, toml::Value::String(pengvin_core::config::name(aspect))));
+                }
+            }
+            "minimap_zoom" => {
+                if let Some(level) = number.filter(|level| (1..=10).contains(level) && *level != 5) {
+                    found.push((MINIMAP_ZOOM, toml::Value::Integer(level.into())));
+                }
+            }
+            "hud_scale" => {
+                if let Some(scale) = float.filter(|scale| *scale != 1.0) {
+                    found.push((HUD_SCALE, toml::Value::Float(round(scale.clamp(0.8, 1.5)))));
+                }
+            }
+            "gamma" => {
+                if let Some(gamma) = float.filter(|gamma| !(every_row && *gamma == 15.0)) {
+                    found.push((GAMMA, toml::Value::Integer(gamma.round().clamp(0.0, 30.0) as i64)));
+                }
+            }
+            "taa_mode" => {
+                if let Some(mode) = number.filter(|mode| (0..=2).contains(mode) && !(every_row && *mode == 2)) {
+                    let mode = crate::settings::AntiAliasing::ALL[mode as usize];
+                    found.push((ANTI_ALIASING, toml::Value::String(pengvin_core::config::name(&mode))));
+                }
+            }
+            "motion_blur" => {
+                if let Some(on) = super::config::parse_bool(value).filter(|on| !(every_row && *on)) {
+                    found.push((MOTION_BLUR, toml::Value::Boolean(on)));
+                }
+            }
+            "motion_blur_scale" => {
+                if let Some(scale) = float.filter(|scale| !(every_row && *scale == 1.0)) {
+                    found.push((MOTION_BLUR_SCALE, toml::Value::Float(round(scale.clamp(0.0, 2.0)))));
+                }
+            }
+            // View Distance multiplied the title's own lodScale, 1.0 in every preset.
+            "tree_lod_distance" => {
+                if let Some(scale) = float {
+                    let distance = scale.clamp(crate::tree_lod::MIN as f64, crate::tree_lod::MAX as f64).round();
+                    found.push((TREE_LOD, toml::Value::Integer(distance as i64)));
+                }
+            }
+            "view_distance" => {
+                if let Some(scale) = float.filter(|scale| *scale != 1.0) {
+                    found.push((LOD_SCALE, toml::Value::Float(round(scale.clamp(0.25, 3.0)))));
+                }
+            }
+            "verbose_logging" => {
+                if super::config::parse_bool(value) == Some(true) {
+                    found.push((MENU_VERBOSE, toml::Value::Boolean(true)));
+                }
+            }
+            "fov_scale" => old_fov_scale = float,
+            key if let Some(cam) = super::gameplay_fov::Cam::ALL.into_iter().find(|cam| cam.key() == key) => {
+                fov_rows = true;
+                if let Ok(degrees) = value.parse::<u32>()
+                    && degrees != 0
+                {
+                    found.push((FOV[cam as usize], toml::Value::Integer(super::gameplay_fov::snap_degrees(degrees).into())));
+                }
+            }
             "window_mode" => {
                 if let Some(mode) = number {
                     found.push((FULLSCREEN, toml::Value::Boolean(mode != 1)));
                 }
             }
             "output_res_preset" => {
-                if let Some((output, _)) = number.and_then(|at| OLD_OUTPUTS.get(usize::try_from(at).ok()?)) {
+                // Native was the monitor's size: config.toml's default.
+                if let Some((output @ Output::Size(..), _)) = number.and_then(|at| OLD_OUTPUTS.get(usize::try_from(at).ok()?)) {
                     found.push((OUTPUT, toml::Value::String(output.to_string())));
                 }
             }
@@ -428,7 +529,8 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
                     found.push((VSYNC, toml::Value::Boolean(on)));
                 }
             }
-            "upscaler_backend" => upscaler = number.map(UpscalerBackend::from_i32).and_then(upscaler_of),
+            // Row 5 was SGSR 2, which never had a config value.
+            "upscaler_backend" => upscaler = number.filter(|row| *row != 5).map(|row| upscaler_of(UpscalerBackend::from_i32(row))),
             "upscaler_quality" => quality = number.filter(|at| (0..6).contains(at)).map(quality_of),
             _ => {}
         }
@@ -441,14 +543,23 @@ pub fn from_old_ini(text: &str) -> Vec<(&'static str, toml::Value)> {
             found.push((UPSCALER_QUALITY, toml::Value::String(quality.name().to_owned())));
         }
     }
+    // An ini from before the per-camera rows: its Player FOV Scale gives the on-foot rows the degrees it gave each.
+    if !fov_rows && let Some(scale) = old_fov_scale {
+        let (third, first) = super::gameplay_fov::migrate_old_scale(scale as f32);
+        for (cam, degrees) in [(super::gameplay_fov::Cam::ThirdFoot, third), (super::gameplay_fov::Cam::FirstFoot, first)] {
+            if degrees != 0 {
+                found.push((FOV[cam as usize], toml::Value::Integer(degrees.into())));
+            }
+        }
+    }
     found
 }
 
-/// Whether a line of the pause-menu ini sets one of the keys the config now holds. The ini's frame generation,
-/// HDR and Anti-Lag 2 keys are among them but `from_old_ini` gives none of their values: nothing ever applied
-/// them, the config's keys were what ran.
+/// Whether a line of the pause-menu ini is one a run moves out: every key the ini held is a config.toml key now
+/// or no longer applies. The ini's frame generation, HDR, Anti-Lag 2 and icon keys are among them, but
+/// `from_old_ini` gives none of their values: the config's keys were what ran, and no row changed the icon.
 pub fn is_old_ini_line(line: &str) -> bool {
-    const OLD: [&str; 9] = [
+    const OLD: &[&str] = &[
         "window_mode",
         "output_res_preset",
         "frame_rate_preset",
@@ -458,6 +569,27 @@ pub fn is_old_ini_line(line: &str) -> bool {
         "frame_gen_backend",
         "hdr_mode",
         "amd_antilag",
+        "aspect_ratio",
+        "minimap_zoom",
+        "hud_scale",
+        "gamma",
+        "taa_mode",
+        "motion_blur",
+        "motion_blur_scale",
+        "view_distance",
+        "tree_lod_distance",
+        "verbose_logging",
+        "fov_scale",
+        "fov_third_person_foot",
+        "fov_third_person_vehicle",
+        "fov_first_person_foot",
+        "fov_first_person_vehicle",
+        "solid_unfocused_icon",
+        "icon_stroke_width",
+        "icon_color",
+        "icon_size_preset",
+        "icon_opacity",
+        "log_forwarders",
     ];
     super::config::entries(line).any(|(key, _)| OLD.contains(&key))
 }
@@ -556,17 +688,17 @@ mod tests {
     #[test]
     fn a_config_value_the_menu_has_no_row_for_gets_a_row_of_its_own() {
         let cases = [
-            ("a listed size", Some(Output::Size(2560, 1440)), 11, 2),
-            ("the monitor", Some(Output::Monitor), 11, 0),
-            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 12, 11),
-            ("the title's modes, the default", None, 11, 10),
+            ("a listed size", Some(Output::Size(2560, 1440)), 10, 2, Some(Output::Size(2560, 1440))),
+            ("an older \"monitor\" is Match monitor", Some(Output::Monitor), 10, 0, None),
+            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 11, 10, Some(Output::Size(3360, 1440))),
+            ("the monitor's size, the default", None, 10, 0, None),
         ];
-        for (name, config, rows, at) in cases {
+        for (name, config, rows, at, value) in cases {
             let list = output_rows(16.0 / 9.0, &[config]);
             assert_eq!(list.values.len(), rows, "case {name}: rows");
             assert_eq!(output_index(&list, config), at, "case {name}: row");
-            assert_eq!(list.value(at as i32), config, "case {name}: the row gives the config's value back");
-            assert!(list.values.contains(&None), "case {name}: the default has a row, so a reset can show it");
+            assert_eq!(list.value(at as i32), value, "case {name}: the row's value");
+            assert_eq!(list.labels[0], "Match monitor", "case {name}");
         }
     }
 
@@ -581,9 +713,8 @@ mod tests {
         ];
         for (name, aspect, sizes) in cases {
             let list = output_rows(aspect, &[]);
-            assert_eq!(list.labels[0], "Native", "case {name}");
-            assert_eq!(list.labels[1..=sizes.len()], *sizes, "case {name}");
-            assert_eq!(list.values[sizes.len() + 1], None, "case {name}");
+            assert_eq!((list.labels[0].as_str(), list.values[0]), ("Match monitor", None), "case {name}");
+            assert_eq!(list.labels[1..], *sizes, "case {name}");
         }
     }
 
@@ -723,9 +854,9 @@ mod tests {
         ];
         for (upscaler, backend) in cases {
             assert_eq!(backend_of(upscaler), backend, "{upscaler:?}");
-            assert_eq!(upscaler_of(backend), Some(upscaler), "{backend:?}");
+            assert_eq!(upscaler_of(backend), upscaler, "{backend:?}");
         }
-        assert_eq!(upscaler_of(UpscalerBackend::Sgsr2), None, "Sgsr2 has no config value");
+        assert!(from_old_ini("upscaler_backend = 5\n").is_empty(), "the old SGSR 2 row had no config value");
     }
 
     #[test]
@@ -788,9 +919,54 @@ mod tests {
         assert_eq!(get(VSYNC), Some(toml::Value::Boolean(false)));
         assert_eq!(get(UPSCALER), Some(toml::Value::String("fsr4".into())));
         assert_eq!(get(UPSCALER_QUALITY), Some(toml::Value::String("balanced".into())));
-        assert_eq!(found.len(), 6, "gamma stays the menu's: {found:?}");
+        assert_eq!(get(GAMMA), Some(toml::Value::Integer(15)), "the ini's 15 stays the title's 15");
+        assert_eq!(found.len(), 7, "{found:?}");
         let inert = from_old_ini("frame_gen_backend = 1\nhdr_mode = 2\namd_antilag = 1\n");
         assert!(inert.is_empty(), "values nothing applied are not moved: {inert:?}");
+    }
+
+    #[test]
+    fn the_menus_own_ini_keys_move_to_their_config_keys() {
+        const EVERY_ROW: &str = "// PengVIn native pause-menu options.\nlog_forwarders = 0\n";
+        // (case, ini text, what moves)
+        let cases: [(&str, String, Vec<(&str, toml::Value)>); 9] = [
+            ("gamma below the middle", "gamma = 10\n".into(), vec![(GAMMA, toml::Value::Integer(10))]),
+            ("TAA off", "taa_mode = 0\n".into(), vec![(ANTI_ALIASING, toml::Value::String("off".into()))]),
+            (
+                "blur off at half strength",
+                "motion_blur = 0\nmotion_blur_scale = 0.5\n".into(),
+                vec![(MOTION_BLUR, toml::Value::Boolean(false)), (MOTION_BLUR_SCALE, toml::Value::Float(0.5))],
+            ),
+            ("view distance 2x is a lodScale of 2", "view_distance = 2.0\n".into(), vec![(LOD_SCALE, toml::Value::Float(2.0))]),
+            ("view distance past the slider", "view_distance = 9.0\n".into(), vec![(LOD_SCALE, toml::Value::Float(3.0))]),
+            (
+                "aspect, minimap and HUD",
+                "aspect_ratio = 3\nminimap_zoom = 8\nhud_scale = 1.2\n".into(),
+                vec![
+                    (ASPECT_RATIO, toml::Value::String("21:9".into())),
+                    (MINIMAP_ZOOM, toml::Value::Integer(8)),
+                    (HUD_SCALE, toml::Value::Float(1.2)),
+                ],
+            ),
+            ("the defaults move nothing", "aspect_ratio = 0\nminimap_zoom = 5\nhud_scale = 1.0\nview_distance = 1.0\nverbose_logging = 0\n".into(), vec![]),
+            (
+                "an every-row ini's defaults are the title's own",
+                format!("{EVERY_ROW}gamma = 15\ntaa_mode = 2\nmotion_blur = 1\nmotion_blur_scale = 1.0\n"),
+                vec![],
+            ),
+            (
+                "an every-row ini's other values move",
+                format!("{EVERY_ROW}gamma = 20\ntaa_mode = 1\nverbose_logging = 1\n"),
+                vec![
+                    (GAMMA, toml::Value::Integer(20)),
+                    (ANTI_ALIASING, toml::Value::String("taa".into())),
+                    (MENU_VERBOSE, toml::Value::Boolean(true)),
+                ],
+            ),
+        ];
+        for (name, text, want) in cases {
+            assert_eq!(from_old_ini(&text), want, "case {name}");
+        }
     }
 
     #[test]
@@ -805,9 +981,11 @@ mod tests {
         let cases = [
             ("window_mode = 0", true),
             ("upscaler_quality = 2", true),
-            ("gamma = 15", false),
+            ("gamma = 15", true),
             ("// window_mode = 0", false),
-            ("fov_scale = 1.00", false),
+            ("fov_scale = 1.00", true),
+            ("icon_color = 0", true),
+            ("menu_tab = 2", false),
             ("hdr_mode = 0", true),
             ("frame_gen_mode = 0", false),
         ];

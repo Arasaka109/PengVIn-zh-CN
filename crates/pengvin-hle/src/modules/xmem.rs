@@ -1302,6 +1302,7 @@ pub(crate) extern "win64" fn XMemGetWorkingSetStatistics(
     _which: u32,
     out: *mut WorkingSet,
 ) -> BOOL {
+    pengvin_probe::tally!("memory: the title asks XMemGetWorkingSetStatistics", 1);
     if out.is_null() {
         return 0;
     }

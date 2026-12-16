@@ -424,6 +424,7 @@ impl CommandList {
             && !self.predicate.open
             && self.predicate.value == 0
             && !super::bound::full_frame()
+            && !super::super::draw_probe::active()
     }
 
     pub(super) fn reserve_mesh_grid(&mut self, first_address: u64, address: u64) -> Option<MeshGrid> {

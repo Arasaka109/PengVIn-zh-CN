@@ -121,7 +121,58 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "title.mod_menu", now: Now::Computed { into: &["title.mod_menu", "title.mod_menu_dir"], from: mod_menu } },
     Retired { key: "dev.mod_menu", now: Now::Computed { into: &["title.mod_menu", "title.mod_menu_dir"], from: mod_menu } },
     Retired { key: "title.villain_wear", now: Now::Computed { into: &["title.villain_wear", "title.villain_wear_dir"], from: villain_wear } },
+    Retired { key: "display.detail_distance", now: Now::Computed { into: &["graphics.lod_scale"], from: detail_distance } },
+    Retired { key: "display.grass_distance", now: Now::Computed { into: &["graphics.grass_lod"], from: grass_distance } },
+    Retired { key: "graphics.preset", now: Now::Computed { into: &["graphics.preset"], from: console_preset } },
 ];
+
+/// The "console" preset was the title's pick for `title.console`: Series S on a Series S, else Series X.
+fn console_preset(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    if value.as_str()? != "console" {
+        return None;
+    }
+    let console = seen.get("title.console").or_else(|| seen.above("title.console"));
+    let preset = if console.as_ref().and_then(Value::as_str) == Some("series-s") { "series_s" } else { "series_x" };
+    Some(vec![Assign::over("graphics.preset", preset)])
+}
+
+fn detail_distance(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    shared_distance(value, seen, "graphics.lod_scale", |values| values.lod_scale)
+}
+
+fn grass_distance(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
+    shared_distance(value, seen, "graphics.grass_lod", |values| values.grass_lod)
+}
+
+/// A distance kept as a share of the title's own becomes the value it gave: the share of what `key` holds, set
+/// here, above or by the preset. All of it leaves `key` as it is.
+fn shared_distance(
+    value: &Value,
+    seen: &Seen<'_>,
+    key: &'static str,
+    preset: fn(&pengvin_loader::graphics_settings::Graphics) -> Option<f32>,
+) -> Option<Vec<Assign>> {
+    let share = match value.as_str()? {
+        "full" => return Some(Vec::new()),
+        "three_quarters" => 0.75,
+        "half" => 0.5,
+        "quarter" => 0.25,
+        _ => return None,
+    };
+    let number = |value: Value| value.as_float().or_else(|| value.as_integer().map(|n| n as f64));
+    let own = seen.get(key).or_else(|| seen.above(key)).and_then(number);
+    let own = own.unwrap_or_else(|| f64::from(preset(&preset_values(seen)).unwrap_or(1.0)));
+    Some(vec![Assign::over(key, (own * share * 1000.0).round() / 1000.0)])
+}
+
+/// Every graphics value the preset the part reads gives.
+fn preset_values(seen: &Seen<'_>) -> pengvin_loader::graphics_settings::Graphics {
+    use pengvin_loader::graphics_settings::{Graphics, Preset};
+    let either = |key: &str| seen.get(key).or_else(|| seen.above(key));
+    let series_s = either("title.console").is_some_and(|console| console.as_str() == Some("series-s"));
+    let preset = either("graphics.preset").and_then(|value| value.try_into::<Preset>().ok());
+    Graphics::preset_values(preset.unwrap_or(if series_s { Preset::SeriesS } else { Preset::SeriesX }))
+}
 
 fn mod_menu(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
     let folder = value.as_str()?;

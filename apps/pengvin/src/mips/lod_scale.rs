@@ -1,5 +1,5 @@
-//! View Distance: writes the title's `advancedGraphics.lodScale` into its settings in memory. The pause menu's row
-//! sets it, and `graphics.lod_scale` overrides the saved row until it is moved.
+//! Level of Detail: writes the title's `advancedGraphics.lodScale`, `graphics.lod_scale` or its preset's, into its
+//! settings in memory at launch. Once the pause menu's row changes it, `SettingsManager::set` carries it instead.
 //!
 //! The title keeps its settings manager behind `g_settings_manager_holder` (+8 the manager). The manager holds four
 //! copies of the settings, at +0xC98, +0x1390, +0x1A88 and +0x2180, each with `advancedGraphics` at +0x90; in it
@@ -21,15 +21,14 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// Set once a value other than the title's own was written: from then on 1.0 is written back too.
 static WROTE: AtomicBool = AtomicBool::new(false);
 
-/// The lodScale to write now: the View Distance row's, unless the row or [graphics] carries it.
-fn wanted(picked: bool, held: bool, row: f32) -> Option<f32> {
-    (!picked && !held).then_some(row)
+/// The lodScale to write now: the launch value, until the row is changed.
+fn wanted(picked: bool, launch: f32) -> Option<f32> {
+    (!picked).then_some(launch)
 }
 
 pub(super) fn apply(t: &At) {
     // A pick goes through `SettingsManager::set` (pengvin_menu::engine), which sees it only if the copies still hold the old value.
-    let (picked, held) = (config::picked_view_distance(), config::view_distance_held());
-    let Some(scale) = wanted(picked, held, config::view_distance()) else {
+    let Some(scale) = wanted(config::picked_lod_scale(), config::lod_scale()) else {
         return;
     };
     if scale == 1.0 && !WROTE.load(Ordering::Relaxed) {
@@ -69,14 +68,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_launch_value_gives_way_to_a_pick_and_to_graphics() {
-        let cases = [
-            ("the row alone", false, false, Some(2.0)),
-            ("a pick goes through the settings manager", true, false, None),
-            ("graphics.lod_scale beats the saved row", false, true, None),
-        ];
-        for (name, picked, graphics, want) in cases {
-            assert_eq!(wanted(picked, graphics, 2.0), want, "case {name}");
+    fn the_launch_value_gives_way_to_a_pick() {
+        let cases = [("the launch value", false, Some(2.0)), ("a pick goes through the settings manager", true, None)];
+        for (name, picked, want) in cases {
+            assert_eq!(wanted(picked, 2.0), want, "case {name}");
         }
     }
 }

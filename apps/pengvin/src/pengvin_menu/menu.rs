@@ -63,6 +63,8 @@ const H_EXIT_CANCEL: u32 = 0x5056_0804;
 const H_RES_TITLE: u32 = 0x5056_0805;
 const H_RES_BODY: u32 = 0x5056_0806;
 const H_RES_BODY_NEXT_LAUNCH: u32 = 0x5056_0807;
+const H_PRESET_TITLE: u32 = 0x5056_0808;
+const H_PRESET_BODY: u32 = 0x5056_0809;
 
 #[repr(C)]
 struct AlertButtons {
@@ -98,6 +100,7 @@ static EXIT_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static RES_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
+static PRESET_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SAVED_GRID_NODE: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_PTR: AtomicUsize = AtomicUsize::new(0);
 static SAVED_GRID_OLD_CAP: AtomicUsize = AtomicUsize::new(0);
@@ -869,6 +872,21 @@ pub fn push_resolution_confirm_modal() {
     super::log(&format!("[PengVIn] Resolution confirmation modal pushed (handle={handle:#x})"));
 }
 
+/// A preset picked on the Graphics tab: CONFIRM sets every graphics setting to its values, CANCEL keeps them.
+pub fn push_preset_confirm_modal() {
+    if PRESET_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let handle = push_confirm_alert(H_PRESET_TITLE, H_PRESET_BODY);
+    if handle == 0 {
+        super::log("menu: preset confirmation unavailable, keeping the settings");
+        super::graphics::answer_preset(false);
+        return;
+    }
+    PRESET_ALERT_HANDLE.store(handle, Ordering::Release);
+    super::log(&format!("[PengVIn] Preset confirmation modal pushed (handle={handle:#x})"));
+}
+
 fn push_exit_confirm_modal() {
     if EXIT_ALERT_HANDLE.load(Ordering::Acquire) != 0 {
         return;
@@ -902,6 +920,17 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
             ));
         }
     }
+    let preset_expected = PRESET_ALERT_HANDLE.load(Ordering::Acquire);
+    let mut preset_answer = None;
+    if preset_expected != 0 && event_obj > 0x10000 {
+        let handle = read64(event_obj + 0x08).unwrap_or(0) as u64;
+        let action = read32(event_obj + 0x10).unwrap_or(0);
+        if handle == preset_expected {
+            PRESET_ALERT_HANDLE.store(0, Ordering::Release);
+            preset_answer = Some(action == ALERT_ACT_PRIMARY);
+            super::log(&format!("[PengVIn] Preset modal {}", if action == ALERT_ACT_PRIMARY { "CONFIRMED" } else { "CANCELLED" }));
+        }
+    }
     let expected = EXIT_ALERT_HANDLE.load(Ordering::Acquire);
     let mut confirmed = false;
     if expected != 0 && event_obj > 0x10000 {
@@ -921,6 +950,9 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         }
     }
     orig(mgr, event_obj);
+    if let Some(confirmed) = preset_answer {
+        super::graphics::answer_preset(confirmed);
+    }
     if res_confirmed {
         super::config::finish_output(true);
         pengvin_hle::release_settings_back();

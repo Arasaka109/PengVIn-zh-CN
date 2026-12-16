@@ -252,7 +252,9 @@ impl At {
             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
             let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(self.f(c.read));
-            f(file, file_offset, destination as u64, 0, u64::from(size));
+            pengvin_hle::modules::dstorage::texture_levels(|| {
+                f(file, file_offset, destination as u64, 0, u64::from(size))
+            });
         }
     }
     fn take_storage(&self, texture: u64, from: u64) {

@@ -571,6 +571,11 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
         let size = super::ledger::map_chunks(bytes).iter().map(|&(_, size)| size as u64).sum();
         super::external::handed_out_in_ram(store, false, size);
     }
+    if given != 0 {
+        // SAFETY: the map the title passed, live for this call, its destinations just written.
+        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
+        super::lifetimes::handed(bytes, in_ram);
+    }
     if given != 0 && super::ledger::on() {
         // SAFETY: the map the title passed, live for this call, its destinations just written.
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
@@ -585,6 +590,8 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
 }
 
 extern "win64" fn free_map(_commands: usize, map: *const u8) {
+    // SAFETY: as in `alloc_map`.
+    super::lifetimes::freed(unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) });
     if super::ledger::on() {
         // SAFETY: as in `alloc_map`; the chunks stay the title's until the owner takes them.
         let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };

@@ -238,8 +238,8 @@ fn apply_selection() {
     }
     let backend = UpscalerBackend::from_i32(config::upscaler_backend());
     let quality = super::shared::quality_of(config::upscaler_quality());
-    if let Some(backend) = super::shared::upscaler_of(backend)
-        && backend.fidelityfx(quality).preset().is_some()
+    let backend = super::shared::upscaler_of(backend);
+    if backend.fidelityfx(quality).preset().is_some()
         && request_resize(quality)
     {
         fidelityfx::switch(backend, quality, config::dlss_selection());
@@ -344,7 +344,7 @@ fn series_s_live_outgrows_pool(
 /// Whether a pick of `picked` at `quality` would switch the running title now.
 pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     let Some(st) = super::boot_state() else { return false };
-    if !fidelityfx::switching() && (matches!(UpscalerBackend::from_i32(picked), UpscalerBackend::Dlss | UpscalerBackend::XeSS | UpscalerBackend::Sgsr2)
+    if !fidelityfx::switching() && (matches!(UpscalerBackend::from_i32(picked), UpscalerBackend::Dlss | UpscalerBackend::XeSS)
         || matches!(UpscalerBackend::from_i32(st.upscaler), UpscalerBackend::Dlss | UpscalerBackend::XeSS)) {
         return false;
     }
@@ -419,9 +419,7 @@ fn sync_upscaler_scale() {
         return;
     }
     if let Some(preset) = fsr {
-        if let Some(backend) = super::shared::upscaler_of(UpscalerBackend::from_i32(picked)) {
-            fidelityfx::switch(backend, preset, config::dlss_selection());
-        }
+        fidelityfx::switch(super::shared::upscaler_of(UpscalerBackend::from_i32(picked)), preset, config::dlss_selection());
         fidelityfx::set_prefer_fsr3(picked == UpscalerBackend::Fsr3 as i32);
         LIVE_SCALE.store(preset.scale().to_bits(), Ordering::Release);
     }

@@ -27,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::run::failure::Failure;
 
 pub(crate) mod experiments;
+pub(crate) mod layout;
 pub(crate) mod retired;
 
 pub use experiments::{Decided, Experiments, Launch, Switch, slot2_demand};
@@ -60,8 +61,10 @@ pengvin_core::section! {
         #[help = "Includes in-game menu settings."]
         pub saves: Place = Place::new(paths::data_home().join("saves")),
         #[title = "Shader cache"]
+        #[help = "Compiled shaders. Rebuilt if deleted."]
         pub cache: Place = Place::new(paths::cache_home()),
         #[title = "Run logs"]
+        #[help = "One log per launch."]
         pub logs: Place = Place::new(paths::state_home().join("runs")),
         #[title = "Components"]
         #[help = "Patched RADV and AMD FSR files."]
@@ -124,11 +127,13 @@ pengvin_core::section! {
         #[help = "Every add-on reads as owned. Off, none does."]
         pub add_ons: bool = true,
         #[title = "Splash screen"]
+        #[help = "PengVIn's startup screen."]
         pub splash: bool = true,
         #[title = "PengVIn page in pause menu"]
         #[help = "Adds a PengVIn page to the pause menu, to change display settings while you play."]
         pub menu: bool = true,
         #[title = "CPU affinity"]
+        #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
         pub affinity: Affinity = Affinity::Split,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
@@ -136,15 +141,16 @@ pengvin_core::section! {
         #[help = "Loads .asi, .dll, .so and .luau mods from this folder and its plugins folder."]
         pub mods: Option<Place> = None,
         #[title = "Mod menu"]
-        #[help = "F11 opens the mod menu in the title."]
+        #[help = "Press F11 to open the mod menu."]
         pub mod_menu: bool = false,
         #[title = "Mod menu folder"]
+        #[help = "Where the mod menu keeps its scripts."]
         pub mod_menu_dir: Place = Place::new(paths::state_home().join("mod-menu")),
         #[title = "Villain Wear"]
-        #[help = "F5 opens Villain Wear in the title."]
+        #[help = "Press F5 to open Villain Wear."]
         pub villain_wear: bool = true,
         #[title = "Villain Wear folder"]
-        #[help = "Optional custom folder for Villain Wear data (defaults to saves/villain-wear)."]
+        #[help = "Where Villain Wear keeps its data. Unset uses saves/villain-wear."]
         pub villain_wear_dir: Option<Place> = None,
     }
 }
@@ -201,15 +207,16 @@ pengvin_core::section! {
         #[help = "Auto uses Wayland, but X11 under gamescope, where only X11 windows get HDR. Restart required."]
         pub window_system: WindowSystem = WindowSystem::Auto,
         #[title = "VSync"]
-        #[help = "Reduces screen tearing."]
+        #[help = "Stops tearing. Adds some input lag."]
         pub vsync: bool = false,
         #[title = "Refresh-slot pacing"]
         #[help = "Spaces generated frames across display refreshes."]
         pub refresh_slots: bool = false,
         #[title = "Frame rate limit"]
+        #[help = "Caps FPS. Lower saves power and heat."]
         pub frame_interval: Interval = Interval::Ms(10.0),
         #[title = "Low latency"]
-        #[help = "Reduces input latency."]
+        #[help = "Delays each frame's start to cut input lag. Anti-Lag 2 needs AMD."]
         pub frame_start: FrameStart = FrameStart::default(),
         #[title = "Frame latency"]
         #[help = "2 can raise the frame rate at one frame more input latency."]
@@ -218,20 +225,28 @@ pengvin_core::section! {
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
         #[title = "Upscaler"]
-        #[help = "Restart required."]
+        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup."]
         pub upscaler: Upscaler = Upscaler::Title,
-        #[title = "Quality preset"]
-        #[help = "Lower settings improve performance at the cost of image quality."]
+        #[title = "Upscaler quality"]
+        #[help = "Lower is faster but blurrier."]
         pub upscaler_quality: Fsr4Preset = Fsr4Preset::Quality,
         #[title = "FSR 4 model"]
         #[help = "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards without FP8."]
         pub fsr4_model: pengvin_hle::modules::fidelityfx::models::Fsr4Model = pengvin_hle::modules::fidelityfx::models::Fsr4Model::Auto,
         #[title = "FSR sharpness"]
+        #[help = "Higher is crisper. Too high adds halos."]
         pub fsr_sharpness: FsrSharpness = FsrSharpness::default(),
         #[title = "Frame generation"]
-        #[help = "Disabled during benchmarks."]
+        #[help = "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."]
         pub frame_generation: FrameGeneration = FrameGeneration::Off,
+        #[title = "Generated frame lean"]
+        #[help = "FSR 3x and up: higher shows less ghosting but looks a little less smooth."]
+        pub mfg_lean: MfgLean = MfgLean(2),
+        #[title = "Generated frame decisiveness"]
+        #[help = "FSR 3x and up: higher shows fewer doubled edges on moving objects."]
+        pub mfg_decisive: MfgDecisive = MfgDecisive(1),
         #[title = "DLSS preset"]
+        #[help = "M/L: sharpest, slowest. K: balanced. J: less ghosting, more flicker. E/F: fastest, softest."]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
@@ -239,6 +254,9 @@ pengvin_core::section! {
         pub frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
         #[help = "Also controls the screen colour gradient."]
         pub vignette: bool = true,
+        #[title = "Show advanced"]
+        #[help = "Shows all graphics settings, grouped by category."]
+        pub advanced_graphics: bool = false,
         #[title = "Depth of field"]
         #[help = "Restart required."]
         pub depth_of_field: bool = true,
@@ -249,13 +267,16 @@ pengvin_core::section! {
         #[help = "Use native re-written shaders."]
         pub fast_shaders: bool = true,
         #[title = "MangoHud"]
+        #[help = "Linux's own performance overlay. Needs MangoHud installed."]
         pub hud: bool = false,
         #[title = "MangoHud config"]
+        #[help = "Optional MangoHud config file."]
         pub hud_config: Option<Place> = None,
         #[title = "Performance overlay"]
-        #[help = "F3 cycles through HUD modes."]
+        #[help = "More detail at each step. F3 cycles."]
         pub perf_hud: Level = Level::Off,
         #[title = "Performance overlay corner"]
+        #[help = "Where the overlay sits."]
         pub perf_hud_corner: Corner = Corner::TopLeft,
         #[title = "Performance overlay opacity"]
         pub perf_hud_alpha: Option<f32> = None,
@@ -263,6 +284,7 @@ pengvin_core::section! {
         #[help = "0 to 1. The figures stay as opaque as the overlay."]
         pub perf_hud_background: f32 = 1.0,
         #[title = "Performance overlay size"]
+        #[help = "Not applied with frame generation."]
         pub perf_hud_scale: f32 = 1.0,
         #[help = "Lower resolutions use less video memory as textures stream in."]
         pub texture_detail: TextureDetail = TextureDetail::Full,
@@ -281,16 +303,14 @@ pengvin_core::section! {
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
-        #[title = "Detail distance"]
-        #[help = "Fraction of View Distance used for detailed models."]
-        pub detail_distance: Distance = Distance::Full,
-        #[title = "Grass distance"]
-        #[help = "How far grass keeps its detail, as a share of the title's own distance. The in-game menu changes it live."]
-        pub grass_distance: Distance = Distance::Full,
         #[title = "Small objects"]
-        #[help = "Leaves out small objects: Fewer and Fewest skip ones under two and four times the title's own size. The in-game menu changes it live."]
+        #[help = "Leaves out small objects: Fewer and Fewest skip ones under two and four times the title's own size."]
         pub small_objects: SmallObjects = SmallObjects::Default,
+        #[title = "Tree detail distance"]
+        #[help = "Higher values keep distant trees detailed for longer."]
+        pub tree_lod_distance: TreeDistance = TreeDistance::default(),
         #[title = "HDR"]
+        #[help = "Needs an HDR display. Restart required."]
         pub hdr: bool = false,
         #[title = "Peak brightness"]
         #[help = "100 to 10,000 nits. Unset, the display's own (1,000 when the desktop does not say)."]
@@ -298,7 +318,170 @@ pengvin_core::section! {
         #[title = "Menu and HUD brightness"]
         #[help = "In nits, over HDR. Defaults to the desktop's SDR white, else 203."]
         pub hdr_ui_white: Option<WhiteNits> = None,
+        #[title = "Aspect ratio"]
+        #[help = "Which output resolutions are listed."]
+        pub aspect_ratio: AspectRatio = AspectRatio::Auto,
+        #[title = "Gamma"]
+        #[help = "Midtone brightness. 15 is the middle."]
+        pub gamma: Option<Gamma> = None,
+        #[title = "Field of view, third person on foot"]
+        #[help = "Horizontal degrees at 16:9."]
+        pub fov_third_person_foot: Option<Fov> = None,
+        #[title = "Field of view, third person in vehicles"]
+        #[help = "Horizontal degrees at 16:9."]
+        pub fov_third_person_vehicle: Option<Fov> = None,
+        #[title = "Field of view, first person on foot"]
+        #[help = "Horizontal degrees at 16:9."]
+        pub fov_first_person_foot: Option<Fov> = None,
+        #[title = "Field of view, first person in vehicles"]
+        #[help = "Horizontal degrees at 16:9."]
+        pub fov_first_person_vehicle: Option<Fov> = None,
+        #[title = "HUD and minimap size"]
+        #[help = "Resizes the HUD and minimap."]
+        pub hud_scale: HudScale = HudScale::default(),
+        #[title = "Minimap zoom"]
+        #[help = "Lower values show more of the map. The default is 5."]
+        pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
+        #[title = "Anti-aliasing"]
+        #[help = "With upscaling off. Unset, the title's own."]
+        pub anti_aliasing: Option<AntiAliasing> = None,
     }
+}
+
+/// A number setting that takes only the values listed, each with its label.
+macro_rules! picked {
+    ($(#[$meta:meta])* $name:ident [$($value:literal => $label:literal),+ $(,)?]) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+        #[serde(transparent)]
+        pub struct $name(pub u32);
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+                if [$($value),+].contains(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(serde::de::Error::custom(format!("{value} is not one of {:?}", [$($value),+])))
+                }
+            }
+        }
+
+        pengvin_core::choices!($name { $($name($value) => $label),+ });
+    };
+}
+
+// The values the shim has shader variants for.
+picked!(
+    /// The shim's lean: 1 blends by time alone; higher leans each frame harder to its nearer rendered frame.
+    MfgLean [1 => "1 (by time)", 2 => "2", 3 => "3", 4 => "4", 6 => "6", 12 => "12 (nearest)"]
+);
+picked!(
+    /// The shim's decisiveness: 1 as AMD's model weighs; higher sharpens its choice between the two frames.
+    MfgDecisive [1 => "1 (as AMD's)", 2 => "2", 3 => "3"]
+);
+
+pengvin_core::choices!(AspectRatio {
+    AspectRatio::Auto => "Match monitor",
+    AspectRatio::Wide => "16:9",
+    AspectRatio::Sixteen => "16:10",
+    AspectRatio::Ultrawide => "21:9",
+    AspectRatio::SuperUltrawide => "32:9",
+    AspectRatio::Square => "4:3",
+    AspectRatio::Laptop => "3:2",
+});
+
+/// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AspectRatio {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "16:9")]
+    Wide,
+    #[serde(rename = "16:10")]
+    Sixteen,
+    #[serde(rename = "21:9")]
+    Ultrawide,
+    #[serde(rename = "32:9")]
+    SuperUltrawide,
+    #[serde(rename = "4:3")]
+    Square,
+    #[serde(rename = "3:2")]
+    Laptop,
+}
+
+impl AspectRatio {
+    pub const ALL: [Self; 7] = [Self::Auto, Self::Wide, Self::Sixteen, Self::Ultrawide, Self::SuperUltrawide, Self::Square, Self::Laptop];
+
+    /// The pause menu's row.
+    pub fn row(self) -> i32 {
+        self as i32
+    }
+}
+
+pengvin_core::bounded!(
+    /// The title's gamma, on its own 0 to 30 scale (15 the middle).
+    pub struct Gamma(u32) = 15,
+    step if step <= 30,
+    "a step from 0 to 30",
+    slider 0.0 ..= 30.0 by 1.0
+);
+
+pengvin_core::bounded!(
+    pub struct TreeDistance(i32) = 1,
+    level if (1..=10).contains(&level),
+    "a distance multiplier from 1 to 10",
+    slider 1.0 ..= 10.0 by 1.0
+);
+
+impl Gamma {
+    /// The title's own value: 0 to 30.
+    pub fn title(self) -> u32 {
+        self.0
+    }
+}
+
+pengvin_core::bounded!(
+    /// A camera's horizontal field of view at 16:9, in degrees.
+    pub struct Fov(u32),
+    degrees if (60..=130).contains(&degrees),
+    "degrees from 60 to 130",
+    slider 60.0 ..= 130.0 by 2.0
+);
+
+pengvin_core::bounded!(
+    /// The HUD's size, 1.0 its own.
+    pub struct HudScale(f32) = 1.0,
+    scale if (0.8..=1.5).contains(&scale),
+    "a scale from 0.8 to 1.5",
+    slider 0.8 ..= 1.5 by 0.05
+);
+
+pengvin_core::bounded!(
+    /// How far the minimap shows: 1 the nearest, 10 the farthest.
+    pub struct MinimapZoom(i32) = 5,
+    level if (1..=10).contains(&level),
+    "a level from 1 to 10",
+    slider 1.0 ..= 10.0 by 1.0
+);
+
+pengvin_core::choices!(AntiAliasing {
+    AntiAliasing::Off => "Off",
+    AntiAliasing::Taa => "TAA",
+    AntiAliasing::Taa2 => "TAA 2",
+});
+
+/// `display.anti_aliasing`: the title's own anti-aliasing, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntiAliasing {
+    Off,
+    Taa,
+    Taa2,
+}
+
+impl AntiAliasing {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Taa, Self::Taa2];
 }
 
 impl Display {
@@ -352,7 +535,7 @@ pengvin_core::section! {
     pub struct Audio / AudioLayer {
         pub mute: bool = false,
         #[title = "DualSense speaker"]
-        #[help = "Wired controllers only. When off, sounds play through the main audio output. The in-game menu switches it too, at once."]
+        #[help = "Wired controllers only. When off, sounds play through the main audio output."]
         pub controller_speaker: bool = true,
         #[title = "Speakers"]
         #[help = "Auto uses the default output’s speaker layout and falls back to stereo."]
@@ -363,18 +546,22 @@ pengvin_core::section! {
 pengvin_core::section! {
     pub struct Input / InputLayer {
         #[title = "Keyboard and mouse"]
+        #[help = "Off leaves controllers only."]
         pub keyboard_mouse: bool = true,
         #[title = "Control layout"]
         pub style: Style = Style::Rdr2,
         #[title = "Key bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
         #[title = "Mouse tuning file"]
+        #[help = "Custom curve and dead zone. Unset uses the built-in one."]
         pub mouse_tune: Option<Place> = None,
         #[title = "Mouse sensitivity"]
+        #[help = "Camera turn speed."]
         pub mouse_sensitivity: Sensitivity = Sensitivity::default(),
         #[title = "Aim sensitivity"]
+        #[help = "Turn speed while aiming."]
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
-        #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free. The in-game menu switches it too, at once."]
+        #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free."]
         pub adaptive_triggers: bool = true,
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
@@ -492,6 +679,7 @@ impl<'de> Deserialize<'de> for EnvName {
 pengvin_core::section! {
     pub struct Run / RunLayer {
         #[title = "Precompile shaders"]
+        #[help = "Builds shaders before play, so the title stutters less."]
         pub precompile: Precompile = Precompile::All,
         #[title = "Load cached shader objects at startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
@@ -532,32 +720,6 @@ impl TextureDetail {
     /// The top levels dropped: 0, 1 or 2; also the menu's row.
     pub fn drop(self) -> u8 {
         self as u8
-    }
-}
-
-pengvin_core::choices!(Distance {
-    Distance::Full => "100%",
-    Distance::ThreeQuarters => "75%",
-    Distance::Half => "50%",
-    Distance::Quarter => "25%",
-});
-
-/// `display.detail_distance`, `display.grass_distance`: the share of the title's own distance it keeps detail to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Distance {
-    Full,
-    ThreeQuarters,
-    Half,
-    Quarter,
-}
-
-impl Distance {
-    pub const ALL: [Self; 4] = [Self::Full, Self::ThreeQuarters, Self::Half, Self::Quarter];
-
-    /// What the title's own distance is multiplied by.
-    pub fn scale(self) -> f32 {
-        [1.0, 0.75, 0.5, 0.25][self as usize]
     }
 }
 
@@ -749,9 +911,21 @@ pengvin_core::bounded!(
 );
 
 pengvin_core::bounded!(
+    pub struct StoreGib(u32),
+    gib if (1..=512).contains(&gib),
+    "GiB from 1 to 512"
+);
+
+pengvin_core::bounded!(
     pub struct SampleHz(u32) = 2000,
     hz if hz <= 20_000,
     "samples a second of each thread, from 0 (none) to 20000"
+);
+
+pengvin_core::bounded!(
+    pub struct StreamingBudget(u32),
+    workers if (1..=8).contains(&workers),
+    "streaming workers from 1 to 8"
 );
 
 pengvin_core::section! {
@@ -761,15 +935,24 @@ pengvin_core::section! {
         #[title = "Diagnostics tab in the pause menu"]
         #[help = "The tab holds verbose logging, a diagnostics log and About."]
         pub menu_diagnostics: bool = false,
+        #[title = "Pause menu verbose logging"]
+        #[help = "Logs each pause menu row as it is built and changed."]
+        pub menu_verbose: bool = false,
         #[help = "A file that gets a line each time one of our threads starts or ends: time, thread id, class and name."]
         pub threads_log: Option<Place> = None,
         #[help = "Ends the run after this many presented frames. Empty runs until you quit."]
         pub present_limit: Option<NonZeroU64> = None,
+        #[help = "Cache decoded textures on disk up to this many GiB. Leave empty to disable."]
+        pub decoded_store_gib: Option<StoreGib> = None,
         #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always."]
         pub portable: Portable = Portable::Off,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
-        #[help = "Core dumps keep shared and memfd memory (the pool views). Off: they leave it out, so dumping the pool views cannot run the title's cgroup out of memory."]
+        #[help = "Limit streaming workers during simulation to reduce stutter at the cost of slower texture loading."]
+        pub streaming_budget: Option<StreamingBudget> = None,
+        #[help = "Uses fast-bcpack to unpack textures with less CPU work."]
+        pub fast_bcpack: bool = false,
+        #[help = "Include shared memory in core dumps. Large dumps can exhaust the title's memory limit."]
         pub dump_shared: bool = false,
         #[help = "Logs where the player and the camera are and face every 2 s, to find spots for routes."]
         pub fly_where: bool = false,
@@ -785,12 +968,26 @@ pengvin_core::section! {
         pub title_set: Option<TitleSet> = None,
         #[help = "Records the title's sound to this WAV file (48 kHz, stereo, 16-bit), silences included."]
         pub audio_capture: Option<Place> = None,
+        #[help = "Watches this folder for draw filters, counts and shader dump requests."]
+        pub draw_probe: Option<Place> = None,
         #[help = "Records real frame generation inputs (color, depth, motion vectors, camera) to this .pvfg file for offline A/B replay."]
         pub fg_capture: Option<Place> = None,
         #[help = "Number of real frames to record into dev.fg_capture."]
         pub fg_capture_frames: u32 = 90,
         #[help = "Number of prepared frames to skip before dev.fg_capture starts recording."]
         pub fg_capture_skip: u32 = 0,
+        #[help = "Wait until the benchmark route enters its measured segment before starting dev.fg_capture."]
+        pub fg_capture_on_measured: bool = false,
+        #[help = "Records pre-upscale HDR inputs and reference output into this .pvup file for offline A/B upscaler replay."]
+        pub upscaler_capture: Option<Place> = None,
+        #[help = "Number of frames to record into dev.upscaler_capture."]
+        pub upscaler_capture_frames: u32 = 60,
+        #[help = "Number of frames to skip before dev.upscaler_capture starts recording."]
+        pub upscaler_capture_skip: u32 = 0,
+        #[help = "Wait until the benchmark route enters its measured segment before starting dev.upscaler_capture."]
+        pub upscaler_capture_on_measured: bool = false,
+        #[help = "Keep frame generation active during benchmark present sampling (diagnostic runs)."]
+        pub benchmark_allow_fg: bool = false,
     }
     sections {
         pub keys: Keys,
@@ -1340,6 +1537,13 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     for flag in flags {
         settings.apply(&flag.layer, "", &Source::Flag(flag.name.clone()), &mut origins);
     }
+    if matches!(origins.of("graphics.preset"), Source::Default) {
+        settings.graphics.preset = console_preset(settings.title.console);
+    }
+    // "monitor" is the monitor's size, which an unset output already is.
+    if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
+        settings.display.output = None;
+    }
     settings.graphics.validate().map_err(Failure::Config)?;
     Ok(Resolved {
         settings,
@@ -1352,6 +1556,12 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
             .collect(),
         profiles: profiles.into_keys().collect(),
     })
+}
+
+/// The graphics preset with none set: the one the title picks for `console`.
+pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Preset {
+    use pengvin_loader::graphics_settings::Preset;
+    if console == Console::SeriesS { Preset::SeriesS } else { Preset::SeriesX }
 }
 
 static INSTALLED: Installed<Settings> = Installed::new();
@@ -1465,6 +1675,8 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         splash: s.title.splash,
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
+        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr && s.display.frame_generation_frames.get() >= 3)
+            .then_some(s.display.frame_generation_frames),
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
             peak: s.display.hdr_peak,
@@ -1501,7 +1713,15 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             path,
             frames: s.dev.fg_capture_frames,
             skip: s.dev.fg_capture_skip,
+            on_measured: s.dev.fg_capture_on_measured,
         }),
+        upscaler_capture: s.dev.upscaler_capture.clone().map(|path| pengvin_gpu::settings::UpscalerCapture {
+            path,
+            frames: s.dev.upscaler_capture_frames,
+            skip: s.dev.upscaler_capture_skip,
+            on_measured: s.dev.upscaler_capture_on_measured,
+        }),
+        benchmark_allow_fg: s.dev.benchmark_allow_fg,
         dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
             mode: s.display.frame_generation.dlssg(),
             shown: s.display.frame_generation_frames,
@@ -1573,6 +1793,7 @@ pub fn install(settings: &Settings, decided: &Decided) {
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
     );
     pengvin_gpu::switch_frame_generation(s.display.frame_generation == FrameGeneration::Fsr);
+    pengvin_gpu::vk::framegen::mfg::tune(s.display.mfg_lean.0, s.display.mfg_decisive.0);
     INSTALLED.install(s);
     DECIDED.install(decided.clone());
 }
@@ -1580,6 +1801,7 @@ pub fn install(settings: &Settings, decided: &Decided) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pengvin_loader::graphics_settings::Preset;
 
     #[test]
     fn display_keys_that_need_another_conflict_without_it() {
@@ -1788,6 +2010,44 @@ mod tests {
         ];
         for (name, text, profile, want) in cases {
             assert_eq!(resolve_text(text, profile).frame_start, want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_the_old_distance_shares_reads_as_the_values_they_gave() {
+        // (case, file, profile, next launch's (lod_scale, grass_lod))
+        let cases = [
+            ("half of the preset's 1.0", "[display]\ndetail_distance = \"half\"\n", None, (Some(0.5), None)),
+            ("a share of the file's own", "[graphics]\nlod_scale = 2.0\n\n[display]\ndetail_distance = \"three_quarters\"\n", None, (Some(1.5), None)),
+            ("full leaves the preset's", "[display]\ndetail_distance = \"full\"\ngrass_distance = \"full\"\n", None, (None, None)),
+            ("the Series S preset's grass", "[title]\nconsole = \"series-s\"\n\n[display]\ngrass_distance = \"quarter\"\n", None, (None, Some(0.2))),
+            (
+                "a profile's share of the top's value",
+                "[graphics]\nlod_scale = 2.0\n\n[profile.p.display]\ndetail_distance = \"half\"\n",
+                Some("p"),
+                (Some(1.0), None),
+            ),
+        ];
+        for (name, text, profile, want) in cases {
+            let graphics = resolved(text, profile, &[]).settings.graphics;
+            assert_eq!((graphics.lod_scale, graphics.grass_lod), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn the_old_console_preset_and_monitor_output_read_as_what_they_meant() {
+        // (case, file, next launch's preset and output)
+        let cases = [
+            ("console on a Series X", "[graphics]\npreset = \"console\"\n", Preset::SeriesX, None),
+            ("console on a Series S", "[title]\nconsole = \"series-s\"\n[graphics]\npreset = \"console\"\n", Preset::SeriesS, None),
+            ("nothing set on a Series S", "[title]\nconsole = \"series-s\"\n", Preset::SeriesS, None),
+            ("a set preset stays", "[title]\nconsole = \"series-s\"\n[graphics]\npreset = \"ps5\"\n", Preset::Ps5, None),
+            ("monitor is the default output", "[display]\noutput = \"monitor\"\n", Preset::SeriesX, None),
+            ("a size stays", "[display]\noutput = \"2560x1440\"\n", Preset::SeriesX, Some(Output::Size(2560, 1440))),
+        ];
+        for (name, text, preset, output) in cases {
+            let settings = resolved(text, None, &[]).settings;
+            assert_eq!((settings.graphics.preset, settings.display.output), (preset, output), "case {name}");
         }
     }
 

@@ -9,8 +9,8 @@ export { Ink, Theme, Locale, RunStat, RunFact, FrameBand }
 export { AskWindow } from "ask.slint";
 export { ShaderWindow } from "shaders.slint";
 
-export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures }
-export enum Activity { idle, playing, setting-up, updating, benchmarking }
+export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, dev }
+export enum Activity { idle, playing, setting-up, updating, previewing, benchmarking }
 export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
     in property <ControllerFamily> controller-family;
@@ -24,7 +24,7 @@ export struct UpdateProgress { stage: UpdateStage, detail: string, count: string
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4, dlss, dlssg, xess, xefg, apex-nr }
+export enum Component { mesa, fsr4, fsr-mfg, dlss, dlssg, xess, xefg, apex-nr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
@@ -38,7 +38,11 @@ export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
 export struct BenchmarkRunItem { id: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
 
+// A pull request on the Dev builds page: picked ones in merge order, or one of the open ones a search found.
+export struct PullItem { number: int, title: string, meta: string, draft: bool, picked: bool }
+
 export struct BindingRow { index: int, action: string, context: string, key: string, choice: int }
+export struct AchievementItem { id: string, name: string, description: string, gamerscore: int, unlocked: bool, unlocked-at: string, progress: int, hidden: bool, revealed: bool, has-icon: bool, icon: image }
 
 export global App {
     in property <[BindingRow]> binding-rows;
@@ -78,6 +82,24 @@ export global App {
     // The profile's time played and when it last ran, as Steam shows them.
     in property <string> play-time;
     in property <string> last-played;
+    in property <string> achievements-count;
+    in property <string> achievements-detail;
+    in property <float> achievements-ratio;
+    in-out property <bool> achievements-open;
+    in-out property <bool> achievements-edit;
+    in-out property <bool> achievements-reset-confirm;
+    in-out property <int> achievements-reset-seconds: 3;
+    in-out property <int> achievements-filter;
+    in property <[AchievementItem]> achievements;
+    callback open-achievements();
+    callback close-achievements();
+    callback toggle-achievements-edit();
+    callback toggle-achievement(string);
+    callback reveal-achievement(string);
+    callback set-achievements-filter(int);
+    callback ask-reset-achievements();
+    callback cancel-reset-achievements();
+    callback confirm-reset-achievements();
     in property <[Place]> places;
     in property <[Override]> overrides;
     in property <[StepItem]> steps;
@@ -113,6 +135,10 @@ export global App {
     in property <bool> checking;
     in property <bool> up-to-date;
     in-out property <string> message;
+    // A change that replaces others waits under this question for Apply or Cancel.
+    in property <string> confirm;
+    callback accept-confirm();
+    callback cancel-confirm();
     in property <[string]> groups;
     in property <string> group;
     in property <[SettingItem]> settings;
@@ -220,6 +246,24 @@ export global App {
     callback set-theme(Theme);
     callback open-run-log();
     callback edit-setting(string);
+    in property <bool> dev-pinned;
+    in property <string> dev-folder;
+    in property <string> dev-summary;
+    in property <[PullItem]> dev-picked;
+    // The open pull requests the search finds; all of them with no search.
+    in property <[PullItem]> dev-pulls;
+    in-out property <string> dev-query;
+    // A number the search holds that no open pull request has, offered to pick anyway; 0 for none.
+    in property <int> dev-other;
+    in property <bool> dev-loading;
+    in property <string> dev-status;
+    callback review-dev();
+    callback build-dev();
+    callback search-pulls(string);
+    callback refresh-pulls();
+    callback pick-pull(int);
+    callback drop-pull(int);
+    callback raise-pull(int);
 }
 
 component PlayStat inherits VerticalLayout {
@@ -242,7 +286,7 @@ component JobPill inherits Pressable {
     min-width: 120px; preferred-width: min(caption.preferred-width + Ink.space-8, 240px); max-width: 240px; horizontal-stretch: 0;
     feedback-radius: self.height / 2;
     accessible-role: button; accessible-label: root.status;
-    activate => { App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.updating ? Page.updates : App.activity == Activity.benchmarking ? Page.benchmark : Page.setup); }
+    activate => { App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.previewing ? Page.dev : App.activity == Activity.updating ? Page.updates : App.activity == Activity.benchmarking ? Page.benchmark : Page.setup); }
     Rectangle {
         border-radius: parent.height / 2; background: Ink.control; clip: true;
         Rectangle { x: 0; width: parent.width * App.job-progress; background: Ink.accent.transparentize(78%); animate width { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; } }
@@ -411,7 +455,8 @@ component ShoulderHint inherits Rectangle {
 
 component Header inherits Rectangle {
     height: Ink.header-height; background: Ink.page;
-    property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
+    property <bool> showing-job: (App.page == Page.dev && App.activity == Activity.previewing)
+        || (App.page == Page.updates && App.activity == Activity.updating)
         || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     HorizontalLayout {
@@ -741,10 +786,72 @@ component HomePage inherits Rectangle {
                                     HorizontalLayout {
                                         padding-left: Ink.space-4; padding-right: Ink.space-4;
                                         padding-top: Ink.space-3; padding-bottom: Ink.space-3;
-                                        spacing: Ink.space-5; alignment: start;
+                                        spacing: Ink.space-4; alignment: start;
                                         PlayStat { label: "Play time"; value: App.play-time; }
                                         Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); }
                                         PlayStat { label: "Last played"; value: App.last-played; }
+                                        Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); }
+                                        Rectangle {
+                                            property <bool> any-unlocked: App.achievements-ratio > 0.0001;
+                                            property <bool> all-unlocked: App.achievements-ratio >= 0.9999;
+                                            property <color> badge-color: any-unlocked ? Ink.accent : Ink.disabled;
+                                            border-radius: 8px;
+                                            background: ach-area.has-hover ? Ink.hover-wash.transparentize(92%) : transparent;
+                                            animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+                                            HorizontalLayout {
+                                                padding-left: 6px; padding-right: 6px;
+                                                spacing: Ink.space-2; alignment: start;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 30px; height: 30px; border-radius: 15px;
+                                                        background: Ink.well.transparentize(15%);
+                                                        border-width: 1.5px;
+                                                        border-color: badge-color;
+                                                        Path {
+                                                            x: 7px; y: 7px; width: 16px; height: 16px;
+                                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+                                                            commands: "M 3.6 2.5 L 12.4 2.5 L 11.4 8.0 L 8.0 10.2 L 4.6 8.0 Z";
+                                                            stroke: badge-color; stroke-width: 1.4px;
+                                                            fill: all-unlocked ? Ink.accent : transparent;
+                                                            stroke-line-cap: round; stroke-line-join: round;
+                                                        }
+                                                        Path {
+                                                            x: 7px; y: 7px; width: 16px; height: 16px;
+                                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+                                                            commands: "M 3.8 4.0 H 1.8 L 2.3 7.2 H 4.5 M 12.2 4.0 H 14.2 L 13.7 7.2 H 11.5 M 8.0 10.2 V 13.6 M 4.8 13.6 H 11.2";
+                                                            stroke: badge-color; stroke-width: 1.4px; fill: transparent;
+                                                            stroke-line-cap: round; stroke-line-join: round;
+                                                        }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    spacing: 2px; alignment: center;
+                                                    Text { text: Locale.t("Achievements"); color: Ink.muted; font-size: Ink.caption-size; }
+                                                    HorizontalLayout {
+                                                        spacing: Ink.space-2; alignment: start;
+                                                        Text { text: App.achievements-count; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                                                        VerticalLayout {
+                                                            alignment: center;
+                                                            Rectangle {
+                                                                width: 48px; height: 4px; border-radius: 2px;
+                                                                background: Ink.well;
+                                                                border-width: 1px; border-color: Ink.line;
+                                                                Rectangle {
+                                                                    x: 0px; y: 0px; height: parent.height; border-radius: 2px;
+                                                                    width: parent.width * clamp(App.achievements-ratio, 0, 1);
+                                                                    background: Ink.accent;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ach-area := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { App.open-achievements(); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1037,6 +1144,7 @@ component SettingsPage inherits Rectangle {
         PageHeader { title: "Settings";
             Action { label: "Setup"; icon: "box"; activate => { App.navigate(Page.setup); } }
             Action { label: "Updates"; icon: "download"; activate => { App.navigate(Page.updates); } }
+            Action { label: "Previews"; icon: "code"; activate => { App.navigate(Page.dev); } }
             Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
         }
         HorizontalLayout {
@@ -1064,7 +1172,7 @@ component SettingsPage inherits Rectangle {
                             for g in App.groups: RailItem {
                                 title: g; compact: rail.compact; selected: !root.appearance && !App.settings-searching && g == App.group;
                                 icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Display" ? "monitor"
-                                    : g == "Input" ? "keyboard" : g == "System" ? "cpu"
+                                    : g == "Input" ? "keyboard" : g == "Overlays" ? "activity" : g == "System" ? "cpu"
                                     : g == "Profiling" ? "activity" : g == "Dev" ? "code" : "box";
                                 activate => { root.appearance = false; App.select-group(g); }
                             }
@@ -1479,6 +1587,98 @@ component PreviousBuilds inherits Card {
     }
 }
 
+// One pull request: its number, title and who opened it, and the control for it.
+component PullRow inherits Rectangle {
+    in property <PullItem> item;
+    in property <bool> divider: true;
+    // Picked list: the place in the merge order, and the controls to move it up and drop it.
+    in property <int> order;
+    min-height: Ink.row-height-help;
+    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+    HorizontalLayout {
+        padding-left: Ink.space-2; padding-right: Ink.space-2; spacing: Ink.space-3;
+        MonoText { text: "#" + root.item.number; color: Ink.link; vertical-alignment: center; min-width: 52px; }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1; padding-top: Ink.space-2; padding-bottom: Ink.space-2;
+            HorizontalLayout { spacing: Ink.space-2;
+                Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; horizontal-stretch: 1; }
+                if root.item.draft: Pill { label: "Draft"; variant: PillVariant.warn; }
+            }
+            if root.item.meta != "": Text { text: root.item.meta; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
+        if root.order > 1: VerticalLayout { alignment: center;
+            IconButton { icon: "arrow-up"; quiet: true; enabled: App.free; accessible-label: "Merge #" + root.item.number + " earlier"; activate => { App.raise-pull(root.item.number); } } }
+        if root.order > 0: VerticalLayout { alignment: center;
+            IconButton { icon: "x"; quiet: true; enabled: App.free; accessible-label: "Drop #" + root.item.number; activate => { App.drop-pull(root.item.number); } } }
+        if root.order == 0: VerticalLayout { alignment: center;
+            Action { label: root.item.picked ? "Picked" : "Pick"; icon: root.item.picked ? "check" : "plus";
+                kind: root.item.picked ? ActionKind.quiet : ActionKind.secondary; enabled: App.free;
+                activate => { if root.item.picked { App.drop-pull(root.item.number); } else { App.pick-pull(root.item.number); } } } }
+    }
+}
+
+component DevPage inherits Rectangle {
+    property <bool> busy: App.activity == Activity.previewing;
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
+        spacing: Ink.space-4;
+        PageHeader { title: "Previews";
+            Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
+        }
+        Caption { text: "Building a preview runs unsigned code on this computer without replacing the installed release."; color: Ink.warn-text; }
+        HorizontalLayout {
+            spacing: Ink.space-5; vertical-stretch: 1;
+            Card {
+                width: 460px;
+                VerticalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-3;
+                    HorizontalLayout { spacing: Ink.space-2;
+                        SectionTitle { text: "Merge order"; horizontal-stretch: 1; vertical-alignment: center; }
+                        Pill { label: App.dev-picked.length + " / 16"; }
+                    }
+                    MonoText { text: App.dev-summary; color: Ink.muted; overflow: elide; }
+                    ScrollView { vertical-stretch: 1; min-height: 80px;
+                        VerticalLayout { alignment: start; spacing: 0px;
+                            if App.dev-picked.length == 0: Caption { text: "Only main is selected."; color: Ink.disabled; }
+                            for p[i] in App.dev-picked: PullRow { item: p; order: i + 1; divider: i < App.dev-picked.length - 1; }
+                        }
+                    }
+                    if root.busy: HorizontalLayout { spacing: Ink.space-3;
+                        Caption { text: App.stopping ? "Cancelling…" : App.job; horizontal-stretch: 1; vertical-alignment: center; }
+                        StopAction {}
+                    }
+                    if !root.busy: HorizontalLayout { spacing: Ink.space-3;
+                        Action { label: App.dev-pinned ? "Recheck" : "Review revisions"; icon: "refresh"; enabled: App.free;
+                            kind: App.dev-pinned ? ActionKind.secondary : ActionKind.primary;
+                            activate => { App.review-dev(); } }
+                        if App.dev-pinned && App.dev-folder == "": Action { label: "Build preview"; icon: "code"; kind: ActionKind.primary; enabled: App.free; activate => { App.build-dev(); } }
+                        if App.dev-folder != "": Action { label: "Open folder"; icon: "folder"; kind: ActionKind.primary; enabled: App.free; activate => { App.open(App.dev-folder); } }
+                    }
+                }
+            }
+            Card {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-3;
+                    HorizontalLayout { spacing: Ink.space-3;
+                        TextField { text <=> App.dev-query; placeholder: "Search by number, title, author or branch"; label: "Search pull requests"; horizontal-stretch: 1;
+                            edited(text) => { App.search-pulls(text); } }
+                        Action { label: "Refresh"; icon: "refresh"; enabled: !App.dev-loading; activate => { App.refresh-pulls(); } }
+                    }
+                    if App.dev-status != "": Caption { text: App.dev-status; }
+                    if App.dev-other > 0: PullRow {
+                        item: { number: App.dev-other, title: "Pull request #" + App.dev-other, meta: "Not among the open pull requests: closed, merged or not there", picked: false };
+                    }
+                    ListView { vertical-stretch: 1;
+                        for p[i] in App.dev-pulls: PullRow { item: p; divider: i < App.dev-pulls.length - 1; }
+                    }
+                }
+            }
+        }
+        if App.output-name == "preview" && App.output != "": LogPane { height: 140px; name: "Build log"; text: App.output; source: App.output-source; }
+    }
+}
+
 component UpdatesPage inherits Rectangle {
     property <bool> busy: App.activity == Activity.updating;
     property <bool> has-log: App.output-name == "pengvin update" && App.output != "";
@@ -1768,6 +1968,295 @@ component BenchmarkPage inherits Rectangle {
     }
 }
 
+component AchievementsModal inherits Rectangle {
+    background: #00000099;
+    TouchArea { clicked => { App.close-achievements(); } }
+    Rectangle {
+        width: min(parent.width - 72px, 720px);
+        height: min(parent.height - 72px, 620px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        border-width: 1px;
+        border-color: Ink.line;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        // Swallow clicks inside the card so they don't close the modal.
+        TouchArea {}
+        VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            // Header
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: space-between;
+                HorizontalLayout {
+                    spacing: Ink.space-3; alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 36px; height: 36px; border-radius: 18px;
+                            background: Ink.selected; border-width: 1px; border-color: Ink.accent.transparentize(35%);
+                            Path {
+                                x: 8px; y: 8px; width: 20px; height: 20px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 20; viewbox-height: 20;
+                                commands: "M 5 3 H 15 V 9 C 15 12 12.8 14 10 14 C 7.2 14 5 12 5 9 Z M 5 5 H 2.5 C 2.5 8.5 3.8 10 5 10 M 15 5 H 17.5 C 17.5 8.5 16.2 10 15 10 M 10 14 V 17 M 6.5 17.5 H 13.5";
+                                stroke: Ink.accent; stroke-width: 1.7px; fill: transparent;
+                                stroke-line-cap: round; stroke-line-join: round;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 2px; alignment: center;
+                        Text { text: Locale.t("Achievements"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Text { text: App.achievements-detail; color: Ink.muted; font-size: Ink.caption-size; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    VerticalLayout {
+                        alignment: center;
+                        Action {
+                            label: App.achievements-edit ? "Done" : "Edit";
+                            kind: App.achievements-edit ? ActionKind.primary : ActionKind.secondary;
+                            activate => { App.toggle-achievements-edit(); }
+                        }
+                    }
+                    if App.achievements-edit: VerticalLayout {
+                        alignment: center;
+                        Action { label: "Reset"; kind: ActionKind.danger; activate => { App.ask-reset-achievements(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.close-achievements(); } }
+                    }
+                }
+            }
+            // Overall progress bar
+            Rectangle {
+                height: 6px; border-radius: 3px;
+                background: Ink.well;
+                border-width: 1px; border-color: Ink.line;
+                Rectangle {
+                    x: 0px; y: 0px; height: parent.height; border-radius: 3px;
+                    width: parent.width * clamp(App.achievements-ratio, 0, 1);
+                    background: @linear-gradient(90deg, Ink.accent 0%, Ink.accent-hover 100%);
+                }
+            }
+            // Filter tabs
+            HorizontalLayout {
+                spacing: Ink.space-2; alignment: start;
+                for tab[idx] in ["All", "Unlocked", "Locked"]: Rectangle {
+                    height: 30px; border-radius: Ink.control-radius;
+                    background: App.achievements-filter == idx ? Ink.selected : tab-ta.has-hover ? Ink.control : transparent;
+                    border-width: 1px;
+                    border-color: App.achievements-filter == idx ? Ink.accent.transparentize(40%) : Ink.line-soft;
+                    HorizontalLayout {
+                        padding-left: Ink.space-3; padding-right: Ink.space-3;
+                        Text {
+                            text: Locale.t(tab);
+                            color: App.achievements-filter == idx ? Ink.text : Ink.muted;
+                            font-size: Ink.caption-size; font-weight: Ink.medium;
+                            vertical-alignment: center;
+                        }
+                    }
+                    tab-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { App.set-achievements-filter(idx); }
+                    }
+                }
+            }
+            // Scrollable achievement list
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: Ink.space-2; padding-right: Ink.space-2; alignment: start;
+                    if App.achievements.length == 0: VerticalLayout {
+                        padding-top: Ink.space-7; padding-bottom: Ink.space-7; alignment: center;
+                        Text {
+                            text: App.achievements-filter == 1
+                                ? Locale.t("No achievements unlocked yet.")
+                                : App.achievements-filter == 2
+                                ? Locale.t("Every achievement unlocked.")
+                                : Locale.t("No achievements available.");
+                            color: Ink.muted;
+                            font-size: Ink.label-size;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    for item in App.achievements: Rectangle {
+                        property <bool> masked: item.hidden && !item.unlocked && !item.revealed;
+                        border-radius: Ink.control-radius + 1px;
+                        border-width: 1px;
+                        border-color: item.unlocked ? Ink.line : row-ta.has-hover && masked ? Ink.accent.transparentize(45%) : Ink.line-soft;
+                        background: item.unlocked
+                            ? Ink.control.transparentize(18%)
+                            : Ink.raised.transparentize(35%);
+                        clip: true;
+                        if item.unlocked: Rectangle {
+                            x: 0px; y: 0px; width: 3px; height: parent.height;
+                            background: Ink.accent;
+                        }
+                        row-ta := TouchArea {
+                            mouse-cursor: masked ? pointer : default;
+                            clicked => {
+                                if masked { App.reveal-achievement(item.id); }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding: Ink.space-3; padding-left: Ink.space-4; spacing: Ink.space-3;
+                            // Icon / badge
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 44px; height: 44px; border-radius: 10px;
+                                    background: item.unlocked ? Ink.selected : Ink.well;
+                                    border-width: 1px;
+                                    border-color: item.unlocked ? Ink.accent.transparentize(40%) : Ink.line-soft;
+                                    if item.has-icon && !masked: Image {
+                                        width: 40px; height: 40px; x: 2px; y: 2px;
+                                        source: item.icon; image-fit: cover;
+                                    }
+                                    if !item.has-icon && !masked: Path {
+                                        x: 11px; y: 11px; width: 22px; height: 22px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 22; viewbox-height: 22;
+                                        commands: "M 5.5 3 H 16.5 V 10 C 16.5 13 14 15.5 11 15.5 C 8 15.5 5.5 13 5.5 10 Z M 5.5 5.5 H 3 C 3 9 4.2 11 5.5 11 M 16.5 5.5 H 19 C 19 9 17.8 11 16.5 11 M 11 15.5 V 18.5 M 7.5 19 H 14.5";
+                                        stroke: item.unlocked ? Ink.accent : Ink.disabled;
+                                        stroke-width: 1.7px; fill: transparent;
+                                        stroke-line-cap: round; stroke-line-join: round;
+                                    }
+                                    if masked: Text {
+                                        text: "?"; color: Ink.muted;
+                                        font-size: 18px; font-weight: Ink.semibold;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            // Text column
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 3px; alignment: center;
+                                HorizontalLayout {
+                                    spacing: Ink.space-2; alignment: start;
+                                    Text {
+                                        text: masked ? Locale.t("Hidden Achievement") : item.name;
+                                        color: item.unlocked ? Ink.text : masked ? Ink.muted : Ink.text.transparentize(20%);
+                                        font-size: Ink.label-size; font-weight: Ink.semibold;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        height: 18px; border-radius: 9px;
+                                        background: item.unlocked ? Ink.selected : Ink.well;
+                                        HorizontalLayout {
+                                            padding-left: 7px; padding-right: 7px;
+                                            Text {
+                                                text: "+" + item.gamerscore + " G";
+                                                color: item.unlocked ? Ink.accent-hover : Ink.muted;
+                                                font-size: 11px; font-weight: Ink.semibold;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if item.hidden && !item.unlocked && !masked: Rectangle {
+                                        height: 18px; border-radius: 9px; background: Ink.well;
+                                        HorizontalLayout {
+                                            padding-left: 7px; padding-right: 7px;
+                                            Text { text: Locale.t("Hidden"); color: Ink.muted; font-size: 11px; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: masked ? Locale.t("Click to reveal hidden achievement details") : item.description;
+                                    color: masked ? Ink.accent-hover : Ink.muted;
+                                    font-size: Ink.caption-size; wrap: word-wrap;
+                                }
+                                if item.unlocked && item.unlocked-at != "": Text {
+                                    text: "Unlocked " + item.unlocked-at;
+                                    color: Ink.muted; font-size: 11px; font-weight: Ink.medium;
+                                }
+                                if !item.unlocked && item.progress > 0 && !masked: HorizontalLayout {
+                                    spacing: Ink.space-2; alignment: start; padding-top: 2px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 84px; height: 4px; border-radius: 2px;
+                                            background: Ink.well;
+                                            Rectangle {
+                                                x: 0px; y: 0px; height: parent.height; border-radius: 2px;
+                                                width: parent.width * clamp(item.progress / 100, 0, 1);
+                                                background: Ink.accent;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: item.progress + "%";
+                                        color: Ink.muted; font-size: 11px;
+                                    }
+                                }
+                            }
+                            // Manual Unlock / Lock button (shown in Edit mode)
+                            if App.achievements-edit: VerticalLayout {
+                                alignment: center;
+                                Action {
+                                    label: item.unlocked ? "Lock" : "Unlock";
+                                    kind: item.unlocked ? ActionKind.quiet : ActionKind.secondary;
+                                    activate => { App.toggle-achievement(item.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Timer {
+        interval: 1s;
+        running: App.achievements-open && App.achievements-reset-confirm && App.achievements-reset-seconds > 0;
+        triggered => {
+            App.achievements-reset-seconds = max(0, App.achievements-reset-seconds - 1);
+        }
+    }
+    if App.achievements-reset-confirm: Rectangle {
+        width: parent.width; height: parent.height;
+        background: #000000aa;
+        TouchArea { clicked => { App.cancel-reset-achievements(); } }
+        Rectangle {
+            width: min(parent.width - 96px, 400px);
+            height: reset-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
+            border-radius: Ink.card-radius + 2px;
+            border-width: 1px;
+            border-color: Ink.line;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 12px;
+            drop-shadow-color: #000000c0;
+            TouchArea {}
+            reset-layout := VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-4;
+                VerticalLayout {
+                    spacing: Ink.space-2;
+                    Text { text: Locale.t("Reset all achievements?"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    Text {
+                        text: Locale.t("This clears all unlocked achievements, progress, and timestamps for this profile.");
+                        color: Ink.muted; font-size: Ink.label-size; wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    Action { label: "Cancel"; kind: ActionKind.secondary; activate => { App.cancel-reset-achievements(); } }
+                    Action {
+                        label: App.achievements-reset-seconds > 0 ? "Confirm (" + App.achievements-reset-seconds + "s)" : "Confirm";
+                        kind: ActionKind.danger;
+                        enabled: App.achievements-reset-seconds <= 0;
+                        activate => { App.confirm-reset-achievements(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: App.page == Page.mods ? "PengVIn Launcher · Mods" : "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
@@ -1837,6 +2326,7 @@ export component AppWindow inherits Window {
             if App.page == Page.captures: PageIn { CapturesPage {} }
             if App.page == Page.setup: PageIn { SetupPage {} }
             if App.page == Page.updates: PageIn { UpdatesPage {} }
+            if App.page == Page.dev: PageIn { DevPage {} }
             if App.page == Page.benchmark: PageIn { BenchmarkPage {} }
             if App.page == Page.details: PageIn { BenchmarkDetailsPage {
                 id: App.benchmark-detail-id;
@@ -1863,10 +2353,21 @@ export component AppWindow inherits Window {
             icon: "check"; tone: Ink.ok; detail: App.success;
             VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; accessible-label: "Dismiss"; activate => { App.success = ""; } } }
         }
+        if App.confirm != "": Banner {
+            icon: "alert"; tone: Ink.accent; detail: App.confirm;
+            HorizontalLayout {
+                alignment: end; spacing: Ink.space-2;
+                VerticalLayout { alignment: center; PrimaryButton { label: "Apply"; target-height: Ink.control-height; nudge: false; activate => { App.accept-confirm(); } } }
+                VerticalLayout { alignment: center; Action { label: "Cancel"; activate => { App.cancel-confirm(); } } }
+            }
+        }
         if App.message != "": Banner {
             icon: "alert"; tone: Ink.warn; detail: App.message;
             VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 36px; colour: Ink.muted; accessible-label: "Dismiss"; activate => { App.message = ""; } } }
         }
+    }
+    if App.achievements-open: AchievementsModal {
+        width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no
     // area and never takes a click: a FocusScope over the window would take the first click on every control.

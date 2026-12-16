@@ -354,6 +354,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
+        pengvin_gpu::d3d12x::draw_probe::start(crate::settings::get().dev.draw_probe.clone().map(Into::into));
     }
     pengvin_core::logging::start_writer();
     let saves = crate::settings::get().paths.saves.to_path_buf();
@@ -670,8 +671,21 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     };
     let dev = &crate::settings::get().dev;
     let decided = crate::settings::decided();
+    if let Some(workers) = dev.streaming_budget.map(|w| w.get()) {
+        pengvin_hle::modules::dstorage::set_budget(workers as usize);
+        println!("streaming      at most {workers} workers unpack while the title simulates (dev.streaming_budget)");
+    }
+    if dev.fast_bcpack {
+        pengvin_hle::modules::dstorage::use_fast_bcpack(true);
+        println!("streaming      BCPack unpacked with fast-bcpack (dev.fast_bcpack)");
+    }
     if decided.shadow_batch.is_on() {
         pengvin_gpu::d3d12x::enable_shadow_batch();
+    }
+    if let Some(gib) = dev.decoded_store_gib.map(|g| g.get()) {
+        let dir = crate::settings::get().paths.cache.join("decoded");
+        pengvin_hle::modules::dstorage::open_decoded_store(dir.clone(), u64::from(gib) << 30);
+        println!("streaming      unpacked textures kept in {} up to {gib} GiB (dev.decoded_store_gib)", dir.display());
     }
     if gate_hooks.is_some() || dev.pager_drift != crate::settings::PagerDrift::Off {
         let mapped = Mapped { base, size };
@@ -778,10 +792,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     unsafe { pengvin_loader::watchdog::apply_asked(base, size) };
     unsafe { pengvin_loader::weather::apply(base, size) };
-    if let Some(key) = graphics.preset.key() {
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { pengvin_loader::console_preset::apply(base, size, key) };
-    }
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    unsafe { pengvin_loader::console_preset::apply(base, size, graphics.preset.key()) };
     let fields = graphics.fields();
     let text = match fields.len() {
         0 => format!("graphics: {:?} preset", graphics.preset),

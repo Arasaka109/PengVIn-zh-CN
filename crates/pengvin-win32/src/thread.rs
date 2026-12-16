@@ -1809,6 +1809,7 @@ fn parse_proc_meminfo_bytes() -> Option<(u64, u64, u64, u64)> {
 /// `lpBuffer` must be null or point to a writable [`MEMORYSTATUSEX`] whose
 /// `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
 pub unsafe extern "win64" fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL {
+    pengvin_probe::tally!("memory: the title asks GlobalMemoryStatusEx", 1);
     if lpBuffer.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

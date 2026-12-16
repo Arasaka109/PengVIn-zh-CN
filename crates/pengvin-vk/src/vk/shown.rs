@@ -281,13 +281,23 @@ impl Timed {
 }
 
 fn read_timings(ctx: &VkContext, get: super::ffi::PFN_vkGetPastPresentationTimingEXT, t: &mut Timed) {
+    reports(ctx, get, t.swapchain, |domain, id, out| {
+        let record = match out {
+            Some(time) => Record::Out(on_host(ctx, t.swapchain, &t.domains, domain, id, time)),
+            None => Record::NotOut,
+        };
+        t.record(record);
+    });
+}
+
+pub(super) fn reports(ctx: &VkContext, get: super::ffi::PFN_vkGetPastPresentationTimingEXT, swapchain: VkSwapchainKHR, mut consume: impl FnMut(i32, u64, Option<u64>)) {
     const BATCH: usize = 16;
     const STAGES: u32 = 4;
     let info = VkPastPresentationTimingInfoEXT {
         sType: VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT,
         pNext: std::ptr::null(),
         flags: 0,
-        swapchain: t.swapchain,
+        swapchain,
     };
     loop {
         let mut stages = [[VkPresentStageTimeEXT::default(); STAGES as usize]; BATCH];
@@ -326,11 +336,7 @@ fn read_timings(ctx: &VkContext, get: super::ffi::PFN_vkGetPastPresentationTimin
             let count = (timing.presentStageCount as usize).min(STAGES as usize);
             // SAFETY: the driver wrote at most `STAGES` stages into this record's own array.
             let stages = unsafe { std::slice::from_raw_parts(timing.pPresentStages, count) };
-            let record = match first_out(timing.reportComplete != 0, stages) {
-                Some(time) => Record::Out(on_host(ctx, t.swapchain, &t.domains, timing.timeDomain, timing.timeDomainId, time)),
-                None => Record::NotOut,
-            };
-            t.record(record);
+            consume(timing.timeDomain, timing.timeDomainId, first_out(timing.reportComplete != 0, stages));
         }
         if res != VK_INCOMPLETE || n == 0 {
             return;
@@ -385,7 +391,7 @@ fn readable_beside_monotonic(device: &[i32], offered: &[(i32, u64)], domain: i32
 /// The time domain presents ask for their records on, of those the swapchain offers (`offered`) whose times are read
 /// beside `CLOCK_MONOTONIC` ([`readable_beside_monotonic`]): `CLOCK_MONOTONIC` itself, else the swapchain's own, else
 /// `CLOCK_MONOTONIC_RAW`. `None` without one: presents do not ask.
-fn asked_domain(device: &[i32], offered: &[(i32, u64)]) -> Option<(i32, u64)> {
+pub(super) fn asked_domain(device: &[i32], offered: &[(i32, u64)]) -> Option<(i32, u64)> {
     let rank = |domain| match domain {
         VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR => 0,
         VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT | VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT => 1,
@@ -405,6 +411,12 @@ fn asked_domain(device: &[i32], offered: &[(i32, u64)]) -> Option<(i32, u64)> {
 /// far ahead). `None` for a domain the swapchain does not offer (`offered`), the device's clock, a time the device
 /// cannot read beside `CLOCK_MONOTONIC` ([`readable_beside_monotonic`]), and a reading off by more than [`CALIBRATED_MOST`].
 fn on_host(ctx: &VkContext, swapchain: VkSwapchainKHR, offered: &[(i32, u64)], domain: i32, domain_id: u64, time: u64) -> Option<Instant> {
+    let monotonic = scanout_ns(ctx, swapchain, offered, domain, domain_id, time)?;
+    let (instant, monotonic_now) = (Instant::now(), pengvin_linux::clock::monotonic());
+    placed(Duration::from_nanos(monotonic), monotonic_now, instant)
+}
+
+pub(super) fn scanout_ns(ctx: &VkContext, swapchain: VkSwapchainKHR, offered: &[(i32, u64)], domain: i32, domain_id: u64, time: u64) -> Option<u64> {
     if !readable_beside_monotonic(device_domains(ctx), offered, domain, domain_id) {
         return None;
     }
@@ -432,8 +444,7 @@ fn on_host(ctx: &VkContext, swapchain: VkSwapchainKHR, offered: &[(i32, u64)], d
             moved(time, now[0], now[1])?
         }
     };
-    let (instant, monotonic_now) = (Instant::now(), pengvin_linux::clock::monotonic());
-    placed(Duration::from_nanos(monotonic), monotonic_now, instant)
+    Some(monotonic)
 }
 
 /// `monotonic` (CLOCK_MONOTONIC nanoseconds) on the time domain of id `domain_id` the swapchain's presents ask on: what

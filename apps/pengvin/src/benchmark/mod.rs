@@ -5,6 +5,7 @@
 
 pub(crate) mod cli;
 pub(crate) mod export;
+pub(crate) mod matrix;
 pub(crate) mod provenance;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
@@ -132,6 +133,10 @@ pub enum EventKind {
     },
     FocusRun {
         losses: Vec<FocusLoss>,
+    },
+    ShownRun {
+        timestamps_ns: Vec<u64>,
+        generated_count: Option<u64>,
     },
     CameraRetaken,
     RouteAborted,
@@ -521,6 +526,21 @@ pub struct Statistics {
     pub max_frame_ms: f64,
     pub sampled_peak_ram_bytes: Option<u64>,
     pub sampled_peak_vram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShownStatistics {
+    pub interval_count: u64,
+    pub mean_fps: f64,
+    pub low_1_percent_fps: Option<f64>,
+    pub low_0_1_percent_fps: Option<f64>,
+    pub median_frame_ms: f64,
+    pub p99_frame_ms: Option<f64>,
+    pub p999_frame_ms: Option<f64>,
+    pub max_frame_ms: f64,
+    pub generated_frames: Option<u64>,
+    pub pacing_jitter_ms: f64,
+    pub pacing_p95_delta_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

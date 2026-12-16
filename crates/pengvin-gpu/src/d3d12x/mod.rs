@@ -12,6 +12,7 @@ mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
 pub use pengvin_vk::d3d12x::discard_zero;
+pub mod draw_probe;
 pub(crate) mod draw_state;
 pub(crate) mod dxgi;
 pub(crate) mod fence;

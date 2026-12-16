@@ -1736,7 +1736,10 @@ impl VkContext {
     }
 
     pub fn urgent_lane(&self) -> Option<usize> {
-        self.urgent_lane.filter(|_| !super::framegen::holds_queue())
+        self.urgent_lane.filter(|_| {
+            !super::framegen::holds_queue()
+                && !(self.framegen_present.is_some() && super::dlssg::mode() == Some(super::dlssg::Mode::Fsr))
+        })
     }
 
     pub fn kept_lane(&self) -> Option<usize> {

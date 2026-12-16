@@ -3,6 +3,7 @@ mod bindings;
 mod captures;
 mod benchmark;
 mod details;
+mod dev;
 mod logs;
 mod mods;
 mod notices;
@@ -36,6 +37,7 @@ use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
 use notices::{Check, Notices};
+use pengvin_loader::graphics_settings::Preset;
 use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
 use view::{Snapshot, s, short, strings};
@@ -60,6 +62,8 @@ enum Activity {
     Playing,
     SettingUp(Step),
     Updating,
+    Reviewing,
+    Previewing,
     Benchmarking,
 }
 
@@ -74,6 +78,8 @@ enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
+    Reviewed(Result<crate::dev_builds::Plan, String>),
+    Previewed(Result<PathBuf, String>),
     Benchmarked(Result<ExitCode, String>),
     Panicked,
 }
@@ -114,6 +120,11 @@ struct State {
     gpus: Vec<Adapter>,
     gpu: usize,
     closing: bool,
+    dev: dev::Dev,
+    /// The writes a preset pick makes, waiting for Apply.
+    confirming: Option<(Option<String>, Vec<(&'static str, toml::Value)>)>,
+    achievements_filter: i32,
+    revealed_achievements: std::collections::HashSet<String>,
     /// The next Play leaves `title.mods` unset for that run only (Play without mods).
     without_mods: bool,
 }
@@ -326,6 +337,76 @@ impl App {
         self.fill_logs();
         self.fill_benchmarks();
         self.fill_notices();
+        self.fill_achievements();
+    }
+
+    fn reload_achievements(&self) {
+        let profile = self.state.borrow().profile.clone();
+        let fresh = pengvin_core::achievements::list_for_profile(profile.as_deref());
+        if let Some(snapshot) = self.state.borrow_mut().snapshot.as_mut() {
+            snapshot.achievements = fresh;
+        }
+        self.fill_achievements();
+    }
+
+    fn fill_achievements(&self) {
+        let state = self.state.borrow();
+        let items = state
+            .snapshot
+            .as_ref()
+            .map(|snap| snap.achievements.as_slice())
+            .unwrap_or(&[]);
+        let summary = pengvin_core::achievements::summary_of(items);
+        let pct = summary.percent();
+        let ratio = if summary.total == 0 {
+            0.0
+        } else {
+            summary.unlocked as f32 / summary.total as f32
+        };
+        let app = self.app();
+        app.set_achievements_count(s(format!("{} / {}", summary.unlocked, summary.total)));
+        app.set_achievements_detail(s(format!(
+            "{} of {} unlocked · {} / {} G ({pct}%)",
+            summary.unlocked, summary.total, summary.gamerscore_unlocked, summary.gamerscore_total
+        )));
+        app.set_achievements_ratio(ratio);
+        app.set_achievements_filter(state.achievements_filter);
+
+        let filter = state.achievements_filter;
+        let rows: Vec<pengvin_gui::AchievementItem> = items
+            .iter()
+            .filter(|a| match filter {
+                1 => a.unlocked,
+                2 => !a.unlocked,
+                _ => true,
+            })
+            .map(|a| {
+                let (has_icon, icon) = a
+                    .icon
+                    .as_deref()
+                    .and_then(|p| slint::Image::load_from_path(Path::new(p)).ok())
+                    .map_or_else(|| (false, slint::Image::default()), |img| (true, img));
+                let revealed = state.revealed_achievements.contains(&a.id);
+                pengvin_gui::AchievementItem {
+                    id: s(&a.id),
+                    name: s(&a.name),
+                    description: s(if a.unlocked || !a.hidden || revealed {
+                        &a.description
+                    } else {
+                        &a.locked_description
+                    }),
+                    gamerscore: a.gamerscore as i32,
+                    unlocked: a.unlocked,
+                    unlocked_at: s(pengvin_core::achievements::format_timestamp(a.unlocked_at)),
+                    progress: a.progress as i32,
+                    hidden: a.hidden,
+                    revealed,
+                    has_icon,
+                    icon,
+                }
+            })
+            .collect();
+        app.set_achievements(view::model(rows));
     }
 
     fn fill_steps(&self) {
@@ -594,7 +675,7 @@ impl App {
     fn show_output(&self) {
         let app = self.app();
         match app.get_page() {
-            Page::Setup | Page::Updates | Page::Benchmark => {
+            Page::Setup | Page::Updates | Page::Benchmark | Page::Dev => {
                 let state = self.state.borrow();
                 app.set_output(s(logs::shown(state.output.lines(), "", None)));
             }
@@ -782,6 +863,8 @@ impl App {
             Activity::Idle => (Shown::Idle, "", app.get_output_name().to_string()),
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
             Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
+            Activity::Reviewing => (Shown::Previewing, "Checking revisions…", "preview".to_owned()),
+            Activity::Previewing => (Shown::Previewing, "Building preview…", "preview".to_owned()),
             Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
             Activity::Benchmarking => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
@@ -916,6 +999,20 @@ impl App {
                         .and_then(|resolved| setup::install(&resolved, &[step], "pengvin gui", &reporter));
                     Done::SetUp(step, result)
                 });
+            }
+            Activity::Reviewing => {
+                let builds = {
+                    let mut state = self.state.borrow_mut();
+                    state.dev.plan = None;
+                    state.dev.folder = None;
+                    state.dev.builds.clone()
+                };
+                self.fill_dev();
+                work(move || Done::Reviewed(crate::dev_builds::Plan::resolve(&builds)));
+            }
+            Activity::Previewing => {
+                let plan = self.state.borrow().dev.plan.clone();
+                work(move || Done::Previewed(plan.ok_or_else(|| "Check revisions first".to_owned()).and_then(|plan| plan.build(&reporter))));
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
@@ -1065,6 +1162,16 @@ impl App {
                     state.output.line(&format!("pengvin: {failure}"));
                     state.failed = Some((step, failure));
                 }
+                Done::Reviewed(_) | Done::Previewed(_) if stopped => state.output.line("Cancelled"),
+                Done::Reviewed(Ok(plan)) => {
+                    state.dev.plan = Some(plan);
+                    state.dev.folder = None;
+                }
+                Done::Previewed(Ok(folder)) => state.dev.folder = Some(folder),
+                Done::Reviewed(Err(error)) | Done::Previewed(Err(error)) => {
+                    state.output.line(&error);
+                    app.set_message(s("Preview failed. See the build log."));
+                }
                 Done::Updated(Ok(updated)) => {
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
@@ -1106,6 +1213,7 @@ impl App {
         self.show_output();
         self.fill_steps();
         self.fill_benchmarks();
+        self.fill_dev();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing {
             let _ = slint::quit_event_loop();
@@ -1133,6 +1241,40 @@ impl App {
             (snapshot.file(), snapshot.profile.clone())
         };
         self.wrote(settings::write(&file, profile.as_deref(), key, value));
+    }
+
+    /// A preset pick sets every graphics setting: it waits for Apply under a question naming that.
+    fn ask_preset(&self, preset: Preset) {
+        let label = graphics_ui::preset_label(preset);
+        let fill = graphics_ui::preset_fill(preset);
+        let question = format!("Replace all {} graphics settings with the {label} preset?", fill.len() - 1);
+        let profile = self.state.borrow().profile.clone();
+        self.state.borrow_mut().confirming = Some((profile, fill));
+        self.app().set_confirm(s(question));
+    }
+
+    fn accept_confirm(&self) {
+        let fill = self.state.borrow_mut().confirming.take();
+        self.app().set_confirm(s(""));
+        let Some((profile, fill)) = fill else { return };
+        let file = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.snapshot.as_ref().filter(|s| {
+                state.activity == Activity::Idle && state.profile == profile && s.profile == profile
+            }) else {
+                drop(state);
+                self.app().set_message(s("Preset not applied. Reopen the profile and try again."));
+                return;
+            };
+            snapshot.file()
+        };
+        let changes: Vec<(&str, Option<&toml::Value>)> = fill.iter().map(|(key, value)| (*key, Some(value))).collect();
+        self.wrote(settings::write_all(&file, profile.as_deref(), &changes));
+    }
+
+    fn cancel_confirm(&self) {
+        self.state.borrow_mut().confirming = None;
+        self.app().set_confirm(s(""));
     }
 
     fn reset_group(&self) {
@@ -1209,8 +1351,11 @@ impl App {
             loaded.and_then(|loaded| loaded.graphics.iter().find(|row| row.entry.key == key)).map(|row| row.options().0)
         };
         if let Some(picks) = graphics {
-            if let Some(pick) = picks.get(index) {
-                self.write(key, pick.value.as_ref());
+            let Some(pick) = picks.get(index) else { return };
+            let preset = (key == "graphics.preset").then(|| pick.value.clone()?.try_into::<Preset>().ok()).flatten();
+            match preset {
+                Some(preset) => self.ask_preset(preset),
+                None => self.write(key, pick.value.as_ref()),
             }
             return;
         }
@@ -1221,7 +1366,7 @@ impl App {
             }
             return;
         }
-        if key == shared::PERF_HUD_ALPHA {
+        if view::unset_choice(key).is_some() {
             let selected = index.checked_sub(1).and_then(|i| {
                 let state = self.state.borrow();
                 let entry = state.snapshot.as_ref().and_then(|snapshot| snapshot.entry(key))?;
@@ -1296,6 +1441,7 @@ impl App {
     }
 
     fn remember_profile(&self) {
+        self.cancel_confirm();
         let mut state = self.state.borrow_mut();
         let profile = state.profile.clone();
         if let Err(error) = state.preferences.set_profile(profile) {
@@ -1345,6 +1491,7 @@ impl App {
                 Some(Some(name)) => Some(name),
                 Some(None) => return,
             };
+            state.revealed_achievements.clear();
             state.opened = Opened::None;
         }
         self.remember_profile();
@@ -1447,6 +1594,11 @@ impl App {
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
                 Page::Setup | Page::Updates => me.show_output(),
+                Page::Dev => {
+                    me.fill_dev();
+                    me.show_output();
+                    me.list_pulls(false);
+                }
                 Page::Benchmark => {
                     me.fill_benchmarks();
                     me.show_output();
@@ -1501,6 +1653,7 @@ impl App {
             me.start(Activity::SettingUp(match component {
                 Component::Mesa => Step::Mesa,
                 Component::Fsr4 => Step::Fsr4,
+                Component::FsrMfg => Step::FsrMfg,
                 Component::Dlss => Step::Dlss,
                 Component::Dlssg => Step::Dlssg,
                 Component::Xess => Step::Xess,
@@ -1518,6 +1671,20 @@ impl App {
         });
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(true));
+        let me = self.clone();
+        app.on_review_dev(move || me.start(Activity::Reviewing));
+        let me = self.clone();
+        app.on_build_dev(move || me.start(Activity::Previewing));
+        let me = self.clone();
+        app.on_search_pulls(move |query| me.search_pulls(&query));
+        let me = self.clone();
+        app.on_refresh_pulls(move || me.list_pulls(true));
+        let me = self.clone();
+        app.on_pick_pull(move |number| me.pick_pull(number));
+        let me = self.clone();
+        app.on_drop_pull(move |number| me.drop_pull(number));
+        let me = self.clone();
+        app.on_raise_pull(move |number| me.raise_pull(number));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -1579,6 +1746,10 @@ impl App {
         let me = self.clone();
         app.on_reset_group(move || me.reset_group());
         let me = self.clone();
+        app.on_accept_confirm(move || me.accept_confirm());
+        let me = self.clone();
+        app.on_cancel_confirm(move || me.cancel_confirm());
+        let me = self.clone();
         app.on_edit_setting(move |key| me.edit_setting(&key));
         let me = self.clone();
         app.on_select_group(move |group| {
@@ -1629,6 +1800,77 @@ impl App {
         });
         let me = self.clone();
         app.on_search_log(move |_| me.show_log());
+        let me = self.clone();
+        app.on_open_achievements(move || {
+            me.reload_achievements();
+            me.app().set_achievements_edit(false);
+            me.app().set_achievements_reset_confirm(false);
+            me.app().set_achievements_reset_seconds(3);
+            me.app().set_achievements_open(true);
+        });
+        let me = self.clone();
+        app.on_close_achievements(move || {
+            me.app().set_achievements_reset_confirm(false);
+            me.app().set_achievements_edit(false);
+            me.app().set_achievements_open(false);
+        });
+        let me = self.clone();
+        app.on_toggle_achievements_edit(move || {
+            let next = !me.app().get_achievements_edit();
+            me.app().set_achievements_edit(next);
+            if !next {
+                me.app().set_achievements_reset_confirm(false);
+            }
+        });
+        let me = self.clone();
+        app.on_toggle_achievement(move |id| {
+            let id = id.to_string();
+            let (profile, currently_unlocked) = {
+                let st = me.state.borrow();
+                let unlocked = st
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.achievements.iter().find(|a| a.id == id))
+                    .is_some_and(|a| a.unlocked);
+                (st.profile.clone(), unlocked)
+            };
+            if let Err(error) = pengvin_core::achievements::set_unlocked_manual(profile.as_deref(), &id, !currently_unlocked) {
+                return me.app().set_message(s(format!("Could not save achievements: {error}")));
+            }
+            me.reload_achievements();
+        });
+        let me = self.clone();
+        app.on_reveal_achievement(move |id| {
+            me.state.borrow_mut().revealed_achievements.insert(id.to_string());
+            me.fill_achievements();
+        });
+        let me = self.clone();
+        app.on_set_achievements_filter(move |idx| {
+            me.state.borrow_mut().achievements_filter = idx;
+            me.fill_achievements();
+        });
+        let me = self.clone();
+        app.on_ask_reset_achievements(move || {
+            me.app().set_achievements_reset_seconds(3);
+            me.app().set_achievements_reset_confirm(true);
+        });
+        let me = self.clone();
+        app.on_cancel_reset_achievements(move || {
+            me.app().set_achievements_reset_confirm(false);
+            me.app().set_achievements_reset_seconds(3);
+        });
+        let me = self.clone();
+        app.on_confirm_reset_achievements(move || {
+            let profile = me.state.borrow().profile.clone();
+            if let Err(error) = pengvin_core::achievements::reset_profile(profile.as_deref()) {
+                me.app().set_achievements_reset_confirm(false);
+                return me.app().set_message(s(format!("Could not reset achievements: {error}")));
+            }
+            me.state.borrow_mut().revealed_achievements.clear();
+            me.app().set_achievements_reset_confirm(false);
+            me.app().set_achievements_reset_seconds(3);
+            me.reload_achievements();
+        });
         let me = self.clone();
         self.ui.window().on_winit_window_event(move |_, event| {
             pengvin_gui::controller::window_event(&me.ui, event);
@@ -1716,6 +1958,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         check_id: 0,
         check: Check::Idle,
     };
+    let (dev, dev_refused) = dev::Dev::load();
     let app = Rc::new(App {
         bindings: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(crate::install::mods())),
@@ -1751,6 +1994,10 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             gpus: Vec::new(),
             gpu: 0,
             closing: false,
+            dev,
+            confirming: None,
+            achievements_filter: 0,
+            revealed_achievements: std::collections::HashSet::new(),
             without_mods: false,
         }),
         feed: Arc::new(Feed::default()),
@@ -1762,6 +2009,10 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     let shown = app.app();
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
+    app.fill_dev();
+    if let Some(refused) = dev_refused {
+        shown.set_message(s(refused));
+    }
     app
 }
 
@@ -1900,7 +2151,7 @@ mod tests {
         let surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("config.toml");
-        std::fs::write(&file, "").unwrap();
+        std::fs::write(&file, "[display]\nadvanced_graphics = true\n").unwrap();
         let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(folder.path().join("gui.json")), None, None, None);
         app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
         app.ui.global::<Ink>().set_motion(false);
@@ -2011,7 +2262,9 @@ mod tests {
 
     #[test]
     fn changing_upscaler_preserves_the_generator_and_no_upscaler_turns_it_off() {
-        let (_surface, _folder, file, app) = settings_window("[profile.a.display]\nupscaler = 'dlss'\n", Some("a"), "Graphics");
+        let deps = tempfile::tempdir().unwrap();
+        let config = format!("[paths]\ndeps = {:?}\n[profile.a.display]\nupscaler = 'dlss'\n", deps.path());
+        let (_surface, _folder, file, app) = settings_window(&config, Some("a"), "Graphics");
         let pick = |key: &str, value: &str| {
             let index = {
                 let state = app.state.borrow();
@@ -2032,12 +2285,18 @@ mod tests {
         refreshed(&app, &file);
         assert_eq!(read(multiplier).as_integer(), Some(6));
         pick("display.frame_generation", "fsr");
-        {
+        let fsr = deps.path().join("fsr4");
+        for top in [2, 5] {
+            if top == 5 {
+                std::fs::create_dir(&fsr).unwrap();
+                std::fs::write(fsr.join(pengvin_hle::modules::fidelityfx::MFG_DLL), []).unwrap();
+                refreshed(&app, &file);
+            }
             let state = app.state.borrow();
             let entry = state.snapshot.as_ref().unwrap().entry(multiplier).unwrap();
             let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape else { panic!("multiplier") };
-            assert_eq!(options.len(), 1);
-            assert_eq!(options[0].value.as_integer(), Some(2));
+            assert_eq!(options.iter().map(|o| o.value.as_integer().unwrap()).collect::<Vec<_>>(), (2..=top).collect::<Vec<_>>());
+            assert_eq!(entry.value.as_ref().and_then(toml::Value::as_integer), Some(top));
         }
         assert_eq!(read("display.frame_generation").as_str(), Some("fsr"));
         pick("display.upscaler", "off");
@@ -2123,7 +2382,7 @@ mod tests {
         let (_surface, _folder, file, app) = settings_window(
             "[display]\nperf_hud = \"full\"\nperf_hud_alpha = 0.8\nperf_hud_background = 0.5\nperf_hud_scale = 1.1\n",
             None,
-            "Display",
+            "Overlays",
         );
 
         let cases = [
@@ -2167,7 +2426,7 @@ mod tests {
         assert!(!std::fs::read_to_string(&file).unwrap().contains("perf_hud_alpha"));
     }
 
-    const LAYERS: &str = "[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\
+    const LAYERS: &str = "[display]\nadvanced_graphics = true\n[graphics]\nlocal_shadow_quality = \"ultra\"\nlod_scale = 1.35\n\
         [profile.p.graphics]\nvrs_enabled = false\n";
 
     #[test]
@@ -2185,21 +2444,26 @@ mod tests {
         assert_eq!(choices(&own), ["Off *", "Off", "On"]);
         assert_eq!((own.chosen, own.here), (1, true));
         assert!(own.problem.is_empty());
-        // A number keeps free entry, printed as written rather than widened.
+        // A multiplier is a list of percents, its inherited value among them.
         let number = item(&app, "graphics.lod_scale");
-        assert_eq!((number.kind, number.text.as_str(), number.placeholder.as_str()), (pengvin_gui::SettingKind::Text, "", "1.35 *"));
+        assert_eq!((number.kind, number.shown.as_str()), (pengvin_gui::SettingKind::Choice, "135% *"));
         assert_eq!(item(&app, "graphics.motion_blur_limit").placeholder, "16 *");
 
         let mut sections: Vec<String> = app.settings.iter().map(|item| item.section.to_string()).collect();
         sections.dedup();
-        let mut expected = vec!["Preset", "Rendering", "Detail", "Ray tracing", "Effects"];
+        let mut expected = vec!["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"];
         expected.extend(graphics_ui::GROUPS[1..].iter().map(|group| group.title));
         assert_eq!(sections, expected);
         let listed: Vec<String> = app.settings.iter().map(|item| item.key.to_string()).filter(|key| key.starts_with("graphics.")).collect();
-        assert_eq!(listed, graphics_ui::KEYS);
+        // The graphics settings the table places in a main section lead, in its order; the advanced ones follow.
+        let main = ["graphics.preset", "graphics.lod_scale", "graphics.grass_lod", "graphics.motion_blur", "graphics.motion_blur_scale"];
+        let mut expected: Vec<&str> = main.to_vec();
+        expected.extend(graphics_ui::KEYS.iter().copied().filter(|key| !main.contains(key)));
+        assert_eq!(listed, expected);
 
         for key in graphics_ui::KEYS {
-            assert_eq!(item(&app, key).section_note.as_str(), graphics_ui::NEXT_LAUNCH, "{key}");
+            let note = if main[1..].contains(key) { "" } else { graphics_ui::NEXT_LAUNCH };
+            assert_eq!(item(&app, key).section_note.as_str(), note, "{key}");
         }
         assert!(item(&app, "display.upscaler").section_note.is_empty());
 
@@ -2207,13 +2471,13 @@ mod tests {
         let base = Snapshot::read_from(app.state.borrow().config.as_deref(), None);
         let listed = view::overrides(&base);
         let value = |key: &str| listed.iter().find(|row| row.key == key).map(|row| row.value.to_string());
-        assert_eq!(value("graphics.lod_scale").as_deref(), Some("1.35"));
+        assert_eq!(value("graphics.lod_scale").as_deref(), Some("135%"));
     }
 
     #[test]
     fn an_unset_graphics_row_names_the_value_it_takes_and_follows_the_preset_and_profile() {
         const STREAMING: &str = "graphics.texture_streaming_quality";
-        let (_surface, _folder, file, app) = settings_window("[profile.p]\n", Some("p"), "Graphics");
+        let (_surface, _folder, file, app) = settings_window("[display]\nadvanced_graphics = true\n[profile.p]\n", Some("p"), "Graphics");
         let note = |key: &str| {
             let state = app.state.borrow();
             let loaded = state.snapshot.as_ref().unwrap().loaded.as_ref().unwrap();
@@ -2222,6 +2486,7 @@ mod tests {
         let pick = |key: &str, label: &str| {
             let index = choices(&item(&app, key)).iter().position(|listed| listed == label);
             app.choose(key, index.unwrap_or_else(|| panic!("{key} does not offer {label}")));
+            app.accept_confirm();
             refreshed(&app, &file);
         };
 
@@ -2230,16 +2495,23 @@ mod tests {
         let console = note(STREAMING);
         assert!(!console.is_empty() && item(&app, STREAMING).help.contains(&console));
 
-        // Another preset changes what the unset rows take, and what they name as its source.
+        // Another preset, once applied, sets every row to its value.
         assert!(item(&app, "graphics.preset").problem.is_empty());
+        app.choose("graphics.preset", 0);
+        assert_eq!(written(&file, Some("p"), "graphics.preset"), None, "nothing is written before Apply");
         pick("graphics.preset", "Xbox Series S");
         let warned = graphics_ui::warning("graphics.preset", Some(&"series_s".into()));
         assert_eq!(Some(item(&app, "graphics.preset").problem.as_str()), warned);
+        assert_eq!(item(&app, "graphics.preset").shown.as_str(), "Xbox Series S");
         let low = item(&app, STREAMING);
-        assert_eq!((low.shown.as_str(), low.chosen, low.here), ("Low *", 0, false));
-        assert_eq!(vehicles(), "0 *");
-        assert_ne!(note(STREAMING), console);
-        assert!(low.help.contains(&note(STREAMING)));
+        assert_eq!((low.shown.as_str(), low.here), ("Low", true));
+        assert_eq!(written(&file, Some("p"), STREAMING), Some("low".into()));
+        assert_eq!(item(&app, "graphics.vehicle_hd_count").text.as_str(), "0");
+        assert!(note(STREAMING).is_empty());
+
+        // A row moved off the preset's value names the preset custom.
+        pick(STREAMING, "High");
+        assert_eq!(item(&app, "graphics.preset").shown.as_str(), "Custom Xbox Series S");
 
         // The same value picked by name is set, not inherited, and carries no note.
         pick(STREAMING, "Low");
@@ -2264,10 +2536,11 @@ mod tests {
             ("graphics.local_shadow_quality", 0, None),
             ("graphics.vrs_enabled", 2, Some(true.into())),
             ("graphics.vrs_enabled", 0, None),
-            ("graphics.preset", 1, Some("series_s".into())),
+            ("graphics.preset", 0, Some("series_s".into())),
         ];
         for (key, index, want) in cases {
             app.choose(key, index);
+            app.accept_confirm();
             assert_eq!(written(&file, Some("p"), key), want, "{key} entry {index}");
             refreshed(&app, &file);
         }
@@ -2336,7 +2609,7 @@ mod tests {
     fn a_read_keeps_a_draft_and_shows_an_outside_change_in_the_other_fields() {
         let (surface, _folder, file, app) = settings_window("", None, "Graphics");
         click(&app, SEARCH_FIELD);
-        typed(&app, "graphics.lod_scale");
+        typed(&app, "graphics.manual_mip_bias");
         assert_eq!(app.settings.row_count(), 1);
         let field = (CONTROLS as f32 + 40.0, (control_boxes(&surface)[0] + 20) as f32);
 
@@ -2346,18 +2619,18 @@ mod tests {
         settings::write(&file, None, "graphics.grass_lod", Some(&2.0.into())).unwrap();
         refreshed(&app, &file);
         pressed(&app, slint::platform::Key::Return.into());
-        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(1.5.into()));
+        assert_eq!(written(&file, None, "graphics.manual_mip_bias"), Some(1.5.into()));
         refreshed(&app, &file);
         settled(&surface);
 
         // The same field, edited before, follows what another writer saved since.
-        settings::write(&file, None, "graphics.lod_scale", Some(&2.0.into())).unwrap();
+        settings::write(&file, None, "graphics.manual_mip_bias", Some(&2.0.into())).unwrap();
         refreshed(&app, &file);
         settled(&surface);
         pressed(&app, slint::platform::Key::End.into());
         typed(&app, "5");
         pressed(&app, slint::platform::Key::Return.into());
-        assert_eq!(written(&file, None, "graphics.lod_scale"), Some(25.0.into()));
+        assert_eq!(written(&file, None, "graphics.manual_mip_bias"), Some(25.0.into()));
     }
 
     #[test]
@@ -2379,7 +2652,8 @@ mod tests {
         assert!(app.app().get_settings_searching());
         let found = listed();
         assert!(found.iter().any(|(key, _)| key.starts_with("display.")), "{found:?}");
-        assert!(found.iter().all(|(_, section)| section.starts_with("Display · ")), "{found:?}");
+        assert!(found.iter().all(|(_, section)| section.starts_with("Display · ") || section.starts_with("Overlays · ")), "{found:?}");
+        assert!(found.iter().any(|(key, section)| key == "display.perf_hud" && section == "Overlays · Performance overlay"), "{found:?}");
         // A setting written while searching refills the page with the search kept.
         app.fill_settings();
         assert_eq!(listed(), found);

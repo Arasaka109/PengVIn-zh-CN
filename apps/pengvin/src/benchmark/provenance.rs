@@ -80,17 +80,19 @@ impl MenuGraphics {
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
             taa: (fields & config::TAA != 0).then(config::taa_mode),
             motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
-            view_distance: (config::running_view_distance() != config::DEFAULT_VIEW_DISTANCE).then(config::running_view_distance),
+            // Changed on the page this run: config.toml's graphics keys give what the run launched with.
+            view_distance: (fields & config::LOD != 0).then(config::lod_scale),
+            blur_scale: (fields & config::BLUR_SCALE != 0).then(config::motion_blur_scale),
             tree_lod_distance: (crate::tree_lod::available() && config::tree_lod_distance() != crate::tree_lod::DEFAULT)
                 .then(config::tree_lod_distance),
-            blur_scale: (fields & config::BLUR_SCALE != 0).then(config::running_motion_blur_scale),
             vignette: config::vignette(),
             heat_haze: crate::heat_haze::available().then(crate::heat_haze::enabled),
             depth_of_field: crate::title::depth_of_field_active(),
             texture_detail: Some(config::texture_detail()),
             ray_tracing: Some(config::ray_tracing()),
             ray_tracing_parts_off: Some(crate::settings::parts_off(config::ray_tracing_mode(), [0, 1, 2].map(config::ray_traced))),
-            geometry: Some([0, 1, 2].map(config::geometry)),
+            // Detail and grass distance are graphics keys now: their rows stay at 0, Full.
+            geometry: Some([0, 0, config::small_objects()]),
         }
     }
 }
@@ -178,6 +180,20 @@ impl LaunchSnapshot {
         self.settings
             .get("display.depth_of_field")
             .is_some_and(|setting| setting.value == Value::Bool(false))
+    }
+
+    pub(crate) fn with_capture_armed(&self) -> bool {
+        ["dev.fg_capture", "dev.upscaler_capture"].iter().any(|key| {
+            self.settings
+                .get(*key)
+                .is_some_and(|setting| setting.value == Value::String("set".into()))
+        })
+    }
+
+    pub(crate) fn with_allow_fg(&self) -> bool {
+        self.settings
+            .get("dev.benchmark_allow_fg")
+            .is_some_and(|setting| setting.value == Value::Bool(true))
     }
 }
 
@@ -437,9 +453,9 @@ fn retired_rule(key: &str) -> Option<Rule> {
 
 fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
-        "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
+        "dev.draw_probe" | "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
         | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu_dir" | "title.villain_wear_dir"
-        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" => Rule::Path,
+        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" => Rule::Path,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
         "title.splash"
         | "title.menu"
@@ -490,9 +506,16 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.dlss" => Rule::Choice(&["off", "m"]),
         "display.xefg" | "display.apex_nr" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
-        "display.dlss_frame_generation_frames" => Rule::Unsigned,
+        "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
-        "dev.dlss_frame_generation_camera" => Rule::Bool,
+        "dev.dlss_frame_generation_camera"
+        | "dev.benchmark_allow_fg"
+        | "dev.fg_capture_on_measured"
+        | "dev.upscaler_capture_on_measured" => Rule::Bool,
+        "dev.fg_capture_frames"
+        | "dev.fg_capture_skip"
+        | "dev.upscaler_capture_frames"
+        | "dev.upscaler_capture_skip" => Rule::Unsigned,
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
@@ -504,8 +527,15 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
         "display.ray_tracing" => Rule::Choice(&["on", "off", "custom"]),
         "display.texture_detail" => Rule::Choice(&["full", "half", "quarter"]),
+        // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
         "display.small_objects" => Rule::Choice(&["default", "fewer", "fewest"]),
+        "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
+        "display.hud_scale" => Rule::Number,
+        "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
+        | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
+        "display.aspect_ratio" => Rule::Choice(&["auto", "16:9", "16:10", "21:9", "32:9", "4:3", "3:2"]),
+        "display.anti_aliasing" => Rule::Choice(&["off", "taa", "taa2"]),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
             "off",
@@ -931,8 +961,7 @@ fn hex_digits(text: &str) -> Option<&str> {
 fn output_extent(settings: &Settings) -> Option<[u32; 2]> {
     let (width, height) = match settings.display.output {
         Some(Output::Size(width, height)) => (width, height),
-        Some(Output::Monitor) => pengvin_win32::window::screen_size()?,
-        None => pengvin_loader::resolution::automatic_output().unwrap_or_else(pengvin_loader::resolution::default_output),
+        Some(Output::Monitor) | None => pengvin_loader::resolution::automatic_output().unwrap_or_else(pengvin_loader::resolution::default_output),
     };
     Some([width, height])
 }
@@ -1239,8 +1268,8 @@ mod tests {
         let cases = [
             ("experiments.slot2_demand", text("on"), serde_json::json!("on")),
             ("display.texture_detail", text("quarter"), serde_json::json!("quarter")),
-            ("display.detail_distance", text("three_quarters"), serde_json::json!("three_quarters")),
-            ("display.grass_distance", text("quarter"), serde_json::json!("quarter")),
+            ("graphics.lod_scale", Some(toml::Value::Float(1.5)), serde_json::json!(1.5)),
+            ("graphics.grass_lod", Some(toml::Value::Float(0.35)), serde_json::json!(0.35)),
             ("display.small_objects", text("fewest"), serde_json::json!("fewest")),
             ("display.ray_tracing", text("custom"), serde_json::json!("custom")),
             ("display.load_ray_tracing", Some(toml::Value::Boolean(false)), serde_json::json!(false)),

@@ -637,6 +637,8 @@ static TOURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 static STICK_Y: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LEFT_TRIGGER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The aim presses a route has made so far.
+pub(crate) static AIM_PRESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RIGHT_TRIGGER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LEFT_SHOULDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1446,6 +1448,7 @@ impl Machine {
                                 STICK.store((self.sw.stick + dx).clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
                             }
                             if aiming && !self.aim_down {
+                                AIM_PRESSES.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!("{} aims, {}", self.label(i), stamp(frame));
                             }
                             self.aim_down = aiming;

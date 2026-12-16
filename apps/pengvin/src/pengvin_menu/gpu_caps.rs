@@ -14,7 +14,6 @@ pub enum UpscalerBackend {
     Fsr3 = 2,
     Fsr4 = 3,
     XeSS = 4,
-    Sgsr2 = 5,
     BuiltIn = 6,
 }
 
@@ -25,7 +24,6 @@ impl UpscalerBackend {
             2 => Self::Fsr3,
             3 => Self::Fsr4,
             4 => Self::XeSS,
-            5 => Self::Sgsr2,
             6 => Self::BuiltIn,
             _ => Self::Native,
         }
@@ -38,7 +36,6 @@ impl UpscalerBackend {
             Self::Fsr3 => "AMD FSR 3.1",
             Self::Fsr4 => "AMD FSR 4",
             Self::XeSS => "Intel XeSS",
-            Self::Sgsr2 => "Qualcomm SGSR 2",
             Self::BuiltIn => "Built-in TAAU",
         }
     }
@@ -67,7 +64,7 @@ pub struct GpuCaps {
     pub fsr3_verdict: Verdict,
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
-    pub sgsr2_verdict: Verdict,
+    pub native_verdict: Verdict,
     pub fsr3_fg_verdict: Verdict,
 }
 
@@ -194,7 +191,7 @@ fn probe() -> GpuCaps {
         Dp4a::Present => Verdict::ok(),
     };
 
-    let sgsr2_verdict = Verdict::ok();
+    let native_verdict = Verdict::ok();
 
     let fsr3_fg_verdict = Verdict::ok();
 
@@ -209,7 +206,7 @@ fn probe() -> GpuCaps {
         fsr3_verdict,
         fsr4_verdict,
         xess_verdict,
-        sgsr2_verdict,
+        native_verdict,
         fsr3_fg_verdict,
     };
 
@@ -236,7 +233,7 @@ pub fn get() -> &'static GpuCaps {
 pub fn backend_verdict(b: UpscalerBackend) -> &'static Verdict {
     let c = get();
     match b {
-        UpscalerBackend::Native | UpscalerBackend::Sgsr2 | UpscalerBackend::BuiltIn => &c.sgsr2_verdict,
+        UpscalerBackend::Native | UpscalerBackend::BuiltIn => &c.native_verdict,
         UpscalerBackend::Dlss => &c.dlss_verdict,
         UpscalerBackend::Fsr3 => &c.fsr3_verdict,
         UpscalerBackend::Fsr4 => &c.fsr4_verdict,

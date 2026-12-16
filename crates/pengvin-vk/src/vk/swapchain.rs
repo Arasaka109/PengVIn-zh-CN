@@ -885,18 +885,16 @@ impl SwapchainPresenter {
         Ok(at_time && self.ctx.extensions.present_at_time)
     }
 
-    fn timing_queue(&self, swapchain: VkSwapchainKHR) -> Result<(), &'static str> {
-        let set = self.ctx.dev.set_swapchain_present_timing_queue_size_ext.ok_or("the device lacks VK_EXT_present_timing")?;
-        match unsafe { set(self.ctx.device, swapchain, super::shown::TIMING_QUEUE) } {
+    pub(super) fn timing_queue(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Result<(), &'static str> {
+        let set = ctx.dev.set_swapchain_present_timing_queue_size_ext.ok_or("the device lacks VK_EXT_present_timing")?;
+        match unsafe { set(ctx.device, swapchain, super::shown::TIMING_QUEUE) } {
             VK_SUCCESS => Ok(()),
             _ => Err("vkSetSwapchainPresentTimingQueueSizeEXT failed"),
         }
     }
 
-    /// The id of the time domain presents ask for their records on: one the swapchain offers, read beside
-    /// `CLOCK_MONOTONIC` ([`super::shown::offered`]).
-    fn time_domain(&self, swapchain: VkSwapchainKHR) -> Result<u64, &'static str> {
-        let get = self.ctx.dev.get_swapchain_time_domain_properties_ext.ok_or("the device lacks VK_EXT_present_timing")?;
+    pub(super) fn time_domains(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Result<Vec<(i32, u64)>, &'static str> {
+        let get = ctx.dev.get_swapchain_time_domain_properties_ext.ok_or("the device lacks VK_EXT_present_timing")?;
         let mut domains = [0i32; 8];
         let mut ids = [0u64; 8];
         let mut props = VkSwapchainTimeDomainPropertiesEXT {
@@ -907,12 +905,19 @@ impl SwapchainPresenter {
             pTimeDomainIds: ids.as_mut_ptr(),
         };
         // SAFETY: both arrays hold `timeDomainCount` entries, as many as the call may write; the counter is not asked.
-        let res = unsafe { get(self.ctx.device, swapchain, &mut props, std::ptr::null_mut()) };
+        let res = unsafe { get(ctx.device, swapchain, &mut props, std::ptr::null_mut()) };
         if res != VK_SUCCESS && res != VK_INCOMPLETE {
             return Err("vkGetSwapchainTimeDomainPropertiesEXT failed");
         }
         let n = (props.timeDomainCount as usize).min(domains.len());
-        let offered = domains[..n].iter().copied().zip(ids[..n].iter().copied()).collect();
+        Ok(domains[..n].iter().copied().zip(ids[..n].iter().copied()).collect())
+    }
+
+    /// The id of the time domain presents ask for their records on: one the swapchain offers, read beside
+    /// `CLOCK_MONOTONIC` ([`super::shown::offered`]).
+    fn time_domain(&self, swapchain: VkSwapchainKHR) -> Result<u64, &'static str> {
+        Self::timing_queue(self.ctx, swapchain)?;
+        let offered = Self::time_domains(self.ctx, swapchain)?;
         super::shown::offered(self.ctx, swapchain, offered).ok_or("the swapchain offers no time domain read beside CLOCK_MONOTONIC")
     }
 
@@ -1130,6 +1135,7 @@ impl SwapchainPresenter {
 
         let mut ci = ci;
         let timing_surface = self.timing_surface();
+        let pace_amd = self.surface.wayland && present_mode == VK_PRESENT_MODE_MAILBOX_KHR && timing_surface.is_ok();
         let mut new_swapchain = old_swapchain;
         let mut old_swapchain = old_swapchain;
         // AMD's swapchain made again in place keeps the images it made at first, in their first format: after
@@ -1152,7 +1158,7 @@ impl SwapchainPresenter {
             super::framegen::release_queue();
         }
         // AMD's swapchain is remade in place; on failure it is destroyed and our own is made, so the surface always has one.
-        let remade = self.framegen.as_mut().map(|framegen| framegen.recreate(self.ctx, &ci, &mut new_swapchain));
+        let remade = self.framegen.as_mut().map(|framegen| framegen.recreate(self.ctx, &ci, &mut new_swapchain, pace_amd));
         if let Some(res) = remade.filter(|&res| res != VK_SUCCESS) {
             if let Some(framegen) = self.framegen.take() {
                 framegen.destroy(self.ctx, old_swapchain);
@@ -1167,7 +1173,7 @@ impl SwapchainPresenter {
             Some(_) => VK_SUCCESS,
             None => {
                 let framegen = stands
-                    .then(|| super::framegen::Swapchain::create(self.ctx, &ci, &mut new_swapchain))
+                    .then(|| super::framegen::Swapchain::create(self.ctx, &ci, &mut new_swapchain, pace_amd))
                     .flatten();
                 match framegen {
                     Some(Ok(framegen)) => {
@@ -1207,7 +1213,7 @@ impl SwapchainPresenter {
         self.present_timing = match (self.framegen.is_some(), timing_surface) {
             (true, _) => Err("AMD's frame generation swapchain presents"),
             (false, Err(why)) => Err(why),
-            (false, Ok(_)) => self.timing_queue(new_swapchain).and_then(|()| self.time_domain(new_swapchain)),
+            (false, Ok(_)) => self.time_domain(new_swapchain),
         };
         self.present_at = matches!(timing_surface, Ok(true)) && self.present_timing.is_ok();
         if let Err(why) = self.present_timing {
@@ -1432,6 +1438,13 @@ impl SwapchainPresenter {
             }
             self.dlssg = super::dlssg::Generator::new(self.ctx, FRAMES_IN_FLIGHT);
             self.needs_recreate = true;
+        }
+        // FSR multi-frame generation is wanted only once the title's FidelityFX DLL is served with the shim, after the
+        // first swapchain (made while AMD's frame generation held its queue): its generator comes then. A generator that
+        // fails gives up (no longer wanted); one not yet active returns at once.
+        if self.dlssg.is_none() && self.framegen.is_none() && super::dlssg::wanted() && !super::framegen::stands() {
+            self.dlssg = super::dlssg::Generator::new(self.ctx, FRAMES_IN_FLIGHT);
+            self.needs_recreate |= self.dlssg.is_some();
         }
         if self.framegen.is_some() != super::framegen::stands() {
             self.needs_recreate = true;

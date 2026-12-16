@@ -1,4 +1,5 @@
 pub mod mesa;
+mod mfg;
 mod nvidia;
 mod sdk;
 pub mod tool;
@@ -20,6 +21,7 @@ use crate::settings::{Family, FrameGeneration, Resolved, Settings};
 pub enum Step {
     Mesa,
     Fsr4,
+    FsrMfg,
     Dlss,
     Dlssg,
     Xess,
@@ -28,12 +30,13 @@ pub enum Step {
 }
 
 impl Step {
-    const ALL: [Self; 7] = [Self::Mesa, Self::Fsr4, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
+    const ALL: [Self; 8] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Mesa => "mesa",
             Self::Fsr4 => "fsr4",
+            Self::FsrMfg => "fsr-mfg",
             Self::Dlss => "dlss",
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
@@ -46,6 +49,7 @@ impl Step {
         match self {
             Self::Mesa => "Patched RADV",
             Self::Fsr4 => "AMD FSR",
+            Self::FsrMfg => "FSR Multi-Frame Generation",
             Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
@@ -64,6 +68,7 @@ impl Step {
                     || (display.fidelityfx().preset().is_some()
                         && (upscaler != Upscaler::Xess || settings.live_upscaling()))
             }
+            Self::FsrMfg => display.frame_generation == FrameGeneration::Fsr && display.frame_generation_frames.get() >= 3,
             Self::Dlss => upscaler == Upscaler::Dlss,
             Self::Xefg => display.frame_generation == FrameGeneration::Xefg,
             Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr,
@@ -76,6 +81,7 @@ impl Step {
         match self {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
+            Self::FsrMfg => mfg::installed(&settings.paths.fsr4()),
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
             Self::ApexNr => sdk::apex_installed(settings),
@@ -105,7 +111,8 @@ fn expanded(settings: &Settings, steps: &[Step]) -> Vec<Step> {
         || (steps.contains(&Step::Xess) && (settings.title.menu || settings.display.frame_generation == FrameGeneration::Fsr));
     Step::ALL
         .into_iter()
-        .filter(|s| steps.contains(s) || (*s == Step::Fsr4 && fsr))
+        // The shim is built from AMD's frame generation DLL, which the FSR step fetches.
+        .filter(|s| steps.contains(s) || (*s == Step::Fsr4 && (fsr || steps.contains(&Step::FsrMfg))))
         .collect()
 }
 
@@ -168,6 +175,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
                     settings.paths.apex_package().display()
                 ),
+                Step::FsrMfg => format!("would build the multi-frame generation shim in {}", settings.paths.fsr4().display()),
                 Step::Dlss => format!(
                     "would build d4r and prepare {} in {}",
                     settings.dlss_files().requested().map(|p|p.name()).collect::<Vec<_>>().join(", "),
@@ -208,6 +216,7 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
         match step {
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
+            Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
             Step::ApexNr => sdk::apex(settings, reporter)?,
@@ -236,7 +245,7 @@ pub struct Status {
     pub place: PathBuf,
 }
 
-pub fn status(settings: &Settings, driver: &Driver) -> [Status; 7] {
+pub fn status(settings: &Settings, driver: &Driver) -> [Status; 8] {
     let mesa = mesa::Mesa::of(settings);
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
@@ -262,6 +271,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 7] {
             place: mesa.place().to_path_buf(),
         },
         graphics(Step::Fsr4, settings.paths.fsr4()),
+        graphics(Step::FsrMfg, settings.paths.fsr4()),
         graphics(Step::Dlss, settings.paths.dlss()),
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),

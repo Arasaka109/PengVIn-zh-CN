@@ -16,6 +16,8 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
+    /// Frames shown a title frame with AMD's frame generation, when 3 or more (the FSR multi-frame generation shim).
+    pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: KeptMb,
@@ -43,6 +45,10 @@ pub struct Settings {
     pub fast_shaders: bool,
     /// `dev.fg_capture`: capture real frame generation inputs (color, depth, motion, camera) for offline replay.
     pub fg_capture: Option<FgCapture>,
+    /// `dev.upscaler_capture`: capture pre-upscale inputs and reference output into a `.pvup` file.
+    pub upscaler_capture: Option<UpscalerCapture>,
+    /// `dev.benchmark_allow_fg`: keep frame generation running during benchmark present sampling.
+    pub benchmark_allow_fg: bool,
     pub card: Option<Card>,
 }
 
@@ -76,6 +82,15 @@ pub struct FgCapture {
     pub path: Place,
     pub frames: u32,
     pub skip: u32,
+    pub on_measured: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpscalerCapture {
+    pub path: Place,
+    pub frames: u32,
+    pub skip: u32,
+    pub on_measured: bool,
 }
 
 /// `display.frame_start`: what holds the beginning of the title's frames, at its pace wait, so that a frame begins as
@@ -268,6 +283,7 @@ impl Settings {
             splash: false,
             vsync: false,
             refresh_slots: false,
+            fsr_frames: None,
             hdr: Hdr::default(),
             present_limit: None,
             kept_mb: KeptMb::default(),
@@ -289,6 +305,8 @@ impl Settings {
             marks: false,
             fast_shaders: true,
             fg_capture: None,
+            upscaler_capture: None,
+            benchmark_allow_fg: false,
             card: None,
         }
     }

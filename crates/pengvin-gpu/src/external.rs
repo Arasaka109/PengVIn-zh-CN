@@ -9,7 +9,10 @@ use crate::object::This;
 use crate::vk::NativeImage;
 use crate::vk::ffi::*;
 
+pub mod capture;
+mod e5b9;
 pub mod dlss;
+pub mod replay;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).
@@ -169,6 +172,7 @@ fn input(resource: *const c_void, name: &str, formats: &[(u32, u32)]) -> Result<
 static OWN: Mutex<Vec<Arc<NativeImage>>> = Mutex::new(Vec::new());
 
 const DXGI_R16G16B16A16_FLOAT: u32 = 10;
+const DXGI_R32_UINT: u32 = 42;
 
 fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,6 +242,10 @@ fn blit(cmd: VkCommandBuffer, from: &NativeImageHandle, to: &NativeImageHandle) 
     unsafe { (vk.ctx.dev.cmd_blit_image2)(cmd, &info) };
 }
 
+fn packs_rgb9e5(format: u32, provider: crate::upscaler::Provider, direct_ok: bool) -> bool {
+    format == VK_E5B9G9R9_UFLOAT && !(provider == crate::upscaler::Provider::Fsr4 && direct_ok)
+}
+
 pub fn upscale(
     list: *const c_void,
     [color, depth, motion, output]: [*const c_void; 4],
@@ -303,18 +311,23 @@ pub fn upscale(
     let reactive = optional(reactive, "reactive mask", &mask)?;
     let transparency = optional(transparency, "transparency and composition mask", &mask)?;
     let (out_va, _, out_img) = texture(output).map_err(|e| format!("output: {e}"))?;
+    let direct_ok = out_img.format == VK_E5B9G9R9_UFLOAT
+        && provider == crate::upscaler::Provider::Fsr4
+        && textures::native_at(out_va, out_img.image).is_some_and(|(img, _)| img.typed_storage_view().is_ok());
+    let pack = packs_rgb9e5(out_img.format, provider, direct_ok);
+    let mut conversion = None;
     let (written, ffx, output_view) = match out_img.format {
         VK_R16G16B16A16_SFLOAT => (out_img, FFX_R16G16B16A16_FLOAT, VK_NULL_HANDLE),
         VK_B10G11R11_UFLOAT => (out_img, FFX_R11G11B10_FLOAT, VK_NULL_HANDLE),
-        // A mutable image may support storage only through a different view format.
-        // FSR 4 creates its own view, so check that the native format is writable.
-        VK_E5B9G9R9_UFLOAT
-            if provider == crate::upscaler::Provider::Fsr4
-                && textures::native_at(out_va, out_img.image).is_some_and(|(img, _)| img.typed_storage_view().is_ok()) =>
-            (out_img, FFX_R9G9B9E5_SHAREDEXP, VK_NULL_HANDLE),
+        VK_E5B9G9R9_UFLOAT if !pack => (out_img, FFX_R9G9B9E5_SHAREDEXP, VK_NULL_HANDLE),
         _ => {
-            let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the output, blitted into the title's after")
+            let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the intermediate upscaler output")
                 .ok_or("output: no image of our own to write it to")?;
+            if pack {
+                let packed = own_image(out_img.width, out_img.height, DXGI_R32_UINT, "the packed RGB9E5 output")
+                    .ok_or("output: no image for packing RGB9E5")?;
+                conversion = Some((h.clone(), packed));
+            }
             (handle(&h), FFX_R16G16B16A16_FLOAT, h.typed_storage_view().unwrap_or(VK_NULL_HANDLE))
         }
     };
@@ -335,15 +348,19 @@ pub fn upscale(
         run_pre_upscale_hooks(&args);
         let ran = run(&args);
         if ran && written.image != out_img.image {
-            blit(cmd, &written, &out_img);
+            if let Some((source, packed)) = &conversion {
+                e5b9::record(cmd, source, packed, &out_img)?;
+            } else {
+                blit(cmd, &written, &out_img);
+            }
         }
         if ran {
             after(&args);
             textures::clear_dirty(out_va, out_img.image);
         }
-        ran
+        Ok(ran)
     })
-    .ok_or_else(|| "the title's list is not recording".into())
+    .ok_or_else(|| "the title's list is not recording".to_owned())?
 }
 
 pub fn hold_upscaler(cmd: VkCommandBuffer, lifetime: &Arc<()>) {
@@ -367,6 +384,15 @@ mod tests {
     use super::*;
 
     unsafe extern "C" fn noop_hook(_user: usize, _frame: *const PreUpscaleFrame) {}
+
+    #[test]
+    fn rgb9e5_without_a_direct_view_is_packed_not_blitted() {
+        use crate::upscaler::Provider;
+        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr3, false));
+        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, false));
+        assert!(!packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, true));
+        assert!(!packs_rgb9e5(VK_R16G16B16A16_SFLOAT, Provider::Fsr3, false));
+    }
 
     #[test]
     fn pre_upscale_hook_registry_tracks_handles_and_resets_fast_path() {

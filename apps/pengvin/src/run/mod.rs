@@ -160,6 +160,8 @@ pub struct TitleHandoff {
     /// Where the in-game menu writes a change to a setting it shares with the config.
     pub written: crate::settings::Written,
     pub exe: PathBuf,
+    #[serde(default)]
+    pub profile: Option<String>,
     pub probes: Option<RawFd>,
     #[serde(default)]
     pub(crate) benchmark: Option<session::TitleBenchmark>,
@@ -193,6 +195,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             decided: plan.decided.clone(),
             written: menu_written(resolved),
             exe: plan.game.exe(),
+            profile: resolved.profile.clone(),
             probes,
             benchmark: None,
         },

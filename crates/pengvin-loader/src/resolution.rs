@@ -44,7 +44,6 @@ impl std::fmt::Display for Output {
 }
 
 pengvin_core::choices!(open Output {
-    Output::Monitor => "Match monitor",
     Output::Size(1280, 720) => "1280 × 720",
     Output::Size(1664, 936) => "1664 × 936",
     Output::Size(1920, 1080) => "1920 × 1080",
@@ -94,26 +93,15 @@ pengvin_core::bounded!(
     "a scale from 0.5 to 1.0"
 );
 
-fn monitor() -> Option<(u32, u32)> {
-    static SIZE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = pengvin_win32::window::screen_size()?;
-        if supported(size) {
-            return Some(size);
-        }
-        tracing::warn!(width = size.0, height = size.1, "resolution: monitor size unavailable for automatic selection; using the title's modes");
-        None
-    })
-}
-
+/// The size asked for: a set size, else the monitor's (an older "monitor" value is the same).
 pub fn asked_output() -> Option<(u32, u32)> {
     match crate::settings::settings().output {
         Some(Output::Size(width, height)) => Some((width, height)),
-        Some(Output::Monitor) => monitor(),
-        None => automatic_output(),
+        Some(Output::Monitor) | None => automatic_output(),
     }
 }
 
+/// The monitor's size when the title can run at it, else the largest of the title's modes that fits on it.
 pub fn automatic_output() -> Option<(u32, u32)> {
     let (width, height) = pengvin_win32::window::screen_size()?;
     if native_tall((width, height)) || wide((width, height)) {

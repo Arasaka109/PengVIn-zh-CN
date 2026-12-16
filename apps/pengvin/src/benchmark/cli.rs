@@ -36,6 +36,27 @@ pub(crate) struct Cli {
     /// Write the shareable JSON export to this path.
     #[arg(long, value_name = "FILE")]
     export: Option<PathBuf>,
+    /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
+    #[arg(long)]
+    allow_fg: bool,
+    /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
+    #[arg(long, value_name = "FILE")]
+    capture_fg: Option<PathBuf>,
+    /// Number of real frames to capture when `--capture-fg` is set.
+    #[arg(long, default_value_t = 120)]
+    capture_fg_frames: u32,
+    /// Number of measured frames to skip before `--capture-fg` starts recording.
+    #[arg(long, default_value_t = 60)]
+    capture_fg_skip: u32,
+    /// Capture pre-upscale HDR inputs and reference output to a `.pvup` file during the measured segment for deterministic `upscaler-replay`.
+    #[arg(long, value_name = "FILE")]
+    capture_upscaler: Option<PathBuf>,
+    /// Number of frames to capture when `--capture-upscaler` is set.
+    #[arg(long, default_value_t = 60)]
+    capture_upscaler_frames: u32,
+    /// Number of measured frames to skip before `--capture-upscaler` starts recording.
+    #[arg(long, default_value_t = 60)]
+    capture_upscaler_skip: u32,
     /// Show the full-screen results after the run and exit after 60 s idle.
     #[arg(long)]
     results: bool,
@@ -68,6 +89,8 @@ enum Command {
         run_id: String,
         destination: PathBuf,
     },
+    /// Run a deterministic matrix of upscalers, qualities, and frame generation modes.
+    Matrix(super::matrix::MatrixArgs),
 }
 
 pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -104,6 +127,10 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             destination,
         }) => export_run(&cli, run_id, destination),
         Some(Command::Certify { run_id }) => certify_run(&cli, run_id),
+        Some(Command::Matrix(args)) => {
+            super::matrix::run(args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         None => launch(&cli, reporter),
     };
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
@@ -151,7 +178,23 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         refuse_ineligible(&asked)?;
         layer.title.mods = Some(None);
     }
-    layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
+    let keep_fg = cli.allow_fg || cli.capture_fg.is_some();
+    layer.dev.benchmark_allow_fg = Some(keep_fg);
+    if !keep_fg {
+        layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
+    }
+    if let Some(capture_path) = &cli.capture_fg {
+        layer.dev.fg_capture = Some(Some(pengvin_core::paths::Place::new(capture_path)));
+        layer.dev.fg_capture_frames = Some(cli.capture_fg_frames);
+        layer.dev.fg_capture_skip = Some(cli.capture_fg_skip);
+        layer.dev.fg_capture_on_measured = Some(true);
+    }
+    if let Some(capture_path) = &cli.capture_upscaler {
+        layer.dev.upscaler_capture = Some(Some(pengvin_core::paths::Place::new(capture_path)));
+        layer.dev.upscaler_capture_frames = Some(cli.capture_upscaler_frames);
+        layer.dev.upscaler_capture_skip = Some(cli.capture_upscaler_skip);
+        layer.dev.upscaler_capture_on_measured = Some(true);
+    }
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
         Some(Some(manual.clone().unwrap_or_else(|| {
@@ -652,6 +695,7 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
             })
         })
         && settings.dev.script.geometry_probe.is_none()
+        && settings.dev.draw_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()
         && settings.dev.keys.world.is_none()

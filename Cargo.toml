@@ -56,6 +56,8 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # DirectStorage's zlib streams. Its build script only compiles libdeflate's C
 # files with cc (no network, no processes).
 libdeflater = "=1.26.1"
+# BCPack, AVX2 with a scalar fallback (MIT OR Apache-2.0). Its output must stay the decoder's own.
+fast-bcpack = "=0.2.0"
 # The splash logo; text and raster images off, it is paths only.
 resvg = { version = "0.49", default-features = false }
 walkdir = "2.5.1"

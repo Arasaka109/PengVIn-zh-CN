@@ -5,7 +5,7 @@ use pengvin_pe::ImportSymbol;
 use pengvin_win32 as win;
 use std::{ffi::c_void, path::Path};
 
-pub(super) fn attach(dir: &Path) -> Result<(), String> {
+pub fn attach(dir: &Path) -> Result<(), String> {
     if !apex::has_models(dir) {
         return Err(format!(
             "Apex NR FG V.B20 models missing from {}",

@@ -8,9 +8,8 @@ use pengvin_gui::{
     StepState,
 };
 
-use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
+use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL, MFG_DLL};
 use pengvin_loader::frame_rate::Interval;
-use pengvin_loader::graphics_settings::Preset;
 use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
 
 use crate::graphics_ui;
@@ -23,7 +22,7 @@ use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
 use crate::run::record::{self, Last};
-use crate::settings::{self, Resolved};
+use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
 
 use super::logs;
@@ -38,7 +37,7 @@ pub struct Loaded {
     pub driver: Driver,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
-    pub components: [Status; 7],
+    pub components: [Status; 8],
     pub last: Option<Last>,
 }
 
@@ -53,6 +52,7 @@ pub struct Snapshot {
     pub wayland_mailbox: bool,
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
     pub played: crate::playtime::Played,
+    pub achievements: Vec<pengvin_core::achievements::AchievementView>,
 }
 
 impl Snapshot {
@@ -82,6 +82,7 @@ impl Snapshot {
                 Some((key, text))
             }).flatten(),
             played: crate::playtime::read(profile.as_deref()),
+            achievements: pengvin_core::achievements::list_for_profile(profile.as_deref()),
             profile,
             requested: file.map(Path::to_path_buf),
             loaded,
@@ -140,55 +141,36 @@ impl Snapshot {
                 groups.push(entry.group);
             }
         }
-        groups.sort_by_key(|name| match *name {
-            "General" => 0,
-            "Display" => 1,
-            "Graphics" => 2,
-            "Input" => 3,
-            "System" => 4,
-            "Discord" => 5,
-            "Paths" => 6,
-            _ => 7,
-        });
+        groups.sort_by_key(|name| layout::GROUPS.iter().position(|group| group == name).unwrap_or(layout::GROUPS.len()));
         groups
     }
 }
 
+/// A setting's group from the layout; a diagnostic one keeps its section's.
 fn group(entry: &Entry) -> &'static str {
-    match entry.key.as_str() {
-        "audio.controller_speaker" => "Input",
-        "audio.speakers" | "audio.mute" => "General",
-        "title.skip_bink" | "title.add_ons" | "title.splash" | "title.menu" | "run.precompile" | "run.warm_objects" => "General",
-        "display.upscaler" | "display.render_scale" | "display.upscaler_quality" | "display.frame_generation"
-        | "display.dlss_preset" | "display.ray_reconstruction" | "display.frame_generation_frames" | "display.fsr4_model" | "display.fsr_sharpness"
-        | "display.vignette" | "display.depth_of_field" | "display.heat_haze" | "display.fast_shaders"
-        | "display.texture_detail" | "display.load_ray_tracing"
-        | "display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting"
-        | "display.ray_traced_shadows" | "display.detail_distance" | "display.grass_distance" | "display.small_objects" => "Graphics",
-        _ if matches!(entry.group, "Run" | "Title" | "Driver") => "System",
-        _ => entry.group,
-    }
+    layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
 fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
     let mut entries = resolved.entries();
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
+    let fsr_path = resolved.settings.paths.fsr4();
+    let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
+    let mfg = fsr_gen && fsr_path.join(MFG_DLL).is_file();
     entries.retain(|entry| match entry.key.as_str() {
-        "input.style" | "driver.gpu" | "driver.vulkan" => false,
-        // On the Mods page.
-        "title.mods" | "title.mod_menu" | "title.mod_menu_dir" | "title.villain_wear" | "title.villain_wear_dir" => false,
+        key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" => display.frame_generation != FrameGeneration::Off,
+        "display.mfg_lean" | "display.mfg_decisive" => mfg && display.frame_generation_frames.get() >= 3,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
         }
         _ => true,
     });
     let fsr = display.fidelityfx().preset().is_some();
-    let fsr_path = resolved.settings.paths.fsr4();
     for entry in &mut entries {
         entry.group = group(entry);
         match entry.key.as_str() {
@@ -229,6 +211,23 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                 entry.shape = percent_choices(10, 100, 5, entry.value.as_ref());
                 entry.help = "Level default is 90% in Ultra, 100% otherwise.";
             }
+            shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
+                let (first, last) = if entry.key == shared::HUD_SCALE { (80, 150) } else { (0, 100) };
+                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
+                entry.shape = percent_choices(first, last, 5, entry.value.as_ref());
+            }
+            shared::GAMMA => {
+                entry.shape = Shape::Choice { options: (0..=30u32).map(|step| Choice::new(&step, step.to_string())).collect(), open: false };
+            }
+            key if key.starts_with("display.fov_") => {
+                use crate::pengvin_menu::gameplay_fov::{MAX_DEG, MIN_DEG, STEP_DEG};
+                let current = entry.value.as_ref().and_then(toml::Value::as_integer);
+                let options = (MIN_DEG..=MAX_DEG)
+                    .filter(|deg| (deg - MIN_DEG) % STEP_DEG == 0 || current == Some(i64::from(*deg)))
+                    .map(|deg| Choice::new(&deg, format!("{deg}°")))
+                    .collect();
+                entry.shape = Shape::Choice { options, open: false };
+            }
             shared::PERF_HUD_BACKGROUND => {
                 entry.value = entry.value.as_ref().map(graphics_ui::shortest);
                 entry.shape = percent_choices(0, 100, 5, entry.value.as_ref());
@@ -245,12 +244,11 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
                     Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
-                    Upscaler::Dlss => "",
                     _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
-                    _ => "",
+                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup.",
                 };
             }
-            "display.ray_reconstruction" => entry.help = "Experimental. Replaces Super Resolution when scene data is available.",
+            "display.ray_reconstruction" => entry.help = "DLSS denoiser for ray tracing. Needs RDNA 3+. Restart required.",
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
                 match display.upscaler {
@@ -289,18 +287,22 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                     FrameGeneration::Xefg if missing => "Intel XeFG installs before launch.",
                     FrameGeneration::Fsr if missing => "FSR frame generation installs before launch.",
                     FrameGeneration::Lite | FrameGeneration::Full if missing => "DLSS Frame Generation installs before launch.",
-                    _ => "Independent of the upscaler. Disabled during benchmarks.",
+                    _ => "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler.",
                 };
             }
             "display.frame_generation_frames" => {
                 entry.title = "Multiplier".into();
                 let labels = ["2×","3×","4×","5×","6×"];
-                let amd = display.frame_generation == FrameGeneration::Fsr;
-                let count = if amd { 1 } else { labels.len() };
-                if amd { entry.value = Some(2.into()); }
+                // FSR: 2x alone, or up to 5x with the multi-frame generation shim (4 generated frames a dispatch).
+                let amd_only = fsr_gen && !mfg;
+                let count = if amd_only { 1 } else if fsr_gen { 4 } else { labels.len() };
+                if fsr_gen {
+                    entry.value = Some(i64::from(display.frame_generation_frames.get()).min(count as i64 + 1).into());
+                }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
                     .map(|(i,label)| Choice::new(&(i+2),*label)).collect() };
-                entry.help = if amd { "FSR adds one frame per rendered frame." }
+                entry.help = if amd_only { "FSR adds one frame per rendered frame." }
+                    else if fsr_gen { "Includes the rendered frame. The screen shows at most its refresh rate." }
                     else { "Includes the rendered frame. Limited by the driver and swapchain." };
             }
             _ => {}
@@ -372,12 +374,21 @@ fn plain(value: &toml::Value) -> String {
     }
 }
 
+/// The first choice of a list whose setting can be unset, and what unset means there.
+pub fn unset_choice(key: &str) -> Option<&'static str> {
+    match key {
+        shared::PERF_HUD_ALPHA => Some("Level default"),
+        shared::GAMMA => Some("Title default"),
+        _ if key.starts_with("display.fov_") => Some("Title default"),
+        _ => None,
+    }
+}
+
 fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
         return match entry.key.as_str() {
-            shared::OUTPUT => "Default",
-            shared::PERF_HUD_ALPHA => "Level default",
-            _ => "Unset",
+            shared::OUTPUT => "Match monitor",
+            key => unset_choice(key).unwrap_or("Unset"),
         }
         .to_owned();
     };
@@ -577,9 +588,7 @@ pub fn caption(snapshot: &Snapshot) -> String {
         return String::new();
     }
     let profile = format!("Profile {}", snapshot.profile.as_deref().unwrap_or("default"));
-    let follows_console = pengvin_core::config::shown(&Preset::Console);
-    let preset = snapshot.entry("graphics.preset").filter(|entry| entry.value.is_some() && entry.value != follows_console);
-    let graphics = preset.or_else(|| snapshot.entry("title.console")).map(label);
+    let graphics = snapshot.entry("graphics.preset").map(label);
     let output = snapshot.entry(shared::OUTPUT).and_then(|entry| entry.value.as_ref().map(|_| label(entry)));
     std::iter::once(profile).chain(graphics).chain(output).collect::<Vec<_>>().join(" · ")
 }
@@ -650,48 +659,6 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
         .collect()
 }
 
-/// Sub-sections of the larger groups on the Settings page; presentation only. A key of these groups missing here
-/// shows under Other, and the other groups show as one section with the group's name.
-const SECTIONS: &[(&str, &str, &[&str])] = &[
-    ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
-    ("General", "Shader compilation", &["run.precompile", "run.warm_objects"]),
-    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.frame_latency", "display.vsync", "display.refresh_slots"]),
-    (
-        "Display",
-        "Overlays",
-        &[
-            "display.perf_hud",
-            "display.perf_hud_corner",
-            "display.perf_hud_scale",
-            "display.perf_hud_alpha",
-            "display.perf_hud_background",
-            "display.hud",
-            "display.hud_config",
-        ],
-    ),
-    ("Display", "HDR", &["display.hdr", "display.hdr_peak", "display.hdr_ui_white"]),
-    ("Graphics", "Rendering", &["display.upscaler", "display.upscaler_quality", "display.fsr4_model", "display.fsr_sharpness", "display.ray_reconstruction", "display.dlss_preset", "display.frame_generation", "display.frame_generation_frames", "display.render_scale", "display.fast_shaders"]),
-    ("Graphics", "Detail", &["display.texture_detail", "display.detail_distance", "display.grass_distance", "display.small_objects"]),
-    (
-        "Graphics",
-        "Ray tracing",
-        &[
-            "display.load_ray_tracing",
-            "display.ray_tracing",
-            "display.ray_traced_reflections",
-            "display.ray_traced_lighting",
-            "display.ray_traced_shadows",
-        ],
-    ),
-    ("Graphics", "Effects", &["display.vignette", "display.depth_of_field", "display.heat_haze"]),
-    ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
-    ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
-    ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers", "input.light_bar_brightness", "input.background_gamepad"]),
-    ("System", "Diagnostics", &["run.performance_history"]),
-    ("System", "Hardware", &["title.console", "title.affinity"]),
-    ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
-];
-
 /// Whether a ray tracing row has nothing to switch: rays need their structures loaded, and a part needs Custom.
 pub fn ray_tracing_unavailable(key: &str, loaded: bool, mode: crate::settings::RayTracing) -> bool {
     match key {
@@ -704,23 +671,12 @@ pub fn ray_tracing_unavailable(key: &str, loaded: bool, mode: crate::settings::R
 }
 
 /// The section a key shows under on the Settings page, and that section's place in its group.
+/// A diagnostic setting, which the layout leaves out, shows in one section named after its group.
 pub fn section(entry: &Entry) -> ((usize, usize), &'static str) {
-    for (at, group) in graphics_ui::GROUPS.iter().enumerate() {
-        if let Some(row) = group.keys.iter().position(|key| *key == entry.key) {
-            // The first of them, the preset, leads the page; the others follow the sections above.
-            let section = if at == 0 { 0 } else { SECTIONS.len() + at };
-            return ((section, row), group.title);
-        }
+    match layout::find(&entry.key) {
+        Some((row, place)) => (place, row.section),
+        None => ((0, 0), entry.group),
     }
-    for (section, (group, title, keys)) in SECTIONS.iter().enumerate() {
-        if *group == entry.group && let Some(row) = keys.iter().position(|key| *key == entry.key) {
-            return ((section + 1, row), title);
-        }
-    }
-    if SECTIONS.iter().any(|(group, _, _)| *group == entry.group) {
-        return ((usize::MAX, 0), "Other");
-    }
-    ((0, 0), entry.group)
 }
 
 /// Whether a row answers a search: every word of the query is in its title, its key or its help line, in any case.
@@ -740,11 +696,16 @@ pub fn searching(query: &str) -> bool {
 /// from two groups do not read as one section.
 pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], group: &str, query: &str) -> Vec<(&'a Entry, String)> {
     let searching = searching(query);
+    let entries: Vec<&Entry> = entries.into_iter().collect();
+    // The title's own graphics settings show under "Show advanced"; a search finds them either way.
+    let advanced = entries
+        .iter()
+        .any(|entry| entry.key == "display.advanced_graphics" && entry.value == Some(toml::Value::Boolean(true)));
     let mut rows: Vec<&Entry> = entries
         .into_iter()
         .filter(|entry| match searching {
             true => groups.contains(&entry.group) && matches(entry, query),
-            false => entry.group == group,
+            false => entry.group == group && (advanced || !crate::settings::layout::advanced(&entry.key)),
         })
         .collect();
     rows.sort_by_key(|entry| (groups.iter().position(|shown| *shown == entry.group), section(entry).0));
@@ -793,7 +754,7 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         Shape::Path => (SettingKind::Path, Vec::new(), -1, false),
         Shape::Slider { .. } => (SettingKind::Slider, Vec::new(), -1, false),
         Shape::Choice { options, open } => {
-            let unset = (entry.key == shared::PERF_HUD_ALPHA).then_some("Level default");
+            let unset = unset_choice(&entry.key);
             let chosen = match &entry.value {
                 None if unset.is_some() => Some(0),
                 Some(value) => options
@@ -844,13 +805,15 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
 /// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what aborted.
 pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     let entry = &row.entry;
-    item.section_note = s(graphics_ui::NEXT_LAUNCH);
+    if graphics_ui::next_launch(&entry.key) {
+        item.section_note = s(graphics_ui::NEXT_LAUNCH);
+    }
     let note = row.source_note();
     if !note.is_empty() {
         item.help = s(format!("{}\n{note}", entry.help));
     }
     item.problem = s(graphics_ui::warning(&entry.key, entry.value.as_ref()).unwrap_or_default());
-    if entry.shape == Shape::Text {
+    if entry.shape == Shape::Text && !graphics_ui::PERCENT.contains(&entry.key.as_str()) {
         // An unset number stays empty, so its placeholder names the value it takes.
         let own = entry.value.as_ref().filter(|_| row.here);
         item.text = s(own.map(|value| graphics_ui::label(entry, value)).unwrap_or_default());
@@ -858,10 +821,6 @@ pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
         return;
     }
     let (picks, chosen) = row.options();
-    // A list without a removal is one of a setting that always has a value: its own control already shows it.
-    if picks[0].value.is_some() {
-        return;
-    }
     item.kind = SettingKind::Choice;
     item.chosen = chosen as i32;
     item.shown = s(&picks[chosen].label);
@@ -880,6 +839,7 @@ pub fn component(step: Step) -> Component {
     match step {
         Step::Mesa => Component::Mesa,
         Step::Fsr4 => Component::Fsr4,
+        Step::FsrMfg => Component::FsrMfg,
         Step::Dlss => Component::Dlss,
         Step::Dlssg => Component::Dlssg,
         Step::Xess => Component::Xess,
@@ -987,15 +947,13 @@ mod tests {
         let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[]);
         let cases = [
             ("display.texture_detail", "Detail"),
-            ("display.detail_distance", "Detail"),
-            ("display.grass_distance", "Detail"),
             ("display.small_objects", "Detail"),
             ("display.load_ray_tracing", "Ray tracing"),
             ("display.ray_tracing", "Ray tracing"),
             ("display.ray_traced_reflections", "Ray tracing"),
             ("display.ray_traced_lighting", "Ray tracing"),
             ("display.ray_traced_shadows", "Ray tracing"),
-            ("display.upscaler", "Rendering"),
+            ("display.upscaler", "Upscaling"),
         ];
         for (key, want) in cases {
             let entry = entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("{key} is listed"));
@@ -1058,6 +1016,31 @@ mod tests {
         &ENTRIES
     }
 
+    #[test]
+    fn an_unset_fov_or_gamma_reads_game_default_not_its_lowest_value() {
+        let entry = |key: &str| entries().iter().find(|entry| entry.key == key).unwrap();
+        for (key, first) in [("display.fov_third_person_foot", "60°"), (shared::GAMMA, "0")] {
+            let item = setting(entry(key), "", &Source::File);
+            assert_eq!(item.shown.as_str(), "Title default", "{key}");
+            assert_eq!(item.chosen, 0, "{key}");
+            use pengvin_gui::slint::Model;
+            let choices: Vec<String> = item.choices.iter().map(|choice| choice.to_string()).collect();
+            assert_eq!(choices[..2], ["Title default".to_owned(), first.to_owned()], "{key}");
+        }
+    }
+
+    #[test]
+    fn hud_size_and_light_bar_brightness_read_as_percents() {
+        let entry = |key: &str| entries().iter().find(|entry| entry.key == key).unwrap();
+        for (key, first, last) in [(shared::HUD_SCALE, "80%", "150%"), (shared::LIGHT_BAR_BRIGHTNESS, "0%", "100%")] {
+            let item = setting(entry(key), "", &Source::File);
+            assert_eq!(item.shown.as_str(), "100%", "{key}");
+            use pengvin_gui::slint::Model;
+            let choices: Vec<String> = item.choices.iter().map(|choice| choice.to_string()).collect();
+            assert_eq!((choices.first().unwrap().as_str(), choices.last().unwrap().as_str()), (first, last), "{key}");
+        }
+    }
+
     fn keys(rows: &[(&Entry, String)]) -> Vec<String> {
         rows.iter().map(|(entry, _)| entry.key.clone()).collect()
     }
@@ -1081,7 +1064,13 @@ mod tests {
         let display = entries.iter().filter(|entry| entry.group == "Display").count();
         assert_eq!(rows.len(), display);
         assert!(rows.iter().all(|(entry, _)| entry.group == "Display"));
-        assert_eq!(sections(&rows), ["Window", "Overlays", "HDR"]);
+        assert_eq!(sections(&rows), ["Window", "Picture", "Camera and HUD", "HDR"]);
+        let overlays = super::rows(entries, &["Overlays"], "Overlays", "");
+        assert_eq!(sections(&overlays), ["Performance overlay", "MangoHud"]);
+        // The title's own graphics settings wait for "Show advanced"; a search finds them anyway.
+        let graphics = super::rows(entries, &["Graphics"], "Graphics", "");
+        assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);
+        assert!(keys(&super::rows(entries, &["Graphics"], "Graphics", "shadow")).iter().any(|key| key == "graphics.local_shadow_quality"));
         // Spaces alone are no search.
         assert!(!searching("  "));
         assert_eq!(keys(&super::rows(entries, &groups, "Display", "  ")), keys(&rows));
@@ -1090,10 +1079,10 @@ mod tests {
     #[test]
     fn a_search_lists_the_matches_of_every_shown_group_in_rail_order() {
         let entries = entries();
-        // Open on Input, a key search in any case finds just that Display row, under its group's section.
-        let found = rows(entries, &["Display", "Input"], "Input", "DISPLAY.PERF_HUD_ALPHA");
+        // Open on Input, a key search in any case finds just that Overlays row, under its group's section.
+        let found = rows(entries, &["Overlays", "Input"], "Input", "DISPLAY.PERF_HUD_ALPHA");
         assert_eq!(keys(&found), ["display.perf_hud_alpha"]);
-        assert_eq!(sections(&found), ["Display · Overlays"]);
+        assert_eq!(sections(&found), ["Overlays · Performance overlay"]);
         // A group the rail does not show (diagnostics off) stays out of a search.
         assert!(!rows(entries, &["Display", "Input"], "Display", "mouse").is_empty());
         assert!(rows(entries, &["Display"], "Display", "mouse").is_empty());
@@ -1154,19 +1143,6 @@ mod tests {
                 (options[index].value.as_float(), options[index].label.as_ref()),
                 (current.as_float(), label),
             );
-        }
-    }
-
-    #[test]
-    fn every_sectioned_key_is_a_setting() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "").unwrap();
-        let entries = settings::resolve(Some(&file), None, &[]).unwrap().entries();
-        for &(_, _, keys) in SECTIONS {
-            for key in keys {
-                assert!(entries.iter().any(|entry| entry.key == *key), "{key} is not a setting");
-            }
         }
     }
 }

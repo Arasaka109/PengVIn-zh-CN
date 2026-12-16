@@ -1,6 +1,7 @@
 mod arena;
 mod benchmark;
 mod census;
+mod dev_builds;
 mod fg_replay;
 mod frame_trace;
 mod glass_scene;
@@ -23,6 +24,7 @@ mod shaders;
 mod slot2;
 mod stream_pager;
 mod title;
+mod upscaler_replay;
 mod tree_lod;
 mod vignette;
 
@@ -71,6 +73,8 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Light(light::Cli),
     /// Offline deterministic A/B replay of captured frame generation inputs across FG backends.
     FgReplay(fg_replay::Args),
+    /// Offline deterministic A/B replay of captured pre-upscale HDR inputs across upscalers.
+    UpscalerReplay(upscaler_replay::Args),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -268,6 +272,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             fg_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Command::UpscalerReplay(args) => {
+            upscaler_replay::run(args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
         Command::Gui(args) => return Ok(gui::run(args)),
@@ -372,6 +380,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
+            pengvin_core::achievements::set_active_profile(handoff.profile.as_deref());
+            pengvin_hle::modules::audio::sink::install_achievement_chime();
             title::run(&handoff.exe, title::Mode::Execute { play })?;
         }
         Command::Step { handoff_fd, channel_fd } => {

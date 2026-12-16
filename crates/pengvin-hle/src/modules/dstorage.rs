@@ -33,9 +33,15 @@ const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
 mod blocks;
+mod store;
+
+pub use store::open as open_decoded_store;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
 pub(crate) mod read_buffers;
+mod rereads;
+
+pub use rereads::texture_levels;
 
 use read_buffers::Destination;
 
@@ -143,6 +149,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             files,
             raw_path: name,
             normalized_path: std::sync::OnceLock::new(),
+            id: std::sync::OnceLock::new(),
             claims,
         },
     );
@@ -262,6 +269,7 @@ struct File {
     files: Files,
     raw_path: String,
     normalized_path: std::sync::OnceLock<String>,
+    id: std::sync::OnceLock<Option<store::FileId>>,
     /// The watchers that claimed the file when it was opened; their `close` comes with the
     /// file's last reference, which a request holds until it has run.
     claims: Option<Arc<file_hooks::Claims>>,
@@ -508,6 +516,10 @@ struct Lanes {
     starved: bool,
     during_simulation: usize,
     deferred: Option<u64>,
+    /// Compressed requests running now, every lane together.
+    inflating: usize,
+    /// `during_simulation` counts every lane's compressed reads, for the whole burst.
+    across: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
     clock: [u64; 3],
     now: u64,
@@ -612,8 +624,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
-                    during_simulation: simulation_width(),
+                    during_simulation: match BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+                        0 => simulation_width(),
+                        workers => workers,
+                    },
+                    across: BUDGET.load(std::sync::atomic::Ordering::Relaxed) != 0,
                     deferred: None,
+                    inflating: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -654,6 +671,10 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         if let Some(lane) = lanes.lanes.get_mut(&id) {
             lane.waiting = true;
+            if lanes.across {
+                // Workers held back by the budget take the waited-on requests first.
+                self.work.notify_all();
+            }
         }
         self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner())
     }
@@ -668,6 +689,22 @@ impl Scheduler {
 }
 
 static OPENED_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+static BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// #2484's limit on the reads a burst unpacks while the title simulates, made `workers` and
+/// counted across lanes for the whole burst (`dev.streaming_budget`): on a host with few cores an
+/// aim's burst spreads over many queues and frames, and takes the cores the title's job workers
+/// need in the frames after it (#1985). A queue the title waits on lifts it and goes first.
+/// Set before the title's first queue.
+pub fn set_budget(workers: usize) {
+    BUDGET.store(workers, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Unpacks BCPack with fast-bcpack where it decodes (`dev.fast_bcpack`).
+pub fn use_fast_bcpack(on: bool) {
+    bcpack::use_fast(on);
+}
 
 // Keep worker 0 at default nice so real-time/high-priority requests and `wait_for_lane`
 // always make forward progress under full CPU saturation, while burst workers yield to title threads.
@@ -693,8 +730,12 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if let Some(ahead) = job.ahead.take() {
             ahead.issue();
         }
+        let timed = job.file.as_ref().and_then(|file| file.reading).map(|reading| (reading, std::time::Instant::now()));
         let result = run(&job.request, &job.into);
         reading.end();
+        if let Some((sample, ran)) = timed {
+            rereads::done(&job.request, sample, ran.elapsed(), result.is_ok());
+        }
         if pengvin_probe::attached() && result.is_ok() {
             use pengvin_probe::facts::{Cause, Place};
             let what = job.request.source as u64;
@@ -738,7 +779,10 @@ impl Lanes {
     }
 
     fn start(&mut self, frame: Option<u64>) -> Option<Job> {
-        let (_, class, _, _, id) = self
+        let across = self.across;
+        let waited_on = across && self.lanes.values().any(|l| l.waiting);
+        let inflating = self.inflating;
+        let (_, _, class, _, _, id) = self
             .lanes
             .iter_mut()
             .filter_map(|(&id, l)| {
@@ -746,16 +790,21 @@ impl Lanes {
                 // Only limit a burst for its first busy frame. If the
                 // queue is still backed up next frame, let it catch up.
                 // Keep FIFO within the lane and leave other lanes eligible.
+                // Across lanes (`dev.streaming_budget`), the reads running in
+                // every lane count, the limit holds for the whole burst, and a
+                // queue the title waits on lifts it.
                 if let Some(frame) = frame
-                    && l.running.len() >= self.during_simulation
                     && !l.waiting
+                    && !waited_on
                     && read.request.options & (ZLIB | BCPACK) != 0
-                    && *l.limited_frame.get_or_insert(frame) == frame
+                    && (if across { inflating } else { l.running.len() }) >= self.during_simulation
+                    && (across || *l.limited_frame.get_or_insert(frame) == frame)
                 {
                     self.deferred = Some(frame);
                     return None;
                 }
-                Some((self.clock[l.class], l.class, l.clock, *seq, id))
+                // Across lanes, a queue the title waits on goes first.
+                Some((across && !l.waiting, self.clock[l.class], l.class, l.clock, *seq, id))
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
@@ -775,6 +824,9 @@ impl Lanes {
             },
         ) = lane.reads.pop_front()?;
         lane.running.insert(seq);
+        if request.options & (ZLIB | BCPACK) != 0 {
+            self.inflating += 1;
+        }
         if lane.reads.is_empty() {
             lane.limited_frame = None;
         }
@@ -802,6 +854,9 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
         self.staged -= job.staging;
+        if job.request.options & (ZLIB | BCPACK) != 0 {
+            self.inflating -= 1;
+        }
         let Some(lane) = self.lanes.get_mut(&job.lane) else {
             return false;
         };
@@ -982,18 +1037,21 @@ struct Read {
 struct FileRef {
     file: *mut Instance<File>,
     destination: usize,
+    reading: Option<rereads::Reading>,
 }
 
 impl FileRef {
     /// None unless `execute` reads the source as our file object: other
     /// options name a source that is not one, and `execute` refuses them.
     fn of(request: &Request) -> Option<FileRef> {
+        let reading = rereads::asked(request);
         if request.options & !(ZLIB | BCPACK | PAGE_DESTINATION) != 0 || request.source.is_null() {
             return None;
         }
         let file = request.source.cast::<Instance<File>>().cast_mut();
         add_ref_instance(file);
         Some(FileRef {
+            reading,
             file,
             destination: request.destination as usize,
         })
@@ -1283,6 +1341,83 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
     // What the watchers fill alone is not read, nor decoded.
     let skip = claimed.as_ref().is_some_and(|c| c.plan == Plan::Skip);
     let memory = options & MEMORY_SOURCE != 0;
+    let decode = |source: &[u8], out: &mut [u8]| -> Result<usize, HRESULT> {
+        // The bytes the decoder wrote: a zlib stream may end short of `out`.
+        let decode = |out: &mut [u8]| -> Result<usize, HRESULT> {
+            let Some(tables) = tables else {
+                return inflate(source, out).map_err(|hr| fail(hr, "zlib"));
+            };
+            let decode = |out: &mut [u8]| {
+                let _decoding = pengvin_probe::tally!("streaming: BCPack decodes");
+                bcpack::decode(bc, source, out, tables)
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            };
+            blocks::decode(bc, !memory, source, out, decode)?;
+            Ok(out.len())
+        };
+        let Some(claimed) = &claimed else {
+            if decode(out)? < out.len() {
+                return Err(fail(
+                    INVALID_DATA,
+                    "zlib: the stream ended before the destination was full",
+                ));
+            }
+            return Ok(out.len());
+        };
+        // After the decoder (and the block cache) are done: what the cache keeps is
+        // unedited.
+        let filled = claimed.produce(out, out.len(), decode)?;
+        claimed
+            .after(out, filled, out.len(), INVALID_DATA)
+            .map_err(|hr| fail(hr, WATCHERS_FAILED))
+    };
+    let wanted = if claimed.is_none() {
+        store::wanted(request, || file_id(request))
+    } else {
+        None
+    };
+    if let Some(wanted) = wanted {
+        into_target(request, target, size, None, |out| {
+            if !wanted.get_into(out) {
+                with_payload(request, bc, skip, &fail, |source| decode(source, out))?;
+                wanted.keep(out);
+            }
+            Ok(out.len())
+        })?;
+    } else {
+        with_payload(request, bc, skip, &fail, |source| {
+            let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
+            into_target(request, target, size, zlib, |out| decode(source, out))
+        })?;
+    }
+    tracing::trace!(
+        options = format_args!("{options:#x}"),
+        offset = request.offset,
+        size,
+        "dstorage: request done"
+    );
+    Ok(())
+}
+
+fn file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || HAS_MOD_OVERRIDES.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: a file object we created; the request holds a reference, and the object lives
+    // until the title releases it, after its requests complete.
+    let file: &File = unsafe { &(*request.source.cast::<Instance<File>>()).state };
+    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first)).as_ref()
+}
+
+fn with_payload<T>(
+    request: &Request,
+    bc: u8,
+    skip: bool,
+    fail: &impl Fn(HRESULT, &str) -> HRESULT,
+    apply: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
+    let options = request.options;
+    let memory = options & MEMORY_SOURCE != 0;
     let read_len = if memory || skip {
         0
     } else {
@@ -1307,48 +1442,9 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
             } else {
                 source
             };
-            // The decode cache is keyed by bytes alone: a claimed request's edits would serve
-            // another file holding the same bytes, and a hit would skip its watchers.
-            let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
-            into_target(request, target, size, zlib, |out| {
-                // The bytes the decoder wrote: a zlib stream may end short of `out`.
-                let decode = |out: &mut [u8]| -> Result<usize, HRESULT> {
-                    let Some(tables) = tables else {
-                        return inflate(source, out).map_err(|hr| fail(hr, "zlib"));
-                    };
-                    let decode = |out: &mut [u8]| {
-                        let _decoding = pengvin_probe::tally!("streaming: BCPack decodes");
-                        bcpack::decode(bc, source, out, tables)
-                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
-                    };
-                    blocks::decode(bc, !memory, source, out, decode)?;
-                    Ok(out.len())
-                };
-                let Some(claimed) = &claimed else {
-                    if decode(out)? < out.len() {
-                        return Err(fail(
-                            INVALID_DATA,
-                            "zlib: the stream ended before the destination was full",
-                        ));
-                    }
-                    return Ok(out.len());
-                };
-                // After the decoder (and the block cache) are done: what the cache keeps is
-                // unedited.
-                let filled = claimed.produce(out, out.len(), decode)?;
-                claimed
-                    .after(out, filled, out.len(), INVALID_DATA)
-                    .map_err(|hr| fail(hr, WATCHERS_FAILED))
-            })
+            apply(source)
         })
-    })?;
-    tracing::trace!(
-        options = format_args!("{options:#x}"),
-        offset = request.offset,
-        size,
-        "dstorage: request done"
-    );
-    Ok(())
+    })
 }
 
 const WATCHERS_FAILED: &str = "a watcher of the file failed the read";
@@ -2315,6 +2411,8 @@ mod tests {
             starved: false,
             during_simulation: WORKERS,
             deferred: None,
+            inflating: 0,
+            across: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2472,6 +2570,33 @@ mod tests {
         assert!(l.start(Some(1)).is_none());
         assert_eq!(l.start(None).unwrap().request.options, 7 << 1);
         assert_eq!(l.start(Some(1)).unwrap().request.options, 0);
+    }
+
+    #[test]
+    fn a_budget_holds_inflating_while_simulating_but_not_what_the_title_waits_on() {
+        let mut l = lanes(STAGING);
+        (l.during_simulation, l.across) = (2, true);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        for _ in 0..3 {
+            read(&mut l, 0, ZLIB, 4096);
+        }
+        read(&mut l, 1, ZLIB, 1024);
+        read(&mut l, 1, 0, 512);
+        l.submit(0);
+        let first = l.start(Some(3)).unwrap();
+        let _second = l.start(Some(3)).unwrap();
+        assert!(l.start(Some(3)).is_none(), "two inflating while simulating");
+        assert!(l.start(None).is_some(), "no limit outside simulation");
+
+        l.submit(1);
+        l.lanes.get_mut(&1).unwrap().waiting = true;
+        let waited = l.start(Some(3)).unwrap();
+        assert_eq!((waited.lane, waited.request.destination_size), (1, 1024), "the waited-on queue first, past the budget");
+        l.lanes.get_mut(&1).unwrap().waiting = false;
+        assert_eq!(l.start(Some(3)).unwrap().request.options, 0, "an uncompressed read is not held");
+        l.finish(&first, Ok(()));
+        assert_eq!(l.inflating, 3);
     }
 
     #[test]

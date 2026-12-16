@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::{
     Error, EventKind, Evidence, MonotonicNs, PresentId, PresentOutcome, PresentWork, Segment,
-    Statistics,
+    ShownStatistics, Statistics,
 };
 
 /// The longest intervals a report names beside the summary.
@@ -309,6 +309,64 @@ fn statistics(summary: Summary, ram_bytes: Option<u64>, vram_bytes: Option<u64>)
     }
 }
 
+/// Summarizes presented/paced frame timestamps (real + generated) captured during `--allow-fg`.
+pub(crate) fn summarize_shown(evidence: &Evidence) -> Option<ShownStatistics> {
+    let mut timestamps: Vec<u64> = Vec::new();
+    let mut generated_frames: Option<u64> = Some(0);
+    for event in &evidence.events {
+        if let EventKind::ShownRun {
+            timestamps_ns,
+            generated_count,
+        } = &event.kind
+        {
+            timestamps.extend_from_slice(timestamps_ns);
+            generated_frames = match (generated_frames, generated_count) {
+                (Some(total), Some(count)) => Some(total.saturating_add(*count)),
+                _ => None,
+            };
+        }
+    }
+    if timestamps.len() < 2 {
+        return None;
+    }
+    timestamps.sort_unstable();
+    let intervals: Vec<u64> = timestamps
+        .windows(2)
+        .filter_map(|w| w[1].checked_sub(w[0]).filter(|&dt| dt > 0))
+        .collect();
+    if intervals.is_empty() {
+        return None;
+    }
+    let (pacing_jitter_ms, pacing_p95_delta_ms) = if intervals.len() >= 2 {
+        let mut deltas: Vec<u64> = intervals
+            .windows(2)
+            .map(|w| w[1].abs_diff(w[0]))
+            .collect();
+        let sum: u128 = deltas.iter().map(|&d| u128::from(d)).sum();
+        let mean_ms = (sum as f64 / deltas.len() as f64) / 1_000_000.0;
+        deltas.sort_unstable();
+        let idx = ((deltas.len() * 95).div_ceil(100)).saturating_sub(1);
+        let p95_ms = deltas[idx] as f64 / 1_000_000.0;
+        (mean_ms, p95_ms)
+    } else {
+        (0.0, 0.0)
+    };
+    let summary = bench_stats::summarize_intervals(intervals)?;
+    Some(ShownStatistics {
+        interval_count: summary.interval_count,
+        mean_fps: summary.mean_fps,
+        low_1_percent_fps: summary.low_1_percent_fps,
+        low_0_1_percent_fps: summary.low_0_1_percent_fps,
+        median_frame_ms: summary.median_frame_ms,
+        p99_frame_ms: summary.p99_frame_ms,
+        p999_frame_ms: summary.p999_frame_ms,
+        max_frame_ms: summary.max_frame_ms,
+        generated_frames,
+        pacing_jitter_ms,
+        pacing_p95_delta_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_fixture::{complete_run, golden_intervals_ms, wall_ms};
@@ -320,6 +378,40 @@ mod tests {
         summarize(evidence)
             .expect("evaluation is infallible")
             .expect("a yes report carries statistics")
+    }
+
+    #[test]
+    fn summarize_shown_measures_pacing_jitter_and_fps() {
+        let mut evidence = complete_run(&[16, 16, 16]);
+        // Alternating 12 ms / 4 ms intervals -> mean 8 ms (125 FPS), every consecutive delta is 8 ms.
+        let timestamps_ns = vec![
+            1_000_000_000,
+            1_012_000_000,
+            1_016_000_000,
+            1_028_000_000,
+            1_032_000_000,
+        ];
+        evidence.events.push(crate::benchmark::Event {
+            seq: 999,
+            at_ns: crate::benchmark::MonotonicNs(1_040_000_000),
+            kind: EventKind::ShownRun {
+                timestamps_ns,
+                generated_count: Some(2),
+            },
+        });
+        let shown = super::summarize_shown(&evidence).expect("shown stats");
+        assert_eq!(shown.interval_count, 4);
+        assert_eq!(shown.generated_frames, Some(2));
+        assert!((shown.mean_fps - 125.0).abs() < 1e-6);
+        assert!((shown.pacing_jitter_ms - 8.0).abs() < 1e-6);
+        assert!((shown.pacing_p95_delta_ms - 8.0).abs() < 1e-6);
+
+        if let EventKind::ShownRun { generated_count, .. } = &mut evidence.events.last_mut().unwrap().kind {
+            *generated_count = None;
+        }
+        let shown_unknown = super::summarize_shown(&evidence).expect("shown stats with unknown generated count");
+        assert_eq!(shown_unknown.interval_count, 4);
+        assert_eq!(shown_unknown.generated_frames, None);
     }
 
     #[test]

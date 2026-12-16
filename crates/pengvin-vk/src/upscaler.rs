@@ -193,6 +193,7 @@ pub(crate) fn frame_generation() -> Option<Runs> {
         let name = match mode {
             crate::vk::dlssg::Mode::Xefg => "XeFG".into(),
             crate::vk::dlssg::Mode::Apex => "Apex NR".into(),
+            crate::vk::dlssg::Mode::Fsr => "FSR MFG".into(),
             _ => format!("DLSS {mode:?}"),
         };
         return Some(Runs { name, note: format!("{shown}×") });

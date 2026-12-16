@@ -15,13 +15,15 @@ use pengvin_probe::Mutex;
 
 use crate::{HleModule, hle_export};
 
-mod apex;
+pub mod apex;
 pub mod models;
 mod win;
 pub mod xess;
 
 pub const DLL: &str = "amd_fidelityfx_upscaler_vk.dll";
 pub const FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_vk.dll";
+/// The multi-frame generation shim: beside AMD's DLL, which keeps its name and checksum, it stands in front of it.
+pub const MFG_DLL: &str = "amd_fidelityfx_framegeneration_vk_mfg.dll";
 
 const OK: u32 = 0;
 const UNKNOWN_TYPE: u32 = 2;
@@ -363,7 +365,18 @@ fn serve_framegen(dir: &Path, what: &mut String) -> Result<(), String> {
     if dir.join(FRAMEGEN_DLL).is_file() {
         pengvin_loader::counter_polls::pace(FRAMEGEN_DLL);
         match load(dir, FRAMEGEN_DLL) {
-            Ok((fg, version, _)) => {
+            Ok((amd, version, _)) => {
+                let fg = match bind_mfg(dir, &amd) {
+                    Ok(Some((shim, max))) => {
+                        what.push_str(&format!(", with the multi-frame generation shim (up to {max} frames between two)"));
+                        shim
+                    }
+                    Ok(None) => amd,
+                    Err(why) => {
+                        tracing::warn!(%why, "FidelityFX: the multi-frame generation shim did not bind; AMD's frame generation runs alone");
+                        amd
+                    }
+                };
                 pengvin_gpu::vk::framegen::serve(pengvin_gpu::vk::framegen::Fns {
                     create: fg.create,
                     destroy: fg.destroy,
@@ -414,6 +427,29 @@ pub unsafe fn map(dir: &Path, dll: &str) -> Result<(usize, Option<String>), Stri
     crate::runtime::set_image_path(base, &path);
     tracing::info!(dll, version = version.as_deref().unwrap_or("none"), base = format_args!("{base:#x}"), "FidelityFX: AMD's DLL loaded");
     Ok((base, version))
+}
+
+/// The multi-frame generation shim, when it lies beside AMD's DLL: bound to `amd` (it does not load AMD's DLL
+/// itself), it is what the effect calls. `None`: no shim, AMD's DLL alone.
+fn bind_mfg(dir: &Path, amd: &Host) -> Result<Option<(Host, u32)>, String> {
+    if !dir.join(MFG_DLL).is_file() {
+        return Ok(None);
+    }
+    pengvin_loader::counter_polls::pace(MFG_DLL);
+    let (shim, version, base) = load(dir, MFG_DLL)?;
+    let needed = |name: &str| pengvin_loader::proc_address(base, name, &|_, _| None).ok_or_else(|| format!("{MFG_DLL} exports no {name}"));
+    let (bind, max, lean, decisive) =
+        (needed("ffxMfgBind")?, needed("ffxMfgMaxGeneratedFrames")?, needed("ffxMfgSetLean")?, needed("ffxMfgSetDecisive")?);
+    // SAFETY: the shim's `extern "win64"` exports, as its source declares them.
+    let max = unsafe {
+        let bind = std::mem::transmute::<usize, unsafe extern "win64" fn(Create, Destroy, Call, Call, Call)>(bind);
+        bind(amd.create, amd.destroy, amd.configure, amd.query, amd.dispatch);
+        let max = std::mem::transmute::<usize, unsafe extern "win64" fn() -> u32>(max)();
+        pengvin_gpu::vk::framegen::mfg::bind(max, std::mem::transmute::<usize, pengvin_gpu::vk::framegen::mfg::SetU32>(lean), std::mem::transmute::<usize, pengvin_gpu::vk::framegen::mfg::SetU32>(decisive));
+        max
+    };
+    tracing::info!(max, version, "FidelityFX: the multi-frame generation shim is bound to AMD's frame generation DLL");
+    Ok(Some((shim, max)))
 }
 
 fn load(dir: &Path, dll: &str) -> Result<(Host, String, usize), String> {
@@ -1015,7 +1051,30 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             pengvin_gpu::upscaler::dispatched(if code == OK { fsr } else { pengvin_gpu::upscaler::Provider::Unknown });
             code == OK
         },
-        |u| prepare_generation(&title, ctx.description.flags, u.cmd, &u.depth, &u.motion),
+        |u| {
+            let f = |i: usize| f32::from_bits(title.settings[i]);
+            pengvin_gpu::external::capture::record(
+                u.cmd,
+                &u.color,
+                &u.depth,
+                &u.motion,
+                &u.output,
+                pengvin_gpu::external::capture::FrameMeta {
+                    render_size: title.render_size,
+                    output_size: title.upscale_size,
+                    jitter: title.jitter,
+                    motion_scale: title.motion_scale,
+                    frame_ms: f(2),
+                    pre_exposure: f(3),
+                    near: f(5),
+                    far: f(6),
+                    fov: f(7),
+                    reset: u32::from(reset),
+                    flags: ctx.description.flags,
+                },
+            );
+            prepare_generation(&title, ctx.description.flags, u.cmd, &u.depth, &u.motion);
+        },
     );
     match done {
         Ok(recorded) => {
@@ -1061,6 +1120,8 @@ fn prepare_generation(
         fov: f(7),
         upscaler_flags: flags,
         camera,
+        frame_ms: f(2),
+        metres: f(8),
     });
 }
 

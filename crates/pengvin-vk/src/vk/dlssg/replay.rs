@@ -29,7 +29,8 @@ impl BackendSpec {
             "xefg" => Mode::Xefg,
             "dlssg" | "dlssg-full" | "full" => Mode::Full,
             "dlssg-lite" | "lite" => Mode::Lite,
-            other => return Err(format!("unknown FG backend '{other}' (expected xefg, dlssg, dlssg-lite)")),
+            "apex" | "apex-nr" | "anr" => Mode::Apex,
+            other => return Err(format!("unknown FG backend '{other}' (expected xefg, dlssg, dlssg-lite, apex)")),
         };
         if !(2..=6).contains(&multiplier) {
             return Err(format!("multiplier must be 2..=6, got {multiplier}"));
@@ -43,6 +44,7 @@ impl BackendSpec {
             Mode::Full => "dlssg",
             Mode::Lite => "dlssg-lite",
             Mode::Apex => "apex-nr",
+            Mode::Fsr => "fsr-mfg",
             Mode::Off => "off",
         };
         format!("{name}_{}x", self.multiplier)
@@ -54,6 +56,7 @@ impl BackendSpec {
             Mode::Full => "DLSS-G Full",
             Mode::Lite => "DLSS-G Lite",
             Mode::Apex => "Apex NR",
+            Mode::Fsr => "FSR MFG",
             Mode::Off => "Off",
         };
         format!("{name} {}x", self.multiplier)
@@ -72,6 +75,7 @@ pub struct BackendReport {
     pub gpu_ms_p95: f64,
     pub gpu_ms_p99: f64,
     pub gt_psnr_db: Option<f64>,
+    pub gt_ssim: Option<f64>,
     pub gt_mae: Option<f64>,
     pub gt_samples: usize,
 }
@@ -86,8 +90,9 @@ pub struct ReplayStep<'a> {
     pub real_rgba: &'a [u8],
     /// Generated intermediate RGBA8 frames (each `width * height * 4`), in display order.
     pub generated_rgba: &'a [&'a [u8]],
-    /// Optional real ground-truth RGBA8 frame when `stride == 2` and `multiplier == 2`.
-    pub ground_truth_rgba: Option<&'a [u8]>,
+    /// Ground-truth intermediate RGBA8 frames paired 1:1 with `generated_rgba` when
+    /// `stride == multiplier` and `step >= 1` (`cap_idx >= stride`); empty otherwise.
+    pub ground_truth_rgba: &'a [&'a [u8]],
     /// Exact GPU execution time (ms) of `Generator::record` for this step.
     pub gpu_ms: f64,
 }
@@ -121,6 +126,89 @@ pub fn image_metrics_rgba(a: &[u8], b: &[u8]) -> (f64, f64) {
     let mse = sum_sq as f64 / count;
     let psnr = if mse <= 1e-12 { 99.0 } else { 10.0 * ((255.0 * 255.0) / mse).log10() };
     (psnr, mae)
+}
+
+/// Computes mean blockwise luminance SSIM in `[0.0, 1.0]` over 8x8 blocks of two RGBA8 images.
+pub fn image_ssim_rgba(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
+    let w = width as usize;
+    let h = height as usize;
+    let needed = w.saturating_mul(h).saturating_mul(4);
+    if w < 8 || h < 8 || a.len() < needed || b.len() < needed {
+        return 0.0;
+    }
+    const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+    const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+    let mut ssim_sum = 0.0f64;
+    let mut blocks = 0u64;
+    let luma = |buf: &[u8], idx: usize| -> f64 {
+        0.299 * f64::from(buf[idx]) + 0.587 * f64::from(buf[idx + 1]) + 0.114 * f64::from(buf[idx + 2])
+    };
+    let mut by = 0;
+    while by + 8 <= h {
+        let mut bx = 0;
+        while bx + 8 <= w {
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            let mut sum_xx = 0.0;
+            let mut sum_yy = 0.0;
+            let mut sum_xy = 0.0;
+            for y in by..by + 8 {
+                let row = y * w;
+                for x in bx..bx + 8 {
+                    let idx = (row + x) * 4;
+                    let lx = luma(a, idx);
+                    let ly = luma(b, idx);
+                    sum_x += lx;
+                    sum_y += ly;
+                    sum_xx += lx * lx;
+                    sum_yy += ly * ly;
+                    sum_xy += lx * ly;
+                }
+            }
+            let n = 64.0;
+            let mx = sum_x / n;
+            let my = sum_y / n;
+            let vx = (sum_xx / n - mx * mx).max(0.0);
+            let vy = (sum_yy / n - my * my).max(0.0);
+            let cov = sum_xy / n - mx * my;
+            let num = (2.0 * mx * my + C1) * (2.0 * cov + C2);
+            let den = (mx * mx + my * my + C1) * (vx + vy + C2);
+            ssim_sum += (num / den).clamp(-1.0, 1.0);
+            blocks += 1;
+            bx += 8;
+        }
+        by += 8;
+    }
+    if blocks == 0 { 0.0 } else { ssim_sum / blocks as f64 }
+}
+
+/// Generates an amplified RGB error heatmap (RGBA8) highlighting visual differences between `a` and `b`.
+pub fn diff_heatmap_rgba(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let pixels = a.len().min(b.len()) / 4;
+    let mut out = vec![0u8; pixels * 4];
+    for i in 0..pixels {
+        let base = i * 4;
+        let dr = a[base].abs_diff(b[base]) as f32;
+        let dg = a[base + 1].abs_diff(b[base + 1]) as f32;
+        let db = a[base + 2].abs_diff(b[base + 2]) as f32;
+        // Amplify 6x so subtle ghosting/disocclusion artifacts stand out clearly.
+        let t = (((dr + dg + db) / 3.0) * 6.0 / 255.0).clamp(0.0, 1.0);
+        let (r, g, bl) = if t < 0.33 {
+            let k = t / 0.33;
+            (0.0, 0.0, k)
+        } else if t < 0.66 {
+            let k = (t - 0.33) / 0.33;
+            (k, 0.0, 1.0 - k)
+        } else {
+            let k = (t - 0.66) / 0.34;
+            (1.0, k, 0.0)
+        };
+        out[base] = (r * 255.0) as u8;
+        out[base + 1] = (g * 255.0) as u8;
+        out[base + 2] = (bl * 255.0) as u8;
+        out[base + 3] = 255;
+    }
+    out
 }
 
 /// Replays `frames` through `spec` on `ctx`, returning exact GPU timing and optional ground-truth
@@ -159,6 +247,7 @@ pub fn run_backend(
     let inputs = Arc::new(Inputs {
         depth: OwnImage::new(ctx, [rw, rh], header.depth_format, transfer, header.depth_aspect, "replay depth")?,
         motion: OwnImage::new(ctx, [mw, mh], header.motion_format, transfer, colour, "replay motion")?,
+        descriptions: [[0; 8]; 2],
     });
     let real = OwnImage::new(ctx, [w, h], header.color_format, transfer, colour, "replay real")?;
     let generated_imgs: Vec<OwnImage> = (0..n)
@@ -220,6 +309,7 @@ pub fn run_backend(
 
     let mut gpu_ms_samples = Vec::new();
     let mut gt_psnr_sum = 0.0;
+    let mut gt_ssim_sum = 0.0;
     let mut gt_mae_sum = 0.0;
     let mut gt_samples = 0usize;
     let mut generated_total = 0usize;
@@ -360,16 +450,18 @@ pub fn run_backend(
         // Ground-truth comparison when `stride == spec.multiplier`:
         // Feeding frames `0, S, 2S, ...` means step `s >= 1` interpolates between `S*(s-1)` and `S*s`,
         // whose real ground-truth intermediates are captured frames `cap_idx - stride + 1 + k`.
-        let gt_rgba = (stride == spec.multiplier && step >= 1 && cap_idx >= stride)
-            .then(|| frames[cap_idx - stride + 1].color.as_slice());
+        let mut gt_slices: Vec<&[u8]> = Vec::new();
         if stride == spec.multiplier && step >= 1 && cap_idx >= stride {
             for (k, gen_img) in gen_slices.iter().enumerate() {
                 let gt_idx = cap_idx - stride + 1 + k;
                 if let Some(gt_frame) = frames.get(gt_idx) {
                     let (psnr, mae) = image_metrics_rgba(gen_img, &gt_frame.color);
+                    let ssim = image_ssim_rgba(gen_img, &gt_frame.color, w, h);
                     gt_psnr_sum += psnr;
+                    gt_ssim_sum += ssim;
                     gt_mae_sum += mae;
                     gt_samples += 1;
+                    gt_slices.push(gt_frame.color.as_slice());
                 }
             }
         }
@@ -379,7 +471,7 @@ pub fn run_backend(
             capture_index: cap_idx,
             real_rgba: &frame.color,
             generated_rgba: &gen_slices,
-            ground_truth_rgba: gt_rgba,
+            ground_truth_rgba: &gt_slices,
             gpu_ms,
         }) {
             step_err = Some(why);
@@ -415,7 +507,32 @@ pub fn run_backend(
         gpu_ms_p95: percentile(&sorted, 0.95),
         gpu_ms_p99: percentile(&sorted, 0.99),
         gt_psnr_db: (gt_samples > 0).then(|| gt_psnr_sum / gt_samples as f64),
+        gt_ssim: (gt_samples > 0).then(|| gt_ssim_sum / gt_samples as f64),
         gt_mae: (gt_samples > 0).then(|| gt_mae_sum / gt_samples as f64),
         gt_samples,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssim_and_heatmap_distinguish_identical_from_divergent_frames() {
+        let (w, h) = (16u32, 16u32);
+        let mut a = vec![0u8; (w * h * 4) as usize];
+        let mut b = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            let v = ((i * 17) % 256) as u8;
+            a[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+            b[i * 4..i * 4 + 4].copy_from_slice(&[255 - v, 255 - v, 255 - v, 255]);
+        }
+        assert!((image_ssim_rgba(&a, &a, w, h) - 1.0).abs() < 1e-9);
+        assert!(image_ssim_rgba(&a, &b, w, h) < 0.0);
+
+        let same_hm = diff_heatmap_rgba(&a, &a);
+        assert!(same_hm.chunks_exact(4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 255));
+        let diff_hm = diff_heatmap_rgba(&a, &b);
+        assert!(diff_hm.chunks_exact(4).any(|px| px[0] == 255 && px[1] > 0));
+    }
 }

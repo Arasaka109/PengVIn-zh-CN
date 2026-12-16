@@ -310,6 +310,23 @@ mod retile_reach_stats {
     }
 }
 
+// Readback moves a whole 2 MiB page to RAM. For R32 float targets this costs GPU
+// time even when restricted to the 256×256 grid. Keep the two smaller simulation
+// grids CPU-local when they allow both render-target and unordered access.
+fn linear_2d_keep(format: crate::vk::ffi::VkFormat, width: u64, height: u32, flags: u32) -> crate::um::Keep {
+    use crate::um::Keep;
+    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32G32_SFLOAT};
+
+    const TARGET_AND_UAV: u32 = 0x1 | 0x4;
+    if flags & TARGET_AND_UAV != TARGET_AND_UAV {
+        return Keep::Card;
+    }
+    match (format, width, height) {
+        (VK_FORMAT_R16G16_UINT, 128, 128) | (VK_FORMAT_R32G32_SFLOAT, 64, 64) => Keep::LinearReadback,
+        _ => Keep::Card,
+    }
+}
+
 pub(crate) struct TrackedTexture {
     pub va: u64,
     pub size: u64,
@@ -487,26 +504,15 @@ impl TrackedTexture {
 
     fn keep(&self) -> crate::um::Keep {
         use crate::um::Keep;
-        use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
 
         let Some(image) = &self.vk_image else { return Keep::Card };
         if image.owns_memory() {
             return Keep::Host;
         }
-        if !image.linear || self.desc.dimension != resource::TEXTURE_2D || self.desc.flags & 0x4 == 0 {
+        if !image.linear || self.desc.dimension != resource::TEXTURE_2D {
             return Keep::Card;
         }
-        let format = image.format_info.vk_format;
-        let simulation_grid = self.desc.flags & 0x1 != 0
-            && matches!(
-                (format, self.desc.width, self.desc.height),
-                (VK_FORMAT_R16G16_UINT, 128, 128) | (VK_FORMAT_R32G32_SFLOAT, 64, 64)
-            );
-        if simulation_grid || format == VK_FORMAT_R32_SFLOAT {
-            Keep::LinearReadback
-        } else {
-            Keep::Card
-        }
+        linear_2d_keep(image.format_info.vk_format, self.desc.width, self.desc.height, self.desc.flags)
     }
 
     fn touch_audit(&self, frame: u64) {
@@ -7443,6 +7449,30 @@ mod retile_ownership_tests {
         });
         assert_eq!(runs, vec![(0, 0, 1), (2, 0, 1)]);
         assert_eq!(asked, vec![1, 2], "only the levels the job does not name are asked about");
+    }
+}
+
+#[cfg(test)]
+mod linear_placement_tests {
+    use super::linear_2d_keep;
+    use crate::um::Keep::{Card, LinearReadback};
+    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
+
+    #[test]
+    fn linear_r32_stays_on_card_while_small_simulation_grids_keep_readback() {
+        let cases = [
+            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, Card),
+            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x4, Card),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, LinearReadback),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, LinearReadback),
+            (VK_FORMAT_R16G16_UINT, 128, 128, 0x4, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x1, Card),
+            (VK_FORMAT_R32G32_SFLOAT, 64, 128, 0x5, Card),
+        ];
+        for (format, width, height, flags, expected) in cases {
+            let actual = linear_2d_keep(format, width, height, flags);
+            assert_eq!(actual, expected, "format {format}, {width}×{height}, flags {flags:#x}");
+        }
     }
 }
 

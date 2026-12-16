@@ -20,6 +20,21 @@ struct NativeVulkan {
 
 static NATIVE_VK: OnceLock<Option<NativeVulkan>> = OnceLock::new();
 static DEVICE_GDPA: AtomicUsize = AtomicUsize::new(0);
+static DLL_PRESENT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Optional callback invoked on every successful PE DLL `vkQueuePresentKHR` (e.g. AMD FSR FG).
+pub fn set_dll_present_hook(hook: Option<fn()>) {
+    let ptr = hook.map_or(0, |f| f as usize);
+    DLL_PRESENT_HOOK.store(ptr, Ordering::Release);
+}
+
+pub struct SwapchainHooks {
+    pub create: unsafe fn(usize, *const c_void, *mut u64) -> Option<i32>,
+    pub destroy: fn(usize, u64),
+    pub present: unsafe fn(usize, *const c_void) -> Option<i32>,
+}
+
+pub static SWAPCHAIN_HOOKS: OnceLock<SwapchainHooks> = OnceLock::new();
 
 fn native_vk() -> Option<&'static NativeVulkan> {
     NATIVE_VK
@@ -140,6 +155,8 @@ macro_rules! def_vk_thunks {
             let override_fn: Option<*const ()> = match name {
                 // The DLL's presents are counted (`dll_presents`), so frame generation's shown frames can be told
                 // from the title's.
+                "vkCreateSwapchainKHR" => Some(create_swapchain as *const ()),
+                "vkDestroySwapchainKHR" => Some(destroy_swapchain as *const ()),
                 "vkQueuePresentKHR" => Some(counted_present as *const ()),
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
@@ -158,11 +175,29 @@ macro_rules! def_vk_thunks {
             thunk
         }
 
+        unsafe extern "win64" fn create_swapchain(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
+            SWAPCHAIN_HOOKS.get().and_then(|h| unsafe { (h.create)(device, info, out) })
+                .unwrap_or_else(|| unsafe { wrappers::vkCreateSwapchainKHR(device, info, alloc, out) })
+        }
+
+        unsafe extern "win64" fn destroy_swapchain(device: usize, swapchain: u64, alloc: Allocator) {
+            if let Some(h) = SWAPCHAIN_HOOKS.get() {
+                (h.destroy)(device, swapchain);
+            }
+            unsafe { wrappers::vkDestroySwapchainKHR(device, swapchain, alloc) };
+        }
+
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
-            // SAFETY: the DLL's own present, forwarded as the plain thunk would.
-            let result = unsafe { wrappers::vkQueuePresentKHR(queue, info) };
+            let result = SWAPCHAIN_HOOKS.get().and_then(|h| unsafe { (h.present)(queue, info) })
+                .unwrap_or_else(|| unsafe { wrappers::vkQueuePresentKHR(queue, info) });
             if matches!(result, 0 | 1_000_001_003) { // VK_SUCCESS or VK_SUBOPTIMAL_KHR
                 DLL_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                let hook = DLL_PRESENT_HOOK.load(Ordering::Acquire);
+                if hook != 0 {
+                    // SAFETY: stored from a valid `fn()` pointer via `set_dll_present_hook`.
+                    let f: fn() = unsafe { std::mem::transmute(hook) };
+                    f();
+                }
             }
             result
         }

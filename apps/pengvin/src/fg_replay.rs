@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use pengvin_gpu::vk::context::VkContext;
 use pengvin_gpu::vk::dlssg::capture::{FileHeader, Reader};
-use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
+use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, diff_heatmap_rgba, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
 
 #[derive(Parser, Debug)]
@@ -202,21 +202,49 @@ fn build_side_by_side_video(out_dir: &Path, a: &BackendSpec, b: &BackendSpec, fp
     Ok(out)
 }
 
-fn print_summary(header: &FileHeader, stride: usize, reports: &[BackendReport]) {
+fn compute_vmaf_ffmpeg(gen_mp4: &Path, gt_mp4: &Path) -> Option<f64> {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i"])
+        .arg(gen_mp4)
+        .arg("-i")
+        .arg(gt_mp4)
+        .args(["-lavfi", "libvmaf=log_fmt=json:log_path=-", "-f", "null", "-"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for line in stderr.lines().rev() {
+        if let Some(pos) = line.find("VMAF score:") {
+            let rest = line[pos + "VMAF score:".len()..].trim();
+            if let Ok(val) = rest.split_whitespace().next().unwrap_or("").parse::<f64>()
+                && val.is_finite()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn print_summary(header: &FileHeader, stride: usize, reports: &[(BackendReport, Option<f64>)]) {
     println!(
         "\nFG Replay Summary ({}x{}, render {}x{}, {} captured frames, stride {}):",
         header.width, header.height, header.depth_size[0], header.depth_size[1], header.frame_count, stride
     );
     println!(
-        "{:<14} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>10} | {:>8}",
-        "Backend", "Init (ms)", "GPU mean", "GPU p50", "GPU p95", "GPU p99", "GT PSNR", "GT MAE"
+        "{:<14} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>10} | {:>8} | {:>7} | {:>8}",
+        "Backend", "Init (ms)", "GPU mean", "GPU p50", "GPU p95", "GPU p99", "GT PSNR", "GT SSIM", "VMAF", "GT MAE"
     );
-    println!("{}", "-".repeat(94));
-    for r in reports {
+    println!("{}", "-".repeat(115));
+    for (r, vmaf) in reports {
         let psnr = r.gt_psnr_db.map_or_else(|| "—".into(), |v| format!("{v:.2} dB"));
+        let ssim = r.gt_ssim.map_or_else(|| "—".into(), |v| format!("{v:.4}"));
+        let vmaf_s = vmaf.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
         let mae = r.gt_mae.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
         println!(
-            "{:<14} | {:>9.1} | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms | {:>10} | {:>8}",
+            "{:<14} | {:>9.1} | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms | {:>7.2} ms | {:>10} | {:>8} | {:>7} | {:>8}",
             r.spec.display_name(),
             r.init_ms,
             r.gpu_ms_mean,
@@ -224,6 +252,8 @@ fn print_summary(header: &FileHeader, stride: usize, reports: &[BackendReport]) 
             r.gpu_ms_p95,
             r.gpu_ms_p99,
             psnr,
+            ssim,
+            vmaf_s,
             mae
         );
     }
@@ -263,9 +293,11 @@ pub fn run(args: Args) -> Result<()> {
 
     let need_xefg = specs.iter().any(|s| s.mode == Mode::Xefg);
     let need_dlssg = specs.iter().any(|s| matches!(s.mode, Mode::Full | Mode::Lite));
+    let need_apex = specs.iter().any(|s| s.mode == Mode::Apex);
 
     let xefg_dir = settings.paths.xefg();
     let dlssg_dir = settings.paths.dlssg();
+    let apex_dir = settings.paths.apex_nr();
 
     let mut gpu = pengvin_gpu::settings::Settings::for_tools();
     if need_xefg && xefg_dir.is_dir() {
@@ -274,10 +306,13 @@ pub fn run(args: Args) -> Result<()> {
     if need_dlssg && dlssg_dir.is_dir() {
         gpu.dlssg = Some(dlssg::Asked { mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: dlssg_dir.clone() });
     }
+    if need_apex && apex_dir.is_dir() {
+        gpu.apex_nr = Some(dlssg::Asked { mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
+    }
     pengvin_gpu::settings::install(gpu);
 
-    // Initialize minimal Windows TEB/PEB when loading Windows PE FG DLLs (XeFG).
-    let _teb = if need_xefg {
+    // Initialize minimal Windows TEB/PEB when loading Windows PE FG DLLs (XeFG / Apex NR).
+    let _teb = if need_xefg || need_apex {
         // SAFETY: no PE images loaded yet; initializes process PEB and main thread TEB.
         unsafe { pengvin_loader::teb_peb::set_up_standalone()? };
         let marker = 0usize;
@@ -287,8 +322,8 @@ pub fn run(args: Args) -> Result<()> {
         None
     };
 
-    if need_xefg {
-        // XeFG dynamically imports MSVC runtime DLLs; preload them from the title folder if available.
+    if need_xefg || need_apex {
+        // Windows FG DLLs dynamically import MSVC runtime DLLs; preload them from the title folder if available.
         if let Some(game_dir) = &settings.game {
             let resolver = pengvin_hle::HleResolver::new(pengvin_hle::HostPolicy::none());
             for runtime_dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
@@ -299,7 +334,12 @@ pub fn run(args: Args) -> Result<()> {
                 }
             }
         }
+    }
+    if need_xefg {
         pengvin_hle::modules::fidelityfx::xess::attach_fg(&xefg_dir).map_err(anyhow::Error::msg)?;
+    }
+    if need_apex {
+        pengvin_hle::modules::fidelityfx::apex::attach(&apex_dir).map_err(anyhow::Error::msg)?;
     }
 
     let ctx = VkContext::global().map_err(|e| anyhow::anyhow!("VkContext::global: {e}"))?;
@@ -337,14 +377,28 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             println!("Replaying {} ...", spec.display_name());
         }
-        let mut pipe = if args.video {
-            let mp4 = out_dir.join(format!("{}.mp4", spec.label()));
-            Some(FfmpegPipe::spawn(&mp4, header.width, header.height, vid_fps)?)
+        let mp4_path = out_dir.join(format!("{}.mp4", spec.label()));
+        let want_vmaf = args.stride == spec.multiplier && args.stride >= 2;
+        let mut pipe = if args.video || want_vmaf {
+            Some(FfmpegPipe::spawn(&mp4_path, header.width, header.height, vid_fps)?)
+        } else {
+            None
+        };
+        let gt_mp4_path = out_dir.join(format!("ground_truth_{}x.mp4", spec.multiplier));
+        let mut gt_pipe = if want_vmaf {
+            Some(FfmpegPipe::spawn(&gt_mp4_path, header.width, header.height, vid_fps)?)
         } else {
             None
         };
         let report = run_backend(ctx, &header, &frames, spec, args.stride, |step| {
-            if let Some(p) = &mut pipe {
+            if want_vmaf {
+                if let (Some(p), Some(gp)) = (&mut pipe, &mut gt_pipe) {
+                    for (gen_img, gt_img) in step.generated_rgba.iter().zip(step.ground_truth_rgba.iter()) {
+                        p.write_frame(gen_img).map_err(|e| e.to_string())?;
+                        gp.write_frame(gt_img).map_err(|e| e.to_string())?;
+                    }
+                }
+            } else if let Some(p) = &mut pipe {
                 for gen_img in step.generated_rgba {
                     p.write_frame(gen_img).map_err(|e| e.to_string())?;
                 }
@@ -357,12 +411,15 @@ pub fn run(args: Args) -> Result<()> {
             {
                 let png = frames_dir.join(format!("{}_step{:04}.png", spec.label(), step.step));
                 let _ = save_rgba_png(&png, header.width, header.height, gen0);
-                if !saved_gt_png {
-                    if let Some(gt) = step.ground_truth_rgba {
+                if let Some(gt) = step.ground_truth_rgba.first() {
+                    let heatmap = diff_heatmap_rgba(gen0, gt);
+                    let hm_png = frames_dir.join(format!("{}_step{:04}_heatmap.png", spec.label(), step.step));
+                    let _ = save_rgba_png(&hm_png, header.width, header.height, &heatmap);
+                    if !saved_gt_png {
                         let gt_png = frames_dir.join(format!("ground_truth_step{:04}.png", step.step));
                         let _ = save_rgba_png(&gt_png, header.width, header.height, gt);
+                        saved_gt_png = true;
                     }
-                    saved_gt_png = true;
                 }
             }
             Ok(())
@@ -371,14 +428,27 @@ pub fn run(args: Args) -> Result<()> {
         if let Some(p) = pipe {
             p.finish()?;
         }
-        reports.push(report);
+        if let Some(gp) = gt_pipe {
+            gp.finish()?;
+        }
+        let vmaf = if want_vmaf && mp4_path.is_file() && gt_mp4_path.is_file() {
+            let score = compute_vmaf_ffmpeg(&mp4_path, &gt_mp4_path);
+            if !args.video {
+                let _ = std::fs::remove_file(&mp4_path);
+                let _ = std::fs::remove_file(&gt_mp4_path);
+            }
+            score
+        } else {
+            None
+        };
+        reports.push((report, vmaf));
     }
 
     print_summary(&header, args.stride, &reports);
 
     let json_reports: Vec<_> = reports
         .iter()
-        .map(|r| {
+        .map(|(r, vmaf)| {
             serde_json::json!({
                 "backend": r.spec.label(),
                 "display_name": r.spec.display_name(),
@@ -391,6 +461,8 @@ pub fn run(args: Args) -> Result<()> {
                 "gpu_ms_p95": r.gpu_ms_p95,
                 "gpu_ms_p99": r.gpu_ms_p99,
                 "gt_psnr_db": r.gt_psnr_db,
+                "gt_ssim": r.gt_ssim,
+                "gt_vmaf": vmaf,
                 "gt_mae": r.gt_mae,
                 "gt_samples": r.gt_samples,
             })

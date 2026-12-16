@@ -3,7 +3,6 @@
 use std::sync::OnceLock;
 
 use pengvin_core::config::{Entry, Origins, Section, Shape, Source};
-use pengvin_gpu::console::Console;
 use pengvin_loader::graphics_settings::{Graphics, Preset};
 
 use crate::run::failure::Failure;
@@ -70,10 +69,10 @@ const FLOAT_STEPS: &[(&str, &[f64])] = &[
         "graphics.directional_screen_space_shadow_quality",
         &[0.0, 0.25, 0.5, 0.75, 1.0],
     ),
-    ("graphics.grass_lod", &[0.5, 0.8, 1.0, 1.25, 1.5, 2.0]),
+    ("graphics.grass_lod", &[0.25, 0.5, 0.75, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0]),
     (
         "graphics.lod_scale",
-        &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0],
+        &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0],
     ),
     (
         "graphics.manual_mip_bias",
@@ -117,8 +116,10 @@ pub struct Row {
     pub base: Option<toml::Value>,
     /// The preset the next launch loads.
     pub preset: Preset,
-    /// `title.console` is the Series S, which decides what the console preset is.
-    pub series_s: bool,
+    /// The preset with none set: the title's pick for `title.console`.
+    pub console_preset: Preset,
+    /// On the preset's row: a setting's value differs from the preset's, so the list names it "Custom".
+    pub custom: bool,
 }
 
 /// The rows of `resolved`, one for each of [`KEYS`] and in that order.
@@ -133,7 +134,7 @@ pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
         .map_or(Source::File, Source::Profile);
     let entries = resolved.entries();
     let settings = &resolved.settings;
-    Ok(KEYS
+    let mut rows: Vec<Row> = KEYS
         .iter()
         .map(|key| {
             let entry = find(&entries, key).clone();
@@ -144,11 +145,40 @@ pub fn rows(resolved: &Resolved) -> Result<Vec<Row>, Failure> {
                     .find(|entry| entry.key == *key && entry.source == Source::File)
                     .and_then(|entry| entry.value.clone()),
                 preset: settings.graphics.preset,
-                series_s: settings.title.console == Console::SeriesS,
+                console_preset: settings::console_preset(settings.title.console),
+                custom: false,
                 entry,
             }
         })
-        .collect())
+        .collect();
+    mark_custom(&mut rows);
+    Ok(rows)
+}
+
+/// Marks the preset's row custom when a setting's value differs from the one its preset gives.
+pub fn mark_custom<'a>(rows: impl IntoIterator<Item = &'a mut Row>) {
+    let mut preset_row = None;
+    let mut custom = false;
+    for row in rows {
+        if row.optional() {
+            let own = row.entry.value.clone().unwrap_or_else(|| row.inherited());
+            custom |= !same(&own, find(under(row.preset), &row.entry.key).value.as_ref().expect("a preset value"));
+        } else {
+            preset_row = Some(row);
+        }
+    }
+    if let Some(row) = preset_row {
+        row.custom = custom;
+    }
+}
+
+/// What picking `preset` writes: the preset and every setting at the value it gives, so each starts from the
+/// preset and can be changed on its own.
+pub fn preset_fill(preset: Preset) -> Vec<(&'static str, toml::Value)> {
+    let values = under(preset);
+    std::iter::once(("graphics.preset", pengvin_core::config::shown(&preset).expect("a preset is a string")))
+        .chain(KEYS[1..].iter().map(|key| (*key, shortest(find(values, key).value.as_ref().expect("a preset value")))))
+        .collect()
 }
 
 impl Row {
@@ -162,12 +192,10 @@ impl Row {
         if let Some(value) = &self.base {
             return value.clone();
         }
-        let values = if self.optional() {
-            under(self.preset, self.series_s)
-        } else {
-            defaults()
-        };
-        find(values, &self.entry.key)
+        if !self.optional() {
+            return pengvin_core::config::shown(&self.console_preset).expect("a preset is a string");
+        }
+        find(under(self.preset), &self.entry.key)
             .value
             .clone()
             .expect("every setting has a value under every preset")
@@ -189,25 +217,11 @@ impl Row {
                 notes.push(format!("* From the {} preset.", self.preset_name()));
             }
         }
-        let key = self.entry.key.as_str();
-        if self.entry.value.is_none()
-            && matches!(
-                key,
-                "graphics.lod_scale" | "graphics.motion_blur" | "graphics.motion_blur_scale"
-            )
-        {
-            notes.push("A value saved by the pause menu takes priority in the title.".to_owned());
-        }
         notes.join(" ")
     }
 
     fn preset_name(&self) -> String {
-        let named = match self.preset {
-            Preset::Console if self.series_s => Preset::SeriesS,
-            Preset::Console => Preset::SeriesX,
-            named => named,
-        };
-        let value = pengvin_core::config::shown(&named).expect("a preset is a string");
+        let value = pengvin_core::config::shown(&self.preset).expect("a preset is a string");
         label(find(defaults(), "graphics.preset"), &value)
     }
 
@@ -262,6 +276,9 @@ impl Row {
                 })
                 .expect("the current value is listed")
         });
+        if self.custom {
+            picks[chosen].label = format!("Custom {}", picks[chosen].label);
+        }
         (picks, chosen)
     }
 }
@@ -280,10 +297,14 @@ fn entries_of(graphics: &Graphics) -> Vec<Entry> {
 }
 
 // Built once per preset: rows are redrawn far more often than a preset is picked.
-fn under(preset: Preset, series_s: bool) -> &'static [Entry] {
-    static UNDER: [[OnceLock<Vec<Entry>>; 2]; 5] = [const { [const { OnceLock::new() }; 2] }; 5];
-    UNDER[preset as usize][usize::from(series_s)]
-        .get_or_init(|| entries_of(&Graphics::preset_values(preset, series_s)))
+pub fn preset_label(preset: Preset) -> String {
+    let entry = find(defaults(), "graphics.preset");
+    label(entry, &pengvin_core::config::shown(&preset).expect("a preset is a string"))
+}
+
+fn under(preset: Preset) -> &'static [Entry] {
+    static UNDER: [OnceLock<Vec<Entry>>; 4] = [const { OnceLock::new() }; 4];
+    UNDER[preset as usize].get_or_init(|| entries_of(&Graphics::preset_values(preset)))
 }
 
 fn defaults() -> &'static [Entry] {
@@ -291,8 +312,20 @@ fn defaults() -> &'static [Entry] {
     DEFAULTS.get_or_init(|| entries_of(&Graphics::default()))
 }
 
-/// `value` of this setting as both UIs write it out.
+/// The graphics numbers that multiply a distance or a strength: shown, and listed, as percents.
+pub const PERCENT: [&str; 3] = ["graphics.lod_scale", "graphics.grass_lod", "graphics.motion_blur_scale"];
+
+pub fn next_launch(key: &str) -> bool {
+    use crate::settings::layout::{self, Applies};
+    layout::find(key).is_some_and(|(row, _)| row.applies == Applies::NextLaunch)
+}
+
 pub fn label(entry: &Entry, value: &toml::Value) -> String {
+    if PERCENT.contains(&entry.key.as_str())
+        && let Some(number) = value.as_float().or_else(|| value.as_integer().map(|n| n as f64))
+    {
+        return format!("{}%", (number * 100.0).round());
+    }
     if let Shape::Choice { options, .. } = &entry.shape
         && let Some(option) = options.iter().find(|option| option.value == *value)
     {
@@ -309,21 +342,11 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
 /// The warning for a value that aborted in a 4K test; `value` is the one in effect.
 pub fn warning(key: &str, value: Option<&toml::Value>) -> Option<&'static str> {
     match (key, value?.as_str()?) {
-        ("graphics.preset", "series_s") => {
-            Some("Series S at native 4K aborted at title+0x56a2afd on this stack (1080p ran).")
+        ("graphics.preset", "series_s") => Some("Crashed the title at native 4K in testing; 1080p ran."),
+        ("graphics.local_shadow_quality" | "graphics.global_illumination_quality", "ultra") => {
+            Some("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra.")
         }
-        ("graphics.local_shadow_quality", "ultra") => Some(
-            "Ultra with the PS5 Pro preset and 38 other quality settings on Ultra aborted in a 4K test on an earlier build of this stack (title+0x2219650, GPU pool 2).",
-        ),
-        ("graphics.global_illumination_quality", "ultra") => Some(
-            "Ultra with the PS5 Pro preset and 38 other quality settings on Ultra aborted in a 4K test on an earlier build of this stack (title+0x2473e88, transient memory).",
-        ),
-        ("graphics.rt_local_shadows", "high") => Some(
-            "High on its own aborted in a 4K test on an earlier build of this stack (title+0x2473e88, transient memory).",
-        ),
-        ("graphics.rt_local_shadows", "ultra") => Some(
-            "Ultra on its own aborted in a 4K test on an earlier build of this stack (title+0x2473e88, transient memory).",
-        ),
+        ("graphics.rt_local_shadows", "high" | "ultra") => Some("Crashed the title in a 4K test on its own."),
         _ => None,
     }
 }
@@ -409,6 +432,41 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_pick_writes_every_setting_at_the_value_the_preset_gives() {
+        for preset in [Preset::SeriesS, Preset::SeriesX, Preset::Ps5, Preset::Ps5Pro] {
+            let fill = preset_fill(preset);
+            let keys: Vec<&str> = fill.iter().map(|(key, _)| *key).collect();
+            assert_eq!(keys, KEYS, "{preset:?}: every key, the preset first");
+            // Written over a file that sets other values, the fill reads back as the preset with nothing custom.
+            let (_dir, file) = config("[graphics]\npreset = \"ps5\"\nlod_scale = 2.5\nlocal_shadow_quality = \"low\"\n");
+            let changes: Vec<(&str, Option<&toml::Value>)> = fill.iter().map(|(key, value)| (*key, Some(value))).collect();
+            settings::write_all(&file, None, &changes).expect("written");
+            let rows = open(&file, None);
+            assert_eq!(rows[0].preset, preset);
+            assert!(!rows[0].custom, "{preset:?}");
+            let values = Graphics::preset_values(preset);
+            assert_eq!(rows.iter().filter(|row| row.here).count(), KEYS.len(), "{preset:?}: each set here");
+            assert_eq!(settings::resolve(Some(&file), None, &[]).expect("resolves").settings.graphics.fields(), values.fields());
+        }
+    }
+
+    #[test]
+    fn the_preset_is_named_custom_while_a_setting_differs_from_it() {
+        // (case, file, the preset row's label)
+        let cases = [
+            ("nothing set", "", "Xbox Series X"),
+            ("a value equal to the preset's", "[graphics]\npreset = \"ps5\"\nlod_scale = 1.0\n", "PS5"),
+            ("a value off the preset's", "[graphics]\npreset = \"ps5\"\nlod_scale = 2.5\n", "Custom PS5"),
+            ("a base value under a profile", "[graphics]\nvrs_enabled = true\n[profile.p.graphics]\npreset = \"ps5_pro\"\n", "Custom PS5 Pro"),
+        ];
+        for (name, text, want) in cases {
+            let (_dir, file) = config(text);
+            let profile = text.contains("[profile.p").then_some("p");
+            assert_eq!(shown(row(&open(&file, profile), "graphics.preset")).1, want, "case {name}");
+        }
+    }
+
+    #[test]
     fn every_graphics_setting_is_in_exactly_one_group() {
         let (_dir, file) = config("");
         let entries = settings::resolve(Some(&file), None, &[])
@@ -464,7 +522,7 @@ mod tests {
         let (_dir, file) = config("[graphics]\nlod_scale = 1.35\nvehicle_hd_count = 5\n");
         let rows = open(&file, None);
         for (key, want, around) in [
-            ("graphics.lod_scale", "1.35", ["1.25", "1.5"]),
+            ("graphics.lod_scale", "135%", ["125%", "150%"]),
             ("graphics.vehicle_hd_count", "5", ["4", "6"]),
         ] {
             let (labels, chosen) = shown(row(&rows, key));
@@ -518,7 +576,7 @@ mod tests {
         );
     }
 
-    const PRESETS: [&str; 5] = ["console", "series_s", "series_x", "ps5", "ps5_pro"];
+    const PRESETS: [&str; 4] = ["series_s", "series_x", "ps5", "ps5_pro"];
 
     #[test]
     fn every_unset_row_names_the_value_every_preset_gives_it() {
@@ -615,24 +673,11 @@ mod tests {
     }
 
     #[test]
-    fn the_rows_under_an_older_control_say_that_it_takes_priority() {
-        let (_dir, file) = config("[graphics]\nlod_scale = 1.5\nmotion_blur = false\n");
-        let rows = open(&file, None);
-        for (key, older, said) in [
-            ("graphics.motion_blur", "pause menu", false),
-            ("graphics.motion_blur_scale", "pause menu", true),
-            ("graphics.sharpen_enabled", "pause menu", false),
-        ] {
-            assert_eq!(row(&rows, key).source_note().contains(older), said, "{key}");
-        }
-    }
-
-    #[test]
     fn the_preset_shows_its_value_and_offers_no_removal() {
         let (_dir, file) = config("");
         let rows = open(&file, None);
         let row = row(&rows, "graphics.preset");
-        assert_eq!(shown(row).1, "Console default");
+        assert_eq!(shown(row).1, "Xbox Series X");
         assert!(row.options().0.iter().all(|pick| pick.value.is_some()));
     }
 
@@ -647,7 +692,6 @@ mod tests {
             ("graphics.rt_local_shadows", "high", true),
             ("graphics.rt_local_shadows", "medium", false),
             ("graphics.preset", "series_s", true),
-            ("graphics.preset", "console", false),
             ("graphics.preset", "series_x", false),
             ("graphics.preset", "ps5", false),
             ("graphics.preset", "ps5_pro", false),

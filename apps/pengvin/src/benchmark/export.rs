@@ -5,15 +5,29 @@ use serde_json::{Map, Value};
 
 use super::{Error, EventKind, Evidence, GpuTimingStatus, PresentOutcome, Report, SCHEMA_VERSION, Segment, Verdict, stats};
 
-const REPORT_KEYS: [&str; 8] = [
+const REPORT_KEYS: [&str; 9] = [
     "schema_version",
     "evidence",
     "verdict",
     "statistics",
+    "shown",
     "diagnosis",
     "lows_definition",
     "hud",
     "timing",
+];
+const SHOWN_STATISTICS_KEYS: [&str; 11] = [
+    "interval_count",
+    "mean_fps",
+    "low_1_percent_fps",
+    "low_0_1_percent_fps",
+    "median_frame_ms",
+    "p99_frame_ms",
+    "p999_frame_ms",
+    "max_frame_ms",
+    "generated_frames",
+    "pacing_jitter_ms",
+    "pacing_p95_delta_ms",
 ];
 const EVIDENCE_KEYS: [&str; 8] = [
     "run_id",
@@ -43,7 +57,7 @@ const PROVENANCE_KEYS: [&str; 13] = [
 const REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
 const QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
 const VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
-const EVENT_KEYS: [&str; 14] = [
+const EVENT_KEYS: [&str; 16] = [
     "seq",
     "at_ns",
     "event",
@@ -58,6 +72,8 @@ const EVENT_KEYS: [&str; 14] = [
     "levels",
     "sampler",
     "losses",
+    "timestamps_ns",
+    "generated_count",
 ];
 const TIMING_KEYS: [&str; 10] = [
     "cpu_busy_ns", "gpu_busy_ns", "gpu_span_ns", "gfx_busy_ns", "composition_gpu_span_ns",
@@ -206,6 +222,9 @@ fn shareable(report: &Report) -> Result<Value, Error> {
         if measured.is_some() {
             value["statistics"]["diagnostic"] = Value::Bool(true);
         }
+    }
+    if let Some(shown) = stats::summarize_shown(&report.evidence) {
+        value["shown"] = serde_json::to_value(&shown).map_err(Error::Json)?;
     }
     value["diagnosis"] = serde_json::to_value(&diagnosis).map_err(Error::Json)?;
     for (index, segment) in diagnosis.segments.iter().enumerate() {
@@ -450,6 +469,7 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
             allow_optional(frame, "work", &WORK_KEYS)?;
         }
     }
+    allow_optional(report, "shown", &SHOWN_STATISTICS_KEYS)?;
     check_statistics(report)
 }
 

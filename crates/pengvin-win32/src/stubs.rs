@@ -2065,36 +2065,257 @@ pub(crate) unsafe extern "win64" fn GetAdaptersAddresses(
 
 const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
+const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
 const WINHTTP_OPTION_PROXY: u32 = 38;
-const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x800;
+const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x0000_0800;
+const WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE: u32 = 0x0002_0000;
+const WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: u32 = 0x0004_0000;
+const WINHTTP_CALLBACK_STATUS_READ_COMPLETE: u32 = 0x0008_0000;
+const WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE: u32 = 0x0010_0000;
+const WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE: u32 = 0x0040_0000;
+const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_STATUS_TEXT: u32 = 20;
+const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_QUERY_MODIFIER_MASK: u32 = 0xFFFF_0000;
 
 type WinHttpCallback = unsafe extern "win64" fn(HANDLE, usize, u32, *mut c_void, u32);
 
 #[derive(Default)]
 struct HttpSession {
+    async_mode: bool,
     callback: usize,
     notify: u32,
     options: HashMap<u32, Vec<u8>>,
 }
 
+struct HttpConnect {
+    async_mode: bool,
+    callback: usize,
+    notify: u32,
+    options: HashMap<u32, Vec<u8>>,
+}
+
+struct HttpRequest {
+    state_home: std::path::PathBuf,
+    verb: String,
+    object: String,
+    async_mode: bool,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    options: HashMap<u32, Vec<u8>>,
+    req_body: Vec<u8>,
+    total_len: usize,
+    status_code: u16,
+    resp_body: Vec<u8>,
+    resp_pos: usize,
+    dispatched: bool,
+}
+
 static HTTP_SESSIONS: LazyLock<Mutex<HashMap<usize, HttpSession>>> = LazyLock::new(Mutex::default);
+static HTTP_CONNECTS: LazyLock<Mutex<HashMap<usize, HttpConnect>>> = LazyLock::new(Mutex::default);
+static HTTP_REQUESTS: LazyLock<Mutex<HashMap<usize, HttpRequest>>> = LazyLock::new(Mutex::default);
 static NEXT_HTTP_SESSION: AtomicUsize = AtomicUsize::new(0x5100_0000);
 
 fn http_sessions() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpSession>> {
     HTTP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn http_connects() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpConnect>> {
+    HTTP_CONNECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn http_requests() -> pengvin_probe::MutexGuard<'static, HashMap<usize, HttpRequest>> {
+    HTTP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn is_http_session(handle: HANDLE) -> bool {
     http_sessions().contains_key(&(handle as usize))
+}
+
+fn is_any_http_handle(handle: HANDLE) -> bool {
+    let key = handle as usize;
+    http_sessions().contains_key(&key)
+        || http_connects().contains_key(&key)
+        || http_requests().contains_key(&key)
+}
+
+fn dispatch_achievements_request(req: &mut HttpRequest) {
+    if req.dispatched {
+        return;
+    }
+    req.dispatched = true;
+    let verb = req.verb.to_ascii_uppercase();
+    let (status, body) = pengvin_core::achievements::xsapi_request(&req.state_home, &verb, &req.req_body);
+    tracing::info!(
+        verb = %verb,
+        object = %req.object,
+        status,
+        resp_bytes = body.len(),
+        "achievements: virtual WinHTTP response"
+    );
+    req.status_code = status;
+    req.resp_body = body.into_bytes();
+    req.resp_pos = 0;
+}
+
+#[derive(Clone, Copy)]
+enum WinHttpInfo {
+    Empty,
+    Dword(u32),
+    Handle(usize),
+    ReadBuf(usize, u32),
+}
+
+struct WinHttpJob {
+    handle: usize,
+    dispatch_request: bool,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    status: u32,
+    info: WinHttpInfo,
+}
+
+struct WinHttpQueue {
+    jobs: std::collections::VecDeque<WinHttpJob>,
+    started: bool,
+}
+
+static WINHTTP_QUEUE: LazyLock<(Mutex<WinHttpQueue>, pengvin_probe::Condvar)> = LazyLock::new(|| {
+    (
+        Mutex::new(WinHttpQueue {
+            jobs: std::collections::VecDeque::new(),
+            started: false,
+        }),
+        pengvin_probe::Condvar::new(),
+    )
+});
+
+unsafe fn fire_winhttp_cb(
+    handle: HANDLE,
+    callback: usize,
+    notify: u32,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    info_len: u32,
+) {
+    if callback != 0 && (notify & status) != 0 {
+        // SAFETY: caller-registered WinHTTP status callback.
+        let cb: WinHttpCallback = unsafe { std::mem::transmute(callback) };
+        // SAFETY: standard WinHTTP status callback signature.
+        unsafe { cb(handle, context, status, info, info_len) };
+    }
+}
+
+unsafe fn run_winhttp_job(job: WinHttpJob) {
+    if job.dispatch_request {
+        let mut reqs = http_requests();
+        if let Some(req) = reqs.get_mut(&job.handle) {
+            dispatch_achievements_request(req);
+        }
+    }
+    let handle = job.handle as HANDLE;
+    match job.info {
+        WinHttpInfo::Empty => unsafe {
+            fire_winhttp_cb(handle, job.callback, job.notify, job.context, job.status, null_mut(), 0);
+        },
+        WinHttpInfo::Dword(mut value) => unsafe {
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                (&raw mut value).cast(),
+                size_of::<u32>() as u32,
+            );
+        },
+        WinHttpInfo::Handle(closed) => unsafe {
+            let mut h = closed as HANDLE;
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                (&raw mut h).cast(),
+                size_of::<HANDLE>() as u32,
+            );
+        },
+        WinHttpInfo::ReadBuf(ptr, len) => unsafe {
+            fire_winhttp_cb(
+                handle,
+                job.callback,
+                job.notify,
+                job.context,
+                job.status,
+                ptr as *mut c_void,
+                len,
+            );
+        },
+    }
+}
+
+fn winhttp_worker() {
+    let (lock, cv) = &*WINHTTP_QUEUE;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.jobs.is_empty() {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.jobs.pop_front().unwrap()
+        };
+        // SAFETY: executes caller's WinHTTP status callback off the caller's stack on a Win32 worker thread.
+        unsafe { run_winhttp_job(job) };
+    }
+}
+
+/// Dispatches `WINHTTP_FLAG_ASYNC` completion callbacks on a dedicated Win32 worker thread so
+/// WinHTTP calls return before invoking the caller's callback and chained `ReadData`/`SendRequest`
+/// loops never recurse on the caller's or a small fiber's stack.
+unsafe fn enqueue_winhttp_job(job: WinHttpJob) {
+    let (lock, cv) = &*WINHTTP_QUEUE;
+    let need_spawn = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if job.status != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING && !http_requests().contains_key(&job.handle) {
+            return;
+        }
+        let first = !state.started;
+        state.started = true;
+        state.jobs.push_back(job);
+        cv.notify_one();
+        first
+    };
+    if need_spawn && let Err(why) = crate::thread::spawn_title_thread("pengvin-winhttp", 0, winhttp_worker) {
+        tracing::error!(%why, "winhttp: failed to spawn async callback worker; running inline");
+        loop {
+            let next = {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(next) = state.jobs.pop_front() else {
+                    state.started = false;
+                    break;
+                };
+                next
+            };
+            unsafe { run_winhttp_job(next) };
+        }
+    }
 }
 
 /// A call on a handle that is not what it takes: a session where a connect or request handle
 /// belongs is `ERROR_WINHTTP_INCORRECT_HANDLE_TYPE`; anything else is no handle, as in Wine
 /// when `grab_object` fails.
 fn winhttp_bad_handle(handle: HANDLE) -> BOOL {
-    set_last_error(if is_http_session(handle) {
+    set_last_error(if is_any_http_handle(handle) {
         ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
     } else {
         ERROR_INVALID_HANDLE
@@ -2114,18 +2335,24 @@ pub(crate) unsafe extern "win64" fn WinHttpOpen(
     access: u32,
     _proxy: *const u16,
     _bypass: *const u16,
-    _flags: u32,
+    flags: u32,
 ) -> HANDLE {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         winhttp_once("HTTP proxy ignored", format!("access type {access}"));
     }
     let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
-    http_sessions().insert(handle, HttpSession::default());
+    http_sessions().insert(
+        handle,
+        HttpSession {
+            async_mode: (flags & WINHTTP_FLAG_ASYNC) != 0,
+            ..HttpSession::default()
+        },
+    );
     handle as HANDLE
 }
 
-/// No server is reachable: `ERROR_WINHTTP_CANNOT_CONNECT`, as the Wine path gives for any
-/// server that is not loopback (nothing answers on loopback natively).
+/// Refuses all external servers except `achievements.xboxlive.com`, which is answered locally by
+/// `pengvin_core::achievements` so Xbox/GDK achievement updates and queries work offline.
 pub(crate) unsafe extern "win64" fn WinHttpConnect(
     session: HANDLE,
     server: *const u16,
@@ -2136,12 +2363,29 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
         set_last_error(ERROR_INVALID_PARAMETER);
         return null_mut();
     }
-    if !is_http_session(session) {
+    let Some((async_mode, callback, notify)) = http_sessions()
+        .get(&(session as usize))
+        .map(|s| (s.async_mode, s.callback, s.notify))
+    else {
         set_last_error(ERROR_INVALID_HANDLE);
         return null_mut();
-    }
+    };
     // SAFETY: a NUL-terminated server name.
     let name = unsafe { wide_to_string(server) }.unwrap_or_default();
+    if name.eq_ignore_ascii_case("achievements.xboxlive.com") {
+        let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
+        http_connects().insert(
+            handle,
+            HttpConnect {
+                async_mode,
+                callback,
+                notify,
+                options: HashMap::new(),
+            },
+        );
+        tracing::info!(host = %name, port, "achievements: virtual WinHttpConnect opened");
+        return handle as HANDLE;
+    }
     winhttp_once("HTTP connection refused, offline", format!("{name}:{port}"));
     set_last_error(ERROR_WINHTTP_CANNOT_CONNECT);
     null_mut()
@@ -2149,70 +2393,358 @@ pub(crate) unsafe extern "win64" fn WinHttpConnect(
 
 pub(crate) unsafe extern "win64" fn WinHttpOpenRequest(
     connect: HANDLE,
-    _verb: *const u16,
-    _object: *const u16,
+    verb: *const u16,
+    object: *const u16,
     _version: *const u16,
     _referrer: *const u16,
     _types: *const *const u16,
     _flags: u32,
 ) -> HANDLE {
-    winhttp_bad_handle(connect);
-    null_mut()
+    let Some((async_mode, callback, notify)) = http_connects()
+        .get(&(connect as usize))
+        .map(|c| (c.async_mode, c.callback, c.notify))
+    else {
+        winhttp_bad_handle(connect);
+        return null_mut();
+    };
+    let verb_str = if verb.is_null() {
+        "GET".to_owned()
+    } else {
+        // SAFETY: NUL-terminated UTF-16 verb.
+        unsafe { wide_to_string(verb) }.unwrap_or_else(|| "GET".to_owned())
+    };
+    let object_str = if object.is_null() {
+        "/".to_owned()
+    } else {
+        // SAFETY: NUL-terminated UTF-16 path.
+        unsafe { wide_to_string(object) }.unwrap_or_else(|| "/".to_owned())
+    };
+    let handle = NEXT_HTTP_SESSION.fetch_add(4, Ordering::Relaxed);
+    http_requests().insert(
+        handle,
+        HttpRequest {
+            state_home: pengvin_core::paths::state_home(),
+            verb: verb_str,
+            object: object_str,
+            async_mode,
+            callback,
+            notify,
+            context: 0,
+            options: HashMap::new(),
+            req_body: Vec::new(),
+            total_len: 0,
+            status_code: 200,
+            resp_body: Vec::new(),
+            resp_pos: 0,
+            dispatched: false,
+        },
+    );
+    handle as HANDLE
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSendRequest(
     request: HANDLE,
     _headers: *const u16,
     _headers_len: u32,
-    _optional: *mut c_void,
-    _optional_len: u32,
-    _total_len: u32,
-    _context: usize,
+    optional: *mut c_void,
+    optional_len: u32,
+    total_len: u32,
+    context: usize,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        if context != 0 {
+            req.context = context;
+        }
+        req.total_len = total_len as usize;
+        if !optional.is_null() && optional_len > 0 {
+            // SAFETY: caller's `optional_len` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(optional.cast::<u8>(), optional_len as usize) };
+            req.req_body.extend_from_slice(slice);
+        }
+        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+                info: WinHttpInfo::Empty,
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpReceiveResponse(
     request: HANDLE,
     _reserved: *mut c_void,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let dispatch_now = !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                info: WinHttpInfo::Empty,
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpReadData(
     request: HANDLE,
-    _buf: *mut c_void,
-    _to_read: u32,
-    _read: *mut u32,
+    buf: *mut c_void,
+    to_read: u32,
+    read: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let (copied, cb_info) = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let remaining = req.resp_body.len().saturating_sub(req.resp_pos);
+        let n = (to_read as usize).min(remaining);
+        if n > 0 && !buf.is_null() {
+            // SAFETY: caller buffer holds `to_read >= n` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    req.resp_body[req.resp_pos..].as_ptr(),
+                    buf.cast::<u8>(),
+                    n,
+                );
+            }
+            req.resp_pos += n;
+        }
+        if !read.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *read = n as u32 };
+        }
+        (n as u32, req.async_mode.then_some((req.callback, req.notify, req.context)))
+    };
+    if let Some((callback, notify, ctx)) = cb_info {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request: false,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
+                info: WinHttpInfo::ReadBuf(buf as usize, copied),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpWriteData(
     request: HANDLE,
-    _buf: *const c_void,
-    _to_write: u32,
-    _written: *mut u32,
+    buf: *const c_void,
+    to_write: u32,
+    written: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let n = to_write;
+    let job = {
+        let mut reqs = http_requests();
+        let Some(req) = reqs.get_mut(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        if !buf.is_null() && to_write > 0 {
+            // SAFETY: caller's `to_write` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), to_write as usize) };
+            req.req_body.extend_from_slice(slice);
+        }
+        if !written.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *written = n };
+        }
+        let dispatch_now = req.req_body.len() >= req.total_len && !req.dispatched;
+        if req.async_mode {
+            Some((dispatch_now, req.callback, req.notify, req.context))
+        } else {
+            if dispatch_now {
+                dispatch_achievements_request(req);
+            }
+            None
+        }
+    };
+    if let Some((dispatch_request, callback, notify, ctx)) = job {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE,
+                info: WinHttpInfo::Dword(n),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpQueryDataAvailable(
     request: HANDLE,
-    _available: *mut u32,
+    available: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let (avail, cb_info) = {
+        let reqs = http_requests();
+        let Some(req) = reqs.get(&(request as usize)) else {
+            drop(reqs);
+            return winhttp_bad_handle(request);
+        };
+        let rem = req.resp_body.len().saturating_sub(req.resp_pos) as u32;
+        if !available.is_null() {
+            // SAFETY: caller's output pointer.
+            unsafe { *available = rem };
+        }
+        (rem, req.async_mode.then_some((req.callback, req.notify, req.context)))
+    };
+    if let Some((callback, notify, ctx)) = cb_info {
+        // SAFETY: queued to run on the WinHTTP async worker after this call returns.
+        unsafe {
+            enqueue_winhttp_job(WinHttpJob {
+                handle: request as usize,
+                dispatch_request: false,
+                callback,
+                notify,
+                context: ctx,
+                status: WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE,
+                info: WinHttpInfo::Dword(avail),
+            });
+        }
+    }
+    1
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpQueryHeaders(
     request: HANDLE,
-    _level: u32,
+    level: u32,
     _name: *const u16,
-    _buf: *mut c_void,
-    _buf_len: *mut u32,
+    buf: *mut c_void,
+    buf_len: *mut u32,
     _index: *mut u32,
 ) -> BOOL {
-    winhttp_bad_handle(request)
+    let reqs = http_requests();
+    let Some(req) = reqs.get(&(request as usize)) else {
+        drop(reqs);
+        return winhttp_bad_handle(request);
+    };
+    if buf_len.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let query = level & !WINHTTP_QUERY_MODIFIER_MASK;
+    let as_number = (level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
+    if as_number {
+        let val: u32 = match query {
+            WINHTTP_QUERY_STATUS_CODE => u32::from(req.status_code),
+            WINHTTP_QUERY_CONTENT_LENGTH => req.resp_body.len() as u32,
+            _ => {
+                set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            }
+        };
+        // SAFETY: caller's size pointer.
+        let room = unsafe { *buf_len } as usize;
+        // SAFETY: as above.
+        unsafe { *buf_len = size_of::<u32>() as u32 };
+        if buf.is_null() || room < size_of::<u32>() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        // SAFETY: `buf` holds at least 4 bytes.
+        unsafe { buf.cast::<u32>().write(val) };
+        return 1;
+    }
+    let text = match query {
+        WINHTTP_QUERY_STATUS_CODE => req.status_code.to_string(),
+        WINHTTP_QUERY_STATUS_TEXT => match req.status_code {
+            200 => "OK".into(),
+            304 => "Not Modified".into(),
+            _ => "Bad Request".into(),
+        },
+        WINHTTP_QUERY_CONTENT_LENGTH => req.resp_body.len().to_string(),
+        WINHTTP_QUERY_CONTENT_TYPE => "application/json; charset=utf-8".into(),
+        WINHTTP_QUERY_RAW_HEADERS_CRLF => {
+            let reason = if req.status_code == 304 {
+                "Not Modified"
+            } else if req.status_code >= 400 {
+                "Bad Request"
+            } else {
+                "OK"
+            };
+            format!(
+                "HTTP/1.1 {} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+                req.status_code,
+                req.resp_body.len()
+            )
+        }
+        _ => {
+            set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+            return 0;
+        }
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed_bytes = (wide.len() * 2) as u32;
+    // SAFETY: caller's size pointer.
+    let room = unsafe { *buf_len };
+    if buf.is_null() || room < needed_bytes {
+        // SAFETY: as above.
+        unsafe { *buf_len = needed_bytes };
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: `buf` holds `needed_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), buf.cast::<u16>(), wide.len());
+        *buf_len = ((wide.len() - 1) * 2) as u32;
+    }
+    1
 }
 
 /// A session's option as `WinHttpSetOption` set it; one it never set is
@@ -2256,20 +2788,18 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
     buf: *mut c_void,
     buf_len: u32,
 ) -> BOOL {
-    let mut sessions = http_sessions();
-    let Some(session) = sessions.get_mut(&(handle as usize)) else {
-        drop(sessions);
-        return winhttp_bad_handle(handle);
-    };
+    let key = handle as usize;
     if option == WINHTTP_OPTION_PROXY {
-        winhttp_once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
-        return 1;
+        if is_any_http_handle(handle) {
+            winhttp_once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+            return 1;
+        }
+        return winhttp_bad_handle(handle);
     }
     if buf.is_null() && buf_len != 0 {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // The context value is a pointer, whatever length is given.
     let len = if option == WINHTTP_OPTION_CONTEXT_VALUE { size_of::<usize>() } else { buf_len as usize };
     let value = if buf.is_null() {
         Vec::new()
@@ -2277,8 +2807,22 @@ pub(crate) unsafe extern "win64" fn WinHttpSetOption(
         // SAFETY: the caller's `len` bytes.
         unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec()
     };
-    session.options.insert(option, value);
-    1
+    if let Some(session) = http_sessions().get_mut(&key) {
+        session.options.insert(option, value);
+        return 1;
+    }
+    if let Some(conn) = http_connects().get_mut(&key) {
+        conn.options.insert(option, value);
+        return 1;
+    }
+    if let Some(req) = http_requests().get_mut(&key) {
+        if option == WINHTTP_OPTION_CONTEXT_VALUE && value.len() >= size_of::<usize>() {
+            req.context = usize::from_le_bytes(value[..size_of::<usize>()].try_into().unwrap_or_default());
+        }
+        req.options.insert(option, value);
+        return 1;
+    }
+    winhttp_bad_handle(handle)
 }
 
 pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
@@ -2292,7 +2836,7 @@ pub(crate) unsafe extern "win64" fn WinHttpSetTimeouts(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if is_http_session(handle) {
+    if is_any_http_handle(handle) {
         return 1;
     }
     winhttp_bad_handle(handle)
@@ -2308,37 +2852,68 @@ pub(crate) unsafe extern "win64" fn WinHttpAddRequestHeaders(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if http_requests().contains_key(&(request as usize)) {
+        return 1;
+    }
     winhttp_bad_handle(request)
 }
 
-/// Closes a session; a callback that asked for `HANDLE_CLOSING` hears of it first, on this
-/// thread, with the session's context value.
+/// Closes a session, connect, or request handle; a callback that asked for `HANDLE_CLOSING`
+/// hears of it first, on this thread, with the handle's context value.
 pub(crate) unsafe extern "win64" fn WinHttpCloseHandle(handle: HANDLE) -> BOOL {
-    let Some(session) = http_sessions().remove(&(handle as usize)) else {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if session.callback != 0 && session.notify & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING != 0 {
-        let context = session
+    let key = handle as usize;
+    let closed_info = if let Some(s) = http_sessions().remove(&key) {
+        let ctx = s
             .options
             .get(&WINHTTP_OPTION_CONTEXT_VALUE)
             .and_then(|v| v.get(..size_of::<usize>()))
-            .map_or(0, |b| {
-                usize::from_le_bytes(b.try_into().unwrap_or_default())
-            });
-        let mut closed = handle;
-        // SAFETY: the callback the title registered for this session.
-        let callback: WinHttpCallback = unsafe { std::mem::transmute(session.callback) };
-        // SAFETY: as Windows calls it: the handle, its context, the status and the handle as info.
-        unsafe {
-            callback(
-                handle,
-                context,
-                WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
-                (&raw mut closed).cast(),
-                size_of::<HANDLE>() as u32,
-            )
-        };
+            .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
+        Some((s.async_mode, s.callback, s.notify, ctx))
+    } else if let Some(c) = http_connects().remove(&key) {
+        let ctx = c
+            .options
+            .get(&WINHTTP_OPTION_CONTEXT_VALUE)
+            .and_then(|v| v.get(..size_of::<usize>()))
+            .map_or(0, |b| usize::from_le_bytes(b.try_into().unwrap_or_default()));
+        Some((c.async_mode, c.callback, c.notify, ctx))
+    } else if let Some(r) = http_requests().remove(&key) {
+        Some((r.async_mode, r.callback, r.notify, r.context))
+    } else {
+        None
+    };
+    let Some((async_mode, callback, notify, context)) = closed_info else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if callback != 0 && notify & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING != 0 {
+        if async_mode {
+            // SAFETY: queued on the FIFO worker so it runs after prior request callbacks.
+            unsafe {
+                enqueue_winhttp_job(WinHttpJob {
+                    handle: key,
+                    dispatch_request: false,
+                    callback,
+                    notify,
+                    context,
+                    status: WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                    info: WinHttpInfo::Handle(key),
+                });
+            }
+        } else {
+            let mut closed = handle;
+            // SAFETY: invokes caller's registered status callback in sync mode.
+            unsafe {
+                fire_winhttp_cb(
+                    handle,
+                    callback,
+                    notify,
+                    context,
+                    WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                    (&raw mut closed).cast(),
+                    size_of::<HANDLE>() as u32,
+                );
+            }
+        }
     }
     1
 }
@@ -2419,15 +2994,24 @@ pub(crate) unsafe extern "win64" fn WinHttpSetStatusCallback(
     flags: u32,
     _reserved: usize,
 ) -> *mut c_void {
-    let mut sessions = http_sessions();
-    let Some(session) = sessions.get_mut(&(handle as usize)) else {
-        drop(sessions);
-        winhttp_bad_handle(handle);
-        return WINHTTP_INVALID_STATUS_CALLBACK;
-    };
-    let before = std::mem::replace(&mut session.callback, callback as usize);
-    session.notify = flags;
-    before as *mut c_void
+    let key = handle as usize;
+    if let Some(session) = http_sessions().get_mut(&key) {
+        let before = std::mem::replace(&mut session.callback, callback as usize);
+        session.notify = flags;
+        return before as *mut c_void;
+    }
+    if let Some(conn) = http_connects().get_mut(&key) {
+        let before = std::mem::replace(&mut conn.callback, callback as usize);
+        conn.notify = flags;
+        return before as *mut c_void;
+    }
+    if let Some(req) = http_requests().get_mut(&key) {
+        let before = std::mem::replace(&mut req.callback, callback as usize);
+        req.notify = flags;
+        return before as *mut c_void;
+    }
+    winhttp_bad_handle(handle);
+    WINHTTP_INVALID_STATUS_CALLBACK
 }
 
 const ICU_DECODE: u32 = 0x1000_0000;
@@ -4927,5 +5511,137 @@ mod tests {
             }
             assert_eq!(DeleteDC(dc), 1);
         }
+    }
+
+    #[test]
+    fn winhttp_async_uses_sendrequest_complete_constant_and_dispatches_off_caller_stack() {
+        assert_eq!(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, 0x0040_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, 0x0010_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, 0x0008_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, 0x0004_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, 0x0002_0000);
+        assert_eq!(WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, 0x0000_0800);
+
+        struct Driver {
+            statuses: Vec<u32>,
+            body: Vec<u8>,
+            chunk: [u8; 32],
+            callback_depth: usize,
+            max_depth: usize,
+            done: std::sync::mpsc::Sender<Box<Driver>>,
+        }
+
+        unsafe extern "win64" fn cb(
+            req: HANDLE,
+            ctx: usize,
+            status: u32,
+            info: *mut c_void,
+            info_len: u32,
+        ) {
+            let state = unsafe { &mut *(ctx as *mut Driver) };
+            state.callback_depth += 1;
+            state.max_depth = state.max_depth.max(state.callback_depth);
+            state.statuses.push(status);
+
+            match status {
+                0x0040_0000 => {
+                    // WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE -> WinHttpReceiveResponse
+                    assert_eq!(unsafe { WinHttpReceiveResponse(req, null_mut()) }, 1);
+                }
+                0x0002_0000 => {
+                    // WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE -> QueryHeaders + QueryDataAvailable
+                    let mut code: u32 = 0;
+                    let mut len: u32 = size_of::<u32>() as u32;
+                    assert_eq!(
+                        unsafe {
+                            WinHttpQueryHeaders(
+                                req,
+                                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                null(),
+                                (&raw mut code).cast(),
+                                &raw mut len,
+                                null_mut(),
+                            )
+                        },
+                        1
+                    );
+                    assert_eq!(code, 200);
+                    assert_eq!(unsafe { WinHttpQueryDataAvailable(req, null_mut()) }, 1);
+                }
+                0x0004_0000 => {
+                    let avail = unsafe { *(info as *const u32) };
+                    if avail > 0 {
+                        let to_read = (avail as usize).min(state.chunk.len()) as u32;
+                        assert_eq!(
+                            unsafe {
+                                WinHttpReadData(
+                                    req,
+                                    state.chunk.as_mut_ptr().cast(),
+                                    to_read,
+                                    null_mut(),
+                                )
+                            },
+                            1
+                        );
+                    } else {
+                        assert_eq!(unsafe { WinHttpCloseHandle(req) }, 1);
+                    }
+                }
+                0x0008_0000 => {
+                    let n = info_len as usize;
+                    state.body.extend_from_slice(&state.chunk[..n]);
+                    assert_eq!(unsafe { WinHttpQueryDataAvailable(req, null_mut()) }, 1);
+                }
+                0x0000_0800 => {
+                    state.callback_depth -= 1;
+                    let finished = unsafe { Box::from_raw(ctx as *mut Driver) };
+                    let _ = finished.done.clone().send(finished);
+                    return;
+                }
+                other => panic!("unexpected WinHTTP status {other:#x}"),
+            }
+
+            state.callback_depth -= 1;
+        }
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let driver = Box::new(Driver {
+            statuses: Vec::new(),
+            body: Vec::new(),
+            chunk: [0; 32],
+            callback_depth: 0,
+            max_depth: 0,
+            done,
+        });
+        let ctx_ptr = Box::into_raw(driver) as usize;
+
+        let driver = unsafe {
+            let session = WinHttpOpen(w("Test").as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), WINHTTP_FLAG_ASYNC);
+            assert!(!session.is_null());
+            let conn = WinHttpConnect(session, w("achievements.xboxlive.com").as_ptr(), 443, 0);
+            assert!(!conn.is_null());
+            let req = WinHttpOpenRequest(conn, w("GET").as_ptr(), w("/users/xuid(0)/achievements").as_ptr(), null(), null(), null(), 0);
+            assert!(!req.is_null());
+            let dir = tempfile::tempdir().unwrap();
+            http_requests().get_mut(&(req as usize)).unwrap().state_home = dir.path().to_owned();
+            assert_eq!(
+                WinHttpSetStatusCallback(req, cb as *mut c_void, u32::MAX, 0),
+                null_mut()
+            );
+            assert_eq!(WinHttpSendRequest(req, null(), 0, null_mut(), 0, 0, ctx_ptr), 1);
+
+            let driver = finished.recv_timeout(std::time::Duration::from_secs(5)).expect("async WinHTTP sequence must complete");
+            assert_eq!(WinHttpCloseHandle(conn), 1);
+            assert_eq!(WinHttpCloseHandle(session), 1);
+            driver
+        };
+
+        assert_eq!(
+            driver.max_depth, 1,
+            "async WinHTTP callbacks must unwind instead of recursing on the same stack"
+        );
+        assert_eq!(driver.statuses.first().copied(), Some(0x0040_0000));
+        assert_eq!(driver.statuses.last().copied(), Some(0x0000_0800));
+        assert!(driver.body.len() > 200, "multi-chunk GET body must stream completely");
     }
 }

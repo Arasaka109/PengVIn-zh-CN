@@ -13,39 +13,37 @@ use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::FrameGeneration;
 use crate::tree_lod;
-pub use crate::tree_lod::{scale as tree_lod_distance, set as set_tree_lod_distance};
+pub use crate::tree_lod::scale as tree_lod_distance;
 
 use super::gameplay_fov::{self, Cam};
 use super::shared::{self, Rows};
 
 pub(super) mod draft;
 
-// Window mode, output size, frame rate, VSync, upscaler and quality are config.toml's: see `shared`.
-pub const DEFAULT_ASPECT_RATIO: i32 = 0;
-pub const DEFAULT_GAMMA: f32 = 15.0;          // 0..=30
+// Every row the page shows is a config.toml key: see `shared` and `settings::layout`.
+/// The minimap zoom the title's own is: `display.minimap_zoom`'s default.
 pub const DEFAULT_MINIMAP_ZOOM: i32 = 5;
-
-pub const DEFAULT_HUD_SCALE: f32 = 1.0;       // 0.80..=1.50
-
 pub const DEFAULT_FG_MODE: i32 = 0;           // Multiplier: index + 2, up to 6x
 pub const DEFAULT_FG_BACKEND: i32 = 0;
 
-pub const DEFAULT_TAA_MODE: i32 = 2;          // 0=Off, 1=TAA, 2=TAA2
-pub const DEFAULT_MOTION_BLUR: bool = true;
-pub const DEFAULT_MOTION_BLUR_SCALE: f32 = 1.0; // 0.25..=2.0
-pub const DEFAULT_VIEW_DISTANCE: f32 = 1.0;  // 1.0..=3.0; 1.0 is the title's own lodScale
 pub const DEFAULT_TEXTURE_DETAIL: i32 = 0;    // 0=Full, 1=1 Level Down, 2=2 Levels Down
 pub const DEFAULT_HDR_MODE: i32 = 0;          // 0=Auto, 1=Off, 2=On
 
-pub const DEFAULT_VERBOSE_LOGGING: bool = false;
+// The sidebar icon's look: no row changes it.
 pub const DEFAULT_SOLID_UNFOCUSED: bool = false;
 pub const DEFAULT_STROKE_WIDTH: f32 = 3.0;
 pub const DEFAULT_ICON_COLOR: i32 = 0;        // 0=White, 1=Vice Pink, 2=Cyan, 3=Gold
 pub const DEFAULT_ICON_SIZE_PRESET: i32 = 1;  // 0=Compact, 1=Standard, 2=Large
 pub const DEFAULT_ICON_OPACITY: f32 = 1.0;
 
-static INI_LOCK: Mutex<()> = Mutex::new(());
-static LAST_INI_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+/// The ends of the Level of Detail and Grass Detail Distance rows, and their step.
+pub const LOD_RANGE: (f32, f32) = (0.25, 3.0);
+pub const GRASS_RANGE: (f32, f32) = (0.25, 2.0);
+pub const DETAIL_STEP: f32 = 0.05;
+/// The ends of the Motion Blur Strength row, and its step.
+pub const BLUR_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+pub const BLUR_SCALE_STEP: f32 = 0.25;
+
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_dirty() {
@@ -71,7 +69,7 @@ pub fn save_or_retry() -> bool {
 
 // The shared settings, seeded from the resolved config by `seed`.
 static WINDOW_MODE: AtomicI32 = AtomicI32::new(0);
-static ASPECT_RATIO: AtomicI32 = AtomicI32::new(DEFAULT_ASPECT_RATIO);
+static ASPECT_RATIO: AtomicI32 = AtomicI32::new(0);
 enum OutputEdit {
     Unchanged,
     Pick(Option<Output>),
@@ -81,6 +79,7 @@ struct OutputChoice {
     confirmed: Option<Output>,
     edit: OutputEdit,
     prior_aspect: Option<i32>,
+    reset_aspect: bool,
 }
 
 impl OutputChoice {
@@ -97,7 +96,7 @@ impl OutputChoice {
     }
 }
 
-static OUTPUT: Mutex<OutputChoice> = Mutex::new(OutputChoice { confirmed: None, edit: OutputEdit::Unchanged, prior_aspect: None });
+static OUTPUT: Mutex<OutputChoice> = Mutex::new(OutputChoice { confirmed: None, edit: OutputEdit::Unchanged, prior_aspect: None, reset_aspect: false });
 /// The frame rate cap the page holds: the slider's, or config.toml's until the slider is moved.
 static FRAME_RATE: Mutex<Interval> = Mutex::new(Interval::Ms(10.0));
 static VSYNC_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -105,11 +104,15 @@ pub const GAMMA: u32 = 1;
 pub const TAA: u32 = 2;
 pub const BLUR: u32 = 4;
 pub const BLUR_SCALE: u32 = 8;
-pub const VIEW_DISTANCE: u32 = 16;
-/// Detail distance, grass distance and small objects (`config.toml`, so not in `OVERRIDES`).
-pub const GEOMETRY_FIELDS: u32 = 32;
+/// The title's lodScale: the Level of Detail row, `graphics.lod_scale`.
+pub const LOD: u32 = 16;
+/// The title's small-object size: the Small Objects row.
+pub const SMALL_OBJECTS: u32 = 32;
 /// The title's global illumination, which follows ray-traced lighting.
 pub const GI: u32 = 64;
+/// The title's grassLod: the Grass Detail Distance row, `graphics.grass_lod`.
+pub const GRASS: u32 = 128;
+/// The fields the engine writes over what the title holds: what config.toml sets at launch, and each row changed.
 static OVERRIDES: AtomicU32 = AtomicU32::new(0);
 /// The fields changed on the page this run.
 static PICKED: AtomicU32 = AtomicU32::new(0);
@@ -118,72 +121,25 @@ pub fn overrides() -> u32 {
     OVERRIDES.load(Ordering::Acquire)
 }
 
-/// The live rows' fields an explicit [graphics] value still holds: it beats the ini's until the row is picked.
-fn held_fields(graphics: &Graphics, picked: u32) -> u32 {
-    let set = [
-        (graphics.motion_blur.is_some(), BLUR),
-        (graphics.motion_blur_scale.is_some(), BLUR_SCALE),
-        (graphics.lod_scale.is_some(), VIEW_DISTANCE),
-    ];
-    set.into_iter().filter(|(set, _)| *set).fold(0, |held, (_, field)| held | field) & !picked
-}
-
-/// The run's [graphics], once the menu has read its settings.
-static BOOT_GRAPHICS: OnceLock<&Graphics> = OnceLock::new();
-
-/// The run's [graphics] while it holds the live row of `field`.
-fn held(field: u32) -> Option<&'static Graphics> {
-    let graphics = *BOOT_GRAPHICS.get()?;
-    (held_fields(graphics, PICKED.load(Ordering::Acquire)) & field != 0).then_some(graphics)
-}
-
-/// The ini's fields to apply at boot: a held one keeps what [graphics] gave the title.
-pub fn boot_fields() -> u32 {
-    let picked = PICKED.load(Ordering::Acquire);
-    overrides() & !BOOT_GRAPHICS.get().map_or(0, |graphics| held_fields(graphics, picked))
-}
-
-/// Whether `graphics.lod_scale`, not the View Distance row, is what the title runs with.
-pub fn view_distance_held() -> bool { held(VIEW_DISTANCE).is_some() }
-
-/// The value holding the live slider row `sid` when the slider's range and steps cannot show it.
-fn off_slider(graphics: &Graphics, picked: u32, sid: u32) -> Option<f32> {
-    let (field, value, snap): (_, _, fn(f32) -> f32) = match sid {
-        32 => (BLUR_SCALE, graphics.motion_blur_scale, snap_blur_scale),
-        50 => (VIEW_DISTANCE, graphics.lod_scale, snap_distance),
-        _ => return None,
-    };
-    value.filter(|&value| held_fields(graphics, picked) & field != 0 && snap(value) != value)
-}
-
-/// A row changed or reset on the page counts as picked at once, though the draft applies it when the page closes.
-pub(super) fn held_slider_value(sid: u32) -> Option<f32> {
-    if draft::edited(sid) {
-        return None;
-    }
-    applied_held_value(sid)
-}
-
-// What the title runs with: a held [graphics] value as it is, where the getters give the slider's nearest.
-// The title gets a change only once the draft applies it, so these do not count the draft as picked.
-fn applied_held_value(sid: u32) -> Option<f32> {
-    off_slider(BOOT_GRAPHICS.get()?, PICKED.load(Ordering::Acquire), sid)
-}
-pub fn running_view_distance() -> f32 { applied_held_value(50).unwrap_or_else(view_distance) }
-pub fn running_motion_blur_scale() -> f32 { applied_held_value(32).unwrap_or_else(motion_blur_scale) }
-
 fn change(field: u32) {
     PICKED.fetch_or(field, Ordering::Release);
     OVERRIDES.fetch_or(field, Ordering::Release);
     super::engine::mark_engine_dirty(field);
 }
 
+/// The title's gamma, 0 to 30: `display.gamma`'s, or the title's own once the engine has read it.
 static GAMMA_BITS: AtomicU32 = AtomicU32::new(0x4170_0000);
 
 /// The FOV rows (`gameplay_fov::Cam` order): horizontal degrees at 16:9, 0 = the title's own FOV.
 static FOV_DEGREES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static HUD_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static MINIMAP_ZOOM: AtomicI32 = AtomicI32::new(DEFAULT_MINIMAP_ZOOM);
+/// `input.mouse_sensitivity` and `input.mouse_aim_sensitivity`, in that order; 1.0 each by default.
+static SENSITIVITY_BITS: [AtomicU32; 2] = [const { AtomicU32::new(0x3f80_0000) }; 2];
+const SENSITIVITY_KEYS: [&str; 2] = ["input.mouse_sensitivity", "input.mouse_aim_sensitivity"];
+/// The pause menu's sensitivity sliders: 5% to 300% in 1% steps.
+pub const SENSITIVITY_RANGE: (f32, f32) = (0.05, 3.0);
+pub const SENSITIVITY_STEP: f32 = 0.01;
 
 static UPSCALER_BACKEND: AtomicI32 = AtomicI32::new(6);
 static UPSCALER_QUALITY: AtomicI32 = AtomicI32::new(2);
@@ -193,32 +149,27 @@ static FG_MODE: AtomicI32 = AtomicI32::new(DEFAULT_FG_MODE);
 static FG_BACKEND: AtomicI32 = AtomicI32::new(DEFAULT_FG_BACKEND);
 static FRAME_START: AtomicI32 = AtomicI32::new(1);
 static DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static ADVANCED_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
-static TAA_MODE: AtomicI32 = AtomicI32::new(DEFAULT_TAA_MODE);
-static MOTION_BLUR: AtomicBool = AtomicBool::new(DEFAULT_MOTION_BLUR);
+/// The title's anti-aliasing, 0 Off, 1 TAA, 2 TAA 2: `display.anti_aliasing`'s, or the title's own once read.
+static TAA_MODE: AtomicI32 = AtomicI32::new(2);
+static MOTION_BLUR: AtomicBool = AtomicBool::new(true);
 static MOTION_BLUR_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
-static VIEW_DISTANCE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static GRASS_LOD_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static TEXTURE_DETAIL: AtomicI32 = AtomicI32::new(DEFAULT_TEXTURE_DETAIL);
 /// `display.ray_tracing` as `RayTracing::ALL`'s index, and the Custom parts in `Part::ALL`'s order.
 static RAY_TRACING: AtomicI32 = AtomicI32::new(0);
 static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
-/// The Detail Distance, Grass Distance and Small Objects rows (`shared::GEOMETRY`): indexes into `Distance::ALL`,
-/// `Distance::ALL` and `SmallObjects::ALL`.
-static GEOMETRY: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+/// The Small Objects row: an index into `SmallObjects::ALL`.
+static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(DEFAULT_HDR_MODE);
 
-static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(DEFAULT_VERBOSE_LOGGING);
-static SOLID_UNFOCUSED: AtomicBool = AtomicBool::new(DEFAULT_SOLID_UNFOCUSED);
-static STROKE_WIDTH_BITS: AtomicU32 = AtomicU32::new(0x4040_0000);
-static ICON_COLOR: AtomicI32 = AtomicI32::new(DEFAULT_ICON_COLOR);
-static ICON_SIZE_PRESET: AtomicI32 = AtomicI32::new(DEFAULT_ICON_SIZE_PRESET);
-static ICON_OPACITY_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(false);
 
+/// The pause menu's own file from before every row was a config.toml key: a run moves what it holds into
+/// config.toml (`ini_move`).
 pub const INI: &str = "pengvin-menu.ini";
-
-pub fn ini_path() -> PathBuf {
-    super::data_dir().join(INI)
-}
 
 pub(super) fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines().filter_map(|raw| {
@@ -277,19 +228,19 @@ fn different_pacing(window: i32, interval: Interval, vsync: bool, start: i32) ->
     })
 }
 
-fn graphics_changed(detail: i32, mode: i32, parts: [bool; 3], geometry: [i32; 3]) -> bool {
+fn graphics_changed(detail: i32, mode: i32, parts: [bool; 3], small: i32) -> bool {
     let display = &crate::settings::get().display;
     let mode = crate::settings::RayTracing::ALL[mode as usize];
     live_output() != super::engine::boot_output_size()
         || output_unconfirmed()
         || detail != i32::from(display.texture_detail.drop())
-        || geometry != geometry_rows(display)
+        || small != small_objects_row(display.small_objects)
         || (display.load_ray_tracing && (mode != display.ray_tracing
             || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()))
 }
 
 pub fn display_changed() -> bool {
-    graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), [0, 1, 2].map(geometry))
+    graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), small_objects())
         || different_upscaler(upscaler_backend(), upscaler_quality(), fsr4_model(), dlss_preset())
         || different_pacing(window_mode(), frame_rate_interval(), vsync_enabled(), frame_start())
 }
@@ -304,7 +255,7 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending { changes: BTreeMap::new(), 
 
 struct Labelled<T> {
     rows: Rows<T>,
-    /// Each row's label as the stepper shows it: `label   N`, NUL-ended.
+    /// Each row's label as the stepper shows it, NUL-ended.
     labels: Vec<&'static [u8]>,
 }
 
@@ -313,8 +264,7 @@ impl<T> Labelled<T> {
         let labels = rows
             .labels
             .iter()
-            .enumerate()
-            .map(|(at, label)| &*Box::leak(format!("{label}   {}\0", at + 1).into_bytes().into_boxed_slice()))
+            .map(|label| &*Box::leak(format!("{label}\0").into_bytes().into_boxed_slice()))
             .collect();
         Self { rows, labels }
     }
@@ -345,8 +295,9 @@ static SEEDED: std::sync::Once = std::sync::Once::new();
 /// The shared settings as the run resolved them, once.
 pub(super) fn seed() {
     SEEDED.call_once(|| {
-        let _ = BOOT_GRAPHICS.set(&crate::settings::get().graphics);
-        let display = &crate::settings::get().display;
+        let settings = crate::settings::get();
+        let display = &settings.display;
+        seed_picture(settings);
         WINDOW_MODE.store(i32::from(!display.fullscreen), Ordering::SeqCst);
         OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).confirmed = display.output;
         store_frame_rate(display.frame_interval);
@@ -358,6 +309,7 @@ pub(super) fn seed() {
         FRAME_START.store(shared::frame_start_index(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(display.vignette);
         DEPTH_OF_FIELD.store(display.depth_of_field, Ordering::SeqCst);
+        ADVANCED_GRAPHICS.store(display.advanced_graphics, Ordering::SeqCst);
         let boot = Applied {
             window: window_mode(),
             interval: display.frame_interval,
@@ -372,7 +324,92 @@ pub(super) fn seed_graphics(display: &crate::settings::Display) {
     TEXTURE_DETAIL.store(i32::from(display.texture_detail.drop()), Ordering::SeqCst);
     FSR4_MODEL.store(display.fsr4_model.row(), Ordering::SeqCst);
     store_ray_tracing(display);
-    store_geometry(display);
+    SMALL_OBJECTS_ROW.store(small_objects_row(display.small_objects), Ordering::SeqCst);
+}
+
+/// The [graphics] values a run starts with: what config.toml sets, else what its preset gives.
+fn graphics_of(settings: &crate::settings::Settings) -> Graphics {
+    let preset = Graphics::preset_values(settings.graphics.preset);
+    let own = &settings.graphics;
+    Graphics {
+        lod_scale: own.lod_scale.or(preset.lod_scale),
+        grass_lod: own.grass_lod.or(preset.grass_lod),
+        motion_blur: own.motion_blur.or(preset.motion_blur),
+        motion_blur_scale: own.motion_blur_scale.or(preset.motion_blur_scale),
+        ..Graphics::default()
+    }
+}
+
+/// The rows past the shared ones, as config.toml gives them; a key it leaves unset keeps the title's own.
+fn seed_picture(settings: &crate::settings::Settings) {
+    let display = &settings.display;
+    let mut fields = 0;
+    if let Some(gamma) = display.gamma {
+        GAMMA_BITS.store((gamma.title() as f32).to_bits(), Ordering::SeqCst);
+        fields |= GAMMA;
+    }
+    if let Some(aa) = display.anti_aliasing {
+        TAA_MODE.store(aa as i32, Ordering::SeqCst);
+        fields |= TAA;
+    }
+    let graphics = graphics_of(settings);
+    LOD_SCALE_BITS.store(graphics.lod_scale.unwrap_or(1.0).to_bits(), Ordering::SeqCst);
+    GRASS_LOD_BITS.store(graphics.grass_lod.unwrap_or(1.0).to_bits(), Ordering::SeqCst);
+    MOTION_BLUR.store(graphics.motion_blur.unwrap_or(true), Ordering::SeqCst);
+    MOTION_BLUR_SCALE_BITS.store(graphics.motion_blur_scale.unwrap_or(1.0).to_bits(), Ordering::SeqCst);
+    // The title's parser keeps lodScale and grassLod at 1.0 at most: the engine writes what config.toml asks.
+    if settings.graphics.lod_scale.is_some() {
+        fields |= LOD;
+    }
+    if settings.graphics.grass_lod.is_some() {
+        fields |= GRASS;
+    }
+    for cam in Cam::ALL {
+        FOV_DEGREES[cam as usize].store(fov_of(display, cam).map_or(0, crate::settings::Fov::get), Ordering::SeqCst);
+    }
+    HUD_SCALE_BITS.store(display.hud_scale.get().to_bits(), Ordering::SeqCst);
+    for (bits, value) in SENSITIVITY_BITS.iter().zip([settings.input.mouse_sensitivity, settings.input.mouse_aim_sensitivity]) {
+        bits.store(value.get().to_bits(), Ordering::SeqCst);
+    }
+    MINIMAP_ZOOM.store(display.minimap_zoom.get(), Ordering::SeqCst);
+    tree_lod::set(display.tree_lod_distance.get() as f32);
+    ASPECT_RATIO.store(display.aspect_ratio.row(), Ordering::SeqCst);
+    VERBOSE_LOGGING.store(settings.dev.menu_verbose, Ordering::SeqCst);
+    OVERRIDES.fetch_or(fields, Ordering::Release);
+}
+
+/// What the engine read the title holding at boot, for the rows config.toml leaves to the title.
+pub(super) fn title_picture(gamma: u32, taa: u32) {
+    if overrides() & GAMMA == 0 {
+        GAMMA_BITS.store((gamma.min(30) as f32).to_bits(), Ordering::SeqCst);
+    }
+    if overrides() & TAA == 0 {
+        TAA_MODE.store(taa.min(2) as i32, Ordering::SeqCst);
+    }
+}
+
+// What a reset goes back to: the value the next launch gets once the page takes its key out.
+pub(super) fn inherited_gamma() -> f32 {
+    inherited_settings().display.gamma.map_or_else(super::engine::boot_gamma, |gamma| gamma.title() as f32)
+}
+pub(super) fn inherited_taa() -> i32 {
+    inherited_settings().display.anti_aliasing.map_or_else(super::engine::boot_taa, |aa| aa as i32)
+}
+pub(super) fn inherited_lod() -> f32 { graphics_of(inherited_settings()).lod_scale.unwrap_or(1.0) }
+pub(super) fn inherited_grass() -> f32 { graphics_of(inherited_settings()).grass_lod.unwrap_or(1.0) }
+pub(super) fn inherited_blur() -> bool { graphics_of(inherited_settings()).motion_blur.unwrap_or(true) }
+pub(super) fn inherited_blur_scale() -> f32 { graphics_of(inherited_settings()).motion_blur_scale.unwrap_or(1.0) }
+pub(super) fn inherited_fov(cam: Cam) -> i32 {
+    fov_of(&inherited_settings().display, cam).map_or(0, crate::settings::Fov::get) as i32
+}
+
+fn fov_of(display: &crate::settings::Display, cam: Cam) -> Option<crate::settings::Fov> {
+    match cam {
+        Cam::ThirdFoot => display.fov_third_person_foot,
+        Cam::ThirdVehicle => display.fov_third_person_vehicle,
+        Cam::FirstFoot => display.fov_first_person_foot,
+        Cam::FirstVehicle => display.fov_first_person_vehicle,
+    }
 }
 
 /// Whether a `--set` gave `key` for this run: it wins over config.toml on the next launch too.
@@ -406,7 +443,7 @@ fn inherited() -> crate::settings::Display {
     inherited_settings().display.clone()
 }
 
-fn inherited_settings() -> &'static crate::settings::Settings {
+pub(super) fn inherited_settings() -> &'static crate::settings::Settings {
     static INHERITED: OnceLock<crate::settings::Settings> = OnceLock::new();
     INHERITED.get_or_init(|| inherited_from(crate::settings::written()))
 }
@@ -429,7 +466,7 @@ pub fn set_window_mode(v: i32) {
 }
 
 pub const ASPECTS: &[(&str, Option<f32>)] = &[
-    ("Auto", None),
+    ("Match monitor", None),
     ("16:9", Some(16.0 / 9.0)),
     ("16:10", Some(16.0 / 10.0)),
     ("21:9", Some(21.0 / 9.0)),
@@ -441,9 +478,14 @@ pub const LAST_ASPECT: i32 = ASPECTS.len() as i32 - 1;
 
 pub fn aspect_ratio() -> i32 { ASPECT_RATIO.load(Ordering::Relaxed) }
 pub fn set_aspect_ratio(v: i32) {
+    edit_aspect_ratio(v, false);
+}
+
+fn edit_aspect_ratio(v: i32, reset: bool) {
     let aspect = v.clamp(0, LAST_ASPECT);
     let mut output = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     let old = ASPECT_RATIO.swap(aspect, Ordering::SeqCst);
+    output.reset_aspect = reset;
     if old == aspect {
         return;
     }
@@ -458,10 +500,7 @@ pub fn set_aspect_ratio(v: i32) {
     }
 }
 pub fn aspect_ratio_name(v: i32) -> &'static str {
-    match ASPECTS.get(v as usize) {
-        Some(&(name, Some(_))) => name,
-        _ => "Auto (Monitor)",
-    }
+    ASPECTS.get(v as usize).unwrap_or(&ASPECTS[0]).0
 }
 pub fn aspect_ratio_value(v: i32) -> Option<f32> {
     ASPECTS.get(v as usize)?.1
@@ -515,16 +554,19 @@ pub fn finish_output(confirmed: bool) {
     let needs_confirm = output.needs_confirm(live);
     let selected = output.selected();
     let edit = std::mem::replace(&mut output.edit, OutputEdit::Unchanged);
-    if let Some(old) = output.prior_aspect.take() {
-        if needs_confirm && !confirmed {
+    let reset = std::mem::take(&mut output.reset_aspect);
+    let prior = output.prior_aspect.take();
+    if needs_confirm && !confirmed {
+        if let Some(old) = prior {
             ASPECT_RATIO.store(old, Ordering::SeqCst);
         }
+        return;
+    }
+    if reset || prior.is_some_and(|old| old != aspect_ratio()) {
+        queue(shared::ASPECT_RATIO, (!reset).then(|| crate::settings::AspectRatio::ALL[aspect_ratio() as usize]));
         mark_dirty();
     }
     let OutputEdit::Pick(value) = edit else { return };
-    if needs_confirm && !confirmed {
-        return;
-    }
     output.confirmed = selected;
     drop(output);
     queue(shared::OUTPUT, value);
@@ -565,8 +607,16 @@ pub fn frame_generation() -> bool { pengvin_gpu::frame_generation_running() }
 
 pub fn gamma() -> f32 { f32::from_bits(GAMMA_BITS.load(Ordering::Relaxed)).clamp(0.0, 30.0) }
 pub fn set_gamma(v: f32) {
-    GAMMA_BITS.store(v.round().clamp(0.0, 30.0).to_bits(), Ordering::SeqCst);
+    let v = v.round().clamp(0.0, 30.0);
+    GAMMA_BITS.store(v.to_bits(), Ordering::SeqCst);
     change(GAMMA);
+    queue(shared::GAMMA, crate::settings::Gamma::new(v as u32).ok());
+}
+fn reset_gamma() {
+    // Unset, the title's own: what it held at boot, which the engine writes back.
+    GAMMA_BITS.store(inherited_gamma().to_bits(), Ordering::SeqCst);
+    change(GAMMA);
+    queue::<bool>(shared::GAMMA, None);
 }
 
 /// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Game default" (nothing written).
@@ -575,6 +625,7 @@ fn set_fov_degrees(cam: Cam, deg: u32) {
     let deg = gameplay_fov::snap_degrees(deg);
     FOV_DEGREES[cam as usize].store(deg, Ordering::SeqCst);
     gameplay_fov::note_changed(cam, deg);
+    queue(shared::FOV[cam as usize], crate::settings::Fov::new(deg).ok());
 }
 pub fn fov_third_foot() -> i32 { fov_degrees(Cam::ThirdFoot) as i32 }
 pub fn set_fov_third_foot(v: i32) { set_fov_degrees(Cam::ThirdFoot, v.max(0) as u32) }
@@ -592,10 +643,15 @@ pub fn set_hud_scale(v: f32) {
     if !super::boot_state().is_some_and(|st| st.use_vi_ultrawide) {
         super::ultrawide::apply_hud_scale(snapped);
     }
+    queue(shared::HUD_SCALE, crate::settings::HudScale::new(snapped).ok());
 }
 
 pub fn minimap_zoom() -> i32 { MINIMAP_ZOOM.load(Ordering::Relaxed) }
-pub fn set_minimap_zoom(level: i32) { MINIMAP_ZOOM.store(level.clamp(1, 10), Ordering::Relaxed); }
+pub fn set_minimap_zoom(level: i32) {
+    let level = level.clamp(1, 10);
+    MINIMAP_ZOOM.store(level, Ordering::Relaxed);
+    queue(shared::MINIMAP_ZOOM, crate::settings::MinimapZoom::new(level).ok());
+}
 
 pub fn upscaler_backend() -> i32 { UPSCALER_BACKEND.load(Ordering::Relaxed).clamp(0, 6) }
 pub fn set_upscaler_backend(v: i32) {
@@ -610,11 +666,9 @@ pub fn set_upscaler_backend(v: i32) {
         return;
     }
     UPSCALER_BACKEND.store(c, Ordering::SeqCst);
-    if let Some(upscaler) = shared::upscaler_of(b) {
-        queue(shared::UPSCALER, Some(upscaler));
-        if !supports_generation(c) {
-            set_frame_gen_backend(0);
-        }
+    queue(shared::UPSCALER, Some(shared::upscaler_of(b)));
+    if !supports_generation(c) {
+        set_frame_gen_backend(0);
     }
 }
 
@@ -645,7 +699,7 @@ pub fn upscaler_quality_name(v: i32) -> &'static str {
 
 pub fn quality_name(backend: i32, v: i32) -> &'static str {
     let upscaler = shared::upscaler_of(super::gpu_caps::UpscalerBackend::from_i32(backend));
-    shared::quality_of(v).label(upscaler.unwrap_or(pengvin_loader::resolution::Upscaler::Off))
+    shared::quality_of(v).label(upscaler)
 }
 
 fn dlss_rows() -> &'static Labelled<Active> {
@@ -732,6 +786,7 @@ fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
         Mode::Full => 3,
         Mode::Xefg => 4,
         Mode::Apex => 5,
+        Mode::Fsr => 1,
     }
 }
 
@@ -788,7 +843,8 @@ pub fn frame_gen_mode_name(v: i32) -> &'static str {
     match v { 1 => "3x", 2 => "4x", 3 => "5x", 4 => "6x", _ => "2x" }
 }
 
-pub fn variable_multiplier(backend: i32) -> bool { matches!(backend, 2..=5) }
+/// The backend takes a multiplier: DLSS-G, XeFG, Apex, and AMD's with the FSR multi-frame generation shim.
+pub fn variable_multiplier(backend: i32) -> bool { draft::multiplier_top(backend) != 0 }
 pub fn frame_gen_backend() -> i32 { FG_BACKEND.load(Ordering::Relaxed).clamp(0, 5) }
 fn supports_generation(backend: i32) -> bool {
     use super::gpu_caps::UpscalerBackend;
@@ -975,64 +1031,148 @@ pub fn set_controller_speaker(v: bool) {
 
 pub fn taa_mode() -> i32 { TAA_MODE.load(Ordering::Relaxed).clamp(0, 2) }
 pub fn set_taa_mode(v: i32) {
-    TAA_MODE.store(v.clamp(0, 2), Ordering::SeqCst);
+    let v = v.clamp(0, 2);
+    TAA_MODE.store(v, Ordering::SeqCst);
     change(TAA);
+    queue(shared::ANTI_ALIASING, Some(crate::settings::AntiAliasing::ALL[v as usize]));
+}
+fn reset_taa_mode() {
+    TAA_MODE.store(inherited_taa(), Ordering::SeqCst);
+    change(TAA);
+    queue::<bool>(shared::ANTI_ALIASING, None);
 }
 pub fn taa_mode_name(v: i32) -> &'static str {
     match v { 0 => "Off", 1 => "TAA", _ => "TAA 2" }
 }
 
-// Motion blur, its intensity and View Distance: the getters give what runs, the `saved_` ones what the ini keeps.
-pub fn motion_blur() -> bool { held(BLUR).and_then(|graphics| graphics.motion_blur).unwrap_or_else(saved_motion_blur) }
-fn saved_motion_blur() -> bool { MOTION_BLUR.load(Ordering::Relaxed) }
+// Motion blur, its strength, Level of Detail and Grass Detail Distance: `graphics.*` keys the page changes live.
+pub fn motion_blur() -> bool { MOTION_BLUR.load(Ordering::Relaxed) }
 pub fn set_motion_blur(v: bool) {
     MOTION_BLUR.store(v, Ordering::SeqCst);
     change(BLUR);
+    queue(shared::MOTION_BLUR, Some(v));
+}
+fn reset_motion_blur() {
+    MOTION_BLUR.store(inherited_blur(), Ordering::SeqCst);
+    change(BLUR);
+    queue::<bool>(shared::MOTION_BLUR, None);
 }
 
-/// The title's `lodScale`: how far out objects keep their detailed models. The title allows 1.0 at most; PengVIn
-/// writes the launch value into its settings from the streaming tick (`mips::lod_scale`), and a change
-/// through `SettingsManager::set`. A lower value shows at once; a higher one only from the next launch (blur9).
-pub fn view_distance() -> f32 {
-    held(VIEW_DISTANCE).and_then(|graphics| graphics.lod_scale).map_or_else(saved_view_distance, |scale| scale.clamp(1.0, 3.0))
-}
-fn saved_view_distance() -> f32 { f32::from_bits(VIEW_DISTANCE_BITS.load(Ordering::Relaxed)).clamp(1.0, 3.0) }
-fn snap_distance(v: f32) -> f32 {
-    (v.clamp(1.0, 3.0) * 4.0).round() / 4.0
+/// `v` on a row's steps, inside its ends.
+pub fn snap(v: f32, (low, high): (f32, f32), step: f32) -> f32 {
+    ((v.clamp(low, high) / step).round() * step * 1000.0).round() / 1000.0
 }
 
-pub fn set_view_distance(v: f32) {
+/// The value `key` is written as: the f32 the row holds, as its shortest decimal.
+fn written(v: f32) -> f64 {
+    v.to_string().parse().unwrap_or(f64::from(v))
+}
+
+/// The title's `lodScale`: how far out objects keep their detailed models. The title's parser allows 1.0 at most;
+/// PengVIn writes the launch value into its settings from the streaming tick (`mips::lod_scale`), and a change
+/// through `SettingsManager::set`.
+pub fn set_tree_lod_distance(value: f32) {
+    tree_lod::set(value);
+    queue(shared::TREE_LOD, Some(tree_lod::scale() as i32));
+}
+
+fn reset_tree_lod_distance() {
+    tree_lod::set(inherited_settings().display.tree_lod_distance.get() as f32);
+    queue::<i32>(shared::TREE_LOD, None);
+}
+
+pub fn lod_scale() -> f32 { f32::from_bits(LOD_SCALE_BITS.load(Ordering::Relaxed)) }
+pub fn set_lod_scale(v: f32) {
     if !v.is_finite() { return; }
-    let bits = snap_distance(v).to_bits();
-    if bits == view_distance().to_bits() { return; }
-    VIEW_DISTANCE_BITS.store(bits, Ordering::SeqCst);
-    change(VIEW_DISTANCE);
+    let v = snap(v, LOD_RANGE, DETAIL_STEP);
+    LOD_SCALE_BITS.store(v.to_bits(), Ordering::SeqCst);
+    change(LOD);
+    queue(shared::LOD_SCALE, Some(written(v)));
+}
+fn reset_lod_scale() {
+    LOD_SCALE_BITS.store(inherited_lod().to_bits(), Ordering::SeqCst);
+    change(LOD);
+    queue::<bool>(shared::LOD_SCALE, None);
 }
 
-fn reset_view_distance() {
-    let held = view_distance_held();
-    let default = DEFAULT_VIEW_DISTANCE.to_bits();
-    if VIEW_DISTANCE_BITS.swap(default, Ordering::SeqCst) != default || held {
-        change(VIEW_DISTANCE);
-    }
+/// Whether Level of Detail was changed in the menu this run: from then on `SettingsManager::set` carries it, and
+/// the streaming tick no longer writes the launch value.
+pub fn picked_lod_scale() -> bool { PICKED.load(Ordering::Relaxed) & LOD != 0 }
+
+/// The title's `grassLod`: how far grass keeps its detail.
+pub fn grass_lod() -> f32 { f32::from_bits(GRASS_LOD_BITS.load(Ordering::Relaxed)) }
+pub fn set_grass_lod(v: f32) {
+    if !v.is_finite() { return; }
+    let v = snap(v, GRASS_RANGE, DETAIL_STEP);
+    GRASS_LOD_BITS.store(v.to_bits(), Ordering::SeqCst);
+    change(GRASS);
+    queue(shared::GRASS_LOD, Some(written(v)));
+}
+fn reset_grass_lod() {
+    GRASS_LOD_BITS.store(inherited_grass().to_bits(), Ordering::SeqCst);
+    change(GRASS);
+    queue::<bool>(shared::GRASS_LOD, None);
 }
 
-/// Whether View Distance was changed in the menu this run: from then on `SettingsManager::set` carries it, and the
-/// streaming tick no longer writes the launch value.
-pub fn picked_view_distance() -> bool { PICKED.load(Ordering::Relaxed) & VIEW_DISTANCE != 0 }
-
-pub fn motion_blur_scale() -> f32 {
-    held(BLUR_SCALE).and_then(|graphics| graphics.motion_blur_scale).map_or_else(saved_motion_blur_scale, |scale| scale.clamp(0.25, 2.0))
-}
-fn saved_motion_blur_scale() -> f32 { f32::from_bits(MOTION_BLUR_SCALE_BITS.load(Ordering::Relaxed)).clamp(0.25, 2.0) }
-fn snap_blur_scale(v: f32) -> f32 {
-    ((v * 4.0).round() / 4.0).clamp(0.25, 2.0)
-}
-
+pub fn motion_blur_scale() -> f32 { f32::from_bits(MOTION_BLUR_SCALE_BITS.load(Ordering::Relaxed)) }
 pub fn set_motion_blur_scale(v: f32) {
-    let snapped = snap_blur_scale(v);
-    MOTION_BLUR_SCALE_BITS.store(snapped.to_bits(), Ordering::SeqCst);
+    if !v.is_finite() { return; }
+    let v = snap(v, BLUR_SCALE_RANGE, BLUR_SCALE_STEP);
+    MOTION_BLUR_SCALE_BITS.store(v.to_bits(), Ordering::SeqCst);
     change(BLUR_SCALE);
+    queue(shared::MOTION_BLUR_SCALE, Some(written(v)));
+}
+fn reset_motion_blur_scale() {
+    MOTION_BLUR_SCALE_BITS.store(inherited_blur_scale().to_bits(), Ordering::SeqCst);
+    change(BLUR_SCALE);
+    queue::<bool>(shared::MOTION_BLUR_SCALE, None);
+}
+
+fn reset_fov(cam: Cam) {
+    let deg = inherited_fov(cam) as u32;
+    FOV_DEGREES[cam as usize].store(deg, Ordering::SeqCst);
+    gameplay_fov::note_changed(cam, deg);
+    queue::<bool>(shared::FOV[cam as usize], None);
+}
+
+/// Sensitivity `which` (0 the camera's, 1 aiming's) as its slider holds it.
+pub fn sensitivity(which: usize) -> f32 {
+    f32::from_bits(SENSITIVITY_BITS[which].load(Ordering::Relaxed))
+}
+/// On the slider's 1% grid; written to config.toml for the next launch.
+pub fn set_sensitivity(which: usize, v: f32) {
+    let snapped = sensitivity_step(v);
+    SENSITIVITY_BITS[which].store(snapped.to_bits(), Ordering::SeqCst);
+    queue(SENSITIVITY_KEYS[which], pengvin_hle::settings::Sensitivity::new(snapped).ok());
+}
+/// `v` on the sliders' 1% grid, inside their range.
+fn sensitivity_step(v: f32) -> f32 {
+    let (low, high) = SENSITIVITY_RANGE;
+    ((v * 100.0).round() / 100.0).clamp(low, high)
+}
+pub fn mouse_sensitivity() -> f32 { sensitivity(0) }
+pub fn set_mouse_sensitivity(v: f32) { set_sensitivity(0, v) }
+pub fn aim_sensitivity() -> f32 { sensitivity(1) }
+pub fn set_aim_sensitivity(v: f32) { set_sensitivity(1, v) }
+fn reset_sensitivity(which: usize) {
+    let input = &inherited_settings().input;
+    let value = [input.mouse_sensitivity, input.mouse_aim_sensitivity][which];
+    SENSITIVITY_BITS[which].store(value.get().to_bits(), Ordering::SeqCst);
+    queue::<bool>(SENSITIVITY_KEYS[which], None);
+}
+
+fn reset_hud_scale() {
+    set_hud_scale(inherited_settings().display.hud_scale.get());
+    queue::<bool>(shared::HUD_SCALE, None);
+}
+
+fn reset_minimap_zoom() {
+    set_minimap_zoom(inherited_settings().display.minimap_zoom.get());
+    queue::<bool>(shared::MINIMAP_ZOOM, None);
+}
+
+fn reset_aspect_ratio() {
+    edit_aspect_ratio(inherited_settings().display.aspect_ratio.row(), true);
 }
 
 /// The FSR 4 Model row (`Fsr4Model::ALL`).
@@ -1083,43 +1223,28 @@ fn store_ray_tracing(display: &crate::settings::Display) {
     }
 }
 
-/// A geometry row's choice: 0..=3 for the distances, 0..=2 for Small Objects.
-pub fn geometry(row: usize) -> i32 { GEOMETRY[row].load(Ordering::Relaxed).clamp(0, geometry_last(row)) }
-pub fn geometry_last(row: usize) -> i32 {
-    if row == 2 { crate::settings::SmallObjects::ALL.len() as i32 - 1 } else { crate::settings::Distance::ALL.len() as i32 - 1 }
-}
+/// The Small Objects row: an index into `SmallObjects::ALL`.
+pub fn small_objects() -> i32 { SMALL_OBJECTS_ROW.load(Ordering::Relaxed).clamp(0, small_objects_last()) }
+pub fn small_objects_last() -> i32 { crate::settings::SmallObjects::ALL.len() as i32 - 1 }
 /// Applies live: the title's settings get the multiplied value at the next flush.
-pub fn set_geometry(row: usize, v: i32) {
-    GEOMETRY[row].store(v.clamp(0, geometry_last(row)), Ordering::SeqCst);
-    super::engine::mark_engine_dirty(GEOMETRY_FIELDS);
-    let v = geometry(row) as usize;
-    match row {
-        2 => queue(shared::GEOMETRY[row], Some(crate::settings::SmallObjects::ALL[v])),
-        _ => queue(shared::GEOMETRY[row], Some(crate::settings::Distance::ALL[v])),
-    }
+pub fn set_small_objects(v: i32) {
+    SMALL_OBJECTS_ROW.store(v.clamp(0, small_objects_last()), Ordering::SeqCst);
+    super::engine::mark_engine_dirty(SMALL_OBJECTS);
+    queue(shared::SMALL_OBJECTS, Some(crate::settings::SmallObjects::ALL[small_objects() as usize]));
 }
-/// What the title's own detail distance, grass distance and small-object size are multiplied by.
-pub fn geometry_scales() -> [f32; 3] {
-    use crate::settings::{Distance, SmallObjects};
-    [Distance::ALL[geometry(0) as usize].scale(), Distance::ALL[geometry(1) as usize].scale(), SmallObjects::ALL[geometry(2) as usize].scale()]
+/// What the title's own small-object size is multiplied by.
+pub fn small_objects_scale() -> f32 {
+    crate::settings::SmallObjects::ALL[small_objects() as usize].scale()
 }
 
-fn geometry_rows(display: &crate::settings::Display) -> [i32; 3] {
-    use crate::settings::{Distance, SmallObjects};
-    let at = |d: Distance| Distance::ALL.iter().position(|x| *x == d).unwrap_or(0) as i32;
-    [at(display.detail_distance), at(display.grass_distance), SmallObjects::ALL.iter().position(|x| *x == display.small_objects).unwrap_or(0) as i32]
+fn small_objects_row(small: crate::settings::SmallObjects) -> i32 {
+    crate::settings::SmallObjects::ALL.iter().position(|x| *x == small).unwrap_or(0) as i32
 }
 
-fn store_geometry(display: &crate::settings::Display) {
-    for (row, v) in GEOMETRY.iter().zip(geometry_rows(display)) {
-        row.store(v, Ordering::SeqCst);
-    }
-}
-
-fn reset_geometry(row: usize) {
-    GEOMETRY[row].store(geometry_rows(&inherited_settings().display)[row], Ordering::SeqCst);
-    super::engine::mark_engine_dirty(GEOMETRY_FIELDS);
-    queue::<bool>(shared::GEOMETRY[row], None);
+fn reset_small_objects() {
+    SMALL_OBJECTS_ROW.store(small_objects_row(inherited_settings().display.small_objects), Ordering::SeqCst);
+    super::engine::mark_engine_dirty(SMALL_OBJECTS);
+    queue::<bool>(shared::SMALL_OBJECTS, None);
 }
 
 fn apply_ray_tracing() {
@@ -1152,51 +1277,26 @@ pub fn set_hdr_mode(v: i32) {
 }
 
 pub fn verbose_logging() -> bool { VERBOSE_LOGGING.load(Ordering::Relaxed) }
-pub fn set_verbose_logging(v: bool) { VERBOSE_LOGGING.store(v, Ordering::SeqCst); }
-
-pub fn solid_unfocused_icon() -> bool { SOLID_UNFOCUSED.load(Ordering::Relaxed) }
-pub fn set_solid_unfocused_icon(v: bool) {
-    SOLID_UNFOCUSED.store(v, Ordering::SeqCst);
-    super::icon::mark_style_dirty();
+pub fn set_verbose_logging(v: bool) {
+    VERBOSE_LOGGING.store(v, Ordering::SeqCst);
+    queue(shared::MENU_VERBOSE, Some(v));
+}
+fn reset_verbose_logging() {
+    VERBOSE_LOGGING.store(inherited_settings().dev.menu_verbose, Ordering::SeqCst);
+    queue::<bool>(shared::MENU_VERBOSE, None);
 }
 
-pub fn icon_stroke_width() -> f32 { f32::from_bits(STROKE_WIDTH_BITS.load(Ordering::Relaxed)).clamp(1.0, 6.0) }
-pub fn set_icon_stroke_width(v: f32) {
-    let clamped = (v * 2.0).round() / 2.0;
-    STROKE_WIDTH_BITS.store(clamped.clamp(1.0, 6.0).to_bits(), Ordering::SeqCst);
-    super::icon::mark_style_dirty();
-}
-
-pub fn icon_color() -> i32 { ICON_COLOR.load(Ordering::Relaxed).clamp(0, 3) }
-pub fn set_icon_color(v: i32) {
-    ICON_COLOR.store(v.clamp(0, 3), Ordering::SeqCst);
-    super::icon::mark_style_dirty();
-}
-pub fn icon_color_name(idx: i32) -> &'static str {
-    match idx { 1 => "Vice Pink", 2 => "Cyan", 3 => "Gold", _ => "White" }
-}
+pub fn solid_unfocused_icon() -> bool { DEFAULT_SOLID_UNFOCUSED }
+pub fn icon_stroke_width() -> f32 { DEFAULT_STROKE_WIDTH }
+pub fn icon_color() -> i32 { DEFAULT_ICON_COLOR }
 pub fn icon_color_rgb(idx: i32) -> u32 {
     match idx { 1 => 0x00FF_5CA8, 2 => 0x0038_E8FF, 3 => 0x00FF_D15C, _ => 0x00FF_FFFF }
 }
-
-pub fn icon_size_preset() -> i32 { ICON_SIZE_PRESET.load(Ordering::Relaxed).clamp(0, 2) }
-pub fn set_icon_size_preset(v: i32) {
-    ICON_SIZE_PRESET.store(v.clamp(0, 2), Ordering::SeqCst);
-    super::icon::mark_style_dirty();
-}
-pub fn icon_size_name(idx: i32) -> &'static str {
-    match idx { 0 => "Compact (80%)", 2 => "Large (120%)", _ => "Standard (100%)" }
-}
+pub fn icon_size_preset() -> i32 { DEFAULT_ICON_SIZE_PRESET }
 pub fn icon_size_scale(idx: i32) -> f32 {
     match idx { 0 => 0.80, 2 => 1.20, _ => 1.00 }
 }
-
-pub fn icon_opacity() -> f32 { f32::from_bits(ICON_OPACITY_BITS.load(Ordering::Relaxed)).clamp(0.2, 1.0) }
-pub fn set_icon_opacity(v: f32) {
-    let rounded = (v * 10.0).round() / 10.0;
-    ICON_OPACITY_BITS.store(rounded.clamp(0.2, 1.0).to_bits(), Ordering::SeqCst);
-    super::icon::mark_style_dirty();
-}
+pub fn icon_opacity() -> f32 { DEFAULT_ICON_OPACITY }
 
 
 pub(super) fn parse_bool(v: &str) -> Option<bool> {
@@ -1232,212 +1332,14 @@ pub fn reconcile_with_gpu_caps() {
     }
 }
 
-pub fn reload_if_changed_on_disk() {
-    let path = ini_path();
-    let cur_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-    let changed = LAST_INI_MTIME
-        .lock()
-        .map(|prev| cur_mtime.is_some() && *prev != cur_mtime)
-        .unwrap_or(false);
-    if changed {
-        load();
-        reconcile_with_gpu_caps();
-    }
-}
-
-fn tree_distance_from_ini(text: &str) -> f32 {
-    entries(text)
-        .filter_map(|(k, v)| (k == "tree_lod_distance").then_some(v))
-        .last()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(tree_lod::DEFAULT)
-}
-
+/// The page's values as the run's config.toml gives them.
 pub fn load() {
     seed();
-    let _g = INI_LOCK.lock();
-    let path = ini_path();
-    let cur_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        super::log(&format!("config: no {} found, using defaults", path.display()));
-        return;
-    };
-    if let Ok(mut prev) = LAST_INI_MTIME.lock() {
-        *prev = cur_mtime;
-    }
-    let legacy = text.starts_with("// PengVIn native pause-menu options.") && text.contains("log_forwarders = ");
-    let mut fields = 0;
-    let mut zoom = DEFAULT_MINIMAP_ZOOM;
-    let mut old_fov_scale = None;
-    let mut fov_rows_seen = false;
-    for (k, v) in entries(&text) {
-        match k {
-            "verbose_logging" => if let Some(b) = parse_bool(v) { VERBOSE_LOGGING.store(b, Ordering::SeqCst); },
-            "solid_unfocused_icon" => if let Some(b) = parse_bool(v) { SOLID_UNFOCUSED.store(b, Ordering::SeqCst); },
-            "icon_stroke_width" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { STROKE_WIDTH_BITS.store(f.clamp(1.0, 6.0).to_bits(), Ordering::SeqCst); },
-            "icon_color" => if let Ok(i) = v.parse::<i32>() { ICON_COLOR.store(i.clamp(0, 3), Ordering::SeqCst); },
-            "icon_size_preset" => if let Ok(i) = v.parse::<i32>() { ICON_SIZE_PRESET.store(i.clamp(0, 2), Ordering::SeqCst); },
-            "icon_opacity" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { ICON_OPACITY_BITS.store(f.clamp(0.2, 1.0).to_bits(), Ordering::SeqCst); },
-            "aspect_ratio" => if let Ok(i) = v.parse::<i32>() { ASPECT_RATIO.store(i.clamp(0, LAST_ASPECT), Ordering::SeqCst); },
-            "minimap_zoom" => zoom = v.parse().unwrap_or(DEFAULT_MINIMAP_ZOOM),
-            "gamma" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { GAMMA_BITS.store(f.clamp(0.0, 30.0).to_bits(), Ordering::SeqCst); fields |= GAMMA; },
-            "fov_scale" => old_fov_scale = v.parse::<f32>().ok().filter(|f| f.is_finite()),
-            k if Cam::ALL.iter().any(|cam| cam.key() == k) => {
-                if let Some(cam) = Cam::ALL.into_iter().find(|cam| cam.key() == k)
-                    && let Ok(d) = v.parse::<u32>()
-                {
-                    FOV_DEGREES[cam as usize].store(gameplay_fov::snap_degrees(d), Ordering::SeqCst);
-                    fov_rows_seen = true;
-                }
-            }
-            "hud_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { HUD_SCALE_BITS.store(f.clamp(0.8, 1.5).to_bits(), Ordering::SeqCst); },
-            "taa_mode" => if let Ok(i) = v.parse::<i32>() { TAA_MODE.store(i.clamp(0, 2), Ordering::SeqCst); fields |= TAA; },
-            "motion_blur" => if let Some(b) = parse_bool(v) { MOTION_BLUR.store(b, Ordering::SeqCst); fields |= BLUR; },
-            "motion_blur_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { MOTION_BLUR_SCALE_BITS.store(f.clamp(0.25, 2.0).to_bits(), Ordering::SeqCst); fields |= BLUR_SCALE; },
-            "view_distance" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { VIEW_DISTANCE_BITS.store(snap_distance(f).to_bits(), Ordering::SeqCst); },
-            _ => {}
-        }
-    }
-    if legacy {
-        if gamma() == DEFAULT_GAMMA { fields &= !GAMMA; }
-        if taa_mode() == DEFAULT_TAA_MODE { fields &= !TAA; }
-        if saved_motion_blur() == DEFAULT_MOTION_BLUR { fields &= !BLUR; }
-        if saved_motion_blur_scale() == DEFAULT_MOTION_BLUR_SCALE { fields &= !BLUR_SCALE; }
-    }
-    if !fov_rows_seen {
-        migrate_fov_scale(old_fov_scale);
-    }
-    OVERRIDES.store(fields, Ordering::Release);
-    set_minimap_zoom(zoom);
-    set_tree_lod_distance(tree_distance_from_ini(&text));
-    super::icon::mark_style_dirty();
-    super::log(&format!("config: loaded {} -> {}", path.display(), summary()));
-}
-
-/// An ini from before the per-camera FOV rows: its Player FOV Scale becomes the on-foot rows, in the degrees that
-/// scale gave each camera (the vehicle rows stay at Game default); 1.00 or no scale leaves every row at Game default.
-/// The next save writes the rows and drops `fov_scale`.
-fn migrate_fov_scale(old: Option<f32>) {
-    let Some(k) = old else { return };
-    let (third, first) = gameplay_fov::migrate_old_scale(k);
-    FOV_DEGREES[Cam::ThirdFoot as usize].store(third, Ordering::SeqCst);
-    FOV_DEGREES[Cam::FirstFoot as usize].store(first, Ordering::SeqCst);
-    let shown = |d: u32| if d == 0 { "Game default".to_owned() } else { format!("{d} deg") };
-    super::log(&format!(
-        "config: old fov_scale = {k:.2} carried over once: third person on foot {}, first person on foot {}, vehicle rows Game default",
-        shown(third),
-        shown(first)
-    ));
-    if third != 0 || first != 0 {
-        mark_dirty();
-    }
-}
-
-/// What the menu saves over an ini that holds `before`.
-fn ini_text(before: &str) -> String {
-    with_unmoved_lines(format_ini(), before)
-}
-
-/// `fresh` with the old display lines `before` still holds, as they were: until a run moves them into
-/// config.toml (a move that failed tries again next run), the ini is the only place they are kept.
-fn with_unmoved_lines(mut fresh: String, before: &str) -> String {
-    let unmoved: Vec<&str> = before.lines().filter(|line| shared::is_old_ini_line(line)).collect();
-    if !unmoved.is_empty() {
-        if !fresh.ends_with('\n') {
-            fresh.push('\n');
-        }
-        for line in unmoved {
-            fresh.push_str(line);
-            fresh.push('\n');
-        }
-    }
-    fresh
-}
-
-fn format_ini() -> String {
-    use std::fmt::Write;
-    let mut ini = format!(
-        "// PengVIn native pause-menu options. Saved automatically when changed in-game.\n\
-         // Missing or invalid entries use their default; unknown entries are ignored.\n\
-         // Window mode, output size, frame rate, VSync, the upscaler, frame generation, HDR and Anti-Lag 2 are config.toml's.\n\
-         \n\
-         // Display & Window\n\
-         aspect_ratio = {}\n\
-         minimap_zoom = {}\n\
-         \n\
-         // Field of view per camera: horizontal degrees at 16:9 (60 to 130); 0 keeps the title's own\n\
-         fov_third_person_foot = {}\n\
-         fov_third_person_vehicle = {}\n\
-         fov_first_person_foot = {}\n\
-         fov_first_person_vehicle = {}\n\
-         \n\
-         // Ultrawide (VI-Ultrawide)\n\
-         hud_scale = {:.2}\n\
-         \n\
-         // PengVIn UI & Sidebar Vector Icon\n\
-         verbose_logging = {}\n\
-         solid_unfocused_icon = {}\n\
-         icon_stroke_width = {:.1}\n\
-         icon_color = {}\n\
-         icon_size_preset = {}\n\
-         icon_opacity = {:.1}\n",
-        OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).prior_aspect.unwrap_or_else(aspect_ratio),
-        minimap_zoom(),
-        fov_degrees(Cam::ThirdFoot),
-        fov_degrees(Cam::ThirdVehicle),
-        fov_degrees(Cam::FirstFoot),
-        fov_degrees(Cam::FirstVehicle),
-        hud_scale(),
-        u8::from(verbose_logging()),
-        u8::from(solid_unfocused_icon()),
-        icon_stroke_width(),
-        icon_color(),
-        icon_size_preset(),
-        icon_opacity(),
-    );
-    let fields = overrides();
-    if fields & GAMMA != 0 { let _ = writeln!(ini, "gamma = {:.0}", gamma()); }
-    if fields & TAA != 0 { let _ = writeln!(ini, "taa_mode = {}", taa_mode()); }
-    if fields & BLUR != 0 { let _ = writeln!(ini, "motion_blur = {}", u8::from(saved_motion_blur())); }
-    if saved_view_distance() != DEFAULT_VIEW_DISTANCE { let _ = writeln!(ini, "view_distance = {:.2}", saved_view_distance()); }
-    if tree_lod_distance() != tree_lod::DEFAULT { let _ = writeln!(ini, "tree_lod_distance = {:.2}", tree_lod_distance()); }
-    if fields & BLUR_SCALE != 0 { let _ = writeln!(ini, "motion_blur_scale = {:.2}", saved_motion_blur_scale()); }
-    ini
+    super::log(&format!("config: read config.toml -> {}", summary()));
 }
 
 pub fn save() -> bool {
-    let ini = save_ini();
-    let config = write_back();
-    ini && config
-}
-
-fn save_ini() -> bool {
-    let _g = INI_LOCK.lock();
-    let path = ini_path();
-    // Read first, so the old display lines it may still hold are kept; one that cannot be read is left alone.
-    let before = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            super::log(&format!("config: FAILED to read {} before saving it: {e}", path.display()));
-            return false;
-        }
-    };
-    let content = ini_text(&before);
-    match std::fs::write(&path, content) {
-        Ok(()) => {
-            if let Ok(mut prev) = LAST_INI_MTIME.lock() {
-                *prev = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-            }
-            super::log(&format!("config: saved {} ({})", path.display(), summary()));
-            true
-        }
-        Err(e) => {
-            super::log(&format!("config: FAILED to save {}: {e}", path.display()));
-            false
-        }
-    }
+    write_back()
 }
 
 /// What [`apply_ini_move`] does to a pause-menu ini from before, worked out without writing anything.
@@ -1724,6 +1626,18 @@ fn reset_vignette() {
     queue::<bool>(shared::VIGNETTE, None);
 }
 
+/// "Show advanced": the Graphics tab lists the title's own graphics settings too.
+pub fn advanced_graphics() -> bool { ADVANCED_GRAPHICS.load(Ordering::Relaxed) }
+pub fn set_advanced_graphics(v: bool) {
+    ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
+    queue(shared::ADVANCED_GRAPHICS, Some(v));
+}
+
+fn reset_advanced_graphics() {
+    ADVANCED_GRAPHICS.store(inherited_settings().display.advanced_graphics, Ordering::SeqCst);
+    queue::<bool>(shared::ADVANCED_GRAPHICS, None);
+}
+
 fn reset_depth_of_field() {
     DEPTH_OF_FIELD.store(inherited_settings().display.depth_of_field, Ordering::SeqCst);
     queue::<bool>(shared::DEPTH_OF_FIELD, None);
@@ -1753,7 +1667,7 @@ fn reset_controller_speaker() {
 
 pub fn summary() -> String {
     format!(
-        "win={} res={} fps={} vsync={} fov={}/{}/{}/{} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} tree_lod={:.2} icon=({},{:.1},{},{},{:.1})",
+        "win={} res={} fps={} vsync={} fov={}/{}/{}/{} hud={:.2} ups={} q={} dlss_p={} fg={} fg_backend={} hdr={} frame_start={} lod={} grass={} trees={} blur={}/{}",
         super::display::mode_name(window_mode()),
         output_res_name(output_res_preset()),
         frame_rate_name(),
@@ -1770,12 +1684,11 @@ pub fn summary() -> String {
         frame_gen_backend_name(frame_gen_backend()),
         hdr_mode(),
         frame_start_name(frame_start()),
+        lod_scale(),
+        grass_lod(),
         tree_lod_distance(),
-        u8::from(solid_unfocused_icon()),
-        icon_stroke_width(),
-        icon_color_name(icon_color()),
-        icon_size_name(icon_size_preset()),
-        icon_opacity(),
+        u8::from(motion_blur()),
+        motion_blur_scale(),
     )
 }
 
@@ -1787,54 +1700,30 @@ mod tests {
     #[test]
     fn tree_lod_ini_defaults_to_stock_for_missing_or_invalid_values() {
         for value in ["NaN", "inf", "-inf", "", "invalid"] {
-            assert_eq!(tree_distance_from_ini(&format!("tree_lod_distance = {value}")), 1.0);
+            assert!(shared::from_old_ini(&format!("tree_lod_distance = {value}")).is_empty());
         }
-        assert_eq!(tree_distance_from_ini("view_distance = 2.5"), 1.0);
-        assert_eq!(tree_distance_from_ini("tree_lod_distance = 1.75 # test"), 1.75);
+        assert!(shared::from_old_ini("view_distance = 2.5").iter().all(|(key, _)| *key != shared::TREE_LOD));
+        assert_eq!(shared::from_old_ini("tree_lod_distance = 1.75 # test"), [(shared::TREE_LOD, toml::Value::Integer(2))]);
     }
 
     const BOOT: Applied = Applied { window: 0, interval: Interval::Ms(16.0), vsync: false };
 
     #[test]
-    fn an_explicit_graphics_value_holds_its_live_row_until_the_row_is_picked() {
-        let set = Graphics { motion_blur: Some(false), motion_blur_scale: Some(1.5), lod_scale: Some(0.75), ..Graphics::default() };
+    fn a_detail_slider_value_lands_on_a_step_inside_its_ends_and_is_written_as_shown() {
+        // (case, asked, ends, step, kept, written)
         let cases = [
-            ("nothing set", Graphics::default(), 0, 0),
-            ("all three set", set.clone(), 0, BLUR | BLUR_SCALE | VIEW_DISTANCE),
-            ("one row picked", set.clone(), BLUR, BLUR_SCALE | VIEW_DISTANCE),
-            ("all picked", set, BLUR | BLUR_SCALE | VIEW_DISTANCE, 0),
+            ("on a step", 1.5, LOD_RANGE, DETAIL_STEP, 1.5, 1.5),
+            ("between steps", 1.12, LOD_RANGE, DETAIL_STEP, 1.1, 1.1),
+            ("below the slider", 0.1, LOD_RANGE, DETAIL_STEP, 0.25, 0.25),
+            ("above the slider", 9.0, LOD_RANGE, DETAIL_STEP, 3.0, 3.0),
+            ("grass above its own end", 2.4, GRASS_RANGE, DETAIL_STEP, 2.0, 2.0),
+            ("blur strength between quarters", 0.6, BLUR_SCALE_RANGE, BLUR_SCALE_STEP, 0.5, 0.5),
+            ("an odd hundredth", 0.35, GRASS_RANGE, DETAIL_STEP, 0.35, 0.35),
         ];
-        for (name, graphics, picked, want) in cases {
-            assert_eq!(held_fields(&graphics, picked), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_held_value_its_slider_cannot_show_is_named() {
-        let cases = [
-            ("intensity off step", 32, Some(0.6), None, 0, Some(0.6)),
-            ("intensity below the slider", 32, Some(0.0), None, 0, Some(0.0)),
-            ("intensity above the slider", 32, Some(4.0), None, 0, Some(4.0)),
-            ("intensity on a step", 32, Some(1.5), None, 0, None),
-            ("intensity picked since", 32, Some(0.6), None, BLUR_SCALE, None),
-            ("distance off step", 50, None, Some(1.35), 0, Some(1.35)),
-            ("distance below the slider", 50, None, Some(0.75), 0, Some(0.75)),
-            ("distance above the slider", 50, None, Some(5.0), 0, Some(5.0)),
-            ("distance on a step", 50, None, Some(2.5), 0, None),
-            ("distance picked since", 50, None, Some(5.0), VIEW_DISTANCE, None),
-            ("another row", 31, Some(0.6), Some(1.35), 0, None),
-            ("nothing set", 50, None, None, 0, None),
-        ];
-        for (name, sid, motion_blur_scale, lod_scale, picked, want) in cases {
-            let graphics = Graphics { motion_blur_scale, lod_scale, ..Graphics::default() };
-            assert_eq!(off_slider(&graphics, picked, sid), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_view_distance_snaps_to_quarters_between_the_titles_own_and_three() {
-        for (asked, kept) in [(2.0, 2.0), (1.1, 1.0), (1.4, 1.5), (0.5, 1.0), (9.0, 3.0)] {
-            assert_eq!(snap_distance(asked), kept, "asked {asked}");
+        for (name, asked, range, step, kept, shown) in cases {
+            let got = snap(asked, range, step);
+            assert_eq!(got, kept, "case {name}");
+            assert_eq!(written(got), shown, "case {name}: written");
         }
     }
 
@@ -1923,23 +1812,35 @@ mod tests {
         assert!(display.fullscreen, "a key config.toml sets stays as it has it");
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.frame_interval, Interval::Ms(16.667));
+        assert_eq!(display.gamma.map(|g| g.get()), Some(12), "the ini's 0-30 gamma is config.toml's, as the title has it");
         let ini = std::fs::read_to_string(&tree.ini).expect("ini");
-        assert_eq!(ini, "gamma = 12\n", "the menu's own key stays in the ini");
+        assert_eq!(ini, "", "every key the ini held moved");
         let before = std::fs::read_to_string(tree.ini.with_extension("ini.before-config")).expect("the old ini is kept beside it");
         assert_eq!(before, "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\ngamma = 12\n");
         assert!(!moved(&tree), "a second run moves nothing");
     }
 
     #[test]
-    fn an_ini_moved_before_loses_its_inert_lines_and_keeps_its_first_copy() {
-        // An ini #2169's move already went through: its copy holds the six old keys; the three it left are inert.
+    fn sensitivity_keeps_any_whole_percent_and_stays_in_range() {
+        assert_eq!(sensitivity_step(0.32), 0.32);
+        assert_eq!(sensitivity_step(0.324), 0.32);
+        assert_eq!(sensitivity_step(1.237), 1.24);
+        assert_eq!(sensitivity_step(0.01), SENSITIVITY_RANGE.0);
+        assert_eq!(sensitivity_step(9.0), SENSITIVITY_RANGE.1);
+    }
+
+    #[test]
+    fn an_ini_moved_before_gives_up_its_menu_keys_and_keeps_its_first_copy() {
+        // An ini #2169's move already went through: its copy holds the six old keys; the three it left are inert,
+        // and the menu's own gamma moves now.
         let tree = tree("hdr = true\n", true, "gamma = 12\nframe_gen_backend = 0\nhdr_mode = 0\namd_antilag = 0\n");
         let first = "window_mode = 1\ngamma = 12\n";
         std::fs::write(tree.ini.with_extension("ini.before-config"), first).expect("the first copy");
-        assert!(!moved(&tree), "nothing goes to config.toml");
+        assert!(moved(&tree), "gamma goes to config.toml");
         let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
         assert!(display.hdr, "config.toml's HDR stays");
-        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), "gamma = 12\n", "the inert lines are out");
+        assert_eq!(display.gamma.map(|g| g.get()), Some(12));
+        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), "", "the inert lines are out");
         let copy = std::fs::read_to_string(tree.ini.with_extension("ini.before-config")).expect("copy");
         assert_eq!(copy, first, "the first move's copy stays");
     }
@@ -1952,31 +1853,15 @@ mod tests {
         let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
         let planned = ini_move(&resolved).expect("worked out").expect("an old ini to move");
         assert_eq!(planned.profile, None);
-        assert_eq!(planned.moved, [(shared::OUTPUT, toml::Value::String("2560x1440".into()))], "fullscreen stays the file's");
+        assert_eq!(
+            planned.moved,
+            [(shared::OUTPUT, toml::Value::String("2560x1440".into())), (shared::GAMMA, toml::Value::Integer(12))],
+            "fullscreen stays the file's"
+        );
         assert_eq!(planned.kept, [(shared::FULLSCREEN, toml::Value::Boolean(false))], "the ini's windowed is left out");
         assert_eq!(std::fs::read_to_string(&tree.file).expect("config.toml"), config_before);
         assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), ini);
         assert!(!tree.ini.with_extension("ini.before-config").exists());
-    }
-
-    #[test]
-    fn a_menu_save_before_the_move_keeps_the_old_keys_for_the_next_run() {
-        let _guard = INI_LOCK.lock().unwrap();
-        // A run whose move failed launches; the menu saves gamma; the next run moves the old keys after all.
-        let old = "window_mode = 1\noutput_res_preset = 4\ngamma = 12\nframe_rate_preset = 6\n";
-        let tree = tree("", true, old);
-        let saved = ini_text(old);
-        let fresh = format_ini();
-        assert!(saved.starts_with(&fresh), "the menu's own keys as it saves them");
-        assert_eq!(&saved[fresh.len()..], "window_mode = 1\noutput_res_preset = 4\nframe_rate_preset = 6\n");
-        std::fs::write(&tree.ini, &saved).expect("the menu's save");
-        assert!(moved(&tree), "the next run still moves them");
-        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
-        assert!(!display.fullscreen);
-        assert_eq!(display.output, Some(Output::Size(2560, 1440)));
-        assert_eq!(display.frame_interval, Interval::Ms(16.667));
-        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), fresh, "after the move: the menu's keys only");
-        assert_eq!(ini_text("gamma = 12\n"), fresh, "nothing old: the menu's keys only");
     }
 
     #[test]
@@ -2088,34 +1973,27 @@ mod tests {
     }
 
     #[test]
-    fn geometry_rows_picked_in_the_menu_are_what_the_next_launch_reads_and_multiply_the_titles_own() {
-        use crate::settings::{Distance, SmallObjects};
-        // (case, detail row, grass row, small objects row or None to reset each, next launch's multipliers)
+    fn detail_rows_picked_in_the_menu_are_what_the_next_launch_reads() {
+        use crate::settings::SmallObjects;
+        // (case, level of detail, grass, small objects row; None resets each) over a file that sets all three,
+        // and the next launch's (lod_scale, grass_lod, small objects)
         let cases = [
-            ("half detail, the rest the file's", Some(2), None, None, [0.5, 0.25, 4.0]),
-            ("everything lowest", Some(3), Some(3), Some(2), [0.25, 0.25, 4.0]),
-            ("75% detail, fewer small objects", Some(1), Some(0), Some(1), [0.75, 1.0, 2.0]),
-            ("back to full", Some(0), Some(0), Some(0), [1.0, 1.0, 1.0]),
+            ("each moved", Some(1.5), Some(0.35), Some(0), (Some(1.5), Some(0.35), SmallObjects::ALL[0])),
+            ("each reset: the preset's again", None, None, None, (None, None, SmallObjects::Default)),
         ];
-        for (name, detail, grass, small, want) in cases {
+        for (name, lod, grass, small, want) in cases {
             let dir = tempfile::tempdir().expect("a temporary folder");
             let file = dir.path().join("config.toml");
-            std::fs::write(&file, "[display]\ngrass_distance = \"quarter\"\nsmall_objects = \"fewest\"\n").expect("config");
-            let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
-            let mut pending = BTreeMap::new();
-            for (row, pick) in [detail, grass, small].into_iter().enumerate() {
-                let Some(pick) = pick else { continue };
-                let value = match row {
-                    2 => pengvin_core::config::shown(&SmallObjects::ALL[pick]),
-                    _ => pengvin_core::config::shown(&Distance::ALL[pick]),
-                };
-                pending.insert(shared::GEOMETRY[row], value);
-            }
-            assert!(write_pending(Some(&written), &mut pending), "case {name}: written");
+            std::fs::write(&file, "[graphics]\nlod_scale = 0.5\ngrass_lod = 2.0\n\n[display]\nsmall_objects = \"fewest\"\n").expect("config");
+            let written_to = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
+            let mut pending = BTreeMap::from([
+                (shared::LOD_SCALE, lod.map(|v: f32| toml::Value::Float(written(snap(v, LOD_RANGE, DETAIL_STEP))))),
+                (shared::GRASS_LOD, grass.map(|v: f32| toml::Value::Float(written(snap(v, GRASS_RANGE, DETAIL_STEP))))),
+                (shared::SMALL_OBJECTS, small.and_then(|row: usize| pengvin_core::config::shown(&SmallObjects::ALL[row]))),
+            ]);
+            assert!(write_pending(Some(&written_to), &mut pending), "case {name}: written");
             let next = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings;
-            let rows = geometry_rows(&next.display);
-            let got = [Distance::ALL[rows[0] as usize].scale(), Distance::ALL[rows[1] as usize].scale(), SmallObjects::ALL[rows[2] as usize].scale()];
-            assert_eq!(got, want, "case {name}");
+            assert_eq!((next.graphics.lod_scale, next.graphics.grass_lod, next.display.small_objects), want, "case {name}");
         }
     }
 

@@ -1825,7 +1825,7 @@ pub(crate) fn vgpr_live_in(
     let mut in_widen = vec![VgprSet::default(); n];
     let mut in_cross = vec![VgprSet::default(); n];
     let mut in_saved: Vec<Vec<VgprSet>> = vec![vec![VgprSet::default(); k_saved]; n];
-    let mut work: Vec<usize> = (0..n).rev().collect();
+    let mut work: Vec<usize> = (0..n).collect();
     let mut in_work = vec![true; n];
     let mut cur_saved = vec![VgprSet::default(); k_saved];
 

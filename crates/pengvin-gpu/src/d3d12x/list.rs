@@ -2181,6 +2181,14 @@ impl CommandList {
         true
     }
 
+    #[cold]
+    fn skipped_by_probe(&self, pso: &pipeline::PipelineState) -> bool {
+        let Some(slot) = self.graphics_resolved.slots.get(usize::from(self.graphics.resolved)) else {
+            return false;
+        };
+        slot.held.as_ref().is_some_and(|held| super::draw_probe::skipped(held.bound.programs(), &slot.key, pso))
+    }
+
     fn resolve_compute(&mut self, pso: &pipeline::PipelineState, counted: bool) -> bool {
         if self.compute_resolved.key(self.compute.resolved) == Some(&counted) {
             return true;
@@ -2380,7 +2388,9 @@ impl CommandList {
                     && pso.mesh_rows() && pso.writes_depth() && self.mesh_rows_allowed() => Some(range.address),
             _ => None,
         };
-        if !self.resolve_graphics(pso, topology_type, masked, false) {
+        if !self.resolve_graphics(pso, topology_type, masked, false)
+            || (super::draw_probe::active() && self.skipped_by_probe(pso))
+        {
             return;
         }
         if !self.rendering {

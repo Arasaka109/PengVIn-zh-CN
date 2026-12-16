@@ -130,6 +130,28 @@ fn ask(title: &str, _: &str, default: &str, _: u32) -> Option<String> {
     title.starts_with("Type").then(|| format!("{default}typed"))
 }
 
+static SHOW_ACHIEVEMENTS: u8 = 0;
+
+extern "win64" fn show_achievements_async(
+    _: This,
+    _user: *const c_void,
+    _title_id: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::info!("XGameUiShowAchievementsAsync: completed locally");
+    xasync::finished(block, (&raw const SHOW_ACHIEVEMENTS).cast(), S_OK)
+}
+
+extern "win64" fn show_achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    xasync::XAsyncGetResult(
+        block,
+        (&raw const SHOW_ACHIEVEMENTS).cast(),
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
+}
+
 static VTABLE: Methods<59> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -140,8 +162,8 @@ static VTABLE: Methods<59> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    show_achievements_async as *const (),  // 0x48 achievements
+    show_achievements_result as *const (), // 0x50
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68

@@ -1,3 +1,5 @@
+mod scanout;
+
 use pengvin_probe::Mutex;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -76,7 +78,7 @@ pub fn can_stand() -> bool {
 }
 
 pub(crate) fn stands() -> bool {
-    switched_on() && can_stand() && !crate::frame::samples_presents()
+    switched_on() && can_stand() && !crate::frame::pauses_frame_generation()
 }
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -146,7 +148,7 @@ fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
 pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
 
 pub(crate) fn state() -> (FrameGen, u64) {
-    let state = state_of(switched_on(), can_stand(), crate::frame::samples_presents(), holds_queue());
+    let state = state_of(switched_on(), can_stand(), crate::frame::pauses_frame_generation(), holds_queue());
     (state, COUNTS.generated.load(Ordering::Relaxed))
 }
 
@@ -534,8 +536,8 @@ pub(crate) struct Shown<'a> {
     pub hud: Option<crate::hud::Held>,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
-    /// PengVIn's mod menu and hold-to-exit overlays.
-    pub overlays: [Option<PerfHud<'a>>; 2],
+    /// PengVIn's mod menu, hold-to-exit, and achievement toast overlays.
+    pub overlays: [Option<PerfHud<'a>>; 3],
 }
 
 thread_local! {
@@ -636,7 +638,7 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 plane: hud.plane,
                 query: hud.query,
             });
-            let overlays = shown.map_or([None, None], |s| s.overlays);
+            let overlays = shown.map_or([None, None, None], |s| s.overlays);
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
             composer.record_shown(cmd, source, (image, view, layout), extent, over, layered, &overlays);
         }
@@ -992,16 +994,17 @@ fn surface_format(format: VkFormat) -> Option<u32> {
 }
 
 impl Swapchain {
-    pub(crate) fn create(ctx: &'static VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> Option<Result<Self, String>> {
+    pub(crate) fn create(ctx: &'static VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR, pace: bool) -> Option<Result<Self, String>> {
         let fns = FNS.get()?;
-        Some(Self::make(fns, ctx, ci, swapchain))
+        Some(Self::make(fns, ctx, ci, swapchain, pace))
     }
 
-    fn make(fns: &Fns, ctx: &'static VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> Result<Self, String> {
+    fn make(fns: &Fns, ctx: &'static VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR, pace: bool) -> Result<Self, String> {
         let format = surface_format(ci.imageFormat).ok_or_else(|| {
             format!("VkFormat {} is not one AMD's swapchain takes", ci.imageFormat)
         })?;
         let present = ctx.framegen_present_queue().ok_or("the device keeps no queue for its presents")?;
+        let shows_over = composes_on_game_queue(ctx, present.family());
         let _ = CTX.set(ctx);
         let queue = |h: &super::context::VkQueueHandle, submit: Option<SubmitFn>| QueueInfo { queue: *h.lock(), family: h.family(), submit };
         let mut version = Version { header: Header { kind: SWAPCHAIN_VERSION_VK, next: null_mut() }, version: SWAPCHAIN_API };
@@ -1020,7 +1023,9 @@ impl Swapchain {
         };
         let mut context = null_mut();
         // SAFETY: our chain; the DLL writes its swapchain to `swapchain`.
-        let code = unsafe { (fns.create)(&mut context, &mut create.header, null()) };
+        let code = scanout::creating(ctx, ci.surface, shows_over, pace, || unsafe {
+            (fns.create)(&mut context, &mut create.header, null())
+        });
         if code != OK {
             return Err(format!("AMD's DLL refused the swapchain's context (code {code})"));
         }
@@ -1052,7 +1057,6 @@ impl Swapchain {
         let screen = Display { size: [ci.imageExtent.width, ci.imageExtent.height], format, hdr: ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT };
         *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(screen);
         let acquire = acquire_queue(ctx);
-        let shows_over = composes_on_game_queue(ctx, present.family());
         tracing::info!(screen = ?screen, present_family = present.family(), present_queue = present.index(),
             acquire_family = acquire.family(), acquire_queue = acquire.index(), shows_over,
             "frame generation: AMD's swapchain stands for PengVIn's; with shows_over, the planes over the title's scene are drawn on each frame it shows, after generation");
@@ -1092,7 +1096,7 @@ impl Swapchain {
         self.extent
     }
 
-    pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR) -> VkResult {
+    pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR, pace: bool) -> VkResult {
         if surface_format(ci.imageFormat).is_none() {
             tracing::warn!(format = ci.imageFormat, "frame generation: AMD's swapchain does not take the new format");
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1105,7 +1109,9 @@ impl Swapchain {
         // all: its own handle there (not a driver swapchain) ended the title at the first resize.
         let ci = VkSwapchainCreateInfoKHR { oldSwapchain: VK_NULL_HANDLE, ..*ci };
         // SAFETY: the swapchain's own recreate, with its context.
-        let res = unsafe { create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void) };
+        let res = scanout::creating(ctx, ci.surface, self.shows_over, pace, || unsafe {
+            create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void)
+        });
         drop_views(ctx);
         self.called_back = false;
         // The present after it configures again, whatever a preparation configured before it.
@@ -1174,6 +1180,8 @@ impl Swapchain {
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");
     }
 }
+
+pub mod mfg;
 
 #[cfg(test)]
 mod tests {

@@ -45,16 +45,12 @@ macro_rules! rows {
             pub const SID_OUT_RES: u32 = 2;
             pub const SID_RT_REFLECTIONS: u32 = 52;
             pub const SID_RT_SHADOWS: u32 = 54;
-            pub const SID_DETAIL_DISTANCE: u32 = 55;
-            pub const SID_GRASS_DISTANCE: u32 = 56;
-            pub const SID_SMALL_OBJECTS: u32 = 57;
             $(pub const $id: u32 = $number;)+
         }
 
         #[derive(Default)]
         struct Draft {
             ray_traced: [Edit<bool>; 3],
-            geometry: [Edit<i32>; 3],
             $($field: Edit<$ty>,)+
         }
 
@@ -72,21 +68,12 @@ macro_rules! rows {
             }
         )+
 
-        /// Whether the page holds a change of row `sid` that has not been applied yet.
-        pub fn edited(sid: u32) -> bool {
-            DRAFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|draft| match sid {
-                $(ids::$id => !matches!(draft.$field, Edit::Keep),)+
-                _ => false,
-            })
-        }
-
         pub fn reset_single(sid: u32) {
             edit(|draft| {
                 match sid {
-                    ids::SID_ASPECT_RATIO => super::set_aspect_ratio(super::DEFAULT_ASPECT_RATIO),
+                    ids::SID_ASPECT_RATIO => super::reset_aspect_ratio(),
                     ids::SID_OUT_RES => super::reset_output_res(),
                     ids::SID_RT_REFLECTIONS..=ids::SID_RT_SHADOWS => draft.ray_traced[(sid - ids::SID_RT_REFLECTIONS) as usize] = Edit::Reset,
-                    ids::SID_DETAIL_DISTANCE..=ids::SID_SMALL_OBJECTS => draft.geometry[(sid - ids::SID_DETAIL_DISTANCE) as usize] = Edit::Reset,
                     $(ids::$id => draft.$field = Edit::Reset,)+
                     _ => (),
                 }
@@ -95,22 +82,10 @@ macro_rules! rows {
                 }
             });
             // A graphics row applies from the next launch: its reset goes to config.toml now, not through the draft.
+            crate::pengvin_menu::graphics::sync_slider(sid, true);
             if crate::pengvin_menu::graphics::reset(sid).is_some() {
                 super::mark_dirty();
             }
-        }
-
-        pub fn reset_defaults() {
-            edit(|draft| {
-                super::set_aspect_ratio(super::DEFAULT_ASPECT_RATIO);
-                super::reset_output_res();
-                draft.ray_traced.fill(Edit::Reset);
-                draft.geometry.fill(Edit::Reset);
-                $(draft.$field = Edit::Reset;)+
-                draft.frame_gen_mode = Edit::Keep;
-            });
-            crate::pengvin_menu::graphics::reset_all();
-            super::mark_dirty();
         }
 
         impl Draft {
@@ -120,14 +95,6 @@ macro_rules! rows {
                         Edit::Keep => continue,
                         Edit::Set(value) => super::set_ray_traced(i, value),
                         Edit::Reset => super::reset_ray_traced(i),
-                    }
-                    super::mark_dirty();
-                }
-                for (i, row) in self.geometry.into_iter().enumerate() {
-                    match row {
-                        Edit::Keep => continue,
-                        Edit::Set(value) => super::set_geometry(i, value),
-                        Edit::Reset => super::reset_geometry(i),
                     }
                     super::mark_dirty();
                 }
@@ -154,13 +121,13 @@ rows! {
     SID_WIN_MODE = 1: window_mode, set_window_mode, i32, i32::from(!display().fullscreen) => super::reset_window_mode();
     SID_FPS_CAP = 3: frame_rate_interval, set_frame_rate_interval, Interval, display().frame_interval => super::reset_frame_rate();
     SID_VSYNC = 4: vsync_enabled, set_vsync_enabled, bool, display().vsync => super::reset_vsync();
-    SID_GAMMA = 5: gamma, set_gamma, f32, super::DEFAULT_GAMMA;
-    SID_FOV_THIRD_FOOT = 68: fov_third_foot, set_fov_third_foot, i32, 0;
-    SID_FOV_THIRD_VEHICLE = 69: fov_third_vehicle, set_fov_third_vehicle, i32, 0;
-    SID_FOV_FIRST_FOOT = 70: fov_first_foot, set_fov_first_foot, i32, 0;
-    SID_FOV_FIRST_VEHICLE = 71: fov_first_vehicle, set_fov_first_vehicle, i32, 0;
-    SID_HUD = 7: hud_scale, set_hud_scale, f32, super::DEFAULT_HUD_SCALE;
-    SID_MINIMAP_ZOOM = 9: minimap_zoom, set_minimap_zoom, i32, super::DEFAULT_MINIMAP_ZOOM;
+    SID_GAMMA = 5: gamma, set_gamma, f32, super::inherited_gamma() => super::reset_gamma();
+    SID_FOV_THIRD_FOOT = 68: fov_third_foot, set_fov_third_foot, i32, super::inherited_fov(super::Cam::ThirdFoot) => super::reset_fov(super::Cam::ThirdFoot);
+    SID_FOV_THIRD_VEHICLE = 69: fov_third_vehicle, set_fov_third_vehicle, i32, super::inherited_fov(super::Cam::ThirdVehicle) => super::reset_fov(super::Cam::ThirdVehicle);
+    SID_FOV_FIRST_FOOT = 70: fov_first_foot, set_fov_first_foot, i32, super::inherited_fov(super::Cam::FirstFoot) => super::reset_fov(super::Cam::FirstFoot);
+    SID_FOV_FIRST_VEHICLE = 71: fov_first_vehicle, set_fov_first_vehicle, i32, super::inherited_fov(super::Cam::FirstVehicle) => super::reset_fov(super::Cam::FirstVehicle);
+    SID_HUD = 7: hud_scale, set_hud_scale, f32, super::inherited_settings().display.hud_scale.get() => super::reset_hud_scale();
+    SID_MINIMAP_ZOOM = 9: minimap_zoom, set_minimap_zoom, i32, super::inherited_settings().display.minimap_zoom.get() => super::reset_minimap_zoom();
     SID_PERF_HUD = 59: perf_hud, set_perf_hud, i32, shared::perf_hud_index(display().perf_hud) => super::reset_perf_hud();
     SID_PERF_CORNER = 60: perf_hud_corner, set_perf_hud_corner, i32, shared::perf_hud_corner_index(display().perf_hud_corner) => super::reset_perf_hud_look(shared::PERF_HUD_CORNER);
     SID_PERF_SCALE = 61: perf_hud_scale, set_perf_hud_scale, f32, display().perf_hud_scale => super::reset_perf_hud_look(shared::PERF_HUD_SCALE);
@@ -175,26 +142,26 @@ rows! {
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, display().refresh_slots => super::reset_refresh_slots();
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, shared::frame_start_index(display().frame_start).min(super::frame_start_last()) => super::reset_frame_start();
-    SID_TAA = 30: taa_mode, set_taa_mode, i32, super::DEFAULT_TAA_MODE;
-    SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::DEFAULT_MOTION_BLUR;
-    SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, super::DEFAULT_MOTION_BLUR_SCALE;
-    SID_VIEW_DIST = 50: view_distance, set_view_distance, f32, super::DEFAULT_VIEW_DISTANCE => super::reset_view_distance();
-    SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, crate::tree_lod::DEFAULT;
+    SID_TAA = 30: taa_mode, set_taa_mode, i32, super::inherited_taa() => super::reset_taa_mode();
+    SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::inherited_blur() => super::reset_motion_blur();
+    SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, super::inherited_blur_scale() => super::reset_motion_blur_scale();
+    SID_LOD = 50: lod_scale, set_lod_scale, f32, super::inherited_lod() => super::reset_lod_scale();
+    SID_GRASS = 56: grass_lod, set_grass_lod, f32, super::inherited_grass() => super::reset_grass_lod();
+    SID_SMALL_OBJECTS = 57: small_objects, set_small_objects, i32, super::small_objects_row(display().small_objects) => super::reset_small_objects();
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, i32::from(display().texture_detail.drop()) => super::reset_texture_detail();
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, super::inherited_settings().input.adaptive_triggers => super::reset_adaptive_triggers();
+    SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, super::inherited_settings().input.mouse_sensitivity.get() => super::reset_sensitivity(0);
+    SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, super::inherited_settings().input.mouse_aim_sensitivity.get() => super::reset_sensitivity(1);
     SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, super::inherited_settings().input.light_bar_brightness.get() => super::reset_light_bar_brightness();
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, super::inherited_settings().audio.controller_speaker => super::reset_controller_speaker();
-    SID_SOLID_ICON = 41: solid_unfocused_icon, set_solid_unfocused_icon, bool, super::DEFAULT_SOLID_UNFOCUSED;
-    SID_STROKE_W = 42: icon_stroke_width, set_icon_stroke_width, f32, super::DEFAULT_STROKE_WIDTH;
-    SID_ICON_COLOR = 43: icon_color, set_icon_color, i32, super::DEFAULT_ICON_COLOR;
-    SID_ICON_SIZE = 44: icon_size_preset, set_icon_size_preset, i32, super::DEFAULT_ICON_SIZE_PRESET;
-    SID_OPACITY = 45: icon_opacity, set_icon_opacity, f32, super::DEFAULT_ICON_OPACITY;
-    SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, super::DEFAULT_VERBOSE_LOGGING;
+    SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, super::inherited_settings().dev.menu_verbose => super::reset_verbose_logging();
     SID_VIGNETTE = 48: vignette, set_vignette, bool, display().vignette => super::reset_vignette();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, display().depth_of_field => super::reset_depth_of_field();
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, display().heat_haze => super::reset_heat_haze();
+    SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, display().tree_lod_distance.get() as f32 => super::reset_tree_lod_distance();
+    SID_SHOW_ADVANCED = 77: advanced_graphics, set_advanced_graphics, bool, display().advanced_graphics => super::reset_advanced_graphics();
 }
 
 pub fn ray_traced(part: usize) -> bool {
@@ -207,18 +174,6 @@ pub fn ray_traced(part: usize) -> bool {
 
 pub fn set_ray_traced(part: usize, value: bool) {
     edit(|d| d.ray_traced[part] = Edit::Set(value));
-}
-
-pub fn geometry(row: usize) -> i32 {
-    match read(|d| d.geometry[row]) {
-        Edit::Keep => super::geometry(row),
-        Edit::Set(value) => value,
-        Edit::Reset => super::geometry_rows(display())[row],
-    }
-}
-
-pub fn set_geometry(row: usize, value: i32) {
-    edit(|d| d.geometry[row] = Edit::Set(value));
 }
 
 fn inherited_generation() -> i32 {
@@ -238,17 +193,29 @@ pub fn generation() -> i32 {
     }
 }
 
+/// The highest multiplier index (frames shown a title frame, less 2) backend `fg` takes; 0: none but 2x.
+pub fn multiplier_top(fg: i32) -> i32 {
+    match fg {
+        2..=5 => 4,
+        // AMD's with the FSR multi-frame generation shim: up to its frames a dispatch, plus the real one.
+        1 => pengvin_gpu::vk::framegen::mfg::max().map_or(0, |max| max as i32 - 1),
+        _ => 0,
+    }
+}
+
 pub fn multiplier() -> i32 {
-    if !super::variable_multiplier(generation()) {
+    let top = multiplier_top(generation());
+    if top == 0 {
         return 0;
     }
-    if matches!(read(|d| d.frame_gen_mode), Edit::Keep) {
-        if matches!(read(|d| d.frame_gen_backend), Edit::Reset) {
-            return display().frame_generation_frames.get() as i32 - 2;
-        }
-        return super::selected_multiplier();
-    }
-    frame_gen_mode()
+    let value = if !matches!(read(|d| d.frame_gen_mode), Edit::Keep) {
+        frame_gen_mode()
+    } else if matches!(read(|d| d.frame_gen_backend), Edit::Reset) {
+        display().frame_generation_frames.get() as i32 - 2
+    } else {
+        super::selected_multiplier()
+    };
+    value.clamp(0, top)
 }
 
 pub fn quality_last() -> i32 {
@@ -295,8 +262,8 @@ pub fn perf_hud_has_background() -> bool {
     !matches!(level(), Level::Off | Level::Mini)
 }
 
-pub fn picked_view_distance() -> bool {
-    super::picked_view_distance() || view_distance() != super::view_distance()
+pub fn picked_lod_scale() -> bool {
+    super::picked_lod_scale() || lod_scale() != super::lod_scale()
 }
 
 pub fn upscaling_changed() -> bool {
@@ -304,7 +271,7 @@ pub fn upscaling_changed() -> bool {
 }
 
 pub fn graphics_changed() -> bool {
-    super::graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), [0, 1, 2].map(geometry))
+    super::graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), small_objects())
 }
 
 pub fn display_changed() -> bool {
@@ -346,8 +313,10 @@ fn tree_lod_applies_on_exit_and_round_trips_independently_of_view_distance() {
     use crate::pengvin_menu::config;
     use std::sync::atomic::Ordering;
 
-    let _guard = config::INI_LOCK.lock().unwrap();
-    let world = config::view_distance();
+    let world = config::lod_scale();
+    let original = config::tree_lod_distance();
+    let picked = config::picked_lod_scale();
+    let old = config::PENDING.lock().unwrap().changes.remove(shared::TREE_LOD);
     let was_dirty = config::CONFIG_DIRTY.load(Ordering::Acquire);
     // Apply just the draft. The display callbacks in finish need a running title.
     let apply = || {
@@ -373,14 +342,19 @@ fn tree_lod_applies_on_exit_and_round_trips_independently_of_view_distance() {
         assert_eq!(config::tree_lod_distance(), previous);
         apply();
         assert_eq!(config::tree_lod_distance(), scale);
-        assert_eq!(config::tree_distance_from_ini(&config::format_ini()), scale);
+        assert_eq!(config::PENDING.lock().unwrap().changes[shared::TREE_LOD], Some(toml::Value::Integer(multiplier as i64)));
     }
     begin();
     reset_single(ids::SID_TREE_LOD);
     apply();
     assert_eq!(config::tree_lod_distance(), 1.0);
-    assert!(!config::format_ini().contains("tree_lod_distance"));
-    assert_eq!(config::view_distance(), world);
-    assert!(!config::picked_view_distance());
+    let mut pending = config::PENDING.lock().unwrap();
+    assert_eq!(pending.changes.remove(shared::TREE_LOD), Some(None));
+    if let Some(value) = old {
+        pending.changes.insert(shared::TREE_LOD, value);
+    }
+    crate::tree_lod::set(original);
+    assert_eq!(config::lod_scale(), world);
+    assert_eq!(config::picked_lod_scale(), picked);
     config::CONFIG_DIRTY.store(was_dirty, Ordering::Release);
 }

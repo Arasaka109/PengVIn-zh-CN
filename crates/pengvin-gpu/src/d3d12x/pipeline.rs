@@ -849,6 +849,10 @@ impl PipelineState {
         self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 || u32_at(&g.state.depth, 12) != 0)
     }
 
+    pub(super) fn graphics_programs(&self) -> Option<&GraphicsPrograms> {
+        self.graphics_template().map(|g| &g.programs)
+    }
+
     pub(super) fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> {
         use super::crumbs::Shaders;
         match &self.kind {

@@ -145,10 +145,18 @@ pub struct PresentSample {
     pub timing: PresentTiming,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownPresent {
+    pub at_ns: u64,
+    /// `Some(true)` for generated, `Some(false)` for real, `None` when the backend does not distinguish them.
+    pub generated: Option<bool>,
+}
+
 pub struct PresentSamples {
     pub samples: Vec<PresentSample>,
     pub hud_samples: Vec<HudSample>,
     pub hud_sampler_incomplete: bool,
+    pub shown_presents: Vec<ShownPresent>,
     pub newly_lost_events: u64,
 }
 
@@ -190,6 +198,7 @@ pub(crate) fn finish_hud_sample(stamp: Option<(u64, u64)>) {
 }
 
 const PRESENT_BUFFER_CAPACITY: usize = 4096;
+const SHOWN_BUFFER_CAPACITY: usize = 65_536;
 const URGENT_WORK_BUFFER_CAPACITY: usize = 4096;
 const QUERY_PRESENT_LIMIT: u64 = 8;
 const TITLE_QUERY_LIMIT: usize = 256;
@@ -200,6 +209,7 @@ static PRESENT_SAMPLER: Mutex<Option<ChildSampler>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static SAMPLE_TEST: Mutex<()> = Mutex::new(());
 static PRESENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static BENCHMARK_MEASURED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CURRENT_PRESENT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static STALE_PRESENT_RESULTS: AtomicU64 = AtomicU64::new(0);
@@ -232,6 +242,9 @@ pub fn start_present_sampling(
         drawn(),
     ));
     PRESENT_GENERATION.store(generation, Ordering::Release);
+    if crate::settings::settings().benchmark_allow_fg {
+        pengvin_win32::vk_thunk::set_dll_present_hook(Some(record_dll_shown_present));
+    }
     true
 }
 
@@ -303,6 +316,8 @@ fn sampler_for_run<'a>(
 }
 
 fn stop(slot: &mut Option<ChildSampler>) -> PresentSamples {
+    pengvin_win32::vk_thunk::set_dll_present_hook(None);
+    BENCHMARK_MEASURED_ACTIVE.store(false, Ordering::Release);
     let mut sampler = slot.take().expect("active present sampler");
     PRESENT_GENERATION.store(0, Ordering::Release);
     CURRENT_PRESENT_ATTEMPT_ID.store(0, Ordering::Relaxed);
@@ -312,6 +327,45 @@ fn stop(slot: &mut Option<ChildSampler>) -> PresentSamples {
 
 pub(crate) fn samples_presents() -> bool {
     PRESENT_GENERATION.load(Ordering::Acquire) != 0
+}
+
+/// Whether active benchmark present sampling should pause frame generation.
+pub(crate) fn pauses_frame_generation() -> bool {
+    samples_presents() && !crate::settings::settings().benchmark_allow_fg
+}
+
+/// Marks whether the benchmark route is currently inside its `Measured` segment.
+pub fn set_benchmark_measured(active: bool) {
+    BENCHMARK_MEASURED_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn benchmark_measured_active() -> bool {
+    BENCHMARK_MEASURED_ACTIVE.load(Ordering::Acquire)
+}
+
+fn record_dll_shown_present() {
+    // AMD FSR FG presents both real and interpolated frames through the DLL thunk without
+    // distinguishing them, so leave `generated` unknown instead of miscounting real frames.
+    record_shown_present(None);
+}
+
+/// Record a presented/paced frame timestamp (real or generated) during an `--allow-fg` benchmark.
+pub(crate) fn record_shown_present(generated: Option<bool>) {
+    let generation = PRESENT_GENERATION.load(Ordering::Acquire);
+    if generation == 0 || !crate::settings::settings().benchmark_allow_fg {
+        return;
+    }
+    let at = monotonic_ns();
+    let mut slot = present_sampler();
+    let Some(sampler) = slot.as_mut().filter(|s| s.run.generation == generation && s.closing.is_none()) else {
+        return;
+    };
+    if sampler.shown_presents.len() < SHOWN_BUFFER_CAPACITY {
+        sampler.shown_presents.push(ShownPresent {
+            at_ns: at.saturating_sub(sampler.origin_ns),
+            generated,
+        });
+    }
 }
 
 /// Count discarded callbacks from retired epochs independently of any run's loss count.
@@ -995,6 +1049,7 @@ struct SamplingRun {
 struct PresentSampler<NextSequence> {
     hud_samples: Vec<HudSample>,
     hud_in_flight: usize,
+    shown_presents: Vec<ShownPresent>,
     run: SamplingRun,
     closing: Option<Closing>,
     origin_ns: u64,
@@ -1026,6 +1081,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
         Self {
             hud_samples: Vec::new(),
             hud_in_flight: 0,
+            shown_presents: Vec::new(),
             run,
             closing: None,
             origin_ns,
@@ -1215,6 +1271,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             samples: self.samples.split_off(0),
             hud_samples: std::mem::take(&mut self.hud_samples),
             hud_sampler_incomplete: force && self.hud_in_flight != 0,
+            shown_presents: std::mem::take(&mut self.shown_presents),
             newly_lost_events: std::mem::take(&mut self.lost),
         }
     }

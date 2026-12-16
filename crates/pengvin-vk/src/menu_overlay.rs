@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pengvin_core::{exit_sign, menu};
+use pengvin_core::{achievements, exit_sign, menu};
 
 use crate::hud::encode;
 use crate::hud::font::{self, Atlas, Font};
@@ -18,6 +18,9 @@ const CONTROL_HOVER: Colour = Colour(0x2b, 0x27, 0x2c, 255);
 const SELECTED: Colour = Colour(0x2a, 0x1d, 0x22, 255);
 const ROW_TEXT: Colour = Colour(0xdc, 0xd5, 0xd7, 255);
 const ACCENT_SOFT: Colour = Colour(0xff, 0x6f, 0x8a, 255);
+const ICON_RED: Colour = Colour(0xd1, 0x14, 0x30, 255);
+const ICON_RED_CHIP_BG: Colour = Colour(0x36, 0x14, 0x1b, 255);
+const ICON_RED_CHIP_TEXT: Colour = Colour(0xf4, 0x5c, 0x72, 255);
 const PANEL_BG_ALPHA: u8 = 240;
 
 struct Uploaded<K> {
@@ -41,11 +44,15 @@ impl<K> Uploaded<K> {
     }
 }
 
+type ToastKey = (String, u8, u8, u8, (u32, u32));
+
 pub(crate) struct Overlay {
     menu: Option<Uploaded<(menu::Shown, (u32, u32))>>,
     exit: Option<Uploaded<(u32, (u32, u32))>>,
+    toast: Option<Uploaded<ToastKey>>,
     menu_staging: Vec<Option<VkBufferAlloc>>,
     exit_staging: Vec<Option<VkBufferAlloc>>,
+    toast_staging: Vec<Option<VkBufferAlloc>>,
     retired: Vec<Vec<Arc<NativeImage>>>,
 }
 
@@ -54,8 +61,10 @@ impl Overlay {
         Self {
             menu: None,
             exit: None,
+            toast: None,
             menu_staging: (0..frames_in_flight).map(|_| None).collect(),
             exit_staging: (0..frames_in_flight).map(|_| None).collect(),
+            toast_staging: (0..frames_in_flight).map(|_| None).collect(),
             retired: (0..frames_in_flight).map(|_| Vec::new()).collect(),
         }
     }
@@ -144,10 +153,53 @@ impl Overlay {
                 }
             }
         }
+
+        match achievements::shown_toast() {
+            Some(toast) => {
+                let a_step = (toast.alpha.clamp(0.0, 1.0) * 60.0).round() as u8;
+                let s_step = (toast.slide.clamp(0.0, 1.0) * 60.0).round() as u8;
+                let p_step = (toast.progress.clamp(0.0, 1.0) * 120.0).round() as u8;
+                let key = (toast.id.clone(), a_step, s_step, p_step, output);
+                if self.toast.as_ref().is_none_or(|cur| cur.key != key)
+                    && let Some(surface) = paint_achievement_toast(&toast, extent)
+                {
+                    let old_image = self.toast.as_ref().map(|cur| Arc::clone(&cur.image));
+                    if let Some((image, retired)) = upload_surface(
+                        ctx,
+                        cmd,
+                        &mut self.toast_staging[slot],
+                        old_image,
+                        &surface,
+                    ) {
+                        if let Some(old) = retired
+                            && let Some(bucket) = self.retired.get_mut(slot)
+                        {
+                            bucket.push(old);
+                        }
+                        self.toast = Some(Uploaded {
+                            key,
+                            image,
+                            placement: surface.placement(extent),
+                        });
+                    }
+                }
+            }
+            None => {
+                if let Some(old) = self.toast.take()
+                    && let Some(bucket) = self.retired.get_mut(slot)
+                {
+                    bucket.push(old.image);
+                }
+            }
+        }
     }
 
-    pub(crate) fn planes(&self) -> [Option<PerfHud<'_>>; 2] {
-        [self.menu.as_ref().map(Uploaded::hud), self.exit.as_ref().map(Uploaded::hud)]
+    pub(crate) fn planes(&self) -> [Option<PerfHud<'_>>; 3] {
+        [
+            self.menu.as_ref().map(Uploaded::hud),
+            self.exit.as_ref().map(Uploaded::hud),
+            self.toast.as_ref().map(Uploaded::hud),
+        ]
     }
 
     pub(crate) fn invalidate_upload(&mut self, slot: usize) {
@@ -161,15 +213,26 @@ impl Overlay {
         {
             bucket.push(old.image);
         }
+        if let Some(old) = self.toast.take()
+            && let Some(bucket) = self.retired.get_mut(slot)
+        {
+            bucket.push(old.image);
+        }
     }
 
     pub(crate) fn destroy(&mut self, ctx: &VkContext) {
         self.menu = None;
         self.exit = None;
+        self.toast = None;
         for bucket in &mut self.retired {
             bucket.clear();
         }
-        for held in self.menu_staging.iter_mut().chain(self.exit_staging.iter_mut()) {
+        for held in self
+            .menu_staging
+            .iter_mut()
+            .chain(self.exit_staging.iter_mut())
+            .chain(self.toast_staging.iter_mut())
+        {
             if let Some(buffer) = held.take() {
                 ctx.destroy_buffer_alloc(buffer);
             }
@@ -786,6 +849,257 @@ pub(crate) fn paint_exit_surface(held: f32, extent: VkExtent2D) -> Option<Surfac
     Some(Surface { canvas, alpha, x, y })
 }
 
+pub(crate) fn paint_achievement_toast(
+    toast: &achievements::ToastView,
+    extent: VkExtent2D,
+) -> Option<Surface> {
+    if extent.width < 320 || extent.height < 180 || toast.alpha <= 0.01 {
+        return None;
+    }
+    let atlas = font::atlas_for_rows(extent.height);
+    let scale = atlas.scale_milli as f32 / 1000.0;
+    let px = |units: f32| -> i32 { (units * scale).round() as i32 };
+
+    let shadow = px(10.0).max(4);
+    let card_w = px(432.0).min((extent.width as i32 - 2 * shadow - px(24.0)).max(px(280.0)));
+    let card_h = px(74.0).max(px(56.0));
+    let radius = card_h as f32 * 0.5;
+    let bar_h = px(3.0).max(2);
+    let total_w = card_w + 2 * shadow;
+    let total_h = card_h + 2 * shadow;
+
+    let (mut canvas, mut alpha) = draw_achievement_pill_base(
+        total_w as usize,
+        total_h as usize,
+        shadow,
+        card_w,
+        card_h,
+        radius,
+        bar_h,
+        toast.progress.clamp(0.0, 1.0),
+        atlas,
+    );
+
+    let cx = shadow;
+    let cy = shadow;
+    let right = cx + card_w;
+    let mid_y = cy + card_h / 2;
+
+    // Left badge: compact dark circle with PengVIn icon red ring and trophy outline icon
+    let badge_d = px(42.0);
+    let badge_r = badge_d as f32 * 0.5;
+    let badge_cx = (cx + px(16.0)) as f32 + badge_r;
+    let badge_cy = mid_y as f32;
+    let ring_t = (1.8 * scale).max(1.5);
+    fill_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, RAISED);
+    stroke_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, ring_t, ICON_RED);
+    draw_trophy_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_d as f32 * 0.45, scale, ICON_RED);
+
+    // Right gamerscore chip: compact dark red pill with lighter red text
+    let chip_label = format!("+{} G", toast.gamerscore);
+    let chip_h = px(26.0).max(px(20.0));
+    let chip_pad_x = px(11.0);
+    let chip_tw = canvas.text_width(Font::Label, &chip_label, 0);
+    let chip_w = (chip_tw + 2 * chip_pad_x).max(chip_h);
+    let chip_right = right - px(16.0);
+    let chip_left = chip_right - chip_w;
+    let chip_top = mid_y - chip_h / 2;
+    fill_rounded_rect(
+        &mut canvas,
+        &mut alpha,
+        [chip_left, chip_top, chip_w, chip_h],
+        chip_h as f32 * 0.5,
+        ICON_RED_CHIP_BG,
+    );
+    stroke_rounded_rect(
+        &mut canvas,
+        &mut alpha,
+        [chip_left, chip_top, chip_w, chip_h],
+        chip_h as f32 * 0.5,
+        (1.0 * scale).max(1.0),
+        ICON_RED.alpha(96),
+    );
+    canvas.text(
+        chip_left + chip_w / 2,
+        mid_y + px(4.0),
+        Font::Label,
+        &chip_label,
+        ICON_RED_CHIP_TEXT,
+        Align::Center,
+        0,
+    );
+
+    // Middle text stack: centered on the pill itself, with `...` truncation bounded by badge and chip
+    let badge_right = (badge_cx + badge_r).ceil() as i32;
+    let pill_center_x = cx + card_w / 2;
+    let left_room = (pill_center_x - (badge_right + px(10.0))).max(px(40.0));
+    let right_room = ((chip_left - px(10.0)) - pill_center_x).max(px(40.0));
+    let text_room = left_room.min(right_room) * 2;
+
+    let unlocked_line = canvas.fit_text(Font::Value, "Achievement unlocked", text_room);
+    let name_line = canvas.fit_text(Font::Value, &toast.name, text_room);
+    let desc_line = canvas.fit_text(Font::Label, &toast.description, text_room);
+
+    canvas.text(
+        pill_center_x,
+        cy + px(23.0),
+        Font::Value,
+        &unlocked_line,
+        ICON_RED,
+        Align::Center,
+        0,
+    );
+    canvas.text(
+        pill_center_x,
+        cy + px(41.0),
+        Font::Value,
+        &name_line,
+        TEXT,
+        Align::Center,
+        0,
+    );
+    canvas.text(
+        pill_center_x,
+        cy + px(58.0),
+        Font::Label,
+        &desc_line,
+        MUTED,
+        Align::Center,
+        0,
+    );
+
+    // Apply overall toast fade alpha
+    let fade = toast.alpha.clamp(0.0, 1.0);
+    if fade < 0.999 {
+        for a in &mut alpha {
+            *a = ((*a as f32) * fade).round() as u8;
+        }
+    }
+
+    let x = ((extent.width as i32 - total_w) / 2).max(0);
+    let base_y = (extent.height as i32 - total_h - px(28.0)).max(0);
+    let slide_px = (toast.slide.clamp(0.0, 1.0) * px(36.0) as f32).round() as i32;
+    let y = (base_y + slide_px).clamp(0, (extent.height as i32 - total_h).max(0));
+    Some(Surface { canvas, alpha, x, y })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_achievement_pill_base(
+    total_w: usize,
+    total_h: usize,
+    shadow: i32,
+    card_w: i32,
+    card_h: i32,
+    radius: f32,
+    bar_h: i32,
+    progress: f32,
+    atlas: &'static Atlas,
+) -> (Canvas, Vec<u8>) {
+    let mut canvas = Canvas::panel(total_w, total_h, CONTROL, atlas);
+    let mut alpha = vec![0u8; total_w * total_h];
+    let left = shadow as f32;
+    let top = shadow as f32;
+    let right = (shadow + card_w) as f32;
+    let bottom = (shadow + card_h) as f32;
+    let cx = (left + right) * 0.5;
+    let cy = (top + bottom) * 0.5;
+    let hx = card_w as f32 * 0.5 - radius;
+    let hy = card_h as f32 * 0.5 - radius;
+    let shadow_span = shadow as f32;
+    let bar_top = bottom - bar_h as f32;
+    let half_fill = (card_w as f32 * 0.5) * progress.clamp(0.0, 1.0);
+
+    let mix_rgb = |a: Colour, b: Colour, t: f32| {
+        [
+            ((a.0 as f32) * (1.0 - t) + (b.0 as f32) * t).round() as u8,
+            ((a.1 as f32) * (1.0 - t) + (b.1 as f32) * t).round() as u8,
+            ((a.2 as f32) * (1.0 - t) + (b.2 as f32) * t).round() as u8,
+        ]
+    };
+
+    for row in 0..total_h {
+        let py = row as f32 + 0.5;
+        let dy = (py - cy).abs() - hy;
+        for col in 0..total_w {
+            let px = col as f32 + 0.5;
+            let dx = (px - cx).abs() - hx;
+            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+            let at = row * total_w + col;
+
+            if d >= 0.5 {
+                let s = if d < shadow_span {
+                    let norm = d / shadow_span;
+                    ((1.0 - norm).powi(2) * 110.0).round() as u8
+                } else {
+                    0
+                };
+                canvas.pixels[at] = [0, 0, 0];
+                alpha[at] = s;
+                if let Some(surface) = &mut canvas.surface {
+                    surface[at] = 0;
+                }
+                continue;
+            }
+
+            let card_cov = (0.5 - d).clamp(0.0, 1.0);
+            let border_cov = if d > -1.2 {
+                (1.0 - ((d + 0.35).abs() / 0.85)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            // Base pill fill + faint 1px top highlight inside the upper edge
+            let mut rgb = [CONTROL.0, CONTROL.1, CONTROL.2];
+            if py < cy && d > -2.2 && d <= -0.8 {
+                let hi = (((cy - py) / (card_h as f32 * 0.5)).clamp(0.0, 1.0)) * 0.10;
+                let base_c = Colour(rgb[0], rgb[1], rgb[2], 255);
+                rgb = mix_rgb(base_c, TEXT, hi);
+            }
+
+            // Bottom progress bar clipped cleanly to the rounded pill interior
+            if py >= bar_top && d <= -0.8 {
+                let bar_cov = (py - bar_top + 0.5).clamp(0.0, 1.0);
+                let base_c = Colour(rgb[0], rgb[1], rgb[2], 255);
+                let track = mix_rgb(base_c, TEXT, 0.14 * bar_cov);
+                let in_fill = ((px - cx).abs() <= half_fill) && half_fill > 0.5;
+                if in_fill {
+                    let fill_edge = (half_fill - (px - cx).abs() + 0.5).clamp(0.0, 1.0);
+                    let t_c = Colour(track[0], track[1], track[2], 255);
+                    rgb = mix_rgb(t_c, ICON_RED, bar_cov * fill_edge);
+                } else {
+                    rgb = track;
+                }
+            }
+
+            let fg = if border_cov > 0.0 {
+                let interior = Colour(rgb[0], rgb[1], rgb[2], 255);
+                mix_rgb(interior, LINE, border_cov)
+            } else {
+                rgb
+            };
+
+            let fg_a = (card_cov * 255.0).round() as u8;
+            let shadow_a = if d > -0.5 {
+                let norm = (d + 0.5).max(0.0) / shadow_span;
+                ((1.0 - norm).powi(2) * 110.0).round() as u8
+            } else {
+                0
+            };
+            let out_a = fg_a as u16 + shadow_a as u16 * (255 - fg_a as u16) / 255;
+            canvas.pixels[at] = fg.map(|ch| {
+                (u16::from(ch) * u16::from(fg_a))
+                    .checked_div(out_a)
+                    .unwrap_or(0) as u8
+            });
+            alpha[at] = out_a.min(255) as u8;
+            if let Some(surface) = &mut canvas.surface {
+                surface[at] = if d <= -1.2 && py < bar_top { 255 } else { 0 };
+            }
+        }
+    }
+    (canvas, alpha)
+}
+
 fn classify_status(status: &str) -> Colour {
     let lower = status.to_ascii_lowercase();
     if lower.contains("unavailable")
@@ -1273,6 +1587,49 @@ fn fill_circle(canvas: &mut Canvas, alpha: &mut [u8], cx: f32, cy: f32, r: f32, 
     }
 }
 
+fn stroke_circle(canvas: &mut Canvas, alpha: &mut [u8], cx: f32, cy: f32, r: f32, thickness: f32, c: Colour) {
+    let half = thickness * 0.5;
+    let pad = half + 1.5;
+    let x0 = (cx - r - pad).floor() as i32;
+    let x1 = (cx + r + pad).ceil() as i32;
+    let y0 = (cy - r - pad).floor() as i32;
+    let y1 = (cy + r + pad).ceil() as i32;
+    let mid_r = r - half;
+    for row in y0..=y1 {
+        let py = row as f32 + 0.5;
+        for col in x0..=x1 {
+            let px = col as f32 + 0.5;
+            let d = ((px - cx).hypot(py - cy) - mid_r).abs();
+            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                paint_over(canvas, alpha, col, row, c, cov);
+            }
+        }
+    }
+}
+
+fn draw_trophy_icon(canvas: &mut Canvas, alpha: &mut [u8], cx: f32, cy: f32, size: f32, scale: f32, c: Colour) {
+    let t = (1.7 * scale).max(1.2);
+    let s = size * 0.5;
+    // Cup top rim
+    draw_segment(canvas, alpha, (cx - s * 0.55, cy - s * 0.8), (cx + s * 0.55, cy - s * 0.8), t, c);
+    // Cup left & right tapered walls down to bowl base
+    draw_segment(canvas, alpha, (cx - s * 0.55, cy - s * 0.8), (cx - s * 0.42, cy - s * 0.05), t, c);
+    draw_segment(canvas, alpha, (cx + s * 0.55, cy - s * 0.8), (cx + s * 0.42, cy - s * 0.05), t, c);
+    draw_segment(canvas, alpha, (cx - s * 0.42, cy - s * 0.05), (cx, cy + s * 0.25), t, c);
+    draw_segment(canvas, alpha, (cx + s * 0.42, cy - s * 0.05), (cx, cy + s * 0.25), t, c);
+    // Left & right handles
+    draw_segment(canvas, alpha, (cx - s * 0.53, cy - s * 0.6), (cx - s * 0.92, cy - s * 0.6), t, c);
+    draw_segment(canvas, alpha, (cx - s * 0.92, cy - s * 0.6), (cx - s * 0.82, cy - s * 0.15), t, c);
+    draw_segment(canvas, alpha, (cx - s * 0.82, cy - s * 0.15), (cx - s * 0.44, cy - s * 0.15), t, c);
+    draw_segment(canvas, alpha, (cx + s * 0.53, cy - s * 0.6), (cx + s * 0.92, cy - s * 0.6), t, c);
+    draw_segment(canvas, alpha, (cx + s * 0.92, cy - s * 0.6), (cx + s * 0.82, cy - s * 0.15), t, c);
+    draw_segment(canvas, alpha, (cx + s * 0.82, cy - s * 0.15), (cx + s * 0.44, cy - s * 0.15), t, c);
+    // Stem & pedestal base
+    draw_segment(canvas, alpha, (cx, cy + s * 0.25), (cx, cy + s * 0.72), t, c);
+    draw_segment(canvas, alpha, (cx - s * 0.45, cy + s * 0.78), (cx + s * 0.45, cy + s * 0.78), t, c);
+}
+
 #[derive(Clone, Copy)]
 enum Dir {
     Left,
@@ -1691,5 +2048,30 @@ mod tests {
             }))
             .count();
         assert!(accent_cols_right_half > 25, "Spawn pill obscured by long label: cols={accent_cols_right_half}");
+    }
+
+    #[test]
+    fn achievement_toast_renders_inside_bounds_and_respects_fade() {
+        let extent = VkExtent2D { width: 1920, height: 1080 };
+        let full = achievements::ToastView {
+            id: "1".into(),
+            name: "Welcome to the Coast".into(),
+            description: "Complete the opening prologue.".into(),
+            gamerscore: 15,
+            alpha: 1.0,
+            slide: 0.0,
+            progress: 1.0,
+        };
+        let surface = paint_achievement_toast(&full, extent).expect("toast paints");
+        assert!(surface.x >= 0 && surface.y >= 0);
+        assert!(surface.x + surface.canvas.width as i32 <= extent.width as i32);
+        assert!(surface.y + surface.canvas.height as i32 <= extent.height as i32);
+
+        let mid = achievements::ToastView { progress: 0.5, ..full.clone() };
+        let mid_surface = paint_achievement_toast(&mid, extent).expect("mid toast paints");
+        assert_ne!(surface.canvas.pixels, mid_surface.canvas.pixels, "progress bar shrinks cleanly");
+
+        let hidden = achievements::ToastView { alpha: 0.0, ..full };
+        assert!(paint_achievement_toast(&hidden, extent).is_none());
     }
 }

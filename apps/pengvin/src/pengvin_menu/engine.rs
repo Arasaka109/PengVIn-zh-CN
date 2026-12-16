@@ -26,8 +26,10 @@ const OFF_OUT_WIDTH: usize = 0x654;
 const OFF_OUT_HEIGHT: usize = 0x658;
 const OFF_FRAME_RATE: usize = 0x660;
 const OFF_SYNC_INTERVAL: usize = 0x664;
-/// The title's detail distance (its lodScale), grass distance and small-object size (f32), in `shared::GEOMETRY`'s order.
-const OFF_GEOMETRY: [usize; 3] = [OFF_LOD_SCALE, 0x518, 0x55C];
+/// The title's grassLod (f32).
+const OFF_GRASS_LOD: usize = 0x518;
+/// The title's small-object size (f32).
+const OFF_SMALL_OBJECTS: usize = 0x55C;
 /// The title's global illumination quality (i32): 0 has no ray-traced lighting.
 const OFF_GI: usize = 0x4A8;
 
@@ -38,8 +40,11 @@ static BOOT_OUT_W: AtomicU32 = AtomicU32::new(0);
 static BOOT_OUT_H: AtomicU32 = AtomicU32::new(0);
 static BOOT_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
 static BOOT_SYNC_INTERVAL: AtomicU32 = AtomicU32::new(1);
-/// The title's own `OFF_GEOMETRY` values at boot (f32 bits): the menu's rows multiply these.
-static BOOT_GEOMETRY: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// The title's own small-object size at boot (f32 bits): the Small Objects row multiplies it.
+static BOOT_SMALL_OBJECTS: AtomicU32 = AtomicU32::new(0);
+/// The title's own gamma (0 to 30) and anti-aliasing (0 to 2) at boot: what a row config.toml leaves unset shows.
+static BOOT_GAMMA: AtomicU32 = AtomicU32::new(15);
+static BOOT_TAA: AtomicU32 = AtomicU32::new(2);
 /// The title's own `OFF_GI` at boot, which ray-traced lighting back on restores.
 static BOOT_GI: AtomicU32 = AtomicU32::new(0);
 /// An output size confirmed in the menu for the title to change to (`w << 32 | h`; 0 for none).
@@ -80,6 +85,14 @@ pub fn boot_output_size() -> (u32, u32) {
     (BOOT_OUT_W.load(Ordering::Relaxed), BOOT_OUT_H.load(Ordering::Relaxed))
 }
 
+pub fn boot_gamma() -> f32 {
+    BOOT_GAMMA.load(Ordering::Relaxed).min(30) as f32
+}
+
+pub fn boot_taa() -> i32 {
+    BOOT_TAA.load(Ordering::Relaxed).min(2) as i32
+}
+
 unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
     if manager > 0x10000 {
         if !SEEN_BOOT_BLOCK.swap(true, Ordering::AcqRel) {
@@ -95,12 +108,13 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
                 BOOT_OUT_H.store(bh, Ordering::Relaxed);
                 BOOT_FRAME_RATE.store(fps, Ordering::Relaxed);
                 BOOT_SYNC_INTERVAL.store(sync, Ordering::Relaxed);
-                for (boot, off) in BOOT_GEOMETRY.iter().zip(OFF_GEOMETRY) {
-                    boot.store((cur.add(off) as *const u32).read_unaligned(), Ordering::Relaxed);
-                }
+                BOOT_SMALL_OBJECTS.store((cur.add(OFF_SMALL_OBJECTS) as *const u32).read_unaligned(), Ordering::Relaxed);
                 BOOT_GI.store((cur.add(OFF_GI) as *const u32).read_unaligned(), Ordering::Relaxed);
-                if config::geometry_scales() != [1.0; 3] {
-                    mark_engine_dirty(config::GEOMETRY_FIELDS);
+                BOOT_GAMMA.store(gam, Ordering::Relaxed);
+                BOOT_TAA.store(taa, Ordering::Relaxed);
+                config::title_picture(gam, taa);
+                if config::small_objects_scale() != 1.0 {
+                    mark_engine_dirty(config::SMALL_OBJECTS);
                 }
                 if config::title_gi_off() {
                     mark_engine_dirty(config::GI);
@@ -158,16 +172,19 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_SYNC_INTERVAL) as *mut u32).write_unaligned(sync.max(1));
         }
 
+        // Past the title's parser, which keeps both at 1.0 at most.
+        if fields & config::LOD != 0 {
+            (blk.add(OFF_LOD_SCALE) as *mut f32).write_unaligned(config::lod_scale());
+        }
+        if fields & config::GRASS != 0 {
+            (blk.add(OFF_GRASS_LOD) as *mut f32).write_unaligned(config::grass_lod());
+        }
+
         if has_boot {
-            // The lodScale is Detail Distance's share of the title's own times View Distance.
-            let lod = (fields & (config::GEOMETRY_FIELDS | config::VIEW_DISTANCE) != 0).then(config::view_distance);
-            let views = [lod, (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0), (fields & config::GEOMETRY_FIELDS != 0).then_some(1.0)];
-            for (((boot, off), scale), view) in BOOT_GEOMETRY.iter().zip(OFF_GEOMETRY).zip(config::geometry_scales()).zip(views) {
-                let own = f32::from_bits(boot.load(Ordering::Relaxed));
-                // A value the title never set stays as it is: 0 would mean no detail at all.
-                if let Some(view) = view && own.is_finite() && own > 0.0 {
-                    (blk.add(off) as *mut f32).write_unaligned(own * scale * view);
-                }
+            let own = f32::from_bits(BOOT_SMALL_OBJECTS.load(Ordering::Relaxed));
+            // A value the title never set stays as it is: 0 would leave nothing out.
+            if fields & config::SMALL_OBJECTS != 0 && own.is_finite() && own > 0.0 {
+                (blk.add(OFF_SMALL_OBJECTS) as *mut f32).write_unaligned(own * config::small_objects_scale());
             }
             if fields & config::GI != 0 {
                 let gi = if config::title_gi_off() { 0 } else { BOOT_GI.load(Ordering::Relaxed) };
@@ -189,7 +206,7 @@ fn apply_block_now(manager: usize, fields: u32) {
         if fields & config::BLUR != 0 {
             blk.add(OFF_MOTION_BLUR).write_unaligned(mb);
         }
-        let mb_scale = config::motion_blur_scale().clamp(0.25, 2.0);
+        let mb_scale = config::motion_blur_scale();
         if fields & config::BLUR_SCALE != 0 {
             (blk.add(OFF_MOTION_BLUR_SCALE) as *mut f32).write_unaligned(mb_scale);
         }
@@ -213,9 +230,11 @@ fn apply_block_now(manager: usize, fields: u32) {
             std::mem::transmute(*((vtable + SLOT_SET_OFFSET) as *const usize));
         let changed = set_fn(manager, blk as usize);
         super::log(&format!(
-            "engine: SettingsManager::set -> changed={} fields={fields:#x} geometry={:?} gi_off={}",
+            "engine: SettingsManager::set -> changed={} fields={fields:#x} lod={} grass={} small_objects={} gi_off={}",
             changed & 1,
-            config::geometry_scales(),
+            config::lod_scale(),
+            config::grass_lod(),
+            config::small_objects_scale(),
             config::title_gi_off()
         ));
     }

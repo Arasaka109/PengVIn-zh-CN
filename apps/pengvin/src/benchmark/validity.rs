@@ -112,7 +112,11 @@ fn checks(evidence: &Evidence, reasons: &mut Vec<Reason>) {
     {
         reasons.push(Reason::MissingLaunchSnapshot);
     }
-    if evidence.launch_snapshot.as_ref().is_some_and(|snapshot| snapshot.without_depth_of_field()) {
+    if evidence.launch_snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot.without_depth_of_field()
+            || snapshot.with_capture_armed()
+            || snapshot.with_allow_fg()
+    }) {
         reasons.push(Reason::SettingsMismatch);
     }
     let checks = evidence.checks.observed();
@@ -789,6 +793,49 @@ mod tests {
 
         set_levels(&mut evidence, &[changes[0], changes[1], (start.0 + 1, Level::Ultra), (start.0 + 2, Level::Full)]);
         assert_eq!(verdict(&evidence), Verdict::No { reasons: vec![Reason::HudChanged] });
+    }
+
+    #[test]
+    fn armed_capture_or_allow_fg_makes_run_ineligible() {
+        use crate::benchmark::provenance;
+        use pengvin_core::config::{Entry, Shape, Source};
+
+        let make_entry = |key: &'static str, value: Option<toml::Value>, shape: Shape| Entry {
+            key: key.into(),
+            value,
+            source: Source::Flag("benchmark".into()),
+            title: String::new(),
+            help: "",
+            group: "",
+            diagnostic: true,
+            shape,
+        };
+
+        let mut base = complete_run(&[16, 20]);
+        base.launch_snapshot = Some(provenance::sanitize_snapshot(
+            base.run_id.clone(),
+            [],
+            [make_entry("dev.upscaler_capture", None, Shape::Path)],
+        ));
+        assert_eq!(verdict(&base), Verdict::Yes);
+
+        for (key, value, shape) in [
+            ("dev.upscaler_capture", Some(toml::Value::String("/tmp/cap.pvup".into())), Shape::Path),
+            ("dev.fg_capture", Some(toml::Value::String("/tmp/cap.pvfg".into())), Shape::Path),
+            ("dev.benchmark_allow_fg", Some(toml::Value::Boolean(true)), Shape::Switch),
+        ] {
+            let mut evidence = complete_run(&[16, 20]);
+            evidence.launch_snapshot = Some(provenance::sanitize_snapshot(
+                evidence.run_id.clone(),
+                [],
+                [make_entry(key, value, shape)],
+            ));
+            assert_eq!(
+                verdict(&evidence),
+                Verdict::No { reasons: vec![Reason::SettingsMismatch] },
+                "expected {key} to disqualify the run",
+            );
+        }
     }
 
     #[test]

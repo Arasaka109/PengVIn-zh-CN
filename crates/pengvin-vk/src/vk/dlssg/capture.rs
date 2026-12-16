@@ -169,6 +169,9 @@ impl FrameMeta {
                 fov,
                 upscaler_flags,
                 camera: has_camera.then_some(cam),
+                // Not in the capture format: what FSR frame generation alone reads.
+                frame_ms: 0.0,
+                metres: 0.0,
             },
         }
     }
@@ -248,6 +251,7 @@ pub(crate) struct Recorder {
     path: PathBuf,
     target_frames: u32,
     skip_frames: u32,
+    on_measured: bool,
     seen: u32,
     queued: u32,
     waiting_hotkey: bool,
@@ -279,6 +283,7 @@ impl Recorder {
             path,
             target_frames,
             skip_frames: cfg.skip,
+            on_measured: cfg.on_measured,
             seen: 0,
             queued: 0,
             waiting_hotkey,
@@ -344,6 +349,9 @@ impl Recorder {
     pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, inputs: &Inputs, values: Prepare, title_frame: u64) {
         self.poll_hotkey();
         if self.failed || self.stopped || self.waiting_hotkey || self.queued >= self.target_frames {
+            return;
+        }
+        if self.on_measured && !crate::frame::benchmark_measured_active() {
             return;
         }
         self.seen += 1;

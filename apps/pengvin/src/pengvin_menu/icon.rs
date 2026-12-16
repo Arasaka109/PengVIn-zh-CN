@@ -58,10 +58,6 @@ pub fn set_exit_icon_nodes(unfocused: usize, focused: usize) {
     DRAWN_EXIT_DISP_FOCUSED.store(0, Ordering::Release);
 }
 
-pub fn mark_style_dirty() {
-    STYLE_GEN.fetch_add(1, Ordering::SeqCst);
-}
-
 pub fn icon_nodes() -> (usize, usize) {
     (
         PENGVIN_ICON_UNFOCUSED.load(Ordering::Relaxed),
