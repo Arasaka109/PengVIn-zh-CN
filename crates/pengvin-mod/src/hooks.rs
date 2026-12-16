@@ -1,7 +1,7 @@
 //! Title hooks, guarded memory access, and native invocation services.
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use crate::Utf8;
 
@@ -99,7 +99,8 @@ pub struct HooksApi {
         skippable: bool,
     ) -> bool,
     /// Installs a runtime detour at `target` jumping to `detour`. Passing `expected == null` or
-    /// `expected_len == 0` skips byte verification. Writes the callable trampoline to `out_trampoline`.
+    /// `expected_len == 0` skips byte verification. Writes the callable trampoline to
+    /// `out_trampoline` before the jump goes live.
     pub install_detour: unsafe extern "C" fn(
         ctx: usize,
         target: usize,
@@ -234,6 +235,33 @@ impl Hooks {
             )
         };
         (ok && trampoline != 0).then_some(trampoline)
+    }
+
+    /// Installs a runtime detour like [`Self::install_detour`], with the trampoline in `original`
+    /// before any thread can enter `detour`. On failure `original` is left without one.
+    ///
+    /// # Safety
+    /// As for [`Self::install_detour`].
+    pub unsafe fn install_detour_into(
+        &self,
+        target: usize,
+        expected: Option<&[u8]>,
+        detour: usize,
+        original: &AtomicUsize,
+    ) -> bool {
+        let (exp_ptr, exp_len) = expected
+            .filter(|s| !s.is_empty())
+            .map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        unsafe {
+            (self.api.install_detour)(
+                self.api.ctx,
+                target,
+                exp_ptr,
+                exp_len,
+                detour,
+                original.as_ptr(),
+            )
+        }
     }
 
     /// Removes a runtime detour owned by this mod at `target`.

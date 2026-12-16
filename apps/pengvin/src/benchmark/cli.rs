@@ -1597,15 +1597,15 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         compile_keep_free: settings.run.compile_keep_free.mib(),
         swap_max: settings.run.swap_max.mib(),
         saves: settings.paths.saves.to_path_buf(),
-        preferences: pengvin_hle::modules::experiment_preferences(
-            &settings.paths.saves,
-            pengvin_hle::runtime::Title::from_dir(game).id,
-        )?,
+        preference_error: None,
         certificate: pengvin_core::paths::data_home().join("benchmark-route.json"),
         config,
         snapshot: Vec::new(),
     }
-    .prepare()
+    .prepare(pengvin_hle::modules::experiment_preferences(
+        &settings.paths.saves,
+        pengvin_hle::runtime::Title::from_dir(game).id,
+    ))
 }
 #[cfg(feature = "launcher")]
 fn experiment_report(

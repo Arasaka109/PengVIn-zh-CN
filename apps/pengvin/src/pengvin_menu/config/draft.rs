@@ -141,7 +141,7 @@ rows! {
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, inherited_generation() => super::reset_frame_generation();
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, display().refresh_slots => super::reset_refresh_slots();
-    SID_FRAME_START = 23: frame_start, set_frame_start, i32, shared::frame_start_index(display().frame_start).min(super::frame_start_last()) => super::reset_frame_start();
+    SID_FRAME_START = 23: frame_start, set_frame_start, i32, super::available_frame_start(shared::frame_start_index(display().frame_start)) => super::reset_frame_start();
     SID_TAA = 30: taa_mode, set_taa_mode, i32, super::inherited_taa() => super::reset_taa_mode();
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::inherited_blur() => super::reset_motion_blur();
     SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, super::inherited_blur_scale() => super::reset_motion_blur_scale();
@@ -152,6 +152,9 @@ rows! {
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, super::ray_mode_row(display()) => super::reset_ray_tracing();
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, shared::hdr_mode_of(display().hdr) => super::reset_hdr();
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, super::inherited_settings().input.adaptive_triggers => super::reset_adaptive_triggers();
+    SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, super::inherited_settings().input.trigger_strength.get() => super::reset_trigger_strength();
+    SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, super::inherited_settings().input.rumble_strength.get() => super::reset_rumble_strength();
+    SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, super::inherited_settings().input.haptics_strength.get() => super::reset_haptics_strength();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, super::inherited_settings().input.mouse_sensitivity.get() => super::reset_sensitivity(0);
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, super::inherited_settings().input.mouse_aim_sensitivity.get() => super::reset_sensitivity(1);
     SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, super::inherited_settings().input.light_bar_brightness.get() => super::reset_light_bar_brightness();

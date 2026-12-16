@@ -2,7 +2,7 @@ use crate::{
     model::{self, Estimate, Experiment, Mode, Offer, Scenario},
     storage,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -42,6 +42,40 @@ fn bytes(path: &Path) -> u64 {
         }
     }
     size
+}
+
+fn disposable() -> Result<Vec<PathBuf>> {
+    let root = storage::cache();
+    if !root.try_exists()? { return Ok(Vec::new()); }
+    let mut dirs = Vec::new();
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() { continue; }
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let path = item.path();
+        if matches!(name, "builds" | "shader-sets" | "radv")
+            || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                && path.join("base.tar").is_file() && path.join("source.diff").is_file())
+        {
+            dirs.push(path);
+        }
+    }
+    Ok(dirs)
+}
+
+pub fn cache_size() -> Result<u64> {
+    Ok(disposable()?.iter().map(|path| bytes(path)).sum())
+}
+
+pub fn clear_cache() -> Result<()> {
+    let root = storage::cache();
+    if !root.try_exists()? { return Ok(()); }
+    let _lock = storage::lock(&root.join("execute.lock"))?.context("An experiment is using the cache.")?;
+    for dir in disposable()? {
+        fs::remove_dir_all(dir).context("Could not clear the experiment cache.")?;
+    }
+    Ok(())
 }
 
 pub fn driver_bytes(path: &Path) -> Option<u64> {

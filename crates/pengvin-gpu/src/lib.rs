@@ -29,7 +29,7 @@ pub use d3d12x::textures::{
     landed_unchanged as texture_landed_unchanged, stamp as texture_stamp, page_landed as texture_page_landed,
     pages_mapped as texture_pages_mapped,
     pages_mapped_later as texture_pages_mapped_later, read as texture_read,
-    rewritten as texture_rewritten, write as texture_write,
+    fill as title_fill, rewritten as texture_rewritten, write as texture_write,
     notify_unmapped as texture_unmapped,
 };
 pub use um::rewritten_all_views;

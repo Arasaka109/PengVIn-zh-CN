@@ -59,7 +59,7 @@ component IndexList inherits VerticalLayout {
     list := ListView { visible: root.rows.length > 0; vertical-stretch: 1;
         for row in root.rows: Pressable {
             property <bool> current: root.key == row.destination.key;
-            height: 76px; accessible-role: button; accessible-label: row.destination.title + " " + row.state;
+            height: 76px; accessible-role: button; accessible-label: row.destination.title + " " + row.state + " " + row.failures;
             activate => { root.reset(); root.current = row.destination; }
             if self.current: Selection {}
             VerticalLayout { padding-left: Ink.space-4; padding-right: Ink.space-3; spacing: 7px; alignment: center;
@@ -71,7 +71,8 @@ component IndexList inherits VerticalLayout {
                 HorizontalLayout { spacing: Ink.space-2;
                     if !root.machines: MonoText { text: "#" + row.destination.key; color: Ink.muted; }
                     if row.active: VerticalLayout { alignment: center; Pin {} }
-                    Caption { text: row.state; wrap: no-wrap; color: row.problem ? Ink.warn-text : row.active ? Ink.ok : Ink.muted; }
+                    if row.state != "": Caption { text: row.state; wrap: no-wrap; color: row.active ? Ink.ok : Ink.muted; }
+                    if row.failures != "": Caption { text: row.failures; wrap: no-wrap; color: Ink.warn-text; }
                     Caption { text: row.note; horizontal-alignment: right; wrap: no-wrap; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                 }
             }
@@ -177,14 +178,22 @@ component Measurements inherits Card {
     in-out property <int> reference;
     property <string> query;
     property <bool> compare: root.entry.variants > 1;
-    property <bool> measured: root.entry.metrics.length > 0;
-    property <bool> single: root.entry.summary.length > 0;
-    property <[AdminRun]> runs: root.query == "" ? root.entry.runs : ExperimentViews.run-filter(root.entry.runs, root.query);
+    property <bool> show-earlier;
+    property <bool> previous: root.entry.earlier.length > 0 && root.show-earlier;
+    property <[AdminRun]> source: root.previous ? root.entry.earlier : root.entry.runs;
+    property <bool> measured: !root.previous && root.entry.metrics.length > 0;
+    property <bool> single: !root.previous && root.entry.summary.length > 0;
+    property <[AdminRun]> runs: root.query == "" ? root.source : ExperimentViews.run-filter(root.source, root.query);
     property <string> key: root.entry.key;
-    changed key => { root.query = ""; }
+    changed key => { root.query = ""; root.show-earlier = false; }
     VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
-        if root.entry.device && !root.single: SectionTitle { text: "Device initialization time"; }
-        if root.entry.failed > 0 && root.entry.runs.length > 1: Caption { text: root.entry.failed + " of " + root.entry.runs.length + " runs failed"; color: Ink.warn-text; }
+        if root.entry.earlier.length > 0: Segmented { width: 304px; label: "Experiment version";
+            model: ["Current (" + root.entry.runs.length + ")", "Earlier (" + root.entry.earlier.length + ")"];
+            current: root.previous ? 1 : 0;
+            picked(i) => { root.show-earlier = i == 1; root.query = ""; }
+        }
+        if !root.previous && root.entry.device && !root.single: SectionTitle { text: "Device initialization time"; }
+        if !root.previous && root.entry.failed > 0 && root.entry.runs.length > 1: Caption { text: root.entry.failed + " of " + root.entry.runs.length + " runs failed"; color: Ink.warn-text; }
         if root.single: HorizontalLayout { spacing: Ink.space-3;
             for item in root.entry.summary: Readout { label: item.label; value: item.value; preferred-width: 0px; min-width: 0px; }
         }
@@ -198,27 +207,20 @@ component Measurements inherits Card {
             Caption { text: "Compare with"; vertical-alignment: center; }
             Select { horizontal-stretch: 1; model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
         }
-        if root.entry.verdict != "": VerticalLayout { spacing: Ink.space-2;
-            SectionTitle { text: root.entry.verdict; }
-            for row in root.entry.assessment: HorizontalLayout { spacing: Ink.space-3;
-                Caption { text: row.label; horizontal-stretch: 1; vertical-alignment: center; }
-                MonoText { text: row.value; }
-            }
-        }
-        if root.entry.samples > 1: VerticalLayout { spacing: Ink.space-2;
+        if !root.previous && root.entry.samples > 1: VerticalLayout { spacing: Ink.space-2;
             Caption { text: "Median across " + root.entry.samples + " runs"; }
             for row in root.entry.medians: HorizontalLayout { spacing: Ink.space-3;
                 if root.compare: BodyText { text: row.label; horizontal-stretch: 1; }
                 MonoText { text: row.value; font-size: 17px; }
             }
         }
-        if root.entry.runs.length > 6 || root.query != "": Search { hint: "Search GPU, CPU or driver"; query <=> root.query; }
-        if root.runs.length == 0: Caption { text: "No matching runs"; }
+        if root.source.length > 6 || root.query != "": Search { hint: "Search GPU, CPU or driver"; query <=> root.query; }
+        if root.runs.length == 0: Caption { text: root.query == "" ? "No runs on this version yet" : "No matching runs"; }
         if root.runs.length > 0: ListView { height: min(root.runs.length * (72px + (root.compare && root.measured ? root.entry.variants * 28px : 0px)), 480px);
             property <string> key: root.key; property <string> query: root.query;
             changed key => { self.content-y = 0px; } changed query => { self.content-y = 0px; }
             for run in root.runs: VerticalLayout {
-                height: 72px + (root.compare && root.measured ? root.entry.variants * 28px : 0px);
+                height: 72px + run.measurements.length * 28px;
                 Rule {}
                 HorizontalLayout { spacing: Ink.space-2;
                     Pressable { accessible-role: button; accessible-label: run.gpu + " " + run.detail; enabled: !root.busy;
@@ -328,7 +330,7 @@ component ExperimentPane inherits VerticalLayout {
     in-out property <int> reference;
     property <int> remaining: root.entry.target - root.entry.done - root.entry.running - root.entry.reserved;
     property <bool> waiting: root.entry.open && root.remaining > 0;
-    property <bool> results: root.entry.runs.length > 0;
+    property <bool> results: root.entry.runs.length > 0 || root.entry.earlier.length > 0;
     spacing: Ink.space-4;
     HorizontalLayout { spacing: Ink.space-4;
         VerticalLayout { spacing: Ink.space-2; alignment: center; horizontal-stretch: 1; min-width: 0px;

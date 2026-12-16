@@ -62,12 +62,16 @@ struct Budget {
     pressure: Pressure,
     sampled: Option<Instant>,
     recovering: Option<Instant>,
+    above_floor: bool,
     ceiling: u64,
 }
 
 impl Budget {
     fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64) {
-        let cold = self.sampled.replace(now).is_none();
+        let previous = self.sampled.replace(now);
+        let cold = previous.is_none();
+        let recently_above = std::mem::take(&mut self.above_floor)
+            && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200));
         self.ceiling = issued;
         let (room, urgent, evicting) = heap.map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
@@ -77,14 +81,16 @@ impl Budget {
             };
             let room = free.saturating_sub(heap.reserve);
             let floor = heap.headroom + GROWTH;
-            let urgent = free < floor;
+            self.above_floor = free >= floor;
+            let urgent = free < floor
+                && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || sample.gtt_deficit() != 0);
             // Evicted bytes can stay charged long after a slab is freed. Leave room to page
             // them back in, then stay Tight. Chasing the growth reserve evicts live chunks
             // that cannot move back to the card until the title releases them.
             let evicting = sample.evicted_vram >= EVICTED_DRAIN
                 && free < heap.reserve
                 && free.saturating_sub(sample.evicted_vram) < floor;
-            (room, urgent, evicting)
+            (if free < floor { 0 } else { room }, urgent, evicting)
         });
         if urgent || evicting {
             self.pressure = Pressure::Drain;

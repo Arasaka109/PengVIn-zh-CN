@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
-unstable_base=07e6a13f99d8ebc12a0d5eb5850195e7e9def5b8
+unstable_base=991b66ddc9ee6d037c9cb949cfa98c26ec9afc8d
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -132,6 +132,44 @@ check_out() {
     git -C "$build" clean -qfdx
 }
 
+build_release() {
+  if ! check_out; then
+    rm -rf "$build"
+    git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
+  fi
+  require_build_tools
+  save_revision
+  progress build
+  step "Building PengVIn"
+  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
+  progress install
+  # Cheat Menu, Villain Wear and Kerosene build here only when switched on; the launcher builds
+  # the others when a player switches them on.
+  if [[ $("$data/target/release/pengvin" install --help 2>/dev/null) == *--source* ]]; then
+    "$data/target/release/pengvin" install --source "$build" || stop "Installation failed." 40
+  else
+    install_older
+  fi
+}
+
+# Builds before on-demand mod builds take no --source: build their mods here, as they expect.
+install_older() {
+  local id mods=()
+  for id in villain-wear cheat-menu; do
+    grep -q "\"mods/$id\"" "$build/Cargo.toml" && mods+=(-p "$id")
+  done
+  if ((${#mods[@]})); then
+    step "Building built-in mods"
+    (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked "${mods[@]}") || stop "Build failed." 40
+  fi
+  local kerosene=()
+  if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then
+    kerosene=(--kerosene "$build/mods/kerosene")
+  fi
+  "$data/target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
+}
+
 build_kerosene() {
   local cxx=${CXX:-c++}
   if ! command -v "${cxx%% *}" >/dev/null; then
@@ -142,25 +180,6 @@ build_kerosene() {
   (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p kerosene) && return
   printf 'Kerosene did not build, so it is not installed.\n' >&2
   return 1
-}
-
-build_release() {
-  if ! check_out; then
-    rm -rf "$build"
-    git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
-  fi
-  require_build_tools
-  save_revision
-  progress build
-  step "Building PengVIn"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin -p villain-wear -p cheat-menu) || stop "Build failed." 40
-  "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
-  local kerosene=()
-  if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then
-    kerosene=(--kerosene "$build/mods/kerosene")
-  fi
-  progress install
-  "$data/target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
 }
 
 installed_commit() {

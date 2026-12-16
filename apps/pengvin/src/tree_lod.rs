@@ -66,13 +66,31 @@ const MAX_DISTANCE: u16 = 500;
 const FADE_WIDTH: u16 = 20;
 const FADE_START: u16 = MAX_DISTANCE - FADE_WIDTH;
 
-fn handoff(stock: f32, multiplier: f32) -> f32 {
+fn extended_start(stock: f32, multiplier: f32, limit: f32) -> f32 {
     let desired = scaled(stock, multiplier);
     if multiplier > DEFAULT && stock.is_finite() && stock > 0.0 {
-        desired.min(stock.max(f32::from(FADE_START)))
+        desired.min(stock.max(limit))
     } else {
         desired
     }
+}
+
+fn handoff(stock: f32, multiplier: f32) -> f32 {
+    extended_start(stock, multiplier, f32::from(FADE_START))
+}
+
+// The cached billboard cutoff is shared by the type, before instance
+// scaling. A 480 m cutoff can suppress the fallback out to 720 m on a
+// 1.5x tree. Budget for the largest scale observed on the road and bridge.
+// Smaller instances can overlap longer. Keep their mesh fade unchanged.
+const BILLBOARD_SCALE_BUDGET: f32 = 1.5;
+
+fn billboard_start(stock: f32, multiplier: f32) -> f32 {
+    extended_start(
+        stock,
+        multiplier,
+        f32::from(FADE_START) / BILLBOARD_SCALE_BUDGET,
+    )
 }
 
 fn current_multiplier() -> f32 {
@@ -90,12 +108,25 @@ extern "win64" fn model(metadata: usize) -> f32 {
         return stock;
     }
     let multiplier = current_multiplier();
-    let result = handoff(stock, multiplier);
+    let result = billboard_start(stock, multiplier);
     if multiplier != DEFAULT && stock > 0.0 {
         static FIRST: Once = Once::new();
         FIRST.call_once(|| tracing::info!(stock, multiplier, result, "tree LOD: model handoff"));
     }
     result
+}
+
+// The final CPU visibility lane is an inclusive outer bound. The drawable
+// instead takes the start of the transition and adds FADE_WIDTH itself.
+// Keep the mesh eligible throughout that transition, including when a
+// child group has already started replacing its parent billboard.
+fn instance_end(stock: f32, multiplier: f32) -> f32 {
+    let start = handoff(stock, multiplier);
+    if start > stock && stock > 0.0 {
+        start + f32::from(FADE_WIDTH)
+    } else {
+        start
+    }
 }
 
 extern "win64" fn instance(index: u32, size: f32) -> f32 {
@@ -107,7 +138,7 @@ extern "win64" fn instance(index: u32, size: f32) -> f32 {
             INSTANCE.load(Ordering::Acquire),
         )
     };
-    handoff(original(index, size), current_multiplier())
+    instance_end(original(index, size), current_multiplier())
 }
 
 extern "win64" fn batches() -> f32 {
@@ -954,14 +985,53 @@ mod tests {
     }
 
     #[test]
+    fn billboard_covers_the_mesh_fade_after_instance_scaling() {
+        for slider in slider_values() {
+            for base in [30., 80., 135., 190., 320., 400., 550.] {
+                let cutoff = billboard_start(base, slider);
+                assert!(cutoff >= base);
+                assert!(cutoff <= handoff(base, slider));
+                for size in [1., 1.125, 1.25, 1.5] {
+                    let stock = base * size;
+                    assert!(cutoff * size <= handoff(stock, slider) + 0.001);
+                    if handoff(stock, slider) > stock {
+                        assert!(cutoff * size + 20. <= instance_end(stock, slider) + 0.001);
+                    }
+                }
+            }
+        }
+        assert_eq!(billboard_start(135., 1.), 135.);
+        assert_eq!(billboard_start(135., 2.), 270.);
+        assert_eq!(billboard_start(135., 10.) * 1.5, 480.);
+        assert_eq!(billboard_start(550., 10.), 550.);
+        assert!(billboard_start(f32::NAN, 10.).is_nan());
+    }
+
+    #[test]
+    fn mesh_eligibility_covers_the_extended_fade() {
+        // Type 1481, scale 1.5. The child was active with no selectable
+        // levels at 497.81 m, while its parent had a 550 m stock range.
+        let stock = 135.0 * 1.5;
+        assert_eq!(instance_end(stock, 1.), stock);
+        assert_eq!(instance_end(stock, 2.), 425.);
+        assert_eq!(instance_end(stock, 10.), 500.);
+        assert_eq!(instance_end(550., 10.), 550.);
+        assert_eq!(instance_end(0., 10.), 0.);
+        assert!(instance_end(f32::NAN, 10.).is_nan());
+    }
+
+    #[test]
     fn loaded_trees_use_the_same_outer_edge_in_both_directions() {
         for multiplier in slider_values().chain(slider_values().rev()) {
             for distance in [30u32, 50, 91, 110, 120, 350, 480, 550, 630] {
                 for scale in [0.75, 1., 1.09612, 1.5] {
                     let stock = distance as f32 * scale;
-                    let cpu = handoff(stock, multiplier);
+                    let cpu = instance_end(stock, multiplier);
+                    let start = handoff(stock, multiplier);
                     let gpu = fade_factor(scale, multiplier, distance) * distance as f32;
-                    assert!((cpu - gpu).abs() < 0.001);
+                    assert!((start - gpu).abs() < 0.001);
+                    let end = if start > stock { gpu + 20. } else { gpu };
+                    assert!((cpu - end).abs() < 0.001);
                     if multiplier > DEFAULT {
                         let expected = (stock * multiplier).min(stock.max(480.));
                         assert!((gpu - expected).abs() < 0.001);

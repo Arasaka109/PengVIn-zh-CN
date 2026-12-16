@@ -648,6 +648,7 @@ struct Session {
     refresh: bool,
     automatic: Option<TimeLimit>,
     failed: HashSet<i64>,
+    consecutive_failures: u32,
     missed: HashSet<i64>,
     paused: bool,
     held: bool,
@@ -855,6 +856,11 @@ impl Session {
         };
         if execution.outcome == Outcome::Failed {
             self.failed.insert(job.id);
+            if self.automatic.is_some() {
+                self.consecutive_failures += 1;
+            }
+        } else if execution.outcome == Outcome::Completed {
+            self.consecutive_failures = 0;
         }
         let cancelled = execution.outcome == Outcome::Cancelled;
         if cancelled && let Some(client) = self.participant.clone() {
@@ -882,6 +888,14 @@ impl Session {
                 checkpoint.clear();
             }
             self.history.emit(&self.emit)?;
+            if self.automatic.is_some() && self.consecutive_failures >= crate::model::SESSION_FAILURE_LIMIT {
+                self.automatic = None;
+                (self.emit)(Event::Automatic(None))?;
+                (self.emit)(Event::Error {
+                    message: "Automatic runs stopped after three consecutive failures.".into(),
+                })?;
+                return self.idle();
+            }
             if !cancelled && !self.paused && !self.held {
                 if let Some(message) = record.execution.failure_message() {
                     if self.automatic.is_none() {
@@ -1035,6 +1049,7 @@ impl Session {
                     None => TimeLimit::Unlimited,
                 });
                 self.failed.clear();
+                self.consecutive_failures = 0;
                 self.missed.clear();
                 (self.emit)(Event::Automatic(self.automatic))?;
                 self.invalidate();
@@ -1115,6 +1130,7 @@ async fn run(
         refresh: false,
         automatic: None,
         failed: HashSet::new(),
+        consecutive_failures: 0,
         missed: HashSet::new(),
         paused: false,
         held: false,

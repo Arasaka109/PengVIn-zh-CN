@@ -5,6 +5,28 @@ import { Lab, Dashboard, ExperimentNav, ExperimentDetail, ExperimentViews, RunOf
 import { Back, CenterIcon, Empty, Facts, FrameLine, Panel, Phases, Readout, Rule, Search, Selection } from "experiment-controls.slint";
 import { Studio, StudioStatus } from "studio.slint";
 
+component ExperimentCache inherits Action {
+    label: "Clear cache";
+    activate => { menu.show(); Lab.command("cache-size", ""); }
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        width: 340px;
+        x: root.width - self.width; y: root.height + Ink.space-2;
+        Panel {
+            VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
+                HorizontalLayout { spacing: Ink.space-2;
+                    SectionTitle { text: "Experiment cache"; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: "Close cache settings"; activate => { menu.close(); } }
+                }
+                BodyText { text: Lab.cache-status; }
+                if Lab.cache-present: Caption { text: "The next run will rebuild these files."; }
+                if Lab.cache-present: Action { label: "Clear cache"; enabled: root.enabled && !Lab.cache-busy;
+                    activate => { Lab.command("clear-cache", ""); } }
+            }
+        }
+    }
+}
+
 component AutomaticRuns inherits Action {
     in property <length> panel-width;
     callback allow(string);
@@ -302,7 +324,7 @@ export component ExperimentsPage inherits Rectangle {
     property <length> settings-width: clamp((root.width - 2 * Ink.page-padding) * 0.36, 360px, 460px);
     property <string> history-query;
     property <bool> live: root.available && root.show-index && Lab.session.running;
-    property <bool> can-browse: root.free && Lab.ready && !Lab.working && !Lab.starting && !Lab.checking;
+    property <bool> can-browse: root.free && !Lab.cache-busy && Lab.ready && !Lab.working && !Lab.starting && !Lab.checking;
     property <bool> can-run: root.can-browse && Lab.blocker == "";
     property <bool> show-receipt: root.available && root.show-index && !Lab.working && Lab.receipt != "" && Lab.history.length > 0 && Lab.history[0].record == Lab.receipt;
     changed cancel => { if root.active { ExperimentNav.back(); } }
@@ -326,6 +348,7 @@ export component ExperimentsPage inherits Rectangle {
             }
             if root.available && root.show-index && Lab.working: RunActions { session: Lab.session; command(kind) => { Lab.command(kind, ""); } }
             if root.history && root.show-index && (Lab.history.length > 0 || root.history-query != ""): Search { width: 312px; hint: "Search runs"; query <=> root.history-query; }
+            if root.history && root.show-index: ExperimentCache { enabled: root.free && !Lab.working && !Lab.starting && !Lab.cache-busy; }
             if root.admin: StudioStatus {}
         }
         if root.live && Lab.error != "": BodyText { text: Lab.error; color: Ink.warn-text; }

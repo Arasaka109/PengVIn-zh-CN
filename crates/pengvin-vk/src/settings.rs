@@ -21,6 +21,7 @@ pub struct Settings {
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     /// `display.fsr_paced`: pace FSR 2x through PengVIn's presenter instead of AMD's swapchain.
     pub fsr_paced: bool,
+    pub frame_generation_guard: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: KeptMb,
@@ -107,6 +108,8 @@ pub enum FrameStart {
     /// right at its present (the design is Hufflez's runtime's).
     #[default]
     PresentTimed,
+    GpuTimed,
+    GpuWait,
     /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
     /// Where the device does not offer it, present-timed.
     AntiLag,
@@ -223,6 +226,8 @@ pengvin_core::choices!(CardDetail {
 pengvin_core::choices!(FrameStart {
     FrameStart::Off => "Off",
     FrameStart::PresentTimed => "Present-Timed",
+    FrameStart::GpuTimed => "GPU-Timed",
+    FrameStart::GpuWait => "GPU Wait",
     FrameStart::AntiLag => "AMD Anti-Lag 2",
 });
 
@@ -288,6 +293,7 @@ impl Settings {
             refresh_slots: false,
             fsr_frames: None,
             fsr_paced: false,
+            frame_generation_guard: false,
             hdr: Hdr::default(),
             present_limit: None,
             kept_mb: KeptMb::default(),

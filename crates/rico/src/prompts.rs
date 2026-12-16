@@ -213,16 +213,24 @@ fn token_for_pad(code: u32) -> Option<&'static str> {
 const KEY_CAP_BASE: u32 = 100;
 const CONTROLLER_BASE: u32 = 600;
 const KEY_ART_BASE: u32 = 300;
+const CAP_ART_BASE: u32 = 700;
+const _: () = assert!(CAP_ART_BASE + KEY_CAP_BASE + KEY_CAPS.len() as u32 <= LIVE_BASE);
 const _: () = assert!(KEY_CAP_BASE + KEY_CAPS.len() as u32 <= KEY_ART_BASE);
 static KEY_ART: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
-pub(crate) fn built_as(number: i32) -> i32 {
+/// A live icon must build the drawing, since placing its own class would
+/// create another live icon inside it.
+fn drawing(number: i32, redrawn: &[u32]) -> i32 {
     match u32::try_from(number) {
-        Ok(n) if KEY_ART.read().is_ok_and(|art| art.binary_search(&n).is_ok()) => {
-            (KEY_ART_BASE + n) as i32
-        }
+        Ok(n) if is_key_cap(n) => (CAP_ART_BASE + n) as i32,
+        Ok(n) if redrawn.binary_search(&n).is_ok() => (KEY_ART_BASE + n) as i32,
         _ => number,
     }
+}
+
+pub(crate) fn built_as(number: i32) -> i32 {
+    let art = KEY_ART.read().ok();
+    drawing(number, art.as_deref().map_or(&[], Vec::as_slice))
 }
 
 const PLAYSTATION_BASE: u32 = 400;
@@ -1370,8 +1378,18 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
         };
         match draw(art, label, &mut alloc)? {
             Some(ids) => {
+                // Some lists place the class directly. Give it the same live child
+                // as the title's button classes and keep the drawing separate.
+                let wrapper = alloc()?;
+                wrappers.insert(number, wrapper);
                 add.push(gfx::NewIcon {
                     class: format!("{prefix}{number}"),
+                    sprite: alloc()?,
+                    shapes: vec![wrapper],
+                    live: false,
+                });
+                add.push(gfx::NewIcon {
+                    class: format!("{prefix}{}", CAP_ART_BASE + number),
                     sprite: alloc()?,
                     shapes: ids,
                     live: false,
@@ -1482,6 +1500,23 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_icons_build_the_drawing_once_without_reentering_the_wrapper() {
+        let redrawn = [34, 36];
+        for (name, requested, expected) in [
+            ("wardrobe left key", 138, 838),
+            ("wardrobe right key", 126, 826),
+            ("redrawn bumper", 34, 334),
+            ("original button", 31, 31),
+            ("controller art", 636, 636),
+            ("no icon", -1, -1),
+        ] {
+            let art = drawing(requested, &redrawn);
+            assert_eq!(art, expected, "{name}");
+            assert_eq!(drawing(art, &redrawn), art, "{name} must be a leaf");
+        }
+    }
 
     #[test]
     fn a_vehicle_left_stick_prompt_shows_the_keys_holding_its_axis() {

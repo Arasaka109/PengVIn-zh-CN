@@ -126,7 +126,10 @@ const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
 const H_GFX_GROUP: u32 = 0x5058_0000;
 const H_GFX_TITLE: u32 = 0x5059_0000;
 const H_GFX_DESC: u32 = 0x505a_0000;
-const _: () = assert!(KEYS.len() <= 0x100);
+// Both the graphics groups and the listed settings use the same stepper callbacks
+// and store their row index in the low byte of the description hash.
+const STEPPER_ROWS: usize = KEYS.len() + graphics::LISTED.len();
+const _: () = assert!(STEPPER_ROWS <= 0x100);
 const GFX_MAX_CHOICES: u32 = 16;
 
 // Dynamic strings, setting IDs, and actions for native mods in Settings -> PengVIn -> Mods.
@@ -258,6 +261,12 @@ const H_OPT_AIM_SENS: u32 = 0x5056_0469;
 const H_DESC_AIM_SENS: u32 = 0x5056_046a;
 const H_OPT_REFRESH_SLOTS: u32 = 0x5056_046b;
 const H_DESC_REFRESH_SLOTS: u32 = 0x5056_046c;
+const H_OPT_TRIGGER_STRENGTH: u32 = 0x5056_0471;
+const H_DESC_TRIGGER_STRENGTH: u32 = 0x5056_0472;
+const H_OPT_RUMBLE_STRENGTH: u32 = 0x5056_0473;
+const H_DESC_RUMBLE_STRENGTH: u32 = 0x5056_0474;
+const H_OPT_HAPTICS_STRENGTH: u32 = 0x5056_0475;
+const H_DESC_HAPTICS_STRENGTH: u32 = 0x5056_0476;
 
 const H_OPT_VERBOSE: u32 = 0x5056_050d;
 const H_DESC_VERBOSE: u32 = 0x5056_050e;
@@ -407,7 +416,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_OPT_FRAME_GEN, b"Frame Generation\0"),
     (H_DESC_FRAME_GEN, b"Adds a generated frame between rendered frames. Disabled during benchmarks.\0"),
     (H_OPT_FRAME_START, b"Low Latency\0"),
-    (H_DESC_FRAME_START, b"Delays each frame's start to cut input lag. Anti-Lag 2 needs AMD.\0"),
+    (H_DESC_FRAME_START, b"GPU Wait can reduce input lag at the cost of frame rate.\0"),
 
     (H_OPT_TAA, b"Anti-Aliasing\0"),
     (H_DESC_TAA, b"Reduces shimmering along edges.\0"),
@@ -453,6 +462,12 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_AIM_SENS, b"Turn speed while aiming. Applies on the next launch.\0"),
     (H_OPT_LIGHT_BAR, b"Light Bar Brightness\0"),
     (H_DESC_LIGHT_BAR, b"Dims or turns off the DualSense and DualShock 4 light bar and player LEDs.\0"),
+    (H_OPT_TRIGGER_STRENGTH, b"Trigger Strength\0"),
+    (H_DESC_TRIGGER_STRENGTH, b"Set to 0 to release the DualSense triggers.\0"),
+    (H_OPT_RUMBLE_STRENGTH, b"Rumble Strength\0"),
+    (H_DESC_RUMBLE_STRENGTH, b"Set to 0 to turn off rumble.\0"),
+    (H_OPT_HAPTICS_STRENGTH, b"USB Haptics Strength\0"),
+    (H_DESC_HAPTICS_STRENGTH, b"How strongly a wired DualSense's haptics play.\0"),
 
     (H_OPT_VERBOSE, b"Verbose Event Logging\0"),
     (H_DESC_VERBOSE, b"Records menu events in pengvin-menu.log.\0"),
@@ -547,7 +562,7 @@ static MOD_TEXTS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 static MOD_CHOICE_OPTIONS: Mutex<BTreeMap<u32, Vec<&'static [u8]>>> = Mutex::new(BTreeMap::new());
 
 fn is_graphics_sid(sid: u32) -> bool {
-    (FIRST_SID..FIRST_SID + KEYS.len() as u32).contains(&sid)
+    (FIRST_SID..FIRST_SID + STEPPER_ROWS as u32).contains(&sid)
 }
 
 fn is_mod_config_sid(sid: u32) -> bool {
@@ -743,9 +758,11 @@ static LBL_FG_MODE: [&[u8]; 5] = [
     b"5x\0",
     b"6x\0",
 ];
-static LBL_FRAME_START: [&[u8]; 3] = [
+static LBL_FRAME_START: [&[u8]; 5] = [
     b"Off\0",
     b"Present-Timed\0",
+    b"GPU-Timed\0",
+    b"GPU Wait\0",
     b"AMD Anti-Lag 2\0",
 ];
 static LBL_TAA: [&[u8]; 3] = [
@@ -1654,6 +1671,9 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_PERF_ALPHA => draft::opacity(),
             SID_PERF_BACKGROUND => draft::perf_hud_background(),
             SID_LIGHT_BAR_BRIGHTNESS => draft::light_bar_brightness(),
+            SID_TRIGGER_STRENGTH => draft::trigger_strength(),
+            SID_RUMBLE_STRENGTH => draft::rumble_strength(),
+            SID_HAPTICS_STRENGTH => draft::haptics_strength(),
             SID_MOUSE_SENSITIVITY => draft::mouse_sensitivity(),
             SID_AIM_SENSITIVITY => draft::aim_sensitivity(),
             _ => item.value,
@@ -1679,7 +1699,13 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
                 Some(ConfigKind::Choice { value, .. }) => value as i32,
                 _ => item.value,
             },
-            sid if is_graphics_sid(sid) => graphics::row(sid).map_or(item.value, |row| row.selected as i32),
+            sid if is_graphics_sid(sid) => match graphics::row(sid) {
+                Some(row) => {
+                    item.max = row.labels.len() as i32 - 1;
+                    row.selected as i32
+                }
+                None => item.value,
+            },
             SID_WIN_MODE => draft::window_mode(),
             SID_ASPECT_RATIO => config::aspect_ratio(),
             SID_MINIMAP_ZOOM => draft::minimap_zoom(),
@@ -1759,7 +1785,11 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
             PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
             "Show Advanced"
         }
-        SID_ADAPTIVE_TRIGGERS => { draft::set_adaptive_triggers(v); "Adaptive Triggers" }
+        SID_ADAPTIVE_TRIGGERS => {
+            draft::set_adaptive_triggers(v);
+            sync_dependent_rows_in_place();
+            "Adaptive Triggers"
+        }
         SID_CONTROLLER_SPEAKER => { draft::set_controller_speaker(v); "DualSense Speaker" }
         SID_VERBOSE => { draft::set_verbose_logging(v); "Verbose Event Logging" }
         SID_RT_REFLECTIONS..=SID_RT_SHADOWS => {
@@ -1804,6 +1834,9 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_PERF_ALPHA => { draft::set_perf_hud_alpha(v); "Overlay Opacity" }
         SID_PERF_BACKGROUND => { draft::set_perf_hud_background(v); "Overlay Background Opacity" }
         SID_LIGHT_BAR_BRIGHTNESS => { draft::set_light_bar_brightness(v); "Light Bar Brightness" }
+        SID_TRIGGER_STRENGTH => { draft::set_trigger_strength(v); "Trigger Strength" }
+        SID_RUMBLE_STRENGTH => { draft::set_rumble_strength(v); "Rumble Strength" }
+        SID_HAPTICS_STRENGTH => { draft::set_haptics_strength(v); "USB Haptics Strength" }
         SID_MOUSE_SENSITIVITY => { draft::set_mouse_sensitivity(v); "Mouse Sensitivity" }
         SID_AIM_SENSITIVITY => { draft::set_aim_sensitivity(v); "Aim Sensitivity" }
         _ => "Slider",
@@ -1840,6 +1873,20 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
         sid if is_graphics_sid(sid) => {
             edit_row(sid, || graphics::choose(sid, v as usize));
             if let Some(row) = graphics::row(sid) {
+                let (at, last) = (row.selected as i32, row.labels.len() as i32 - 1);
+                if (at, last) != (item.value, item.max) {
+                    item.max = last;
+                    if item.has_path != 0 {
+                        let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
+                        unsafe {
+                            push_int(&mut item.value, at, path_ptr, PROP_VALUE);
+                            push_int(&mut item.val_minus_min, at.saturating_sub(item.min), path_ptr, PROP_VAL_MINUS_MIN);
+                            push_int(&mut item.max_minus_min, last.saturating_sub(item.min), path_ptr, PROP_MAX_MINUS_MIN);
+                        }
+                    } else {
+                        item.value = at;
+                    }
+                }
                 let label = row.labels.get(row.selected).map_or("", String::as_str);
                 super::log(&format!("[PengVIn] Setting changed: {} = {label}", row.title));
             }
@@ -2394,6 +2441,11 @@ fn sync_dependent_rows_in_place() {
                     item.hdr.disabled_hash = if disabled { H_DIS_NEED_FSR } else { 0 };
                     push_item_in_place(ptr, kind);
                 }
+                (SID_TRIGGER_STRENGTH, ItemKind::Float) => {
+                    let item = &mut *(ptr as *mut PengFloatItem);
+                    item.hdr.state = u8::from(!draft::adaptive_triggers());
+                    push_item_in_place(ptr, kind);
+                }
                 (SID_FG_BACKEND, ItemKind::Int) => {
                     let item = &mut *(ptr as *mut PengIntItem);
                     let disabled = matches!(UpscalerBackend::from_i32(ups), UpscalerBackend::Native | UpscalerBackend::BuiltIn);
@@ -2826,7 +2878,7 @@ pub(super) fn show_tab_in_place() {
         if sid == 0 {
             continue;
         }
-        if sid >= FIRST_SID
+        if is_graphics_sid(sid)
             && let Some(row) = graphics::row(sid)
         {
             unsafe { (*(ptr as *mut PengItemHeader)).desc_hash = graphics_desc(sid, row.selected) };
@@ -3371,6 +3423,9 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, mouse, new_float_item(H_OPT_AIM_SENS, H_DESC_AIM_SENS, SID_AIM_SENSITIVITY, draft::aim_sensitivity(), low, high, config::SENSITIVITY_STEP, false, 0));
                 let controller = get_sec(items, &SectionKey { hash: H_SEC_CONTROLLER, sort_order: 80 });
                 push_item_to_section(base, controller, new_bool_item(H_OPT_ADAPTIVE_TRIGGERS, H_DESC_ADAPTIVE_TRIGGERS, SID_ADAPTIVE_TRIGGERS, draft::adaptive_triggers(), false, 0));
+                push_item_to_section(base, controller, new_float_item(H_OPT_TRIGGER_STRENGTH, H_DESC_TRIGGER_STRENGTH, SID_TRIGGER_STRENGTH, draft::trigger_strength(), 0.0, 1.0, 0.05, !draft::adaptive_triggers(), 0));
+                push_item_to_section(base, controller, new_float_item(H_OPT_RUMBLE_STRENGTH, H_DESC_RUMBLE_STRENGTH, SID_RUMBLE_STRENGTH, draft::rumble_strength(), 0.0, 1.0, 0.05, false, 0));
+                push_item_to_section(base, controller, new_float_item(H_OPT_HAPTICS_STRENGTH, H_DESC_HAPTICS_STRENGTH, SID_HAPTICS_STRENGTH, draft::haptics_strength(), 0.0, 1.5, 0.05, false, 0));
                 push_item_to_section(base, controller, new_bool_item(H_OPT_CONTROLLER_SPEAKER, H_DESC_CONTROLLER_SPEAKER, SID_CONTROLLER_SPEAKER, draft::controller_speaker(), false, 0));
                 push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, false, 0));
                 push_listed(base, controller, "input.background_gamepad");
@@ -3760,7 +3815,10 @@ mod tests {
         let entries = crate::settings::Settings::default();
         let mut all = Vec::new();
         pengvin_core::config::Section::entries(&entries, "", &pengvin_core::config::Origins::default(), &mut all);
-        for key in graphics::LISTED {
+        let first = FIRST_SID + KEYS.len() as u32;
+        for (offset, key) in graphics::LISTED.iter().enumerate() {
+            let sid = first + offset as u32;
+            assert!(is_graphics_sid(sid), "{key} must reach the stepper label and change handlers");
             assert!(all.iter().any(|entry| entry.key == *key), "{key} is a setting");
             assert!(!shared::KEYS.contains(key), "{key} already has its own row");
             let (row, _) = crate::settings::layout::find(key).expect("placed");
@@ -3787,7 +3845,9 @@ mod tests {
     #[test]
     fn mod_sids_and_action_hashes_do_not_overlap_stock_or_graphics_ranges() {
         assert!(!is_mod_config_sid(FIRST_SID));
-        assert!(!is_mod_config_sid(FIRST_SID + KEYS.len() as u32));
+        let end = FIRST_SID + (KEYS.len() + graphics::LISTED.len()) as u32;
+        assert!(!is_mod_config_sid(end - 1));
+        assert!(!is_graphics_sid(end));
         assert!(is_graphics_sid(FIRST_SID));
         assert!(!is_graphics_sid(SID_MOD_CONFIG_BASE));
         assert!(!is_graphics_sid(SID_MOD_CONFIG_BASE + 1));

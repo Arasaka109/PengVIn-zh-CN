@@ -1,8 +1,5 @@
-use crate::{
-    executor::{regular, supervised},
-    model, sandbox, storage,
-};
-use anyhow::{Context, Result, ensure};
+use crate::{compiler, executor::regular, model, sandbox, storage};
+use anyhow::{Result, ensure};
 use pengvin_core::radv::{COMMIT, OPTIONS};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,36 +84,32 @@ impl Plan {
         storage::folder(&folder)?;
         let draft = tempfile::tempdir_in(&folder)?;
         let archive = draft.path().join("mesa.tar");
-        let mut child = Command::new("git")
+        let mut archive_cmd = Command::new("git");
+        archive_cmd
             .args(["--no-lazy-fetch", "-C"])
             .arg(profile.deps.join("mesa"))
             .args(["archive", "--format=tar", COMMIT])
             .stdin(Stdio::null())
             .stdout(File::create(&archive)?)
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        supervised(
-            &mut child,
+            .kill_on_drop(true);
+        compiler::run(
+            archive_cmd,
+            draft.path(),
             cancel,
             Duration::from_secs(120),
-            Some(draft.path()),
-            async { Ok(()) },
+            None::<fn(u64)>,
         )
-        .await
-        .context("Mesa sources unavailable")?;
+        .await?;
         let root = draft.path().join("work");
         storage::folder(&root)?;
-        let mut worker = sandbox::radv(&root, &archive, &patch, profile, &key)?.spawn()?;
-        supervised(
-            &mut worker,
+        compiler::run(
+            sandbox::radv(&root, &archive, &patch, profile, &key)?,
+            &root,
             cancel,
             Duration::from_secs(2400),
-            Some(&root),
-            async { Ok(()) },
+            None::<fn(u64)>,
         )
-        .await
-        .context("RADV compilation failed")?;
+        .await?;
         let built = root.join("libvulkan_radeon.so");
         let digest = checksum(&built)?;
         let stage = tempfile::tempdir_in(&folder)?;

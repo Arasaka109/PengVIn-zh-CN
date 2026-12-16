@@ -1297,10 +1297,12 @@ fn execute_into(request: &Request, target: Target) -> Result<(), HRESULT> {
         }
         let size = request.source_size as usize;
         let Some(claimed) = Claimed::of(request, target) else {
-            return into_target(request, target, size, None, |out| {
-                read_into(request, out).map(|()| size)
-            })
-            .map_err(|hr| fail(hr, "copying"));
+            let read = match target {
+                // A list of pages may change during the read, so its bytes are kept apart until they land.
+                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size),
+                target => into_target(request, target, size, None, |out| read_into(request, out).map(|()| size)),
+            };
+            return read.map_err(|hr| fail(hr, "copying"));
         };
         // The watchers get the whole destination: they may fill what lies past the file's bytes.
         let whole = request.destination_size as usize;
@@ -1809,6 +1811,30 @@ fn into_buffer(
     Ok(())
 }
 
+/// Reads a file's bytes straight into their destination: there is nothing to decode, so nothing to keep them in.
+fn read_in_place(request: &Request, size: usize) -> Result<(), HRESULT> {
+    let at = request.destination as usize;
+    let _landing = pengvin_probe::tally!("streaming: a request lands");
+    match pengvin_gpu::title_fill(at as u64, size, |out| read_into(request, out)) {
+        Some(read) => read?,
+        None => return Err(unmapped(at, size)),
+    }
+    landed(at, size);
+    Ok(())
+}
+
+/// NV05: our images of the title's textures are at window B, the twin of A.
+fn landed(at: usize, len: usize) {
+    destinations::landed(at, len);
+    #[cfg(test)]
+    tests::landed_in_title(at, len);
+}
+
+fn unmapped(at: usize, len: usize) -> HRESULT {
+    tracing::warn!(at = format_args!("{at:#x}"), len, "dstorage: a destination's pages were unmapped during the write; its request fails");
+    E_INVALIDARG
+}
+
 fn into_destination(
     request: &Request,
     len: usize,
@@ -1839,16 +1865,10 @@ fn land(
             let _landing = pengvin_probe::tally!("streaming: a request lands");
             pengvin_gpu::texture_write(at as u64, &data[..n])
         };
-        if landed {
-            // NV05: our images of the title's textures are at window B, the twin of A.
-            destinations::landed(at, n);
-            #[cfg(test)]
-            tests::landed_in_title(at, n);
-        }
         if !landed {
-            tracing::warn!(at = format_args!("{at:#x}"), len, "dstorage: a destination's pages were unmapped during the write; its request fails");
-            return Err(E_INVALIDARG);
+            return Err(unmapped(at, n));
         }
+        self::landed(at, n);
         return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -2475,7 +2495,6 @@ mod tests {
             .unwrap();
         assert!(!arena.retire(allocation, || panic!("an accepted request can still write")));
         assert!(destination_lease(&request, &Destination::Title).is_err());
-        assert!(destinations::recycle_destination(at, 4096, || panic!("legacy gate")).is_none());
 
         drop(writer);
         assert!(arena.retire(allocation, || true));

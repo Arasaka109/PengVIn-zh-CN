@@ -1,5 +1,5 @@
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::audio::{Backend, Player, usb_card};
@@ -27,6 +27,16 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 const BACKLOG: usize = 2048;
 const GAIN_DB: f32 = 8.0;
+
+pengvin_core::bounded!(
+    /// Wired DualSense USB audio haptics strength: 0.0 mutes haptics, 1.0 is the default (+8 dB), up to 1.5.
+    pub struct HapticsStrength(f32) = 1.0,
+    level if (0.0..=1.5).contains(&level),
+    "a strength from 0.0 to 1.5",
+    slider 0.0 ..= 1.5 by 0.05
+);
+
+static HAPTICS_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -109,6 +119,21 @@ pub fn set_controller_speaker(on: bool) {
         ring.clear();
     }
     tracing::info!(on, active, "haptics: controller speaker switched");
+}
+
+/// Wired DualSense USB audio haptics strength in `0.0..=1.5` (default `1.0`).
+pub fn haptics_strength() -> HapticsStrength {
+    let raw = f32::from_bits(HAPTICS_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+    HapticsStrength::new(raw).unwrap_or_default()
+}
+
+/// Sets wired DualSense USB audio haptics strength live.
+pub fn set_haptics_strength(strength: HapticsStrength) {
+    HAPTICS_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
+}
+
+fn haptics_gain() -> f32 {
+    10f32.powf(GAIN_DB / 20.0) * haptics_strength().get()
 }
 
 fn lock() -> pengvin_probe::MutexGuard<'static, Option<Ring>> {
@@ -256,13 +281,12 @@ fn play() {
             return;
         }
     };
-    let gain = 10f32.powf(GAIN_DB / 20.0);
     let mut previous = String::new();
     loop {
         match connect(&backend) {
             Ok((card, mut player)) => {
                 previous.clear();
-                let result = play_on(card, &mut player, gain);
+                let result = play_on(card, &mut player);
                 crate::pad_speaker::set_output_active(false);
                 PLAYING.store(false, Ordering::Release);
                 for ring in [lock(), lock_speaker()]
@@ -294,11 +318,12 @@ fn connect(backend: &Backend) -> std::io::Result<(u32, Player<'_>)> {
     Ok((card, player))
 }
 
-fn play_on(card: u32, player: &mut Player<'_>, gain: f32) -> std::io::Result<()> {
+fn play_on(card: u32, player: &mut Player<'_>) -> std::io::Result<()> {
     let (mut haptic, mut speaker) = ([[0.0; 2]; FRAME], [[0.0; 2]; FRAME]);
     let mut buffer = [[0.0; 4]; FRAME];
     let mut next_scan = Instant::now() + Duration::from_secs(1);
     loop {
+        let gain = haptics_gain();
         let written = player.play(&mut buffer, |out| {
             let want = out.len();
             let h = drain(lock().as_mut(), &mut haptic[..want]);
@@ -378,5 +403,22 @@ mod tests {
         SPEAKER_INSTALLED.store(prev_installed, Ordering::Release);
         PLAYING.store(prev_playing, Ordering::Release);
         crate::pad_speaker::set_output_active(prev_output);
+    }
+
+    #[test]
+    fn haptics_strength_scales_linear_gain_and_clamps() {
+        let prev = haptics_strength();
+        set_haptics_strength(HapticsStrength::new(0.0).unwrap());
+        assert_eq!(haptics_gain(), 0.0);
+
+        let mut out = [[0.0f32; 4]; 1];
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(), &mut out);
+        assert_eq!(out[0], [0.0, 0.0, 0.0, 0.0]);
+
+        set_haptics_strength(HapticsStrength::new(1.5).unwrap());
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(), &mut out);
+        assert_eq!(out[0], [0.0, 0.0, 1.0, -1.0]);
+
+        set_haptics_strength(prev);
     }
 }

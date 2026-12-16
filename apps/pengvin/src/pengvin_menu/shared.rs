@@ -14,6 +14,9 @@ use super::gpu_caps::UpscalerBackend;
 use crate::settings::FrameGeneration;
 
 pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
+pub const TRIGGER_STRENGTH: &str = "input.trigger_strength";
+pub const RUMBLE_STRENGTH: &str = "input.rumble_strength";
+pub const HAPTICS_STRENGTH: &str = "input.haptics_strength";
 pub const LIGHT_BAR_BRIGHTNESS: &str = "input.light_bar_brightness";
 pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
 pub const FULLSCREEN: &str = "display.fullscreen";
@@ -85,6 +88,9 @@ pub const KEYS: &[&str] = &[
     MULTIPLIER,
     HDR,
     ADAPTIVE_TRIGGERS,
+    TRIGGER_STRENGTH,
+    RUMBLE_STRENGTH,
+    HAPTICS_STRENGTH,
     LIGHT_BAR_BRIGHTNESS,
     CONTROLLER_SPEAKER,
     FRAME_START,
@@ -160,26 +166,29 @@ pub fn hdr_of(mode: i32) -> Option<bool> {
     }
 }
 
-/// The menu's Low Latency rows: 0 off, 1 present-timed, 2 AMD Anti-Lag 2.
 pub fn frame_start_index(start: FrameStart) -> i32 {
     match start {
         FrameStart::Off => 0,
         FrameStart::PresentTimed => 1,
-        FrameStart::AntiLag => 2,
+        FrameStart::GpuTimed => 2,
+        FrameStart::GpuWait => 3,
+        FrameStart::AntiLag => 4,
     }
 }
 
 pub fn frame_start_of(index: i32) -> FrameStart {
     match index {
         0 => FrameStart::Off,
-        2 => FrameStart::AntiLag,
+        2 => FrameStart::GpuTimed,
+        3 => FrameStart::GpuWait,
+        4 => FrameStart::AntiLag,
         _ => FrameStart::PresentTimed,
     }
 }
 
 /// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
 pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
-    if anti_lag_offered { 2 } else { 1 }
+    frame_start_index(if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait })
 }
 
 /// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
@@ -895,8 +904,8 @@ mod tests {
     fn the_low_latency_row_offers_anti_lag_2_only_on_a_card_that_has_it_and_reads_back_as_the_config_value() {
         // (case, the card offers Anti-Lag 2, the choices the row steps through)
         let cases = [
-            ("a card with Anti-Lag 2", true, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::AntiLag]),
-            ("a card without", false, vec![FrameStart::Off, FrameStart::PresentTimed]),
+            ("a card with Anti-Lag 2", true, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::GpuTimed, FrameStart::GpuWait, FrameStart::AntiLag]),
+            ("a card without", false, vec![FrameStart::Off, FrameStart::PresentTimed, FrameStart::GpuTimed, FrameStart::GpuWait]),
         ];
         for (name, offered, want) in cases {
             let rows: Vec<FrameStart> = (0..=frame_start_last(offered)).map(frame_start_of).collect();

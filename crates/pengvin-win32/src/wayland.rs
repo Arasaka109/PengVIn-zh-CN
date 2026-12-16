@@ -874,7 +874,8 @@ struct WindowState {
     side: [bool; 2],
     wheel: i32,
     scroll: f64,
-    frame_discrete: bool,
+    frame_discrete: Option<i32>,
+    frame_distance: f64,
     cursor_hidden: bool,
     pointer_locked: bool,
     has_relative_pointer: bool,
@@ -915,7 +916,8 @@ impl WindowState {
             side: [false; 2],
             wheel: 0,
             scroll: 0.0,
-            frame_discrete: false,
+            frame_discrete: None,
+            frame_distance: 0.0,
             cursor_hidden: false,
             pointer_locked: false,
             has_relative_pointer: false,
@@ -1243,25 +1245,32 @@ impl WindowState {
 
     fn on_pointer_axis_discrete(&mut self, axis: u32, discrete: i32) {
         if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
-            self.frame_discrete = true;
-            self.wheel = self.wheel.saturating_sub(discrete);
+            self.frame_discrete = Some(self.frame_discrete.unwrap_or(0).saturating_add(discrete));
         }
     }
 
-    /// `wl_pointer.axis`: scroll distance, down positive; a notch per [`SCROLL_PER_NOTCH`] when no
-    /// `axis_discrete` came in the same frame (a touchpad, or a compositor that sends none).
-    fn on_pointer_axis(&mut self, axis: u32, value: i32) {
-        if axis != WL_POINTER_AXIS_VERTICAL_SCROLL || self.frame_discrete {
-            return;
+    fn on_pointer_axis(&mut self, axis: u32, value: i32, framed: bool) {
+        if axis == WL_POINTER_AXIS_VERTICAL_SCROLL {
+            self.frame_distance += fixed_to_f64(value);
+            // Pointers before version 5 have no frame event.
+            if !framed {
+                self.on_pointer_frame();
+            }
         }
-        self.scroll += fixed_to_f64(value);
-        let notches = (self.scroll / SCROLL_PER_NOTCH).trunc();
-        self.scroll -= notches * SCROLL_PER_NOTCH;
-        self.wheel = self.wheel.saturating_sub(notches as i32);
     }
 
+    // Hyprland can send distance before the matching discrete count.
+    // Wait for both before publishing any scroll to the input poller.
     fn on_pointer_frame(&mut self) {
-        self.frame_discrete = false;
+        let distance = std::mem::take(&mut self.frame_distance);
+        if let Some(ticks) = self.frame_discrete.take() {
+            self.wheel = self.wheel.saturating_sub(ticks);
+        } else if distance != 0.0 {
+            self.scroll += distance;
+            let notches = (self.scroll / SCROLL_PER_NOTCH).trunc();
+            self.scroll -= notches * SCROLL_PER_NOTCH;
+            self.wheel = self.wheel.saturating_sub(notches as i32);
+        }
     }
 
     fn take_wheel(&mut self) -> i32 {
@@ -2277,6 +2286,9 @@ unsafe extern "C" fn dispatch_seat(
             );
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.has_relative_pointer = false;
+            st.frame_distance = 0.0;
+            st.frame_discrete = None;
+            st.scroll = 0.0;
             st.on_pointer_leave();
         }
     }
@@ -2364,7 +2376,7 @@ unsafe extern "C" fn dispatch_keyboard(
 
 unsafe extern "C" fn dispatch_pointer(
     user_data: *const c_void,
-    _target: *mut c_void,
+    target: *mut c_void,
     opcode: u32,
     _msg: *const WlMessage,
     args: *mut WlArgument,
@@ -2421,11 +2433,13 @@ unsafe extern "C" fn dispatch_pointer(
         }
         4 => {
             let (axis, value) = unsafe { ((*args.add(1)).u, (*args.add(2)).f) };
+            // SAFETY: the dispatcher receives the live wl_pointer proxy.
+            let framed = unsafe { (inner.wl.proxy_get_version)(target) } >= 5;
             inner
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .on_pointer_axis(axis, value);
+                .on_pointer_axis(axis, value, framed);
         }
         5 => {
             inner
@@ -3363,6 +3377,45 @@ impl Drop for Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_counts_each_frame_once_in_either_event_order() {
+        let mut state = WindowState::new();
+        for (distance, ticks, first, expected) in [
+            (3840, 1, false, -1),
+            (-3840, -1, true, 1),
+            (3840, 2, false, -2),
+            (-7680, -2, true, 2),
+        ] {
+            if first {
+                state.on_pointer_axis_discrete(0, ticks);
+            }
+            state.on_pointer_axis(0, distance, true);
+            assert_eq!(state.take_wheel(), 0);
+            if !first {
+                state.on_pointer_axis_discrete(0, ticks);
+            }
+            state.on_pointer_frame();
+            assert_eq!(state.take_wheel(), expected);
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_keeps_its_remainder_across_discrete_frames() {
+        let mut state = WindowState::new();
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), 0);
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_axis_discrete(0, 1);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), -1);
+        state.on_pointer_axis(0, 1920, true);
+        state.on_pointer_frame();
+        assert_eq!(state.take_wheel(), -1);
+        state.on_pointer_axis(0, -3840, false);
+        assert_eq!(state.take_wheel(), 1);
+    }
 
     /// What the title is told of the display is told once, so an output is the answer only if the window cannot be
     /// shown on another.

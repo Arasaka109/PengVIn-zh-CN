@@ -20,7 +20,7 @@ const ICONS: [(&str, &[u8]); 4] = [
     ("icons/hicolor/512x512/apps/pengvin-title.png", pengvin_gui::TITLE_ICON_LARGE),
 ];
 
-fn versions() -> PathBuf {
+pub(crate) fn versions() -> PathBuf {
     paths::data_home().join("versions")
 }
 
@@ -30,10 +30,42 @@ pub fn current() -> PathBuf {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Also put Kerosene, built beside this program, in the default mods folder; this is
-    /// its source folder (mods/kerosene). An update keeps whether it is on.
+    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and
+    /// Kerosene are built from it when switched on, unless an earlier build of the same source is
+    /// kept; one switched off waits until a player switches it on.
     #[arg(long, value_name = "FOLDER")]
+    pub source: Option<PathBuf>,
+    /// What install.sh passed before mods were built on demand: Kerosene's folder (mods/kerosene)
+    /// of the checkout, from which it had built every mod beside this program.
+    #[arg(long, value_name = "FOLDER", hide = true)]
     pub kerosene: Option<PathBuf>,
+}
+
+impl Args {
+    /// The checkout, and the folder an older install.sh built the mods into.
+    fn checkout(&self) -> Option<(PathBuf, Option<PathBuf>)> {
+        if let Some(source) = &self.source {
+            return Some((source.clone(), None));
+        }
+        let source = self.kerosene.as_deref()?.parent()?.parent()?.to_path_buf();
+        let exe = std::env::current_exe().ok()?;
+        Some((source, exe.parent().map(Path::to_path_buf)))
+    }
+}
+
+/// Whether a player has `spec` switched on: Kerosene as `Kerosene.so` in the default mods folder, a
+/// built-in in that folder's state or in the one the default profile's `title.mods` names.
+pub(crate) fn switched_on(spec: &crate::mod_builds::Spec) -> bool {
+    let default = paths::mods();
+    if !spec.built_in {
+        return kerosene::switched_on(&default);
+    }
+    let named = crate::settings::resolve(None, None, &[])
+        .ok()
+        .and_then(|resolved| resolved.settings.title.mods.as_deref().map(Path::to_path_buf));
+    std::iter::once(default)
+        .chain(named)
+        .any(|root| crate::builtin_mods::switched_on(&root, spec.id))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +128,7 @@ fn prune(keep: &Path) {
     }
 }
 
-pub fn install() -> Result<Installed, Failure> {
+pub fn install(args: &Args) -> Result<Installed, Failure> {
     let exe = std::env::current_exe().at("this program's own file")?;
     let mut hasher = blake3::Hasher::new();
     hasher
@@ -111,7 +143,20 @@ pub fn install() -> Result<Installed, Failure> {
         std::fs::copy(&exe, &partial).at(partial.display())?;
         std::fs::rename(&partial, &to).at(to.display())?;
     }
-    install_builtin_mods(&folder)?;
+    // The Mods page lists the default mods folder once the install made it, Kerosene's offer with it.
+    let _ = std::fs::create_dir_all(paths::mods());
+    match args.checkout() {
+        // The mods are extra: whatever happens to them, the install stands.
+        Some((source, adopt)) => crate::mod_builds::install(
+            &crate::mod_builds::Source::installer(source),
+            &folder,
+            &paths::mods(),
+            adopt.as_deref(),
+            switched_on,
+        ),
+        // An install from a local build: the built-in mods built beside it.
+        None => install_builtin_mods(&folder)?,
+    }
     let link = current();
     let next = link.with_file_name(".current");
     let _ = std::fs::remove_file(&next);

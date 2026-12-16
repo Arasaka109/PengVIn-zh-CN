@@ -47,34 +47,6 @@ pub enum Tasks {
         route: Option<u32>,
     },
 }
-async fn build_progress(
-    pipe: tokio::process::ChildStdout,
-    mut report: impl FnMut(Tasks),
-) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut reader = BufReader::new(pipe);
-    let mut done = 0;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if (&mut reader)
-            .take(1 << 20)
-            .read_until(b'\n', &mut line)
-            .await?
-            == 0
-        {
-            return Ok(());
-        }
-        if let Ok(message) = serde_json::from_slice::<serde_json::Value>(&line)
-            && message["reason"] == "compiler-artifact"
-        {
-            done += 1;
-            if done % 5 == 1 {
-                report(Tasks::Build(done));
-            }
-        }
-    }
-}
 pub trait Source: Sync {
     fn fetch(&self, payload: &str) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
 }
@@ -558,20 +530,23 @@ impl Executor {
             return Ok(build);
         }
         *failure = Some(Failure::Build);
+        progress(Stage::Building, which + 1, builds.len(), None);
         if cached.exists() {
             fs::remove_dir_all(&cached)?;
         }
         let started = Instant::now();
-        progress(Stage::Building, which + 1, builds.len(), None);
-        let mut child = sandbox::compile(work, content, self.profile.compile_keep_free)?.spawn()?;
-        let pipe = child.stdout.take().context("build progress unavailable")?;
-        supervised(
-            &mut child,
+        crate::compiler::run(
+            sandbox::compile(work, content, self.profile.compile_keep_free)?,
+            work,
             cancel,
             Duration::from_secs(1800),
-            Some(work),
-            build_progress(pipe, |tasks| {
-                progress(Stage::Building, which + 1, builds.len(), Some(tasks))
+            Some(|done| {
+                progress(
+                    Stage::Building,
+                    which + 1,
+                    builds.len(),
+                    Some(Tasks::Build(done)),
+                )
             }),
         )
         .await?;
@@ -605,6 +580,7 @@ impl Executor {
     ) -> Execution {
         let mut result = Execution {
             stopped: None,
+            build_log: None,
             traces: vec![],
             preparations: Vec::new(),
             measurements: Vec::new(),
@@ -617,6 +593,7 @@ impl Executor {
             progress(stage, step, total, tasks);
         };
         let mut issue = None;
+        let mut exit_code = None;
         match self
             .execute_inner(input, &mut report, &mut result, &mut cancel)
             .await
@@ -630,9 +607,18 @@ impl Executor {
                 result.failure = Some(Failure::Interrupted);
             }
             Err(error) => {
-                issue = error.downcast_ref::<SourceIssue>().map(|message| {
-                    crate::wire::download_reason(&error).unwrap_or_else(|| message.0.to_owned())
-                })
+                exit_code = error.downcast_ref::<std::process::ExitStatus>().and_then(|s| s.code());
+                issue = crate::evidence::route_reason(&error.to_string());
+                if last.is_some_and(|(stage, _)| stage.is_build()) {
+                    if let Ok(failure) = error.downcast::<crate::compiler::Failed>() {
+                        result.build_log = Some(failure.log);
+                    }
+                } else if let Some(message) = error.downcast_ref::<SourceIssue>() {
+                    issue = Some(
+                        crate::wire::download_reason(&error)
+                            .unwrap_or_else(|| message.0.to_owned()),
+                    );
+                }
             }
         }
         let exp = input.experiment;
@@ -664,7 +650,7 @@ impl Executor {
                 end: trace.map(|t| t.end),
                 diagnosis: trace.map(|t| t.diagnosis.clone()),
                 reason: trace.and_then(Trace::failure_reason).or(issue),
-                exit_code: trace.and_then(|t| t.exit_code),
+                exit_code: trace.and_then(|t| t.exit_code).or(exit_code),
                 diagnostic: trace.is_some_and(|t| t.diagnostic),
             });
         }
@@ -797,6 +783,7 @@ impl Executor {
                 } else {
                     study.shaders.iter().copied().map(Some).collect()
                 };
+                let mut incomplete = None;
                 for index in indices {
                     progress(Stage::PreparingShaders, pass + 1, order.len(), None);
                     let work = run.folder()?;
@@ -833,6 +820,8 @@ impl Executor {
                     prep.peak_ram = prep.peak_ram.max(sample.peak_ram);
                     if !sample.finished {
                         prep.failed += 1;
+                        incomplete = Some(outcome.err().unwrap_or_else(|| anyhow::anyhow!("The probe ended without reporting a measurement")));
+
                     } else if sample.cached {
                         prep.cached += 1;
                     } else if index.is_some() {
@@ -845,7 +834,7 @@ impl Executor {
                         );
                     }
                     prep.probes.push(sample);
-                    if *cancel.borrow() {
+                    if incomplete.is_some() || *cancel.borrow() {
                         break;
                     }
                 }
@@ -853,6 +842,9 @@ impl Executor {
                 prep.ready = prep.failed == 0;
                 result.preparations.push(prep);
                 ensure!(!*cancel.borrow(), "interrupted");
+                if let Some(error) = incomplete {
+                    return Err(error);
+                }
                 if result.preparations.iter().all(|p| p.ready) {
                     save(pass + 1, result)?;
                 }
@@ -885,7 +877,7 @@ impl Executor {
                 } else {
                     Phase::Prepare(&cache)
                 };
-                let mut prep = run.prepare(build, phase, cancel, report).await?;
+                let (mut prep, status) = run.prepare(build, phase, cancel, report).await?;
                 prep.variant = v;
                 prep.snapshot = snapshots[v].content.clone();
                 prep.radv_binary = build.radv.as_ref().map(|r| r.digest.clone());
@@ -896,7 +888,7 @@ impl Executor {
                 if result.preparations.len() == v {
                     result.preparations.push(prep);
                 }
-                ensure!(ready, "shaders not prepared");
+                status?;
                 store.remember(&cache, &hints[v])?;
                 caches.insert(v, cache);
             }
@@ -933,7 +925,7 @@ impl Executor {
                 } else {
                     Phase::Prepare(cold.path())
                 };
-                let mut prep = run
+                let (mut prep, status) = run
                     .prepare(compiled, phase, cancel, |tasks| {
                         progress(Stage::PreparingShaders, pass + 1, order.len(), tasks)
                     })
@@ -949,7 +941,8 @@ impl Executor {
                     );
                 }
                 result.preparations.push(prep);
-                ensure!(ready, "preparation failed");
+                status?;
+                ensure!(ready, "A cold run reused a previous shader cache");
                 if mode == Mode::Compilation {
                     save(pass + 1, result)?;
                     continue;
@@ -1059,12 +1052,12 @@ impl Executor {
                     .and_then(|e| e.downcast_ref::<std::process::ExitStatus>())
                 {
                     trace.exit_code = trace.exit_code.or_else(|| exit.code());
-                    if matches!(trace.end, End::Unknown | End::Failed)
-                        && trace.route_reason.is_none()
-                    {
-                        trace.route_reason =
-                            Some(format!("The benchmark process ended with {exit}"));
-                    }
+                }
+                if let Err(error) = &status
+                    && trace.route_reason.is_none()
+                    && matches!(trace.end, End::Unknown | End::Failed)
+                {
+                    trace.route_reason = crate::evidence::route_reason(&error.to_string());
                 }
                 if trace.end == End::Unknown {
                     trace.end = if *cancel.borrow() {
@@ -1288,12 +1281,11 @@ impl Runner<'_> {
             .stdout
             .take()
             .context("benchmark events unavailable")?;
-        let result = supervised(
-            &mut child,
-            cancel,
-            Duration::from_secs(seconds),
-            None,
-            async {
+        let stderr = child.stderr.take().context("benchmark errors unavailable")?;
+        let mut errors = String::new();
+        let mut refusal = None;
+        let mut header_received = false;
+        let events = async {
                 use tokio::io::AsyncReadExt;
                 let mut reader = BufReader::new(pipe);
                 let mut line = Vec::new();
@@ -1302,7 +1294,11 @@ impl Runner<'_> {
                     .take(1024)
                     .read_until(b'\n', &mut line)
                     .await?;
-                let header: Header = serde_json::from_slice(&line)?;
+                if line.is_empty() {
+                    return Ok(());
+                }
+                header_received = true;
+                let header: Header = serde_json::from_slice(&line).context("Invalid measurement header")?;
                 ensure!(
                     header.version == VERSION && header.revision == build.revision,
                     "unexpected measurement runtime"
@@ -1322,18 +1318,41 @@ impl Runner<'_> {
                         Event::Readings { data } => {
                             study::receive(readings, data, count, settings.configuration)?
                         }
+                        Event::Refused { kind, code, message } => {
+                            refusal.get_or_insert_with(|| format!("{kind} ({code}): {message}"));
+                        }
                         other => event(other)?,
                     }
                 }
-                Ok(())
-            },
-        )
-        .await;
+                Ok::<(), anyhow::Error>(())
+        };
+        let capture = async {
+            tokio::try_join!(events, crate::compiler::drain(stderr, &mut errors, |line| {
+                let text = String::from_utf8_lossy(line);
+                let line = text.trim_start();
+                (line.starts_with("pengvin:") || line.starts_with("bwrap:") || line.starts_with("error:") || line.starts_with("Error:") || line.contains("panicked at") || line.contains("assertion failed") || line.starts_with("Failed to ") || line.contains("VK_ERROR_")).then(|| text.into_owned())
+            }))
+        };
+        let result = supervised(&mut child, cancel, Duration::from_secs(seconds), None, capture).await;
         let scratch = work.join("scratch/work");
         if scratch.is_dir() {
             fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))?;
         }
-        result
+        if let Some(message) = refusal {
+            return Err(result.err().unwrap_or_else(|| anyhow::anyhow!("refused")).context(message));
+        }
+        result.map_err(|error| {
+            if error.downcast_ref::<std::process::ExitStatus>().is_some() {
+                let detail = errors.lines().rev().find_map(crate::evidence::route_reason);
+                let message = match detail {
+                    Some(detail) => format!("{detail} ({error})"),
+                    None => format!("The process ended with {error}"),
+                };
+                error.context(message)
+            } else { error }
+        })?;
+        ensure!(header_received, "The process ended before starting the measurement");
+        Ok(())
     }
     async fn identify(&self, build: &Build, cancel: &mut watch::Receiver<bool>) -> Result<String> {
         let work = self.folder()?;
@@ -1376,7 +1395,7 @@ impl Runner<'_> {
         phase: Phase<'_>,
         cancel: &mut watch::Receiver<bool>,
         mut progress: impl FnMut(Option<Tasks>),
-    ) -> Result<Preparation> {
+    ) -> Result<(Preparation, Result<()>)> {
         let work = self.folder()?;
         let base = match phase {
             Phase::Prepare(path) | Phase::Verify(path) | Phase::Update(path) => path,
@@ -1456,7 +1475,14 @@ impl Runner<'_> {
         } else {
             crate::cache::driver_bytes(base)
         };
-        prep.ready &= finished && status.is_ok() && (!verify || prep.reused);
-        Ok(prep)
+        let status = status.and_then(|()| {
+            ensure!(finished, "The shader process ended without a preparation report");
+            ensure!(prep.failed == 0, "{} shaders failed to compile", prep.failed);
+            ensure!(prep.ready, "The shader cache was not ready after preparing {} shaders", prep.compiled + prep.cached);
+            ensure!(!verify || prep.reused, "The shader cache changed between setups");
+            Ok(())
+        });
+        prep.ready = status.is_ok();
+        Ok((prep, status))
     }
 }

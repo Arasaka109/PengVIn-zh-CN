@@ -1,7 +1,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1939,12 +1939,55 @@ pub(crate) fn compute_stage_input(vk: &backend::VkBackend, cs: &NativeProgram, c
     compute_input(vk, &cs.patched_code(), &compute_options(cs, counted))
 }
 
+struct ComputeMaker<'a> {
+    vk: &'a backend::VkBackend,
+    refused_code: Cell<bool>,
+}
+
+impl objects::Maker for ComputeMaker<'_> {
+    fn create(&self, desc: &ShaderObjectDesc) -> Result<crate::vk::ffi::VkShaderEXT, String> {
+        self.vk.create_shader_object(desc).map_err(|error| {
+            const VK_ERROR_UNKNOWN: i32 = -13;
+            const VK_ERROR_INVALID_SHADER_NV: i32 = -1_000_012_000;
+            if matches!(desc.code, ShaderCode::Spirv(_))
+                && matches!(error, backend::ShaderError::Driver(VK_ERROR_UNKNOWN | VK_ERROR_INVALID_SHADER_NV))
+            {
+                self.refused_code.set(true);
+            }
+            error.into()
+        })
+    }
+}
+
 fn make_compute(
     vk: &backend::VkBackend,
+    code: &[u8],
+    opts: &mut SpirvTranslateOptions,
+    seen: &mut dyn FnMut(ComputeStep<'_>),
+) -> Result<MadeStage, Refusal> {
+    let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
+    let result = try_compute(&maker, code, opts, seen);
+    if !maker.refused_code.get() || opts.variants.is_some() {
+        return result;
+    }
+    let Some(module) = opts.native_override.or_else(|| {
+        super::native::select(code, &backend::shader_options(code, opts, false))
+    }) else {
+        return result;
+    };
+    tracing::warn!(?module, "driver refused native compute code, translating the title's program instead");
+    opts.native_override = None;
+    opts.generic_compute = true;
+    try_compute(&maker, code, opts, seen)
+}
+
+fn try_compute(
+    maker: &ComputeMaker<'_>,
     code: &[u8],
     opts: &SpirvTranslateOptions,
     seen: &mut dyn FnMut(ComputeStep<'_>),
 ) -> Result<MadeStage, Refusal> {
+    let vk = maker.vk;
     let program = pengvin_shader::spirv::program_id(code);
     let name = || format!("Cs-{program:08x}");
     let input = compute_input(vk, code, opts);
@@ -1954,7 +1997,7 @@ fn make_compute(
     let _making = pengvin_probe::span!("pipeline: a compute program is made");
     let started = std::time::Instant::now();
     let made = objects::stage(
-        vk,
+        maker,
         &input,
         &|key| vk.stored_object(key),
         &|sk| vk.stored_object_by_spirv(sk),
@@ -2030,7 +2073,7 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     {
         return Some(bound.of_programs([cs.code.program_id(), 0, 0, 0]));
     }
-    let stage = make_compute(vk, &code, &opts, &mut |_| {}).ok()?;
+    let stage = make_compute(vk, &code, &mut opts, &mut |_| {}).ok()?;
     used_in_title(
         std::slice::from_ref(&stage),
         &format!("{:08x}", cs.code.program_id()),
@@ -2396,9 +2439,9 @@ pub(crate) fn build_shipped_compute_seen(
     counted: bool,
     seen: &mut dyn FnMut(ComputeStep<'_>),
 ) -> (Built, Option<Refusal>) {
-    let opts = compute_options(cs, counted);
+    let mut opts = compute_options(cs, counted);
     let code = cs.patched_code();
-    build_compute_code_seen(&code, &opts, seen)
+    build_compute_code_seen(&code, &mut opts, seen)
 }
 
 /// The translation options of `cs` with its code left out: programs that share them may merge.
@@ -2482,11 +2525,11 @@ pub(crate) fn build_merged_compute(members: &[&NativeProgram], counted: bool) ->
     let Some(vk) = backend::get() else {
         return (Built::Failed, Refusal::new(name(), Why::Unbuilt("no device")));
     };
-    let (code, opts) = match merged_compute(members, counted) {
+    let (code, mut opts) = match merged_compute(members, counted) {
         Ok(merged) => merged,
         Err(why) => return (Built::Failed, Refusal::new(name(), Why::Translation(why))),
     };
-    let stage = match make_compute(vk, &code, &opts, &mut |_| {}) {
+    let stage = match make_compute(vk, &code, &mut opts, &mut |_| {}) {
         Ok(stage) => stage,
         Err(refusal) => return (Built::Failed, Some(refusal)),
     };
@@ -2512,7 +2555,7 @@ pub(crate) fn translate_shipped_compute(cs: &NativeProgram, counted: bool) -> Re
 
 fn build_compute_code_seen(
     code: &[u8],
-    opts: &SpirvTranslateOptions,
+    opts: &mut SpirvTranslateOptions,
     seen: &mut dyn FnMut(ComputeStep<'_>),
 ) -> (Built, Option<Refusal>) {
     let name = || format!("Cs-{:08x}", pengvin_shader::spirv::program_id(code));
@@ -3083,7 +3126,14 @@ fn use_graphics(
             REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));
         })
         .ok()
-        .map(|bound| bound.of_programs(std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()))))
+        .map(|mut bound| {
+            if let Some((_, code, opts)) = staged.iter().find(|(stage, _, _)| *stage == HwStage::Ps) {
+                bound.timed_pixel = super::dispatch_time::selected_pixel(code, || {
+                    opts.native_override.is_some() || super::native::select(code, &backend::shader_options(code, opts, false)).is_some()
+                });
+            }
+            bound.of_programs(std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id())))
+        })
 }
 
 fn precompile_graphics(

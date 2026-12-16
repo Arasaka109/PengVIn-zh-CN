@@ -5553,28 +5553,44 @@ pub fn read(at: u64, dst: &mut [u8]) -> bool {
 }
 
 pub fn write(at: u64, src: &[u8]) -> bool {
-    use pengvin_linux::mem::{Access, Refused, SPACE, pin};
-    if src.is_empty() || at == 0 {
+    if at == 0 {
         return true;
     }
+    fill(at, src.len(), |to| {
+        to.copy_from_slice(src);
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .is_some()
+}
+
+/// Has `produce` write `len` bytes of title memory in place, a system call's writes included. `None` where the memory
+/// is not the title's to write, with nothing run. The memory stays mapped until `produce` returns, and what watches it
+/// is told whether or not it failed, as a failed one may have written some.
+pub fn fill<E>(at: u64, len: usize, produce: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Option<Result<(), E>> {
+    use pengvin_linux::mem::{Access, Refused, SPACE, dirty, pin};
+    if len == 0 || at == 0 {
+        return Some(produce(&mut []));
+    }
     let to = at as usize;
-    let pinned = match pin(to, src.len(), Access::ReadWrite) {
+    let pinned = match pin(to, len, Access::ReadWrite) {
         Ok(pinned) => Some(pinned),
-        Err(Refused::NotReserved) if to.saturating_add(src.len()) <= SPACE.start || to >= SPACE.end => {
-            refused(2, to, src.len(), &Refused::NotReserved);
+        Err(Refused::NotReserved) if to.saturating_add(len) <= SPACE.start || to >= SPACE.end => {
+            refused(2, to, len, &Refused::NotReserved);
             None
         }
         Err(why) => {
-            refused(1, to, src.len(), &why);
-            return false;
+            refused(1, to, len, &why);
+            return None;
         }
     };
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), to as *mut u8, src.len());
-    }
+    let opened = dirty::open(to, len);
+    // SAFETY: pinned above, or memory outside the title's space that the caller owns; the title hands the range over
+    // for the write.
+    let done = produce(unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) });
+    drop(opened);
     drop(pinned);
-    notify_mapped(at, src.len() as u64);
-    true
+    notify_mapped(at, len as u64);
+    Some(done)
 }
 
 pub fn rewritten(at: u64, len: u64) -> [u64; 2] {

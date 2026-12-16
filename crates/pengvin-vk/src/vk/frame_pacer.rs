@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use pengvin_probe::Mutex;
 use smallvec::SmallVec;
@@ -31,16 +31,69 @@ const ONE_MS_NS: u64 = 1_000_000;
 const MAX_FRAME_TIME_NS: u64 = 100_000_000; // 10 FPS cap, matching Mesa vk_frame_pacer.c
 const RECALIBRATE_INTERVAL_NS: u64 = 8_000_000_000;
 
-/// Fast-path gate checked on every `graphics_queue` submit; false whenever FG is off or `frame_start != AntiLag`.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Singleton GPU pacer initialized lazily when Anti-Lag 2 is first used with frame generation.
+const OFF: u8 = 0;
+const PREDICT: u8 = 1;
+const WAIT: u8 = 2;
+static ACTIVE: AtomicU8 = AtomicU8::new(OFF);
 static PACER: OnceLock<Option<GpuPacer>> = OnceLock::new();
+static COMPLETION: OnceLock<Option<Completion>> = OnceLock::new();
 
-/// Whether the title-frame GPU pacer is currently active and instrumenting `graphics_queue` submissions.
+struct Completion {
+    ctx: &'static VkContext,
+    semaphore: VkSemaphore,
+    submitted: AtomicU64,
+    released: AtomicU64,
+}
+
 #[inline]
 pub(crate) fn is_active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+    ACTIVE.load(Ordering::Relaxed) != OFF
+}
+
+pub(crate) fn wait_for_gpu(ctx: &'static VkContext, interval_ns: u64) -> bool {
+    let first = ACTIVE.load(Ordering::Acquire) != WAIT;
+    if first {
+        disable();
+    }
+    let Some(c) = COMPLETION
+        .get_or_init(|| {
+            Some(Completion {
+                ctx,
+                semaphore: ctx.create_timeline_semaphore(0).ok()?,
+                submitted: AtomicU64::new(0),
+                released: AtomicU64::new(0),
+            })
+        })
+        .as_ref()
+        .filter(|c| std::ptr::eq(c.ctx, ctx))
+    else {
+        return false;
+    };
+    if first {
+        ACTIVE.store(WAIT, Ordering::Release);
+        tracing::info!("GPU Wait: pacing title frames on graphics completion");
+    } else {
+        let submitted = c.submitted.load(Ordering::Acquire);
+        if submitted != 0
+            && !matches!(
+                ctx.wait_timeline(c.semaphore, submitted, MAX_FRAME_TIME_NS),
+                Ok(true)
+            )
+        {
+            disable();
+            return false;
+        }
+        if interval_ns != 0 {
+            crate::pacing::sleep_until(
+                c.released
+                    .load(Ordering::Relaxed)
+                    .saturating_add(interval_ns),
+            );
+        }
+    }
+    c.released
+        .store(crate::frame::monotonic_ns(), Ordering::Relaxed);
+    true
 }
 
 /// Whether `ctx` has the Vulkan 1.3 + calibrated timestamp capabilities required by the title-frame GPU pacer.
@@ -50,7 +103,7 @@ fn supported(ctx: &VkContext) -> bool {
         && super::shown::device_domains(ctx).contains(&VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR)
         && ctx.host_query_reset
         && ctx.dev.reset_query_pool.is_some()
-        && ctx.graphics_timestamp_valid_bits == 64
+        && (36..=64).contains(&ctx.graphics_timestamp_valid_bits)
         && ctx.timestamp_period_ns.is_finite()
         && ctx.timestamp_period_ns > 0.0
 }
@@ -64,8 +117,10 @@ fn pacer(ctx: &'static VkContext) -> Option<&'static GpuPacer> {
 
 /// Enable the title-frame GPU pacer if not already active. Returns `true` if active and ready.
 fn enable(ctx: &'static VkContext) -> bool {
-    if ACTIVE.load(Ordering::Relaxed) {
-        return true;
+    match ACTIVE.load(Ordering::Acquire) {
+        PREDICT => return true,
+        WAIT => disable(),
+        _ => (),
     }
     let Some(p) = pacer(ctx) else {
         return false;
@@ -75,6 +130,7 @@ fn enable(ctx: &'static VkContext) -> bool {
 
 pub(crate) fn disable() {
     if is_active()
+        && ACTIVE.swap(OFF, Ordering::AcqRel) == PREDICT
         && let Some(Some(p)) = PACER.get()
     {
         p.disable();
@@ -98,7 +154,7 @@ pub(crate) fn input(ctx: &'static VkContext, interval_ns: u64) -> bool {
 /// Mark the end of the current title frame's `graphics_queue` work (called once per title frame after
 /// composition and frame-generation dispatch submits).
 pub(crate) fn end_frame(ctx: &'static VkContext) {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) != PREDICT {
         return;
     }
     if let Some(p) = pacer(ctx) {
@@ -116,14 +172,68 @@ pub unsafe fn submit2(
     submits: &[VkSubmitInfo2],
     fence: VkFence,
 ) -> VkResult {
-    if !submits.is_empty()
-        && is_active()
-        && let Some(Some(p)) = PACER.get()
-        && std::ptr::eq(p.ctx, ctx)
-    {
-        return unsafe { p.submit2(queue, submits, fence) };
+    match ACTIVE.load(Ordering::Acquire) {
+        PREDICT if !submits.is_empty() => {
+            if let Some(Some(p)) = PACER.get()
+                && std::ptr::eq(p.ctx, ctx)
+            {
+                return unsafe { p.submit2(queue, submits, fence) };
+            }
+        }
+        WAIT if submits.iter().any(|s| s.commandBufferInfoCount != 0)
+            && submits.iter().all(|s| s.flags == 0) =>
+        {
+            if let Some(Some(c)) = COMPLETION.get()
+                && std::ptr::eq(c.ctx, ctx)
+            {
+                let value = c.submitted.load(Ordering::Relaxed) + 1;
+                let mut wrapped = SmallVec::<[VkSubmitInfo2; 4]>::from_slice(submits);
+                let result = unsafe {
+                    submit_signaling(ctx, queue, &mut wrapped, fence, c.semaphore, value)
+                };
+                if result == VK_SUCCESS {
+                    c.submitted.store(value, Ordering::Release);
+                }
+                return result;
+            }
+        }
+        _ => (),
     }
     unsafe { (ctx.dev.queue_submit2)(queue, submits.len() as u32, submits.as_ptr(), fence) }
+}
+
+unsafe fn submit_signaling(
+    ctx: &VkContext,
+    queue: VkQueue,
+    wrapped: &mut [VkSubmitInfo2],
+    fence: VkFence,
+    semaphore: VkSemaphore,
+    signal_value: u64,
+) -> VkResult {
+    let last = wrapped
+        .iter_mut()
+        .rfind(|s| s.commandBufferInfoCount != 0)
+        .unwrap();
+    let mut signals = SmallVec::<[VkSemaphoreSubmitInfo; 4]>::new();
+    if last.signalSemaphoreInfoCount != 0 {
+        signals.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                last.pSignalSemaphoreInfos,
+                last.signalSemaphoreInfoCount as usize,
+            )
+        });
+    }
+    signals.push(VkSemaphoreSubmitInfo {
+        sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        pNext: null(),
+        semaphore,
+        value: signal_value,
+        stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        deviceIndex: 0,
+    });
+    last.signalSemaphoreInfoCount = signals.len() as u32;
+    last.pSignalSemaphoreInfos = signals.as_ptr();
+    unsafe { (ctx.dev.queue_submit2)(queue, wrapped.len() as u32, wrapped.as_ptr(), fence) }
 }
 
 /// Instrument a Vulkan 1.0 `vkQueueSubmit` on `graphics_queue` (used by AMD's FSR FG swapchain callback)
@@ -140,7 +250,7 @@ pub(crate) unsafe fn submit1(
     fence: VkFence,
     raw_submit: unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult,
 ) -> VkResult {
-    if !ACTIVE.load(Ordering::Relaxed) || count == 0 || submits.is_null() {
+    if !is_active() || count == 0 || submits.is_null() {
         return unsafe { raw_submit(queue, count, submits.cast(), fence) };
     }
     let slice = unsafe { std::slice::from_raw_parts(submits, count as usize) };
@@ -167,19 +277,33 @@ impl Calibration {
         }
     }
 
+    fn predicted_ticks(&self, host_ns: u64) -> u64 {
+        let elapsed = host_ns.saturating_sub(self.base_host_ts);
+        let ticks = (elapsed as f64 / self.timestamp_period_ns).round() as u64;
+        self.base_device_ts.wrapping_add(ticks)
+    }
+
+    fn ticks_near(&self, raw: u64, host_ns: u64, bits: u32) -> u64 {
+        if bits == 64 {
+            return raw;
+        }
+        let expected = self.predicted_ticks(host_ns);
+        let shift = 64 - bits;
+        let delta = (raw.wrapping_sub(expected) << shift) as i64 >> shift;
+        expected.wrapping_add_signed(delta)
+    }
+
     /// Update base timestamps using 25% EMA error correction against predicted GPU tick progression.
     fn update(&mut self, device_ts: u64, host_ts: u64) {
-        let elapsed = host_ts.saturating_sub(self.base_host_ts);
-        let predicted_delta = (elapsed as f64 / self.timestamp_period_ns) as i128;
-        let predicted_device_ts = (self.base_device_ts as i128).wrapping_add(predicted_delta);
-        let error = (device_ts as i128).wrapping_sub(predicted_device_ts);
+        let predicted = self.predicted_ticks(host_ts);
+        let error = device_ts.wrapping_sub(predicted) as i64;
         self.base_host_ts = host_ts;
-        self.base_device_ts = predicted_device_ts.wrapping_add(error / 4) as u64;
+        self.base_device_ts = predicted.wrapping_add_signed(error / 4);
     }
 
     /// Convert a GPU device timestamp tick into calibrated host monotonic nanoseconds.
     fn device_to_host_ns(&self, device_ts: u64) -> i64 {
-        let delta_ticks = (device_ts as i128).wrapping_sub(self.base_device_ts as i128);
+        let delta_ticks = device_ts.wrapping_sub(self.base_device_ts) as i64;
         let delta_ns = (delta_ticks as f64 * self.timestamp_period_ns) as i128;
         (self.base_host_ts as i128).saturating_add(delta_ns) as i64
     }
@@ -287,7 +411,7 @@ impl GpuPacer {
                 host_query_reset = ctx.host_query_reset,
                 gfx_ts_bits = ctx.graphics_timestamp_valid_bits,
                 period = ctx.timestamp_period_ns,
-                "AMD Anti-Lag 2 (title-frame GPU pacer): unavailable on this Vulkan device"
+                "GPU-Timed: unavailable on this Vulkan device"
             );
             return None;
         }
@@ -443,8 +567,8 @@ impl GpuPacer {
         st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.timestamp_period_ns));
         st.active_frame = Some(FrameRecord::default());
         st.enabled = true;
-        ACTIVE.store(true, Ordering::Release);
-        tracing::info!("AMD Anti-Lag 2: pacing title frames during frame generation");
+        ACTIVE.store(PREDICT, Ordering::Release);
+        tracing::info!("GPU-Timed: pacing title frames from graphics timestamps");
         true
     }
 
@@ -455,7 +579,7 @@ impl GpuPacer {
 
     fn stop(&self, ctrl: &mut Controller) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ACTIVE.store(false, Ordering::Release);
+        ACTIVE.store(OFF, Ordering::Release);
         st.enabled = false;
         st.active_frame = None;
         st.frames.clear();
@@ -543,32 +667,16 @@ impl GpuPacer {
             batch.pCommandBufferInfos = remaining.as_ptr();
             remaining = &remaining[batch.commandBufferInfoCount as usize..];
         }
-        let last = wrapped
-            .iter_mut()
-            .rfind(|s| s.commandBufferInfoCount != 0)
-            .unwrap();
-        let mut signals = SmallVec::<[VkSemaphoreSubmitInfo; 4]>::new();
-        if last.signalSemaphoreInfoCount != 0 {
-            signals.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(
-                    last.pSignalSemaphoreInfos,
-                    last.signalSemaphoreInfoCount as usize,
-                )
-            });
-        }
-        signals.push(VkSemaphoreSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            pNext: null(),
-            semaphore: self.semaphore,
-            value: signal_value,
-            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            deviceIndex: 0,
-        });
-        last.signalSemaphoreInfoCount = signals.len() as u32;
-        last.pSignalSemaphoreInfos = signals.as_ptr();
         let submit_ts = crate::frame::monotonic_ns();
         let result = unsafe {
-            (self.ctx.dev.queue_submit2)(queue, wrapped.len() as u32, wrapped.as_ptr(), fence)
+            submit_signaling(
+                self.ctx,
+                queue,
+                &mut wrapped,
+                fence,
+                self.semaphore,
+                signal_value,
+            )
         };
         if result == VK_SUCCESS {
             for batch in submits.iter().filter(|s| s.commandBufferInfoCount != 0) {
@@ -651,13 +759,23 @@ impl GpuPacer {
                 st.frames.pop_front();
                 st.queries.drain(..frame.pairs);
             }
-            if valid
-                && let Some((duration, delay)) =
-                    {
-                        submit_stats(&slots, &gpu_ts[..frame.pairs * 2], calibration.timestamp_period_ns);
-                        compute_frame_metrics(&slots, &gpu_ts[..frame.pairs * 2], &calibration)
-                    }
-            {
+            if !valid {
+                continue;
+            }
+            let stamps = &mut gpu_ts[..frame.pairs * 2];
+            let bits = self.ctx.graphics_timestamp_valid_bits;
+            if bits < 64 {
+                let now = crate::frame::monotonic_ns();
+                let half_wrap = (1u64 << (bits - 1)) as f64 * calibration.timestamp_period_ns;
+                if now.saturating_sub(slots[0].submit_ts) as f64 >= half_wrap {
+                    continue;
+                }
+                for stamp in stamps.iter_mut() {
+                    *stamp = calibration.ticks_near(*stamp, now, bits);
+                }
+            }
+            submit_stats(&slots, stamps, calibration.timestamp_period_ns);
+            if let Some((duration, delay)) = compute_frame_metrics(&slots, stamps, &calibration) {
                 crate::light::pacer(duration, delay);
                 ctrl.on_frame(duration, delay);
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -678,7 +796,12 @@ impl GpuPacer {
             let (deadline, recal) = ctrl.next_deadline(now, interval_ns);
             if recal && let Some((dev_ts, host_ts)) = read_calibrated_pair(self.ctx) {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.calibration.update(dev_ts, host_ts);
+                let ticks = st.calibration.ticks_near(
+                    dev_ts,
+                    host_ts,
+                    self.ctx.graphics_timestamp_valid_bits,
+                );
+                st.calibration.update(ticks, host_ts);
             }
             (deadline, *ctrl)
         };
@@ -704,7 +827,7 @@ impl GpuPacer {
                 max_min_delay_ms = format!("{:.2}", stats.max_queuing_ns as f64 / 1e6),
                 deviation_ms = format!("{:.2}", snap.deviation as f64 / 1e6),
                 avg_sleep_ms = format!("{:.2}", avg_sleep_ms),
-                "AMD Anti-Lag 2 (title-frame GPU pacer): 5s summary"
+                "GPU-Timed: 5s summary"
             );
             stats.started_ns = after_sleep;
             stats.inputs = 0;

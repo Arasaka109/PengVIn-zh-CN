@@ -1,5 +1,5 @@
 use crate::model::{self, Capabilities, Execution, Lease, Listing, Offer, Progress};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{RecvStream, SendStream, presets},
@@ -48,6 +48,7 @@ fn run_details(protocol: u16, selected: &[u8]) -> bool {
 
 const HEADER_LIMIT: usize = 256 << 10;
 pub const TIMEOUT: Duration = Duration::from_secs(12);
+pub const DOWNLOAD_BUDGET: Duration = Duration::from_secs(90);
 const LIMIT: usize = 8 << 20;
 const IMAGE_BYTES: usize = 4 * pengvin_core::measurement::scene::PIXELS;
 const BASE_LIMIT: usize = 32 << 20;
@@ -207,7 +208,19 @@ pub async fn response(stream: &mut SendStream, value: &Response) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct InterruptedDownload(usize);
+
+impl std::fmt::Display for InterruptedDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Download interrupted after {} bytes", self.0)
+    }
+}
+
 pub fn download_interrupted(error: &anyhow::Error) -> bool {
+    if error.is::<InterruptedDownload>() || error.is::<tokio::time::error::Elapsed>() {
+        return true;
+    }
     use iroh::endpoint::{ReadError, ReadToEndError};
     matches!(
         error.downcast_ref::<ReadToEndError>(),
@@ -219,8 +232,16 @@ pub fn download_interrupted(error: &anyhow::Error) -> bool {
 
 pub fn download_reason(error: &anyhow::Error) -> Option<String> {
     use iroh::endpoint::{ConnectionError, ReadError, ReadToEndError};
+    if let Some(interrupted) = error.downcast_ref::<InterruptedDownload>() {
+        let why = if error.is::<tokio::time::error::Elapsed>() {
+            "no data for 20 seconds".to_string()
+        } else {
+            error.root_cause().to_string()
+        };
+        return crate::evidence::route_reason(&format!("{interrupted}: {why}"));
+    }
     if error.is::<tokio::time::error::Elapsed>() {
-        return Some("The download timed out".into());
+        return Some("The download reached its 90-second limit".into());
     }
     Some(match error.downcast_ref::<ReadToEndError>()? {
         ReadToEndError::Read(ReadError::ConnectionLost(ConnectionError::ApplicationClosed(
@@ -237,13 +258,19 @@ pub fn download_reason(error: &anyhow::Error) -> Option<String> {
 }
 
 async fn received(stream: &mut RecvStream, delta: bool) -> Result<Response> {
-    let bytes = stream
-        .read_to_end(if delta {
-            crate::model::DELTA_LIMIT + 1
-        } else {
-            LIMIT
-        })
-        .await?;
+    let bytes = if delta {
+        let mut data = Vec::new();
+        while let Some(bytes) = tokio::time::timeout(Duration::from_secs(20), stream.read_chunk(65536))
+            .await.context(InterruptedDownload(data.len()))?
+            .context(InterruptedDownload(data.len()))?
+        {
+            ensure!(data.len() + bytes.len() <= model::DELTA_LIMIT + 1, "Download exceeds the source size limit");
+            data.extend_from_slice(&bytes);
+        }
+        data
+    } else {
+        stream.read_to_end(LIMIT).await?
+    };
     if delta && bytes.first() == Some(&0) {
         Ok(Response::Delta(bytes[1..].to_vec()))
     } else {
@@ -260,7 +287,9 @@ struct Submission {
 
 impl Submission {
     fn new(mut execution: Execution) -> Result<Self> {
-        execution.compact_failure();
+        if let Some(log) = &mut execution.build_log {
+            *log = log.shared();
+        }
         let images = execution.traces.iter().any(|t| !t.pictures.is_empty());
         let (wire, raw) = limits(images);
         let pack = |execution: &Execution| -> Result<Vec<u8>> {
@@ -270,7 +299,14 @@ impl Submission {
             ensure!(packed.len() <= wire, "result too large");
             Ok(packed)
         };
-        let packed = pack(&execution)?;
+        let packed = match pack(&execution) {
+            Ok(bytes) => bytes,
+            Err(_) if execution.outcome == model::Outcome::Failed => {
+                execution.traces.clear();
+                pack(&execution)?
+            }
+            Err(error) => return Err(error),
+        };
         let summary = if execution
             .stopped
             .as_mut()
@@ -282,8 +318,10 @@ impl Submission {
             None
         };
         let legacy = if let Some(stop) = &mut execution.stopped
-            && stop.reason.take().is_some()
+            && (execution.build_log.is_some() || stop.reason.is_some())
         {
+            execution.build_log = None;
+            stop.reason = None;
             Some((stop.stage, pack(&execution)?))
         } else {
             None
@@ -298,7 +336,9 @@ impl Submission {
 
     fn bytes(&self, protocol: u16, selected: &[u8]) -> &[u8] {
         if let Some((stage, legacy)) = &self.legacy
-            && (!run_details(protocol, selected)
+            && ((stage.is_build() && protocol < model::BUILD_DETAILS)
+                || (*stage == model::Stage::PreparingShaders && protocol < model::SHADER_DETAILS)
+                || !run_details(protocol, selected)
                 || (*stage == model::Stage::Downloading
                     && protocol < model::VERIFIED
                     && selected != PACE))
@@ -387,6 +427,8 @@ impl Client {
         tokio::time::timeout(
             if let Some(body) = &body {
                 upload_budget(body.images) + TIMEOUT * 2
+            } else if matches!(req, Request::Fetch { .. }) {
+                DOWNLOAD_BUDGET
             } else {
                 TIMEOUT
             },

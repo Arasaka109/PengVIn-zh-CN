@@ -223,7 +223,7 @@ fn different_upscaler(backend: i32, quality: i32, model: i32, preset: i32) -> bo
 
 fn different_pacing(window: i32, interval: Interval, vsync: bool, start: i32) -> bool {
     BOOT_APPLIED.get().is_some_and(|&boot| {
-        let initial = shared::frame_start_index(crate::settings::get().display.frame_start).min(frame_start_last());
+        let initial = available_frame_start(shared::frame_start_index(crate::settings::get().display.frame_start));
         start != initial || applied(boot, window, Some(interval), Some(vsync)) != boot
     })
 }
@@ -860,13 +860,15 @@ pub fn frame_gen_backend_name(v: i32) -> &'static str {
     match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", 4 => "XeFG", 5 => "Apex NR", _ => "Off" }
 }
 
-/// The Low Latency row, `display.frame_start`: Off, Present-Timed or AMD Anti-Lag 2.
-pub fn frame_start() -> i32 { FRAME_START.load(Ordering::Relaxed).clamp(0, frame_start_last()) }
+fn available_frame_start(row: i32) -> i32 {
+    if row > frame_start_last() { shared::frame_start_index(FrameStart::PresentTimed) } else { row.max(0) }
+}
+pub fn frame_start() -> i32 { available_frame_start(FRAME_START.load(Ordering::Relaxed)) }
 /// The row's last choice: AMD Anti-Lag 2 only on a card that offers it.
 pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered()) }
 /// Saved to config.toml and applied from the title's next frame on.
 pub fn set_frame_start(v: i32) {
-    let c = v.clamp(0, frame_start_last());
+    let c = available_frame_start(v);
     FRAME_START.store(c, Ordering::SeqCst);
     let start = shared::frame_start_of(c);
     queue(shared::FRAME_START, Some(start));
@@ -876,6 +878,8 @@ pub fn frame_start_name(v: i32) -> &'static str {
     match shared::frame_start_of(v) {
         FrameStart::Off => "Off",
         FrameStart::PresentTimed => "Present-Timed",
+        FrameStart::GpuTimed => "GPU-Timed",
+        FrameStart::GpuWait => "GPU Wait",
         FrameStart::AntiLag => "AMD Anti-Lag 2",
     }
 }
@@ -1013,6 +1017,30 @@ pub fn adaptive_triggers() -> bool { pengvin_loader::pad_effects::adaptive_trigg
 pub fn set_adaptive_triggers(v: bool) {
     pengvin_loader::pad_effects::set_adaptive_triggers(v);
     queue(shared::ADAPTIVE_TRIGGERS, Some(v));
+}
+
+pub fn trigger_strength() -> f32 { pengvin_loader::pad_effects::trigger_strength().get() }
+pub fn set_trigger_strength(v: f32) {
+    if let Ok(level) = pengvin_loader::pad_effects::TriggerStrength::new((v * 20.0).round() / 20.0) {
+        pengvin_loader::pad_effects::set_trigger_strength(level);
+        queue(shared::TRIGGER_STRENGTH, Some(level));
+    }
+}
+
+pub fn rumble_strength() -> f32 { pengvin_hle::modules::rumble_strength().get() }
+pub fn set_rumble_strength(v: f32) {
+    if let Ok(level) = pengvin_hle::settings::RumbleStrength::new((v * 20.0).round() / 20.0) {
+        pengvin_hle::modules::set_rumble_strength(level);
+        queue(shared::RUMBLE_STRENGTH, Some(level));
+    }
+}
+
+pub fn haptics_strength() -> f32 { pengvin_loader::haptics::haptics_strength().get() }
+pub fn set_haptics_strength(v: f32) {
+    if let Ok(level) = pengvin_loader::haptics::HapticsStrength::new((v * 20.0).round() / 20.0) {
+        pengvin_loader::haptics::set_haptics_strength(level);
+        queue(shared::HAPTICS_STRENGTH, Some(level));
+    }
 }
 
 pub fn light_bar_brightness() -> f32 { pengvin_loader::pad_effects::light_bar_brightness().get() }
@@ -1655,6 +1683,21 @@ fn reset_adaptive_triggers() {
     queue::<bool>(shared::ADAPTIVE_TRIGGERS, None);
 }
 
+fn reset_trigger_strength() {
+    pengvin_loader::pad_effects::set_trigger_strength(inherited_settings().input.trigger_strength);
+    queue::<pengvin_loader::pad_effects::TriggerStrength>(shared::TRIGGER_STRENGTH, None);
+}
+
+fn reset_rumble_strength() {
+    pengvin_hle::modules::set_rumble_strength(inherited_settings().input.rumble_strength);
+    queue::<pengvin_hle::settings::RumbleStrength>(shared::RUMBLE_STRENGTH, None);
+}
+
+fn reset_haptics_strength() {
+    pengvin_loader::haptics::set_haptics_strength(inherited_settings().input.haptics_strength);
+    queue::<pengvin_loader::haptics::HapticsStrength>(shared::HAPTICS_STRENGTH, None);
+}
+
 fn reset_light_bar_brightness() {
     pengvin_loader::pad_effects::set_light_bar_brightness(inherited_settings().input.light_bar_brightness);
     queue::<pengvin_loader::pad_effects::LightBarBrightness>(shared::LIGHT_BAR_BRIGHTNESS, None);
@@ -2074,7 +2117,7 @@ mod tests {
     #[test]
     fn shared_menu_choices_reach_the_next_launch() {
         let cases = [
-            ("all on, Anti-Lag 2", 1, 2, 2, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
+            ("all on, Anti-Lag 2", 1, 2, 4, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
             ("all off over a file that had them on", 0, 1, 0, Some(false), (FrameGeneration::Off, false, FrameStart::Off, false)),
             ("HDR Auto takes the key out, the default; present-timed", 1, 0, 1, None, (FrameGeneration::Fsr, false, FrameStart::PresentTimed, true)),
             ("DLSS-G without an upscaler to give it its inputs goes off", 3, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),

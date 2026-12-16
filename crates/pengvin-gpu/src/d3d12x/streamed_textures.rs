@@ -115,12 +115,17 @@ impl Premise {
     }
 }
 
+pub struct CopyRange {
+    pub levels: std::ops::Range<u32>,
+    pub slices: u32,
+}
+
 pub enum Op<T, U> {
     Upload { into: Arc<T>, upload: U },
     Copy {
         from: Arc<T>,
         into: Arc<T>,
-        pieces: Vec<(u32, u32)>,
+        range: CopyRange,
     },
     Shows {
         handle: u64,
@@ -513,7 +518,7 @@ impl<T, U> Streamed<T, U> {
             born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
         let new = (range.first, range.levels.max(range.first));
-        open_change(&mut record, range.first, new, texture);
+        open_change(&mut record, new, texture);
         match self.insert_with(record, |handle, _| handle) {
             Ok(handle) => handle,
             Err(record) => {
@@ -606,7 +611,7 @@ impl<T, U> Streamed<T, U> {
                 }
                 Ok(r) => {
                     let before = r.target;
-                    open_change(r, first, (first, before.max(first)), texture);
+                    open_change(r, (first, before.max(first)), texture);
                 }
             }
         });
@@ -681,12 +686,7 @@ impl<T, U> Streamed<T, U> {
             content: Some(content),
             born: cfg!(feature = "diagnostics").then(std::time::Instant::now),
         };
-        open_change(
-            &mut record,
-            range.first,
-            (range.first, range.first),
-            Some(texture),
-        );
+        open_change(&mut record, (range.first, range.first), Some(texture));
         if let Some(c) = record.changes.back_mut() {
             c.found = true;
         }
@@ -759,7 +759,7 @@ impl<T, U> Streamed<T, U> {
             else {
                 return false;
             };
-            open_change(r, first, (first, first), Some(texture));
+            open_change(r, (first, first), Some(texture));
             if let Some(c) = r.changes.back_mut() {
                 c.found = true;
             }
@@ -1178,19 +1178,15 @@ impl<T, U> Streamed<T, U> {
             return;
         }
         let mut whole = missing == 0;
-        let kept_pieces: Vec<(u32, u32)> = pieces(c.first, levels)
-            .filter(|(l, _)| !(c.new.0..c.new.1).contains(l))
-            .collect();
-        if !kept_pieces.is_empty() {
-            let source_whole = r.shown_whole;
+        let lowest = c.new.1;
+        if lowest < levels && slices != 0 {
             match &r.shown {
                 Some((shown_first, old)) => {
-                    let (held, never): (Vec<_>, Vec<_>) = kept_pieces
-                        .into_iter()
-                        .partition(|&(l, _)| l >= *shown_first);
-                    whole = whole && never.is_empty() && (held.is_empty() || source_whole);
-                    if let Some(&(lowest, _)) = never.first() {
-                        let (n, shown_first) = (never.len(), *shown_first);
+                    let shown_first = *shown_first;
+                    let start = lowest.max(shown_first);
+                    if lowest < shown_first {
+                        whole = false;
+                        let n = u64::from(start.min(levels) - lowest) * u64::from(slices);
                         self.premise(Premise::Place, || {
                             format!(
                                 "handle {handle:#x} keeps {n} (level, slice) pieces from level \
@@ -1199,11 +1195,12 @@ impl<T, U> Streamed<T, U> {
                             )
                         });
                     }
-                    if !held.is_empty() {
+                    if start < levels {
+                        whole &= r.shown_whole;
                         pending.push(Op::Copy {
                             from: old.clone(),
                             into: texture.clone(),
-                            pieces: held,
+                            range: CopyRange { levels: start..levels, slices },
                         });
                     }
                 }
@@ -1303,7 +1300,8 @@ impl<T, U> Streamed<T, U> {
     }
 }
 
-fn open_change<T>(r: &mut Record<T>, first: u32, new: (u32, u32), texture: Option<Arc<T>>) {
+fn open_change<T>(r: &mut Record<T>, new: (u32, u32), texture: Option<Arc<T>>) {
+    let first = new.0;
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;

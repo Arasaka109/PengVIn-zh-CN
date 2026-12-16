@@ -411,6 +411,7 @@ pub struct SwapchainPresenter {
     layered_retired: [Vec<Arc<NativeImage>>; FRAMES_IN_FLIGHT],
     layered_staging: [Option<VkBufferAlloc>; FRAMES_IN_FLIGHT],
     framegen: Option<super::framegen::Swapchain>,
+    base_rate: super::framegen::BaseRate,
     dlssg: Option<super::dlssg::Generator>,
 }
 
@@ -574,6 +575,7 @@ impl SwapchainPresenter {
             layered_retired: [Vec::new(), Vec::new(), Vec::new()],
             layered_staging: [None, None, None],
             framegen: None,
+            base_rate: super::framegen::BaseRate::default(),
             dlssg: None,
         };
         // Made before the first swapchain, which takes its extra images, usage and present settings only from a
@@ -1433,6 +1435,7 @@ impl SwapchainPresenter {
             self.needs_recreate = true;
         }
         if super::dlssg::apply_switch() {
+            self.base_rate.clear();
             if let Some(generator) = self.dlssg.take() {
                 generator.destroy();
             }
@@ -1913,6 +1916,13 @@ impl SwapchainPresenter {
             unsafe { present_fn(*q, &present_info) }
         };
         if present_accepted(pres_res) {
+            if crate::settings::settings().frame_generation_guard {
+                if self.framegen.is_some() || self.dlssg.is_some() {
+                    self.base_rate.presented(std::time::Instant::now());
+                } else {
+                    self.base_rate.clear();
+                }
+            }
             crate::upscaler::rendered(direct);
             if crate::light::enabled() {
                 crate::light::Counter::Present.add(handed.elapsed().as_nanos() as u64);
@@ -2040,6 +2050,7 @@ fn present_accepted(result: VkResult) -> bool {
 
 impl Drop for SwapchainPresenter {
     fn drop(&mut self) {
+        self.base_rate.clear();
         SURFACE_PRESENT_CAPS.store(0, Ordering::Release);
         let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         if let Some(dlssg) = self.dlssg.take() {

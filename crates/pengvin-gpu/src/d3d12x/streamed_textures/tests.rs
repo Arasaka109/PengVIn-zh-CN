@@ -66,7 +66,12 @@ fn names(ops: &[Op<Tex, u64>]) -> Vec<String> {
     ops.iter()
         .map(|op| match op {
             Op::Upload { into, upload } => format!("U{}:{upload}", into.0),
-            Op::Copy { from, into, pieces } => format!("C{}>{}{pieces:?}", from.0, into.0),
+            Op::Copy { from, into, range } => {
+                let pieces: Vec<_> = range.levels.clone()
+                    .flat_map(|level| (0..range.slices).map(move |slice| (level, slice)))
+                    .collect();
+                format!("C{}>{}{pieces:?}", from.0, into.0)
+            }
             Op::Shows { first, texture, .. } => format!("S{}@{first}", texture.0),
         })
         .collect()

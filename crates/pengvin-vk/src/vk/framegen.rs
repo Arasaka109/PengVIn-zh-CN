@@ -60,6 +60,51 @@ pub(crate) fn wanted() -> bool {
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
+static RATE_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn rate_paused() -> bool {
+    RATE_PAUSED.load(Ordering::Acquire)
+}
+
+#[derive(Default)]
+pub(crate) struct BaseRate {
+    last: Option<std::time::Instant>,
+    elapsed: std::time::Duration,
+    frames: u32,
+    streak: u32,
+}
+
+impl BaseRate {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+        RATE_PAUSED.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn presented(&mut self, now: std::time::Instant) {
+        let Some(last) = self.last.replace(now) else { return };
+        let delta = now.duration_since(last);
+        if delta >= std::time::Duration::from_millis(250) {
+            *self = Self { last: Some(now), ..Self::default() };
+            return;
+        }
+        self.elapsed += delta;
+        self.frames += 1;
+        if self.elapsed < std::time::Duration::from_secs(1) {
+            return;
+        }
+        let fps = f64::from(self.frames) / self.elapsed.as_secs_f64();
+        self.elapsed = std::time::Duration::ZERO;
+        self.frames = 0;
+        let paused = rate_paused();
+        let crossing = if paused { fps > 40.0 } else { fps < 30.0 };
+        self.streak = if crossing { self.streak + 1 } else { 0 };
+        if self.streak >= if paused { 2 } else { 3 } {
+            self.streak = 0;
+            RATE_PAUSED.store(!paused, Ordering::Release);
+            tracing::info!(fps, paused = !paused, "Frame generation: base rate changed");
+        }
+    }
+}
 
 pub fn switch(on: bool) {
     if ON.swap(on, Ordering::AcqRel) != on {
@@ -148,7 +193,7 @@ fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
 pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
 
 pub(crate) fn state() -> (FrameGen, u64) {
-    let state = state_of(switched_on(), can_stand(), crate::frame::pauses_frame_generation(), holds_queue());
+    let state = state_of(switched_on(), can_stand(), crate::frame::pauses_frame_generation() || rate_paused(), holds_queue());
     (state, COUNTS.generated.load(Ordering::Relaxed))
 }
 
@@ -725,6 +770,7 @@ struct Display {
 }
 
 struct Effect {
+    resume: bool,
     context: *mut c_void,
     display: Display,
     born: u64,
@@ -809,6 +855,10 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let Some(e) = effect.as_mut() else {
         return;
     };
+    if rate_paused() {
+        e.resume = true;
+        return;
+    }
     let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
     // AMD's order: the frame is configured, then prepared. Not while a present of the frame before is under way,
     // which takes the frame configured at its start.
@@ -829,7 +879,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         jitter: values.jitter,
         motion_scale: values.motion_scale,
         frame_ms: values.frame_ms,
-        reset: values.reset,
+        reset: values.reset || e.resume,
         near: values.near,
         far: values.far,
         fov: values.fov,
@@ -849,6 +899,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         return;
     }
     once!(info, frame, ?values, "frame generation: the first preparation");
+    e.resume = false;
     COUNTS.prepared.store(frame, Ordering::Relaxed);
 }
 
@@ -926,7 +977,7 @@ fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
     log_memory(fns, &mut context, FRAMEGENERATION_MEMORY, "the effect's context");
     let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     EFFECT_CONTEXT.store(context as u64, Ordering::Release);
-    Some(Effect { context, display: screen, born, _chain: (backend, version) })
+    Some(Effect { resume: false, context, display: screen, born, _chain: (backend, version) })
 }
 
 fn wait_for_presents(fns: &Fns, mut context: *mut c_void) {

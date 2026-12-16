@@ -293,7 +293,7 @@ pub(super) fn sync_slider(sid: u32, reset: bool) {
     item.row.put((!reset).then_some(&graphics_ui::shortest(&value)));
     graphics_ui::mark_custom(rows.iter_mut().map(|item| &mut item.row));
     if let Some(preset) = rows.first_mut() {
-        (preset.picks, preset.selected) = preset.row.options();
+        (preset.picks, preset.selected) = options(&preset.row);
     }
 }
 
@@ -365,8 +365,25 @@ fn follow_preset(rows: &mut [Item], at: usize) {
 fn mark_custom(rows: &mut [Item]) {
     graphics_ui::mark_custom(rows.iter_mut().map(|item| &mut item.row));
     for item in rows {
-        (item.picks, item.selected) = item.row.options();
+        (item.picks, item.selected) = options(&item.row);
     }
+}
+
+/// The row's list minus the set copy of its unset value, unless selected: a preset pick overwrites both anyway.
+fn options(row: &Row) -> (Vec<Pick>, usize) {
+    let (mut picks, mut selected) = row.options();
+    if picks.first().is_some_and(|pick| pick.value.is_none()) {
+        let inherited = row.inherited();
+        if let Some(at) = picks
+            .iter()
+            .position(|pick| pick.value.as_ref().is_some_and(|value| graphics_ui::same(value, &inherited)))
+            .filter(|&at| at != selected)
+        {
+            picks.remove(at);
+            selected -= usize::from(selected > at);
+        }
+    }
+    (picks, selected)
 }
 
 /// Moves the row at `at` to what removing its key leaves and gives the key: none if it is pinned or not loaded.
@@ -414,7 +431,7 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
             if let Some(value) = &pin {
                 row.put(Some(value));
             }
-            let (picks, selected) = row.options();
+            let (picks, selected) = options(&row);
             Item {
                 key,
                 picks,
@@ -553,6 +570,17 @@ mod tests {
     }
 
     #[test]
+    fn a_row_lists_the_inherited_value_once_unless_it_is_set_to_it() {
+        let cases = [("", "Medium *", false), ("sun_shadow_quality = \"medium\"\n", "Medium", true)];
+        for (set, want, listed_twice) in cases {
+            let tree = tree(&format!("[graphics]\npreset = \"series_x\"\n{set}"), None, &[]);
+            let row = item(&mut open(&tree), "graphics.sun_shadow_quality").menu_row();
+            assert_eq!(row.labels[row.selected], want, "{set:?}");
+            assert_eq!(row.labels.iter().any(|label| label == "Medium"), listed_twice, "{set:?}: {:?}", row.labels);
+        }
+    }
+
+    #[test]
     fn series_x_sun_settings_are_saved_for_the_next_boot_only() {
         let tree = tree("[graphics]\npreset = \"series_x\"\n", None, &[]);
         let resolve = || settings::resolve(Some(&tree.written.file), None, &[]).unwrap().settings.graphics;
@@ -569,7 +597,7 @@ mod tests {
         assert!(crate::shadows::Preset::from_graphics(&next).needs_hooks());
         assert_eq!(next.shadow_long_shadows, Some(true));
         assert_eq!(shown(&mut open(&tree), sun), "High");
-        save(&tree, [pick(&mut rows, long, "Off")]);
+        save(&tree, [pick(&mut rows, long, "Off *")]);
         assert!(resolve().needs_larger_pools(), "High still needs the larger atlas");
         save(&tree, [pick(&mut rows, sun, "Medium *")]);
         assert!(!resolve().needs_larger_pools());
@@ -784,13 +812,15 @@ mod tests {
             .map(|item| {
                 let last = item.picks.len() - 1;
                 let index = if item.selected == last { 0 } else { last };
-                (index, item.choose(index).expect("a change"))
+                let label = item.picks[index].label.clone();
+                (label, item.choose(index).expect("a change"))
             })
             .collect();
         let tree = Tree { _dir: dir, written };
         save(&tree, picks.iter().map(|(_, change)| change.clone()));
-        for (item, (index, (key, _))) in open(&tree).iter().zip(&picks) {
-            assert_eq!(item.selected, *index, "{key}");
+        for (item, (label, (key, _))) in open(&tree).iter_mut().zip(&picks) {
+            let row = item.menu_row();
+            assert_eq!(row.labels[row.selected].trim_start_matches("Custom "), label, "{key}");
         }
     }
 

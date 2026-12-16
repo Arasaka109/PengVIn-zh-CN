@@ -52,6 +52,15 @@ const DEVICES: usize = PADS + 2;
 
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+static POLL_DUE: Mutex<bool> = Mutex::new(false);
+static WAKE_POLL: Condvar = Condvar::new();
+
+pub fn request_input_poll() {
+    if let Ok(mut due) = POLL_DUE.try_lock() && !*due {
+        *due = true;
+        WAKE_POLL.notify_one();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsAcceptInput {
@@ -162,12 +171,11 @@ struct SettingsBack {
     down: bool,
     held: bool,
     presses: u32,
-    release: u8,
+    release_until: Option<Instant>,
 }
 
 const BACK_KEYS: [u8; 2] = [0x1B, 0x08];
-/// Polls the scripted Esc stays down for, about as long as a tap (`POLL` apart).
-const BACK_RELEASE_POLLS: u8 = 9;
+const BACK_TAP: Duration = Duration::from_millis(72);
 
 impl SettingsBack {
     /// Whether this poll's Back is held from the title.
@@ -197,7 +205,7 @@ pub fn take_settings_back_press() -> bool {
 }
 
 pub fn release_settings_back() {
-    lock(&SETTINGS_BACK).release = BACK_RELEASE_POLLS;
+    lock(&SETTINGS_BACK).release_until = Some(Instant::now() + BACK_TAP);
 }
 
 pub fn pop_settings_accept_press() -> Option<SettingsAcceptPress> {
@@ -856,7 +864,11 @@ impl Hub {
         hub.poll();
         let polling = crate::title_thread::spawn("pengvin-input-poll", move || {
             loop {
-                std::thread::sleep(POLL);
+                let (mut due, _) = WAKE_POLL
+                    .wait_timeout_while(lock(&POLL_DUE), POLL, |due| !*due)
+                    .unwrap_or_else(|e| e.into_inner());
+                *due = false;
+                drop(due);
                 hub.poll();
             }
         });
@@ -901,8 +913,7 @@ impl Hub {
                     pad.buttons &= !B;
                 }
             }
-            if back.release > 0 {
-                back.release -= 1;
+            if back.release_until.is_some_and(|end| Instant::now() < end) {
                 keys.push(KeyState {
                     scan_code: pengvin_win32::keys::scan_code(PAUSE_DISMISS_KEY),
                     virtual_key: PAUSE_DISMISS_KEY,
@@ -1732,6 +1743,20 @@ extern "win64" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
+static RUMBLE_STRENGTH: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+/// Controller rumble motor strength in `0.0..=1.0`.
+pub fn rumble_strength() -> crate::settings::RumbleStrength {
+    let raw = f32::from_bits(RUMBLE_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    crate::settings::RumbleStrength::new(raw).unwrap_or_default()
+}
+
+/// Updates controller rumble motor strength live.
+pub fn set_rumble_strength(strength: crate::settings::RumbleStrength) {
+    RUMBLE_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
+}
+
 // shortcut: trigger motors are dropped (XInput has none); the title sends trigger levels in slot 0x50.
 extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
@@ -1745,7 +1770,8 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let scale = rumble_strength().get();
+    let speed = |level: f32| (level.clamp(0.0, 1.0) * scale * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     for (slot, pad) in source.pads().into_iter().enumerate() {
         if pad.is_some() {
@@ -2749,6 +2775,32 @@ fn scripted(benchmark_accept: bool) -> Vec<(u8, bool)> {
     down
 }
 
+/// The title sees one merged pad even when RICO is using the keyboard.
+/// Remember physical IDs so switching devices stops only motors we started.
+#[derive(Default)]
+struct Rumble {
+    running: [Option<u64>; PADS],
+}
+
+impl Rumble {
+    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), pad_first: bool) -> bool {
+        let start = levels != (0, 0);
+        if start && !pad_first {
+            return false;
+        }
+        self.running[slot] = start.then_some(id);
+        true
+    }
+
+    fn poll(&mut self, pad_first: bool, mut stop: impl FnMut(u64)) {
+        if !pad_first {
+            for id in self.running.iter_mut().filter_map(Option::take) {
+                stop(id);
+            }
+        }
+    }
+}
+
 mod x11_host {
     use std::time::Instant;
 
@@ -2760,6 +2812,7 @@ mod x11_host {
     pub(super) struct Host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
+        rumble: Rumble,
         own: [u32; PADS],
         results_pad: PadState,
         results_nav: ResultsNav,
@@ -2804,6 +2857,10 @@ mod x11_host {
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let connected: Vec<_> = self.pads.connected(pad_active).into_iter()
                 .map(|(id, state)| (id, title_pad(state))).collect();
+            // A sustained effect may have no further requests after the switch.
+            self.rumble.poll(pengvin_loader::keyboard_events::pad_first(), |id| {
+                self.pads.rumble(id, 0, 0);
+            });
             self.held_exit(&connected);
             let touring = pengvin_loader::tour_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
@@ -2977,7 +3034,9 @@ mod x11_host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if let Some(id) = self.pad_slots.get(slot).copied().flatten() {
+            if let Some(id) = self.pad_slots.get(slot).copied().flatten()
+                && self.rumble.request(slot, id, (low, high), pengvin_loader::keyboard_events::pad_first())
+            {
                 self.pads.rumble(id, low, high);
             }
         }
@@ -3760,6 +3819,16 @@ mod tests {
         let device: *const Device = &hub.devices[FALLBACK];
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
         assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+
+        set_rumble_strength(crate::settings::RumbleStrength::new(0.5).unwrap());
+        set_rumble(device, &[1.0, 0.5, 0.0, 0.0]);
+        set_rumble_strength(crate::settings::RumbleStrength::new(0.0).unwrap());
+        set_rumble(device, &[1.0, 1.0, 0.0, 0.0]);
+        set_rumble_strength(crate::settings::RumbleStrength::default());
+        assert_eq!(
+            host.lock().unwrap().rumble,
+            [(2, u16::MAX, 0), (2, 32767, 16383), (2, 0, 0)]
+        );
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
         hub.poll();
@@ -3863,6 +3932,29 @@ mod tests {
         assert_eq!(FROM_INSIDE.load(Ordering::SeqCst), 1);
         poller.join().unwrap();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn keyboard_stops_running_motors_once_and_does_not_replay_effects() {
+        let mut rumble = Rumble::default();
+        let mut stopped = Vec::new();
+        assert!(!rumble.request(0, 10, (0, 1), false));
+        assert!(rumble.request(0, 10, (1, 0), true));
+        assert!(rumble.request(2, 20, (0, 1), true));
+        assert!(rumble.request(1, 15, (1, 1), true));
+        assert!(rumble.request(1, 15, (0, 0), true));
+        rumble.poll(true, |id| stopped.push(id));
+        assert!(stopped.is_empty());
+        rumble.poll(false, |id| stopped.push(id));
+        assert_eq!(stopped, [10, 20]);
+        assert!(!rumble.request(0, 10, (1, 1), false));
+        assert!(rumble.request(0, 10, (0, 0), false));
+        rumble.poll(false, |id| stopped.push(id));
+        rumble.poll(true, |id| stopped.push(id));
+        assert_eq!(stopped, [10, 20]);
+        assert!(rumble.request(0, 30, (1, 1), true));
+        rumble.poll(false, |id| stopped.push(id));
+        assert_eq!(stopped, [10, 20, 30]);
     }
 
     #[test]

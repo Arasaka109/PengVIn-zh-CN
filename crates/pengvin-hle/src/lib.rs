@@ -18,20 +18,13 @@ pub use modules::gameinput::{benchmark_landing_attached, benchmark_landing_detac
 pub use modules::gameinput::{
     SettingsAcceptInput, SettingsAcceptPress, SettingsAcceptTarget,
     capture_settings_accept, capture_settings_back, pop_settings_accept_press, release_settings_back,
-    take_settings_back_press,
+    request_input_poll, take_settings_back_press,
 };
 pub use registry::{HleExport, HleModule, registry};
 pub use pengvin_gpu::console;
 
 pub use pengvin_gpu::um::require as require_unified_memory;
 
-/// Whether an accepted title-memory address request may still write any of `[at, at + len)`.
-/// This advisory query excludes managed pager allocations. For legacy address ranges,
-/// use [`dstorage_recycle_destination`] around actual decommit.
-/// Read-buffer holds and page-list destinations are not represented by this address interval set.
-pub fn dstorage_destination_in_flight(at: usize, len: usize) -> bool {
-    modules::dstorage::destinations::destination_in_flight(at, len)
-}
 
 /// How many DirectStorage address destinations inside the registered pager arena were held, and
 /// how many were refused (in no live hand-out whole: the request fails), since the start.
@@ -51,17 +44,6 @@ pub fn dstorage_pager_cpu_views() -> u64 {
     modules::dstorage::destinations::pager_cpu_views()
 }
 
-/// Runs `recycle` only when no title-memory address request writes the range, excluding new
-/// address writers until `recycle` returns. Returns `None` when arithmetic overflows or an active
-/// writer overlaps; otherwise returns `Some(result)`. Managed pager allocations use
-/// [`PagerAllocations::retire`]. This does not cover read buffers or page lists.
-pub fn dstorage_recycle_destination<R>(
-    at: usize,
-    len: usize,
-    recycle: impl FnOnce() -> R,
-) -> Option<R> {
-    modules::dstorage::destinations::recycle_destination(at, len, recycle)
-}
 
 use pengvin_loader::{ImportResolver, Provenance, Resolution};
 use pengvin_pe::ImportSymbol;

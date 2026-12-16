@@ -62,7 +62,7 @@ export global App {
     out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 1 : root.page == Page.experiments ? 2 : root.page == Page.mods ? 4 : 3;
     in property <Activity> activity;
     in property <bool> switching-profile;
-    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy;
+    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy;
     in property <[ProfileItem]> profiles;
     in property <string> profile;
     in property <bool> default-profile: true;

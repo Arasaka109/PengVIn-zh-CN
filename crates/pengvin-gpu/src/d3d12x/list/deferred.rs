@@ -17,6 +17,15 @@ pub(super) enum DrawCall {
 }
 
 impl DrawCall {
+    pub(super) fn single_draw(&self) -> bool {
+        match self {
+            DrawCall::Vertices { count, instances, .. } | DrawCall::Indexed { count, instances, .. } => *count != 0 && *instances != 0,
+            DrawCall::Mesh(groups) => !groups.contains(&0),
+            DrawCall::Indirect { count, max, .. } => *max == 1 && count.address == 0,
+            _ => false,
+        }
+    }
+
     pub(super) fn indexed(&self) -> bool {
         match self {
             DrawCall::Indexed { .. } => true,

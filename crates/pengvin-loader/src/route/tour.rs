@@ -582,6 +582,7 @@ enum Phase {
         stop: usize,
         waited: u32,
         begun: bool,
+        recovered: bool,
         asked: u32,
         /// The machine's clock at the first ask.
         since: u128,
@@ -1137,6 +1138,7 @@ impl Machine {
                     stop: i,
                     waited: 0,
                     begun: false,
+                    recovered: false,
                     asked: 0,
                     since: (self.ms)(),
                 };
@@ -1145,6 +1147,7 @@ impl Machine {
                 stop: i,
                 waited,
                 begun,
+                recovered,
                 asked: asked_at,
                 since,
             } => {
@@ -1163,6 +1166,7 @@ impl Machine {
                     stop: i,
                     waited,
                     begun,
+                    recovered,
                     asked: asked_at,
                     since,
                 };
@@ -1174,6 +1178,18 @@ impl Machine {
                 let there = away <= ARRIVE_M;
                 // Under way, the player is at the place for a few ticks and then put back, so a place reached meanwhile is not an arrival.
                 if active && waiting {
+                    if !there && !recovered && elapsed >= TELEPORT_WAIT_MS / 2 {
+                        world.stop_teleport();
+                        world.request_collision(asked);
+                        self.phase = Phase::Teleport {
+                            stop: i,
+                            waited,
+                            begun,
+                            recovered: true,
+                            asked: waited.saturating_sub(TELEPORT_RETRY_TICKS),
+                            since,
+                        };
+                    }
                     return;
                 }
                 if there {
@@ -1233,11 +1249,13 @@ impl Machine {
                             stamp(frame)
                         );
                         let heading = stop.heading.unwrap_or(0.0).to_radians();
+                        world.request_collision(asked);
                         world.start_teleport(asked, heading);
                         self.phase = Phase::Teleport {
                             stop: i,
                             waited,
                             begun,
+                            recovered,
                             asked: waited,
                             since,
                         };
@@ -1259,7 +1277,8 @@ impl Machine {
                     at(asked),
                     stamp(frame)
                 );
-                crate::route::lost(format_args!("{} did not arrive", self.label(i)));
+                let state = if active { "still moving" } else if begun { "stopped short" } else { "never started" };
+                crate::route::lost(format_args!("Stop {} {}: {state} after {elapsed} ms, {away:.1} m from target", i + 1, stop.name));
                 self.phase = Phase::Done;
             }
             Phase::Fall {
@@ -1432,7 +1451,8 @@ impl Machine {
                     );
                     let part = ((i as f64 + fraction) * 1000.0 / self.sw.stops.len() as f64) as u32;
                     let scene = if self.sw.aim == Aim::Off { super::Scene::Spin } else { super::Scene::Aim };
-                    if super::advance(part) && let Err(reason) = world.observe(scene) {
+                    let boundary = self.sw.stops.len() <= 50 && (waited == 1 || !spinning);
+                    if (super::advance(part) || boundary) && let Err(reason) = world.observe(scene) {
                         release_pad();
                         self.phase = Phase::Done;
                         super::lost(reason);

@@ -1,5 +1,4 @@
 use crate::{
-    analysis::{Assessment, Pair},
     model::{
         self, Capabilities, Execution, Experiment, Lease, Listing, Offer, Outcome, Progress, Record,
     },
@@ -44,7 +43,6 @@ CREATE TABLE IF NOT EXISTS studio_version(singleton INTEGER PRIMARY KEY, identit
 INSERT OR IGNORE INTO studio_version VALUES(1,lower(hex(randomblob(12))),0);
 CREATE TABLE IF NOT EXISTS studio_changes(experiment INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS studio_revision ON studio_changes(revision);
-CREATE TABLE IF NOT EXISTS comparisons(id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,pair TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence_previews(id TEXT PRIMARY KEY REFERENCES executions(id) ON DELETE CASCADE,preview TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS studio_experiments_insert AFTER insert ON experiments BEGIN
  UPDATE studio_version SET revision=revision+1 WHERE singleton=1;
@@ -81,7 +79,7 @@ pub struct Host {
 }
 #[derive(Serialize)]
 pub struct QueueRow {
-    pub assessment: Option<Assessment>,
+    revision: String,
     pub min_protocol: u16,
     position: i64,
     pub id: i64,
@@ -293,7 +291,7 @@ impl Host {
             let priority = r.get(3)?;
             let (done, running) = Self::counts(&self.db, id, at)?;
             queue.push(QueueRow {
-                assessment: Self::assessment(&self.db, id, &e)?,
+                revision: e.revision(),
                 min_protocol: e.min_protocol,
                 position: r.get(4)?,
                 id,
@@ -380,6 +378,18 @@ impl Host {
         requested: Option<i64>,
         renewing: Option<&str>,
     ) -> Result<Vec<Offer>> {
+        if c.until.is_some() && renewing.is_none() {
+            let failures: u32 = db.query_row(
+                "SELECT count(*) FROM (SELECT outcome FROM executions
+                 WHERE participant=?1 AND submitted>?2 ORDER BY rowid DESC LIMIT ?3)
+                 WHERE outcome='failed'",
+                params![peer, now - 3600, model::SESSION_FAILURE_LIMIT],
+                |row| row.get(0),
+            )?;
+            if failures >= model::SESSION_FAILURE_LIMIT {
+                return Ok(Vec::new());
+            }
+        }
         let mut eligible = Vec::new();
         let schedule: std::collections::HashMap<_, _> =
             c.schedule.iter().map(|e| (e.id, e)).collect();
@@ -535,8 +545,6 @@ impl Host {
                     .is_some()
                 {
                     excluded.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
-                } else {
-                    Self::index_pair(&tx, &record)?;
                 }
             }
         }
@@ -642,7 +650,7 @@ impl Host {
         let mut q = self.db.prepare("SELECT p.id,p.capabilities,r.experiment,r.progress,coalesce(r.expires-?4,abs(p.seen)),p.seen>?2 FROM participants p
             LEFT JOIN reservations r ON r.id=(SELECT id FROM reservations WHERE participant=p.id AND (expires>?1 OR (?3 AND expires>0 AND p.seen<=?2)) ORDER BY expires DESC LIMIT 1)
             AND (r.expires>?1 OR NOT EXISTS(SELECT 1 FROM executions e WHERE e.participant=p.id AND e.experiment=r.experiment AND e.submitted>=r.expires-?4))
-            WHERE p.seen>?2 OR ?3 ORDER BY p.seen>?2 DESC,r.experiment IS NULL,p.seen DESC")?;
+            WHERE p.seen>?2 OR ?3 ORDER BY p.seen>?2 DESC,p.rowid")?;
         let mut rows = q.query(params![at, at.saturating_sub(TTL), history, TTL])?;
         let mut items = Vec::new();
         while let Some(r) = rows.next()? {
@@ -723,7 +731,7 @@ impl Host {
         let mut previews = Vec::new();
         let mut missing = Vec::new();
         {
-            let mut q = self.db.prepare("SELECT e.id,e.experiment,e.participant,e.outcome,e.submitted,p.preview,CASE WHEN p.id IS NULL THEN e.result END FROM executions e LEFT JOIN evidence_previews p ON p.id=e.id AND json_type(p.preview,'$.quality_issue') IS NOT NULL AND (e.outcome!='failed' OR json_type(p.preview,'$.stopped') IS NOT NULL) WHERE e.rowid>?1 ORDER BY e.rowid DESC")?;
+            let mut q = self.db.prepare("SELECT e.id,e.experiment,e.participant,e.outcome,e.submitted,p.preview,CASE WHEN p.id IS NULL THEN e.result END FROM executions e LEFT JOIN evidence_previews p ON p.id=e.id AND json_type(p.preview,'$.revision')='text' AND (e.outcome!='failed' OR json_type(p.preview,'$.stopped') IS NOT NULL) WHERE e.rowid>?1 ORDER BY e.rowid DESC")?;
             let mut rows = q.query([since])?;
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
@@ -742,18 +750,21 @@ impl Host {
                         serde_json::json!({"variant":m.variant,"requested":requested,"output":m.settings.output})
                     }).collect::<Vec<_>>();
                     let preview = serde_json::json!({
+                        "revision": record.lease.offer.experiment.revision(),
                         "outputs": outputs, "cache": record.lease.offer.experiment.settings.cache,
                         "output_mismatch": record.execution.output_mismatch(&record.lease.offer.experiment),
-                        "quality_issue": record.execution.issue(&record.lease.offer.experiment),
+                        "quality_issue": (record.execution.outcome == Outcome::Completed).then(|| record.execution.issue(&record.lease.offer.experiment)).flatten(),
                         "gpu": record.hardware.gpu, "cpu": record.hardware.cpu, "driver": record.hardware.driver,
                         "scenario":record.lease.offer.experiment.settings.scenario,"metrics":metrics,
-                        "comparison":Pair::measure(&metrics),
                         "measured_ms": record.execution.measurements.iter().map(|m| m.measured_ms).sum::<u64>(),"mode": mode, "failure": record.execution.failure_message(),
                         "stopped": record.execution.stopped
                     });
                     missing.push((id.clone(), preview.to_string()));
                     preview
                 };
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("comparison");
+                }
                 row["lease"] = id.into();
                 row["id"] = r.get::<_, i64>(1)?.into();
                 row["participant"] = r.get::<_, String>(2)?.into();
@@ -788,6 +799,9 @@ impl Host {
             row["participant"] = serde_json::to_value(r.get::<_, String>(0)?)?;
             row["supplemental"] = (r.get::<_, String>(2)? == "supplemental").into();
             if detailed {
+                if let Some(log) = &record.execution.build_log {
+                    row["build_log"] = serde_json::to_value(log)?;
+                }
                 row["inputs"] = self.inputs(record.lease.offer.id)?.into();
                 row["columns"] = crate::evidence::columns();
                 row["instruments"] = record
@@ -1049,7 +1063,7 @@ impl Host {
         peer: &str,
         protocol: u16,
         lease: &str,
-        mut execution: Execution,
+        execution: Execution,
         now: i64,
     ) -> Result<Response> {
         let tx = self
@@ -1072,8 +1086,13 @@ impl Host {
         {
             return Ok(Response::Expired);
         }
-        execution.compact_failure();
         execution.validate(&offer.experiment)?;
+        if let Some(log) = &execution.build_log {
+            ensure!(
+                protocol >= model::BUILD_DETAILS && log.shared() == *log,
+                "invalid build details"
+            );
+        }
         if execution.outcome == Outcome::Completed {
             Self::account(&tx, peer, offer.id, now)?;
             let elapsed: i64 = tx.query_row(
@@ -1141,48 +1160,14 @@ impl Host {
             params![peer, id],
         )?;
         if outcome == "completed" {
-            Self::index_pair(&tx, &record)?;
             Self::finish_sample(&tx, id, &record.lease.offer.experiment, now)?;
         }
         tx.commit()?;
         Ok(Response::Accepted)
     }
-    fn index_pair(db: &Connection, record: &Record) -> Result<()> {
-        let exp = &record.lease.offer.experiment;
-        if exp.plan.variants.len() == 2
-            && let Some(pair) = Pair::measure(&record.execution.study_metrics(exp))
-        {
-            db.execute(
-                "INSERT OR REPLACE INTO comparisons VALUES(?1,?2)",
-                params![record.lease.id, serde_json::to_string(&pair)?],
-            )?;
-        }
-        Ok(())
-    }
-    fn assessment(db: &Connection, id: i64, exp: &Experiment) -> Result<Option<Assessment>> {
-        if exp.plan.variants.len() != 2 {
-            return Ok(None);
-        }
-        let mut q = db.prepare_cached("SELECT pair FROM comparisons JOIN executions USING(id) WHERE experiment=?1 AND outcome='completed'")?;
-        let mut rows = q.query([id])?;
-        let mut pairs = Vec::new();
-        while let Some(row) = rows.next()? {
-            pairs.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
-        }
-        Ok(exp.assess(&pairs))
-    }
     fn finish_sample(db: &Connection, id: i64, exp: &Experiment, now: i64) -> Result<()> {
         let done = Self::counts(db, id, now)?.0;
-        let early = done >= 8
-            && done < exp.sample.machines
-            && Self::assessment(db, id, exp)?.is_some_and(|a| a.stop);
-        if early {
-            db.execute(
-                "UPDATE reservations SET expires=0 WHERE experiment=?1",
-                [id],
-            )?;
-        }
-        if early || done >= exp.sample.machines {
+        if done >= exp.sample.machines {
             db.execute(
                 "UPDATE experiments SET state='completed' WHERE id=?1 AND state='open'",
                 [id],
@@ -1312,7 +1297,8 @@ impl Server {
             eprintln!("Experiment {action} failed: {error:#}");
             Response::Unavailable
         });
-        let delivery = timeout(wire::TIMEOUT, wire::response(&mut send, &reply)).await;
+        let budget = if matches!(reply, Response::Delta(_)) { wire::DOWNLOAD_BUDGET } else { wire::TIMEOUT };
+        let delivery = timeout(budget, wire::response(&mut send, &reply)).await;
         if delivery.is_err()
             && let Response::Delta(bytes) = &reply
         {

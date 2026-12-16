@@ -1114,6 +1114,7 @@ pub(crate) struct SpirvTranslateOptions {
     pub variants: Option<pengvin_shader::Variants>,
     pub pixel_reads: Option<[u64; 4]>,
     pub(super) native_override: Option<super::native::Module>,
+    pub(super) generic_compute: bool,
 }
 
 impl Default for SpirvTranslateOptions {
@@ -1154,6 +1155,7 @@ impl Default for SpirvTranslateOptions {
             variants: None,
             pixel_reads: None,
             native_override: None,
+            generic_compute: false,
         }
     }
 }
@@ -2610,7 +2612,7 @@ impl VkBackend {
         StageSubgroups { required_size, flags: shader_object_flags(stage_flags) }
     }
 
-    pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String> {
+    pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
         let objects = &self.fns.shader_objects;
         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
@@ -2640,7 +2642,7 @@ impl VkBackend {
             }
         };
         if code_size == 0 {
-            return Err(format!("no code for the object of stage {:#x}", desc.stage));
+            return Err(ShaderError::Empty(desc.stage));
         }
         let info = crate::vk::ffi::VkShaderCreateInfoEXT {
             sType: crate::vk::ffi::VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
@@ -2683,7 +2685,7 @@ impl VkBackend {
             Ok(shader)
         } else {
             self.destroy_shader_object(shader);
-            Err(format!("vkCreateShadersEXT failed ({res})"))
+            Err(ShaderError::Driver(res))
         }
     }
 
@@ -3238,6 +3240,21 @@ const fn compute_stage_flags(
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum ShaderError {
+    Empty(u32),
+    Driver(VkResult),
+}
+
+impl From<ShaderError> for String {
+    fn from(error: ShaderError) -> Self {
+        match error {
+            ShaderError::Empty(stage) => format!("no code for the object of stage {stage:#x}"),
+            ShaderError::Driver(res) => format!("vkCreateShadersEXT failed ({res})"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ShaderCode<'a> {
     Spirv(&'a [u32]),
@@ -3314,7 +3331,10 @@ pub(crate) fn shader_options(
     opts: &SpirvTranslateOptions,
     strip_custom_ext_for_validation: bool,
 ) -> pengvin_shader::ShaderOptions {
-    let target = shader_target();
+    let mut target = shader_target();
+    if opts.generic_compute {
+        target.fast_shaders = false;
+    }
     let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
     let id = pengvin_shader::spirv::program_id(code);
     let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, id);

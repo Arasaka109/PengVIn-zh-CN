@@ -5,14 +5,13 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::pieces::iter_runs;
 use super::staged::Staged;
 use super::{
     COPIES, HostOp, HostTexture, HostTextures, Model, NOT_RECORDED, REGIONS, RETILES, SHOWS, Shown,
     UNSHOWN, UPLOADS,
 };
 use crate::d3d12x::slot_map::FastHasher;
-use crate::d3d12x::streamed_textures::Op;
+use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
 use crate::vk::image::NativeImage;
 use crate::vk::retile::{
@@ -229,24 +228,28 @@ pub(super) fn plan<T, U>(
         Default::default(),
     );
     let mut init = Vec::new();
-    let mut name = |t: &Arc<T>| {
-        access.entry(Arc::as_ptr(t)).or_insert_with(|| {
+    let mut batch = 1;
+    let mut name = |t: &Arc<T>, uploaded: bool| {
+        let entry = access.entry(Arc::as_ptr(t)).or_insert_with(|| {
             if fresh(t) {
                 init.push(textures.len());
             }
             textures.push(t.clone());
             Access::default()
         });
+        if uploaded {
+            entry.written.set(batch);
+        }
     };
     for op in ops {
         match op {
-            Op::Upload { into, .. } => name(into),
+            Op::Upload { into, .. } => name(into, true),
             Op::Copy { from, into, .. } => {
                 copies += 1;
-                name(from);
-                name(into);
+                name(from, false);
+                name(into, false);
             }
-            Op::Shows { texture, .. } => name(texture),
+            Op::Shows { texture, .. } => name(texture, false),
         }
     }
     let mut steps = Vec::with_capacity(ops.len() + copies + 2);
@@ -258,7 +261,6 @@ pub(super) fn plan<T, U>(
             steps.push(Step::Upload(i));
         }
     }
-    let mut batch = 1;
     let copy_ops = ops.iter().enumerate().filter_map(|(i, op)| match op {
         Op::Copy { from, into, .. } => Some((i, from, into)),
         _ => None,
@@ -266,11 +268,7 @@ pub(super) fn plan<T, U>(
     for (i, from, into) in copy_ops.take(copies) {
         let from = &access[&Arc::as_ptr(from)];
         let into = &access[&Arc::as_ptr(into)];
-        if matches!(steps.last(), Some(Step::Upload(_)))
-            || from.written.get() == batch
-            || into.written.get() == batch
-            || into.read.get() == batch
-        {
+        if from.written.get() == batch || into.written.get() == batch || into.read.get() == batch {
             steps.push(Step::Barrier);
             batch += 1;
         }
@@ -361,9 +359,9 @@ impl HostTextures {
                 }
                 Step::Barrier => memory_barrier(self, cmd),
                 Step::Copy(i) => {
-                    if let Op::Copy { from, into, pieces } = &ops[i] {
+                    if let Op::Copy { from, into, range } = &ops[i] {
                         let whole =
-                            self.record_copy(cmd, from, into, pieces, &mut regions, &mut tally);
+                            self.record_copy(cmd, from, into, range, &mut regions, &mut tally);
                         if !whole || from.left_out() {
                             leave_out(into);
                         }
@@ -552,7 +550,7 @@ impl HostTextures {
         cmd: VkCommandBuffer,
         from: &HostTexture,
         into: &HostTexture,
-        pieces: &[(u32, u32)],
+        range: &CopyRange,
         regions: &mut Vec<VkImageCopy2>,
         tally: &mut Tally,
     ) -> bool {
@@ -564,10 +562,10 @@ impl HostTextures {
         let aspect = dst.format_info.aspect_mask();
         regions.clear();
         let mut whole = true;
-        for run in iter_runs(pieces) {
+        for level in range.levels.clone() {
             let (Some(src_level), Some(dst_level)) = (
-                run.level.checked_sub(from.first()),
-                run.level.checked_sub(into.first()),
+                level.checked_sub(from.first()),
+                level.checked_sub(into.first()),
             ) else {
                 tally.add(NOT_RECORDED, 1);
                 whole = false;
@@ -582,8 +580,8 @@ impl HostTextures {
             let layers = |mip_level| VkImageSubresourceLayers {
                 aspectMask: aspect,
                 mipLevel: mip_level,
-                baseArrayLayer: if three_d { 0 } else { run.slice },
-                layerCount: if three_d { 1 } else { run.count },
+                baseArrayLayer: 0,
+                layerCount: if three_d { 1 } else { range.slices },
             };
             regions.push(VkImageCopy2 {
                 sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,
@@ -665,7 +663,7 @@ mod tests {
         Op::Copy {
             from: from.clone(),
             into: into.clone(),
-            pieces: vec![(4, 0)],
+            range: CopyRange { levels: 4..5, slices: 1 },
         }
     }
 

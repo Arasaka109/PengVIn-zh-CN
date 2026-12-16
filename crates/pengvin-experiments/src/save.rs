@@ -58,9 +58,9 @@ impl Save {
 
     pub fn attach(self, profile: &mut crate::Profile) -> Result<()> {
         let root = profile
-            .preferences
+            .snapshot
             .first()
-            .and_then(|path| path.ancestors().nth(3))
+            .and_then(|(path, _)| path.ancestors().nth(3))
             .context("Missing title profile")?;
         let dir = root.join(SLOT);
         let (manifest, rest) = self.0.split_at(MANIFEST);

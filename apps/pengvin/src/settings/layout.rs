@@ -110,6 +110,7 @@ rows! {
         "Frame generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
+            "display.frame_generation_guard" Launcher NextLaunch,
             "display.fsr_paced" Launcher NextLaunch,
             "display.mfg_lean" Launcher NextLaunch,
             "display.mfg_decisive" Launcher NextLaunch,
@@ -153,6 +154,9 @@ rows! {
         ],
         "Controller": [
             "input.adaptive_triggers" Both Live,
+            "input.trigger_strength" Both Live,
+            "input.rumble_strength" Both Live,
+            "input.haptics_strength" Both Live,
             "audio.controller_speaker" Both Live,
             "input.light_bar_brightness" Both Live,
             "input.background_gamepad" Both NextLaunch,

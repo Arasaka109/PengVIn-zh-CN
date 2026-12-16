@@ -1206,17 +1206,21 @@ struct PrecompileQueue<T> {
 }
 
 impl<T> PrecompileQueue<T> {
-    fn new(items: Vec<(T, u8, JobComplexity)>) -> Self {
+    fn new(items: Vec<(T, u8, JobComplexity)>, work: impl Fn(&T) -> u64) -> Self {
         let mut heavy_items: Vec<(T, u8, usize)> = Vec::new();
         let mut normal = VecDeque::new();
+        let mut tail = Vec::new();
         for (item, tier, complexity) in items {
             match complexity.weight {
                 JobWeight::Heavy => {
                     heavy_items.push((item, tier, complexity.estimated_spirv_words));
                 }
-                JobWeight::Normal => normal.push_back(item),
+                JobWeight::Normal if tier == 0 => normal.push_back(item),
+                JobWeight::Normal => tail.push((Reverse(work(&item)), item)),
             }
         }
+        tail.sort_by_key(|&(cost, _)| cost);
+        normal.extend(tail.into_iter().map(|(_, item)| item));
         heavy_items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
         let heavy: VecDeque<T> = heavy_items.into_iter().map(|(item, _, _)| item).collect();
         Self {
@@ -2021,6 +2025,8 @@ struct Shared {
     /// The sizing pass's, read-only once workers start; empty where it did not run.
     sizes: Sizes,
     queue: WorkQueue,
+    width: Mutex<usize>,
+    resized: Condvar,
     checkpoint_completed: bool,
     heavy_jobs: usize,
     heavy_permits: compiler::HeavyAdmission,
@@ -3053,11 +3059,45 @@ fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::Sp
     (total.words > 0).then_some(total)
 }
 
-fn run_worker(shared: &Shared) {
+impl Shared {
+    fn set_width(&self, limit: usize) {
+        let mut width = self.width.lock().unwrap_or_else(|e| e.into_inner());
+        if limit > *width {
+            self.resized.notify_all();
+        }
+        *width = limit;
+    }
+
+    fn adjust_width(&self, workers: usize) {
+        let available = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|info| status_bytes(&info, "MemAvailable:"));
+        let current = *self.width.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match available {
+            Some(n) if n < 2 * WORKER_BYTES => 1,
+            Some(n) if n < 4 * WORKER_BYTES => current.div_ceil(2),
+            Some(n) if n < 6 * WORKER_BYTES => current,
+            _ => (current + 1).min(workers),
+        };
+        if next != current {
+            self.set_width(next);
+        }
+    }
+}
+
+fn run_worker(shared: &Shared, index: usize) {
+    let before_job = || {
+        let mut width = shared.width.lock().unwrap_or_else(|e| e.into_inner());
+        while index >= *width {
+            width = shared.resized.wait(width).unwrap_or_else(|e| e.into_inner());
+        }
+    };
     match &shared.queue {
         WorkQueue::Standard(queue) => {
             let sem = compiler::global_heavy_semaphore();
-            while let Some(((job, estimated_words), is_heavy)) = queue.pop_lazy(sem) {
+            loop {
+                before_job();
+                let Some(((job, estimated_words), is_heavy)) = queue.pop_lazy(sem) else { break };
                 compiler::with_heavy_job(is_heavy, || {
                     build_or_fail(shared, job, estimated_words);
                 });
@@ -3065,7 +3105,9 @@ fn run_worker(shared: &Shared) {
         }
         WorkQueue::Bucketed(sched) => {
             let heavy_sem = compiler::global_heavy_semaphore();
-            while let Some(d) = sched.pop(heavy_sem) {
+            loop {
+                before_job();
+                let Some(d) = sched.pop(heavy_sem) else { break };
                 let (job, estimated_words, _) = d.item.job;
                 let build = JobBuild {
                     guard: BuildGuard::new(shared, job, estimated_words),
@@ -4415,7 +4457,8 @@ pub fn run(
                 .into_iter()
                 .map(|(tier, job, cx)| ((job, cx.estimated_spirv_words), tier, cx))
                 .collect();
-            (WorkQueue::Standard(Box::new(PrecompileQueue::new(std_items))), heavy_jobs)
+            let queue = PrecompileQueue::new(std_items, |&(job, words)| job_work(&programs.uses, job, words));
+            (WorkQueue::Standard(Box::new(queue)), heavy_jobs)
         }
     };
     drop(sizing);
@@ -4424,6 +4467,8 @@ pub fn run(
         programs,
         sizes,
         queue,
+        width: Mutex::new(pool_workers),
+        resized: Condvar::new(),
         checkpoint_completed: keep_completed,
         heavy_jobs,
         heavy_permits,
@@ -4460,9 +4505,11 @@ pub fn run(
     };
     let deferred = |shared: &Shared| shared.guard.deferred.lock().unwrap_or_else(|e| e.into_inner()).len();
     let rss_limit_bytes = memory.and_then(|bytes| policy.precompile_rss_checkpoint(bytes));
-    for _ in 0..pool_workers {
+    shared.adjust_width(pool_workers);
+    let mut sampled = Instant::now();
+    for index in 0..pool_workers {
         let shared = Arc::clone(&shared);
-        super::compiler::submit(move || run_worker(&shared));
+        super::compiler::submit(move || run_worker(&shared, index));
     }
     let mut checkpointed = false;
     loop {
@@ -4495,9 +4542,14 @@ pub fn run(
                 break;
             }
         }
+        if !checkpointed && sampled.elapsed() >= Duration::from_millis(250) {
+            shared.adjust_width(pool_workers);
+            sampled = Instant::now();
+        }
         let guard = shared.tick.0.lock().unwrap_or_else(|e| e.into_inner());
         let _ = shared.tick.1.wait_timeout(guard, Duration::from_millis(250));
     }
+    shared.set_width(pool_workers);
     super::compiler::drain_pool();
     pipeline::flush_outputs();
     for line in take_failures(&shared) {

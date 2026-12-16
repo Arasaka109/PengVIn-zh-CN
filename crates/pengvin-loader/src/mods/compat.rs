@@ -1536,7 +1536,7 @@ unsafe extern "C" fn compat_hooks_ext_runtime_hook(
     }
     let exp = (expected_len > 0)
         .then(|| unsafe { std::slice::from_raw_parts(expected, expected_len) });
-    super::patches::install_runtime_detour("compat", target, exp, detour).unwrap_or(0)
+    super::patches::install_runtime_detour("compat", target, exp, detour, None).unwrap_or(0)
 }
 
 extern "C" fn compat_hooks_ext_runtime_unhook(target: usize) -> bool {

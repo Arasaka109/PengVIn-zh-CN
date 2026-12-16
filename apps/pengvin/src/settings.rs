@@ -207,7 +207,7 @@ pengvin_core::section! {
         #[help = "Caps FPS. Lower saves power and heat."]
         pub frame_interval: Interval = Interval::Ms(10.0),
         #[title = "Low latency"]
-        #[help = "Delays each frame's start to cut input lag. Anti-Lag 2 needs AMD."]
+        #[help = "GPU Wait can reduce input lag at the cost of frame rate."]
         pub frame_start: FrameStart = FrameStart::default(),
         #[title = "Frame latency"]
         #[help = "2 can raise the frame rate at one frame more input latency."]
@@ -230,6 +230,9 @@ pengvin_core::section! {
         #[title = "Frame generation"]
         #[help = "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."]
         pub frame_generation: FrameGeneration = FrameGeneration::Off,
+        #[title = "Pause below 30 base FPS"]
+        #[help = "Resumes above 40 base FPS."]
+        pub frame_generation_guard: bool = false,
         #[title = "Paced FSR 2×"]
         #[help = "Smoother frame timing at 2×."]
         pub fsr_paced: bool = false,
@@ -557,6 +560,15 @@ pengvin_core::section! {
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
         #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free."]
         pub adaptive_triggers: bool = true,
+        #[title = "Trigger strength"]
+        #[help = "Set to 0 to release the DualSense triggers."]
+        pub trigger_strength: pengvin_loader::pad_effects::TriggerStrength = pengvin_loader::pad_effects::TriggerStrength::default(),
+        #[title = "Rumble strength"]
+        #[help = "Set to 0 to turn off rumble."]
+        pub rumble_strength: pengvin_hle::settings::RumbleStrength = pengvin_hle::settings::RumbleStrength::default(),
+        #[title = "USB haptics strength"]
+        #[help = "How strongly a wired DualSense's haptics play."]
+        pub haptics_strength: pengvin_loader::haptics::HapticsStrength = pengvin_loader::haptics::HapticsStrength::default(),
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
         pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
@@ -1779,6 +1791,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
             && (s.display.frame_generation_frames.get() >= 3 || s.display.fsr_paced))
             .then_some(s.display.frame_generation_frames),
         fsr_paced: s.display.fsr_paced,
+        frame_generation_guard: s.display.frame_generation_guard,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
             peak: s.display.hdr_peak,
@@ -1895,6 +1908,9 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         },
     });
     pengvin_loader::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
+    pengvin_loader::pad_effects::set_trigger_strength(s.input.trigger_strength);
+    pengvin_hle::modules::set_rumble_strength(s.input.rumble_strength);
+    pengvin_loader::haptics::set_haptics_strength(s.input.haptics_strength);
     pengvin_loader::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
     pengvin_loader::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);

@@ -7,7 +7,7 @@ use super::pieces::place;
 use super::readback::ReadError;
 use super::send::{Sent, ShowSeam};
 use super::{HostOp, HostTexture, HostTextures, Model, Retiring, Shown};
-use crate::d3d12x::streamed_textures::{Destination, Kind, Op, Premise, Range};
+use crate::d3d12x::streamed_textures::{CopyRange, Destination, Kind, Op, Premise, Range};
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
 use crate::vk::image::{NativeImageDesc, dxgi_format_info};
@@ -1535,7 +1535,7 @@ fn a_texture_a_retile_was_left_out_of_is_not_shown() {
         Op::Copy {
             from: a.clone(),
             into: b.clone(),
-            pieces: (3..n).map(|level| (level, 0)).collect(),
+            range: CopyRange { levels: 3..n, slices: 1 },
         },
         Op::Shows {
             handle: 1,
@@ -1630,7 +1630,7 @@ fn a_show_recorded_while_a_left_out_upload_waits_to_be_said_submitted_is_left_ou
         Op::Copy {
             from: a.clone(),
             into: b.clone(),
-            pieces: (3..n).map(|level| (level, 0)).collect(),
+            range: CopyRange { levels: 3..n, slices: 1 },
         },
         Op::Shows {
             handle: 2,
@@ -1691,7 +1691,7 @@ fn an_upload_left_out_of_a_recording_let_go_unsubmitted_does_not_keep_its_textur
     let ops = vec![Op::Copy {
         from: short.clone(),
         into: a.clone(),
-        pieces: every.clone(),
+        range: CopyRange { levels: 0..n, slices: 1 },
     }];
     let mut recorded = None;
     let (host, retiler) = (&rig.host, &rig.retiler);

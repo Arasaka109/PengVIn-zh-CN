@@ -106,11 +106,8 @@ fn chrono_lite(at: std::time::SystemTime, time_only: bool) -> Option<String> {
     }
 }
 fn dimensions(value: &Value) -> Option<String> {
-    Some(format!(
-        "{} × {}",
-        value.get(0)?.as_u64()?,
-        value.get(1)?.as_u64()?
-    ))
+    let (w, h) = (value.get(0)?.as_u64()?, value.get(1)?.as_u64()?);
+    (w > 0 && h > 0).then(|| format!("{w} × {h}"))
 }
 fn label(v: &Value) -> String {
     text(v).replace('_', " ")
@@ -194,7 +191,7 @@ fn purpose(settings: &Value, variants: usize, passes: usize) -> &'static str {
         "stability" => "Route completion and crashes",
         _ if collects("frames") && variants > 1 => "Frame rates across setups",
         _ if collects("frames") && passes > 1 => "Frame rate variation between passes",
-        _ if collects("frames") => "Average FPS, 1% low and frame times",
+        _ if collects("frames") => "Frame times and frame rates",
         _ if collects("memory") => "Peak RAM and VRAM usage",
         _ => "Route performance",
     }
@@ -253,9 +250,9 @@ fn index(
         .filter(|e| {
             matches_search(&e.search, &query)
                 && if results {
-                    e.runs.row_count() > 0
+                    (e.runs.row_count() > 0 || e.earlier.row_count() > 0)
                         && match filter {
-                            1 => e.done > 0,
+                            1 => e.runs.iter().any(|r| !r.failed),
                             2 => e.failed > 0,
                             3 => e.open,
                             _ => true,
@@ -275,17 +272,22 @@ fn index(
         })
         .collect::<Vec<_>>();
     if results {
-        rows.sort_by_cached_key(|e| std::cmp::Reverse(e.runs.row_data(0).map(|r| r.at)));
+        rows.sort_by_cached_key(|e| std::cmp::Reverse(e.runs.row_data(0).or_else(|| e.earlier.row_data(0)).map(|r| r.at)));
     }
     model(
         rows.into_iter()
             .map(|e| {
                 let spots = e.target - e.done - e.running - e.reserved;
                 let state = if results {
-                    if e.failed > 0 {
-                        s(format!("{} failed", e.failed))
+                    let completed = e.runs.iter().filter(|r| r.counted).count();
+                    if completed > 0 {
+                        s(format!("{completed} completed"))
+                    } else if e.runs.iter().any(|r| !r.failed) {
+                        s("Outside sample")
+                    } else if e.failed == 0 {
+                        s("Earlier runs")
                     } else {
-                        s(quantity(e.runs.row_count() as i32, "run"))
+                        s("")
                     }
                 } else if e.running > 0 {
                     s(format!("{} running", e.running))
@@ -309,7 +311,11 @@ fn index(
                     },
                     active: !results && e.running > 0,
                     priority: !results && e.open && e.priority == "High",
-                    problem: results && e.failed > 0,
+                    failures: if results && e.failed > 0 {
+                        s(format!("{} failed", e.failed))
+                    } else {
+                        s("")
+                    },
                     state,
                     note,
                 }
@@ -512,8 +518,10 @@ fn disk_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else if bytes < 1 << 20 {
         format!("{:.1} KiB", bytes as f64 / 1024.)
-    } else {
+    } else if bytes < 1 << 30 {
         format!("{:.1} MiB", bytes as f64 / 1048576.)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / 1073741824.)
     }
 }
 fn capitalized(v: &Value) -> String {
@@ -635,6 +643,11 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
         values
             .iter()
             .map(|v| match title.as_str() {
+                "Source" if count == 2 => if v == &values[0] {
+                    "Reference".into()
+                } else {
+                    "Experiment".into()
+                },
                 "Ray tracing" => format!("RT {}", v.to_lowercase()),
                 "Frame generation" => format!("FG {}", v.to_lowercase()),
                 _ => v.clone(),
@@ -738,7 +751,7 @@ fn reading(row: &Value) -> String {
         "Compute dispatch" => ("dispatch_us", "µs"),
         "First launch" => ("startup", "s"),
         "Compute compilation" | "Shader compilation" => ("preparation", "s"),
-        _ if list(metrics).any(|m| m["fps"].is_number()) => ("fps", "FPS"),
+        _ if list(metrics).any(|m| m["median_ms"].is_number()) => ("median_ms", "ms"),
         _ => ("dispatch_us", "µs"),
     };
     let values = list(metrics)
@@ -757,6 +770,7 @@ fn reading(row: &Value) -> String {
 }
 fn extra_label(key: &str) -> String {
     let words = match key {
+        "gpu.draw_ms" => "GPU time per draw".into(),
         "cpu.frame_ms" => "CPU per frame".into(),
         "cpu.thread.io" => "CPU I/O".into(),
         "prep.schedule_us" => "Scheduling and sizing".into(),
@@ -785,6 +799,7 @@ fn reading_value(value: f64, unit: &str) -> String {
         "s" if value >= 60. => elapsed(value.round() as u64),
         "count" if value.fract() == 0. => format!("{value:.0}"),
         "count" => format!("{value:.2}"),
+        "ms/draw" => format!("{value:.6} ms/draw"),
         "ms" | "s" if value < 0.1 => format!("{value:.3} {unit}"),
         _ => format!("{value:.2} {unit}"),
     }
@@ -795,6 +810,9 @@ fn output_mismatch(row: &Value) -> String {
         && let (Some(want), Some(actual)) = (dimensions(requested), dimensions(recorded))
     {
         return format!("Requested {want} but recorded {actual}.");
+    }
+    if row["failure"].is_string() {
+        return String::new();
     }
     if let Some(issue) = row["quality_issue"].as_str() {
         return format!("{issue}.");
@@ -950,41 +968,6 @@ fn frame_graph(pass: &Value, label: &str) -> Option<ExperimentGraph> {
     })
 }
 
-fn verdict(data: &Value) -> &'static str {
-    match text(&data["verdict"]) {
-        "faster" => "Higher FPS",
-        "slower" => "Lower FPS",
-        "equivalent" => "Within 1%",
-        "mixed" => "Mixed frame times",
-        "inconclusive" => "Inconclusive",
-        _ => "",
-    }
-}
-
-fn comparison(data: &Value) -> Vec<RunFact> {
-    let mut facts = Vec::new();
-    if let Some(gain) = data["gain_pct"].as_f64() {
-        facts.push(fact(
-            if data["machines"].is_number() {
-                "Median FPS change"
-            } else {
-                "FPS change"
-            },
-            format!("{gain:+.2}%"),
-        ));
-        if let (Some(lo), Some(hi)) = (
-            data["interval_pct"][0].as_f64(),
-            data["interval_pct"][1].as_f64(),
-        ) {
-            facts.push(fact("95% interval", format!("{lo:+.2}% to {hi:+.2}%")));
-        }
-        if let Some(n) = data["noise_pct"].as_f64() {
-            facts.push(fact("Repeat noise", format!("±{n:.2}%")));
-        }
-    }
-    facts
-}
-
 fn result(row: &Value) -> RunResult {
     let outcome = text(&row["outcome"]);
     let metrics = &row["metrics"];
@@ -1062,19 +1045,30 @@ fn result(row: &Value) -> RunResult {
             if compact && let Some(end) = stop["end"].as_str().filter(|&v| v != "unknown") {
                 facts.push(fact("Route", capitalized(&Value::from(end))));
             }
-            if let Some(code) = stop["exit_code"].as_i64() {
-                facts.push(fact("Exit code", code.to_string()));
+        }
+        if let Some(code) = stop["exit_code"].as_i64() {
+            facts.push(fact("Exit code", code.to_string()));
+        }
+        let log = &row["build_log"];
+        if let Some(signal) = log["signal"].as_i64() {
+            facts.push(fact("Signal", signal.to_string()));
+        }
+        for (key, label) in [("stdout", "Compiler output"), ("stderr", "Build messages")] {
+            let output = text(&log[key]);
+            let latest = output
+                .lines()
+                .rfind(|line| line.trim_start().starts_with("Compiling "));
+            let messages = output
+                .lines()
+                .filter(|line| {
+                    !line.trim_start().starts_with("Compiling ") || Some(*line) == latest
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !messages.is_empty() && messages != text(&row["failure"]) {
+                facts.push(fact(label, messages));
             }
         }
-    }
-    let pair = &row["comparison"];
-    if outcome == "completed"
-        && row["supplemental"] != true
-        && row["quality_issue"].is_null()
-        && pair.is_object()
-    {
-        facts.push(fact("FPS comparison", verdict(pair)));
-        facts.extend(comparison(pair));
     }
     let passes = list(&row["passes"]).count();
     let mut trials = Vec::new();
@@ -1086,6 +1080,9 @@ fn result(row: &Value) -> RunResult {
         &row["passes"]
     };
     let planned = list(&row["order"]).count().max(list(measurements).count());
+    let draws = passes > 0 && list(&row["settings"]["metrics"]).any(|m| m["name"] == "gpu.draw_ms");
+    let frame_times = !draws && list(measurements).any(|pass| pass["median_ms"].is_number());
+    let mut timelines = list(&row["traces"]).filter(|t| t["diagnostic"] != true);
     for (i, pass) in list(measurements).enumerate() {
         let id = prefix(pass);
         if observed.insert(pass["variant"].as_u64()) {
@@ -1116,6 +1113,7 @@ fn result(row: &Value) -> RunResult {
         let duration = ms
             .map(|ms| reading_value(ms as f64 / 1000., "s"))
             .unwrap_or_default();
+        let timeline = timelines.next();
         let trial = pass_label(&names, pass, i, planned);
         let graph_index = frame_graph(pass, &trial).map_or(-1, |graph| {
             graphs.push(graph);
@@ -1123,7 +1121,11 @@ fn result(row: &Value) -> RunResult {
         });
         if planned > 1 {
             let ms = |v: &Value| v.as_f64().map(|n| format!("{:.3} s", n / 1000.));
-            let reading = if pass["complete"] == false || pass["ready"] == false {
+            let reading = if draws {
+                timeline.and_then(|t| t["draw_ms"].as_f64())
+                    .map(|n| reading_value(n, "ms/draw"))
+                    .unwrap_or_else(|| "No samples".into())
+            } else if pass["complete"] == false || pass["ready"] == false {
                 "Incomplete".into()
             } else if kind == "Device initialization" {
                 pass["probes"][0]["micros"]
@@ -1136,10 +1138,14 @@ fn result(row: &Value) -> RunResult {
                 let prep = number(&row["preparations"][i], "millis");
                 reading_value((prep + number(pass, "startup_ms")) as f64 / 1000., "s")
             } else {
-                pass["fps"]
+                if frame_times {
+                    value(&pass["median_ms"], "ms")
+                } else {
+                    pass["fps"]
                     .as_f64()
                     .map(|fps| reading_value(fps, "FPS"))
                     .unwrap_or_default()
+                }
             };
             let count = |key: &str| {
                 s(pass[key]
@@ -1150,6 +1156,11 @@ fn result(row: &Value) -> RunResult {
             trials.push(pengvin_gui::StudyPass {
                 graph_index,
                 setup: s(id.trim()),
+                role: s(match (configs.len().max(names.len()), pass["variant"].as_u64()) {
+                    (2.., Some(0)) => "Reference",
+                    (2.., Some(_)) => "Experiment",
+                    _ => "",
+                }),
                 initial: incremental && i == 0,
                 compiled: count("compiled"),
                 cached: count("cached"),
@@ -1157,10 +1168,12 @@ fn result(row: &Value) -> RunResult {
                 ram: s(memory(&pass["peak_ram"])),
                 reused: pass["reused"] == true,
                 reading: s(reading),
-                low: s(pass["low1"]
-                    .as_f64()
-                    .map(|v| reading_value(v, "FPS"))
-                    .unwrap_or_default()),
+                tail: s(if draws {
+                    String::new()
+                } else {
+                    let (key, unit) = if frame_times { ("p99_ms", "ms") } else { ("low1", "FPS") };
+                    pass[key].as_f64().map(|v| reading_value(v, unit)).unwrap_or_default()
+                }),
                 duration: s(duration),
             });
         } else if !duration.is_empty() {
@@ -1398,7 +1411,10 @@ fn result(row: &Value) -> RunResult {
     };
     row_view.mismatch = s(output_mismatch(row));
     row_view.conditions = model(conditions);
-    row_view.trial_lows = trials.iter().any(|t| !t.low.is_empty());
+    row_view.trial_tail = s(if trials.iter().all(|t| t.tail.is_empty()) { "" } else if frame_times { "P99" } else { "1% low" });
+    row_view.trial_title = s(if draws { "Median GPU time" } else if shader_study { "Preparation" } else if kind == "First launch" { "First launch" } else if frame_times { "Median frame" } else if !row_view.trial_tail.is_empty() { "Average" } else { "Result" });
+    row_view.repeated = planned > configs.len().max(variants).max(1);
+    row_view.draws = draws;
     row_view.trial_duration = trials.iter().any(|t| !t.duration.is_empty());
     row_view.trial_reading = trials.iter().any(|t| !t.reading.is_empty());
     row_view.shader_study = shader_study;
@@ -1428,35 +1444,9 @@ fn result(row: &Value) -> RunResult {
             &["preparation", "compiled", "cached", "failed"]
         }
         "First launch" => &["startup", "preparation"],
-        _ => &["fps", "low1", "median_ms", "max_ms"],
+        _ => &["median_ms", "p99", "max_ms", "fps"],
     };
     let repeated = list(metrics).any(|m| number(m, "n") > 1);
-    for &(key, name, unit) in METRICS {
-        if !relevant(key, &row["settings"]) {
-            continue;
-        }
-        let scale = list(metrics).map(|m| metric(m, key)).fold(-1., f32::max);
-        if scale < 0. || (key == "urgent" && scale == 0.) {
-            continue;
-        }
-        let title = metric_name(key, name, repeated, incremental);
-        for (i, m) in list(metrics).enumerate() {
-            let v = metric(m, key);
-            let cell = metric_reading(key, v, unit);
-            if variants == 1 && featured.contains(&key) {
-                highlights.push(fact(title, cell));
-                continue;
-            }
-            rows.push(ExperimentMetric {
-                label: s(if i == 0 { title } else { "" }),
-                variant: s(names
-                    .get(number(m, "variant") as usize)
-                    .map_or("", String::as_str)),
-                reading: s(cell),
-                level: v / scale.max(0.001),
-            });
-        }
-    }
     for (index, spec) in list(&row["settings"]["metrics"]).enumerate() {
         let values = list(metrics)
             .map(|m| m["extra"].get(index).and_then(Value::as_f64))
@@ -1486,6 +1476,32 @@ fn result(row: &Value) -> RunResult {
                 } else {
                     -1.
                 },
+            });
+        }
+    }
+    for &(key, name, unit) in METRICS {
+        if !relevant(key, &row["settings"]) {
+            continue;
+        }
+        let scale = list(metrics).map(|m| metric(m, key)).fold(-1., f32::max);
+        if scale < 0. || (key == "urgent" && scale == 0.) {
+            continue;
+        }
+        let title = metric_name(key, name, repeated, incremental);
+        for (i, m) in list(metrics).enumerate() {
+            let v = metric(m, key);
+            let cell = metric_reading(key, v, unit);
+            if variants == 1 && featured.contains(&key) {
+                highlights.push(fact(title, cell));
+                continue;
+            }
+            rows.push(ExperimentMetric {
+                label: s(if i == 0 { title } else { "" }),
+                variant: s(names
+                    .get(number(m, "variant") as usize)
+                    .map_or("", String::as_str)),
+                reading: s(cell),
+                level: v / scale.max(0.001),
             });
         }
     }
@@ -1834,6 +1850,33 @@ impl App {
     }
     pub(super) fn experiment_command(&self, kind: &str, value: &str) {
         let ui = self.lab();
+        if matches!(kind, "cache-size" | "clear-cache") {
+            let clear = kind == "clear-cache";
+            if ui.get_cache_busy() || ui.get_working() || ui.get_starting() || !self.app().get_free()
+                || (clear && !ui.get_cache_present()) { return; }
+            ui.set_cache_busy(true);
+            ui.set_cache_present(false);
+            ui.set_cache_status(s(if clear { "Clearing cache…" } else { "Measuring cache…" }));
+            std::thread::spawn(move || {
+                let result = if clear {
+                    pengvin_experiments::clear_cache().and_then(|_| pengvin_experiments::cache_size())
+                } else {
+                    pengvin_experiments::cache_size()
+                };
+                post(move |app| {
+                    let ui = app.lab();
+                    ui.set_cache_busy(false);
+                    ui.set_cache_present(matches!(result, Ok(n) if n > 0));
+                    ui.set_cache_status(s(match result {
+                        Ok(0) if clear => "Cache cleared".to_string(),
+                        Ok(0) => "Cache is empty".to_string(),
+                        Ok(n) => disk_size(n),
+                        Err(error) => error.to_string(),
+                    }));
+                });
+            });
+            return;
+        }
         let profile = self.state.borrow().profile.clone();
         let running = self.experiments.borrow().clone();
         let session = match running {
@@ -2067,13 +2110,13 @@ fn number(row: &Value, key: &str) -> i64 {
 const METRICS: &[(&str, &str, &str)] = &[
     ("device_ms", "Device time", "ms"),
     ("dispatch_us", "Dispatch time", "µs"),
-    ("fps", "Average FPS", "FPS"),
-    ("low1", "1% low", "FPS"),
-    ("low01", "0.1% low", "FPS"),
     ("median_ms", "Median frame", "ms"),
     ("p99", "P99 frame time", "ms"),
     ("p999", "P99.9 frame time", "ms"),
     ("max_ms", "Longest frame", "ms"),
+    ("fps", "Average FPS", "FPS"),
+    ("low1", "1% low", "FPS"),
+    ("low01", "0.1% low", "FPS"),
     ("vram", "Peak VRAM", "GiB"),
     ("ram", "Peak RAM", "GiB"),
     ("startup", "Startup time", "s"),
@@ -2202,10 +2245,6 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
     let (key, unit) = field(k);
     let display = |v: f32| metric_reading(key, v, unit.as_str());
     let mut rows = entry.runs.iter().collect::<Vec<_>>();
-    if key != "fps" || reference != 0 {
-        entry.verdict = Default::default();
-        entry.assessment = Default::default();
-    }
     if count == 1
         && entry.indices.row_count() > 1
         && let [run] = rows.as_slice()
@@ -2232,7 +2271,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
     }
     for row in &mut rows {
         let base = selected(row, k, reference);
-        if count > 1 {
+        if count > 1 && (0..count).any(|i| selected(row, k, i) != MISSING) {
             row.measurements = model(
                 (0..count)
                     .map(|i| {
@@ -2261,7 +2300,11 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
                     .collect(),
             );
         } else if row.counted {
-            row.detail = s(display(base));
+            row.detail = if base == MISSING {
+                s("Not recorded")
+            } else {
+                s(display(base))
+            };
         }
     }
     let sample = rows
@@ -2316,6 +2359,7 @@ fn admin_run(row: &Value) -> AdminRun {
         text(&row["driver"])
     );
     AdminRun {
+        revision: s(text(&row["revision"])),
         key: s(text(&row["lease"])),
         mismatch: s(output_mismatch(row)),
         experiment: s(row["id"].to_string()),
@@ -2443,12 +2487,11 @@ fn admin_experiment(
     activity: Vec<ActivityRow>,
     eligible: Vec<ActivityRow>,
 ) -> AdminExperiment {
+    let (runs, earlier): (Vec<_>, Vec<_>) = runs.into_iter().partition(|run| run.revision == text(&row["revision"]));
     let (activity, disconnected): (Vec<_>, Vec<_>) = activity.into_iter().partition(|m| m.online);
     let running = activity.iter().filter(|a| a.running).count() as i32;
     let reserved = (number(row, "running") as i32 - running).max(0);
-    let assessment = &row["assessment"];
     let state = match text(&row["state"]) {
-        "completed" if assessment["stop"] == true => "Concluded early",
         "completed" => "Completed",
         "closed" => "Closed",
         "expired" => "Expired",
@@ -2516,9 +2559,12 @@ fn admin_experiment(
         indices.sort_by_key(|&k| METRICS[k as usize].0 != "startup");
     }
     let extra: Vec<_> = list(&settings["metrics"]).collect();
-    if !runs.is_empty() {
-        indices.extend((0..extra.len()).map(|k| (METRICS.len() + k) as i32));
-    }
+    let recorded = (METRICS.len()..METRICS.len() + extra.len()).filter(|&k| {
+        runs.iter().any(|run| {
+            (0..measured.len()).any(|i| selected(run, k, i) != MISSING)
+        })
+    });
+    indices.splice(0..0, recorded.map(|k| k as i32));
     let configs = row["configs"].as_array().map_or(&[][..], Vec::as_slice);
     let builds = row["builds"].as_array().map_or(&[][..], Vec::as_slice);
     let Setups {
@@ -2573,8 +2619,6 @@ fn admin_experiment(
         search.push_str(&format!(" {}", m.gpu));
     }
     AdminExperiment {
-        assessment: model(comparison(assessment)),
-        verdict: s(verdict(assessment)),
         key: s(key),
         title: s(title),
         state: s(state),
@@ -2594,6 +2638,7 @@ fn admin_experiment(
         ),
         variants: measured.len() as i32,
         failed: runs.iter().filter(|r| r.failed).count() as i32,
+        earlier: model(earlier),
         facts: model(facts),
         search: s(search.to_lowercase()),
         runs: model(runs),

@@ -7,7 +7,8 @@
  *                            pengvin_mod_callbacks_t *callbacks);
  *
  * Check `host->abi_version == PENGVIN_MOD_ABI_VERSION` and
- * `host->size >= sizeof(pengvin_host_api_t)`. Never unwind or throw C++
+ * `host->size >= sizeof(pengvin_host_api_t)`, or to also run on an older host,
+ * `host->size >= offsetof(pengvin_host_api_t, <the first field not needed>)`. Never unwind or throw C++
  * exceptions across any callback boundary.
  */
 
@@ -801,6 +802,30 @@ typedef struct pengvin_natives_ext_api {
     size_t (*find_pattern_all)(uintptr_t ctx, uintptr_t start, size_t len, pengvin_utf8_t pattern, uintptr_t *out, size_t cap);
 } pengvin_natives_ext_api_t;
 
+/* --- Texture layers (ABI v1.3) --- */
+
+/* A picture for every RGBA8 texture of exactly width x height the title draws or copies into. */
+typedef struct pengvin_texture_layer {
+    uint32_t size; /* sizeof(pengvin_texture_layer_t) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t box_count; /* 0 lays the whole picture */
+    /* width * height * 4 bytes, top row first, in the texture's own encoding; copied by set. */
+    const uint8_t *rgba;
+    size_t rgba_len;
+    /* The parts laid, as left, top, right, bottom. */
+    const uint32_t (*boxes)[4];
+} pengvin_texture_layer_t;
+
+typedef struct pengvin_texture_layers_api {
+    uintptr_t ctx;
+    /* Lays layer each time the title is done with such a texture; false when refused. */
+    bool (*set)(uintptr_t ctx, const pengvin_texture_layer_t *layer);
+    bool (*clear)(uintptr_t ctx, uint32_t width, uint32_t height);
+    /* How often the layer was laid; stays 0 while the title has no such texture. */
+    uint64_t (*laid)(uintptr_t ctx, uint32_t width, uint32_t height);
+} pengvin_texture_layers_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -832,6 +857,8 @@ typedef struct pengvin_host_api {
     pengvin_draw2d_api_t draw2d;
     pengvin_input_ext_api_t input_ext;
     pengvin_natives_ext_api_t natives_ext;
+    /* ABI v1.3 */
+    pengvin_texture_layers_api_t texture_layers;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -879,7 +906,7 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_fibers_api_t) == 32, "pengvin_fibers_api_t 
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_draw2d_api_t) == 80, "pengvin_draw2d_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_input_ext_api_t) == 56, "pengvin_input_ext_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_natives_ext_api_t) == 32, "pengvin_natives_ext_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1136, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1168, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

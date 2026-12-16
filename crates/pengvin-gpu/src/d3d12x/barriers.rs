@@ -857,6 +857,40 @@ pub(crate) const GLOBAL_BARRIER_BYTES: usize = 16;
 pub(crate) const TEXTURE_BARRIER_BYTES: usize = 64;
 pub(crate) const BUFFER_BARRIER_BYTES: usize = 40;
 
+const TEXTURE_BARRIER_LAYOUT_BEFORE: usize = 16;
+const LAYOUT_RENDER_TARGET: u32 = 2;
+const LAYOUT_COPY_DEST: u32 = 8;
+
+/// Each texture these transitions take out of being drawn or copied into.
+pub(crate) fn left_by_states(barriers: &[D3d12ResourceBarrier], mut left: impl FnMut(This)) {
+    for b in barriers {
+        let t = &b.transition;
+        if b.ty == 0 && b.flags != 1 && matches!(t.state_before, STATE_RENDER_TARGET | STATE_COPY_DEST) && t.state_after != t.state_before {
+            left(t.resource);
+        }
+    }
+}
+
+/// [`left_by_states`] for the barriers that name layouts.
+pub(crate) fn left_by_groups(groups: &[D3d12BarrierGroup], mut left: impl FnMut(This)) {
+    for g in groups.iter().filter(|g| g.ty == 1 && !g.ptr.is_null()) {
+        for k in 0..g.count as usize {
+            // SAFETY: the title passes `count` texture barriers of `TEXTURE_BARRIER_BYTES` each.
+            let (before, after, res) = unsafe {
+                let entry = g.ptr.add(k * TEXTURE_BARRIER_BYTES);
+                (
+                    entry.add(TEXTURE_BARRIER_LAYOUT_BEFORE).cast::<u32>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_LAYOUT_AFTER).cast::<u32>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned(),
+                )
+            };
+            if matches!(before, LAYOUT_RENDER_TARGET | LAYOUT_COPY_DEST) && after != before {
+                left(res);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PausedPass<'a> {
     pub color_fallback: bool,

@@ -10,6 +10,7 @@ use super::ffi::{
     VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, VkAntiLagDataAMD,
     VkAntiLagPresentationInfoAMD,
 };
+use crate::settings::FrameStart;
 
 /// Whether the card offers Anti-Lag 2 (`VK_AMD_anti_lag`): enabled then, chosen or not.
 pub fn offered() -> bool {
@@ -19,13 +20,6 @@ pub fn offered() -> bool {
 fn device() -> Option<&'static VkContext> {
     let ctx = crate::console_side::context()?;
     (ctx.extensions.anti_lag && ctx.dev.anti_lag_update_amd.is_some()).then_some(ctx)
-}
-
-/// The device, while Anti-Lag 2 holds the title's frame beginnings.
-fn ctx() -> Option<&'static VkContext> {
-    (crate::pacing::frame_start_running() == crate::settings::FrameStart::AntiLag)
-        .then(device)
-        .flatten()
 }
 
 /// Whether PengVIn's title-frame GPU pacer is currently active (fast atomic check for submit paths).
@@ -68,47 +62,41 @@ fn generating() -> bool {
     super::framegen::holds_queue() || super::dlssg::generating()
 }
 
-/// The title's frame `frame` is about to begin: waits here to the Anti-Lag 2 deadline.
-/// Returns `true` if paced by Anti-Lag 2 (RADV native or title-frame GPU pacer), `false` if unavailable
-/// so the caller can fall back to `PresentTimed`.
-pub(crate) fn input(frame: u64) -> bool {
-    let Some(ctx) = ctx() else {
+pub(crate) fn input(frame: u64, start: FrameStart) -> bool {
+    let Some(ctx) = crate::console_side::context() else {
         return false;
     };
-    if generating() {
-        turn_off_radv(
-            ctx,
-            "AMD Anti-Lag 2: handing off from RADV pacer to title-frame GPU pacer (frame generation active)",
-        );
-        return super::frame_pacer::input(ctx, crate::pacing::policy().interval());
+    if start == FrameStart::AntiLag && !generating() {
+        super::frame_pacer::disable();
+        update_radv(ctx, VK_ANTI_LAG_STAGE_INPUT_AMD, frame);
+        return true;
     }
-    super::frame_pacer::disable();
-    update_radv(ctx, VK_ANTI_LAG_STAGE_INPUT_AMD, frame);
-    true
+    turn_off_radv(ctx, "AMD Anti-Lag 2 off: using the title-frame GPU pacer");
+    let interval = crate::pacing::policy().interval();
+    if start == FrameStart::GpuWait {
+        super::frame_pacer::wait_for_gpu(ctx, interval)
+    } else {
+        super::frame_pacer::input(ctx, interval)
+    }
 }
 
-/// Right before `vkQueuePresentKHR` of the frame current at PresentX, with the index its INPUT carried.
 pub(crate) fn present(frame: u64) {
-    let Some(ctx) = ctx() else {
-        return;
-    };
-    if generating() {
-        turn_off_radv(
-            ctx,
-            "AMD Anti-Lag 2: handing off from RADV pacer to title-frame GPU pacer (frame generation active)",
-        );
+    if !RADV_PACING.load(Ordering::Acquire) {
         return;
     }
-    super::frame_pacer::disable();
-    update_radv(ctx, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
+    if let Some(ctx) = device() {
+        if generating() || crate::pacing::frame_start_running() != FrameStart::AntiLag {
+            turn_off_radv(ctx, "AMD Anti-Lag 2 off: pacing mode changed");
+        } else {
+            update_radv(ctx, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
+        }
+    }
 }
 
-/// Right after the title frame's presentation (including FSR FG / DLSS-G graphics submits) has been submitted.
 pub(crate) fn present_done() {
-    if !super::frame_pacer::is_active() {
-        return;
-    }
-    if let Some(ctx) = ctx() {
+    if super::frame_pacer::is_active()
+        && let Some(ctx) = crate::console_side::context()
+    {
         super::frame_pacer::end_frame(ctx);
     }
 }

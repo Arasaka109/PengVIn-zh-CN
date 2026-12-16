@@ -516,7 +516,7 @@ impl Experiment {
 }
 
 impl Metric {
-    fn reduce_rows(
+    pub(crate) fn reduce_rows(
         &self,
         data: &Readings,
         index: usize,

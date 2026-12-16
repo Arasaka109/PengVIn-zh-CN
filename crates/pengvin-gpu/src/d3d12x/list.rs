@@ -2742,7 +2742,13 @@ impl CommandList {
             }
             warn_once!("sun shadows: conservative rasterization unavailable, keeping ordinary cable draws");
         }
+        let mark = if super::dispatch_time::draws_active() && call.single_draw() {
+            self.graphics_resolved.held(self.graphics.resolved)
+                .and_then(|held| held.bound.timed_pixel)
+                .and_then(|program| super::dispatch_time::draw(vk, self.cmd, self.kind, program))
+        } else { None };
         deferred::emit(vk, self.cmd, call, programs, None);
+        if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
     }
 
     fn bound_work(&mut self, stage: bound::Stage, pso: &pipeline::PipelineState, indexed: bool) {
@@ -3307,6 +3313,68 @@ impl CommandList {
         }
         crate::d3d12x::sync::memory_barrier(self.cmd);
         self.compute_clobbered();
+    }
+
+    /// Lays the mods' pictures over `res`, which the title is done drawing or copying into.
+    fn lay_over(&mut self, res: This) {
+        if self.cmd == 0 || self.kind != 0 {
+            return;
+        }
+        let Some(made) = resource::made(res) else {
+            return;
+        };
+        let layers = super::texture_layers::over(&made.desc);
+        if layers.is_empty() {
+            return;
+        }
+        let Some((image, _)) = textures::lookup(made.address, &made.desc) else {
+            return;
+        };
+        let Some(vk) = backend::get() else {
+            return;
+        };
+        crate::d3d12x::sync::memory_barrier(self.cmd);
+        for layer in layers {
+            let at = self.transient(layer.upload_bytes());
+            if at == 0 {
+                continue;
+            }
+            // SAFETY: the allocator gave this list `upload_bytes` writable bytes at `at`.
+            let upload = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, layer.upload_bytes()) };
+            let regions: Vec<_> = layer
+                .pack(upload)
+                .map(|([left, top, right, bottom], offset, size)| VkDeviceMemoryImageCopy {
+                    s_type: VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+                    p_next: std::ptr::null(),
+                    range: VkDeviceAddressRange { address: to_gpu_va(at + offset as u64), size: size as u64 },
+                    flags: backend::TITLE_ADDRESS,
+                    row_length: 0,
+                    image_height: 0,
+                    subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    layout: VK_IMAGE_LAYOUT_GENERAL,
+                    offset: VkOffset3D { x: left as i32, y: top as i32, z: 0 },
+                    extent: VkExtent3D { width: right - left, height: bottom - top, depth: 1 },
+                })
+                .collect();
+            let info = VkCopyDeviceMemoryImageInfo {
+                s_type: VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
+                p_next: std::ptr::null(),
+                image: image.image,
+                region_count: regions.len() as u32,
+                regions: regions.as_ptr(),
+            };
+            let mark = marks::begin_internal(self.cmd, InternalSite::CopyMemoryToImage);
+            unsafe { (vk.fns.cmd_copy_memory_to_image)(self.cmd, &info) };
+            marks::end(self.cmd, mark);
+            layer.count();
+        }
+        crate::d3d12x::sync::memory_barrier(self.cmd);
+        self.note_readback_image(image.image);
     }
 
     fn copy_buffer_texture(&mut self, to_image: bool, image: NativeImageHandle, region: VkDeviceMemoryImageCopy, copy: PlacedCopy) {
@@ -3990,6 +4058,9 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
             }
         }
     }
+    if super::texture_layers::any() {
+        barriers::left_by_states(slice, |res| l.lay_over(res));
+    }
     let queue = l.barrier_queue();
     barriers::record_resource_barriers(l.cmd, queue, slice, &mut l.dirty_stages);
     0
@@ -4063,6 +4134,9 @@ extern "win64" fn barrier_groups(this: This, n: u32, groups: *const D3d12Barrier
     l.pause_rendering();
     l.barriers += 1;
     let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
+    if super::texture_layers::any() {
+        barriers::left_by_groups(slice, |res| l.lay_over(res));
+    }
     let queue = if l.kind == 2 { QueueKind::Compute } else { l.barrier_queue() };
     let mut cleared = Vec::new();
     barriers::record_barrier_groups(l.cmd, slice, queue, paused, &mut l.dirty_stages, &mut cleared);
@@ -5249,6 +5323,9 @@ fn can_direct_indirect(kind: u32, va: u64, stride: u64, count_va: u64) -> bool {
 
 #[cfg(test)]
 mod clear_tests;
+
+#[cfg(test)]
+mod texture_layer_tests;
 
 #[cfg(test)]
 mod shadow_tests;

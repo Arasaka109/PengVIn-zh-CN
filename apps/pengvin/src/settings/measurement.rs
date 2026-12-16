@@ -148,6 +148,9 @@ impl Settings {
             !matches!(settings.driver.vulkan, Vulkan::Manifest { .. }),
             "custom driver paths are not allowed"
         );
+        if let Some(problem) = settings.display.conflicts().first() {
+            anyhow::bail!("{problem}");
+        }
         settings.graphics.validate().map_err(anyhow::Error::msg)?;
         let mut entries = Vec::new();
         settings.entries("", &origins, &mut entries);

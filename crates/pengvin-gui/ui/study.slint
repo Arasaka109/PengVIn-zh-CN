@@ -65,18 +65,22 @@ component Trials inherits Card {
     in-out property <int> current;
     in property <int> row-limit;
     property <bool> named: root.entry.trials[0].setup != "";
-    property <bool> numbered: !root.named || root.entry.trials.length > root.entry.variants;
+    property <bool> numbered: !root.named || root.entry.repeated;
+    property <bool> roles: root.entry.trials[0].role != "";
+    in property <bool> stack;
+    property <length> reading-width: root.entry.draws ? 162px : 116px;
     VerticalLayout { padding: Ink.space-2; spacing: Ink.space-1;
         HorizontalLayout { spacing: Ink.space-3; padding: Ink.space-2;
             if root.named && root.numbered: Caption { text: "Pass"; width: 44px; vertical-alignment: center; }
+            if root.roles && !root.stack: Caption { text: "Role"; width: 98px; vertical-alignment: center; }
             SectionTitle { text: root.named ? "Setup" : "Pass"; horizontal-stretch: 1; }
             if root.entry.shader-study: Caption { text: "Compiled"; width: 78px; horizontal-alignment: right; }
             if root.entry.shader-study: Caption { text: "Cached"; width: 72px; horizontal-alignment: right; }
             if root.entry.shader-study: Caption { text: "Failed"; width: 56px; horizontal-alignment: right; }
             if root.entry.shader-study: Caption { text: "Peak RAM"; width: 86px; horizontal-alignment: right; }
             if root.entry.trial-duration: Caption { text: "Duration"; width: 104px; horizontal-alignment: right; }
-            if root.entry.trial-lows: Caption { text: "1% low"; width: 104px; horizontal-alignment: right; }
-            if root.entry.trial-reading: Caption { text: root.entry.shader-study ? "Preparation" : root.entry.trial-lows ? "Average" : "Result"; width: 116px; horizontal-alignment: right; }
+            if root.entry.trial-tail != "": Caption { text: root.entry.trial-tail; width: 104px; horizontal-alignment: right; }
+            if root.entry.trial-reading: Caption { text: root.entry.trial-title; width: root.reading-width; horizontal-alignment: right; }
         }
         ScrollView { content-width: self.visible-width;
             height: root.entry.graphs.length > 0 ? min(rows.preferred-height, root.row-limit * Ink.control-height) : rows.preferred-height;
@@ -88,7 +92,9 @@ component Trials inherits Card {
                     if !self.selected: Rule { y: 0px; }
                     HorizontalLayout { spacing: Ink.space-3; padding: Ink.space-2;
                         if root.numbered: MonoText { text: i + 1; width: 44px; vertical-alignment: center; color: root.named ? Ink.muted : Ink.text; }
+                        if root.roles && !root.stack: Caption { text: trial.role; width: 98px; vertical-alignment: center; }
                         VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: Ink.space-1;
+                            if root.roles && root.stack: Caption { text: trial.role; }
                             if root.named: BodyText { text: trial.setup; font-weight: row.selected ? Ink.semibold : Ink.regular; }
                             if trial.initial: Caption { text: "Initial cache"; }
                         }
@@ -97,11 +103,11 @@ component Trials inherits Card {
                         if root.entry.shader-study: MonoText { text: trial.reused ? "–" : trial.failed; width: 56px; horizontal-alignment: right; vertical-alignment: center; }
                         if root.entry.shader-study: MonoText { text: trial.ram; width: 86px; horizontal-alignment: right; vertical-alignment: center; }
                         if root.entry.trial-duration: MonoText { text: trial.duration; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
-                        if root.entry.trial-lows: MonoText { text: trial.low; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
-                        if root.entry.trial-reading: MonoText { text: trial.reading; width: 116px; horizontal-alignment: right; vertical-alignment: center; font-weight: Ink.medium; }
+                        if root.entry.trial-tail != "": MonoText { text: trial.tail; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.trial-reading: MonoText { text: trial.reading; width: root.reading-width; horizontal-alignment: right; vertical-alignment: center; font-weight: Ink.medium; }
                     }
                     if root.entry.graphs.length > 1 && trial.graph-index >= 0: Pressable {
-                        accessible-role: button; accessible-label: "Show frame times for " + (root.numbered ? "pass " + (i + 1) : trial.setup);
+                        accessible-role: button; accessible-label: "Show frame times for " + (root.numbered ? "pass " + (i + 1) + " " : "") + trial.role + " " + trial.setup;
                         accessible-item-selected: row.selected;
                         activate => { root.current = trial.graph-index; }
                     }
@@ -213,7 +219,7 @@ export component RunDetails inherits VerticalLayout {
                     }
                 }
             }
-            if root.entry.trials.length > 0: Trials { entry: root.entry; current <=> root.current; row-limit: root.row-limit; }
+            if root.entry.trials.length > 0: Trials { entry: root.entry; current <=> root.current; row-limit: root.row-limit; stack: root.width < (root.entry.shader-study ? 930px : 760px); }
             if root.entry.graphs.length > 0: StudyTimeline { entry: root.entry; pass: root.current; compact: root.width < 970px;
                 short: root.short-chart; show-pass: root.entry.trials.length > root.row-limit; }
             for shot in root.entry.shots: HorizontalLayout { spacing: Ink.space-4;

@@ -166,6 +166,8 @@ macro_rules! def_vk_thunks {
                 "vkGetPhysicalDeviceMemoryProperties" => Some(memory_props as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2" => Some(memory_props2 as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
+                // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
+                "vkCreateDescriptorPool" => Some(capped_pool as *const ()),
                 _ => None,
             };
             if let Some(f) = override_fn {
@@ -200,6 +202,27 @@ macro_rules! def_vk_thunks {
                 }
             }
             result
+        }
+
+        /// A host DLL's pool is created with the sizes `capped_pool_sizes` gives.
+        unsafe extern "win64" fn capped_pool(device: usize, pInfo: *const c_void, pAlloc: Allocator, pPool: *mut u64) -> i32 {
+            // SAFETY: `pInfo` is null or the DLL's VkDescriptorPoolCreateInfo, whose `p_pool_sizes`
+            // holds `pool_size_count` sizes; the copy and `sizes` live until the call returns.
+            unsafe {
+                let Some(asked) = pInfo.cast::<VkDescriptorPoolCreateInfo>().as_ref() else {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                };
+                if asked.flags != 1 || !asked.p_next.is_null() || asked.p_pool_sizes.is_null() || asked.pool_size_count as usize != FFX_POOL_KINDS.len() {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                }
+                let list = std::slice::from_raw_parts(asked.p_pool_sizes, asked.pool_size_count as usize);
+                let Some(sizes) = capped_pool_sizes(asked.max_sets, list) else {
+                    return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
+                };
+                let info = VkDescriptorPoolCreateInfo { p_pool_sizes: sizes.as_ptr(), ..*asked };
+                tracing::info!(max_sets = asked.max_sets, "FidelityFX descriptor pool: 256,000 descriptors per entry");
+                wrappers::vkCreateDescriptorPool(device, (&raw const info).cast(), pAlloc, pPool)
+            }
         }
 
         unsafe extern "win64" fn memory_props(phys: usize, pProps: *mut c_void) {
@@ -489,6 +512,42 @@ unsafe fn fill_missing_luid(p_props: *mut c_void) {
     }
 }
 
+const FFX_POOL_KINDS: [u32; 6] = [0, 2, 3, 0, 6, 7];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VkDescriptorPoolSize {
+    kind: u32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkDescriptorPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const VkDescriptorPoolSize,
+}
+
+const _: () = assert!(std::mem::size_of::<VkDescriptorPoolSize>() == 8);
+const _: () = assert!(std::mem::size_of::<VkDescriptorPoolCreateInfo>() == 40);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, max_sets) == 20);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, pool_size_count) == 24);
+const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, p_pool_sizes) == 32);
+
+fn capped_pool_sizes(max_sets: u32, sizes: &[VkDescriptorPoolSize]) -> Option<[VkDescriptorPoolSize; FFX_POOL_KINDS.len()]> {
+    if max_sets != 8000 || sizes.len() != FFX_POOL_KINDS.len() {
+        return None;
+    }
+    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == 4_096_000) {
+        return None;
+    }
+    Some(FFX_POOL_KINDS.map(|kind| VkDescriptorPoolSize { kind, descriptor_count: max_sets * 32 }))
+}
+
 const DEVICE_LOCAL: u32 = 0x1;
 const HOST_VISIBLE: u32 = 0x2;
 const HOST_COHERENT: u32 = 0x4;
@@ -720,4 +779,21 @@ mod placement_tests {
             assert!(got[flags.len()..].iter().all(|&f| f == 0xff), "{name}: types past the count are untouched");
         }
     }
+
+    #[test]
+    fn only_the_measured_fidelityfx_pool_is_reduced() {
+        use super::{VkDescriptorPoolSize, capped_pool_sizes};
+        let size = |kind, descriptor_count| VkDescriptorPoolSize { kind, descriptor_count };
+        let amd = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 4_096_000));
+        let capped = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 256_000));
+        assert_eq!(capped_pool_sizes(8000, &amd), Some(capped));
+        let mut inline = amd;
+        inline[2].kind = 1_000_138_000;
+        let mut mixed = amd;
+        mixed[5].descriptor_count = 65_537;
+        for (sets, sizes) in [(8000, &capped[..]), (1, &amd[..1]), (8000, &inline), (8000, &mixed), (u32::MAX, &amd)] {
+            assert_eq!(capped_pool_sizes(sets, sizes), None, "{sets} sets, {sizes:?}");
+        }
+    }
+
 }

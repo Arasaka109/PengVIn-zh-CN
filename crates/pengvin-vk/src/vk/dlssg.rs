@@ -251,7 +251,7 @@ pub(crate) fn state() -> Option<(super::framegen::FrameGen, u64)> {
     mode()?;
     let state = if !active() {
         FrameGen::Wanted
-    } else if crate::frame::pauses_frame_generation() {
+    } else if crate::frame::pauses_frame_generation() || super::framegen::rate_paused() {
         FrameGen::Paused
     } else {
         FrameGen::Served
@@ -265,7 +265,7 @@ pub(crate) fn serving() -> bool {
 
 pub fn current() -> Option<(Mode, usize)> {
     let shown = PRESENTED.load(Ordering::Acquire);
-    if shown < 2 || !active() || crate::frame::pauses_frame_generation() {
+    if shown < 2 || !active() || crate::frame::pauses_frame_generation() || super::framegen::rate_paused() {
         return None;
     }
     Some((mode()?, shown))
@@ -1217,7 +1217,7 @@ fn release_inputs() {
 /// buffer right after the upscaling, for the present of this title frame. The images are the title's, in GENERAL.
 /// The copies run in the title's list, before the present that reads them waits for that frame's work.
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
-    if !active() || crate::frame::pauses_frame_generation() {
+    if !active() || crate::frame::pauses_frame_generation() || super::framegen::rate_paused() {
         return;
     }
     let Some(ctx) = crate::console_side::made_context() else {
@@ -2347,7 +2347,7 @@ impl Generator {
         }
         self.in_flight[slot] = None;
         free_retired(title_frame);
-        if !active() || crate::frame::pauses_frame_generation() {
+        if !active() || crate::frame::pauses_frame_generation() || super::framegen::rate_paused() {
             self.last = None;
             return None;
         }

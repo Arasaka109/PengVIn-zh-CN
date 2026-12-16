@@ -508,6 +508,7 @@ impl App {
                 }
                 let display = &loaded.resolved.settings.display;
                 item.unavailable = match entry.key.as_str() {
+                    "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
                         && display.frame_generation == crate::settings::FrameGeneration::Off,

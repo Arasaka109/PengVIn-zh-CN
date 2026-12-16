@@ -9,7 +9,9 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `gfxFrameTrace_Mark(frame, phase, value)`: the pacing policy's turn, then the title's own.
 extern "win64" fn mark(frame: u64, phase: u8, value: u64) {
-    pengvin_gpu::pacing::frame_trace_mark(frame, phase);
+    if pengvin_gpu::pacing::frame_trace_mark(frame, phase) {
+        pengvin_hle::request_input_poll();
+    }
     // SAFETY: `place` stored the way to the title's function, of this signature, before the detour could be reached.
     let original = unsafe { std::mem::transmute::<usize, extern "win64" fn(u64, u8, u64)>(ORIGINAL.load(Ordering::Acquire)) };
     original(frame, phase, value);

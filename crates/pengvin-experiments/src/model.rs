@@ -6,10 +6,13 @@ use std::collections::BTreeMap;
 
 pub const VERIFIED: u16 = 3;
 pub const DIAGNOSIS: u16 = 4;
-pub const PROTOCOL: u16 = DIAGNOSIS;
+pub const BUILD_DETAILS: u16 = 5;
+pub const SHADER_DETAILS: u16 = 6;
+pub const PROTOCOL: u16 = SHADER_DETAILS;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
+pub const SESSION_FAILURE_LIMIT: u32 = 3;
 pub const EXPANDED_LIMIT: usize = 16 << 20;
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -460,6 +463,11 @@ pub struct Experiment {
 }
 
 impl Experiment {
+    pub fn revision(&self) -> String {
+        let variants = self.plan.variants.iter().map(|v| (&v.build.content, &v.config)).collect::<Vec<_>>();
+        digest(&serde_json::to_vec(&(&self.settings, &self.save, &self.plan.order, variants)).expect("experiment revision"))
+    }
+
     pub fn config(&self, index: usize) -> Config {
         let mut c = self.plan.variants[index].config.clone();
         c.preset = c.preset.or(self.settings.preset);
@@ -795,6 +803,9 @@ pub enum Stage {
     Uploading,
 }
 impl Stage {
+    pub fn is_build(self) -> bool {
+        matches!(self, Self::Building | Self::BuildingDriver)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Reserving => "Reserving a spot",
@@ -1055,6 +1066,8 @@ pub struct Stopped {
 pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<Stopped>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_log: Option<crate::compiler::BuildLog>,
     #[serde(default)]
     pub traces: Vec<crate::evidence::Trace>,
     #[serde(default)]
@@ -1150,12 +1163,11 @@ impl Execution {
             t.observed
                 .iter()
                 .map(|o| o.output)
-                .filter(|p| *p != [0, 0])
                 .chain(t.output_changes.iter().map(|(_, p)| *p))
         });
         std::iter::once(m.settings.output)
             .chain(recorded)
-            .find(|p| *p != requested)
+            .find(|p| !p.contains(&0) && *p != requested)
             .map(|actual| (requested, actual))
     }
 
@@ -1194,14 +1206,6 @@ impl Execution {
                 _ => failure.label(),
             }),
         })
-    }
-
-    pub fn compact_failure(&mut self) {
-        if self.outcome != Outcome::Completed {
-            self.traces = vec![];
-            self.measurements = vec![];
-            self.preparations = vec![];
-        }
     }
 
     pub fn observations(&self) -> Vec<Observation> {
@@ -1311,6 +1315,15 @@ impl Execution {
         } else {
             order.len()
         };
+        if let Some(log) = &self.build_log {
+            ensure!(
+                self.stopped
+                    .as_ref()
+                    .is_some_and(|stop| stop.stage.is_build())
+                    && log.valid(),
+                "invalid build output"
+            );
+        }
         if let Some(stop) = &self.stopped {
             ensure!(
                 self.outcome != Outcome::Completed
@@ -1321,7 +1334,8 @@ impl Execution {
                         .as_ref()
                         .is_none_or(|d| { stop.stage == Stage::Benchmarking && d.valid() })
                     && stop.reason.as_deref().is_none_or(|reason| {
-                        matches!(stop.stage, Stage::Benchmarking | Stage::Downloading)
+                        (stop.stage.is_build()
+                            || matches!(stop.stage, Stage::Benchmarking | Stage::Downloading | Stage::PreparingShaders))
                             && reason.len() <= crate::evidence::REASON_BYTES
                             && crate::evidence::route_reason(reason).as_deref() == Some(reason)
                     }),
@@ -1597,6 +1611,9 @@ impl Record {
     }
     pub fn study_detail(&self) -> Result<serde_json::Value> {
         let mut row = self.study_view();
+        if let Some(log) = &self.execution.build_log {
+            row["build_log"] = serde_json::to_value(log)?;
+        }
         for (pass, trace) in row["passes"]
             .as_array_mut()
             .into_iter()
@@ -1627,16 +1644,14 @@ impl Record {
     fn describe(&self, metrics: Vec<Metrics>) -> serde_json::Value {
         let mode = self.lease.offer.experiment.settings.mode();
         let exp = &self.lease.offer.experiment;
-        let issue = self.execution.issue(exp);
-        let comparison = (self.execution.outcome == Outcome::Completed && issue.is_none())
-            .then(|| crate::analysis::Pair::measure(&metrics))
-            .flatten();
+        let issue = (self.execution.outcome == Outcome::Completed).then(|| self.execution.issue(exp)).flatten();
         let reference = self
             .execution
             .traces
             .iter()
             .find(|t| t.variant == 0 && !t.diagnostic)
             .and_then(|t| t.pixels());
+        let draw_metric = exp.settings.names(Phase::Run).enumerate().find(|(_, m)| m.name == "gpu.draw_ms");
         let traces = self.execution.traces.iter().map(|t| {
             let changed = reference.as_ref().zip(t.pixels()).map(|(a, b)| {
                 a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0).filter(|(x, y)| x != y).count()
@@ -1647,6 +1662,9 @@ impl Record {
             serde_json::json!({
                 "variant": t.variant, "dispatch_deciles": t.coverage(), "stalls": t.stalls(&exp.settings),
                 "camera_checks": t.views.len(), "configuration": t.readings.configuration,
+                "draw_ms": draw_metric.filter(|_| !t.diagnostic).and_then(|(index, metric)| {
+                    metric.reduce_rows(&t.readings, index, Some((t.start_us?, t.end_us?)))
+                }),
                 "dropped": t.readings.dropped, "metric_retained": t.readings.rows.len(),
                 "metric_samples": t.readings.full.iter().map(|f| f.samples).sum::<usize>(),
                 "end": t.end, "diagnostic": t.diagnostic, "code": t.exit_code, "completed": t.route_completed,
@@ -1663,15 +1681,15 @@ impl Record {
             "settings":exp.settings,"traces":traces,"order":exp.plan.sequence(),"mode":mode,"preparations":self.execution.preparations,"metrics":metrics,"at":self.at,
             "output_mismatch":self.execution.output_mismatch(exp),
             "quality_issue":issue,
-            "comparison":comparison,
             "passes":self.execution.measurements.iter().enumerate().map(|(i,m)| {
                 let stats = (exp.plan.order.len() > 1).then(|| m.stats()).flatten();
                 serde_json::json!({
                     "variant":m.variant, "requested":exp.config(m.variant),
-                    "resolution_applied":exp.config(m.variant).resolution.map(|_|self.execution.pass_mismatch(exp,i).is_none()),
+                    "resolution_applied":exp.config(m.variant).resolution.filter(|_| !m.settings.output.contains(&0)).map(|_|self.execution.pass_mismatch(exp,i).is_none()),
                     "driver_changed":self.execution.measurements.first().map(|a|a.settings.driver!=m.settings.driver),
                     "complete":m.valid, "seconds":m.seconds, "measured_ms":m.measured_ms, "settings":m.settings,
                     "samples":m.samples(), "retained":m.intervals_ns.len(), "graph":m.graph(),
+                    "median_ms":stats.as_ref().map(|s|s.median_frame_ms), "p99_ms":stats.as_ref().and_then(|s|s.p99_frame_ms),
                     "fps":stats.as_ref().map(|s|s.mean_fps), "low1":stats.and_then(|s|s.low_1_percent_fps),
                     "startup_ms":m.startup_ms,
                 })

@@ -1,5 +1,5 @@
-//! Kerosene (`mods/kerosene`) in the default mods folder: switched off on a first install,
-//! and in the state the player left it on an update.
+//! Kerosene (`mods/kerosene`) in the default mods folder: built and put there once a player
+//! switches it on (see `mod_builds`), and in the state the player left it on an update.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,16 +7,27 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
 
-/// The library `cargo build -p kerosene` writes beside `pengvin`.
-const BUILT: &str = "libkerosene.so";
 const LIBRARY: &str = "Kerosene.so";
-const SWITCHED_OFF: &str = "Kerosene.so.disabled";
+pub const SWITCHED_OFF: &str = "Kerosene.so.disabled";
 
-/// Copies the library built beside this program, and the data and README of Kerosene's source
-/// folder (`mods/kerosene` of the checkout), into `mods`.
-pub fn from_build(source: &Path, mods: &Path) -> Result<Vec<PathBuf>> {
-    let exe = std::env::current_exe().context("this program's own file")?;
-    install(&exe.with_file_name(BUILT), [source.join("upstream/data"), source.join("data")], mods)
+/// Whether Kerosene is in `mods` and switched on.
+pub fn switched_on(mods: &Path) -> bool {
+    mods.join(LIBRARY).symlink_metadata().is_ok()
+}
+
+/// Removes a switched-off Kerosene's library from `mods`, and leaves its data: an update calls it
+/// when the library was built from older source, so the Mods page offers a new build.
+pub fn remove_switched_off(mods: &Path) -> Result<()> {
+    let library = mods.join(SWITCHED_OFF);
+    match fs::remove_file(&library) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).with_context(|| library.display().to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether Kerosene is in `mods`, switched on or off.
+pub fn present(mods: &Path) -> bool {
+    [LIBRARY, SWITCHED_OFF].iter().any(|name| mods.join(name).symlink_metadata().is_ok())
 }
 
 /// Writes the files Kerosene ships, those in the folders of `data`, into `mods/.pengvin/data/Kerosene/`, then the library over
@@ -106,7 +117,7 @@ mod tests {
             (&[LIBRARY, SWITCHED_OFF], &[LIBRARY, SWITCHED_OFF]),
         ];
         let build = tempfile::tempdir().unwrap();
-        let library = build.path().join(BUILT);
+        let library = build.path().join("libkerosene.so");
         let data = ["upstream", "ours"].map(|name| build.path().join(name));
         write(&library, "new library");
         write(&data[0].join("vehicles.txt"), "new list");

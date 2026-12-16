@@ -155,7 +155,7 @@ impl Held {
 
 static HELD: Held = Held::new();
 
-/// The binary preload needs just the keys. Only the title's listing thread rewrites the file.
+/// Reading ahead needs just the keys. Only the title's listing thread rewrites the file.
 pub(crate) fn listed_keys(root: &Path) -> Option<Vec<[u8; 32]>> {
     let bytes = std::fs::read(root.join(FILE)).ok()?;
     let (listed, _) = compacted(&bytes, MAX_INPUTS);

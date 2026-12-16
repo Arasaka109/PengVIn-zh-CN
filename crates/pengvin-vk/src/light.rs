@@ -93,7 +93,7 @@ pub fn flush() {
     if let Some(tx) = CONTROLS.get() {
         let (ack, done) = mpsc::sync_channel(1);
         if tx.try_send(Control::Flush(ack)).is_ok() {
-            let _ = done.recv_timeout(Duration::from_millis(250));
+            let _ = done.recv_timeout(Duration::from_secs(2));
         }
     }
 }
@@ -298,7 +298,7 @@ pub fn query(stage: Stage, query: Arc<CompositionQuery>) {
 }
 
 pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()> {
-    let (events, rx) = mpsc::sync_channel(1024);
+    let (events, rx) = mpsc::sync_channel(if history { 8192 } else { 1024 });
     let (controls, commands) = mpsc::sync_channel(8);
     if EVENTS.set(events).is_err() {
         return Ok(());
@@ -315,10 +315,14 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
             let mut next = 0;
             let mut trigger: Option<u64> = None;
             let mut pending = Vec::new();
+            let mut ack = None;
+            let mut backlog = false;
             let baseline = if history { HISTORY } else { OFF };
             MODE.store(baseline, Relaxed);
             loop {
-                let command = if enabled() {
+                let command = if backlog {
+                    None
+                } else if enabled() {
                     let wait = trigger.map_or(250_000, |at| {
                         (at + 30 * SECOND).saturating_sub(at_us()).min(250_000)
                     });
@@ -327,7 +331,6 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                     commands.recv().ok()
                 };
                 let now = at_us();
-                let mut ack = None;
                 let mut complete = trigger.is_some_and(|at| now >= at + 30 * SECOND);
                 match command {
                     Some(Control::Toggle(at)) if trigger.is_none() => {
@@ -350,12 +353,16 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                     }
                     None => {}
                 }
-                if complete {
+                if ack.is_some() {
+                    MODE.store(OFF, Relaxed);
+                    complete = trigger.is_some();
+                } else if complete {
                     MODE.store(baseline, Relaxed);
                 }
                 let mut frames = Vec::new();
                 let mut gpu = Vec::new();
-                for _ in 0..1024 {
+                let mut drained = 0;
+                while drained < 1024 {
                     match rx.try_recv() {
                         Ok(Event::Frame(mut frame, ns)) => {
                             let last = previous.replace(ns);
@@ -368,7 +375,10 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                         Ok(Event::Query(at, stage, query)) => pending.push((at, stage, query)),
                         Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                     }
+                    drained += 1;
                 }
+                backlog = drained == 1024;
+                if backlog && ack.is_some() { complete = false; }
                 pending.retain(|(at, stage, query)| {
                     match query.duration_ns(now.saturating_sub(*at).saturating_add(250_000) * 1000)
                     {
@@ -411,7 +421,7 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                     }
                     tracing::info!("performance capture finished");
                 }
-                if let Some(done) = ack {
+                if !backlog && let Some(done) = ack.take() {
                     MODE.store(OFF, Relaxed);
                     let _ = done.send(());
                     break;

@@ -96,6 +96,7 @@ fn a_built_in_mod_is_switched_in_the_mods_folder_the_title_loads_and_only_once_b
         let mut shelf = app.mods.borrow_mut();
         shelf.fallback = fallback.clone();
         shelf.located = Some(located.clone());
+        shelf.source = Some(Err("No source here.".into()));
     }
     let row = |key: &str| app.mods_ui().get_items().iter().find(|row| row.file == key);
     let loads = |root: &std::path::Path| {
@@ -113,10 +114,11 @@ fn a_built_in_mod_is_switched_in_the_mods_folder_the_title_loads_and_only_once_b
         assert_eq!(menu.folder.as_str(), root.join(".pengvin/data/cheat-menu").to_str().unwrap(), "{case}");
         assert_eq!(menu.readme.as_str(), readme.to_str().unwrap(), "{case}");
         let wear = row("/villain-wear").unwrap_or_else(|| panic!("{case}: no wear row"));
-        assert!(!wear.switchable && wear.problem == "Build it first.", "{case}: {wear:?}");
+        assert!(!wear.switchable && wear.problem == "No source here.", "{case}: {wear:?}");
 
         app.toggle_mod("/cheat-menu", true);
         app.toggle_mod("/villain-wear", true);
+        assert!(!app.mods_ui().get_build_busy(), "{case}: a build started without a source");
         app.fill_mods_now();
 
         assert_eq!(loads(root), ["cheat-menu"], "{case}");
@@ -136,9 +138,49 @@ fn a_built_in_mod_is_switched_in_the_mods_folder_the_title_loads_and_only_once_b
     assert!(row("/villain-wear").is_some());
 
     // With mods off, none can be switched.
-    let off: Vec<_> = super::builtin::read(None, &located).into_iter().map(super::builtin::Found::row).collect();
+    let off: Vec<_> = super::builtin::read(None, &located, None).into_iter().map(super::builtin::Found::row).collect();
     assert_eq!(off.len(), 2);
     assert!(off.iter().all(|row| !row.enabled && !row.switchable && !row.problem.is_empty()), "{off:?}");
+}
+
+#[test]
+fn a_built_in_mod_not_built_is_switched_on_to_build_it_when_this_program_can() {
+    use pengvin_loader::mods::BuiltinMod;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    std::fs::create_dir_all(&root).unwrap();
+    let located = vec![BuiltinMod {
+        id: "villain-wear".into(),
+        name: "Villain Wear".into(),
+        version: String::new(),
+        author: String::new(),
+        description: String::new(),
+        dir: home.path().join("program/villain-wear"),
+        library: None,
+        missing_reason: Some("Build it first.".into()),
+        requires: Vec::new(),
+    }];
+    let wear = |refused: Option<&str>| {
+        let rows: Vec<_> = super::builtin::read(Some(&root), &located, refused).into_iter().map(super::builtin::Found::row).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows.into_iter().next().unwrap()
+    };
+    let another_build = "PengVIn's source checkout holds another build. Update PengVIn, then try again.";
+    assert!(super::builtin::unbuilt(&root, &located, "villain-wear"));
+
+    // Without a source, the row says why, not how a developer builds it.
+    let row = wear(Some(another_build));
+    assert!(!row.switchable && row.problem == another_build, "no source: {row:?}");
+    let row = wear(None);
+    assert!(row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first"), "off: {row:?}");
+
+    // Switched on in an earlier version, but not built for this one: off and on again builds it.
+    pengvin_loader::mods::save_enabled_override(&root, "villain-wear", true).unwrap();
+    let row = wear(None);
+    assert!(row.switchable && row.enabled && row.problem.contains("Switch it off and on again"), "on: {row:?}");
+    let row = wear(Some(another_build));
+    assert!(row.switchable && row.enabled && row.problem == another_build, "on, no source: {row:?}");
 }
 
 #[test]

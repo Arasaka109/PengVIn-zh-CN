@@ -52,16 +52,19 @@ pub fn locate() -> Vec<BuiltinMod> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    // A checkout, not the data home of an install: that one has a `mods` folder (the player's) and a
+    // `target` folder (the installer's, holding builds of other releases) too, but no Cargo.toml.
+    let checkout = |root: &&Path| root.join("mods").is_dir() && root.join("Cargo.toml").is_file();
     let repo_root = exe_dir
         .as_deref()
         .and_then(|dir| dir.parent().and_then(Path::parent))
-        .filter(|root| root.join("mods").is_dir())
+        .filter(checkout)
         .map(Path::to_path_buf)
         .or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .and_then(Path::parent)
-                .filter(|root| root.join("mods").is_dir())
+                .filter(checkout)
                 .map(Path::to_path_buf)
         });
     locate_from(exe_dir.as_deref(), repo_root.as_deref())
@@ -167,6 +170,21 @@ fn read_manifest(path: &Path) -> ManifestMetadata {
 /// would load. `None` turns every mod off, built-in ones included.
 pub fn loaded_root<'a>(mods: Option<&'a Path>, builtins: &[BuiltinMod]) -> Option<&'a Path> {
     mods.filter(|root| !discover_packages_with_builtins(root, builtins).load_order.is_empty())
+}
+
+/// The library cargo builds for the built-in `id`.
+#[cfg(feature = "launcher")]
+pub fn library(id: &str) -> Option<&'static str> {
+    BUILTINS.iter().find(|spec| spec.id == id).map(|spec| spec.library)
+}
+
+/// Whether the built-in `id` is switched on in the mods folder `root`, built or not.
+#[cfg(feature = "launcher")]
+pub fn switched_on(root: &Path, id: &str) -> bool {
+    discover_packages_with_builtins(root, &locate())
+        .all
+        .iter()
+        .any(|found| found.id == id && found.enabled)
 }
 
 /// Returns whether any mod (user or built-in) is enabled and ready to load from `mods`.

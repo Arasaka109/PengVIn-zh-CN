@@ -14,9 +14,11 @@ pub mod audio;
 pub mod config;
 pub mod events;
 pub mod ext;
+pub mod gate;
 pub mod gpu;
 pub mod hooks;
 pub mod input;
+pub mod layers;
 pub mod overlay;
 
 use actions::{Actions, ActionsApi, ActionsExt, ActionsExtApi};
@@ -26,6 +28,7 @@ use events::{Events, EventsApi, World, WorldApi};
 use gpu::{GpuExt, GpuExtApi};
 use hooks::{Hooks, HooksApi, Memory, MemoryApi, MemoryExt, MemoryExtApi, Natives, NativesApi};
 use input::{Input, InputApi, Pad};
+use layers::{TextureLayers, TextureLayersApi};
 use overlay::Overlay;
 
 /// Frozen major ABI version checked by both host and mod during [`EntryFn`].
@@ -173,6 +176,8 @@ pub struct HostApi {
     pub draw2d: ext::Draw2dApi,
     pub input_ext: ext::InputExtApi,
     pub natives_ext: ext::NativesExtApi,
+    // ABI v1.3.
+    pub texture_layers: TextureLayersApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -237,9 +242,9 @@ impl Host {
     ///
     /// # Safety
     /// If non-null, `api` must be properly aligned and readable for at least its leading
-    /// `abi_version` and `size` fields (8 bytes), and when those match [`ABI_VERSION`] and
-    /// `size_of::<HostApi>()`, must point to a valid host-pinned [`HostApi`] that stays live until
-    /// after [`ModCallbacks::shutdown`] returns.
+    /// `abi_version` and `size` fields (8 bytes), and when those match [`ABI_VERSION`] and at least
+    /// the ABI v1.2 table, must point to `size` bytes of a valid host-pinned [`HostApi`] that stays
+    /// live until after [`ModCallbacks::shutdown`] returns.
     pub unsafe fn from_raw(api: *const HostApi) -> Option<Self> {
         if api.is_null() {
             return None;
@@ -247,8 +252,18 @@ impl Host {
         // SAFETY: read only the leading header fields before forming a full `&HostApi`.
         let abi_version = unsafe { (&raw const (*api).abi_version).read() };
         let size = unsafe { (&raw const (*api).size).read() };
-        if abi_version != ABI_VERSION || (size as usize) < size_of::<HostApi>() {
+        let v1_2 = std::mem::offset_of!(HostApi, texture_layers);
+        if abi_version != ABI_VERSION || (size as usize) < v1_2 {
             return None;
+        }
+        if (size as usize) < size_of::<HostApi>() {
+            let full = Box::leak(Box::new(std::mem::MaybeUninit::<HostApi>::uninit())).as_mut_ptr();
+            // SAFETY: the host has the v1.2 fields, and the one field after them is written here.
+            unsafe {
+                std::ptr::copy_nonoverlapping(api.cast::<u8>(), full.cast::<u8>(), v1_2);
+                (&raw mut (*full).texture_layers).write(TextureLayersApi::unsupported(0));
+            }
+            return Some(Self { raw: full });
         }
         Some(Self { raw: api })
     }
@@ -359,6 +374,10 @@ impl Host {
 
     pub fn natives_ext(&self) -> ext::NativesExt<'_> {
         ext::NativesExt { api: &self.raw().natives_ext }
+    }
+
+    pub fn texture_layers(&self) -> TextureLayers<'_> {
+        TextureLayers { api: &self.raw().texture_layers }
     }
 }
 
@@ -706,7 +725,8 @@ mod tests {
             ("HostApi.draw2d", offset_of!(HostApi, draw2d), 968),
             ("HostApi.input_ext", offset_of!(HostApi, input_ext), 1048),
             ("HostApi.natives_ext", offset_of!(HostApi, natives_ext), 1104),
-            ("HostApi size", size_of::<HostApi>(), 1136),
+            ("HostApi.texture_layers", offset_of!(HostApi, texture_layers), 1136),
+            ("HostApi size", size_of::<HostApi>(), 1168),
             ("FibersApi size", size_of::<ext::FibersApi>(), 32),
             ("Draw2dApi size", size_of::<ext::Draw2dApi>(), 80),
             ("InputExtApi size", size_of::<ext::InputExtApi>(), 56),
@@ -1492,6 +1512,7 @@ mod tests {
             draw2d: ext::Draw2dApi::unsupported(0),
             input_ext: ext::InputExtApi::unsupported(0),
             natives_ext: ext::NativesExtApi::unsupported(0),
+            texture_layers: TextureLayersApi::unsupported(0),
         }
     }
 
@@ -1674,9 +1695,18 @@ mod tests {
         assert!(!unsafe { run_entry::<CallbackPanicMod>(&bad_ver, &mut cb_bad) });
 
         let mut small_host = mock_host_api(&log);
-        small_host.size = size_of::<HostApi>() as u32 - 1;
+        small_host.size = offset_of!(HostApi, texture_layers) as u32 - 1;
         let mut cb_small_host = ModCallbacks::default();
         assert!(!unsafe { run_entry::<CallbackPanicMod>(&small_host, &mut cb_small_host) });
+
+        // A host from before ABI v1.3 runs the mod; what it lacks refuses.
+        let mut older = mock_host_api(&log);
+        older.size = offset_of!(HostApi, texture_layers) as u32;
+        // SAFETY: what an older host leaves after its own table is not one.
+        unsafe { (&raw mut older.texture_layers).write_bytes(0xFF, 1) };
+        let host = unsafe { Host::from_raw(&older) }.unwrap();
+        assert_eq!(host.mod_id(), "test-mod");
+        assert!(!host.texture_layers().set(1, 1, &[0; 4], &[]));
 
         let valid_host = mock_host_api(&log);
         let mut small_cb = ModCallbacks {
@@ -1778,6 +1808,10 @@ _Static_assert(offsetof(pengvin_host_api_t, fibers) == {off_fibers}, "HostApi.fi
 _Static_assert(offsetof(pengvin_host_api_t, draw2d) == {off_draw2d}, "HostApi.draw2d");
 _Static_assert(offsetof(pengvin_host_api_t, input_ext) == {off_input_ext}, "HostApi.input_ext");
 _Static_assert(offsetof(pengvin_host_api_t, natives_ext) == {off_natives_ext}, "HostApi.natives_ext");
+_Static_assert(offsetof(pengvin_host_api_t, texture_layers) == {off_layers}, "HostApi.texture_layers");
+_Static_assert(sizeof(pengvin_texture_layers_api_t) == {layers_size}, "TextureLayersApi size");
+_Static_assert(sizeof(pengvin_texture_layer_t) == {layer_size}, "TextureLayer size");
+_Static_assert(offsetof(pengvin_texture_layer_t, boxes) == {off_boxes}, "TextureLayer.boxes");
 _Static_assert(sizeof(pengvin_fibers_api_t) == {fibers_size}, "FibersApi size");
 _Static_assert(sizeof(pengvin_draw2d_api_t) == {draw2d_size}, "Draw2dApi size");
 _Static_assert(sizeof(pengvin_input_ext_api_t) == {input_ext_size}, "InputExtApi size");
@@ -1828,6 +1862,10 @@ int pengvin_header_check_anchor(void) {{ return 0; }}
             off_draw2d = offset_of!(HostApi, draw2d),
             off_input_ext = offset_of!(HostApi, input_ext),
             off_natives_ext = offset_of!(HostApi, natives_ext),
+            off_layers = offset_of!(HostApi, texture_layers),
+            layers_size = size_of::<TextureLayersApi>(),
+            layer_size = size_of::<layers::TextureLayer>(),
+            off_boxes = offset_of!(layers::TextureLayer, boxes),
             fibers_size = size_of::<ext::FibersApi>(),
             draw2d_size = size_of::<ext::Draw2dApi>(),
             input_ext_size = size_of::<ext::InputExtApi>(),

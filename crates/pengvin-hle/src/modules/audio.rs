@@ -153,8 +153,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+fn heap_bytes<'a>(heap: &Heap, apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     (offset + len <= heap.blocks[&host].size)
@@ -346,6 +345,10 @@ impl Context {
         self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
     }
 
+    fn rate(self) -> usize {
+        [24_000, 32_000, 44_100, 48_000][self.field(1, 27, 2) as usize]
+    }
+
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
@@ -401,13 +404,19 @@ impl Xma {
             return;
         };
         // The decoder writes the same words.
-        let slot = lock(&self.voices[index as usize]);
+        let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
+            if let Some(voice) = slot.as_mut()
+                && voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK
+                && let Ok(heap) = HEAP.try_lock()
+            {
+                refill(context, voice, &heap);
+            }
         }
         drop(slot);
         wake_decoder();
@@ -427,32 +436,63 @@ impl Xma {
 }
 
 fn pump(context: Context, voice: &mut Voice) {
-    let size = context.field(0, 22, 5);
-    if size == 0 {
+    if context.field(0, 22, 5) == 0 || voice.ended && voice.pcm.len() == voice.consumed {
         return;
     }
-    while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() - voice.consumed < SAMPLES_PER_BLOCK {
+    const LEAD_MS: usize = 100;
+    let frames = (context.rate() * LEAD_MS).div_ceil(1000 * xma::FRAME_SAMPLES);
+    let target = frames * xma::FRAME_SAMPLES * context.channels();
+    let mut empty = 0;
+    loop {
+        if voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK
+            && context.field(1, 31, 1) == 1
+            && !refill(context, voice, &lock(&HEAP))
+        {
+            return;
+        }
+        if voice.ended {
+            return;
+        }
+        let ahead = context.field(1, 31, 1) == 0;
+        let ready = voice.pcm.len() - voice.consumed;
+        if ahead && (voice.decoder.is_none() || ready >= target || context.field(0, 20, 2) == 0) {
+            return;
+        }
+        if voice.consumed >= target || ready == 0 {
             voice.pcm.drain(..voice.consumed);
             voice.consumed = 0;
-            if !decode(context, voice) {
+        }
+        if !decode(context, voice) || ahead {
+            return;
+        }
+        if voice.pcm.len() - voice.consumed == ready {
+            empty += 1;
+            if empty == 16 {
                 return;
             }
+        } else {
+            empty = 0;
         }
+    }
+}
+
+fn refill(context: Context, voice: &mut Voice, heap: &Heap) -> bool {
+    let size = context.field(0, 22, 5);
+    if size == 0 {
+        return false;
+    }
+    while voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK && context.field(1, 31, 1) == 1 {
         // The write block is the title's: taken modulo the ring before the first write.
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
+        let Some(out) = heap_bytes(heap, address as u32, BLOCK_BYTES) else {
+            return false;
         };
         let pending = &voice.pcm[voice.consumed..];
-        let count = pending.len().min(SAMPLES_PER_BLOCK);
-        let (samples, padding) = out.split_at_mut(count * 2);
-        for (pair, &sample) in samples.as_chunks_mut::<2>().0.iter_mut().zip(pending) {
+        for (pair, &sample) in out.as_chunks_mut::<2>().0.iter_mut().zip(pending) {
             *pair = sample.to_le_bytes();
         }
-        padding.fill(0);
-        voice.consumed += count;
+        voice.consumed += SAMPLES_PER_BLOCK;
         #[cfg(test)]
         {
             voice.produced += SAMPLES_PER_BLOCK / context.channels();
@@ -465,6 +505,7 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+    true
 }
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
@@ -492,7 +533,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data) = heap_bytes(&lock(&HEAP), address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -505,8 +546,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        xma::Decoder::new(channels, context.rate() as u32)
     });
     let pcm = &mut voice.pcm;
     let start = pcm.len();

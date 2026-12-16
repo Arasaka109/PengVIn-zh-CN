@@ -2,6 +2,7 @@ mod arena;
 mod benchmark;
 mod builtin_mods;
 mod census;
+#[cfg(feature = "launcher")]
 mod dev_builds;
 mod fg_replay;
 mod frame_trace;
@@ -16,6 +17,8 @@ mod inspect;
 mod install;
 mod light;
 mod mips;
+#[cfg(feature = "launcher")]
+mod mod_builds;
 mod openxbl;
 mod pengvin_menu;
 mod playtime;
@@ -312,16 +315,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::ShadersProgress => return Ok(gui::shaders::window()),
         #[cfg(feature = "launcher")]
         Command::Install(args) => {
-            let done = install::install().map(|installed| {
+            let done = install::install(&args).map(|installed| {
                 println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
             });
-            // Kerosene is extra: whatever happens to it, the install stands.
-            if let (Ok(()), Some(source)) = (&done, &args.kerosene) {
-                match install::kerosene::from_build(source, &pengvin_core::paths::mods()) {
-                    Ok(_) => println!("installed Kerosene in {}", pengvin_core::paths::mods().display()),
-                    Err(why) => eprintln!("pengvin: Kerosene was not installed: {why:#}"),
-                }
-            }
             return Ok(installed(done));
         }
         #[cfg(feature = "launcher")]
@@ -432,6 +428,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             settings::install_title(&handoff.settings, &handoff.decided, handoff.measurement);
             settings::install_written(handoff.written.clone());
+            pengvin_gpu::d3d12x::dispatch_time::select_draw().map_err(anyhow::Error::msg)?;
             if !handoff.compute.is_empty() {
                 let game = handoff.exe.parent().ok_or_else(|| anyhow::anyhow!("missing title path"))?;
                 pengvin_gpu::d3d12x::dispatch_time::select(game, &handoff.compute).map_err(anyhow::Error::msg)?;

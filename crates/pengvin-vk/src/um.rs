@@ -3672,7 +3672,8 @@ fn pick_moves(
     let mut union: Vec<(u64, u64)> = Vec::new();
     let mut picked = Picked::default();
     let mut wanted: Vec<Pick> = Vec::new();
-    let mut victims: Vec<Pick> = Vec::new();
+    // Ranked only when something has to leave the card: with room and nothing to move, a pass needs no page's class.
+    let mut on_card: Vec<(u32, u32)> = Vec::new();
     let tight = free.saturating_sub(reserve).saturating_sub(held) < RESIDENCY_STEP;
     for (id, pool) in snapshot.pools.iter().enumerate() {
         let Some((want_card, bytes, _, pages, _)) = pool.as_ref() else {
@@ -3689,7 +3690,11 @@ fn pick_moves(
             }
             let reach = coverage[starts[id as usize] + i];
             let span = (i as u64 * GRAIN, (i as u64 * GRAIN + GRAIN).min(*bytes));
-            let class = reach.class(*want_card, span, &spans, &mut here, &mut union);
+            if page.card && (!reach.kept || *want_card) && (!reach.readback || reach.kept) {
+                on_card.push((id, i as u32));
+                continue;
+            }
+            let class = if page.card { 0 } else { reach.class(*want_card, span, &spans, &mut here, &mut union) };
             if !page.card && class == 0 && !home {
                 continue;
             }
@@ -3721,10 +3726,8 @@ fn pick_moves(
                 }
                 continue;
             }
-            picked.left_out |= !page.card && class != 0;
-            if page.card {
-                victims.push(pick);
-            } else if would_want {
+            picked.left_out |= class != 0;
+            if would_want {
                 let just_evicted = matches!(page.how, Asked::Forced | Asked::QueuesIdle)
                     && tick.wrapping_sub(page.asked) <= RECENT_TICKS;
                 if tight && class == 1 && (priority < 0 || (just_evicted && priority < 2)) {
@@ -3738,7 +3741,6 @@ fn pick_moves(
     if wanted.is_empty() && picked.kept_down.is_empty() && free >= reserve {
         return picked;
     }
-    victims.sort_unstable_by_key(|p| (p.class, p.priority, p.last));
     let step = if urgent { RESIDENCY_URGENT_STEP } else { RESIDENCY_STEP };
     let mut room = free as i64 - reserve as i64;
     let mut moved = 0u64;
@@ -3754,9 +3756,31 @@ fn pick_moves(
     }
     picked.kept_down = kept_down;
     let (down, up) = (&mut picked.down, &mut picked.up);
-    let mut next = victims.iter().copied().peekable();
+    let mut victims = std::iter::once_with(|| {
+        let mut victims: Vec<Pick> = on_card
+            .iter()
+            .filter_map(|&(id, i)| {
+                let (want_card, bytes, _, pages, _) = live(id)?;
+                let page = &pages[i as usize];
+                let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
+                let reach = coverage[starts[id as usize] + i as usize];
+                Some(Pick {
+                    class: reach.class(*want_card, span, &spans, &mut here, &mut union),
+                    priority: page.activity.priority(tick, page.last),
+                    last: page.last,
+                    id,
+                    page: i,
+                    bytes: span.1 - span.0,
+                })
+            })
+            .collect();
+        victims.sort_unstable_by_key(|p| (p.class, p.priority, p.last));
+        victims
+    })
+    .flatten()
+    .peekable();
     while room < 0 && moved < step {
-        let Some(p) = next.next_if(|p| p.class < 2 || urgent) else {
+        let Some(p) = victims.next_if(|p| p.class < 2 || urgent) else {
             break;
         };
         room += p.bytes as i64;
@@ -3784,7 +3808,7 @@ fn pick_moves(
                     && moved + p.bytes + c.bytes <= step
                     && (p.class < c.class || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS))
             };
-            let Some(p) = next.next_if(yields) else {
+            let Some(p) = victims.next_if(yields) else {
                 break;
             };
             short -= p.bytes as i64;
@@ -4666,18 +4690,6 @@ pub fn put(at: usize, data: &[u8]) -> bool {
     true
 }
 
-pub fn window_on_card(at: usize, len: usize) -> bool {
-    let Some(um) = get() else {
-        return false;
-    };
-    let state = um.state();
-    state.pools.iter().flatten().any(|pool| {
-        pool.vram
-            && pool.cpu != 0
-            && at >= pool.cpu
-            && at.saturating_add(len) <= pool.cpu + pool.bytes as usize
-    })
-}
 
 pub fn span(at: usize, len: usize) {
     let Some(um) = get() else {

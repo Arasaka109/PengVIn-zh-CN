@@ -48,6 +48,8 @@ export global Mods {
     in property <string> problem;
     in property <bool> busy;
     in property <bool> assets-busy;
+    // A mod switched on is being built: nothing starts, and nothing else is switched, until it is.
+    in property <bool> build-busy;
     in property <[ModEntry]> items;
     in-out property <ModEntry> chosen;
     in property <int> enabled-count;

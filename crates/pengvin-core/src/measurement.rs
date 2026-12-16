@@ -76,6 +76,11 @@ pub enum Event<B = Box<Batch>> {
         peak_ram: u64,
     },
     Shaders(Progress),
+    Refused {
+        kind: String,
+        code: u8,
+        message: String,
+    },
     Phase {
         phase: String,
         state: String,

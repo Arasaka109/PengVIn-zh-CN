@@ -1,6 +1,6 @@
 //! Title-memory address destinations held by accepted DirectStorage requests.
 //!
-//! Pager decommit and new address-writer admission must share this lock. Page-list destinations
+//! Pager registration and new address-writer admission share this lock. Page-list destinations
 //! and read-buffer destinations are excluded: page lists resolve at landing and may change during
 //! a write, while NV06's `Held` contract owns the lifetime of its buffers.
 
@@ -117,7 +117,8 @@ impl Drop for Lease {
 }
 
 /// Whether an address range still has an accepted storage write.
-pub fn destination_in_flight(at: usize, len: usize) -> bool {
+#[cfg(test)]
+pub(super) fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len) else {
         return true;
     };
@@ -133,52 +134,16 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
         })
 }
 
-/// Runs `recycle` only if no request writes the range, holding off address writers until it
-/// returns. Use this around the actual decommit rather than separating the check from the action.
-pub fn recycle_destination<R>(at: usize, len: usize, recycle: impl FnOnce() -> R) -> Option<R> {
-    let end = at.checked_add(len)?;
-    if len == 0 {
-        return Some(recycle());
-    }
-    let live = LIVE.lock().unwrap_or_else(|error| error.into_inner());
-    if PAGER.get().is_some_and(|pager| pager.overlaps(at..end)) {
-        return None;
-    }
-    if live.as_ref().is_some_and(|ranges| {
-        ranges
-            .values()
-            .any(|range| range.start < end && at < range.end)
-    }) {
-        return None;
-    }
-    Some(recycle())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Lease, destination_in_flight, recycle_destination};
+    use super::{Lease, destination_in_flight};
 
     #[test]
     fn accepted_address_write_holds_overlapping_ranges_until_lease_drop() {
         let lease = Lease::address(0x10000, 0x2000).unwrap().unwrap();
         assert!(destination_in_flight(0x11000, 0x1000));
         assert!(!destination_in_flight(0x12000, 0x1000));
-        let mut recycled = false;
-        assert!(recycle_destination(0x11000, 0x1000, || recycled = true).is_none());
-        assert!(!recycled);
         drop(lease);
         assert!(!destination_in_flight(0x11000, 0x1000));
-        assert_eq!(recycle_destination(0x11000, 0x1000, || 7), Some(7));
-    }
-
-    #[test]
-    fn a_new_destination_writer_can_be_admitted_after_recycle_returns() {
-        let writer = recycle_destination(0x30000, 0x1000, || {
-            std::thread::spawn(|| Lease::address(0x30000, 0x1000).unwrap().unwrap())
-        })
-        .unwrap();
-        let lease = writer.join().unwrap();
-        assert!(destination_in_flight(0x30000, 0x1000));
-        drop(lease);
     }
 }

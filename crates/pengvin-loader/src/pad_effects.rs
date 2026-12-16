@@ -19,6 +19,17 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHOW: AtomicBool = AtomicBool::new(false);
 /// The title's trigger effects reach the pad; off, both triggers are sent free of any effect.
 static ADAPTIVE: AtomicBool = AtomicBool::new(true);
+/// DualSense adaptive trigger strength scalar in `0.0..=1.0`, stored as `f32::to_bits`.
+static TRIGGER_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pengvin_core::bounded!(
+    /// DualSense adaptive trigger strength: 0.0 frees the triggers, 1.0 leaves them at the title's level.
+    pub struct TriggerStrength(f32) = 1.0,
+    level if (0.0..=1.0).contains(&level),
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
 /// Light bar brightness scalar in `0.0..=1.0`, stored as `f32::to_bits`.
 static LIGHT_BAR_BRIGHTNESS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
@@ -46,6 +57,56 @@ struct State {
     dirty: bool,
     raw_light_bar: Option<[u8; 3]>,
     out: Output,
+}
+
+fn scale_u8(v: u8, scale: f32) -> u8 {
+    if v == 0 {
+        0
+    } else {
+        ((f32::from(v) * scale).round() as u8).clamp(1, 8)
+    }
+}
+
+fn scale_trigger(effect: Trigger, scale: f32) -> Trigger {
+    if scale >= 1.0 {
+        return effect;
+    }
+    if scale <= 0.0 {
+        return Trigger::Off;
+    }
+    match effect {
+        Trigger::Off => Trigger::Off,
+        Trigger::Feedback { position, strength } => Trigger::Feedback {
+            position,
+            strength: scale_u8(strength, scale),
+        },
+        Trigger::Weapon { start, end, strength } => Trigger::Weapon {
+            start,
+            end,
+            strength: scale_u8(strength, scale),
+        },
+        Trigger::Vibration { position, amplitude, frequency } => Trigger::Vibration {
+            position,
+            amplitude: scale_u8(amplitude, scale),
+            frequency,
+        },
+        Trigger::MultiFeedback(zones) => Trigger::MultiFeedback(zones.map(|z| scale_u8(z, scale))),
+        Trigger::MultiVibration { frequency, amplitudes } => Trigger::MultiVibration {
+            frequency,
+            amplitudes: amplitudes.map(|a| scale_u8(a, scale)),
+        },
+        Trigger::Slope {
+            start,
+            end,
+            start_strength,
+            end_strength,
+        } => Trigger::Slope {
+            start,
+            end,
+            start_strength: scale_u8(start_strength, scale),
+            end_strength: scale_u8(end_strength, scale),
+        },
+    }
 }
 
 fn scale_light_bar(rgb: [u8; 3], brightness: f32) -> [u8; 3] {
@@ -77,7 +138,10 @@ impl State {
         if !self.records.iter().flatten().all(Trigger::in_range) {
             return false;
         }
-        self.out.triggers = self.records.map(|r| Some(r.unwrap_or(Trigger::Off)));
+        let scale = trigger_strength().get();
+        self.out.triggers = self
+            .records
+            .map(|r| Some(scale_trigger(r.unwrap_or(Trigger::Off), scale)));
         true
     }
 
@@ -139,6 +203,9 @@ fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
         _ => return,
     };
     if let Some(i) = trigger {
+        if state.records[i] != Some(effect) {
+            tracing::debug!(trigger = i, ?effect, "pad effects: title trigger effect");
+        }
         state.records[i] = Some(effect);
         state.dirty = true;
     }
@@ -162,6 +229,28 @@ pub fn set_adaptive_triggers(on: bool) {
         crate::sony_pad::show(state.out);
     }
     tracing::info!(on, "pad effects: adaptive triggers switched");
+}
+
+/// DualSense adaptive trigger strength in `0.0..=1.0`.
+pub fn trigger_strength() -> TriggerStrength {
+    let raw = f32::from_bits(TRIGGER_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    TriggerStrength::new(raw).unwrap_or_default()
+}
+
+/// Scales DualSense adaptive trigger strengths live without losing the title's latest effects.
+pub fn set_trigger_strength(strength: TriggerStrength) {
+    let level = strength.get();
+    let prev = f32::from_bits(TRIGGER_STRENGTH.swap(level.to_bits(), Ordering::Relaxed));
+    if prev.to_bits() == level.to_bits() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.dirty = true;
+    state.send(ADAPTIVE.load(Ordering::Relaxed));
+    if SHOW.load(Ordering::Relaxed) {
+        crate::sony_pad::show(state.out);
+    }
+    tracing::info!(strength = level, "pad effects: trigger strength updated");
 }
 
 /// DualSense and DualShock 4 light bar brightness in `0.0..=1.0`.
@@ -291,6 +380,25 @@ mod tests {
         };
         let restored = [Some(Trigger::Off), Some(weapon)];
         assert_eq!(state.out.triggers, restored, "on again: the title's effect");
+    }
+
+    #[test]
+    fn trigger_strength_scales_and_frees_triggers() {
+        let weapon = Trigger::Weapon {
+            start: 2,
+            end: 7,
+            strength: 8,
+        };
+        assert_eq!(
+            scale_trigger(weapon, 0.5),
+            Trigger::Weapon {
+                start: 2,
+                end: 7,
+                strength: 4,
+            }
+        );
+        assert_eq!(scale_trigger(weapon, 0.0), Trigger::Off);
+        assert_eq!(scale_trigger(weapon, 1.0), weapon);
     }
 
     #[test]

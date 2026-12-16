@@ -1,7 +1,7 @@
 use crate::{
     evidence::{End, Trace},
     model::{Collector, Config, Execution, Experiment, Scenario, Settings, VERIFIED},
-    study::Precompile,
+    study::{Phase, Precompile},
 };
 use pengvin_core::measurement::view::{Scene, distance};
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ fn technology(name: &str, actual: &str) -> bool {
 }
 
 impl Trace {
-    fn camera_issue(&self, s: &Settings, reference: &Trace) -> Option<&'static str> {
+    fn camera_issue(&self, s: &Settings, reference: &Trace) -> Option<String> {
         let kind = match s.scenario {
             Scenario::Visual => Scene::Capture,
             Scenario::Tour => Scene::Visit,
@@ -74,7 +74,7 @@ impl Trace {
             _ => return None,
         };
         let Some((start, end)) = self.start_us.zip(self.end_us).filter(|(a, b)| b > a) else {
-            return Some("The route has no measured segment");
+            return Some("The route has no measured segment".into());
         };
         if self.views.is_empty()
             || self.views.iter().any(|v| {
@@ -83,7 +83,7 @@ impl Trace {
                     || !(start..=end.saturating_add(1_000_000)).contains(&v.at_us)
             })
         {
-            return Some("The gameplay camera was not verified");
+            return Some("The gameplay camera was not verified".into());
         }
         if matches!(kind, Scene::Capture | Scene::Visit) {
             let points = if kind == Scene::Capture {
@@ -92,18 +92,18 @@ impl Trace {
                 &s.points
             };
             if self.views.len() != points.len() || self.views.len() != reference.views.len() {
-                return Some("A camera position is missing");
+                return Some("A camera position is missing".into());
             }
             let mut target = None;
             for ((v, other), point) in self.views.iter().zip(&reference.views).zip(points) {
                 target = point.position.or(target);
                 if target.is_some_and(|p| distance(p, v.player) > 8.) {
-                    return Some("The player did not reach the requested location");
+                    return Some("The player did not reach the requested location".into());
                 }
                 if distance(v.camera, other.camera) > 0.5
                     || distance(v.forward, other.forward) > 0.035
                 {
-                    return Some("The camera moved between passes");
+                    return Some("The camera moved between passes".into());
                 }
             }
             if kind == Scene::Visit
@@ -114,25 +114,29 @@ impl Trace {
                         })
                     }))
             {
-                return Some("A route stop ended early");
+                return Some("A route stop ended early".into());
             }
         } else {
+            if self.views.len() < 10 {
+                return Some(format!("Only {} of 10 required camera checks arrived", self.views.len()));
+            }
+            let mut previous = start;
             let margin = (end - start) / 5;
-            if self.views.len() < 10
-                || self.views[0].at_us > start + margin
-                || self.views.last()?.at_us < end - margin
-                || self
-                    .views
-                    .windows(2)
-                    .any(|v| v[1].at_us.saturating_sub(v[0].at_us) > margin)
-            {
-                return Some("Camera checks did not cover the route");
+            for at in self.views.iter().map(|view| view.at_us).chain([end]) {
+                if at.saturating_sub(previous) > margin {
+                    return Some(format!(
+                        "No camera checks from {:.1} s to {:.1} s of the route",
+                        previous.saturating_sub(start) as f64 / 1e6,
+                        at.saturating_sub(start) as f64 / 1e6,
+                    ));
+                }
+                previous = at;
             }
             let first = &self.views[0];
             if !self.views.iter().any(|v| {
                 distance(first.camera, v.camera) > 2. || distance(first.forward, v.forward) > 0.25
             }) {
-                return Some("The camera stayed still during the route");
+                return Some("The camera stayed still during the route".into());
             }
         }
         None
@@ -166,6 +170,9 @@ impl Execution {
             return Some("The device, driver or route changed between passes".into());
         }
         for t in self.traces.iter().skip(pass * per).take(per) {
+            if t.end == End::IncompleteEvidence && t.route_completed {
+                return Some(self.failure_message().unwrap_or("The route finished with incomplete data").into());
+            }
             if t.end != End::Completed || (s.native() && !t.route_completed) {
                 return Some("The route did not finish".into());
             }
@@ -180,8 +187,12 @@ impl Execution {
                 if let Some(reason) = config.mismatch(&t.readings.configuration) {
                     return Some(reason);
                 }
-                if config == reference && t.readings.configuration != first.readings.configuration {
-                    return Some("The applied settings changed between identical setups".into());
+                if config == reference {
+                    let expected = &first.readings.configuration;
+                    let actual = &t.readings.configuration;
+                    if let Some(key) = expected.keys().chain(actual.keys()).find(|k| expected.get(*k) != actual.get(*k)) {
+                        return Some(format!("The applied {key} changed between identical setups"));
+                    }
                 }
             }
             if s.native() {
@@ -190,14 +201,28 @@ impl Execution {
                 {
                     return Some("The measured route is missing its start or end".into());
                 }
+                if !t.diagnostic && s.collect.contains(&Collector::Frames) {
+                    if t.lost != 0 {
+                        return Some(format!("The route finished with {} missing frame samples", t.lost));
+                    }
+                    if m.intervals_ns.is_empty() {
+                        return Some("The route finished without frame times".into());
+                    }
+                    let expected = t.frames_us.len().saturating_sub(1) + t.sampled_us.len();
+                    if expected != m.intervals_ns.len() {
+                        return Some(format!("The route finished with {} frame times for {expected} intervals", m.intervals_ns.len()));
+                    }
+                }
                 if !t.diagnostic
-                    && s.collect.contains(&Collector::Frames)
-                    && (m.intervals_ns.is_empty()
-                        || t.lost != 0
-                        || (t.frames_us.len().saturating_sub(1) + t.sampled_us.len()
-                            != m.intervals_ns.len()))
+                    && let Some((index, draw)) = s.names(Phase::Run).enumerate().find(|(_, m)| m.name == "gpu.draw_ms")
+                    && draw.reduce_rows(&t.readings, index, t.start_us.zip(t.end_us)).is_none_or(|ms| ms <= 0.)
                 {
-                    return Some("The frame recording is incomplete".into());
+                    let path = match config.parameters.get("pixel.native") {
+                        Some(1) => "native ",
+                        Some(0) => "translated ",
+                        _ => "",
+                    };
+                    return Some(format!("No GPU timings for the selected {path}pixel shader"));
                 }
                 if !t.diagnostic && s.timed() && t.coverage().is_none_or(|bins| bins == 0) {
                     return Some("No GPU samples were recorded for the selected shaders".into());
@@ -221,8 +246,15 @@ impl Execution {
                     || !t.views.is_empty())
                     && let Some(reason) = t.camera_issue(s, first)
                 {
-                    return Some(reason.into());
+                    return Some(reason);
                 }
+            }
+            let phase = if t.diagnostic { Phase::Diagnostic } else { Phase::Run };
+            if t.readings.rows.is_empty()
+                && !t.readings.full.iter().any(|r| r.samples > 0)
+                && let Some(metric) = s.names(phase).next()
+            {
+                return Some(format!("No samples for {} or any other requested metric", metric.name));
             }
             if !t.diagnostic
                 && s.scenario == Scenario::Visual

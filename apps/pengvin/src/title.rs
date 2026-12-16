@@ -1379,6 +1379,10 @@ fn mod_gpu_services() -> pengvin_loader::mods::GpuServices {
         tex_private_eye_texture: pengvin_gpu::d3d12x::texture_override::private_eye_texture,
         tex_register_custom_bc7: mod_tex_register_custom_bc7,
         tex_bump_custom_bc7: pengvin_gpu::d3d12x::texture_override::bump_custom_bc7,
+        layer_set: pengvin_gpu::d3d12x::texture_layers::set,
+        layer_clear: pengvin_gpu::d3d12x::texture_layers::clear,
+        layer_clear_owner: pengvin_gpu::d3d12x::texture_layers::clear_owner,
+        layer_laid: pengvin_gpu::d3d12x::texture_layers::laid,
     }
 }
 

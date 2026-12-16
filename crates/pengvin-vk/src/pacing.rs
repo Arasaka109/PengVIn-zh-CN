@@ -598,11 +598,7 @@ impl Policy {
         self.state().note_sim_paced(Some(frame), woke);
     }
 
-    /// The title's pace wait for `frame`, with Anti-Lag 2: RADV (or PengVIn's title-frame GPU pacer under frame
-    /// generation) holds it at its INPUT update, numbered as the token the frame will be handed (pace waits are bound
-    /// to origin tokens in turn), which its present's PRESENT update carries. Falls back to `pace_sim_origin` only if
-    /// the device cannot run either pacer.
-    pub(crate) fn anti_lag_input(&self, frame: u64) {
+    fn gpu_input(&self, frame: u64, start: FrameStart) {
         let index = {
             let st = self.state();
             if st.last_sim_frame == Some(frame) {
@@ -610,7 +606,7 @@ impl Policy {
             }
             crate::frame::current() + 1 + st.pending_wakes.len() as u64
         };
-        if !crate::vk::anti_lag::input(index) {
+        if !crate::vk::anti_lag::input(index, start) {
             self.pace_sim_origin(frame);
             return;
         }
@@ -655,6 +651,8 @@ impl Policy {
             FrameStart::Off => 1,
             FrameStart::PresentTimed => 2,
             FrameStart::AntiLag => 3,
+            FrameStart::GpuTimed => 4,
+            FrameStart::GpuWait => 5,
         };
         self.live_start.store(row, std::sync::atomic::Ordering::Relaxed);
     }
@@ -664,6 +662,8 @@ impl Policy {
             1 => FrameStart::Off,
             2 => FrameStart::PresentTimed,
             3 => FrameStart::AntiLag,
+            4 => FrameStart::GpuTimed,
+            5 => FrameStart::GpuWait,
             _ => crate::settings::settings().frame_start,
         }
     }
@@ -690,7 +690,8 @@ impl Policy {
 /// ([`Policy::pace_sim_origin`]).
 fn runs(start: FrameStart, anti_lag: bool, frames_on_card: u32) -> FrameStart {
     match start {
-        FrameStart::AntiLag if !anti_lag || frames_on_card > 1 => FrameStart::PresentTimed,
+        FrameStart::AntiLag if !anti_lag => FrameStart::PresentTimed,
+        FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait if frames_on_card > 1 => FrameStart::PresentTimed,
         start => start,
     }
 }
@@ -714,23 +715,23 @@ pub fn simulation_frame() -> Option<u64> {
 /// The title's `gfxFrameTrace_Mark(frame, phase, value)`, which its frame-start hook calls before the title's own: at
 /// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says. A choice for NVIDIA Reflex
 /// (`VK_NV_low_latency2`'s sleep) would go in here, as Hufflez's does.
-pub fn frame_trace_mark(frame: u64, phase: u8) {
+pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     const SIMULATION_START: u8 = 1;
     const SIMULATION_END: u8 = 2;
     const PACE_WAIT: u8 = 0x0b;
     match phase {
         SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
         SIMULATION_END | PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
-        _ => return,
+        _ => return false,
     }
     if phase != PACE_WAIT || frame == u64::MAX {
-        return;
+        return false;
     }
     let start = crate::light::start();
     if start.is_some() { crate::light::simulation(); }
     match frame_start_running() {
-        FrameStart::AntiLag => {
-            policy().anti_lag_input(frame);
+        mode @ (FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait) => {
+            policy().gpu_input(frame, mode);
             crate::light::Counter::AntiLag.since(start);
         }
         FrameStart::PresentTimed => {
@@ -740,6 +741,7 @@ pub fn frame_trace_mark(frame: u64, phase: u8) {
         }
         FrameStart::Off => crate::vk::anti_lag::leave(),
     }
+    true
 }
 
 /// GetFrameStatistics's arguments checked: an entry array of `count` entries.

@@ -803,7 +803,9 @@ impl<'a> Capture<'a> {
         Ok(())
     }
     fn batch(&mut self, b: &Batch) {
-        self.data.lost = self.data.lost.saturating_add(b.dropped);
+        if !self.s.native() || self.data.start_us.is_some_and(|start| b.at_us >= start) {
+            self.data.lost = self.data.lost.saturating_add(b.dropped);
+        }
         self.data.missing_gpu = self.data.missing_gpu.saturating_add(b.missing_gpu);
         let at = Some(b.at_us);
         if let Some(s) = &b.system {

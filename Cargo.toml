@@ -8,6 +8,7 @@ members = [
     "mods/sdk",
     "mods/villain-wear",
     "mods/villain-wear/cac-menu/*",
+    "mods/wasted-extender",
 ]
 # Fixtures are standalone crates built on demand by integration tests;
 # example-mod stays standalone to demonstrate out-of-tree native mod builds.

@@ -87,9 +87,19 @@ fn own<'a>(all: &'a [DiscoveredMod], located: &[BuiltinMod], id: &str) -> Option
     all.iter().find(|mod_| mod_.id == id && &mod_.dir == dir)
 }
 
+/// Whether the built-in `id` in the mods folder `root` is there but not built.
+pub(super) fn unbuilt(root: &Path, located: &[BuiltinMod], id: &str) -> bool {
+    let plan = mods::discover_packages_with_builtins(root, located);
+    own(&plan.all, located, id).is_some_and(|found| found.library.is_none())
+}
+
+const SWITCH_ON_TO_BUILD: &str = "Switching it on builds it first, which takes a few minutes.";
+const SWITCHED_ON_UNBUILT: &str = "Switch it off and on again to build it for this version.";
+
 /// The built-in mods `located`, with the mods folder `root`. One a mod in that folder replaces
-/// is left out; with no mods folder, none can be switched.
-pub(super) fn read(root: Option<&Path>, located: &[BuiltinMod]) -> Vec<Found> {
+/// is left out; with no mods folder, none can be switched. One not built is built when switched
+/// on, unless `refused` says why mods can't be built here.
+pub(super) fn read(root: Option<&Path>, located: &[BuiltinMod], refused: Option<&str>) -> Vec<Found> {
     let readme = |dir: &Path| super::readme::named(dir, "README.md");
     let Some(root) = root else {
         return BUILT_IN
@@ -113,9 +123,14 @@ pub(super) fn read(root: Option<&Path>, located: &[BuiltinMod]) -> Vec<Found> {
         .iter()
         .filter_map(|built_in| {
             let found = own(&plan.all, located, built_in.id)?;
-            let problem = match &found.status {
-                ModStatus::Failed(why) => why.clone(),
-                ModStatus::Active | ModStatus::Disabled => String::new(),
+            let unbuilt = found.library.is_none();
+            let buildable = unbuilt && refused.is_none();
+            let problem = match (&found.status, refused) {
+                (ModStatus::Failed(_), Some(why)) if unbuilt => why.to_owned(),
+                (ModStatus::Failed(_), _) if buildable && found.enabled => SWITCHED_ON_UNBUILT.to_owned(),
+                (ModStatus::Failed(_), _) if buildable => SWITCH_ON_TO_BUILD.to_owned(),
+                (ModStatus::Failed(why), _) => why.clone(),
+                (ModStatus::Active | ModStatus::Disabled, _) => String::new(),
             };
             let folder = folder(root, built_in.id);
             let styles = if built_in.key == super::assets::VILLAIN_WEAR_KEY {
@@ -126,8 +141,8 @@ pub(super) fn read(root: Option<&Path>, located: &[BuiltinMod]) -> Vec<Found> {
             Some(Found {
                 built_in,
                 enabled: found.enabled,
-                // One that can't load can still be switched off.
-                switchable: found.enabled || problem.is_empty(),
+                // One that can't load can still be switched off; one not built, on to build it.
+                switchable: found.enabled || problem.is_empty() || buildable,
                 problem,
                 folder,
                 styles,
@@ -147,6 +162,25 @@ pub(super) fn toggle(root: &Path, located: &[BuiltinMod], id: &str, enable: bool
         bail!("{why}");
     }
     mods::save_enabled_override(root, id, enable)
+}
+
+/// The row of Kerosene while the default mods folder lacks it: switching it on builds it into
+/// that folder, where it is a library like any other from then on.
+pub(super) const KEROSENE_KEY: &str = "/kerosene";
+
+pub(super) fn kerosene_offer() -> ModEntry {
+    ModEntry {
+        file: s(KEROSENE_KEY),
+        title: s("Kerosene"),
+        label: s("Built in"),
+        byline: s("ACDevkit"),
+        description: s("A trainer and sandbox menu that F4 opens."),
+        problem: s(SWITCH_ON_TO_BUILD),
+        enabled: false,
+        switchable: true,
+        built_in: true,
+        ..ModEntry::default()
+    }
 }
 
 impl Found {

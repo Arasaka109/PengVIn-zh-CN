@@ -13,9 +13,10 @@ export struct ActivityRow {
 }
 export struct Comparison { reading: string, change: string, absolute: string }
 export struct AdminRun {
+    revision: string,
     mismatch: string, key: string, experiment: string, title: string, at: string, duration: string, reading: string, gpu: string, measurements: [Comparison], detail: string, metric-count: int, values: [float], cpu: string, driver: string, failed: bool, counted: bool, machine: string, search: string,
 }
-export struct StudyPass { graph-index: int, setup: string, initial: bool, reading: string, low: string, duration: string, compiled: string, cached: string, failed: string, ram: string, reused: bool }
+export struct StudyPass { graph-index: int, setup: string, role: string, initial: bool, reading: string, tail: string, duration: string, compiled: string, cached: string, failed: string, ram: string, reused: bool }
 export struct RunOffer {
     key: string, title: string, purpose: string, estimate: string, facts: [RunFact], search: string,
 }
@@ -27,7 +28,7 @@ export struct RunResult {
     record: string, title: string, gpu: string, finished: string, state: string, note: string, search: string,
     variants: int, passes: string, reading: string, duration: string, mismatch: string,
     facts: [RunFact], highlights: [RunFact], conditions: [RunFact],
-    shader-study: bool, trial-lows: bool, trial-duration: bool, trial-reading: bool, trials: [StudyPass],
+    shader-study: bool, trial-tail: string, trial-title: string, repeated: bool, draws: bool, trial-duration: bool, trial-reading: bool, trials: [StudyPass],
     shots: [StudyShot], metrics: [ExperimentMetric], graphs: [ExperimentGraph],
 }
 export struct RunStatus {
@@ -38,8 +39,8 @@ export struct RunSteps {
     frames: FrameStatus, stage-start: int, last-advance: int, shader-stats: [RunFact],
 }
 export struct AdminExperiment {
+    earlier: [AdminRun],
     activity: [ActivityRow], disconnected: [ActivityRow], reason: string, available: [ActivityRow], reserved: int,
-    assessment: [RunFact], verdict: string,
     metrics: [string], indices: [int], units: [string], device: bool, shaders: bool, samples: int, medians: [RunFact], summary: [RunFact],
     above: string, below: string,
     key: string, title: string, state: string, priority: string, plan: string, open: bool,
@@ -47,7 +48,7 @@ export struct AdminExperiment {
     search: string, facts: [RunFact], runs: [AdminRun],
 }
 export struct Destination { machine: bool, key: string, title: string }
-export struct IndexRow { destination: Destination, state: string, note: string, active: bool, problem: bool, priority: bool }
+export struct IndexRow { destination: Destination, state: string, note: string, active: bool, failures: string, priority: bool }
 
 export global ExperimentViews {
     pure callback clock(int) -> string;
@@ -79,6 +80,9 @@ export global Lab {
     in property <RunSteps> steps;
     in property <RunOffer> active;
     in property <string> receipt;
+    in property <string> cache-status;
+    in property <bool> cache-busy;
+    in property <bool> cache-present;
     out property <bool> working: root.session.running || root.session.automatic;
     callback command(string, string);
 }

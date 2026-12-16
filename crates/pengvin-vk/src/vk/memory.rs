@@ -1593,7 +1593,8 @@ struct Heap {
     space: u32,
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
-    card_growth: Mutex<()>,
+    card_growth: Mutex<[u64; 16]>,
+    growth_done: Condvar,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
     grown_on_caller: AtomicU64,
@@ -1616,7 +1617,8 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
-            card_growth: Mutex::new(()),
+            card_growth: Mutex::new([0; 16]),
+            growth_done: Condvar::new(),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
                 .collect(),
@@ -2608,26 +2610,35 @@ impl Heap {
     }
 
     fn card_block(&self, kind: u32, bytes: u64, reclaim: bool) -> Option<Backing> {
-        let _growth = locked(&self.card_growth);
-        if !self.ctx.device_local_fits(kind, bytes)
-            && let Some(returning) = RETURNING.spend(bytes)
-        {
-            static TIMES: AtomicU64 = AtomicU64::new(0);
-            let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
-            if times.is_power_of_two() {
-                tracing::info!(mb = bytes >> 20, returning_mb = returning >> 20, times,
-                    "image memory: a card-only block grows past the budget on the room of images the title let go of");
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        let index = heap as usize;
+        let mut pending = locked(&self.card_growth);
+        while !self.ctx.device_local_fits(kind, pending[index].saturating_add(bytes)) {
+            if pending[index] != 0 {
+                pending = self.growth_done.wait(pending).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
-            return self.make_block(kind, bytes);
-        }
-        if !self.ctx.device_local_fits(kind, bytes) {
+            if let Some(returning) = RETURNING.spend(bytes) {
+                static TIMES: AtomicU64 = AtomicU64::new(0);
+                let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::info!(mb = bytes >> 20, returning_mb = returning >> 20, times,
+                        "image memory: a card-only block grows past the budget on the room of images the title let go of");
+                }
+                break;
+            }
             self.card_room[kind as usize].store(false, Ordering::Release);
-            let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
             if !reclaim || !crate::console_side::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
                 return None;
             }
+            break;
         }
-        self.make_block(kind, bytes)
+        pending[index] = pending[index].checked_add(bytes)?;
+        drop(pending);
+        let block = self.make_block(kind, bytes);
+        locked(&self.card_growth)[index] -= bytes;
+        self.growth_done.notify_all();
+        block
     }
 
     fn take(&'static self, kind: u32, size: u64, align: u64, grow: Growth) -> Option<Allocation> {

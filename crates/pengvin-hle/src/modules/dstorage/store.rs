@@ -289,77 +289,114 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     Ok(Files { data, index, data_end, index_end })
 }
 
-/// Appends one entry and makes it visible: data record, then index record, then the index.
-fn append(store: &Store, files: &mut Files, entry: &Entry, buf: &mut Vec<u8>) -> std::io::Result<()> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
-        return Ok(());
-    }
-    let bytes = &entry.bytes.0;
-    let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
-        return Ok(());
-    };
-    let loc = Loc { offset: files.data_end, path_len, len, crc: crc(bytes) };
-    if files.data_end.saturating_add(loc.record_len()) > store.cap {
-        if !FULL.swap(true, Relaxed) {
-            tracing::info!(cap_gib = store.cap >> 30, "decoded store: full; nothing more is stored");
+#[derive(Default)]
+struct Batch {
+    scratch: Vec<u8>,
+    records: Vec<u8>,
+    pending: IndexMap,
+}
+
+impl Batch {
+    fn append(&mut self, store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
+        if self.pending.contains_key(&entry.key)
+            || store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key)
+        {
+            return Ok(());
         }
-        return Ok(());
+        let buf = &mut self.scratch;
+        let bytes = &entry.bytes.0;
+        let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+            return Ok(());
+        };
+        let loc = Loc { offset: files.data_end, path_len, len, crc: crc(bytes) };
+        if files.data_end.saturating_add(loc.record_len()) > store.cap {
+            if !FULL.swap(true, Relaxed) {
+                tracing::info!(cap_gib = store.cap >> 30, "decoded store: full; nothing more is stored");
+            }
+            return Ok(());
+        }
+        let head_len = RECORD_HEAD + entry.path.len();
+        let merge = bytes.len() <= WRITE_MERGE_MAX;
+        buf.clear();
+        buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&loc.path_len.to_le_bytes());
+        buf.extend_from_slice(&entry.key.0);
+        buf.extend_from_slice(entry.path.as_bytes());
+        if merge {
+            buf.extend_from_slice(bytes);
+        }
+        let mut record = [0u8; INDEX_RECORD];
+        record[..KEY].copy_from_slice(&entry.key.0);
+        record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
+        record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
+        record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
+        record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
+        let own = crc(&record[..INDEX_RECORD - 4]);
+        record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+        files.data.write_all_at(buf, loc.offset)?;
+        if !merge {
+            files.data.write_all_at(bytes, loc.offset + head_len as u64)?;
+        }
+        files.data_end += loc.record_len();
+        self.records.extend_from_slice(&record);
+        self.pending.insert(entry.key, loc);
+        Ok(())
     }
-    let head_len = RECORD_HEAD + entry.path.len();
-    let merge = bytes.len() <= WRITE_MERGE_MAX;
-    buf.clear();
-    buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&loc.path_len.to_le_bytes());
-    buf.extend_from_slice(&entry.key.0);
-    buf.extend_from_slice(entry.path.as_bytes());
-    if merge {
-        buf.extend_from_slice(bytes);
+
+    fn publish(&mut self, store: &Store, files: &mut Files) -> std::io::Result<()> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        files.index.write_all_at(&self.records, files.index_end)?;
+        files.index_end += self.records.len() as u64;
+        self.records.clear();
+        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        for (key, loc) in self.pending.drain() {
+            index.insert(key, loc);
+            pengvin_probe::tally!("streaming: decoded results stored", u64::from(loc.len));
+        }
+        Ok(())
     }
-    let mut record = [0u8; INDEX_RECORD];
-    record[..KEY].copy_from_slice(&entry.key.0);
-    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
-    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
-    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
-    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = crc(&record[..INDEX_RECORD - 4]);
-    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
-    files.data.write_all_at(buf, loc.offset)?;
-    if !merge {
-        files.data.write_all_at(bytes, loc.offset + head_len as u64)?;
-    }
-    files.index.write_all_at(&record, files.index_end)?;
-    files.data_end += loc.record_len();
-    files.index_end += INDEX_RECORD as u64;
-    store.index.write().unwrap_or_else(|e| e.into_inner()).insert(entry.key, loc);
-    pengvin_probe::tally!("streaming: decoded results stored", u64::from(loc.len));
-    Ok(())
 }
 
 fn write(store: &Store, mut files: Files) {
-    let mut buf = Vec::new();
+    const MAX_ENTRIES: usize = 32;
+    const MAX_BYTES: usize = 2 << 20;
+    let mut entries = Vec::with_capacity(MAX_ENTRIES);
+    let mut batch = Batch::default();
     loop {
-        let entry = {
+        {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if !WRITING.load(Acquire) {
-                    queue.clear();
-                    return;
-                }
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
-                }
+            while queue.is_empty() && WRITING.load(Acquire) {
+                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
-        };
-        if let Err(error) = append(store, &mut files, &entry, &mut buf) {
+            if !WRITING.load(Acquire) {
+                queue.clear();
+                return;
+            }
+            let mut bytes = 0;
+            while entries.len() < MAX_ENTRIES && let Some(entry) = queue.pop_front() {
+                let next = bytes + entry.bytes.0.len();
+                if bytes != 0 && next > MAX_BYTES {
+                    queue.push_front(entry);
+                    break;
+                }
+                bytes = next;
+                entries.push(entry);
+            }
+        }
+        let result = entries.drain(..)
+            .try_for_each(|entry| batch.append(store, &mut files, &entry))
+            .and_then(|()| batch.publish(store, &mut files));
+        if let Err(error) = result {
             tracing::warn!(%error, "decoded store: a write failed; nothing more is stored in this run");
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             WRITING.store(false, Release);
             queue.clear();
             return;
         }
-        if buf.capacity() > (8 << 20) {
-            buf = Vec::new();
+        if batch.scratch.capacity() > (8 << 20) {
+            batch.scratch = Vec::new();
         }
     }
 }

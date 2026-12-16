@@ -10,6 +10,7 @@ pub mod fidelityfx;
 #[path = "files_linux.rs"]
 pub mod files;
 pub(crate) mod gameinput;
+pub use gameinput::{rumble_strength, set_rumble_strength};
 pub(crate) mod gdi32;
 pub(crate) mod kernel;
 pub(crate) mod rpcrt4;

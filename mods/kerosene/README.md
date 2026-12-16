@@ -4,15 +4,19 @@ PengVIn builds [Kerosene](https://github.com/ACDevkit/Kerosene) 0.12.0-alpha
 (ACDevkit, MIT), a trainer and sandbox menu that F4 opens, as a native mod
 (`pengvin_mod_v2`, ABI 2.5) and installs it switched off.
 
-- **Build.** `install.sh` builds `mods/kerosene` beside `pengvin` when GCC's
-  C++ compiler (`$CXX`, or `c++`) is present. Without one, or if Kerosene does
-  not build, the install goes on without it and says so.
-- **Install.** `pengvin install --kerosene <mods/kerosene>` (what `install.sh`
-  runs) copies the library to `<data home>/PengVIn/mods/Kerosene.so.disabled`
+- **Build.** The launcher's Mods page lists Kerosene in the default mods folder
+  until it is there. Switching it on builds `mods/kerosene` from PengVIn's
+  source, which needs GCC's C++ compiler (`$CXX`, or `c++`), and switches it on.
+  `install.sh` does not build it. If it does not build, the page says why and
+  where the build log is.
+- **Install.** The build copies the library to `<data home>/PengVIn/mods/Kerosene.so`
   (`~/.local/share/PengVIn/mods/` unless `XDG_DATA_HOME` is set) and Kerosene's
-  data, with the README the launcher shows, to `mods/.data/Kerosene/`, the
-  folder the host gives the mod.
-- **Updates.** If `Kerosene.so` or `Kerosene.so.disabled` is already there, that
+  data, with the README the launcher shows, to `mods/.pengvin/data/Kerosene/`,
+  the folder the host gives the mod.
+- **Updates.** `pengvin install --source <checkout>` (what `install.sh` runs)
+  builds Kerosene again when it is switched on (`Kerosene.so`) and its source
+  changed, and otherwise reuses the build it kept. If `Kerosene.so` or
+  `Kerosene.so.disabled` is already there, that
   file is replaced, so the switch survives. Only the files in `upstream/data/`
   and `data/` are written; the ones it writes itself (`settings.ini`, `state.ini`,
   `bookmarks.txt`, `training.ini`, `bodyshape.ini`, `outfits.ini`, `backup/`,

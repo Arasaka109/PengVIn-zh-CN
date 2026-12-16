@@ -61,11 +61,11 @@ const MIB_4: u64 = 4 << 20;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapProperties {
-    kind: u32,
-    cpu_pages: u32,
-    pool: u32,
-    creation_nodes: u32,
-    visible_nodes: u32,
+    pub(crate) kind: u32,
+    pub(crate) cpu_pages: u32,
+    pub(crate) pool: u32,
+    pub(crate) creation_nodes: u32,
+    pub(crate) visible_nodes: u32,
 }
 
 #[repr(C)]

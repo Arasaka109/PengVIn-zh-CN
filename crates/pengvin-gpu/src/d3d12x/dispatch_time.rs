@@ -18,6 +18,7 @@ use std::{
 
 use pengvin_core::measurement::{ComputePath, instruments};
 
+#[derive(Clone, Copy)]
 pub struct Timing {
     pub row: [u64; 6],
     pub path: ComputePath,
@@ -30,12 +31,9 @@ struct Program {
 }
 struct State {
     programs: HashMap<u32, Vec<Program>>,
-    pending: Vec<(u32, Timing)>,
+    queries: Queries<Timing>,
     samples: u32,
     stride: u32,
-    pool: Option<VkQueryPool>,
-    count: u32,
-    limit: u32,
 }
 static STUDY: OnceLock<Mutex<State>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -85,10 +83,7 @@ pub fn select(game: &Path, indices: &[u32]) -> Result<(), String> {
     STUDY
         .set(Mutex::new(State {
             programs,
-            pool: None,
-            pending: vec![],
-            count: 0,
-            limit: indices.len() as u32 * samples,
+            queries: Queries::new(indices.len() as u32 * samples),
             samples,
             stride,
         }))
@@ -99,6 +94,7 @@ pub(super) fn studying() -> bool {
 }
 
 pub fn start() {
+    DRAW_ACTIVE.store(DRAW.get().is_some(), Ordering::Relaxed);
     if STUDY.get().is_some() {
         ACTIVE.store(true, Ordering::Relaxed)
     }
@@ -146,23 +142,9 @@ pub(super) fn begin(
     }
     selected.used += 1;
     let index = selected.index;
-    let pool = match state.pool {
-        Some(p) => p,
-        None => {
-            let p = vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, state.limit * 2, 0)?;
-            state.pool = Some(p);
-            p
-        }
-    };
-    let slot = state.count * 2;
-    state.count += 1;
-    if state.count == state.limit {
-        ACTIVE.store(false, Ordering::Relaxed);
-    }
-    unsafe { (vk.ctx.dev.cmd_reset_query_pool)(cmd, pool, slot, 2) };
-    vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
-    state.pending.push((
-        slot,
+    let mark = state.queries.begin(
+        vk,
+        cmd,
         Timing {
             path,
             row: [
@@ -174,62 +156,201 @@ pub(super) fn begin(
                 groups[2].into(),
             ],
         },
-    ));
-    Some((pool, slot + 1))
+        false,
+    );
+    if state.queries.full() {
+        ACTIVE.store(false, Ordering::Relaxed);
+    }
+    mark
 }
+
+struct Queries<T> {
+    pending: Vec<(u32, T)>,
+    pool: Option<VkQueryPool>,
+    count: u32,
+    limit: u32,
+}
+
+impl<T: Copy> Queries<T> {
+    fn new(limit: u32) -> Self {
+        Self {
+            pending: Vec::new(),
+            pool: None,
+            count: 0,
+            limit,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.count >= self.limit
+    }
+
+    fn begin(
+        &mut self,
+        vk: &VkBackend,
+        cmd: VkCommandBuffer,
+        data: T,
+        rendering: bool,
+    ) -> Option<(VkQueryPool, u32)> {
+        if self.full() {
+            return None;
+        }
+        let pool = match self.pool {
+            Some(p) => p,
+            None => {
+                let reset = if rendering {
+                    if !vk.ctx.host_query_reset {
+                        return None;
+                    }
+                    Some(vk.ctx.dev.reset_query_pool?)
+                } else {
+                    None
+                };
+                let p =
+                    vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, self.limit * 2, 0)?;
+                if let Some(reset) = reset {
+                    unsafe { reset(vk.device, p, 0, self.limit * 2) };
+                }
+                self.pool = Some(p);
+                p
+            }
+        };
+        let slot = self.count * 2;
+        self.count += 1;
+        if !rendering {
+            unsafe { (vk.ctx.dev.cmd_reset_query_pool)(cmd, pool, slot, 2) };
+        }
+        vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
+        self.pending.push((slot, data));
+        Some((pool, slot + 1))
+    }
+
+    fn drain(&mut self, mut record: impl FnMut(T, u64)) {
+        let Some(&(first, _)) = self.pending.first() else {
+            return;
+        };
+        let Some(pool) = self.pool else { return };
+        let Some(vk) = backend::get() else {
+            return;
+        };
+        use crate::vk::ffi;
+        let count = self.count * 2 - first;
+        let mut values = vec![[0u64; 2]; count as usize];
+        let result = unsafe {
+            (vk.ctx.dev.get_query_pool_results)(
+                vk.device,
+                pool,
+                first,
+                count,
+                size_of_val(&values[..]),
+                values.as_mut_ptr().cast(),
+                16,
+                ffi::VK_QUERY_RESULT_64_BIT | ffi::VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+            )
+        };
+        if !matches!(result, ffi::VK_SUCCESS | ffi::VK_NOT_READY) {
+            return;
+        }
+        self.pending.retain(|(slot, item)| {
+            let i = (*slot - first) as usize;
+            let [a, start_ready] = values[i];
+            let [b, end_ready] = values[i + 1];
+            if start_ready == 0 || end_ready == 0 {
+                return true;
+            }
+            let ns =
+                (b.saturating_sub(a) as f64 * f64::from(vk.ctx.timestamp_period_ns)).round() as u64;
+            if ns > 0 {
+                record(*item, ns);
+            }
+            false
+        });
+    }
+}
+
+struct DrawTarget {
+    digest: [u8; 32],
+    native: bool,
+    metric: instruments::Metric,
+    queries: Mutex<Queries<(u64, u32)>>,
+}
+
+static DRAW: OnceLock<DrawTarget> = OnceLock::new();
+static DRAW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn select_draw() -> Result<(), String> {
+    let Some(metric) = instruments::metric("gpu.draw_ms") else {
+        return Ok(());
+    };
+    let mut digest = [0; 32];
+    for (index, word) in digest.chunks_exact_mut(8).enumerate() {
+        let value = instruments::parameter(&format!("pixel.sha{index}"))
+            .ok_or("Missing pixel shader digest")?;
+        word.copy_from_slice(&value.to_be_bytes());
+    }
+    let native = match instruments::parameter("pixel.native") {
+        Some(n @ 0..=1) => n == 1,
+        _ => return Err("Missing pixel shader implementation".into()),
+    };
+    DRAW.set(DrawTarget {
+        digest,
+        native,
+        metric,
+        queries: Mutex::new(Queries::new(2048)),
+    })
+    .map_err(|_| "Pixel shader already selected".into())
+}
+
+pub(super) fn selected_pixel(code: &[u8], native: impl FnOnce() -> bool) -> Option<u32> {
+    use sha2::{Digest, Sha256};
+    let target = DRAW.get()?;
+    (Sha256::digest(code)[..] == target.digest && native() == target.native)
+        .then(|| pengvin_shader::spirv::program_id(code))
+}
+
+#[inline]
+pub(super) fn draws_active() -> bool {
+    DRAW_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn draw(
+    vk: &VkBackend,
+    cmd: VkCommandBuffer,
+    kind: u32,
+    program: u32,
+) -> Option<(VkQueryPool, u32)> {
+    let mut queries = DRAW.get()?.queries.lock().ok()?;
+    let allowed = POSITION.load(Ordering::Relaxed) * queries.limit / 1000 + 1;
+    if queries.count >= allowed
+        || !vk.supports_clock_query(vk.queue_family(QueueKind::from_d3d12(kind)?))
+    {
+        return None;
+    }
+    let pair = queries.begin(vk, cmd, (crate::light::at_us(), program), true);
+    if queries.full() {
+        DRAW_ACTIVE.store(false, Ordering::Relaxed);
+    }
+    pair
+}
+
 pub(super) fn end(vk: &VkBackend, cmd: VkCommandBuffer, (pool, slot): (VkQueryPool, u32)) {
     vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, slot);
 }
 pub fn drain() -> Vec<Timing> {
-    let mut rows = vec![];
-    let Some(study) = STUDY.get() else {
-        return rows;
-    };
-    let Ok(mut state) = study.lock() else {
-        return rows;
-    };
-    let Some(&(first, _)) = state.pending.first() else {
-        return rows;
-    };
-    let Some(pool) = state.pool else { return rows };
-    let Some(vk) = backend::get() else {
-        return rows;
-    };
-    use crate::vk::ffi;
-    let count = state.count * 2 - first;
-    let mut values = vec![[0u64; 2]; count as usize];
-    let result = unsafe {
-        (vk.ctx.dev.get_query_pool_results)(
-            vk.device,
-            pool,
-            first,
-            count,
-            size_of_val(&values[..]),
-            values.as_mut_ptr().cast(),
-            16,
-            ffi::VK_QUERY_RESULT_64_BIT | ffi::VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
-        )
-    };
-    if !matches!(result, ffi::VK_SUCCESS | ffi::VK_NOT_READY) {
-        return rows;
+    if let Some(target) = DRAW.get()
+        && let Ok(mut queries) = target.queries.lock()
+    {
+        queries
+            .drain(|(at, program), ns| target.metric.record_at(at, Some(program), ns as f64 / 1e6));
     }
-    state.pending.retain(|(slot, timing)| {
-        let i = (*slot - first) as usize;
-        let mut row = timing.row;
-        let [a, start_ready] = values[i];
-        let [b, end_ready] = values[i + 1];
-        if start_ready == 0 || end_ready == 0 {
-            return true;
-        }
-        row[2] =
-            (b.saturating_sub(a) as f64 * f64::from(vk.ctx.timestamp_period_ns)).round() as u64;
-        if row[2] > 0 {
-            rows.push(Timing {
-                row,
-                path: timing.path,
-            })
-        }
-        false
-    });
+    let mut rows = Vec::new();
+    if let Some(study) = STUDY.get()
+        && let Ok(mut state) = study.lock()
+    {
+        state.queries.drain(|mut timing, ns| {
+            timing.row[2] = ns;
+            rows.push(timing);
+        });
+    }
     rows
 }

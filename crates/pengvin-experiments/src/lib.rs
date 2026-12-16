@@ -1,6 +1,6 @@
 use pengvin_core::bench_stats;
-mod analysis;
 mod cache;
+mod compiler;
 mod confinement;
 mod display;
 mod evidence;
@@ -32,6 +32,7 @@ use std::{
     time::Instant,
 };
 
+pub use cache::{cache_size, clear_cache};
 pub use evidence::{Diagnosis, ReportIssue};
 pub use executor::Report;
 pub use model::{Config, Effective};

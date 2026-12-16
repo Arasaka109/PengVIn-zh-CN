@@ -237,6 +237,13 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
 /// next present, and the lock's end must come after it (a frame or two in play).
 const WHEEL_HINT_LEAD: Duration = Duration::from_millis(50);
 
+// Start the compositor's lead time on the first hint, even before the
+// title confirms the picker. A hold then pays no second delay.
+fn wheel_hint_ready(first: &mut Option<Instant>, now: Instant, confirmed: bool) -> bool {
+    let at = *first.get_or_insert(now);
+    confirmed && now.duration_since(at) >= WHEEL_HINT_LEAD
+}
+
 fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
     // Not over the radio menu: the mouse picks nothing there.
     let on = in_wheel() && pengvin_loader::rico_enabled() && !pengvin_loader::keyboard_events::radio_wheel_open();
@@ -261,8 +268,10 @@ fn wheel_arrow(state: &mut Capture, pointer: &Pointer, now: Instant) {
         if !window::set_cursor_position_hint(hint.0, hint.1) {
             return;
         }
-        let at = *state.wheel_hint.get_or_insert(now);
-        if now.duration_since(at) >= WHEEL_HINT_LEAD && window::set_pointer_confined(true) {
+        let confirmed = pengvin_loader::keyboard_events::wheel_cursor_ready();
+        if wheel_hint_ready(&mut state.wheel_hint, now, confirmed)
+            && window::set_pointer_confined(true)
+        {
             state.wheel_free = true;
             state.wheel_stale = Some((pointer.x, pointer.y));
             tracing::info!(
@@ -347,6 +356,22 @@ pub(in crate::modules::gameinput) fn minigame_stick() -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hint_alone_never_unlocks_the_pointer_and_confirmation_does_not_restart_the_lead() {
+        let start = Instant::now();
+        let mut first = None;
+        for (ms, confirmed, ready) in [
+            (0, false, false),
+            (100, false, false), // tap longer than the compositor lead
+            (150, true, true),   // the picker appears on a hold
+        ] {
+            assert_eq!(wheel_hint_ready(&mut first, start + Duration::from_millis(ms), confirmed), ready);
+        }
+        let mut early = None;
+        assert!(!wheel_hint_ready(&mut early, start, true));
+        assert!(wheel_hint_ready(&mut early, start + WHEEL_HINT_LEAD, true));
+    }
 
     #[test]
     fn allow_look_releases_capture_when_keyboard_mouse_is_off() {

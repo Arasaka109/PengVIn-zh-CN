@@ -190,7 +190,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
-        "display.frame_generation_frames" => display.frame_generation != FrameGeneration::Off,
+        "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr_gen && (!mfg || display.frame_generation_frames.get() == 2),
         "display.mfg_lean" | "display.mfg_decisive" => mfg && display.frame_generation_frames.get() >= 3,
         "discord.custom_icon" | "discord.custom_small_icon" => {

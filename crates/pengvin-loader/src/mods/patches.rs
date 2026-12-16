@@ -955,12 +955,15 @@ impl RuntimeHooks {
         ))
     }
 
+    /// `original`, if given, holds the trampoline before the jump at `target` goes live, so that
+    /// a thread entering `detour` at once can call it. It is `0` again if the jump is not placed.
     pub(crate) fn install(
         &self,
         mod_id: &str,
         target: usize,
         expected: Option<&[u8]>,
         detour: usize,
+        original: Option<&AtomicUsize>,
     ) -> std::result::Result<usize, RuntimeDetourError> {
         if target < MIN_VALID_ADDR || detour < MIN_VALID_ADDR {
             return Err(RuntimeDetourError::Invalid(
@@ -1022,12 +1025,19 @@ impl RuntimeHooks {
 
         let mut patch_bytes = jump.to_vec();
         patch_bytes.resize(len, 0x90);
+        let tramp_addr = trampoline.get();
+        if let Some(original) = original {
+            original.store(tramp_addr, Ordering::SeqCst);
+        }
         // SAFETY: `target..end` is verified readable code; `patch_code_atomic` temporarily opens
         // RWX, writes the leading jump atomically, flushes ordering, and restores RX.
-        unsafe { patch_code_atomic(target, &patch_bytes) }
-            .map_err(|_err| RuntimeDetourError::Invalid("failed to patch target code"))?;
+        if unsafe { patch_code_atomic(target, &patch_bytes) }.is_err() {
+            if let Some(original) = original {
+                original.store(0, Ordering::SeqCst);
+            }
+            return Err(RuntimeDetourError::Invalid("failed to patch target code"));
+        }
 
-        let tramp_addr = trampoline.get();
         active.insert(
             target,
             RuntimeDetour {
@@ -1112,14 +1122,16 @@ impl Default for RuntimeHooks {
 /// Installs a runtime detour owned by `mod_id` at `target` jumping to `detour`.
 ///
 /// Passing `None` or `Some(&[])` for `expected` auto-decodes the leading >= 5 instruction bytes.
-/// Returns the callable original-prologue trampoline on success, or a structured collision/error.
+/// Returns the callable original-prologue trampoline on success, or a structured collision/error;
+/// `original` is as in [`RuntimeHooks::install`].
 pub(crate) fn install_runtime_detour(
     mod_id: &str,
     target: usize,
     expected: Option<&[u8]>,
     detour: usize,
+    original: Option<&AtomicUsize>,
 ) -> std::result::Result<usize, RuntimeDetourError> {
-    runtime_hooks().install(mod_id, target, expected, detour)
+    runtime_hooks().install(mod_id, target, expected, detour, original)
 }
 
 /// Removes a runtime detour at `target` if and only if it is owned by `mod_id`.
@@ -1939,12 +1951,14 @@ mod tests {
                 "mod-a",
                 target,
                 Some(&[0x90; 5]),
-                detour_fn as *const () as usize
+                detour_fn as *const () as usize,
+                Some(&TRAMP),
             ),
             Err(RuntimeDetourError::Invalid(
                 "target bytes do not match expected prologue"
             ))
         );
+        assert_eq!(TRAMP.load(Ordering::Acquire), 0);
         assert_eq!(call(2, 5), 7);
 
         // Matching expected bytes install cleanly and expose trampoline.
@@ -1953,9 +1967,10 @@ mod tests {
             target,
             Some(&original_code[..5]),
             detour_fn as *const () as usize,
+            Some(&TRAMP),
         )
         .unwrap();
-        TRAMP.store(trampoline, Ordering::Release);
+        assert_eq!(TRAMP.load(Ordering::Acquire), trampoline);
         assert_eq!(trampoline_for(target), Some(trampoline));
         assert_eq!(call(2, 5), 73);
 
@@ -1975,7 +1990,7 @@ mod tests {
 
         // Empty `expected` slice skips verification just like `None`.
         let tramp2 =
-            install_runtime_detour("mod-a", target, Some(&[]), detour_fn as *const () as usize)
+            install_runtime_detour("mod-a", target, Some(&[]), detour_fn as *const () as usize, None)
                 .unwrap();
         TRAMP.store(tramp2, Ordering::Release);
         assert_eq!(call(2, 5), 73);
@@ -1998,10 +2013,10 @@ mod tests {
 
         let hooks = RuntimeHooks::new();
         hooks
-            .install("alpha", target1, None, detour_a as *const () as usize)
+            .install("alpha", target1, None, detour_a as *const () as usize, None)
             .unwrap();
         hooks
-            .install("gamma", target2, None, detour_b as *const () as usize)
+            .install("gamma", target2, None, detour_b as *const () as usize, None)
             .unwrap();
 
         // Cross-mod collision at `target1` (even when passing original expected bytes) records a collision.
@@ -2016,7 +2031,8 @@ mod tests {
                 "beta",
                 target1,
                 Some(&code[..5]),
-                detour_b as *const () as usize
+                detour_b as *const () as usize,
+                None
             ),
             Err(RuntimeDetourError::Collision(want_collision.clone()))
         );

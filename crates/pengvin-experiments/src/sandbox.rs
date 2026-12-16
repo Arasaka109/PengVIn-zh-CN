@@ -22,40 +22,43 @@ pub struct Profile {
     pub compile_keep_free: u64,
     pub swap_max: u64,
     pub saves: PathBuf,
-    pub preferences: Vec<PathBuf>,
+    pub preference_error: Option<String>,
     pub snapshot: Vec<(PathBuf, Vec<u8>)>,
     pub certificate: PathBuf,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
 impl Profile {
-    pub fn prepare(mut self) -> Result<Self> {
-        let p = &mut self;
-        ensure!(
-            p.game.is_dir() && p.deps.is_absolute(),
-            "the title is not installed"
-        );
-        if !p.preferences.is_empty() {
-            let root = p.saves.canonicalize()?;
-            let mut remaining = 1 << 20;
-            for relative in &p.preferences {
-                ensure!(
-                    relative
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_))),
-                    "invalid title preferences"
-                );
-                let path = root.join(relative);
-                let md = path.symlink_metadata()?;
-                ensure!(
-                    md.is_file() && md.len() <= remaining && path.canonicalize()? == path,
-                    "invalid title preferences"
-                );
-                remaining -= md.len();
-                p.snapshot.push((relative.clone(), fs::read(path)?));
-            }
+    pub fn prepare(mut self, files: std::io::Result<Vec<PathBuf>>) -> Result<Self> {
+        ensure!(self.game.is_dir() && self.deps.is_absolute(), "the title is not installed");
+        if let Err(error) = self.read_preferences(files) {
+            self.snapshot.clear();
+            self.preference_error = Some(error.to_string());
         }
         Ok(self)
+    }
+    fn read_preferences(&mut self, files: std::io::Result<Vec<PathBuf>>) -> Result<()> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        use std::io::Read;
+        let files = files.context("Could not read the title's profile.")?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let root = fs::File::open(&self.saves).context("Could not open the saves folder.")?;
+        let mut remaining = 32 << 20;
+        for relative in files {
+            ensure!(relative.components().all(|c| matches!(c, std::path::Component::Normal(_))), "The profile contains an invalid file name.");
+            let file = fs::File::from(openat2(&root, &relative, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS).context("Could not open a profile file inside the saves folder.")?);
+            let metadata = file.metadata()?;
+            ensure!(metadata.is_file(), "A profile entry is not a regular file.");
+            ensure!(metadata.len() <= remaining, "The title's profile exceeds 32 MiB.");
+            let mut bytes = Vec::new();
+            file.take(metadata.len()+1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 == metadata.len(), "The profile changed while it was being read.");
+            remaining -= metadata.len();
+            self.snapshot.push((relative, bytes));
+        }
+        Ok(())
     }
     pub fn check(&self, study: &crate::model::Settings) -> Result<()> {
         if let Some(plan) = &study.radv {
@@ -65,6 +68,9 @@ impl Profile {
                     && plan.upstream == pengvin_core::radv::COMMIT,
                 "This experiment needs the local Mesa checkout and build tools."
             );
+        }
+        if study.launches_title() && let Some(message) = &self.preference_error {
+            anyhow::bail!("{message}");
         }
         ensure!(
             !study.launches_title() || !self.snapshot.is_empty(),
@@ -242,8 +248,8 @@ fn nix_rust() -> Option<PathBuf> {
     })
 }
 
-fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<Command> {
-    let mut cmd = limited(reserve, 0, false)?;
+fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(Command, u64)> {
+    let (mut cmd, limit) = limited(reserve, 0, false)?;
     cmd.args([
         "--setenv",
         "HOME",
@@ -269,7 +275,7 @@ fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<Co
             root.join(NIX_CARGO_CONFIG),
             "/build/cargo/config.toml",
         );
-        return Ok(cmd);
+        return Ok((cmd, limit));
     }
     let rustup = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
@@ -293,7 +299,7 @@ fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<Co
             );
         }
     }
-    Ok(cmd)
+    Ok((cmd, limit))
 }
 
 fn compiler_id(bytes: &[u8]) -> String {
@@ -322,7 +328,7 @@ pub async fn ready() -> Result<String> {
     let channel = channel()?;
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        base_compiler(None, &channel, 2048)?
+        base_compiler(None, &channel, 2048)?.0
             .args(["--", "sh", "-ec", "cargo -V >/dev/null; exec rustc -vV"])
             .output(),
     )
@@ -363,7 +369,7 @@ pub async fn ready() -> Result<String> {
 }
 
 pub fn extract(view: &Path, reserve: u64) -> Result<Command> {
-    let mut cmd = limited(reserve, 0, false)?;
+    let (mut cmd, _) = limited(reserve, 0, false)?;
     storage::folder(&view.join("src"))?;
     bind(&mut cmd, "--bind", view.join("src"), "/src");
     bind(&mut cmd, "--ro-bind", view.join("base.tar"), "/base.tar");
@@ -393,14 +399,12 @@ pub fn radv(
     profile: &Profile,
     key: &str,
 ) -> Result<Command> {
-    let mut cmd = limited(profile.compile_keep_free, 0, false)?;
+    let (mut cmd, limit) = limited(profile.compile_keep_free, 0, false)?;
     bind(&mut cmd, "--ro-bind", profile.deps.join("venv"), "/venv");
     bind(&mut cmd, "--ro-bind", archive, "/mesa.tar");
     bind(&mut cmd, "--ro-bind", patch, "/mesa.patch");
     bind(&mut cmd, "--bind", root, "/work");
-    let jobs = std::thread::available_parallelism()
-        .map_or(1, |v| v.get().min(4))
-        .to_string();
+    let jobs = build_jobs(limit, 4);
     cmd.args(["--setenv","HOME","/home/experiment","--setenv","LANG","C.UTF-8","--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:$PATH"
 mkdir source
@@ -412,7 +416,7 @@ shift
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix=/deps/mesa-inst "$@"
 ninja -C /work/build -j "$jobs" src/amd/vulkan/libvulkan_radeon.so
 strip --strip-debug -o /work/libvulkan_radeon.so /work/build/src/amd/vulkan/libvulkan_radeon.so
-"#,"radv",&jobs]).args(pengvin_core::radv::OPTIONS).arg(format!("-Dradv-build-id={}",&key[..40])).stdout(Stdio::null()).stderr(Stdio::null());
+"#,"radv",&jobs]).args(pengvin_core::radv::OPTIONS).arg(format!("-Dradv-build-id={}",&key[..40])).stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -421,12 +425,10 @@ pub fn compile(view: &Path, tree: &str, reserve: u64) -> Result<Command> {
     let output = view.join("output");
     storage::folder(&build)?;
     storage::folder(&output)?;
-    let mut cmd = base_compiler(Some(&build), &channel()?, reserve)?;
+    let (mut cmd, limit) = base_compiler(Some(&build), &channel()?, reserve)?;
     bind(&mut cmd, "--bind", &output, "/output");
     bind(&mut cmd, "--ro-bind", view.join("src"), "/src");
-    let jobs = std::thread::available_parallelism()
-        .map_or(1, |n| n.get().min(6))
-        .to_string();
+    let jobs = build_jobs(limit, 6);
     cmd.args([
         "--chdir",
         "/src",
@@ -442,8 +444,7 @@ printf '%s' "$1" >/output/revision
         tree,
         &jobs,
     ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -459,7 +460,12 @@ pub enum Phase<'a> {
     Diagnostics(&'a Path),
 }
 
-fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<Command> {
+fn build_jobs(limit_mib: u64, max: usize) -> String {
+    let by_memory = (limit_mib.saturating_sub(2048) / 2048).max(1) as usize;
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(max).min(by_memory)).to_string()
+}
+
+fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<(Command, u64)> {
     ensure!(
         std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists()),
@@ -495,7 +501,7 @@ fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<Command> {
     ]);
     let mut cmd = bwrap(cmd);
     crate::filter::install(&mut cmd, benchmark)?;
-    Ok(cmd)
+    Ok((cmd, limit))
 }
 
 fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
@@ -504,7 +510,7 @@ fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
     } else {
         (profile.compile_keep_free, 0)
     };
-    let mut cmd = limited(reserve, swap, true)?;
+    let (mut cmd, _) = limited(reserve, swap, true)?;
     cmd.args([
         "--setenv",
         "HOME",
@@ -669,6 +675,6 @@ pub fn benchmark(
         "measure",
         "/request.json",
     ]);
-    cmd.stderr(Stdio::null()).stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped()).stdout(Stdio::piped());
     Ok(cmd)
 }

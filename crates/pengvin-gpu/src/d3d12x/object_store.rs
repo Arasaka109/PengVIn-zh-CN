@@ -21,7 +21,6 @@ struct ObjectIoStats {
     title_us: AtomicU64,
     title_max_us: AtomicU64,
     title_slow_2ms: AtomicU64,
-    preload_hits: AtomicU64,
 }
 
 static OBJECT_IO: ObjectIoStats = ObjectIoStats::new();
@@ -37,7 +36,6 @@ impl ObjectIoStats {
             title_us: AtomicU64::new(0),
             title_max_us: AtomicU64::new(0),
             title_slow_2ms: AtomicU64::new(0),
-            preload_hits: AtomicU64::new(0),
         }
     }
 
@@ -58,19 +56,14 @@ impl ObjectIoStats {
         }
     }
 
-    fn note_preload_hit(&self) {
-        self.preload_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn any(&self) -> bool {
-        self.disk_reads.load(Ordering::Relaxed) > 0 || self.preload_hits.load(Ordering::Relaxed) > 0
+        self.disk_reads.load(Ordering::Relaxed) > 0
     }
 
     fn line(&self) -> String {
         format!(
             "obj_disk_reads={} obj_disk_us={} obj_disk_max_us={} obj_disk_slow_2ms={} \
-             obj_title_reads={} obj_title_us={} obj_title_max_us={} obj_title_slow_2ms={} \
-             obj_preload_hits={}",
+             obj_title_reads={} obj_title_us={} obj_title_max_us={} obj_title_slow_2ms={}",
             self.disk_reads.load(Ordering::Relaxed),
             self.disk_us.load(Ordering::Relaxed),
             self.disk_max_us.load(Ordering::Relaxed),
@@ -79,7 +72,6 @@ impl ObjectIoStats {
             self.title_us.load(Ordering::Relaxed),
             self.title_max_us.load(Ordering::Relaxed),
             self.title_slow_2ms.load(Ordering::Relaxed),
-            self.preload_hits.load(Ordering::Relaxed),
         )
     }
 }
@@ -245,10 +237,10 @@ impl ObjectStore {
                 None
             }
         });
-        if preload::on() {
-            preload::start(&root);
+        if read_ahead::on() {
+            read_ahead::start(&root);
         } else {
-            report_cache_opened(&root, || preload::listed_count(&root));
+            report_cache_opened(&root, || read_ahead::listed_count(&root));
         }
         Self {
             root,
@@ -295,7 +287,7 @@ impl ObjectStore {
     }
 
     pub(super) fn cache_observation(&self) -> Option<ShaderObjectCache> {
-        cache_observation(&self.root, preload::listed_count(&self.root))
+        cache_observation(&self.root, read_ahead::listed_count(&self.root))
     }
 
     fn entry_path_in(dir: &Path, key: &[u8; 32]) -> PathBuf {
@@ -379,17 +371,6 @@ impl ObjectStore {
         let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
-        }
-        if preload::on() {
-            preload::start(&self.root);
-            if let Some(binary) = preload::take(key) {
-                if pengvin_probe::ON {
-                    OBJECT_IO.note_preload_hit();
-                }
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.bytes_loaded.fetch_add(binary.len() as u64, Ordering::Relaxed);
-                return Some(binary);
-            }
         }
         let path = self.entry_path(key);
         let start = pengvin_probe::ON.then(std::time::Instant::now);
@@ -852,29 +833,16 @@ fn hex_32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-mod preload {
-    use std::collections::{HashMap, HashSet};
-    use std::path::{Path, PathBuf};
+/// Reads the listed objects once at the start, so that a load finds its file in the kernel's page cache rather than on
+/// the disk. Nothing is kept here: that memory is the kernel's to take back.
+mod read_ahead {
+    use std::collections::HashSet;
+    use std::io::Read as _;
+    use std::path::Path;
     use std::sync::OnceLock;
-    use pengvin_probe::Mutex;
     use super::super::objects::warm;
 
     const CAP_BYTES: u64 = 1024 << 20;
-
-    // A worker can consume a binary before preload reaches it. Suppress the redundant
-    // read in this process only. The title's successful asks alone update made.inputs.
-    struct Preload {
-        binaries: HashMap<[u8; 32], Vec<u8>>,
-        consumed: Option<HashSet<[u8; 32]>>,
-    }
-
-    static PRELOAD: std::sync::LazyLock<Mutex<Preload>> = std::sync::LazyLock::new(|| {
-        Mutex::new(Preload { binaries: HashMap::new(), consumed: Some(HashSet::new()) })
-    });
-
-    fn preload() -> pengvin_probe::MutexGuard<'static, Preload> {
-        PRELOAD.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     static STARTED: OnceLock<()> = OnceLock::new();
 
@@ -885,22 +853,20 @@ mod preload {
         })
     }
 
-    pub(super) fn take(key: &[u8; 32]) -> Option<Vec<u8>> {
-        let mut state = preload();
-        if let Some(seen) = &mut state.consumed {
-            seen.insert(*key);
-        }
-        state.binaries.remove(key)
-    }
-
     pub(super) fn start(root: &Path) {
         if STARTED.set(()).is_err() {
             return;
         }
-        let worker_root = root.to_path_buf();
-        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-preload", 0, move || run(worker_root)) {
-            preload().consumed = None;
-            tracing::warn!(%why, "shader objects: no thread to preload with");
+        let of = root.to_path_buf();
+        let run = move || {
+            let listed = listed_keys(&of);
+            super::report_cache_opened(&of, || listed.len());
+            let started = std::time::Instant::now();
+            let (read, bytes) = read(&of, &listed, CAP_BYTES);
+            tracing::info!(listed = listed.len(), read, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: read ahead");
+        };
+        if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-ahead", 0, run) {
+            tracing::warn!(%why, "shader objects: no thread to read ahead with");
             super::report_cache_opened(root, || listed_count(root));
         }
     }
@@ -909,8 +875,7 @@ mod preload {
         if let Some(keys) = warm::listed_keys(root) {
             return keys;
         }
-        // Older stores have only keys, insufficient to create live objects. Keep their
-        // RAM preload until the first run records full inputs in this namespace.
+        // Older stores have only keys, until the first run records full inputs in this namespace.
         let bytes = std::fs::read(root.join("used.keys")).unwrap_or_default();
         let mut seen = HashSet::new();
         let mut keys: Vec<_> = bytes.as_chunks::<32>().0.iter().rev().copied()
@@ -923,37 +888,22 @@ mod preload {
         listed_keys(root).len()
     }
 
-    fn run(root: PathBuf) {
-        let listed = listed_keys(&root);
-        super::report_cache_opened(&root, || listed.len());
-        let started = std::time::Instant::now();
-        let cap = CAP_BYTES;
+    /// Reads the objects of `keys`, the last used first, until `cap` bytes; returns how many there were, and their bytes.
+    pub(super) fn read(root: &Path, keys: &[[u8; 32]], cap: u64) -> (u64, u64) {
         let (mut read, mut bytes) = (0u64, 0u64);
-        // Preload most recently used shader objects first so recent gameplay areas never miss
-        // into synchronous title-thread disk reads if the RAM cap is reached.
-        for key in listed.iter().rev() {
+        let mut buf = Vec::new();
+        for key in keys.iter().rev() {
             if bytes >= cap {
                 break;
             }
-            if preload().consumed.as_ref().is_some_and(|seen| seen.contains(key)) {
-                continue;
-            }
-            let Ok(mut raw) = std::fs::read(super::ObjectStore::entry_path_in(&root, key)) else {
-                continue;
-            };
-            if super::check_entry(&raw).is_err() {
-                continue;
-            }
-            raw.drain(..super::HEADER_LEN);
-            let mut state = preload();
-            if !state.consumed.as_ref().is_some_and(|seen| seen.contains(key)) {
-                bytes += raw.len() as u64;
+            buf.clear();
+            let path = super::ObjectStore::entry_path_in(root, key);
+            if let Ok(len) = std::fs::File::open(path).and_then(|mut file| file.read_to_end(&mut buf)) {
                 read += 1;
-                state.binaries.insert(*key, raw);
+                bytes += len as u64;
             }
         }
-        preload().consumed = None;
-        tracing::info!(listed = listed.len(), read, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: preloaded into RAM");
+        (read, bytes)
     }
 }
 
@@ -1063,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_lists_distinct_preload_keys_for_the_active_store_only() {
+    fn benchmark_lists_distinct_keys_for_the_active_store_only() {
         let scratch = Scratch::new("benchmark-cache");
         let store = scratch.store();
         let other_identity = ObjectStoreIdentity { shader_binary_version: 99, ..test_identity() };
@@ -1084,6 +1034,18 @@ mod tests {
         // A full input history replaces the old key-only list, even for registry hits.
         std::fs::write(store.root().join("made.inputs"), [3; 52]).unwrap();
         assert_eq!(store.cache_observation().unwrap().listed, 1);
+    }
+
+    #[test]
+    fn reading_ahead_takes_the_last_used_first_and_stops_at_its_cap() {
+        let scratch = Scratch::new("read-ahead");
+        let store = scratch.store();
+        let (old, new, gone) = (key(1, 1), key(2, 2), key(3, 3));
+        store.save(&old, &[1; 1000]).unwrap();
+        store.save(&new, &[2; 10]).unwrap();
+        let one = (HEADER_LEN + 10) as u64;
+        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1), (1, one), "the cap is met by the newest");
+        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1 << 20), (2, one + (HEADER_LEN + 1000) as u64));
     }
 
     #[test]

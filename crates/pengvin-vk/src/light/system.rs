@@ -60,8 +60,10 @@ impl Sampler {
             interval_us: pacing::policy().interval() / 1000,
             frame_start: match pacing::frame_start_running() {
                 FrameStart::Off => "Off",
+                FrameStart::GpuTimed if vk::anti_lag::pacer_active() => "GPU-Timed",
+                FrameStart::GpuWait if vk::anti_lag::pacer_active() => "GPU Wait",
                 FrameStart::AntiLag => "Anti-Lag 2",
-                FrameStart::PresentTimed => "Present-timed",
+                FrameStart::PresentTimed | FrameStart::GpuTimed | FrameStart::GpuWait => "Present-timed",
             }
             .to_owned(),
             upscaler: upscaler::runs().map(label),

@@ -24,6 +24,8 @@ Set the folder path in any of three ways:
 
 `Cheat Menu` and `Villain Wear` are built-in mods that appear automatically in the Launcher's **Mods** tab (disabled by default) without requiring a custom `title.mods` folder. When `title.mods` is unset and no built-in mods are enabled, the mod subsystem stays inactive with zero frame overhead.
 
+The installer builds only `pengvin`. Cheat Menu, Villain Wear and Kerosene are built when a player first switches them on in the **Mods** tab, from the installer's checkout and target folder (`<data home>/PengVIn/build` and `target`), or from the checkout a development build runs from. An installed PengVIn keeps each build under `<data home>/PengVIn/mod-builds/<id>/<key>/`, where the key names the source it was built from (`mods/<id>`, `crates/pengvin-mod`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml` and `.cargo` at the checkout's HEAD). An update reuses a kept build whose source did not change and builds again only the mods that are switched on. A mod switched off whose source changed is built the next time it is switched on. A preview builds the built-in mods that are switched on. The build log of a switch-on is `<cache home>/PengVIn/mod-builds/<id>.log`.
+
 ### 2. Folder Layout
 
 Each mod is either a package folder containing `mod.toml` + its `.so`, or a loose `.so` placed directly in `<title.mods>`:
@@ -194,7 +196,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Config (`host.config()`):** Typed settings (`bool`, `int`, `float`, `choice`, `button`) persisted automatically and editable live in **Settings → PengVIn → Mods**. Registration is valid during `pengvin_mod_entry` only.
 - **Natives (`host.natives()`):** `resolve`, `exists`, `invoke` (up to 32 args / 16 result cells), and `on_script_thread`.
 - **Memory (`host.memory()`):** Guarded `read`, `write`, `is_readable`, `find_pattern`, `call_win64`, `title_tls_block`, `win32_tid`.
-- **Hooks (`host.hooks()`):** Pre-boot `stage_patch`, `stage_entry`, `stage_call` (init only) and runtime `install_detour`, `remove_detour`, `trampoline_for`, `alloc_near_stub`. Hook callbacks use standard Linux System V ABI (`void fn(uintptr_t user, pengvin_regs_t *regs)`). Conflicting patches or detours across mods are rejected and logged with a structured collision record; multiple entry/call hooks at the same site chain in load order.
+- **Hooks (`host.hooks()`):** Pre-boot `stage_patch`, `stage_entry`, `stage_call` (init only) and runtime `install_detour`, `remove_detour`, `trampoline_for`, `alloc_near_stub`. Hook callbacks use standard Linux System V ABI (`void fn(uintptr_t user, pengvin_regs_t *regs)`). Conflicting patches or detours across mods are rejected and logged with a structured collision record; multiple entry/call hooks at the same site chain in load order. Other mods and the host also call hooked natives, under a guard that can abandon the call: a Rust mod that does its work inside one uses `gate::Gate` and `native_hook!`.
 - **Input (`host.input()`):** Exclusive mod `focus`, 1-frame auto-lapsing `block_title`, key/pad/pointer polling, cursor visibility, and window focus queries.
 - **Audio (`host.audio()`):** 8-slot clip channels, streaming PCM, 3D spatial voices, and APU PCM taps.
 - **Events (`host.events()`):** Cross-mod pub/sub bus (`EVENT_DEFERRED`, `EVENT_EXCLUDE_SELF`).

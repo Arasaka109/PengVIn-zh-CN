@@ -12,6 +12,7 @@ mod events;
 mod fibers;
 mod input_ext;
 mod natives_ext;
+mod texture_layers;
 mod file_hooks;
 mod guard;
 mod input;
@@ -163,6 +164,11 @@ pub struct GpuServices {
     pub tex_private_eye_texture: fn() -> u64,
     pub tex_register_custom_bc7: fn(u64, f32, f32, CustomBc7PatchFn, usize),
     pub tex_bump_custom_bc7: fn(u64) -> bool,
+    /// `(owner, width, height, rgba, boxes)`: the owner's layer over RGBA8 textures of that size.
+    pub layer_set: fn(usize, u32, u32, Vec<u8>, Vec<[u32; 4]>) -> bool,
+    pub layer_clear: fn(usize, u32, u32) -> bool,
+    pub layer_clear_owner: fn(usize),
+    pub layer_laid: fn(usize, u32, u32) -> u64,
 }
 
 impl GpuServices {
@@ -199,6 +205,16 @@ impl GpuServices {
         fn noop_u64_bool(_: u64) -> bool {
             false
         }
+        fn noop_layer_set(_: usize, _: u32, _: u32, _: Vec<u8>, _: Vec<[u32; 4]>) -> bool {
+            false
+        }
+        fn noop_layer_clear(_: usize, _: u32, _: u32) -> bool {
+            false
+        }
+        fn noop_layer_owner(_: usize) {}
+        fn noop_layer_laid(_: usize, _: u32, _: u32) -> u64 {
+            0
+        }
         Self {
             set_external_overlay: noop_ext,
             card_grab_set_notify: noop_cg_notify,
@@ -215,6 +231,10 @@ impl GpuServices {
             tex_private_eye_texture: noop_u64_0,
             tex_register_custom_bc7: noop_reg_bc7,
             tex_bump_custom_bc7: noop_u64_bool,
+            layer_set: noop_layer_set,
+            layer_clear: noop_layer_clear,
+            layer_clear_owner: noop_layer_owner,
+            layer_laid: noop_layer_laid,
         }
     }
 }
@@ -614,6 +634,7 @@ impl ModContext {
             draw2d: draw2d::api(ctx_ptr),
             input_ext: input_ext::api(ctx_ptr),
             natives_ext: natives_ext::api(ctx_ptr),
+            texture_layers: texture_layers::api(ctx_ptr),
         }
     }
 
@@ -622,6 +643,7 @@ impl ModContext {
         self.script_observers.remove_mod(&self.mod_id);
         self.fibers.cancel_owner(std::ptr::from_ref(self) as usize);
         self.draw2d.close();
+        (self.services.gpu.layer_clear_owner)(std::ptr::from_ref(self) as usize);
         if self.owns_external_overlay.swap(false, Ordering::AcqRel) {
             (self.services.gpu.set_external_overlay)(None, 0);
         }
@@ -1558,17 +1580,10 @@ unsafe extern "C" fn hooks_install_detour_ffi(
     }
     let exp = (expected_len > 0 && !expected.is_null())
         .then(|| unsafe { std::slice::from_raw_parts(expected, expected_len) });
-    match patches::install_runtime_detour(&c.mod_id, target, exp, detour) {
-        Ok(trampoline) => {
-            if !out_trampoline.is_null() {
-                // SAFETY: aligned non-null writable slot lent by the caller.
-                unsafe { out_trampoline.write(trampoline) };
-            }
-            true
-        }
-        Err(patches::RuntimeDetourError::Collision(_))
-        | Err(patches::RuntimeDetourError::Invalid(_)) => false,
-    }
+    // SAFETY: aligned writable slot lent by the caller, whose detour may read it as an atomic.
+    let original = (!out_trampoline.is_null())
+        .then(|| unsafe { std::sync::atomic::AtomicUsize::from_ptr(out_trampoline) });
+    patches::install_runtime_detour(&c.mod_id, target, exp, detour, original).is_ok()
 }
 
 unsafe extern "C" fn hooks_remove_detour_ffi(ctx: usize, target: usize) -> bool {

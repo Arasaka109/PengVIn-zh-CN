@@ -19,8 +19,8 @@ const WINDOWS: usize = 180;
 pub fn install(history: bool) {
     let installed = pengvin_gpu::light::install(history, |batch| {
         crate::CHANNEL.get().is_some_and(|channel| {
-            channel.flush_instruments();
             let dispatches = pengvin_gpu::d3d12x::dispatch_time::drain();
+            channel.flush_instruments();
             for rows in dispatches.chunks(128) {
                 channel.send(&Message::Dispatches {
                     rows: rows.iter().map(|r| r.row).collect(),

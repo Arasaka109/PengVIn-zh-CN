@@ -30,8 +30,31 @@ pub(super) struct Shelf {
     all: Vec<ModEntry>,
     /// The built-in mods, when fixed here instead of found beside the program at each read.
     located: Option<Vec<BuiltinMod>>,
+    /// Whether mods not built can be built (or why not), when fixed here instead of asked of the
+    /// program's source at each read.
+    source: Option<Result<(), String>>,
+    /// Why mods not built can't be built here, as the last read found; `None` when they can.
+    build_refused: Option<String>,
     reading: u64,
     reader: Reader,
+}
+
+/// What a build started on the Mods page switches on once it is done, in the folder chosen when it started.
+enum Built {
+    /// The built-in mod with this id, in this folder built-in mods are switched in.
+    BuiltIn(&'static str, PathBuf),
+    /// This library in this mods folder.
+    Library(String, PathBuf),
+}
+
+/// What a read of the page found, off the UI thread.
+struct Listed {
+    listing: Result<library::Listing, String>,
+    built_in: Vec<builtin::Found>,
+    /// Kerosene is offered to build into the default mods folder.
+    offer_kerosene: bool,
+    /// Why mods not built can't be built here; `None` when they can.
+    build_refused: Option<String>,
 }
 
 /// The README on the page.
@@ -166,6 +189,7 @@ impl App {
             shelf.reading
         };
         let located = self.mods.borrow().located.clone();
+        let fixed_source = self.mods.borrow().source.clone();
         let fallback = self.mods.borrow().fallback.clone();
         let migration = {
             let state = self.state.borrow();
@@ -193,40 +217,53 @@ impl App {
                     &prefs,
                 );
             }
+            // Off the UI thread: finding the source asks git.
+            let source = match fixed_source {
+                Some(fixed) => fixed.map(|()| None),
+                None => crate::mod_builds::Source::of_running().map(Some).map_err(|why| format!("{why:#}")),
+            };
+            let build_refused = source.as_ref().err().cloned();
+            // Kerosene goes into the default mods folder: offered there until it is in it, by an
+            // installed PengVIn.
+            let offer_kerosene = root.as_deref() == Some(fallback.as_path())
+                && !crate::install::kerosene::present(&fallback)
+                && source
+                    .ok()
+                    .flatten()
+                    .zip(crate::mod_builds::spec(crate::mod_builds::KEROSENE))
+                    .is_some_and(|(source, spec)| source.builds(spec));
             let listing = root.map_or_else(
                 || Ok(library::Listing::default()),
                 |root| library::list(&root).map_err(|why| format!("{why:#}")),
             );
             let built_in = built_in_root
-                .map(|root| builtin::read(root.as_deref(), &located.unwrap_or_else(crate::builtin_mods::locate)))
+                .map(|root| {
+                    let located = located.unwrap_or_else(crate::builtin_mods::locate);
+                    builtin::read(root.as_deref(), &located, build_refused.as_deref())
+                })
                 .unwrap_or_default();
-            (listing, built_in)
+            Listed { listing, built_in, offer_kerosene, build_refused }
         };
         if offscreen {
-            let (listing, built_in) = read();
-            self.listed_mods(id, listing, built_in, select);
+            self.listed_mods(id, read(), select);
             return self.show_readme(true);
         }
         ui.set_busy(true);
         std::thread::spawn(move || {
-            let (listing, built_in) = read();
+            let listed = read();
             post(move |app| {
-                app.listed_mods(id, listing, built_in, select);
+                app.listed_mods(id, listed, select);
                 app.show_readme(false);
             });
         });
     }
 
-    fn listed_mods(
-        &self,
-        id: u64,
-        listing: Result<library::Listing, String>,
-        built_in: Vec<builtin::Found>,
-        select: Option<String>,
-    ) {
+    fn listed_mods(&self, id: u64, listed: Listed, select: Option<String>) {
         if self.mods.borrow().reading != id {
             return;
         }
+        let Listed { listing, built_in, offer_kerosene, build_refused } = listed;
+        self.mods.borrow_mut().build_refused = build_refused;
         let ui = self.mods_ui();
         ui.set_busy(false);
         let (entries, problem) = match listing {
@@ -239,7 +276,12 @@ impl App {
             || built_in.iter().any(|entry| entry.enabled);
         ui.set_modded(modded);
         ui.set_problem(s(problem));
-        self.mods.borrow_mut().all = entries.into_iter().map(library::Entry::row).chain(built_in.into_iter().map(builtin::Found::row)).collect();
+        self.mods.borrow_mut().all = entries
+            .into_iter()
+            .map(library::Entry::row)
+            .chain(built_in.into_iter().map(builtin::Found::row))
+            .chain(offer_kerosene.then(builtin::kerosene_offer))
+            .collect();
         self.show_mods(select);
         self.fill_benchmark_blocker();
     }
@@ -327,21 +369,48 @@ impl App {
     }
 
     fn toggle_mod(&self, file: &str, enable: bool) {
-        if self.state.borrow().activity != Activity::Idle {
+        if self.state.borrow().activity != Activity::Idle || self.mods_ui().get_build_busy() {
             return self.fill_mods(None);
         }
-        if let Some(built_in) = builtin::find(file) {
-            let Some(root) = self.built_in_root() else { return };
-            match builtin::toggle(&root, &self.located(), built_in.id, enable) {
-                Ok(()) => self.app().set_message(s("")),
-                Err(why) => self.app().set_message(s(format!("{why:#}"))),
+        let can_build = self.mods.borrow().build_refused.is_none();
+        if file == builtin::KEROSENE_KEY {
+            if enable && can_build && let Some(spec) = crate::mod_builds::spec(crate::mod_builds::KEROSENE) {
+                // Built into the default mods folder, then switched on there like any library.
+                let fallback = self.mods.borrow().fallback.clone();
+                return self.build_mod(spec, Built::Library(crate::install::kerosene::SWITCHED_OFF.to_owned(), fallback));
             }
             return self.fill_mods(None);
         }
+        if let Some(built_in) = builtin::find(file) {
+            if enable
+                && can_build
+                && let Some(spec) = crate::mod_builds::spec(built_in.id)
+                && let Some(root) = self.built_in_root()
+                && builtin::unbuilt(&root, &self.located(), built_in.id)
+            {
+                return self.build_mod(spec, Built::BuiltIn(built_in.id, root));
+            }
+            let Some(root) = self.built_in_root() else { return };
+            return self.switch_built_in(&root, built_in.id, enable);
+        }
         let Some(root) = self.mods.borrow().root.clone() else { return };
-        match library::toggle(&root, file, enable) {
+        self.switch_library(&root, file, enable);
+    }
+
+    /// Switches the built-in `id` in `root`, a folder built-in mods are switched in.
+    fn switch_built_in(&self, root: &Path, id: &str, enable: bool) {
+        match builtin::toggle(root, &self.located(), id, enable) {
+            Ok(()) => self.app().set_message(s("")),
+            Err(why) => self.app().set_message(s(format!("{why:#}"))),
+        }
+        self.fill_mods(None);
+    }
+
+    /// Switches the library `file` of the mods folder `root`.
+    fn switch_library(&self, root: &Path, file: &str, enable: bool) {
+        match library::toggle(root, file, enable) {
             Ok(target) => {
-                let renamed = target.strip_prefix(&root).ok().and_then(Path::to_str).map(str::to_owned);
+                let renamed = target.strip_prefix(root).ok().and_then(Path::to_str).map(str::to_owned);
                 // The read the profile write starts keeps the chosen row under its new name.
                 let ui = self.mods_ui();
                 let mut chosen = ui.get_chosen();
@@ -357,6 +426,36 @@ impl App {
                 self.fill_mods(None);
             }
         }
+    }
+
+    /// Builds `spec` off the UI thread, then switches on what it built. Kerosene's build goes into
+    /// the default mods folder.
+    fn build_mod(&self, spec: &'static crate::mod_builds::Spec, built: Built) {
+        if !self.app().get_free() {
+            return self.fill_mods(None);
+        }
+        let ui = self.mods_ui();
+        ui.set_build_busy(true);
+        self.app().set_message(s(format!("Building {}…", spec.name)));
+        let mods = self.mods.borrow().fallback.clone();
+        std::thread::spawn(move || {
+            let result = crate::mod_builds::build_for_running(spec, &mods).map_err(|why| format!("{why:#}"));
+            post(move |app| {
+                app.mods_ui().set_build_busy(false);
+                // Switched on directly, never through another build: a build that left the mod
+                // unbuilt says so when switched on instead.
+                match result {
+                    Ok(()) => match built {
+                        Built::BuiltIn(id, root) => app.switch_built_in(&root, id, true),
+                        Built::Library(file, root) => app.switch_library(&root, &file, true),
+                    },
+                    Err(why) => {
+                        app.app().set_message(s(why));
+                        app.fill_mods(None);
+                    }
+                }
+            });
+        });
     }
 
     fn import_mod(&self) {

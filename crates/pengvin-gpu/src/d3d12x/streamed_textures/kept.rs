@@ -62,6 +62,7 @@ struct Stored<T> {
     since: u64,
     bytes: u64,
     spilled: bool,
+    reused: bool,
 }
 
 pub struct Store<T> {
@@ -162,6 +163,7 @@ impl<T> Store<T> {
             } else {
                 self.kept.remove(&s.since);
                 self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                s.reused = true;
             }
             self.stats.from_kept += 1;
         } else {
@@ -204,6 +206,7 @@ impl<T> Store<T> {
                 since: 0,
                 bytes: 0,
                 spilled: false,
+                reused: false,
             },
         );
         self.stats.entered += 1;
@@ -278,8 +281,29 @@ impl<T> Store<T> {
         }
     }
 
+    fn spare_reused(&mut self) {
+        if self.limit == 0 || self.kept.len() < 2 {
+            return;
+        }
+        let Some((&at, &name)) = self.kept.first_key_value() else {
+            return;
+        };
+        let Some(s) = self.by_name.get_mut(&name) else {
+            return;
+        };
+        if !s.reused || s.bytes > self.limit {
+            return;
+        }
+        s.reused = false;
+        self.tick += 1;
+        s.since = self.tick;
+        self.kept.remove(&at);
+        self.kept.insert(s.since, name);
+    }
+
     fn trim_to_limit(&mut self, gone: &mut Vec<Arc<T>>) {
         while self.kept_bytes > self.limit || (self.limit == 0 && !self.kept.is_empty()) {
+            self.spare_reused();
             if self.drop_oldest(gone).is_none() {
                 break;
             }

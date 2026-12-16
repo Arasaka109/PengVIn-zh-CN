@@ -370,7 +370,7 @@ pub(crate) trait Maker {
 
 impl Maker for backend::VkBackend {
     fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String> {
-        self.create_shader_object(desc)
+        self.create_shader_object(desc).map_err(Into::into)
     }
 }
 
@@ -407,13 +407,13 @@ impl StageInput {
 }
 
 pub(crate) fn stage(
-    vk: &backend::VkBackend,
+    maker: &dyn Maker,
     input: &StageInput,
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
 ) -> Result<(Arc<StageObject>, Made), String> {
-    staged(Registry::global(), vk, input, stored, stored_spirv, translate, &warm::asked)
+    staged(Registry::global(), maker, input, stored, stored_spirv, translate, &warm::asked)
 }
 
 /// A title's ask: every one that gets an object is told to `asked`, a warmed object included, so
@@ -574,6 +574,7 @@ pub(crate) struct Bound {
     id: BoundId,
     variant: Option<u32>,
     pub(super) native_compute: bool,
+    pub(super) timed_pixel: Option<u32>,
     programs: [u32; 4],
     _objects: Box<[Arc<StageObject>]>,
 }
@@ -618,6 +619,7 @@ impl Bound {
             id: BoundId(serials),
             variant: None,
             native_compute: false,
+            timed_pixel: None,
             programs: [0; 4],
             _objects: objects.into(),
         })

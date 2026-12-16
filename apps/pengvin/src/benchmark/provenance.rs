@@ -464,6 +464,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.fullscreen"
         | "display.vsync"
         | "display.refresh_slots"
+        | "display.frame_generation_guard"
         | "display.vignette"
         | "display.heat_haze"
         | "display.depth_of_field"
@@ -519,7 +520,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
-        "display.frame_start" => Rule::Choice(&["off", "present_timed", "anti_lag"]),
+        "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag"]),
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,

@@ -250,12 +250,16 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 
 /// Removes what a crash left. An incomplete newer folder is neither taken nor removed and never costs the version below it; an error other than a confirmed absence stops before any removal.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    latest(dir, true)
+}
+
+fn latest(dir: &Path, cleanup: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
+        if cleanup && file.ends_with(".new") {
             // An unfinished version is never read, and a file another program holds (virus scanner, backup) must not make the container unreadable.
             if let Err(e) = std::fs::remove_dir_all(entry.path()) {
                 tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
@@ -277,7 +281,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         // A file another program holds fails the removal; that must not fail the container, the newest complete version.
-        for old in &committed[at + 1..] {
+        for old in committed[at + 1..].iter().filter(|_| cleanup) {
             let path = dir.join(format!("v{old}"));
             if let Err(e) = std::fs::remove_dir_all(&path) {
                 tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
@@ -299,7 +303,11 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
 }
 
 fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
-    match current(dir) {
+    named_version(dir, name, true)
+}
+
+fn named_version(dir: &Path, name: &str, cleanup: bool) -> std::io::Result<Option<Version>> {
+    match latest(dir, cleanup) {
         Ok(v) => Ok(v.filter(|v| v.name == name)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -320,7 +328,7 @@ pub fn experiment_preferences(saves: &Path, title: u32) -> std::io::Result<Vec<P
         }
         let mut files = Vec::new();
         for name in ["Player", "SettingsProfileSettings"] {
-            let Some(version) = current_named(&container_dir(&config.path(), name), name)? else {
+            let Some(version) = named_version(&container_dir(&config.path(), name), name, false)? else {
                 files.clear();
                 break;
             };
