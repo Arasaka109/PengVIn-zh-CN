@@ -454,7 +454,8 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     precise vec4 error = min(abs(deltaZ) * invDepth, abs(bias + deltaZ) * invDepth);
     precise vec4 drop = clamp(error * reject, 0.0, 1.0);
     drop = mix(vec4(1), drop, equal(previous >> 6, uvec4(surface)));
-    precise float similarity = 0.0;
+    // Low GI skips the normal test. Keep the depth and material weights in that case.
+    precise float similarity = limits.w == 0u ? 1.0 : 0.0;
     if (threshold > 0.0) {
         precise float slope = fma(-threshold, turn, 0.01);
         [[unroll]] for (int i = 0; i < 4; ++i) {

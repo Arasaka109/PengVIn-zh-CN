@@ -61,8 +61,13 @@ impl Card for CardViews {
         _: u64,
     ) -> Option<ImageSlotWords> {
         let format = dxgi_format_info(view.key.dxgi_format).map_or(0, |f| f.vk_format as u32);
-        self.set_0
-            .sampled_image_slot(host, view.key, format, view.desc.sample_count.max(1), view.desc.width)
+        self.set_0.sampled_image_slot(
+            host,
+            view.key,
+            format,
+            view.desc.sample_count.max(1),
+            [view.desc.width.min(u64::from(u32::MAX)) as u32, view.desc.height],
+        )
     }
 
     fn store(

@@ -2543,6 +2543,7 @@ impl CommandList {
         let Some((held, same)) = self.compute_resolved.activate(self.compute.resolved) else {
             return;
         };
+        let decompress_header = held.bound.programs()[0] == 0xd890_eade;
         let programs = marks::enabled().then(|| held.bound.programs());
         if !same || self.compute.bound.is_none() {
             let id = held.bound.id();
@@ -2561,6 +2562,9 @@ impl CommandList {
             }
         }
         self.push(vk, false, pso, threads, self.compute.variant);
+        if decompress_header && super::readback::values_copied() {
+            self.readback.decompressed_header(&self.cmd_pushed);
+        }
         self.title_work_outside();
         let root_args = programs.map(|_| compute_push_words_from(&self.cmd_pushed, threads));
         deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
@@ -5005,6 +5009,27 @@ mod tests {
     }
 
     #[test]
+    fn only_in_place_bvh_decompression_reads_back_a_complete_header_word() {
+        use pengvin_linux::mem::{self, Access, Owner, PAGE, Place};
+
+        let place = Place::Within { lowest: 0x8_0001_0000, highest: 1 << 36 };
+        let args = mem::reserve(place, PAGE, PAGE, Owner::Title).unwrap();
+        mem::commit(args, PAGE, Access::ReadWrite).unwrap();
+        let mut root = [0; 64];
+        root[0] = args as u32;
+        root[1] = (args >> 32) as u32 | 0x100;
+        let last = mem::SPACE.end as u64 - 4;
+        let mut state = super::ReadbackListState::default();
+        for pair in [[last - 8, last - 4], [0, 0], [last + 1, last + 1], [last, last]] {
+            // SAFETY: both addresses fit in the writable argument page above.
+            unsafe { ((args + 0x4c) as *mut [u64; 2]).write_unaligned(pair) };
+            state.decompressed_header(&root);
+        }
+        mem::release(args).unwrap();
+        assert_eq!(state.values, [(last, 4)]);
+    }
+
+    #[test]
     fn dispatch_into_bound_compute_uav_target_with_no_barrier_records_copy() {
         use crate::d3d12x::{RootLayout, RootLocation, RootSlot, UavTableRange};
 
@@ -5143,6 +5168,22 @@ struct ReadbackListState {
 }
 
 impl ReadbackListState {
+    // XboxBvhBuilder's 04_DecompressHeader clears COMPRESSED on the card. A stale
+    // CPU flag makes the title decompress the expanded nodes a second time.
+    fn decompressed_header(&mut self, root: &[u32; 64]) {
+        use pengvin_linux::mem::{SPACE, read_words};
+
+        // The shader masks s1 to eight bits before loading the two VAs at +0x4c.
+        let args = root[0] as usize | ((root[1] as usize & 0xff) << 32);
+        let mut addresses = [0; 2];
+        if read_words(args + 0x4c, &mut addresses).is_ok() {
+            let [src, dst] = addresses;
+            if src == dst && (SPACE.start..=SPACE.end - 4).contains(&(dst as usize)) {
+                self.values.push((dst, 4));
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.written.is_empty()
             && self.dispatch_only.is_empty()

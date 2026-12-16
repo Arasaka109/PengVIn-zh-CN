@@ -13,6 +13,9 @@ pub struct Settings {
     pub cache: Place,
     pub splash: bool,
     pub vsync: bool,
+    /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
+    /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
+    pub refresh_slots: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: KeptMb,
@@ -264,6 +267,7 @@ impl Settings {
             cache: Place::new(cache),
             splash: false,
             vsync: false,
+            refresh_slots: false,
             hdr: Hdr::default(),
             present_limit: None,
             kept_mb: KeptMb::default(),

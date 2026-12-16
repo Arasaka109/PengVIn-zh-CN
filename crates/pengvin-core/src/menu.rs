@@ -315,9 +315,10 @@ enum VehicleRow {
     VehicleSpeed,
     SpeedBoost,
     VehicleGravity,
+    DriveInMenu,
 }
 
-const VEHICLE_ROWS: [VehicleRow; 7] = [
+const VEHICLE_ROWS: [VehicleRow; 8] = [
     VehicleRow::Back,
     VehicleRow::Spawn,
     VehicleRow::VehicleGod,
@@ -325,6 +326,7 @@ const VEHICLE_ROWS: [VehicleRow; 7] = [
     VehicleRow::VehicleSpeed,
     VehicleRow::SpeedBoost,
     VehicleRow::VehicleGravity,
+    VehicleRow::DriveInMenu,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,6 +411,8 @@ struct State {
     vehicle_speed: usize,
     vehicle_gravity: bool,
     never_wanted: bool,
+    drive_in_menu: bool,
+    in_vehicle: bool,
     clock: Option<(u32, u32)>,
     weather: Option<usize>,
     weather_settings: WeatherSettings,
@@ -439,6 +443,8 @@ impl Default for State {
             vehicle_god: false,
             vehicle_speed: 0,
             vehicle_gravity: true,
+            drive_in_menu: false,
+            in_vehicle: false,
             never_wanted: false,
             clock: None,
             weather: None,
@@ -633,6 +639,7 @@ impl State {
                     choice(Some("TUNING"), "Vehicle speed", None, speed.into(), None),
                     action(None, "Speed boost", None),
                     toggle(None, "Vehicle gravity", None, self.vehicle_gravity),
+                    toggle(None, "Drive with menu open", None, self.drive_in_menu),
                 ];
                 return Shown {
                     screen: Screen::Submenu {
@@ -878,6 +885,10 @@ impl State {
                         Request::VehicleSpeedStep(delta)
                     }
                     (KEY_ENTER, VehicleRow::VehicleSpeed) => Request::VehicleSpeedStep(1),
+                    (KEY_ENTER | KEY_LEFT | KEY_RIGHT, VehicleRow::DriveInMenu) => {
+                        self.drive_in_menu = !self.drive_in_menu;
+                        return;
+                    }
                     (KEY_ENTER, VehicleRow::SpeedBoost) => Request::VehicleBoost,
                     (KEY_ENTER | KEY_LEFT | KEY_RIGHT, VehicleRow::VehicleGravity) => {
                         Request::VehicleGravityToggle
@@ -935,21 +946,29 @@ impl State {
         self.push_request(request);
     }
 
+    fn pad_state(&self) -> PadMenuState {
+        PadMenuState {
+            open: self.visible,
+            suspended: false,
+            passthrough: self.drive_in_menu && self.in_vehicle,
+        }
+    }
+
     fn poll_pad(&mut self, buttons: u32, chord: bool) -> PadMenuState {
         let prev_buttons = std::mem::replace(&mut self.pad_held, buttons);
         let prev_chord = std::mem::replace(&mut self.chord_held, chord);
         if self.suspended {
-            return PadMenuState { open: false, suspended: true };
+            return PadMenuState { suspended: true, ..Default::default() };
         }
         if chord && !prev_chord {
             self.visible = !self.visible;
             if self.visible {
                 self.pad_hint = true;
             }
-            return PadMenuState { open: self.visible, suspended: false };
+            return self.pad_state();
         }
         if !self.visible {
-            return PadMenuState { open: false, suspended: false };
+            return self.pad_state();
         }
         let pressed = buttons & !prev_buttons;
         if pressed & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B) != 0 {
@@ -959,7 +978,7 @@ impl State {
             if !self.step_back() {
                 self.visible = false;
             }
-            return PadMenuState { open: self.visible, suspended: false };
+            return self.pad_state();
         }
         for (bit, key) in [
             (PAD_UP, KEY_UP),
@@ -972,7 +991,7 @@ impl State {
                 self.key(key);
             }
         }
-        PadMenuState { open: self.visible, suspended: false }
+        self.pad_state()
     }
 }
 
@@ -980,6 +999,8 @@ impl State {
 pub struct PadMenuState {
     pub open: bool,
     pub suspended: bool,
+    /// While open, only the menu's own buttons are taken from the title.
+    pub passthrough: bool,
 }
 
 static STORY_SAVES: AtomicU64 = AtomicU64::new(0);
@@ -1278,6 +1299,7 @@ pub struct Published<'a> {
     pub vehicle_god: bool,
     pub vehicle_speed: usize,
     pub vehicle_gravity: bool,
+    pub in_vehicle: bool,
     pub never_wanted: bool,
     pub clock: Option<(u32, u32)>,
     pub weather: Option<usize>,
@@ -1298,6 +1320,7 @@ pub fn publish(p: Published<'_>) {
         state.vehicle_god = p.vehicle_god;
         state.vehicle_speed = p.vehicle_speed.min(VEHICLE_SPEEDS.len() - 1);
         state.vehicle_gravity = p.vehicle_gravity;
+        state.in_vehicle = p.in_vehicle;
         state.never_wanted = p.never_wanted;
         state.clock = p.clock;
         state.weather = p.weather;
@@ -1307,6 +1330,14 @@ pub fn publish(p: Published<'_>) {
             p.status.clone_into(&mut state.status);
         }
     });
+}
+
+pub fn drive_in_menu() -> bool {
+    with(|state| state.drive_in_menu).unwrap_or(false)
+}
+
+pub fn set_drive_in_menu(on: bool) {
+    with(|state| state.drive_in_menu = on);
 }
 
 /// Hide the menu and ignore its keys while a benchmark flight or its report owns the screen.
@@ -1543,26 +1574,26 @@ mod tests {
 
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
-            PadMenuState { open: true, suspended: false }
+            PadMenuState { open: true, suspended: false, passthrough: false }
         );
         assert_eq!(state.selected, 0);
         assert_eq!(state.shown().hint, MAIN_HINT_PAD);
 
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
-            PadMenuState { open: true, suspended: false }
+            PadMenuState { open: true, suspended: false, passthrough: false }
         );
         assert_eq!(state.selected, 0);
 
         assert_eq!(
             state.poll_pad(PAD_DOWN, false),
-            PadMenuState { open: true, suspended: false }
+            PadMenuState { open: true, suspended: false, passthrough: false }
         );
         assert_eq!(state.selected, 0);
 
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
-            PadMenuState { open: false, suspended: false }
+            PadMenuState { open: false, suspended: false, passthrough: false }
         );
         assert!(!state.visible);
     }
@@ -1615,7 +1646,7 @@ mod tests {
         assert!(state.visible);
         assert_eq!(
             state.poll_pad(PAD_B, false),
-            PadMenuState { open: false, suspended: false }
+            PadMenuState { open: false, suspended: false, passthrough: false }
         );
         assert!(!state.visible);
     }
@@ -1625,14 +1656,14 @@ mod tests {
         let mut state = State { suspended: true, ..State::default() };
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
-            PadMenuState { open: false, suspended: true }
+            PadMenuState { open: false, suspended: true, passthrough: false }
         );
         assert!(!state.visible);
 
         state.suspended = false;
         assert_eq!(
             state.poll_pad(PAD_DOWN | PAD_Y, true),
-            PadMenuState { open: false, suspended: false }
+            PadMenuState { open: false, suspended: false, passthrough: false }
         );
         assert!(!state.visible);
 

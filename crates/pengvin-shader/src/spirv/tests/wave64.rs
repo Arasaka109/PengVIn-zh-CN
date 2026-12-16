@@ -4046,3 +4046,245 @@ fn paired_structured_w64_compute_uses_local_half_and_loop_recursion() {
         }
     }
 }
+
+#[test]
+fn nvidia_lane_arm_elides_redundant_exec_branch_and_matches_interpreter() {
+    // Arrange: Wave32 compute shader with two single-block `empty_on_zero` arms guarded by
+    // `s_cbranch_execz` — one partially active (lanes < 12) and one with all lanes masked off
+    // (lanes > 100) so the all-zero EXEC path is exercised directly.
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    let sopp = |code: u32, imm: i16| vec![0xBF80_0000 | (code << 16) | u32::from(imm as u16)];
+    const OUT: u64 = 0x2000_0000;
+
+    let mut words: Vec<u32> = Vec::new();
+    words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::V(0)]));
+    // Arm 1: partial mask (lane < 12) -> add 100
+    words.extend(op("v_cmp_gt_u32", None, &[Arg::Lit(12), Arg::V(0)]));
+    words.extend(op("s_and_saveexec_b32", Some(Arg::S(4)), &[Arg::S(106)]));
+    let br1 = words.len();
+    words.extend(sopp(0x08, 0)); // s_cbranch_execz -> join1
+    words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Lit(100), Arg::V(1)]));
+    let join1 = words.len();
+    words[br1] = sopp(0x08, (join1 as i64 - br1 as i64 - 1) as i16)[0];
+    words.extend(op("s_mov_b32", Some(Arg::S(126)), &[Arg::S(4)]));
+
+    // Arm 2: empty mask (lane > 100) -> add 999 (must be a no-op for all 32 lanes)
+    words.extend(op("v_cmp_lt_u32", None, &[Arg::Lit(100), Arg::V(0)]));
+    words.extend(op("s_and_saveexec_b32", Some(Arg::S(4)), &[Arg::S(106)]));
+    let br2 = words.len();
+    words.extend(sopp(0x08, 0)); // s_cbranch_execz -> join2
+    words.extend(op("v_add_nc_u32", Some(Arg::V(1)), &[Arg::Lit(999), Arg::V(1)]));
+    let join2 = words.len();
+    words[br2] = sopp(0x08, (join2 as i64 - br2 as i64 - 1) as i16)[0];
+    words.extend(op("s_mov_b32", Some(Arg::S(126)), &[Arg::S(4)]));
+
+    // Store v1 per lane
+    words.extend(op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+    words.extend(op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+    words.extend(op("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+    words.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]); // global_store_dword v[4:5], v1
+    words.push(S_ENDPGM);
+    let code = words_to_bytes(&words);
+
+    let base_opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        vgprs: 16,
+        user_sgpr_count: 4,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            wave64: Wave64::Paired,
+            nvidia_shapes: false,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
+    let nv_opts = ShaderOptions {
+        target: Target {
+            nvidia_shapes: true,
+            ..base_opts.target
+        },
+        ..base_opts.clone()
+    };
+
+    // Act
+    let base = translate_gfx10_to_spirv(&code, &base_opts).unwrap();
+    let nv = translate_gfx10_to_spirv(&code, &nv_opts).unwrap();
+    assert_spirv_valid(&base.as_bytes());
+    assert_spirv_valid(&nv.as_bytes());
+
+    let mut mem = HashMap::new();
+    simt::run_workgroup(&nv.words, 32, &mut mem);
+
+    // Assert: both outer `s_cbranch_execz` branches are elided on `nvidia_shapes`, while every
+    // lane matches the exact console result.
+    let base_branches = count_op(&base.words, ops::OP_BRANCH_CONDITIONAL);
+    let nv_branches = count_op(&nv.words, ops::OP_BRANCH_CONDITIONAL);
+    assert!(
+        nv_branches + 2 <= base_branches,
+        "expected both outer s_cbranch_execz branches elided (nv={nv_branches}, base={base_branches})"
+    );
+    for lane in 0..32u32 {
+        let want = if lane < 12 { lane + 100 } else { lane };
+        assert_eq!(mem[&(OUT + 4 * u64::from(lane))], want, "lane {lane}");
+    }
+}
+
+#[test]
+fn nvidia_mbcnt_full_mask_collapses_and_matches_interpreter() {
+    // Arrange
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    const OUT: u64 = 0x2000_0000;
+    let build_prog = |include_hi: bool| {
+        let mut words: Vec<u32> = Vec::new();
+        words.extend(op(
+            "v_mbcnt_lo_u32_b32",
+            Some(Arg::V(1)),
+            &[Arg::Code(193), Arg::Lit(7)],
+        ));
+        if include_hi {
+            words.extend(op(
+                "v_mbcnt_hi_u32_b32",
+                Some(Arg::V(1)),
+                &[Arg::Code(193), Arg::V(1)],
+            ));
+        }
+        words.extend(op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+        words.extend(op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+        words.extend(op("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+        words.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]);
+        words.push(S_ENDPGM);
+        words_to_bytes(&words)
+    };
+
+    let cases = [
+        ("wave32 lo only", false, false, 32u32),
+        ("wave32 lo+hi", false, true, 32u32),
+        ("wave64 paired lo only", true, false, 64u32),
+        ("wave64 paired lo+hi", true, true, 64u32),
+    ];
+
+    for (name, wave64, include_hi, lanes) in cases {
+        let code = build_prog(include_hi);
+        let opts = ShaderOptions {
+            stage: ShaderStage::Compute,
+            wave64,
+            vgprs: 16,
+            user_sgpr_count: 4,
+            workgroup_size: [lanes, 1, 1],
+            target: Target {
+                wave64: Wave64::Paired,
+                nvidia_shapes: true,
+                ..Target::default()
+            },
+            ..ShaderOptions::default()
+        };
+
+        // Act
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+        let mut mem = HashMap::new();
+        simt::run_workgroup(&compiled.words, lanes as usize, &mut mem);
+
+        // Assert
+        assert_eq!(
+            count_op(&compiled.words, ops::OP_BIT_COUNT),
+            0,
+            "{name}: full-mask v_mbcnt must collapse without OpBitCount"
+        );
+        for lane in 0..lanes {
+            let want = if include_hi {
+                7 + lane
+            } else {
+                7 + lane.min(32)
+            };
+            assert_eq!(mem[&(OUT + 4 * u64::from(lane))], want, "{name} lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn nvidia_compute_early_return_structures_without_state_machine() {
+    // Arrange: chain of 6 diamonds whose arms can early-exit to a shared trailing `s_endpgm`,
+    // blowing `cfg.plan()`'s duplication budget into `StateMachine` while `plan_with_returns()`
+    // structures linearly.
+    let op = |name: &str, dst: Option<Arg>, src: &[Arg]| {
+        assemble(name, dst, src, Mods::default()).unwrap()
+    };
+    const OUT: u64 = 0x2000_0000;
+
+    let mut words: Vec<u32> = Vec::new();
+    words.extend(op("s_mov_b32", Some(Arg::S(2)), &[Arg::Code(128)]));
+    words.extend(op("s_mov_b32", Some(Arg::S(1)), &[Arg::Lit(5)]));
+    let mut end_jumps = Vec::new();
+    for _ in 0..8 {
+        words.extend(op("s_cmp_eq_u32", None, &[Arg::S(0), Arg::Code(128)]));
+        let br_else = words.len();
+        words.push(0);
+        words.extend(op("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(128)]));
+        end_jumps.push(words.len());
+        words.push(0);
+        words.extend(op("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(129)]));
+        let jmp_merge = words.len();
+        words.push(0);
+        let else_pos = words.len();
+        words.extend(op("s_cmp_eq_u32", None, &[Arg::S(1), Arg::Code(129)]));
+        end_jumps.push(words.len());
+        words.push(0);
+        words.extend(op("s_add_u32", Some(Arg::S(2)), &[Arg::S(2), Arg::Code(130)]));
+        let merge_pos = words.len();
+        let rel = |from: usize, to: usize| ((to as isize - (from as isize + 1)) as i16 as u16) as u32;
+        words[br_else] = 0xBF85_0000 | rel(br_else, else_pos); // s_cbranch_scc1
+        words[jmp_merge] = 0xBF82_0000 | rel(jmp_merge, merge_pos); // s_branch
+    }
+    words.extend(op("v_mov_b32", Some(Arg::V(1)), &[Arg::S(2)]));
+    words.extend(op("v_lshlrev_b32", Some(Arg::V(4)), &[Arg::Code(130), Arg::V(0)]));
+    words.extend(op("v_add_nc_u32", Some(Arg::V(4)), &[Arg::Lit(OUT as u32), Arg::V(4)]));
+    words.extend(op("v_mov_b32", Some(Arg::V(5)), &[Arg::Lit((OUT >> 32) as u32)]));
+    words.extend([0xDC70_8000, 0x007D_0000 | (1 << 8) | 4]);
+    let end = words.len();
+    words.push(S_ENDPGM);
+    for from in end_jumps {
+        let rel = ((end as isize - (from as isize + 1)) as i16 as u16) as u32;
+        words[from] = 0xBF85_0000 | rel; // s_cbranch_scc1 -> shared s_endpgm
+    }
+    let code = words_to_bytes(&words);
+
+    let cfg = super::super::cfg::Cfg::build(&code, false, 16).unwrap();
+    assert!(matches!(cfg.plan(), super::super::cfg::CfgPlan::StateMachine));
+
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        wave64: false,
+        vgprs: 16,
+        user_sgpr_count: 4,
+        workgroup_size: [32, 1, 1],
+        target: Target {
+            wave64: Wave64::Paired,
+            nvidia_shapes: true,
+            ..Target::default()
+        },
+        ..ShaderOptions::default()
+    };
+
+    // Act
+    let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+    assert_spirv_valid(&compiled.as_bytes());
+    let mut mem = HashMap::new();
+    simt::run_workgroup(&compiled.words, 32, &mut mem);
+
+    // Assert
+    assert_eq!(
+        count_op(&compiled.words, ops::OP_SWITCH),
+        0,
+        "nvidia_shapes compute with early returns must lower as Structured, not StateMachine"
+    );
+    // s0 == 0 takes the else arm (+2) in all 8 diamonds -> s2 == 16.
+    for lane in 0..32u32 {
+        assert_eq!(mem[&(OUT + 4 * u64::from(lane))], 16, "lane {lane}");
+    }
+}

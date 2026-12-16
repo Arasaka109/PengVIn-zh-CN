@@ -109,11 +109,11 @@ pub struct Pad {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Audio {
-    ctx: usize,
-    play_file: unsafe extern "C" fn(usize, *const c_char, f32) -> bool,
-    play_pcm: unsafe extern "C" fn(usize, u32, u16, *const f32, usize, f32) -> bool,
-    volume: unsafe extern "C" fn(usize, f32),
-    stop: unsafe extern "C" fn(usize),
+    pub(crate) ctx: usize,
+    pub(crate) play_file: unsafe extern "C" fn(usize, *const c_char, f32) -> bool,
+    pub(crate) play_pcm: unsafe extern "C" fn(usize, u32, u16, *const f32, usize, f32) -> bool,
+    pub(crate) volume: unsafe extern "C" fn(usize, f32),
+    pub(crate) stop: unsafe extern "C" fn(usize),
 }
 
 impl Audio {
@@ -169,10 +169,10 @@ pub type EventFn = unsafe extern "C" fn(usize, *const u8, usize, *const u8, usiz
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Events {
-    ctx: usize,
-    subscribe: unsafe extern "C" fn(usize, *const u8, usize, EventFn, usize) -> u64,
-    unsubscribe: unsafe extern "C" fn(usize, u64) -> bool,
-    emit: unsafe extern "C" fn(usize, *const u8, usize, *const u8, usize, u32) -> bool,
+    pub(crate) ctx: usize,
+    pub(crate) subscribe: unsafe extern "C" fn(usize, *const u8, usize, EventFn, usize) -> u64,
+    pub(crate) unsubscribe: unsafe extern "C" fn(usize, u64) -> bool,
+    pub(crate) emit: unsafe extern "C" fn(usize, *const u8, usize, *const u8, usize, u32) -> bool,
 }
 
 impl Events {
@@ -222,12 +222,12 @@ impl Events {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Streams {
-    ctx: usize,
-    open: unsafe extern "C" fn(usize, u32, u16, f32) -> u32,
-    write: unsafe extern "C" fn(usize, u32, *const f32, usize) -> usize,
-    queued: unsafe extern "C" fn(usize, u32) -> usize,
-    volume: unsafe extern "C" fn(usize, u32, f32),
-    close: unsafe extern "C" fn(usize, u32),
+    pub(crate) ctx: usize,
+    pub(crate) open: unsafe extern "C" fn(usize, u32, u16, f32) -> u32,
+    pub(crate) write: unsafe extern "C" fn(usize, u32, *const f32, usize) -> usize,
+    pub(crate) queued: unsafe extern "C" fn(usize, u32) -> usize,
+    pub(crate) volume: unsafe extern "C" fn(usize, u32, f32),
+    pub(crate) close: unsafe extern "C" fn(usize, u32),
 }
 
 impl Streams {
@@ -279,9 +279,9 @@ pub type PcmTapFn = unsafe extern "C" fn(usize, u32, u16, *mut f32, usize);
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ApuTap {
-    ctx: usize,
-    register: unsafe extern "C" fn(usize, PcmTapFn, usize) -> u64,
-    unregister: unsafe extern "C" fn(usize, u64) -> bool,
+    pub(crate) ctx: usize,
+    pub(crate) register: unsafe extern "C" fn(usize, PcmTapFn, usize) -> u64,
+    pub(crate) unregister: unsafe extern "C" fn(usize, u64) -> bool,
 }
 
 impl ApuTap {
@@ -336,9 +336,9 @@ pub const VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON: u32 = 0xD2;
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NativesExt {
-    exists: unsafe extern "C" fn(u64) -> bool,
-    invoke16: unsafe extern "C" fn(u64, *const u64, usize, *mut u64) -> bool,
-    script_thread: extern "C" fn() -> usize,
+    pub(crate) exists: unsafe extern "C" fn(u64) -> bool,
+    pub(crate) invoke16: unsafe extern "C" fn(u64, *const u64, usize, *mut u64) -> bool,
+    pub(crate) script_thread: extern "C" fn() -> usize,
 }
 
 impl NativesExt {
@@ -379,10 +379,10 @@ pub type FiberFn = extern "C" fn(usize);
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Fibers {
-    ctx: usize,
-    spawn: unsafe extern "C" fn(usize, FiberFn, usize) -> u64,
-    cancel: unsafe extern "C" fn(usize, u64) -> bool,
-    wait: extern "C" fn(f64) -> bool,
+    pub(crate) ctx: usize,
+    pub(crate) spawn: unsafe extern "C" fn(usize, FiberFn, usize) -> u64,
+    pub(crate) cancel: unsafe extern "C" fn(usize, u64) -> bool,
+    pub(crate) wait: extern "C" fn(f64) -> bool,
 }
 
 impl Fibers {
@@ -424,12 +424,12 @@ pub type KeyEdgeFn = extern "C" fn(usize, u32, bool, u32);
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct InputExt {
-    ctx: usize,
-    block_input: extern "C" fn(u32),
-    pad_state: unsafe extern "C" fn(*mut Pad) -> bool,
-    in_view: extern "C" fn() -> bool,
-    subscribe_key_edges: unsafe extern "C" fn(usize, KeyEdgeFn, usize) -> u64,
-    unsubscribe_key_edges: unsafe extern "C" fn(usize, u64) -> bool,
+    pub(crate) ctx: usize,
+    pub(crate) block_input: extern "C" fn(u32),
+    pub(crate) pad_state: unsafe extern "C" fn(*mut Pad) -> bool,
+    pub(crate) in_view: extern "C" fn() -> bool,
+    pub(crate) subscribe_key_edges: unsafe extern "C" fn(usize, KeyEdgeFn, usize) -> u64,
+    pub(crate) unsubscribe_key_edges: unsafe extern "C" fn(usize, u64) -> bool,
 }
 
 impl InputExt {
@@ -481,12 +481,12 @@ impl InputExt {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Draw2d {
-    ctx: usize,
-    rect: unsafe extern "C" fn(usize, f32, f32, f32, f32, u32),
-    text: unsafe extern "C" fn(usize, *const u8, usize, f32, f32, f32, u32, i32),
-    create_texture: unsafe extern "C" fn(usize, *const u8, usize) -> i32,
-    draw_image: unsafe extern "C" fn(usize, i32, f32, f32, f32, f32, f32),
-    notify: unsafe extern "C" fn(usize, *const u8, usize),
+    pub(crate) ctx: usize,
+    pub(crate) rect: unsafe extern "C" fn(usize, f32, f32, f32, f32, u32),
+    pub(crate) text: unsafe extern "C" fn(usize, *const u8, usize, f32, f32, f32, u32, i32),
+    pub(crate) create_texture: unsafe extern "C" fn(usize, *const u8, usize) -> i32,
+    pub(crate) draw_image: unsafe extern "C" fn(usize, i32, f32, f32, f32, f32, f32),
+    pub(crate) notify: unsafe extern "C" fn(usize, *const u8, usize),
 }
 
 impl Draw2d {
@@ -570,8 +570,7 @@ pub struct HostExt {
     pub is_readable: extern "C" fn(usize, usize) -> bool,
     /// Fault-guarded Win64 call with up to 8 u64 args. Returns true on completion and writes
     /// RAX to `out_rax`; returns false and writes the signal number to `out_signal` on fault.
-    pub call_win64:
-        unsafe extern "C" fn(usize, *const u64, usize, *mut u64, *mut u32) -> bool,
+    pub call_win64: unsafe extern "C" fn(usize, *const u64, usize, *mut u64, *mut u32) -> bool,
     /// IDA-style hex/`?` pattern scan over guarded reads. Returns 0 when not found.
     pub find_pattern: unsafe extern "C" fn(usize, usize, *const u8, usize) -> usize,
     pub title_tls_block: extern "C" fn() -> usize,
@@ -660,8 +659,10 @@ pub struct Draw2dV25 {
 
 /// ABI 2.5: Script-start filter, bare content mode, mod commands, farewell hooks,
 /// Vulkan `vkGetDeviceProcAddr` pointer type without pulling Vulkan crates into `pengvin-mod`.
-pub type VkGetDeviceProcAddr =
-    unsafe extern "system" fn(usize, *const core::ffi::c_char) -> Option<unsafe extern "system" fn()>;
+pub type VkGetDeviceProcAddr = unsafe extern "system" fn(
+    usize,
+    *const core::ffi::c_char,
+) -> Option<unsafe extern "system" fn()>;
 
 /// C-ABI frame descriptor handed to registered pre-upscaler Vulkan 3D render hooks.
 #[repr(C)]

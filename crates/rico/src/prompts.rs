@@ -1,4 +1,3 @@
-
 use std::collections::{HashMap, HashSet};
 
 use crate::gfx::{self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite};
@@ -212,8 +211,9 @@ fn token_for_pad(code: u32) -> Option<&'static str> {
 }
 
 const KEY_CAP_BASE: u32 = 100;
-const CONTROLLER_BASE: u32 = 200;
+const CONTROLLER_BASE: u32 = 600;
 const KEY_ART_BASE: u32 = 300;
+const _: () = assert!(KEY_CAP_BASE + KEY_CAPS.len() as u32 <= KEY_ART_BASE);
 static KEY_ART: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
 pub(crate) fn built_as(number: i32) -> i32 {
@@ -301,17 +301,72 @@ pub(crate) fn live_key_cap(code: u32, a: u8, b: u8) -> Option<i32> {
         0x3010..=0x3013 if (a | b) & 1 != 0 => Some(a & 1 == 0),
         _ => return None,
     };
+    // In a vehicle the left stick's axes are the keys whose stick lines hold them (the forklift's
+    // MOVE FORKS showed W/S, which drive: the forks are Shift / Ctrl).
+    if let Some(cap) = vehicle_stick_cap(code, negative, crate::keyboard_events::vehicle_stick_keys(code)) {
+        return Some(cap);
+    }
     // The prompt's own action's key, when its maker named an action with one; else the key of
     // the source's first active action that has one, which may drive another action.
     let vk = action::source_action(code, a, b)
         .and_then(|id| crate::keyboard_events::key_of_action(id, code, negative))
         .or_else(|| crate::keyboard_events::key_for_pad_source(code, negative));
-    let Some(vk) = vk else {
+    let vk = vk.map(|vk| movement_key_for_left_stick(code, negative, vk));
+    if let Some(None) = vk {
+        // A left-stick prompt with no direction: the movement keys' art (WASD).
+        return token_for_pad(code).and_then(number_for_token).map(|n| n as i32);
+    }
+    let vk = vk.flatten();
+    let Some(vk) = vk.filter(|&vk| !numpad_on_right_stick(code, vk)) else {
         // The mouse is the right stick: a right-stick prompt no key drives shows the mouse.
         return mouse_cap_for(code);
     };
     let cap = cap_token_for_vk(vk).map(key_cap_number)?;
     (cap >= 0).then_some(cap)
+}
+
+/// A numpad key found for a right-stick prompt: the numpad is only the right stick's spare (its
+/// native lines end on the scripts' right axes), the mouse is the stick. A lock-picking ring
+/// showed "Num 5" (INPUT_SCRIPT_RIGHT_AXIS_Y's key) where the mouse turns it.
+fn numpad_on_right_stick(code: u32, vk: u32) -> bool {
+    matches!(code, 0x3012 | 0x3013) && (0x60..=0x69).contains(&vk)
+}
+
+/// The cap for a vehicle's left-stick prompt from the keys holding its axis (`keys`: negative,
+/// positive): a direction's key, or for the whole axis both keys in one cap ("Shift/Ctrl").
+fn vehicle_stick_cap(code: u32, negative: Option<bool>, keys: (Option<u32>, Option<u32>)) -> Option<i32> {
+    let cap = key_cap_number(&vehicle_stick_token(code, negative, keys)?);
+    (cap >= 0).then_some(cap)
+}
+
+fn vehicle_stick_token(code: u32, negative: Option<bool>, keys: (Option<u32>, Option<u32>)) -> Option<String> {
+    if !matches!(code, 0x3010 | 0x3011) {
+        return None;
+    }
+    let token = |vk: u32| cap_token_for_vk(vk).map(str::to_string);
+    match (negative, keys) {
+        (Some(true), (Some(vk), _)) | (Some(false), (_, Some(vk))) => token(vk),
+        // The key pushing the axis positive first: on the stick's Y that is back, the forks' raise.
+        (None, (Some(neg), Some(pos))) => Some(format!("{}/{}", token(pos)?, token(neg)?)),
+        _ => None,
+    }
+}
+
+/// A scroll-wheel key found for a left-stick prompt gives the movement key instead (W / S on the
+/// stick's Y, A / D on its X; `None`: no direction, the WASD art). Wheel lines on a stick half
+/// (document scrolling, the menus' wheel lines) came first: carrying a TV, MOVE showed the scroll
+/// wheel where W moves. Other keys and other sources are kept.
+fn movement_key_for_left_stick(code: u32, negative: Option<bool>, vk: u32) -> Option<u32> {
+    if !matches!(code, 0x3010 | 0x3011) || !matches!(vk, 0x81 | 0x82) {
+        return Some(vk);
+    }
+    let keys = crate::keyboard_events::move_keys();
+    Some(keys[match (code, negative?) {
+        (0x3011, true) => 0,
+        (0x3011, false) => 1,
+        (_, true) => 2,
+        (_, false) => 3,
+    }])
 }
 
 /// The mouse's cap for a right-stick source (0x3012, 0x3013), when it is drawn. With the radio menu
@@ -339,6 +394,38 @@ pub(crate) fn pad_source_of_picture(number: i32) -> Option<(u32, u8, u8)> {
     Some((0x3010 + (i / 2) as u32, (i % 2) as u8, 1))
 }
 
+/// The settings' CONTROL SCHEME page is up: its controller diagram asks the plain pad pictures
+/// (L3 = 16, …) outside any prompt, and a key cap for one is a guess (the first active action of
+/// that button with a key: on foot L3 read L Shift, sprint, where nitrous is G). Set by the menu's
+/// page hooks.
+static CONTROL_SCHEME_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The settings page (opened on its CONTROL SCHEME tab, the controller diagram) attaching or
+/// detaching.
+pub fn set_control_scheme_page(up: bool) {
+    CONTROL_SCHEME_UP.store(up, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// On the CONTROL SCHEME page a pad picture is the controller's own: the diagram is a reference for
+/// the pad, the keys are on the Key Bindings page. Key caps (100 up: the legends' keys) are kept.
+pub(crate) fn control_scheme_picture(number: i32) -> Option<i32> {
+    diagram_picture(number, CONTROL_SCHEME_UP.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn diagram_picture(number: i32, up: bool) -> Option<i32> {
+    let n = u32::try_from(number).ok()?;
+    if !up || !is_pad_picture(n) {
+        return None;
+    }
+    let drawn = ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) && meaning(n).is_some();
+    Some(if drawn { controller_art(n) } else { number })
+}
+
+/// A title pad picture (below the key caps' numbers), not one of RICO's.
+fn is_pad_picture(n: u32) -> bool {
+    n < KEY_CAP_BASE
+}
+
 pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     let n = u32::try_from(number).ok()?;
     if !(ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
@@ -347,6 +434,10 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     {
         return None;
     }
+    Some(controller_art(n))
+}
+
+fn controller_art(n: u32) -> i32 {
     let sony = crate::keyboard_events::playstation()
         && PLAYSTATION_DRAWN.read().is_ok_and(|drawn| drawn.contains(&n));
     let nintendo = crate::keyboard_events::nintendo()
@@ -358,7 +449,7 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
     } else {
         CONTROLLER_BASE
     };
-    Some((base + n) as i32)
+    (base + n) as i32
 }
 pub(crate) const KEY_CAPS: &[&str] = &[
     "<SPACE>",
@@ -465,6 +556,8 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "Num /",
     "?",
     "<WHEELUD>",
+    // A vehicle's left-stick axis on two keys (the forklift's forks, a plane's pitch).
+    "Shift/Ctrl",
 ];
 
 fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
@@ -1381,7 +1474,49 @@ fn icon_art(bytes: &[u8], text: &dyn art::TextFonts) -> Result<Vec<u8>, &'static
     tracing::info!(
         title_icons = replace.len(),
         added = add.len(),
-        "prompts: icons by meaning, key caps from 100, controller originals from 200"
+        "prompts: icons by meaning, key caps from 100, controller originals from 600"
     );
     Ok(drawn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vehicle_left_stick_prompt_shows_the_keys_holding_its_axis() {
+        // The forklift: Ctrl pushes the stick's Y negative, Shift positive.
+        let keys = (Some(0xa2), Some(0xa0));
+        assert_eq!(vehicle_stick_token(0x3011, None, keys).as_deref(), Some("Shift/Ctrl"));
+        assert_eq!(vehicle_stick_token(0x3011, Some(false), keys).as_deref(), Some("Shift"));
+        assert_eq!(vehicle_stick_token(0x3011, Some(true), keys).as_deref(), Some("Ctrl"));
+        assert_eq!(vehicle_stick_token(0x3011, None, (None, Some(0xa0))), None, "one key alone: as before");
+        assert_eq!(vehicle_stick_token(0x3012, None, keys), None, "the right stick: as before");
+    }
+
+    #[test]
+    fn a_left_stick_prompt_shows_the_movement_keys_not_the_wheel() {
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0x81), Some(0x57), "up: W");
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(false), 0x82), Some(0x53), "down: S");
+        assert_eq!(movement_key_for_left_stick(0x3010, Some(true), 0x81), Some(0x41), "left: A");
+        assert_eq!(movement_key_for_left_stick(0x3010, Some(false), 0x82), Some(0x44), "right: D");
+        assert_eq!(movement_key_for_left_stick(0x3011, None, 0x81), None, "no direction: the WASD art");
+        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0xa0), Some(0xa0), "Shift (forks) stays");
+        assert_eq!(movement_key_for_left_stick(0x3013, Some(true), 0x81), Some(0x81), "the right stick's wheel (radio tabs) stays");
+    }
+
+    #[test]
+    fn a_right_stick_prompt_shows_the_mouse_not_the_numpad() {
+        assert!(numpad_on_right_stick(0x3013, 0x65), "Num 5 on the right stick's Y: the mouse");
+        assert!(numpad_on_right_stick(0x3012, 0x64));
+        assert!(!numpad_on_right_stick(0x3013, 0x21), "PgUp (the radio's track) stays");
+        assert!(!numpad_on_right_stick(0x3011, 0x65), "a left-stick prompt keeps its key");
+    }
+
+    #[test]
+    fn the_control_scheme_page_keeps_pad_pictures_only_while_up() {
+        assert_eq!(diagram_picture(16, false), None, "elsewhere: as before");
+        assert!(diagram_picture(16, true).is_some(), "L3 on the diagram: the controller's picture");
+        assert_eq!(diagram_picture(103, true), None, "a legend's key cap (Esc): kept");
+    }
 }

@@ -18,10 +18,12 @@ const CEILINGS: [f32; 10] = [8.33, 16.67, 33.33, 50.0, 66.67, 100.0, 200.0, 500.
 pub(crate) struct Frames {
     /// When each frame ended, how long it took and, with frame generation, how many frames were
     /// shown in that time (generated ones included), oldest first: the window's frames and, while
-    /// there are fewer than `LOW_01_FRAMES` of them, older ones up to that count.
-    frames: VecDeque<(u64, u64, Option<u64>)>,
+    /// there are fewer than `LOW_01_FRAMES` of them, older ones up to that count; and with our frame
+    /// generation, how many were made (real and generated).
+    frames: VecDeque<(u64, u64, Option<u64>, Option<u64>)>,
     last_ns: Option<u64>,
     last_shown: Option<u64>,
+    last_made: Option<u64>,
     ceiling_ms: f32,
 }
 
@@ -33,6 +35,9 @@ pub(crate) struct Times {
     /// The frames shown a second over the same half second, generated ones included; `None`
     /// without frame generation.
     pub shown_fps: Option<f32>,
+    /// The frames made a second over the same half second, real and generated; `None` without our
+    /// frame generation. Over `shown_fps`, the screen dropped the rest.
+    pub made_fps: Option<f32>,
     /// The rate over the window's slowest 1% of frames: their count over their summed time, so
     /// every stall in that tail counts in full and not only the one at its edge.
     pub low_fps: f32,
@@ -48,45 +53,47 @@ pub(crate) struct Times {
 
 impl Frames {
     /// A frame was presented at `now_ns`, on any monotonic clock. `shown` is the running count of
-    /// frames frame generation has shown, `None` without it.
-    pub(crate) fn frame(&mut self, now_ns: u64, shown: Option<u64>) {
+    /// frames frame generation has shown, `None` without it; `made` the running count it made.
+    pub(crate) fn frame(&mut self, now_ns: u64, shown: Option<u64>, made: Option<u64>) {
         if let Some(last) = self.last_ns.filter(|&last| now_ns > last) {
-            let shown_since = shown.zip(self.last_shown).map(|(now, last)| now.saturating_sub(last));
-            self.frames.push_back((now_ns, now_ns - last, shown_since));
+            let since = |now: Option<u64>, last: Option<u64>| now.zip(last).map(|(now, last)| now.saturating_sub(last));
+            self.frames.push_back((now_ns, now_ns - last, since(shown, self.last_shown), since(made, self.last_made)));
         }
-        (self.last_ns, self.last_shown) = (Some(now_ns), shown);
+        (self.last_ns, self.last_shown, self.last_made) = (Some(now_ns), shown, made);
         while self.frames.len() > LOW_01_FRAMES
-            && self.frames.front().is_some_and(|&(end, _, _)| now_ns - end >= WINDOW_NS)
+            && self.frames.front().is_some_and(|&(end, ..)| now_ns - end >= WINDOW_NS)
         {
             self.frames.pop_front();
         }
     }
 
     /// The frames that ended within the window.
-    fn window(&self) -> impl DoubleEndedIterator<Item = &(u64, u64, Option<u64>)> {
+    fn window(&self) -> impl DoubleEndedIterator<Item = &(u64, u64, Option<u64>, Option<u64>)> {
         let start = self.last_ns.map_or(0, |last| {
-            self.frames.partition_point(|&(end, _, _)| last - end >= WINDOW_NS)
+            self.frames.partition_point(|&(end, ..)| last - end >= WINDOW_NS)
         });
         self.frames.range(start..)
     }
 
     pub(crate) fn times(&mut self) -> Times {
         let mut t = Times::default();
-        let (mut recent_ns, mut recent, mut shown) = (0u64, 0u64, Some(0u64));
-        for &(_, ns, shown_since) in self.window().rev() {
+        let (mut recent_ns, mut recent, mut shown, mut made) = (0u64, 0u64, Some(0u64), Some(0u64));
+        for &(_, ns, shown_since, made_since) in self.window().rev() {
             if recent_ns >= 500_000_000 && recent >= 2 {
                 break;
             }
             recent_ns += ns.min(MAX_DISPLAY_FRAME_NS);
             recent += 1;
             shown = shown.zip(shown_since).map(|(a, b)| a + b);
+            made = made.zip(made_since).map(|(a, b)| a + b);
         }
         if recent_ns > 0 {
             t.fps = (recent as f64 * 1e9 / recent_ns as f64) as f32;
             t.frame_ms = (recent_ns as f64 * 1e-6 / recent as f64) as f32;
             t.shown_fps = shown.map(|shown| (shown as f64 * 1e9 / recent_ns as f64) as f32);
+            t.made_fps = made.map(|made| (made as f64 * 1e9 / recent_ns as f64) as f32);
         }
-        let mut sorted: Vec<u64> = self.window().map(|&(_, ns, _)| ns).collect();
+        let mut sorted: Vec<u64> = self.window().map(|&(_, ns, ..)| ns).collect();
         sorted.sort_unstable();
         let Some(&max) = sorted.last() else {
             self.ceiling_ms = CEILINGS[2];
@@ -101,7 +108,7 @@ impl Frames {
         (t.p50_ms, t.p95_ms, t.p99_ms, t.max_ms) = (at(0.50), at(0.95), at(0.99), display_ms(max));
         let (low_fps, mut low_01_fps) = lows_from_sorted_intervals(&sorted);
         if sorted.len() < self.frames.len() {
-            let mut all: Vec<u64> = self.frames.iter().map(|&(_, ns, _)| ns).collect();
+            let mut all: Vec<u64> = self.frames.iter().map(|&(_, ns, ..)| ns).collect();
             all.sort_unstable();
             low_01_fps = lows_from_sorted_intervals(&all).1;
         }
@@ -132,7 +139,7 @@ impl Frames {
         let slice = (WINDOW_NS / n as u64).max(1);
         let newest = last.saturating_sub(1) / slice;
         let oldest = (newest + 1).saturating_sub(n as u64);
-        for &(end, ns, _) in self.window() {
+        for &(end, ns, ..) in self.window() {
             let ns = ns.min(MAX_DISPLAY_FRAME_NS);
             let first = (end.saturating_sub(ns) / slice).max(oldest);
             for i in first..=(end.saturating_sub(1) / slice).min(newest) {
@@ -159,10 +166,10 @@ mod tests {
     fn at(durations_ms: &[u64]) -> Frames {
         let mut f = Frames::default();
         let mut now = 1000 * MS;
-        f.frame(now, None);
+        f.frame(now, None, None);
         for &d in durations_ms {
             now += d * MS;
-            f.frame(now, None);
+            f.frame(now, None, None);
         }
         f
     }
@@ -213,21 +220,22 @@ mod tests {
 
     #[test]
     fn frame_generation_reads_beside_the_titles_rate() {
-        // 30 frames of 20 ms (50 fps), each followed by two shown; the count starts mid-run.
+        // 30 frames of 20 ms (50 fps), each followed by two shown and four made; the counts start mid-run.
         let mut f = Frames::default();
         let mut now = 1000 * MS;
         for i in 0..=30u64 {
-            f.frame(now, Some(9000 + 2 * i));
+            f.frame(now, Some(9000 + 2 * i), Some(500 + 4 * i));
             now += 20 * MS;
         }
         let t = f.times();
         assert_eq!((t.fps.round(), t.shown_fps.map(f32::round)), (50.0, Some(100.0)));
+        assert_eq!(t.made_fps.map(f32::round), Some(200.0));
         // Frame generation stops: the next frames carry no count, and the half second holds none.
         for _ in 0..30 {
-            f.frame(now, None);
+            f.frame(now, None, None);
             now += 20 * MS;
         }
-        assert_eq!(f.times().shown_fps, None);
+        assert_eq!((f.times().shown_fps, f.times().made_fps), (None, None));
         assert_eq!(at(&[20; 60]).times().shown_fps, None);
     }
 

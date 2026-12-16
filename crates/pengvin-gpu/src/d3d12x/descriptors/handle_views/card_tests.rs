@@ -590,7 +590,7 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     assert_eq!(publish(&views, &some, &mut heap[3]), Some(some_words));
     assert_eq!(heap, [all_words, all_words, some_words, some_words]);
     assert_eq!(views.counts().placeholders, 2);
-    let firsts = heap.map(|w| Read { slot: w[1], lod: 0 });
+    let firsts = heap.map(|w| Read { slot: w[1] & IMG_SLOT_MASK, lod: 0 });
     assert_eq!(pass.run(&firsts), [[0; 4]; 4], "the dummy");
     eprintln!("handle views: before the first show, the slots read as the dummy");
 
@@ -603,19 +603,19 @@ fn the_slots_of_a_handle_show_its_next_texture_with_no_write_of_the_titles() {
     assert_eq!(publish(&views, &all, &mut heap[0]), Some(all_words));
     let reads = [
         Read {
-            slot: all_words[1],
+            slot: all_words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: all_words[1],
+            slot: all_words[1] & IMG_SLOT_MASK,
             lod: 3,
         },
         Read {
-            slot: some_words[1],
+            slot: some_words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: some_words[1],
+            slot: some_words[1] & IMG_SLOT_MASK,
             lod: 1,
         },
     ];
@@ -761,11 +761,11 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     drop(sent);
     let reads = [
         Read {
-            slot: words[1],
+            slot: words[1] & IMG_SLOT_MASK,
             lod: 0,
         },
         Read {
-            slot: words[1],
+            slot: words[1] & IMG_SLOT_MASK,
             lod: 2,
         },
     ];

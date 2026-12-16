@@ -4,7 +4,8 @@
 //! Add `--random 2048` for the larger sweep, `--mip 1` for nonzero
 //! input mip levels, or `--time` for isolated synthetic timings.
 //! `--random 4096 --edges` biases the sweep toward rejection and packing boundaries.
-//! Supply `--stock-module` from an independent translator checkout.
+//! By default the reference uses fast shaders off. For independent exports,
+//! supply `--stock-module` from a translator checkout with the same GI correction.
 //! Timing also requires `--expected-module` from the production
 //! candidate export. Both are checked against the production callback and
 //! the normal build's raw-descriptor FTZ module before dispatch.
@@ -57,7 +58,12 @@ fn programs(game: &Path, target: Target, timing: bool, modules: &Modules) -> [Ve
             && target.declares_f32_flush(),
         "requires a qualified raw-descriptor target with native buffers, conversions and FP32 flush"
     );
-    precompile::translate_for(target);
+    // Exercise the production fallback on this device when no independent
+    // stock export was supplied. Timing still requires both exports.
+    precompile::translate_for(Target {
+        fast_shaders: target.fast_shaders && (timing || modules.stock.is_some()),
+        ..target
+    });
     let mut reference = Vec::new();
     let skipped =
         precompile::translation_requests_asked(game, &[], &[523], |named, _, translate| {
@@ -101,7 +107,10 @@ fn programs(game: &Path, target: Target, timing: bool, modules: &Modules) -> [Ve
     if timing {
         assert!(selected, "timing requires actual registry selection");
         assert!(modules.stock.is_some(), "timing requires --stock-module");
-        assert!(modules.expected.is_some(), "timing requires --expected-module");
+        assert!(
+            modules.expected.is_some(),
+            "timing requires --expected-module"
+        );
     }
     let candidate = if let Some(path) = &modules.candidate {
         assert!(
@@ -388,9 +397,10 @@ fn check_writes(c: Case, out: &Out, bytes: &[u8], timing: bool) {
             let interior = x + 1 < w && y + 1 < h;
             let age = match c.name {
                 "reject-depth" | "reject-empty" | "reject-normal" | "reject-material"
-                | "reject-confidence" | "cut" | "outside" | "faded" | "weak-normal" => 1,
-                "steady" | "no-confidence" | "aux-only" | "caustics-only" | "diffuse-only"
-                | "limited" | "packed-off" | "all-black" | "history-black" => {
+                | "reject-confidence" | "cut" | "outside" | "faded" | "low-depth"
+                | "low-material" | "low-cut" => 1,
+                "steady" | "weak-normal" | "no-confidence" | "aux-only" | "caustics-only"
+                | "diffuse-only" | "limited" | "packed-off" | "all-black" | "history-black" => {
                     if interior {
                         6
                     } else {

@@ -355,6 +355,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
     }
+    pengvin_core::logging::start_writer();
     let saves = crate::settings::get().paths.saves.to_path_buf();
     let data_subdir = |sub: String| -> Result<std::path::PathBuf> {
         let dir = saves.join(sub);
@@ -577,9 +578,25 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                 inner: &bink,
                 present_cores,
             };
+            let path_of = |name: &str| {
+                if name.eq_ignore_ascii_case(shadow_file) {
+                    return real.to_path_buf();
+                }
+                real.parent()
+                    .map(|dir| dir.join(name))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| shadow_dir.join(name))
+            };
             // SAFETY: caller's thread has a TEB and the title image is finished.
             let loaded = unsafe {
-                pengvin_loader::load_late(shadow_file, shadow_dir, &wanted, &chain, strict)
+                pengvin_loader::load_late_as(
+                    shadow_file,
+                    shadow_dir,
+                    &wanted,
+                    &chain,
+                    strict,
+                    &path_of,
+                )
             }
             .map_err(|e| format!("{e:#}"))?;
             Ok(loaded.map(|(_, loaded)| {
@@ -592,16 +609,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                         dll.bound.win32,
                         dll.bound.missing.len()
                     ));
-                    let image_path = if dll.name.eq_ignore_ascii_case(shadow_file) {
-                        real.to_path_buf()
-                    } else if let Some(sibling) =
-                        real.parent().map(|dir| dir.join(&dll.name)).filter(|p| p.exists())
-                    {
-                        sibling
-                    } else {
-                        shadow_dir.join(&dll.name)
-                    };
-                    pengvin_hle::runtime::set_image_path(dll.base, &image_path);
+                    pengvin_hle::runtime::set_image_path(dll.base, &path_of(&dll.name));
                 }
                 let base = loaded
                     .iter()
@@ -727,6 +735,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         if crate::settings::get().display.hdr {
             // SAFETY: as above.
             unsafe { pengvin_loader::hdr_calibration::install(base, size) };
+        }
+        // SAFETY: as above.
+        if let Err(left) = unsafe { pengvin_loader::first_person::apply_view_key(base, size) } {
+            anyhow::bail!("camera key: a failed write left the title's code patched or writable: {left}");
         }
     }
     let output = crate::pengvin_menu::boot_state()

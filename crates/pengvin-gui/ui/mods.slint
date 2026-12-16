@@ -14,6 +14,8 @@ export struct ModEntry {
     problem: string, enabled: bool, switchable: bool, last-load: string, load-error: string,
     // Part of PengVIn: switched in the profile, with a folder of its own.
     built-in: bool, folder: string,
+    // Optional downloadable asset pack (e.g. Villain Wear styles & fursuit mesh patches).
+    has-assets: bool, assets-installed: bool,
     kerosene: bool, settings: KeroseneSettings,
     // Where its README is, if it has one.
     readme: string,
@@ -43,6 +45,7 @@ export global Mods {
     in property <bool> in-profile;
     in property <string> problem;
     in property <bool> busy;
+    in property <bool> assets-busy;
     in property <[ModEntry]> items;
     in-out property <ModEntry> chosen;
     in property <int> enabled-count;
@@ -50,6 +53,8 @@ export global Mods {
     // The mods folder holds no mod.
     in property <bool> no-files;
     in property <bool> built-in-on;
+    // A start loads more than the defaults: a mod in the profile's folder, or a built-in one switched on.
+    in property <bool> modded;
     in-out property <string> query;
     // The chosen mod's README, in place of its description.
     in property <[ReadmeBlock]> readme;
@@ -63,6 +68,7 @@ export global Mods {
     // A row's own folder, or the mods folder for "".
     callback choose-folder(string);
     callback browse(string);
+    callback download-assets(string);
     callback drop-folder();
     callback launch(bool);
     // Kerosene's pad buttons, and its settings for the row with this file.
@@ -314,6 +320,22 @@ component Detail inherits Card {
                         VerticalLayout { alignment: center; TextLink { label: "Change folder"; enabled: root.editable;
                             activate => { Mods.choose-folder(Mods.chosen.file); } } }
                     }
+                    if Mods.chosen.has-assets: HorizontalLayout { spacing: Ink.space-3;
+                        VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
+                        Caption {
+                            text: Mods.assets-busy ? "Downloading optional assets..."
+                                : Mods.chosen.assets-installed ? "Optional assets (styles & fursuit mesh patches): Installed"
+                                : "Optional assets (styles & fursuit mesh patches): Not installed";
+                            vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide;
+                        }
+                        VerticalLayout { alignment: center;
+                            TextLink {
+                                label: Mods.chosen.assets-installed ? "Update assets" : "Download assets";
+                                enabled: root.editable && !Mods.assets-busy;
+                                activate => { Mods.download-assets(Mods.chosen.file); }
+                            }
+                        }
+                    }
                     if Mods.chosen.kerosene: VerticalLayout { spacing: 4px;
                         SettingLine { icon: "sliders"; title: "Language";
                             VerticalLayout { alignment: center;
@@ -386,8 +408,6 @@ export component ModsPage inherits Rectangle {
     // A folder is listed; mods load only from the profile's.
     property <bool> listed: Mods.folder != "";
     property <bool> configured: Mods.in-profile;
-    // A start can load mods: from the folder, or a built-in one that is on.
-    property <bool> modded: root.configured || Mods.built-in-on;
     property <length> gap: root.height < 650px ? 12px : 20px;
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: root.gap + 6px;
@@ -423,19 +443,19 @@ export component ModsPage inherits Rectangle {
                 Text { text: root.playing ? "Title running" : Mods.problem != "" ? "Check mods" : "Story mode";
                     color: Mods.problem != "" ? Ink.warn-text : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
                 Caption { text: Mods.problem != "" ? Mods.problem : root.playing ? "Close the title to change mods." :
-                    root.configured ? Mods.folder : root.modded ? "Only built-in mods are on." : "Mods are off for this profile.";
+                    root.configured ? Mods.folder : Mods.built-in-on ? "Only built-in mods are on." : "Mods are off for this profile.";
                     wrap: no-wrap; overflow: elide; }
             }
             if !root.playing && !root.ready: Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
-            if !root.playing && root.ready && root.modded: Action {
+            if !root.playing && root.ready && Mods.modded: Action {
                 label: "Play without mods"; target-height: 52px; horizontal-padding: 22px;
                 enabled: root.editable; activate => { Mods.launch(false); }
             }
             if !root.playing && root.ready: Action {
-                label: root.modded ? "Play with mods" : "Play";
+                label: Mods.modded ? "Play with mods" : "Play";
                 icon: "play"; kind: ActionKind.primary; nudge: true; target-height: 52px; horizontal-padding: 26px;
-                enabled: root.editable && (!root.configured || (Mods.problem == "" && Mods.enabled-count > 0));
-                activate => { Mods.launch(root.modded); }
+                enabled: root.editable && (!root.configured || Mods.problem == "");
+                activate => { Mods.launch(true); }
             }
             @children
         }

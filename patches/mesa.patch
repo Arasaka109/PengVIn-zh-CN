@@ -513,7 +513,7 @@ index 21afe26..ce7a07f 100644
 
     /* create spills and reloads */
 diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
-index a55dad3..2307dae 100644
+index a55dad3..ab5a197 100644
 --- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 @@ -276,6 +276,8 @@ skip_uniformize_merge_phi(nir_def* ssa, unsigned depth)
@@ -525,7 +525,159 @@ index a55dad3..2307dae 100644
           case nir_op_b2i8:
           case nir_op_b2i16:
           case nir_op_b2i32:
-@@ -432,6 +434,8 @@ init_context(isel_context* ctx, nir_shader* shader)
+@@ -353,6 +355,135 @@ intrinsic_try_skip_helpers(nir_intrinsic_instr* intr, UNUSED void* data)
+    }
+ }
+ 
++/* Float ops which GFX11.5+ selects on the SALU when all their sources are uniform. */
++bool
++is_salu_float_op(nir_op op)
++{
++   switch (op) {
++   case nir_op_fmul:
++   case nir_op_ffma:
++   case nir_op_fadd:
++   case nir_op_fsub:
++   case nir_op_fmax:
++   case nir_op_fmin:
++   case nir_op_fsat:
++   case nir_op_fneg:
++   case nir_op_fabs:
++   case nir_op_fsign:
++   case nir_op_i2f16:
++   case nir_op_i2f32:
++   case nir_op_u2f16:
++   case nir_op_u2f32:
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtz:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2f32:
++   case nir_op_fquantize2f16:
++   case nir_op_ffract:
++   case nir_op_ffloor:
++   case nir_op_fceil:
++   case nir_op_ftrunc:
++   case nir_op_fround_even:
++   case nir_op_frcp:
++   case nir_op_frsq:
++   case nir_op_fsqrt:
++   case nir_op_fexp2:
++   case nir_op_flog2:
++   case nir_op_fsin_normalized_2_pi:
++   case nir_op_fcos_normalized_2_pi:
++   case nir_op_pack_half_2x16_rtz_split:
++   case nir_op_pack_half_2x16_split: return true;
++   default: return false;
++   }
++}
++
++/* Whether this use needs the value in an SGPR: a branch condition, a conversion to an integer
++ * whose uniform result stays in an SGPR, an intrinsic operand (descriptors, offsets, uniform
++ * loads), or a uniform comparison when scalar_compares is set.
++ */
++bool
++reads_as_scalar(nir_src* src, bool scalar_compares)
++{
++   if (nir_src_is_if(src))
++      return true;
++
++   nir_instr* use = nir_src_use_instr(src);
++   switch (use->type) {
++   case nir_instr_type_alu: {
++      nir_alu_instr* alu = nir_instr_as_alu(use);
++      if (alu->def.divergent)
++         return false;
++      switch (alu->op) {
++      case nir_op_f2i16:
++      case nir_op_f2u16:
++      case nir_op_f2i32:
++      case nir_op_f2u32:
++      case nir_op_f2i32_sat:
++      case nir_op_f2u32_sat:
++      case nir_op_mov: return true;
++      default: return scalar_compares && alu->def.bit_size == 1;
++      }
++   }
++   case nir_instr_type_phi:
++   case nir_instr_type_tex: return false;
++   default: return true;
++   }
++}
++
++/* Marks every value that is needed in an SGPR, directly or through the uniform ALU ops and phis
++ * that read it.
++ *
++ * On GFX12, a SALU write to an SGPR that a VALU read shortly before makes the next read of it
++ * wait (VALUReadSGPRHazard, s_wait_alu sa_sdst(0)), and every uniform value takes one of the 106
++ * SGPRs, so that heavy uniform float math spills them to VGPR lanes. Uniform float math whose
++ * result only feeds vector math is cheaper on the VALU, as on GFX11.
++ *
++ * A uniform boolean stays a scalar whichever unit compares: a vector comparison writes it as a
++ * lane mask. Unless scalar_compares is set, the need therefore stops at booleans.
++ */
++void
++find_scalar_reads(nir_function_impl* impl, bool scalar_compares, BITSET_WORD* scalar)
++{
++   std::vector<nir_def*> worklist;
++   auto mark = [&](nir_def* def)
++   {
++      if (!BITSET_TEST(scalar, def->index)) {
++         BITSET_SET(scalar, def->index);
++         worklist.push_back(def);
++      }
++   };
++
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr (instr, block) {
++         nir_def* def = nir_instr_def(instr);
++         if (!def)
++            continue;
++         nir_foreach_use_including_if (src, def) {
++            if (reads_as_scalar(src, scalar_compares)) {
++               mark(def);
++               break;
++            }
++         }
++      }
++   }
++
++   while (!worklist.empty()) {
++      nir_def* def = worklist.back();
++      worklist.pop_back();
++      if (def->divergent || (def->bit_size == 1 && !scalar_compares))
++         continue;
++      nir_instr* instr = nir_def_instr(def);
++      if (instr->type == nir_instr_type_alu) {
++         nir_alu_instr* alu = nir_instr_as_alu(instr);
++         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
++            mark(alu->src[i].src.ssa);
++      } else if (instr->type == nir_instr_type_phi) {
++         nir_foreach_phi_src (src, nir_instr_as_phi(instr))
++            mark(src->src.ssa);
++      }
++   }
++}
++
+ } /* end namespace */
+ 
+ void
+@@ -411,6 +542,15 @@ init_context(isel_context* ctx, nir_shader* shader)
+ 
+    unsigned call_count = 0;
+ 
++   std::vector<BITSET_WORD> scalar_reads;
++   if (ctx->program->gfx_level >= GFX12) {
++      scalar_reads.resize(BITSET_WORDS(impl->ssa_alloc));
++      /* In wave64, a vector comparison takes two passes and writes an SGPR pair. */
++      find_scalar_reads(impl, ctx->program->wave_size == 64, scalar_reads.data());
++   }
++   auto only_vector_reads = [&](nir_def* def)
++   { return !scalar_reads.empty() && !BITSET_TEST(scalar_reads.data(), def->index); };
++
+    /* TODO: make this recursive to improve compile times */
+    bool done = false;
+    while (!done) {
+@@ -432,6 +572,8 @@ init_context(isel_context* ctx, nir_shader* shader)
                 case nir_op_f2u16:
                 case nir_op_f2i32:
                 case nir_op_f2u32:
@@ -534,7 +686,61 @@ index a55dad3..2307dae 100644
                 case nir_op_mov:
                    if (alu_instr->def.divergent &&
                        regclasses[alu_instr->src[0].src.ssa->index].type() == RegType::vgpr)
-@@ -571,10 +575,13 @@ init_context(isel_context* ctx, nir_shader* shader)
+@@ -479,47 +621,15 @@ init_context(isel_context* ctx, nir_shader* shader)
+                case nir_op_alignbyte_amd:
+                case nir_op_f2f16_ru:
+                case nir_op_f2f16_rd: type = RegType::vgpr; break;
+-               case nir_op_fmul:
+-               case nir_op_ffma:
+-               case nir_op_fadd:
+-               case nir_op_fsub:
+-               case nir_op_fmax:
+-               case nir_op_fmin:
+-               case nir_op_fsat:
+-               case nir_op_fneg:
+-               case nir_op_fabs:
+-               case nir_op_fsign:
+-               case nir_op_i2f16:
+-               case nir_op_i2f32:
+-               case nir_op_u2f16:
+-               case nir_op_u2f32:
+-               case nir_op_f2f16:
+-               case nir_op_f2f16_rtz:
+-               case nir_op_f2f16_rtne:
+-               case nir_op_f2f32:
+-               case nir_op_fquantize2f16:
+-               case nir_op_ffract:
+-               case nir_op_ffloor:
+-               case nir_op_fceil:
+-               case nir_op_ftrunc:
+-               case nir_op_fround_even:
+-               case nir_op_frcp:
+-               case nir_op_frsq:
+-               case nir_op_fsqrt:
+-               case nir_op_fexp2:
+-               case nir_op_flog2:
+-               case nir_op_fsin_normalized_2_pi:
+-               case nir_op_fcos_normalized_2_pi:
+-               case nir_op_pack_half_2x16_rtz_split:
+-               case nir_op_pack_half_2x16_split: {
+-                  if (ctx->program->gfx_level < GFX11_5 ||
+-                      alu_instr->src[0].src.ssa->bit_size > 32) {
++               default:
++                  if (is_salu_float_op(alu_instr->op) &&
++                      (ctx->program->gfx_level < GFX11_5 ||
++                       alu_instr->src[0].src.ssa->bit_size > 32 ||
++                       only_vector_reads(&alu_instr->def))) {
+                      type = RegType::vgpr;
+                      break;
+                   }
+-                  FALLTHROUGH;
+-               }
+-               default:
++
+                   for (unsigned i = 0; i < nir_op_infos[alu_instr->op].num_inputs; i++) {
+                      if (alu_instr->src[i].src.ssa->bit_size == 1
+                             ? nir_src_is_divergent(&alu_instr->src[i].src)
+@@ -571,10 +681,13 @@ init_context(isel_context* ctx, nir_shader* shader)
                 case nir_intrinsic_lane_permute_16_amd:
                 case nir_intrinsic_lane_permute_x16_amd:
                 case nir_intrinsic_dpp16_shift_amd:

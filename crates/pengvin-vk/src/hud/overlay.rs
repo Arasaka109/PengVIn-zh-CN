@@ -2037,6 +2037,7 @@ mod tests {
             output,
             pq: false,
             shown: None,
+            made: None,
         }
     }
 
@@ -2290,6 +2291,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mods_text_is_as_wide_as_in_segoe_ui_at_every_resolution() {
+        // Their widths in Segoe UI Semibold, in em.
+        let lines = [
+            ("Player", 2.83_f32),
+            ("Weather and time", 8.276),
+            ("Spawn vehicles, people, animals and objects.", 20.525),
+        ];
+        let mut images = Images::default();
+        for rows in [720, 900, 1080, 1440, 1600, 2160] {
+            let draw = |surface: &Overlay| {
+                for size in [0.0135_f32, 0.018, 0.025, 0.05] {
+                    let scale = pengvin_loader::mods::text_scale(surface, size);
+                    for (line, em) in lines {
+                        let mut width = 0.0;
+                        let text = Utf8::new(line);
+                        unsafe { (surface.measure)(surface.ctx, text, scale, &mut width, std::ptr::null_mut()) };
+                        let want = em * size * rows as f32;
+                        // Inter's letters differ by a few percent each, and widths are whole pixels.
+                        assert!(
+                            (width - want).abs() <= want * 0.045 + 1.0,
+                            "{rows} rows, size {size}, {line:?}: {width} px, want {want}"
+                        );
+                    }
+                }
+            };
+            let _ = render(test_request((rows * 16 / 9, rows)), &mut images, draw);
+        }
+    }
+
+    #[test]
     fn text_scale_supports_up_to_16x_and_matches_rendered_bounds() {
         let request = test_request((512, 512));
         let mut images = Images::default();
@@ -2322,6 +2353,64 @@ mod tests {
         assert!(sizes[0].0 < sizes[1].0 && sizes[1].0 < sizes[2].0);
         assert!(sizes[0].1 < sizes[1].1 && sizes[1].1 < sizes[2].1);
         assert_eq!(sizes[3], sizes[2], "24x must clamp to 16x");
+    }
+
+    #[test]
+    fn file_and_memory_images_decode_webp_bmp_and_gif() {
+        // Independently encoded 2x2 red images; GIF has a second, blue frame.
+        // The static HUD image API must decode only its first frame.
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "webp",
+                &[
+                    0x52, 0x49, 0x46, 0x46, 0x1c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+                    0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x07, 0x10, 0xfd,
+                    0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+                ],
+            ),
+            (
+                "bmp",
+                &[
+                    0x42, 0x4d, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00,
+                    0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+                    0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xc4,
+                    0x0e, 0x00, 0x00, 0xc4, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff,
+                    0x00, 0x00, 0xff, 0x00, 0x00,
+                ],
+            ),
+            (
+                "gif",
+                &[
+                    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x02, 0x00, 0x81, 0x00, 0x00,
+                    0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21,
+                    0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
+                    0x03, 0x01, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+                    0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x08, 0x06, 0x00,
+                    0x01, 0x08, 0x04, 0x10, 0x10, 0x00, 0x21, 0xf9, 0x04, 0x01, 0x0a, 0x00, 0x01,
+                    0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x81, 0x00, 0x00,
+                    0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x06, 0x00,
+                    0x01, 0x08, 0x04, 0x10, 0x10, 0x00, 0x3b,
+                ],
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for &(format, bytes) in cases {
+            let mut images = Images::with_cache_limit(1024);
+            assert_eq!(images.load_image_memory(1, bytes), Some((2, 2)), "{format}");
+            let decoded = images.get_memory(1).unwrap();
+            assert_eq!(decoded.as_raw(), &[255, 0, 0, 255].repeat(4), "{format}");
+            assert_eq!(images.load_image_memory(2, &bytes[..20]), None, "{format}");
+
+            let path = dir.path().join(format!("red.{format}"));
+            std::fs::write(&path, bytes).unwrap();
+            let decoded = images.get(path.to_str().unwrap()).unwrap();
+            assert_eq!(decoded.dimensions(), (2, 2), "{format}");
+            assert_eq!(decoded.as_raw(), &[255, 0, 0, 255].repeat(4), "{format}");
+            assert!(images.release_image(path.to_str().unwrap()));
+            std::fs::write(&path, &bytes[..20]).unwrap();
+            assert!(images.get(path.to_str().unwrap()).is_none(), "{format}");
+        }
     }
 
     #[test]

@@ -31,6 +31,9 @@ fn shown_as(number: i32) -> i32 {
     if let Some(picture) = super::controller_picture(number) {
         return picture;
     }
+    if let Some(picture) = super::control_scheme_picture(number) {
+        return picture;
+    }
     if is_trigger(number, [-1; 2]) && crate::keyboard_events::typing_screen_up() {
         crate::keyboard_events::note_trigger_prompt();
         if let Some(typing) = super::typing_picture() {
@@ -48,6 +51,13 @@ fn shown_as(number: i32) -> i32 {
             return w;
         }
     }
+    // A stick axis's picture in a vehicle (W/S, A/D art): the keys whose stick lines hold that axis
+    // there (the forklift's forks on Shift / Ctrl), when two keys do.
+    if let Some(code) = axis_picture_source(number)
+        && let Some(cap) = super::vehicle_stick_cap(code, None, crate::keyboard_events::vehicle_stick_keys(code))
+    {
+        return cap;
+    }
     if let Some((code, a, b)) = super::pad_source_of_picture(number) {
         // No key does it here: "?", so a missing binding shows.
         let unbound = super::unbound_cap();
@@ -61,6 +71,15 @@ fn shown_as(number: i32) -> i32 {
         });
     }
     number
+}
+
+/// The left stick's axis a whole-axis picture shows: 18 its Y (W/S), 19 its X (A/D).
+fn axis_picture_source(number: i32) -> Option<u32> {
+    match number {
+        18 => Some(0x3011),
+        19 => Some(0x3010),
+        _ => None,
+    }
 }
 
 /// A minigame's prompts fade out after it ends: its left-stick pictures keep its key this long.

@@ -76,10 +76,14 @@ impl Budget {
                 heap.free.min(sample.vram_total.saturating_sub(sample.vram_used))
             };
             let room = free.saturating_sub(heap.reserve);
-            let urgent = free < heap.headroom + GROWTH;
-            // Cold evicted BOs can stay non-zero on TTM even with gigabytes of free VRAM;
-            // only drain slabs for evictions while VRAM is below its reserve and above the slab floor.
-            let evicting = sample.evicted_vram >= EVICTED_DRAIN && free < heap.reserve;
+            let floor = heap.headroom + GROWTH;
+            let urgent = free < floor;
+            // Evicted bytes can stay charged long after a slab is freed. Leave room to page
+            // them back in, then stay Tight. Chasing the growth reserve evicts live chunks
+            // that cannot move back to the card until the title releases them.
+            let evicting = sample.evicted_vram >= EVICTED_DRAIN
+                && free < heap.reserve
+                && free.saturating_sub(sample.evicted_vram) < floor;
             (room, urgent, evicting)
         });
         if urgent || evicting {
@@ -1544,8 +1548,8 @@ mod tests {
         };
         let cases = [
             ("low free below headroom + slab", 500, 0, Pressure::Drain),
-            ("evicting >= slab while below reserve", 1000, 128, Pressure::Drain),
-            ("small transient eviction below slab floor", 1000, 32, Pressure::Tight),
+            ("page-in would consume headroom", 703, 128, Pressure::Drain),
+            ("small transient eviction below slab floor", 580, 32, Pressure::Tight),
             ("cold eviction with VRAM above reserve", 3000, 128, Pressure::Tight),
             ("below reserve with zero eviction", 1000, 0, Pressure::Tight),
             ("plenty of free VRAM and zero eviction", 3000, 0, Pressure::Open),
@@ -1555,6 +1559,14 @@ mod tests {
             b.update(now, sample(evicted_mib), heap(free_mib), 0);
             assert_eq!(b.pressure, want, "case: {name}");
         }
+
+        // A slab came back, but the kernel still reports the same 128 MiB evicted.
+        let mut b = Budget::default();
+        b.update(now, sample(128), heap(640), 0);
+        assert_eq!(b.pressure, Pressure::Drain);
+        b.update(now, sample(128), heap(704), 0);
+        assert_eq!(b.pressure, Pressure::Tight);
+        assert!(!b.admits(BLOCK as u64));
     }
 
     #[test]

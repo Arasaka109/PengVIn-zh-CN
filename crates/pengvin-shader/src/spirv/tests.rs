@@ -307,6 +307,7 @@ fn gfx10_3_native_buffers_keep_console_formats_and_set_resource_level() {
 }
 
 const TYPED_LOAD_TAP: u64 = 0x7DAD_0000;
+const TYPED_STORE_TAP: u64 = 0x7DAE_0000;
 
 #[test]
 fn a_dynamic_vsharp_format_is_lowered_as_the_tables_say_for_all_128_formats() {
@@ -340,6 +341,67 @@ fn a_dynamic_vsharp_format_is_lowered_as_the_tables_say_for_all_128_formats() {
             let selects = (0..4).fold(0, |s, c| s | if c < channels { 4 + c } else { u32::from(c == 3) } << (3 * c));
             assert_eq!(loaded(fmt, bytes), (host, selects, true), "{gfx:?} format {fmt}: an element of {bytes} bytes fits");
             assert_eq!(loaded(fmt, bytes - 1), (host, selects, false), "{gfx:?} format {fmt}: one byte short");
+        }
+    }
+}
+
+/// On GFX12 a typed access by index takes the card's strided `V#` (`idxen`) only where the console's descriptor cannot hang the card:
+/// an element past its stride (`stride > 0 && offset + element > stride`), an address off the format's alignment, a FORMAT the host lacks,
+/// OOB_SELECT 2 or 3, ADD_TID or swizzling all go to the unstrided raw `V#`.
+#[test]
+fn a_gfx12_typed_access_by_index_takes_the_strided_vsharp_only_where_it_cannot_hang() {
+    const SELECTORS: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    const RAW_RECORDS: u32 = 0x7FFF_FFF0;
+    const RECORDS: u32 = 8;
+    const INDEX: u32 = 5;
+    // 10_11_11_UNORM is a console format GFX12 does not have.
+    assert_eq!(super::mem::gfx11_buffer_format(30), 0);
+    let opts = ShaderOptions { stage: ShaderStage::Compute, user_sgpr_count: 16, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() };
+    // v_mov_b32 v0, 5, then buffer_load_format_x / buffer_store_format_x v4, v0, s[4:7], 0 idxen offset:`offset`.
+    let program = |op: u32, offset: u32| words_to_bytes(&[0x7E00_0285, 0xE000_2000 | op << 18 | offset, 0x8001_0400, S_ENDPGM]);
+    // (case, [w0, extra w1 bits], stride, FORMAT, [OOB_SELECT, extra w3 bits], offset, strided)
+    type Case = (&'static str, [u32; 2], u32, u32, [u32; 2], u32, bool);
+    let cases: [Case; 19] = [
+        ("32_FLOAT in a stride of 4", [0x1000, 0], 4, 22, [0, 0], 0, true),
+        ("32_FLOAT in a stride of 16, OOB_SELECT 1", [0x1000, 0], 16, 22, [1, 0], 0, true),
+        ("CACHE_SWIZZLE is no swizzle", [0x1000, 1 << 30], 4, 22, [0, 0], 0, true),
+        ("16_16_16_16 at offset 8 of a stride of 16", [0x1000, 0], 16, 71, [0, 0], 8, true),
+        ("8_UNORM at any byte", [0x1003, 0], 3, 1, [0, 0], 1, true),
+        ("an element past the stride", [0x1000, 0], 2, 22, [0, 0], 0, false),
+        ("16_UNORM in a stride of 1 (measured hang)", [0x1000, 0], 1, 7, [0, 0], 0, false),
+        ("offset + element past the stride", [0x1000, 0], 8, 22, [0, 0], 8, false),
+        ("stride 0", [0x1000, 0], 0, 22, [1, 0], 0, false),
+        ("base off the format's alignment", [0x1002, 0], 4, 22, [0, 0], 0, false),
+        ("stride off the format's alignment", [0x1000, 0], 6, 22, [0, 0], 0, false),
+        ("offset off the format's alignment", [0x1000, 0], 16, 22, [0, 0], 2, false),
+        ("16_16_16_16 two bytes off", [0x1002, 0], 16, 71, [0, 0], 0, false),
+        ("OOB_SELECT 2", [0x1000, 0], 4, 22, [2, 0], 0, false),
+        ("OOB_SELECT 3", [0x1000, 0], 4, 22, [3, 0], 0, false),
+        ("ADD_TID_ENABLE", [0x1000, 0], 4, 22, [0, 1 << 23], 0, false),
+        ("SWIZZLE_ENABLE", [0x1000, 1 << 31], 4, 22, [0, 0], 0, false),
+        ("FORMAT 0", [0x1000, 0], 4, 0, [0, 0], 0, false),
+        ("10_11_11_UNORM, which GFX12 lacks", [0x1000, 0], 4, 30, [0, 0], 0, false),
+    ];
+    for (access, op, tap) in [("load", 0, TYPED_LOAD_TAP), ("store", 4, TYPED_STORE_TAP)] {
+        for (case, [w0, w1_bits], stride, format, [oob, w3_bits], offset, strided) in cases {
+            let words = translate_gfx10_to_spirv(&program(op, offset), &opts).unwrap().words;
+            let w1 = w1_bits | stride << 16;
+            let w3 = oob << 28 | w3_bits | format << 12 | SELECTORS;
+            let mut sgprs = [0; 16];
+            sgprs[4..8].copy_from_slice(&[w0, w1, RECORDS, w3]);
+            let mut mem = HashMap::new();
+            eval_spirv_lane0_traced_with_push(&words, &sgprs, &mut mem);
+            let [host_w0, host_w1, records, host_w3, voff, soff, index, at]: [u32; 8] = std::array::from_fn(|k| mem[&(tap + 4 * k as u64)]);
+            if strided {
+                assert_eq!([host_w0, host_w1, records], [w0, stride << 16, RECORDS], "{access}, {case}: the console's base, stride and records");
+                assert_eq!(host_w3 >> 28 & 3, 1, "{access}, {case}: OOB_SELECT 1 checks the index alone");
+                assert_eq!(host_w3 >> 12 & 0x3F, super::mem::gfx11_buffer_format(format), "{access}, {case}: the host's FORMAT");
+                assert_eq!(host_w3 & 1 << 23, 0, "{access}, {case}: no ADD_TID_ENABLE");
+                assert_eq!([voff, soff, index, at], [0, 0, INDEX, offset], "{access}, {case}: by index at the instruction's offset");
+            } else {
+                assert_eq!([records, host_w3 >> 28 & 3, index], [RAW_RECORDS, 3, 0], "{access}, {case}: the unstrided raw V#, no index");
+                assert_eq!(host_w1 >> 16 & 0x3FFF, 0, "{access}, {case}: no stride on the raw V#");
+            }
         }
     }
 }
@@ -1023,8 +1085,9 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     let is_coherent = |(_, flags): &(u32, u32)| flags & RAW_DESC_FLAG_COHERENT != 0;
 
     // 1. No-LDS multi-wave barrier: buffer raw, formatted, and scalar loads/stores all get COHERENT.
+    //    A formatted access by index is two ops: the card's strided one and the translated one.
     let calls = compile(&[&buf_store(false), &fmt_store(false), &barrier, &buf_load(false), &fmt_load(false), &sbuf_load(false)], 128);
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 7);
     assert!(calls.iter().all(is_coherent), "expected all native buffer ops coherent: {calls:x?}");
 
     // 2. Single-wave or LDS compute without glc: none of the plain buffer ops get COHERENT.
@@ -1050,6 +1113,8 @@ fn native_buffer_scalar_and_image_coherence_flags() {
             (RADV_RAW_DESC_BUFFER_STORE, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_STORE, true),
+            (RADV_RAW_DESC_BUFFER_STORE, true),
+            (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_BUFFER_LOAD, true),
             (RADV_RAW_DESC_UAV_STORE, true),
@@ -1061,9 +1126,10 @@ fn native_buffer_scalar_and_image_coherence_flags() {
     );
 
     // DLC without GLC also requires coherent loads, including formatted buffers; stores stay as they were.
+    // On GFX12 each formatted access by index emits both the strided fast-path call and its fallback.
     let dlc = |[op, args]: [u32; 2]| [op | (1 << 15), args];
     let calls = compile(&[&dlc(buf_load(false)), &dlc(fmt_load(false)), &dlc(buf_store(false)), &dlc(fmt_store(false))], 32);
-    assert_eq!(calls.iter().map(is_coherent).collect::<Vec<_>>(), [true, true, false, false]);
+    assert_eq!(calls.iter().map(is_coherent).collect::<Vec<_>>(), [true, true, true, false, false, false]);
 
     // 4. Plain single-wave image_load_mip keeps RADV_RAW_DESC_FETCH without COHERENT.
     let calls = compile(&[&img_load_mip(false)], 32);
@@ -2807,15 +2873,22 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
             }
-            // A vector load's V# and offset go to `TYPED_LOAD_TAP`; it reads zeros.
+            // A vector load's V#, vector offset, scalar offset, index and constant offset go to `TYPED_LOAD_TAP`; it reads zeros.
             OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD && s(&a[4]).bits as u32 & RAW_DESC_FLAG_SCALAR == 0 => {
-                for (k, c) in v(&a[5]).iter().chain(v(&a[6])).enumerate() {
+                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
                     assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc load");
                     mem.insert(TYPED_LOAD_TAP + 4 * k as u64, c.bits as u32);
                 }
                 let r = vec![def(0); count(&types, a[0])];
                 vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
+            }
+            // A store's operands go to `TYPED_STORE_TAP` as a load's do; it writes nothing.
+            OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_STORE => {
+                for (k, c) in v(&a[5]).iter().chain([&a[6], &a[7], &a[8], &a[9]].into_iter().flat_map(&v)).enumerate() {
+                    assert!(!c.undefined(), "undefined descriptor or offset word {k} in RADV.raw_desc store");
+                    mem.insert(TYPED_STORE_TAP + 4 * k as u64, c.bits as u32);
+                }
             }
             OP_EXT_INST if raw_desc == Some(a[2]) && a[3] == RADV_RAW_DESC_BUFFER_LOAD => {
                 assert!(!s(&a[4]).undefined(), "undefined RADV.raw_desc flags");
@@ -3026,6 +3099,12 @@ fn eval_spirv_lane0_traced_with_push(words: &[u32], push: &[u32], mem: &mut Hash
                 let old = mem[&addr];
                 mem.insert(addr, old.wrapping_add(s(&a[5]).bits as u32));
                 vals.insert(a[1], vec![Lane0::new(u64::from(old), false)]);
+                ty_of.insert(a[1], a[0]);
+            }
+            // Every lane agrees with lane 0: its predicate.
+            OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_ALL => {
+                let r = v(&a[3]).to_vec();
+                vals.insert(a[1], r);
                 ty_of.insert(a[1], a[0]);
             }
             OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => {
@@ -4578,11 +4657,11 @@ fn title_and_host_tsharp_round_trip() {
 #[test]
 fn native_vertex_loads_stop_at_the_staged_view_extent() {
     let table_bytes = 16 * u64::from(crate::native::VERTEX_TABLE_ENTRIES);
-    for (name, load) in [
-        // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen
-        ("buffer_load_format_xyzw", [0xE00C_2000, 0x8001_0400]),
+    for (name, load, card_loads) in [
+        // buffer_load_format_xyzw v[4:7], v0, s[4:7], 0 idxen: the strided load, and the translated one for a V# it cannot take
+        ("buffer_load_format_xyzw", [0xE00C_2000, 0x8001_0400], &[RADV_RAW_DESC_BUFFER_LOAD; 2][..]),
         // buffer_load_dwordx2 v[4:5], v0, s[4:7], 0 idxen
-        ("buffer_load_dwordx2", [0xE034_2000, 0x8001_0400]),
+        ("buffer_load_dwordx2", [0xE034_2000, 0x8001_0400], &[RADV_RAW_DESC_BUFFER_LOAD][..]),
     ] {
         let code = words_to_bytes(&[load[0], load[1], S_ENDPGM]);
         for extents in [false, true] {
@@ -4594,7 +4673,7 @@ fn native_vertex_loads_stop_at_the_staged_view_extent() {
             };
             let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
             let calls: Vec<u32> = find_ext_inst_word_counts(&shader.words, RADV_RAW_DESC_EXT_NAME).iter().map(|&(op, _)| op).collect();
-            assert_eq!(calls, [RADV_RAW_DESC_BUFFER_LOAD], "{name}: the card's own load");
+            assert_eq!(calls, card_loads, "{name}: the card's own load");
             assert_eq!(has_u64_constant(&shader.words, table_bytes), extents, "{name}, extents {extents}: the view's bytes are read");
         }
     }
@@ -4663,31 +4742,33 @@ fn native_typed_unaligned_offset_lowering() {
         ("gfx12", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx12, ..Target::default() }, ..ShaderOptions::default() }),
         ("gfx11", 6, ShaderOptions { stage: ShaderStage::Compute, target: Target { gfx: HostGfx::Gfx11, gfx11_native_buffers: true, ..Target::default() }, ..ShaderOptions::default() }),
     ] {
-        for (case, prog) in [
-            ("mubuf_idxen_aligned", mubuf(3, true, false, 0, 128)),
-            ("mubuf_store_idxen_aligned", mubuf(7, true, false, 0, 128)),
-            ("mtbuf_8_unorm_offen", mtbuf(3, 1, false, true, 0, 128)),
-            ("mtbuf_16x4_aligned_off4", mtbuf(3, 71, true, false, 4, 128)),
+        // GFX12 gives an access by index with no vector or scalar offset the card's strided op first.
+        let strided = |by_index: bool| usize::from(by_index && label == "gfx12");
+        for (case, prog, by_index) in [
+            ("mubuf_idxen_aligned", mubuf(3, true, false, 0, 128), true),
+            ("mubuf_store_idxen_aligned", mubuf(7, true, false, 0, 128), true),
+            ("mtbuf_8_unorm_offen", mtbuf(3, 1, false, true, 0, 128), false),
+            ("mtbuf_16x4_aligned_off4", mtbuf(3, 71, true, false, 4, 128), true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
             let (calls, votes, _, _, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
-            assert_eq!(calls.len(), 1, "{label}/{case}: single native op");
+            assert_eq!(calls.len(), 1 + strided(by_index), "{label}/{case}: single translated native op");
             assert_eq!(votes, 0, "{label}/{case}: no unaligned fallback emitted");
         }
 
-        for (case, prog, op_id) in [
-            ("mubuf_load_offen", mubuf(3, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_store_offen", mubuf(7, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE),
-            ("mubuf_d16_load_offen", mubuf(0x83, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_d16_store_x_offen", mubuf(0x84, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE),
-            ("mubuf_load_soff", mubuf(3, true, false, 0, 8), RADV_RAW_DESC_BUFFER_LOAD),
-            ("mubuf_load_inst_off2", mubuf(3, true, false, 2, 128), RADV_RAW_DESC_BUFFER_LOAD),
+        for (case, prog, op_id, by_index) in [
+            ("mubuf_load_offen", mubuf(3, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_store_offen", mubuf(7, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE, false),
+            ("mubuf_d16_load_offen", mubuf(0x83, false, true, 0, 128), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_d16_store_x_offen", mubuf(0x84, false, true, 0, 128), RADV_RAW_DESC_BUFFER_STORE, false),
+            ("mubuf_load_soff", mubuf(3, true, false, 0, 8), RADV_RAW_DESC_BUFFER_LOAD, false),
+            ("mubuf_load_inst_off2", mubuf(3, true, false, 2, 128), RADV_RAW_DESC_BUFFER_LOAD, true),
         ] {
             let shader = translate_gfx10_to_spirv(&words_to_bytes(&prog), &opts).unwrap();
             let (calls, votes, _, tables, formats) = inspect(&shader.words);
             assert!(!formats.is_empty() && formats.iter().all(|&w| w == fmt_bits), "{label}/{case}: V# FORMAT widths {formats:?}");
-            assert_eq!(calls, vec![op_id, op_id, op_id], "{label}/{case}: fast + raw32 + split-channel ops");
+            assert_eq!(calls, vec![op_id; 3 + strided(by_index)], "{label}/{case}: fast + raw32 + split-channel ops");
             assert!(votes >= 2, "{label}/{case}: wave-uniform unaligned + handled guards");
             assert!(
                 !tables.iter().any(|t| t.len() == 79),
@@ -4971,6 +5052,50 @@ fn buffer_modes_indirect_jump_stays_sound() {
 }
 
 #[test]
+fn dead_loop_vgpr_uses_zero_for_inactive_lanes_on_nvidia() {
+    use Arg::{Code, S, V};
+    let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
+    let code = program(&[
+        op("s_mov_b32", Some(S(126)), &[S(4)]),
+        op("v_mov_b32", Some(V(1)), &[Code(128 + 42)]),
+        op("s_and_saveexec_b32", Some(S(8)), &[S(6)]),
+        op("s_mov_b32", Some(S(126)), &[S(8)]),
+        op("ds_write_b32", None, &[V(0), V(1)]),
+        op("s_add_u32", Some(S(5)), &[S(5), Code(129)]),
+        op("s_cmp_lt_u32", None, &[S(5), Code(132)]),
+        vec![0xBF85_FFF8], // s_cbranch_scc1 back to v_mov_b32
+    ]);
+    for nvidia_shapes in [false, true] {
+        let opts = ShaderOptions {
+            wave64: false,
+            workgroup_size: [32, 1, 1],
+            lds_bytes: 128,
+            target: Target { nvidia_shapes, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let compiled = translate_gfx10_to_spirv(&code, &opts).unwrap();
+        assert_spirv_valid(&compiled.as_bytes());
+
+        let ops = || spirv_ops(&compiled.words);
+        let constant = |id| {
+            ops().find(|(op, a)| *op == OP_CONSTANT && a[1] == id).map(|(_, a)| a[2])
+        };
+        if nvidia_shapes {
+            let (_, select) = ops()
+                .find(|(op, a)| *op == OP_SELECT && constant(a[3]) == Some(42))
+                .unwrap();
+            assert_eq!(constant(select[4]), Some(0), "inactive v1 must be zero");
+        } else {
+            let (_, store) = ops()
+                .find(|(op, a)| *op == OP_STORE && constant(a[1]) == Some(42))
+                .unwrap();
+            let (_, undef) = ops().find(|(op, _)| *op == OP_UNDEF).unwrap();
+            assert!(ops().any(|(op, a)| op == OP_STORE && a == [store[0], undef[1]]));
+        }
+    }
+}
+
+#[test]
 fn vgpr_liveness_tracks_saved_exec_and_preserves_conditional_carry() {
     use Arg::{Code, S, V};
     let op = |name, dst, src: &[Arg]| assemble(name, dst, src, Mods::default()).unwrap();
@@ -5085,29 +5210,31 @@ fn indexed_literal_image(ssharp: [u32; 4], mimg: u32) -> super::CompiledShader {
 }
 
 #[test]
-fn indexed_1d_samples_remove_width_bits_before_clamping_the_slot() {
-    use super::indexed_abi::{NUM_F32, SDIM_1D, sampled_binding};
+fn indexed_samples_remove_width_bits_before_clamping_the_slot() {
+    use super::indexed_abi::{NUM_F32, SDIM_1D, SDIM_2D, sampled_binding};
 
-    let compiled = indexed_literal_image([0; 4], 0xF080_0100); // image_sample dim:1D
-    let binding = sampled_binding(NUM_F32, SDIM_1D);
-    let ops = || spirv_ops(&compiled.words);
-    let (_, array) = ops()
-        .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
-        .expect("sampled 1D binding");
-    let (_, access) = ops()
-        .find(|(op, a)| *op == OP_ACCESS_CHAIN && a[2] == array[0])
-        .expect("sampled 1D access");
-    let definition = |opcode, id| {
-        ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
-    };
-    let clamp = definition(OP_EXT_INST, access[3]).expect("clamped slot");
-    assert_eq!(clamp[3], GLSL_U_MIN);
-    let masked = definition(OP_BITWISE_AND, clamp[4]).expect("width removed before the clamp");
-    assert_eq!(definition(OP_CONSTANT, masked[3]).unwrap()[2], 0x3FFF_FFFF);
-    let slot = definition(OP_SELECT, masked[2]).unwrap();
-    let valid = definition(OP_I_EQUAL, slot[2]).unwrap();
-    let tag = definition(OP_BITWISE_AND, valid[2]).unwrap();
-    assert_eq!(definition(OP_CONSTANT, tag[3]).unwrap()[2], 0xFFFF_0040);
+    for (dim, mimg) in [(SDIM_1D, 0xF080_0100), (SDIM_2D, 0xF080_0108)] {
+        let compiled = indexed_literal_image([0; 4], mimg);
+        let binding = sampled_binding(NUM_F32, dim);
+        let ops = || spirv_ops(&compiled.words);
+        let (_, array) = ops()
+            .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
+            .expect("sampled binding");
+        let (_, access) = ops()
+            .find(|(op, a)| *op == OP_ACCESS_CHAIN && a[2] == array[0])
+            .expect("sampled access");
+        let definition = |opcode, id| {
+            ops().find(|(op, a)| *op == opcode && a[1] == id).map(|(_, a)| a)
+        };
+        let clamp = definition(OP_EXT_INST, access[3]).expect("clamped slot");
+        assert_eq!(clamp[3], GLSL_U_MIN);
+        let masked = definition(OP_BITWISE_AND, clamp[4]).expect("width removed before the clamp");
+        assert_eq!(definition(OP_CONSTANT, masked[3]).unwrap()[2], 0x3FFF_FFFF);
+        let slot = definition(OP_SELECT, masked[2]).unwrap();
+        let valid = definition(OP_I_EQUAL, slot[2]).unwrap();
+        let tag = definition(OP_BITWISE_AND, valid[2]).unwrap();
+        assert_eq!(definition(OP_CONSTANT, tag[3]).unwrap()[2], 0xFFFF_0040);
+    }
 }
 
 #[test]

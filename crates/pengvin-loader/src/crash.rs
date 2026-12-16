@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use pengvin_probe::Mutex;
 
 static LOG: OnceLock<PathBuf> = OnceLock::new();
@@ -10,7 +11,23 @@ static LOG: OnceLock<PathBuf> = OnceLock::new();
 static SAVE: Mutex<Vec<(usize, usize, PathBuf)>> = Mutex::new(Vec::new());
 
 static SAID: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+static SUPPLEMENT: OnceLock<fn() -> Option<String>> = OnceLock::new();
+static SUPPLEMENT_STARTED: AtomicBool = AtomicBool::new(false);
 const SAID_LINES: usize = 8;
+
+pub fn set_crash_supplement(report: fn() -> Option<String>) {
+    SUPPLEMENT.set(report).expect("crash supplement already registered");
+}
+
+pub(crate) fn write_supplement() {
+    if let Some(report) = SUPPLEMENT.get()
+        && !SUPPLEMENT_STARTED.swap(true, Ordering::AcqRel)
+        && let Some(text) = report()
+    {
+        log_supplement(&text);
+    }
+}
 
 pub fn report_crashes() -> Result<(), String> {
     pengvin_linux::crash::install(None)

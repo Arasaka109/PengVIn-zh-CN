@@ -161,6 +161,7 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
     let mut text = unsafe { describe("unhandled exception", record, context) };
     text.extend(crate::script_hook::at_fault());
     crate::crash::log_crash(&text);
+    crate::crash::write_supplement();
     // Log first so the crash summary and saved ranges are on disk before signaling sibling threads.
     if watchdog_reason(record, context).is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
         crate::crash::log_supplement(&collect_watchdog_stacks());
@@ -176,8 +177,7 @@ pub unsafe fn report_unhandled(info: *const c_void) {
 
 pub(crate) fn abort(why: &str) -> ! {
     eprintln!("[seh] {why} - aborting");
-    // SAFETY: ends the process.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 /// The title's hang watchdog writes to address 0 after 30 one-second ticks without a frame heartbeat or a watched entry 300 s old, via a GPU wait callback (+0x23cf683) or by itself (+0x2215c35, +0x2215da9); `rbx` and `rbp` are the watchdog's own.

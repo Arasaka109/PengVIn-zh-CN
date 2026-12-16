@@ -6,6 +6,8 @@
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::AtomicU64;
 
+#[cfg(test)]
+mod c_header;
 pub mod hooks;
 pub mod hud;
 pub mod session;

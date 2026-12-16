@@ -146,10 +146,11 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         RouteSelection::Manual,
     );
     let mut asked = cli.config.asked(None, cli.precompile)?;
+    let mut layer = SettingsLayer::default();
     if manual.is_none() {
         refuse_ineligible(&asked)?;
+        layer.title.mods = Some(None);
     }
-    let mut layer = SettingsLayer::default();
     layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
     layer.display.depth_of_field = Some(true);
     layer.dev.script.benchmark_flight =
@@ -630,7 +631,7 @@ pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
     } else if settings.display.hud {
         Some("Turn off MangoHud to run a benchmark.")
     } else if !instruments_off(settings) {
-        Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
+        Some("Disable mods, diagnostic tools, and Vulkan overlays to run a benchmark.")
     } else {
         None
     }
@@ -644,7 +645,12 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
         && !settings.dev.marks
         && settings.dev.present_limit.is_none()
         && !settings.title.mod_menu
-        && settings.title.mods.is_none()
+        && !pengvin_loader::mods::is_active()
+        && settings.title.mods.as_deref().is_none_or(|folder| {
+            pengvin_loader::mods::inventory(folder).is_ok_and(|inventory| {
+                inventory.problem.is_none() && !inventory.files.iter().any(|file| file.enabled)
+            })
+        })
         && settings.dev.script.geometry_probe.is_none()
         && !settings.display.hud
         && settings.dev.keys.always.is_none()
@@ -1288,6 +1294,40 @@ wait
         assert!(ran.said.contains(&Message::Checkpoint), "{:?}", ran.said);
         drop(lock);
         assert!(take_run_lock(state.path(), "pengvin benchmark", None).is_ok());
+    }
+
+    #[test]
+    fn benchmark_allows_a_mods_folder_only_when_every_mod_is_disabled() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
+
+        let cases: &[(&str, &[(&str, &str)], bool, bool)] = &[
+            ("empty folder", &[], false, true),
+            ("disabled loose mods", &[("native.so.disabled", ""), ("_Menu.asi", "")], false, true),
+            ("disabled package", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nenabled=false")], false, true),
+            ("enabled native mod", &[("native.so", "")], false, false),
+            ("enabled PE mod", &[("plugins/Menu.asi", "")], false, false),
+            ("enabled package", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nenabled=true")], false, false),
+            ("broken dependencies", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nrequires=['missing']")], false, false),
+            ("mod menu enabled", &[], true, false),
+        ];
+        for &(case, files, mod_menu, allowed) in cases {
+            let folder = home.path().join(case);
+            fs::create_dir(&folder).unwrap();
+            settings.title.mods = Some(pengvin_core::paths::Place::new(&folder));
+            for &(name, contents) in files {
+                let path = folder.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, contents).unwrap();
+            }
+            settings.title.mod_menu = mod_menu;
+            assert_eq!(blocker(&settings).is_none(), allowed && !instrumented, "{case}");
+            assert_eq!(instruments_off(&settings), allowed && !instrumented, "{case}");
+        }
+        settings.title.mod_menu = false;
+        settings.title.mods = Some(pengvin_core::paths::Place::new(home.path().join("missing")));
+        assert!(blocker(&settings).is_some(), "an unreadable folder cannot prove mods are disabled");
     }
 
     #[test]

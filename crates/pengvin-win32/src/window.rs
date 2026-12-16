@@ -346,6 +346,19 @@ pub fn keys_down() -> Vec<u8> {
     down
 }
 
+/// The letter at a physical gameplay key in the desktop's active layout.
+/// Only unavailable layout data falls back to the existing QWERTY mapping.
+pub fn key_letter(vk: u8) -> Option<u8> {
+    let character = match display().ok() {
+        Some(DisplayServer::Wayland(d)) => d.key_character(vk),
+        Some(DisplayServer::X11(d)) => d.key_character(vk),
+        None => None,
+    };
+    crate::keyboard_layout::letter(character.unwrap_or_else(|| {
+        if vk.is_ascii_uppercase() { u32::from(vk) } else { 0 }
+    }))
+}
+
 /// Whether `vk` is currently down — `keys_down().contains(vk)` without
 /// building, sorting and deduping the set per call (plugin input polls call
 /// GetAsyncKeyState hundreds of times per frame).
@@ -443,6 +456,12 @@ pub fn take_pointer_delta() -> Option<(i32, i32)> {
     match display().ok()? {
         DisplayServer::Wayland(d) => Some(d.take_pointer_delta()),
         DisplayServer::X11(_) => None,
+    }
+}
+
+pub(crate) fn inject_pointer_motion(dx: f64, dy: f64) {
+    if let Ok(DisplayServer::Wayland(d)) = display() {
+        d.inject_pointer_motion(dx, dy);
     }
 }
 
@@ -650,6 +669,9 @@ pub unsafe extern "win64" fn CreateWindowExA(
     });
     change_mode(&FULLSCREEN, ModeChange::Open(fullscreen), |_| {});
     drop(slot);
+    if backend == "wayland" {
+        crate::steam_input::start();
+    }
     pump_events(display, handle);
     TITLE_HWND
 }
@@ -2592,6 +2614,11 @@ pub unsafe extern "win64" fn UpdateLayeredWindow(
     i32::from(stored)
 }
 
+/// There is no sound scheme here, so every kind of beep is the silent one.
+pub extern "win64" fn MessageBeep(_uType: u32) -> i32 {
+    1
+}
+
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "EnumWindows" => EnumWindows as *const () as usize,
@@ -2672,6 +2699,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "CloseClipboard" => CloseClipboard as *const () as usize,
         "EmptyClipboard" => EmptyClipboard as *const () as usize,
         "IsClipboardFormatAvailable" => IsClipboardFormatAvailable as *const () as usize,
+        "MessageBeep" => MessageBeep as *const () as usize,
         "GetClipboardData" => GetClipboardData as *const () as usize,
         "SetClipboardData" => SetClipboardData as *const () as usize,
         "GetDC" => GetDC as *const () as usize,

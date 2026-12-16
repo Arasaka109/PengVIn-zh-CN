@@ -619,6 +619,23 @@ pub unsafe fn load_late(
     first: &dyn ImportResolver,
     strict: bool,
 ) -> Result<Option<(usize, Vec<LateDll>)>> {
+    // SAFETY: the caller's contract.
+    unsafe { load_late_as(file, dir, wanted, first, strict, &|name| dir.join(name)) }
+}
+
+/// [`load_late`], with the path each DLL gets to see as its own (`GetModuleFileName`), for one
+/// loaded from a copy: it looks for its files there, as early as in its `DllMain`.
+///
+/// # Safety
+/// As [`load_late`].
+pub unsafe fn load_late_as(
+    file: &str,
+    dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    first: &dyn ImportResolver,
+    strict: bool,
+    path_of: &dyn Fn(&str) -> PathBuf,
+) -> Result<Option<(usize, Vec<LateDll>)>> {
     LOADER_LOCK.hold(|| {
         if let Some(base) = mapped_named(file) {
             return Ok(Some((base, Vec::new())));
@@ -702,7 +719,7 @@ pub unsafe fn load_late(
                 // path in DllMain via GetModuleFileName and assume success.
                 pengvin_win32::loader::register_module_path(
                     dll.image_base as usize,
-                    dir.join(&dll.name),
+                    path_of(&dll.name),
                 );
                 // SAFETY: bound and still writable; none of its code has run.
                 unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
@@ -1302,6 +1319,85 @@ mod tests {
                 .all(|image| image.name != root_file && image.name != helper_file),
             "failed batch stays out of the loader registry: {images:?}"
         );
+    }
+
+    fn load_from_a_copy() {
+        static SEEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+        extern "win64" fn attached(base: usize) {
+            *SEEN.lock().unwrap() = pengvin_win32::loader::module_path(base);
+        }
+        struct Attached;
+        impl ImportResolver for Attached {
+            fn resolve(&self, _dll: &str, _symbol: &ImportSymbol) -> Resolution {
+                Resolution::Found {
+                    address: attached as *const () as usize,
+                    provenance: Provenance::Host,
+                }
+            }
+        }
+        let file = "copied.asi";
+        let mut pe = minimal_pe_with_import("host.dll", "Attached");
+        let opt = 0x84 + 20;
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1120u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[opt + 0xF0 + 36..opt + 0xF0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CNT_CODE | MEM_EXECUTE | MEM_READ
+        // sub rsp, 0x28; call [rip + IAT]; mov eax, 1; add rsp, 0x28; ret
+        let code = b"\x48\x83\xEC\x28\xFF\x15\x16\xFF\xFF\xFF\xB8\x01\0\0\0\x48\x83\xC4\x28\xC3";
+        pe[0x320..0x320 + code.len()].copy_from_slice(code);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), &pe).unwrap();
+
+        let _teb = crate::seh::tests::on_a_title_thread();
+        let real = |name: &str| Path::new("/mods").join(name);
+        // SAFETY: a thread with a TEB, in a process of its own.
+        let loaded = unsafe { load_late_as(file, dir.path(), &|_| false, &Attached, true, &real) };
+        assert!(loaded.unwrap().is_some());
+        assert_eq!(
+            SEEN.lock().unwrap().as_deref(),
+            Some(Path::new("/mods/copied.asi"))
+        );
+    }
+
+    #[test]
+    fn a_dll_loaded_from_a_copy_sees_its_real_path_in_dll_main() {
+        use crate::seh::tests::{own_process, passed};
+        passed(own_process(
+            "native_loader::tests::a_dll_loaded_from_a_copy_sees_its_real_path_in_dll_main",
+            load_from_a_copy,
+        ));
+    }
+
+    #[test]
+    fn a_narrow_module_lookup_takes_a_name_or_an_address() {
+        use pengvin_win32::loader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExA};
+        let image: &'static [u8] = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
+        let base = image.as_ptr() as usize;
+        pengvin_win32::loader::set_modules(&Registry);
+        MODULES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Mapped {
+                name: "narrow_lookup_test.dll".to_owned(),
+                base,
+                size: image.len(),
+                entry: 0,
+                exports: Vec::new(),
+            });
+        let find = |flags: u32, name: *const std::ffi::c_char| {
+            let mut module = std::ptr::null_mut();
+            // SAFETY: a NUL-terminated name or an address with its flag, and a local to write.
+            let ok = unsafe { GetModuleHandleExA(flags, name, &mut module) };
+            (ok, module as usize)
+        };
+        assert_eq!(find(0, c"NARROW_LOOKUP_TEST".as_ptr()), (1, base));
+        assert_eq!(
+            find(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                (base + 0x123) as *const _
+            ),
+            (1, base)
+        );
+        assert_eq!(find(0, c"no_such_module.dll".as_ptr()), (0, 0));
+        forget_loaded(base);
     }
 
     #[test]

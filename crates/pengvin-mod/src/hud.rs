@@ -59,10 +59,10 @@ pub type DrawText = unsafe extern "C" fn(*mut c_void, *const u8, usize, Text) ->
 pub struct Canvas {
     pub scale: f32,
     pub caps: [i32; 3],
-    context: *mut c_void,
-    rect: Rect,
-    line: Line,
-    text: DrawText,
+    pub(crate) context: *mut c_void,
+    pub(crate) rect: Rect,
+    pub(crate) line: Line,
+    pub(crate) text: DrawText,
 }
 
 impl Canvas {
@@ -194,11 +194,11 @@ pub struct Overlay {
         unsafe extern "C" fn(usize, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32,
     pub canvas_destroy: unsafe extern "C" fn(usize, u32),
     /// ABI 2.5. Additive-blended image (RGB overdrive 0..2, alpha 0..1).
-    pub image_add:
-        unsafe extern "C" fn(usize, Utf8, f32, f32, f32, f32, f32, f32, f32, f32) -> i32,
+    pub image_add: unsafe extern "C" fn(usize, Utf8, f32, f32, f32, f32, f32, f32, f32, f32) -> i32,
     /// ABI 2.5. Evict a cached image path so subsequent loads re-read disk.
     pub image_release: unsafe extern "C" fn(usize, Utf8) -> i32,
     /// ABI 2.5. Decode PNG/JPEG/BMP/GIF/WebP bytes under an arbitrary u64 key.
+    /// GIF images use the first frame.
     pub image_load_memory:
         unsafe extern "C" fn(usize, u64, *const u8, usize, *mut u32, *mut u32) -> i32,
     /// ABI 2.5. Draw an in-memory image (additive != 0 enables RGB overdrive blending).
@@ -219,8 +219,7 @@ pub struct Overlay {
     /// ABI 2.5. 4-corner gradient rect: x, y, w, h, corners ([tl, tr, br, bl] straight RGBA).
     pub rect_gradient: unsafe extern "C" fn(usize, f32, f32, f32, f32, *const [f32; 4]),
     /// ABI 2.5. Indexed 2D triangle mesh (canvas_id == 0 for untextured vertex colors).
-    pub draw_mesh:
-        unsafe extern "C" fn(usize, u32, *const MeshVertex, usize, *const u32, usize),
+    pub draw_mesh: unsafe extern "C" fn(usize, u32, *const MeshVertex, usize, *const u32, usize),
 }
 
 #[cfg(test)]

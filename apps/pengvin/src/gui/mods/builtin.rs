@@ -40,6 +40,12 @@ pub(super) fn find(row: &str) -> Option<&'static BuiltIn> {
     BUILT_IN.iter().find(|mod_| mod_.key == row)
 }
 
+/// Whether one that is off by default is on.
+pub(super) fn chosen(settings: &Settings) -> bool {
+    let default = Settings::default();
+    BUILT_IN.iter().any(|mod_| (mod_.set)(settings).0 && !(mod_.set)(&default).0)
+}
+
 impl BuiltIn {
     pub(super) fn path(&self, settings: &Settings) -> PathBuf {
         (self.set)(settings).1
@@ -47,6 +53,8 @@ impl BuiltIn {
 
     pub(super) fn row(&self, settings: &Settings) -> ModEntry {
         let (enabled, folder) = (self.set)(settings);
+        let has_assets = self.key == super::assets::VILLAIN_WEAR_KEY;
+        let assets_installed = has_assets && super::assets::installed(&folder);
         ModEntry {
             file: s(self.key),
             title: s(self.title),
@@ -57,6 +65,8 @@ impl BuiltIn {
             switchable: true,
             built_in: true,
             folder: s(folder.display().to_string()),
+            has_assets,
+            assets_installed,
             ..ModEntry::default()
         }
     }

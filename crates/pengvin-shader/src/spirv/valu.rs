@@ -481,11 +481,18 @@ impl<'a> LoweringCtx<'a> {
                 let one = self.b.const_u32(1);
                 let zero = self.b.const_u32(0);
                 let c32 = self.b.const_u32(32);
-                if self.opts.target.native_lanes() && self.b.const_u32_val(s0) == Some(u32::MAX) {
-                    let collapse = matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
-                        && !self.w64.active();
+                if (self.opts.target.native_lanes() || self.nvidia_shapes)
+                    && self.b.const_u32_val(s0) == Some(u32::MAX)
+                {
+                    let collapse = (matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+                        && !self.w64.active())
+                        || self.nvidia_shapes;
                     let result = if name == "v_mbcnt_lo_u32_b32" {
-                        let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
+                        let low = if self.nvidia_shapes && (!self.wave64 || self.wave_halves) {
+                            lane
+                        } else {
+                            self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32])
+                        };
                         let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[s1, low]);
                         if collapse {
                             self.mbcnt_low = Some((self.b.current_label(), sum, s1));
@@ -497,6 +504,8 @@ impl<'a> LoweringCtx<'a> {
                         && low == s1
                     {
                         self.b.emit_res(OP_I_ADD, u32_ty, &[base, lane])
+                    } else if self.nvidia_shapes && (!self.wave64 || self.wave_halves) {
+                        s1
                     } else {
                         let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
                         let high = self.b.emit_res(OP_I_SUB, u32_ty, &[lane, low]);

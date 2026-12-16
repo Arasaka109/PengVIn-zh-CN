@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 use pengvin_probe::{Mutex, MutexGuard};
 use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex::{self, Woke};
@@ -35,6 +36,9 @@ pub const MAXIMUM_WAIT_OBJECTS: u32 = 64;
 pub const CREATE_EVENT_MANUAL_RESET: u32 = 0x0000_0001;
 pub const CREATE_EVENT_INITIAL_SET: u32 = 0x0000_0002;
 
+pub const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+
 pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
 
 pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
@@ -42,6 +46,7 @@ pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_NOT_OWNER: u32 = 288;
@@ -53,6 +58,7 @@ pub(crate) enum WaitableState {
     Event(Arc<Event>),
     Semaphore(Semaphore),
     Mutex(wait::Mutex),
+    Timer(Arc<WaitableTimer>),
     Thread { exited: Event, code: AtomicU32 },
 }
 
@@ -61,6 +67,7 @@ enum ObjectKind {
     Event,
     Semaphore,
     Mutex,
+    Timer,
     Thread,
 }
 
@@ -70,6 +77,7 @@ impl WaitableState {
             WaitableState::Event(_) => ObjectKind::Event,
             WaitableState::Semaphore(_) => ObjectKind::Semaphore,
             WaitableState::Mutex(_) => ObjectKind::Mutex,
+            WaitableState::Timer(_) => ObjectKind::Timer,
             WaitableState::Thread { .. } => ObjectKind::Thread,
         }
     }
@@ -81,6 +89,7 @@ impl WaitableState {
     fn takes(&self) -> bool {
         match self {
             WaitableState::Event(event) => !event.is_manual_reset(),
+            WaitableState::Timer(timer) => !timer.signal.is_manual_reset(),
             WaitableState::Semaphore(_) | WaitableState::Mutex(_) => true,
             WaitableState::Thread { .. } => false,
         }
@@ -91,6 +100,7 @@ impl WaitableState {
             WaitableState::Event(event) => &**event,
             WaitableState::Semaphore(semaphore) => semaphore,
             WaitableState::Mutex(mutex) => mutex,
+            WaitableState::Timer(timer) => &timer.signal,
             WaitableState::Thread { exited, .. } => exited,
         }
     }
@@ -643,6 +653,259 @@ pub extern "win64" fn ReleaseMutex(hMutex: HANDLE) -> BOOL {
             FALSE
         }
     }
+}
+
+/// Called with the caller's argument and the two halves of the time the timer was signaled.
+pub type TimerApcRoutine = Option<unsafe extern "win64" fn(*mut c_void, u32, u32)>;
+
+/// Its signal is an event that [`crate::thread`]'s timer service sets when the time comes.
+#[derive(Debug)]
+pub(crate) struct WaitableTimer {
+    signal: Event,
+    arm: Mutex<Arm>,
+}
+
+#[derive(Debug, Default)]
+struct Arm {
+    /// Counts the calls of `SetWaitableTimer`: what an earlier one left running is void.
+    generation: u64,
+    due: Option<Instant>,
+    period: Option<Duration>,
+    completion: Option<Completion>,
+    /// The routine is queued and has not run: a timer has one APC, however many periods pass.
+    queued: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Completion {
+    routine: unsafe extern "win64" fn(*mut c_void, u32, u32),
+    argument: usize,
+    /// Who set the timer, and so who runs the routine.
+    thread: Weak<crate::thread::ThreadObj>,
+}
+
+impl Arm {
+    /// Takes the routine of `timer`, whose arm this is, back from the thread it is queued to.
+    fn unqueue(&mut self, timer: *const WaitableTimer) {
+        if self.queued
+            && let Some(thread) = self.completion.as_ref().and_then(|c| c.thread.upgrade())
+        {
+            crate::apc::remove_timer(&thread, timer);
+        }
+        self.queued = false;
+    }
+}
+
+/// Its last handle is closed: what it queued does not run.
+impl Drop for WaitableTimer {
+    fn drop(&mut self) {
+        let timer: *const Self = self;
+        self.arm
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .unqueue(timer);
+    }
+}
+
+impl WaitableTimer {
+    fn new(manual: bool) -> Self {
+        Self {
+            signal: Event::new(manual, false),
+            arm: Mutex::new(Arm::default()),
+        }
+    }
+
+    fn arm(&self) -> MutexGuard<'_, Arm> {
+        self.arm.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(
+        self: &Arc<Self>,
+        due: Instant,
+        period: Option<Duration>,
+        completion: Option<Completion>,
+    ) {
+        let generation = {
+            let mut arm = self.arm();
+            arm.unqueue(Arc::as_ptr(self));
+            self.signal.reset();
+            *arm = Arm {
+                generation: arm.generation + 1,
+                due: Some(due),
+                period,
+                completion,
+                queued: false,
+            };
+            arm.generation
+        };
+        crate::thread::schedule_timer(due, generation, Arc::new(Scheduled(Arc::downgrade(self))));
+    }
+}
+
+/// A timer in the service's queue. It does not keep the timer: one whose last handle is closed
+/// stops.
+struct Scheduled(Weak<WaitableTimer>);
+
+impl crate::thread::Armed for Scheduled {
+    fn is_current(&self, due: Instant, generation: u64) -> bool {
+        self.0.upgrade().is_some_and(|timer| {
+            let arm = timer.arm();
+            arm.generation == generation && arm.due == Some(due)
+        })
+    }
+
+    fn fire(self: Arc<Self>, due: Instant, generation: u64) {
+        let Some(timer) = self.0.upgrade() else {
+            return;
+        };
+        let next = {
+            let mut arm = timer.arm();
+            if arm.generation != generation || arm.due != Some(due) {
+                return;
+            }
+            // From the time it was due, so a late wake-up does not shift the ones after it.
+            arm.due = arm.period.map(|period| (due + period).max(Instant::now()));
+            timer.signal.set();
+            if !arm.queued
+                && let Some(thread) = arm.completion.as_ref().and_then(|c| c.thread.upgrade())
+            {
+                arm.queued = true;
+                let mut at = crate::time::FILETIME::default();
+                // SAFETY: a local to write.
+                unsafe { crate::time::GetSystemTimeAsFileTime(&mut at) };
+                // With the arm locked, so that setting the timer again finds it in the queue.
+                crate::apc::queue_timer(
+                    &thread,
+                    TimerApc {
+                        timer: Arc::downgrade(&timer),
+                        generation,
+                        at,
+                    },
+                );
+            }
+            arm.due
+        };
+        if let Some(next) = next {
+            crate::thread::schedule_timer(next, generation, self);
+        }
+    }
+}
+
+/// A timer's routine, queued to the thread that set it. As [`Scheduled`], it does not keep the
+/// timer: a periodic one would queue its next from within a long routine and never stop.
+pub(crate) struct TimerApc {
+    timer: Weak<WaitableTimer>,
+    generation: u64,
+    at: crate::time::FILETIME,
+}
+
+impl TimerApc {
+    pub(crate) fn is_of(&self, timer: *const WaitableTimer) -> bool {
+        ptr::eq(self.timer.as_ptr(), timer)
+    }
+
+    /// Runs the routine, unless the timer was closed or set again since; whether it did.
+    pub(crate) fn run(self) -> bool {
+        let Some(timer) = self.timer.upgrade() else {
+            return false;
+        };
+        let completion = {
+            let mut arm = timer.arm();
+            if arm.generation != self.generation {
+                return false;
+            }
+            arm.queued = false;
+            arm.completion.clone()
+        };
+        drop(timer);
+        let Some(Completion {
+            routine, argument, ..
+        }) = completion
+        else {
+            return false;
+        };
+        // SAFETY: the caller of `SetWaitableTimer` promised a callable routine; it runs on
+        // that caller's thread, in its alertable wait, as on Windows.
+        unsafe {
+            routine(
+                argument as *mut c_void,
+                self.at.dwLowDateTime,
+                self.at.dwHighDateTime,
+            )
+        };
+        true
+    }
+}
+
+/// Every timer here has the high resolution.
+///
+/// # Safety
+///
+/// `lpTimerName` must be null or a valid NUL-terminated UTF-16 string.
+pub unsafe extern "win64" fn CreateWaitableTimerExW(
+    _lpTimerAttributes: *const c_void,
+    lpTimerName: *const u16,
+    dwFlags: u32,
+    _dwDesiredAccess: u32,
+) -> HANDLE {
+    if dwFlags & !(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0
+    {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let manual = dwFlags & CREATE_WAITABLE_TIMER_MANUAL_RESET != 0;
+    // SAFETY: caller guarantees `lpTimerName` is null or NUL-terminated UTF-16.
+    let name = unsafe { decode_wide_name(lpTimerName) };
+    create_named_or_anonymous(name, ObjectKind::Timer, || {
+        WaitableState::Timer(Arc::new(WaitableTimer::new(manual)))
+    })
+    .0
+}
+
+/// # Safety
+///
+/// `lpDueTime` must be null or point to a readable `i64`; `pfnCompletionRoutine` must be null or
+/// callable with `lpArgToCompletionRoutine` for as long as the timer is set.
+pub unsafe extern "win64" fn SetWaitableTimer(
+    hTimer: HANDLE,
+    lpDueTime: *const i64,
+    lPeriod: i32,
+    pfnCompletionRoutine: TimerApcRoutine,
+    lpArgToCompletionRoutine: *mut c_void,
+    fResume: BOOL,
+) -> BOOL {
+    let Ok(period) = u64::try_from(lPeriod) else {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    if lpDueTime.is_null() {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let object = lookup_waitable(hTimer);
+    let Some(WaitableState::Timer(timer)) = object.as_deref().map(WaitableObject::state) else {
+        crate::thread::set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    // SAFETY: checked non-null; the caller promises it is readable.
+    let due = unsafe { lpDueTime.read_unaligned() };
+    let completion = pfnCompletionRoutine.map(|routine| Completion {
+        routine,
+        argument: lpArgToCompletionRoutine as usize,
+        thread: Arc::downgrade(&crate::thread::current_thread_object()),
+    });
+    timer.set(
+        crate::thread::filetime_to_due_instant(crate::time::FILETIME::from_ticks(due as u64)),
+        (period > 0).then(|| Duration::from_millis(period)),
+        completion,
+    );
+    // Windows sets the timer too where it cannot wake the machine for it, and says so like this.
+    crate::thread::set_last_error(if fResume != 0 {
+        ERROR_NOT_SUPPORTED
+    } else {
+        ERROR_SUCCESS
+    });
+    TRUE
 }
 
 pub extern "win64" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32 {
@@ -1913,6 +2176,8 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "CreateMutexA" => CreateMutexA as *const () as usize,
         "CreateMutexW" => CreateMutexW as *const () as usize,
         "ReleaseMutex" => ReleaseMutex as *const () as usize,
+        "CreateWaitableTimerExW" => CreateWaitableTimerExW as *const () as usize,
+        "SetWaitableTimer" => SetWaitableTimer as *const () as usize,
         "WaitForSingleObject" => WaitForSingleObject as *const () as usize,
         "WaitForSingleObjectEx" => WaitForSingleObjectEx as *const () as usize,
         "WaitForMultipleObjects" => WaitForMultipleObjects as *const () as usize,
@@ -1992,10 +2257,178 @@ mod tests {
     use std::sync::{Barrier, mpsc};
     use std::thread;
     use pengvin_linux::sys::tid;
-    use std::time::Duration;
 
     use crate::thread::{CreateThread, last_error};
     use crate::time::INFINITE;
+
+    fn timer(flags: u32) -> HANDLE {
+        // SAFETY: an unnamed timer.
+        let timer = unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), flags, 0x1F_0003) };
+        assert!(!timer.is_null());
+        timer
+    }
+
+    /// `due` in milliseconds from now.
+    fn set_timer(
+        timer: HANDLE,
+        due: i64,
+        period: i32,
+        routine: TimerApcRoutine,
+        argument: usize,
+    ) -> BOOL {
+        let due = -due * 10_000;
+        // SAFETY: a readable due time, and a routine of the test.
+        unsafe { SetWaitableTimer(timer, &due, period, routine, argument as *mut c_void, FALSE) }
+    }
+
+    #[test]
+    fn a_waitable_timer_ends_a_wait_when_due_and_not_before() {
+        let auto = timer(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION);
+        assert_eq!(WaitForSingleObject(auto, 0), WAIT_TIMEOUT, "not set");
+        let start = Instant::now();
+        assert_eq!(set_timer(auto, 30, 0, None, 0), TRUE);
+        assert_eq!(WaitForSingleObject(auto, 10_000), WAIT_OBJECT_0);
+        assert!(
+            start.elapsed() >= Duration::from_millis(30),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            WaitForSingleObject(auto, 0),
+            WAIT_TIMEOUT,
+            "the wait took the signal"
+        );
+
+        assert_eq!(set_timer(auto, 1, 0, None, 0), TRUE);
+        assert_eq!(
+            set_timer(auto, 60_000, 0, None, 0),
+            TRUE,
+            "set again: the first is void"
+        );
+        assert_eq!(WaitForSingleObject(auto, 50), WAIT_TIMEOUT);
+
+        assert_eq!(set_timer(auto, 1, 5, None, 0), TRUE);
+        for _ in 0..3 {
+            assert_eq!(
+                WaitForSingleObject(auto, 10_000),
+                WAIT_OBJECT_0,
+                "every period"
+            );
+        }
+
+        let manual = timer(CREATE_WAITABLE_TIMER_MANUAL_RESET);
+        assert_eq!(set_timer(manual, 0, 0, None, 0), TRUE);
+        assert_eq!(WaitForSingleObject(manual, 10_000), WAIT_OBJECT_0);
+        assert_eq!(
+            WaitForSingleObject(manual, 0),
+            WAIT_OBJECT_0,
+            "it stays signaled"
+        );
+        assert_eq!(set_timer(manual, 60_000, 0, None, 0), TRUE);
+        assert_eq!(
+            WaitForSingleObject(manual, 0),
+            WAIT_TIMEOUT,
+            "until it is set again"
+        );
+        assert_eq!(CloseHandle(manual), TRUE);
+        assert_eq!(CloseHandle(auto), TRUE);
+    }
+
+    #[test]
+    fn a_waitable_timer_refuses_what_windows_does() {
+        // SAFETY: an unnamed timer with a flag there is not.
+        assert!(unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 4, 0) }.is_null());
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        let auto = timer(0);
+        assert_eq!(set_timer(auto, 1, -1, None, 0), FALSE);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(CloseHandle(auto), TRUE);
+        assert_eq!(set_timer(auto, 1, 0, None, 0), FALSE);
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn a_timer_routine_runs_in_an_alertable_wait_of_the_thread_that_set_it() {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn routine(argument: *mut c_void, low: u32, high: u32) {
+            assert!(
+                crate::time::FILETIME {
+                    dwLowDateTime: low,
+                    dwHighDateTime: high
+                }
+                .to_ticks()
+                    > 0
+            );
+            RUNS.fetch_add(argument as usize, Ordering::SeqCst);
+        }
+        let manual = timer(CREATE_WAITABLE_TIMER_MANUAL_RESET);
+        assert_eq!(set_timer(manual, 1, 0, Some(routine), 7), TRUE);
+        assert_eq!(WaitForSingleObject(manual, 10_000), WAIT_OBJECT_0);
+        assert_eq!(
+            RUNS.load(Ordering::SeqCst),
+            0,
+            "that wait was not alertable"
+        );
+        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 7);
+
+        assert_eq!(set_timer(manual, 1, 0, Some(routine), 1000), TRUE);
+        assert_eq!(WaitForSingleObject(manual, 10_000), WAIT_OBJECT_0);
+        assert_eq!(set_timer(manual, 60_000, 0, Some(routine), 1000), TRUE);
+        assert_eq!(
+            WaitForSingleObjectEx(manual, 20, TRUE),
+            WAIT_TIMEOUT,
+            "set again, it takes its routine back"
+        );
+        assert_eq!(RUNS.load(Ordering::SeqCst), 7);
+        assert_eq!(CloseHandle(manual), TRUE);
+
+        let auto = timer(0);
+        assert_eq!(set_timer(auto, 1, 1, Some(routine), 100), TRUE);
+        for _ in 0..5 {
+            assert_eq!(WaitForSingleObject(auto, 10_000), WAIT_OBJECT_0);
+        }
+        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
+        let calls = RUNS.load(Ordering::SeqCst) / 100;
+        assert!((1..5).contains(&calls), "not one for each period: {calls}");
+        assert_eq!(CloseHandle(auto), TRUE);
+    }
+
+    #[test]
+    fn a_closed_timer_runs_no_more_routines() {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn pause() {
+            let pause = timer(0);
+            assert_eq!(set_timer(pause, 20, 0, None, 0), TRUE);
+            assert_eq!(WaitForSingleObject(pause, 10_000), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(pause), TRUE);
+        }
+        /// Closes its own timer and takes many of its periods.
+        unsafe extern "win64" fn long(own: *mut c_void, _low: u32, _high: u32) {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(CloseHandle(own), TRUE);
+            pause();
+        }
+        let periodic = timer(0);
+        assert_eq!(
+            set_timer(periodic, 1, 1, Some(long), periodic as usize),
+            TRUE
+        );
+        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
+        assert_eq!(crate::time::SleepEx(0, TRUE), 0, "closed by its routine");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+        let once = timer(0);
+        assert_eq!(set_timer(once, 1, 0, Some(long), once as usize), TRUE);
+        pause();
+        assert_eq!(CloseHandle(once), TRUE);
+        assert_eq!(
+            crate::time::SleepEx(0, TRUE),
+            0,
+            "closed with its routine queued"
+        );
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn srwlock_reader_writer_exclusion_and_fairness_stress() {

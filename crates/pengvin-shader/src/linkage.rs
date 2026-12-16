@@ -629,7 +629,8 @@ mod tests {
             }
             count
         };
-        assert_eq!((loads(&vs.patched_code()), loads(&linked)), (0, 3));
+        // Each of the three fetches by index: the card's strided load, and the translated one for a V# it cannot take.
+        assert_eq!((loads(&vs.patched_code()), loads(&linked)), (0, 6));
 
         assert!(vertex_fetch_link(&isg1, &vs, &layout[..2]).unwrap().is_none());
         let odd = [element(b"POSITION", 6, 0), element(b"COLOR", 87, 12), element(b"TEXCOORD", 16, 16)];

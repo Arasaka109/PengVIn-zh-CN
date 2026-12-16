@@ -1483,6 +1483,12 @@ impl Display {
         cardinals(self.atoms.net_workarea, 4 * desktop, 4)?.try_into().ok()
     }
 
+    /// A physical gameplay key translated using the current server layout.
+    pub fn key_character(&self, vk: u8) -> Option<u32> {
+        // SAFETY: this display owns a live, thread-safe XCB connection.
+        unsafe { crate::keyboard_layout::x11_character(self.connection, vk) }
+    }
+
     /// The keyboard: bit `k % 8` of byte `k / 8` is set while key code `k` is down
     /// (`xcb_query_keymap`). Xwayland knows keys only while one of its windows
     /// has the compositor's keyboard focus.

@@ -217,6 +217,8 @@ macro_rules! shaders {
 
 include!("registry.rs");
 
+pub(super) use temporal_resolve::{fix_low_gi, needs_low_gi_fix};
+
 static PAIRS: &[Pair] = &[
     Pair {
         architectures: &[Architecture::Rdna2],
@@ -349,10 +351,6 @@ pub(super) fn select_pair(
         pixel_code,
         pixel_opts,
     )
-}
-
-pub(super) fn has_compute() -> bool {
-    SHADERS.iter().any(|s| s.stage == ShaderStage::Compute)
 }
 
 pub(super) fn hash() -> Option<blake3::Hash> {

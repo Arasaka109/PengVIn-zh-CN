@@ -405,6 +405,13 @@ fn report_diagnostics(why: &str, device_lost: bool) {
 
 pub use crate::AT_DEVICE_LOSS;
 
+pub fn at_crash() -> Option<String> {
+    if lost().is_some() {
+        return None;
+    }
+    last_binds::at_crash()
+}
+
 pub(crate) fn lost() -> Option<HRESULT> {
     let hr = LOST_REASON.load(Ordering::Acquire);
     (hr != 0).then_some(hr)

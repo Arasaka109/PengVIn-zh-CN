@@ -403,7 +403,6 @@ struct Pad {
     nintendo: bool,
     /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
     sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
-    motors: (u16, u16),
     last: ControllerState,
     read_failure: Option<std::io::ErrorKind>,
 }
@@ -499,7 +498,6 @@ impl Pad {
             sony,
             nintendo,
             sdl,
-            motors: (0, 0),
             last: ControllerState::default(),
             read_failure: None,
         })
@@ -552,11 +550,10 @@ impl Pad {
     }
 
     fn rumble(&mut self, low: u16, high: u16) {
-        if !self.pad.can_rumble() || self.motors == (low, high) {
-            return;
-        }
-        self.motors = (low, high);
-        if let Err(error) = self.pad.rumble(low, high) {
+        if self.pad.can_rumble()
+            && let Err(error) = self.pad.rumble(low, high)
+            && error.kind() != std::io::ErrorKind::WouldBlock
+        {
             tracing::warn!(path = %self.path().display(), %error, "evdev pad refused rumble");
         }
     }

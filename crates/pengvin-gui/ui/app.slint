@@ -54,7 +54,7 @@ export global App {
     out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 2 : root.page == Page.mods ? 3 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
-    out property <bool> free: root.activity == Activity.idle && !root.switching-profile;
+    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy;
     in property <[ProfileItem]> profiles;
     in property <string> profile;
     in property <bool> default-profile: true;
@@ -194,6 +194,8 @@ export global App {
     callback restore-build(int);
     callback check-updates();
     callback remove-shortcut();
+    callback add-shortcut();
+    in property <bool> has-shortcut;
     callback restart();
     callback set-update-notice(bool);
     callback set-unstable-updates(bool);
@@ -1094,7 +1096,11 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                     if App.has-install: Row { title: "Application menu"; divider: false;
-                        Action { label: "Remove shortcut"; enabled: App.free; activate => { App.remove-shortcut(); } }
+                        Action {
+                            label: App.has-shortcut ? "Remove shortcut" : "Add shortcut";
+                            enabled: App.free;
+                            activate => { if App.has-shortcut { App.remove-shortcut(); } else { App.add-shortcut(); } }
+                        }
                     }
                 }
                 if !root.appearance && App.config-error != "": ScrollView {

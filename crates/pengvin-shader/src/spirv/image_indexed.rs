@@ -1013,12 +1013,8 @@ impl<'a> LoweringCtx<'a> {
         non_uniform: bool,
     ) -> (u32, u32) {
         let u32_ty = self.b.ty_u32();
-        let slot = if sdim == SDIM_1D {
-            let mask = self.b.const_u32(IMG_SLOT_MASK);
-            self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, mask])
-        } else {
-            slot
-        };
+        let mask = self.b.const_u32(IMG_SLOT_MASK);
+        let slot = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, mask]);
         let max_srv = self.b.const_u32(sampled_binding_capacity(num_class, sdim) - 1);
         let slot = self.b.glsl(u32_ty, GLSL_U_MIN, &[slot, max_srv]);
         let (arr_var, img_ty) = self.b.indexed_sampled_image_array_var(num_class, sdim);

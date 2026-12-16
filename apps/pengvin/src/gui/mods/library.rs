@@ -1,6 +1,6 @@
 //! File operations for the launcher's Mods page. Never load a plug-in into the GUI.
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -155,8 +155,8 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
         Ok((label, meta)) => (label, meta, String::new()),
         Err(error) => ("Check file", Metadata::default(), error.to_string()),
     };
-    let mut switchable = !item.packaged && (item.enabled || problem.is_empty());
-    if switchable {
+    let mut switchable = item.enabled || problem.is_empty();
+    if switchable && !item.packaged {
         let conflict = other_name(&path, item.enabled).and_then(|other| {
             ensure!(other.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
                 "The other file name is already in use. Resolve the conflict in the mods folder.");
@@ -199,15 +199,51 @@ pub(super) fn toggle(root: &Path, relative: &str, enable: bool) -> Result<PathBu
     // Re-discover at click time, including the plugins/ fallback. Never build a
     // path to rename directly from a UI string or stale profile.
     let item = mods::inventory(root)?.files.into_iter()
-        .find(|item| !item.packaged && item.enabled != enable &&
+        .find(|item| item.enabled != enable &&
               item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
         .context("The mod list changed, so refresh it.")?;
-    let target = other_name(&item.path, item.enabled)?;
     if enable {
         inspect(regular(&item.path)?, &item.path)?;
     }
+    if item.packaged {
+        set_package_enabled(&item, enable)?;
+        return Ok(item.path);
+    }
+    let target = other_name(&item.path, item.enabled)?;
     renameat_with(CWD, &item.path, CWD, &target, RenameFlags::NOREPLACE)?;
     Ok(target)
+}
+
+// The package's manifest owns its switch. Keep library names, dependencies,
+// comments and file permissions intact, and refuse a stale selection.
+fn set_package_enabled(item: &ModFile, enable: bool) -> Result<()> {
+    let folder = item.path.parent().context("Missing package folder.")?;
+    let path = folder.join("mod.toml");
+    let mut file = regular(&path)?;
+    let permissions = file.metadata()?.permissions();
+    let mut original = String::new();
+    file.read_to_string(&mut original)?;
+    let mut document: toml_edit::DocumentMut = original.parse()?;
+    ensure!(document.get("library").and_then(toml_edit::Item::as_str)
+        == item.path.file_name().and_then(|name| name.to_str())
+        && document.get("enabled").and_then(toml_edit::Item::as_bool).unwrap_or(true) == item.enabled,
+        "The mod list changed, so refresh it.");
+    if let Some(value) = document.get_mut("enabled").and_then(toml_edit::Item::as_value_mut) {
+        let decor = value.decor().clone();
+        *value = toml_edit::Value::from(enable);
+        *value.decor_mut() = decor;
+    } else {
+        document["enabled"] = toml_edit::value(enable);
+    }
+    let mut temporary = NamedTempFile::new_in(folder)?;
+    temporary.write_all(document.to_string().as_bytes())?;
+    temporary.as_file().set_permissions(permissions)?;
+    temporary.as_file().sync_all()?;
+    let mut current = String::new();
+    regular(&path)?.read_to_string(&mut current)?;
+    ensure!(current == original, "The mod settings changed, so refresh them.");
+    temporary.persist(&path)?;
+    Ok(())
 }
 
 pub(super) fn import(root: &Path, source: &Path) -> Result<PathBuf> {
@@ -320,6 +356,55 @@ mod tests {
         }
         let names: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["Tool.so.disabled"]);
+    }
+
+    #[test]
+    fn packaged_switch_keeps_library_dependencies_comments_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("spotify-radio");
+        std::fs::create_dir(&package).unwrap();
+        let library = package.join("radio.so");
+        // Disabling a broken library must remain possible. Enabling it through
+        // the UI must still go through ELF validation.
+        std::fs::write(&library, b"broken").unwrap();
+        let manifest = package.join("mod.toml");
+        let original = "# Station\nlibrary = 'radio.so'\nrequires = ['other']\nenabled = true # Keep this\n";
+        std::fs::write(&manifest, original).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(list(root.path()).unwrap().entries[0].switchable);
+        assert_eq!(toggle(root.path(), "spotify-radio/radio.so", false).unwrap(), library);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original.replace("true", "false"));
+        assert_eq!(std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read(&library).unwrap(), b"broken");
+        assert!(toggle(root.path(), "spotify-radio/radio.so", false).is_err());
+        assert!(toggle(root.path(), "spotify-radio/radio.so", true).is_err());
+        let item = mods::inventory(root.path()).unwrap().files.remove(0);
+        assert!(!item.enabled && item.packaged);
+        set_package_enabled(&item, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+        assert!(mods::inventory(root.path()).unwrap().files[0].enabled);
+        assert!(set_package_enabled(&item, true).is_err());
+    }
+
+    #[test]
+    fn packaged_switch_inserts_missing_enabled_and_refuses_redirected_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("radio.so");
+        let manifest = root.path().join("mod.toml");
+        let item = ModFile { path: library, enabled: true, packaged: true };
+        std::fs::write(&manifest, "library='radio.so'\n").unwrap();
+        set_package_enabled(&item, false).unwrap();
+        let document: toml::Value = toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(document["enabled"].as_bool(), Some(false));
+        std::fs::write(&manifest, "library='another.so'\n").unwrap();
+        assert!(set_package_enabled(&item, false).is_err());
+        std::fs::remove_file(&manifest).unwrap();
+        let outside = root.path().join("outside.toml");
+        std::fs::write(&outside, "library='radio.so'\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &manifest).unwrap();
+        assert!(set_package_enabled(&item, false).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "library='radio.so'\n");
     }
 
     #[test]

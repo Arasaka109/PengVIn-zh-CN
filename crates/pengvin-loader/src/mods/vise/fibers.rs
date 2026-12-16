@@ -153,7 +153,7 @@ unsafe extern "C" fn fiber_run(entry: Script, user: usize) -> ! {
     let mut dead_rsp = 0usize;
     // SAFETY: restores the saved scheduler stack on this OS thread; `dead_rsp` is never resumed.
     unsafe { switch_context(&raw mut dead_rsp, sched_rsp) };
-    std::process::abort();
+    pengvin_linux::sys::abort_now();
 }
 
 pub(in crate::mods) extern "C" fn wait_current(ms: f64) -> bool {

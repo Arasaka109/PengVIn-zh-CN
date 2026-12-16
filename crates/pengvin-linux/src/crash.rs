@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
 use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_t};
 
@@ -27,6 +27,93 @@ static REPORTING: AtomicBool = AtomicBool::new(false);
 /// `/proc/self/maps`, opened at [`install`]: a dump does not depend on an `open` in the signal handler,
 /// which came back empty in the dumps of #2172 (no errno was written then).
 static MAPS_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Optional async-signal-safe flag indicating that queued async log lines are still draining.
+static LOG_PENDING: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Optional async-signal-safe byte count of log lines currently queued or in-flight.
+static LOG_QUEUED_BYTES: AtomicPtr<AtomicUsize> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Ensures the `SIGABRT` drain handler is installed at most once.
+static ABORT_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Registers the async logger's pending-work flag and byte count so [`on_crash`] (and a one-shot
+/// `SIGABRT` handler) can let the background log thread finish flushing pre-crash lines before
+/// emitting the crash dump or terminating on abort.
+pub fn register_log_pending(flag: &'static AtomicBool, queued_bytes: &'static AtomicUsize) {
+    LOG_QUEUED_BYTES.store(std::ptr::from_ref(queued_bytes).cast_mut(), Ordering::Release);
+    LOG_PENDING.store(std::ptr::from_ref(flag).cast_mut(), Ordering::Release);
+    if !ABORT_HANDLER_INSTALLED.swap(true, Ordering::AcqRel) {
+        install_abort_drain_handler();
+    }
+}
+
+fn install_abort_drain_handler() {
+    // SAFETY: `sigaction` with `SA_RESETHAND` installs our async-signal-safe `on_abort` handler
+    // and automatically restores `SIG_DFL` on entry before we re-raise `SIGABRT`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_abort as *const () as usize;
+        sa.sa_flags = libc::SA_RESETHAND;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGABRT, &sa, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn on_abort(_sig: c_int) {
+    // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
+    unsafe {
+        let _ = drain_async_log();
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGABRT);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(libc::SIGABRT);
+    }
+}
+
+/// Async-signal-safe bounded wait (<= 50 ms) for the background log writer thread to finish
+/// flushing queued lines to stderr before the crash dump is written.
+///
+/// Loops on `EINTR` with `nanosleep`'s remaining time so signal interrupts cannot shorten the wait.
+/// Returns `(still_pending, queued_bytes)`.
+unsafe fn drain_async_log() -> (bool, usize) {
+    let ptr = LOG_PENDING.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return (false, 0);
+    }
+    for _ in 0..50 {
+        // SAFETY: `ptr` points to a `'static AtomicBool` published with `Release`.
+        if !unsafe { &*ptr }.load(Ordering::Acquire) {
+            return (false, 0);
+        }
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        let mut rem = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `nanosleep(2)` is async-signal-safe per POSIX.
+        while unsafe { libc::nanosleep(&ts, &mut rem) } == -1 {
+            if errno() != libc::EINTR as i64 {
+                break;
+            }
+            ts = rem;
+        }
+    }
+    // SAFETY: `ptr` and `bytes_ptr` point to `'static` atomics published with `Release`.
+    let still_pending = unsafe { &*ptr }.load(Ordering::Acquire);
+    let bytes_ptr = LOG_QUEUED_BYTES.load(Ordering::Acquire);
+    let queued_bytes = if bytes_ptr.is_null() {
+        0
+    } else {
+        // SAFETY: `bytes_ptr` points to a `'static AtomicUsize` published with `Release`.
+        unsafe { &*bytes_ptr }.load(Ordering::Acquire)
+    };
+    (still_pending, queued_bytes)
+}
 
 pub fn install(log_path: Option<&Path>) -> Result<(), String> {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,6 +417,8 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     if REPORTING.swap(true, Ordering::AcqRel) {
         return false;
     }
+    // SAFETY: `drain_async_log` uses only atomic loads and `nanosleep(2)`.
+    let (log_still_pending, log_queued_bytes) = unsafe { drain_async_log() };
 
     let log_fd = if LOG_PATH_LEN.load(Ordering::Acquire) != 0 {
         // SAFETY: `LOG_PATH_BUF` is NUL-terminated and immutable once `LOG_PATH_LEN != 0`.
@@ -367,6 +456,11 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     sink.str(" si_addr=");
     sink.hex64(fault_addr);
     sink.str("\n");
+    if log_still_pending {
+        sink.str("async_log: still pending (");
+        sink.i64_dec(log_queued_bytes as i64);
+        sink.str(" bytes queued)\n");
+    }
 
     let g = &uc.uc_mcontext.gregs;
     let rip = g[libc::REG_RIP as usize] as u64;

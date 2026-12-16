@@ -56,12 +56,14 @@ const DLLS: &[(&str, Slice)] = &[
     // `MiniDumpWriteDump`.
     ("advapi32.dll", Slice::N08),
     ("bcrypt.dll", Slice::N08),
+    ("bcryptprimitives.dll", Slice::N08),
     ("dbghelp.dll", Slice::N08),
     ("xaudio2_9.dll", Slice::N07),
     ("mfplat.dll", Slice::N07),
     ("mfreadwrite.dll", Slice::N07),
     ("avrt.dll", Slice::N07),
     ("mmdevapi.dll", Slice::N07),
+    ("oleaut32.dll", Slice::N07),
     // Imported by AMD's FidelityFX DLLs; claimed, `LoadLibrary("vulkan-1.dll")` also gets a handle.
     ("vulkan-1.dll", Slice::N08),
     ("windowscodecs.dll", Slice::N08),

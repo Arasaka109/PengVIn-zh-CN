@@ -10,6 +10,18 @@ use pengvin_linux::futex::{self, Woke};
 use crate::sync::HANDLE;
 
 pub type PAPCFUNC = Option<unsafe extern "win64" fn(usize)>;
+/// Called with the caller's context, the status block's address and 0.
+pub type IoApcRoutine = Option<unsafe extern "win64" fn(usize, usize, usize)>;
+
+enum Apc {
+    User(PAPCFUNC, usize),
+    Io {
+        routine: IoApcRoutine,
+        context: usize,
+        status: usize,
+    },
+    Timer(crate::sync::TimerApc),
+}
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `RtlNtStatusToDosError(STATUS_UNSUCCESSFUL)`, what Wine's server answers
@@ -18,7 +30,7 @@ const ERROR_GEN_FAILURE: u32 = 31;
 
 pub(crate) struct ApcQueue {
     pub(crate) seq: AtomicU32,
-    queue: Mutex<VecDeque<(PAPCFUNC, usize)>>,
+    queue: Mutex<VecDeque<Apc>>,
 }
 
 /// An alertable wait's alert: ready while APCs are queued, never taken by the wait (they run
@@ -45,7 +57,7 @@ impl ApcQueue {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<(PAPCFUNC, usize)>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Apc>> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -53,8 +65,8 @@ impl ApcQueue {
         !self.lock().is_empty()
     }
 
-    fn push(&self, func: PAPCFUNC, data: usize) {
-        self.lock().push_back((func, data));
+    fn push(&self, apc: Apc) {
+        self.lock().push_back(apc);
         self.seq.fetch_add(1, Ordering::SeqCst);
         // Only the owning thread sleeps on `seq`.
         futex::wake(&self.seq, 1);
@@ -64,16 +76,29 @@ impl ApcQueue {
         let mut ran = false;
         loop {
             let next = self.lock().pop_front();
-            let Some((func, data)) = next else {
+            let Some(apc) = next else {
                 return ran;
             };
-            ran = true;
-            if let Some(func) = func {
-                // SAFETY: the caller of `QueueUserAPC` promised a callable
-                // `PAPCFUNC`; it runs on the thread it was queued to, inside
-                // that thread's alertable wait, as on Windows.
-                unsafe { func(data) };
-            }
+            ran |= match apc {
+                Apc::User(Some(func), data) => {
+                    // SAFETY: the caller of `QueueUserAPC` promised a callable
+                    // `PAPCFUNC`; it runs on the thread it was queued to, inside
+                    // that thread's alertable wait, as on Windows.
+                    unsafe { func(data) };
+                    true
+                }
+                Apc::Io {
+                    routine: Some(routine),
+                    context,
+                    status,
+                } => {
+                    // SAFETY: as above, promised by the caller of the file call.
+                    unsafe { routine(context, status, 0) };
+                    true
+                }
+                Apc::User(None, _) | Apc::Io { routine: None, .. } => true,
+                Apc::Timer(timer) => timer.run(),
+            };
         }
     }
 }
@@ -106,11 +131,41 @@ pub extern "win64" fn QueueUserAPC(pfnAPC: PAPCFUNC, hThread: HANDLE, dwData: us
         crate::thread::set_last_error(ERROR_GEN_FAILURE);
         return 0;
     }
-    thread.apc.push(pfnAPC, dwData);
+    queue(&thread, Apc::User(pfnAPC, dwData));
+    1
+}
+
+/// A thread that ends while this queues runs nothing more.
+fn queue(thread: &crate::thread::ThreadObj, apc: Apc) {
+    thread.apc.push(apc);
     if thread.waitable.thread_exit_code().is_some() {
         thread.apc.lock().clear();
     }
-    1
+}
+
+/// Queues a file call's completion routine to the calling thread.
+pub(crate) fn queue_io(routine: IoApcRoutine, context: usize, status: usize) {
+    queue(
+        &crate::thread::current_thread_object(),
+        Apc::Io {
+            routine,
+            context,
+            status,
+        },
+    );
+}
+
+pub(crate) fn queue_timer(thread: &crate::thread::ThreadObj, timer: crate::sync::TimerApc) {
+    queue(thread, Apc::Timer(timer));
+}
+
+/// Takes what `timer` queued out of `thread`'s queue.
+pub(crate) fn remove_timer(
+    thread: &crate::thread::ThreadObj,
+    timer: *const crate::sync::WaitableTimer,
+) {
+    let others = |apc: &Apc| !matches!(apc, Apc::Timer(queued) if queued.is_of(timer));
+    thread.apc.lock().retain(others);
 }
 
 #[cfg(test)]

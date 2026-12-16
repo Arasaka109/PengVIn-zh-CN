@@ -447,6 +447,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "title.villain_wear"
         | "display.fullscreen"
         | "display.vsync"
+        | "display.refresh_slots"
         | "display.vignette"
         | "display.heat_haze"
         | "display.depth_of_field"

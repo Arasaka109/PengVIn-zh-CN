@@ -863,6 +863,7 @@ struct WindowState {
     destination_sent: Option<(u32, u32)>,
     keyboard_focus: bool,
     keys_down: Vec<u32>,
+    keyboard_layout: Option<crate::keyboard_layout::Layout>,
     pointer_entered: bool,
     pointer_enter_serial: u32,
     pointer_x: i32,
@@ -902,6 +903,7 @@ impl WindowState {
             destination_sent: None,
             keyboard_focus: false,
             keys_down: Vec::new(),
+            keyboard_layout: None,
             pointer_entered: false,
             pointer_enter_serial: 0,
             pointer_x: 0,
@@ -2284,13 +2286,25 @@ unsafe extern "C" fn dispatch_keyboard(
 ) -> c_int {
     let inner = unsafe { inner_from_data(user_data) };
     match opcode {
-        // keymap(format: u, fd: h, size: u) — we map physical evdev codes directly,
-        // so close the compositor's keymap fd immediately to avoid leaking descriptors.
+        // keymap(format: u, fd: h, size: u). Keep physical gameplay keys,
+        // and retain the compositor's layout separately for typing.
         0 => {
+            use std::os::fd::FromRawFd;
+            use std::os::unix::fs::FileExt;
+            let format = unsafe { (*args).u };
             let fd = unsafe { (*args.add(1)).h };
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
+            let size = unsafe { (*args.add(2)).u };
+            let layout = (|| {
+                if fd < 0 { return None; }
+                // SAFETY: wl_keyboard transfers ownership of this descriptor.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                if format != 1 || size == 0 || size > 16 * 1024 * 1024 { return None; }
+                let mut bytes = vec![0; size as usize];
+                file.read_exact_at(&mut bytes, 0).ok()?;
+                let text = CStr::from_bytes_with_nul(&bytes).ok()?;
+                crate::keyboard_layout::Layout::from_keymap(text)
+            })();
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).keyboard_layout = layout;
         }
         1 => {
             let surface = unsafe { (*args.add(1)).o };
@@ -2327,6 +2341,15 @@ unsafe extern "C" fn dispatch_keyboard(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .on_keyboard_key(key, state);
+        }
+        4 => {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(layout) = &mut state.keyboard_layout {
+                let (depressed, latched, locked, group) = unsafe {
+                    ((*args.add(1)).u, (*args.add(2)).u, (*args.add(3)).u, (*args.add(4)).u)
+                };
+                layout.modifiers(depressed, latched, locked, group);
+            }
         }
         _ => {}
     }
@@ -2987,6 +3010,11 @@ impl Display {
         crate::keys::held_evdev(state.keys_down.iter().copied())
     }
 
+    pub fn key_character(&self, vk: u8) -> Option<u32> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.keyboard_layout.as_ref().map(|layout| layout.character(vk))
+    }
+
     pub fn key_down(&self, vk: u8) -> bool {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.keyboard_focus
@@ -3117,6 +3145,15 @@ impl Display {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_pointer_delta()
+    }
+
+    /// Adds motion Steam Input sent through XTest while the title has the pointer locked.
+    pub(crate) fn inject_pointer_motion(&self, dx: f64, dy: f64) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.keyboard_focus && state.pointer_locked {
+            state.rel_dx += dx;
+            state.rel_dy += dy;
+        }
     }
 
     pub fn wait_event(&self) -> Option<Event> {

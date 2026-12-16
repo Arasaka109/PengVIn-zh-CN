@@ -393,6 +393,9 @@ pub fn access_problem(found: &Found) -> Option<String> {
     }
 }
 
+/// How long rumble waits after a timed-out upload before trying again.
+const RUMBLE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug)]
 pub struct Pad {
     pub found: Found,
@@ -406,6 +409,8 @@ pub struct Pad {
     seq: u8,
     effect: Option<i16>,
     motors: Option<(u16, u16)>,
+    /// After a timed-out upload (a wireless pad's link): no new upload before then.
+    rumble_retry: Option<std::time::Instant>,
 }
 
 impl Pad {
@@ -430,6 +435,7 @@ impl Pad {
             seq: 0,
             effect: None,
             motors: None,
+            rumble_retry: None,
         })
     }
 
@@ -478,7 +484,8 @@ impl Pad {
             sent: None,
             seq: 0,
             effect: None,
-            motors: None,
+            motors: Some((0, 0)),
+            rumble_retry: None,
         })
     }
 
@@ -596,11 +603,17 @@ impl Pad {
                 "the pad offers no force feedback",
             ));
         }
+        if let Some(at) = self.rumble_retry {
+            if std::time::Instant::now() < at {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.rumble_retry = None;
+        }
         if self.motors == Some((strong, weak)) {
             return Ok(());
         }
-        self.motors = Some((strong, weak));
         let fd = self.event.as_raw_fd();
+        self.motors = None;
         let mut effect = FfEffect {
             kind: FF_RUMBLE,
             id: self.effect.unwrap_or(-1),
@@ -613,11 +626,12 @@ impl Pad {
         // SAFETY: `effect` is a `struct ff_effect`; the kernel writes the id back into it.
         if unsafe { libc::ioctl(fd, EVIOCSFF, &raw mut effect) } < 0 {
             let error = io::Error::last_os_error();
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EINVAL | libc::ENOSYS | libc::ETIMEDOUT)
-            ) {
-                self.found.rumble = false;
+            match error.raw_os_error() {
+                // The pad has no usable force feedback: never asked again.
+                Some(libc::EINVAL | libc::ENOSYS) => self.found.rumble = false,
+                // A wireless link timing out once is no reason to stop rumbling for the session.
+                Some(libc::ETIMEDOUT) => self.rumble_retry = Some(std::time::Instant::now() + RUMBLE_RETRY),
+                _ => {}
             }
             return Err(error);
         }
@@ -628,7 +642,10 @@ impl Pad {
         play[16..18].copy_from_slice(&EV_FF.to_ne_bytes());
         play[18..20].copy_from_slice(&(effect.id as u16).to_ne_bytes());
         play[20..24].copy_from_slice(&1i32.to_ne_bytes());
-        self.event.write_all(&play)
+        self.event.write_all(&play)?;
+        // Only levels the pad took count as sent: a failed upload is asked again with the same levels.
+        self.motors = Some((strong, weak));
+        Ok(())
     }
 }
 

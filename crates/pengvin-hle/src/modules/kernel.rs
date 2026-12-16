@@ -817,7 +817,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
-        std::process::abort()
+        pengvin_linux::sys::abort_now()
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {

@@ -275,10 +275,13 @@ fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
     (class, class)
 }
 
-// The title reads GFX10 T# fields directly for palette lookups and shadow depth reduction.
-fn set_extent(words: &mut [u32; 8], width: u64, height: u32, base_mip: u32) {
-    let last_x = width.clamp(1, 1 << 14) as u32 - 1;
-    let last_y = height.clamp(1, 1 << 14) - 1;
+// The title reads GFX10 T# dimensions directly for palettes, depth reduction and water culling.
+fn set_extent(words: &mut [u32; 8], [width, height]: [u32; 2], base_mip: u32) {
+    let last_x = width.clamp(1, 1 << 14) - 1;
+    let last_y = match words[0] & 0xF {
+        SDIM_1D | SDIM_1D_ARRAY => 0,
+        _ => height.clamp(1, 1 << 14) - 1,
+    };
     words[1] |= last_x << 30;
     words[2] = (last_x >> 2) | (last_y << 14);
     words[3] = base_mip.min(0xF) << 12;
@@ -289,20 +292,17 @@ fn storage_handle(
     class: u32,
     slot: u32,
     atomic: u32,
-    [width, height]: [u32; 2],
+    extent: [u32; 2],
     base_mip: u32,
 ) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, true, false, slot, atomic);
-    let height = if matches!(dim, SDIM_1D | SDIM_1D_ARRAY) { 1 } else { height };
-    set_extent(&mut words, u64::from(width), height, base_mip);
+    set_extent(&mut words, extent, base_mip);
     words
 }
 
-fn sampled_handle(dim: u32, class: u32, slot: u32, width: u64, key: ImageViewKey) -> [u32; 8] {
+fn sampled_handle(dim: u32, class: u32, slot: u32, extent: [u32; 2], key: ImageViewKey) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0);
-    if dim == SDIM_1D {
-        set_extent(&mut words, width, 1, key.base_mip);
-    }
+    set_extent(&mut words, extent, key.base_mip);
     let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
     words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
     words
@@ -321,21 +321,14 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
     let class = (w0 >> 4) & 3;
     let dim = w0 & 0xF;
     let storage = w0 & IMG_FLAG_IS_UAV != 0;
-    let slot = if storage || dim == SDIM_1D {
-        let mask = match dim {
-            SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
-            _ => 0x0FFF_CFFF,
-        };
-        if dimensions & !mask != 0 || mip & !0xF000 != 0 {
-            return false;
-        }
-        slots & IMG_SLOT_MASK
-    } else {
-        if dimensions != 0 || mip != 0 {
-            return false;
-        }
-        slots
+    let mask = match dim {
+        SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
+        _ => 0x0FFF_CFFF,
     };
+    if dimensions & !mask != 0 || mip & !0xF000 != 0 {
+        return false;
+    }
+    let slot = slots & IMG_SLOT_MASK;
     if storage {
         let atomic = slot >> 16;
         w0 & IMG_FLAG_IS_CUBE_ARRAY == 0
@@ -828,12 +821,12 @@ impl IndexedDescriptors {
         key: ImageViewKey,
         vk_format: crate::d3d12x::backend::VkFormat,
         samples: u32,
-        width: u64,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let class = dxgi_numeric_class(handle_format(key, vk_format));
         let slot = self.image_slot(view, sampled_binding(class, dim))?;
-        let words = sampled_handle(dim, class, slot, width, key);
+        let words = sampled_handle(dim, class, slot, extent, key);
         Some(ImageSlotWords { slot: words })
     }
 
@@ -2002,12 +1995,16 @@ mod tests {
             ]
         );
         let storage = storage_handle(SDIM_2D, NUM_F32, 9, 11, [1024, 4096], 1);
-        let width = ((storage[2] & 0xFFF) << 2 | (storage[1] >> 30)) + 1;
-        let height = ((storage[2] >> 14) & 0x3FFF) + 1;
-        let mip = (storage[3] >> 12) & 15;
-        assert_eq!([width >> mip, height >> mip], [512, 2048]);
-        assert_eq!(storage[1] & IMG_SLOT_MASK, 9 | (11 << 16));
-        assert!(is_image_handle(&storage));
+        let view = ImageViewKey { base_mip: 1, ..key(28, VK_IMAGE_VIEW_TYPE_2D) };
+        let depth = sampled_handle(SDIM_2D, NUM_F32, 7, [1024, 4096], view);
+        for (words, slot) in [(storage, 9 | (11 << 16)), (depth, 7)] {
+            let width = ((words[2] & 0xFFF) << 2 | (words[1] >> 30)) + 1;
+            let height = ((words[2] >> 14) & 0x3FFF) + 1;
+            let mip = (words[3] >> 12) & 15;
+            assert_eq!([width >> mip, height >> mip], [512, 2048]);
+            assert_eq!(words[1] & IMG_SLOT_MASK, slot);
+            assert!(is_image_handle(&words));
+        }
     }
 
     #[test]
@@ -2025,7 +2022,7 @@ mod tests {
     fn only_handles_given_out_are_image_handles() {
         let palette = |width, base_mip| {
             let view = ImageViewKey { base_mip, ..key(28, VK_IMAGE_VIEW_TYPE_1D) };
-            sampled_handle(SDIM_1D, NUM_F32, 7, width, view)
+            sampled_handle(SDIM_1D, NUM_F32, 7, [width, 1], view)
         };
         let line = palette(2048, 1);
         for (words, fields) in [

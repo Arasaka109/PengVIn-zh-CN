@@ -108,30 +108,39 @@ INPUT_FRONTEND_PHOTO_MODE = F
 0xe7d49e21 = Esc
 INPUT_FEED_INTERACT = F1
 INPUT_FEED_INTERACT_HOLD = F1
-INPUT_MAP = M
+# The map is on View only while the title's View Button setting is Map; F1 is View's key.
+INPUT_MAP = M, F1
 INPUT_ENTER = E
 INPUT_VEH_EXIT = E
 
 # --- Camera ----------------------------------------------------------------------------
 INPUT_LOOK_BEHIND = C
 INPUT_CINEMATIC_CAM_CHANGE_SHOT = C
+# The cinematic camera: in a vehicle it is the HUD view's toggle (Z held: CINEMATIC, the pad's own
+# button there), on C so that V in that view is CAMERA as its line says (V did both, and the
+# cinematic camera won). The pad's R3 held, which V held used to press, is the look behind (C).
+INPUT_CINEMATIC_CAM = C
+INPUT_CINEMATIC_CAM_HOLD = C
 # Smoke on V: the pad's RB with cigarettes out (unnamed; of RB's actions it stayed held with
 # RB, controller watch 2026-12-05; 0xb3faec5a, the other one, did not smoke).
-0x7e29e406 = V
-# V changes the camera, and held is the cinematic camera. In a vehicle the camera change comes only
+# Not while aiming: there V is the pad's R3 (the sight), and RB's actions are on with a gun up.
+0x7e29e406 = V unless RICO_AIMING
+# V changes the camera. In a vehicle the camera change comes only
 # from a tap of V: these two lines' own inputs, sent down at the release and up a moment later (the
 # pad's camera button is also the door there); as sent at the press it undid the cinematic camera.
-INPUT_NEXT_CAMERA = V unless RICO_IN_VEHICLE
-INPUT_SWITCH_CAMERA = V unless RICO_IN_VEHICLE
-INPUT_CINEMATIC_CAM = V
-INPUT_CINEMATIC_CAM_HOLD = V
+# Not while aiming: V there is the pad's R3 (its home key), the sight of a gun that has one; the
+# camera change at the same moment made the view jump up as the sight came on.
+INPUT_NEXT_CAMERA = V unless RICO_IN_VEHICLE + RICO_AIMING
+INPUT_SWITCH_CAMERA = V unless RICO_IN_VEHICLE + RICO_AIMING
 INPUT_FOCUS_CAM = V
 INPUT_FOCUS_CAM_HOLD = V
 # Inspect (a car, a thing on the ground): the pad's R3 there, an unnamed action R3 has only while
 # something can be inspected. Its prompt showed V (R3's first action with a key is focus mode's)
 # and V did nothing: of the actions an R3 press held, it is the one the title used (RICO_LISTEN
 # watch with a controller, 2026-12-09; #1731).
-0x465e9946 = V
+# Not while aiming: there R3 is the sight, and inspect at the same time swung the camera to the
+# thing nearby (the view jumped up as the sight came on; a player's video, 2026-12-14).
+0x465e9946 = V unless RICO_AIMING
 # Inspect's zoom: the pad's right trigger there (0x779197fd, held with RT at an inspect and used,
 # controller watch 2026-12-09). Its prompt showed "?": no key of the binds file drove it.
 INPUT_ITEM_INSPECT_ZOOM = LeftClick
@@ -227,6 +236,8 @@ INPUT_INTERACT_LOCKON_TOGGLE = Space
 INPUT_INTERACT_LOCKON_TARGET_INFO = U
 INPUT_INTERACT_LOCKON_TRACK_ANIMAL = U
 # The binoculars' scan (study): V.
+# The binoculars' STUDY (its prompt shows V). Aiming a gun, V is the pad's R3 alone (sight_key),
+# so a scope's lock-on study on RB is not V's there.
 INPUT_INTERACT_LOCKON_STUDY_BINOCULARS = V
 INPUT_SPECIAL_ABILITY = CapsLock unless 0x65678015, MiddleClick
 INPUT_SPECIAL_ABILITY_ACTION = CapsLock, MiddleClick
@@ -268,6 +279,10 @@ INPUT_VEH_ROOF = Y
 # and X's (duck, drop projectile...) are on in a car, so X held never opened the wheel.
 INPUT_VEH_NEXT_RADIO = X, Period
 INPUT_VEH_RADIO_WHEEL = X
+# Aiming from a car seat. Named here so right click drives these actions alone: through its pad
+# button (L1) INPUT_VEH_CAR_AIM would also press the weapon wheel's action, which opens the wheel when held.
+INPUT_VEH_CAR_AIM = RightClick
+INPUT_VEH_PASSENGER_AIM = RightClick
 INPUT_VEH_PREV_RADIO = Comma
 # The radio wheel's track: the pad's right stick up / down there, the stick's two halves (unnamed:
 # 0x69cf4b1f up, 0x7e8db55c down; no key reached them, and the mouse is off on that wheel). Page Up /
@@ -294,10 +309,11 @@ INPUT_PHONE = B^
 INPUT_PLAYER_MENU = V
 INPUT_OPEN_WHEEL_MENU = Tab
 # The weapon wheel's own actions on LB while it is open (unnamed): keep it open while Tab is held.
-# 0xb8cf12de is also the radio wheel's station left (Q there): not Tab's while that wheel is open.
+# 0xb8cf12de is also the station left of the car's radio wheel and of the house radio (Q there): not
+# Tab's while the radio wheel is open or a prompt shows it.
 0xc294bf44 = Tab
 0x16b3b441 = Tab
-0xb8cf12de = Q!, Tab unless RICO_RADIO_WHEEL_OPEN
+0xb8cf12de = Q!, Tab unless RICO_RADIO_WHEEL_OPEN + shown 0xb8cf12de
 INPUT_QUICK_EQUIP_ITEM = Tab
 INPUT_SELECT_NEXT_WHEEL = R!
 # The weapon wheel's own actions (unnamed, from the controller watch): R switches Weapons /

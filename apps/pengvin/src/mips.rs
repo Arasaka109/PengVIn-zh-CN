@@ -559,7 +559,7 @@ fn stop<T>(done: Done<T>) -> T {
         if streamed::started() {
             tracing::info!("{}", streamed::stats().line());
         }
-        std::process::abort()
+        pengvin_linux::sys::abort_now()
     })
 }
 

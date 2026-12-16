@@ -33,6 +33,8 @@ const FN_MEM_ALLOC_RVA: usize = 0x4d9c140;
 
 const PAUSE_APP_HASH: u32 = 0x770f1a11;
 const PAUSE_PAGE_ID: u64 = 0xf513ba6d_770f1a11;
+/// The settings page, opened on its CONTROL SCHEME tab (the controller diagram).
+const SETTINGS_PAGE_ID: u64 = 0xea876174_2e95ba1e;
 const LANDING_PAGE_ID: u64 = 0x44b19b07_9837fb2e;
 const PAUSE_GRID_ID: u64 = 0x10e9604e_770f1a11;
 const SETTINGS_ITEM_ID: u64 = 0xb662fc4e_770f1a11;
@@ -659,6 +661,9 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     report_page_attach(page, id);
+    if id == SETTINGS_PAGE_ID {
+        rico::prompts::set_control_scheme_page(true);
+    }
     if id == LANDING_PAGE_ID {
         inject_landing_exit_prompt(page);
         if LANDING_HOOKED.load(Ordering::Acquire) {
@@ -682,6 +687,9 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_page_on_detach(page: usize) {
+    if read64(page + 0x80) == Some(SETTINGS_PAGE_ID as usize) {
+        rico::prompts::set_control_scheme_page(false);
+    }
     let is_landing = read64(page + 0x80) == Some(LANDING_PAGE_ID as usize);
     if is_landing {
         pengvin_gpu::splash::set_modal_open(false);

@@ -178,6 +178,16 @@ fn shortcut(exe: &Path) -> Result<(), Failure> {
     std::fs::write(&entry, text).at(entry.display())
 }
 
+/// Whether the application menu entry is there (Remove shortcut takes it out; Add shortcut puts it back).
+pub fn has_shortcut() -> bool {
+    desktop_home().join(ENTRY).is_file()
+}
+
+/// Puts the application menu entry back, for the installed build (`current`), as installing does.
+pub fn add_shortcut() -> Result<(), Failure> {
+    shortcut(&current().join(EXE))
+}
+
 pub fn remove_shortcut() -> Result<(), Failure> {
     let home = desktop_home();
     for path in [ENTRY, TITLE_ENTRY].into_iter().chain(ICONS.map(|(path, _)| path)) {

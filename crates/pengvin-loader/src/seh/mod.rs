@@ -12,7 +12,7 @@ pub(crate) mod unwind;
 pub(crate) mod vectored;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 pub(crate) const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;

@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -175,6 +175,26 @@ pub unsafe extern "win64" fn GetModuleHandleExW(
     unsafe { module_handle_ex(dwFlags, lpModuleName, phModule, MODULES.get().copied()) }
 }
 
+/// # Safety
+///
+/// As [`GetModuleHandleExW`], with a NUL-terminated narrow name.
+pub unsafe extern "win64" fn GetModuleHandleExA(
+    dwFlags: u32,
+    lpModuleName: *const c_char,
+    phModule: *mut HMODULE,
+) -> BOOL {
+    // With this flag the name is an address, which a conversion would read as text.
+    if dwFlags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 || lpModuleName.is_null() {
+        // SAFETY: the caller's promise.
+        return unsafe { GetModuleHandleExW(dwFlags, lpModuleName.cast(), phModule) };
+    }
+    // SAFETY: the caller's promise; null is handled above.
+    let name = unsafe { crate::fs::narrow_to_string(lpModuleName) }.unwrap_or_default();
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the rest is the caller's promise.
+    unsafe { GetModuleHandleExW(dwFlags, wide.as_ptr(), phModule) }
+}
+
 pub extern "win64" fn WerRegisterFile(
     _pwzFile: *const u16,
     _regFileType: i32,
@@ -202,6 +222,8 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     let addr = match name {
         "FreeLibraryAndExitThread" => FreeLibraryAndExitThread as *const () as usize,
         "GetModuleHandleExW" => GetModuleHandleExW as *const () as usize,
+        "GetModuleHandleExA" => GetModuleHandleExA as *const () as usize,
+        "RtlNtStatusToDosError" => crate::nt::RtlNtStatusToDosError as *const () as usize,
         "WerRegisterFile" => WerRegisterFile as *const () as usize,
         "RtlDllShutdownInProgress" => RtlDllShutdownInProgress as *const () as usize,
         _ => return None,

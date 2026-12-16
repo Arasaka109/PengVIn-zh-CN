@@ -146,10 +146,10 @@ impl Case {
                 (0x820, "border") => 0xb400b400,
                 (0x820, "move") => 0x3800ba00,
                 (0x820, "sharp-turn") => 0x4080bc00,
-                (0x20, "reject-depth") => 0x4800,
+                (0x20, "reject-depth" | "low-depth") => 0x4800,
                 (0x20, "near-depth") => 0x4408,
                 (0x20, "reject-empty") => 0,
-                (0x80, "reject-material") => 0x85,
+                (0x80, "reject-material" | "low-material") => 0x85,
                 (0xc0, "reject-confidence" | "no-confidence") => 0x0f,
                 (0xc0, "faded") => 0x81,
                 (0xc0, _) => 0x8f,
@@ -159,7 +159,7 @@ impl Case {
                 (0x100, "aux-only") => 8,
                 (0x100, "caustics-only") => 4,
                 (0x100, _) => 12,
-                (0x1c0, "reject-normal") => 0,
+                (0x1c0, "reject-normal" | "weak-normal") => 0,
                 (0x120 | 0x1a0 | 0xa0, "all-black" | "history-black") => 0,
                 (0x60 | 0x160 | 0x1e0, "all-black") => 0,
                 _ => return self.base(slot, x, y),
@@ -382,12 +382,20 @@ impl Case {
                 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0.,
             ],
         );
-        d[(CONTROLS + 0x20) / 4] = u32::from(!matches!(self.name, "simple" | "no-history" | "cut"));
+        d[(CONTROLS + 0x20) / 4] = u32::from(!matches!(
+            self.name,
+            "simple" | "no-history" | "cut" | "low-cut"
+        ));
         d[(CONTROLS + 0x28) / 4] = 10;
         d[(CONTROLS + 0x2c) / 4] = self.packed as u32;
         d[(CONTROLS + 0x84) / 4] = 16;
         d[(CONTROLS + 0x88) / 4] = 16;
-        if self.name == "weak-normal" {
+        // Low GI omits the normal check. Matching history must survive even
+        // with zero previous normals, while the other rejection gates still apply.
+        if matches!(
+            self.name,
+            "weak-normal" | "low-depth" | "low-material" | "low-cut"
+        ) {
             d[(CONTROLS + 0x8c) / 4] = 0;
         }
         if self.name == "limited" {
@@ -524,6 +532,9 @@ pub fn cases(count: u32, edges: bool) -> Vec<Case> {
         "caustics-only",
         "limited",
         "weak-normal",
+        "low-depth",
+        "low-material",
+        "low-cut",
         "clip-edge",
         "near-depth",
     ] {

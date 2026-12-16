@@ -491,22 +491,40 @@ export component TextField inherits Rectangle {
     if root.search: Glyph {
         name: "search"; colour: Ink.muted; x: root.inset; y: (parent.height - self.height) / 2;
     }
-    field := TextInput { accessible-role: AccessibleRole.none;
-        x: root.inset + root.lead; width: parent.width - root.inset * 2 - root.lead; height: parent.height;
-        // Two-way: typing sets the input's own text, which would end a one-way binding, and a text the page sets
-        // afterwards (a search cleared by Rust) would no longer show.
-        text <=> root.text; color: root.enabled ? Ink.text : Ink.disabled;
-        font-size: root.mono ? Ink.mono-size : Ink.body-size; font-family: root.mono ? Ink.mono-family : "Inter";
-        vertical-alignment: center;
-        input-type: root.input-type;
-        enabled: root.enabled;
-        selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
-        edited => { root.dirty = true; root.edited(self.text); }
-        accepted => { root.accepted(self.text); if root.dirty { root.dirty = false; root.committed(self.text); } }
-        changed has-focus => { if !self.has-focus && root.dirty { root.dirty = false; root.committed(self.text); } }
+    // Clips a text longer than the field. The cursor, a sideways wheel and Shift with the wheel move it.
+    view := Rectangle {
+        x: root.inset + root.lead; width: max(1px, parent.width - root.inset * 2 - root.lead); height: parent.height; clip: true;
+        property <length> over: max(0px, field.width + field.text-cursor-width - self.width);
+        property <length> shift;
+        TouchArea {
+            scroll-event(event) => {
+                if view.over == 0px { return reject; }
+                if event.delta-x != 0px { view.shift = clamp(view.shift + event.delta-x, -view.over, 0px); return accept; }
+                if event.modifiers.shift { view.shift = clamp(view.shift + event.delta-y, -view.over, 0px); return accept; }
+                reject
+            }
+        }
+        field := TextInput { accessible-role: AccessibleRole.none;
+            x: clamp(view.shift, -view.over, 0px); width: max(view.width - self.text-cursor-width, self.preferred-width); height: parent.height;
+            // Two-way: typing sets the input's own text, which would end a one-way binding, and a text the page sets
+            // afterwards (a search cleared by Rust) would no longer show.
+            text <=> root.text; color: root.enabled ? Ink.text : Ink.disabled;
+            font-size: root.mono ? Ink.mono-size : Ink.body-size; font-family: root.mono ? Ink.mono-family : "Inter";
+            vertical-alignment: center;
+            input-type: root.input-type;
+            enabled: root.enabled;
+            selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+            cursor-position-changed(at) => {
+                if at.x + self.x < 0px { view.shift = -at.x; }
+                else if at.x + self.x > view.width - self.text-cursor-width { view.shift = view.width - self.text-cursor-width - at.x; }
+            }
+            edited => { root.dirty = true; root.edited(self.text); }
+            accepted => { root.accepted(self.text); if root.dirty { root.dirty = false; root.committed(self.text); } }
+            changed has-focus => { if !self.has-focus && root.dirty { root.dirty = false; root.committed(self.text); } }
+        }
     }
     if root.text == "" && root.placeholder != "": Text {
-        x: field.x; width: field.width; height: parent.height; text: Locale.t(root.placeholder);
+        x: view.x; width: view.width; height: parent.height; text: Locale.t(root.placeholder);
         color: root.search ? Ink.muted : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide;
     }
 }

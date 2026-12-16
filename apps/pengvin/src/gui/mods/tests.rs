@@ -90,6 +90,65 @@ fn switching_a_built_in_mod_changes_only_its_switch_in_the_open_profile() {
     }
 }
 
+#[test]
+fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("config.toml");
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    let folder = |name: &str, plugin: &str| {
+        let plugins = home.path().join(name).join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join(plugin), dll()).unwrap();
+        home.path().join(name)
+    };
+    let (on, off) = (folder("on", "Menu.asi"), folder("off", "_Menu.asi"));
+    app.mods.borrow_mut().fallback = on.clone();
+    let mods = |folder: &std::path::Path| format!("[title]\nmods = '{}'\n", folder.display());
+    let cases = [
+        ("a fresh config, whatever the default folder holds", String::new(), false),
+        ("Villain Wear off", "[title]\nvillain_wear = false\n".into(), false),
+        ("the mod menu on", "[title]\nmod_menu = true\n".into(), true),
+        ("a mod on in the profile's folder", mods(&on), true),
+        ("every mod off in the profile's folder", mods(&off), false),
+        ("the mod menu on over a folder with every mod off", mods(&off) + "mod_menu = true\n", true),
+        ("a folder that can't be read", mods(&home.path().join("gone")), true),
+    ];
+    for (case, config, want) in cases {
+        std::fs::write(&file, config).unwrap();
+        app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+        app.fill_mods_now();
+        assert_eq!(app.mods_ui().get_modded(), want, "{case}");
+    }
+}
+
+#[test]
+fn switching_the_last_mod_refreshes_benchmark_availability_without_unsetting_the_folder() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join("mods");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Menu.asi"), dll()).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", folder.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    app.fill_mods_now();
+    assert!(!app.app().get_benchmark_blocker().is_empty());
+
+    let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
+    for (name, enable) in [("Menu.asi", false), ("_Menu.asi", true), ("Menu.asi", false)] {
+        app.toggle_mod(name, enable);
+        app.fill_mods_now();
+        assert_eq!(app.app().get_benchmark_blocker().is_empty(), !enable && !instrumented, "{name} {enable}");
+        assert_eq!(app.mods.borrow().root.as_ref(), Some(&folder));
+    }
+}
+
 /// A Windows x86-64 DLL as far as the page reads one: its headers and one empty section.
 fn dll() -> Vec<u8> {
     let mut d = vec![0u8; 0x400];
@@ -213,4 +272,38 @@ fn the_page_shows_the_chosen_mods_readme_and_keeps_its_place_until_the_file_chan
     ui.set_scrolled(-40.0);
     choose("Other.asi");
     assert_eq!(shown(), (0, 0.0), "a mod without one");
+}
+
+#[test]
+fn villain_wear_row_reports_optional_assets_status() {
+    use super::super::{AppWindow, Page, Preferences, Snapshot, assemble};
+    use pengvin_gui::slint::Model;
+
+    let _surface = pengvin_gui::Offscreen::new(1280, 800).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let wear = home.path().join("villain-wear");
+    std::fs::create_dir_all(&wear).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nvillain_wear = true\nvillain_wear_dir = '{}'\n", wear.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(file.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    app.app().set_page(Page::Mods);
+
+    app.fill_mods_now();
+    app.show_mods(Some("title.villain_wear".to_owned()));
+    let ui = app.mods_ui();
+    let vw = ui.get_chosen();
+    assert_eq!(vw.file.as_str(), "title.villain_wear");
+    assert!(vw.has_assets);
+    assert!(!vw.assets_installed);
+    let mod_menu = ui.get_items().iter().find(|r| r.file.as_str() == "title.mod_menu").unwrap();
+    assert!(!mod_menu.has_assets);
+
+    std::fs::create_dir_all(wear.join("villain-wear-meshpatch")).unwrap();
+    std::fs::write(wear.join("villain-wear-meshpatch/index.tsv"), "ok\n").unwrap();
+    std::fs::write(wear.join("villain-wear-styles.tsv"), "ok\n").unwrap();
+    app.fill_mods_now();
+    app.show_mods(Some("title.villain_wear".to_owned()));
+    assert!(ui.get_chosen().assets_installed);
 }

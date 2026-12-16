@@ -13,6 +13,7 @@ mod shvi;
 mod vicehook;
 mod vise;
 mod world_hooks;
+pub use draw2d::text_scale;
 pub use last_load::{LastLoad, last_loads};
 use packages::libraries;
 pub use packages::{Inventory, ModFile, inventory};

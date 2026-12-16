@@ -279,21 +279,13 @@ mod tests {
 
     fn desc() -> GraphicsPipelineDesc {
         GraphicsPipelineDesc {
-            stages: Vec::new(),
-            topology: 3,
             polygon_mode: 0,
-            cull_mode: 0,
-            front_face: 0,
             depth_clamp: false,
             conservative: false,
             depth_bias: false,
-            depth_bias_constant: 0.0,
-            depth_bias_clamp: 0.0,
-            depth_bias_slope: 0.0,
             depth_test: true,
             depth_write: true,
             depth_compare_op: 3,
-            depth_bounds_test: false,
             stencil_test: false,
             stencil_front: VkStencilOpState::default(),
             stencil_back: VkStencilOpState::default(),
@@ -301,9 +293,6 @@ mod tests {
             logic_op_enable: false,
             logic_op: 3,
             blend_attachments: vec![VkPipelineColorBlendAttachmentState { color_write_mask: 0xf, ..Default::default() }; 2],
-            color_formats: vec![37, 37],
-            depth_format: 126,
-            stencil_format: 0,
             samples: 1,
             sample_mask: !0,
         }

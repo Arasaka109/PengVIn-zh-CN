@@ -1,6 +1,7 @@
 //! The Mods page: the libraries and plug-ins in the folder `title.mods` names, as the
 //! title's loader will see them, or in the default mods folder while `title.mods` is unset, and
 //! the mods PengVIn carries itself. Files are inspected and renamed here, never loaded.
+mod assets;
 mod builtin;
 mod kerosene;
 mod library;
@@ -178,10 +179,14 @@ impl App {
             Ok(listing) => (listing.entries, listing.problem),
             Err(why) => (Vec::new(), why),
         };
+        // Mods in a folder that has a problem are not started, so there is a choice to make there too.
+        let folder = self.mods.borrow().in_profile && (!problem.is_empty() || entries.iter().any(|entry| entry.enabled));
+        ui.set_modded(folder || self.with_settings(builtin::chosen).unwrap_or(false));
         ui.set_problem(s(problem));
         let built_in = self.with_settings(|settings| builtin::BUILT_IN.each_ref().map(|mod_| mod_.row(settings)));
         self.mods.borrow_mut().all = entries.into_iter().map(library::Entry::row).chain(built_in.into_iter().flatten()).collect();
         self.show_mods(select);
+        self.fill_benchmark_blocker();
     }
 
     /// Apply the search, the counts and the chosen row to what was last read.
@@ -306,6 +311,29 @@ impl App {
         });
     }
 
+    fn download_assets(&self, row: &str) {
+        if row != assets::VILLAIN_WEAR_KEY || !self.app().get_free() || self.mods_ui().get_assets_busy() {
+            return;
+        }
+        let Some(folder) = self.mod_folder(row) else { return };
+        let row = row.to_owned();
+        self.mods_ui().set_assets_busy(true);
+        self.app().set_message(s("Downloading Villain Wear assets..."));
+        std::thread::spawn(move || {
+            let result = assets::download_and_install(&folder).map_err(|why| format!("{why:#}"));
+            post(move |app| {
+                app.mods_ui().set_assets_busy(false);
+                match result {
+                    Ok(()) => {
+                        app.app().set_message(s("Villain Wear assets installed."));
+                        app.fill_mods(Some(row));
+                    }
+                    Err(why) => app.app().set_message(s(format!("Villain Wear assets: {why}"))),
+                }
+            });
+        });
+    }
+
     pub(super) fn wire_mods(self: &Rc<Self>) {
         let ui = self.mods_ui();
         let me = self.clone();
@@ -347,6 +375,8 @@ impl App {
             }
             open(&folder.to_string_lossy());
         });
+        let me = self.clone();
+        ui.on_download_assets(move |row| me.download_assets(&row));
         self.wire_kerosene();
         let me = self.clone();
         ui.on_launch(move |with_mods| {

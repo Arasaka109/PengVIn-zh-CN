@@ -234,8 +234,7 @@ extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
         crate::native_loader::place(site)
     );
     crate::seh::fault::signal_write(line.as_bytes());
-    // SAFETY: ends the process, as an unimplemented import must.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 #[cfg(test)]
@@ -273,6 +272,22 @@ mod tests {
             ("api-ms-win-core-heap-l2-1-0.dll", "LocalFree"),
             ("api-ms-win-core-localization-l1-2-0.dll", "GetLocaleInfoEx"),
             ("WINHTTP.dll", "WinHttpCrackUrl"),
+            ("KERNEL32.dll", "GetPrivateProfileStringA"),
+            ("KERNEL32.dll", "WritePrivateProfileStringA"),
+            ("KERNEL32.dll", "GetModuleHandleExA"),
+            ("KERNEL32.dll", "SetThreadStackGuarantee"),
+            ("KERNEL32.dll", "CreateWaitableTimerExW"),
+            ("KERNEL32.dll", "SetWaitableTimer"),
+            ("ntdll.dll", "NtReadFile"),
+            ("ntdll.dll", "NtWriteFile"),
+            ("ntdll.dll", "RtlNtStatusToDosError"),
+            ("bcryptprimitives.dll", "ProcessPrng"),
+            ("USER32.dll", "MessageBeep"),
+            ("GDI32.dll", "ExtTextOutW"),
+            ("OLEAUT32.dll", "SysFreeString"),
+            ("OLEAUT32.dll", "#6"),
+            ("api-ms-win-crt-math-l1-1-0.dll", "_hypotf"),
+            ("d3d12.dll", "D3D12CreateDevice"),
         ] {
             assert!(r.resolve(dll, name).is_some(), "{dll}!{name}");
         }

@@ -119,6 +119,7 @@
 
         nativeBuildInputs = with pkgs; [
           git
+          glslang
           makeWrapper
           pkg-config
         ];

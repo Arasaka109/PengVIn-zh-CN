@@ -31,6 +31,11 @@ const THREAD_INSTANCE: usize = 0x8;
 /// takes it off after (+0x3de20a0).
 const THREAD_CALLS: usize = 0x60;
 const INSTANCE_ID: usize = 0x348;
+/// Writes the id of the script whose thread is current, or 0 if the title does not find it.
+const THIS_SCRIPT: usize = 0x4f6_1e80;
+const THIS_SCRIPT_HEAD: [u8; 15] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x7C, 0x24, 0x2C, 0x48, 0x89, 0xCE,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Native {
@@ -1004,6 +1009,23 @@ extern "win64" fn script_tick(thread: usize) {
     }
 }
 
+/// Whether the title finds the script whose thread is current. While a save loads it may not, and
+/// natives that need that script, as `GET_HASH_OF_THIS_SCRIPT_NAME`, then read through null.
+///
+/// # Safety
+///
+/// `this_script` must be [`THIS_SCRIPT`] in the mapped title, or a function of its shape, callable
+/// on this thread.
+unsafe fn script_is_found(this_script: usize) -> bool {
+    let mut id = 0u32;
+    // SAFETY: the caller's promise; it writes one `u32`.
+    unsafe {
+        let this_script: extern "win64" fn(*mut u32) = std::mem::transmute(this_script);
+        this_script(&mut id);
+    }
+    id != 0
+}
+
 static CHAIN: pengvin_probe::Mutex<String> = pengvin_probe::Mutex::new(String::new());
 
 fn title_chain(_base: usize, _size: usize, _depth: usize) -> Vec<u32> {
@@ -1279,10 +1301,12 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 crate::route::tour::tick(frame, ped != 0, &natives);
                 crate::route::scene::tick(frame, ped != 0, &natives);
             }
-            if hook.menu && tick_world {
+            // Another script of this frame gets its turn otherwise.
+            let menu = hook.menu && script_is_found(hook.base + THIS_SCRIPT);
+            if menu && tick_world {
                 crate::presence::tick(frame, ped != 0, &natives);
             }
-            if hook.menu && !crate::mod_menu::tick(frame, ped != 0, &natives) && mod_ticks_done {
+            if menu && !crate::mod_menu::tick(frame, ped != 0, &natives) && mod_ticks_done {
                 hook.stub.last_frame().store(frame, Ordering::Relaxed);
             }
         }
@@ -1691,6 +1715,13 @@ unsafe fn install(
             }
         }
     }
+    if menu
+        && (!text_range.contains(&THIS_SCRIPT)
+            || bytes.get(THIS_SCRIPT..THIS_SCRIPT + THIS_SCRIPT_HEAD.len())
+                != Some(&THIS_SCRIPT_HEAD))
+    {
+        bail!("the current script's id (+{THIS_SCRIPT:#x}) is not the code 1.0.2.1 has there");
+    }
     if flight {
         for &(name, rva, expected) in &crate::route::flight::SITES {
             if !text_range.contains(&rva) || bytes.get(rva..rva + expected.len()) != Some(expected) {
@@ -2009,6 +2040,23 @@ mod tests {
                 want,
                 "case {case}"
             );
+        }
+    }
+
+    #[test]
+    fn a_script_is_found_by_the_id_the_title_gives() {
+        extern "win64" fn none(id: *mut u32) {
+            // SAFETY: the caller's local.
+            unsafe { id.write(0) };
+        }
+        extern "win64" fn some(id: *mut u32) {
+            // SAFETY: the caller's local.
+            unsafe { id.write(7) };
+        }
+        // SAFETY: functions of that shape.
+        unsafe {
+            assert!(!script_is_found(none as *const () as usize));
+            assert!(script_is_found(some as *const () as usize));
         }
     }
 

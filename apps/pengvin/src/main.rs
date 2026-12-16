@@ -183,9 +183,25 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
+/// The commands that `unshare` their network, which needs a single thread: they start the log
+/// writer once they have.
+fn isolates_its_network() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == "title" || command == "step")
+}
+
 fn main() -> ExitCode {
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
-    pengvin_core::logging::init();
+    let _logging = pengvin_core::logging::init();
+    if !isolates_its_network() {
+        pengvin_core::logging::start_writer();
+    }
+    pengvin_linux::sys::register_exit_flush(pengvin_core::logging::flush);
+    pengvin_linux::crash::register_log_pending(
+        pengvin_core::logging::pending_flag(),
+        pengvin_core::logging::pending_bytes(),
+    );
     if let Some(Err(why)) = window {
         tracing::error!("{why}");
         eprintln!(
@@ -328,6 +344,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let handoff: run::TitleHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
+            pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
             pengvin_loader::route::on_end(route_ended);
             settings::install(&handoff.settings, &handoff.decided);
             settings::install_written(handoff.written.clone());
@@ -362,6 +379,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let channel = run::channel::Channel::adopt(channel_fd);
             settings::install(&handoff.settings, &handoff.decided);
             pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
+            pengvin_core::logging::start_writer();
             return Ok(shaders::step(handoff, &channel));
         }
     }

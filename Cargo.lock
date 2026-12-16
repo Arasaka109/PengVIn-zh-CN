@@ -2230,6 +2230,9 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
@@ -3424,6 +3427,18 @@ dependencies = [
 [[package]]
 name = "pengvin-mod"
 version = "0.2.3"
+
+[[package]]
+name = "pengvin-mod-sdk"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libloading",
+ "object",
+ "pengvin-mod",
+ "tempfile",
+]
 
 [[package]]
 name = "pengvin-nvml"

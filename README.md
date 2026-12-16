@@ -49,6 +49,10 @@ running with your privileges in the title's process — only load mods you
 trust; the census gate checks that their imports resolve, it cannot
 make arbitrary code safe.
 
+Native Linux mods are `.so` libraries in the same folder.
+[`mods/sdk`](mods/sdk) builds them from C++, ports of existing C++ mods
+included.
+
 The Mods page shows a mod's README, with the PNG and JPEG pictures beside it:
 `README.md` in a package's folder or in the mod's data folder
 (`.data/<name>/`), or `<name>.md` beside the library.

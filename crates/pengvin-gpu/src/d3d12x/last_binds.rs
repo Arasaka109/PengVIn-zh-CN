@@ -101,20 +101,26 @@ struct Recent {
     ids: [u32; 4],
 }
 
-fn recent() -> Vec<Recent> {
-    let lists: Vec<Arc<Binds>> = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    let mut out = Vec::new();
-    for (list, binds) in lists.iter().enumerate() {
-        binds.recent(list, &mut out);
-    }
-    out.sort_unstable_by(|a, b| b.closed.cmp(&a.closed).then(a.list.cmp(&b.list)).then(a.back.cmp(&b.back)));
-    out
+pub(crate) fn at_crash() -> Option<String> {
+    let lists = LISTS.try_lock().ok()?.iter().filter_map(Weak::upgrade).collect();
+    summary(lists)
 }
 
 pub(crate) fn tell(why: &str) {
-    let binds = recent();
+    let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    if let Some(text) = summary(lists) {
+        tracing::error!(why, "device fault: {text}");
+    }
+}
+
+fn summary(lists: Vec<Arc<Binds>>) -> Option<String> {
+    let mut binds = Vec::new();
+    for (list, held) in lists.into_iter().enumerate() {
+        held.recent(list, &mut binds);
+    }
+    binds.sort_unstable_by(|a, b| b.closed.cmp(&a.closed).then(a.list.cmp(&b.list)).then(a.back.cmp(&b.back)));
     if binds.is_empty() {
-        return;
+        return None;
     }
     let mut text = String::new();
     for b in binds.iter().take(TOLD) {
@@ -129,10 +135,9 @@ pub(crate) fn tell(why: &str) {
             ids.join("/")
         ));
     }
-    tracing::error!(
-        why,
-        "device fault: the last {} of {} stage object binds the lists hold, newest close first:{text}",
+    Some(format!(
+        "the last {} of {} stage object binds the lists hold, newest close first:{text}",
         binds.len().min(TOLD),
         binds.len()
-    );
+    ))
 }

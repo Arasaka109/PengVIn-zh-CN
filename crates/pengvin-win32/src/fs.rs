@@ -678,10 +678,15 @@ pub unsafe fn narrow_to_string(ptr: *const c_char) -> Option<String> {
     }
     // SAFETY: caller promises NUL-terminated C string.
     let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    Some(match std::str::from_utf8(bytes) {
+    Some(narrow_text(bytes))
+}
+
+/// UTF-8, or else one character for each byte.
+fn narrow_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => bytes.iter().map(|&b| b as char).collect(),
-    })
+    }
 }
 
 pub fn host_to_win_path(path: &Path) -> String {
@@ -890,6 +895,31 @@ pub(crate) fn handle_path(handle: HANDLE) -> Option<PathBuf> {
 
 fn get_iocp(handle: HANDLE) -> Option<Arc<Iocp>> {
     crate::sync::lookup_external_handle::<Iocp>(handle)
+}
+
+/// Moves a file's own position to the end of a transfer of `count` bytes at `offset`, or to the
+/// file's end for one that appended (a negative offset).
+pub(crate) fn move_position(file: HANDLE, offset: i64, count: u32) {
+    if let Some(open) = get_file(file) {
+        let to = match u64::try_from(offset) {
+            Ok(offset) => SeekFrom::Start(offset + u64::from(count)),
+            Err(_) => SeekFrom::End(0),
+        };
+        let _ = (&open.file).seek(to);
+    }
+}
+
+/// Posts a finished transfer to the file's completion port, if it has one.
+pub(crate) fn post_completion(file: HANDLE, overlapped: *mut OVERLAPPED, bytes: u32) {
+    let port =
+        get_file(file).and_then(|open| open.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    if let Some((port, key)) = port {
+        port.post(CompletionPacket {
+            key,
+            overlapped,
+            bytes,
+        });
+    }
 }
 
 fn get_find(handle: HANDLE) -> Option<Arc<Mutex<FindHandle>>> {
@@ -3781,6 +3811,79 @@ fn ini_key_of(line: &str) -> Option<(&str, &str)> {
     Some((trimmed[..sep].trim(), trimmed[sep + 1..].trim()))
 }
 
+/// What `GetPrivateProfileString` answers, without its last NUL: a value, or the names of a
+/// section's keys or of the file's sections, each with a NUL after it.
+fn profile_string(
+    section: Option<&str>,
+    key: Option<&str>,
+    fallback: String,
+    path: Option<&str>,
+) -> String {
+    let text = path
+        .and_then(|path| resolve_path(path, ResolveMode::Existing).ok())
+        .and_then(|resolved| std::fs::read(resolved).ok())
+        .map(|bytes| narrow_text(&bytes))
+        .unwrap_or_default();
+    let mut names = String::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        if let Some(name) = ini_section_of(line) {
+            match section {
+                None => {
+                    names.push_str(&name);
+                    names.push('\0');
+                }
+                Some(section) => in_section = name.eq_ignore_ascii_case(section),
+            }
+        } else if in_section && let Some((name, found)) = ini_key_of(line) {
+            match key {
+                None => {
+                    names.push_str(name);
+                    names.push('\0');
+                }
+                Some(key) if name.eq_ignore_ascii_case(key) => {
+                    return found.trim_matches('"').to_string();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if section.is_some() && key.is_some() {
+        fallback
+    } else {
+        names
+    }
+}
+
+/// Copies what fits of `units` and a NUL after it; returns how many units came before the NUL.
+/// A list of names that does not fit ends in two NULs, so that a walk over it finds its end.
+///
+/// # Safety
+/// `out` is null or has room for `out_len` units.
+unsafe fn copy_profile_string<T: Copy + Default>(
+    units: &[T],
+    names: bool,
+    out: *mut T,
+    out_len: u32,
+) -> u32 {
+    if out_len == 0 || out.is_null() {
+        return 0;
+    }
+    let room = out_len as usize;
+    let ends = if names && units.len() >= room {
+        2.min(room)
+    } else {
+        1
+    };
+    let count = (room - ends).min(units.len());
+    // SAFETY: `count + ends` is at most `out_len`, the room the caller promises at `out`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), out, count);
+        std::slice::from_raw_parts_mut(out.add(count), ends).fill(T::default());
+    }
+    count as u32
+}
+
 /// # Safety
 /// Wide pointers follow the `GetPrivateProfileStringW` contract.
 pub unsafe extern "win64" fn GetPrivateProfileStringW(
@@ -3800,68 +3903,51 @@ pub unsafe extern "win64" fn GetPrivateProfileStringW(
             wide_text(file),
         )
     };
-    let text = path
-        .and_then(|path| resolve_path(&path, ResolveMode::Existing).ok())
-        .and_then(|resolved| std::fs::read_to_string(resolved).ok())
-        .unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut units: Vec<u16> = Vec::new();
-    let push_wide = |value: &str, units: &mut Vec<u16>| {
-        units.extend(value.encode_utf16());
-        units.push(0);
-    };
-    match (&section, &key) {
-        (None, _) => {
-            for line in &lines {
-                if let Some(name) = ini_section_of(line) {
-                    push_wide(&name, &mut units);
-                }
-            }
-            units.push(0);
-        }
-        (Some(section), None) => {
-            let mut in_section = false;
-            for line in &lines {
-                if let Some(name) = ini_section_of(line) {
-                    in_section = name.eq_ignore_ascii_case(section);
-                } else if in_section && let Some((name, _)) = ini_key_of(line) {
-                    push_wide(name, &mut units);
-                }
-            }
-            units.push(0);
-        }
-        (Some(section), Some(key)) => {
-            let mut value: Option<String> = None;
-            let mut in_section = false;
-            for line in &lines {
-                if let Some(name) = ini_section_of(line) {
-                    in_section = name.eq_ignore_ascii_case(section);
-                } else if in_section
-                    && let Some((name, found)) = ini_key_of(line)
-                    && name.eq_ignore_ascii_case(key)
-                {
-                    value = Some(found.trim_matches('"').to_string());
-                    break;
-                }
-            }
-            units.extend(value.unwrap_or(fallback).encode_utf16());
-            units.push(0);
-        }
-    }
-    if out_len == 0 || out.is_null() {
-        return 0;
-    }
-    let count = (out_len as usize)
-        .saturating_sub(1)
-        .min(units.len().saturating_sub(1));
+    let found = profile_string(
+        section.as_deref(),
+        key.as_deref(),
+        fallback,
+        path.as_deref(),
+    );
+    let units: Vec<u16> = found.encode_utf16().collect();
     // SAFETY: the caller guarantees `out_len` writable units at `out`.
+    unsafe { copy_profile_string(&units, section.is_none() || key.is_none(), out, out_len) }
+}
+
+/// # Safety
+/// Narrow pointers follow the `GetPrivateProfileStringA` contract.
+pub unsafe extern "win64" fn GetPrivateProfileStringA(
+    section: *const c_char,
+    key: *const c_char,
+    default: *const c_char,
+    out: *mut c_char,
+    out_len: u32,
+    file: *const c_char,
+) -> u32 {
+    // SAFETY: the caller's contract for every narrow pointer.
+    let (section, key, fallback, path) = unsafe {
+        (
+            narrow_to_string(section),
+            narrow_to_string(key),
+            narrow_to_string(default).unwrap_or_default(),
+            narrow_to_string(file),
+        )
+    };
+    let found = profile_string(
+        section.as_deref(),
+        key.as_deref(),
+        fallback,
+        path.as_deref(),
+    );
+    // SAFETY: the caller guarantees `out_len` writable bytes at `out`.
     unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), out, count);
-        if (count as u32) < out_len {
-            *out.add(count) = 0;
-        }
+        copy_profile_string(
+            found.as_bytes(),
+            section.is_none() || key.is_none(),
+            out.cast(),
+            out_len,
+        )
     }
-    count as u32
 }
 
 fn leading_integer(text: &str) -> u32 {
@@ -3929,6 +4015,35 @@ pub unsafe extern "win64" fn WritePrivateProfileStringW(
             wide_text(file),
         )
     };
+    write_profile_string(section, key, value, path)
+}
+
+/// # Safety
+/// Narrow pointers follow the `WritePrivateProfileStringA` contract.
+pub unsafe extern "win64" fn WritePrivateProfileStringA(
+    section: *const c_char,
+    key: *const c_char,
+    value: *const c_char,
+    file: *const c_char,
+) -> BOOL {
+    // SAFETY: the caller's contract for every narrow pointer.
+    let (section, key, value, path) = unsafe {
+        (
+            narrow_to_string(section),
+            narrow_to_string(key),
+            narrow_to_string(value),
+            narrow_to_string(file),
+        )
+    };
+    write_profile_string(section, key, value, path)
+}
+
+fn write_profile_string(
+    section: Option<String>,
+    key: Option<String>,
+    value: Option<String>,
+    path: Option<String>,
+) -> BOOL {
     let (Some(section), Some(path)) = (section, path) else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -3937,9 +4052,18 @@ pub unsafe extern "win64" fn WritePrivateProfileStringW(
         set_last_error(ERROR_FILE_NOT_FOUND);
         return 0;
     };
-    let mut lines: Vec<String> = std::fs::read_to_string(&resolved)
-        .map(|text| text.lines().map(str::to_string).collect())
-        .unwrap_or_default();
+    // Only a file that is not there starts empty.
+    let bytes = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => {
+            set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+    };
+    let text = narrow_text(&bytes);
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let start = lines.iter().position(|line| {
         ini_section_of(line).is_some_and(|name| name.eq_ignore_ascii_case(&section))
     });
@@ -3987,11 +4111,21 @@ pub unsafe extern "win64" fn WritePrivateProfileStringW(
             }
         }
     }
-    let mut text = lines.join("\n");
+    let mut text = lines.join(newline);
     if !text.is_empty() {
-        text.push('\n');
+        text.push_str(newline);
     }
-    match std::fs::write(&resolved, text) {
+    // A file read one character a byte is written the same way, so the rest of it stays as it was.
+    let bytes = if std::str::from_utf8(&bytes).is_ok() {
+        Ok(text.into_bytes())
+    } else {
+        text.chars().map(u8::try_from).collect()
+    };
+    let Ok(bytes) = bytes else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match std::fs::write(&resolved, bytes) {
         Ok(()) => 1,
         Err(_) => {
             set_last_error(ERROR_ACCESS_DENIED);
@@ -4078,10 +4212,14 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "GetConsoleOutputCP" => GetConsoleOutputCP as *const () as usize,
         "WriteConsoleW" => WriteConsoleW as *const () as usize,
         "ReadConsoleW" => ReadConsoleW as *const () as usize,
+        "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
+        "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
         "AddDllDirectory" => AddDllDirectory as *const () as usize,
         "GetPrivateProfileStringW" => GetPrivateProfileStringW as *const () as usize,
+        "GetPrivateProfileStringA" => GetPrivateProfileStringA as *const () as usize,
         "GetPrivateProfileIntW" => GetPrivateProfileIntW as *const () as usize,
         "WritePrivateProfileStringW" => WritePrivateProfileStringW as *const () as usize,
+        "WritePrivateProfileStringA" => WritePrivateProfileStringA as *const () as usize,
         _ => return None,
     };
     Some(addr)
@@ -4089,14 +4227,14 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -4108,7 +4246,7 @@ mod tests {
             Self(dir)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -4677,6 +4815,118 @@ mod tests {
         assert_eq!(read("noted", 7), 1);
         assert_eq!(read("empty", 7), 7);
         assert_eq!(read("missing", 9), 9);
+        unmount(letter);
+    }
+
+    #[test]
+    fn narrow_private_profile_strings_read_and_write_like_the_wide_ones() {
+        let dir = TempDir::new("profilenarrow");
+        let letter = mount(dir.path()).unwrap();
+        let ini = dir.path().join("app.ini");
+        std::fs::write(
+            &ini,
+            "; note\n[App]\nEnabled=true\nShare = 0.50\n[Other]\nx=\"y\"\n",
+        )
+        .unwrap();
+        let c = |s: &str| CString::new(s).unwrap();
+        let file = c(&format!(r"{letter}:\app.ini"));
+        let wide_file = w(&format!(r"{letter}:\app.ini"));
+        let read = |section: Option<&str>, key: Option<&str>, room: usize| {
+            let (narrow_section, narrow_key) = (section.map(c), key.map(c));
+            let (wide_section, wide_key) = (section.map(w), key.map(w));
+            let mut narrow = [0x7Fu8; 64];
+            let mut wide = [0x7Fu16; 64];
+            // SAFETY: every string is NUL-terminated and outlives the calls; `room` is at most 64.
+            let (n, m) = unsafe {
+                (
+                    GetPrivateProfileStringA(
+                        narrow_section
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr()),
+                        narrow_key.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        c"none".as_ptr(),
+                        narrow.as_mut_ptr().cast(),
+                        room as u32,
+                        file.as_ptr(),
+                    ) as usize,
+                    GetPrivateProfileStringW(
+                        wide_section
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr()),
+                        wide_key.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        w("none").as_ptr(),
+                        wide.as_mut_ptr(),
+                        room as u32,
+                        wide_file.as_ptr(),
+                    ) as usize,
+                )
+            };
+            assert_eq!(narrow[n], 0, "a NUL ends it");
+            assert!(
+                narrow[room..].iter().all(|&b| b == 0x7F),
+                "nothing past the room given"
+            );
+            if n + 2 == room {
+                assert_eq!(narrow[n + 1], 0, "a cut list ends in two");
+            }
+            let text = String::from_utf8(narrow[..n].to_vec()).unwrap();
+            assert_eq!(
+                text,
+                String::from_utf16(&wide[..m]).unwrap(),
+                "both forms agree"
+            );
+            text
+        };
+        assert_eq!(read(Some("app"), Some("ENABLED"), 64), "true");
+        assert_eq!(read(Some("App"), Some("Share"), 64), "0.50");
+        assert_eq!(read(Some("Other"), Some("x"), 64), "y");
+        assert_eq!(read(Some("App"), Some("x"), 64), "none");
+        assert_eq!(read(Some("App"), Some("Enabled"), 3), "tr");
+        assert_eq!(read(Some("App"), None, 64), "Enabled\0Share\0");
+        assert_eq!(read(None, None, 64), "App\0Other\0");
+        assert_eq!(read(None, None, 11), "App\0Other\0", "it just fits");
+        assert_eq!(read(None, None, 7), "App\0O");
+        assert_eq!(read(None, None, 1), "");
+
+        let write = |key: &str, value: Option<&str>| {
+            let (key, value) = (c(key), value.map(c));
+            // SAFETY: as above.
+            unsafe {
+                WritePrivateProfileStringA(
+                    c"App".as_ptr(),
+                    key.as_ptr(),
+                    value.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    file.as_ptr(),
+                )
+            }
+        };
+        assert_eq!(write("Enabled", Some("false")), 1);
+        assert_eq!(write("New", Some("1")), 1);
+        assert_eq!(write("Share", None), 1);
+        assert_eq!(
+            std::fs::read_to_string(&ini).unwrap(),
+            "; note\n[App]\nEnabled=false\nNew=1\n[Other]\nx=\"y\"\n"
+        );
+
+        std::fs::write(&ini, b"[App]\r\nName=caf\xE9\r\nShare=2\r\n").unwrap();
+        assert_eq!(read(Some("App"), Some("Share"), 64), "2");
+        assert_eq!(read(Some("App"), Some("Name"), 64), "caf\u{e9}");
+        assert_eq!(write("Share", Some("\u{fc}")), 1);
+        let kept = b"[App]\r\nName=caf\xE9\r\nShare=\xFC\r\n";
+        assert_eq!(
+            std::fs::read(&ini).unwrap(),
+            kept,
+            "its bytes and line ends stay"
+        );
+        assert_eq!(write("Share", Some("\u{4e2d}")), 0, "no single byte for it");
+        assert_eq!(std::fs::read(&ini).unwrap(), kept);
+
+        std::fs::remove_file(&ini).unwrap();
+        assert_eq!(write("Enabled", Some("true")), 1);
+        assert_eq!(
+            std::fs::read_to_string(&ini).unwrap(),
+            "[App]\nEnabled=true\n"
+        );
         unmount(letter);
     }
 

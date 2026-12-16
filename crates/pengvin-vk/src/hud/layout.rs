@@ -153,6 +153,9 @@ fn mini(atlas: &'static Atlas, times: &Times) -> Layout {
     if let Some(shown) = times.shown_fps {
         parts.extend([(" (".to_owned(), MUTED), (format!("{shown:.0}"), ACCENT), (")".to_owned(), MUTED)]);
     }
+    if let Some(made) = times.made_fps {
+        parts.extend([(" [".to_owned(), MUTED), (format!("{made:.0}"), TEXT), ("]".to_owned(), MUTED)]);
+    }
     parts.extend([(format!("  {}", short(times.frame_ms)), TEXT), (" ms".to_owned(), MUTED)]);
 
     let probe = Canvas::new(1, 1, EDGE, atlas);
@@ -165,12 +168,17 @@ fn mini(atlas: &'static Atlas, times: &Times) -> Layout {
             if times.shown_fps.is_some() {
                 room.push_str(&format!(" ({d}{d}{d})"));
             }
+            if times.made_fps.is_some() {
+                room.push_str(&format!(" [{d}{d}{d}]"));
+            }
             room.push_str(&format!("  {d}{d}.{d} ms"));
             probe.text_width(font, &room, 0)
         })
         .max()
         .unwrap_or(0);
-    let glyphs = || "0123456789().ms".chars().chain(line.chars()).map(|ch| atlas.glyph(font, ch));
+    // Brackets only with the made count: they reach lower than the digits and would size every panel.
+    let brackets = if times.made_fps.is_some() { "[]" } else { "" };
+    let glyphs = || "0123456789().ms".chars().chain(brackets.chars()).chain(line.chars()).map(|ch| atlas.glyph(font, ch));
     let ascent = glyphs().map(|g| -i32::from(g.top)).max().unwrap_or(0);
     let descent = glyphs().map(|g| i32::from(g.top) + i32::from(g.h)).max().unwrap_or(0);
     let width = widest.max(probe.text_width(font, &line, 0)) + 2 * edge;
@@ -264,7 +272,13 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         let mut x = ix + fps_w + px(8.0);
         x += c.text(x, head - px(18.0), Font::Label, "(", DISABLED, Align::Left, 0);
         x += c.text(x, head - px(18.0), Font::Label, &format!("{shown:.0}"), ACCENT, Align::Left, 0);
-        c.text(x, head - px(18.0), Font::Label, ")", DISABLED, Align::Left, 0);
+        x += c.text(x, head - px(18.0), Font::Label, ")", DISABLED, Align::Left, 0);
+        // The frames made a second, real and generated: over the shown count, the screen dropped the rest.
+        if let Some(made) = times.made_fps {
+            x += c.text(x, head - px(18.0), Font::Label, " [", DISABLED, Align::Left, 0);
+            x += c.text(x, head - px(18.0), Font::Label, &format!("{made:.0}"), TEXT, Align::Left, 0);
+            c.text(x, head - px(18.0), Font::Label, "]", DISABLED, Align::Left, 0);
+        }
     }
     c.text(ix + fps_w + px(8.0), head, Font::Caps, "FPS", DISABLED, Align::Left, tracking);
     let ms_w = c.text(right, head - px(18.0), Font::Label, " ms", DISABLED, Align::Right, 0);
@@ -904,7 +918,7 @@ mod tests {
             let mut frames = crate::hud::model::Frames::default();
             let mut now = 1u64;
             for i in 0..360u64 {
-                frames.frame(now, generated.then_some(2 * i));
+                frames.frame(now, generated.then_some(2 * i), None);
                 now += 16_000_000 + i * 7919 % 1_500_000;
             }
             frames

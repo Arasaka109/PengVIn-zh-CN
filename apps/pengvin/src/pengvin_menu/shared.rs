@@ -39,6 +39,7 @@ pub const FRAME_START: &str = "display.frame_start";
 pub const VIGNETTE: &str = "display.vignette";
 pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
 pub const HEAT_HAZE: &str = "display.heat_haze";
+pub const REFRESH_SLOTS: &str = "display.refresh_slots";
 pub const PERF_HUD: &str = "display.perf_hud";
 pub const PERF_HUD_CORNER: &str = "display.perf_hud_corner";
 pub const PERF_HUD_SCALE: &str = "display.perf_hud_scale";
@@ -80,6 +81,7 @@ pub const KEYS: &[&str] = &[
     GEOMETRY[1],
     GEOMETRY[2],
     HEAT_HAZE,
+    REFRESH_SLOTS,
 ];
 
 /// The Performance Overlay row: one step a level, in F3's order.
@@ -180,35 +182,78 @@ pub const RATES: [(&str, f64); 10] = [
     ("30 FPS", 1000.0 / 30.0),
 ];
 
-/// The Frame Rate Limit slider's ends and step, in FPS. The slider's last step, one past `FPS_MAX`, is no cap of
-/// ours: Unlocked, or the title's own timing when config.toml gives that.
-pub const FPS_MIN: f32 = 30.0;
-pub const FPS_MAX: f32 = 240.0;
-pub const FPS_STEP: f32 = 5.0;
-pub const FPS_UNCAPPED: f32 = FPS_MAX + FPS_STEP;
-
-/// Where the slider stands for `interval`: its whole FPS kept on the slider, which can sit between steps for a cap
-/// config.toml gives (144), or the step past the top for none of our caps.
-pub fn slider_fps(interval: Interval) -> f32 {
-    match interval {
-        Interval::Ms(ms) if ms > 0.0 => (1000.0 / ms as f32).round().clamp(FPS_MIN, FPS_MAX),
-        _ => FPS_UNCAPPED,
+/// The refresh in Hz of the screen `monitor` names, or with none named the fastest one connected; `None` where DRM
+/// does not say.
+pub fn screen_hz(screens: &[pengvin_linux::drm::ConnectorInfo], monitor: Option<&str>) -> Option<u32> {
+    match monitor {
+        Some(name) => screens.iter().find(|c| c.name.eq_ignore_ascii_case(name))?.refresh_hz,
+        None => screens.iter().filter_map(|c| c.refresh_hz).max(),
     }
 }
 
-/// The cap a slider position sets: 1000 / FPS ms at the nearest step, or 0 (Unlocked) past the top.
-pub fn slider_interval(fps: f32) -> Interval {
-    if !fps.is_finite() || fps > FPS_MAX + FPS_STEP / 2.0 {
-        return Interval::Ms(0.0);
+/// The caps whose frames each last 2, 3 or 4 of `hz`'s refreshes, so frame generation fills every refresh and a fixed
+/// refresh shows each frame as long: rounded down where they are no whole FPS, so frames never come early. None under
+/// the slider's 30.
+pub fn refresh_caps(hz: u32) -> impl Iterator<Item = u16> {
+    (2..=4).map(move |n| (hz / n) as u16).filter(|&fps| fps >= 30)
+}
+
+pub fn slider_caps() -> &'static [u16] {
+    static CAPS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| {
+        let launcher = RATES.iter().filter(|r| r.1 > 0.0).map(|r| (1000.0 / r.1).round() as u16);
+        let screen = if cfg!(test) {
+            None
+        } else {
+            let monitor = crate::settings::get().display.monitor.as_ref().map(|m| m.as_str());
+            screen_hz(&pengvin_linux::drm::connected_connectors(), monitor)
+        };
+        let mut caps: Vec<u16> = (30..=240).step_by(5).chain(launcher).chain(screen.into_iter().flat_map(refresh_caps)).collect();
+        caps.sort_unstable();
+        caps.dedup();
+        caps
+    })
+}
+
+/// The slider's last step: no cap of ours.
+pub fn slider_top() -> f32 {
+    slider_caps().len() as f32
+}
+
+/// Where the slider stands for `interval`: the cap nearest its FPS, or the step past the top for none of our caps.
+pub fn slider_position(interval: Interval) -> f32 {
+    match interval {
+        Interval::Ms(ms) if ms > 0.0 => {
+            let fps = 1000.0 / ms;
+            let caps = slider_caps();
+            (0..caps.len()).min_by(|&a, &b| (f64::from(caps[a]) - fps).abs().total_cmp(&(f64::from(caps[b]) - fps).abs())).unwrap_or(0) as f32
+        }
+        _ => slider_top(),
     }
-    let step = ((fps / FPS_STEP).round() * FPS_STEP).clamp(FPS_MIN, FPS_MAX);
-    Interval::Ms(1000.0 / f64::from(step))
+}
+
+/// The cap a slider position sets: 1000 / FPS ms of the cap there, or 0 (Unlocked) past the top.
+pub fn slider_interval(position: f32) -> Interval {
+    let caps = slider_caps();
+    match position.is_finite().then(|| position.round().max(0.0) as usize).and_then(|i| caps.get(i)) {
+        Some(&fps) => Interval::Ms(1000.0 / f64::from(fps)),
+        None => Interval::Ms(0.0),
+    }
+}
+
+/// What the slider's value column shows at `position`: the cap's FPS, or Off past the top.
+pub fn slider_label(position: f32) -> &'static [u8] {
+    static LABELS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        slider_caps().iter().map(|fps| format!("{fps}\0").into_bytes()).chain([b"Off\0".to_vec()]).collect()
+    });
+    &labels[(position.round().max(0.0) as usize).min(labels.len() - 1)]
 }
 
 /// Whether the slider shows `interval` as it is: config.toml can give a cap off its steps (144 FPS), one past its
 /// ends (50 ms) or the title's own timing, which the slider stands near but would change once moved.
 pub fn slider_holds(interval: Interval) -> bool {
-    same_interval(slider_interval(slider_fps(interval)), interval)
+    same_interval(slider_interval(slider_position(interval)), interval)
 }
 
 /// The name of a frame rate cap: "Unlocked", "60 FPS", or the config's own value when it is no whole FPS.
@@ -554,40 +599,65 @@ mod tests {
         }
     }
 
+    /// The slider position of a cap of `fps`.
+    fn at(fps: u16) -> f32 {
+        slider_caps().iter().position(|&cap| cap == fps).expect("a cap of the slider") as f32
+    }
+
+    #[test]
+    fn the_frame_rate_slider_offers_the_launchers_caps() {
+        for (label, ms) in RATES {
+            assert!(same_interval(slider_interval(slider_position(Interval::Ms(ms))), Interval::Ms(ms)), "{label}");
+        }
+        assert_eq!(slider_caps().first(), Some(&30));
+        assert_eq!(slider_caps().last(), Some(&240));
+        assert!(slider_caps().windows(2).all(|w| w[0] < w[1]));
+    }
+
     #[test]
     fn the_frame_rate_slider_stands_at_the_cap_it_sets() {
         let cases = [
-            ("the config's default 10 ms", Interval::Ms(10.0), 100.0, true),
-            ("60 FPS written to 3 places", Interval::Ms(16.667), 60.0, true),
-            ("40 FPS, which the list lacked", Interval::Ms(25.0), 40.0, true),
-            ("144 FPS, between steps", Interval::Ms(6.944), 144.0, false),
-            ("the bottom", Interval::Ms(1000.0 / 30.0), 30.0, true),
-            ("the top", Interval::Ms(4.167), 240.0, true),
-            ("uncapped", Interval::Ms(0.0), FPS_UNCAPPED, true),
-            ("a cap off the steps", Interval::Ms(12.3), 81.0, false),
-            ("a cap under the bottom", Interval::Ms(50.0), 30.0, false),
-            ("a cap over the top", Interval::Ms(2.0), 240.0, false),
-            ("the title's own timing", Interval::Title, FPS_UNCAPPED, false),
+            ("the config's default 10 ms", Interval::Ms(10.0), at(100), true),
+            ("60 FPS written to 3 places", Interval::Ms(16.667), at(60), true),
+            ("40 FPS", Interval::Ms(25.0), at(40), true),
+            ("144 FPS", Interval::Ms(6.944), at(144), true),
+            ("the bottom", Interval::Ms(1000.0 / 30.0), at(30), true),
+            ("the top", Interval::Ms(4.167), at(240), true),
+            ("uncapped", Interval::Ms(0.0), slider_top(), true),
+            ("a cap off the steps", Interval::Ms(12.3), at(80), false),
+            ("a cap under the bottom", Interval::Ms(50.0), at(30), false),
+            ("a cap over the top", Interval::Ms(2.0), at(240), false),
+            ("the title's own timing", Interval::Title, slider_top(), false),
         ];
-        for (name, interval, fps, holds) in cases {
-            assert_eq!(slider_fps(interval), fps, "case {name}: position");
+        for (name, interval, position, holds) in cases {
+            assert_eq!(slider_position(interval), position, "case {name}: position");
             assert_eq!(slider_holds(interval), holds, "case {name}: the position sets the same cap");
         }
     }
 
     #[test]
-    fn a_slider_position_sets_the_cap_of_its_whole_fps() {
-        let cases = [
-            ("the bottom", 30.0, Interval::Ms(1000.0 / 30.0)),
-            ("between steps", 58.0, Interval::Ms(1000.0 / 60.0)),
-            ("a step on from 144", 149.0, Interval::Ms(1000.0 / 150.0)),
-            ("the top", 240.0, Interval::Ms(1000.0 / 240.0)),
-            ("past the top", FPS_UNCAPPED, Interval::Ms(0.0)),
-            ("under the bottom", 10.0, Interval::Ms(1000.0 / 30.0)),
-        ];
-        for (name, fps, want) in cases {
-            assert!(same_interval(slider_interval(fps), want), "case {name}: {:?}", slider_interval(fps));
+    fn refresh_caps_last_whole_refreshes_and_never_come_early() {
+        let cases: [(u32, &[u16]); 3] = [(144, &[72, 48, 36]), (165, &[82, 55, 41]), (60, &[30])];
+        for (hz, want) in cases {
+            assert_eq!(refresh_caps(hz).collect::<Vec<_>>(), want, "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn a_slider_position_sets_the_cap_there() {
+        let cases = [
+            ("the bottom", at(30), Interval::Ms(1000.0 / 30.0)),
+            ("a launcher cap", at(144), Interval::Ms(1000.0 / 144.0)),
+            ("a step on from 144", at(144) + 1.0, Interval::Ms(1000.0 / 145.0)),
+            ("the top", at(240), Interval::Ms(1000.0 / 240.0)),
+            ("past the top", slider_top(), Interval::Ms(0.0)),
+            ("under the bottom", -3.0, Interval::Ms(1000.0 / 30.0)),
+        ];
+        for (name, position, want) in cases {
+            assert!(same_interval(slider_interval(position), want), "case {name}: {:?}", slider_interval(position));
+        }
+        assert_eq!(slider_label(at(144)), b"144\0");
+        assert_eq!(slider_label(slider_top()), b"Off\0");
     }
 
     #[test]

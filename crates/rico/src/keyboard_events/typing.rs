@@ -134,15 +134,15 @@ struct Live {
     test: Test,
     level: f32,
     eased_at: Option<Instant>,
-    /// The letters held down (bit 0 = A): a held key repeats its press.
-    down: u32,
+    /// Physical virtual keys held down: layout changes must not strand a letter.
+    down: [u64; 4],
     /// A word is done and no letter is taken: until the trigger prompt asks the other way.
     waiting: bool,
 }
 
 impl Live {
     const fn new(word: usize) -> Self {
-        Self { test: Test::new(word), level: 0.0, eased_at: None, down: 0, waiting: false }
+        Self { test: Test::new(word), level: 0.0, eased_at: None, down: [0; 4], waiting: false }
     }
 
     /// The way the current word goes.
@@ -222,26 +222,39 @@ pub(super) fn set_on(on: bool, seed: usize) {
 /// A key event while the test may be on. Whether the test took it: a letter's press is typed,
 /// and neither RICO's bindings nor the title's own keys see it.
 pub(super) fn key(kind: u32, key: u32) -> bool {
-    let Some(bit) = key.checked_sub(0x41).filter(|&i| i < 26) else {
-        return false;
-    };
-    let mut live = LIVE.lock().unwrap_or_else(|p| p.into_inner());
-    match kind {
-        7 if on() => {
-            if live.down & (1 << bit) == 0 && !live.waiting {
-                let before = live.test;
-                live.test = before.typed(key as u8);
-                live.waiting = live.test.word != before.word;
-                tracing::info!(target: "keyboard_events", letter = %(key as u8 as char), right = live.test.at > before.at || live.test.word != before.word, left = live.test.left(), target = live.test.target(), level = live.level, "typing test: a letter typed");
+    key_with(kind, key, pengvin_win32::window::key_letter)
+}
+
+fn key_with(kind: u32, key: u32, letter: impl FnOnce(u8) -> Option<u8>) -> bool {
+    let Ok(key) = u8::try_from(key) else { return false; };
+    LIVE.lock().unwrap_or_else(|p| p.into_inner()).key(kind, key, on(), letter)
+}
+
+impl Live {
+    fn key(&mut self, kind: u32, key: u8, on: bool, letter: impl FnOnce(u8) -> Option<u8>) -> bool {
+        let slot = usize::from(key / 64);
+        let bit = 1u64 << (key % 64);
+        match kind {
+            7 if on => {
+                if self.down[slot] & bit != 0 {
+                    return true;
+                }
+                let Some(letter) = letter(key) else { return false; };
+                self.down[slot] |= bit;
+                if !self.waiting {
+                    let before = self.test;
+                    self.test = before.typed(letter);
+                    self.waiting = self.test.word != before.word;
+                    tracing::info!(target: "keyboard_events", letter = %(letter as char), right = self.test.at > before.at || self.test.word != before.word, left = self.test.left(), target = self.test.target(), level = self.level, "typing test: a letter typed");
+                }
+                true
             }
-            live.down |= 1 << bit;
-            true
+            11 => {
+                self.down[slot] &= !bit;
+                false
+            }
+            _ => false,
         }
-        11 => {
-            live.down &= !(1 << bit);
-            false
-        }
-        _ => false,
     }
 }
 
@@ -298,6 +311,32 @@ pub(crate) fn left() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These state-machine tests supply letters without opening a desktop connection.
+    fn key(kind: u32, key: u32) -> bool {
+        key_with(kind, key, |vk| vk.is_ascii_uppercase().then_some(vk))
+    }
+
+    #[test]
+    fn typing_uses_layout_letters_and_tracks_repeats_by_physical_key() {
+        let mut live = Live::new(0); // QUADS
+        assert!(live.key(7, b'A', true, |_| Some(b'Q'))); // French AZERTY
+        assert_eq!(live.test.left(), "UADS");
+        assert!(live.key(7, b'A', true, |_| panic!("repeat must not translate again")));
+        assert_eq!(live.test.left(), "UADS");
+        assert!(!live.key(11, b'A', true, |_| panic!("release must not translate")));
+        assert!(live.key(7, b'A', true, |_| Some(b'A'))); // Layout switched while held
+        assert_eq!(live.test.left(), "QUADS", "a wrong letter still steps back");
+        assert!(!live.key(7, b'Q', true, |_| None));
+        assert_eq!(live.test.left(), "QUADS", "nonletters do not use the QWERTY label");
+
+        live.test = Test::new(11); // PUMP
+        for (physical, letter) in [(b'P', b'P'), (b'U', b'U'), (0xBA, b'M'), (b'P', b'P')] {
+            assert!(live.key(7, physical, true, |_| Some(letter)));
+            live.key(11, physical, true, |_| None);
+        }
+        assert!(live.waiting && live.test.lowering, "AZERTY M completes the word");
+    }
 
     fn type_all(mut test: Test, letters: &str) -> Test {
         for letter in letters.bytes() {

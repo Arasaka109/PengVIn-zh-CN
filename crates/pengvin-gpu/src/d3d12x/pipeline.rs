@@ -74,12 +74,16 @@ fn shader_hash(code: &[u8], opts: &SpirvTranslateOptions) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let options = backend::shader_options(code, opts, false);
     std::hash::Hash::hash(&options, &mut Blake3Feed(&mut hasher));
-    if let Some(module) = opts
+    let fixed = if let Some(module) = opts
         .native_override
         .or_else(|| super::native::select(code, &options))
     {
         hasher.update(module.hash().as_bytes());
-    }
+        None
+    } else {
+        super::native::fix_low_gi(code, &options)
+    };
+    let code = fixed.as_deref().unwrap_or(code);
     hasher.update(&(code.len() as u64).to_le_bytes());
     hasher.update(code);
     *hasher.finalize().as_bytes()
@@ -906,7 +910,7 @@ impl PipelineState {
                 });
             }
             let bound = use_graphics(&t.programs, targets, &staged, &keys, key)?;
-            let desc = t.state.to_vk_desc(Vec::new(), targets, written_slots(&t.programs));
+            let desc = t.state.to_vk_desc(targets, written_slots(&t.programs));
             let draw = Box::new(super::draw_state::DrawState::of(&desc));
             Some(Binding { bound, draw: Some(draw) })
         })
@@ -1444,7 +1448,6 @@ impl FixedState {
 
     fn to_vk_desc(
         &self,
-        stages: Vec<(u32, bool, Vec<u32>)>,
         targets: &Targets,
         written: u8,
     ) -> GraphicsPipelineDesc {
@@ -1454,7 +1457,6 @@ impl FixedState {
         let mut logic_op = 3u32;
         let count = usize::from(targets.count);
         let mut blend_attachments = Vec::with_capacity(count);
-        let mut color_formats = Vec::with_capacity(count);
         for (k, &format) in targets.colors[..count].iter().enumerate() {
             let at = 8 + 40 * if independent { k } else { 0 };
             let f = |i: usize| u32_at(&self.blend, at + 4 * i);
@@ -1477,14 +1479,10 @@ impl FixedState {
                 alpha_blend_op: d3d_blend_op_to_vk(f(7)),
                 color_write_mask: mask,
             });
-            color_formats.push(format);
         }
 
         let fill = u32_at(&self.rasterizer, 0);
-        let cull = u32_at(&self.rasterizer, 4);
-        let front_ccw = u32_at(&self.rasterizer, 8) != 0;
         let depth_bias_units = self.bias_units.unwrap_or(u32_at(&self.rasterizer, 12) as i32 as f32);
-        let depth_bias_clamp = f32_at(&self.rasterizer, 16);
         let slope_scaled = f32_at(&self.rasterizer, 20);
         let depth_clip = u32_at(&self.rasterizer, 24) != 0;
         let conservative = u32_at(&self.rasterizer, 40) != 0;
@@ -1505,17 +1503,6 @@ impl FixedState {
             reference: 0,
         };
 
-        let topology_type = match targets.topology_type {
-            0 => self.topology_type,
-            drawn => drawn,
-        };
-        let topology = match topology_type {
-            1 => backend::VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
-            2 => backend::VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-            4 => backend::VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
-            _ => backend::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        };
-
         let depth_format = targets.depth;
         let stencil_format = targets.stencil;
         let depth_test = depth_test && depth_format != 0;
@@ -1523,21 +1510,13 @@ impl FixedState {
         let stencil_test = stencil_test && stencil_format != 0;
 
         GraphicsPipelineDesc {
-            stages,
-            topology,
             polygon_mode: if fill == 2 { 1 } else { 0 }, // WIREFRAME=1, FILL=0
-            cull_mode: vk_cull_mode(cull),
-            front_face: vk_front_face(front_ccw),
             depth_clamp: !depth_clip,
             conservative,
             depth_bias: depth_bias_units != 0.0 || slope_scaled != 0.0,
-            depth_bias_constant: depth_bias_units,
-            depth_bias_clamp,
-            depth_bias_slope: slope_scaled,
             depth_test,
             depth_write,
             depth_compare_op: d3d_compare_to_vk(depth_func),
-            depth_bounds_test: self.depth_bounds && depth_format != 0,
             stencil_test,
             stencil_front: stencil_face(20, front_masks),
             stencil_back: stencil_face(36, back_masks),
@@ -1545,9 +1524,6 @@ impl FixedState {
             logic_op_enable,
             logic_op,
             blend_attachments,
-            color_formats,
-            depth_format,
-            stencil_format,
             samples: targets.samples.max(1),
             sample_mask: self.sample_mask,
         }
@@ -2436,11 +2412,12 @@ fn merged_compute(members: &[&NativeProgram], counted: bool) -> Result<(Vec<u8>,
         return Err("merged programs differ in their options".into());
     }
     let codes: Vec<Vec<u8>> = members.iter().map(|cs| cs.patched_code()).collect();
-    if super::native::has_compute() && members.iter().zip(&codes).any(|(cs, code)| {
+    // Merging changes the program digest before either selection or correction can match it.
+    if members.iter().zip(&codes).any(|(cs, code)| {
         let opts = backend::shader_options(code, &compute_options(cs, counted), false);
-        super::native::select(code, &opts).is_some()
+        super::native::select(code, &opts).is_some() || super::native::needs_low_gi_fix(code, &opts)
     }) {
-        return Err("a native compute shader runs on its own".into());
+        return Err("a native or corrected compute shader runs on its own".into());
     }
     let programs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
     let merged = pengvin_shader::merge::merge(&programs)?;

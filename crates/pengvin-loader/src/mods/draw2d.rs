@@ -20,6 +20,10 @@ const MAX_TEXTURE_DIM: u32 = 4096;
 const MAX_MEMORY_TEXTURE_BYTES: usize = 16 << 20;
 const MAX_JPEG_SCAN_BYTES: u64 = 4 << 20;
 const MAX_TEXT_SCALE: f32 = 16.0;
+/// A mod's text size is the em of ViceHook's Segoe UI Semibold as a fraction of the picture's
+/// height, and mods lay out their rows by that font's widths. In it, `SAMPLE` is this many em wide.
+const SAMPLE: &str = "The quick brown fox jumps over the lazy dog";
+const SAMPLE_EM: f32 = 20.764;
 
 const MAX_TOASTS: usize = 5;
 const MAX_TOAST_BYTES: usize = 256;
@@ -351,7 +355,7 @@ impl Draw2d {
     }
 
     /// Registers either raw in-memory image bytes (PNG/JPEG/BMP/GIF/WebP detected
-    /// by header magic) or a jailed UTF-8 file path.
+    /// by header magic) or a jailed UTF-8 file path. GIF images use the first frame.
     pub fn create_texture(
         &self,
         jail_root: &Path,
@@ -431,6 +435,7 @@ impl Draw2d {
     }
 
     /// Registers a texture directly from an in-memory PNG/JPEG/BMP/GIF/WebP buffer.
+    /// GIF images use the first frame.
     pub fn create_texture_memory(&self, bytes: &[u8]) -> i32 {
         if bytes.is_empty() || bytes.len() > MAX_MEMORY_TEXTURE_BYTES {
             return -1;
@@ -643,6 +648,7 @@ impl Draw2d {
                 .unwrap_or_else(|e| e.into_inner())
                 .committed
                 .clone();
+            let mut scales: Vec<(f32, f32)> = Vec::new();
             for cmd in snapshot {
                 match cmd {
                     Command::Rect { x, y, w, h, rgba } => {
@@ -671,7 +677,11 @@ impl Draw2d {
                         text,
                     } => {
                         let [r, g, b, a] = unpack_rgba(rgba);
-                        let scale = (size * vh / 16.0).clamp(0.25, MAX_TEXT_SCALE);
+                        let known = scales.iter().find(|(of, _)| *of == size);
+                        let scale = known.map_or_else(|| text_scale(surface, size), |known| known.1);
+                        if known.is_none() {
+                            scales.push((size, scale));
+                        }
                         unsafe {
                             (surface.text)(
                                 surface.ctx,
@@ -939,6 +949,36 @@ impl Client {
     pub fn notify_for(&self, text: &str, duration_ms: u32) {
         self.shared.notify_for(text, duration_ms);
     }
+}
+
+/// The overlay's scale for text of a mod's `size`: the one that draws `SAMPLE` as wide as ViceHook
+/// does. The overlay changes fonts with the scale and the picture's height, so every step measures
+/// at the scale it would draw.
+pub fn text_scale(surface: &Overlay, size: f32) -> f32 {
+    let want = SAMPLE_EM * size * surface.height;
+    let mut scale = (size * surface.height / 16.0).clamp(0.25, MAX_TEXT_SCALE);
+    let mut best = (f32::INFINITY, scale);
+    for _ in 0..4 {
+        let mut width = 0.0;
+        unsafe {
+            (surface.measure)(
+                surface.ctx,
+                Utf8::new(SAMPLE),
+                scale,
+                &mut width,
+                std::ptr::null_mut(),
+            );
+        }
+        if !width.is_finite() || width <= 0.0 {
+            break;
+        }
+        let miss = (width - want).abs();
+        if miss < best.0 {
+            best = (miss, scale);
+        }
+        scale = (scale * want / width).clamp(0.25, MAX_TEXT_SCALE);
+    }
+    best.1
 }
 
 fn unpack_rgba(rgba: u32) -> [f32; 4] {
@@ -1857,14 +1897,15 @@ mod tests {
 
         draw2d.rect(0.25, 0.5, 0.125, 0.25, 0xFF80_00CC);
 
-        // Text alignment & size -> scale clamping on an 800px-tall viewport (size * 800 / 16).
+        // Text alignment & size -> scale clamping on an 800px-tall viewport. The sample is 20.764 em
+        // wide, and 43 characters of 8 px at scale 1 here: size * 800 * 20.764 / 344.
         let text_cases = [
-            (0.02_f32, 0, "left", 1.0_f32, 0),
+            (0.02_f32, 0, "left", 0.9658_f32, 0),
             (0.001, 1, "center_min", 0.25, 1),
-            (0.20, 2, "right_10x", 10.0, 2),
+            (0.20, 2, "right_large", 9.6577, 2),
             (0.50, 2, "right_max", 16.0, 2),
-            (0.04, 7, "unknown_pos", 2.0, 0),
-            (0.04, -3, "unknown_neg", 2.0, 0),
+            (0.04, 7, "unknown_pos", 1.9315, 0),
+            (0.04, -3, "unknown_neg", 1.9315, 0),
         ];
         for (size, align, label, _, _) in text_cases {
             draw2d.text(0.5, 0.25, size, 0x00FF_80FF, align, label);
@@ -1894,16 +1935,24 @@ mod tests {
         );
 
         for (idx, (_, _, label, want_scale, want_align)) in text_cases.into_iter().enumerate() {
+            let DrawOp::Text(got) = &rec.ops[1 + idx] else {
+                panic!("text case {label}: got {:?}", rec.ops[1 + idx]);
+            };
+            assert!(
+                (got.scale - want_scale).abs() < 1e-3,
+                "text case {label}: scale {}",
+                got.scale
+            );
             assert_eq!(
-                rec.ops[1 + idx],
-                DrawOp::Text(RecordedText {
+                *got,
+                RecordedText {
                     x: 800.0,
                     y: 200.0,
                     text: label.to_owned(),
-                    scale: want_scale,
+                    scale: got.scale,
                     rgba: [0.0, 1.0, 128.0 / 255.0, 1.0],
                     align: want_align,
-                }),
+                },
                 "text case {label}"
             );
         }

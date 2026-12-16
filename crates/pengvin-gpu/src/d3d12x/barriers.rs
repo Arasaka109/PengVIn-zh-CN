@@ -70,7 +70,10 @@ fn state_to_vk_for(
     let mut access = VK_ACCESS_2_NONE;
 
     if state & STATE_VERTEX_AND_CBV != 0 {
-        stage |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        stage |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT
+            | PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
     }
     if state & STATE_INDEX_BUFFER != 0 {
@@ -82,7 +85,9 @@ fn state_to_vk_for(
         access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     }
     if state & STATE_UNORDERED_ACCESS != 0 {
-        stage |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        stage |= PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     }
     if state & STATE_DEPTH_WRITE != 0 {
@@ -97,7 +102,7 @@ fn state_to_vk_for(
         access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
     }
     if state & STATE_NON_PIXEL_SHADER_RESOURCE != 0 {
-        stage |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        stage |= PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         if host_rt {
             stage |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
@@ -342,6 +347,7 @@ impl DirtyStages {
                 | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                 | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT
                 | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT);
+            sa &= !(VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
             if ss & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT != 0 {
                 ss &= !VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
                 if self.0 & Self::COLOR_ATT != 0 {
@@ -364,8 +370,6 @@ impl DirtyStages {
                 | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
                 | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
                 | VK_ACCESS_2_UNIFORM_READ_BIT
-                | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT
-                | VK_ACCESS_2_INDEX_READ_BIT
                 | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
         }
         if self.0 & Self::COLOR_ATT == 0 {
@@ -534,7 +538,8 @@ pub(crate) fn uav_pre_clear_masks(
 ) {
     let (src_stage, src_access) = mask_for_queue(
         queue,
-        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+        PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
             | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
             | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT
@@ -580,7 +585,8 @@ pub(crate) fn uav_clear_masks(
     );
     let (dst_stage, dst_access) = mask_for_queue(
         queue,
-        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+        PRE_RASTERIZATION
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
             | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
             | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT
@@ -1790,7 +1796,8 @@ mod tests {
         let (ss, sa, ds, da) = uav_pre_clear_masks(QueueKind::Graphics);
         assert_eq!(
             ss,
-            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+            PRE_RASTERIZATION
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                 | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                 | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
         );
@@ -2128,7 +2135,12 @@ mod tests {
             },
         };
         let (ss, sa, ds, da) = collect_resource_barriers(QueueKind::Graphics, &[uav]);
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(
+            ss,
+            PRE_RASTERIZATION
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        );
         assert_eq!(sa, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         assert_eq!(ds, ss);
         assert_eq!(da, sa);
@@ -2154,7 +2166,8 @@ mod tests {
         assert_eq!(src_access, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         assert_eq!(
             dst_stage,
-            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+            PRE_RASTERIZATION
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                 | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                 | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
         );
@@ -2207,7 +2220,12 @@ mod tests {
             QueueKind::Graphics,
             &[transition(STATE_UNORDERED_ACCESS, STATE_RENDER_TARGET)],
         );
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(
+            ss,
+            PRE_RASTERIZATION
+                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        );
         assert_eq!(sa, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         assert_eq!(ds, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
         assert_eq!(da, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -2284,15 +2302,72 @@ mod tests {
         let (stage, access, _) = state_to_vk(STATE_VERTEX_AND_CBV);
         assert_eq!(
             mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-            (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_UNIFORM_READ_BIT)
+            (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT)
         );
         assert_eq!(
             mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_READ_BIT),
             (
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
             )
         );
+    }
+
+    #[test]
+    fn vertex_cbv_and_non_pixel_srv_prune_via_dirty_stages_without_all_commands() {
+        let generic_read = STATE_VERTEX_AND_CBV
+            | STATE_INDEX_BUFFER
+            | STATE_NON_PIXEL_SHADER_RESOURCE
+            | STATE_PIXEL_SHADER_RESOURCE
+            | STATE_INDIRECT_ARGUMENT
+            | STATE_COPY_SOURCE;
+        let (gr_stage, gr_access, _) = state_to_vk_for(generic_read, false);
+        assert_eq!(gr_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        // With no dirty stages, a transition out of GENERIC_READ drops src_stage to NONE
+        // (and drops the barrier completely when dst_access is NONE, e.g. read-to-through-L2).
+        assert_eq!(
+            DirtyStages::NONE.prune(
+                gr_stage,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_NONE,
+            ),
+            None
+        );
+        assert_eq!(
+            DirtyStages::NONE.prune(
+                gr_stage,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            ),
+            Some((
+                VK_PIPELINE_STAGE_2_NONE,
+                VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            ))
+        );
+        // With only COMPUTE dirty, graphics/vertex/copy stages are pruned, leaving COMPUTE_SHADER_BIT.
+        let mut only_cs = DirtyStages::NONE;
+        only_cs.mark(DirtyStages::COMPUTE);
+        let (ss, sa, _, _) = only_cs
+            .prune(
+                gr_stage,
+                gr_access,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            )
+            .unwrap();
+        assert_eq!(ss, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+        assert_eq!(sa & (VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT), 0);
+        assert_ne!(sa & VK_ACCESS_2_UNIFORM_READ_BIT, 0);
+
+        // NON_PIXEL_SHADER_RESOURCE must not drag in FRAGMENT_SHADER or ALL_GRAPHICS_BIT.
+        let (np_stage, _, _) = state_to_vk_for(STATE_NON_PIXEL_SHADER_RESOURCE, false);
+        assert_eq!(np_stage, PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(np_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0);
+        assert_eq!(np_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
     }
 
     #[test]

@@ -1737,13 +1737,11 @@ pub(crate) unsafe extern "win64" fn _exit(code: c_int) -> ! {
 }
 
 pub(crate) unsafe extern "win64" fn abort() -> ! {
-    // SAFETY: standard abort.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 pub(crate) unsafe extern "win64" fn terminate() -> ! {
-    // SAFETY: abort on C++ terminate.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 /// # Safety
@@ -1783,8 +1781,7 @@ pub(crate) unsafe extern "win64" fn _invoke_watson(
         &mut std::io::stderr(),
         b"[crt] _invoke_watson: an invalid parameter ended the process (fast fail)\n",
     );
-    // SAFETY: as the CRT's fast fail ends the process.
-    unsafe { libc::abort() }
+    pengvin_linux::sys::abort_now()
 }
 
 type InvalidParameterHandler =
@@ -1807,8 +1804,7 @@ pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo() {
                 &mut std::io::stderr(),
                 b"[crt] an invalid parameter reached the CRT and the title set no handler - aborting\n",
             );
-            // SAFETY: as the CRT's default handler ends the process.
-            unsafe { libc::abort() }
+            pengvin_linux::sys::abort_now()
         }
         // SAFETY: the handler the title registered.
         h => unsafe {
@@ -1822,8 +1818,8 @@ pub(crate) unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
     // SAFETY: as above, then the CRT ends the process.
     unsafe {
         _invalid_parameter_noinfo();
-        libc::abort()
     }
+    pengvin_linux::sys::abort_now()
 }
 
 static APP_TYPE: AtomicUsize = AtomicUsize::new(0);
@@ -2130,7 +2126,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "fmodf" => fmodf as *const () as usize,
         "fabsf" => fabsf as *const () as usize,
         "copysignf" => copysignf as *const () as usize,
-        "hypotf" => hypotf as *const () as usize,
+        "hypotf" | "_hypotf" => hypotf as *const () as usize,
         "fmaf" => fmaf as *const () as usize,
         "ldexpf" => ldexpf as *const () as usize,
         "_isnan" => _isnan as *const () as usize,

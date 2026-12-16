@@ -189,13 +189,49 @@ pub fn write_profile() {
     }
 }
 
-/// Ends the process now with `code`: no destructor, `atexit` handler or stdio flush runs.
-/// Async-signal-safe, except in a build made with `-Cprofile-generate`, which writes its
-/// profile first.
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static EXIT_FLUSH: AtomicUsize = AtomicUsize::new(0);
+static ATEXIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn atexit_flush() {
+    flush_before_exit();
+}
+
+/// Registers a callback that drains buffered logs before [`exit_now`], [`abort_now`], `exec`,
+/// and any `std::process::exit` / C `exit()` (via `libc::atexit`).
+pub fn register_exit_flush(f: fn()) {
+    EXIT_FLUSH.store(f as usize, Ordering::Release);
+    if !ATEXIT_INSTALLED.swap(true, Ordering::AcqRel) {
+        // SAFETY: `atexit_flush` is a plain `extern "C" fn()` with `'static` lifetime.
+        unsafe { libc::atexit(atexit_flush) };
+    }
+}
+
+/// Runs the registered pre-exit flush callback, if any.
+pub fn flush_before_exit() {
+    let ptr = EXIT_FLUSH.load(Ordering::Acquire);
+    if ptr != 0 {
+        // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].
+        let f: fn() = unsafe { std::mem::transmute(ptr) };
+        f();
+    }
+}
+
+/// Ends the process now with `code`: flushes any registered log writer and writes profile data
+/// (in `-Cprofile-generate` builds), then calls `_exit(code)` without running destructors.
 pub fn exit_now(code: i32) -> ! {
+    flush_before_exit();
     write_profile();
     // SAFETY: `_exit` takes an integer and does not return.
     unsafe { libc::_exit(code) }
+}
+
+/// Flushes any registered log writer, then terminates the process with `abort(3)`.
+pub fn abort_now() -> ! {
+    flush_before_exit();
+    // SAFETY: `abort` terminates the process and does not return.
+    unsafe { libc::abort() }
 }
 
 fn interface_request(name: &str) -> io::Result<libc::ifreq> {
@@ -228,4 +264,48 @@ pub fn set_interface_flags(socket: BorrowedFd<'_>, name: &str, flags: i32) -> io
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_marker() {
+        // SAFETY: async-signal-safe `write(2)` to stderr for exit-hook verification.
+        unsafe {
+            libc::write(2, c"EXIT_FLUSH_RAN\n".as_ptr().cast(), 15);
+        }
+    }
+
+    #[test]
+    fn registered_exit_flush_runs_on_process_exit_and_exit_now() {
+        for mode in ["child-process-exit", "child-exit-now"] {
+            if std::env::args().any(|a| a == mode) {
+                register_exit_flush(write_marker);
+                if mode == "child-process-exit" {
+                    std::process::exit(0);
+                } else {
+                    exit_now(0);
+                }
+            }
+        }
+        let exe = std::env::current_exe().unwrap();
+        for mode in ["child-process-exit", "child-exit-now"] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "sys::tests::registered_exit_flush_runs_on_process_exit_and_exit_now",
+                    "--test-threads=1",
+                    mode,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{mode}: status {:?}", out.status);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("EXIT_FLUSH_RAN"),
+                "{mode}: exit flush marker missing from stderr: {stderr:?}"
+            );
+        }
+    }
 }

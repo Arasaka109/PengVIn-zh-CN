@@ -351,6 +351,7 @@ struct Menu {
     status: String,
     full_said: bool,
     hold: Hold,
+    drive_in_menu: bool,
 }
 
 static MENU: Mutex<Option<Menu>> = Mutex::new(None);
@@ -373,6 +374,20 @@ pub(crate) fn requested() -> Option<PathBuf> {
     crate::settings::settings().mod_menu.clone().map(PathBuf::from)
 }
 
+/// The mod menu's own settings, kept across runs in its folder.
+const SETTINGS_FILE: &str = "vehicle-controls.txt";
+
+fn saved_drive_in_menu(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(dir.join(SETTINGS_FILE)).is_ok_and(|text| drive_in_menu_in(&text))
+}
+
+fn drive_in_menu_in(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("drive_in_menu") && words.next() == Some("on")
+    })
+}
+
 /// # Safety
 /// The title image remains mapped and no title code has run yet.
 pub(crate) unsafe fn install_movement(base: usize, size: usize) {
@@ -389,6 +404,8 @@ pub(crate) fn start(dir: PathBuf) {
         let _ = std::fs::remove_file(dir.join(name));
     }
     pengvin_core::menu::start();
+    let drive_in_menu = saved_drive_in_menu(&dir);
+    menu::set_drive_in_menu(drive_in_menu);
     tracing::info!(dir = %dir.display(), "mod menu: on; command files go there, F11 opens the in-game menu");
     *MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(Menu {
         dir,
@@ -425,6 +442,7 @@ pub(crate) fn start(dir: PathBuf) {
         status: String::new(),
         full_said: false,
         hold: Hold::default(),
+        drive_in_menu,
     });
 }
 
@@ -457,12 +475,14 @@ pub(crate) fn tick(frame: u32, ped_exists: bool, natives: &Natives<'_>) -> bool 
 
 impl Menu {
     fn tick(&mut self, ped_exists: bool, world: &dyn World, natives: Option<&Natives<'_>>) {
+        self.save_drive_in_menu();
         // No flight owns the screen, so the menu may open again, unless a requested run is still preparing.
         menu::resume_unless(crate::route::flight::preparing);
         if !ped_exists {
             menu::set_noclip(false);
             if let Some(n) = natives {
-                self.noclip_tick(world, n);
+                // No player yet, so none is asked for: the title may still be loading.
+                self.noclip_tick([0, 0], world, n);
             }
             self.ready = 0;
             self.teleport = None;
@@ -484,6 +504,7 @@ impl Menu {
                 vehicle_god: self.vehicle_god,
                 vehicle_speed: self.vehicle_speed,
                 vehicle_gravity: self.vehicle_gravity,
+                in_vehicle: false,
                 never_wanted: self.never_wanted,
                 clock: None,
                 weather: None,
@@ -523,12 +544,12 @@ impl Menu {
         }
         if let Some(landing) = self.landing.take() {
             self.landing = natives.and_then(|n| self.land(landing, world, n));
-            self.publish(world, natives);
+            self.publish(world, natives, false);
             return;
         }
         if let Some(seeking) = self.seeking.take() {
             self.seeking = natives.and_then(|n| self.seek(seeking, world, n));
-            self.publish(world, natives);
+            self.publish(world, natives, false);
             return;
         }
         match self.teleport.take() {
@@ -550,14 +571,14 @@ impl Menu {
         {
             self.keep_vehicle_god(world, n);
         }
-        if let Some(n) = natives {
-            self.noclip_tick(world, n);
-            self.player_vehicle_tick(n);
-        }
+        let in_vehicle = natives.is_some_and(|n| {
+            self.noclip_tick(n.player(), world, n);
+            self.player_vehicle_tick(n)
+        });
         if self.never_wanted {
             self.keep_wanted_clear(world);
         }
-        self.publish(world, natives);
+        self.publish(world, natives, in_vehicle);
         if self.ticks.is_multiple_of(STATUS_TICKS) {
             self.write_status(world);
         }
@@ -624,7 +645,7 @@ impl Menu {
         }
     }
 
-    fn publish(&mut self, world: &dyn World, natives: Option<&Natives<'_>>) {
+    fn publish(&mut self, world: &dyn World, natives: Option<&Natives<'_>>, in_vehicle: bool) {
         self.refresh_benchmark();
         let (hours, minutes) = world.clock();
         menu::publish(menu::Published {
@@ -636,6 +657,7 @@ impl Menu {
             vehicle_god: self.vehicle_god,
             vehicle_speed: self.vehicle_speed,
             vehicle_gravity: self.vehicle_gravity,
+            in_vehicle,
             never_wanted: self.never_wanted,
             clock: Some((hours.rem_euclid(24) as u32, minutes.rem_euclid(60) as u32)),
             weather: natives.and_then(current_weather),
@@ -897,9 +919,9 @@ impl Menu {
     /// `SET_ENTITY_COORDS_NO_OFFSET` deadlocks) while we freeze physics and grant invincibility;
     /// in a vehicle, we disable gravity and collision (`keepPhysics = true`)
     /// and drive velocity + leveled rotation directly.
-    fn noclip_tick(&mut self, world: &dyn World, n: &Natives<'_>) {
-        let [ped, ped_ref] = n.player();
-        let ped_handle = [ped, ped_ref];
+    /// `ped_handle` is zero without a player.
+    fn noclip_tick(&mut self, ped_handle: [u64; 2], world: &dyn World, n: &Natives<'_>) {
+        let [ped, ped_ref] = ped_handle;
         self.noclip_guard.expire(Instant::now(), |entity| {
             let keep_ped = self.god && entity == ped_handle;
             let keep_car = self.vehicle_god && self.god_vehicle == Some(entity);
@@ -1000,11 +1022,11 @@ impl Menu {
         }
     }
 
-    fn player_vehicle_tick(&mut self, n: &Natives<'_>) {
+    fn player_vehicle_tick(&mut self, n: &Natives<'_>) -> bool {
         let [ped, ped_ref] = n.player();
         if ped == 0 {
             movement::update(0, false, 1.0, 1.0);
-            return;
+            return false;
         }
         if self.infinite_stamina && self.ticks.is_multiple_of(10) {
             call(n, Native::RestorePedStamina, &[ped, ped_ref, u64::from(100.0f32.to_bits())], 0);
@@ -1012,11 +1034,12 @@ impl Menu {
         if self.no_ragdoll && self.ticks.is_multiple_of(15) {
             call(n, Native::SetPedCanRagdoll, &[ped, ped_ref, 0], 0);
         }
-        let active = !menu::noclip_on()
+        let free = !menu::noclip_on()
             && self.teleport.is_none()
             && self.landing.is_none()
-            && self.seeking.is_none()
-            && call(n, Native::GetVehiclePedIsUsing, &[ped, ped_ref, 0], 2)[0] == 0;
+            && self.seeking.is_none();
+        let in_vehicle = free && call(n, Native::GetVehiclePedIsUsing, &[ped, ped_ref, 0], 2)[0] != 0;
+        let active = free && !in_vehicle;
         let jumping = active && self.jump_power > 0
             && call(n, Native::IsPedJumping, &[ped, ped_ref], 1)[0] & 0xFF != 0;
         movement::update(
@@ -1041,6 +1064,7 @@ impl Menu {
                 call(n, Native::SetVehicleGravity, &[car[0], car[1], 0], 0);
             }
         }
+        in_vehicle
     }
 
     fn apply_vehicle_speed(&mut self, n: &Natives<'_>, mult: f32) {
@@ -1280,7 +1304,7 @@ impl Menu {
         // A figure noclip puts every step would fight the teleport.
         menu::set_noclip(false);
         if let Some(n) = natives {
-            self.noclip_tick(world, n);
+            self.noclip_tick(n.player(), world, n);
         }
         world.start_teleport(at, degrees.to_radians());
         self.teleport = Some(Teleporting {
@@ -1322,7 +1346,7 @@ impl Menu {
     ) {
         // A figure noclip puts every step would fight the teleport.
         menu::set_noclip(false);
-        self.noclip_tick(world, n);
+        self.noclip_tick(n.player(), world, n);
         let ped = world.player();
         if ped == [0, 0] {
             self.feedback("Player unavailable");
@@ -1631,6 +1655,19 @@ impl Menu {
         Some(t)
     }
 
+    fn save_drive_in_menu(&mut self) {
+        let on = menu::drive_in_menu();
+        if on == self.drive_in_menu {
+            return;
+        }
+        self.drive_in_menu = on;
+        let text = format!("drive_in_menu {}\n", if on { "on" } else { "off" });
+        let tmp = self.dir.join(".vehicle-controls.tmp");
+        if let Err(why) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, self.dir.join(SETTINGS_FILE))) {
+            tracing::warn!(%why, "mod menu: drive setting was not saved");
+        }
+    }
+
     fn write_status(&self, world: &dyn World) {
         let at = world.coords(world.player());
         let (hours, minutes) = world.clock();
@@ -1751,6 +1788,20 @@ fn spawn_position(n: &Natives<'_>, vehicle: &Vehicle) -> Result<([f32; 3], f32),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_in_menu_is_on_only_when_the_settings_file_says_so() {
+        let cases = [
+            ("on", "drive_in_menu on\n", true),
+            ("off", "drive_in_menu off\n", false),
+            ("empty", "", false),
+            ("other lines around it", "x 1\ndrive_in_menu on\n", true),
+            ("unknown value", "drive_in_menu yes\n", false),
+        ];
+        for (name, text, want) in cases {
+            assert_eq!(drive_in_menu_in(text), want, "{name}");
+        }
+    }
 
     #[test]
     fn landing_protection_tracks_each_entity_and_refreshes_repeated_releases() {

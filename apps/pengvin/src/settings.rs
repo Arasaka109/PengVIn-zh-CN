@@ -203,6 +203,9 @@ pengvin_core::section! {
         #[title = "VSync"]
         #[help = "Reduces screen tearing."]
         pub vsync: bool = false,
+        #[title = "Refresh-slot pacing"]
+        #[help = "Spaces generated frames across display refreshes."]
+        pub refresh_slots: bool = false,
         #[title = "Frame rate limit"]
         pub frame_interval: Interval = Interval::Ms(10.0),
         #[title = "Low latency"]
@@ -376,6 +379,9 @@ pengvin_core::section! {
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
         pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
+        #[title = "Background controller input"]
+        #[help = "Keep the controller active when you switch to another window."]
+        pub background_gamepad: bool = false,
     }
 }
 
@@ -1458,6 +1464,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         splash: s.title.splash,
         vsync: s.display.vsync,
+        refresh_slots: s.display.refresh_slots,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
             peak: s.display.hdr_peak,
@@ -1539,6 +1546,7 @@ pub fn install(settings: &Settings, decided: &Decided) {
         mute: s.audio.mute,
         speakers: s.audio.speakers,
         keyboard_mouse: s.input.keyboard_mouse,
+        background_gamepad: s.input.background_gamepad,
         mouse_sensitivity: s.input.mouse_sensitivity,
         mouse_aim_sensitivity: s.input.mouse_aim_sensitivity,
         fly,

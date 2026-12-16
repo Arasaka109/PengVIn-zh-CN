@@ -844,11 +844,12 @@ pub unsafe fn VirtualProtect(
         if lpfloldprotect.is_null() {
             return None;
         }
-        taken(mem::protect(
-            lpaddress as usize,
-            dwsize,
-            protection(flnewprotect)?,
-        ))
+        let (at, access) = (lpaddress as usize, protection(flnewprotect)?);
+        taken(match mem::protect(at, dwsize, access) {
+            // Our DLLs are code and tables of the host's images.
+            Err(Refused::NotReserved) => mem::protect_host(at, dwsize, access),
+            answer => answer,
+        })
     });
     let Some(old) = old else {
         return 0;
@@ -898,13 +899,29 @@ pub unsafe fn VirtualQuery(
             },
             ..Default::default()
         },
-        None => MEMORY_BASIC_INFORMATION {
-            BaseAddress: page as *mut c_void,
-            RegionSize: mem::next_reservation(at).map_or(USER_END, |next| next.min(USER_END))
-                - page,
-            State: MEM_FREE,
-            Protect: PAGE_NOACCESS,
-            ..Default::default()
+        None => match mem::host_run(at) {
+            // Our DLLs are code and tables of the host's images.
+            Some(host) => MEMORY_BASIC_INFORMATION {
+                BaseAddress: page as *mut c_void,
+                AllocationBase: host.image.start as *mut c_void,
+                AllocationProtect: PAGE_EXECUTE_WRITECOPY,
+                RegionSize: host.run.end - page,
+                State: MEM_COMMIT,
+                Protect: protection_of(host.access),
+                Type: MEM_IMAGE,
+                ..Default::default()
+            },
+            None => MEMORY_BASIC_INFORMATION {
+                BaseAddress: page as *mut c_void,
+                RegionSize: [mem::next_reservation(at), mem::next_host_segment(at)]
+                    .into_iter()
+                    .flatten()
+                    .fold(USER_END, usize::min)
+                    - page,
+                State: MEM_FREE,
+                Protect: PAGE_NOACCESS,
+                ..Default::default()
+            },
         },
     };
     // SAFETY: the caller's promise; the length was checked above.
@@ -2293,6 +2310,32 @@ pub(crate) mod tests {
         let gone = query(base);
         assert_eq!((gone.State, gone.Type), (MEM_FREE, 0));
         assert_eq!(free(plain, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn our_own_functions_read_as_an_image_s_code() {
+        static TABLE: [unsafe extern "win64" fn() -> *mut c_void; 1] = [exports::GetProcessHeap];
+        let _serial = serial();
+        let code = query(exports::GetProcessHeap as *const () as usize);
+        assert_eq!(
+            (code.State, code.Protect, code.Type),
+            (MEM_COMMIT, PAGE_EXECUTE_READ, MEM_IMAGE)
+        );
+        let table = std::hint::black_box(&TABLE).as_ptr() as usize;
+        let info = query(table);
+        assert_eq!(
+            (info.State, info.Protect, info.Type),
+            (MEM_COMMIT, PAGE_READONLY, MEM_IMAGE)
+        );
+        assert_eq!(info.AllocationBase, code.AllocationBase);
+        assert_eq!(protect(table, 8, PAGE_READWRITE), (1, PAGE_READONLY));
+        assert!(!write_faults(table));
+        assert_eq!(protect(table, 8, PAGE_READONLY), (1, PAGE_READWRITE));
+        assert!(write_faults(table));
+        let image = code.AllocationBase as usize;
+        let before = query(image - PAGE);
+        assert_eq!(before.State, MEM_FREE);
+        assert_eq!(before.RegionSize, PAGE, "free up to the image");
     }
 
     #[test]

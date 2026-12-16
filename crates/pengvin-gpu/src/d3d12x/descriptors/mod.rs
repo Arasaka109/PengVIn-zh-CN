@@ -188,11 +188,11 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
-        width: u64,
+        extent: [u32; 2],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => native.sampled_image_slot(view, key, vk_format, samples),
-            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples, width),
+            Self::Indexed(indexed) => indexed.sampled_image_slot(view, key, vk_format, samples, extent),
         }
     }
 

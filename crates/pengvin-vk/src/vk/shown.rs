@@ -149,6 +149,7 @@ enum Record {
 /// Timing records come back in present order and name only `VK_KHR_present_id2` ids, so a record is the oldest id still asked.
 struct Timed {
     swapchain: VkSwapchainKHR,
+    last_refresh: Option<Instant>,
     asked: VecDeque<u64>,
     read: VecDeque<(u64, Record)>,
     /// A present asked and was not plainly accepted: whether it has a record is not known, so no
@@ -156,9 +157,17 @@ struct Timed {
     off: bool,
     /// The time domains the swapchain offers, and their ids: a record's time is read on one of them alone.
     domains: Vec<(i32, u64)>,
+    /// Records of a shown present since [`displayed`] last read them: counted as they come, since a present's
+    /// waiter takes its record from `read`, and with it any older left there.
+    shown: u64,
 }
 
 static TIMED: Mutex<Timed> = Mutex::new(Timed::NONE);
+
+pub(crate) fn last_refresh(swapchain: VkSwapchainKHR) -> Option<Instant> {
+    let timed = TIMED.lock().unwrap_or_else(|e| e.into_inner());
+    (timed.swapchain == swapchain && !timed.off).then_some(timed.last_refresh).flatten()
+}
 
 fn timed_on(swapchain: VkSwapchainKHR) -> pengvin_probe::MutexGuard<'static, Timed> {
     let mut t = TIMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,8 +224,8 @@ pub(crate) fn displayed(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<u6
         return None;
     }
     read_timings(ctx, ctx.dev.get_past_presentation_timing_ext?, &mut t);
-    let count = t.read.drain(..).filter(|(_, record)| matches!(record, Record::Out(_))).count();
-    Some(count as u64)
+    t.read.clear();
+    Some(std::mem::take(&mut t.shown))
 }
 
 fn first_pixel_out(ctx: &VkContext, swapchain: VkSwapchainKHR, id: u64, timed: bool) -> Option<Record> {
@@ -233,16 +242,22 @@ fn first_pixel_out(ctx: &VkContext, swapchain: VkSwapchainKHR, id: u64, timed: b
 impl Timed {
     const NONE: Timed = Timed {
         swapchain: VK_NULL_HANDLE,
+        last_refresh: None,
         asked: VecDeque::new(),
         read: VecDeque::new(),
         off: false,
         domains: Vec::new(),
+        shown: 0,
     };
 
     fn record(&mut self, record: Record) {
         if let Some(id) = self.asked.pop_front() {
             if matches!(record, Record::Out(_)) {
                 crate::light::Counter::Confirmed.add(1);
+                self.shown += 1;
+            }
+            if let Record::Out(Some(at)) = record {
+                self.last_refresh = Some(at);
             }
             let mut outcomes = OUTCOMES.lock().unwrap_or_else(|e| e.into_inner());
             if outcomes.len() >= OUTCOMES_KEPT {

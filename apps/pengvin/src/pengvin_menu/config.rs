@@ -934,6 +934,13 @@ pub fn set_vignette(v: bool) {
     queue(shared::VIGNETTE, Some(v));
 }
 
+/// The Refresh-Slot Pacing row, `display.refresh_slots`: live, the pacer reads it at its next frame.
+pub fn refresh_slots() -> bool { pengvin_gpu::vk::dlssg::refresh_slots() }
+pub fn set_refresh_slots(v: bool) {
+    pengvin_gpu::vk::dlssg::set_refresh_slots(v);
+    queue(shared::REFRESH_SLOTS, Some(v));
+}
+
 pub fn heat_haze() -> bool { crate::heat_haze::enabled() }
 pub fn set_heat_haze(v: bool) {
     crate::heat_haze::set(v);
@@ -1705,6 +1712,11 @@ fn reset_perf_hud_look(key: &'static str) {
         _ => look.background = inherited.background,
     });
     queue::<bool>(key, None);
+}
+
+fn reset_refresh_slots() {
+    pengvin_gpu::vk::dlssg::set_refresh_slots(inherited_settings().display.refresh_slots);
+    queue::<bool>(shared::REFRESH_SLOTS, None);
 }
 
 fn reset_vignette() {

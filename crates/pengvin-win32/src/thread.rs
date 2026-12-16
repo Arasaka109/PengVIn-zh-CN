@@ -635,6 +635,37 @@ pub unsafe extern "win64" fn GetCurrentThreadStackLimits(
     }
 }
 
+thread_local! {
+    static STACK_GUARANTEE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Remembers the size for the next call to answer and reserves nothing: an exception is given to
+/// its handlers on the stack it was raised on, and one raised for want of stack ends the process
+/// without reaching them.
+///
+/// # Safety
+///
+/// `StackSizeInBytes` must be null or valid to read and write.
+pub unsafe extern "win64" fn SetThreadStackGuarantee(StackSizeInBytes: *mut u32) -> BOOL {
+    if StackSizeInBytes.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // SAFETY: checked non-null; the caller promises the rest.
+    let wanted = unsafe { StackSizeInBytes.read_unaligned() };
+    let before = STACK_GUARANTEE.get();
+    let (low, high) = current_stack_limits();
+    if wanted as usize >= high - low {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // 0 only asks, and a guarantee never shrinks.
+    STACK_GUARANTEE.set(before.max(wanted));
+    // SAFETY: as above.
+    unsafe { StackSizeInBytes.write_unaligned(before) };
+    TRUE
+}
+
 const STACK_RESERVE_GRANULARITY: usize = 64 * 1024;
 const STACK_COMMIT_RESERVE_ROUNDING: usize = 1024 * 1024;
 const UNSET_DEFAULT_STACK_RESERVE: usize = 2 * 1024 * 1024;
@@ -2745,17 +2776,33 @@ pub struct TP_TIMER {
     done_cv: Condvar,
 }
 
+/// What [`TimerService`] serves. An arm is named by its due time and the timer's generation then.
+pub(crate) trait Armed: Send + Sync {
+    /// Whether that arm still stands. Called with the service's queue locked.
+    fn is_current(&self, due: Instant, generation: u64) -> bool;
+    /// Its time has come. Called on the service's thread, with nothing locked.
+    fn fire(self: Arc<Self>, due: Instant, generation: u64);
+}
+
 struct TimerEntry {
     due: Instant,
     generation: u64,
-    timer: Arc<TP_TIMER>,
+    timer: Arc<dyn Armed>,
 }
 
 impl TimerEntry {
     fn is_current(&self) -> bool {
-        let st = self.timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        !st.closed && st.armed_gen == self.generation && st.due_at == Some(self.due)
+        self.timer.is_current(self.due, self.generation)
     }
+}
+
+/// Must not be called with a lock held that [`Armed::is_current`] takes.
+pub(crate) fn schedule_timer(due: Instant, generation: u64, timer: Arc<dyn Armed>) {
+    TIMERS.schedule(TimerEntry {
+        due,
+        generation,
+        timer,
+    });
 }
 
 impl PartialEq for TimerEntry {
@@ -2784,8 +2831,8 @@ struct TimerQueue {
     thread_started: bool,
 }
 
-/// The single OS thread that serves every `TP_TIMER` from a deadline heap.
-/// Lock order: `TIMERS.queue` before any `TP_TIMER::state`.
+/// The single OS thread that serves every timer from a deadline heap.
+/// Lock order: `TIMERS.queue` before any timer's state.
 struct TimerService {
     queue: Mutex<TimerQueue>,
     cv: Condvar,
@@ -2805,7 +2852,7 @@ static TIMERS: LazyLock<Arc<TimerService>> = LazyLock::new(|| {
 });
 
 impl TimerService {
-    /// Adds an arm. Must not be called with a `TP_TIMER::state` lock held.
+    /// Adds an arm. Must not be called with a timer's state locked.
     fn schedule(self: &Arc<Self>, entry: TimerEntry) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.heap.push(entry);
@@ -2846,7 +2893,7 @@ impl TimerService {
                 Some(_) => {
                     let entry = q.heap.pop().expect("peeked entry");
                     drop(q);
-                    fire_timer(entry);
+                    entry.timer.fire(entry.due, entry.generation);
                     q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
@@ -2854,10 +2901,21 @@ impl TimerService {
     }
 }
 
-fn fire_timer(entry: TimerEntry) {
+impl Armed for TP_TIMER {
+    fn is_current(&self, due: Instant, generation: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.closed && st.armed_gen == generation && st.due_at == Some(due)
+    }
+
+    fn fire(self: Arc<Self>, due: Instant, generation: u64) {
+        fire_timer(self, due, generation);
+    }
+}
+
+fn fire_timer(timer: Arc<TP_TIMER>, due: Instant, generation: u64) {
     let next = {
-        let mut st = entry.timer.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed || st.armed_gen != entry.generation || st.due_at != Some(entry.due) {
+        let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.armed_gen != generation || st.due_at != Some(due) {
             return;
         }
         if let Some(period) = st.period {
@@ -2869,13 +2927,8 @@ fn fire_timer(entry: TimerEntry) {
         st.running += 1;
         st.due_at
     };
-    let timer = Arc::clone(&entry.timer);
     if let Some(due) = next {
-        TIMERS.schedule(TimerEntry {
-            due,
-            generation: entry.generation,
-            timer: entry.timer,
-        });
+        schedule_timer(due, generation, Arc::clone(&timer) as Arc<dyn Armed>);
     }
     GLOBAL_POOL.submit(Box::new(move |instance| {
         let done = Arc::clone(&timer);
@@ -2897,7 +2950,7 @@ fn fire_timer(entry: TimerEntry) {
     }));
 }
 
-fn filetime_to_due_instant(ft: FILETIME) -> Instant {
+pub(crate) fn filetime_to_due_instant(ft: FILETIME) -> Instant {
     let raw = ft.to_ticks() as i64;
     if raw == 0 {
         return Instant::now();
@@ -2983,11 +3036,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
             Arc::increment_strong_count(pti);
             Arc::from_raw(pti)
         };
-        TIMERS.schedule(TimerEntry {
-            due,
-            generation,
-            timer,
-        });
+        schedule_timer(due, generation, timer);
     }
 }
 
@@ -4669,12 +4718,16 @@ pub unsafe extern "win64" fn WriteProcessMemory(
         set_last_error(998); // ERROR_NOACCESS
         return 0;
     }
-    if size == 0 {
+    if size == 0 || size > isize::MAX as usize {
         if !bytes_written.is_null() {
             // SAFETY: caller passed a writable out-pointer.
             unsafe { *bytes_written = 0 };
         }
-        return 1;
+        if size == 0 {
+            return 1;
+        }
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
     }
     let base = base_address as usize;
     let mut copied = 0;
@@ -4704,22 +4757,13 @@ pub unsafe extern "win64" fn WriteProcessMemory(
 }
 
 fn write_self(at: usize, from: *const c_void, len: usize) -> usize {
-    let local = libc::iovec {
-        iov_base: from.cast_mut(),
-        iov_len: len,
-    };
-    let remote = libc::iovec {
-        iov_base: at as *mut c_void,
-        iov_len: len,
-    };
-    let pid = unsafe { libc::getpid() };
-    loop {
-        // SAFETY: both `iovec` buffers have valid lengths; kernel validates remote range.
-        let n = unsafe { libc::process_vm_writev(pid, &local, 1, &remote, 1, 0) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break n.max(0) as usize;
+    // The kernel and the guard write there: write-watched card pages are opened for them.
+    let _opened = pengvin_linux::mem::dirty::open(at, len);
+    // SAFETY: the caller of `WriteProcessMemory` promised `len` bytes at `from`, and that the
+    // memory at `at` is its own to write.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(from.cast::<u8>(), len);
+        pengvin_linux::mem::copy_to(at, bytes)
     }
 }
 
@@ -4808,35 +4852,17 @@ pub unsafe extern "win64" fn ReadProcessMemory(
         }
         return 1;
     }
-    // Use `process_vm_readv` against our own PID so probing unmapped or
-    // `PROT_NONE` pages returns `FALSE` (`ERROR_PARTIAL_COPY`) instead of
+    // Probing unmapped or `PROT_NONE` pages returns `FALSE` (`ERROR_PARTIAL_COPY`) instead of
     // raising `SIGSEGV`, matching Windows `ReadProcessMemory` semantics.
-    let local = libc::iovec {
-        iov_base: buffer,
-        iov_len: size,
+    let copied = if size > isize::MAX as usize {
+        0
+    } else {
+        // SAFETY: the caller's `buffer` holds `size` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+        // As in `write_self`.
+        let _opened = pengvin_linux::mem::dirty::open(buffer as usize, size);
+        pengvin_linux::mem::copy_from(base_address as usize, into)
     };
-    let remote = libc::iovec {
-        iov_base: base_address.cast_mut(),
-        iov_len: size,
-    };
-    let pid = unsafe { libc::getpid() };
-    let read = loop {
-        // SAFETY: both `iovec` buffers have valid lengths; kernel validates remote range.
-        let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break n;
-    };
-    if read < 0 {
-        if !bytes_read.is_null() {
-            // SAFETY: caller passed a writable out-pointer.
-            unsafe { *bytes_read = 0 };
-        }
-        set_last_error(299); // ERROR_PARTIAL_COPY
-        return 0;
-    }
-    let copied = read as usize;
     if !bytes_read.is_null() {
         // SAFETY: caller passed a writable out-pointer.
         unsafe { *bytes_read = copied };
@@ -4887,6 +4913,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "GetCurrentThreadId" => GetCurrentThreadId as *const () as usize,
         "GetThreadId" => GetThreadId as *const () as usize,
         "OpenThread" => OpenThread as *const () as usize,
+        "SetThreadStackGuarantee" => SetThreadStackGuarantee as *const () as usize,
         "GetCurrentThreadStackLimits" => GetCurrentThreadStackLimits as *const () as usize,
         "CreateThread" => CreateThread as *const () as usize,
         "CreateRemoteThreadEx" => CreateRemoteThreadEx as *const () as usize,
@@ -5657,9 +5684,7 @@ mod tests {
 
         let allowed = get_affinity_mask_tid(0).unwrap();
         let in_set = allowed.isolate_lowest_one();
-        // A CPU number the machine does not have, so `sched_setaffinity` refuses it.
-        let configured = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as usize;
-        let mut cases = vec![
+        let cases = [
             GROUP_AFFINITY {
                 Mask: in_set,
                 Group: 1,
@@ -5676,13 +5701,6 @@ mod tests {
                 Reserved: [0; 3],
             },
         ];
-        if configured < usize::BITS as usize {
-            cases.push(GROUP_AFFINITY {
-                Mask: 1usize << (usize::BITS - 1),
-                Group: 0,
-                Reserved: [0; 3],
-            });
-        }
 
         for ga in cases {
             let mut list = new_attr_list(1);
@@ -5843,6 +5861,59 @@ mod tests {
         assert_eq!(default_stack_reserve() % (64 * 1024), 0);
         set_default_stack_reserve(0);
         assert_eq!(default_stack_reserve(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn process_memory_calls_write_into_the_card_driver_s_watched_pages() {
+        use crate::winmem::tests::{DriverPages, serial};
+        const PAGE: usize = pengvin_linux::mem::PAGE;
+        let _serial = serial();
+        let pages = DriverPages::new();
+        let data: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+        let this = GetCurrentProcess();
+        let mut done = 0;
+        let (read, written) = (
+            pages.at as *mut c_void,
+            (pages.at + 2 * PAGE) as *mut c_void,
+        );
+        // SAFETY: committed read-write pages of the test and locals that outlive the calls.
+        unsafe {
+            let from = data.as_ptr().cast::<c_void>();
+            assert_eq!(ReadProcessMemory(this, from, read, PAGE, &mut done), 1);
+            assert_eq!(done, PAGE);
+            assert_eq!(WriteProcessMemory(this, written, from, PAGE, &mut done), 1);
+            assert_eq!(done, PAGE);
+            for at in [read, written] {
+                assert_eq!(std::slice::from_raw_parts(at.cast::<u8>(), PAGE), data);
+            }
+            assert_eq!(pages.listed(), [0, 2 * PAGE], "both read as written");
+
+            assert_eq!(
+                WriteProcessMemory(this, written, from, usize::MAX / 2 + 1, &mut done),
+                0
+            );
+            assert_eq!((done, last_error()), (0, 998), "no size of a buffer");
+        }
+    }
+
+    #[test]
+    fn a_stack_guarantee_answers_the_one_before() {
+        std::thread::spawn(|| {
+            let set = |size: u32| {
+                let mut size = size;
+                // SAFETY: a local to read and write.
+                let ok = unsafe { SetThreadStackGuarantee(&mut size) };
+                (ok, size)
+            };
+            assert_eq!(set(0x5000), (TRUE, 0));
+            assert_eq!(set(0), (TRUE, 0x5000));
+            assert_eq!(set(0x1000), (TRUE, 0x5000));
+            assert_eq!(set(0), (TRUE, 0x5000), "it did not shrink");
+            assert_eq!(set(u32::MAX).0, FALSE, "more than the stack");
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

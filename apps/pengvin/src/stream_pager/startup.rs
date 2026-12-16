@@ -72,6 +72,7 @@ fn refuse(refusal: Refusal, a: usize, b: usize, size: usize) -> ! {
         code = REFUSED_EXIT,
         "NV05 refused the pager boot windows: {refusal}; the process ends"
     );
+    pengvin_core::logging::flush();
     std::process::exit(REFUSED_EXIT)
 }
 

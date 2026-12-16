@@ -287,7 +287,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) fused_group: Vec<super::valu::PendingFused>,
     pub(super) fused_any: Option<u32>,
     pub(super) fused_grouping: bool,
-    nvidia_shapes: bool,
+    pub(crate) nvidia_shapes: bool,
     written_track: Vec<WrittenRegs>,
     pub(crate) sbuffer_vsharp_cache: HashMap<[u32; 3], CachedSBufferVSharp>,
     pub(super) pack_tsharp_late: bool,
@@ -1166,8 +1166,16 @@ pub(crate) fn lower_program<'a>(
         && !ctx.w64.active()
         && !ctx.rq.is_active();
     let s36_pixel_direct_returns = is_s36_light_proxy_ps(&plan.program, opts, native_lanes);
+    let nvidia_compute_returns = ctx.nvidia_shapes
+        && plain_build
+        && opts.stage == ShaderStage::Compute
+        && !ctx.w64.active()
+        && !ctx.rq.is_active();
     let plan = (!ctx.w64.plan.coop_barrier).then(|| {
-        if (native_lanes && opts.stage == ShaderStage::Compute) || s36_pixel_direct_returns {
+        if (native_lanes && opts.stage == ShaderStage::Compute)
+            || nvidia_compute_returns
+            || s36_pixel_direct_returns
+        {
             cfg.plan_with_returns()
         } else {
             cfg.plan()
@@ -2034,7 +2042,7 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         let u32_ty = self.b.ty_u32();
-        let mut undef = None;
+        let mut clobber = None;
         for reg in (0..self.cfg.max_vgpr.min(256)).map(|r| r as u8) {
             if !touched.contains(reg)
                 || live.contains(reg)
@@ -2043,9 +2051,16 @@ impl<'a> LoweringCtx<'a> {
             {
                 continue;
             }
-            let u = *undef.get_or_insert_with(|| self.b.undef(u32_ty));
+            // NVIDIA can merge distinct live values when masked writes share an undefined input.
+            let value = *clobber.get_or_insert_with(|| {
+                if self.opts.target.nvidia_shapes {
+                    self.b.const_u32(0)
+                } else {
+                    self.b.undef(u32_ty)
+                }
+            });
             let var = self.vgpr_var(reg);
-            self.b.store(var, u);
+            self.b.store(var, value);
         }
     }
 
@@ -4878,7 +4893,7 @@ impl<'a> LoweringCtx<'a> {
                     _ => None,
                 };
                 if let Some(b) = lane_arm
-                    && self.opts.target.native_lanes()
+                    && (self.opts.target.native_lanes() || self.nvidia_shapes)
                     && self.opts.stage == ShaderStage::Compute
                     && self.can_clobber_dead_vgprs()
                     && !self.w64.active()
@@ -4886,7 +4901,9 @@ impl<'a> LoweringCtx<'a> {
                     && self.exec_in.get(b).is_some_and(|s| s.exec != super::execflow::ALL)
                     && super::execflow::empty_on_zero(&self.cfg.blocks[b].insts, self.wave64, self.quads)
                 {
-                    if self.exec_in[b].exec_at_most_one()
+                    if self.opts.target.native_lanes()
+                        && !self.wave_halves
+                        && self.exec_in[b].exec_at_most_one()
                         && !self.cache.contains_key(&RegKey::ExecLane)
                         && self.cfg.blocks[b].insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_")))
                     {

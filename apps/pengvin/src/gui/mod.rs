@@ -269,6 +269,14 @@ impl App {
         self.fill_mods(None);
     }
 
+    fn fill_benchmark_blocker(&self) {
+        let state = self.state.borrow();
+        let blocked = state.snapshot.as_ref()
+            .and_then(|snapshot| snapshot.loaded.as_ref().ok())
+            .and_then(|loaded| crate::benchmark::cli::blocker(&loaded.resolved.settings));
+        self.app().set_benchmark_blocker(s(blocked.unwrap_or_default()));
+    }
+
     fn fill(&self) {
         let app = self.app();
         {
@@ -290,8 +298,7 @@ impl App {
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
             app.set_ready(snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.plan.is_ok()));
             app.set_headline(s(view::headline(snapshot)));
-            let blocked = snapshot.loaded.as_ref().ok().and_then(|loaded| crate::benchmark::cli::blocker(&loaded.resolved.settings));
-            app.set_benchmark_blocker(s(blocked.unwrap_or_default()));
+            self.fill_benchmark_blocker();
             app.set_benchmark_hud(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.hud));
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
@@ -308,6 +315,7 @@ impl App {
             app.set_overrides(view::model(view::overrides(snapshot)));
             app.set_settings_place(s(view::settings_place(snapshot)));
             app.set_has_install(snapshot.installed.is_some());
+            app.set_has_shortcut(install::has_shortcut());
             app.set_installed(s(snapshot.installed.as_ref().map_or("", |installed| installed.commit.as_str())));
             app.set_on_unstable(snapshot.installed.as_ref().is_some_and(|installed| installed.channel == Channel::Unstable));
             app.set_running(s(view::running()));
@@ -1060,6 +1068,7 @@ impl App {
                 Done::Updated(Ok(updated)) => {
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
+                    app.set_has_shortcut(install::has_shortcut());
                     app.set_restart_offered(!install::runs_installed());
                     // Also when the build stayed: a switch onto the build already installed changes its channel.
                     app.set_on_unstable(install::installed().is_some_and(|installed| installed.channel == Channel::Unstable));
@@ -1515,6 +1524,15 @@ impl App {
                 Ok(()) => me.success("Shortcut removed.".to_owned()),
                 Err(failure) => me.app().set_message(s(failure.message())),
             }
+            me.app().set_has_shortcut(install::has_shortcut());
+        });
+        let me = self.clone();
+        app.on_add_shortcut(move || {
+            match install::add_shortcut() {
+                Ok(()) => me.success("Shortcut added.".to_owned()),
+                Err(failure) => me.app().set_message(s(failure.message())),
+            }
+            me.app().set_has_shortcut(install::has_shortcut());
         });
         let me = self.clone();
         app.on_restart(move || me.restart());

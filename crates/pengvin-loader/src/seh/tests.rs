@@ -282,7 +282,7 @@ fn export(name: &str) -> usize {
 }
 
 /// Runs `body` alone in a child process, so it shares no process-wide state (signal handlers, TEB setup, vectored handlers) with the other tests.
-fn own_process(test: &str, body: fn()) -> Option<Output> {
+pub(crate) fn own_process(test: &str, body: fn()) -> Option<Output> {
     const CHILD: &str = "own-process";
     if std::env::args().any(|a| a == CHILD) {
         body();
@@ -295,14 +295,14 @@ fn own_process(test: &str, body: fn()) -> Option<Output> {
     Some(out)
 }
 
-fn passed(out: Option<Output>) {
+pub(crate) fn passed(out: Option<Output>) {
     if let Some(out) = out {
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }
 
-fn on_a_title_thread() -> crate::teb_peb::TebPeb {
+pub(crate) fn on_a_title_thread() -> crate::teb_peb::TebPeb {
     title_code();
     let info = crate::teb_peb::tests::bare_info(Vec::new());
     let base = address(&raw const pengvin_seh_test_base);
@@ -506,6 +506,10 @@ fn an_access_violation_in_title_code_reaches_its_frame_handler() {
 }
 
 fn unhandled_raise() {
+    crate::crash::set_crash_supplement(|| {
+        crate::crash::write_supplement();
+        Some("also on crash".to_owned())
+    });
     title_code();
     MODE.store(2, Ordering::SeqCst);
     let raise = export("RaiseException");
@@ -532,6 +536,8 @@ fn an_exception_nothing_handles_is_reported_with_its_frames_then_aborts() {
     assert!(offset(frames[0]).is_some_and(|o| o > middle), "the raising frame first: {text}");
     assert!(offset(frames[1]).is_some_and(|o| o > outer && o < middle), "then its caller: {text}");
     assert!(text.contains("[seh] exception 0xe0001234 unhandled - aborting"), "{text}");
+    let at = |what: &str| text.find(what).unwrap_or(usize::MAX);
+    assert!(at("[seh] unhandled exception") < at("also on crash") && at("also on crash") < at("unhandled - aborting"), "the registered crash hook runs between the report and the abort: {text}");
 }
 
 fn fault_in_our_code() {

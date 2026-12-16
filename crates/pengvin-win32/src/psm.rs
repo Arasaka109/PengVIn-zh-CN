@@ -198,6 +198,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
                 // The relaunched title keeps the instance lock: no moment where another
                 // `pengvin` could take it.
                 pass_instance_lock();
+                pengvin_linux::sys::flush_before_exit();
                 pengvin_linux::sys::write_profile();
                 command.exec()
             })

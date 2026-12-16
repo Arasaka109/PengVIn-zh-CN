@@ -1467,6 +1467,45 @@ pub(crate) unsafe extern "win64" fn BCryptGenRandom(
     }
 }
 
+/// # Safety
+/// `buf` is writable for `len` bytes.
+pub(crate) unsafe extern "win64" fn ProcessPrng(buf: *mut u8, len: usize) -> BOOL {
+    if len == 0 {
+        return 1;
+    }
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    // As in `BCryptGenRandom`.
+    let _opened = pengvin_linux::mem::dirty::open(buf as usize, len);
+    BOOL::from(fill_random(slice))
+}
+
+/// The desktop's Direct3D 12, which is not here: the title's own is `d3d12_xs.dll`, whose objects
+/// have other method tables. The answer is a Windows machine's whose adapter cannot do it.
+///
+/// # Safety
+/// `device` is null or valid to write a pointer.
+pub(crate) unsafe extern "win64" fn D3D12CreateDevice(
+    _adapter: *mut c_void,
+    minimum_feature_level: u32,
+    _iid: *const crate::com::Guid,
+    device: *mut *mut c_void,
+) -> i32 {
+    const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004_u32 as i32;
+    if !device.is_null() {
+        // SAFETY: checked non-null; the caller promises the rest.
+        unsafe { device.write(std::ptr::null_mut()) };
+    }
+    tracing::info!(
+        minimum_feature_level = format_args!("{minimum_feature_level:#x}"),
+        "D3D12CreateDevice: there is no desktop Direct3D 12 here, answered unsupported"
+    );
+    DXGI_ERROR_UNSUPPORTED
+}
+
 #[derive(Clone, Copy)]
 enum BcryptAlg {
     Rng,
@@ -3110,6 +3149,9 @@ pub fn exports(dll: &str, name: &str) -> bool {
         "winhttp.dll" => has(&["WinHttp"]),
         "crypt32.dll" => has(&["Cert", "Crypt"]),
         "bcrypt.dll" => has(&["BCrypt"]),
+        "bcryptprimitives.dll" => name == "ProcessPrng",
+        "d3d12.dll" => name == "D3D12CreateDevice",
+        "oleaut32.dll" => crate::com::resolve(dll, name).is_some(),
         "advapi32.dll" => has(&["Event", "Reg"]),
         "dbghelp.dll" => has(&["Sym", "MiniDump"]),
         "iphlpapi.dll" => name == "GetAdaptersAddresses",
@@ -3521,33 +3563,163 @@ pub(crate) unsafe extern "win64" fn TextOutW(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let (em, color) = {
-        let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        let em = dc_font_em(&objects, dc as usize);
-        let color = match objects.get(&(dc as usize)).map(|b| &**b) {
-            Some(GdiObj::Dc { text_color, .. }) => *text_color,
-            _ => return 0,
-        };
-        (em, color)
-    };
     // SAFETY: the caller's contract.
-    let slice = unsafe { std::slice::from_raw_parts(string, count as usize) };
-    let text = String::from_utf16_lossy(slice);
-    let brush = [
-        (color & 0xFF) as u8,
-        ((color >> 8) & 0xFF) as u8,
-        ((color >> 16) & 0xFF) as u8,
-        0xFF,
-    ];
-    let raster = crate::dwrite::rasterize(&text, em as f32, brush);
-    BOOL::from(blit_to_dc_at(
-        dc as usize,
-        &raster.pixels,
-        raster.width,
-        raster.height,
-        x,
-        y,
-    ))
+    let text = unsafe { std::slice::from_raw_parts(string, count as usize) };
+    BOOL::from(draw_text(dc as usize, x, y, text, None, false))
+}
+
+/// A `COLORREF` (red in the low byte) as an opaque pixel of a DIB.
+fn color_to_bgra(color: u32) -> [u8; 4] {
+    let [red, green, blue, _] = color.to_le_bytes();
+    [blue, green, red, 0xFF]
+}
+
+const BK_TRANSPARENT: i32 = 1;
+
+/// Draws one line with its cell's corner at (`x`, `y`), only inside `clip` when there is one. It
+/// goes over what is there when the DC's mode says so or `filled`: the background is drawn.
+fn draw_text(
+    dc: usize,
+    x: i32,
+    y: i32,
+    text: &[u16],
+    clip: Option<[i32; 4]>,
+    filled: bool,
+) -> bool {
+    let (em, color, transparent) = {
+        let objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        let em = dc_font_em(&objects, dc);
+        match objects.get(&dc).map(|b| &**b) {
+            Some(GdiObj::Dc {
+                text_color,
+                bk_mode,
+                ..
+            }) => (em, *text_color, filled || *bk_mode == BK_TRANSPARENT),
+            _ => return false,
+        }
+    };
+    let text = String::from_utf16_lossy(text);
+    let raster = crate::dwrite::rasterize(&text, em as f32, color_to_bgra(color));
+    let Some([left, top, right, bottom]) = dc_clip(dc, clip) else {
+        return false;
+    };
+    let cell = raster.pixels.as_chunks::<4>().0;
+    edit_dc_pixels(
+        dc,
+        [
+            left.max(x),
+            top.max(y),
+            right.min(x.saturating_add(raster.width)),
+            bottom.min(y.saturating_add(raster.height)),
+        ],
+        |at_x, at_y, pixel| {
+            let drawn = cell[((at_y - y) * raster.width + at_x - x) as usize];
+            if !transparent {
+                *pixel = drawn;
+                return;
+            }
+            // The cell is premultiplied.
+            let rest = 255 - u32::from(drawn[3]);
+            for (under, over) in pixel.iter_mut().zip(drawn) {
+                *under = over.saturating_add(((u32::from(*under) * rest + 127) / 255) as u8);
+            }
+        },
+    )
+}
+
+/// `clip` (left, top, right, bottom) within a DC's selected DIB.
+fn dc_clip(dc: usize, clip: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let (width, height) = dc_bitmap_size(dc)?;
+    let [left, top, right, bottom] = clip.unwrap_or([0, 0, width, height]);
+    Some([
+        left.max(0),
+        top.max(0),
+        right.min(width),
+        bottom.min(height),
+    ])
+}
+
+/// Calls `edit` with each pixel of `area` (left, top, right, bottom), which lies within the DC's
+/// selected 32-bit DIB. An empty area is none.
+fn edit_dc_pixels(
+    dc: usize,
+    [left, top, right, bottom]: [i32; 4],
+    mut edit: impl FnMut(i32, i32, &mut [u8; 4]),
+) -> bool {
+    let mut objects = GDI_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(GdiObj::Dc {
+        bitmap: Some(bitmap),
+        ..
+    }) = objects.get(&dc).map(|b| &**b)
+    else {
+        return false;
+    };
+    let bitmap = *bitmap;
+    let Some(GdiObj::Dib {
+        data,
+        width,
+        height,
+        top_down,
+        bit_count: 32,
+    }) = objects.get_mut(&bitmap).map(|b| &mut **b)
+    else {
+        return false;
+    };
+    let rows = height.unsigned_abs() as i32;
+    let pixels = data.as_chunks_mut::<4>().0;
+    for y in top..bottom {
+        let row = if *top_down { y } else { rows - 1 - y };
+        for x in left..right {
+            edit(x, y, &mut pixels[(row * *width + x) as usize]);
+        }
+    }
+    true
+}
+
+const ETO_OPAQUE: u32 = 0x0002;
+const ETO_CLIPPED: u32 = 0x0004;
+const ETO_GLYPH_INDEX: u32 = 0x0010;
+
+/// `spacing` is not used: the text keeps its font's own advances. Glyph indices are refused, as
+/// they name glyphs of a font we do not have.
+///
+/// # Safety
+/// `dc` carries a selected DIB from this slice; `rect` is null or four readable `i32`s; `string`
+/// holds `count` UTF-16 units, and may be null when that is 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "win64" fn ExtTextOutW(
+    dc: *mut c_void,
+    x: i32,
+    y: i32,
+    options: u32,
+    rect: *const [i32; 4],
+    string: *const u16,
+    count: u32,
+    _spacing: *const i32,
+) -> BOOL {
+    if options & ETO_GLYPH_INDEX != 0 || (string.is_null() && count > 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's contract.
+    let rect = unsafe { rect.as_ref() }.copied();
+    let fill = rect.filter(|_| options & ETO_OPAQUE != 0);
+    if let Some(rect) = fill {
+        // A DC's background color is white until it is set, which nothing here does.
+        let filled = dc_clip(dc as usize, Some(rect)).is_some_and(|area| {
+            edit_dc_pixels(dc as usize, area, |_, _, pixel| *pixel = [0xFF; 4])
+        });
+        if !filled {
+            return 0;
+        }
+    }
+    if count == 0 {
+        return 1;
+    }
+    // SAFETY: the caller's contract; checked non-null.
+    let text = unsafe { std::slice::from_raw_parts(string, count as usize) };
+    let clip = rect.filter(|_| options & ETO_CLIPPED != 0);
+    BOOL::from(draw_text(dc as usize, x, y, text, clip, fill.is_some()))
 }
 
 /// # Safety
@@ -4087,6 +4259,7 @@ std::arch::global_asm!(
     ".globl pengvin_gdi_settextcolor_impl_slot\npengvin_gdi_settextcolor_impl_slot: .quad 0\n",
     ".globl pengvin_gdi_setbkmode_impl_slot\npengvin_gdi_setbkmode_impl_slot: .quad 0\n",
     ".globl pengvin_gdi_textoutw_impl_slot\npengvin_gdi_textoutw_impl_slot: .quad 0\n",
+    ".globl pengvin_gdi_exttextoutw_impl_slot\npengvin_gdi_exttextoutw_impl_slot: .quad 0\n",
     ".globl pengvin_gdi_gettextextent_impl_slot\npengvin_gdi_gettextextent_impl_slot: .quad 0\n",
     ".globl pengvin_gdi_selectobject_impl_slot\npengvin_gdi_selectobject_impl_slot: .quad 0\n",
     ".globl pengvin_gdi_createdibsection_impl_slot\npengvin_gdi_createdibsection_impl_slot: .quad 0\n",
@@ -4104,6 +4277,7 @@ std::arch::global_asm!(
 align_trampoline8!("pengvin_gdi_settextcolor_align", "pengvin_gdi_settextcolor_impl_slot");
 align_trampoline8!("pengvin_gdi_setbkmode_align", "pengvin_gdi_setbkmode_impl_slot");
 align_trampoline8!("pengvin_gdi_textoutw_align", "pengvin_gdi_textoutw_impl_slot");
+align_trampoline8!("pengvin_gdi_exttextoutw_align", "pengvin_gdi_exttextoutw_impl_slot");
 align_trampoline8!("pengvin_gdi_gettextextent_align", "pengvin_gdi_gettextextent_impl_slot");
 align_trampoline8!("pengvin_gdi_selectobject_align", "pengvin_gdi_selectobject_impl_slot");
 align_trampoline8!("pengvin_gdi_createdibsection_align", "pengvin_gdi_createdibsection_impl_slot");
@@ -4121,6 +4295,7 @@ unsafe extern "C" {
     fn pengvin_gdi_settextcolor_align();
     fn pengvin_gdi_setbkmode_align();
     fn pengvin_gdi_textoutw_align();
+    fn pengvin_gdi_exttextoutw_align();
     fn pengvin_gdi_gettextextent_align();
     fn pengvin_gdi_selectobject_align();
     fn pengvin_gdi_createdibsection_align();
@@ -4136,6 +4311,7 @@ unsafe extern "C" {
     static mut pengvin_gdi_settextcolor_impl_slot: usize;
     static mut pengvin_gdi_setbkmode_impl_slot: usize;
     static mut pengvin_gdi_textoutw_impl_slot: usize;
+    static mut pengvin_gdi_exttextoutw_impl_slot: usize;
     static mut pengvin_gdi_gettextextent_impl_slot: usize;
     static mut pengvin_gdi_selectobject_impl_slot: usize;
     static mut pengvin_gdi_createdibsection_impl_slot: usize;
@@ -4243,6 +4419,11 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
             TextOutW as *const () as usize,
             pengvin_gdi_textoutw_align as *const () as usize,
         ),
+        "ExtTextOutW" => aligned_export(
+            &raw mut pengvin_gdi_exttextoutw_impl_slot,
+            ExtTextOutW as *const () as usize,
+            pengvin_gdi_exttextoutw_align as *const () as usize,
+        ),
         "SetBkMode" => aligned_export(
             &raw mut pengvin_gdi_setbkmode_impl_slot,
             SetBkMode as *const () as usize,
@@ -4277,6 +4458,8 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         "GetModuleInformation" => crate::thread::K32GetModuleInformation as *const () as usize,
         "GetStringTypeW" => GetStringTypeW as *const () as usize,
         "BCryptGenRandom" => BCryptGenRandom as *const () as usize,
+        "ProcessPrng" => ProcessPrng as *const () as usize,
+        "D3D12CreateDevice" => D3D12CreateDevice as *const () as usize,
         "BCryptOpenAlgorithmProvider" => BCryptOpenAlgorithmProvider as *const () as usize,
         "BCryptCloseAlgorithmProvider" => BCryptCloseAlgorithmProvider as *const () as usize,
         "BCryptGetProperty" => BCryptGetProperty as *const () as usize,
@@ -4507,6 +4690,151 @@ mod tests {
         let (pixels, w, h) = dc_pixels(dc as usize).expect("selected DIB readable");
         assert_eq!((w, h), (64, 32));
         assert!(pixels.iter().any(|&b| b != 0), "glyph pixels landed");
+    }
+
+    /// A DC with a selected top-down 32-bit DIB.
+    fn dc_with_dib(width: i32, height: i32) -> *mut c_void {
+        let mut info = [0u8; 40];
+        info[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        info[4..8].copy_from_slice(&width.to_ne_bytes());
+        info[8..12].copy_from_slice(&(-height).to_ne_bytes());
+        info[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        info[14..16].copy_from_slice(&32u16.to_ne_bytes());
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a fresh DC and a DIB described by `info`.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let bitmap = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            SelectObject(dc, bitmap);
+            dc
+        }
+    }
+
+    fn ext_text_out(dc: *mut c_void, options: u32, rect: [i32; 4], text: &str) -> BOOL {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the DC of the test and locals that outlive the call.
+        unsafe {
+            ExtTextOutW(
+                dc,
+                0,
+                0,
+                options,
+                &rect,
+                text.as_ptr(),
+                text.len() as u32,
+                std::ptr::null(),
+            )
+        }
+    }
+
+    fn pixels(dc: *mut c_void) -> Vec<[u8; 4]> {
+        dc_pixels(dc as usize)
+            .unwrap()
+            .0
+            .as_chunks::<4>()
+            .0
+            .to_vec()
+    }
+
+    #[test]
+    fn ext_text_out_keeps_to_its_rectangle_and_colors() {
+        let dc = dc_with_dib(64, 32);
+        // SAFETY: the DC above.
+        unsafe { SetTextColor(dc, 0x0000FF) };
+        assert_eq!(ext_text_out(dc, ETO_CLIPPED, [4, 0, 12, 32], "MMMM"), 1);
+        let drawn = pixels(dc);
+        let lit = |x: usize| (0..32).any(|y| drawn[y * 64 + x] != [0; 4]);
+        assert!((4..12).any(lit), "text inside the rectangle");
+        assert!(!(0..4).chain(12..64).any(lit), "none outside it");
+        assert!(
+            drawn.iter().all(|p| p[0] == 0 && p[1] == 0),
+            "0x0000FF is red, the third byte"
+        );
+        assert!(drawn.iter().any(|p| p[2] > 0x80));
+
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], ""), 1);
+        assert!(
+            pixels(dc).iter().all(|&p| p == [0xFF; 4]),
+            "the rectangle is filled"
+        );
+        assert_eq!(
+            ext_text_out(dc, ETO_CLIPPED, [-50, -50, 500, 500], "M"),
+            1,
+            "larger than the DIB"
+        );
+        assert_eq!(ext_text_out(dc, ETO_GLYPH_INDEX, [0, 0, 64, 32], "M"), 0);
+    }
+
+    #[test]
+    fn text_left_of_the_bitmap_is_cut_off() {
+        let text: Vec<u16> = "HELLO".encode_utf16().collect();
+        let draw = |x: i32| {
+            let dc = dc_with_dib(64, 32);
+            // SAFETY: the DC above and a text that outlives the call.
+            assert_eq!(
+                unsafe { TextOutW(dc, x, 0, text.as_ptr(), text.len() as i32) },
+                1
+            );
+            pixels(dc)
+        };
+        let (whole, cut) = (draw(0), draw(-5));
+        assert!(whole.iter().any(|&p| p != [0; 4]));
+        for row in 0..32 {
+            assert_eq!(
+                cut[row * 64..][..59],
+                whole[row * 64 + 5..][..59],
+                "row {row}"
+            );
+        }
+        draw(i32::MAX);
+        draw(i32::MIN);
+    }
+
+    #[test]
+    fn text_leaves_what_is_behind_it_when_transparent_or_on_its_own_rectangle() {
+        let dc = dc_with_dib(64, 32);
+        let text_on_white = |what: &str| {
+            let drawn = pixels(dc);
+            assert!(
+                drawn.iter().all(|p| p[3] == 0xFF),
+                "{what}: the white behind the text is still there"
+            );
+            assert!(drawn.iter().any(|p| p[0] < 0x80), "{what}: black text");
+            assert!(drawn.iter().filter(|&&p| p == [0xFF; 4]).count() > drawn.len() / 2);
+        };
+        // SAFETY: the DC above.
+        unsafe { SetTextColor(dc, 0) };
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], "M"), 1);
+        text_on_white("in one call");
+
+        assert_eq!(ext_text_out(dc, ETO_OPAQUE, [0, 0, 64, 32], ""), 1);
+        // SAFETY: as above.
+        unsafe { SetBkMode(dc, BK_TRANSPARENT) };
+        assert_eq!(ext_text_out(dc, 0, [0, 0, 64, 32], "M"), 1);
+        text_on_white("transparent");
+    }
+
+    #[test]
+    fn process_prng_fills_the_buffer() {
+        let mut bytes = [0u8; 64];
+        // SAFETY: a local buffer, and none for no bytes.
+        unsafe {
+            assert_eq!(ProcessPrng(bytes.as_mut_ptr(), bytes.len()), 1);
+            assert_eq!(ProcessPrng(std::ptr::null_mut(), 0), 1);
+        }
+        assert_ne!(bytes, [0; 64]);
+    }
+
+    #[test]
+    fn a_desktop_d3d12_device_is_refused() {
+        let mut device = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: a local to write.
+        let answer = unsafe {
+            D3D12CreateDevice(std::ptr::null_mut(), 0xB000, std::ptr::null(), &mut device)
+        };
+        assert_eq!(answer as u32, 0x887A_0004);
+        assert!(device.is_null());
     }
 
     #[test]

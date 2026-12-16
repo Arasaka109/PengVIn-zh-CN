@@ -151,6 +151,7 @@ struct Request {
     output: (u32, u32),
     pq: bool,
     shown: Option<u64>,
+    made: Option<u64>,
 }
 
 impl Request {
@@ -182,7 +183,7 @@ impl Worker {
             let mut frame = 0;
             let mut last: Option<std::time::Instant> = None;
             while let Ok((now, request)) = input.recv() {
-                frames.frame(now, request.shown);
+                frames.frame(now, request.shown, request.made);
                 frame += 1;
                 if !enabled(request.level) {
                     if last.take().is_some() {
@@ -427,6 +428,8 @@ pub(crate) struct Picture {
     pub pq: bool,
     /// With frame generation, the running count of frames it has shown.
     pub shown: Option<u64>,
+    /// With our frame generation, the running count of frames made, real and generated.
+    pub made: Option<u64>,
 }
 
 impl Picture {
@@ -478,6 +481,7 @@ impl Hud {
             output: (picture.extent.width, picture.extent.height),
             pq: picture.pq,
             shown: picture.shown,
+            made: picture.made,
         };
         let overlay = if matches!(layer, BenchmarkLayer::None) && pengvin_loader::mods::has_overlay() {
             overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay).map(Arc::new)
@@ -624,12 +628,12 @@ impl Hud {
     /// Counts the frame and paints the panel into the slot's staging buffer.
     fn paint(&mut self, ctx: &VkContext, slot: usize, picture: &Picture) -> Option<Painted> {
         let now = self.started.elapsed().as_nanos() as u64;
-        self.frames.frame(now, picture.shown);
+        self.frames.frame(now, picture.shown, picture.made);
         self.frame += 1;
         let level = pengvin_core::hud::level();
         if pengvin_loader::mods::has_overlay() {
             let output = (picture.extent.width, picture.extent.height);
-            let request = Request { level, output, pq: picture.pq, shown: picture.shown };
+            let request = Request { level, output, pq: picture.pq, shown: picture.shown, made: picture.made };
             if let Some(panel) = overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay) {
                 let bytes = panel.pixels.len() as u64 * 4;
                 let buffer = Self::buffer(ctx, &mut self.staging[slot], bytes)?;

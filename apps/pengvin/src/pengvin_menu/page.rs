@@ -225,6 +225,8 @@ const H_OPT_CONTROLLER_SPEAKER: u32 = 0x5056_0463;
 const H_DESC_CONTROLLER_SPEAKER: u32 = 0x5056_0464;
 const H_OPT_LIGHT_BAR: u32 = 0x5056_0465;
 const H_DESC_LIGHT_BAR: u32 = 0x5056_0466;
+const H_OPT_REFRESH_SLOTS: u32 = 0x5056_0467;
+const H_DESC_REFRESH_SLOTS: u32 = 0x5056_0468;
 
 const H_OPT_SOLID_ICON: u32 = 0x5056_0503;
 const H_DESC_SOLID_ICON: u32 = 0x5056_0504;
@@ -386,6 +388,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_MBLUR_SCALE, b"Changes at once; a Motion Blur Strength set on the Image and Performance tab replaces it at the next launch.\0"),
     (H_OPT_VIGNETTE, b"Vignette\0"),
     (H_DESC_VIGNETTE, b"Also controls the screen colour gradient.\0"),
+    (H_OPT_REFRESH_SLOTS, b"Refresh-Slot Pacing\0"),
+    (H_DESC_REFRESH_SLOTS, b"Spaces generated frames across display refreshes.\0"),
     (H_OPT_DOF, b"Depth of Field\0"),
     (H_DESC_DOF, b"Blurs objects outside the camera's focus.\0"),
     (H_OPT_HEAT_HAZE, b"Heat Haze\0"),
@@ -1245,13 +1249,12 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         return None;
     }
 
-    // The Frame Rate Limit slider's step past 240 FPS is no cap of ours: it shows as Off, not as 245. The value column
-    // is about 3 digits wide, so the word is short.
-    if let Ok(fps) = s.parse::<f32>()
-        && (shared::FPS_UNCAPPED - 0.5..shared::FPS_UNCAPPED + 0.5).contains(&fps)
+    // The Frame Rate Limit slider stands at an index into its caps: it shows the cap's FPS, and Off past the top. The
+    // value column is about 3 digits wide, so the word is short.
+    if let Ok(position) = s.parse::<f32>()
         && row_sid(node) == Some(SID_FPS_CAP)
     {
-        return Some(b"Off\0");
+        return Some(shared::slider_label(position));
     }
 
     let num: usize = s.parse().ok()?;
@@ -1465,6 +1468,7 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
             SID_VSYNC => u8::from(draft::vsync_enabled()),
             SID_MBLUR => u8::from(draft::motion_blur()),
             SID_VIGNETTE => u8::from(draft::vignette()),
+            SID_REFRESH_SLOTS => u8::from(draft::refresh_slots()),
             SID_DOF => u8::from(draft::depth_of_field()),
             SID_HEAT_HAZE => u8::from(draft::heat_haze()),
             SID_ADAPTIVE_TRIGGERS => u8::from(draft::adaptive_triggers()),
@@ -1496,7 +1500,7 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
             SID_MBLUR_SCALE => draft::motion_blur_scale(),
             SID_VIEW_DIST => draft::view_distance(),
             SID_TREE_LOD => draft::tree_lod_distance(),
-            SID_FPS_CAP => draft::frame_rate_fps(),
+            SID_FPS_CAP => draft::frame_rate_position(),
             SID_STROKE_W => draft::icon_stroke_width(),
             SID_OPACITY => draft::icon_opacity(),
             SID_PERF_SCALE => draft::perf_hud_scale(),
@@ -1589,6 +1593,7 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
             "Motion Blur"
         }
         SID_VIGNETTE => { draft::set_vignette(v); "Vignette" }
+        SID_REFRESH_SLOTS => { draft::set_refresh_slots(v); "Refresh-Slot Pacing" }
         SID_DOF => { draft::set_depth_of_field(v); "Depth of Field" }
         SID_HEAT_HAZE => { draft::set_heat_haze(v); "Heat Haze" }
         SID_ADAPTIVE_TRIGGERS => { draft::set_adaptive_triggers(v); "Adaptive Triggers" }
@@ -1624,7 +1629,7 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         SID_VIEW_DIST => { draft::set_view_distance(v); "View Distance" }
         SID_TREE_LOD => { draft::set_tree_lod_distance(v); "Tree LOD Distance" }
         SID_FPS_CAP => {
-            draft::set_frame_rate_fps(v);
+            draft::set_frame_rate_position(v);
             super::log(&format!("[PengVIn] Setting changed: Frame Rate Limit = {}", shared::rate_name(draft::frame_rate_interval())));
             return;
         }
@@ -2336,8 +2341,19 @@ fn probe_focused_row(app: usize) {
 }
 
 static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
+static LIVE_TEXT: AtomicU32 = AtomicU32::new(0);
 
+/// What the rows of the open tab are built from: a change rebuilds the tab, which puts the focus back on its first
+/// row, so only what adds, removes or retitles a row is here. Run Benchmark checks again when pressed.
 fn live_state() -> u32 {
+    1 | ((draft::window_mode() as u32) << 1)
+        | (u32::from(pengvin_gpu::light::capturing()) << 5)
+        | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
+        | (u32::from(config::frame_generation()) << 3)
+}
+
+/// What the descriptions are built from (VSync's advice): a change re-reads them and keeps the focus.
+fn live_text() -> u32 {
     let vsync = pengvin_gpu::vk::swapchain::vsync_advice_context();
     let fixed_hz = match vsync.refresh {
         pengvin_gpu::vk::swapchain::RefreshSupport::Fixed(Some(hz)) => hz.min(0xFFFF),
@@ -2345,13 +2361,7 @@ fn live_state() -> u32 {
         pengvin_gpu::vk::swapchain::RefreshSupport::Unknown
         | pengvin_gpu::vk::swapchain::RefreshSupport::Variable => 0,
     };
-    1 | ((draft::window_mode() as u32) << 1)
-        | (u32::from(pengvin_gpu::light::capturing()) << 5)
-        | (u32::from(pengvin_gpu::frame_generation_can_run()) << 2)
-        | (u32::from(config::frame_generation()) << 3)
-        | (u32::from(draft::display_changed() || draft::picked_view_distance()) << 4)
-        | (u32::from(vsync.wayland_mailbox) << 6)
-        | (fixed_hz << 7)
+    1 | (u32::from(vsync.wayland_mailbox) << 1) | (fixed_hz << 2)
 }
 
 unsafe extern "win64" fn hk_settings_update(app: usize) {
@@ -2381,6 +2391,11 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         let previous = LIVE_STATE.swap(live, Ordering::Relaxed);
         if previous != 0 && previous != live {
             PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+        }
+        let text = live_text();
+        let previous = LIVE_TEXT.swap(text, Ordering::Relaxed);
+        if previous != 0 && previous != text {
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
         }
         let reread = PENDING_INFO_REFRESH.swap(false, Ordering::SeqCst);
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
@@ -2780,6 +2795,7 @@ fn shared_key(hash: u32) -> Option<&'static str> {
         H_DESC_FG_MODE => Some(shared::MULTIPLIER),
         H_DESC_FRAME_START => Some(shared::FRAME_START),
         H_DESC_VIGNETTE => Some(shared::VIGNETTE),
+        H_DESC_REFRESH_SLOTS => Some(shared::REFRESH_SLOTS),
         H_DESC_DOF => Some(shared::DEPTH_OF_FIELD),
         H_DESC_HEAT_HAZE => Some(shared::HEAT_HAZE),
         H_DESC_TEX_DETAIL => Some(shared::TEXTURE_DETAIL),
@@ -2968,7 +2984,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, s1, new_int_item(H_OPT_WIN_MODE, H_DESC_WIN_MODE, SID_WIN_MODE, win_val, 0, 1, 1, false, 0));
                 push_item_to_section(base, s1, new_int_item(H_OPT_ASPECT, H_DESC_ASPECT, SID_ASPECT_RATIO, config::aspect_ratio(), 0, config::LAST_ASPECT, 1, false, 0));
                 push_item_to_section(base, s1, new_int_item(H_OPT_OUT_RES, H_DESC_OUT_RES, SID_OUT_RES, config::output_res_preset(), 0, config::output_res_last(), 1, false, 0));
-                push_item_to_section(base, s1, new_float_item(H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_fps(), shared::FPS_MIN, shared::FPS_UNCAPPED, shared::FPS_STEP, false, 0));
+                push_item_to_section(base, s1, new_float_item(H_OPT_FPS_CAP, H_DESC_FPS_CAP, SID_FPS_CAP, draft::frame_rate_position(), 0.0, shared::slider_top(), 1.0, false, 0));
                 push_item_to_section(base, s1, new_bool_item(H_OPT_VSYNC, H_DESC_VSYNC, SID_VSYNC, draft::vsync_enabled(), false, 0));
                 push_item_to_section(base, s1, new_int_item(H_OPT_FRAME_START, H_DESC_FRAME_START, SID_FRAME_START, draft::frame_start(), 0, config::frame_start_last(), 1, false, 0));
                 push_item_to_section(base, s1, new_float_item(H_OPT_GAMMA, H_DESC_GAMMA, SID_GAMMA, draft::gamma(), 0.0, 30.0, 1.0, false, 0));
@@ -3025,6 +3041,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, s1, new_int_item(H_OPT_FG_MODE, H_DESC_FG_MODE, SID_FG_MODE,
                     draft::multiplier(), 0, if config::variable_multiplier(fg) { 4 } else { 0 }, 1, !config::variable_multiplier(fg),
                     if fg == 1 { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF }));
+                push_item_to_section(base, s1, new_bool_item(H_OPT_REFRESH_SLOTS, H_DESC_REFRESH_SLOTS, SID_REFRESH_SLOTS, draft::refresh_slots(), false, 0));
                 push_item_to_section(base, s1, new_int_item(H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
 
                 let s1 = get_sec(items, &SectionKey { hash: H_SEC_POSTFX, sort_order: 90 });

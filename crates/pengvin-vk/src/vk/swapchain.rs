@@ -1649,13 +1649,17 @@ impl SwapchainPresenter {
         let mut hud_query = false;
         let mut shown_hud = None;
         let mut recorded = None;
-        let mut dlssg_timed = false;
+        let level = pengvin_core::hud::level();
+        let dlssg_timed = generation.is_some()
+            && self.present_timing.is_ok()
+            && (crate::hud::enabled(level) || crate::light::capturing() || super::dlssg::refresh_slots());
+        let counts = if dlssg_timed {
+            self.dlssg.as_mut().and_then(|g| g.frame_counts(self.swapchain))
+        } else {
+            None
+        };
         if let Some(composer) = &self.composer {
             let started = attempt.is_some().then(std::time::Instant::now);
-            let level = pengvin_core::hud::level();
-            if generation.is_some() && (crate::hud::enabled(level) || crate::light::capturing()) {
-                dlssg_timed = self.present_timing.is_ok();
-            }
             let picture = crate::hud::Picture {
                 image: self.images[image],
                 extent: self.extent,
@@ -1663,11 +1667,10 @@ impl SwapchainPresenter {
                 pq: hdr10,
                 shown: if self.framegen.is_some() {
                     Some(pengvin_win32::vk_thunk::dll_presents())
-                } else if dlssg_timed {
-                    self.dlssg.as_mut().and_then(|g| g.displayed(self.swapchain))
                 } else {
-                    None
+                    counts.map(|(shown, _)| shown)
                 },
+                made: counts.map(|(_, made)| made),
             };
             let plane = if self.framegen.is_none() {
                 let plane = self.hud.prepare(self.ctx, cmd, slot, &picture, &layer, level);

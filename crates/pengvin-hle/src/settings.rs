@@ -16,6 +16,7 @@ pub struct Settings {
     pub mute: bool,
     pub speakers: Speakers,
     pub keyboard_mouse: bool,
+    pub background_gamepad: bool,
     pub mouse_sensitivity: Sensitivity,
     pub mouse_aim_sensitivity: Sensitivity,
     pub fly: Option<Fly>,

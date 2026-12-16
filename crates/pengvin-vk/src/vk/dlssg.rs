@@ -180,6 +180,21 @@ pub(crate) fn provisioned() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicUsize = AtomicUsize::new(0);
+/// `display.refresh_slots` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
+static REFRESH_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Frame generation presents one frame per refresh, mid-slot, whether the screen runs VRR or not.
+pub fn refresh_slots() -> bool {
+    match REFRESH_SLOTS.load(Ordering::Relaxed) {
+        0 => crate::settings::settings().refresh_slots,
+        v => v == 2,
+    }
+}
+
+/// The menu switches refresh-slot pacing; the pacer reads it at its next frame.
+pub fn set_refresh_slots(on: bool) {
+    REFRESH_SLOTS.store(1 + u8::from(on), Ordering::Relaxed);
+}
 static DEVICE_READY: AtomicBool = AtomicBool::new(false);
 
 /// Asked for and not given up on: the instance takes the layer and the swapchain is made for it.
@@ -1584,6 +1599,31 @@ const REFRESH_MARGIN: Duration = Duration::from_micros(300);
 
 const RESERVE_PATIENCE: Duration = Duration::from_millis(500);
 
+struct RefreshSlot {
+    start: Instant,
+    at: Instant,
+    next_due: Instant,
+}
+
+/// Aim for the middle of the refresh interval containing the deadline, after the last occupied interval.
+/// A compositor that shows only the newest frame at each refresh discards the first of two in one interval.
+fn on_refresh(due: Instant, step: Duration, now: Instant, last: Option<Instant>, seen: Instant, period: Duration) -> RefreshSlot {
+    // Mid-slot, not just after the refresh: niri redraws right after each refresh, so a frame there races its redraw.
+    let after = period / 2;
+    let t = due.max(now);
+    let periods = |a: Instant, b: Instant| (a.saturating_duration_since(b).as_secs_f64() - b.saturating_duration_since(a).as_secs_f64()) / period.as_secs_f64();
+    let k = periods(t, seen).floor();
+    let mut start = if k >= 0.0 { seen + period.mul_f64(k) } else { seen.checked_sub(period.mul_f64(-k)).unwrap_or(t) };
+    if let Some(last) = last
+        && periods(start, last) < 0.5
+    {
+        start = last + period;
+    }
+    // Only the present snaps to the slot. Advancing from its midpoint would round every 1.6-refresh
+    // step up to two refreshes, turning 90 FPS on a 144 Hz screen into 72.
+    RefreshSlot { start, at: (start + after).max(now), next_due: due + step }
+}
+
 struct PacerState {
     /// In presentation order: a title frame's later generated frames, then its real frame.
     queue: std::collections::VecDeque<Pending>,
@@ -1598,6 +1638,8 @@ struct PacerState {
     refresh: Option<(VkSwapchainKHR, Duration)>,
     /// Presents since the refresh was last read.
     unread: u32,
+    /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
+    last_slot: Option<(VkSwapchainKHR, Duration, Instant)>,
     stats: Stats,
 }
 
@@ -1611,6 +1653,7 @@ impl PacerState {
             wait_error: None,
             refresh: None,
             unread: 0,
+            last_slot: None,
             stats: Stats::default(),
         }
     }
@@ -1619,9 +1662,20 @@ impl PacerState {
         self.refresh.filter(|&(on, _)| on == swapchain).map(|(_, period)| period)
     }
 
+    fn slot_clock(&self, swapchain: VkSwapchainKHR) -> Option<(Instant, Duration)> {
+        let period = self.refresh(swapchain)?;
+        if !refresh_slots() {
+            return None;
+        }
+        Some((super::shown::last_refresh(swapchain)?, period))
+    }
+
     /// The least time between two presents on `swapchain` that each get a refresh of their own.
+    /// With refresh slots ([`on_refresh`]) each present gets an interval of its own, so frames that exactly fill the
+    /// refresh all keep one: a refresh, less 2% for the smoothed frame interval's noise against it.
     fn min_gap(&self, swapchain: VkSwapchainKHR) -> Duration {
-        self.refresh(swapchain).map_or(Duration::ZERO, |r| r + REFRESH_MARGIN)
+        let slots = self.slot_clock(swapchain).is_some();
+        self.refresh(swapchain).map_or(Duration::ZERO, |r| if slots { r.mul_f64(0.98) } else { r + REFRESH_MARGIN })
     }
 }
 
@@ -1748,6 +1802,7 @@ impl Pacer {
                     }
                     state.next_due = None;
                     state.apart = None;
+                    state.last_slot = None;
                     break;
                 };
                 state = self.gone.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -1842,17 +1897,33 @@ impl Pacer {
             let now = Instant::now();
             let ahead = state.room.is_some_and(|room| state.queue.len() > room);
             let due = if ahead { state.apart.unwrap_or(now) } else { state.next_due.map_or(front.due, |next| front.due.max(next)) };
-            if now < due {
-                state = self.wake.wait_timeout(state, due - now).unwrap_or_else(|e| e.into_inner()).0;
+            // On a fixed refresh, or with refresh slots, each frame goes out in a refresh interval of its own; a frame
+            // with none of its own (step zero) goes in the next frame's, just before it.
+            let slot = state.slot_clock(front.swapchain).map(|(seen, period)| {
+                let last = state.last_slot.filter(|&(on, gap, _)| on == front.swapchain && gap == period);
+                (on_refresh(due, front.step, now, last.map(|(_, _, t)| t), seen, period), period)
+            });
+            let at = slot.as_ref().map_or(due, |(slot, _)| slot.at);
+            if now < at {
+                state = self.wake.wait_timeout(state, at - now).unwrap_or_else(|e| e.into_inner()).0;
             } else if let Some(p) = state.queue.pop_front() {
                 let start = Instant::now();
                 state.stats.forced += u64::from(ahead);
                 self.present(&mut state, &p);
-                // The next frame keeps to the schedule (a late wake does not push every later frame back), but never
-                // goes out within a refresh of this one.
+                if !p.step.is_zero() {
+                    state.last_slot = slot.as_ref().map(|(slot, period)| (p.swapchain, *period, slot.start));
+                }
+                // Slots enforce separation via last_slot. Applying the elapsed-time guard as well
+                // would carry the rounding error from a late slot into the next deadline.
                 let apart = start + state.min_gap(p.swapchain).min(p.step);
                 state.apart = Some(apart);
-                state.next_due = Some(if ahead { apart } else { (due + p.step).max(apart) });
+                state.next_due = Some(if ahead {
+                    apart
+                } else if let Some((slot, _)) = slot {
+                    slot.next_due
+                } else {
+                    (due + p.step).max(apart)
+                });
                 self.gone.notify_all();
             }
         }
@@ -2046,6 +2117,7 @@ impl Pacer {
         }
         state.next_due = None;
         state.apart = None;
+        state.last_slot = None;
         self.gone.notify_all();
     }
 }
@@ -2094,6 +2166,7 @@ pub(crate) struct Generator {
     last: Option<(u64, Prepare)>,
     batches: u64,
     displayed: u64,
+    made: u64,
     last_present: Option<Instant>,
     /// The title's frame interval, smoothed (seconds).
     interval: f64,
@@ -2183,6 +2256,7 @@ impl Generator {
             last: None,
             batches: 0,
             displayed: 0,
+            made: 0,
             last_present: None,
             interval: 1.0 / 60.0,
             capture: capture::Recorder::from_settings(ctx, slots),
@@ -2201,9 +2275,9 @@ impl Generator {
         self.pacer.take_wait_error()
     }
 
-    pub(crate) fn displayed(&mut self, swapchain: VkSwapchainKHR) -> Option<u64> {
+    pub(crate) fn frame_counts(&mut self, swapchain: VkSwapchainKHR) -> Option<(u64, u64)> {
         self.displayed += super::shown::displayed(self.ctx, swapchain)?;
-        (self.displayed != 0).then_some(self.displayed)
+        (self.displayed != 0).then_some((self.displayed, self.made))
     }
 
     pub(crate) fn warming_up(&self, g: &Generation) -> bool {
@@ -2506,6 +2580,7 @@ impl Generator {
                 self.interval += (dt - self.interval) * 0.1;
             }
         }
+        self.made += made as u64 + 1;
         // Shown frames are evenly spaced over the title's frame interval.
         self.batches += 1;
         if self.batches == 1 + u64::from(matches!(self.mode, Mode::Xefg | Mode::Apex)) {
@@ -2839,6 +2914,33 @@ mod tests {
             assert_eq!(got.last(), Some(&(kept - 1)), "{name}: the real frame goes out on the last refresh");
         }
         assert_eq!(kept_frames(ms(16.7), Duration::ZERO, 4), 4, "an unknown refresh keeps every frame");
+    }
+
+    #[test]
+    fn refresh_slots_preserve_fractional_cadence() {
+        let seen = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / 144.0);
+        let first = seen + period / 2;
+        for (fps, refreshes) in [(90, 8), (120, 6), (144, 5)] {
+            let step = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let (mut due, mut now, mut last) = (first, first, None);
+            for _ in 0..6 {
+                let slot = on_refresh(due, step, now, last, seen, period);
+                assert!(last.is_none_or(|previous| slot.start > previous));
+                (due, now, last) = (slot.next_due, slot.at, Some(slot.start));
+            }
+            assert_eq!(now - first, period * refreshes, "five steps at {fps} FPS");
+        }
+    }
+
+    #[test]
+    fn refresh_slots_keep_every_frame_of_caps_that_fill_the_refresh() {
+        // 144.05 Hz, as min_gap gives it with refresh slots.
+        let gap = Duration::from_nanos(6_942_000).mul_f64(0.98);
+        for (fps, shown) in [(36.0, 4), (48.0, 3), (72.0, 2), (30.0, 4), (40.0, 3)] {
+            assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / fps), gap, shown), shown, "{fps} fps x{shown}");
+        }
+        assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / 60.0), gap, 4), 2, "60 fps x4 still squeezes to the screen");
     }
 
     /// With the refresh known, no two frames that each count as shown are queued closer than a refresh apart.

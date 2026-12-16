@@ -58,12 +58,13 @@ pub struct Snapshot {
 impl Snapshot {
     /// Reads this config file, or the usual one when None.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
+        let connectors = pengvin_linux::drm::connected_connectors();
         let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::of(&gpus);
             Ok(Loaded {
-                entries: entries(&resolved),
+                entries: entries(&resolved, &connectors),
                 graphics: graphics_ui::rows(&resolved)?,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
                 bus,
@@ -87,7 +88,7 @@ impl Snapshot {
             installed: install::installed(),
             runs_installed: install::runs_installed(),
             wayland_mailbox: pengvin_gpu::vk::swapchain::probe_wayland_mailbox(),
-            connectors: pengvin_linux::drm::connected_connectors(),
+            connectors,
         }
     }
 
@@ -169,7 +170,7 @@ fn group(entry: &Entry) -> &'static str {
     }
 }
 
-fn entries(resolved: &Resolved) -> Vec<Entry> {
+fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
     let mut entries = resolved.entries();
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
@@ -204,7 +205,16 @@ fn entries(resolved: &Resolved) -> Vec<Entry> {
             "display.hud_config" => entry.title = "MangoHud file".to_owned(),
             shared::FRAME_INTERVAL => {
                 let mut options = vec![Choice::new(&Interval::Title, "Title default")];
-                for (label, ms) in shared::RATES {
+                // The launcher's caps and the screen's whole-refresh ones, fastest first.
+                let mut rates: Vec<(String, f64)> = shared::RATES.iter().map(|&(label, ms)| (label.to_owned(), ms)).collect();
+                for fps in shared::screen_hz(connectors, display.monitor.as_ref().map(|m| m.as_str())).into_iter().flat_map(shared::refresh_caps) {
+                    let ms = 1000.0 / f64::from(fps);
+                    if !rates.iter().any(|r| shared::same_interval(Interval::Ms(r.1), Interval::Ms(ms))) {
+                        rates.push((format!("{fps} FPS"), ms));
+                    }
+                }
+                rates.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (label, ms) in rates {
                     let interval = if shared::same_interval(display.frame_interval, Interval::Ms(ms)) {
                         display.frame_interval
                     } else {
@@ -645,7 +655,7 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
 const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("General", "Title", &["game", "audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.splash", "title.menu"]),
     ("General", "Shader compilation", &["run.precompile", "run.warm_objects"]),
-    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.frame_latency", "display.vsync"]),
+    ("Display", "Window", &["display.output", "display.fullscreen", "display.monitor", "display.window_system", "display.frame_interval", "display.frame_start", "display.frame_latency", "display.vsync", "display.refresh_slots"]),
     (
         "Display",
         "Overlays",
@@ -676,7 +686,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ("Graphics", "Effects", &["display.vignette", "display.depth_of_field", "display.heat_haze"]),
     ("Input", "Controls", &["input.keyboard_mouse", "input.key_binds"]),
     ("Input", "Mouse", &["input.mouse_sensitivity", "input.mouse_aim_sensitivity", "input.mouse_tune"]),
-    ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers", "input.light_bar_brightness"]),
+    ("Input", "Controller", &["audio.controller_speaker", "input.adaptive_triggers", "input.light_bar_brightness", "input.background_gamepad"]),
     ("System", "Diagnostics", &["run.performance_history"]),
     ("System", "Hardware", &["title.console", "title.affinity"]),
     ("System", "Memory", &["run.keep_free", "run.compile_keep_free", "run.swap_max"]),
@@ -974,7 +984,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let file = dir.path().join("config.toml");
         std::fs::write(&file, "").expect("config");
-        let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap());
+        let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[]);
         let cases = [
             ("display.texture_detail", "Detail"),
             ("display.detail_distance", "Detail"),
@@ -1043,7 +1053,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("config.toml");
             std::fs::write(&file, "").unwrap();
-            super::entries(&settings::resolve(Some(&file), None, &[]).unwrap())
+            super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[])
         });
         &ENTRIES
     }

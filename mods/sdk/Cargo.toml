@@ -1,0 +1,28 @@
+# The pengvin-mod tool: C++ projects that build into native mods for the mod host
+# (pengvin_mod_v2). It embeds the C header of crates/pengvin-mod, the C++ helpers in include/
+# and the templates in templates/. Run it with `cargo run --release -p pengvin-mod-sdk -- ...`.
+[package]
+name = "pengvin-mod-sdk"
+description = "Build C++ mods for PengVIn's native mod host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pengvin-mod"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+object = { workspace = true, features = ["elf"] }
+
+[dev-dependencies]
+libloading = "0.8.9"
+pengvin-mod.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

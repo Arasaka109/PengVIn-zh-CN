@@ -13,6 +13,15 @@ cargo build --release --locked -p pengvin-gpu \
   --example translation_dump --example temporal_resolve
 ```
 
+For the Low GI regression on GFX11 or GFX12, run
+`temporal_resolve TITLE_DIR --random 1024 --edges` on patched RADV.
+Without a stock module, the replay translates with fast shaders disabled and
+compares every output and guard against the normal build's fast module.
+The `weak-normal` case uses zero previous normals and a disabled normal test.
+Valid interior history must advance from age five to six. The `low-depth`,
+`low-material` and `low-cut` cases must reset to age one. Independent stock
+exports for this comparison must include the same Low GI correction.
+
 On an independent control checkout without the GFX11 registry entry, export
 compute pipeline 523 with `translation_dump TITLE_DIR STOCK_DIR --compute 523`.
 Repeat on the candidate checkout with a separate output directory. Use the actual

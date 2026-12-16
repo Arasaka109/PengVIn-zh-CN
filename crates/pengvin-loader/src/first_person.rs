@@ -522,7 +522,9 @@ unsafe fn toggle_pressed_with(
     // SAFETY: the caller's promise.
     let title = unsafe { std::mem::transmute::<usize, Pressed>(calls.pressed) };
     // SAFETY: the title's own call, with its own arguments.
-    let pressed = |a: u32| unsafe { title(count, events, a) } != 0;
+    // A camera change RICO asked of View's query ([`view_pressed`], later in this update) is a View
+    // press here too, so it goes into first person at the end of the distances as View does.
+    let pressed = |a: u32| unsafe { title(count, events, a) } != 0 || (a == VIEW[0] && rico::keyboard_events::view_step_asked());
     // SAFETY: the caller's promise.
     let seen = || unsafe { seen_at(calls, context) };
     // SAFETY: the context being updated; asked only for a View press past the latch and the
@@ -634,6 +636,93 @@ unsafe fn fill_list_with(calls: Calls, context: usize) {
             None => {}
         }
     }
+}
+
+/// The update's query of View's first action, after the toggle's (image offset, bytes): `mov ecx,
+/// edi`, `mov rdx, rbx`, `mov r8d, 0xbd4a4d8d`, `mov ebp, eax` (the toggle's answer), the call to
+/// the title's "pressed this update"; and the call's offset in them. `rsi` is still the context.
+const VIEW_QUERY: usize = 0x422_42e3;
+const VIEW_QUERY_CALL: usize = 0xd;
+const VIEW_QUERY_BYTES: [u8; 0x12] = [
+    0x89, 0xf9, // mov ecx, edi
+    0x48, 0x89, 0xda, // mov rdx, rbx
+    0x41, 0xb8, 0x8d, 0x4d, 0x4a, 0xbd, // mov r8d, 0xbd4a4d8d: View
+    0x89, 0xc5, // mov ebp, eax
+    0xe8, 0xab, 0x86, 0xf2, 0xfb, // call +0x14c9a0
+];
+
+/// Where the update's View query goes ([`apply_view_key`]): the title's answer, or a camera change
+/// RICO asked (V tapped in a vehicle), taken once. A yes there is the title's own View press: its
+/// latch, its step's conditions and its next distance are all its own, so the camera changes as
+/// the camera menu's CAMERA changes it, without the menu.
+unsafe extern "win64" fn view_pressed(count: u32, events: *const usize, action: u32, _context: usize) -> u8 {
+    // SAFETY: set before the call was patched to come here.
+    let title = unsafe { std::mem::transmute::<usize, Pressed>(TITLE_PRESSED.load(Relaxed)) };
+    // Taken in any case: with the title's own View pressed too it is one press, not a second
+    // step on the next update.
+    let asked = rico::keyboard_events::take_view_step();
+    // SAFETY: the title's own call, with its own arguments.
+    if unsafe { title(count, events, action) } != 0 {
+        return 1;
+    }
+    if asked {
+        static SAID: AtomicUsize = AtomicUsize::new(0);
+        if SAID.fetch_add(1, Relaxed) < 50 {
+            tracing::info!("camera key: the view update takes RICO's camera change as View pressed");
+        }
+    }
+    u8::from(asked)
+}
+
+/// Has the view update's View query call [`view_pressed`], so RICO's camera key changes a
+/// vehicle's camera at once (out of a vehicle View's own key does it); tells RICO it is in. A line
+/// in the log and on standard output either way.
+///
+/// # Safety
+/// As [`apply_asked`].
+pub unsafe fn apply_view_key(base: usize, size: usize) -> Result<(), DetourError> {
+    let site = format_args!("title+{:#x}", VIEW_QUERY + VIEW_QUERY_CALL);
+    let done = if VIEW_QUERY + VIEW_QUERY_BYTES.len() > size || PRESSED + PRESSED_HEAD.len() > size {
+        Ok(Patched::Failed("outside the image"))
+    } else {
+        // SAFETY: inside the mapped image (checked above).
+        let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
+        if bytes(VIEW_QUERY, VIEW_QUERY_BYTES.len()) != VIEW_QUERY_BYTES || bytes(PRESSED, PRESSED_HEAD.len()) != PRESSED_HEAD {
+            Ok(Patched::Differs)
+        } else {
+            TITLE_PRESSED.store(base + PRESSED, Relaxed);
+            // SAFETY: the title's call, whose bytes were just checked (a whole instruction no
+            // branch enters); the stub keeps what the title's function would and goes on to a
+            // hook of its signature; nothing runs yet.
+            match unsafe {
+                crate::detour::call_stub(
+                    base + VIEW_QUERY + VIEW_QUERY_CALL,
+                    &VIEW_QUERY_BYTES[VIEW_QUERY_CALL..],
+                    &stub(view_pressed as *const () as usize),
+                )
+            } {
+                Ok(()) => Ok(Patched::Done),
+                Err(error) => failed(error),
+            }
+        }
+    };
+    let why = match done {
+        Ok(Patched::Done) => {
+            rico::keyboard_events::VIEW_STEP_HOOKED.store(true, Relaxed);
+            tracing::info!(%site, "camera key: a vehicle's camera changes by the view update's View query");
+            println!("camera key     a vehicle's camera changes at once, by the title's View step ({site})");
+            return Ok(());
+        }
+        Ok(Patched::Differs) => "the title's bytes differ",
+        Ok(Patched::Failed(why)) => why,
+        Err(error) => {
+            tracing::error!(%site, %error, "camera key: the write failed, the title's code left patched or writable");
+            return Err(error);
+        }
+    };
+    tracing::warn!(%site, why, "camera key: not patched; in a vehicle it opens the HUD view to change the camera");
+    println!("camera key     not patched, the HUD view changes a vehicle's camera ({site}: {why})");
+    Ok(())
 }
 
 /// What a refused patch of ours is, in a word; an error where its write failed after the bytes

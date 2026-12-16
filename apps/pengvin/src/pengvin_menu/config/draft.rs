@@ -173,6 +173,7 @@ rows! {
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, display().fsr_sharpness.get() => super::reset_fsr_sharpness();
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, inherited_generation() => super::reset_frame_generation();
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, super::DEFAULT_FG_MODE;
+    SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, display().refresh_slots => super::reset_refresh_slots();
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, shared::frame_start_index(display().frame_start).min(super::frame_start_last()) => super::reset_frame_start();
     SID_TAA = 30: taa_mode, set_taa_mode, i32, super::DEFAULT_TAA_MODE;
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, super::DEFAULT_MOTION_BLUR;
@@ -258,14 +259,14 @@ pub fn quality() -> i32 {
     upscaler_quality().min(quality_last())
 }
 
-pub fn frame_rate_fps() -> f32 {
-    shared::slider_fps(frame_rate_interval())
+pub fn frame_rate_position() -> f32 {
+    shared::slider_position(frame_rate_interval())
 }
 
-pub fn set_frame_rate_fps(fps: f32) {
-    let picked = shared::slider_interval(fps);
-    let current = frame_rate_fps();
-    if fps != current && shared::slider_fps(picked) != current {
+pub fn set_frame_rate_position(position: f32) {
+    let picked = shared::slider_interval(position);
+    let current = frame_rate_position();
+    if position != current && shared::slider_position(picked) != current {
         set_frame_rate_interval(picked);
     }
 }
