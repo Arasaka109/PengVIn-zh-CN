@@ -384,20 +384,23 @@ impl Executor {
         })
     }
     pub fn hints(&self, exp: &Experiment) -> Result<Vec<String>> {
-        exp.plan
-            .builds()
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let config = self.profile.benchmark_config(exp, &exp.config(i))?;
+        (0..exp.plan.variants.len())
+            .map(|i| {
+                let settings = exp.config(i);
+                let config = self.profile.benchmark_config(exp, &settings)?;
                 let driver = exp
                     .settings
                     .radv
                     .as_ref()
                     .map_or_else(String::new, |r| r.key(i));
-                Ok(model::digest(
-                    format!("v6:{}:{}:{driver}{config}", self.device, b.content).as_bytes(),
-                ))
+                Ok(model::digest(&serde_json::to_vec(&(
+                    &self.device,
+                    driver,
+                    config,
+                    settings.precompile,
+                    settings.parameters,
+                    exp.settings.mode(),
+                ))?))
             })
             .collect()
     }
@@ -849,7 +852,7 @@ impl Executor {
             ensure!(result.preparations.iter().all(|p| p.ready), "probe failed");
             return Ok(());
         }
-        let mut caches = std::collections::HashMap::new();
+        let mut caches = std::collections::HashMap::<usize, PathBuf>::new();
 
         result.failure = Some(Failure::Shaders);
         let store = Store::open()?;
@@ -864,8 +867,14 @@ impl Executor {
                 report(None);
                 let run = runner(v);
                 let key = run.identify(build, cancel).await?;
+                let seed = (0..v)
+                    .rev()
+                    .filter(|&i| hints[i] == hints[v])
+                    .find_map(|i| caches.get(&i))
+                    .map(|path| path.join("PengVIn"))
+                    .or_else(|| build.radv.is_none().then(|| self.profile.shader_cache.clone()));
                 let cache = store
-                    .select(&key, &self.profile, build.radv.is_none(), cancel)
+                    .select(&key, &build.revision, seed, self.profile.nvidia, cancel)
                     .await?;
                 let phase = if !matches!(exp.config(v).precompile, Some(Precompile::Off))
                     && caches.values().any(|p| p == &cache)
@@ -1365,7 +1374,7 @@ impl Runner<'_> {
                     && model::hex(&digest, 64)
                 {
                     let knobs = &self.exp.plan.variants[self.variant].config.parameters;
-                    let mut id = format!("{}:{}:{digest}", build.revision, self.first);
+                    let mut id = format!("{}:{digest}", self.first);
                     if let Some(driver) = &build.radv {
                         id.push_str(&driver.digest);
                     }

@@ -836,7 +836,7 @@ async fn create(
         config.resolution = config.resolution.or(spec.settings.resolution);
         (services.validate)(&config)?;
     }
-    let bases = source::bases(repo);
+    let bases = source::Sources::open(repo, false).await.bases();
     if op.preview {
         let tmp = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, tmp.path())?;

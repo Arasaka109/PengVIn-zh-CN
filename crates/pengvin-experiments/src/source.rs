@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -65,60 +66,121 @@ pub fn checkout() -> PathBuf {
     built
 }
 
-fn references(checkout: &Path) -> [(PathBuf, &'static str); 3] {
-    let installed = storage::data().join("src");
-    [
-        (installed.clone(), "refs/pengvin/main"),
-        (installed, "refs/pengvin/unstable"),
-        (checkout.to_owned(), "refs/remotes/origin/main"),
-    ]
+async fn releases(refresh: bool) -> Vec<(PathBuf, String)> {
+    let mut installer = tokio::process::Command::new("bash");
+    installer
+        .args([
+            "-c",
+            include_str!("../../../install.sh"),
+            "install.sh",
+            "--check",
+            "--sources",
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if refresh {
+        installer.arg("--refresh");
+    }
+    let Ok(output) = installer.output().await else {
+        return Vec::new();
+    };
+    let mut fields = output.stdout.split(|&byte| byte == 0);
+    let repo = Path::new(std::ffi::OsStr::from_bytes(
+        fields.next().unwrap_or_default(),
+    ));
+    if !output.status.success() || !repo.is_absolute() {
+        return Vec::new();
+    }
+    fields
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .filter(|id| model::hex(id, 40))
+        .map(|id| (repo.to_owned(), id.to_owned()))
+        .collect()
 }
 
-pub fn bases(checkout: &Path) -> Vec<Base> {
-    let mut result = Vec::new();
-    for (repo, reference) in references(checkout) {
-        if let Ok(id) =
-            text(git(&repo).args(["rev-parse", "--verify", &format!("{reference}^{{tree}}")]))
-            && model::hex(&id, 40)
-            && !result.iter().any(|b: &Base| b.id == id)
-        {
-            result.push(Base { id, repo });
+pub struct Sources {
+    refs: Vec<(PathBuf, String)>,
+    history: Option<HashMap<String, usize>>,
+    refresh: bool,
+}
+
+impl Sources {
+    pub async fn open(checkout: &Path, refresh: bool) -> Self {
+        let installed = storage::data().join("src");
+        let mut refs = vec![
+            (installed.clone(), "refs/pengvin/main".into()),
+            (installed, "refs/pengvin/unstable".into()),
+            (checkout.to_owned(), "refs/remotes/origin/main".into()),
+        ];
+        refs.extend(releases(false).await);
+        Self {
+            refs,
+            history: None,
+            refresh,
         }
     }
-    result
-}
 
-pub struct History {
-    repos: Vec<PathBuf>,
-    trees: HashMap<String, usize>,
-}
-
-impl History {
-    pub fn read(checkout: &Path) -> Self {
-        let mut repos = Vec::new();
-        let mut trees = HashMap::new();
-        for (repo, reference) in references(checkout) {
-            if let Ok(ids) = text(git(&repo).args([
-                "rev-list",
-                "--no-commit-header",
-                "--format=%T",
-                reference,
-                "--",
-            ])) {
-                for id in ids.lines() {
-                    trees.entry(id.to_owned()).or_insert(repos.len());
-                }
-                repos.push(repo);
+    pub fn bases(&self) -> Vec<Base> {
+        let mut result = Vec::new();
+        for (repo, reference) in &self.refs {
+            if let Ok(id) =
+                text(git(repo).args(["rev-parse", "--verify", &format!("{reference}^{{tree}}")]))
+                && model::hex(&id, 40)
+                && !result.iter().any(|b: &Base| b.id == id)
+            {
+                result.push(Base {
+                    id,
+                    repo: repo.clone(),
+                });
             }
         }
-        Self { repos, trees }
+        result
     }
 
-    pub fn get(&self, id: &str) -> Option<Base> {
+    fn lookup(&mut self, build: &Snapshot) -> Option<Base> {
+        let trees = self.history.get_or_insert_with(|| {
+            let mut trees = HashMap::new();
+            for (i, (repo, reference)) in self.refs.iter().enumerate() {
+                if let Ok(ids) = text(git(repo).args([
+                    "rev-list",
+                    "--no-commit-header",
+                    "--format=%T",
+                    reference,
+                    "--",
+                ])) {
+                    for id in ids.lines() {
+                        trees.entry(id.to_owned()).or_insert(i);
+                    }
+                }
+            }
+            trees
+        });
+        let delta = build
+            .deltas
+            .iter()
+            .filter(|d| trees.contains_key(&d.base))
+            .min_by_key(|d| d.bytes)?;
         Some(Base {
-            id: id.to_owned(),
-            repo: self.repos[*self.trees.get(id)?].clone(),
+            id: delta.base.clone(),
+            repo: self.refs[trees[&delta.base]].0.clone(),
         })
+    }
+
+    pub async fn resolve(&mut self, build: &Snapshot, known: &[String]) -> Option<Base> {
+        let best = build.deltas.iter().min_by_key(|d| d.bytes)?;
+        if known.contains(&best.base) {
+            return None;
+        }
+        let mut base = self.lookup(build);
+        if base.is_none() && build.best(known).is_none() && std::mem::take(&mut self.refresh) {
+            let signed = releases(true).await;
+            if !signed.is_empty() {
+                self.refs.extend(signed);
+                self.history = None;
+                base = self.lookup(build);
+            }
+        }
+        base.filter(|b| !known.contains(&b.id))
     }
 }
 

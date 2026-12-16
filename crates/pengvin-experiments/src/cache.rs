@@ -269,19 +269,22 @@ impl Store {
     pub async fn select(
         &self,
         key: &str,
-        profile: &crate::Profile,
-        import_installed: bool,
+        revision: &str,
+        source: Option<PathBuf>,
+        nvidia: bool,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<PathBuf> {
         let dir = root().join(model::digest(key.as_bytes()));
         let cache = dir.join("cache");
-        storage::folder(&dir)?;
-        if !import_installed {
-            storage::folder(&cache)?;
+        if !dir.try_exists()? {
+            let old_key = format!("{revision}:{key}");
+            let old = root().join(model::digest(old_key.as_bytes()));
+            if old.join("cache").is_dir() {
+                fs::rename(old, &dir)?;
+            }
         }
-        if !cache.exists() {
-            let source = profile.shader_cache.clone();
-            let nvidia = profile.nvidia;
+        storage::folder(&dir)?;
+        if !cache.exists() && let Some(source) = source {
             let stop = cancel.clone();
             let dest = cache.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
@@ -293,8 +296,8 @@ impl Store {
             })
             .await??;
             anyhow::ensure!(!*cancel.borrow(), "experiment interrupted");
-            storage::folder(&cache)?;
         }
+        storage::folder(&cache)?;
         File::open(&dir)?.set_modified(SystemTime::now())?;
         Ok(cache)
     }

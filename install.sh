@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
-unstable_base=9e374e90e95f26d99777d8702fd67b930fd8b675
+unstable_base=dc305412b92c675586733b4abd6e9e3798f15495
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -55,9 +55,12 @@ sync_release() {
   rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
   progress sync
   if [[ ! -d $store ]]; then
+    [[ $sources == false ]] || return 0
     rad seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
   fi
-  timeout -k 3 120 rad sync --fetch --replicas 1 --timeout 90s --signed-refs-feature-level parent "rad:$rid" >&2 ||
+  local limit=120 duration=90s
+  if [[ $sources == true ]]; then limit=15; duration=10s; fi
+  timeout -k 3 "$limit" rad sync --fetch --replicas 1 --timeout "$duration" --signed-refs-feature-level parent "rad:$rid" >&2 ||
     stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
 }
 
@@ -69,6 +72,13 @@ revision() {
   git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null ||
     stop "Your Radicle copy of $1 is out of date. Check for updates again." 20
   echo "$commit"
+}
+
+check_revision() {
+  release=$(revision "$branch") || return
+  if previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null); then
+    git -C "$store" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
+  fi
 }
 
 repository() {
@@ -209,7 +219,7 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false refresh=false store signed previous
+  local branch=main option tip restore= history=false sources=false refresh=false store signed previous
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
   esac
@@ -218,6 +228,7 @@ main() {
       --unstable) branch=unstable ;;
       --progress) report=--progress ;;
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
+      --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
       --restore=*)
         restore=${option#*=}
@@ -247,10 +258,14 @@ main() {
   [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
   signed=$(rad inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
     [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
-  release=$(revision "$branch")
-  if previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null); then
-    git -C "$store" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
+  if [[ $sources == true ]]; then
+    printf '%s\0' "$store"
+    for branch in main unstable; do
+      (check_revision && printf '%s\0' "$release") || :
+    done
+    return
   fi
+  check_revision
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then

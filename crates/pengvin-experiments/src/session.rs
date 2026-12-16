@@ -499,10 +499,10 @@ async fn list(
     services: Services,
     profile: Option<String>,
     unavailable: HashSet<(i64, String)>,
+    refresh_sources: bool,
 ) -> Result<Available> {
-    let checkout = source::checkout();
-    let bases = source::bases(&checkout);
-    let history = std::cell::LazyCell::new(|| source::History::read(&checkout));
+    let mut sources = source::Sources::open(&source::checkout(), refresh_sources).await;
+    let bases = sources.bases();
     let mut unavailable_reason = None;
     let mut blocked = std::collections::HashMap::new();
     ensure!(
@@ -550,17 +550,9 @@ async fn list(
                 if caps.bases.len() >= Capabilities::BASE_LIMIT {
                     break;
                 }
-                let mut deltas = build.deltas.iter().collect::<Vec<_>>();
-                deltas.sort_by_key(|d| d.bytes);
-                for delta in deltas {
-                    if caps.bases.contains(&delta.base) {
-                        break;
-                    }
-                    if let Some(base) = history.get(&delta.base) {
-                        caps.bases.push(base.id.clone());
-                        worker.bases.push(base);
-                        break;
-                    }
+                if let Some(base) = sources.resolve(build, &caps.bases).await {
+                    caps.bases.push(base.id.clone());
+                    worker.bases.push(base);
                 }
             }
             let Some(offer) = caps.offer(row) else {
@@ -664,6 +656,7 @@ struct Session {
     active: Option<Active>,
     refreshing: Option<tokio::task::JoinHandle<Refreshed>>,
     refresh: bool,
+    refresh_sources: bool,
     automatic: Option<TimeLimit>,
     failed: HashSet<(i64, String)>,
     missed: HashSet<(i64, String)>,
@@ -720,6 +713,7 @@ impl Session {
             Vec::new()
         };
         let unavailable = self.history.unavailable(&browser.id())?;
+        let refresh_sources = std::mem::take(&mut self.refresh_sources);
         self.refreshing = Some(tokio::spawn(async move {
             let uploaded = match &participant {
                 Some(client) => uploads(pending, client).await,
@@ -732,6 +726,7 @@ impl Session {
                 services,
                 profile,
                 unavailable,
+                refresh_sources,
             )
             .await;
             Refreshed { listing, uploaded }
@@ -1010,6 +1005,7 @@ impl Session {
                 self.idle()?;
             }
             Command::Refresh { profile } => {
+                self.refresh_sources = true;
                 self.profile = profile;
                 self.invalidate();
                 self.refresh = true;
@@ -1068,6 +1064,7 @@ impl Session {
                 self.check_setup().await?;
                 self.profile = profile;
                 self.participate().await?;
+                self.refresh_sources = true;
                 self.automatic = Some(match seconds {
                     Some(s) => TimeLimit::Until(storage::now() + s),
                     None => TimeLimit::Unlimited,
@@ -1152,6 +1149,7 @@ async fn run(
         active: None,
         refreshing: None,
         refresh: false,
+        refresh_sources: false,
         automatic: None,
         failed: HashSet::new(),
         missed: HashSet::new(),

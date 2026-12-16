@@ -101,6 +101,11 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
             let item = item.expect("shader compilation input");
             if item.file_type().is_file() {
                 let relative = item.path().strip_prefix(root).unwrap();
+                if relative.starts_with("crates/pengvin-gpu/src/d3d12x/streamed_textures")
+                    || relative == Path::new("crates/pengvin-gpu/src/d3d12x/streamed_textures.rs")
+                {
+                    continue;
+                }
                 hash.update(relative.as_os_str().as_encoded_bytes());
                 hash.update(blake3::hash(&std::fs::read(item.path()).unwrap()).as_bytes());
             }
