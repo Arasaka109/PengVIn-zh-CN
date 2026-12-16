@@ -256,7 +256,6 @@ impl App {
             .chain(offers.into_iter().map(offer::Offer::row))
             .collect();
         self.show_mods(select);
-        self.fill_benchmark_blocker();
     }
 
     /// Apply the search, the counts and the chosen row to what was last read.

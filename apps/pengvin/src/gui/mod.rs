@@ -285,14 +285,6 @@ impl App {
         self.fill_mods(None);
     }
 
-    fn fill_benchmark_blocker(&self) {
-        let state = self.state.borrow();
-        let blocked = state.snapshot.as_ref()
-            .and_then(|snapshot| snapshot.loaded.as_ref().ok())
-            .and_then(|loaded| crate::benchmark::cli::blocker(&loaded.resolved.settings));
-        self.app().set_benchmark_blocker(s(blocked.unwrap_or_default()));
-    }
-
     fn fill(&self) {
         let app = self.app();
         {
@@ -314,7 +306,9 @@ impl App {
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
             app.set_ready(snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.plan.is_ok()));
             app.set_headline(s(view::headline(snapshot)));
-            self.fill_benchmark_blocker();
+            let blocked = snapshot.loaded.as_ref().ok()
+                .and_then(|loaded| crate::benchmark::cli::launch_blocker(&loaded.resolved.settings));
+            app.set_benchmark_blocker(s(blocked.unwrap_or_default()));
             app.set_benchmark_hud(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.hud));
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());

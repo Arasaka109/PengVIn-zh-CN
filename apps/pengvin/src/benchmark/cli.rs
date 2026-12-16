@@ -804,55 +804,60 @@ pub(crate) fn report(evidence: Evidence, status: Status) -> Result<(Report, Stat
 /// Stops a run of the embedded route before shaders compile when its export could only say `no`, as the launcher
 /// and the pause menu do. `--route` runs are ineligible diagnostics anyway, so they go ahead.
 fn refuse_ineligible(asked: &run::Asked) -> Result<(), Failure> {
-    match blocker(&asked.resolve()?.settings) {
+    match launch_blocker(&asked.resolve()?.settings) {
         Some(why) => Err(Failure::Config(why.into())),
         None => Ok(()),
     }
 }
 
-/// `mods`: a mod in `title.mods`, or a built-in one, is switched on.
-fn blocker_with_mods(settings: &Settings, mods: bool) -> Option<&'static str> {
-    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
-        Some("Benchmarks require a build without instrumentation.")
-    } else if settings.display.hud {
-        Some("Turn off MangoHud to run a benchmark.")
-    } else if !instruments_off_with_mods(settings, mods) {
-        Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
-    } else {
-        None
-    }
+pub(crate) fn launch_blocker(settings: &Settings) -> Option<&'static str> {
+    blocker_with_mods(settings, false)
 }
 
 pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
     blocker_with_mods(settings, crate::mods_folder::has_enabled_mods(settings.title.mods.as_deref()))
 }
 
-fn instruments_off_with_mods(settings: &Settings, mods: bool) -> bool {
-    !cfg!(feature = "diagnostics")
-        && !pengvin_probe::ON
-        && settings.dev.threads_log.is_none()
-        && !settings.dev.hold_watchdog
-        && !settings.dev.marks
-        && settings.dev.present_limit.is_none()
-        && !mods
-        && !pengvin_loader::mods::is_active()
-        && settings.dev.script.geometry_probe.is_none()
-        && settings.dev.draw_probe.is_none()
-        && !settings.display.hud
-        && settings.dev.keys.always.is_none()
-        && settings.dev.keys.world.is_none()
-        && !settings.driver.env.keys().any(|key| {
-            key.as_str() == "VK_INSTANCE_LAYERS" || key.as_str() == "VK_LOADER_LAYERS_ENABLE"
+fn blocker_with_mods(settings: &Settings, mods: bool) -> Option<&'static str> {
+    let dev = &settings.dev;
+    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
+        Some("Benchmarks require a build without instrumentation.")
+    } else if settings.display.hud {
+        Some("Turn off MangoHud to run a benchmark.")
+    } else if mods || pengvin_loader::mods::is_active() {
+        Some("Run the benchmark from the launcher to skip active mods.")
+    } else if dev.threads_log.is_some() {
+        Some("Remove dev.threads_log to run a benchmark.")
+    } else if dev.hold_watchdog {
+        Some("Turn off dev.hold_watchdog to run a benchmark.")
+    } else if dev.marks {
+        Some("Turn off dev.marks to run a benchmark.")
+    } else if dev.present_limit.is_some() {
+        Some("Remove dev.present_limit to run a benchmark.")
+    } else if dev.script.geometry_probe.is_some() {
+        Some("Remove dev.script.geometry_probe to run a benchmark.")
+    } else if dev.draw_probe.is_some() {
+        Some("Remove dev.draw_probe to run a benchmark.")
+    } else if dev.keys.always.is_some() {
+        Some("Remove dev.keys.always to run a benchmark.")
+    } else if dev.keys.world.is_some() {
+        Some("Remove dev.keys.world to run a benchmark.")
+    } else {
+        settings.driver.env.iter().find_map(|(key, value)| match key.as_str() {
+            "MANGOHUD" if value == "1" => Some("Remove driver.env.MANGOHUD to run a benchmark."),
+            "VK_INSTANCE_LAYERS" if !value.trim().is_empty() => {
+                Some("Remove driver.env.VK_INSTANCE_LAYERS to run a benchmark.")
+            }
+            "VK_LOADER_LAYERS_ENABLE" if !value.trim().is_empty() => {
+                Some("Remove driver.env.VK_LOADER_LAYERS_ENABLE to run a benchmark.")
+            }
+            _ => None,
         })
-        && !settings
-            .driver
-            .env
-            .iter()
-            .any(|(key, value)| key.as_str() == "MANGOHUD" && value == "1")
+    }
 }
 
 pub(crate) fn instruments_off(settings: &Settings) -> bool {
-    instruments_off_with_mods(settings, crate::mods_folder::has_enabled_mods(settings.title.mods.as_deref()))
+    blocker(settings).is_none()
 }
 
 pub(crate) fn tool_failure(error: impl std::fmt::Display) -> Failure {
@@ -1532,7 +1537,7 @@ wait
         assert_eq!(blocker_with_mods(&settings, false), None);
         assert_eq!(
             blocker_with_mods(&settings, true),
-            Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
+            Some("Run the benchmark from the launcher to skip active mods.")
         );
         settings.display.hud = true;
         assert_eq!(
