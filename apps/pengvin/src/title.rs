@@ -333,6 +333,14 @@ fn finish_play() {
     }
 }
 
+/// Whether this is a downtown or flight route run, which loads no mods.
+fn route_run() -> bool {
+    matches!(
+        pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
+        Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
+    )
+}
+
 pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     use pengvin_hle::{HleResolver, HostPolicy};
 
@@ -350,6 +358,12 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     if execute {
         check_cpu_features()?;
         pengvin_linux::wait::supported().map_err(anyhow::Error::msg)?;
+        // Before the network is cut, so programs started for mods can be given it.
+        if let Some(folder) = crate::settings::get().title.mods.as_deref()
+            && !route_run()
+        {
+            pengvin_loader::mods::start_programs(folder);
+        }
         // Must run before any thread starts: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` needs a single thread.
         pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
@@ -686,6 +700,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     } else {
         unsafe { pengvin_loader::resolution::apply_asked(base, size, output) }
     };
+    crate::pengvin_menu::native_extent::output_applied(applied_output);
     unsafe { pengvin_loader::resolution::apply_even_render_size(base, size, output) };
     let fsr4_applied = fsr4
         .is_some_and(|preset| unsafe { pengvin_loader::resolution::apply_upscaler(base, size, preset, display.upscaler, shared) });
@@ -991,17 +1006,13 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         line.push_str(arg);
     }
     pengvin_win32::crt::set_command_line(&line);
-    let route_run = matches!(
-        pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
-        Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
-    );
-    let builtins = crate::builtin_mods::locate();
+    let route_run = route_run();
     let mods = crate::settings::get().title.mods.as_deref();
     if let Some(mods_root) = mods {
         let prefs = crate::settings::written()
             .map(|w| crate::settings::legacy_mod_prefs(&w.file, w.profile.as_deref()))
             .unwrap_or_default();
-        crate::builtin_mods::migrate_legacy_setup(
+        crate::mods_folder::migrate_legacy_setup(
             mods_root,
             &pengvin_core::paths::mods(),
             &crate::settings::get().paths.saves,
@@ -1009,7 +1020,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             &prefs,
         );
     }
-    if let Some(mods_root) = crate::builtin_mods::loaded_root(mods, &builtins) {
+    if let Some(mods_root) = crate::mods_folder::loaded_root(mods) {
         if route_run {
             tracing::info!(
                 folder = %mods_root.display(),
@@ -1018,9 +1029,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         } else {
             // SAFETY: all built-in patches are in place and no title thread has started.
             if let Err(why) = unsafe {
-                pengvin_loader::mods::load_with_builtins(
+                pengvin_loader::mods::load(
                     mods_root,
-                    &builtins,
                     base,
                     &title.main.info,
                     pengvin_loader::mods::HostServices {
@@ -1383,6 +1393,7 @@ fn mod_gpu_services() -> pengvin_loader::mods::GpuServices {
         layer_clear: pengvin_gpu::d3d12x::texture_layers::clear,
         layer_clear_owner: pengvin_gpu::d3d12x::texture_layers::clear_owner,
         layer_laid: pengvin_gpu::d3d12x::texture_layers::laid,
+        screen_memory: pengvin_gpu::screen_memory,
     }
 }
 

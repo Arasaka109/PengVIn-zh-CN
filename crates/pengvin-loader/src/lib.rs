@@ -42,6 +42,7 @@ pub mod script_heap;
 pub mod route;
 mod native_catalog;
 pub mod mods;
+pub mod screens;
 pub mod script_hook;
 pub mod settings;
 pub mod gate_store;

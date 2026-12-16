@@ -281,6 +281,33 @@ impl Execution {
                 }
             }
         }
-        (0..self.measurements.len()).find_map(|pass| self.pass_issue(exp, pass))
+        if let Some(reason) = (0..self.measurements.len()).find_map(|pass| self.pass_issue(exp, pass)) {
+            return Some(reason);
+        }
+        if matches!(exp.settings.scenario, Scenario::Spin | Scenario::Aiming | Scenario::Stability) {
+            let passes = self.traces.iter().filter(|trace| !trace.diagnostic).collect::<Vec<_>>();
+            for (index, trace) in passes.iter().enumerate() {
+                for (prior, other) in passes[..index].iter().enumerate() {
+                    if trace.views.len() != other.views.len() {
+                        return Some("Camera checks differed between passes".into());
+                    }
+                    for (point, (a, b)) in trace.views.iter().zip(&other.views).enumerate() {
+                        if trace.end_us.is_some_and(|end| a.at_us > end)
+                            || other.end_us.is_some_and(|end| b.at_us > end)
+                        {
+                            continue;
+                        }
+                        let dot: f32 = a.forward.iter().zip(b.forward).map(|(u, v)| u * v).sum();
+                        if dot < 0. {
+                            return Some(format!(
+                                "Camera directions differed by more than 90° at point {} in passes {} and {}",
+                                point + 1, prior + 1, index + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }

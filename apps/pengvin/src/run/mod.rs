@@ -385,7 +385,12 @@ fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
-    let session = match Session::open(asked, command, Some(reporter)) {
+    let opened = if wanted.evidence {
+        Session::measurement(asked)
+    } else {
+        Session::open(asked, command, Some(reporter))
+    };
+    let session = match opened {
         Ok(session) => session,
         Err(failures) => return refused(reporter, &failures),
     };

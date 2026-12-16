@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS interruptions(
  attempts INTEGER NOT NULL, PRIMARY KEY(participant,experiment)
 );
 CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY, experiment INTEGER NOT NULL REFERENCES experiments, participant TEXT NOT NULL REFERENCES participants, gpu TEXT NOT NULL, outcome TEXT NOT NULL, submitted INTEGER NOT NULL, result BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS sample_versions(id TEXT PRIMARY KEY,revision TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS attempt_versions(
+ participant TEXT NOT NULL, experiment INTEGER NOT NULL REFERENCES experiments ON DELETE CASCADE,
+ revision TEXT NOT NULL, PRIMARY KEY(participant,experiment)
+);
+CREATE TRIGGER IF NOT EXISTS release_version AFTER DELETE ON reservations
+ WHEN NOT EXISTS(SELECT 1 FROM executions WHERE id=old.id) BEGIN
+ DELETE FROM sample_versions WHERE id=old.id;
+END;
 CREATE INDEX IF NOT EXISTS executions_peer ON executions(participant,experiment,outcome);
 CREATE INDEX IF NOT EXISTS executions_sample ON executions(experiment, outcome, gpu, participant);
 CREATE TABLE IF NOT EXISTS studio_version(singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -119,11 +128,9 @@ impl Host {
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
         db.execute_batch(SCHEMA)?;
+        Self::index_samples(&mut db)?;
         if db.table_exists(None, "trusted")? {
             Self::migrate_results(&mut db)?;
-        }
-        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 2 {
-            Self::check_evidence(&mut db)?;
         }
         Ok(Self {
             db,
@@ -255,14 +262,16 @@ impl Host {
         }
         Ok(out)
     }
-    fn counts(db: &Connection, id: i64, at: i64) -> Result<(u32, u32)> {
+    fn counts(db: &Connection, id: i64, revision: &str, at: i64) -> Result<(u32, u32)> {
         Ok(db
             .prepare_cached(
                 "SELECT
-            (SELECT COUNT(DISTINCT participant) FROM executions WHERE experiment=?1 AND outcome='completed'),
-            (SELECT COUNT(*) FROM reservations WHERE experiment=?1 AND expires>?2)",
+            (SELECT COUNT(DISTINCT participant) FROM executions JOIN sample_versions USING(id)
+             WHERE experiment=?1 AND outcome='completed' AND revision=?2),
+            (SELECT COUNT(*) FROM reservations JOIN sample_versions USING(id)
+             WHERE experiment=?1 AND expires>?3 AND revision=?2)",
             )?
-            .query_row(params![id, at], |r| Ok((r.get(0)?, r.get(1)?)))?)
+            .query_row(params![id, revision, at], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
     pub fn queue(&self) -> Result<Vec<QueueRow>> {
         self.queue_since(None, storage::now() as i64)
@@ -289,9 +298,10 @@ impl Host {
                 .into();
             }
             let priority = r.get(3)?;
-            let (done, running) = Self::counts(&self.db, id, at)?;
+            let revision = e.revision();
+            let (done, running) = Self::counts(&self.db, id, &revision, at)?;
             queue.push(QueueRow {
-                revision: e.revision(),
+                revision,
                 min_protocol: e.min_protocol,
                 position: r.get(4)?,
                 id,
@@ -323,19 +333,22 @@ impl Host {
         if !experiment.current() {
             return Ok(None);
         }
-        let (done, running) = Self::counts(db, id, now)?;
+        let revision = experiment.revision();
+        let (done, running) = Self::counts(db, id, &revision, now)?;
         if done + running >= experiment.sample.machines {
             return Ok(None);
         }
         let full_gpus = if let Some(max) = experiment.sample.max_per_gpu {
             let mut query = db.prepare_cached(
                 "SELECT gpu FROM (
-                SELECT gpu FROM executions WHERE experiment=?1 AND outcome='completed'
-                UNION ALL SELECT gpu FROM reservations WHERE experiment=?1 AND expires>?2
+                SELECT gpu FROM executions JOIN sample_versions USING(id)
+                WHERE experiment=?1 AND outcome='completed' AND revision=?4
+                UNION ALL SELECT gpu FROM reservations JOIN sample_versions USING(id)
+                WHERE experiment=?1 AND expires>?2 AND revision=?4
             ) GROUP BY gpu HAVING COUNT(*)>=?3",
             )?;
             query
-                .query_map(params![id, now, max], |row| row.get(0))?
+                .query_map(params![id, now, max, revision], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             Vec::new()
@@ -423,7 +436,14 @@ impl Host {
                 let Some(arch) = c.hardware.architecture else {
                     continue;
                 };
-                let n:u32=db.query_row("SELECT (SELECT COUNT(*) FROM executions JOIN cohort USING(id) WHERE experiment=?1 AND outcome='completed' AND architecture=?2)+(SELECT COUNT(*) FROM reservations WHERE experiment=?1 AND expires>?3 AND json_extract(capabilities,'$.hardware.architecture')=?2)",params![id,serde_json::to_value(arch)?.as_str(),now],|r|r.get(0))?;
+                let n: u32 = db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM executions JOIN cohort USING(id) JOIN sample_versions USING(id)
+                     WHERE experiment=?1 AND outcome='completed' AND architecture=?2 AND revision=?4)
+                     + (SELECT COUNT(*) FROM reservations JOIN sample_versions USING(id)
+                     WHERE experiment=?1 AND expires>?3 AND json_extract(capabilities,'$.hardware.architecture')=?2 AND revision=?4)",
+                    params![id, serde_json::to_value(arch)?.as_str(), now, exp.revision()],
+                    |r| r.get(0),
+                )?;
                 if n >= exp.target.distribution[&arch] {
                     continue;
                 }
@@ -447,11 +467,13 @@ impl Host {
             let used: bool = db.query_row(
                 "SELECT count(*) FILTER(WHERE outcome IN ('completed','supplemental'))>0
                      OR count(*) FILTER(WHERE outcome='failed')
-                      + coalesce((SELECT attempts FROM interruptions WHERE experiment=?1 AND participant=?2),0)
-                      + (SELECT count(*) FROM reservations WHERE experiment=?1 AND participant=?2
+                      + coalesce((SELECT attempts FROM interruptions JOIN attempt_versions USING(participant,experiment)
+                                  WHERE experiment=?1 AND participant=?2 AND revision=?6),0)
+                      + (SELECT count(*) FROM reservations JOIN sample_versions USING(id)
+                          WHERE experiment=?1 AND participant=?2 AND revision=?6
                           AND expires BETWEEN 1 AND ?4 AND id IS NOT ?5) >= ?3
-                 FROM executions WHERE experiment=?1 AND participant=?2",
-                params![id, peer, model::FAILURE_LIMIT, now, renewing],
+                 FROM executions JOIN sample_versions USING(id) WHERE experiment=?1 AND participant=?2 AND revision=?6",
+                params![id, peer, model::FAILURE_LIMIT, now, renewing, offer.experiment.revision()],
                 |r| r.get(0),
             )?;
             if !used {
@@ -498,6 +520,7 @@ impl Host {
         let cutoff = storage::now() as i64 - RECOVERY;
         Self::retire(&tx, cutoff, None)?;
         tx.execute("DELETE FROM runtime WHERE updated<?1 AND NOT EXISTS(SELECT 1 FROM reservations WHERE participant=runtime.participant AND experiment=runtime.experiment)",[cutoff])?;
+        tx.execute("DELETE FROM attempt_versions WHERE NOT EXISTS(SELECT 1 FROM runtime r WHERE r.participant=attempt_versions.participant AND r.experiment=attempt_versions.experiment) AND NOT EXISTS(SELECT 1 FROM interruptions i WHERE i.participant=attempt_versions.participant AND i.experiment=attempt_versions.experiment)", [])?;
         tx.execute("DELETE FROM participants WHERE abs(seen)<?1 AND NOT EXISTS(SELECT 1 FROM executions WHERE participant=participants.id) AND NOT EXISTS(SELECT 1 FROM reservations WHERE participant=participants.id)",[cutoff])?;
         tx.commit()?;
         Ok(())
@@ -511,8 +534,9 @@ impl Host {
     ) -> Result<bool> {
         let (done, same_gpu, same_arch): (u32, u32, u32) = db.query_row(
             "SELECT count(*),count(*) FILTER(WHERE gpu=?2),count(*) FILTER(WHERE architecture=?3)
-             FROM executions JOIN cohort USING(id) WHERE experiment=?1 AND outcome='completed'",
-            params![id, gpu, arch],
+             FROM executions JOIN cohort USING(id) JOIN sample_versions USING(id)
+             WHERE experiment=?1 AND outcome='completed' AND revision=?4",
+            params![id, gpu, arch, exp.revision()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let max_arch = if exp.target.distribution.is_empty() {
@@ -530,41 +554,80 @@ impl Host {
         db.execute("UPDATE runtime SET elapsed=elapsed+max(0,min(?3-updated,?4)),updated=?3 WHERE participant=?1 AND experiment=?2",params![peer,id,now,TTL])?;
         Ok(())
     }
-    fn check_evidence(db: &mut Connection) -> Result<()> {
+    fn index_samples(db: &mut Connection) -> Result<()> {
+        let upgrade = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 3;
+        let missing = "SELECT id,result FROM executions LEFT JOIN sample_versions USING(id) WHERE revision IS NULL";
+        let slots = "SELECT id,offer FROM reservations LEFT JOIN sample_versions USING(id) WHERE revision IS NULL";
+        if !upgrade && !db.prepare(missing)?.exists([])? && !db.prepare(slots)?.exists([])? {
+            return Ok(());
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut revisions = Vec::new();
         let mut excluded = Vec::new();
         {
-            let mut q = tx
-                .prepare("SELECT id,experiment,result FROM executions WHERE outcome='completed'")?;
+            let mut q = tx.prepare(missing)?;
             let mut rows = q.query([])?;
             while let Some(row) = rows.next()? {
-                let record = storage::record(row.get_ref(2)?.as_blob()?)?;
-                if record
-                    .execution
-                    .issue(&record.lease.offer.experiment)
-                    .is_some()
-                {
-                    excluded.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+                let record = storage::record(row.get_ref(1)?.as_blob()?)?;
+                let exp = &record.lease.offer.experiment;
+                let key: String = row.get(0)?;
+                if record.execution.outcome == Outcome::Completed && record.execution.issue(exp).is_some() {
+                    excluded.push(key.clone());
+                }
+                revisions.push((key, exp.revision()));
+            }
+            let mut q = tx.prepare(slots)?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                let offer: Offer = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                revisions.push((row.get(0)?, offer.experiment.revision()));
+            }
+        }
+        for (key, revision) in revisions {
+            tx.execute("INSERT INTO sample_versions VALUES(?1,?2)", params![key, revision])?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO attempt_versions
+             SELECT participant,experiment,revision FROM reservations JOIN sample_versions USING(id)
+             ORDER BY expires", [],
+        )?;
+        if upgrade {
+            let mut q = tx.prepare(
+                "SELECT participant,experiment,spec FROM interruptions JOIN experiments ON experiment=id
+                 UNION SELECT participant,experiment,spec FROM runtime JOIN experiments ON experiment=id",
+            )?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                let exp = storage::experiment(row.get_ref(2)?.as_str()?)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO attempt_versions VALUES(?1,?2,?3)",
+                    params![row.get_ref(0)?.as_str()?, row.get::<_, i64>(1)?, exp.revision()],
+                )?;
+            }
+        }
+        for key in excluded {
+            tx.execute("UPDATE executions SET outcome='supplemental' WHERE id=?1 AND outcome IN ('completed','pending')", [&key])?;
+            tx.execute("DELETE FROM evidence_previews WHERE id=?1", [&key])?;
+        }
+        let mut reopen = Vec::new();
+        {
+            let mut q = tx.prepare("SELECT id,spec FROM experiments WHERE state='completed'")?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                let exp = storage::experiment(row.get_ref(1)?.as_str()?)?;
+                if Self::counts(&tx, id, &exp.revision(), storage::now() as i64)?.0 < exp.sample.machines {
+                    reopen.push(id);
                 }
             }
         }
-        for (id, experiment) in &excluded {
-            tx.execute(
-                "UPDATE executions SET outcome='supplemental' WHERE id=?1",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE experiments SET state='open' WHERE id=?1 AND state='completed'",
-                [experiment],
-            )?;
+        for id in reopen {
+            tx.execute("UPDATE experiments SET state='open' WHERE id=?1", [id])?;
         }
-        if !excluded.is_empty() {
-            tx.execute(
-                "UPDATE studio_version SET identity=lower(hex(randomblob(12)))",
-                [],
-            )?;
+        tx.execute("UPDATE studio_version SET identity=lower(hex(randomblob(12)))", [])?;
+        if upgrade {
+            tx.pragma_update(None, "user_version", 3)?;
         }
-        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
         Ok(())
     }
@@ -572,8 +635,9 @@ impl Host {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = storage::now() as i64;
         let mut q = tx.prepare(
-            "SELECT e.id,e.experiment,e.gpu,c.architecture,x.spec,x.state
-             FROM executions e JOIN cohort c USING(id) JOIN experiments x ON x.id=e.experiment
+            "SELECT e.id,e.experiment,e.gpu,c.architecture,x.spec,x.state,v.revision
+             FROM executions e JOIN cohort c USING(id) JOIN sample_versions v USING(id)
+             JOIN experiments x ON x.id=e.experiment
              WHERE outcome='pending' ORDER BY submitted,e.rowid",
         )?;
         let mut rows = q.query([])?;
@@ -584,6 +648,7 @@ impl Host {
             let arch: Option<String> = r.get(3)?;
             let exp = storage::experiment(&r.get::<_, String>(4)?)?;
             let fits = r.get::<_, String>(5)? == "open"
+                && r.get_ref(6)?.as_str()? == exp.revision()
                 && Self::fits(&tx, id, &exp, &gpu, arch.as_deref())?;
             let outcome = if fits { "completed" } else { "supplemental" };
             tx.execute(
@@ -892,11 +957,21 @@ impl Host {
                     return Ok(Response::Unavailable);
                 }
                 Self::seen(&tx, peer, &capabilities, now)?;
-                tx.execute(
-                    "INSERT INTO runtime VALUES(?1,?2,?3,0) ON CONFLICT(participant,experiment) DO UPDATE SET updated=excluded.updated",
-                    params![peer, id, now],
-                )?;
                 Self::retire(&tx, now, Some((peer, id)))?;
+                let revision = offer.experiment.revision();
+                let changed = tx.execute(
+                    "INSERT INTO attempt_versions VALUES(?1,?2,?3) ON CONFLICT(participant,experiment)
+                     DO UPDATE SET revision=excluded.revision WHERE revision<>excluded.revision",
+                    params![peer, id, revision],
+                )?;
+                if changed != 0 {
+                    tx.execute("DELETE FROM interruptions WHERE participant=?1 AND experiment=?2", params![peer,id])?;
+                }
+                tx.execute(
+                    "INSERT INTO runtime VALUES(?1,?2,?3,0) ON CONFLICT(participant,experiment)
+                     DO UPDATE SET updated=excluded.updated,elapsed=CASE WHEN ?4 THEN 0 ELSE elapsed END",
+                    params![peer, id, now, changed != 0],
+                )?;
                 let key: String =
                     tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
                 tx.execute(
@@ -910,6 +985,10 @@ impl Host {
                         serde_json::to_string(&offer)?,
                         serde_json::to_string(&capabilities)?
                     ],
+                )?;
+                tx.execute(
+                    "INSERT INTO sample_versions VALUES(?1,?2)",
+                    params![key, revision],
                 )?;
                 tx.commit()?;
                 Ok(Response::Reserved(Box::new(Lease { id: key, offer })))
@@ -1019,7 +1098,8 @@ impl Host {
                     if busy {
                         return Ok(Response::Expired);
                     }
-                    if Self::offers(&tx, peer, &caps, now, Some(offer.id), Some(&lease))?.is_empty()
+                    if !Self::offers(&tx, peer, &caps, now, Some(offer.id), Some(&lease))?
+                        .iter().any(|o| o.experiment.revision() == offer.experiment.revision())
                     {
                         return Ok(Response::Expired);
                     }
@@ -1115,10 +1195,14 @@ impl Host {
         let id = offer.id;
         let gpu = caps.gpu_key();
         let architecture = serde_json::to_value(caps.hardware.architecture)?;
+        let current = storage::experiment(&tx.query_row(
+            "SELECT spec FROM experiments WHERE id=?1", [id], |row| row.get::<_, String>(0),
+        )?)?;
         let outcome = match execution.outcome {
             Outcome::Completed
-                if execution.issue(&offer.experiment).is_some()
-                    || !Self::fits(&tx, id, &offer.experiment, &gpu, architecture.as_str())? =>
+                if current.revision() != offer.experiment.revision()
+                    || execution.issue(&offer.experiment).is_some()
+                    || !Self::fits(&tx, id, &current, &gpu, architecture.as_str())? =>
             {
                 "supplemental"
             }
@@ -1160,13 +1244,13 @@ impl Host {
             params![peer, id],
         )?;
         if outcome == "completed" {
-            Self::finish_sample(&tx, id, &record.lease.offer.experiment, now)?;
+            Self::finish_sample(&tx, id, &current, now)?;
         }
         tx.commit()?;
         Ok(Response::Accepted)
     }
     fn finish_sample(db: &Connection, id: i64, exp: &Experiment, now: i64) -> Result<()> {
-        let done = Self::counts(db, id, now)?.0;
+        let done = Self::counts(db, id, &exp.revision(), now)?.0;
         if done >= exp.sample.machines {
             db.execute(
                 "UPDATE experiments SET state='completed' WHERE id=?1 AND state='open'",
@@ -1248,9 +1332,13 @@ impl Server {
         let peer = connection.remote_id().to_string();
         let _session = self.sessions.try_acquire()?;
         drop(admission);
-        let (mut send, mut recv) =
-            timeout(Duration::from_secs(2), connection.accept_bi()).await??;
-        let msg = timeout(Duration::from_secs(3), wire::header(&mut recv)).await??;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (mut send, mut recv) = tokio::time::timeout_at(deadline, connection.accept_bi())
+            .await.context("No request stream opened within 5 s")?
+            .context("Opening the request stream")?;
+        let msg = tokio::time::timeout_at(deadline, wire::header(&mut recv))
+            .await.context("Request header incomplete 5 s after connecting")?
+            .context("Reading the request header")?;
         let action = match &msg {
             Request::Submit { .. } => "upload",
             Request::Fetch { .. } => "download",
@@ -1298,16 +1386,15 @@ impl Server {
             Response::Unavailable
         });
         let budget = if matches!(reply, Response::Delta(_)) { wire::DOWNLOAD_BUDGET } else { wire::TIMEOUT };
-        let delivery = timeout(budget, wire::response(&mut send, &reply)).await;
-        if delivery.is_err()
-            && let Response::Delta(bytes) = &reply
-        {
-            eprintln!(
-                "Experiment download timed out before acknowledgement ({} bytes)",
-                bytes.len()
-            );
-        }
-        delivery?
+        timeout(budget, wire::response(&mut send, &reply))
+            .await
+            .with_context(|| match &reply {
+                Response::Delta(bytes) => format!(
+                    "Download of {} bytes not acknowledged within {} s", bytes.len(), budget.as_secs()
+                ),
+                _ => format!("No acknowledgement for {action} within {} s", budget.as_secs()),
+            })?
+            .with_context(|| format!("Sending the {action} response"))
     }
 }
 
@@ -1342,7 +1429,7 @@ pub async fn serve(path: PathBuf, key: iroh::SecretKey) -> Result<()> {
                 tokio::spawn(async move {
                     let Ok(Ok(connection))=tokio::time::timeout(Duration::from_secs(4),async{incoming.await}).await else {return};
                     if let Err(error) = server.handle(connection,slot).await {
-                        eprintln!("Experiment connection ended: {error}");
+                        eprintln!("Experiment connection ended: {error:#}");
                     }
                 });
             }

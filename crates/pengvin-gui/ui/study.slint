@@ -68,7 +68,8 @@ component Trials inherits Card {
     property <bool> numbered: !root.named || root.entry.repeated;
     property <bool> roles: root.entry.trials[0].role != "";
     in property <bool> stack;
-    property <length> reading-width: root.entry.draws ? 162px : 116px;
+    property <length> reading-width: root.entry.draws ? 144px : 116px;
+    property <length> tail-width: root.entry.draws ? root.reading-width : 104px;
     VerticalLayout { padding: Ink.space-2; spacing: Ink.space-1;
         HorizontalLayout { spacing: Ink.space-3; padding: Ink.space-2;
             if root.named && root.numbered: Caption { text: "Pass"; width: 44px; vertical-alignment: center; }
@@ -79,7 +80,7 @@ component Trials inherits Card {
             if root.entry.shader-study: Caption { text: "Failed"; width: 56px; horizontal-alignment: right; }
             if root.entry.shader-study: Caption { text: "Peak RAM"; width: 86px; horizontal-alignment: right; }
             if root.entry.trial-duration: Caption { text: "Duration"; width: 104px; horizontal-alignment: right; }
-            if root.entry.trial-tail != "": Caption { text: root.entry.trial-tail; width: 104px; horizontal-alignment: right; }
+            if root.entry.trial-tail != "": Caption { text: root.entry.trial-tail; width: root.tail-width; horizontal-alignment: right; }
             if root.entry.trial-reading: Caption { text: root.entry.trial-title; width: root.reading-width; horizontal-alignment: right; }
         }
         ScrollView { content-width: self.visible-width;
@@ -103,7 +104,7 @@ component Trials inherits Card {
                         if root.entry.shader-study: MonoText { text: trial.reused ? "–" : trial.failed; width: 56px; horizontal-alignment: right; vertical-alignment: center; }
                         if root.entry.shader-study: MonoText { text: trial.ram; width: 86px; horizontal-alignment: right; vertical-alignment: center; }
                         if root.entry.trial-duration: MonoText { text: trial.duration; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
-                        if root.entry.trial-tail != "": MonoText { text: trial.tail; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.trial-tail != "": MonoText { text: trial.tail; width: root.tail-width; horizontal-alignment: right; vertical-alignment: center; }
                         if root.entry.trial-reading: MonoText { text: trial.reading; width: root.reading-width; horizontal-alignment: right; vertical-alignment: center; font-weight: Ink.medium; }
                     }
                     if root.entry.graphs.length > 1 && trial.graph-index >= 0: Pressable {
@@ -129,7 +130,7 @@ component Measures inherits Card {
                 if root.compare: Caption { text: metric.variant; vertical-alignment: center; width: 122px; wrap: word-wrap; }
                 if root.compare: VerticalLayout { horizontal-stretch: 1; alignment: center; if metric.level >= 0: Meter { level: metric.level; fill: Ink.muted; } }
                 if !root.compare: Rectangle { horizontal-stretch: 1; }
-                MonoText { text: metric.reading; width: 110px; horizontal-alignment: right; vertical-alignment: center; }
+                MonoText { text: metric.reading; width: root.entry.draws ? 144px : 110px; horizontal-alignment: right; vertical-alignment: center; }
             }
         }
     }

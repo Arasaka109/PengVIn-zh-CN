@@ -20,6 +20,8 @@ pub mod hooks;
 pub mod input;
 pub mod layers;
 pub mod overlay;
+pub mod programs;
+pub mod screens;
 
 use actions::{Actions, ActionsApi, ActionsExt, ActionsExtApi};
 use audio::{Audio, AudioApi};
@@ -178,6 +180,9 @@ pub struct HostApi {
     pub natives_ext: ext::NativesExtApi,
     // ABI v1.3.
     pub texture_layers: TextureLayersApi,
+    // ABI v1.4.
+    pub screens: screens::ScreensApi,
+    pub programs: programs::ProgramsApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -257,11 +262,18 @@ impl Host {
             return None;
         }
         if (size as usize) < size_of::<HostApi>() {
+            let v1_3 = std::mem::offset_of!(HostApi, screens);
+            let known = if (size as usize) < v1_3 { v1_2 } else { v1_3 };
             let full = Box::leak(Box::new(std::mem::MaybeUninit::<HostApi>::uninit())).as_mut_ptr();
-            // SAFETY: the host has the v1.2 fields, and the one field after them is written here.
+            // SAFETY: the host has the fields up to `known`, and every field after them is written
+            // here.
             unsafe {
-                std::ptr::copy_nonoverlapping(api.cast::<u8>(), full.cast::<u8>(), v1_2);
-                (&raw mut (*full).texture_layers).write(TextureLayersApi::unsupported(0));
+                std::ptr::copy_nonoverlapping(api.cast::<u8>(), full.cast::<u8>(), known);
+                if known < v1_3 {
+                    (&raw mut (*full).texture_layers).write(TextureLayersApi::unsupported(0));
+                }
+                (&raw mut (*full).screens).write(screens::ScreensApi::unsupported(0));
+                (&raw mut (*full).programs).write(programs::ProgramsApi::unsupported(0));
             }
             return Some(Self { raw: full });
         }
@@ -378,6 +390,14 @@ impl Host {
 
     pub fn texture_layers(&self) -> TextureLayers<'_> {
         TextureLayers { api: &self.raw().texture_layers }
+    }
+
+    pub fn screens(&self) -> screens::Screens<'_> {
+        screens::Screens { api: &self.raw().screens }
+    }
+
+    pub fn programs(&self) -> programs::Programs<'_> {
+        programs::Programs { api: &self.raw().programs }
     }
 }
 
@@ -726,7 +746,28 @@ mod tests {
             ("HostApi.input_ext", offset_of!(HostApi, input_ext), 1048),
             ("HostApi.natives_ext", offset_of!(HostApi, natives_ext), 1104),
             ("HostApi.texture_layers", offset_of!(HostApi, texture_layers), 1136),
-            ("HostApi size", size_of::<HostApi>(), 1168),
+            ("HostApi.screens", offset_of!(HostApi, screens), 1168),
+            ("HostApi.programs", offset_of!(HostApi, programs), 1200),
+            ("HostApi size", size_of::<HostApi>(), 1216),
+            ("ScreensApi size", size_of::<screens::ScreensApi>(), 32),
+            ("ProgramsApi size", size_of::<programs::ProgramsApi>(), 16),
+            ("ScreenWatcher.on_read", offset_of!(screens::ScreenWatcher, on_read), 32),
+            ("ScreenWatcher size", size_of::<screens::ScreenWatcher>(), 40),
+            ("ScreenPaint.screen", offset_of!(screens::ScreenPaint, screen), 24),
+            ("ScreenPaint.pixels", offset_of!(screens::ScreenPaint, pixels), 32),
+            ("ScreenPaint.flags", offset_of!(screens::ScreenPaint, flags), 40),
+            ("ScreenPaint.when", offset_of!(screens::ScreenPaint, when), 56),
+            ("ScreenPaint size", size_of::<screens::ScreenPaint>(), 64),
+            ("ScreenPoint.colour", offset_of!(screens::ScreenPoint, colour), 8),
+            ("ScreenPoint size", size_of::<screens::ScreenPoint>(), 12),
+            ("ProgramRun.argv", offset_of!(programs::ProgramRun, argv), 8),
+            ("ProgramRun.input", offset_of!(programs::ProgramRun, input), 16),
+            ("ProgramRun.extra", offset_of!(programs::ProgramRun, extra), 20),
+            ("ProgramRun.flags", offset_of!(programs::ProgramRun, flags), 24),
+            ("ProgramRun size", size_of::<programs::ProgramRun>(), 32),
+            ("ProgramStarted.output", offset_of!(programs::ProgramStarted, output), 8),
+            ("ProgramStarted.extra", offset_of!(programs::ProgramStarted, extra), 16),
+            ("ProgramStarted size", size_of::<programs::ProgramStarted>(), 48),
             ("FibersApi size", size_of::<ext::FibersApi>(), 32),
             ("Draw2dApi size", size_of::<ext::Draw2dApi>(), 80),
             ("InputExtApi size", size_of::<ext::InputExtApi>(), 56),
@@ -1513,6 +1554,8 @@ mod tests {
             input_ext: ext::InputExtApi::unsupported(0),
             natives_ext: ext::NativesExtApi::unsupported(0),
             texture_layers: TextureLayersApi::unsupported(0),
+            screens: screens::ScreensApi::unsupported(0),
+            programs: programs::ProgramsApi::unsupported(0),
         }
     }
 
@@ -1699,14 +1742,32 @@ mod tests {
         let mut cb_small_host = ModCallbacks::default();
         assert!(!unsafe { run_entry::<CallbackPanicMod>(&small_host, &mut cb_small_host) });
 
-        // A host from before ABI v1.3 runs the mod; what it lacks refuses.
-        let mut older = mock_host_api(&log);
-        older.size = offset_of!(HostApi, texture_layers) as u32;
-        // SAFETY: what an older host leaves after its own table is not one.
-        unsafe { (&raw mut older.texture_layers).write_bytes(0xFF, 1) };
-        let host = unsafe { Host::from_raw(&older) }.unwrap();
-        assert_eq!(host.mod_id(), "test-mod");
-        assert!(!host.texture_layers().set(1, 1, &[0; 4], &[]));
+        // A host from before ABI v1.3 or v1.4 runs the mod; what it has is kept, what it lacks
+        // refuses.
+        unsafe extern "C" fn laid_seven(_: usize, _: u32, _: u32) -> u64 {
+            7
+        }
+        for (version, size, laid) in [
+            ("v1.2", offset_of!(HostApi, texture_layers), 0),
+            ("v1.3", offset_of!(HostApi, screens), 7),
+        ] {
+            let mut older = mock_host_api(&log);
+            older.size = size as u32;
+            older.texture_layers.laid = laid_seven;
+            // SAFETY: what an older host leaves after its own table is not one.
+            unsafe {
+                let tail = (&raw mut older).cast::<u8>().add(size);
+                tail.write_bytes(0xFF, size_of::<HostApi>() - size);
+            }
+            let host = unsafe { Host::from_raw(&older) }.unwrap();
+            assert_eq!(host.mod_id(), "test-mod", "{version}");
+            assert!(!host.texture_layers().set(1, 1, &[0; 4], &[]), "{version}");
+            assert_eq!(host.texture_layers().laid(1, 1), laid, "{version}");
+            assert!(!host.screens().unwatch(1), "{version}");
+            let started = host.programs().start(&["true"], None, 0, false);
+            let errno = started.err().and_then(|e| e.raw_os_error());
+            assert_eq!(errno, Some(38), "{version}");
+        }
 
         let valid_host = mock_host_api(&log);
         let mut small_cb = ModCallbacks {
@@ -1812,6 +1873,24 @@ _Static_assert(offsetof(pengvin_host_api_t, texture_layers) == {off_layers}, "Ho
 _Static_assert(sizeof(pengvin_texture_layers_api_t) == {layers_size}, "TextureLayersApi size");
 _Static_assert(sizeof(pengvin_texture_layer_t) == {layer_size}, "TextureLayer size");
 _Static_assert(offsetof(pengvin_texture_layer_t, boxes) == {off_boxes}, "TextureLayer.boxes");
+_Static_assert(offsetof(pengvin_host_api_t, screens) == {off_screens}, "HostApi.screens");
+_Static_assert(offsetof(pengvin_host_api_t, programs) == {off_programs}, "HostApi.programs");
+_Static_assert(sizeof(pengvin_screen_watcher_t) == {screen_watcher_size}, "ScreenWatcher size");
+_Static_assert(offsetof(pengvin_screen_watcher_t, on_read) == {off_on_read}, "ScreenWatcher.on_read");
+_Static_assert(sizeof(pengvin_screen_paint_t) == {screen_paint_size}, "ScreenPaint size");
+_Static_assert(offsetof(pengvin_screen_paint_t, when) == {off_when}, "ScreenPaint.when");
+_Static_assert(sizeof(pengvin_screen_point_t) == {screen_point_size}, "ScreenPoint size");
+_Static_assert(sizeof(pengvin_program_run_t) == {program_run_size}, "ProgramRun size");
+_Static_assert(offsetof(pengvin_program_run_t, flags) == {off_run_flags}, "ProgramRun.flags");
+_Static_assert(sizeof(pengvin_program_started_t) == {program_started_size}, "ProgramStarted size");
+_Static_assert(PENGVIN_SCREEN_WATCHER_SIZE_V1_4 == {screen_watcher_v1_4}, "ScreenWatcher::SIZE_V1_4");
+_Static_assert(PENGVIN_SCREEN_PAINT_SIZE_V1_4 == {screen_paint_v1_4}, "ScreenPaint::SIZE_V1_4");
+_Static_assert(PENGVIN_SCREEN_PAINT_BLEND == {screen_blend}, "ScreenPaint::BLEND");
+_Static_assert(PENGVIN_SCREEN_PAINT_MOST_POINTS == {screen_most_points}, "ScreenPaint::MOST_POINTS");
+_Static_assert(PENGVIN_PROGRAM_RUN_SIZE_V1_4 == {program_run_v1_4}, "ProgramRun::SIZE_V1_4");
+_Static_assert(PENGVIN_PROGRAM_STARTED_SIZE_V1_4 == {program_started_v1_4}, "ProgramStarted::SIZE_V1_4");
+_Static_assert(PENGVIN_PROGRAM_RUN_MOST_EXTRA == {program_most_extra}, "ProgramRun::MOST_EXTRA");
+_Static_assert(PENGVIN_PROGRAM_NETWORK == {program_network}, "ProgramRun::NETWORK");
 _Static_assert(sizeof(pengvin_fibers_api_t) == {fibers_size}, "FibersApi size");
 _Static_assert(sizeof(pengvin_draw2d_api_t) == {draw2d_size}, "Draw2dApi size");
 _Static_assert(sizeof(pengvin_input_ext_api_t) == {input_ext_size}, "InputExtApi size");
@@ -1866,6 +1945,24 @@ int pengvin_header_check_anchor(void) {{ return 0; }}
             layers_size = size_of::<TextureLayersApi>(),
             layer_size = size_of::<layers::TextureLayer>(),
             off_boxes = offset_of!(layers::TextureLayer, boxes),
+            off_screens = offset_of!(HostApi, screens),
+            off_programs = offset_of!(HostApi, programs),
+            screen_watcher_size = size_of::<screens::ScreenWatcher>(),
+            off_on_read = offset_of!(screens::ScreenWatcher, on_read),
+            screen_paint_size = size_of::<screens::ScreenPaint>(),
+            off_when = offset_of!(screens::ScreenPaint, when),
+            screen_point_size = size_of::<screens::ScreenPoint>(),
+            program_run_size = size_of::<programs::ProgramRun>(),
+            off_run_flags = offset_of!(programs::ProgramRun, flags),
+            program_started_size = size_of::<programs::ProgramStarted>(),
+            screen_watcher_v1_4 = screens::ScreenWatcher::SIZE_V1_4,
+            screen_paint_v1_4 = screens::ScreenPaint::SIZE_V1_4,
+            screen_blend = screens::ScreenPaint::BLEND,
+            screen_most_points = screens::ScreenPaint::MOST_POINTS,
+            program_run_v1_4 = programs::ProgramRun::SIZE_V1_4,
+            program_started_v1_4 = programs::ProgramStarted::SIZE_V1_4,
+            program_most_extra = programs::ProgramRun::MOST_EXTRA,
+            program_network = programs::ProgramRun::NETWORK,
             fibers_size = size_of::<ext::FibersApi>(),
             draw2d_size = size_of::<ext::Draw2dApi>(),
             input_ext_size = size_of::<ext::InputExtApi>(),

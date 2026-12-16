@@ -703,7 +703,7 @@ fn cpu_name(cpuinfo: &str) -> Option<String> {
             let value = value.trim();
             // Intel names carry a clock tail ("... CPU @ 3.70GHz"); the shareable fact filter
             // refuses `@`, and the clock is not part of the model.
-            value.split(" @ ").next().unwrap_or(value).trim().to_owned()
+            value.split(" @ ").next().unwrap_or(value).trim().replace(" w/ ", " with ")
         })
     })
 }

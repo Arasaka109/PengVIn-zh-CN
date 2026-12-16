@@ -289,7 +289,12 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         .into(),
         layer,
     });
-    let session = match Session::open(&asked, "pengvin benchmark", Some(reporter)) {
+    let opened = if cli.task.is_some() {
+        Session::measurement(&asked)
+    } else {
+        Session::open(&asked, "pengvin benchmark", Some(reporter))
+    };
+    let session = match opened {
         Ok(session) => session,
         Err(failures) => return Ok(run::refused(reporter, &failures)),
     };
@@ -819,7 +824,7 @@ fn blocker_with_mods(settings: &Settings, mods: bool) -> Option<&'static str> {
 }
 
 pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
-    blocker_with_mods(settings, crate::builtin_mods::has_enabled_mods(settings.title.mods.as_deref()))
+    blocker_with_mods(settings, crate::mods_folder::has_enabled_mods(settings.title.mods.as_deref()))
 }
 
 fn instruments_off_with_mods(settings: &Settings, mods: bool) -> bool {
@@ -847,7 +852,7 @@ fn instruments_off_with_mods(settings: &Settings, mods: bool) -> bool {
 }
 
 pub(crate) fn instruments_off(settings: &Settings) -> bool {
-    instruments_off_with_mods(settings, crate::builtin_mods::has_enabled_mods(settings.title.mods.as_deref()))
+    instruments_off_with_mods(settings, crate::mods_folder::has_enabled_mods(settings.title.mods.as_deref()))
 }
 
 pub(crate) fn tool_failure(error: impl std::fmt::Display) -> Failure {
@@ -1600,6 +1605,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         preference_error: None,
         certificate: pengvin_core::paths::data_home().join("benchmark-route.json"),
         config,
+        check_graphics: crate::settings::Settings::check_graphics,
         snapshot: Vec::new(),
     }
     .prepare(pengvin_hle::modules::experiment_preferences(

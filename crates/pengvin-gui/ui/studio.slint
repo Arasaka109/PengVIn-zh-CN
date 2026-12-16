@@ -178,19 +178,19 @@ component Measurements inherits Card {
     in-out property <int> reference;
     property <string> query;
     property <bool> compare: root.entry.variants > 1;
-    property <bool> show-earlier;
-    property <bool> previous: root.entry.earlier.length > 0 && root.show-earlier;
+    property <int> version-choice: -1;
+    property <bool> previous: root.entry.earlier.length > 0 && (root.version-choice == 1 || (root.version-choice < 0 && root.entry.runs.length == 0));
     property <[AdminRun]> source: root.previous ? root.entry.earlier : root.entry.runs;
     property <bool> measured: !root.previous && root.entry.metrics.length > 0;
     property <bool> single: !root.previous && root.entry.summary.length > 0;
     property <[AdminRun]> runs: root.query == "" ? root.source : ExperimentViews.run-filter(root.source, root.query);
     property <string> key: root.entry.key;
-    changed key => { root.query = ""; root.show-earlier = false; }
+    changed key => { root.query = ""; root.version-choice = -1; }
     VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
         if root.entry.earlier.length > 0: Segmented { width: 304px; label: "Experiment version";
             model: ["Current (" + root.entry.runs.length + ")", "Earlier (" + root.entry.earlier.length + ")"];
             current: root.previous ? 1 : 0;
-            picked(i) => { root.show-earlier = i == 1; root.query = ""; }
+            picked(i) => { root.version-choice = i; root.query = ""; }
         }
         if !root.previous && root.entry.device && !root.single: SectionTitle { text: "Device initialization time"; }
         if !root.previous && root.entry.failed > 0 && root.entry.runs.length > 1: Caption { text: root.entry.failed + " of " + root.entry.runs.length + " runs failed"; color: Ink.warn-text; }

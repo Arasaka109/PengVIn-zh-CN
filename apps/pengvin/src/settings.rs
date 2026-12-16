@@ -1720,7 +1720,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
         first_person: s.title.first_person,
         // A folder with nothing to load keeps the plain run's loader.
-        asi: s.title.mods.clone().filter(|root| crate::builtin_mods::has_enabled_mods(Some(root))),
+        asi: s.title.mods.clone().filter(|root| crate::mods_folder::has_enabled_mods(Some(root))),
         discord: s.discord.status.then(|| pengvin_loader::presence::Show {
             mission: s.discord.mission,
             location: s.discord.location,
@@ -2025,29 +2025,19 @@ mod tests {
 
     #[test]
     fn playing_without_mods_turns_off_every_mod_of_the_file_and_the_profile() {
-        // The folder's only mod is a built-in one, switched on there.
+        // The folder's only mod is a package, switched on there.
         let home = tempfile::tempdir().unwrap();
         let folder = home.path().join("mods");
-        let dir = home.path().join("menu");
+        let dir = folder.join("menu");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.toml"), "library = 'libmenu.so'\n").unwrap();
         std::fs::write(dir.join("libmenu.so"), b"").unwrap();
-        let built_in = pengvin_loader::mods::BuiltinMod {
-            id: "menu".into(),
-            name: "Menu".into(),
-            version: String::new(),
-            author: String::new(),
-            description: String::new(),
-            library: Some(dir.join("libmenu.so")),
-            dir,
-            missing_reason: None,
-            requires: Vec::new(),
-        };
         pengvin_loader::mods::save_enabled_override(&folder, "menu", true).unwrap();
         let on = format!("mods = '{}'\n", folder.display());
         let text = format!("game = \"/games/title\"\n[title]\n{on}\n[profile.modded.title]\n{on}");
         let loads = |profile, flags: &[Flag]| {
             let mods = resolved(&text, profile, flags).settings.title.mods;
-            crate::builtin_mods::loaded_root(mods.as_deref(), std::slice::from_ref(&built_in)).is_some()
+            crate::mods_folder::loaded_root(mods.as_deref()).is_some()
         };
         for profile in [None, Some("modded")] {
             assert!(loads(profile, &[]), "{profile:?}");

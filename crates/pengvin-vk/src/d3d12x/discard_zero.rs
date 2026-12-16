@@ -355,7 +355,7 @@ pub fn upscaling(render: [u32; 2], output: [u32; 2]) {
     TITLE.publish((render[0], render[1]), (output[0], output[1]));
 }
 
-pub(crate) fn sizes() -> ((u32, u32), (u32, u32)) {
+pub fn sizes() -> ((u32, u32), (u32, u32)) {
     TITLE.sizes()
 }
 

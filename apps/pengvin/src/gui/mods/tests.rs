@@ -14,7 +14,18 @@ fn entry(file: &str, name: &str, author: &str, version: &str) -> Entry {
         last: None,
         kerosene: None,
         readme: None,
+        data: None,
     }
+}
+
+/// Puts a package `id` with the library `name` into the mods folder `root`, as a build of it would.
+fn package(root: &std::path::Path, id: &str, name: &str) -> String {
+    let folder = root.join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let library = format!("lib{}.so", id.replace('-', "_"));
+    std::fs::write(folder.join("mod.toml"), format!("name = '{name}'\nlibrary = '{library}'\nenabled = false\n")).unwrap();
+    std::fs::write(folder.join(&library), super::kerosene::tests::library(name, "PengVIn")).unwrap();
+    format!("{id}/{library}")
 }
 
 #[test]
@@ -58,156 +69,140 @@ fn the_search_matches_title_byline_kind_and_file_in_lower_case() {
 }
 
 #[test]
-fn a_built_in_mod_is_switched_in_the_mods_folder_the_title_loads_and_only_once_built() {
+fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_switched_like_any_package() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::{BuiltinMod, discover_packages_with_builtins};
+    use pengvin_loader::mods::{discover_packages, switched_on};
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("config.toml");
     let fallback = home.path().join("mods");
     let chosen = home.path().join("chosen");
-    let built_in = |id: &str, library: Option<&str>| {
-        let dir = home.path().join("program").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let library = library.map(|name| dir.join(name));
-        if let Some(library) = &library {
-            std::fs::write(library, b"").unwrap();
-        }
-        BuiltinMod {
-            id: id.into(),
-            name: id.into(),
-            version: String::new(),
-            author: String::new(),
-            description: String::new(),
-            dir,
-            library,
-            missing_reason: Some("Build it first.".into()),
-            requires: Vec::new(),
-        }
-    };
-    let located = vec![built_in("cheat-menu", Some("libcheat_menu.so")), built_in("villain-wear", None)];
-    let readme = located[0].dir.join("README.md");
-    std::fs::write(&readme, "# Cheat Menu\n\nNoclip.").unwrap();
+    std::fs::create_dir_all(&fallback).unwrap();
+    std::fs::create_dir_all(&chosen).unwrap();
     let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
     app.state.borrow_mut().config = Some(file.clone());
-    {
-        let mut shelf = app.mods.borrow_mut();
-        shelf.fallback = fallback.clone();
-        shelf.located = Some(located.clone());
-        shelf.source = Some(Err("No source here.".into()));
-    }
+    app.mods.borrow_mut().fallback = fallback.clone();
     let row = |key: &str| app.mods_ui().get_items().iter().find(|row| row.file == key);
     let loads = |root: &std::path::Path| {
-        let plan = discover_packages_with_builtins(root, &located);
+        let plan = discover_packages(root);
         plan.load_order.iter().map(|&i| plan.all[i].id.clone()).collect::<Vec<_>>()
     };
     let names = |folder: &std::path::Path| format!("[title]\nmods = '{}'\n", folder.display());
-    // (case, config, the folder the title switches them in)
     for (case, config, root) in [("default folder", names(&fallback), &fallback), ("named folder", names(&chosen), &chosen)] {
         std::fs::write(&file, &config).unwrap();
         app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
-        app.fill_mods_now();
-        let menu = row("/cheat-menu").unwrap_or_else(|| panic!("{case}: no menu row"));
-        assert!(!menu.enabled && menu.switchable && menu.problem.is_empty(), "{case}: {menu:?}");
-        assert_eq!(menu.folder.as_str(), root.join(".pengvin/data/cheat-menu").to_str().unwrap(), "{case}");
-        assert_eq!(menu.readme.as_str(), readme.to_str().unwrap(), "{case}");
-        let wear = row("/villain-wear").unwrap_or_else(|| panic!("{case}: no wear row"));
-        assert!(!wear.switchable && wear.problem == "No source here.", "{case}: {wear:?}");
 
+        // Without a source, each says why and none can be switched on.
+        app.mods.borrow_mut().source = Some(Err("No source here.".into()));
+        app.fill_mods_now();
+        for key in ["/cheat-menu", "/villain-wear", "/kerosene"] {
+            let offer = row(key).unwrap_or_else(|| panic!("{case}: no {key} row"));
+            assert!(offer.offered && !offer.switchable && offer.problem == "No source here.", "{case}: {offer:?}");
+        }
         app.toggle_mod("/cheat-menu", true);
-        app.toggle_mod("/villain-wear", true);
         assert!(!app.mods_ui().get_build_busy(), "{case}: a build started without a source");
+
+        app.mods.borrow_mut().source = Some(Ok(()));
         app.fill_mods_now();
+        let offer = row("/cheat-menu").unwrap();
+        assert!(offer.switchable && !offer.enabled && offer.folder.is_empty(), "{case}: {offer:?}");
 
+        // Built into the folder: a package like any other, and offered no more.
+        let built = package(root, "cheat-menu", "Cheat Menu");
+        app.fill_mods_now();
+        assert!(row("/cheat-menu").is_none(), "{case}");
+        assert!(row("/villain-wear").is_some(), "{case}");
+        let menu = row(&built).unwrap_or_else(|| panic!("{case}: no package row"));
+        assert!(!menu.offered && !menu.enabled && menu.switchable, "{case}: {menu:?}");
+        assert_eq!(menu.folder.as_str(), root.join(".pengvin/data/cheat-menu").to_str().unwrap(), "{case}");
+
+        app.toggle_mod(&built, true);
         assert_eq!(loads(root), ["cheat-menu"], "{case}");
-        assert!(row("/cheat-menu").is_some_and(|row| row.enabled), "{case}");
-        assert!(row("/villain-wear").is_some_and(|row| !row.enabled), "{case}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), config, "{case}: the profile changed");
-
-        app.toggle_mod("/cheat-menu", false);
+        assert!(switched_on(root, "cheat-menu"), "{case}");
+        app.toggle_mod(&built, false);
         assert!(loads(root).is_empty(), "{case}: still on");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config, "{case}: the profile changed");
     }
-
-    // A mod in the folder with a built-in's id replaces it.
-    std::fs::create_dir_all(chosen.join("cheat-menu")).unwrap();
-    std::fs::write(chosen.join("cheat-menu/mod.toml"), "library = 'libcheat_menu.so'\n").unwrap();
-    app.fill_mods_now();
-    assert!(row("/cheat-menu").is_none());
-    assert!(row("/villain-wear").is_some());
-
-    // With mods off, none can be switched.
-    let off: Vec<_> = super::builtin::read(None, &located, None).into_iter().map(super::builtin::Found::row).collect();
-    assert_eq!(off.len(), 2);
-    assert!(off.iter().all(|row| !row.enabled && !row.switchable && !row.problem.is_empty()), "{off:?}");
 }
 
 #[test]
-fn a_built_in_mod_not_built_is_switched_on_to_build_it_when_this_program_can() {
-    use pengvin_loader::mods::BuiltinMod;
+fn a_finished_build_is_switched_on_once_and_a_failed_one_says_why() {
+    use super::super::{AppWindow, Preferences, assemble};
+    use pengvin_loader::mods::{discover_packages, save_enabled_override, switched_on};
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    let loads = |root: &std::path::Path| {
+        let plan = discover_packages(root);
+        plan.load_order.iter().map(|&i| plan.all[i].id.clone()).collect::<Vec<_>>()
+    };
+    let menu = crate::mod_builds::spec("cheat-menu").unwrap();
+    let wear = crate::mod_builds::spec("villain-wear").unwrap();
+    let root = home.path().join("mods");
+
+    // Failed: nothing is switched on, and the page says why.
+    app.mods_ui().set_build_busy(true);
+    app.mod_built(menu, &root, Err("Cheat Menu did not build.".into()));
+    assert!(!app.mods_ui().get_build_busy());
+    assert_eq!(app.app().get_message().as_str(), "Cheat Menu did not build.");
+    assert!(!switched_on(&root, "cheat-menu"));
+
+    // Built switched off: switched on.
+    package(&root, "cheat-menu", "Cheat Menu");
+    app.mods_ui().set_build_busy(true);
+    app.mod_built(menu, &root, Ok(()));
+    assert!(!app.mods_ui().get_build_busy());
+    assert!(app.app().get_message().is_empty(), "{}", app.app().get_message());
+    assert!(switched_on(&root, "cheat-menu"));
+
+    // Switched on before it was there: loads as it is.
+    save_enabled_override(&root, "villain-wear", true).unwrap();
+    package(&root, "villain-wear", "Villain Wear");
+    app.mod_built(wear, &root, Ok(()));
+    assert!(switched_on(&root, "villain-wear"));
+    assert_eq!(loads(&root), ["cheat-menu", "villain-wear"]);
+}
+
+#[test]
+fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
+    use super::offer::{Offer, read};
 
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("mods");
     std::fs::create_dir_all(&root).unwrap();
-    let located = vec![BuiltinMod {
-        id: "villain-wear".into(),
-        name: "Villain Wear".into(),
-        version: String::new(),
-        author: String::new(),
-        description: String::new(),
-        dir: home.path().join("program/villain-wear"),
-        library: None,
-        missing_reason: Some("Build it first.".into()),
-        requires: Vec::new(),
-    }];
-    let wear = |refused: Option<&str>| {
-        let rows: Vec<_> = super::builtin::read(Some(&root), &located, refused).into_iter().map(super::builtin::Found::row).collect();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        rows.into_iter().next().unwrap()
+    let rows = |source: Result<Option<crate::mod_builds::Source>, String>| {
+        read(&root, &source).into_iter().map(Offer::row).collect::<Vec<_>>()
     };
+
+    let offered = rows(Ok(None));
+    let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
+    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/kerosene"]);
+    assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first")), "{offered:?}");
+
     let another_build = "PengVIn's source checkout holds another build. Update PengVIn, then try again.";
-    assert!(super::builtin::unbuilt(&root, &located, "villain-wear"));
+    let refused = rows(Err(another_build.into()));
+    assert!(refused.iter().all(|row| !row.switchable && row.problem == another_build), "{refused:?}");
 
-    // Without a source, the row says why, not how a developer builds it.
-    let row = wear(Some(another_build));
-    assert!(!row.switchable && row.problem == another_build, "no source: {row:?}");
-    let row = wear(None);
-    assert!(row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first"), "off: {row:?}");
-
-    // Switched on in an earlier version, but not built for this one: off and on again builds it.
-    pengvin_loader::mods::save_enabled_override(&root, "villain-wear", true).unwrap();
-    let row = wear(None);
-    assert!(row.switchable && row.enabled && row.problem.contains("Switch it off and on again"), "on: {row:?}");
-    let row = wear(Some(another_build));
-    assert!(row.switchable && row.enabled && row.problem == another_build, "on, no source: {row:?}");
+    // Each in the folder, switched off: offered no more.
+    std::fs::create_dir_all(root.join("villain-wear")).unwrap();
+    std::fs::write(root.join("Kerosene.so.disabled"), b"").unwrap();
+    let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
+    assert_eq!(files, ["/cheat-menu"]);
 }
 
 #[test]
 fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use super::kerosene::tests::library;
-    use pengvin_loader::mods::BuiltinMod;
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("config.toml");
     let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
-    let builtin_dir = home.path().join("builtins/cheat-menu");
-    std::fs::create_dir_all(&builtin_dir).unwrap();
-    let builtin_lib = builtin_dir.join("libcheat_menu.so");
-    std::fs::write(&builtin_lib, library("Cheat Menu", "PengVIn")).unwrap();
-    app.mods.borrow_mut().located = Some(vec![BuiltinMod {
-        id: "cheat-menu".into(),
-        name: "Cheat Menu".into(),
-        version: "0.1.0".into(),
-        author: "PengVIn".into(),
-        description: String::new(),
-        dir: builtin_dir,
-        library: Some(builtin_lib),
-        missing_reason: None,
-        requires: Vec::new(),
-    }]);
+    app.mods.borrow_mut().source = Some(Ok(()));
     let folder = |name: &str, plugin: &str, enabled: bool| {
         let dir = home.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -217,18 +212,21 @@ fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
         }
         dir
     };
-    let (on, off, builtin_on) = (
+    let (on, off, package_on) = (
         folder("on", "Menu.so", true),
         folder("off", "Menu.so.disabled", false),
-        folder("builtin_on", "Menu.so.disabled", false),
+        folder("package_on", "Menu.so.disabled", false),
     );
-    pengvin_loader::mods::save_enabled_override(&builtin_on, "cheat-menu", true).unwrap();
+    package(&package_on, "cheat-menu", "Cheat Menu");
+    pengvin_loader::mods::save_enabled_override(&package_on, "cheat-menu", true).unwrap();
+    // Switched on in the folder, but not in it: nothing to load.
+    pengvin_loader::mods::save_enabled_override(&off, "villain-wear", true).unwrap();
     app.mods.borrow_mut().fallback = off.clone();
     let mods = |folder: &std::path::Path| format!("[title]\nmods = '{}'\n", folder.display());
     let cases = [
         ("every mod off in the folder", mods(&off), false),
         ("a mod on in the folder", mods(&on), true),
-        ("a built-in mod on over a folder with every file off", mods(&builtin_on), true),
+        ("a package on over a folder with every file off", mods(&package_on), true),
         ("a folder that can't be read", mods(&home.path().join("gone")), true),
     ];
     for (case, config, want) in cases {
@@ -337,55 +335,38 @@ fn the_page_shows_the_chosen_mods_readme_and_keeps_its_place_until_the_file_chan
 }
 
 #[test]
-fn villain_wear_row_reports_optional_assets_status() {
+fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::BuiltinMod;
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("mods");
     let file = home.path().join("config.toml");
     std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
-    let located: Vec<_> = ["cheat-menu", "villain-wear"]
-        .into_iter()
-        .map(|id| {
-            let dir = home.path().join("program").join(id);
-            std::fs::create_dir_all(&dir).unwrap();
-            let library = dir.join(format!("lib{}.so", id.replace('-', "_")));
-            std::fs::write(&library, b"").unwrap();
-            BuiltinMod {
-                id: id.into(),
-                name: id.into(),
-                version: String::new(),
-                author: String::new(),
-                description: String::new(),
-                dir,
-                library: Some(library),
-                missing_reason: None,
-                requires: Vec::new(),
-            }
-        })
-        .collect();
+    let wear_file = package(&root, "villain-wear", "Villain Wear");
+    let menu_file = package(&root, "cheat-menu", "Cheat Menu");
     let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
     app.state.borrow_mut().config = Some(file.clone());
     app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
-    app.mods.borrow_mut().located = Some(located);
+    app.mods.borrow_mut().source = Some(Ok(()));
     let row = |key: &str| app.mods_ui().get_items().iter().find(|row| row.file == key).unwrap();
 
     app.fill_mods_now();
-    let wear = row("/villain-wear");
+    let wear = row(&wear_file);
+    let data = root.join(".pengvin/data/villain-wear");
     assert_eq!(wear.styles, pengvin_gui::StylePack::Missing);
-    assert_eq!(row("/cheat-menu").styles, pengvin_gui::StylePack::Unavailable);
+    assert_eq!(wear.folder.as_str(), data.to_str().unwrap());
+    assert_eq!(row(&menu_file).styles, pengvin_gui::StylePack::Unavailable);
+    assert_eq!(row("/kerosene").styles, pengvin_gui::StylePack::Unavailable);
 
     app.mods_ui().set_chosen(wear);
     app.show_readme(true);
     assert!(app.mods_ui().get_readme().row_count() > 0, "embedded Villain Wear README should render");
 
-    let data = root.join(".pengvin/data/villain-wear");
     std::fs::create_dir_all(data.join("villain-wear-meshpatch")).unwrap();
     std::fs::write(data.join("villain-wear-meshpatch/index.tsv"), "ok\n").unwrap();
     std::fs::write(data.join("villain-wear-styles.tsv"), "ok\n").unwrap();
     app.fill_mods_now();
-    assert_eq!(row("/villain-wear").styles, pengvin_gui::StylePack::Other);
+    assert_eq!(row(&wear_file).styles, pengvin_gui::StylePack::Other);
 }

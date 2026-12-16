@@ -1,12 +1,15 @@
-//! The mods PengVIn builds only once a player wants them: Cheat Menu, Villain Wear and Kerosene.
-//! Neither the installer nor a preview builds them up front. Switching one on in the launcher builds
-//! it, and an update builds again only the ones switched on whose source changed.
+//! The mods PengVIn builds from its source once a player wants them: Cheat Menu, Villain Wear and
+//! Kerosene. [`SPECS`] is all PengVIn knows about them: where their source is, what their build
+//! depends on, and how each sits in a mods folder. Once built, they are mods like any other.
 //!
-//! An installed PengVIn keeps each build under `<data home>/mod-builds/<id>/<key>/`, where the key
-//! names the source the build came from (the trees of `mods/<id>` and of the crates and files it is
-//! built with), so a build carries over to every later release that leaves that source alone.
+//! Switching one on in the launcher builds it into the mods folder the Mods page lists, and an
+//! update builds again only the ones switched on whose source changed. An installed PengVIn keeps
+//! each build under `<data home>/mod-builds/<id>/<key>/`, where the key names the source the build
+//! came from (the trees of the mod's folder and of what it is built with), so a build carries over
+//! to every later release that leaves that source alone.
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,28 +17,33 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use pengvin_core::paths;
 
-pub struct Spec {
-    /// The folder under `mods/`, and the loader's id for a built-in.
-    pub id: &'static str,
-    pub name: &'static str,
-    /// Cargo's name for it.
-    pub package: &'static str,
-    /// The library cargo writes, for a mod that is not a built-in: a built-in's is in
-    /// `builtin_mods`, where the loader looks for it.
-    library: Option<&'static str>,
-    /// A built-in goes into the install's own `mods/<id>/`; Kerosene goes into the mods folder.
-    pub built_in: bool,
-    /// Its build compiles C++ too.
-    cxx: bool,
+/// How a mod sits in a mods folder.
+pub enum Form {
+    /// A package folder `<mods>/<id>/` holding the library and `extras` from the mod's source
+    /// folder. The loader takes the package's id from the folder's name, so the folder's switch
+    /// (`.pengvin/state.toml`) and data (`.pengvin/data/<id>/`) are keyed by it.
+    Package { extras: &'static [&'static str] },
+    /// Kerosene's own: `Kerosene.so`, switched by its name, with its data (see `install::kerosene`).
+    Kerosene,
 }
 
-impl Spec {
+pub struct Spec {
+    /// Its folder in a mods folder, which is its id there, and its folder of kept builds.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub author: &'static str,
+    pub description: &'static str,
+    /// Cargo's name for it.
+    package: &'static str,
     /// The library cargo writes.
-    pub fn built(&self) -> &'static str {
-        self.library
-            .or_else(|| crate::builtin_mods::library(self.id))
-            .unwrap_or_default()
-    }
+    pub library: &'static str,
+    /// Its source folder in the checkout.
+    folder: &'static str,
+    /// The other files and folders of the checkout its build depends on.
+    depends: &'static [&'static str],
+    /// Its build compiles C++ too.
+    cxx: bool,
+    pub form: Form,
 }
 
 pub const KEROSENE: &str = "kerosene";
@@ -44,50 +52,128 @@ pub static SPECS: [Spec; 3] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
+        author: "PengVIn",
+        description: "F11, or Down and Y on a controller, opens player, vehicle, teleport, weather and world options in the title.",
         package: "cheat-menu",
-        library: None,
-        built_in: true,
+        library: "libcheat_menu.so",
+        folder: "mods/cheat-menu",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: false,
+        form: Form::Package { extras: &["mod.toml"] },
     },
     Spec {
         id: "villain-wear",
         name: "Villain Wear",
+        author: "Villain",
+        description: "Change outfits, hair, face and body, or switch characters.",
         package: "villain-wear",
-        library: None,
-        built_in: true,
+        library: "libvillain_wear.so",
+        folder: "mods/villain-wear",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: false,
+        form: Form::Package { extras: &["mod.toml", "release-render.txt"] },
     },
     Spec {
         id: KEROSENE,
         name: "Kerosene",
+        author: "ACDevkit",
+        description: "A trainer and sandbox menu that F4 opens.",
         package: "kerosene",
-        library: Some("libkerosene.so"),
-        built_in: false,
+        library: "libkerosene.so",
+        folder: "mods/kerosene",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: true,
+        form: Form::Kerosene,
     },
 ];
 
-/// Files a built-in keeps beside its library.
-pub const EXTRAS: [&str; 2] = ["mod.toml", "release-render.txt"];
-
-/// The files and trees of the checkout every one of these mods is built with, besides its own folder.
-/// Cheat Menu takes its font from `pengvin-vk`.
-const SHARED: [&str; 6] = [
-    "crates/pengvin-mod",
-    "crates/pengvin-vk/src/hud/font.bin",
-    "Cargo.lock",
-    "Cargo.toml",
-    "rust-toolchain.toml",
-    ".cargo",
-];
+/// The file in a package folder that marks the package as PengVIn's build of the mod.
+const MARK: &str = ".pengvin-build";
 
 pub fn spec(id: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|spec| spec.id == id)
 }
 
+impl Spec {
+    /// Whether it is in the mods folder `mods`, switched on or off.
+    pub fn present(&self, mods: &Path) -> bool {
+        match self.form {
+            Form::Package { .. } => mods.join(self.id).symlink_metadata().is_ok(),
+            Form::Kerosene => crate::install::kerosene::present(mods),
+        }
+    }
+
+    /// Whether the mods folder `mods` has it switched on, whether or not it is there.
+    pub fn switched_on(&self, mods: &Path) -> bool {
+        match self.form {
+            Form::Package { .. } => pengvin_loader::mods::switched_on(mods, self.id),
+            Form::Kerosene => crate::install::kerosene::switched_on(mods),
+        }
+    }
+
+    /// The file a mods folder lists for it once it is there, switched off: what the Mods page
+    /// switches on after building it.
+    pub fn listed(&self) -> String {
+        match self.form {
+            Form::Package { .. } => format!("{}/{}", self.id, self.library),
+            Form::Kerosene => crate::install::kerosene::SWITCHED_OFF.to_owned(),
+        }
+    }
+
+    /// Whether its package folder in `mods`, if there is one, is PengVIn's build, so PengVIn may
+    /// replace or remove it. One without [`MARK`] is someone else's, such as a player's own
+    /// build of the mod, and is left as it is.
+    fn ours(&self, mods: &Path) -> bool {
+        let folder = mods.join(self.id);
+        match self.form {
+            Form::Package { .. } => folder.symlink_metadata().is_err() || folder.join(MARK).is_file(),
+            Form::Kerosene => true,
+        }
+    }
+
+    /// Takes the files it put into `mods` out of it, and leaves its data and its switch.
+    fn remove(&self, mods: &Path) -> Result<()> {
+        let Form::Package { extras } = self.form else {
+            return crate::install::kerosene::remove_switched_off(mods);
+        };
+        if !self.ours(mods) {
+            return Ok(());
+        }
+        let folder = mods.join(self.id);
+        for name in std::iter::once(self.library).chain(extras.iter().copied()) {
+            let file = folder.join(name);
+            match fs::remove_file(&file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| file.display().to_string());
+                }
+                _ => {}
+            }
+        }
+        // Left there, still marked as PengVIn's, if something else is in it.
+        let only_mark = fs::read_dir(&folder).into_iter().flatten().all(|entry| entry.is_ok_and(|entry| entry.file_name() == MARK));
+        if only_mark {
+            let _ = fs::remove_file(folder.join(MARK));
+            let _ = fs::remove_dir(&folder);
+        }
+        Ok(())
+    }
+}
+
+/// A build: its library, and the folder that holds a package's extras.
+struct Built {
+    library: PathBuf,
+    extras: PathBuf,
+}
+
+impl Built {
+    fn kept(spec: &Spec, folder: PathBuf) -> Self {
+        Self { library: folder.join(spec.library), extras: folder }
+    }
+}
+
 /// Where a mod is built from.
 pub struct Source {
-    /// The checkout, with `mods/<id>` in it.
+    /// The checkout.
     pub root: PathBuf,
     /// Cargo's target folder.
     target: PathBuf,
@@ -130,7 +216,6 @@ impl Source {
         if let Some(target) = dir.parent()
             && let Some(root) = target.parent()
             && root.join("Cargo.toml").is_file()
-            && root.join("mods").is_dir()
             && let Some(profile) = dir.file_name().and_then(|name| name.to_str())
         {
             return Ok(Self {
@@ -148,14 +233,26 @@ impl Source {
         self.folder(spec).join("Cargo.toml").is_file()
     }
 
-    /// Whether switching `spec` on builds it from here. Kerosene goes into the mods folder an
-    /// installed PengVIn loads, so only an installed one builds it, never a development build.
-    pub fn builds(&self, spec: &Spec) -> bool {
-        self.has(spec) && (spec.built_in || self.store.is_some())
+    /// Why switching `spec` on can't build it into the mods folder `mods` from here; `None` when
+    /// it can.
+    pub fn refuses(&self, spec: &Spec, mods: &Path) -> Option<String> {
+        let installed = crate::install::installed().is_some().then(paths::mods);
+        self.refuses_beside(spec, mods, installed.as_deref())
+    }
+
+    /// [`Self::refuses`], with `installed` the mods folder an installed PengVIn loads, if there is
+    /// one. A development build leaves that folder alone: what it builds would load there.
+    fn refuses_beside(&self, spec: &Spec, mods: &Path, installed: Option<&Path>) -> Option<String> {
+        if !self.has(spec) {
+            return Some(format!("This PengVIn's source has no {}.", spec.name));
+        }
+        let same = |a: &Path, b: &Path| a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
+        (self.store.is_none() && installed.is_some_and(|installed| same(mods, installed)))
+            .then(|| "The installed PengVIn uses this mods folder. Choose another one to build mods here.".to_owned())
     }
 
     fn folder(&self, spec: &Spec) -> PathBuf {
-        self.root.join("mods").join(spec.id)
+        self.root.join(spec.folder)
     }
 
     /// The folder cargo writes the library to.
@@ -200,71 +297,88 @@ impl Source {
                 None => bail!("{} did not build: {why}", spec.name),
             }
         }
-        let library = self.out().join(spec.built());
+        let library = self.out().join(spec.library);
         ensure!(library.is_file(), "cargo built no {}", library.display());
         Ok(library)
     }
 
-    /// Names the source a build of `spec` comes from: the git objects of its folder and of
-    /// [`SHARED`] at the checkout's HEAD, and the CPU it is built for, since `.cargo` builds for
+    /// Names the source a build of `spec` comes from: the git objects of its folder and of what it
+    /// depends on at the checkout's HEAD, and the CPU it is built for, since `.cargo` builds for
     /// the host's.
     fn key(&self, spec: &Spec) -> Result<String> {
-        let folder = format!("mods/{}", spec.id);
-        let mut args = vec!["ls-tree", "HEAD", "--", folder.as_str()];
-        args.extend(SHARED);
+        let mut args = vec!["ls-tree", "HEAD", "--", spec.folder];
+        args.extend(spec.depends);
         let listed = git(&self.root, &args)?;
-        ensure!(listed.contains(&folder), "{} is not in this build's source", spec.name);
+        ensure!(listed.contains(spec.folder), "{} is not in this build's source", spec.name);
         let cpu = cpu(&fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
         Ok(crate::setup::tool::sha1(&[spec.id.as_bytes(), b"\0", listed.as_bytes(), b"\0", cpu.as_bytes()]))
     }
 
-    /// Keeps `library`, with a built-in's [`EXTRAS`] from the checkout, in `store` as the build of
-    /// `spec` for `key`, in place of any other, and returns the folder that holds it.
-    fn keep(&self, store: &Path, spec: &Spec, key: &str, library: &Path) -> Result<PathBuf> {
+    /// Keeps `library`, with a package's extras from the checkout, in `store` as the build of
+    /// `spec` for `key`, in place of any other.
+    fn keep(&self, store: &Path, spec: &Spec, key: &str, library: &Path) -> Result<Built> {
         let folder = store.join(spec.id);
         let partial = folder.join(format!(".{key}.partial"));
         let _ = fs::remove_dir_all(&partial);
         fs::create_dir_all(&partial).with_context(|| partial.display().to_string())?;
-        fs::copy(library, partial.join(spec.built())).with_context(|| library.display().to_string())?;
-        for extra in EXTRAS {
-            let from = self.folder(spec).join(extra);
-            if from.is_file() {
-                fs::copy(&from, partial.join(extra)).with_context(|| from.display().to_string())?;
+        fs::copy(library, partial.join(spec.library)).with_context(|| library.display().to_string())?;
+        if let Form::Package { extras } = spec.form {
+            for extra in extras {
+                let from = self.folder(spec).join(extra);
+                if from.is_file() {
+                    fs::copy(&from, partial.join(extra)).with_context(|| from.display().to_string())?;
+                }
             }
         }
         let kept = folder.join(key);
         let _ = fs::remove_dir_all(&kept);
         fs::rename(&partial, &kept).with_context(|| kept.display().to_string())?;
         prune(store, spec, key);
-        Ok(kept)
+        Ok(Built::kept(spec, kept))
     }
 
-    /// The folder holding `spec`'s library (and a built-in's extras): the kept build for this
-    /// source when there is one, else a new build. `log` takes cargo's output.
-    fn build(&self, spec: &Spec, log: Option<&Path>) -> Result<PathBuf> {
+    /// The build of `spec` for this source: the kept one when there is one, else a new build.
+    /// `log` takes cargo's output.
+    fn build(&self, spec: &Spec, log: Option<&Path>) -> Result<Built> {
         let Some(store) = &self.store else {
-            self.cargo(spec, log)?;
-            return Ok(self.out());
+            let library = self.cargo(spec, log)?;
+            return Ok(Built { library, extras: self.folder(spec) });
         };
         let key = self.key(spec)?;
         if let Some(kept) = kept(store, spec, &key) {
-            return Ok(kept);
+            return Ok(Built::kept(spec, kept));
         }
         let library = self.cargo(spec, log)?;
         self.keep(store, spec, &key, &library)
     }
 
-    /// Kerosene's data, which goes with its library into the mods folder.
-    fn kerosene_data(&self) -> [PathBuf; 2] {
-        let folder = self.root.join("mods").join(KEROSENE);
-        [folder.join("upstream/data"), folder.join("data")]
+    /// Puts `built` into the mods folder `mods`, in the state the player left it.
+    fn place(&self, spec: &Spec, built: &Built, mods: &Path) -> Result<()> {
+        let Form::Package { extras } = spec.form else {
+            let folder = self.folder(spec);
+            let data = [folder.join("upstream/data"), folder.join("data")];
+            return crate::install::kerosene::install(&built.library, data, mods).map(drop);
+        };
+        let dest = mods.join(spec.id);
+        ensure!(spec.ours(mods), "{} is someone else's {}, so it is left as it is", dest.display(), spec.name);
+        fs::create_dir_all(&dest).with_context(|| dest.display().to_string())?;
+        let mark = dest.join(MARK);
+        fs::write(&mark, "").with_context(|| mark.display().to_string())?;
+        copy_over(&built.library, &dest.join(spec.library))?;
+        for extra in extras {
+            let from = built.extras.join(extra);
+            if from.is_file() {
+                copy_over(&from, &dest.join(extra))?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// The build of `spec` kept in `store` for `key`, when there is one.
+/// The folder of the build of `spec` kept in `store` for `key`, when there is one.
 fn kept(store: &Path, spec: &Spec, key: &str) -> Option<PathBuf> {
     let folder = store.join(spec.id).join(key);
-    folder.join(spec.built()).is_file().then_some(folder)
+    folder.join(spec.library).is_file().then_some(folder)
 }
 
 /// Removes every build of `spec` kept in `store` but the one for `key`.
@@ -273,31 +387,6 @@ fn prune(store: &Path, spec: &Spec, key: &str) {
         if entry.file_name() != key {
             let _ = fs::remove_dir_all(entry.path());
         }
-    }
-}
-
-/// Puts a built-in's build (the folder holding its library and extras) into the install folder
-/// `install`, at `mods/<id>/`, where the loader finds it beside `pengvin`.
-fn place_built_in(spec: &Spec, from: &Path, install: &Path) -> Result<()> {
-    let dest = install.join("mods").join(spec.id);
-    fs::create_dir_all(&dest).with_context(|| dest.display().to_string())?;
-    copy_over(&from.join(spec.built()), &dest.join(spec.built()))?;
-    for extra in EXTRAS {
-        let extra_from = from.join(extra);
-        if extra_from.is_file() {
-            copy_over(&extra_from, &dest.join(extra))?;
-        }
-    }
-    Ok(())
-}
-
-/// Puts `spec`'s build where this program's loader finds it: a built-in into the install folder
-/// `install`, Kerosene into the mods folder `mods`, in the state the player left it.
-fn place(source: &Source, spec: &Spec, from: &Path, install: &Path, mods: &Path) -> Result<()> {
-    if spec.built_in {
-        place_built_in(spec, from, install)
-    } else {
-        crate::install::kerosene::install(&from.join(spec.built()), source.kerosene_data(), mods).map(drop)
     }
 }
 
@@ -316,63 +405,72 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What `pengvin install` does with these mods, for the install folder `install` built from
-/// `source` (the installer's checkout). A mod with a kept build for this source is installed. One
-/// without is built first when `on` says it is switched on. One switched off waits until a player
-/// switches it on: its builds of other source are removed, and so is a switched-off Kerosene's
-/// library, which was built from one of them. `adopt` is the folder where an installer from before
-/// on-demand builds left every mod built at this source: those are kept as they are instead of
-/// built again. A mod that does not build is reported and left out, and the install stands.
-pub fn install(source: &Source, install: &Path, mods: &Path, adopt: Option<&Path>, on: impl Fn(&Spec) -> bool) {
+/// What `pengvin install` does with these mods, built from `source` (the installer's checkout),
+/// in each of the mods folders `folders`. Where a mod is switched on, or is there, it gets the
+/// build kept for this source; one switched on is built first when none is kept. Where it is
+/// switched off and none is kept, its build from other source leaves the folder (its data and
+/// switch stay), and the Mods page offers it again. `adopt` is the folder where an installer from
+/// before on-demand builds left every mod built at this source: those are kept as they are instead
+/// of built again. A package folder PengVIn did not build is left alone. A mod that does not
+/// build is reported and left out, and the install stands.
+pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
     let Some(store) = &source.store else { return };
     for spec in &SPECS {
         if !source.has(spec) {
             continue;
         }
-        let found = (|| -> Result<Option<PathBuf>> {
+        let wanted: Vec<(&Path, bool)> = folders
+            .iter()
+            .map(|mods| (mods.as_path(), spec.switched_on(mods)))
+            .filter(|&(mods, on)| (on || spec.present(mods)) && spec.ours(mods))
+            .collect();
+        let built = (|| -> Result<Option<Built>> {
             let key = source.key(spec)?;
             if let Some(kept) = kept(store, spec, &key) {
-                return Ok(Some(kept));
+                return Ok(Some(Built::kept(spec, kept)));
             }
-            if let Some(library) = adopt.map(|folder| folder.join(spec.built())).filter(|library| library.is_file()) {
+            if let Some(library) = adopt.map(|folder| folder.join(spec.library)).filter(|library| library.is_file()) {
                 return source.keep(store, spec, &key, &library).map(Some);
             }
-            if !on(spec) {
+            if !wanted.iter().any(|&(_, on)| on) {
                 prune(store, spec, &key);
-                if !spec.built_in {
-                    crate::install::kerosene::remove_switched_off(mods)?;
-                }
                 return Ok(None);
             }
             println!("==> Building {}, which is switched on", spec.name);
             let library = source.cargo(spec, None)?;
             source.keep(store, spec, &key, &library).map(Some)
         })();
-        match found.and_then(|found| found.map(|from| place(source, spec, &from, install, mods)).transpose()) {
-            Ok(Some(())) => println!("installed {}", spec.name),
-            Ok(None) => {}
-            Err(why) => eprintln!("pengvin: {} was not installed: {why:#}", spec.name),
+        let built = match built {
+            Ok(built) => built,
+            Err(why) => {
+                eprintln!("pengvin: {} was not installed: {why:#}", spec.name);
+                continue;
+            }
+        };
+        for (mods, _) in wanted {
+            let done = match &built {
+                Some(built) => source.place(spec, built, mods).map(|()| println!("installed {} in {}", spec.name, mods.display())),
+                None => spec.remove(mods),
+            };
+            if let Err(why) = done {
+                eprintln!("pengvin: {} in {}: {why:#}", spec.name, mods.display());
+            }
         }
     }
 }
 
-/// What the Mods page does when a player switches on a mod that is not built: builds `spec` from
-/// this program's source and puts it where this program's loader finds it. Kerosene goes into the
-/// mods folder `mods`.
+/// What the Mods page does when a player switches on a mod that is not in the mods folder `mods`:
+/// builds `spec` from this program's source and puts it there, switched off.
 pub fn build_for_running(spec: &Spec, mods: &Path) -> Result<()> {
     let source = Source::of_running()?;
-    ensure!(source.builds(spec), "This PengVIn does not build {}.", spec.name);
+    if let Some(why) = source.refuses(spec, mods) {
+        bail!(why);
+    }
     let _lock = if source.store.is_some() { Some(lock()?) } else { None };
     let logs = paths::cache_home().join("mod-builds");
     fs::create_dir_all(&logs).with_context(|| logs.display().to_string())?;
-    let from = source.build(spec, Some(&logs.join(format!("{}.log", spec.id))))?;
-    if spec.built_in && source.store.is_none() {
-        // A development build finds it beside `pengvin`, where cargo wrote it.
-        return Ok(());
-    }
-    let exe = std::env::current_exe().and_then(fs::canonicalize).context("this program's own file")?;
-    let install = exe.parent().context("this program's folder")?;
-    place(&source, spec, &from, install, mods)
+    let built = source.build(spec, Some(&logs.join(format!("{}.log", spec.id))))?;
+    source.place(spec, &built, mods)
 }
 
 /// Takes the installer's lock, held while the file is open: neither builds into the shared target
@@ -437,7 +535,7 @@ fn cpu(cpuinfo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use pengvin_loader::mods::save_enabled_override;
 
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -448,13 +546,14 @@ mod tests {
         fs::read_to_string(path).ok()
     }
 
-    /// A checkout with the crates of `ids`, committed, as a source whose builds `store` keeps.
+    /// A checkout with the crates of `ids`, committed, as a source whose builds `store` keeps,
+    /// and two mods folders.
     struct Checkout {
-        _home: tempfile::TempDir,
+        home: tempfile::TempDir,
         source: Source,
         store: PathBuf,
-        install: PathBuf,
         mods: PathBuf,
+        other: PathBuf,
     }
 
     impl Checkout {
@@ -462,21 +561,22 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().join("build");
             for id in ids {
-                write(&root.join("mods").join(id).join("Cargo.toml"), "[package]\n");
-                write(&root.join("mods").join(id).join("mod.toml"), "id\n");
+                let folder = root.join(spec(id).unwrap().folder);
+                write(&folder.join("Cargo.toml"), "[package]\n");
+                write(&folder.join("mod.toml"), "id\n");
             }
             write(&root.join("Cargo.lock"), "lock\n");
             let checkout = Self {
                 store: home.path().join("mod-builds"),
-                install: home.path().join("version"),
                 mods: home.path().join("mods"),
+                other: home.path().join("other-mods"),
                 source: Source {
                     root,
                     target: home.path().join("target"),
                     profile: "release".to_owned(),
                     store: Some(home.path().join("mod-builds")),
                 },
-                _home: home,
+                home,
             };
             checkout.git(&["init", "-q"]);
             checkout.commit();
@@ -501,12 +601,12 @@ mod tests {
 
         /// Changes the source of `id`, so its key changes.
         fn change(&self, id: &str) {
-            write(&self.source.root.join("mods").join(id).join("src.rs"), "changed\n");
+            write(&self.source.root.join(spec(id).unwrap().folder).join("src.rs"), "changed\n");
             self.commit();
         }
 
-        fn install(&self, adopt: Option<&Path>, on: impl Fn(&Spec) -> bool) {
-            install(&self.source, &self.install, &self.mods, adopt, on);
+        fn install(&self, adopt: Option<&Path>) {
+            install(&self.source, &[self.mods.clone(), self.other.clone()], adopt);
         }
 
         /// The kept builds of `id`.
@@ -521,47 +621,103 @@ mod tests {
     }
 
     #[test]
-    fn an_old_installers_build_is_kept_and_installed_then_reused_without_asking() {
-        let checkout = Checkout::new(&["cheat-menu"]);
-        let spec = spec("cheat-menu").unwrap();
-        let adopt = checkout._home.path().join("old-target");
-        write(&adopt.join(spec.built()), "built by the old installer");
+    fn a_built_in_switched_on_before_this_change_becomes_a_package_in_its_mods_folder_on_the_first_update() {
+        let checkout = Checkout::new(&["cheat-menu", "villain-wear"]);
+        // As the old installer left them: every mod built beside the program.
+        let adopt = checkout.home.path().join("old-target");
+        write(&adopt.join("libcheat_menu.so"), "built by the old installer");
+        write(&adopt.join("libvillain_wear.so"), "built by the old installer");
+        // Cheat Menu was switched on in the second folder only, Villain Wear nowhere.
+        save_enabled_override(&checkout.other, "cheat-menu", true).unwrap();
+        write(&checkout.other.join(".pengvin/data/cheat-menu/settings.ini"), "kept\n");
 
-        checkout.install(Some(&adopt), |_| panic!("an adopted build needs no switch"));
+        checkout.install(Some(&adopt));
 
-        let placed = checkout.install.join("mods/cheat-menu");
-        assert_eq!(read(&placed.join(spec.built())).as_deref(), Some("built by the old installer"));
-        assert_eq!(read(&placed.join("mod.toml")).as_deref(), Some("id\n"), "with its extras from the checkout");
-        let kept = checkout.kept("cheat-menu");
-        assert_eq!(kept.len(), 1, "{kept:?}");
+        let package = checkout.other.join("cheat-menu");
+        assert_eq!(read(&package.join("libcheat_menu.so")).as_deref(), Some("built by the old installer"));
+        assert_eq!(read(&package.join("mod.toml")).as_deref(), Some("id\n"), "with its manifest from the checkout");
+        assert_eq!(read(&checkout.other.join(".pengvin/data/cheat-menu/settings.ini")).as_deref(), Some("kept\n"));
+        assert!(!checkout.mods.join("cheat-menu").exists(), "switched off there");
+        assert!(!checkout.other.join("villain-wear").exists(), "switched on nowhere");
+        assert_eq!(checkout.kept("villain-wear").len(), 1, "kept for when it is switched on");
 
         // The next update, at the same source and without the old installer's folder.
-        fs::remove_dir_all(&checkout.install).unwrap();
-        checkout.install(None, |_| panic!("a kept build needs no switch"));
-        assert_eq!(read(&placed.join(spec.built())).as_deref(), Some("built by the old installer"));
+        let kept = checkout.kept("cheat-menu");
+        fs::remove_dir_all(&package).unwrap();
+        checkout.install(None);
+        assert_eq!(read(&package.join("libcheat_menu.so")).as_deref(), Some("built by the old installer"));
         assert_eq!(checkout.kept("cheat-menu"), kept);
     }
 
     #[test]
-    fn a_mod_switched_off_whose_source_changed_is_neither_built_nor_installed_and_its_old_build_goes() {
-        let checkout = Checkout::new(&["cheat-menu"]);
-        let spec = spec("cheat-menu").unwrap();
-        let adopt = checkout._home.path().join("old-target");
-        write(&adopt.join(spec.built()), "old");
-        checkout.install(Some(&adopt), |_| false);
-        fs::remove_dir_all(&checkout.install).unwrap();
-        checkout.change("cheat-menu");
+    fn a_package_switched_off_whose_source_changed_leaves_the_mods_folder_and_its_data_and_switch_stay() {
+        let checkout = Checkout::new(&["villain-wear"]);
+        let adopt = checkout.home.path().join("old-target");
+        write(&adopt.join("libvillain_wear.so"), "old");
+        save_enabled_override(&checkout.mods, "villain-wear", true).unwrap();
+        checkout.install(Some(&adopt));
+        assert!(checkout.mods.join("villain-wear/libvillain_wear.so").is_file());
+        save_enabled_override(&checkout.mods, "villain-wear", false).unwrap();
+        write(&checkout.mods.join(".pengvin/data/villain-wear/looks.txt"), "mine\n");
+        checkout.change("villain-wear");
 
-        let asked = Cell::new(0);
-        checkout.install(None, |spec| {
-            assert_eq!(spec.id, "cheat-menu");
-            asked.set(asked.get() + 1);
-            false
-        });
+        checkout.install(None);
 
-        assert_eq!(asked.get(), 1);
-        assert!(!checkout.install.join("mods/cheat-menu").exists(), "installed from other source");
-        assert!(checkout.kept("cheat-menu").is_empty(), "{:?}", checkout.kept("cheat-menu"));
+        assert!(!checkout.mods.join("villain-wear").exists(), "built from other source");
+        assert!(!spec("villain-wear").unwrap().present(&checkout.mods), "so the Mods page offers a new build");
+        assert_eq!(read(&checkout.mods.join(".pengvin/data/villain-wear/looks.txt")).as_deref(), Some("mine\n"));
+        assert!(!pengvin_loader::mods::switched_on(&checkout.mods, "villain-wear"));
+        assert!(checkout.kept("villain-wear").is_empty(), "{:?}", checkout.kept("villain-wear"));
+    }
+
+    #[test]
+    fn a_package_folder_keeps_what_others_put_in_it_when_its_build_leaves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = spec("villain-wear").unwrap();
+        for name in ["libvillain_wear.so", "mod.toml", "release-render.txt", MARK, "notes.txt"] {
+            write(&tmp.path().join("villain-wear").join(name), "x");
+        }
+        spec.remove(tmp.path()).unwrap();
+        let mut left: Vec<_> = fs::read_dir(tmp.path().join("villain-wear")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, [MARK, "notes.txt"], "still PengVIn's, so a new build can go there");
+
+        fs::remove_file(tmp.path().join("villain-wear/notes.txt")).unwrap();
+        spec.remove(tmp.path()).unwrap();
+        assert!(!tmp.path().join("villain-wear").exists());
+    }
+
+    #[test]
+    fn a_package_pengvin_did_not_build_is_neither_replaced_nor_removed() {
+        let checkout = Checkout::new(&["villain-wear"]);
+        let adopt = checkout.home.path().join("old-target");
+        write(&adopt.join("libvillain_wear.so"), "PengVIn's build");
+        // A player's own build, switched on, beside a folder that wants PengVIn's.
+        let theirs = checkout.mods.join("villain-wear");
+        write(&theirs.join("libvillain_wear.so"), "their build");
+        write(&theirs.join("mod.toml"), "theirs\n");
+        save_enabled_override(&checkout.mods, "villain-wear", true).unwrap();
+        save_enabled_override(&checkout.other, "villain-wear", true).unwrap();
+
+        checkout.install(Some(&adopt));
+
+        assert_eq!(read(&theirs.join("libvillain_wear.so")).as_deref(), Some("their build"));
+        assert_eq!(read(&theirs.join("mod.toml")).as_deref(), Some("theirs\n"));
+        assert!(!theirs.join(MARK).exists());
+        assert_eq!(read(&checkout.other.join("villain-wear/libvillain_wear.so")).as_deref(), Some("PengVIn's build"));
+        let source = &checkout.source;
+        let built = Built::kept(spec("villain-wear").unwrap(), checkout.kept("villain-wear").remove(0));
+        assert!(source.place(spec("villain-wear").unwrap(), &built, &checkout.mods).is_err(), "nor by the Mods page");
+
+        // Switched off, with no build kept for the source it is at now.
+        save_enabled_override(&checkout.mods, "villain-wear", false).unwrap();
+        save_enabled_override(&checkout.other, "villain-wear", false).unwrap();
+        checkout.change("villain-wear");
+        checkout.install(None);
+
+        assert_eq!(read(&theirs.join("libvillain_wear.so")).as_deref(), Some("their build"));
+        assert_eq!(read(&theirs.join("mod.toml")).as_deref(), Some("theirs\n"));
+        assert!(!checkout.other.join("villain-wear").exists(), "PengVIn's own build leaves");
     }
 
     #[test]
@@ -570,7 +726,7 @@ mod tests {
         write(&checkout.mods.join("Kerosene.so.disabled"), "old library");
         write(&checkout.mods.join(".pengvin/data/Kerosene/settings.ini"), "language=fr-FR\n");
 
-        checkout.install(None, |_| false);
+        checkout.install(None);
 
         assert!(!checkout.mods.join("Kerosene.so.disabled").exists());
         assert!(!crate::install::kerosene::present(&checkout.mods), "so the Mods page offers a new build");
@@ -581,66 +737,50 @@ mod tests {
     fn a_mod_the_checkout_lacks_is_left_alone() {
         let checkout = Checkout::new(&["cheat-menu"]);
         write(&checkout.mods.join("Kerosene.so.disabled"), "a library");
+        write(&checkout.mods.join("villain-wear/libvillain_wear.so"), "a library");
 
-        let asked = Cell::new(Vec::new());
-        checkout.install(None, |spec| {
-            let mut ids = asked.take();
-            ids.push(spec.id);
-            asked.set(ids);
-            false
-        });
+        checkout.install(None);
 
-        assert_eq!(asked.take(), ["cheat-menu"], "only the mod the checkout has");
         assert!(checkout.mods.join("Kerosene.so.disabled").exists());
+        assert!(checkout.mods.join("villain-wear/libvillain_wear.so").exists());
     }
 
     #[test]
-    fn a_built_in_goes_into_the_install_with_its_extras() {
-        let tmp = tempfile::tempdir().unwrap();
-        let from = tmp.path().join("kept");
-        let spec = spec("villain-wear").unwrap();
-        write(&from.join(spec.built()), "elf");
-        write(&from.join("mod.toml"), "library = 'libvillain_wear.so'\n");
-        let install = tmp.path().join("version");
-        write(&install.join("mods/villain-wear").join(spec.built()), "old elf");
-
-        place_built_in(spec, &from, &install).unwrap();
-
-        let placed = install.join("mods/villain-wear");
-        assert_eq!(fs::read_to_string(placed.join(spec.built())).unwrap(), "elf");
-        assert!(placed.join("mod.toml").is_file());
-        assert!(!placed.join("release-render.txt").exists(), "an extra the build lacks");
-    }
-
-    #[test]
-    fn every_mod_names_the_library_its_build_writes() {
-        let built: Vec<_> = SPECS.iter().map(Spec::built).collect();
-        assert_eq!(built, ["libcheat_menu.so", "libvillain_wear.so", "libkerosene.so"]);
-    }
-
-    #[test]
-    fn only_an_installed_pengvin_builds_kerosene_into_the_mods_folder() {
-        let mut checkout = Checkout::new(&["cheat-menu", KEROSENE]);
-        let kerosene = spec(KEROSENE).unwrap();
+    fn a_development_build_leaves_alone_the_mods_folder_the_installed_pengvin_loads() {
+        let mut checkout = Checkout::new(&["cheat-menu"]);
         let cheat_menu = spec("cheat-menu").unwrap();
-        assert!(checkout.source.builds(kerosene));
+        let installed = checkout.mods.clone();
+        assert_eq!(checkout.source.refuses_beside(cheat_menu, &installed, Some(&installed)), None, "an installed PengVIn builds there");
         checkout.source.store = None;
-        assert!(!checkout.source.builds(kerosene));
-        assert!(checkout.source.builds(cheat_menu));
-        assert!(!checkout.source.builds(spec("villain-wear").unwrap()));
+        assert!(checkout.source.refuses_beside(cheat_menu, &installed, Some(&installed)).is_some());
+        assert_eq!(checkout.source.refuses_beside(cheat_menu, &checkout.other, Some(&installed)), None);
+        assert_eq!(checkout.source.refuses_beside(cheat_menu, &installed, None), None, "with nothing installed");
+        assert!(checkout.source.refuses_beside(spec("villain-wear").unwrap(), &checkout.other, None).is_some(), "not in its source");
     }
 
     #[test]
-    fn cheat_menus_font_from_pengvin_vk_is_part_of_its_source() {
-        let checkout = Checkout::new(&["cheat-menu"]);
-        let spec = spec("cheat-menu").unwrap();
-        let font = checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin");
-        write(&font, "font\n");
+    fn a_build_is_for_its_own_folder_and_what_it_depends_on_and_nothing_else() {
+        let checkout = Checkout::new(&["cheat-menu", "villain-wear"]);
+        let menu = spec("cheat-menu").unwrap();
+        let wear = spec("villain-wear").unwrap();
+        let keys = || (checkout.source.key(menu).unwrap(), checkout.source.key(wear).unwrap());
+        let before = keys();
+
+        checkout.change("cheat-menu");
+        let after = keys();
+        assert_ne!(after.0, before.0, "its own folder");
+        assert_eq!(after.1, before.1, "another mod's folder");
+
+        write(&checkout.source.root.join("crates/pengvin-mod/src/lib.rs"), "api\n");
+        write(&checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin"), "font\n");
         checkout.commit();
-        let before = checkout.source.key(spec).unwrap();
-        write(&font, "another font\n");
+        let api = keys();
+        assert_ne!(api.0, after.0, "the mod API");
+        assert_ne!(api.1, after.1, "the mod API");
+
+        write(&checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin"), "another font\n");
         checkout.commit();
-        assert_ne!(checkout.source.key(spec).unwrap(), before);
+        assert_eq!(keys(), api, "PengVIn's own code");
     }
 
     #[test]

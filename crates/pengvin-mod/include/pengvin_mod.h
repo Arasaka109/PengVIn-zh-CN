@@ -826,6 +826,105 @@ typedef struct pengvin_texture_layers_api {
     uint64_t (*laid)(uintptr_t ctx, uint32_t width, uint32_t height);
 } pengvin_texture_layers_api_t;
 
+/* --- ABI v1.4: screens and programs --- */
+
+/* A screen is a picture the title draws by itself at a given size (the in-game phone's 512x1024
+   screen, for one). A watcher names a size; for every screen of that size it can read a region
+   back and paint pixels over what the title drew, when the title stops drawing into it. A read
+   sees what the title drew, without paints. A screen is named by a nonzero id that stays the same
+   while the title keeps the picture. */
+#define PENGVIN_SCREEN_WATCHER_SIZE_V1_4 40u
+#define PENGVIN_SCREEN_PAINT_SIZE_V1_4 64u
+/* The pixels are laid over the picture by their alpha, in place of replacing it. */
+#define PENGVIN_SCREEN_PAINT_BLEND 1u
+#define PENGVIN_SCREEN_PAINT_MOST_POINTS 16u
+
+/* A read is done: rgba is the region's rows, read_width * 4 bytes each, valid for the call only.
+   Called on a thread of its own, never a title thread. */
+typedef void (*pengvin_screen_read_fn)(uintptr_t user, uint64_t screen, const uint8_t *rgba, size_t len);
+
+typedef struct pengvin_screen_watcher {
+    uint32_t size; /* sizeof(pengvin_screen_watcher_t) */
+    uint32_t width;
+    uint32_t height;
+    /* The region read back; a zero read_width reads nothing. */
+    uint32_t read_x;
+    uint32_t read_y;
+    uint32_t read_width;
+    uint32_t read_height;
+    /* The least time between two reads of one screen. */
+    uint32_t read_every_ms;
+    pengvin_screen_read_fn on_read;
+} pengvin_screen_watcher_t;
+
+/* Each of red, green and blue within tolerance of colour. */
+typedef struct pengvin_screen_point {
+    uint32_t x;
+    uint32_t y;
+    uint8_t colour[3];
+    uint8_t tolerance;
+} pengvin_screen_point_t;
+
+typedef struct pengvin_screen_paint {
+    uint32_t size; /* sizeof(pengvin_screen_paint_t) */
+    uint32_t x;
+    uint32_t y;
+    uint32_t width; /* 0, or null pixels, stops painting on screen */
+    uint32_t height;
+    uint32_t stride; /* at least width * 4 */
+    uint64_t screen; /* an id from a read, or 0 for every screen of the watcher's size */
+    const uint8_t *pixels;
+    uint32_t flags; /* PENGVIN_SCREEN_PAINT_BLEND, or 0 */
+    /* Shown only while at least when_needed of the when_count points have their colour in the
+       title's own picture of that frame; 0 needed shows it always. */
+    uint32_t when_needed;
+    uint32_t when_count; /* at most PENGVIN_SCREEN_PAINT_MOST_POINTS */
+    const pengvin_screen_point_t *when;
+} pengvin_screen_paint_t;
+
+typedef struct pengvin_screens_api {
+    uintptr_t ctx;
+    /* Copies watcher; a nonzero handle, or 0 if refused. */
+    uint64_t (*watch)(uintptr_t ctx, const pengvin_screen_watcher_t *watcher, uintptr_t user);
+    /* Removes one of this mod's watchers and its paints; removed at shutdown too. */
+    bool (*unwatch)(uintptr_t ctx, uint64_t handle);
+    /* Sets what one of this mod's watchers paints on a screen; the pixels are copied. */
+    bool (*paint)(uintptr_t ctx, uint64_t handle, const pengvin_screen_paint_t *paint);
+} pengvin_screens_api_t;
+
+/* Programs started from a helper that began before the card opened, so a program does not wait
+   on the card. They hold only the descriptors they are given, and are cut off from the network as
+   the title is unless they ask for it with PENGVIN_PROGRAM_NETWORK, which only a mod whose
+   mod.toml says network = true may do. */
+#define PENGVIN_PROGRAM_RUN_SIZE_V1_4 32u
+#define PENGVIN_PROGRAM_STARTED_SIZE_V1_4 48u
+#define PENGVIN_PROGRAM_RUN_MOST_EXTRA 8u
+#define PENGVIN_PROGRAM_NETWORK 1u
+
+typedef struct pengvin_program_run {
+    uint32_t size; /* sizeof(pengvin_program_run_t) */
+    uint32_t argc; /* the program, found on PATH, then its arguments */
+    const char *const *argv;
+    int32_t input; /* the program's input, lent for the call, or -1 */
+    uint32_t extra; /* outputs past its errors, at most PENGVIN_PROGRAM_RUN_MOST_EXTRA: fds 3 on */
+    uint32_t flags; /* PENGVIN_PROGRAM_NETWORK, or 0 */
+} pengvin_program_run_t;
+
+typedef struct pengvin_program_started {
+    uint32_t size; /* sizeof(pengvin_program_started_t), set by the caller */
+    uint32_t pid;
+    int32_t output; /* read ends, the caller's to close */
+    int32_t errors;
+    int32_t extra[8]; /* the first `extra` are set */
+} pengvin_program_started_t;
+
+typedef struct pengvin_programs_api {
+    uintptr_t ctx;
+    /* 0, or an errno: EINVAL refused, ENOENT not found, ENOSYS no helper, EACCES the network
+       without network = true in mod.toml, ENETUNREACH no network to give. */
+    int32_t (*run)(uintptr_t ctx, const pengvin_program_run_t *run, pengvin_program_started_t *started);
+} pengvin_programs_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -859,6 +958,9 @@ typedef struct pengvin_host_api {
     pengvin_natives_ext_api_t natives_ext;
     /* ABI v1.3 */
     pengvin_texture_layers_api_t texture_layers;
+    /* ABI v1.4 */
+    pengvin_screens_api_t screens;
+    pengvin_programs_api_t programs;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -906,7 +1008,14 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_fibers_api_t) == 32, "pengvin_fibers_api_t 
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_draw2d_api_t) == 80, "pengvin_draw2d_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_input_ext_api_t) == 56, "pengvin_input_ext_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_natives_ext_api_t) == 32, "pengvin_natives_ext_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1168, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_screen_watcher_t) == 40, "pengvin_screen_watcher_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_screen_paint_t) == 64, "pengvin_screen_paint_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_screen_point_t) == 12, "pengvin_screen_point_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_screens_api_t) == 32, "pengvin_screens_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_program_run_t) == 32, "pengvin_program_run_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_program_started_t) == 48, "pengvin_program_started_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_programs_api_t) == 16, "pengvin_programs_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1216, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

@@ -404,6 +404,8 @@ struct Pad {
     /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
     sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
     last: ControllerState,
+    create_down: bool,
+    create_pressed: bool,
     read_failure: Option<std::io::ErrorKind>,
 }
 
@@ -499,6 +501,8 @@ impl Pad {
             nintendo,
             sdl,
             last: ControllerState::default(),
+            create_down: false,
+            create_pressed: false,
             read_failure: None,
         })
     }
@@ -509,6 +513,7 @@ impl Pad {
 
     /// The pad's state now; `None` once the device is gone (`ENODEV`). Any other failure keeps the last state, so the title sees no disconnect.
     fn state(&mut self) -> Option<ControllerState> {
+        self.create_pressed = false;
         let mut keys = [0u8; KEY_BYTES];
         if let Err(err) = self.pad.read_keys(&mut keys) {
             let gone = err.raw_os_error() == Some(libc::ENODEV);
@@ -543,9 +548,10 @@ impl Pad {
             }
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
-        if self.pad.touchpad_clicked() {
-            self.last.buttons |= VIEW;
-        }
+        let touchpad = self.pad.has_touchpad().then(|| self.pad.touchpad_state());
+        let (buttons, pressed) = create_and_touchpad(self.last.buttons, &mut self.create_down, touchpad);
+        self.last.buttons = buttons;
+        self.create_pressed = pressed;
         Some(self.last)
     }
 
@@ -556,6 +562,24 @@ impl Pad {
         {
             tracing::warn!(path = %self.path().display(), %error, "evdev pad refused rumble");
         }
+    }
+}
+
+/// A DualSense's Create (read as View) and its touchpad click: with the touchpad read, only the click is
+/// View and Create's press asks a camera change; without a touchpad, or when this read of it failed,
+/// Create stays View (the map stays reachable) and asks nothing. `touchpad`: `None` without one,
+/// `Some(None)` for a failed read. Create's edge is tracked on every read, so a press held across a
+/// failed read or a block is not taken again when the touchpad reads again.
+fn create_and_touchpad(buttons: u32, create_down: &mut bool, touchpad: Option<Option<bool>>) -> (u32, bool) {
+    let down = buttons & VIEW != 0;
+    let pressed = down && !*create_down;
+    *create_down = down;
+    match touchpad {
+        Some(Some(clicked)) => {
+            let buttons = buttons & !VIEW | if clicked { VIEW } else { 0 };
+            (buttons, pressed)
+        }
+        _ => (buttons, false),
     }
 }
 
@@ -740,6 +764,11 @@ impl Controllers {
         self.pads.iter().find(|pad| pad.id == id).is_none_or(|pad| pad.read_failure.is_none())
     }
 
+    /// Per seat: whether the pad seated there pressed Create (a camera change) on this read.
+    pub fn create_pressed<const N: usize>(&self, seats: &[Option<u64>; N]) -> [bool; N] {
+        seats.map(|seat| seat.is_some_and(|id| self.pads.iter().any(|p| p.id == id && p.create_pressed)))
+    }
+
     pub fn is_sony(&self, id: u64) -> bool {
         self.pads.iter().any(|p| p.id == id && p.sony)
     }
@@ -759,6 +788,31 @@ impl Controllers {
 
 #[cfg(test)]
 mod tests {
+    use super::{VIEW, create_and_touchpad};
+
+    #[test]
+    fn create_is_the_camera_and_the_touchpad_the_map_while_the_touchpad_reads() {
+        let mut down = false;
+        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true));
+        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "a hold is one press");
+        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(true))), (VIEW, false));
+    }
+
+    #[test]
+    fn create_stays_the_map_without_a_touchpad() {
+        let mut down = false;
+        assert_eq!(create_and_touchpad(VIEW, &mut down, None), (VIEW, false));
+    }
+
+    #[test]
+    fn a_failed_touchpad_read_keeps_create_as_the_map_and_recovery_does_not_replay_a_held_press() {
+        let mut down = false;
+        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(None)), (VIEW, false), "failed read: Create is View");
+        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "still held: no camera change");
+        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(false))), (0, false));
+        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true), "a new press after recovery");
+    }
+
     use super::*;
 
     fn keys(codes: &[u16]) -> [u8; KEY_BYTES] {

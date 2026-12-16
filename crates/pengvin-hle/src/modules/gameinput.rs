@@ -1952,6 +1952,12 @@ fn seat_host_pads(
 
 // Keep connected slots even when the overlay consumes all their input. Settings use
 // physical button presses separately, so a consumed press must disappear there too.
+/// A DualSense's Create asks one camera change when a seated pad pressed it and that seat's input is not
+/// wholly blocked this poll.
+fn camera_step_asked(pressed: [bool; PADS], blocked: [bool; PADS]) -> bool {
+    pressed.iter().zip(blocked).any(|(&pressed, blocked)| pressed && !blocked)
+}
+
 fn filter_pads(
     mut pads: [Option<PadState>; PADS],
     mut own: [u32; PADS],
@@ -2883,6 +2889,9 @@ mod x11_host {
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
             let mods_active = pengvin_loader::mods::is_active();
+            // Seats whose whole input is blocked this poll (results, a mod's full block or swallow):
+            // Create asks no camera change there.
+            let mut blocked = [results; PADS];
             if mods_active {
                 for slot in 0..PADS {
                     let vendor = match self.pad_slots[slot] {
@@ -2899,6 +2908,9 @@ mod x11_host {
                         let mask = pengvin_loader::mods::gamepad_mut(slot, &mut input);
                         if let (Some(state), Some(updated)) = (pad.as_mut(), input) {
                             *state = updated;
+                        }
+                        if mask == u32::MAX {
+                            blocked[slot] = true;
                         }
                         if let Some(state) = pad {
                             if mask == u32::MAX {
@@ -2934,12 +2946,20 @@ mod x11_host {
                 } else {
                     pengvin_loader::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
                 };
+                if mask == u32::MAX {
+                    blocked = [true; PADS];
+                }
                 filter_pads(pads, own, mask)
             } else if results {
                 filter_pads(pads, own, u32::MAX)
             } else {
                 (pads, own)
             };
+            if pad_active && !dismissing_pause && !self.benchmark_accept && touring.is_none()
+                && camera_step_asked(self.pads.create_pressed(&self.pad_slots), blocked)
+            {
+                pengvin_loader::keyboard_events::ask_view_step();
+            }
             if pengvin_win32::xinput::is_active() {
                 for (slot, pad) in filtered.iter().take(4).enumerate() {
                     let snap = pad
@@ -3141,6 +3161,19 @@ mod tests {
         accept.set_capture(Some(|| Ok(SettingsAcceptTarget { page: 2, ..TARGET })));
         accept.poll(&enter, pad_a);
         assert!(accept.pending.is_empty(), "reattaching does not replay held inputs");
+    }
+
+    #[test]
+    fn create_asks_no_camera_change_from_a_wholly_blocked_seat() {
+        let mut pressed = [false; PADS];
+        pressed[0] = true;
+        let mut blocked = [false; PADS];
+        assert!(camera_step_asked(pressed, blocked));
+        blocked[0] = true;
+        assert!(!camera_step_asked(pressed, blocked), "a full block or swallow on the pressing seat");
+        blocked = [false; PADS];
+        blocked[1] = true;
+        assert!(camera_step_asked(pressed, blocked), "another seat's block does not stop it");
     }
 
     #[test]

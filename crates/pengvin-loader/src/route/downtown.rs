@@ -18,7 +18,6 @@ const LOST_FRAMES: i64 = 90;
 // between two ticks of a live script thread (#1861): a lost thread is one that is also quiet this long.
 const LOST_TIME: Duration = Duration::from_secs(2);
 const COLLISION_QUERY_Z: f32 = 100.0;
-const STARTUP_LIMIT: Duration = Duration::from_secs(900);
 const READY_TICKS: u8 = 3;
 const TELEPORT_WAIT: Duration = Duration::from_secs(60);
 const CORNER_WAIT: Duration = Duration::from_secs(120);
@@ -130,8 +129,6 @@ fn call(n: &Natives<'_>, native: Native, args: &[u64]) -> Step<[u64; 16]> {
         Native::PlayerPedId | Native::GetEntityCoords | Native::GetVehiclePedIsUsing => 2,
         Native::GetGroundZ
         | Native::GetGameTimer
-        | Native::GetPlayerIndex
-        | Native::IsPlayerControlOn
         | Native::IsGameplayCamRendering
         | Native::IsCutscenePlaying
         | Native::IsPlayerSwitchInProgress
@@ -248,7 +245,7 @@ fn collision_loaded(n: &Natives<'_>, e: Entity) -> Step<bool> {
 }
 
 pub(super) fn scene_wait(n: &Natives<'_>) -> Option<&'static str> {
-    player(n).and_then(|p| waiting_for(n, p, false)).unwrap_or(Some("the gameplay camera"))
+    player(n).and_then(|p| waiting_for(n, p)).unwrap_or(Some("the gameplay camera"))
 }
 
 pub(super) fn visible(n: &Natives<'_>, gameplay: bool) -> bool {
@@ -260,7 +257,7 @@ pub(super) fn visible(n: &Natives<'_>, gameplay: bool) -> bool {
         && (!gameplay || flag(Native::IsGameplayCamRendering) == Some(true))
 }
 
-fn waiting_for(n: &Natives<'_>, me: Entity, needs_control: bool) -> Step<Option<&'static str>> {
+fn waiting_for(n: &Natives<'_>, me: Entity) -> Step<Option<&'static str>> {
     let flag = |native| call(n, native, &[]).map(|r| r[0] & 0xff != 0);
     if !me.valid() {
         return Ok(Some("the player"));
@@ -281,13 +278,7 @@ fn waiting_for(n: &Natives<'_>, me: Entity, needs_control: bool) -> Step<Option<
         WAKE_PLAYER.get_or_init(Instant::now);
         return Ok(Some("the gameplay camera"));
     }
-    if !needs_control {
-        return Ok(None);
-    }
-    let index = call(n, Native::GetPlayerIndex, &[])?[0] as u32;
-    let control = index != u32::MAX
-        && call(n, Native::IsPlayerControlOn, &[u64::from(index)])?[0] & 0xff != 0;
-    Ok((!control).then_some("player control"))
+    Ok(None)
 }
 
 fn teleport(n: &Natives<'_>, e: Entity, x: f32, y: f32, z: f32) -> Step<()> {
@@ -613,7 +604,7 @@ impl Spawning {
 enum Phase {
     WaitPlayer {
         since: Instant,
-        waiting: Option<&'static str>,
+        opening: super::tour::Opening,
         player: Entity,
         ticks: u8,
     },
@@ -647,7 +638,6 @@ struct Flight {
 }
 
 struct Driver {
-    opening: super::tour::Opening,
     phase: Phase,
     chosen: Option<(i64, i64, Instant)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
@@ -660,10 +650,9 @@ struct Driver {
 impl Driver {
     fn new() -> Driver {
         Driver {
-            opening: super::tour::Opening::default(),
             phase: Phase::WaitPlayer {
                 since: Instant::now(),
-                waiting: None,
+                opening: super::tour::Opening::default(),
                 player: Entity::default(),
                 ticks: 0,
             },
@@ -735,27 +724,15 @@ impl Driver {
     fn step(&mut self, n: &Natives<'_>) -> Step<()> {
         let phase = std::mem::replace(&mut self.phase, Phase::Stopped);
         self.phase = match phase {
-            Phase::WaitPlayer { since, waiting, player: previous, ticks } => {
+            Phase::WaitPlayer { since, mut opening, player: previous, ticks } => {
                 let me = player(n)?;
-                let blocked = if super::checking_view() {
-                    let ready = self.opening.ready(n, since.elapsed().as_millis()).map_err(RouteError)?;
-                    (!ready).then_some("a stable gameplay camera")
-                } else {
-                    waiting_for(n, me, true)?
-                };
-                if let Some(reason) = blocked {
-                    if since.elapsed() >= STARTUP_LIMIT {
-                        return Err(RouteError(format!("timed out waiting for {reason}")));
-                    }
-                    if blocked != waiting {
-                        tracing::info!("bench route: waiting for {reason}");
-                    }
+                if me != previous {
+                    opening.reset();
                 }
-                let ticks = match (blocked, me == previous) {
-                    (Some(_), _) => 0,
-                    (None, false) => 1,
-                    (None, true) => ticks + 1,
-                };
+                let ready = opening
+                    .ready(waiting_for(n, me)?, since.elapsed().as_millis())
+                    .map_err(RouteError)?;
+                let ticks = if ready { ticks + 1 } else { 0 };
                 if ticks >= READY_TICKS {
                     tracing::info!(
                         elapsed_ms = since.elapsed().as_millis() as u64,
@@ -764,7 +741,7 @@ impl Driver {
                     );
                     self.setup(n)?
                 } else {
-                    Phase::WaitPlayer { since, waiting: blocked, player: me, ticks }
+                    Phase::WaitPlayer { since, opening, player: me, ticks }
                 }
             }
             Phase::FlyTeleport {

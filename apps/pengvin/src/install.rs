@@ -31,8 +31,8 @@ pub fn current() -> PathBuf {
 #[derive(clap::Args)]
 pub struct Args {
     /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and
-    /// Kerosene are built from it when switched on, unless an earlier build of the same source is
-    /// kept; one switched off waits until a player switches it on.
+    /// Kerosene are built from it into the mods folders that switch them on, unless an earlier
+    /// build of the same source is kept; one switched off waits until a player switches it on.
     #[arg(long, value_name = "FOLDER")]
     pub source: Option<PathBuf>,
     /// What install.sh passed before mods were built on demand: Kerosene's folder (mods/kerosene)
@@ -53,19 +53,15 @@ impl Args {
     }
 }
 
-/// Whether a player has `spec` switched on: Kerosene as `Kerosene.so` in the default mods folder, a
-/// built-in in that folder's state or in the one the default profile's `title.mods` names.
-pub(crate) fn switched_on(spec: &crate::mod_builds::Spec) -> bool {
-    let default = paths::mods();
-    if !spec.built_in {
-        return kerosene::switched_on(&default);
-    }
+/// The mods folders an update keeps the mods it builds up to date in: the default one, and the one
+/// the default profile's `title.mods` names.
+fn mods_folders() -> Vec<PathBuf> {
+    let mut folders = vec![paths::mods()];
     let named = crate::settings::resolve(None, None, &[])
         .ok()
         .and_then(|resolved| resolved.settings.title.mods.as_deref().map(Path::to_path_buf));
-    std::iter::once(default)
-        .chain(named)
-        .any(|root| crate::builtin_mods::switched_on(&root, spec.id))
+    folders.extend(named.filter(|named| !folders.contains(named)));
+    folders
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,19 +139,11 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
         std::fs::copy(&exe, &partial).at(partial.display())?;
         std::fs::rename(&partial, &to).at(to.display())?;
     }
-    // The Mods page lists the default mods folder once the install made it, Kerosene's offer with it.
+    // The Mods page lists the default mods folder once the install made it, with the mods it offers to build.
     let _ = std::fs::create_dir_all(paths::mods());
-    match args.checkout() {
-        // The mods are extra: whatever happens to them, the install stands.
-        Some((source, adopt)) => crate::mod_builds::install(
-            &crate::mod_builds::Source::installer(source),
-            &folder,
-            &paths::mods(),
-            adopt.as_deref(),
-            switched_on,
-        ),
-        // An install from a local build: the built-in mods built beside it.
-        None => install_builtin_mods(&folder)?,
+    // The mods are extra: whatever happens to them, the install stands.
+    if let Some((source, adopt)) = args.checkout() {
+        crate::mod_builds::install(&crate::mod_builds::Source::installer(source), &mods_folders(), adopt.as_deref());
     }
     let link = current();
     let next = link.with_file_name(".current");
@@ -170,49 +158,6 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
         commit,
         exe: to,
     })
-}
-
-fn copy_if_different(src: &Path, dst: &Path) -> Result<(), Failure> {
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst))
-        && a == b
-    {
-        return Ok(());
-    }
-    let partial = dst.with_file_name(format!(
-        ".{}.partial",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-    ));
-    std::fs::copy(src, &partial).at(partial.display())?;
-    std::fs::rename(&partial, dst).at(dst.display())?;
-    Ok(())
-}
-
-fn install_builtin_mods(folder: &Path) -> Result<(), Failure> {
-    install_builtin_mods_from(folder, &crate::builtin_mods::locate())
-}
-
-fn install_builtin_mods_from(
-    folder: &Path,
-    builtins: &[pengvin_loader::mods::BuiltinMod],
-) -> Result<(), Failure> {
-    for builtin in builtins {
-        let Some(lib) = builtin.library.as_deref().filter(|p| p.is_file()) else {
-            continue;
-        };
-        let Some(lib_name) = lib.file_name() else {
-            continue;
-        };
-        let dest = folder.join("mods").join(&builtin.id);
-        std::fs::create_dir_all(&dest).at(dest.display())?;
-        copy_if_different(lib, &dest.join(lib_name))?;
-        for extra in ["mod.toml", "release-render.txt"] {
-            let src = builtin.dir.join(extra);
-            if src.is_file() {
-                copy_if_different(&src, &dest.join(extra))?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn desktop_home() -> PathBuf {
@@ -423,49 +368,5 @@ mod tests {
         for (name, record, expected) in cases {
             assert_eq!(recorded_channel(&record, short(full)), expected, "{name}");
         }
-    }
-
-    #[test]
-    fn install_builtin_mods_copies_compiled_mods_and_skips_unbuilt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_dir = tmp.path().join("src/villain-wear");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        let lib = src_dir.join("libvillain_wear.so");
-        std::fs::write(&lib, b"elf").unwrap();
-        std::fs::write(src_dir.join("mod.toml"), "library = 'libvillain_wear.so'\n").unwrap();
-        std::fs::write(src_dir.join("release-render.txt"), "data\n").unwrap();
-
-        let dest_root = tmp.path().join("version");
-        let builtins = vec![
-            pengvin_loader::mods::BuiltinMod {
-                id: "villain-wear".into(),
-                name: "Villain Wear".into(),
-                version: "0.1.0".into(),
-                author: "Villain-GH".into(),
-                description: String::new(),
-                dir: src_dir,
-                library: Some(lib),
-                missing_reason: None,
-                requires: Vec::new(),
-            },
-            pengvin_loader::mods::BuiltinMod {
-                id: "cheat-menu".into(),
-                name: "Cheat Menu".into(),
-                version: "0.1.0".into(),
-                author: "PengVIn".into(),
-                description: String::new(),
-                dir: tmp.path().join("src/cheat-menu"),
-                library: None,
-                missing_reason: Some("not built".into()),
-                requires: Vec::new(),
-            },
-        ];
-
-        install_builtin_mods_from(&dest_root, &builtins).unwrap();
-        let installed = dest_root.join("mods/villain-wear");
-        assert_eq!(std::fs::read(installed.join("libvillain_wear.so")).unwrap(), b"elf");
-        assert!(installed.join("mod.toml").is_file());
-        assert!(installed.join("release-render.txt").is_file());
-        assert!(!dest_root.join("mods/cheat-menu").exists());
     }
 }

@@ -85,7 +85,7 @@ export component FrameLine inherits HorizontalLayout {
     spacing: Ink.space-3;
     if root.frames.permille >= 0: MonoText { text: floor(root.frames.permille / 10) + "%"; font-weight: Ink.semibold; vertical-alignment: center; }
     if root.frames.done == 0: Caption { text: "Waiting for the first frame"; vertical-alignment: center; }
-    if root.frames.done > 0: MonoText { text: root.frames.done + (root.frames.done == 1 ? " frame" : " frames"); vertical-alignment: center; }
+    if root.frames.done > 0: MonoText { text: root.frames.done + (root.frames.done == 1 ? " frame" : " frames") + " including loading"; vertical-alignment: center; }
     Rectangle { horizontal-stretch: 1; }
     if root.stale || root.stopped || root.stuck: Caption {
         text: root.stale ? "Waiting for an update" : root.stopped ? "No new frames for " + ExperimentViews.clock(root.quiet) : "Route unchanged for " + ExperimentViews.clock(root.still);

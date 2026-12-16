@@ -77,10 +77,33 @@ pub(super) fn input_ranges(build: &OwnedBuild, mut each: impl FnMut(&'static str
     }
 }
 
-pub(super) fn reach(build: &OwnedBuild, dst: Placed, update_of: Option<Placed>, scratch: (u64, u64)) -> bool {
+/// Residency only keeps or brings back to the card pages stamped used, and ray tracing names title memory nowhere else.
+fn hand_over(
+    ranges: impl FnOnce(&mut dyn FnMut(&'static str, u64, u64)),
+    mut reach: impl FnMut(&'static str, u64, u64) -> bool,
+    mut stamp: impl FnMut(u64, u64),
+) -> bool {
     let mut shown = true;
-    title_ranges(build, dst, update_of, scratch, |what, at, len| shown &= crate::um::reach(what, at, len));
+    ranges(&mut |what, at, len| {
+        shown &= reach(what, at, len);
+        stamp(at, len);
+    });
     shown
+}
+
+fn hand_build(
+    build: &OwnedBuild,
+    dst: Placed,
+    update_of: Option<Placed>,
+    scratch: (u64, u64),
+    reach: impl FnMut(&'static str, u64, u64) -> bool,
+    stamp: impl FnMut(u64, u64),
+) -> bool {
+    hand_over(|each| title_ranges(build, dst, update_of, scratch, each), reach, stamp)
+}
+
+pub(super) fn reach(build: &OwnedBuild, dst: Placed, update_of: Option<Placed>, scratch: (u64, u64)) -> bool {
+    hand_build(build, dst, update_of, scratch, crate::um::reach, crate::um::stamp)
 }
 
 pub(super) fn copy_ranges(src: Placed, dst: Placed, mut each: impl FnMut(&'static str, u64, u64)) {
@@ -93,9 +116,7 @@ pub(super) fn copy_ranges(src: Placed, dst: Placed, mut each: impl FnMut(&'stati
 }
 
 pub(super) fn reach_copy(src: Placed, dst: Placed) -> bool {
-    let mut shown = true;
-    copy_ranges(src, dst, |what, at, len| shown &= crate::um::reach(what, at, len));
-    shown
+    hand_over(|each| copy_ranges(src, dst, each), crate::um::reach, crate::um::stamp)
 }
 
 #[cfg(test)]
@@ -175,6 +196,33 @@ mod tests {
                 ("a BLAS build's vertices", 0xc_4000_0000, 144),
                 ("a BLAS build's boxes", 0xc_0000_1000, 96),
             ]
+        );
+    }
+
+    #[test]
+    fn handing_a_refit_to_the_card_stamps_every_title_range_it_names_used() {
+        let plain = OwnedGeometry::Triangles {
+            flags: 0,
+            transform3x4: 0,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: 30,
+            vertex_count: 10,
+            index_buffer: 0xc_2000_0000,
+            vertex_buffer: 0xc_3000_0000,
+            vertex_stride: 12,
+        };
+        let request = build(0xd_b624_1400, vec![plain]);
+        let dst = Placed { at: 0xd_b624_1400, size: 0x4000, in_place: true };
+        let src = Placed { at: 0xd_b700_0000, size: 0x4000, in_place: true };
+        let mut stamped = Vec::new();
+
+        let shown = hand_build(&request, dst, Some(src), (0x10_417c_be00, 0x2000), |_, at, _| at != 0xc_2000_0000, |at, len| stamped.push((at, len)));
+
+        assert!(!shown, "a range the card does not see still fails the hand-over");
+        assert_eq!(
+            stamped,
+            [(0xd_b624_1400, 0x4000), (0xd_b700_0000, 0x4000), (0x10_417c_be00, 0x2000), (0xc_3000_0000, 120), (0xc_2000_0000, 60)]
         );
     }
 

@@ -881,7 +881,7 @@ async fn create(
             save::Save::stage(blobs.path())?;
         }
         let profile = (services.profile)(op.profile.as_deref())?;
-        profile.check(&exp.settings)?;
+        profile.check(&exp)?;
         let worker = executor::Executor::new(services, profile, bases, sandbox::ready().await?)?;
         ensure!(
             exp.target.matches(&worker.hardware),

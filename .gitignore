@@ -41,6 +41,7 @@
 *.bin
 !/crates/pengvin-formats/src/bcpack-tables.bin
 !/crates/pengvin-vk/src/hud/font.bin
+!/mods/cheat-menu/src/font.bin
 !/mods/villain-wear/cac-menu/ui/tests/fixtures/thumbs/thumbs-atlas.bin
 !/first-uses/*.bin
 *.dat

@@ -44,24 +44,11 @@ pub struct DiscoveredMod {
     pub library: Option<PathBuf>,
     pub dir: PathBuf,
     pub requires: Vec<String>,
+    /// Its programs may have the network: its `mod.toml` says `network = true`.
+    pub network: bool,
     pub default_enabled: bool,
     pub enabled: bool,
     pub status: ModStatus,
-}
-
-/// Host-registered built-in mod merged into discovery unless overridden by a user package with
-/// the same `id` inside the mods root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuiltinMod {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub author: String,
-    pub description: String,
-    pub dir: PathBuf,
-    pub library: Option<PathBuf>,
-    pub missing_reason: Option<String>,
-    pub requires: Vec<String>,
 }
 
 /// Complete discovery catalog (`all`) and valid topological load order (`load_order` indices into `all`).
@@ -85,6 +72,8 @@ struct Manifest {
     library: String,
     #[serde(default)]
     requires: Vec<String>,
+    #[serde(default)]
+    network: bool,
     #[serde(default)]
     enabled: bool,
 }
@@ -165,12 +154,6 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 /// overrides, validates manifests/symlinks/duplicates, and resolves dependencies topologically
 /// while isolating faults to affected mods.
 pub fn discover(root: &Path) -> PackagePlan {
-    discover_with_builtins(root, &[])
-}
-
-/// Like [`discover`], merging `builtins` whose `id` is not already present in `<root>` so user
-/// packages cleanly override built-in mods without colliding on duplicate IDs.
-pub fn discover_with_builtins(root: &Path, builtins: &[BuiltinMod]) -> PackagePlan {
     let state = load_state(root);
     let mut entries = match fs::read_dir(root) {
         Ok(rd) => {
@@ -237,53 +220,6 @@ pub fn discover_with_builtins(root: &Path, builtins: &[BuiltinMod]) -> PackagePl
         }
     }
 
-    if !builtins.is_empty() {
-        let user_ids: HashSet<String> = all.iter().map(|m| m.id.clone()).collect();
-        for builtin in builtins {
-            if user_ids.contains(&builtin.id) {
-                continue;
-            }
-            let enabled = state.enabled.get(&builtin.id).copied().unwrap_or(false);
-            let (library, status) = match &builtin.library {
-                Some(path) if path.is_file() => (
-                    Some(path.clone()),
-                    if enabled {
-                        ModStatus::Active
-                    } else {
-                        ModStatus::Disabled
-                    },
-                ),
-                _ => (
-                    None,
-                    ModStatus::Failed(
-                        builtin
-                            .missing_reason
-                            .clone()
-                            .unwrap_or_else(|| "built-in library not built yet".to_owned()),
-                    ),
-                ),
-            };
-            let name = if builtin.name.trim().is_empty() {
-                builtin.id.clone()
-            } else {
-                builtin.name.clone()
-            };
-            all.push(DiscoveredMod {
-                id: builtin.id.clone(),
-                name,
-                version: builtin.version.clone(),
-                author: builtin.author.clone(),
-                description: builtin.description.clone(),
-                library,
-                dir: builtin.dir.clone(),
-                requires: builtin.requires.clone(),
-                default_enabled: false,
-                enabled,
-                status,
-            });
-        }
-    }
-
     all.sort_by(|a, b| {
         a.id.cmp(&b.id)
             .then_with(|| a.dir.cmp(&b.dir))
@@ -306,6 +242,11 @@ pub fn save_enabled_override(root: &Path, mod_id: &str, enabled: bool) -> Result
     write_file_atomic(&path, serialized.as_bytes())
 }
 
+/// Whether `<root>/.pengvin/state.toml` switches `mod_id` on, whether or not the mod is in `<root>`.
+pub fn switched_on(root: &Path, mod_id: &str) -> bool {
+    load_state(root).enabled.get(mod_id).copied().unwrap_or(false)
+}
+
 /// Returns whether `<root>` contains any library or package that pre-native-loader `main` would
 /// have loaded automatically (loose `.so`, `mod.toml` package not marked `enabled = false`, or
 /// legacy drop-in subfolder with a `.so`).
@@ -315,8 +256,9 @@ pub fn has_legacy_enabled_entries(root: &Path) -> bool {
 
 /// One-time migration from pre-native-loader `main`: when `<root>/.pengvin/state.toml` does not
 /// exist yet, seeds it with every library/package `main` would have loaded switched on, plus
-/// explicit states for built-ins (`builtins_seed`). Returns `Ok(true)` if the file was written.
-pub fn migrate_legacy_state(root: &Path, builtins_seed: &[(&str, bool)]) -> Result<bool> {
+/// explicit states for the mods in `seed`, which need not be in `<root>` yet. Returns `Ok(true)`
+/// if the file was written.
+pub fn migrate_legacy_state(root: &Path, seed: &[(&str, bool)]) -> Result<bool> {
     let path = state_file_path(root);
     if path.symlink_metadata().is_ok() {
         return Ok(false);
@@ -325,7 +267,7 @@ pub fn migrate_legacy_state(root: &Path, builtins_seed: &[(&str, bool)]) -> Resu
     for id in legacy_enabled_ids(root) {
         state.enabled.insert(id, true);
     }
-    for &(id, enabled) in builtins_seed {
+    for &(id, enabled) in seed {
         if is_valid_mod_id(id) {
             state.enabled.entry(id.to_owned()).or_insert(enabled);
         }
@@ -615,6 +557,7 @@ fn reject_symlink(path: &Path, name: &str, state: &StateFile) -> Option<Discover
         library: None,
         dir: path.to_path_buf(),
         requires: Vec::new(),
+        network: false,
         default_enabled: false,
         enabled,
         status: ModStatus::Failed(reason.to_owned()),
@@ -642,6 +585,7 @@ fn discover_loose_library(root: &Path, path: &Path, state: &StateFile) -> Option
         library: Some(path.to_path_buf()),
         dir: root.to_path_buf(),
         requires: Vec::new(),
+        network: false,
         default_enabled: false,
         enabled,
         status,
@@ -686,6 +630,7 @@ fn discover_legacy_package_dir(dir: &Path, id: &str, state: &StateFile) -> Optio
         library: Some(lib_path),
         dir: dir.to_path_buf(),
         requires: Vec::new(),
+        network: false,
         default_enabled: false,
         enabled,
         status,
@@ -776,6 +721,7 @@ fn discover_package_dir(dir: &Path, id: &str, state: &StateFile) -> Option<Disco
                 library: Some(library_path),
                 dir: dir.to_path_buf(),
                 requires: manifest.requires,
+                network: manifest.network,
                 default_enabled,
                 enabled,
                 status,
@@ -797,6 +743,7 @@ fn discover_package_dir(dir: &Path, id: &str, state: &StateFile) -> Option<Disco
                 library: None,
                 dir: dir.to_path_buf(),
                 requires: manifest.requires,
+                network: manifest.network,
                 default_enabled,
                 enabled,
                 status: ModStatus::Failed(reason),
@@ -816,6 +763,7 @@ fn failed_package(id: &str, dir: &Path, state: &StateFile, reason: String) -> Di
         library: None,
         dir: dir.to_path_buf(),
         requires: Vec::new(),
+        network: false,
         default_enabled: false,
         enabled,
         status: ModStatus::Failed(reason),
@@ -1141,6 +1089,22 @@ mod tests {
     }
 
     #[test]
+    fn a_package_s_programs_have_the_network_only_when_its_manifest_asks() {
+        let cases = [
+            ("asks", "network = true\n", true),
+            ("declines", "network = false\n", false),
+            ("says_nothing", "", false),
+        ];
+        for (id, line, want) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let manifest = format!("library = 'lib.so'\nenabled = true\n{line}");
+            write_package(tmp.path(), id, &manifest, Some("lib.so"));
+            let plan = discover(tmp.path());
+            assert_eq!(find_mod(&plan, id).network, want, "{id}");
+        }
+    }
+
+    #[test]
     fn state_toml_overrides_manifest_enabled_and_recovers_from_corruption() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1312,81 +1276,37 @@ mod tests {
     }
 
     #[test]
-    fn builtins_discover_when_root_missing_toggle_via_state_override_and_report_missing_library() {
+    fn a_switch_saved_before_its_package_arrives_applies_to_the_package_named_by_its_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let missing_root = tmp.path().join("does-not-exist-yet");
-        let builtin_dir = tmp.path().join("bundled/cheat-menu");
-        fs::create_dir_all(&builtin_dir).unwrap();
-        let builtin_so = builtin_dir.join("libcheat_menu.so");
-        fs::write(&builtin_so, b"").unwrap();
+        let root = tmp.path().join("does-not-exist-yet");
 
-        let builtins = vec![
-            BuiltinMod {
-                id: "cheat-menu".into(),
-                name: "Cheat Menu".into(),
-                version: "0.1.0".into(),
-                author: "PengVIn".into(),
-                description: "Cheats.".into(),
-                dir: builtin_dir.clone(),
-                library: Some(builtin_so.clone()),
-                missing_reason: None,
-                requires: Vec::new(),
-            },
-            BuiltinMod {
-                id: "villain-wear".into(),
-                name: "Villain Wear".into(),
-                version: "0.1.0".into(),
-                author: "Villain-GH".into(),
-                description: "Wardrobe.".into(),
-                dir: tmp.path().join("bundled/villain-wear"),
-                library: None,
-                missing_reason: Some("Build mods/villain-wear to enable this built-in mod.".into()),
-                requires: Vec::new(),
-            },
-        ];
+        // Switched on while no such mod is in the folder: nothing loads.
+        save_enabled_override(&root, "cheat-menu", true).unwrap();
+        assert!(switched_on(&root, "cheat-menu"));
+        assert!(!switched_on(&root, "villain-wear"));
+        assert!(discover(&root).all.is_empty());
 
-        // Even before `missing_root` exists, built-ins appear disabled by default or Failed if unbuilt.
-        let initial = discover_with_builtins(&missing_root, &builtins);
-        assert!(initial.load_order.is_empty());
-        let cheat = find_mod(&initial, "cheat-menu");
-        assert_eq!(cheat.status, ModStatus::Disabled);
-        assert!(!cheat.enabled);
-        assert!(!cheat.default_enabled);
-        assert_eq!(cheat.library.as_deref(), Some(builtin_so.as_path()));
-        assert_eq!(cheat.dir, builtin_dir);
-
-        let wear = find_mod(&initial, "villain-wear");
-        assert_eq!(
-            wear.status,
-            ModStatus::Failed("Build mods/villain-wear to enable this built-in mod.".into())
-        );
-        assert!(wear.library.is_none());
-
-        // Toggling a built-in on creates `<root>/.pengvin/state.toml` and activates it.
-        save_enabled_override(&missing_root, "cheat-menu", true).unwrap();
-        assert!(missing_root.join(".pengvin/state.toml").is_file());
-        let enabled = discover_with_builtins(&missing_root, &builtins);
-        assert_eq!(load_ids(&enabled), vec!["cheat-menu"]);
-        assert_eq!(find_mod(&enabled, "cheat-menu").status, ModStatus::Active);
-
-        // A user package with the same id overrides the built-in cleanly without duplicate-ID collision.
-        let user_dir = write_package(
-            &missing_root,
+        // A package built into `<root>/cheat-menu/` later takes that switch, whatever its manifest
+        // says, and its data folder is the one the id names.
+        let dir = write_package(
+            &root,
             "cheat-menu",
-            "name = 'Custom Cheat Menu'\nversion = '2.0.0'\nlibrary = 'libcustom.so'\nenabled = true\n",
-            Some("libcustom.so"),
+            "name = 'Cheat Menu'\nlibrary = 'libcheat_menu.so'\nenabled = false\n",
+            Some("libcheat_menu.so"),
         );
-        let overridden = discover_with_builtins(&missing_root, &builtins);
-        assert_eq!(load_ids(&overridden), vec!["cheat-menu"]);
+        let plan = discover(&root);
+        assert_eq!(load_ids(&plan), vec!["cheat-menu"]);
+        let found = find_mod(&plan, "cheat-menu");
+        assert_eq!(found.status, ModStatus::Active);
+        assert_eq!(found.library, Some(dir.join("libcheat_menu.so")));
         assert_eq!(
-            overridden.all.iter().filter(|m| m.id == "cheat-menu").count(),
-            1
+            data_dir(&root, &dir.join("libcheat_menu.so")),
+            Some(root.join(".pengvin/data/cheat-menu"))
         );
-        let custom = find_mod(&overridden, "cheat-menu");
-        assert_eq!(custom.name, "Custom Cheat Menu");
-        assert_eq!(custom.dir, user_dir);
-        assert_eq!(custom.library, Some(user_dir.join("libcustom.so")));
-        assert_eq!(custom.status, ModStatus::Active);
+
+        save_enabled_override(&root, "cheat-menu", false).unwrap();
+        assert!(!switched_on(&root, "cheat-menu"));
+        assert!(discover(&root).load_order.is_empty());
     }
 
     #[test]
@@ -1464,43 +1384,21 @@ mod tests {
         .unwrap();
         assert!(wrote);
 
-        let builtins = [
-            BuiltinMod {
-                id: "villain-wear".into(),
-                name: "Villain Wear".into(),
-                version: "0.1.0".into(),
-                author: "Villain-GH".into(),
-                description: String::new(),
-                dir: tmp.path().join("b/vw"),
-                library: Some(tmp.path().join("Kerosene.so")),
-                missing_reason: None,
-                requires: Vec::new(),
-            },
-            BuiltinMod {
-                id: "cheat-menu".into(),
-                name: "Cheat Menu".into(),
-                version: "0.1.0".into(),
-                author: "PengVIn".into(),
-                description: String::new(),
-                dir: tmp.path().join("b/cm"),
-                library: Some(tmp.path().join("Kerosene.so")),
-                missing_reason: None,
-                requires: Vec::new(),
-            },
-        ];
-        let plan = discover_with_builtins(tmp.path(), &builtins);
+        let plan = discover(tmp.path());
         assert_eq!(
             load_ids(&plan),
-            vec!["Kerosene", "NSFWear", "pkg_on", "villain-wear", "villain_fps"]
+            vec!["Kerosene", "NSFWear", "pkg_on", "villain_fps"]
         );
         assert!(!find_mod(&plan, "pkg_off").enabled);
-        assert!(!find_mod(&plan, "cheat-menu").enabled);
+        // The seeded mods are switched even though they are not in the folder yet.
+        assert!(switched_on(tmp.path(), "villain-wear"));
+        assert!(!switched_on(tmp.path(), "cheat-menu"));
 
         // Dropping a new .so after migration stays disabled and re-running migration is a no-op.
         fs::write(tmp.path().join("BrandNew.so"), b"elf").unwrap();
         assert!(!migrate_legacy_state(tmp.path(), &[("cheat-menu", true)]).unwrap());
-        let after = discover_with_builtins(tmp.path(), &builtins);
+        let after = discover(tmp.path());
         assert!(!find_mod(&after, "BrandNew").enabled);
-        assert!(!find_mod(&after, "cheat-menu").enabled);
+        assert!(!switched_on(tmp.path(), "cheat-menu"));
     }
 }

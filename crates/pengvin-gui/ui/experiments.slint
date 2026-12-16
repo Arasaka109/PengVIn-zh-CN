@@ -93,15 +93,15 @@ component OfferRow inherits Rectangle {
             HorizontalLayout { padding: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-4;
                 VerticalLayout { alignment: center; spacing: 6px; horizontal-stretch: 1; min-width: 0px;
                     BodyText { text: root.entry.title; font-size: 16px; font-weight: Ink.semibold; }
-                    Caption { text: root.entry.purpose; }
+                    Caption { text: root.entry.blocked == "" ? root.entry.purpose : root.entry.blocked; }
                 }
-                BodyText { text: root.entry.estimate; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+                if root.entry.blocked == "": BodyText { text: root.entry.estimate; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
             }
         }
         if !root.automatic: VerticalLayout { alignment: center;
             if root.starting && root.selected: Caption { text: "Checking setup…"; }
             if !(root.starting && root.selected): IconButton { icon: "play";
-                accessible-label: "Run " + root.entry.title; enabled: root.enabled;
+                accessible-label: "Run " + root.entry.title; enabled: root.enabled && root.entry.blocked == "";
                 activate => { root.select(); root.run(); } }
         }
     }
@@ -117,7 +117,7 @@ component Catalog inherits VerticalLayout {
     in property <bool> starting;
     in property <bool> automatic;
     in property <string> status;
-    in property <bool> missing-source;
+    in property <string> unavailable-reason;
     in property <bool> can-run;
     in property <bool> can-preview;
     in property <string> error;
@@ -156,8 +156,8 @@ component Catalog inherits VerticalLayout {
     }
     if !root.browse: Empty { vertical-stretch: 1;
         title: root.checking ? "Checking for experiments…" : root.error != "" ? root.error
-            : root.automatic ? (root.status != "" ? root.status : "Waiting for a compatible experiment")
-            : !root.free ? "This PC is busy" : root.missing-source ? "Required source version unavailable" : "No compatible experiments";
+            : root.automatic ? (root.status != "" ? root.status : root.unavailable-reason != "" ? root.unavailable-reason : "Waiting for a compatible experiment")
+            : !root.free ? "This PC is busy" : root.unavailable-reason != "" ? root.unavailable-reason : "No compatible experiments";
         note: root.checking || root.error != "" || !root.free || root.automatic ? "" : root.gpu;
         action: root.checking || !root.free || root.automatic ? "" : "Check again";
         activate => { root.refresh(); }
@@ -360,7 +360,7 @@ export component ExperimentsPage inherits Rectangle {
             if root.live: RunPanel { settings-width: root.settings-width; session: Lab.session; steps: Lab.steps; entry: Lab.active; gpu: Lab.gpu; width: parent.width; height: parent.height; }
             Catalog { settings-width: root.settings-width; visible: root.available && root.show-index && !Lab.session.running; width: parent.width; height: parent.height;
                 entries: Lab.experiments; free: root.free; ready: Lab.ready; gpu: Lab.gpu; starting: Lab.starting; checking: Lab.checking;
-                can-run: root.can-run; can-preview: root.can-browse; status: Lab.session.status; missing-source: Lab.missing-source; automatic: Lab.session.automatic;
+                can-run: root.can-run; can-preview: root.can-browse; status: Lab.session.status; unavailable-reason: Lab.unavailable-reason; automatic: Lab.session.automatic;
                 error: Lab.ready && Lab.blocker != "" ? Lab.blocker : root.show-receipt && Lab.error == Lab.history[0].note ? "" : Lab.error;
                 run(key) => { Lab.command("run", key); } preview(offer) => { ExperimentNav.preview(offer); } refresh => { Lab.command("refresh", ""); } }
             History { visible: root.history && root.show-index; width: parent.width; height: parent.height; entries: Lab.history; query: root.history-query;

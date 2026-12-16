@@ -3642,6 +3642,7 @@ extern "win64" fn list_type(this: This) -> u32 {
 extern "win64" fn close(this: This) -> HRESULT {
     let _closing = pengvin_probe::span!("d3d12x: a command list closes");
     let l = list(this);
+    screen_finished(l);
     l.run_batch();
     l.gather_queries();
     l.end_rendering();
@@ -3988,8 +3989,51 @@ fn bound_attachment(handle: u64, depth: bool) -> Option<BoundAttachment> {
     })
 }
 
+/// The title stops drawing into its targets: if that is a lone 8-bit RGBA colour target a mod watches (a screen,
+/// `pengvin_loader::screens`), its reads and paints are recorded now, over what the title drew. Only a single-sampled
+/// target of one layer is a screen: the copies take one layer of one sample.
+fn screen_finished(l: &mut CommandList) {
+    if !pengvin_loader::screens::any() || l.cmd == 0 || l.rtv_count != 1 || l.dsv.is_some() {
+        return;
+    }
+    let Some(att) = l.rtvs[0] else { return };
+    let (Some(native), true) = (att.native, matches!(att.dxgi_format, 27..=29)) else { return };
+    if att.view == VK_NULL_HANDLE || native.samples != 1 || att.layer_count != 1 {
+        return;
+    }
+    if !pengvin_loader::screens::watched(att.width, att.height) {
+        return;
+    }
+    let id = screen_id(att.va, att.mip, att.first_layer);
+    let work = pengvin_loader::screens::finished(att.width, att.height, id, std::time::Instant::now());
+    if work.is_empty() {
+        return;
+    }
+    let Some(vk) = backend::get() else { return };
+    l.run_batch();
+    l.pause_rendering();
+    l.note_readback_image(native.image);
+    let screen = super::screens::Screen { image: native.image, mip: att.mip, layer: att.first_layer };
+    let cmd = l.cmd;
+    let gpu = super::screens::Gpu::of(vk);
+    if super::screens::record(&gpu, cmd, screen, id, &work, |thing| crate::d3d12x::sync::hold(cmd, thing)) {
+        l.compute_clobbered();
+    }
+}
+
+/// A screen's id: the title's address of the resource and the subresource drawn, mixed (SplitMix64's finalizer) into
+/// a nonzero word. The address stays the same while the title keeps the picture, where the card's handle for it may
+/// be reused for another.
+fn screen_id(va: u64, mip: u32, layer: u32) -> u64 {
+    let mut z = va ^ (u64::from(mip) << 32 | u64::from(layer)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)).max(1)
+}
+
 extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, single_range: u32, dsv_handle: *const u64) {
     let l = list(this);
+    screen_finished(l);
     l.pause_rendering_keep_clears();
     l.rtvs = [None; 8];
     let n = (count as usize).min(8);

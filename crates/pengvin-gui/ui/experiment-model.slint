@@ -18,7 +18,7 @@ export struct AdminRun {
 }
 export struct StudyPass { graph-index: int, setup: string, role: string, initial: bool, reading: string, tail: string, duration: string, compiled: string, cached: string, failed: string, ram: string, reused: bool }
 export struct RunOffer {
-    key: string, title: string, purpose: string, estimate: string, facts: [RunFact], search: string,
+    key: string, title: string, purpose: string, blocked: string, estimate: string, facts: [RunFact], search: string,
 }
 export struct StudioMachine {
     key: string, title: string, state: string, cpu: string, facts: [RunFact], search: string,
@@ -75,7 +75,7 @@ export global Lab {
     in property <bool> starting;
     in property <string> blocker;
     in property <string> error;
-    in property <bool> missing-source;
+    in property <string> unavailable-reason;
     in property <RunStatus> session;
     in property <RunSteps> steps;
     in property <RunOffer> active;

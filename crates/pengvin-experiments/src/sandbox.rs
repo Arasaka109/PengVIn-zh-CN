@@ -25,6 +25,7 @@ pub struct Profile {
     pub preference_error: Option<String>,
     pub snapshot: Vec<(PathBuf, Vec<u8>)>,
     pub certificate: PathBuf,
+    pub check_graphics: fn(&str, &Path) -> Result<()>,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
@@ -60,7 +61,8 @@ impl Profile {
         }
         Ok(())
     }
-    pub fn check(&self, study: &crate::model::Settings) -> Result<()> {
+    pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
+        let study = &experiment.settings;
         if let Some(plan) = &study.radv {
             ensure!(
                 crate::radv::available(self)
@@ -76,6 +78,10 @@ impl Profile {
             !study.launches_title() || !self.snapshot.is_empty(),
             "Finish initial setup in the title with this profile before running the experiment."
         );
+        for index in 0..experiment.plan.variants.len() {
+            let config = self.benchmark_config(experiment, &experiment.config(index))?;
+            (self.check_graphics)(&config, &self.deps)?;
+        }
         Ok(())
     }
     pub fn preferences_hash(&self) -> String {
@@ -323,13 +329,33 @@ pub fn last_compiler() -> Option<String> {
         .filter(|id| crate::model::hex(id, 64))
 }
 
+fn build_script(script: &str) -> String {
+    format!(r#"
+if ! command -v glslangValidator >/dev/null; then
+    tool=$(command -v glslang) || exit 42
+    mkdir /tmp/shader-tools
+    ln -s "$tool" /tmp/shader-tools/glslangValidator
+    export PATH="/tmp/shader-tools:$PATH"
+fi
+glslangValidator --version >/dev/null || exit 42
+{script}"#)
+}
+
 pub async fn ready() -> Result<String> {
     Display::open()?;
     let channel = channel()?;
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         base_compiler(None, &channel, 2048)?.0
-            .args(["--", "sh", "-ec", "cargo -V >/dev/null; exec rustc -vV"])
+            .args(["--", "sh", "-ec"])
+            .arg(build_script(r#"
+cc --version >/dev/null || exit 43
+strip --version >/dev/null || exit 44
+git --version >/dev/null || exit 45
+tar --version >/dev/null || exit 46
+cargo -V >/dev/null
+exec rustc -vV
+"#))
             .output(),
     )
     .await
@@ -346,10 +372,14 @@ pub async fn ready() -> Result<String> {
     })?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
-        let message = if reason.starts_with("bwrap:") {
-            "Bubblewrap couldn't start the experiment sandbox.".into()
-        } else {
-            format!("Experiments require Rust {channel} and Cargo.")
+        let message = match output.status.code() {
+            Some(42) => "The experiment sandbox couldn't run glslangValidator or glslang.".into(),
+            Some(43) => "The experiment sandbox couldn't run the C compiler (cc).".into(),
+            Some(44) => "The experiment sandbox couldn't run strip from binutils.".into(),
+            Some(45) => "The experiment sandbox couldn't run Git.".into(),
+            Some(46) => "The experiment sandbox couldn't run tar.".into(),
+            _ if reason.starts_with("bwrap:") => "Bubblewrap couldn't start the experiment sandbox.".into(),
+            _ => format!("Experiments require Rust {channel} and Cargo."),
         };
         return Err(anyhow::anyhow!("{}", reason.trim()).context(message));
     }
@@ -387,8 +417,7 @@ pub fn extract(view: &Path, reserve: u64) -> Result<Command> {
         "-ec",
         "tar -xf /base.tar && git apply --no-index --allow-empty --whitespace=nowarn /source.diff",
     ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stdout(Stdio::null());
     Ok(cmd)
 }
 
@@ -435,11 +464,11 @@ pub fn compile(view: &Path, tree: &str, reserve: u64) -> Result<Command> {
         "--",
         "sh",
         "-ec",
-        r#"
+        &build_script(r#"
 cargo build --frozen --release --no-default-features -j "$2" -p pengvin --message-format=json
 strip --strip-debug -o /output/pengvin /build/target/release/pengvin
 printf '%s' "$1" >/output/revision
-"#,
+"#),
         "build",
         tree,
         &jobs,

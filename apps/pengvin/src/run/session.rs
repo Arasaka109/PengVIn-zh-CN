@@ -48,6 +48,16 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn measurement(asked: &Asked) -> Result<Self, Vec<Failure>> {
+        let session = Self::open(asked, "pengvin measure", None)?;
+        for note in &session.plan.notes {
+            if let Note::Graphics(step, _) = note {
+                return Err(vec![Failure::Config(step.missing(&session.plan.settings))]);
+            }
+        }
+        Ok(session)
+    }
+
     pub fn open(asked: &Asked, command: &str, reporter: Option<&Reporter>) -> Result<Self, Vec<Failure>> {
         let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
         let mut plan = Plan::new(&resolved)?;

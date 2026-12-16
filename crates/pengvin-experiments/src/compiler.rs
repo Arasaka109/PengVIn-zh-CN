@@ -112,10 +112,17 @@ fn cause(text: &str) -> Option<&str> {
     if let Some(start) = text.rfind("(signal: ") {
         return text[start + 1..].split([')', '\n']).next();
     }
+    if let Some((_, panic)) = text.rsplit_once(" panicked at ")
+        && let Some(reason) = panic.lines().skip(1).map(str::trim).find(|s| !s.is_empty())
+        && !reason.starts_with("note:") && !reason.starts_with("stack backtrace:")
+    {
+        return Some(reason);
+    }
     text.lines()
         .map(str::trim)
         .find(|line| {
             line.starts_with("error:") || line.contains(": error:") || line.starts_with("fatal:")
+                || line.starts_with("tar:") || line.starts_with("bwrap:")
         })
         .or_else(|| {
             text.lines().rev().map(str::trim).find(|line| {
@@ -195,7 +202,7 @@ pub async fn run(
             } else {
                 first
                     .or_else(|| cause(&err).or_else(|| cause(&out)).and_then(route_reason))
-                    .unwrap_or_else(|| format!("The build ended with {error}"))
+                    .unwrap_or_else(|| format!("Process ended with {error}"))
             };
             tail(&mut out, LOCAL_BYTES);
             tail(&mut err, LOCAL_BYTES);

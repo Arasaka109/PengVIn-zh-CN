@@ -166,8 +166,10 @@ pub async fn evidence<F: Future<Output = Result<()>> + Send>(
     let (wire, raw) = limits(images);
     let mut packed = Vec::new();
     let mut last = None;
-    while let Some(bytes) =
-        tokio::time::timeout(Duration::from_secs(20), recv.read_chunk(65536)).await??
+    while let Some(bytes) = tokio::time::timeout(Duration::from_secs(20), recv.read_chunk(65536))
+        .await
+        .with_context(|| format!("Upload stalled for 20 s after {} bytes", packed.len()))?
+        .with_context(|| format!("Upload interrupted after {} bytes", packed.len()))?
     {
         ensure!(bytes.len() <= wire - packed.len(), "result too large");
         packed.extend_from_slice(&bytes);

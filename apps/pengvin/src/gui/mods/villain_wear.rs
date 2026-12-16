@@ -1,5 +1,6 @@
-//! Optional asset pack for Villain Wear (`villain-wear-meshpatch/` and `villain-wear-styles.tsv`),
-//! downloaded on demand from the Mods page into Villain Wear's data folder.
+//! What the Mods page does for Villain Wear beyond any mod: its README, and its optional asset pack
+//! (`villain-wear-meshpatch/` and `villain-wear-styles.tsv`), downloaded on demand into its data
+//! folder.
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -7,7 +8,36 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use pengvin_gui::StylePack;
 
-pub(super) const VILLAIN_WEAR_KEY: &str = "/villain-wear";
+/// Its package's id, and the name of its folder in a mods folder.
+const ID: &str = "villain-wear";
+
+/// Whether the row `row` is Villain Wear's package: a library in its folder.
+pub(super) fn package(row: &str) -> bool {
+    Path::new(row).parent() == Some(Path::new(ID))
+}
+
+/// Villain Wear's README and its pictures, for its package's row or the row offering to build it.
+pub(super) fn readme(row: &str) -> Option<(&'static str, &'static [(&'static str, &'static [u8])])> {
+    (package(row) || super::offer::find(row).is_some_and(|spec| spec.id == ID)).then_some((README, PICTURES))
+}
+
+const PREVIEW: &[u8] = include_bytes!("villain-wear-preview.jpg");
+const PICTURES: &[(&str, &[u8])] = &[("villain-wear-preview.jpg", PREVIEW)];
+
+const README: &str = "\
+### Studio
+Press **F5**, or hold **RB** and press **D-pad Left**. Pressing Left first keeps the radio controls active.
+
+### Animation wheel
+Set `anim_wheel_mode = standalone` in `villain-wear-render.txt`. Hold **6**, or hold **LB** and press **D-pad Up**.
+
+### Optional styles
+Both packs include hair adjustments for hats. You can hide the Fur tab in Studio settings without removing the models.
+
+![Villain Wear illustration](villain-wear-preview.jpg)
+
+*Illustration, not a screenshot.*
+";
 
 const ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/8ad7e20cc5cf0d09965f1f1988c7c24c4cad2e3b";
 const ARCHIVE_SHA256: &str = "fd418838fa4717dc93915175398b8d9e57e11d90f78507c7dec883e9cb8cd4d2";

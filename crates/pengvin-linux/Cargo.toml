@@ -26,3 +26,7 @@ workspace = true
 [[test]]
 name = "net_isolate"
 harness = false
+
+[[test]]
+name = "programs"
+harness = false

@@ -520,31 +520,40 @@ impl Pad {
         self.touchpad.is_some() || self.raw_touchpad.is_some()
     }
 
-    /// Whether the touchpad is clicked down now (false without one, or when it cannot be read).
-    pub fn touchpad_clicked(&self) -> bool {
+    /// Whether the touchpad is clicked down now; `None` without one, or when this read failed (a failed
+    /// read is not a released button).
+    pub fn touchpad_state(&self) -> Option<bool> {
         let Some(touchpad) = &self.touchpad else {
-            return self.raw_touchpad_clicked();
+            return self.raw_touchpad_state();
         };
         let mut keys = [0u8; KEY_BYTES];
         // SAFETY: `keys` has room for `KEY_BYTES`, matching `EVIOCGKEY`.
         if unsafe { libc::ioctl(touchpad.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) } < 0 {
-            return false;
+            return None;
         }
-        keys.get(usize::from(BTN_LEFT / 8)).is_some_and(|b| b & (1 << (BTN_LEFT % 8)) != 0)
+        Some(keys.get(usize::from(BTN_LEFT / 8)).is_some_and(|b| b & (1 << (BTN_LEFT % 8)) != 0))
     }
 
-    /// The touchpad click from the newest of the hidraw reports waiting, or the last one seen when none is.
-    fn raw_touchpad_clicked(&self) -> bool {
-        let Some(mut raw) = self.raw_touchpad.as_ref() else {
-            return false;
-        };
+    /// The touchpad click from the newest of the hidraw reports waiting, or the last one seen when none is;
+    /// `None` when the node fails to read or reports end of file (not merely has nothing new), so a click
+    /// seen before a lost node does not stay latched.
+    fn raw_touchpad_state(&self) -> Option<bool> {
+        let mut raw = self.raw_touchpad.as_ref()?;
         let mut report = [0u8; 128];
-        while let Ok(n @ 1..) = raw.read(&mut report) {
-            if let Some(clicked) = touchpad_click(self.found.kind, &report[..n]) {
-                self.raw_clicked.set(clicked);
+        loop {
+            match raw.read(&mut report) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    if let Some(clicked) = touchpad_click(self.found.kind, &report[..n]) {
+                        self.raw_clicked.set(clicked);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
             }
         }
-        self.raw_clicked.get()
+        Some(self.raw_clicked.get())
     }
 
     pub fn read_keys(&self, keys: &mut [u8; KEY_BYTES]) -> io::Result<()> {

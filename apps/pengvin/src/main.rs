@@ -1,6 +1,5 @@
 mod arena;
 mod benchmark;
-mod builtin_mods;
 mod census;
 #[cfg(feature = "launcher")]
 mod dev_builds;
@@ -19,6 +18,7 @@ mod light;
 mod mips;
 #[cfg(feature = "launcher")]
 mod mod_builds;
+mod mods_folder;
 mod openxbl;
 mod pengvin_menu;
 mod playtime;
@@ -217,6 +217,12 @@ fn isolates_its_network() -> bool {
 }
 
 fn main() -> ExitCode {
+    let helper = std::env::args_os().nth(1);
+    if helper.is_some_and(|command| command == pengvin_linux::programs::HELPER) {
+        let offline = std::env::args_os().nth(2);
+        let offline = offline.is_some_and(|o| o == pengvin_linux::programs::OFFLINE);
+        pengvin_linux::programs::serve(offline);
+    }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = pengvin_core::logging::init();
     if !isolates_its_network() {

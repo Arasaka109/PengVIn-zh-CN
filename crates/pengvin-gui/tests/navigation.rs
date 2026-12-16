@@ -320,7 +320,6 @@ fn shoulder_hints_are_named_after_the_controller_family() {
 fn the_play_button_of_the_mods_page_keeps_the_mods_that_are_on() {
     let (surface, ui) = launcher(Page::Mods);
     let mods = ui.global::<Mods>();
-    mods.set_built_in_on(true);
     let launched = Rc::new(RefCell::new(Vec::new()));
     let seen = launched.clone();
     mods.on_launch(move |with_mods| seen.borrow_mut().push(with_mods));

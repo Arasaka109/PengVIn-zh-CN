@@ -54,6 +54,7 @@ pub enum Command {
     Exit,
 }
 pub struct Listing {
+    pub blocked: Option<String>,
     pub offer: crate::model::Offer,
     pub seconds: u64,
     pub preparing: bool,
@@ -65,7 +66,7 @@ pub enum Event {
     Closed(String),
     Available {
         offers: Vec<Listing>,
-        missing_source: bool,
+        unavailable_reason: Option<String>,
         gpu: String,
         profile: Option<String>,
     },
@@ -154,30 +155,36 @@ impl History {
         )?;
         Ok(())
     }
-    fn completed(&self, host: &str) -> Result<HashSet<i64>> {
-        let mut q = self.db.prepare("SELECT completed FROM records WHERE host=?1 AND pending IN (0,1) AND completed IS NOT NULL")?;
-        Ok(q.query_map([host], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-    fn exhausted(&self, host: &str) -> Result<HashSet<i64>> {
+    fn unavailable(&self, host: &str) -> Result<HashSet<(i64, String)>> {
         let mut q = self.db.prepare(
-            "SELECT json_extract(s.view,'$.id'), CASE WHEN s.id IS NULL THEN r.data END
-             FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.id')='integer'
-             WHERE r.host=?1 AND (r.pending=2 OR (r.pending IN (0,1) AND r.completed IS NULL))",
+            "SELECT r.id,r.completed IS NOT NULL AND r.pending<>2,json_extract(s.view,'$.id'),
+                    json_extract(s.view,'$.revision'),CASE WHEN s.id IS NULL THEN r.data END
+             FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text'
+             WHERE r.host=?1 AND r.pending IN (0,1,2)",
         )?;
         let mut rows = q.query([host])?;
-        let mut failures = std::collections::HashMap::new();
+        let mut attempts = std::collections::HashMap::new();
         while let Some(row) = rows.next()? {
-            let experiment = match row.get::<_, Option<i64>>(0)? {
-                Some(id) => id,
-                None => storage::record(row.get_ref(1)?.as_blob()?)?.lease.offer.id,
+            let key = if let Some(revision) = row.get::<_, Option<String>>(3)? {
+                (row.get(2)?, revision)
+            } else {
+                let record = storage::record(row.get_ref(4)?.as_blob()?)?;
+                self.db.execute(
+                    "INSERT OR REPLACE INTO summaries VALUES(?1,?2)",
+                    params![row.get_ref(0)?.as_str()?, record.study_view().to_string()],
+                )?;
+                (record.lease.offer.id, record.lease.offer.experiment.revision())
             };
-            *failures.entry(experiment).or_insert(0u32) += 1;
+            let count = attempts.entry(key).or_insert(0u32);
+            if row.get::<_, bool>(1)? {
+                *count = crate::model::FAILURE_LIMIT;
+            } else {
+                *count += 1;
+            }
         }
-        Ok(failures
-            .into_iter()
-            .filter_map(|(id, n)| (n >= crate::model::FAILURE_LIMIT).then_some(id))
-            .collect())
+        Ok(attempts.into_iter().filter_map(|(key, count)| {
+            (count >= crate::model::FAILURE_LIMIT).then_some(key)
+        }).collect())
     }
     fn has_pending(&self, host: &str) -> Result<bool> {
         Ok(self.db.query_row(
@@ -218,7 +225,7 @@ impl History {
         Ok(row)
     }
     fn emit(&self, emit: &Emit) -> Result<()> {
-        let mut q=self.db.prepare("SELECT r.id,r.pending,s.view,CASE WHEN s.id IS NULL THEN r.data END FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.quality_issue') IS NOT NULL ORDER BY r.at DESC LIMIT 100")?;
+        let mut q=self.db.prepare("SELECT r.id,r.pending,s.view,CASE WHEN s.id IS NULL THEN r.data END FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text' ORDER BY r.at DESC LIMIT 100")?;
         let mut items = q.query([])?;
         let mut rows = Vec::new();
         while let Some(row) = items.next()? {
@@ -272,7 +279,7 @@ fn start(
             current.gpu == worker.profile.gpu,
             "Graphics card changed. Review the experiment again."
         );
-        current.check(&offer.experiment.settings)?;
+        current.check(&offer.experiment)?;
         worker.profile = current;
         worker.checkpoint = Some(Checkpoint::new(
             &client.id(),
@@ -454,7 +461,8 @@ async fn uploads(pending: Vec<Record>, client: &Client) -> Vec<(String, i64)> {
 }
 
 struct Available {
-    missing_source: bool,
+    blocked: std::collections::HashMap<i64, String>,
+    unavailable_reason: Option<String>,
     estimates: std::collections::HashMap<i64, (u64, usize, bool)>,
     worker: Executor,
     offers: Vec<Offer>,
@@ -490,12 +498,13 @@ async fn list(
     until: Option<u64>,
     services: Services,
     profile: Option<String>,
-    completed: HashSet<i64>,
+    unavailable: HashSet<(i64, String)>,
 ) -> Result<Available> {
     let checkout = source::checkout();
     let bases = source::bases(&checkout);
     let history = std::cell::LazyCell::new(|| source::History::read(&checkout));
-    let mut missing_source = false;
+    let mut unavailable_reason = None;
+    let mut blocked = std::collections::HashMap::new();
     ensure!(
         !bases.is_empty(),
         "No source snapshot is available for experiments."
@@ -528,11 +537,12 @@ async fn list(
         };
         caps.protocol = protocol;
         for row in listings {
+            if offers.len() == 1024 {
+                break;
+            }
             row.experiment.authorize(row.id)?;
-            if completed.contains(&row.id)
+            if unavailable.contains(&(row.id, row.experiment.revision()))
                 || !caps.matches(&row)
-                || (participant.is_some()
-                    && worker.profile.check(&row.experiment.settings).is_err())
             {
                 continue;
             }
@@ -554,9 +564,19 @@ async fn list(
                 }
             }
             let Some(offer) = caps.offer(row) else {
-                missing_source = true;
+                unavailable_reason.get_or_insert_with(|| "Required source version unavailable".into());
                 continue;
             };
+            if let Err(reason) = worker.profile.check(&offer.experiment) {
+                if participant.is_some() {
+                    unavailable_reason.get_or_insert_with(|| reason.to_string());
+                } else {
+                    blocked.insert(offer.id, reason.to_string());
+                    estimates.insert(offer.id, (0, 0, false));
+                    offers.push(offer);
+                }
+                continue;
+            }
             let hints = worker.hints(&offer.experiment)?;
             let completed = Checkpoint::new(
                 &browser.id(),
@@ -587,9 +607,6 @@ async fn list(
                 caps.schedule.push(estimate);
             }
             offers.push(offer);
-            if offers.len() == 1024 {
-                break;
-            }
         }
         if !more || offers.len() == 1024 || offset >= 16_384 {
             break;
@@ -608,7 +625,8 @@ async fn list(
             .collect();
     }
     Ok(Available {
-        missing_source,
+        blocked,
+        unavailable_reason,
         estimates,
         worker,
         offers,
@@ -647,9 +665,9 @@ struct Session {
     refreshing: Option<tokio::task::JoinHandle<Refreshed>>,
     refresh: bool,
     automatic: Option<TimeLimit>,
-    failed: HashSet<i64>,
+    failed: HashSet<(i64, String)>,
+    missed: HashSet<(i64, String)>,
     consecutive_failures: u32,
-    missed: HashSet<i64>,
     paused: bool,
     held: bool,
     resume: Option<Offer>,
@@ -701,7 +719,7 @@ impl Session {
         } else {
             Vec::new()
         };
-        let completed = self.history.completed(&browser.id())?;
+        let unavailable = self.history.unavailable(&browser.id())?;
         self.refreshing = Some(tokio::spawn(async move {
             let uploaded = match &participant {
                 Some(client) => uploads(pending, client).await,
@@ -713,7 +731,7 @@ impl Session {
                 until,
                 services,
                 profile,
-                completed,
+                unavailable,
             )
             .await;
             Refreshed { listing, uploaded }
@@ -727,9 +745,7 @@ impl Session {
             }
             self.history.emit(&self.emit)?;
         }
-        let mut available = result.listing?;
-        let exhausted = self.history.exhausted(&self.host.to_string())?;
-        available.offers.retain(|o| !exhausted.contains(&o.id));
+        let available = result.listing?;
         (self.emit)(Event::Available {
             offers: available
                 .offers
@@ -737,6 +753,7 @@ impl Session {
                 .map(|o| {
                     let (seconds, completed, preparing) = available.estimates[&o.id];
                     Listing {
+                        blocked: available.blocked.get(&o.id).cloned(),
                         offer: o.clone(),
                         seconds,
                         preparing,
@@ -745,7 +762,7 @@ impl Session {
                 })
                 .collect(),
             gpu: available.caps.hardware.gpu.clone(),
-            missing_source: available.missing_source,
+            unavailable_reason: available.unavailable_reason.clone(),
             profile: self.profile.clone(),
         })?;
         let available = self.ready.insert(available);
@@ -759,7 +776,7 @@ impl Session {
                             == serde_json::to_vec(&saved.experiment).ok()
                 })
                 .cloned();
-            if let Some(offer) = resume {
+            if let Some(offer) = resume.filter(|o| !available.blocked.contains_key(&o.id)) {
                 return self.begin(offer).await;
             }
             if self.automatic.is_none() {
@@ -774,7 +791,11 @@ impl Session {
             && let Some(offer) = available
                 .offers
                 .iter()
-                .find(|o| !self.failed.contains(&o.id) && !self.missed.contains(&o.id))
+                .find(|o| {
+                    let key = (o.id, o.experiment.revision());
+                    !available.blocked.contains_key(&o.id)
+                        && !self.failed.contains(&key) && !self.missed.contains(&key)
+                })
                 .cloned()
         {
             self.begin(offer).await
@@ -845,7 +866,7 @@ impl Session {
         let (lease, execution, checkpoint) = match result {
             Ok(done) => done,
             Err(error) => {
-                self.missed.insert(job.id);
+                self.missed.insert((job.id, job.offer.experiment.revision()));
                 if !*job.cancel.borrow() && self.automatic.is_none() {
                     (self.emit)(Event::Error {
                         message: error.to_string(),
@@ -855,7 +876,7 @@ impl Session {
             }
         };
         if execution.outcome == Outcome::Failed {
-            self.failed.insert(job.id);
+            self.failed.insert((job.id, job.offer.experiment.revision()));
             if self.automatic.is_some() {
                 self.consecutive_failures += 1;
             }
@@ -1025,6 +1046,9 @@ impl Session {
                     !self.paused && !self.held && self.active.is_none(),
                     "Another activity is running."
                 );
+                if let Some(reason) = self.ready.as_ref().and_then(|a| a.blocked.get(&id)) {
+                    anyhow::bail!("{reason}");
+                }
                 let offer = self
                     .ready
                     .as_ref()
@@ -1049,8 +1073,8 @@ impl Session {
                     None => TimeLimit::Unlimited,
                 });
                 self.failed.clear();
-                self.consecutive_failures = 0;
                 self.missed.clear();
+                self.consecutive_failures = 0;
                 (self.emit)(Event::Automatic(self.automatic))?;
                 self.invalidate();
             }
@@ -1130,8 +1154,8 @@ async fn run(
         refresh: false,
         automatic: None,
         failed: HashSet::new(),
-        consecutive_failures: 0,
         missed: HashSet::new(),
+        consecutive_failures: 0,
         paused: false,
         held: false,
         resume: None,

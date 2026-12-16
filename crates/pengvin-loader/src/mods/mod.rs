@@ -21,6 +21,8 @@ mod menu;
 pub(crate) mod natives;
 pub mod packages;
 mod patches;
+mod programs;
+mod screens;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -39,9 +41,9 @@ pub use config::ConfigKind;
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
-    BuiltinMod, DiscoveredMod, HookCollision, Inventory, ModFile, ModStatus, PackagePlan, data_dir,
-    discover as discover_packages, discover_with_builtins as discover_packages_with_builtins,
-    has_legacy_enabled_entries, inventory, migrate_legacy_state, save_enabled_override,
+    DiscoveredMod, HookCollision, Inventory, ModFile, ModStatus, PackagePlan, data_dir,
+    discover as discover_packages, has_legacy_enabled_entries, inventory, migrate_legacy_state,
+    save_enabled_override, switched_on,
 };
 pub use pengvin_mod as api;
 pub use pengvin_mod::input::{Pad, PadVendor};
@@ -169,6 +171,8 @@ pub struct GpuServices {
     pub layer_clear: fn(usize, u32, u32) -> bool,
     pub layer_clear_owner: fn(usize),
     pub layer_laid: fn(usize, u32, u32) -> u64,
+    /// Memory the card reads, for the pixels mods paint on screens.
+    pub screen_memory: crate::screens::MakeMemory,
 }
 
 impl GpuServices {
@@ -215,6 +219,9 @@ impl GpuServices {
         fn noop_layer_laid(_: usize, _: u32, _: u32) -> u64 {
             0
         }
+        fn noop_memory(_: usize) -> Option<Box<dyn crate::screens::Memory>> {
+            None
+        }
         Self {
             set_external_overlay: noop_ext,
             card_grab_set_notify: noop_cg_notify,
@@ -235,6 +242,7 @@ impl GpuServices {
             layer_clear: noop_layer_clear,
             layer_clear_owner: noop_layer_owner,
             layer_laid: noop_layer_laid,
+            screen_memory: noop_memory,
         }
     }
 }
@@ -518,6 +526,9 @@ struct ModContext {
     audio: audio::Client,
     events: events::Client,
     watchers: file_hooks::Watchers,
+    screens: screens::Watchers,
+    /// Its programs may have the network: see [`DiscoveredMod::network`].
+    network: bool,
     services: HostServices,
     vfs_overrides: Mutex<Vec<u64>>,
     pre_upscale_hooks: Mutex<Vec<u64>>,
@@ -635,6 +646,8 @@ impl ModContext {
             input_ext: input_ext::api(ctx_ptr),
             natives_ext: natives_ext::api(ctx_ptr),
             texture_layers: texture_layers::api(ctx_ptr),
+            screens: self.screens.api(),
+            programs: programs::api(self.network),
         }
     }
 
@@ -654,6 +667,7 @@ impl ModContext {
         self.events.close();
         self.audio.close();
         self.watchers.unwatch_all();
+        self.screens.close();
         let vfs = std::mem::take(&mut *self.vfs_overrides.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in vfs {
             (self.services.unregister_vfs_override)(handle);
@@ -1810,6 +1824,8 @@ struct InitEnv {
     input_state: input::InputState,
     log_worker: Arc<LogWorker>,
     next_owner_id: usize,
+    /// The mods whose programs may have the network.
+    network: BTreeSet<String>,
 }
 
 impl InitEnv {
@@ -1837,6 +1853,7 @@ impl InitEnv {
             input_state,
             log_worker: Arc::new(LogWorker::new(root.to_path_buf())),
             next_owner_id: 1,
+            network: BTreeSet::new(),
         }
     }
 
@@ -1910,6 +1927,8 @@ impl InitEnv {
             audio: audio::Client::new(self.services.audio_host()),
             events: self.events_bus.client(),
             watchers: file_hooks::Watchers::new(),
+            screens: screens::Watchers::new(),
+            network: self.network.contains(mod_id),
             services: self.services,
             vfs_overrides: Mutex::new(Vec::new()),
             pre_upscale_hooks: Mutex::new(Vec::new()),
@@ -1963,6 +1982,9 @@ impl InitEnv {
         loaded: &[Loaded],
     ) {
         for m in loaded.iter().rev() {
+            // Its screens go first: their reads come on a thread of their own and would reach
+            // the mod after it shut down.
+            m.ctx.screens.close();
             if let Some(stop) = m.callbacks.shutdown {
                 // SAFETY: `user` is mod-owned and valid until after `shutdown` returns.
                 unsafe { stop(m.callbacks.user) };
@@ -2489,6 +2511,8 @@ impl ModRuntime {
             }
             let _guard = self.dispatch.write().unwrap_or_else(|e| e.into_inner());
             for m in self.loaded.iter().rev() {
+                // As in `abort_initialized`: no read reaches a mod once it shut down.
+                m.ctx.screens.close();
                 if let Some(stop) = m.callbacks.shutdown {
                     // SAFETY: `user` is mod-owned and valid until after `shutdown` returns.
                     unsafe { stop(m.callbacks.user) };
@@ -2514,7 +2538,6 @@ static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::too_many_arguments)]
 fn load_from_folder(
     folder: &Path,
-    builtins: &[BuiltinMod],
     base: usize,
     image_size: u32,
     timestamp: u32,
@@ -2523,8 +2546,10 @@ fn load_from_folder(
     apply_patches: bool,
     before_apply: impl FnOnce(bool) -> Result<()>,
 ) -> Result<ModRuntime> {
-    let mut plan = packages::discover_with_builtins(folder, builtins);
+    let mut plan = packages::discover(folder);
     let mut env = InitEnv::new(folder, base, image_size, timestamp, services, input_state);
+    let loading = plan.load_order.iter().map(|&i| &plan.all[i]);
+    env.network = loading.filter(|m| m.network).map(|m| m.id.clone()).collect();
 
     let mut loaded = Vec::new();
     let mut retained_libraries = Vec::new();
@@ -2631,6 +2656,17 @@ fn load_from_folder(
     env.finish(plan.all, loaded, retained_libraries, apply_patches, before_apply)
 }
 
+/// Starts the helper that starts programs for mods, if `folder` holds any to load. Called before
+/// the title cuts its network, so programs of a mod that asks for it in its package can have it;
+/// [`load`] calls it otherwise. Once.
+pub fn start_programs(folder: &Path) {
+    let plan = packages::discover(folder);
+    let loaded = || plan.load_order.iter().map(|&i| &plan.all[i]);
+    if loaded().any(|m| m.library.is_some()) {
+        programs::start(loaded().any(|m| m.library.is_some() && m.network));
+    }
+}
+
 /// Discovers native Linux mods in `folder`, loads valid mods in dependency order with per-mod
 /// fault isolation, seals registration, and applies staged title patches.
 ///
@@ -2643,24 +2679,10 @@ pub unsafe fn load(
     info: &pengvin_pe::ImageInfo,
     services: HostServices,
 ) -> Result<()> {
-    // SAFETY: caller upholds the `load_with_builtins` safety contract.
-    unsafe { load_with_builtins(folder, &[], base, info, services) }
-}
-
-/// Like [`load`], merging host-registered built-in mods from `builtins` unless overridden by a
-/// user package in `folder`.
-///
-/// # Safety
-/// The main image is mapped at `base`, all built-in hooks are installed, and no title thread
-/// can run until this returns. Called once, serially, before the title starts.
-pub unsafe fn load_with_builtins(
-    folder: &Path,
-    builtins: &[BuiltinMod],
-    base: usize,
-    info: &pengvin_pe::ImageInfo,
-    services: HostServices,
-) -> Result<()> {
     ensure!(MODS.get().is_none(), "native mods already loaded");
+    crate::screens::set_memory(services.gpu.screen_memory);
+    // Before any mod starts, and so before the card opens: see `programs`.
+    start_programs(folder);
     TITLE_BASE.store(base, Ordering::Release);
     TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
     NOTIFY_VRAM_WRITE.store(services.notify_vram_write as usize, Ordering::Release);
@@ -2673,7 +2695,6 @@ pub unsafe fn load_with_builtins(
 
     let runtime = load_from_folder(
         folder,
-        builtins,
         base,
         info.size_of_image,
         info.timestamp,
@@ -2708,7 +2729,6 @@ pub struct OfflineRuntime(ModRuntime);
 pub unsafe fn load_offline(folder: &Path, services: HostServices) -> Result<OfflineRuntime> {
     let runtime = load_from_folder(
         folder,
-        &[],
         0,
         0,
         0,
@@ -3173,6 +3193,7 @@ mod tests {
             library: None,
             dir: root.join(id),
             requires: Vec::new(),
+            network: false,
             default_enabled: true,
             enabled: true,
             status: ModStatus::Active,
@@ -3371,6 +3392,134 @@ mod tests {
             )
             .unwrap();
         runtime.shutdown(false);
+    }
+
+    #[test]
+    fn a_mod_s_screens_are_gone_before_it_shuts_down() {
+        static WATCHER: AtomicU64 = AtomicU64::new(0);
+        static WATCHED_AT_SHUTDOWN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn on_read(_: usize, _: u64, _: *const u8, _: usize) {}
+
+        unsafe extern "C" fn on_shutdown(_: usize) {
+            let whole = crate::screens::Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            let style = crate::screens::Style::default();
+            let watched = crate::screens::may_paint(WATCHER.load(Ordering::Acquire), whole, &style);
+            WATCHED_AT_SHUTDOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(watched);
+        }
+
+        unsafe extern "C" fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
+            let api = unsafe { &*host };
+            let cb = unsafe { &mut *callbacks };
+            // A size no other test uses: the registry is process-wide.
+            let watcher = pengvin_mod::screens::ScreenWatcher {
+                size: pengvin_mod::screens::ScreenWatcher::SIZE_V1_4,
+                width: 207,
+                height: 11,
+                read_x: 0,
+                read_y: 0,
+                read_width: 1,
+                read_height: 1,
+                read_every_ms: 0,
+                on_read: Some(on_read),
+            };
+            let handle = unsafe { (api.screens.watch)(api.screens.ctx, &watcher, 0) };
+            WATCHER.store(handle, Ordering::Release);
+            cb.shutdown = Some(on_shutdown);
+            handle != 0
+        }
+
+        // The title stops; or loading fails after the mod started.
+        for fails in [false, true] {
+            WATCHED_AT_SHUTDOWN.lock().unwrap().clear();
+            let dir = tempfile::tempdir().unwrap();
+            let image = [0x90u8; 64];
+            let base = image.as_ptr() as usize;
+            let mut env = InitEnv::new(
+                dir.path(),
+                base,
+                image.len() as u32,
+                0,
+                dummy_services(),
+                input::InputState::new(),
+            );
+            let id = "screens-at-shutdown";
+            let loaded = env
+                .init_with_entry(id, &dir.path().join(id), entry, None)
+                .unwrap();
+            let finished = env.finish(
+                vec![discovered(id, dir.path())],
+                vec![loaded],
+                Vec::new(),
+                fails,
+                |_| {
+                    if fails {
+                        Err(anyhow::anyhow!("stop"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            if let Ok(runtime) = finished {
+                runtime.shutdown(false);
+            }
+            let seen = WATCHED_AT_SHUTDOWN.lock().unwrap().clone();
+            assert_eq!(seen, vec![false], "loading fails: {fails}");
+        }
+    }
+
+    #[test]
+    fn a_mod_s_programs_have_the_network_only_when_its_package_asked() {
+        static ANSWER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+        unsafe extern "C" fn entry(host: *const HostApi, _: *mut ModCallbacks) -> bool {
+            let api = unsafe { &*host };
+            use pengvin_mod::programs::{ProgramRun, ProgramStarted};
+            let program = c"true".as_ptr();
+            let run = ProgramRun {
+                size: ProgramRun::SIZE_V1_4,
+                argc: 1,
+                argv: &program,
+                input: -1,
+                extra: 0,
+                flags: ProgramRun::NETWORK,
+            };
+            // SAFETY: zeroes are a valid answer to fill.
+            let mut started: ProgramStarted = unsafe { std::mem::zeroed() };
+            started.size = ProgramStarted::SIZE_V1_4;
+            // SAFETY: a live request and answer, for the call.
+            let answer = unsafe { (api.programs.run)(api.programs.ctx, &run, &mut started) };
+            ANSWER.store(answer, Ordering::Release);
+            true
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = [0x90u8; 64];
+        let mut env = InitEnv::new(
+            dir.path(),
+            image.as_ptr() as usize,
+            image.len() as u32,
+            0,
+            dummy_services(),
+            input::InputState::new(),
+        );
+        env.network.insert("asked".to_owned());
+        // No helper runs in these tests: a request it would see is answered `ENOSYS`.
+        let cases = [("asked", libc::ENOSYS), ("did-not-ask", libc::EACCES)];
+        let mut loaded = Vec::new();
+        for (id, want) in cases {
+            ANSWER.store(0, Ordering::Release);
+            loaded.push(env.init_with_entry(id, &dir.path().join(id), entry, None).unwrap());
+            assert_eq!(ANSWER.load(Ordering::Acquire), want, "{id}");
+        }
     }
 
     #[test]

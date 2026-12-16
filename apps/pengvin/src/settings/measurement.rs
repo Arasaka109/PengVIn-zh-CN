@@ -82,6 +82,17 @@ pub(crate) fn applied(s: &Settings, decided: &Decided) -> BTreeMap<String, Strin
 
 #[cfg(feature = "launcher")]
 impl Settings {
+    pub(crate) fn check_graphics(config: &str, deps: &Path) -> anyhow::Result<()> {
+        let mut settings = Self::default();
+        let layer: SettingsLayer = toml::from_str(config)?;
+        settings.apply(&layer, "", &Source::File, &mut Origins::default());
+        settings.paths.deps = Place::new(deps);
+        if let Some(step) = crate::setup::pending(&settings).first() {
+            anyhow::bail!(step.missing(&settings));
+        }
+        Ok(())
+    }
+
     pub fn measurement(
         &self,
         gpu: Option<[u32; 2]>,
@@ -171,6 +182,7 @@ impl Settings {
                         | "driver.gpu"
                 );
             let inherited = inherited
+                && !(entry.key == "display.frame_generation_guard" && !settings.display.frame_generation_guard)
                 && !(legacy
                     && (entry.diagnostic
                         || key.contains('.')

@@ -2944,6 +2944,11 @@ pub fn used(what: &str, at: u64, len: u64) {
     if crate::cpu_only::REGISTRY.touches(at as usize, len as usize) {
         crate::cpu_only::reached(what, at, len);
     }
+    stamp(at, len);
+}
+
+/// [`used`] for a range [`reach`] already checked against cpu-only memory.
+pub fn stamp(at: u64, len: u64) {
     let at = at as usize;
     if !(SPACE.0..SPACE.1).contains(&at) {
         return;

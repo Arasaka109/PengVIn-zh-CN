@@ -286,7 +286,7 @@ impl Scene {
             return None;
         }
         if matches!(self.doing, Doing::World(_)) && super::checking_view() {
-            match self.opening.ready(world, (self.ms)()) {
+            match self.opening.ready(world.scene_wait(), (self.ms)()) {
                 Ok(true) => (),
                 Ok(false) => return None,
                 Err(reason) => {

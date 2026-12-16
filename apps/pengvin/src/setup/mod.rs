@@ -77,6 +77,15 @@ impl Step {
         }
     }
 
+    pub fn missing(self, settings: &Settings) -> String {
+        if self == Self::Dlss {
+            let preset = settings.display.dlss_preset.active();
+            format!("{} is not installed", preset.name())
+        } else {
+            format!("{} is not installed", self.title())
+        }
+    }
+
     pub fn installed(self, settings: &Settings) -> bool {
         match self {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),

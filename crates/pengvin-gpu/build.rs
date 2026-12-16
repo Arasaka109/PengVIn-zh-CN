@@ -218,6 +218,8 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=build.rs");
             println!("cargo:rerun-if-changed=src/external/e5b9.comp");
             compile("e5b9", "src/external/e5b9.comp", &[], &[]);
+            println!("cargo:rerun-if-changed=src/d3d12x/screen_look.comp");
+            compile("screen_look", "src/d3d12x/screen_look.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");

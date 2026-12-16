@@ -533,10 +533,20 @@ unsafe extern "win64" fn hk_get_render_size(
     output_h: u32,
 ) {
     let render = unsafe { render_size_within(this, out_w, out_h, output_w, output_h) };
-    if let Some((rw, rh)) = render
-        && publishes_scene_sizes(super::boot_state(), (rw, rh), (output_w, output_h))
-    {
-        pengvin_gpu::d3d12x::discard_zero::upscaling([rw, rh], [output_w, output_h]);
+    if let Some((rw, rh)) = render {
+        let output = (output_w, output_h);
+        if publishes_scene_sizes(super::boot_state(), (rw, rh), output) {
+            pengvin_gpu::d3d12x::discard_zero::upscaling([rw, rh], [output_w, output_h]);
+        } else {
+            let selection = RUNNING_UPSCALER.load(Ordering::Acquire);
+            let upscaler = if selection == 0 {
+                crate::settings::get().display.upscaler
+            } else {
+                let backend = UpscalerBackend::from_i32((selection >> 32) as i32 - 1);
+                super::shared::upscaler_of(backend)
+            };
+            super::native_extent::render_size_answered(upscaler, output, (rw, rh));
+        }
     }
 }
 
@@ -761,6 +771,75 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type SizeQuery = unsafe extern "win64" fn(usize, *mut u32, *mut u32, u32, u32);
+
+    /// Stands in for the title's size query; `this` divides the output into the render size.
+    unsafe extern "win64" fn title_size(this: usize, w: *mut u32, h: *mut u32, output_w: u32, output_h: u32) {
+        unsafe {
+            *w = output_w / this as u32;
+            *h = output_h / this as u32;
+        }
+    }
+
+    fn query_the_patched_slots_at_native() {
+        use pengvin_gpu::d3d12x::discard_zero::sizes;
+        let logs = tempfile::tempdir().expect("a temporary folder");
+        let _ = super::super::DATA_DIR.set(logs.path().to_path_buf());
+        let mut settings = crate::settings::Settings::default();
+        settings.display.upscaler = pengvin_loader::resolution::Upscaler::Off;
+        crate::settings::install(&settings, &crate::settings::Decided::outside_a_run(&settings.experiments));
+
+        // Only the two vtable slots hold what the boot patch expects; the zeroed rest matches no code site.
+        let mut image = vec![0u64; VT_UPSCALER_GET_MAX_RENDER_SIZE_SLOT_RVA / 8 + 1];
+        let base = image.as_mut_ptr() as usize;
+        let largest = VT_UPSCALER_GET_MAX_RENDER_SIZE_SLOT_RVA;
+        let scene = VT_UPSCALER_GET_RENDER_SIZE_SLOT_RVA;
+        for (slot, function) in [(scene, FN_UPSCALER_GET_RENDER_SIZE_RVA), (largest, FN_UPSCALER_GET_MAX_RENDER_SIZE_RVA)] {
+            unsafe { ((base + slot) as *mut usize).write(base + function) };
+        }
+        install_upscaler_disable_patches(base);
+        let title = title_size as *const () as usize;
+        ORIG_GET_RENDER_SIZE.store(title, Ordering::Release);
+        ORIG_GET_MAX_RENDER_SIZE.store(title, Ordering::Release);
+        crate::pengvin_menu::native_extent::output_applied(Some((3840, 2160)));
+
+        let unknown = ((0, 0), (0, 0));
+        let native = ((3840, 2160), (3840, 2160));
+        let steps = [
+            ("the largest-size query", largest, 1, (3840, 2160), unknown),
+            ("another output before the scene's", scene, 1, (1920, 1080), unknown),
+            ("the scene's output", scene, 1, (3840, 2160), native),
+            ("another output keeps the sizes", scene, 1, (2560, 1440), native),
+            ("a smaller render size forgets them", scene, 2, (3840, 2160), unknown),
+        ];
+        for (step, slot, this, (output_w, output_h), want) in steps {
+            let query: SizeQuery = unsafe { std::mem::transmute(((base + slot) as *const usize).read_volatile()) };
+            let (mut w, mut h) = (0, 0);
+            unsafe { query(this, &mut w, &mut h, output_w, output_h) };
+            assert_eq!((w, h), (output_w / this as u32, output_h / this as u32), "{step}: the title's answer");
+            assert_eq!(sizes(), want, "{step}: the discard table's render and output sizes");
+        }
+    }
+
+    #[test]
+    fn native_rendering_names_the_discard_tables_sizes_through_the_titles_size_query() {
+        const NAME: &str = "pengvin_menu::ultrawide::tests::native_rendering_names_the_discard_tables_sizes_through_the_titles_size_query";
+        const CHILD: &str = "own-process";
+        // A child that ran no test also exits 0.
+        const RAN: i32 = 42;
+        // Settings and the discard sizes are process-wide, so the queries run in a process of their own.
+        if std::env::args().any(|a| a == CHILD) {
+            query_the_patched_slots_at_native();
+            std::process::exit(RAN);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1", CHILD])
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(RAN), "{}\n{text}", out.status);
+    }
 
     #[test]
     fn an_upscaler_switches_live_unless_fsr_is_unserved_or_the_pools_are_too_small() {

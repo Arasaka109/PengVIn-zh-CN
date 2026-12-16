@@ -496,19 +496,11 @@ impl Executor {
         let work = scratch.path();
         source::unpack(work, base, delta, &bytes)
             .context(SourceIssue("Could not unpack the source changes"))?;
-        let mut extract = sandbox::extract(work, self.profile.compile_keep_free)
-            .context(SourceIssue("Could not prepare the source sandbox"))?
-            .spawn()
-            .context(SourceIssue("Could not start source extraction"))?;
-        supervised(
-            &mut extract,
-            cancel,
-            Duration::from_secs(120),
-            Some(work),
-            async { Ok(()) },
-        )
-        .await
-        .context(SourceIssue("Could not apply the source changes"))?;
+        let extract = sandbox::extract(work, self.profile.compile_keep_free)
+            .context(SourceIssue("Could not prepare the source sandbox"))?;
+        crate::compiler::run(extract, work, cancel, Duration::from_secs(120), None::<fn(u64)>)
+            .await
+            .context(SourceIssue("Could not apply the source changes"))?;
         source::verify(&work.join("src"), content).context(SourceIssue(
             "The extracted source did not pass verification",
         ))?;
@@ -614,10 +606,15 @@ impl Executor {
                         result.build_log = Some(failure.log);
                     }
                 } else if let Some(message) = error.downcast_ref::<SourceIssue>() {
-                    issue = Some(
-                        crate::wire::download_reason(&error)
-                            .unwrap_or_else(|| message.0.to_owned()),
-                    );
+                    issue = if let Some(failure) = error.downcast_ref::<crate::compiler::Failed>() {
+                        crate::evidence::route_reason(&format!("{message}: {failure}"))
+                    } else if let Some(reason) = crate::wire::download_reason(&error) {
+                        Some(reason)
+                    } else if let Some(reason) = error.downcast_ref::<std::io::Error>() {
+                        crate::evidence::route_reason(&format!("{message}: {reason}"))
+                    } else {
+                        Some(message.0.to_owned())
+                    };
                 }
             }
         }

@@ -244,7 +244,7 @@ fn the_page_shows_kerosenes_banner_when_it_decodes_and_edits_its_settings_once_t
 
         let ui = app.mods_ui();
         // Each row: its file, whether its banner shows, and the language, menu key and pad pair it shows.
-        let rows: Vec<_> = ui.get_items().iter().filter(|row| !row.built_in).map(|row| {
+        let rows: Vec<_> = ui.get_items().iter().filter(|row| !row.offered).map(|row| {
             let k = &row.settings;
             let at = |i: i32| usize::try_from(i).unwrap_or(usize::MAX);
             let name = |names: &ModelRc<SharedString>, i: i32| names.row_data(at(i)).map(|n| n.to_string()).unwrap_or_default();

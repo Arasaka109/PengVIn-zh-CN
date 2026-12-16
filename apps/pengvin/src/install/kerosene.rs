@@ -1,5 +1,5 @@
-//! Kerosene (`mods/kerosene`) in the default mods folder: built and put there once a player
-//! switches it on (see `mod_builds`), and in the state the player left it on an update.
+//! Kerosene (`mods/kerosene`) in a mods folder: built and put there once a player switches it on
+//! (see `mod_builds`), and in the state the player left it on an update.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

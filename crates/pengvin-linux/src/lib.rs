@@ -9,6 +9,7 @@ pub mod futex;
 pub mod input;
 pub mod mem;
 pub mod net;
+pub mod programs;
 pub mod sys;
 pub mod thread;
 pub mod title;

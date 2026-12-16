@@ -144,18 +144,9 @@ impl Plan {
             git(&["merge", "--no-edit", "--no-gpg-sign", rev])
                 .map_err(|_| format!("Could not merge #{number}. See the build log."))?;
         }
+        // Only PengVIn: a preview loads the mods in the mods folder as they are, and leaves them alone.
         let mut build = Command::new("cargo");
         build.args(["build", "--locked", "--profile", "quick", "-p", "pengvin"]);
-        // A preview has no source to build mods from later, so it builds the built-in ones a
-        // player has switched on now. Kerosene lives in the mods folder, which a preview leaves alone.
-        let builtins: Vec<&crate::mod_builds::Spec> = crate::mod_builds::SPECS
-            .iter()
-            .filter(|spec| spec.built_in && source.join("mods").join(spec.id).join("Cargo.toml").is_file())
-            .filter(|spec| crate::install::switched_on(spec))
-            .collect();
-        for spec in &builtins {
-            build.args(["-p", spec.package]);
-        }
         run(build.arg("--target-dir").arg(&target))?;
         if child::stopped() {
             return Err("Cancelled".to_owned());
@@ -166,20 +157,6 @@ impl Plan {
         let folder = root.join(tool::sha1(&inputs));
         std::fs::create_dir_all(&folder).map_err(io)?;
         std::fs::rename(target.join("quick/pengvin"), folder.join("pengvin")).map_err(io)?;
-        for spec in builtins {
-            let built = target.join("quick").join(spec.built());
-            if built.is_file() {
-                let dest = folder.join("mods").join(spec.id);
-                std::fs::create_dir_all(&dest).map_err(io)?;
-                std::fs::rename(&built, dest.join(spec.built())).map_err(io)?;
-                for extra in crate::mod_builds::EXTRAS {
-                    let src = source.join("mods").join(spec.id).join(extra);
-                    if src.is_file() {
-                        std::fs::copy(&src, dest.join(extra)).map_err(io)?;
-                    }
-                }
-            }
-        }
         Ok(folder)
     }
 }

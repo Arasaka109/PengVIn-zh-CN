@@ -1656,13 +1656,30 @@ impl Record {
             let changed = reference.as_ref().zip(t.pixels()).map(|(a, b)| {
                 a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0).filter(|(x, y)| x != y).count()
             });
+            let draw = draw_metric.filter(|_| !t.diagnostic);
+            let draw_p95_ms = draw.and_then(|(index, _)| {
+                if t.readings.dropped != 0 {
+                    return None;
+                }
+                let window = t.start_us?..=t.end_us?;
+                let mut times = t.readings.rows.iter()
+                    .filter(|r| r.metric as usize == index && window.contains(&r.at_us))
+                    .map(|r| r.value)
+                    .collect::<Vec<_>>();
+                if times.is_empty() || t.readings.full.get(index).is_some_and(|all| all.samples != times.len()) {
+                    return None;
+                }
+                let rank = (times.len() * 95).div_ceil(100) - 1;
+                Some(*times.select_nth_unstable_by(rank, f64::total_cmp).1)
+            });
             let visits = t.visits.iter().zip(&exp.settings.points).enumerate().map(|(i, (v, p))| {
                 serde_json::json!({"point": i, "name": p.name, "start_us": v.start_us, "end_us": v.end_us})
             }).collect::<Vec<_>>();
             serde_json::json!({
                 "variant": t.variant, "dispatch_deciles": t.coverage(), "stalls": t.stalls(&exp.settings),
                 "camera_checks": t.views.len(), "configuration": t.readings.configuration,
-                "draw_ms": draw_metric.filter(|_| !t.diagnostic).and_then(|(index, metric)| {
+                "draw_p95_ms": draw_p95_ms,
+                "draw_ms": draw.and_then(|(index, metric)| {
                     metric.reduce_rows(&t.readings, index, Some((t.start_us?, t.end_us?)))
                 }),
                 "dropped": t.readings.dropped, "metric_retained": t.readings.rows.len(),
@@ -1674,7 +1691,7 @@ impl Record {
             })
         }).collect::<Vec<_>>();
         serde_json::json!({
-            "id":self.lease.offer.id, "title":self.lease.offer.experiment.title, "lease":self.lease.id,
+            "id":self.lease.offer.id, "title":self.lease.offer.experiment.title, "lease":self.lease.id, "revision":exp.revision(),
             "hardware":self.hardware,"outcome":self.execution.outcome,"stopped":self.execution.stopped,"failure":self.execution.failure_message(),
             "configs": (0..exp.plan.variants.len()).map(|i| exp.config(i)).collect::<Vec<_>>(),
             "builds": exp.plan.build_indices(), "names": exp.plan.names(),

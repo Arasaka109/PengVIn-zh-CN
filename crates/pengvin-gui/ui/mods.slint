@@ -14,8 +14,10 @@ export enum StylePack { unavailable, missing, hair, full, other, external }
 export struct ModEntry {
     file: string, title: string, label: string, byline: string, description: string,
     problem: string, enabled: bool, switchable: bool, last-load: string, load-error: string,
-    // Part of PengVIn: switched in the mods folder, with a folder of its own there.
-    built-in: bool, folder: string,
+    // Not in the mods folder yet: PengVIn builds it there when it is switched on.
+    offered: bool,
+    // Where it keeps its files, for a mod with a folder of its own in the mods folder.
+    folder: string,
     // Optional downloadable asset pack (e.g. Villain Wear styles & fursuit mesh patches).
     styles: StylePack,
     kerosene: bool, settings: KeroseneSettings,
@@ -56,7 +58,6 @@ export global Mods {
     in property <int> installed-count;
     // The mods folder holds no mod.
     in property <bool> no-files;
-    in property <bool> built-in-on;
     // A start loads mods or the mods folder has a problem, so Play without mods is offered.
     in property <bool> modded;
     in-out property <string> query;
@@ -86,7 +87,7 @@ component Rule inherits Rectangle { height: 1px; background: Ink.line; }
 component ModRow inherits Rectangle {
     in property <ModEntry> entry;
     in property <bool> editable;
-    // The first built-in row carries the heading of that part of the list.
+    // The first offered row carries the heading of that part of the list.
     in property <bool> headed;
     property <bool> selected: Mods.chosen.file == root.entry.file;
     property <length> heading: root.headed ? 36px : 0px;
@@ -113,7 +114,7 @@ component ModRow inherits Rectangle {
                         source-clip-width: Math.min(self.source.width, Math.round(self.source.height * 0.71));
                     }
                     if !root.entry.kerosene || root.entry.settings.banner.width == 0: Glyph {
-                        name: root.entry.problem != "" ? "alert" : root.entry.built-in ? "layers" : "box";
+                        name: root.entry.problem != "" ? "alert" : root.entry.offered ? "layers" : "box";
                         colour: root.entry.problem != "" ? Ink.warn : root.selected ? Ink.accent : Ink.muted;
                         width: 21px; height: 21px;
                     }
@@ -121,7 +122,7 @@ component ModRow inherits Rectangle {
             }
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 4px;
                 Text { text: root.entry.title; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
-                Caption { text: root.entry.built-in ? root.entry.byline : root.entry.label;
+                Caption { text: root.entry.offered ? root.entry.byline : root.entry.label;
                     color: root.entry.problem != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
                 if root.entry.last-load != "": Caption { text: root.entry.last-load;
                     color: root.entry.load-error != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
@@ -158,7 +159,7 @@ component Library inherits Card {
         }
         if Mods.items.length > 0: ListView { vertical-stretch: 1; min-height: 85px;
             for item[i] in Mods.items: ModRow { entry: item; editable: root.editable;
-                headed: item.built-in && (i == 0 || !Mods.items[i - 1].built-in); }
+                headed: item.offered && (i == 0 || !Mods.items[i - 1].offered); }
         }
         VerticalLayout { padding: Ink.space-3; spacing: 12px;
             Rule {}
@@ -291,7 +292,7 @@ component Detail inherits Card {
     property <KeroseneSettings> kerosene: Mods.chosen.settings;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 32px;
-            SectionTitle { text: Mods.chosen.built-in ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            SectionTitle { text: Mods.chosen.offered ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
             if Mods.chosen.kerosene && root.kerosene.file: VerticalLayout { alignment: center;
                 TextLink { label: "Open settings.ini"; activate => { Mods.open-settings(Mods.chosen.file); } }
             }
@@ -309,14 +310,14 @@ component Detail inherits Card {
                 content-width: self.visible-width;
                 content-y <=> Mods.scrolled;
                 VerticalLayout { alignment: start; spacing: 14px; padding-right: Ink.space-4;
-                    if !Mods.chosen.built-in && Mods.readme.length == 0: BodyText { text: Mods.chosen.label; font-weight: Ink.semibold; }
+                    if !Mods.chosen.offered && Mods.readme.length == 0: BodyText { text: Mods.chosen.label; font-weight: Ink.semibold; }
                     if Mods.chosen.last-load != "": BodyText {
                         text: Mods.chosen.load-error != "" ? Mods.chosen.last-load + ": " + Mods.chosen.load-error : Mods.chosen.last-load;
                         color: Mods.chosen.load-error != "" ? Ink.warn-text : Ink.muted; }
                     if Mods.chosen.problem != "" || (Mods.chosen.description != "" && Mods.readme.length == 0): BodyText {
                         text: Mods.chosen.problem != "" ? Mods.chosen.problem : Mods.chosen.description;
-                        color: Mods.chosen.problem != "" ? Ink.warn-text : Mods.chosen.built-in ? Ink.text : Ink.muted; }
-                    if Mods.chosen.built-in && Mods.chosen.folder != "": HorizontalLayout { spacing: Ink.space-3;
+                        color: Mods.chosen.problem != "" ? Ink.warn-text : Mods.chosen.offered ? Ink.text : Ink.muted; }
+                    if Mods.chosen.folder != "": HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "folder"; colour: Ink.muted; } }
                         Caption { text: Mods.chosen.folder; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                         VerticalLayout { alignment: center; TextLink { label: "Open folder"; activate => { Mods.browse(Mods.chosen.file); } } }
@@ -380,7 +381,7 @@ component Detail inherits Card {
                             }
                         }
                     }
-                    if (Mods.chosen.kerosene || Mods.chosen.built-in) && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
+                    if (Mods.chosen.kerosene || Mods.chosen.offered || Mods.chosen.folder != "") && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
                     readme := FocusScope {
                         max-width: 860px;
                         enabled: Mods.readme.length > 0 && body.end < 0px;
@@ -411,7 +412,7 @@ component Detail inherits Card {
         }
         // A README runs on under this line.
         if Mods.readme.length > 0: Rule {}
-        if !Mods.chosen.built-in: Caption { text: "Only enable mods you trust."; }
+        if !Mods.chosen.offered: Caption { text: "Only enable mods you trust."; }
     }
 }
 

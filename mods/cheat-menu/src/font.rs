@@ -1,10 +1,15 @@
 //! Inter bitmap font atlas (`font.bin`) baked at 1080p, 1440p, and 2160p scales
 //! so glyphs copy texel-for-pixel.
+//!
+//! `font.bin` is a copy of PengVIn's HUD font (`crates/pengvin-vk/src/hud/font.bin`; see
+//! THIRD-PARTY.md for where it comes from and its license), kept here so the mod builds from its
+//! own folder alone and can move out of PengVIn's repository. The two may drift apart; this one
+//! changes only when the menu wants it to.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-const FILE: &[u8] = include_bytes!("../../../crates/pengvin-vk/src/hud/font.bin");
+const FILE: &[u8] = include_bytes!("font.bin");
 const HEADER: usize = 12;
 const SCALE_RECORD: usize = 24;
 const GLYPH_RECORD: usize = 16;

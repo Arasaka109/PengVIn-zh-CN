@@ -110,8 +110,6 @@ pub(crate) enum Native {
     IsScreenFadedIn,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
-    GetPlayerIndex,
-    IsPlayerControlOn,
     IsGameplayCamRendering,
     IsCutscenePlaying,
     IsPlayerSwitchInProgress,
@@ -423,9 +421,7 @@ const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
     (Native::IsLoadSceneActive, "IS_LOAD_SCENE_ACTIVE", 0x3888_A0D5_30BA_20AF, 0x445_FA10),
 ];
-const STARTUP_NATIVES: [(Native, &str, u64, usize); 5] = [
-    (Native::GetPlayerIndex, "GET_PLAYER_INDEX", 0x26A8_372B_B81C_7A4F, 0x450_1320),
-    (Native::IsPlayerControlOn, "IS_PLAYER_CONTROL_ON", 0xBF30_72E0_CFFA_E89E, 0x450_3000),
+const STARTUP_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsGameplayCamRendering, "IS_GAMEPLAY_CAM_RENDERING", 0xB7CB_1BED_799F_158E, 0x3CD_4260),
     (Native::IsCutscenePlaying, "_IS_CUTSCENE_PLAYING", 0x5729_0336_25ED_A6F2, 0x4BF_56C0),
     (Native::IsPlayerSwitchInProgress, "IS_PLAYER_SWITCH_IN_PROGRESS", 0xAD68_86E2_12DF_34E0, 0x445_FE00),
@@ -1810,7 +1806,8 @@ unsafe fn install(
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         (presence && matches!(native.0, Native::GetEntityModel))
-            || (flight && matches!(native.0, Native::GetHeading | Native::GetWeather))
+            || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
+            || (flight && matches!(native.0, Native::GetWeather))
     });
     let active = active.chain(extra_menu);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
@@ -1969,6 +1966,10 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
         .map(|&(_, name, hash, rva)| (name, hash, rva))
+        .chain([
+            ("GET_PLAYER_INDEX", 0x26A8_372B_B81C_7A4F, 0x450_1320),
+            ("IS_PLAYER_CONTROL_ON", 0xBF30_72E0_CFFA_E89E, 0x450_3000),
+        ])
 }
 
 /// Faults allowed on the same native hash before it is automatically quarantined.

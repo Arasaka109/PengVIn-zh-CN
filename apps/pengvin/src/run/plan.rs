@@ -369,7 +369,7 @@ impl Plan {
     }
 
     pub fn title_env(&self) -> BTreeMap<String, String> {
-        let mods = crate::builtin_mods::has_enabled_mods(self.settings.title.mods.as_deref());
+        let mods = crate::mods_folder::has_enabled_mods(self.settings.title.mods.as_deref());
         env(&self.settings, &self.driver, true, mods)
     }
 

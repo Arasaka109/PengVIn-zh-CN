@@ -189,6 +189,8 @@ fn purpose(settings: &Value, variants: usize, passes: usize) -> &'static str {
         "startup" => "Time to first launch",
         "visual" => "Scene image comparison",
         "stability" => "Route completion and crashes",
+        _ if list(&settings["metrics"]).any(|m| m["name"] == "fg.low") => "Frame generation with and without a frame cap",
+        _ if list(&settings["metrics"]).any(|m| m["name"] == "gpu.draw_ms") => "GPU time per draw",
         _ if collects("frames") && variants > 1 => "Frame rates across setups",
         _ if collects("frames") && passes > 1 => "Frame rate variation between passes",
         _ if collects("frames") => "Frame times and frame rates",
@@ -252,7 +254,7 @@ fn index(
                 && if results {
                     (e.runs.row_count() > 0 || e.earlier.row_count() > 0)
                         && match filter {
-                            1 => e.runs.iter().any(|r| !r.failed),
+                            1 => e.runs.iter().chain(e.earlier.iter()).any(|r| !r.failed),
                             2 => e.failed > 0,
                             3 => e.open,
                             _ => true,
@@ -272,7 +274,11 @@ fn index(
         })
         .collect::<Vec<_>>();
     if results {
-        rows.sort_by_cached_key(|e| std::cmp::Reverse(e.runs.row_data(0).or_else(|| e.earlier.row_data(0)).map(|r| r.at)));
+        rows.sort_by_cached_key(|e| {
+            let current = e.runs.row_data(0).map(|r| r.at);
+            let earlier = e.earlier.row_data(0).map(|r| r.at);
+            std::cmp::Reverse(current.max(earlier))
+        });
     }
     model(
         rows.into_iter()
@@ -284,6 +290,8 @@ fn index(
                         s(format!("{completed} completed"))
                     } else if e.runs.iter().any(|r| !r.failed) {
                         s("Outside sample")
+                    } else if e.earlier.iter().any(|r| r.counted) {
+                        s(format!("{} completed earlier", e.earlier.iter().filter(|r| r.counted).count()))
                     } else if e.failed == 0 {
                         s("Earlier runs")
                     } else {
@@ -494,6 +502,7 @@ fn offer(
         key: s(key),
         title: s(&experiment.title),
         purpose: s(purpose),
+        blocked: s(row.blocked.as_deref().unwrap_or_default()),
         estimate: s(estimate(row.seconds)),
         facts: model(facts),
     }
@@ -771,6 +780,13 @@ fn reading(row: &Value) -> String {
 fn extra_label(key: &str) -> String {
     let words = match key {
         "gpu.draw_ms" => "GPU time per draw".into(),
+        "fg.base" => "Base frames".into(),
+        "fg.paused" => "Base frames with generation paused".into(),
+        "fg.before" => "Generated frames before the cap".into(),
+        "fg.low" => "Generated frames while capped".into(),
+        "fg.low_base" => "Base frames while capped".into(),
+        "fg.after" => "Generated frames after the cap".into(),
+        "fg.after_base" => "Base frames after the cap".into(),
         "cpu.frame_ms" => "CPU per frame".into(),
         "cpu.thread.io" => "CPU I/O".into(),
         "prep.schedule_us" => "Scheduling and sizing".into(),
@@ -1169,7 +1185,9 @@ fn result(row: &Value) -> RunResult {
                 reused: pass["reused"] == true,
                 reading: s(reading),
                 tail: s(if draws {
-                    String::new()
+                    timeline.and_then(|t| t["draw_p95_ms"].as_f64())
+                        .map(|n| reading_value(n, "ms/draw"))
+                        .unwrap_or_default()
                 } else {
                     let (key, unit) = if frame_times { ("p99_ms", "ms") } else { ("low1", "FPS") };
                     pass[key].as_f64().map(|v| reading_value(v, unit)).unwrap_or_default()
@@ -1411,7 +1429,15 @@ fn result(row: &Value) -> RunResult {
     };
     row_view.mismatch = s(output_mismatch(row));
     row_view.conditions = model(conditions);
-    row_view.trial_tail = s(if trials.iter().all(|t| t.tail.is_empty()) { "" } else if frame_times { "P99" } else { "1% low" });
+    row_view.trial_tail = s(if trials.iter().all(|t| t.tail.is_empty()) {
+        ""
+    } else if draws {
+        "P95 GPU time"
+    } else if frame_times {
+        "P99"
+    } else {
+        "1% low"
+    });
     row_view.trial_title = s(if draws { "Median GPU time" } else if shader_study { "Preparation" } else if kind == "First launch" { "First launch" } else if frame_times { "Median frame" } else if !row_view.trial_tail.is_empty() { "Average" } else { "Result" });
     row_view.repeated = planned > configs.len().max(variants).max(1);
     row_view.draws = draws;
@@ -1748,12 +1774,12 @@ impl App {
                 }
             }
             Event::Available {
-                missing_source,
+                unavailable_reason,
                 offers,
                 gpu,
                 profile,
             } => {
-                ui.set_missing_source(missing_source);
+                ui.set_unavailable_reason(s(unavailable_reason.unwrap_or_default()));
                 ui.set_gpu(s(&gpu));
                 let state = self.state.borrow();
                 let display = state
@@ -2559,12 +2585,18 @@ fn admin_experiment(
         indices.sort_by_key(|&k| METRICS[k as usize].0 != "startup");
     }
     let extra: Vec<_> = list(&settings["metrics"]).collect();
-    let recorded = (METRICS.len()..METRICS.len() + extra.len()).filter(|&k| {
-        runs.iter().any(|run| {
+    let mut recorded = (METRICS.len()..METRICS.len() + extra.len())
+        .filter(|&k| runs.iter().any(|run| {
             (0..measured.len()).any(|i| selected(run, k, i) != MISSING)
-        })
+        }))
+        .collect::<Vec<_>>();
+    recorded.sort_by_key(|&k| match text(&extra[k - METRICS.len()]["name"]) {
+        "fg.low" | "gpu.draw_ms" => 0,
+        "fg.after" => 1,
+        "fg.before" => 2,
+        _ => 3,
     });
-    indices.splice(0..0, recorded.map(|k| k as i32));
+    indices.splice(0..0, recorded.into_iter().map(|k| k as i32));
     let configs = row["configs"].as_array().map_or(&[][..], Vec::as_slice);
     let builds = row["builds"].as_array().map_or(&[][..], Vec::as_slice);
     let Setups {

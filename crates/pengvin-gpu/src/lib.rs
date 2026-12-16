@@ -133,6 +133,12 @@ pub fn start_marks() -> impl Drop {
 
 pub use d3d12x::accounts::{device_memory_percent, device_pci_pdev, device_vendor_id};
 
+/// Memory for the pixels mods paint on screens, which the card copies from directly
+/// (`pengvin_loader::screens::set_memory`).
+pub fn screen_memory(bytes: usize) -> Option<Box<dyn pengvin_loader::screens::Memory>> {
+    d3d12x::screens::memory(bytes)
+}
+
 pub fn start_slot_map() {
     d3d12x::slot_map::start();
 }

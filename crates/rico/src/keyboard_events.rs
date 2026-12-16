@@ -2380,7 +2380,7 @@ fn view_ms() -> u64 {
 }
 
 /// A camera change for the view update's next View query.
-fn ask_view_step() {
+pub fn ask_view_step() {
     view_epoch();
     VIEW_STEP_AT.store(view_ms(), Ordering::Relaxed);
 }
