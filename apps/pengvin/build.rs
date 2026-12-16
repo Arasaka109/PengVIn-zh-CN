@@ -25,7 +25,12 @@ fn dirty(root: &Path) -> Option<bool> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
         .output()
         .ok()?;
     output.status.success().then_some(!output.stdout.is_empty())
@@ -33,12 +38,64 @@ fn dirty(root: &Path) -> Option<bool> {
 
 fn shader_inputs(root: &Path) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
+    let lock: toml::Table =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
+    let packages = lock["package"].as_array().unwrap();
+    let mut selected = std::collections::BTreeSet::new();
+    let mut pending = vec![
+        "pengvin-vk",
+        "pengvin-gpu",
+        "pengvin-shader",
+        "pengvin-formats",
+    ];
+    while let Some(dep) = pending.pop() {
+        let mut words = dep.split_whitespace();
+        let name = words.next().unwrap();
+        let version = words.next();
+        for package in packages.iter().filter(|p| {
+            p["name"].as_str() == Some(name)
+                && version.is_none_or(|v| p["version"].as_str() == Some(v))
+        }) {
+            let id = (
+                name,
+                package["version"].as_str().unwrap(),
+                package
+                    .get("checksum")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or_default(),
+            );
+            if selected.insert(id)
+                && let Some(deps) = package.get("dependencies").and_then(|v| v.as_array())
+            {
+                pending.extend(deps.iter().filter_map(|v| v.as_str()));
+            }
+        }
+    }
+    for (name, version, checksum) in selected {
+        hash.update(name.as_bytes())
+            .update(&[0])
+            .update(version.as_bytes())
+            .update(&[0])
+            .update(checksum.as_bytes());
+    }
     for path in [
-        "Cargo.lock", "Cargo.toml", "first-uses", "crates/pengvin-formats/src", "crates/pengvin-formats/Cargo.toml",
-        "crates/pengvin-gpu/src/d3d12x", "crates/pengvin-vk/src/d3d12x", "crates/pengvin-vk/src/vk",
-        "crates/pengvin-vk/src/settings.rs", "crates/pengvin-vk/src/fast_hash.rs", "crates/pengvin-gpu/src/root.rs",
-        "crates/pengvin-vk/src/root_signature.rs", "crates/pengvin-gpu/src/signature.rs", "crates/pengvin-gpu/Cargo.toml",
-        "crates/pengvin-vk/Cargo.toml", "apps/pengvin/src/run/precompile.rs", "apps/pengvin/src/shaders.rs",
+        "first-uses",
+        "crates/pengvin-shader/src",
+        "crates/pengvin-shader/Cargo.toml",
+        "crates/pengvin-formats/src",
+        "crates/pengvin-formats/Cargo.toml",
+        "crates/pengvin-gpu/src/d3d12x",
+        "crates/pengvin-vk/src/d3d12x",
+        "crates/pengvin-vk/src/vk",
+        "crates/pengvin-vk/src/settings.rs",
+        "crates/pengvin-vk/src/fast_hash.rs",
+        "crates/pengvin-gpu/src/root.rs",
+        "crates/pengvin-vk/src/root_signature.rs",
+        "crates/pengvin-gpu/src/signature.rs",
+        "crates/pengvin-gpu/Cargo.toml",
+        "crates/pengvin-vk/Cargo.toml",
+        "apps/pengvin/src/run/precompile.rs",
+        "apps/pengvin/src/shaders.rs",
     ] {
         for item in walkdir::WalkDir::new(root.join(path)).sort_by_file_name() {
             let item = item.expect("shader compilation input");
@@ -50,33 +107,54 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
         }
     }
     for (name, value) in std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>() {
-        if name.to_string_lossy().starts_with("CARGO_FEATURE_") {
-            hash.update(name.as_encoded_bytes()).update(value.as_encoded_bytes());
+        if matches!(
+            name.to_str(),
+            Some("CARGO_FEATURE_DIAGNOSTICS" | "CARGO_FEATURE_PROFILING")
+        ) {
+            hash.update(name.as_encoded_bytes())
+                .update(value.as_encoded_bytes());
         }
     }
     hash.finalize()
 }
 
 fn main() {
-    let hash = git(&["rev-parse", "--short=8", "HEAD"]);
-    let commit = git(&["rev-parse", "HEAD"]);
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
-    let count = git(&["rev-list", "--count", "HEAD"]);
-    let commit_date = git(&["log", "-1", "--format=%cs"]);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let snapshot = root.join(".snapshot");
+    let (hash, commit, branch, count, commit_date, dirty) =
+        if !root.join(".git").exists() && snapshot.is_file() {
+            println!("cargo:rerun-if-changed={}", snapshot.display());
+            let id = std::fs::read_to_string(snapshot).unwrap();
+            assert!(id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            (
+                id[..8].to_owned(),
+                id,
+                "snapshot".into(),
+                "0".into(),
+                "unknown".into(),
+                "Some(false)",
+            )
+        } else {
+            let hash = git(&["rev-parse", "--short=8", "HEAD"]);
+            let commit = git(&["rev-parse", "HEAD"]);
+            let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+            let count = git(&["rev-list", "--count", "HEAD"]);
+            let commit_date = git(&["log", "-1", "--format=%cs"]);
 
-    let root = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(|dir| Path::new(&dir).join("..").join(".."))
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    // Baked beside the revision: a copied install has no tree to ask, and the tree it came from
-    // may have moved on. `None` says git could not tell, which is not the same as clean.
-    let dirty = match dirty(&root) {
-        Some(true) => "Some(true)",
-        Some(false) => "Some(false)",
-        None => "None",
-    };
+            let dirty = match dirty(&root) {
+                Some(true) => "Some(true)",
+                Some(false) => "Some(false)",
+                None => "None",
+            };
 
+            (hash, commit, branch, count, commit_date, dirty)
+        };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(out.join("shader_inputs"), shader_inputs(&root).to_hex().as_str()).unwrap();
+    std::fs::write(
+        out.join("shader_inputs"),
+        shader_inputs(&root).to_hex().as_str(),
+    )
+    .unwrap();
     std::fs::write(
         out.join("git.rs"),
         format!(
@@ -84,6 +162,12 @@ fn main() {
         ),
     )
     .unwrap();
+    if branch == "snapshot" && !root.join(".git").exists() {
+        for relative in ["apps", "crates", "mods", "Cargo.toml", "Cargo.lock", "first-uses"] {
+            println!("cargo:rerun-if-changed={}", root.join(relative).display());
+        }
+        return;
+    }
     for file in ["HEAD", "logs/HEAD", "index"] {
         let path = git_in(
             Some(&root),

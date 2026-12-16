@@ -13,6 +13,7 @@ pub(crate) mod compiler;
 mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
+pub mod dispatch_time;
 pub use pengvin_vk::d3d12x::discard_zero;
 pub mod draw_probe;
 pub(crate) mod draw_state;

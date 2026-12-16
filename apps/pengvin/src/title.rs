@@ -1003,7 +1003,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .unwrap_or_default();
         crate::builtin_mods::migrate_legacy_setup(
             mods_root,
-            &crate::install::mods(),
+            &pengvin_core::paths::mods(),
             &crate::settings::get().paths.saves,
             crate::settings::get().game.is_some(),
             &prefs,
@@ -1059,7 +1059,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
     let marks = pengvin_gpu::start_marks();
-    if matches!(mode, Mode::Execute { play: true }) {
+    if matches!(mode, Mode::Execute { play: true }) || pengvin_gpu::light::allocations_enabled() {
         crate::light::install(settings.run.performance_history);
     }
     let main = std::thread::Builder::new()

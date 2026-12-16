@@ -691,12 +691,12 @@ impl Hud {
             // SAFETY: a barrier in a command buffer being recorded.
             unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &info) };
         };
-        // The frames AMD showed of the last present read it after that present's commands, on this queue.
-        barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        // The frames AMD showed of the last present read `held` via vkCmdCopyBufferToImage on this queue.
+        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         let region = VkBufferCopy { srcOffset: 0, dstOffset: 0, size: bytes };
         // SAFETY: both buffers hold `bytes`; outside a render pass.
         unsafe { (ctx.dev.cmd_copy_buffer)(cmd, staging, held, 1, &region) };
-        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+        barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         Some(Held { buffer: held, place, size, regions })
     }
 

@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pengvin_core::radv::{COMMIT, OPTIONS, TAG};
 use serde::{Deserialize, Serialize};
 
 use super::tool::{self, Need, module, tool};
@@ -11,34 +12,10 @@ use crate::run::failure::{At, Failure};
 use crate::settings::Settings;
 
 const URL: &str = "https://gitlab.freedesktop.org/mesa/mesa.git";
-const TAG: &str = "mesa-26.3.1";
-const COMMIT: &str = "fec8830e9c94b1d67f3d8469467d5529fb2978cd";
 const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
-const OPTIONS: [&str; 20] = [
-    "--buildtype",
-    "release",
-    "-Dc_args=-march=native",
-    "-Dcpp_args=-march=native",
-    "-Db_ndebug=true",
-    "-Dvulkan-drivers=amd",
-    "-Dgallium-drivers=",
-    "-Dplatforms=x11,wayland",
-    "-Dllvm=disabled",
-    "-Dgles1=disabled",
-    "-Dgles2=disabled",
-    "-Dopengl=false",
-    "-Dgbm=disabled",
-    "-Dglx=disabled",
-    "-Degl=disabled",
-    "-Dvideo-codecs=",
-    "-Dvulkan-layers=",
-    "-Dtools=",
-    "-Dallow-fallback-for=libdrm",
-    "-Dlibdrm:default_library=static",
-];
 const UNSET: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",

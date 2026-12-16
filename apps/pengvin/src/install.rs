@@ -28,11 +28,6 @@ pub fn current() -> PathBuf {
     paths::data_home().join("current")
 }
 
-/// The mods folder the install fills, and `title.mods` while the config names no other.
-pub fn mods() -> PathBuf {
-    paths::data_home().join("mods")
-}
-
 #[derive(clap::Args)]
 pub struct Args {
     /// Also put Kerosene, built beside this program, in the default mods folder; this is

@@ -63,6 +63,7 @@ struct Numbered {
 impl Card for Numbered {
     type Texture = HostTexture;
     type View = u64;
+    type PendingEnd = ();
 
     fn levels(&self, texture: &HostTexture) -> u32 {
         texture.desc().mip_levels

@@ -58,6 +58,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
         pengvin_gpu::d3d12x::enable_shadow_batch();
     }
     let said = match handoff.work {
+        Work::Probe { compute } => precompile::probe(game, compute).map_or_else(|why| Message::Failed { why }, |(hash, micros, peak_ram, cached)| Message::Probed { hash, micros, peak_ram, cached }),
         Work::Alone { which, spirv } => which
             .parse::<precompile::Alone>()
             .and_then(|which| precompile::alone(game, which, spirv.as_deref(), |n| println!("shaders: {n}")))

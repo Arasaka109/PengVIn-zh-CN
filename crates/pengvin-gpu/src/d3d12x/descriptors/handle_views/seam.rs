@@ -12,9 +12,26 @@ use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::slot_map::FastMap;
 use crate::d3d12x::textures::ImageViewKey;
 
+pub(crate) enum BatchEndState<'a, C: Card> {
+    /// The handle is still at the same generation and show order as Phase 1.
+    Current,
+    /// A newer show superseded Phase 1 on the same generation; `views` and `texture` hold
+    /// the handle's current live views so any late-copied old slot is rewritten to the latest
+    /// view (or cleared if that key was unregistered).
+    Superseded {
+        views: &'a [(ImageViewKey, C::View)],
+        texture: Option<&'a Arc<C::Texture>>,
+    },
+    /// The handle was released (and possibly re-opened as a newer generation when `reopened`
+    /// is true). Any late-copied old slot from the dead generation is cleared to zero, and a
+    /// re-opened generation's pins / release_slots are left untouched.
+    Released { reopened: bool },
+}
+
 pub(crate) trait Card: Sized + Send + Sync + 'static {
     type Texture: Send + Sync + 'static;
     type View: Copy + Eq + Hash + Debug + Send + 'static;
+    type PendingEnd: Default + Send;
 
     fn levels(&self, texture: &Self::Texture) -> u32;
     fn make(&self, texture: &Self::Texture, key: &ImageViewKey) -> Option<Self::View>;
@@ -53,6 +70,22 @@ pub(crate) trait Card: Sized + Send + Sync + 'static {
     fn drain_once(&self) {}
     fn begin_drained(&self, handle: u64) {
         self.begin(handle);
+    }
+    fn has_pins(&self) -> bool {
+        true
+    }
+    fn take_end(&self, _handle: u64) -> Self::PendingEnd {
+        Self::PendingEnd::default()
+    }
+    fn finish_end_drained(
+        &self,
+        handle: u64,
+        _pending: Self::PendingEnd,
+        _keys: &[ImageViewKey],
+        gone: &mut Gone<Self>,
+        _state: BatchEndState<'_, Self>,
+    ) {
+        self.end(handle, gone);
     }
     fn pinned_handles(&self) -> Vec<u64> {
         Vec::new()
@@ -120,6 +153,7 @@ const REPOINTED_PENDING: usize = 9;
 const RELEASED_UNSHOWN: usize = 10;
 
 struct Entry<C: Card> {
+    generation: u64,
     shown: Option<(u32, Arc<C::Texture>)>,
     order: u64,
     views: Vec<(ImageViewKey, C::View)>,
@@ -167,6 +201,7 @@ pub(crate) struct HandleViews<C: Card> {
     card: Arc<C>,
     retire: Box<dyn Fn(Gone<C>) + Send + Sync>,
     handles: [Shard<C>; SHARDS],
+    next_gen: AtomicU64,
     counts: [AtomicU64; COUNTS],
     clock: fn() -> u64,
 }
@@ -177,6 +212,7 @@ impl<C: Card> HandleViews<C> {
             card: Arc::new(card),
             retire: Box::new(retire),
             handles: std::array::from_fn(|_| Shard(Mutex::new(FastMap::default()))),
+            next_gen: AtomicU64::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             clock: crate::d3d12x::sync::now,
         }
@@ -232,6 +268,7 @@ impl<C: Card> HandleViews<C> {
     pub(crate) fn open(&self, handle: u64) {
         let since = (self.clock)();
         self.locked(handle).entry(handle).or_insert_with(|| Entry {
+            generation: self.next_gen.fetch_add(1, Relaxed) + 1,
             shown: None,
             order: 0,
             views: Vec::new(),
@@ -251,31 +288,92 @@ impl<C: Card> HandleViews<C> {
                 self.count(RELEASED_UNSHOWN, 1);
             }
             gone.since = entry.since;
-            if drained {
-                self.card.begin_drained(handle);
-            } else {
-                self.card.begin(handle);
-            }
-            for (_, view) in entry.views {
-                self.card.unregister(handle, view);
-                gone.views.push(view);
+            let needs_sweep = !entry.views.is_empty() || self.card.has_pins();
+            if needs_sweep {
+                if drained {
+                    self.card.begin_drained(handle);
+                } else {
+                    self.card.begin(handle);
+                }
+                for (_, view) in entry.views {
+                    self.card.unregister(handle, view);
+                    gone.views.push(view);
+                }
             }
             if let Some((_, old)) = entry.shown {
                 gone.textures.push(old);
             }
-            self.card.end(handle, &mut gone);
+            if needs_sweep {
+                self.card.end(handle, &mut gone);
+            }
             self.card.released(handle);
         }
         self.let_go(gone);
     }
 
     pub(crate) fn release_batch(&self, handles: &[u64]) {
-        let drained = handles.len() > 1;
-        if drained {
-            self.card.drain_once();
+        if handles.len() <= 1 {
+            for &handle in handles {
+                self.release_one(handle, false);
+            }
+            return;
         }
+        self.card.drain_once();
+        let mut to_finish: Vec<(u64, C::PendingEnd, Gone<C>)> = Vec::new();
         for &handle in handles {
-            self.release_one(handle, drained);
+            let mut gone = self.gone(0);
+            let pending = {
+                if let Some(entry) = self.locked(handle).remove(&handle) {
+                    if entry.shown.is_none() && !entry.views.is_empty() {
+                        self.count(RELEASED_UNSHOWN, 1);
+                    }
+                    gone.since = entry.since;
+                    let needs_sweep = !entry.views.is_empty() || self.card.has_pins();
+                    if needs_sweep {
+                        self.card.begin_drained(handle);
+                        for (_, view) in entry.views {
+                            self.card.unregister(handle, view);
+                            gone.views.push(view);
+                        }
+                    }
+                    if let Some((_, old)) = entry.shown {
+                        gone.textures.push(old);
+                    }
+                    if needs_sweep {
+                        Some(self.card.take_end(handle))
+                    } else {
+                        self.card.released(handle);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = pending {
+                to_finish.push((handle, pending, gone));
+            } else {
+                self.let_go(gone);
+            }
+        }
+        if !to_finish.is_empty() {
+            self.card.drain_once();
+            for (handle, pending, mut gone) in to_finish {
+                {
+                    let handles = self.locked(handle);
+                    let reopened = handles.contains_key(&handle);
+                    self.card.finish_end_drained(
+                        handle,
+                        pending,
+                        &[],
+                        &mut gone,
+                        BatchEndState::Released { reopened },
+                    );
+                    if !reopened {
+                        self.card.released(handle);
+                    }
+                }
+                self.let_go(gone);
+            }
         }
     }
 
@@ -469,28 +567,31 @@ impl<C: Card> HandleViews<C> {
                 return;
             }
             gone.since = std::mem::replace(&mut entry.since, (self.clock)());
+            let needs_sweep = !entry.views.is_empty() || self.card.has_pins();
             let mut repointed = 0;
-            let old_texture = entry.shown.as_ref().map(|(_, t)| t);
-            if drained {
-                self.card.begin_drained(handle);
-            } else {
-                self.card.begin(handle);
-            }
-            entry.views.retain_mut(|(key, view)| {
-                let old = *view;
-                gone.views.push(old);
-                match self.make(texture, first, key) {
-                    Some(new) => {
-                        repointed += self.card.repoint(handle, old, new, old_texture, texture);
-                        *view = new;
-                        true
-                    }
-                    None => {
-                        self.card.unregister(handle, old);
-                        false
-                    }
+            if needs_sweep {
+                let old_texture = entry.shown.as_ref().map(|(_, t)| t);
+                if drained {
+                    self.card.begin_drained(handle);
+                } else {
+                    self.card.begin(handle);
                 }
-            });
+                entry.views.retain_mut(|(key, view)| {
+                    let old = *view;
+                    gone.views.push(old);
+                    match self.make(texture, first, key) {
+                        Some(new) => {
+                            repointed += self.card.repoint(handle, old, new, old_texture, texture);
+                            *view = new;
+                            true
+                        }
+                        None => {
+                            self.card.unregister(handle, old);
+                            false
+                        }
+                    }
+                });
+            }
             gone.views.extend(self.card.unused_ready(texture));
             self.count(REPOINTED, repointed as u64);
             if pending {
@@ -499,10 +600,85 @@ impl<C: Card> HandleViews<C> {
             if let Some((_, old)) = entry.shown.replace((first, texture.clone())) {
                 gone.textures.push(old);
             }
-            self.card.end(handle, &mut gone);
+            if needs_sweep {
+                self.card.end(handle, &mut gone);
+            }
             entry.waiting = None;
         }
         self.let_go(gone);
+    }
+
+    fn show_one_batched(
+        &self,
+        handle: u64,
+        first: u32,
+        texture: &Arc<C::Texture>,
+        order: u64,
+        pending: bool,
+    ) -> Option<(u64, u64, u64, SmallVec<[ImageViewKey; 4]>, C::PendingEnd, Gone<C>)> {
+        let mut gone = self.gone(0);
+        let detached = {
+            let mut handles = self.locked(handle);
+            let Some(entry) = handles.get_mut(&handle) else {
+                self.count(STALE_SHOWS, 1);
+                return None;
+            };
+            if order < entry.order {
+                self.count(LATE_SHOWS, 1);
+                return None;
+            }
+            entry.order = order;
+            self.count(SHOWS, 1);
+            if entry
+                .shown
+                .as_ref()
+                .is_some_and(|(f, t)| *f == first && Arc::ptr_eq(t, texture))
+            {
+                return None;
+            }
+            let generation = entry.generation;
+            gone.since = std::mem::replace(&mut entry.since, (self.clock)());
+            let needs_sweep = !entry.views.is_empty() || self.card.has_pins();
+            let mut repointed = 0;
+            let mut keys: SmallVec<[ImageViewKey; 4]> = SmallVec::new();
+            if needs_sweep {
+                let old_texture = entry.shown.as_ref().map(|(_, t)| t);
+                self.card.begin_drained(handle);
+                entry.views.retain_mut(|(key, view)| {
+                    let old = *view;
+                    gone.views.push(old);
+                    keys.push(*key);
+                    match self.make(texture, first, key) {
+                        Some(new) => {
+                            repointed += self.card.repoint(handle, old, new, old_texture, texture);
+                            *view = new;
+                            true
+                        }
+                        None => {
+                            self.card.unregister(handle, old);
+                            false
+                        }
+                    }
+                });
+            }
+            gone.views.extend(self.card.unused_ready(texture));
+            self.count(REPOINTED, repointed as u64);
+            if pending {
+                self.count(REPOINTED_PENDING, repointed as u64);
+            }
+            if let Some((_, old)) = entry.shown.replace((first, texture.clone())) {
+                gone.textures.push(old);
+            }
+            entry.waiting = None;
+            needs_sweep.then(|| (generation, keys, self.card.take_end(handle)))
+        };
+        match detached {
+            Some((generation, keys, moved)) => Some((handle, generation, order, keys, moved, gone)),
+            None => {
+                self.let_go(gone);
+                None
+            }
+        }
     }
 
     pub(crate) fn show_batch<'a>(
@@ -513,8 +689,38 @@ impl<C: Card> HandleViews<C> {
         C::Texture: 'a,
     {
         self.card.drain_once();
+        let mut to_finish = Vec::new();
         for (handle, first, texture, order) in shows {
-            self.show_one(handle, first, texture, order, pending, true);
+            if let Some(item) = self.show_one_batched(handle, first, texture, order, pending) {
+                to_finish.push(item);
+            }
+        }
+        if !to_finish.is_empty() {
+            self.card.drain_once();
+            for (handle, generation, order, keys, moved, mut gone) in to_finish {
+                {
+                    let handles = self.locked(handle);
+                    let (state, call_released) = match handles.get(&handle) {
+                        Some(entry) if entry.generation == generation && entry.order == order => {
+                            (BatchEndState::Current, false)
+                        }
+                        Some(entry) if entry.generation == generation => (
+                            BatchEndState::Superseded {
+                                views: &entry.views,
+                                texture: entry.shown.as_ref().map(|(_, t)| t),
+                            },
+                            false,
+                        ),
+                        Some(_) => (BatchEndState::Released { reopened: true }, false),
+                        None => (BatchEndState::Released { reopened: false }, true),
+                    };
+                    self.card.finish_end_drained(handle, moved, &keys, &mut gone, state);
+                    if call_released {
+                        self.card.released(handle);
+                    }
+                }
+                self.let_go(gone);
+            }
         }
     }
 }
@@ -555,6 +761,7 @@ mod tests {
     impl Card for Calls {
         type Texture = Tex;
         type View = u64;
+        type PendingEnd = ();
 
         fn levels(&self, texture: &Tex) -> u32 {
             texture.levels
@@ -1074,6 +1281,7 @@ mod tests {
         impl Card for BlockingCard {
             type Texture = Tex;
             type View = u64;
+            type PendingEnd = ();
 
             fn levels(&self, texture: &Tex) -> u32 {
                 self.inner.levels(texture)
@@ -1167,5 +1375,267 @@ mod tests {
         assert!(views.showing(h_a));
         assert_eq!(views.unshown(), (1, 1), "h_b unshown, h_a shown across shards");
         assert_eq!(views.keys(), (1, 2), "one view on each handle across shards");
+    }
+
+    #[test]
+    fn show_and_release_batch_drain_twice_and_skip_empty_view_handles() {
+        #[derive(Default)]
+        struct BatchCard {
+            inner: Calls,
+            drains: AtomicU64,
+            begins: AtomicU64,
+            takes: AtomicU64,
+            finishes: AtomicU64,
+        }
+
+        impl Card for BatchCard {
+            type Texture = Tex;
+            type View = u64;
+            type PendingEnd = u64;
+
+            fn levels(&self, texture: &Tex) -> u32 {
+                self.inner.levels(texture)
+            }
+            fn make(&self, texture: &Tex, key: &ImageViewKey) -> Option<u64> {
+                self.inner.make(texture, key)
+            }
+            fn placeholder(&self, key: &ImageViewKey) -> Option<u64> {
+                self.inner.placeholder(key)
+            }
+            fn words(
+                &self,
+                host: u64,
+                texture: Option<&Arc<Tex>>,
+                view: &HandleView,
+                at: u64,
+            ) -> Option<ImageSlotWords> {
+                self.inner.words(host, texture, view, at)
+            }
+            fn store(
+                &self,
+                at: u64,
+                view: &HandleView,
+                host: u64,
+                texture: Option<&Arc<Tex>>,
+                words: &[u32; 8],
+                store: &mut dyn FnMut(),
+            ) {
+                self.inner.store(at, view, host, texture, words, store)
+            }
+            fn repoint(
+                &self,
+                handle: u64,
+                old: u64,
+                new: u64,
+                old_texture: Option<&Arc<Tex>>,
+                texture: &Arc<Tex>,
+            ) -> usize {
+                self.inner.repoint(handle, old, new, old_texture, texture)
+            }
+            fn unregister(&self, handle: u64, view: u64) {
+                self.inner.unregister(handle, view)
+            }
+            fn drain_once(&self) {
+                self.drains.fetch_add(1, Relaxed);
+            }
+            fn begin_drained(&self, handle: u64) {
+                self.begins.fetch_add(1, Relaxed);
+                self.inner.begin_drained(handle);
+            }
+            fn has_pins(&self) -> bool {
+                false
+            }
+            fn take_end(&self, handle: u64) -> u64 {
+                self.takes.fetch_add(1, Relaxed);
+                handle
+            }
+            fn finish_end_drained(
+                &self,
+                handle: u64,
+                pending: u64,
+                _keys: &[ImageViewKey],
+                _gone: &mut Gone<Self>,
+                _state: BatchEndState<'_, Self>,
+            ) {
+                assert_eq!(pending, handle);
+                self.finishes.fetch_add(1, Relaxed);
+            }
+            fn destroy(&self, view: u64) {
+                self.inner.destroy(view)
+            }
+        }
+
+        let views = HandleViews::new(BatchCard::default(), |_| {});
+        let handles = [H, H + 1, H + 2, H + 3];
+        for h in handles {
+            views.open(h);
+        }
+        // Only two of the four handles have published views.
+        let _ = views.view(&view(handles[0], 0, 12)).unwrap();
+        let _ = views.view(&view(handles[2], 0, 12)).unwrap();
+
+        let t0 = tex(1, 0);
+        let t1 = tex(2, 0);
+        let t2 = tex(3, 0);
+        let t3 = tex(4, 0);
+        views.show_batch(
+            [
+                (handles[0], 0, &t0, 1),
+                (handles[1], 0, &t1, 1),
+                (handles[2], 0, &t2, 1),
+                (handles[3], 0, &t3, 1),
+            ],
+            false,
+        );
+        assert_eq!(views.card.drains.load(Relaxed), 2, "one drain before, one after");
+        assert_eq!(views.card.begins.load(Relaxed), 2, "empty-view handles skip begin");
+        assert_eq!(views.card.takes.load(Relaxed), 2);
+        assert_eq!(views.card.finishes.load(Relaxed), 2);
+
+        views.release_batch(&handles);
+        assert_eq!(views.card.drains.load(Relaxed), 4, "two more drains for release_batch");
+        assert_eq!(views.card.begins.load(Relaxed), 4, "empty-view releases skip begin");
+        assert_eq!(views.card.takes.load(Relaxed), 4);
+        assert_eq!(views.card.finishes.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn batch_finish_detects_superseded_show_and_reopened_handle() {
+        #[derive(Default)]
+        struct HookCard {
+            inner: Calls,
+            drains: AtomicU64,
+            on_second_drain: Mutex<Option<Box<dyn FnMut() + Send>>>,
+            outcomes: Mutex<Vec<(u64, &'static str)>>,
+            released: Mutex<Vec<u64>>,
+        }
+
+        impl Card for HookCard {
+            type Texture = Tex;
+            type View = u64;
+            type PendingEnd = ();
+
+            fn levels(&self, texture: &Tex) -> u32 {
+                self.inner.levels(texture)
+            }
+            fn make(&self, texture: &Tex, key: &ImageViewKey) -> Option<u64> {
+                self.inner.make(texture, key)
+            }
+            fn placeholder(&self, key: &ImageViewKey) -> Option<u64> {
+                self.inner.placeholder(key)
+            }
+            fn words(
+                &self,
+                host: u64,
+                texture: Option<&Arc<Tex>>,
+                view: &HandleView,
+                at: u64,
+            ) -> Option<ImageSlotWords> {
+                self.inner.words(host, texture, view, at)
+            }
+            fn store(
+                &self,
+                at: u64,
+                view: &HandleView,
+                host: u64,
+                texture: Option<&Arc<Tex>>,
+                words: &[u32; 8],
+                store: &mut dyn FnMut(),
+            ) {
+                self.inner.store(at, view, host, texture, words, store)
+            }
+            fn repoint(
+                &self,
+                handle: u64,
+                old: u64,
+                new: u64,
+                old_texture: Option<&Arc<Tex>>,
+                texture: &Arc<Tex>,
+            ) -> usize {
+                self.inner.repoint(handle, old, new, old_texture, texture)
+            }
+            fn unregister(&self, handle: u64, view: u64) {
+                self.inner.unregister(handle, view)
+            }
+            fn drain_once(&self) {
+                if self.drains.fetch_add(1, Relaxed) == 1
+                    && let Some(mut f) = self.on_second_drain.lock().unwrap().take()
+                {
+                    f();
+                }
+            }
+            fn has_pins(&self) -> bool {
+                false
+            }
+            fn finish_end_drained(
+                &self,
+                handle: u64,
+                _pending: (),
+                _keys: &[ImageViewKey],
+                _gone: &mut Gone<Self>,
+                state: BatchEndState<'_, Self>,
+            ) {
+                let tag = match state {
+                    BatchEndState::Current => "current",
+                    BatchEndState::Superseded { .. } => "superseded",
+                    BatchEndState::Released { reopened: true } => "reopened",
+                    BatchEndState::Released { reopened: false } => "released",
+                };
+                self.outcomes.lock().unwrap().push((handle, tag));
+            }
+            fn released(&self, handle: u64) {
+                self.released.lock().unwrap().push(handle);
+            }
+            fn destroy(&self, view: u64) {
+                self.inner.destroy(view)
+            }
+        }
+
+        // Case 1: duplicate handle in show_batch + release+open ABA during drain_once().
+        let views = Arc::new(HandleViews::new(HookCard::default(), |_| {}));
+        views.open(H);
+        views.open(H + 1);
+        let _ = views.view(&view(H, 0, 12)).unwrap();
+        let _ = views.view(&view(H + 1, 0, 12)).unwrap();
+        {
+            let v = Arc::clone(&views);
+            *views.card.on_second_drain.lock().unwrap() = Some(Box::new(move || {
+                v.release(H + 1);
+                v.open(H + 1);
+            }));
+        }
+        let t1 = tex(1, 0);
+        let t2 = tex(2, 0);
+        let t3 = tex(3, 0);
+        views.show_batch([(H, 0, &t1, 1), (H, 0, &t2, 2), (H + 1, 0, &t3, 1)], false);
+        assert_eq!(
+            *views.card.outcomes.lock().unwrap(),
+            vec![(H, "superseded"), (H, "current"), (H + 1, "reopened")],
+            "superseded show and released+reopened handle are distinguished from current"
+        );
+        // Only the explicit `release(H + 1)` inside the hook called `released`, not Phase 3.
+        assert_eq!(*views.card.released.lock().unwrap(), vec![H + 1]);
+
+        // Case 2: release_batch with concurrent open() during drain_once() must not call released().
+        views.card.drains.store(0, Relaxed);
+        views.card.outcomes.lock().unwrap().clear();
+        views.card.released.lock().unwrap().clear();
+        let _ = views.view(&view(H + 1, 0, 12)).unwrap();
+        {
+            let v = Arc::clone(&views);
+            *views.card.on_second_drain.lock().unwrap() = Some(Box::new(move || {
+                v.open(H);
+            }));
+        }
+        views.release_batch(&[H, H + 1]);
+        assert_eq!(
+            *views.card.outcomes.lock().unwrap(),
+            vec![(H, "reopened"), (H + 1, "released")],
+        );
+        assert_eq!(
+            *views.card.released.lock().unwrap(),
+            vec![H + 1],
+            "reopened handle H must not receive a stale released() call"
+        );
     }
 }

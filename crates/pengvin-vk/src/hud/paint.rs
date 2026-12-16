@@ -139,10 +139,57 @@ impl Canvas {
         colour: Colour,
         align: Align,
     ) -> i32 {
+        self.scaled_text(anchor, baseline, Font::Value, 2.0, text, colour, align)
+    }
+
+    pub(crate) fn scaled_text_width(&self, font: Font, text: &str, mult: f64) -> i32 {
         let atlas = super::font::atlases().last().unwrap();
-        let scale = f64::from(self.atlas.scale_milli) / 1000.0;
+        let scale = f64::from(self.atlas.scale_milli) * mult / f64::from(atlas.scale_milli);
+        let raw: f64 = text
+            .chars()
+            .map(|ch| f64::from(atlas.glyph(font, ch).advance_64) / 64.0)
+            .sum();
+        (raw * scale).round() as i32
+    }
+
+    pub(crate) fn fit_scaled_text(&self, font: Font, text: &str, mult: f64, width: i32) -> String {
+        if self.scaled_text_width(font, text, mult) <= width {
+            return text.into();
+        }
+        let atlas = super::font::atlases().last().unwrap();
+        let scale = f64::from(self.atlas.scale_milli) * mult / f64::from(atlas.scale_milli);
+        let ellipsis: f64 = "..."
+            .chars()
+            .map(|ch| f64::from(atlas.glyph(font, ch).advance_64) / 64.0)
+            .sum();
+        let mut advance = ellipsis;
+        let mut line = String::new();
+        for ch in text.chars() {
+            let next = advance + f64::from(atlas.glyph(font, ch).advance_64) / 64.0;
+            if (next * scale).round() as i32 > width {
+                break;
+            }
+            advance = next;
+            line.push(ch);
+        }
+        line.push_str("...");
+        line
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scaled_text(
+        &mut self,
+        anchor: i32,
+        baseline: i32,
+        font: Font,
+        mult: f64,
+        text: &str,
+        colour: Colour,
+        align: Align,
+    ) -> i32 {
+        let atlas = super::font::atlases().last().unwrap();
+        let scale = f64::from(self.atlas.scale_milli) * mult / f64::from(atlas.scale_milli);
         let scaled = |value: f64| (value * scale).round() as i32;
-        let font = Font::Value;
         let width = scaled(
             text.chars()
                 .map(|ch| f64::from(atlas.glyph(font, ch).advance_64) / 64.0)

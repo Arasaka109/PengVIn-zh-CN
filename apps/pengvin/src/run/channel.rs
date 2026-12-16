@@ -31,27 +31,30 @@ use crate::benchmark::{
     measured_hud_levels,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Progress {
-    pub done: u64,
-    pub total: u64,
-    pub compiled: u64,
-    pub cached: u64,
-    pub failed: u64,
-    pub seconds: u64,
-    /// The estimated work of the shaders done and of all of them: the heavy ones compile first, so
-    /// the time left follows these. Both 0 from a revision that does not send them.
-    #[serde(default)]
-    pub work_done: u64,
-    #[serde(default)]
-    pub work_total: u64,
-}
+pub use pengvin_core::measurement::Progress;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
-    Performance { batch: Box<pengvin_gpu::light::Batch> },
-    BenchmarkPrepare { request: u64 },
+    Readings {
+        data: pengvin_core::measurement::Readings,
+    },
+    Probed {
+        hash: Option<String>,
+        micros: u64,
+        peak_ram: u64,
+        cached: bool,
+    },
+    Performance {
+        batch: Box<pengvin_gpu::light::Batch>,
+    },
+    Dispatches {
+        rows: Vec<[u64; 6]>,
+        paths: Vec<pengvin_core::measurement::ComputePath>,
+    },
+    BenchmarkPrepare {
+        request: u64,
+    },
     BenchmarkRun {
         run_id: String,
         payload: Box<Message>,
@@ -75,6 +78,10 @@ pub enum Message {
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    View(pengvin_core::measurement::view::View),
+    RouteMarker { at_us: u64 },
+    RouteProgress { permille: u32 },
+    Dwell { entering: bool, at_us: u64 },
     RouteDone,
     RouteLost { why: String },
     BenchmarkRoute {
@@ -119,6 +126,27 @@ pub struct Channel(Mutex<File>);
 impl Channel {
     pub fn adopt(fd: RawFd) -> Self {
         Self(Mutex::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+    }
+
+    pub fn flush_instruments(&self) {
+        use pengvin_core::measurement::{Readings, instruments};
+        let data = instruments::drain();
+        if data.rows.is_empty() {
+            if data.dropped > 0 {
+                self.send(&Message::Readings { data });
+            }
+            return;
+        }
+        for (i, rows) in data.rows.chunks(128).enumerate() {
+            let dropped = if i == 0 { data.dropped } else { 0 };
+            self.send(&Message::Readings {
+                data: Readings {
+                    rows: rows.to_vec(),
+                    dropped,
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     pub fn send(&self, message: &Message) {
@@ -246,12 +274,10 @@ struct Producer {
 }
 
 pub(crate) fn install_benchmark(
-    origin_ns: u64,
-    ack_fd: RawFd,
-    presentation: ResultsPresentation,
-    interactive: bool,
+    benchmark: &super::session::TitleBenchmark,
     channel: &'static Channel,
 ) -> anyhow::Result<()> {
+    let super::session::TitleBenchmark { origin_ns, ack_fd, presentation, interactive, boot_limit } = *benchmark;
     let ack = UnixStream::from(unsafe { OwnedFd::from_raw_fd(ack_fd) });
     if unsafe { libc::fcntl(ack_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -279,6 +305,7 @@ pub(crate) fn install_benchmark(
     .ok_or_else(|| anyhow::anyhow!("benchmark child sink already installed"))?;
     install_benchmark_flight_hooks(BenchmarkFlightHooks {
         origin_ns,
+        boot_limit,
         route_hash,
         event: |_, _| {},
         accepted_presents,

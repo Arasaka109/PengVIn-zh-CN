@@ -440,6 +440,8 @@ mod tests {
         let mut clip = Capture::new();
         let mut push = |timing| {
             clip.frames.push_back(Frame {
+                interval_ns: None,
+                output: [0; 2],
                 at_us: clip.frames.len() as u64 * 10_000,
                 generated: 0,
                 confirmed: 0,

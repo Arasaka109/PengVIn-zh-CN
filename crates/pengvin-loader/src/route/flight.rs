@@ -528,6 +528,10 @@ const CAMERA_EXCHANGE_LIMIT: Duration = Duration::from_secs(2);
 const ACCEPT_PULSE: Duration = Duration::from_millis(200);
 static BENCHMARK_FRONTEND: OnceLock<Mutex<Option<BenchmarkFrontend>>> = OnceLock::new();
 
+fn boot_limit() -> Duration {
+    BENCHMARK_HOOKS.get().and_then(|hooks| hooks.boot_limit).unwrap_or(BENCHMARK_BOOT_LIMIT)
+}
+
 struct BenchmarkFrontend {
     since: Instant,
     press: FrontendPress,
@@ -548,7 +552,7 @@ impl BenchmarkFrontend {
     }
 
     fn accept(&mut self, now: Instant, in_menu: bool, focused: bool) -> bool {
-        if now.duration_since(self.since) >= BENCHMARK_BOOT_LIMIT {
+        if now.duration_since(self.since) >= boot_limit() {
             return false;
         }
         if !in_menu {
@@ -751,6 +755,7 @@ pub enum BenchmarkFlightEvent {
 /// Child-side callbacks installed before title startup. Callbacks must return without panicking.
 #[derive(Debug, Clone, Copy)]
 pub struct BenchmarkFlightHooks {
+    pub boot_limit: Option<Duration>,
     /// Launcher's absolute Linux CLOCK_MONOTONIC timestamp in nanoseconds.
     pub origin_ns: u64,
     pub route_hash: fn(String),
@@ -1382,7 +1387,7 @@ fn warmup_streaming(
     if in_menu || !ped_exists {
         return Err("the player left gameplay while loading the warmup");
     }
-    if elapsed >= BENCHMARK_BOOT_LIMIT {
+    if elapsed >= boot_limit() {
         return Err("warmup streaming timed out");
     }
     // The title can restore the save position after acknowledging the teleport.
@@ -2071,7 +2076,7 @@ impl Flight {
                         );
                     }
                     self.teleport_to_start(frame, n, None);
-                } else if since.elapsed() >= BENCHMARK_BOOT_LIMIT {
+                } else if since.elapsed() >= boot_limit() {
                     tracing::error!(
                         "benchmark startup: timed out waiting for gameplay or a new frontend state"
                     );
@@ -2124,7 +2129,7 @@ impl Flight {
                 trip: tp,
                 loading_since,
             } => {
-                let expired = loading_since.is_some_and(|since| since.elapsed() >= BENCHMARK_BOOT_LIMIT);
+                let expired = loading_since.is_some_and(|since| since.elapsed() >= boot_limit());
                 if self.benchmark.is_some() && (in_menu || !ped_exists || expired) {
                     if expired {
                         tracing::error!("benchmark warmup collision streaming timed out during teleport retry");
@@ -2189,7 +2194,7 @@ impl Flight {
                 ready_at,
             } => {
                 let to = self.areas[0].player.expect("a certified warmup start");
-                if ready_at.is_some_and(|at| at.elapsed() >= BENCHMARK_BOOT_LIMIT) {
+                if ready_at.is_some_and(|at| at.elapsed() >= boot_limit()) {
                     tracing::error!(
                         "benchmark startup: the title's intro did not settle"
                     );
@@ -2537,6 +2542,13 @@ impl Flight {
                     return self.finish(BenchmarkEnd::Interrupted);
                 }
                 let p = flight_pose(&self.areas, t);
+                if self.benchmark.is_none() && super::VIEW.get().is_some()
+                    && super::advance((t * 1000.0 / total(&self.areas)) as u32)
+                    && let Err(reason) = super::observe(n, super::Scene::Flight, Some(p.at))
+                {
+                    super::lost(reason);
+                    return self.abort();
+                }
                 place(n, f.camera, &p);
                 title.focus(p.at, p.velocity);
                 let state = title.read(f.director + RENDER_STATE);
@@ -2610,6 +2622,7 @@ impl Flight {
     ) -> Option<BenchmarkExit> {
         match self.begin(frame, n, title) {
             Ok(flying) => {
+                super::marker();
                 self.phase = Phase::Fly(flying);
                 if let Some(b) = &self.benchmark {
                     b.emit(
@@ -3085,6 +3098,7 @@ mod tests {
             },
             benchmark: Some(Benchmark {
                 hooks: BenchmarkFlightHooks {
+                    boot_limit: None,
                     origin_ns: 0,
                     route_hash: |_| unreachable!(),
                     event: |_, event| assert_eq!(event, BenchmarkFlightEvent::RouteAborted),

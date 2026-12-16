@@ -59,7 +59,7 @@ impl GameDir {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
-    digest: String,
+    pub(crate) digest: String,
     pub(super) nvidia: bool,
 }
 
@@ -110,7 +110,7 @@ impl Note {
         match self {
             Self::Mesa(text) | Self::Graphics(_, text) | Self::Settings(text) | Self::Rebar(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
-            Self::Memory => "memory: no systemd-run here, so the title runs without a memory limit",
+            Self::Memory => "memory: no systemd user session available to set a separate limit",
         }
     }
 }
@@ -273,6 +273,13 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
             continue;
         }
+        if driver.family == Family::Radv
+            && (key == "MESA_SHADER_CACHE_DIR"
+                || (key == "VK_DRIVER_FILES" && driver.icd.as_deref() == Some(&settings.paths.radv_icd())))
+            && !settings.driver.env.keys().any(|name| name.as_str() == key)
+        {
+            continue;
+        }
         if driver_variable(&key) && key != "MESA_SHADER_CACHE_MAX_SIZE" {
             field(format!("{key}={value}").as_bytes());
         }
@@ -319,7 +326,9 @@ impl Plan {
         if settings.display.hud && !super::driver::mangohud_layer() {
             notes.push(Note::Hud);
         }
-        if !on_path("systemd-run") {
+        let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
+            || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
+        if !user_bus || !on_path("systemd-run") {
             notes.push(Note::Memory);
         }
         if let Some(bus) = bus

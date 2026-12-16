@@ -460,7 +460,146 @@ fn track_materials(rtvs: &[Option<BoundAttachment>], dsv: Option<BoundAttachment
     }
 }
 
-fn begin_rendering(cmd: VkCommandBuffer, rtvs: &[Option<BoundAttachment>], dsv: Option<BoundAttachment>) {
+#[derive(Clone, Copy)]
+struct PendingClear {
+    att: BoundAttachment,
+    depth: bool,
+    aspect: u32,
+    value: VkClearValue,
+}
+
+impl PendingClear {
+    #[inline]
+    fn image(&self) -> u64 {
+        self.att.native.map_or(0, |n| n.image)
+    }
+
+    #[inline]
+    fn layers(&self) -> u32 {
+        self.att.layer_count.max(1)
+    }
+
+    #[inline]
+    fn samples(&self) -> u32 {
+        self.att.native.map_or(1, |n| n.samples.max(1))
+    }
+
+    #[inline]
+    fn shape(&self) -> (u32, u32, u32, u32) {
+        (self.att.width, self.att.height, self.layers(), self.samples())
+    }
+}
+
+fn clears_in_one_pass(clears: &[PendingClear]) -> usize {
+    let Some(first) = clears.first() else {
+        return 0;
+    };
+    let shape = first.shape();
+    let (mut colors, mut depth) = (0, false);
+    for (n, pc) in clears.iter().enumerate() {
+        if pc.shape() != shape || clears[..n].iter().any(|seen| seen.image() == pc.image()) {
+            return n;
+        }
+        if pc.depth {
+            if depth {
+                return n;
+            }
+            depth = true;
+        } else {
+            if colors == 8 {
+                return n;
+            }
+            colors += 1;
+        }
+    }
+    clears.len()
+}
+
+/// Computes the dynamic rendering area `(w, h, layers)` for a set of bound targets.
+fn rendering_area(rtvs: &[Option<BoundAttachment>], dsv: Option<BoundAttachment>) -> (u32, u32, u32) {
+    let (mut w, mut h, mut layers) = (u32::MAX, u32::MAX, u32::MAX);
+    for att in rtvs.iter().take(8).flatten() {
+        if att.view != VK_NULL_HANDLE {
+            w = w.min(att.width);
+            h = h.min(att.height);
+            layers = layers.min(att.layer_count.max(1));
+        }
+    }
+    if let Some(dsv) = dsv
+        && dsv.view != VK_NULL_HANDLE
+    {
+        w = w.min(dsv.width);
+        h = h.min(dsv.height);
+        layers = layers.min(dsv.layer_count.max(1));
+    }
+    (w, h, layers)
+}
+
+/// Extracts pending clears that can fold directly into `LOAD_OP_CLEAR` for the upcoming
+/// render pass on `(rtvs, dsv)`. Any unabsorbed clears remain in `pending` (in original order)
+/// so the caller flushes them before `vkCmdBeginRendering`.
+fn absorb_pending_clears(
+    pending: &mut Vec<PendingClear>,
+    rtvs: &[Option<BoundAttachment>],
+    dsv: Option<BoundAttachment>,
+) -> ([Option<VkClearValue>; 8], Option<(u32, VkClearValue)>) {
+    let mut color_clears = [None; 8];
+    let mut depth_clear = None;
+    if pending.is_empty() {
+        return (color_clears, depth_clear);
+    }
+    let (w, h, layers) = rendering_area(rtvs, dsv);
+    if w == u32::MAX {
+        return (color_clears, depth_clear);
+    }
+    let color_count = rtvs.len().min(8);
+    let mut remaining = Vec::new();
+    for pc in pending.drain(..) {
+        if pc.att.width != w || pc.att.height != h || pc.layers() != layers {
+            remaining.push(pc);
+            continue;
+        }
+        if !pc.depth {
+            let mut matched = None;
+            let mut dup = false;
+            for (i, att) in rtvs[..color_count].iter().enumerate() {
+                if let Some(att) = att
+                    && att.view == pc.att.view
+                {
+                    if matched.is_some() {
+                        dup = true;
+                        break;
+                    }
+                    matched = Some(i);
+                }
+            }
+            if let Some(idx) = matched
+                && !dup
+                && color_clears[idx].is_none()
+            {
+                color_clears[idx] = Some(pc.value);
+                continue;
+            }
+        } else if let Some(bound) = dsv
+            && bound.view == pc.att.view
+            && depth_clear.is_none()
+        {
+            depth_clear = Some((pc.aspect, pc.value));
+            continue;
+        }
+        remaining.push(pc);
+    }
+    *pending = remaining;
+    (color_clears, depth_clear)
+}
+
+fn begin_rendering(
+    cmd: VkCommandBuffer,
+    rtvs: &[Option<BoundAttachment>],
+    dsv: Option<BoundAttachment>,
+    color_clears: &[Option<VkClearValue>; 8],
+    depth_clear: Option<(u32, VkClearValue)>,
+) {
     if rtvs.len() == 6 && crate::external::dlss::guides::enabled() {
         track_materials(rtvs, dsv);
     }
@@ -473,7 +612,7 @@ fn begin_rendering(cmd: VkCommandBuffer, rtvs: &[Option<BoundAttachment>], dsv: 
     let (mut w, mut h, mut layers) = (u32::MAX, u32::MAX, u32::MAX);
     let mut colors = [CommandList::attachment_info(VK_NULL_HANDLE); 8];
     let color_count = rtvs.len().min(8);
-    for (dst, att) in colors[..color_count].iter_mut().zip(rtvs) {
+    for (i, (dst, att)) in colors[..color_count].iter_mut().zip(rtvs).enumerate() {
         if let Some(att) = att
             && att.view != VK_NULL_HANDLE
         {
@@ -481,6 +620,10 @@ fn begin_rendering(cmd: VkCommandBuffer, rtvs: &[Option<BoundAttachment>], dsv: 
             h = h.min(att.height);
             layers = layers.min(att.layer_count.max(1));
             dst.image_view = att.view;
+            if let Some(val) = color_clears[i] {
+                dst.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                dst.clear_value = val;
+            }
         }
     }
     let mut depth = None;
@@ -491,10 +634,23 @@ fn begin_rendering(cmd: VkCommandBuffer, rtvs: &[Option<BoundAttachment>], dsv: 
         w = w.min(dsv.width);
         h = h.min(dsv.height);
         layers = layers.min(dsv.layer_count.max(1));
-        depth = Some(CommandList::attachment_info(dsv.view));
-        if backend::vk_format_aspect(dsv.format) & VK_IMAGE_ASPECT_STENCIL_BIT != 0 {
-            stencil = depth;
+        let mut d_att = CommandList::attachment_info(dsv.view);
+        let has_stencil = backend::vk_format_aspect(dsv.format) & VK_IMAGE_ASPECT_STENCIL_BIT != 0;
+        let mut s_att = has_stencil.then(|| CommandList::attachment_info(dsv.view));
+        if let Some((aspect, val)) = depth_clear {
+            if aspect & VK_IMAGE_ASPECT_DEPTH_BIT != 0 {
+                d_att.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                d_att.clear_value = val;
+            }
+            if let Some(ref mut s) = s_att
+                && aspect & VK_IMAGE_ASPECT_STENCIL_BIT != 0
+            {
+                s.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                s.clear_value = val;
+            }
         }
+        depth = Some(d_att);
+        stencil = s_att;
     }
     if w == u32::MAX {
         // No target: the pixel program only writes memory, so the viewport and scissor alone
@@ -1139,6 +1295,7 @@ pub(crate) struct CommandList {
     opened: Vec<(VkCommandBuffer, u64)>,
     barriers: u64,
     dirty_stages: barriers::DirtyStages,
+    pending_clears: Vec<PendingClear>,
     used_pages: [u64; USED_PAGE_SLOTS],
     compute_resolved: Resolved<bool, COMPUTE_RESOLVED>,
     graphics_resolved: Resolved<pipeline::Targets, GRAPHICS_RESOLVED>,
@@ -1330,6 +1487,7 @@ impl CommandList {
         self.unbiased = std::ptr::null_mut();
         self.closed = false;
         self.rendering = false;
+        self.pending_clears.clear();
         self.c2_pass = None;
         self.twin_same = None;
         self.targets = pipeline::Targets::default();
@@ -1508,10 +1666,95 @@ impl CommandList {
         self.leave_pass(false);
     }
 
+    fn pause_rendering_keep_clears(&mut self) {
+        self.seg_work = true;
+        if self.rendering {
+            self.close_pass();
+        }
+    }
+
+    fn flush_pending_clears(&mut self) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        let clears = std::mem::take(&mut self.pending_clears);
+        if self.cmd == 0 {
+            return;
+        }
+        let Some(vk) = backend::get() else {
+            return;
+        };
+        let (Some(begin_fn), Some(end_fn)) = (vk.fns.cmd_begin_rendering, vk.fns.cmd_end_rendering) else {
+            return;
+        };
+        let mut rest = &clears[..];
+        while !rest.is_empty() {
+            let (pass, after) = rest.split_at(clears_in_one_pass(rest));
+            rest = after;
+            let (w, h, layers, _) = pass[0].shape();
+            let mut color_atts = [CommandList::attachment_info(VK_NULL_HANDLE); 8];
+            let mut color_count = 0usize;
+            let mut depth_att: Option<VkRenderingAttachmentInfo> = None;
+            let mut stencil_att: Option<VkRenderingAttachmentInfo> = None;
+            for pc in pass {
+                if pc.depth {
+                    let has_stencil =
+                        backend::vk_format_aspect(pc.att.format) & VK_IMAGE_ASPECT_STENCIL_BIT != 0;
+                    let mut d = CommandList::attachment_info(pc.att.view);
+                    if pc.aspect & VK_IMAGE_ASPECT_DEPTH_BIT != 0 {
+                        d.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        d.clear_value = pc.value;
+                    }
+                    let mut s = has_stencil.then(|| CommandList::attachment_info(pc.att.view));
+                    if let Some(ref mut st) = s
+                        && pc.aspect & VK_IMAGE_ASPECT_STENCIL_BIT != 0
+                    {
+                        st.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        st.clear_value = pc.value;
+                    }
+                    depth_att = Some(d);
+                    stencil_att = s;
+                } else {
+                    let mut c = CommandList::attachment_info(pc.att.view);
+                    c.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    c.clear_value = pc.value;
+                    color_atts[color_count] = c;
+                    color_count += 1;
+                }
+            }
+            let info = VkRenderingInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                render_area: VkRect2D {
+                    offset: VkOffset2D { x: 0, y: 0 },
+                    extent: VkExtent2D { width: w, height: h },
+                },
+                layer_count: layers,
+                view_mask: 0,
+                color_attachment_count: color_count as u32,
+                p_color_attachments: if color_count == 0 {
+                    std::ptr::null()
+                } else {
+                    color_atts.as_ptr()
+                },
+                p_depth_attachment: depth_att.as_ref().map_or(std::ptr::null(), |d| d as *const _),
+                p_stencil_attachment: stencil_att.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+            };
+            unsafe {
+                begin_fn(self.cmd, &info);
+                end_fn(self.cmd);
+            }
+        }
+    }
+
     fn leave_pass(&mut self, work: bool) {
         self.seg_work = true;
         if self.rendering {
             self.close_pass();
+        }
+        if !self.pending_clears.is_empty() {
+            self.flush_pending_clears();
         }
         if work {
             self.twin_same = None;
@@ -1608,12 +1851,17 @@ impl CommandList {
         {
             self.twin_to(&dsv, true);
         }
+        let depth = self.c2_pass.or(self.dsv);
+        let (color_clears, depth_clear) =
+            absorb_pending_clears(&mut self.pending_clears, &self.rtvs[..self.rtv_count], depth);
+        if !self.pending_clears.is_empty() {
+            self.flush_pending_clears();
+        }
         self.before_rendering();
         // After predication closes: a false predicate must not skip the unpack's kernel (#573).
         self.packed4_to(true);
-        let depth = self.c2_pass.or(self.dsv);
         self.pass_begins(depth);
-        begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], depth);
+        begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], depth, &color_clears, depth_clear);
         self.rendering = true;
         if self.targets.stencil != 0 {
             self.dynamic_dirty |= DYN_STENCIL;
@@ -2594,11 +2842,7 @@ impl CommandList {
             self.bound_work(bound::Stage::Compute, pso, false);
         }
         let resolved = self.resolve_compute(pso, threads.is_some());
-        if self.rendering || self.twin_same.is_some() {
-            self.end_rendering();
-        } else {
-            self.seg_work = true;
-        }
+        self.end_rendering();
         if !resolved {
             return;
         }
@@ -2627,6 +2871,8 @@ impl CommandList {
                 self.compute.variant = variant;
             }
         }
+        let timed = (super::dispatch_time::active() && call.dispatches() == 1)
+            .then(|| super::dispatch_time::binding(&held.bound));
         self.push(vk, false, pso, threads, self.compute.variant);
         if super::c2::resolve(c2_program) {
             // Keep the command-list shadow of the shared graphics push range coherent.
@@ -2659,7 +2905,14 @@ impl CommandList {
         }
         self.title_work_outside();
         let root_args = programs.map(|_| compute_push_words_from(&self.cmd_pushed, threads));
-        deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
+        if let Some(binding) = timed {
+            let groups = match call { DrawCall::Dispatch(n) => n, _ => [0; 3] };
+            let mark = super::dispatch_time::begin(vk, self.cmd, self.kind, pso, binding, groups);
+            deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
+            if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
+        } else {
+            deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
+        }
     }
 
     fn compute_clobbered(&mut self) {
@@ -3256,6 +3509,7 @@ impl CommandList {
             opened: Vec::new(),
             barriers: 0,
             dirty_stages: barriers::DirtyStages::ALL,
+            pending_clears: Vec::new(),
             used_pages: [0; USED_PAGE_SLOTS],
             compute_resolved: Resolved::new(),
             graphics_resolved: Resolved::new(),
@@ -3668,7 +3922,7 @@ fn bound_attachment(handle: u64, depth: bool) -> Option<BoundAttachment> {
 
 extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, single_range: u32, dsv_handle: *const u64) {
     let l = list(this);
-    l.pause_rendering();
+    l.pause_rendering_keep_clears();
     l.rtvs = [None; 8];
     let n = (count as usize).min(8);
     l.rtv_count = n;
@@ -3881,9 +4135,44 @@ fn clear_attachment(
         return false;
     };
     l.run_batch();
-    l.pause_rendering();
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
     let layers = att.layer_count.max(1);
+    let packed4 = att.packed4.is_some();
+    let has_twin = att.shared_shadow || att.twin.is_some() || att.stencil_twin.is_some();
+    if full && !packed4 && !l.predicating() && att.native.is_some() && (!depth || !has_twin) {
+        l.pause_rendering_keep_clears();
+        let img = att.native.map_or(0, |n| n.image);
+        if let Some(existing) = l
+            .pending_clears
+            .iter_mut()
+            .find(|pc| pc.att.view == att.view && pc.depth == depth)
+        {
+            if depth {
+                if aspect & VK_IMAGE_ASPECT_DEPTH_BIT != 0 {
+                    existing.value.depth_stencil.depth = unsafe { value.depth_stencil.depth };
+                    existing.aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                }
+                if aspect & VK_IMAGE_ASPECT_STENCIL_BIT != 0 {
+                    existing.value.depth_stencil.stencil = unsafe { value.depth_stencil.stencil };
+                    existing.aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                }
+            } else {
+                existing.value = value;
+            }
+        } else {
+            if img != 0 && l.pending_clears.iter().any(|pc| pc.image() == img) {
+                l.flush_pending_clears();
+            }
+            l.pending_clears.push(PendingClear { att, depth, aspect, value });
+        }
+        l.dirty_stages.mark(if depth {
+            barriers::DirtyStages::DEPTH_ATT
+        } else {
+            barriers::DirtyStages::COLOR_ATT
+        });
+        return true;
+    }
+    l.pause_rendering();
     let need_twin_in = att.shared_shadow
         || !full
         || (att.twin.is_some() && aspect & VK_IMAGE_ASPECT_DEPTH_BIT == 0)
@@ -3892,7 +4181,6 @@ fn clear_attachment(
         l.twin_to(&att, true);
     }
     l.twin_same = None;
-    let packed4 = att.packed4.is_some();
     let predicated = packed4 && l.predicating();
     let mut packed4_bound = false;
     if packed4 {
@@ -4960,6 +5248,9 @@ fn can_direct_indirect(kind: u32, va: u64, stride: u64, count_va: u64) -> bool {
 }
 
 #[cfg(test)]
+mod clear_tests;
+
+#[cfg(test)]
 mod shadow_tests;
 
 #[cfg(test)]
@@ -5594,6 +5885,7 @@ mod queued_allocator_reset_tests {
         l.reset_state(std::ptr::null(), std::ptr::null());
         assert!(l.readback.is_empty());
     }
+
 }
 
 #[cfg(test)]

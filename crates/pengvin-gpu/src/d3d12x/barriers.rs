@@ -497,23 +497,30 @@ impl DirtyStages {
     }
 }
 
-const WORK_STAGES: VkPipelineStageFlags2 =
-    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+const RECORD_SRC_STAGES: VkPipelineStageFlags2 = PRE_RASTERIZATION
+    | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+    | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 
-const WORK_WRITES: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
+const RECORD_SRC_WRITES: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
     | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-    | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
     | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
+/// Computes the narrowed barrier before internal indirect-record packing compute dispatches.
+/// Indirect argument buffers are written by shader UAVs or transfers, never by color/depth
+/// attachments, so CB/DB/metadata flushes are skipped and `COLOR_ATT`/`DEPTH_ATT` stay dirty.
+fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
+    let masks = dirty.prune_and_update(
+        RECORD_SRC_STAGES,
+        RECORD_SRC_WRITES,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    )?;
+    (masks.0 != VK_PIPELINE_STAGE_2_NONE || masks.1 != VK_ACCESS_2_NONE).then_some(masks)
+}
+
 pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
-    let (dst_stage, dst_access) = (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-    if *dirty == DirtyStages::ALL {
-        emit(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, dst_stage, dst_access);
-        dirty.update_after_emit(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
-        return;
-    }
-    if let Some((ss, sa, ds, da)) = dirty.prune_and_update(WORK_STAGES, WORK_WRITES, dst_stage, dst_access) {
+    if let Some((ss, sa, ds, da)) = before_records_masks(dirty) {
         emit(cmd, ss, sa, ds, da);
     }
 }
@@ -2464,5 +2471,28 @@ mod tests {
             write_access_bits_for(true) & VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
             0
         );
+    }
+
+    #[test]
+    fn before_records_masks_excludes_color_and_depth_attachments() {
+        let mut dirty = DirtyStages::ALL;
+        let (ss, sa, ds, da) = before_records_masks(&mut dirty).expect("ALL should emit");
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+        assert_eq!(ss & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+        assert_eq!(ss & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT), 0);
+        assert_eq!(sa & (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT), 0);
+        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        assert_eq!(da, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        // Color and depth dirty bits must remain set for later attachment barriers.
+        assert_ne!(dirty.0 & DirtyStages::COLOR_ATT, 0);
+        assert_ne!(dirty.0 & DirtyStages::DEPTH_ATT, 0);
+        assert_eq!(dirty.0 & (DirtyStages::GFX_SHADERS | DirtyStages::COMPUTE | DirtyStages::TRANSFER), 0);
+
+        // A color-only dirty state requires no buffer barrier before record packing.
+        let mut color_only = DirtyStages::NONE;
+        color_only.mark(DirtyStages::COLOR_ATT | DirtyStages::DEPTH_ATT);
+        assert!(before_records_masks(&mut color_only).is_none());
+        assert_ne!(color_only.0 & DirtyStages::COLOR_ATT, 0);
+        assert_ne!(color_only.0 & DirtyStages::DEPTH_ATT, 0);
     }
 }

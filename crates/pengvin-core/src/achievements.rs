@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -103,6 +104,7 @@ pub struct ToastView {
     pub name: String,
     pub description: String,
     pub gamerscore: u32,
+    pub icon: Option<String>,
     /// Visual opacity `0.0..=1.0`.
     pub alpha: f32,
     /// Vertical slide offset factor `0.0` (in place) .. `1.0` (off-screen).
@@ -116,15 +118,22 @@ struct ToastEntry {
     name: String,
     description: String,
     gamerscore: u32,
+    icon: Option<String>,
     shown_at: Option<Instant>,
 }
 
 static ACTIVE_PROFILE: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new("default".into()));
 static TOAST_QUEUE: LazyLock<Mutex<VecDeque<ToastEntry>>> = LazyLock::new(Mutex::default);
 static ON_UNLOCK: OnceLock<fn()> = OnceLock::new();
+static POPUPS: AtomicBool = AtomicBool::new(true);
 
 pub fn on_unlock(hook: fn()) {
     let _ = ON_UNLOCK.set(hook);
+}
+
+/// Off, an unlock is saved without a toast, and so without its chime.
+pub fn set_popups(on: bool) {
+    POPUPS.store(on, Ordering::Relaxed);
 }
 
 pub fn set_active_profile(profile: Option<&str>) {
@@ -146,6 +155,10 @@ pub fn store_path() -> PathBuf {
 
 pub fn catalog_path() -> PathBuf {
     crate::paths::state_home().join(CATALOG_FILE_NAME)
+}
+
+pub fn icons_dir() -> PathBuf {
+    crate::paths::state_home().join("achievement_icons")
 }
 
 pub fn unix_now() -> i64 {
@@ -268,7 +281,7 @@ fn builtin_catalog() -> Vec<AchievementDef> {
         ("52", 15, false),
         ("53", 15, false),
         ("54", 15, false),
-        ("55", 0, false),
+        ("1000", 0, false),
     ];
     SPECS
         .iter()
@@ -290,17 +303,106 @@ fn builtin_catalog() -> Vec<AchievementDef> {
 
 fn load_catalog_from(path: &Path) -> BTreeMap<String, AchievementDef> {
     let mut map = BTreeMap::new();
-    for def in builtin_catalog() {
-        map.insert(def.id.clone(), def);
-    }
     if let Ok(text) = std::fs::read_to_string(path)
         && let Ok(custom) = serde_json::from_str::<Vec<AchievementDef>>(&text)
+        && custom
+            .iter()
+            .any(|d| !d.name.trim().is_empty() && d.name != format!("Achievement #{}", d.id))
     {
         for def in custom {
             map.insert(def.id.clone(), def);
         }
+        return map;
+    }
+    for def in builtin_catalog() {
+        map.insert(def.id.clone(), def);
     }
     map
+}
+
+/// Returns `true` when the local catalog file holds non-placeholder achievement names.
+pub fn is_catalog_populated() -> bool {
+    is_catalog_populated_in(&catalog_path())
+}
+
+pub fn is_catalog_populated_in(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(custom) = serde_json::from_str::<Vec<AchievementDef>>(&text) else {
+        return false;
+    };
+    custom
+        .iter()
+        .any(|d| !d.name.trim().is_empty() && d.name != format!("Achievement #{}", d.id))
+}
+
+/// Atomically writes `defs` to the local catalog path in state storage.
+pub fn save_catalog(defs: &[AchievementDef]) -> std::io::Result<()> {
+    save_catalog_to(&catalog_path(), defs)
+}
+
+pub fn save_catalog_to(path: &Path, defs: &[AchievementDef]) -> std::io::Result<()> {
+    let _lock = acquire_lock(path)?;
+    write_json_atomic(path, defs)
+}
+
+/// Reads the hex `<TitleId>` element from a local title manifest (`MicrosoftGame.Config` or `microsoft_gameconfig.bin`).
+pub fn detect_title_id(game_dir: &Path) -> Option<u32> {
+    if let Ok(text) = std::fs::read_to_string(game_dir.join("MicrosoftGame.Config"))
+        && let Some(id) = parse_title_id_xml(&text)
+    {
+        return Some(id);
+    }
+    if let Ok(bytes) = std::fs::read(game_dir.join("microsoft_gameconfig.bin")) {
+        let utf8 = String::from_utf8_lossy(&bytes);
+        if let Some(id) = parse_title_id_xml(&utf8) {
+            return Some(id);
+        }
+        if bytes.len() >= 2 {
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let units: Vec<u16> = pairs
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let utf16 = String::from_utf16_lossy(&units);
+            if let Some(id) = parse_title_id_xml(&utf16) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_title_id_xml(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let start_tag = lower.find("<titleid>")?;
+    let after_open = start_tag + "<titleid>".len();
+    let end_rel = lower[after_open..].find("</titleid>")?;
+    let raw = text[after_open..after_open + end_rel].trim();
+    let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn acquire_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut tmp, value).map_err(std::io::Error::other)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 fn read_store(path: &Path) -> std::io::Result<StoreFile> {
@@ -312,22 +414,12 @@ fn read_store(path: &Path) -> std::io::Result<StoreFile> {
 }
 
 fn edit_store(path: &Path, edit: impl FnOnce(&mut StoreFile) -> bool) -> std::io::Result<bool> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.lock()?;
+    let _lock = acquire_lock(path)?;
     let mut store = read_store(path)?;
     if !edit(&mut store) {
         return Ok(false);
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut tmp, &store).map_err(std::io::Error::other)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    write_json_atomic(path, &store)?;
     Ok(true)
 }
 
@@ -445,7 +537,7 @@ fn apply_updates(
     })?;
     for def in unlocked {
         tracing::info!(id = %def.id, name = %def.name, gamerscore = def.gamerscore, "achievements: unlocked");
-        if trigger_toast {
+        if trigger_toast && POPUPS.load(Ordering::Relaxed) {
             push_toast(&def);
         }
     }
@@ -517,6 +609,7 @@ fn push_toast(def: &AchievementDef) {
             name: def.name.clone(),
             description: def.description.clone(),
             gamerscore: def.gamerscore,
+            icon: def.icon.clone(),
             shown_at: None,
         });
     }
@@ -562,6 +655,7 @@ fn shown_toast_at(now: Instant) -> (Option<ToastView>, bool) {
                 name: front.name.clone(),
                 description: front.description.clone(),
                 gamerscore: front.gamerscore,
+                icon: front.icon.clone(),
                 alpha,
                 slide,
                 progress,
@@ -705,6 +799,13 @@ fn extract_update_entry(v: &serde_json::Value) -> Option<(String, u32)> {
 mod tests {
     use super::*;
 
+    /// Held by every test that reads or changes the process-wide toast queue or `POPUPS`.
+    static TOASTS: Mutex<()> = Mutex::new(());
+
+    fn toasts() -> std::sync::MutexGuard<'static, ()> {
+        TOASTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn temp_paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join(FILE_NAME);
@@ -785,6 +886,20 @@ mod tests {
     }
 
     #[test]
+    fn popups_off_saves_the_unlock_without_a_toast() {
+        let _toasts = toasts();
+        let (_dir, store, cat) = temp_paths();
+        set_popups(false);
+        let saved = apply_updates(&store, &cat, Some("personal"), vec![("7".into(), 100)], true);
+        let queued = TOAST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.id == "7");
+        set_popups(true);
+
+        assert!(saved.unwrap());
+        assert!(!queued);
+        assert!(list_from(&store, &cat, Some("personal")).iter().find(|a| a.id == "7").unwrap().unlocked);
+    }
+
+    #[test]
     fn formats_iso8601_and_display_timestamps() {
         assert_eq!(format_iso8601(0), "0001-01-01T00:00:00Z");
         assert_eq!(format_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
@@ -793,6 +908,7 @@ mod tests {
 
     #[test]
     fn queued_toasts_trigger_sound_hook_only_when_each_toast_begins_showing() {
+        let _toasts = toasts();
         {
             let mut q = TOAST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             q.clear();
@@ -823,5 +939,60 @@ mod tests {
         let (done, trigger_done) = shown_toast_at(t0 + TOAST_TOTAL * 2);
         assert!(done.is_none());
         assert!(!trigger_done);
+    }
+
+    #[test]
+    fn catalog_populated_and_save_roundtrip() {
+        let (_dir, _store, cat) = temp_paths();
+        assert!(!is_catalog_populated_in(&cat));
+
+        let placeholder = vec![AchievementDef {
+            id: "1".into(),
+            name: "Achievement #1".into(),
+            description: "Unlocked in the title.".into(),
+            locked_description: "Keep playing.".into(),
+            gamerscore: 5,
+            hidden: true,
+            icon: None,
+        }];
+        save_catalog_to(&cat, &placeholder).unwrap();
+        assert!(!is_catalog_populated_in(&cat));
+
+        let populated = vec![AchievementDef {
+            id: "1".into(),
+            name: "First Achievement".into(),
+            description: "Complete tutorial.".into(),
+            locked_description: "Keep playing.".into(),
+            gamerscore: 10,
+            hidden: false,
+            icon: Some("/tmp/1.png".into()),
+        }];
+        save_catalog_to(&cat, &populated).unwrap();
+        assert!(is_catalog_populated_in(&cat));
+
+        let loaded = load_catalog_from(&cat);
+        let one = loaded.get("1").unwrap();
+        assert_eq!(one.name, "First Achievement");
+        assert_eq!(one.icon.as_deref(), Some("/tmp/1.png"));
+    }
+
+    #[test]
+    fn detect_title_id_reads_manifest_hex_and_handles_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(detect_title_id(dir.path()), None);
+
+        std::fs::write(
+            dir.path().join("MicrosoftGame.Config"),
+            r#"<Game><TitleId>7952987A</TitleId></Game>"#,
+        )
+        .unwrap();
+        assert_eq!(detect_title_id(dir.path()), Some(0x7952_987A));
+
+        std::fs::write(
+            dir.path().join("MicrosoftGame.Config"),
+            r#"<game><titleid> 0x0012abef </titleid></game>"#,
+        )
+        .unwrap();
+        assert_eq!(detect_title_id(dir.path()), Some(0x0012_ABEF));
     }
 }

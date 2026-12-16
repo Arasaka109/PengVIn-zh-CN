@@ -91,6 +91,100 @@ impl fmt::Display for Scened {
     }
 }
 
+pub fn measurement() -> anyhow::Result<Text<Scenes>> {
+    let Some(plan) = crate::benchmark::cli::instruments(false)
+        .filter(|i| !i.shots.is_empty() || !i.points.is_empty())
+    else {
+        return parse("built-in:downtown").map_err(anyhow::Error::msg);
+    };
+    use std::fmt::Write;
+    let mut text = String::new();
+    let capture = plan.points.is_empty();
+    anyhow::ensure!(
+        plan.shots.len() <= 16 && plan.points.len() <= 64 && (capture || plan.shots.is_empty()),
+        "invalid route plan"
+    );
+    for (i, shot) in plan.shots.iter().chain(&plan.points).enumerate() {
+        anyhow::ensure!(shot.valid(), "invalid capture {}", i + 1);
+        if let Some([x, y, z]) = shot.position {
+            let heading = shot
+                .heading
+                .map_or_else(|| "-".to_owned(), |v| v.to_string());
+            writeln!(&mut text, "go point{i} {x} {y} {z} {heading}")?;
+        }
+        if let Some([h, m]) = shot.clock {
+            writeln!(&mut text, "clock {h}:{m:02}")?;
+        }
+        if let Some(weather) = &shot.weather {
+            writeln!(&mut text, "weather {weather}")?;
+        }
+        for (key, value) in [("freeze", shot.freeze), ("empty", shot.empty)] {
+            if let Some(enabled) = value {
+                writeln!(&mut text, "{key} {}", if enabled { "on" } else { "off" })?;
+            }
+        }
+        if let Some(hide) = shot.hide_player {
+            writeln!(&mut text, "player {}", if hide { "hide" } else { "show" })?;
+        }
+        if shot.wait_ms > 0 {
+            writeln!(
+                &mut text,
+                "wait {}.{:03}",
+                shot.wait_ms / 1000,
+                shot.wait_ms % 1000
+            )?;
+        }
+        if capture {
+            writeln!(&mut text, "shot frame{i:02}")?;
+        }
+    }
+    std::fs::write("/out/scene.txt", text)?;
+    parse("/out/scene.txt").map_err(anyhow::Error::msg)
+}
+
+pub fn pictures(scene: &Scened) -> anyhow::Result<()> {
+    use pengvin_core::measurement::Event;
+    let inputs = crate::benchmark::cli::instruments(false);
+    if inputs.as_ref().is_some_and(|i| !i.points.is_empty()) {
+        return Ok(());
+    }
+    let Some(plan) = inputs.filter(|i| !i.shots.is_empty()) else {
+        if let [path] = &scene.shots[..] {
+            use base64::Engine;
+            let rgb = image::open(path)?
+                .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+                .to_rgb8();
+            super::emit(Event::Pixels {
+                rgb_320x180: base64::engine::general_purpose::STANDARD.encode(rgb.as_raw()),
+            });
+        }
+        return Ok(());
+    };
+    let mut remaining = plan.pixels.min(pengvin_core::measurement::scene::PIXELS);
+    for (i, shot) in plan.shots.iter().enumerate() {
+        let name = format!("frame{i:02}.png");
+        let Some(path) = scene
+            .shots
+            .iter()
+            .find(|path| path.file_name() == Some(name.as_ref()))
+        else {
+            break;
+        };
+        let image = image::open(path)?;
+        let source = [image.width(), image.height()];
+        if let Some([x, y, w, h]) = shot.region(source) {
+            let pixels = w as usize * h as usize;
+            if pixels <= remaining {
+                let rgb = image.crop_imm(x, y, w, h).into_rgb8();
+                std::fs::write(format!("/out/frame{i:02}.rgb"), rgb.as_raw())?;
+                remaining -= pixels;
+            }
+        }
+        super::emit(Event::Picture { source });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

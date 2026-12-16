@@ -132,6 +132,7 @@ pub(crate) enum ResultsPresentation {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TitleBenchmark {
+    pub boot_limit: Option<Duration>,
     pub origin_ns: u64,
     pub ack_fd: RawFd,
     pub presentation: ResultsPresentation,
@@ -473,6 +474,7 @@ impl BenchmarkLink {
         let ack_fd = self.child_ack.as_raw_fd();
         title.inherit.push(ack_fd);
         title.handoff.benchmark = Some(TitleBenchmark {
+            boot_limit: None,
             origin_ns: self.origin_ns,
             ack_fd,
             presentation,
@@ -600,6 +602,7 @@ pub(crate) struct BenchmarkHost<'a> {
     evidence: Box<EvidenceFactory<'a>>,
     journal: Option<cli::Journal>,
     presentation: ResultsPresentation,
+    pub(crate) stream_samples: bool,
     clock: Mutex<HostClock>,
     state: Mutex<HostState>,
 }
@@ -799,6 +802,7 @@ impl<'a> BenchmarkHost<'a> {
             evidence,
             journal,
             presentation: ResultsPresentation::default(),
+            stream_samples: false,
             clock: Mutex::default(),
             state: Mutex::new(HostState {
                 file,
@@ -952,6 +956,12 @@ impl<'a> BenchmarkHost<'a> {
                 self.reply(&mut state, run_id, "failed");
             }
             return;
+        }
+        if self.stream_samples
+            && let Message::BenchmarkEvent { event } | Message::BenchmarkMemory { event, .. } = payload
+            && !matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. })
+        {
+            self.reporter.evidence(std::slice::from_ref(event));
         }
         match payload {
             Message::BenchmarkEvent { event } => {
@@ -1214,7 +1224,15 @@ impl<'a> BenchmarkHost<'a> {
                 code = failure.code();
                 self.reporter.refused(&[failure]);
             }
-            self.reporter.evidence(&report.evidence.events);
+            if self.stream_samples {
+                for event in &report.evidence.events {
+                    if matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. }) {
+                        self.reporter.evidence(std::slice::from_ref(event));
+                    }
+                }
+            } else {
+                self.reporter.evidence(&report.evidence.events);
+            }
             Ok((report.verdict, status, code))
         });
         let run = state
@@ -1785,6 +1803,11 @@ ack=${BASH_REMATCH[1]}
             ]
             .into(),
             handoff: TitleHandoff {
+                instruments: None,
+                allocations: false,
+                study_gpu: false,
+                measurement: false,
+                compute: vec![],
                 settings: Settings::default(),
                 decided: crate::settings::Decided::outside_a_run(&Default::default()),
                 written: Default::default(),
@@ -2031,6 +2054,11 @@ ack=${BASH_REMATCH[1]}
                 command: "title",
                 env: Default::default(),
                 handoff: TitleHandoff {
+                    instruments: None,
+                    allocations: false,
+                    study_gpu: false,
+                    measurement: false,
+                    compute: vec![],
                     settings: Settings::default(),
                     decided: crate::settings::Decided::outside_a_run(&Default::default()),
                     written: Default::default(),

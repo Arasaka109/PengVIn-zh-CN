@@ -3,17 +3,32 @@ use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+pub use pengvin_core::measurement::{Batch, Frame, Gpu, Stage, System, Timing};
 
 use crate::frame::{CompositionQuery, monotonic_ns};
 
 mod system;
-pub use system::System;
 
 const OFF: u8 = 0;
 const HISTORY: u8 = 1;
 const CAPTURE: u8 = 2;
 const SECOND: u64 = 1_000_000;
+static ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+
+static STUDY_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_study_gpu() {
+    STUDY_GPU.store(true, Relaxed);
+}
+
+pub fn allocations_enabled() -> bool {
+    ALLOCATIONS.load(Relaxed)
+}
+
+pub fn enable_allocations() {
+    ALLOCATIONS.store(true, Relaxed);
+}
+
 static MODE: AtomicU8 = AtomicU8::new(OFF);
 static ORIGIN: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -25,64 +40,8 @@ static SAMPLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static EVENTS: OnceLock<SyncSender<Event>> = OnceLock::new();
 static CONTROLS: OnceLock<SyncSender<Control>> = OnceLock::new();
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Batch {
-    pub at_us: u64,
-    pub trigger_us: Option<u64>,
-    pub complete: bool,
-    pub frames: Vec<Frame>,
-    pub gpu: Vec<Gpu>,
-    pub system: Option<System>,
-    pub dropped: u64,
-    pub missing_gpu: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Frame {
-    pub at_us: u64,
-    pub generated: u64,
-    pub confirmed: u64,
-    pub timing: Option<Timing>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Timing {
-    pub sim_cpu_us: u32,
-    pub sim_to_present_us: u32,
-    pub queue_us: u32,
-    pub display_wait_us: u32,
-    pub flip_wait_us: u32,
-    pub fence_us: u32,
-    pub acquire_us: u32,
-    pub present_us: u32,
-    pub limiter_us: u32,
-    pub anti_lag_us: u32,
-    pub urgent_compiles: u32,
-    pub urgent_links: u32,
-    pub draws: u32,
-    pub feed_host_us: Option<u32>,
-    pub dispatch_x_calls: Option<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    GraphicsBatch,
-    ComputeBatch,
-    Composition,
-    Pacer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Gpu {
-    pub at_us: u64,
-    pub stage: Stage,
-    pub duration_us: u32,
-    pub queue_delay_us: Option<u32>,
-}
-
 enum Event {
-    Frame(Frame),
+    Frame(Frame, u64),
     Gpu(Gpu),
     Query(u64, Stage, Arc<CompositionQuery>),
 }
@@ -96,13 +55,13 @@ pub(crate) fn enabled() -> bool {
     MODE.load(Relaxed) != OFF
 }
 pub fn capturing() -> bool {
-    MODE.load(Relaxed) == CAPTURE
+    MODE.load(Relaxed) == CAPTURE || (STUDY_GPU.load(Relaxed) && enabled())
 }
 pub fn available() -> bool {
     CONTROLS.get().is_some()
 }
 
-fn at_us() -> u64 {
+pub fn at_us() -> u64 {
     monotonic_ns().saturating_sub(ORIGIN.load(Relaxed)) / 1000
 }
 fn micros(ns: u64) -> u32 {
@@ -110,7 +69,7 @@ fn micros(ns: u64) -> u32 {
 }
 
 fn send(event: Event) {
-    let counter = if matches!(event, Event::Frame(_)) {
+    let counter = if matches!(event, Event::Frame(..)) {
         &DROPPED
     } else {
         &MISSING_GPU
@@ -257,15 +216,32 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
     OUTPUT.store((u64::from(width) << 32) | u64::from(height), Relaxed);
     HDR.store(hdr, Relaxed);
     let first = SEQUENCE.fetch_add(1, Relaxed) == 0;
+    if let Some(m) = pengvin_core::measurement::metric("cpu.frame_ms") {
+        static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } == 0 {
+            let cpu = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+            let previous = PREVIOUS.swap(cpu, Relaxed);
+            if !first && previous > 0 && cpu >= previous {
+                m.record((cpu - previous) as f64 / 1e6);
+            }
+        }
+    }
     let draws = crate::frame::drawn();
     let delta = draws.saturating_sub(LAST_DRAWS.swap(draws, Relaxed));
     let timing = take_timing(&COUNTERS, delta as u32);
+    let now = monotonic_ns().saturating_sub(ORIGIN.load(Relaxed));
     send(Event::Frame(Frame {
-        at_us: at_us(),
+        interval_ns: None,
+        output: [width, height],
+        at_us: now / 1000,
         timing: (!first).then_some(timing),
         generated: crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames(),
         confirmed: COUNTERS[Confirmed as usize].load(Relaxed),
-    }));
+    }, now));
 }
 
 pub(crate) fn pacer(duration: u64, delay: u64) {
@@ -335,6 +311,7 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
         move || {
             crate::topology::pin_background_worker();
             let mut sampler = system::Sampler::default();
+            let mut previous = None;
             let mut next = 0;
             let mut trigger: Option<u64> = None;
             let mut pending = Vec::new();
@@ -380,7 +357,13 @@ pub fn install(history: bool, deliver: fn(Batch) -> bool) -> std::io::Result<()>
                 let mut gpu = Vec::new();
                 for _ in 0..1024 {
                     match rx.try_recv() {
-                        Ok(Event::Frame(frame)) => frames.push(frame),
+                        Ok(Event::Frame(mut frame, ns)) => {
+                            let last = previous.replace(ns);
+                            if frame.timing.is_some() {
+                                frame.interval_ns = last.and_then(|start| ns.checked_sub(start));
+                            }
+                            frames.push(frame);
+                        }
                         Ok(Event::Gpu(item)) => gpu.push(item),
                         Ok(Event::Query(at, stage, query)) => pending.push((at, stage, query)),
                         Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,

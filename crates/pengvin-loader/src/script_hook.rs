@@ -110,6 +110,11 @@ pub(crate) enum Native {
     IsScreenFadedIn,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
+    GetPlayerIndex,
+    IsPlayerControlOn,
+    IsGameplayCamRendering,
+    IsCutscenePlaying,
+    IsPlayerSwitchInProgress,
     GetFinalRenderedCamCoord,
     GetFinalRenderedCamRot,
     SetTimeScale,
@@ -406,15 +411,24 @@ const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
     (Native::GetTimecycleModifierIndex, "GET_TIMECYCLE_MODIFIER_INDEX", 0x6C1D_4C2C_58FA_C6BD, 0x3C0_C9D0),
     (Native::ClearTimecycleModifier, "CLEAR_TIMECYCLE_MODIFIER", 0x29CB_6E04_F1C0_B50D, 0x3C0_66F0),
 ];
-const FLIGHT_NATIVES: [(Native, &str, u64, usize); 8] = [
+const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
     (Native::SetCamActive, "SET_CAM_ACTIVE", 0x9EC7_FF37_78D6_A435, 0x3CD_64A0),
     (Native::DoesCamExist, "DOES_CAM_EXIST", 0x89B0_28FB_EAC5_2BA8, 0x3CD_0250),
     (Native::SetCamCoord, "SET_CAM_COORD", 0x611B_6219_0611_82BE, 0x3CD_6540),
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
+];
+const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
     (Native::IsLoadSceneActive, "IS_LOAD_SCENE_ACTIVE", 0x3888_A0D5_30BA_20AF, 0x445_FA10),
+];
+const STARTUP_NATIVES: [(Native, &str, u64, usize); 5] = [
+    (Native::GetPlayerIndex, "GET_PLAYER_INDEX", 0x26A8_372B_B81C_7A4F, 0x450_1320),
+    (Native::IsPlayerControlOn, "IS_PLAYER_CONTROL_ON", 0xBF30_72E0_CFFA_E89E, 0x450_3000),
+    (Native::IsGameplayCamRendering, "IS_GAMEPLAY_CAM_RENDERING", 0xB7CB_1BED_799F_158E, 0x3CD_4260),
+    (Native::IsCutscenePlaying, "_IS_CUTSCENE_PLAYING", 0x5729_0336_25ED_A6F2, 0x4BF_56C0),
+    (Native::IsPlayerSwitchInProgress, "IS_PLAYER_SWITCH_IN_PROGRESS", 0xAD68_86E2_12DF_34E0, 0x445_FE00),
 ];
 // The camera frame generation is given (`display.frame_generation`): ids and handlers as ScriptHook VI's NativeDB has
 // them for 1.0.2.1 ("corroborated"), each `mov rcx, id` found once in the executable, in its handler.
@@ -457,6 +471,8 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
+    + LOADING_NATIVES.len()
+    + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
     + WORLD_NATIVES.len()
     + CANDIDATES.len();
@@ -467,6 +483,8 @@ fn native_name(index: usize) -> &'static str {
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&LOADING_NATIVES)
+        .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
         .chain(&WORLD_NATIVES)
         .chain(&CANDIDATES)
@@ -1505,7 +1523,7 @@ pub fn camera() -> Option<[[f32; 3]; 4]> {
 
 /// The rendered camera: its coordinates, and its rotation in rotation order 2 (pitch, roll, heading; radians, as
 /// SET_CAM_ROT takes them in this title), turned into its axes. `None` when a value is not finite.
-fn rendered_camera(n: &Natives<'_>) -> Option<[[f32; 3]; 4]> {
+pub(crate) fn rendered_camera(n: &Natives<'_>) -> Option<[[f32; 3]; 4]> {
     let v3 = |c: Cells| {
         [f32::from_bits(c.0[0] as u32), f32::from_bits((c.0[0] >> 32) as u32), f32::from_bits(c.0[1] as u32)]
     };
@@ -1777,6 +1795,7 @@ unsafe fn install(
     let start = std::time::Instant::now();
     // SAFETY: the image is mapped from its base to the end of `.text`.
     let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, text_range.end) };
+    let checking_view = crate::route::checking_view();
     let active = NATIVES
         .iter()
         .chain(
@@ -1785,8 +1804,9 @@ unsafe fn install(
                 .take(if route_natives { DOWNTOWN_NATIVES.len() } else { 0 }),
         )
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
-        .chain(CAMERA_NATIVES.iter().take(if camera { CAMERA_NATIVES.len() } else { 0 }))
-        // The scene holds the world (`route/hold.rs`).
+        .chain(LOADING_NATIVES.iter().filter(|_| flight || downtown || checking_view))
+        .chain(STARTUP_NATIVES.iter().filter(|_| downtown || checking_view))
+        .chain(CAMERA_NATIVES.iter().filter(|_| camera || checking_view))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         (presence && matches!(native.0, Native::GetEntityModel))
@@ -1945,6 +1965,8 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&LOADING_NATIVES)
+        .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
         .map(|&(_, name, hash, rva)| (name, hash, rva))
 }

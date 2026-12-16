@@ -364,8 +364,7 @@ export component Tab inherits Pressable {
     // A small accent dot after the label, for something waiting there.
     in property <bool> dot;
     // Where the label sits, for the underline the tab bar slides between tabs.
-    out property <length> label-x: caption.x;
-    out property <length> label-width: caption.width;
+    out property <{x: length, w: length}> indicator: {x: caption.absolute-position.x, w: caption.width};
     height: Ink.header-height;
     min-width: caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + Ink.space-3 * 2;
     preferred-width: self.min-width;
@@ -438,7 +437,7 @@ export component Segmented inherits Rectangle {
     HorizontalLayout {
         padding: Ink.space-1; spacing: Ink.space-1;
         for option[i] in root.model: Pressable {
-            horizontal-stretch: 1;
+            width: root.share;
             enabled: root.enabled;
             feedback: false; focus-ring: false;
             accessible-role: AccessibleRole.tab; accessible-label: Locale.t(option); accessible-item-selected: i == root.current;

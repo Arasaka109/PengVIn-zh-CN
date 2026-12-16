@@ -1,0 +1,254 @@
+use crate::{
+    evidence::{End, Trace},
+    model::{Collector, Config, Execution, Experiment, Scenario, Settings, VERIFIED},
+    study::Precompile,
+};
+use pengvin_core::measurement::view::{Scene, distance};
+use std::collections::BTreeMap;
+
+fn same_value(want: &str, actual: &str) -> bool {
+    want == actual
+        || matches!((want.parse::<f64>(), actual.parse::<f64>()), (Ok(a), Ok(b)) if a.is_finite() && a == b)
+}
+
+impl Config {
+    fn mismatch(&self, applied: &BTreeMap<String, String>) -> Option<String> {
+        let mut keys = BTreeMap::from([(
+            "display.frame_generation",
+            self.fg.as_deref().unwrap_or("off").to_owned(),
+        )]);
+        for (key, value) in [
+            ("graphics.preset", self.preset.map(|p| p.name())),
+            ("display.upscaler", self.upscaler.as_deref()),
+            ("display.upscaler_quality", self.quality.as_deref()),
+            (
+                "display.ray_tracing",
+                self.rt.map(|on| if on { "on" } else { "off" }),
+            ),
+            (
+                "run.precompile",
+                self.precompile.map(|v| match v {
+                    Precompile::First => "first",
+                    Precompile::All => "all",
+                    Precompile::Off => "off",
+                }),
+            ),
+        ] {
+            if let Some(value) = value {
+                keys.insert(key, value.to_owned());
+            }
+        }
+        if let Some([w, h]) = self.resolution {
+            keys.insert("display.output", format!("{w}x{h}"));
+        }
+        keys.extend(self.set.iter().map(|(k, v)| (k.as_str(), v.to_string())));
+        keys.into_iter()
+            .find_map(|(key, want)| match applied.get(key) {
+                Some(actual) if same_value(&want, actual) => None,
+                Some(_) => Some(format!("The applied {key} differed from the request")),
+                None => Some(format!("The title did not report {key}")),
+            })
+    }
+}
+
+fn technology(name: &str, actual: &str) -> bool {
+    let label = actual.to_ascii_lowercase().replace(' ', "");
+    match name {
+        "off" => label.is_empty() || label == "off",
+        "title" => true,
+        "apex_nr" => label.starts_with("apexnr"),
+        "lite" | "full" => label.starts_with("dlss") && label.contains(name),
+        other => label.starts_with(other),
+    }
+}
+
+impl Trace {
+    fn camera_issue(&self, s: &Settings, reference: &Trace) -> Option<&'static str> {
+        let kind = match s.scenario {
+            Scenario::Visual => Scene::Capture,
+            Scenario::Tour => Scene::Visit,
+            Scenario::Spin | Scenario::Stability => Scene::Spin,
+            Scenario::Aiming => Scene::Aim,
+            Scenario::Downtown | Scenario::ShaderReplay => Scene::Downtown,
+            Scenario::Streaming => Scene::Flight,
+            _ => return None,
+        };
+        let Some((start, end)) = self.start_us.zip(self.end_us).filter(|(a, b)| b > a) else {
+            return Some("The route has no measured segment");
+        };
+        if self.views.is_empty()
+            || self.views.iter().any(|v| {
+                v.scene != kind
+                    || !v.valid()
+                    || !(start..=end.saturating_add(1_000_000)).contains(&v.at_us)
+            })
+        {
+            return Some("The gameplay camera was not verified");
+        }
+        if matches!(kind, Scene::Capture | Scene::Visit) {
+            let points = if kind == Scene::Capture {
+                &s.shots
+            } else {
+                &s.points
+            };
+            if self.views.len() != points.len() || self.views.len() != reference.views.len() {
+                return Some("A camera position is missing");
+            }
+            let mut target = None;
+            for ((v, other), point) in self.views.iter().zip(&reference.views).zip(points) {
+                target = point.position.or(target);
+                if target.is_some_and(|p| distance(p, v.player) > 8.) {
+                    return Some("The player did not reach the requested location");
+                }
+                if distance(v.camera, other.camera) > 0.5
+                    || distance(v.forward, other.forward) > 0.035
+                {
+                    return Some("The camera moved between passes");
+                }
+            }
+            if kind == Scene::Visit
+                && (self.visits.len() != points.len()
+                    || self.visits.iter().zip(points).any(|(v, p)| {
+                        v.end_us.is_none_or(|end| {
+                            end.saturating_sub(v.start_us) + 10_000 < u64::from(p.wait_ms) * 1000
+                        })
+                    }))
+            {
+                return Some("A route stop ended early");
+            }
+        } else {
+            let margin = (end - start) / 5;
+            if self.views.len() < 10
+                || self.views[0].at_us > start + margin
+                || self.views.last()?.at_us < end - margin
+                || self
+                    .views
+                    .windows(2)
+                    .any(|v| v[1].at_us.saturating_sub(v[0].at_us) > margin)
+            {
+                return Some("Camera checks did not cover the route");
+            }
+            let first = &self.views[0];
+            if !self.views.iter().any(|v| {
+                distance(first.camera, v.camera) > 2. || distance(first.forward, v.forward) > 0.25
+            }) {
+                return Some("The camera stayed still during the route");
+            }
+        }
+        None
+    }
+}
+
+impl Execution {
+    pub fn pass_issue(&self, exp: &Experiment, pass: usize) -> Option<String> {
+        let m = self.measurements.get(pass)?;
+        let s = &exp.settings;
+        let config = exp.config(m.variant);
+        if let Some(([w, h], [a, b])) = self.pass_mismatch(exp, pass) {
+            return Some(format!("Requested {w}x{h} but recorded {a}x{b}"));
+        }
+        let per = 1 + usize::from(s.collect.contains(&Collector::Allocations));
+        let first = self.traces.first()?;
+        let base = &self.measurements[0];
+        let reference = exp.config(base.variant);
+        if m.settings.output.contains(&0)
+            || (config.resolution == reference.resolution
+                && m.settings.output != base.settings.output)
+        {
+            return Some("The display resolution was missing or changed between passes".into());
+        }
+        if m.settings.gpu != base.settings.gpu
+            || m.settings.cpu != base.settings.cpu
+            || m.settings.title != base.settings.title
+            || m.settings.route != base.settings.route
+            || (s.radv.is_none() && m.settings.driver != base.settings.driver)
+        {
+            return Some("The device, driver or route changed between passes".into());
+        }
+        for t in self.traces.iter().skip(pass * per).take(per) {
+            if t.end != End::Completed || (s.native() && !t.route_completed) {
+                return Some("The route did not finish".into());
+            }
+            if !t.output_changes.is_empty()
+                || t.observed
+                    .as_ref()
+                    .is_some_and(|o| s.native() && o.output != m.settings.output)
+            {
+                return Some("The resolution changed during the route".into());
+            }
+            if !t.diagnostic && s.configuration {
+                if let Some(reason) = config.mismatch(&t.readings.configuration) {
+                    return Some(reason);
+                }
+                if config == reference && t.readings.configuration != first.readings.configuration {
+                    return Some("The applied settings changed between identical setups".into());
+                }
+            }
+            if s.native() {
+                if t.markers_us.first().copied() != t.start_us
+                    || t.start_us.zip(t.end_us).is_none_or(|(a, b)| b <= a)
+                {
+                    return Some("The measured route is missing its start or end".into());
+                }
+                if !t.diagnostic
+                    && s.collect.contains(&Collector::Frames)
+                    && (m.intervals_ns.is_empty()
+                        || t.lost != 0
+                        || (t.frames_us.len().saturating_sub(1) + t.sampled_us.len()
+                            != m.intervals_ns.len()))
+                {
+                    return Some("The frame recording is incomplete".into());
+                }
+                if !t.diagnostic && s.timed() && t.coverage().is_none_or(|bins| bins == 0) {
+                    return Some("No GPU samples were recorded for the selected shaders".into());
+                }
+                if let Some(o) = &t.observed {
+                    if config
+                        .upscaler
+                        .as_deref()
+                        .is_some_and(|name| !technology(name, &o.upscaler))
+                    {
+                        return Some("The requested upscaler was not active".into());
+                    }
+                    if !technology(config.fg.as_deref().unwrap_or("off"), &o.fg) {
+                        return Some("Frame generation differed from the request".into());
+                    }
+                } else {
+                    return Some("The title did not report its display settings".into());
+                }
+                if (exp.min_protocol >= VERIFIED
+                    || s.scenario == Scenario::Visual
+                    || !t.views.is_empty())
+                    && let Some(reason) = t.camera_issue(s, first)
+                {
+                    return Some(reason.into());
+                }
+            }
+            if !t.diagnostic
+                && s.scenario == Scenario::Visual
+                && (t.pictures.is_empty()
+                    || t.pictures.len() != s.shots.len()
+                    || t.pictures
+                        .iter()
+                        .any(|p| p.rgb.is_none() || p.source != m.settings.output))
+            {
+                return Some("A capture was missing or had the wrong resolution".into());
+            }
+        }
+        None
+    }
+
+    pub fn issue(&self, exp: &Experiment) -> Option<String> {
+        if self.preparations.iter().any(|p| p.failed > 0 || !p.ready) {
+            return Some("Shader preparation was incomplete".into());
+        }
+        if !exp.settings.launches_title() && exp.settings.configuration {
+            for p in &self.preparations {
+                if let Some(reason) = exp.config(p.variant).mismatch(&p.readings.configuration) {
+                    return Some(reason);
+                }
+            }
+        }
+        (0..self.measurements.len()).find_map(|pass| self.pass_issue(exp, pass))
+    }
+}

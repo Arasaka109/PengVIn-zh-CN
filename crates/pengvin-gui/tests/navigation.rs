@@ -136,13 +136,15 @@ fn shoulders_step_through_the_tabs_and_stop_at_both_ends() {
     let (surface, ui) = launcher(Page::Home);
     let steps = [
         (Action::PreviousTab, Page::Home),
-        (Action::NextTab, Page::Settings),
         (Action::NextTab, Page::Benchmark),
+        (Action::NextTab, Page::Experiments),
+        (Action::NextTab, Page::Settings),
         (Action::NextTab, Page::Mods),
         (Action::NextTab, Page::Mods),
         (Action::Cancel, Page::Mods),
-        (Action::PreviousTab, Page::Benchmark),
         (Action::PreviousTab, Page::Settings),
+        (Action::PreviousTab, Page::Experiments),
+        (Action::PreviousTab, Page::Benchmark),
         (Action::PreviousTab, Page::Home),
     ];
     for (step, (action, page)) in steps.into_iter().enumerate() {

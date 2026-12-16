@@ -340,7 +340,7 @@ fn missions() -> &'static [(u32, &'static str)] {
 }
 
 /// The story mission running now, by its script.
-fn mission(base: usize) -> Option<&'static str> {
+pub(crate) fn mission(base: usize) -> Option<&'static str> {
     if !verify_thread_table(base) {
         return None;
     }

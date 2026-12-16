@@ -11,6 +11,8 @@ use crate::script_hook::{Cells, Native, Natives};
 pub(crate) type Ped = [u64; 2];
 
 pub(crate) trait World {
+    fn scene_wait(&self) -> Option<&'static str> { None }
+    fn observe(&self, _scene: super::Scene) -> Result<(), String> { Ok(()) }
     fn player(&self) -> Ped;
     fn coords(&self, ped: Ped) -> [f32; 3];
     fn freeze(&self, ped: Ped, on: bool);
@@ -68,6 +70,12 @@ pub(crate) fn cells(values: &[u64]) -> Cells {
 }
 
 impl World for Natives<'_> {
+    fn scene_wait(&self) -> Option<&'static str> {
+        super::downtown::scene_wait(self)
+    }
+    fn observe(&self, scene: super::Scene) -> Result<(), String> {
+        super::observe(self, scene, None)
+    }
     fn player(&self) -> Ped {
         let r = self.call(Native::PlayerPedId, &mut cells(&[]), 0, 2);
         [r.0[0], r.0[1]]
@@ -596,7 +604,40 @@ enum Phase {
     Done,
 }
 
+#[derive(Default)]
+pub(crate) struct Opening {
+    visible_since: Option<u128>,
+    waiting: Option<&'static str>,
+    opened: Option<u128>,
+}
+
+impl Opening {
+    pub(super) fn reset(&mut self) {
+        self.visible_since = None;
+    }
+
+    pub(super) fn ready(&mut self, world: &dyn World, now: u128) -> Result<bool, String> {
+        let elapsed = now.saturating_sub(*self.opened.get_or_insert(now));
+        let waiting = world.scene_wait();
+        if elapsed > 240_000 {
+            let reason = waiting.unwrap_or("a stable gameplay camera");
+            return Err(format!("Timed out waiting for {reason}"));
+        }
+        if let Some(reason) = waiting {
+            if self.waiting != waiting {
+                tracing::info!("script route: waiting for {reason}");
+            }
+            self.waiting = waiting;
+            self.reset();
+            return Ok(false);
+        }
+        self.waiting = None;
+        Ok(now.saturating_sub(*self.visible_since.get_or_insert(now)) >= 3000)
+    }
+}
+
 pub(crate) struct Machine {
+    opening: Opening,
     sw: Switches,
     ms: fn() -> u128,
     ready: u32,
@@ -853,6 +894,7 @@ fn at(p: [f32; 3]) -> String {
 impl Machine {
     pub(crate) fn new(sw: Switches) -> Machine {
         Machine {
+            opening: Opening::default(),
             sw,
             ms: crate::script_hook::process_ms,
             ready: 0,
@@ -1018,6 +1060,7 @@ impl Machine {
                     stamp(frame)
                 );
             }
+            self.opening.reset();
             self.ready = 0;
             return;
         }
@@ -1031,6 +1074,17 @@ impl Machine {
                 self.sw.what,
                 stamp(frame)
             );
+        }
+        if self.phase == Phase::Wait && super::checking_view() {
+            match self.opening.ready(world, (self.ms)()) {
+                Ok(true) => (),
+                Ok(false) => return,
+                Err(reason) => {
+                    self.phase = Phase::Done;
+                    super::lost(reason);
+                    return;
+                }
+            }
         }
         self.ticks += 1;
         self.step(frame, world);
@@ -1313,6 +1367,7 @@ impl Machine {
                 if self.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
                     return;
                 }
+                super::marker();
                 checkpoint(i, &self.sw.stops[i].name, RouteStep::Arrived);
                 self.phase = Phase::Dwell { stop: i, waited: 0 };
             }
@@ -1368,6 +1423,22 @@ impl Machine {
                         !self.pan.is_some_and(|p| p.done())
                     }
                 });
+                if super::VIEW.get().is_some() && self.sw.what == "tour" && self.sw.spin > 0
+                    && let Some(e) = elapsed
+                {
+                    let fraction = self.pan.filter(|p| p.goal > 0.0).map_or_else(
+                        || (e.saturating_sub(wheel_ms + look_all) as f64 / f64::from(self.sw.spin)).min(1.0),
+                        |p| p.turned / p.goal,
+                    );
+                    let part = ((i as f64 + fraction) * 1000.0 / self.sw.stops.len() as f64) as u32;
+                    let scene = if self.sw.aim == Aim::Off { super::Scene::Spin } else { super::Scene::Aim };
+                    if super::advance(part) && let Err(reason) = world.observe(scene) {
+                        release_pad();
+                        self.phase = Phase::Done;
+                        super::lost(reason);
+                        return;
+                    }
+                }
                 if let Some(e) = elapsed.filter(|_| spinning) {
                     if e < wheel_ms {
                         let (x, y) = self.sw.wheel.map_or((0.0, 0.0), |w| w.at(i));
@@ -1436,6 +1507,7 @@ impl Machine {
                                 STICK.store((self.sw.stick + dx).clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
                             }
                             if aiming && !self.aim_down {
+                                super::marker();
                                 AIM_PRESSES.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!("{} aims, {}", self.label(i), stamp(frame));
                             }

@@ -111,7 +111,7 @@ pub struct FrameSample {
     pub hold_ns: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub interval_count: u64,
     pub mean_fps: f64,
@@ -302,7 +302,10 @@ mod tests {
             let mut frames = vec![20_000_000; count];
             frames[0] = 16_000_000;
             let fastest = summarize_intervals(frames).unwrap().fastest_1_percent_fps;
-            assert!((fastest - expected_fps).abs() < 1e-6, "{count} intervals: {fastest}");
+            assert!(
+                (fastest - expected_fps).abs() < 1e-6,
+                "{count} intervals: {fastest}"
+            );
         }
     }
 

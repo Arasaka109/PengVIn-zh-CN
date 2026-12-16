@@ -30,6 +30,17 @@
         rustc = rust;
       };
 
+      cargoDeps = rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+      experimentRust = pkgs.symlinkJoin {
+        name = "pengvin-rust";
+        paths = [ rust ];
+        postBuild = ''
+          mkdir -p $out/etc/pengvin
+          substitute ${cargoDeps}/.cargo/config.toml $out/etc/pengvin/cargo.toml \
+            --replace-fail '"cargo-vendor-dir"' '"${cargoDeps}"'
+        '';
+      };
+
       # What `pengvin setup` builds patched RADV against (apps/pengvin/src/setup/mesa.rs).
       # libxrender is here for its header: Xrandr.h includes it and xrandr.pc does not name it.
       mesaLibs = with pkgs; [
@@ -53,17 +64,24 @@
       ];
 
       # What `pengvin setup` and `pengvin run` start by name.
-      mesaTools = with pkgs; [
+      runtimeTools = with pkgs; [
+        experimentRust
+        bash
+        binutils
         bison
+        bubblewrap
+        coreutils
         curl
         flex
         gcc
         git
         glslang
         gnumake
+        gnutar
         ninja
         pkg-config
         python3
+        systemd
         wayland-scanner
       ];
 
@@ -105,7 +123,7 @@
         pname = "pengvin";
         version = (lib.importTOML ./Cargo.toml).workspace.package.version;
         src = self;
-        cargoLock.lockFile = ./Cargo.lock;
+        inherit cargoDeps;
 
         cargoBuildFlags = [
           "-p"
@@ -117,6 +135,11 @@
         # machine that built it. The released package uses x86-64-v3.
         env.RUSTFLAGS = "-C target-cpu=x86-64-v3";
 
+        buildInputs = with pkgs; [
+          sqlite
+          zstd
+        ];
+
         nativeBuildInputs = with pkgs; [
           git
           glslang
@@ -126,7 +149,7 @@
 
         postInstall = ''
           wrapProgram $out/bin/pengvin \
-            --suffix PATH : ${lib.makeBinPath mesaTools} \
+            --suffix PATH : ${lib.makeBinPath runtimeTools} \
             --suffix PKG_CONFIG_PATH : ${pkgConfigPath} \
             --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" mesaLibs} \
             --suffix LIBRARY_PATH : ${lib.makeLibraryPath mesaLibs} \
@@ -149,12 +172,7 @@
       };
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          rust
-          bpfClang
-        ]
-        ++ mesaTools
-        ++ [ pkgs.spirv-tools ];
+        packages = [ bpfClang ] ++ runtimeTools ++ [ pkgs.spirv-tools ];
         buildInputs = mesaLibs ++ [ pkgs.libbpf ];
 
         shellHook = ''

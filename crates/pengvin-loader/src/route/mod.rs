@@ -151,6 +151,65 @@ pub enum End {
     Lost(String),
 }
 
+use pengvin_core::measurement::view::{Scene, View};
+
+static VIEW: OnceLock<fn(View)> = OnceLock::new();
+static PROGRESS: OnceLock<fn(u32)> = OnceLock::new();
+static POSITION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn checking_view() -> bool {
+    VIEW.get().is_some()
+}
+
+pub fn on_view(listener: fn(View)) {
+    let _ = VIEW.set(listener);
+}
+
+fn advance(permille: u32) -> bool {
+    let permille = permille.min(1000);
+    let previous = POSITION.fetch_max(permille, Ordering::Relaxed);
+    if permille <= previous {
+        return false;
+    }
+    if let Some(report) = PROGRESS.get() {
+        report(permille);
+    }
+    previous / 50 != permille / 50
+}
+
+fn observe(n: &crate::script_hook::Natives<'_>, scene: Scene, target: Option<[f32; 3]>) -> Result<(), String> {
+    use tour::World;
+    let Some(report) = VIEW.get() else { return Ok(()) };
+    if !downtown::visible(n, scene != Scene::Flight) {
+        return Err("The route lost the gameplay camera".into());
+    }
+    let [camera, _, _, forward] = crate::script_hook::rendered_camera(n)
+        .ok_or("The camera position was unavailable")?;
+    let player = n.coords(n.player());
+    let view = View { at_us: 0, scene, player, camera, forward, target };
+    if !view.valid() {
+        return Err("The camera left the requested scene".into());
+    }
+    report(view);
+    Ok(())
+}
+
+pub fn on_progress(listener: fn(u32)) {
+    let _ = PROGRESS.set(listener);
+}
+
+static MARKER: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_marker(listener: fn()) {
+    let _ = MARKER.set(listener);
+}
+
+fn marker() {
+    if let Some(f) = MARKER.get() {
+        f();
+    }
+}
+
 static LISTENER: OnceLock<fn(&End)> = OnceLock::new();
 static ENDED: AtomicBool = AtomicBool::new(false);
 

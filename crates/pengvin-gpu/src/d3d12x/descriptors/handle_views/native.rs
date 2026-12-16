@@ -13,7 +13,7 @@ use pengvin_linux::title::{self, Bits};
 use pengvin_shader::HostGfx;
 
 use super::HandleView;
-use super::seam::{Card, Gone, HandleViews};
+use super::seam::{BatchEndState, Card, Gone, HandleViews};
 use crate::d3d12x::descriptors::ImageSlotWords;
 use crate::d3d12x::descriptors::native::NativeDescriptors;
 use crate::d3d12x::host_textures::{HostTexture, PreparedView};
@@ -70,6 +70,12 @@ struct Pin {
     moved: Moved,
     texture: Option<Arc<HostTexture>>,
     since: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingEnd {
+    moved: SmallVec<[Moved; 4]>,
+    pins: Vec<Pin>,
 }
 
 pub(crate) struct NativeViews {
@@ -217,9 +223,11 @@ impl NativeViews {
         done
     }
 
-    fn sweep(&self, handle: u64, targets: &[Moved]) -> HashSet<[u32; 8]> {
+    fn sweep(&self, handle: u64, targets: &[Moved], already_drained: bool) -> HashSet<[u32; 8]> {
         for sweep in 0..=SWEEPS {
-            self.drain();
+            if !(already_drained && sweep == 0) {
+                self.drain();
+            }
             let (holders, complete) = slot_map::read_holders(handle);
             if !complete {
                 return targets.iter().map(|m| m.words).collect();
@@ -251,19 +259,34 @@ impl NativeViews {
         HashSet::new()
     }
 
-    fn finish_show(&self, handle: u64, gone: &mut Gone<Self>) {
-        let mut targets = locked(&self.shows)
-            .remove(&handle)
-            .map(|show| show.moved)
-            .unwrap_or_default();
-        let mut pins = if self.pins_len.load(Acquire) != 0 {
+    fn take_pins(&self, handle: u64) -> Vec<Pin> {
+        if self.pins_len.load(Acquire) != 0 {
             let mut map = locked(&self.pins);
             let removed = map.remove(&handle).unwrap_or_default();
             self.pins_len.store(map.len(), Release);
             removed
         } else {
             Vec::new()
-        };
+        }
+    }
+
+    fn finish_show(&self, handle: u64, gone: &mut Gone<Self>) {
+        let targets = locked(&self.shows)
+            .remove(&handle)
+            .map(|show| show.moved)
+            .unwrap_or_default();
+        let pins = self.take_pins(handle);
+        self.finish_targets(handle, targets, pins, gone, false);
+    }
+
+    fn finish_targets(
+        &self,
+        handle: u64,
+        mut targets: SmallVec<[Moved; 4]>,
+        mut pins: Vec<Pin>,
+        gone: &mut Gone<Self>,
+        already_drained: bool,
+    ) {
         let moved = targets.len();
         for pin in &mut pins {
             if let Some(now) = pin.moved.now
@@ -276,7 +299,7 @@ impl NativeViews {
         if targets.is_empty() {
             return;
         }
-        let left = self.sweep(handle, &targets);
+        let left = self.sweep(handle, &targets, already_drained);
         if !left.is_empty() {
             gone.views.retain(|view| {
                 let Some(&target) = targets[..moved].iter().find(|m| m.view == view.view) else {
@@ -307,7 +330,7 @@ impl NativeViews {
         }
         if !pins.is_empty() {
             let mut map = locked(&self.pins);
-            map.insert(handle, pins);
+            map.entry(handle).or_default().extend(pins);
             self.pins_len.store(map.len(), Release);
         }
     }
@@ -316,6 +339,7 @@ impl NativeViews {
 impl Card for NativeViews {
     type Texture = HostTexture;
     type View = PreparedView;
+    type PendingEnd = PendingEnd;
 
     fn levels(&self, texture: &HostTexture) -> u32 {
         texture.desc().mip_levels.max(1)
@@ -475,6 +499,61 @@ impl Card for NativeViews {
 
     fn end(&self, handle: u64, gone: &mut Gone<Self>) {
         self.finish_show(handle, gone);
+    }
+
+    fn has_pins(&self) -> bool {
+        self.pins_len.load(Acquire) != 0
+    }
+
+    fn take_end(&self, handle: u64) -> PendingEnd {
+        let moved = locked(&self.shows)
+            .remove(&handle)
+            .map(|show| show.moved)
+            .unwrap_or_default();
+        let pins = self.take_pins(handle);
+        PendingEnd { moved, pins }
+    }
+
+    fn finish_end_drained(
+        &self,
+        handle: u64,
+        mut pending: PendingEnd,
+        keys: &[ImageViewKey],
+        gone: &mut Gone<Self>,
+        state: BatchEndState<'_, Self>,
+    ) {
+        match state {
+            BatchEndState::Current => {}
+            BatchEndState::Superseded { views, texture } => {
+                for (target, key) in pending.moved.iter_mut().zip(keys.iter()) {
+                    target.now = views
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .and_then(|(_, v)| Some((v.words?, v.view, texture?)))
+                        .map(|(words, view, tex)| HandleSlot {
+                            words,
+                            view,
+                            first: tex.first(),
+                        });
+                }
+                for pin in &mut pending.pins {
+                    if let Some(now) = pin.moved.now
+                        && !views.iter().any(|(_, v)| v.view == now.view)
+                    {
+                        pin.moved.now = None;
+                    }
+                }
+            }
+            BatchEndState::Released { .. } => {
+                for target in &mut pending.moved {
+                    target.now = None;
+                }
+                for pin in &mut pending.pins {
+                    pin.moved.now = None;
+                }
+            }
+        }
+        self.finish_targets(handle, pending.moved, pending.pins, gone, true);
     }
 
     fn pinned_handles(&self) -> Vec<u64> {

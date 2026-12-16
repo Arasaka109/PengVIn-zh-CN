@@ -58,9 +58,15 @@ pub fn max() -> Option<u32> {
     SHIM.get().map(|s| s.max)
 }
 
-/// The shim is bound, AMD's DLL served, and nothing failed.
+/// AMD's DLL is served and nothing failed (enough for 2x; 3x and up also require the MFG shim).
 pub fn available() -> bool {
-    SHIM.get().is_some() && FNS.get().is_some() && !FAILED.load(Ordering::Acquire)
+    FNS.get().is_some() && !FAILED.load(Ordering::Acquire)
+}
+
+/// Whether PengVIn's presenter can generate `shown` frames per rendered frame via AMD's DLL
+/// (2x works with AMD's stock DLL alone; 3x and up require the MFG shim).
+pub fn available_for(shown: u32) -> bool {
+    available() && (shown <= 2 || SHIM.get().is_some())
 }
 
 pub(crate) fn failed(why: &str) {

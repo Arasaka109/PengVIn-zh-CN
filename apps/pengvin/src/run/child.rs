@@ -313,6 +313,9 @@ fn supervise<H: Serialize>(
                 let lost = channel::listen(reader, |message, lost| {
                     heard_message(&message, lost);
                     match message {
+                        Message::Readings { data } => {
+                            super::emit(pengvin_core::measurement::Event::Readings { data })
+                        }
                         Message::Progress(progress) => reporter.event(Event::Shaders(progress)),
                         Message::BenchmarkRun { .. } | Message::Performance { .. } => {}
                         other => heard.push(other),

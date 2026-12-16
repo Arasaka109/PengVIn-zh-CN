@@ -1739,10 +1739,18 @@ impl<T: Copy> Scheduler<T> {
             s = match self.next(&mut s, heavy_sem) {
                 Next::Item(d) => return Some(*d),
                 Next::Done => return None,
-                Next::Wait => self.cv.wait(s).unwrap_or_else(|e| e.into_inner()),
+                Next::Wait => {
+                    pengvin_core::measurement::instruments::timed("shader.queue_wait_ns", || {
+                        self.cv.wait(s)
+                    })
+                    .unwrap_or_else(|e| e.into_inner())
+                }
                 // The RSS can fall, or a permit be released, with nothing here finishing.
                 Next::WaitForHeavy => {
-                    let waited = self.cv.wait_timeout(s, HEAVY_RECHECK);
+                    let waited = pengvin_core::measurement::instruments::timed(
+                        "shader.permit_wait_ns",
+                        || self.cv.wait_timeout(s, HEAVY_RECHECK),
+                    );
                     waited.unwrap_or_else(|e| e.into_inner()).0
                 }
             };
@@ -4150,7 +4158,11 @@ pub fn run(
     if crate::host_rt::probe() {
         note("ray tracing: the host's acceleration structures, every walk a ray query");
     }
+    use pengvin_core::measurement::instruments::span_us;
+    let reading = span_us("prep.open_us");
     let db = Shipped::open(game)?;
+    drop(reading);
+    let planning = span_us("prep.plan_us");
     let read = t0.elapsed();
     let (graphics, compute) = sources(&db)?;
     let roots = first_use::roots();
@@ -4303,6 +4315,8 @@ pub fn run(
         .iter()
         .map(|&(_, job, cx)| job_work(&programs.uses, job, cx.estimated_spirv_words))
         .sum();
+    drop(planning);
+    let sizing = span_us("prep.schedule_us");
     let mut sizes = Sizes::new();
     let mut failed_sizing = Vec::new();
     let (queue, heavy_jobs) = match policy.precompile_buckets {
@@ -4310,7 +4324,9 @@ pub fn run(
             let known = std::mem::take(&mut guard.words);
             let source = PrecompileSizes { programs: &programs, guard: &guard, vk };
             let all: Vec<Job> = classified.iter().map(|&(_, job, _)| job).collect();
+            let _size = span_us("prep.size_us");
             let (found, sized, _) = size_jobs(&source, &all, known, &guard.queued, pool_workers, &record, &mut note);
+            drop(_size);
             sizes = found;
             let mut by_job = HashMap::with_capacity(all.len());
             let mut items = Vec::with_capacity(all.len());
@@ -4402,6 +4418,8 @@ pub fn run(
             (WorkQueue::Standard(Box::new(PrecompileQueue::new(std_items))), heavy_jobs)
         }
     };
+    drop(sizing);
+    let building = span_us("prep.build_us");
     let shared = Arc::new(Shared {
         programs,
         sizes,
@@ -4547,6 +4565,9 @@ pub fn run(
     for job in fallback {
         run_serial(job, total);
     }
+    progress(&snapshot(&shared, total));
+    drop(building);
+    let _finalize = span_us("prep.finalize_us");
     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
     let descriptors = retained.then_some(vk.ctx.host().descriptors());
     if !first_uses_only && completes(&report) && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
@@ -4753,7 +4774,24 @@ fn resident_line(point: &str, r: Option<Resident>) -> String {
     }
 }
 
-pub fn alone(game: &Path, which: Alone, spirv: Option<&Path>, mut note: impl FnMut(&str)) -> Result<(), String> {
+pub fn probe(game: &Path, compute: Option<u32>) -> Result<(Option<String>, u64, u64, bool), String> {
+    let start = Instant::now();
+    super::backend::get().ok_or("no Vulkan device")?;
+    let Some(index) = compute else {
+        return Ok((None, start.elapsed().as_micros() as u64, resident_since_last().map_or(0, |r| r.peak), false));
+    };
+    let mut sample = None;
+    alone_measured(game, format!("compute:{index}").parse::<Alone>()?, None, |_| {}, |hash, micros, cached| {
+        sample = Some((Some(hash), micros, resident_since_last().map_or(0, |r| r.peak), cached));
+    })?;
+    sample.ok_or_else(|| "no pipeline measurement".into())
+}
+
+pub fn alone(game: &Path, which: Alone, spirv: Option<&Path>, note: impl FnMut(&str)) -> Result<(), String> {
+    alone_measured(game, which, spirv, note, |_, _, _| {})
+}
+
+fn alone_measured(game: &Path, which: Alone, spirv: Option<&Path>, mut note: impl FnMut(&str), measured: impl FnOnce(String, u64, bool)) -> Result<(), String> {
     super::compiler::set_pool_workers(1);
     super::backend::get().ok_or("no Vulkan device")?;
     if crate::host_rt::probe() {
@@ -4817,15 +4855,13 @@ pub fn alone(game: &Path, which: Alone, spirv: Option<&Path>, mut note: impl FnM
         note(&resident_line(&point, resident_since_last()));
         stage = Instant::now();
     });
-    note(&format!(
-        "alone: {} in {:.1}s",
-        match built {
-            Built::Compiled => "compiled",
-            Built::Cached => "served by the driver's cache from a module identifier: nothing was translated or compiled",
-            Built::Failed => "failed",
-        },
-        started.elapsed().as_secs_f64()
-    ));
+    let micros = started.elapsed().as_micros() as u64;
+    measured(blake3::hash(e.code).to_hex().to_string(), micros, matches!(built, Built::Cached));
+    note(&format!("alone: {} in {:.1}s", match built {
+        Built::Compiled => "compiled",
+        Built::Cached => "served by the driver's cache from a module identifier: nothing was translated or compiled",
+        Built::Failed => "failed",
+    }, micros as f64 / 1e6));
     note(&resident_line("pipeline destroyed", resident_since_last()));
     kept?;
     if matches!(built, Built::Failed) {

@@ -504,7 +504,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_generation" => Rule::ChoiceOrSwitch(&["off", "fsr", "lite", "full", "xefg", "apex_nr"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,

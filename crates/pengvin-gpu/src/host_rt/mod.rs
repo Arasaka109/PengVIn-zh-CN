@@ -1386,8 +1386,9 @@ impl HostRtEngine {
             return Ok((None, pinned));
         }
         let sub = self.next_sub();
+        let mut remapped = false;
         let res = if build.is_tlas {
-            self.record_tlas(cmd, build, sub, &mut pinned).map(Some)
+            self.record_tlas(cmd, build, sub, &mut pinned, &mut remapped).map(Some)
         } else {
             let mut prepared = Vec::with_capacity(1);
             let mut decode = DecodeBatch::default();
@@ -1407,6 +1408,9 @@ impl HostRtEngine {
                 Ok(None)
             }
         };
+        if remapped {
+            self.barrier_remap_stats_to_host(cmd);
+        }
         if res.is_err() {
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
             if !build.is_tlas {
@@ -1460,6 +1464,7 @@ impl HostRtEngine {
         pinned: &mut PinnedResources,
     ) -> Result<usize, String> {
         let mut recorded = 0usize;
+        let mut remapped = false;
         let runs = partition_blas_batches(builds);
 
         for run in runs {
@@ -1468,7 +1473,7 @@ impl HostRtEngine {
                 if build.dest_va == 0 {
                     continue;
                 }
-                let res = self.record_tlas(cmd, build, sub, pinned);
+                let res = self.record_tlas(cmd, build, sub, pinned, &mut remapped);
                 match res {
                     Ok(_) => recorded += 1,
                     Err(_) => {
@@ -1543,7 +1548,24 @@ impl HostRtEngine {
             }
         }
 
+        if remapped {
+            self.barrier_remap_stats_to_host(cmd);
+        }
+
         Ok(recorded)
+    }
+
+    /// Makes `RemapForTlas` compute shader writes to the remap stats tail visible to host reads
+    /// (`collect_remap_stats` / `read_stats`) once per batch rather than on every TLAS build.
+    fn barrier_remap_stats_to_host(&self, cmd: VkCommandBuffer) {
+        barrier2(
+            self.ctx,
+            cmd,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_HOST_READ_BIT,
+        );
     }
 
     fn note_compact_source(&mut self, src: &Arc<OwnedAs>) {
@@ -2742,6 +2764,7 @@ impl HostRtEngine {
         build: &OwnedBuild,
         sub: u64,
         pinned: &mut PinnedResources,
+        remapped: &mut bool,
     ) -> Result<Arc<OwnedAs>, String> {
         let get_sizes = self
             .ctx
@@ -2936,16 +2959,15 @@ impl HostRtEngine {
             };
             self.pipelines
                 .dispatch_pipeline(cmd, *pipe, &args, num_inst.div_ceil(64));
+            *remapped = true;
             barrier2(
                 self.ctx,
                 cmd,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-                    | VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 VK_ACCESS_2_SHADER_READ_BIT
-                    | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-                    | VK_ACCESS_2_HOST_READ_BIT,
+                    | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
             );
             *dst_va
         } else {

@@ -855,6 +855,7 @@ struct WindowState {
     pending_height: i32,
     configured: bool,
     asked_size: (u32, u32),
+    fixed_output: Option<(u32, u32)>,
     compositor_size: Option<(u32, u32)>,
     fullscreen: bool,
     has_viewport: bool,
@@ -895,6 +896,7 @@ impl WindowState {
             pending_height: 0,
             configured: false,
             asked_size: (0, 0),
+            fixed_output: None,
             compositor_size: None,
             fullscreen: false,
             has_viewport: false,
@@ -924,9 +926,8 @@ impl WindowState {
     }
 
     fn set_initial_size(&mut self, width: u16, height: u16) {
-        self.client_width = u32::from(width.max(1));
-        self.client_height = u32::from(height.max(1));
         self.asked_size = (u32::from(width.max(1)), u32::from(height.max(1)));
+        (self.client_width, self.client_height) = self.fixed_output.unwrap_or(self.asked_size);
         self.pending_width = 0;
         self.pending_height = 0;
         self.configured = false;
@@ -1029,6 +1030,10 @@ impl WindowState {
     }
 
     fn size_for(&mut self, configured: (u32, u32)) {
+        if let Some(output) = self.fixed_output {
+            self.destination = Some(fit_within(output, configured));
+            return;
+        }
         let scale = self.windowed_scale();
         if scale > 120 {
             let pixels = |l: u32| ((u64::from(l) * u64::from(scale) + 60) / 120) as u32;
@@ -1081,11 +1086,12 @@ impl WindowState {
     /// down, so the surface never shows larger than the buffer's pixels (a size of 1 stays 1).
     fn windowed_destination(&self) -> Option<(u32, u32)> {
         let scale = u64::from(self.windowed_scale());
-        if scale <= 120 {
-            return None;
-        }
         let logical = |p: u32| ((u64::from(p) * 120 / scale) as u32).max(1);
-        Some((logical(self.client_width), logical(self.client_height)))
+        if let Some(output) = self.fixed_output {
+            let (w, h) = self.asked_size;
+            return Some(fit_within(output, (logical(w), logical(h))));
+        }
+        (scale > 120).then(|| (logical(self.client_width), logical(self.client_height)))
     }
 
     fn on_surface_enter(&mut self, id: usize) -> bool {
@@ -2868,12 +2874,14 @@ impl Display {
             proxies.xdg_toplevel = xdg_toplevel;
             {
                 let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.set_initial_size(width, height);
                 state.fullscreen = fullscreen;
                 state.has_viewport = !proxies.viewport.is_null();
+                if state.has_viewport {
+                    state.fixed_output = crate::settings::settings().fixed_output;
+                }
+                state.set_initial_size(width, height);
+                self.inner.store_client_size(state.client_width, state.client_height);
             }
-            self.inner
-                .store_client_size(u32::from(width.max(1)), u32::from(height.max(1)));
             (wl.display_flush)(self.display);
             Ok(surface)
         }

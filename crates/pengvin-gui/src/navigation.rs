@@ -383,6 +383,40 @@ fn settle(ui: &AppWindow) {
     }
 }
 
+pub fn activate(ui: &AppWindow, label: &str) -> std::io::Result<()> {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    let scope = Scope::of(WindowInner::from_pub(ui.window()));
+    let control = scope
+        .controls
+        .iter()
+        .find(|control| {
+            control
+                .item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .as_deref()
+                == Some(label)
+        })
+        .ok_or_else(|| std::io::Error::other(format!("No control named {label}")))?;
+    focus(ui, control);
+    press(ui, Key::Return);
+    Ok(())
+}
+
+pub fn dismiss_popup(ui: &AppWindow) -> bool {
+    if !popup_open(ui) {
+        return false;
+    }
+    WindowInner::from_pub(ui.window()).close_top_popup();
+    true
+}
+
+pub fn popup_open(ui: &AppWindow) -> bool {
+    WindowInner::from_pub(ui.window())
+        .active_popups()
+        .iter()
+        .any(|popup| !matches!(popup.window_kind, WindowKind::ToolTip))
+}
+
 pub fn dispatch(ui: &AppWindow, action: Action) {
     ui.invoke_skip_intro();
     ui.global::<Ink>().set_focus_visible(true);
@@ -408,7 +442,13 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::PreviousTab | Action::NextTab => {
             let app = ui.global::<App>();
             let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
-            let pages = [Page::Home, Page::Settings, Page::Benchmark, Page::Mods];
+            let pages = [
+                Page::Home,
+                Page::Benchmark,
+                Page::Experiments,
+                Page::Settings,
+                Page::Mods,
+            ];
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
                 app.invoke_navigate(*page);
             }

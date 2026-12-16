@@ -137,9 +137,12 @@ pengvin_core::section! {
         pub affinity: Affinity = Affinity::Split,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
+        #[title = "Achievement pop-ups"]
+        #[help = "A pop-up and chime on each unlock, which is saved either way."]
+        pub achievement_popups: bool = true,
         #[title = "Mods folder"]
         #[help = "Loads native Linux mods from this folder."]
-        pub mods: Option<Place> = Some(Place::new(crate::install::mods())),
+        pub mods: Option<Place> = Some(Place::new(paths::mods())),
     }
 }
 
@@ -227,6 +230,9 @@ pengvin_core::section! {
         #[title = "Frame generation"]
         #[help = "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."]
         pub frame_generation: FrameGeneration = FrameGeneration::Off,
+        #[title = "Paced FSR 2×"]
+        #[help = "Smoother frame timing at 2×."]
+        pub fsr_paced: bool = false,
         #[title = "Generated frame lean"]
         #[help = "FSR 3x and up: higher shows less ghosting but looks a little less smooth."]
         pub mfg_lean: MfgLean = MfgLean(2),
@@ -1070,6 +1076,8 @@ impl Resolved {
     }
 }
 
+pub(crate) mod measurement;
+
 pub struct Flag {
     pub name: String,
     pub layer: SettingsLayer,
@@ -1767,8 +1775,10 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         splash: s.title.splash,
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
-        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr && s.display.frame_generation_frames.get() >= 3)
+        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr
+            && (s.display.frame_generation_frames.get() >= 3 || s.display.fsr_paced))
             .then_some(s.display.frame_generation_frames),
+        fsr_paced: s.display.fsr_paced,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
             peak: s.display.hdr_peak,
@@ -1833,11 +1843,19 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
 }
 
 pub fn install(settings: &Settings, decided: &Decided) {
+    install_title(settings, decided, false);
+}
+
+pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) {
     let s = settings.clone();
     pengvin_win32::settings::install(pengvin_win32::settings::Settings {
         fullscreen: s.display.fullscreen,
         monitor: s.display.monitor.clone(),
         window_system: s.display.window_system,
+        fixed_output: match s.display.output {
+            Some(Output::Size(w, h)) if measurement => Some((w, h)),
+            _ => None,
+        },
     });
     rico::settings::install(rico::settings::Settings {
         keyboard_mouse: s.input.keyboard_mouse,
@@ -1852,6 +1870,9 @@ pub fn install(settings: &Settings, decided: &Decided) {
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
+        #[cfg(not(feature = "launcher"))]
+        text_entry: |_| None,
+        #[cfg(feature = "launcher")]
         text_entry: crate::gui::ask::from_the_title,
         frame_generation: s.display.frame_generation == FrameGeneration::Fsr,
         dlss: (s.display.upscaler == Upscaler::Dlss).then(|| s.dlss_files()),
@@ -2020,7 +2041,7 @@ mod tests {
 
     #[test]
     fn the_mods_folder_is_the_default_one_unless_the_config_names_another() {
-        let cases = [("", crate::install::mods()), ("[title]\nmods = '/mine'\n", PathBuf::from("/mine"))];
+        let cases = [("", paths::mods()), ("[title]\nmods = '/mine'\n", PathBuf::from("/mine"))];
         for (text, want) in cases {
             let mods = resolved(&format!("game = \"/games/title\"\n{text}"), None, &[]).settings.title.mods;
             assert_eq!(mods.as_deref(), Some(want.as_path()), "{text:?}");

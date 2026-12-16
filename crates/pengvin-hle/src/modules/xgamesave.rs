@@ -306,6 +306,35 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
+pub fn experiment_preferences(saves: &Path, title: u32) -> std::io::Result<Vec<PathBuf>> {
+    let root = saves.join(format!("{title:08X}/saves/{:016X}", xuser::XUID));
+    let configs = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    for config in configs {
+        let config = config?;
+        if !config.file_type()?.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        for name in ["Player", "SettingsProfileSettings"] {
+            let Some(version) = current_named(&container_dir(&config.path(), name), name)? else {
+                files.clear();
+                break;
+            };
+            let dir = version.dir.strip_prefix(saves).unwrap();
+            files.push(dir.join(MANIFEST));
+            files.extend((0..version.blobs.len()).map(|i| dir.join(i.to_string())));
+        }
+        if !files.is_empty() {
+            return Ok(files);
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn step() {
     #[cfg(test)]
     tests::crash_point();
@@ -599,6 +628,9 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))
         .and_then(|v| v.ok_or(BLOB_NOT_FOUND))?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
+    if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
+        tracing::info!(slot = %c.name, "game save: reading story data");
+    }
     names
         .into_iter()
         .map(|name| {

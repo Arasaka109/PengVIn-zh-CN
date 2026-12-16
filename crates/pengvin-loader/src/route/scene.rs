@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::hold::Hold;
@@ -234,11 +234,20 @@ enum Doing {
     Done,
 }
 
+static DWELL: OnceLock<fn(bool)> = OnceLock::new();
+
+pub fn on_dwell(listener: fn(bool)) {
+    let _ = DWELL.set(listener);
+}
+
 pub(crate) struct Scene {
     steps: Vec<Step>,
     next: usize,
     doing: Doing,
     ready: u32,
+    opening: super::tour::Opening,
+    dwell_ms: u128,
+    waited_ms: u128,
     shots: PathBuf,
     asks: &'static Shots,
     ms: fn() -> u128,
@@ -248,7 +257,15 @@ pub(crate) struct Scene {
 
 impl Scene {
     pub(crate) fn new(steps: Vec<Step>, shots: &Path, asks: &'static Shots, ms: fn() -> u128, over: fn() -> bool) -> Self {
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default() }
+        let dwell_ms = steps.iter().map(|s| match s {
+            Step::Wait(ms) => *ms,
+            _ => 0,
+        }).sum();
+        Scene {
+            steps, next: 0, doing: Doing::World(0), ready: 0,
+            opening: super::tour::Opening::default(), dwell_ms, waited_ms: 0,
+            shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
+        }
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
@@ -260,12 +277,23 @@ impl Scene {
             if self.ready >= READY_TICKS {
                 tracing::info!("script scene: the player ped is gone, {}; waiting for it again", stamp(frame));
             }
+            self.opening.reset();
             self.ready = 0;
             return None;
         }
         self.ready = self.ready.saturating_add(1);
         if self.ready < READY_TICKS {
             return None;
+        }
+        if matches!(self.doing, Doing::World(_)) && super::checking_view() {
+            match self.opening.ready(world, (self.ms)()) {
+                Ok(true) => (),
+                Ok(false) => return None,
+                Err(reason) => {
+                    self.doing = Doing::Done;
+                    return Some(End::Lost(reason));
+                }
+            }
         }
         self.hold.tick(world);
         let end = self.step(frame, world);
@@ -285,6 +313,7 @@ impl Scene {
                         return None;
                     }
                     world.max_wanted_level(0);
+                    super::marker();
                     tracing::info!("script scene: the world is up, {} step(s), {}", self.steps.len(), stamp(frame));
                     self.doing = Doing::Next;
                 }
@@ -294,6 +323,9 @@ impl Scene {
                         return Some(End::Done);
                     };
                     self.next += 1;
+                    if self.dwell_ms == 0 && super::checking_view() {
+                        super::advance((self.next * 1000 / self.steps.len()) as u32);
+                    }
                     let now = (self.ms)();
                     match step {
                         Step::Go(stop) => self.doing = Doing::Go(Box::new(Machine::go(stop, self.ms))),
@@ -306,7 +338,13 @@ impl Scene {
                             world.set_weather(super::downtown::joaat(name.as_bytes()));
                             tracing::info!("script scene: weather {name}, {}", stamp(frame));
                         }
-                        Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
+                        Step::Wait(ms) => {
+                            if let Some(listener) = DWELL.get() {
+                                listener(true);
+                            }
+                            self.waited_ms += ms;
+                            self.doing = Doing::Wait { until_ms: now + ms };
+                        }
                         Step::Freeze(on) => {
                             self.hold.set_frozen(on);
                             tracing::info!("script scene: freeze {on}, {}", stamp(frame));
@@ -320,6 +358,9 @@ impl Scene {
                             tracing::info!("script scene: empty streets {on}, {}", stamp(frame));
                         }
                         Step::Shot(name) => {
+                            if let Err(why) = world.observe(super::Scene::Capture) {
+                                return Some(End::Lost(why));
+                            }
                             let path = self.shots.join(format!("{name}.png"));
                             tracing::info!("script scene: shot {name} asked for {}, {}", path.display(), stamp(frame));
                             self.asks.ask(path);
@@ -340,8 +381,20 @@ impl Scene {
                     self.doing = Doing::Next;
                 }
                 Doing::Wait { until_ms } => {
-                    if (self.ms)() < *until_ms {
+                    let now = (self.ms)();
+                    if super::checking_view() {
+                        world.cam_relative(0.0, -0.15, 1.0);
+                        let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
+                        super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
+                    }
+                    if now < *until_ms {
                         return None;
+                    }
+                    if let Some(listener) = DWELL.get() {
+                        if let Err(why) = world.observe(super::Scene::Visit) {
+                            return Some(End::Lost(why));
+                        }
+                        listener(false);
                     }
                     self.doing = Doing::Next;
                 }

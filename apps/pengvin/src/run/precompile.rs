@@ -20,6 +20,8 @@ const LAUNCHES: u32 = 64;
 
 #[derive(Serialize, Deserialize)]
 pub struct StepHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruments: Option<pengvin_core::measurement::Instruments>,
     pub settings: Settings,
     pub decided: crate::settings::Decided,
     pub game: GameDir,
@@ -30,6 +32,7 @@ pub struct StepHandoff {
 
 #[derive(Serialize, Deserialize)]
 pub enum Work {
+    Probe { compute: Option<u32> },
     Pass { first_uses: bool, died: Option<i32> },
     Alone { which: String, spirv: Option<PathBuf> },
 }
@@ -49,6 +52,15 @@ enum Pass {
 
 pub fn left(steps: &Steps) -> Left {
     pengvin_gpu::d3d12x::precompile::left(&steps.settings.paths.cache, steps.stamp.inputs(steps.game.path()))
+}
+
+pub fn ready(steps: &Steps, wanted: Precompile) -> bool {
+    let left = left(steps);
+    !left.first_uses && match wanted {
+        Precompile::Off => false,
+        Precompile::First => true,
+        Precompile::All => !left.all,
+    }
 }
 
 fn choose(wanted: Precompile, left: &Left, nvidia: bool, reporter: &Reporter) -> Option<Pass> {
@@ -82,6 +94,7 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
         command: "step",
         env: steps.env.clone(),
         handoff: StepHandoff {
+            instruments: crate::benchmark::cli::instruments(true),
             settings: steps.settings.clone(),
             decided: steps.decided.clone(),
             game: steps.game.clone(),

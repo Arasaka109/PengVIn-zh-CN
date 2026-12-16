@@ -491,6 +491,10 @@ pub fn heap_usage() -> Option<(u64, u64)> {
 /// (`VK_EXT_memory_budget`). It is a "near the limit" gate, not the card-wide resident figure the
 /// kernel counter gives on amdgpu. `None` when the extension or the live backend is absent.
 pub fn device_memory_percent() -> Option<f64> {
+    device_budget().map(|(used, budget)| 100.0 * used as f64 / budget as f64)
+}
+
+pub(crate) fn device_budget() -> Option<(u64, u64)> {
     let ctx = crate::console_side::context()?;
     let props = &ctx.memory_properties;
     let (budgets, usages) = ctx.heap_budgets()?;
@@ -503,7 +507,7 @@ pub fn device_memory_percent() -> Option<f64> {
         budget = budget.checked_add(*budgets.get(heap)?)?;
         used = used.checked_add(*usages.get(heap)?)?;
     }
-    (budget > 0).then_some(100.0 * used as f64 / budget as f64)
+    (budget > 0).then_some((used, budget))
 }
 
 /// The PCI vendor ID of the selected physical device, for host probes that need it without a
@@ -611,6 +615,54 @@ impl CpuSampler {
         while self.samples.get(1).is_some_and(|sample| at.duration_since(sample.at) >= WINDOW) {
             self.samples.pop_front();
         }
+        if let Some(previous) = self.samples.back()
+            && pengvin_core::measurement::instruments::inputs()
+                .is_some_and(|i| i.metrics.iter().any(|key| key.starts_with("cpu.thread.")))
+        {
+            let mut ticks = [0_u64; 8];
+            for (&tid, current) in &threads {
+                let Some(old) = previous
+                    .threads
+                    .get(&tid)
+                    .filter(|v| v.started == current.started)
+                else {
+                    continue;
+                };
+                let used = current.used.saturating_sub(old.used);
+                if used == 0 {
+                    continue;
+                }
+                use pengvin_linux::thread::Class;
+                let slot = match pengvin_linux::thread::info(tid).map(|t| t.class) {
+                    Some(Class::Title { .. }) => 0,
+                    Some(Class::TitleRecording) => 1,
+                    Some(Class::Present) => 2,
+                    Some(Class::Audio) => 3,
+                    Some(Class::Io) => 4,
+                    Some(Class::Compile) => 5,
+                    Some(Class::Background) => 6,
+                    None => 7,
+                };
+                ticks[slot] += used;
+            }
+            for (key, n) in [
+                "cpu.thread.title",
+                "cpu.thread.recording",
+                "cpu.thread.present",
+                "cpu.thread.audio",
+                "cpu.thread.io",
+                "cpu.thread.compile",
+                "cpu.thread.background",
+                "cpu.thread.other",
+            ]
+            .into_iter()
+            .zip(ticks)
+            {
+                if let Some(m) = pengvin_core::measurement::metric(key) {
+                    m.record(1000. * n as f64 / hz as f64);
+                }
+            }
+        }
         self.samples.push_back(CpuSample { at, process, threads });
         let oldest = self.samples.front()?;
         let latest = self.samples.back()?;
@@ -664,6 +716,26 @@ fn told_apart(when: &str, card: Device) {
         tell(when);
     }
     near_cap(card);
+}
+
+pub(crate) fn allocation_sample() -> [[Option<u64>; 2]; 8] {
+    let pools = crate::um::accounts();
+    let blocks = crate::vk::memory::usage_peek();
+    let driver = heap_usage().map(|(card, ram)| driver_memory(
+        card, ram,
+        pools.iter().map(|a| a.vulkan_card).sum(),
+        pools.iter().map(|a| a.vulkan_ram).sum(),
+        pools.iter().map(|a| a.ram_paged_in_driver_heap).sum(),
+        blocks.card_bytes, blocks.host_bytes,
+    ));
+    let mut result = [[None; 2]; 8];
+    for (entry, pool) in result.iter_mut().zip(pools) {
+        *entry = [Some(pool.card), Some(pool.ram)];
+    }
+    result[5] = [driver.as_ref().map(|d| d.card_other), driver.as_ref().map(|d| d.ram_own)];
+    result[6] = [Some(blocks.card_used), Some(blocks.host_used)];
+    result[7] = [Some(blocks.card_bytes.saturating_sub(blocks.card_used)), Some(blocks.host_bytes.saturating_sub(blocks.host_used))];
+    result
 }
 
 pub fn tell(when: &str) {

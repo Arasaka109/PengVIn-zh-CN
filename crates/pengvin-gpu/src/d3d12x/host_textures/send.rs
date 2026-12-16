@@ -69,7 +69,13 @@ impl Shows {
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
         owner.count(SHOWS, self.shows.len() as u64);
-        seam.shows_batch(&self.shows, pending);
+        if !self.shows.is_empty() {
+            let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
+            if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
+                m.record(self.shows.len() as f64);
+            }
+            seam.shows_batch(&self.shows, pending);
+        }
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
             Shown::Submitted,
@@ -139,6 +145,15 @@ impl Recorded<'_> {
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
             if n != 0 {
                 owner.count(what, n);
+                let name = match what {
+                    UPLOADS => "stream.uploads",
+                    RETILES => "stream.retiles",
+                    COPIES => "stream.copies",
+                    _ => continue,
+                };
+                if let Some(m) = pengvin_core::measurement::metric(name) {
+                    m.record(n as f64);
+                }
             }
         }
         if !shows.is_empty() {
@@ -283,6 +298,11 @@ impl HostTextures {
         ops: Vec<HostOp>,
     ) -> Recorded<'m> {
         let ctx = self.ctx;
+        let _record = if ops.is_empty() {
+            None
+        } else {
+            pengvin_core::measurement::instruments::span_us("stream.record_us")
+        };
         let (steps, textures) = plan(&ops, |t| t.take_init());
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
@@ -323,6 +343,8 @@ impl HostTextures {
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
                         let pipeline = &mut last_pipeline;
+                        let _timer =
+                            pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
                         let whole = self.record_upload(
                             retiler,
                             cmd,

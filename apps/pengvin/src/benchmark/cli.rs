@@ -23,8 +23,14 @@ use crate::run::session::{
 };
 use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 
+const DEFAULT_STARTUP: u32 = 180;
+
+use pengvin_core::measurement::{self, Task};
+
 #[derive(clap::Parser)]
 pub(crate) struct Cli {
+    #[arg(skip)]
+    task: Option<Task>,
     #[command(flatten)]
     config: run::Config,
     /// Run an authored camera route for diagnostics. These runs are ineligible.
@@ -64,7 +70,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// Seconds to wait for the title to enter the route warmup.
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = DEFAULT_STARTUP, value_parser = clap::value_parser!(u32).range(1..))]
     startup_timeout: u32,
     /// Maximum seconds for each attempt after the title starts, including warmup and cooldown.
     #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(1..))]
@@ -91,6 +97,68 @@ enum Command {
     },
     /// Run a deterministic matrix of upscalers, qualities, and frame generation modes.
     Matrix(super::matrix::MatrixArgs),
+}
+
+static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn instruments(step: bool) -> Option<measurement::Instruments> {
+    let (prepare, selected) = INSTRUMENTS.get()?;
+    (step == *prepare).then(|| selected.clone())
+}
+
+pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
+    if INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
+        run::emit(measurement::Event::Readings {
+            data: measurement::Readings {
+                configuration: crate::settings::measurement::applied(settings, decided),
+                ..Default::default()
+            },
+        });
+    }
+}
+
+pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
+    let request: measurement::Request = serde_json::from_reader(File::open(path)?.take(65536))?;
+    anyhow::ensure!(
+        request.version == measurement::VERSION,
+        "unsupported measurement schema"
+    );
+    println!(
+        "{}",
+        serde_json::to_string(&measurement::Header {
+            version: measurement::VERSION,
+            revision: crate::revision::COMMIT.into()
+        })?
+    );
+    if let Some(inputs) = request.instruments {
+        let step = matches!(request.task, Task::Prepare | Task::Probe { .. });
+        let _ = INSTRUMENTS.set((step, inputs));
+    }
+    let precompile = if INSTRUMENTS.get().is_some_and(|(_, i)| i.precompile_off) {
+        Precompile::Off
+    } else if request.first {
+        Precompile::First
+    } else {
+        Precompile::All
+    };
+    match request.task {
+        Task::Gameplay {
+            route,
+            diagnostics,
+            gpu,
+            shaders,
+        } => run::measure(route, precompile, diagnostics, gpu, shaders),
+        task => run(Cli {
+            task: Some(task),
+            config: run::Config::measurement(),
+            precompile: Some(precompile),
+            export: Some("/out/report.json".into()),
+            json: true,
+            startup_timeout: 900,
+            ..Cli::try_parse_from(["pengvin benchmark"])?
+        }),
+    }
 }
 
 pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -175,7 +243,9 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
     if manual.is_none() {
-        refuse_ineligible(&asked)?;
+        if cli.task.is_none() {
+            refuse_ineligible(&asked)?;
+        }
         layer.title.mods = Some(None);
     }
     let keep_fg = cli.allow_fg || cli.capture_fg.is_some();
@@ -195,7 +265,17 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         layer.dev.upscaler_capture_skip = Some(cli.capture_upscaler_skip);
         layer.dev.upscaler_capture_on_measured = Some(true);
     }
-    layer.display.depth_of_field = Some(true);
+    let diagnostics = matches!(cli.task, Some(Task::Measure { diagnostics: true }));
+    if diagnostics
+        || INSTRUMENTS
+            .get()
+            .is_some_and(|(step, i)| !*step && !i.metrics.is_empty())
+    {
+        layer.run.performance_history = Some(true);
+    }
+    if !INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
+        layer.display.depth_of_field = Some(true);
+    }
     layer.dev.script.benchmark_flight =
         Some(Some(manual.clone().unwrap_or_else(|| {
             pengvin_core::paths::Place::new("embedded-benchmark-route")
@@ -219,6 +299,38 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         return Err(Failure::Config(why.to_owned()));
     }
 
+    configuration(&session.plan.settings, &session.plan.decided);
+    let mut steps = session.plan.steps();
+    if matches!(cli.task, Some(Task::Prepare)) {
+        steps.memory_mib = session.plan.compile_memory_max_mib;
+    }
+    if let Some(Task::Probe { compute }) = &cli.task {
+        let spec = precompile::step_spec(
+            &steps,
+            Some(format!("pengvin-probe-{}", std::process::id())),
+            precompile::Work::Probe { compute: *compute },
+        );
+        if let Some(ran) = child::run(&spec, reporter, None)? {
+            for message in ran.said {
+                if let Message::Probed { hash, micros, peak_ram, cached } = message {
+                    run::emit(measurement::Event::Probe { hash, micros, peak_ram, cached });
+                    return Ok(ran.exit.into());
+                }
+            }
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    let wanted = steps.settings.run.precompile;
+    if matches!(cli.task, Some(Task::Identify)) {
+        run::emit(measurement::Event::ShaderKey { digest: steps.stamp.digest });
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(cli.task, Some(Task::Measure { .. }))
+        && wanted != Precompile::Off
+        && !precompile::ready(&steps, wanted)
+    {
+        return Err(Failure::Config("Shader preparation is out of date.".into()));
+    }
     let session_id = new_run_id()?.0;
     let logs = &session.plan.settings.paths.logs;
     let log_path = logs.join(format!("{session_id}.log"));
@@ -236,15 +348,29 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         reporter.note(note.message());
     }
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    let passed = precompile::pass(
-        &session.plan.steps(),
-        session.plan.settings.run.precompile,
-        Some(&unit),
-        reporter,
-        Some(&log),
-        true,
-    );
+    let preparing = matches!(cli.task, Some(Task::Prepare));
+    let reused = preparing && precompile::ready(&steps, wanted);
+    let passed = if matches!(cli.task, Some(Task::Measure { .. })) || reused {
+        Ok(Passed::Done)
+    } else {
+        precompile::pass(&steps, wanted, Some(&unit), reporter, Some(&log), !preparing)
+    };
+    if preparing {
+        let done = passed? == Passed::Done;
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        let peak = if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } == 0 {
+            (unsafe { usage.assume_init() }.ru_maxrss as u64).saturating_mul(1024)
+        } else {
+            0
+        };
+        run::emit(measurement::Event::Prepared {
+            ready: done && (wanted == Precompile::Off || precompile::ready(&steps, wanted)),
+            reused, peak_ram: peak,
+        });
+        return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
     let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
+    host.stream_samples = matches!(cli.task, Some(Task::Measure { .. }));
     host.set_presentation(if cli.results {
         ResultsPresentation::Screen
     } else {
@@ -253,7 +379,12 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
             let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
+            title.handoff.allocations = diagnostics;
+            title.handoff.measurement = host.stream_samples;
             host.wire(&mut title);
+            if cli.startup_timeout > DEFAULT_STARTUP && let Some(benchmark) = &mut title.handoff.benchmark {
+                benchmark.boot_limit = Some(Duration::from_secs(u64::from(cli.startup_timeout.min(cli.timeout))));
+            }
             reporter.event(Lifecycle::Phase {
                 phase: LifecyclePhase::Title,
                 state: LifecycleStage::Started,
@@ -277,7 +408,13 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
                 reporter,
                 Some(&log),
                 Supervision {
-                    heard: &|message, lost| host.heard(message, lost),
+                    heard: &|message, lost| {
+                        if diagnostics && let Message::Performance { batch } = message {
+                            run::emit(measurement::Event::Samples { batch });
+                        } else {
+                            host.heard(message, lost);
+                        }
+                    },
                     stop: &stop,
                 },
             );
@@ -1398,4 +1535,154 @@ wait
             Some("Turn off MangoHud to run a benchmark.")
         );
     }
+}
+
+#[cfg(feature = "launcher")]
+pub(crate) fn services(config: Option<PathBuf>) -> pengvin_experiments::Services {
+    pengvin_experiments::Services {
+        profile: std::sync::Arc::new(move |profile| experiment_profile(config.as_deref(), profile)),
+        validate: |config| {
+            crate::settings::Settings::default()
+                .measurement(None, config, false)
+                .map(drop)
+        },
+        controls: crate::settings::measurement::catalog,
+        report: experiment_report,
+    }
+}
+#[cfg(feature = "launcher")]
+fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::Result<pengvin_experiments::Profile> {
+    let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &[Flag::without_mods()])
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let settings = &resolved.settings;
+    if let Some(why) = blocker(settings) {
+        anyhow::bail!(why);
+    }
+    let cards = run::driver::gpus();
+    let driver = run::driver::Driver::choose(settings, &cards);
+    let gpu = settings
+        .driver
+        .gpu
+        .map(|card| [card.vendor, card.device])
+        .or_else(|| {
+            cards
+                .iter()
+                .filter(|card| {
+                    (card.vendor == 0x10de) == (driver.family == crate::settings::Family::Nvidia)
+                })
+                .max_by_key(|card| (card.boot, card.memory))
+                .and_then(|card| card.device_id().map(|device| [card.vendor, device]))
+        });
+    if matches!(
+        settings.driver.vulkan,
+        crate::settings::Vulkan::Manifest { .. }
+    ) {
+        anyhow::bail!("Experiments require a standard Vulkan driver.");
+    }
+    let base = settings.clone();
+    let config = std::sync::Arc::new(move |variant: &pengvin_experiments::Config, legacy| {
+        base.measurement(gpu, variant, legacy)
+    });
+    let game = settings
+        .game
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("The title is not installed."))?;
+    pengvin_experiments::Profile {
+        gpu,
+        nvidia: driver.family == crate::settings::Family::Nvidia,
+        game: game.to_path_buf(),
+        shader_cache: settings.paths.cache.to_path_buf(),
+        deps: settings.paths.deps.to_path_buf(),
+        keep_free: settings.run.keep_free.mib(),
+        compile_keep_free: settings.run.compile_keep_free.mib(),
+        swap_max: settings.run.swap_max.mib(),
+        saves: settings.paths.saves.to_path_buf(),
+        preferences: pengvin_hle::modules::experiment_preferences(
+            &settings.paths.saves,
+            pengvin_hle::runtime::Title::from_dir(game).id,
+        )?,
+        certificate: pengvin_core::paths::data_home().join("benchmark-route.json"),
+        config,
+        snapshot: Vec::new(),
+    }
+    .prepare()
+}
+#[cfg(feature = "launcher")]
+fn experiment_report(
+    file: File,
+    revision: &str,
+) -> Result<pengvin_experiments::Report, pengvin_experiments::ReportIssue> {
+    use pengvin_experiments::ReportIssue;
+    let report: Report = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| if e.is_io() { ReportIssue::Unreadable } else { ReportIssue::InvalidJson })?;
+    if !valid_run_id(&report.evidence.run_id.0) {
+        return Err(ReportIssue::InvalidId);
+    }
+    if report.schema_version != SCHEMA_VERSION {
+        return Err(ReportIssue::Incompatible);
+    }
+    let p = &report.evidence.provenance;
+    if p.pengvin_revision.as_deref() != Some(revision) {
+        return Err(ReportIssue::WrongBuild);
+    }
+    match p.frame_generation {
+        Some(false) => {}
+        Some(true) => return Err(ReportIssue::FrameGeneration),
+        None => return Err(ReportIssue::UnknownFrameGeneration),
+    }
+    let intervals = stats::measured_window(&report.evidence)
+        .map(|w| stats::intervals(&report.evidence, w))
+        .unwrap_or_default();
+    let completed = report.evidence.events.iter().any(|e| {
+        matches!(
+            e.kind,
+            EventKind::RunEnded {
+                outcome: RunOutcome::Completed
+            }
+        )
+    });
+    let valid = completed && stats::measured_window(&report.evidence).is_some();
+    let stats = stats::summarize(&report.evidence).map_err(|_| ReportIssue::InvalidStatistics)?;
+    let clean = |s: &Option<String>| {
+        s.as_deref()
+            .unwrap_or_default()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect::<String>()
+    };
+    let settings = pengvin_experiments::Effective {
+        cpu: clean(&p.cpu),
+        gpu: clean(&p.gpu),
+        driver: clean(&p.driver),
+        render: p.render_extent_px.unwrap_or_default(),
+        output: p.output_extent_px.unwrap_or_default(),
+        upscaler: clean(&p.upscaler),
+        title: clean(&p.title_build_id),
+        route: report
+            .evidence
+            .route_hash
+            .as_ref()
+            .map(|route| route.0.clone())
+            .unwrap_or_default(),
+        fg: "off".into(),
+        ..Default::default()
+    };
+    Ok(pengvin_experiments::Report {
+        verdict: Some(report.verdict),
+        settings,
+        valid,
+        intervals_ns: intervals,
+        measured_ms: stats::measured_window(&report.evidence)
+            .map(|(a, b)| b.0.saturating_sub(a.0) / 1_000_000)
+            .unwrap_or_default(),
+        peak_vram: stats
+            .as_ref()
+            .and_then(|s| s.sampled_peak_vram_bytes)
+            .unwrap_or(0),
+        peak_ram: stats
+            .as_ref()
+            .and_then(|s| s.sampled_peak_ram_bytes)
+            .unwrap_or(0),
+    })
 }

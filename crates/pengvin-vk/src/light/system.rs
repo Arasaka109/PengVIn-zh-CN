@@ -1,53 +1,11 @@
 use std::fs;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use super::System;
 
 use super::{HDR, OUTPUT, Relaxed};
 use crate::d3d12x::{accounts, discard_zero};
 use crate::{pacing, upscaler, vk};
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct System {
-    pub console: String,
-    pub affinity: String,
-    pub gpu: String,
-    pub driver_id: Option<u32>,
-    pub driver_version: Option<u32>,
-    pub gpu_percent: Option<u64>,
-    pub gpu_mhz: Option<u64>,
-    pub gpu_celsius: Option<u64>,
-    pub gpu_watts: Option<u64>,
-    pub vram_mib: Option<u64>,
-    pub vram_free_mib: Option<u64>,
-    pub gtt_mib: Option<u64>,
-    pub process_vram_mib: Option<u64>,
-    pub process_gtt_mib: Option<u64>,
-    pub evicted_mib: Option<u64>,
-    pub vram_budget_percent: Option<f64>,
-    pub rss_mib: Option<u64>,
-    pub memory_stall_percent: Option<f64>,
-    pub disk_read_bytes: Option<u64>,
-    pub cpu_percent: Option<f32>,
-    pub busiest_threads: Vec<(String, f32)>,
-    pub stream_buffers_mib: Option<u64>,
-    pub texture_used_mib: Option<u64>,
-    pub texture_fragmented_mib: Option<u64>,
-    pub texture_empty_mib: Option<u64>,
-    pub pager_mib: u64,
-    pub pager_upload_bytes: u64,
-    pub pager_cpu_bytes: u64,
-    pub pager_budget_skips: u64,
-    pub output: [u32; 2],
-    pub render: [u32; 2],
-    pub hdr: bool,
-    pub vsync: bool,
-    pub interval_us: u64,
-    pub frame_start: String,
-    pub upscaler: Option<String>,
-    pub frame_generation: Option<String>,
-    pub overlay: String,
-}
 
 #[derive(Default)]
 pub(super) struct Sampler {
@@ -133,6 +91,27 @@ impl Sampler {
         let Some(ctx) = crate::console_side::context() else {
             return sample;
         };
+        if super::allocations_enabled()
+            && pengvin_core::measurement::instruments::inputs()
+                .is_some_and(|i| i.metrics.iter().any(|key| key.starts_with("arena.")))
+            && let Some(arena) = ctx.title_provider().ok().and_then(|p| p.arena())
+        {
+            let page = arena.page();
+            let parts = arena.footprint();
+            let stale = parts.held.iter().filter(|(_, s)| *s).count() as u64;
+            for (key, n) in [
+                ("arena.allocated", parts.chunks),
+                ("arena.mapped", parts.held.len() as u64 - stale),
+                ("arena.stale", stale),
+                ("arena.free", parts.free),
+                ("arena.leaving", parts.leaving),
+                ("arena.pooled", parts.pooled),
+            ] {
+                if let Some(m) = pengvin_core::measurement::metric(key) {
+                    m.record((n * page) as f64 / 1048576.);
+                }
+            }
+        }
         sample.gpu = ctx.device_name.clone();
         sample.driver_id = Some(ctx.driver_id);
         sample.driver_version = Some(*self.driver.get_or_insert_with(|| {
@@ -140,7 +119,14 @@ impl Sampler {
             unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
             props.driverVersion
         }));
-        sample.vram_budget_percent = accounts::device_memory_percent();
+        sample.device_budget = accounts::device_budget();
+        sample.vram_budget_percent = sample.device_budget.map(|(used, budget)| 100.0 * used as f64 / budget as f64);
+        if super::ALLOCATIONS.load(Relaxed) {
+            sample.owners = Some(accounts::allocation_sample());
+            sample.swap_bytes = fs::read_to_string("/proc/self/status").ok().and_then(|text| {
+                text.lines().find_map(|line| line.strip_prefix("VmSwap:")?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024))
+            });
+        }
         let Some(pdev) = ctx.host().pci_pdev.as_deref() else {
             return sample;
         };

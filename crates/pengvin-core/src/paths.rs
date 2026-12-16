@@ -28,6 +28,10 @@ pub fn data_home() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share")
 }
 
+pub fn mods() -> PathBuf {
+    data_home().join("mods")
+}
+
 pub fn cache_home() -> PathBuf {
     xdg("XDG_CACHE_HOME", ".cache")
 }

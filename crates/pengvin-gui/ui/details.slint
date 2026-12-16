@@ -20,21 +20,26 @@ export component StatTile inherits Card {
 }
 
 export component FrametimeGraph inherits Card {
+    in property <bool> interactive;
+    in property <bool> compact;
+    callback inspect(float);
+    callback peak();
     in property <float> trigger: -1;
     in property <[FrameBand]> bands;
     in property <string> note;
     in property <string> max-label;
     in property <string> peak-label;
     property <length> axis: 90px;
-    min-height: 312px;
+    min-height: root.compact ? 244px : 312px;
     VerticalLayout {
-        padding: Ink.space-5; spacing: Ink.space-4;
+        padding: root.compact ? Ink.space-4 : Ink.space-5; spacing: root.compact ? Ink.space-3 : Ink.space-4;
         HorizontalLayout {
             spacing: Ink.space-3;
             SectionTitle { text: "Frame time"; vertical-alignment: center; }
             Caption { text: "Mean and P5–P95"; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
             Caption { text: root.note; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+            if root.interactive: Action { label: "Jump to peak"; kind: ActionKind.quiet; target-height: 32px; horizontal-padding: Ink.space-2; activate => { root.peak(); } }
         }
         chart := Rectangle {
             vertical-stretch: 1;
@@ -57,14 +62,15 @@ export component FrametimeGraph inherits Card {
                     height: 2px;
                     background: Ink.accent;
                 }
-                if root.trigger >= 0: Rectangle { x: plot.width * root.trigger; width: 2px; height: parent.height; background: Ink.text; }
+                if root.interactive: TouchArea { mouse-cursor: crosshair; clicked => { root.inspect(self.mouse-x / max(1px,self.width)); } }
+                if root.trigger >= 0: Rectangle { x: clamp(plot.width * root.trigger - 1px, 0px, plot.width - 2px); width: 2px; height: parent.height; background: Ink.text; }
             }
             MonoText { x: 0; y: 0; width: root.axis - Ink.space-3; text: root.max-label; color: Ink.muted; horizontal-alignment: right; }
             MonoText { x: 0; y: chart.height - self.preferred-height; width: root.axis - Ink.space-3; text: "0 ms"; color: Ink.muted; horizontal-alignment: right; }
         }
         Rectangle { height: 1px; background: Ink.line-soft; }
         peaks := Rectangle {
-            height: 68px;
+            height: root.compact ? 48px : 68px;
             VerticalLayout { x: 0; alignment: center; width: root.axis - Ink.space-3; spacing: Ink.space-1;
                 Caption { text: "Peak"; horizontal-alignment: right; }
                 MonoText { text: root.peak-label; color: Ink.text; horizontal-alignment: right; }
@@ -79,7 +85,8 @@ export component FrametimeGraph inherits Card {
                     height: max(1px, strip.height * b.peak);
                     background: b.peak == 1 ? Ink.accent : Ink.muted;
                 }
-                if root.trigger >= 0: Rectangle { x: strip.width * root.trigger; width: 2px; height: parent.height; background: Ink.text; }
+                if root.interactive: TouchArea { mouse-cursor: crosshair; clicked => { root.inspect(self.mouse-x / max(1px, self.width)); } }
+                if root.trigger >= 0: Rectangle { x: clamp(strip.width * root.trigger - 1px, 0px, strip.width - 2px); width: 2px; height: parent.height; background: Ink.text; }
             }
         }
     }

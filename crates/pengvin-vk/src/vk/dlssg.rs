@@ -135,8 +135,14 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let choice = match mode {
-        // AMD's at 3x and up, with the shim: PengVIn's own presenter generates and paces them.
-        Mode::Off if amd && shown.get() >= 3 && super::framegen::mfg::available() => 0x50 | shown.get() as usize,
+        // AMD's at 3x and up (with the shim), or 2x when `display.fsr_paced` is on: PengVIn's own presenter generates and paces them.
+        Mode::Off
+            if amd
+                && (shown.get() >= 3 || crate::settings::settings().fsr_paced)
+                && super::framegen::mfg::available_for(shown.get()) =>
+        {
+            0x50 | shown.get() as usize
+        }
         Mode::Off => if amd { 2 } else { 1 },
         Mode::Fsr => 0x50 | shown.get() as usize,
         Mode::Xefg => 0x30 | shown.get() as usize,
@@ -172,8 +178,14 @@ pub(crate) fn mode() -> Option<Mode> {
         0x32..=0x36 => Some(Mode::Xefg),
         0 if crate::settings::settings().apex_nr.as_ref().is_some_and(|a| a.mode == Mode::Apex) => Some(Mode::Apex),
         0x42..=0x46 => Some(Mode::Apex),
-        0 if crate::settings::settings().fsr_frames.is_some() && super::framegen::mfg::available() => Some(Mode::Fsr),
-        0x53..=0x56 => Some(Mode::Fsr),
+        0 if crate::settings::settings().fsr_frames.is_some_and(|s| {
+            super::framegen::mfg::available_for(s.get())
+                || (crate::settings::settings().fsr_paced && super::framegen::mfg::available())
+        }) =>
+        {
+            Some(Mode::Fsr)
+        }
+        0x52..=0x56 => Some(Mode::Fsr),
         0 => crate::settings::settings().dlssg.as_ref().map(|a| a.mode).filter(|m| *m != Mode::Off),
         0x12..=0x16 => Some(Mode::Lite),
         0x22..=0x26 => Some(Mode::Full),

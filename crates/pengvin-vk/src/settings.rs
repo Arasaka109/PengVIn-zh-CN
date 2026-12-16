@@ -16,8 +16,11 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
-    /// Frames shown a title frame with AMD's frame generation, when 3 or more (the FSR multi-frame generation shim).
+    /// Frames shown a title frame with AMD's frame generation when driven by PengVIn's presenter
+    /// (3x and up with the MFG shim, or 2x when `display.fsr_paced` is enabled).
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
+    /// `display.fsr_paced`: pace FSR 2x through PengVIn's presenter instead of AMD's swapchain.
+    pub fsr_paced: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: KeptMb,
@@ -284,6 +287,7 @@ impl Settings {
             vsync: false,
             refresh_slots: false,
             fsr_frames: None,
+            fsr_paced: false,
             hdr: Hdr::default(),
             present_limit: None,
             kept_mb: KeptMb::default(),

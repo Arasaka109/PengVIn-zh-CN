@@ -308,6 +308,7 @@ impl ObjectStore {
     }
 
     pub(crate) fn load_spirv(&self, spirv_key: &[u8; 32]) -> Option<Vec<u8>> {
+        let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
@@ -375,6 +376,7 @@ impl ObjectStore {
     }
 
     pub(super) fn load_binary(&self, key: &[u8; 32], title_read: bool) -> Option<Vec<u8>> {
+        let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
@@ -485,6 +487,7 @@ impl ObjectStore {
 
     /// Writes the entry (`header`, then `binary`) to the new file `tmp_path`; on an error it is gone.
     fn write_tmp(tmp_path: &Path, header: &[u8; HEADER_LEN], binary: &[u8]) -> std::io::Result<()> {
+        let _timer = pengvin_core::measurement::instruments::sum_ns("shader.write_ns");
         let write_res = (|| -> std::io::Result<()> {
             let mut f = Self::make_tmp(tmp_path, || {
                 std::fs::OpenOptions::new().write(true).create_new(true).open(tmp_path)

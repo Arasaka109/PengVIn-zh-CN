@@ -1040,8 +1040,11 @@ impl std::fmt::Debug for Upload {
 /// One step of an upload's recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// A barrier: every earlier command's writes before every later command.
-    Barrier,
+    /// A full memory barrier: every earlier command's reads/writes before copies (leading), or
+    /// copies before every later command's reads/writes (trailing).
+    FullBarrier,
+    /// A copy-to-copy barrier between overlapping writes into the same slab range.
+    CopyBarrier,
     /// A copy of `len` bytes from `src` into slab `slab` at `to`.
     Copy { src: Src, slab: u32, to: u64, len: u64 },
 }
@@ -1061,14 +1064,14 @@ enum Src {
 /// copies before the work after). The staging buffer holds the title writes' bytes back to back;
 /// the second number is their total, the third every byte copied.
 fn plan(writes: &[Write]) -> (Vec<Step>, u64, u64) {
-    let mut steps = vec![Step::Barrier];
+    let mut steps = vec![Step::FullBarrier];
     let mut since: Vec<(u32, u64, u64)> = Vec::new();
     let (mut from, mut all) = (0u64, 0u64);
     for w in writes {
         let len = w.len() as u64;
         let end = w.offset + len;
         if since.iter().any(|&(slab, at, e)| slab == w.slab && at < end && w.offset < e) {
-            steps.push(Step::Barrier);
+            steps.push(Step::CopyBarrier);
             since.clear();
         }
         since.push((w.slab, w.offset, end));
@@ -1082,7 +1085,7 @@ fn plan(writes: &[Write]) -> (Vec<Step>, u64, u64) {
         steps.push(Step::Copy { src, slab: w.slab, to: w.offset, len });
         all += len;
     }
-    steps.push(Step::Barrier);
+    steps.push(Step::FullBarrier);
     (steps, from, all)
 }
 
@@ -1154,21 +1157,50 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
             }
         }
     }
+    let mut regions: Vec<crate::d3d12x::backend::VkBufferCopy> = Vec::with_capacity(steps.len().min(32));
+    let mut cur_pair: Option<(u64, u64)> = None;
+    let flush_copies = |pair: &mut Option<(u64, u64)>, regs: &mut Vec<crate::d3d12x::backend::VkBufferCopy>| {
+        if let Some((src_buf, dst_buf)) = pair.take()
+            && !regs.is_empty()
+        {
+            // SAFETY: every buffer lives past the prologue (slabs and identity buffers for the
+            // process, the staging buffer in the upload), and every region lies in each.
+            unsafe { (vk.fns.cmd_copy_buffer)(cmd, src_buf, dst_buf, regs.len() as u32, regs.as_ptr()) };
+            regs.clear();
+        }
+    };
     for step in steps {
         match step {
-            Step::Barrier => crate::d3d12x::sync::memory_barrier(cmd),
+            Step::FullBarrier => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::sync::memory_barrier(cmd);
+            }
+            Step::CopyBarrier => {
+                flush_copies(&mut cur_pair, &mut regions);
+                crate::d3d12x::barriers::emit(
+                    cmd,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    crate::d3d12x::backend::VK_PIPELINE_STAGE_2_COPY_BIT,
+                    crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_READ_BIT
+                        | crate::d3d12x::backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                );
+            }
             Step::Copy { src, slab, to, len } => {
-                let (buffer, src_offset) = match src {
+                let (src_buf, src_offset) = match src {
                     Src::Staging(from) => (staging.as_ref().expect("a staging buffer for staged bytes").buffer, from),
                     Src::Title { buffer, offset } => (buffer, offset),
                 };
-                let region = crate::d3d12x::backend::VkBufferCopy { src_offset, dst_offset: to, size: len };
-                // SAFETY: every buffer lives past the prologue (slabs and identity buffers for the
-                // process, the staging buffer in the upload), and the region lies in each.
-                unsafe { (vk.fns.cmd_copy_buffer)(cmd, buffer, buffers[slab as usize], 1, &region) };
+                let dst_buf = buffers[slab as usize];
+                if cur_pair != Some((src_buf, dst_buf)) {
+                    flush_copies(&mut cur_pair, &mut regions);
+                    cur_pair = Some((src_buf, dst_buf));
+                }
+                regions.push(crate::d3d12x::backend::VkBufferCopy { src_offset, dst_offset: to, size: len });
             }
         }
     }
+    flush_copies(&mut cur_pair, &mut regions);
     store(|s| {
         s.counts.uploads += 1;
         s.counts.uploaded_bytes += all;
@@ -1335,15 +1367,15 @@ mod tests {
         assert_eq!(
             steps,
             [
-                Barrier,
+                FullBarrier,
                 Copy { src: Src::Staging(0), slab: 0, to: 0, len: 16 },
                 Copy { src: t, slab: 1, to: 0, len: 16 },
                 Copy { src: Src::Staging(16), slab: 0, to: 32, len: 8 },
-                Barrier,
+                CopyBarrier,
                 Copy { src: t, slab: 0, to: 8, len: 8 },
                 Copy { src: Src::Staging(24), slab: 0, to: 100, len: 4 },
                 Copy { src: Src::Staging(28), slab: 1, to: 4, len: 4 },
-                Barrier,
+                FullBarrier,
             ]
         );
         assert_eq!((total, all), (32, 56), "only title writes take staging room");

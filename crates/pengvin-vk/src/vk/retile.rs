@@ -1071,7 +1071,7 @@ impl GpuRetiler {
                 pc.base_z = 0;
                 pc.depth = mip_d;
                 pc.dst_base_z = 0;
-                (pc.width.div_ceil(8), pc.height.div_ceil(8), pc.depth)
+                (pc.width.div_ceil(32), pc.height.div_ceil(8), pc.depth)
             }
             RetileDim::D1Array => {
                 pc.base_z = base_layer;
@@ -1083,7 +1083,7 @@ impl GpuRetiler {
                 pc.base_z = base_layer;
                 pc.depth = layer_count;
                 pc.dst_base_z = dst_layer;
-                (pc.width.div_ceil(8), pc.height.div_ceil(8), layer_count)
+                (pc.width.div_ceil(32), pc.height.div_ceil(8), layer_count)
             }
             RetileDim::D1 => {
                 pc.base_z = base_layer;
@@ -1095,7 +1095,7 @@ impl GpuRetiler {
                 pc.base_z = base_layer;
                 pc.depth = 1;
                 pc.dst_base_z = 0;
-                (pc.width.div_ceil(8), pc.height.div_ceil(8), 1)
+                (pc.width.div_ceil(32), pc.height.div_ceil(8), 1)
             }
         };
         unsafe {
@@ -1486,6 +1486,7 @@ pub mod spv {
     pub const DEC_BLOCK: u32 = 2;
     pub const DEC_ARRAY_STRIDE: u32 = 6;
     pub const DEC_BUILTIN: u32 = 11;
+    pub const DEC_NON_WRITABLE: u32 = 24;
     pub const DEC_NON_READABLE: u32 = 25;
     pub const DEC_BINDING: u32 = 33;
     pub const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -1758,27 +1759,32 @@ struct FlipTable {
 }
 
 impl FlipTable {
-    fn address(&self, b: &mut spv::Builder, base: u32, mut offset: u32, coords: &[u32]) -> u32 {
+    fn axis(&self, b: &mut spv::Builder, base: u32, mut offset: u32, axis: usize, coord: u32) -> u32 {
         use spv::*;
         let ty = self.word;
         let zero = b.const_u32(ty, 0);
         let word_shift = b.const_u32(ty, 2);
         let bits = b.const_u32(ty, HALF_BITS as u32);
         let mask = b.const_u32(ty, (HALF_SIZE - 1) as u32);
+        let high = b.op_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[coord, bits]);
+        for (part, raw) in [coord, high].into_iter().enumerate() {
+            let row = b.const_u32(ty, ((2 * axis + part) * HALF_SIZE) as u32);
+            let col = b.op_res(OP_BITWISE_AND, ty, &[raw, mask]);
+            let index = b.op_res(OP_IADD, ty, &[row, col]);
+            let byte = b.op_res(OP_SHIFT_LEFT_LOGICAL, ty, &[index, word_shift]);
+            let delta = b.op_res(OP_UCONVERT, self.wide, &[byte]);
+            let addr = b.op_res(OP_IADD, self.wide, &[base, delta]);
+            let block = b.op_res(OP_CONVERT_UTOPTR, self.block_ptr, &[addr]);
+            let ptr = b.op_res(OP_ACCESS_CHAIN, self.word_ptr, &[block, zero]);
+            let flip = b.op_res(OP_LOAD, ty, &[ptr, MEM_ACCESS_ALIGNED, 4]);
+            offset = b.op_res(OP_BITWISE_XOR, ty, &[offset, flip]);
+        }
+        offset
+    }
+
+    fn address(&self, b: &mut spv::Builder, base: u32, mut offset: u32, coords: &[u32]) -> u32 {
         for (i, &coord) in coords.iter().enumerate() {
-            let high = b.op_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[coord, bits]);
-            for (part, raw) in [coord, high].into_iter().enumerate() {
-                let row = b.const_u32(ty, ((2 * i + part) * HALF_SIZE) as u32);
-                let col = b.op_res(OP_BITWISE_AND, ty, &[raw, mask]);
-                let index = b.op_res(OP_IADD, ty, &[row, col]);
-                let byte = b.op_res(OP_SHIFT_LEFT_LOGICAL, ty, &[index, word_shift]);
-                let delta = b.op_res(OP_UCONVERT, self.wide, &[byte]);
-                let addr = b.op_res(OP_IADD, self.wide, &[base, delta]);
-                let block = b.op_res(OP_CONVERT_UTOPTR, self.block_ptr, &[addr]);
-                let ptr = b.op_res(OP_ACCESS_CHAIN, self.word_ptr, &[block, zero]);
-                let flip = b.op_res(OP_LOAD, ty, &[ptr, MEM_ACCESS_ALIGNED, 4]);
-                offset = b.op_res(OP_BITWISE_XOR, ty, &[offset, flip]);
-            }
+            offset = self.axis(b, base, offset, i, coord);
         }
         offset
     }
@@ -1854,6 +1860,7 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     let t_psb_s_u32 = b.ty_struct(&[t_u32]);
     b.decorate(t_psb_s_u32, DEC_BLOCK, &[]);
     b.member_decorate(t_psb_s_u32, 0, DEC_OFFSET, &[0]);
+    b.member_decorate(t_psb_s_u32, 0, DEC_NON_WRITABLE, &[]);
     let t_ptr_psb_s_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_psb_s_u32);
     let t_ptr_psb_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_u32);
 
@@ -1861,6 +1868,7 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
         let s = b.ty_struct(&[t_uvec2]);
         b.decorate(s, DEC_BLOCK, &[]);
         b.member_decorate(s, 0, DEC_OFFSET, &[0]);
+        b.member_decorate(s, 0, DEC_NON_WRITABLE, &[]);
         (
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, s),
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_uvec2),
@@ -1873,6 +1881,7 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
         let s = b.ty_struct(&[t_uvec4]);
         b.decorate(s, DEC_BLOCK, &[]);
         b.member_decorate(s, 0, DEC_OFFSET, &[0]);
+        b.member_decorate(s, 0, DEC_NON_WRITABLE, &[]);
         (
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, s),
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_uvec4),
@@ -1924,14 +1933,297 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
         b.op_res(OP_LOAD, t_u32, &[p])
     };
 
+    let load_texel = |b: &mut Builder, elem_va: u32| -> u32 {
+        match elem {
+            ElementSize::B1 => {
+                let aligned_va = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_align4_mask]);
+                let rem64 = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_3]);
+                let rem32 = b.op_res(OP_UCONVERT, t_u32, &[rem64]);
+                let shift = b.op_res(OP_IMUL, t_u32, &[rem32, c_u32_8]);
+                let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[aligned_va]);
+                let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
+                let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
+                let shifted = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[word, shift]);
+                let byte_val = b.op_res(OP_BITWISE_AND, t_u32, &[shifted, c_u32_mask8]);
+                b.op_res(
+                    OP_COMPOSITE_CONSTRUCT,
+                    t_uvec4,
+                    &[byte_val, c_u32_0, c_u32_0, c_u32_0],
+                )
+            }
+            ElementSize::B2 => {
+                let aligned_va = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_align4_mask]);
+                let rem64 = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_2]);
+                let rem32 = b.op_res(OP_UCONVERT, t_u32, &[rem64]);
+                let shift = b.op_res(OP_IMUL, t_u32, &[rem32, c_u32_8]);
+                let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[aligned_va]);
+                let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
+                let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
+                let shifted = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[word, shift]);
+                let half_val = b.op_res(OP_BITWISE_AND, t_u32, &[shifted, c_u32_mask16]);
+                b.op_res(
+                    OP_COMPOSITE_CONSTRUCT,
+                    t_uvec4,
+                    &[half_val, c_u32_0, c_u32_0, c_u32_0],
+                )
+            }
+            ElementSize::B4 => {
+                let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[elem_va]);
+                let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
+                let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
+                b.op_res(
+                    OP_COMPOSITE_CONSTRUCT,
+                    t_uvec4,
+                    &[word, c_u32_0, c_u32_0, c_u32_0],
+                )
+            }
+            ElementSize::B8 => {
+                let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_uvec2, &[elem_va]);
+                let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_uvec2, &[sptr, c_u32_0]);
+                let v2 = b.op_res(OP_LOAD, t_uvec2, &[mptr, MEM_ACCESS_ALIGNED, 8]);
+                let w0 = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[v2, 0]);
+                let w1 = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[v2, 1]);
+                b.op_res(OP_COMPOSITE_CONSTRUCT, t_uvec4, &[w0, w1, c_u32_0, c_u32_0])
+            }
+            ElementSize::B16 => {
+                let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_uvec4, &[elem_va]);
+                let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_uvec4, &[sptr, c_u32_0]);
+                b.op_res(OP_LOAD, t_uvec4, &[mptr, MEM_ACCESS_ALIGNED, 16])
+            }
+        }
+    };
+
     let gid = b.op_res(OP_LOAD, t_uvec3, &[v_gid]);
-    let x = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[gid, 0]);
+    let gid_x = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[gid, 0]);
     let y = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[gid, 1]);
     let gid_z = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[gid, 2]);
 
     let width = load_pc_u32(&mut b, 4);
     let height = load_pc_u32(&mut b, 5);
     let depth = load_pc_u32(&mut b, 6);
+
+    if matches!(dim, RetileDim::D2 | RetileDim::D2Array | RetileDim::D3) {
+        // 4 horizontal texels per thread (32x8 per workgroup): hoists uniform z and
+        // per-row y flip/block math once per 4 texels and overlaps 4 independent loads.
+        let x0 = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u32, &[gid_x, c_u32[2]]);
+        let oob_x = b.op_res(OP_UGREATER_THAN_EQUAL, t_bool, &[x0, width]);
+        let oob_y = b.op_res(OP_UGREATER_THAN_EQUAL, t_bool, &[y, height]);
+        let oob_xy = b.op_res(OP_LOGICAL_OR, t_bool, &[oob_x, oob_y]);
+        let oob = if dim == RetileDim::D2 {
+            oob_xy
+        } else {
+            let oob_z = b.op_res(OP_UGREATER_THAN_EQUAL, t_bool, &[gid_z, depth]);
+            b.op_res(OP_LOGICAL_OR, t_bool, &[oob_xy, oob_z])
+        };
+
+        let lbl_oob = b.id();
+        let lbl_inbounds = b.id();
+        b.inst(OP_SELECTION_MERGE, &[lbl_inbounds, 0]);
+        b.inst(OP_BRANCH_CONDITIONAL, &[oob, lbl_oob, lbl_inbounds]);
+
+        b.inst(OP_LABEL, &[lbl_oob]);
+        b.inst(OP_RETURN, &[]);
+
+        b.inst(OP_LABEL, &[lbl_inbounds]);
+        let src_va = load_pc_u64(&mut b, 0);
+        let slice_size = load_pc_u64(&mut b, 1);
+        let mip_offset = load_pc_u64(&mut b, 2);
+        let base_z = load_pc_u32(&mut b, 7);
+        let pitch = load_pc_u32(&mut b, 8);
+        let flags = load_pc_u32(&mut b, 16);
+        let img_val = b.op_res(OP_LOAD, t_img, &[v_dst]);
+
+        let z = if dim == RetileDim::D2 {
+            base_z
+        } else {
+            b.op_res(OP_IADD, t_u32, &[base_z, gid_z])
+        };
+        let dst_z = if dim == RetileDim::D2Array {
+            let dst_base_z = load_pc_u32(&mut b, 17);
+            b.op_res(OP_IADD, t_u32, &[dst_base_z, gid_z])
+        } else {
+            gid_z
+        };
+        let make_coord = |b: &mut Builder, xk: u32| -> u32 {
+            match dim {
+                RetileDim::D2 => b.op_res(OP_COMPOSITE_CONSTRUCT, t_uvec2, &[xk, y]),
+                RetileDim::D3 => b.op_res(OP_COMPOSITE_CONSTRUCT, t_uvec3, &[xk, y, gid_z]),
+                RetileDim::D2Array => b.op_res(OP_COMPOSITE_CONSTRUCT, t_uvec3, &[xk, y, dst_z]),
+                _ => unreachable!(),
+            }
+        };
+
+        let x1 = b.op_res(OP_IADD, t_u32, &[x0, c_u32_1]);
+        let x2 = b.op_res(OP_IADD, t_u32, &[x0, c_u32[2]]);
+        let x3 = b.op_res(OP_IADD, t_u32, &[x0, c_u32_3]);
+        let full4 = b.op_res(OP_ULESS_THAN, t_bool, &[x3, width]);
+
+        let linear_bit = b.op_res(OP_BITWISE_AND, t_u32, &[flags, c_u32_1]);
+        let is_linear = b.op_res(OP_INOT_EQUAL, t_bool, &[linear_bit, c_u32_0]);
+
+        let lbl_linear = b.id();
+        let lbl_tiled = b.id();
+        let lbl_done = b.id();
+        b.inst(OP_SELECTION_MERGE, &[lbl_done, 0]);
+        b.inst(OP_BRANCH_CONDITIONAL, &[is_linear, lbl_linear, lbl_tiled]);
+
+        // Linear 4x1 strip
+        b.inst(OP_LABEL, &[lbl_linear]);
+        let z64_lin = b.op_res(OP_UCONVERT, t_u64, &[z]);
+        let y64_lin = b.op_res(OP_UCONVERT, t_u64, &[y]);
+        let x64_lin = b.op_res(OP_UCONVERT, t_u64, &[x0]);
+        let pitch64 = b.op_res(OP_UCONVERT, t_u64, &[pitch]);
+        let slice_off_lin = b.op_res(OP_IMUL, t_u64, &[z64_lin, slice_size]);
+        let base_lin = b.op_res(OP_IADD, t_u64, &[src_va, slice_off_lin]);
+        let base_lin = b.op_res(OP_IADD, t_u64, &[base_lin, mip_offset]);
+        let row_off_lin = b.op_res(OP_IMUL, t_u64, &[y64_lin, pitch64]);
+        let col_off_lin = b.op_res(OP_IMUL, t_u64, &[x64_lin, c_u64_elem]);
+        let rc_lin = b.op_res(OP_IADD, t_u64, &[row_off_lin, col_off_lin]);
+        let va_lin0 = b.op_res(OP_IADD, t_u64, &[base_lin, rc_lin]);
+        let elem_u64 = u64::from(elem.bytes());
+        let c_elem1 = b.const_u64(t_u64, elem_u64);
+        let c_elem2 = b.const_u64(t_u64, elem_u64 * 2);
+        let c_elem3 = b.const_u64(t_u64, elem_u64 * 3);
+
+        let lbl_lin_full = b.id();
+        let lbl_lin_tail = b.id();
+        let lbl_lin_end = b.id();
+        b.inst(OP_SELECTION_MERGE, &[lbl_lin_end, 0]);
+        b.inst(OP_BRANCH_CONDITIONAL, &[full4, lbl_lin_full, lbl_lin_tail]);
+
+        b.inst(OP_LABEL, &[lbl_lin_full]);
+        let va_lin1 = b.op_res(OP_IADD, t_u64, &[va_lin0, c_elem1]);
+        let va_lin2 = b.op_res(OP_IADD, t_u64, &[va_lin0, c_elem2]);
+        let va_lin3 = b.op_res(OP_IADD, t_u64, &[va_lin0, c_elem3]);
+        let tl0 = load_texel(&mut b, va_lin0);
+        let tl1 = load_texel(&mut b, va_lin1);
+        let tl2 = load_texel(&mut b, va_lin2);
+        let tl3 = load_texel(&mut b, va_lin3);
+        for (xk, tk) in [(x0, tl0), (x1, tl1), (x2, tl2), (x3, tl3)] {
+            let coord = make_coord(&mut b, xk);
+            b.inst(OP_IMAGE_WRITE, &[img_val, coord, tk]);
+        }
+        b.inst(OP_BRANCH, &[lbl_lin_end]);
+
+        b.inst(OP_LABEL, &[lbl_lin_tail]);
+        let tl0 = load_texel(&mut b, va_lin0);
+        let coord0 = make_coord(&mut b, x0);
+        b.inst(OP_IMAGE_WRITE, &[img_val, coord0, tl0]);
+        for (xk, c_off) in [(x1, c_elem1), (x2, c_elem2)] {
+            let in_k = b.op_res(OP_ULESS_THAN, t_bool, &[xk, width]);
+            let lbl_k = b.id();
+            let lbl_next = b.id();
+            b.inst(OP_SELECTION_MERGE, &[lbl_next, 0]);
+            b.inst(OP_BRANCH_CONDITIONAL, &[in_k, lbl_k, lbl_next]);
+            b.inst(OP_LABEL, &[lbl_k]);
+            let vak = b.op_res(OP_IADD, t_u64, &[va_lin0, c_off]);
+            let tk = load_texel(&mut b, vak);
+            let ck = make_coord(&mut b, xk);
+            b.inst(OP_IMAGE_WRITE, &[img_val, ck, tk]);
+            b.inst(OP_BRANCH, &[lbl_next]);
+            b.inst(OP_LABEL, &[lbl_next]);
+        }
+        b.inst(OP_BRANCH, &[lbl_lin_end]);
+
+        b.inst(OP_LABEL, &[lbl_lin_end]);
+        b.inst(OP_BRANCH, &[lbl_done]);
+
+        // Tiled 4x1 strip
+        b.inst(OP_LABEL, &[lbl_tiled]);
+        let flips_va = load_pc_u64(&mut b, 3);
+        let block_log2 = load_pc_u32(&mut b, 9);
+        let block_w_log2 = load_pc_u32(&mut b, 10);
+        let block_h_log2 = load_pc_u32(&mut b, 11);
+        let block_d_log2 = load_pc_u32(&mut b, 12);
+        let tail_x = load_pc_u32(&mut b, 13);
+        let tail_y = load_pc_u32(&mut b, 14);
+        let xor_base = load_pc_u32(&mut b, 15);
+
+        let slice_idx = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[z, block_d_log2]);
+        let slice64 = b.op_res(OP_UCONVERT, t_u64, &[slice_idx]);
+        let slice_off = b.op_res(OP_IMUL, t_u64, &[slice64, slice_size]);
+        let base_tiled = b.op_res(OP_IADD, t_u64, &[src_va, slice_off]);
+        let base_tiled = b.op_res(OP_IADD, t_u64, &[base_tiled, mip_offset]);
+        let blk_log2_64 = b.op_res(OP_UCONVERT, t_u64, &[block_log2]);
+
+        let ty = b.op_res(OP_IADD, t_u32, &[y, tail_y]);
+        let by = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[ty, block_h_log2]);
+        let by_pitch = b.op_res(OP_IMUL, t_u32, &[by, pitch]);
+
+        let flips = FlipTable {
+            word: t_u32,
+            wide: t_u64,
+            block_ptr: t_ptr_psb_s_u32,
+            word_ptr: t_ptr_psb_u32,
+        };
+        let z_flip = flips.axis(&mut b, flips_va, xor_base, 2, z);
+        let yz_flip = flips.axis(&mut b, flips_va, z_flip, 1, ty);
+
+        let tiled_va = |b: &mut Builder, xk: u32| -> u32 {
+            let txk = b.op_res(OP_IADD, t_u32, &[xk, tail_x]);
+            let bxk = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[txk, block_w_log2]);
+            let blk_idx = b.op_res(OP_IADD, t_u32, &[by_pitch, bxk]);
+            let in_blk = flips.axis(b, flips_va, yz_flip, 0, txk);
+            let blk_idx64 = b.op_res(OP_UCONVERT, t_u64, &[blk_idx]);
+            let blk_byte_off = b.op_res(OP_SHIFT_LEFT_LOGICAL, t_u64, &[blk_idx64, blk_log2_64]);
+            let in_blk64 = b.op_res(OP_UCONVERT, t_u64, &[in_blk]);
+            let rel = b.op_res(OP_IADD, t_u64, &[blk_byte_off, in_blk64]);
+            b.op_res(OP_IADD, t_u64, &[base_tiled, rel])
+        };
+
+        let lbl_til_full = b.id();
+        let lbl_til_tail = b.id();
+        let lbl_til_end = b.id();
+        b.inst(OP_SELECTION_MERGE, &[lbl_til_end, 0]);
+        b.inst(OP_BRANCH_CONDITIONAL, &[full4, lbl_til_full, lbl_til_tail]);
+
+        b.inst(OP_LABEL, &[lbl_til_full]);
+        let va0 = tiled_va(&mut b, x0);
+        let va1 = tiled_va(&mut b, x1);
+        let va2 = tiled_va(&mut b, x2);
+        let va3 = tiled_va(&mut b, x3);
+        let tt0 = load_texel(&mut b, va0);
+        let tt1 = load_texel(&mut b, va1);
+        let tt2 = load_texel(&mut b, va2);
+        let tt3 = load_texel(&mut b, va3);
+        for (xk, tk) in [(x0, tt0), (x1, tt1), (x2, tt2), (x3, tt3)] {
+            let coord = make_coord(&mut b, xk);
+            b.inst(OP_IMAGE_WRITE, &[img_val, coord, tk]);
+        }
+        b.inst(OP_BRANCH, &[lbl_til_end]);
+
+        b.inst(OP_LABEL, &[lbl_til_tail]);
+        let va0 = tiled_va(&mut b, x0);
+        let tt0 = load_texel(&mut b, va0);
+        let coord0 = make_coord(&mut b, x0);
+        b.inst(OP_IMAGE_WRITE, &[img_val, coord0, tt0]);
+        for xk in [x1, x2] {
+            let in_k = b.op_res(OP_ULESS_THAN, t_bool, &[xk, width]);
+            let lbl_k = b.id();
+            let lbl_next = b.id();
+            b.inst(OP_SELECTION_MERGE, &[lbl_next, 0]);
+            b.inst(OP_BRANCH_CONDITIONAL, &[in_k, lbl_k, lbl_next]);
+            b.inst(OP_LABEL, &[lbl_k]);
+            let vak = tiled_va(&mut b, xk);
+            let tk = load_texel(&mut b, vak);
+            let ck = make_coord(&mut b, xk);
+            b.inst(OP_IMAGE_WRITE, &[img_val, ck, tk]);
+            b.inst(OP_BRANCH, &[lbl_next]);
+            b.inst(OP_LABEL, &[lbl_next]);
+        }
+        b.inst(OP_BRANCH, &[lbl_til_end]);
+
+        b.inst(OP_LABEL, &[lbl_til_end]);
+        b.inst(OP_BRANCH, &[lbl_done]);
+
+        b.inst(OP_LABEL, &[lbl_done]);
+        b.inst(OP_RETURN, &[]);
+        b.inst(OP_FUNCTION_END, &[]);
+        let _ = c_u32_4;
+        return b.finish();
+    }
+
+    let x = gid_x;
 
     let oob_x = b.op_res(OP_UGREATER_THAN_EQUAL, t_bool, &[x, width]);
     let oob_y = b.op_res(OP_UGREATER_THAN_EQUAL, t_bool, &[y, height]);
@@ -2024,63 +2316,7 @@ pub fn generate_retile_spirv(dim: RetileDim, elem: ElementSize) -> Vec<u32> {
     );
     let elem_va = b.op_res(OP_IADD, t_u64, &[src_va, byte_off]);
 
-    let texel = match elem {
-        ElementSize::B1 => {
-            let aligned_va = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_align4_mask]);
-            let rem64 = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_3]);
-            let rem32 = b.op_res(OP_UCONVERT, t_u32, &[rem64]);
-            let shift = b.op_res(OP_IMUL, t_u32, &[rem32, c_u32_8]);
-            let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[aligned_va]);
-            let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
-            let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
-            let shifted = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[word, shift]);
-            let byte_val = b.op_res(OP_BITWISE_AND, t_u32, &[shifted, c_u32_mask8]);
-            b.op_res(
-                OP_COMPOSITE_CONSTRUCT,
-                t_uvec4,
-                &[byte_val, c_u32_0, c_u32_0, c_u32_0],
-            )
-        }
-        ElementSize::B2 => {
-            let aligned_va = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_align4_mask]);
-            let rem64 = b.op_res(OP_BITWISE_AND, t_u64, &[elem_va, c_u64_2]);
-            let rem32 = b.op_res(OP_UCONVERT, t_u32, &[rem64]);
-            let shift = b.op_res(OP_IMUL, t_u32, &[rem32, c_u32_8]);
-            let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[aligned_va]);
-            let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
-            let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
-            let shifted = b.op_res(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[word, shift]);
-            let half_val = b.op_res(OP_BITWISE_AND, t_u32, &[shifted, c_u32_mask16]);
-            b.op_res(
-                OP_COMPOSITE_CONSTRUCT,
-                t_uvec4,
-                &[half_val, c_u32_0, c_u32_0, c_u32_0],
-            )
-        }
-        ElementSize::B4 => {
-            let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_u32, &[elem_va]);
-            let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_u32, &[sptr, c_u32_0]);
-            let word = b.op_res(OP_LOAD, t_u32, &[mptr, MEM_ACCESS_ALIGNED, 4]);
-            b.op_res(
-                OP_COMPOSITE_CONSTRUCT,
-                t_uvec4,
-                &[word, c_u32_0, c_u32_0, c_u32_0],
-            )
-        }
-        ElementSize::B8 => {
-            let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_uvec2, &[elem_va]);
-            let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_uvec2, &[sptr, c_u32_0]);
-            let v2 = b.op_res(OP_LOAD, t_uvec2, &[mptr, MEM_ACCESS_ALIGNED, 8]);
-            let w0 = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[v2, 0]);
-            let w1 = b.op_res(OP_COMPOSITE_EXTRACT, t_u32, &[v2, 1]);
-            b.op_res(OP_COMPOSITE_CONSTRUCT, t_uvec4, &[w0, w1, c_u32_0, c_u32_0])
-        }
-        ElementSize::B16 => {
-            let sptr = b.op_res(OP_CONVERT_UTOPTR, t_ptr_psb_s_uvec4, &[elem_va]);
-            let mptr = b.op_res(OP_ACCESS_CHAIN, t_ptr_psb_uvec4, &[sptr, c_u32_0]);
-            b.op_res(OP_LOAD, t_uvec4, &[mptr, MEM_ACCESS_ALIGNED, 16])
-        }
-    };
+    let texel = load_texel(&mut b, elem_va);
 
     let img_val = b.op_res(OP_LOAD, t_img, &[v_dst]);
     let coord = match dim {
@@ -2173,6 +2409,7 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
     let t_psb_s_u32 = b.ty_struct(&[t_u32]);
     b.decorate(t_psb_s_u32, DEC_BLOCK, &[]);
     b.member_decorate(t_psb_s_u32, 0, DEC_OFFSET, &[0]);
+    b.member_decorate(t_psb_s_u32, 0, DEC_NON_WRITABLE, &[]);
     let t_ptr_psb_s_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_psb_s_u32);
     let t_ptr_psb_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_u32);
 
@@ -2180,6 +2417,7 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
         let s = b.ty_struct(&[t_uvec2]);
         b.decorate(s, DEC_BLOCK, &[]);
         b.member_decorate(s, 0, DEC_OFFSET, &[0]);
+        b.member_decorate(s, 0, DEC_NON_WRITABLE, &[]);
         (
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, s),
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_uvec2),
@@ -2192,6 +2430,7 @@ pub fn generate_retile_multi_2d_spirv(elem: ElementSize) -> Vec<u32> {
         let s = b.ty_struct(&[t_uvec4]);
         b.decorate(s, DEC_BLOCK, &[]);
         b.member_decorate(s, 0, DEC_OFFSET, &[0]);
+        b.member_decorate(s, 0, DEC_NON_WRITABLE, &[]);
         (
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, s),
             b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, t_uvec4),

@@ -768,6 +768,7 @@ impl HeavySemaphore {
                 #[cfg(test)]
                 self.changed();
             }
+            let _wait = pengvin_core::measurement::instruments::sum_ns("shader.permit_wait_ns");
             held = if by_rss {
                 let waited = self.released.wait_timeout(held, HEAVY_RSS_RECHECK);
                 waited.unwrap_or_else(|e| e.into_inner()).0

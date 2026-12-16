@@ -180,7 +180,7 @@ pub(crate) fn validated_export(bytes: &[u8], run_id: &str) -> Result<(), String>
 }
 
 /// The versioned object, checked against the shareable allowlist before it leaves the process.
-fn shareable(report: &Report) -> Result<Value, Error> {
+pub(super) fn shareable(report: &Report) -> Result<Value, Error> {
     if report.schema_version != SCHEMA_VERSION {
         return Err(invalid(format!(
             "schema version {} is not {SCHEMA_VERSION}",

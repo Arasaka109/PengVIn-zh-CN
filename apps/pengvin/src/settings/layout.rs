@@ -110,6 +110,7 @@ rows! {
         "Frame generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
+            "display.fsr_paced" Launcher NextLaunch,
             "display.mfg_lean" Launcher NextLaunch,
             "display.mfg_decisive" Launcher NextLaunch,
             "display.refresh_slots" Both Live,
@@ -168,6 +169,9 @@ rows! {
         "MangoHud": [
             "display.hud" Both NextLaunch,
             "display.hud_config" Launcher NextLaunch,
+        ],
+        "Achievements": [
+            "title.achievement_popups" Launcher NextLaunch,
         ],
     }
     "System" {

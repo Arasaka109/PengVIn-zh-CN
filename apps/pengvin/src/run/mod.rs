@@ -78,7 +78,12 @@ fn chosen(named: Option<&str>, own_config: bool, benched: bool, last: impl FnOnc
     }
 }
 
-/// The launcher's last profile, if config.toml still has it.
+#[cfg(not(feature = "launcher"))]
+fn last_picked() -> Option<String> {
+    None
+}
+
+#[cfg(feature = "launcher")]
 fn last_picked() -> Option<String> {
     let name = crate::gui::preferences::Preferences::load().ok()?.profile()?;
     crate::settings::resolve(None, Some(&name), &[]).ok()?;
@@ -96,7 +101,22 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn asked(&self, bench: Option<Bench>, precompile: Option<Precompile>) -> Result<Asked, Failure> {
+    pub(crate) fn measurement() -> Self {
+        Self {
+            layers: Layers {
+                profile: None,
+                sets: vec![],
+                config: Some("/config.toml".into()),
+            },
+            game: None,
+        }
+    }
+
+    pub fn asked(
+        &self,
+        bench: Option<Bench>,
+        precompile: Option<Precompile>,
+    ) -> Result<Asked, Failure> {
         let mut flags: Vec<Flag> = bench.map(Bench::flag).into_iter().collect();
         if let Some(game) = &self.game {
             let layer = SettingsLayer {
@@ -155,6 +175,16 @@ pub struct Args {
 
 #[derive(Serialize, Deserialize)]
 pub struct TitleHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruments: Option<pengvin_core::measurement::Instruments>,
+    #[serde(default)]
+    pub allocations: bool,
+    #[serde(default)]
+    pub study_gpu: bool,
+    #[serde(default)]
+    pub measurement: bool,
+    #[serde(default)]
+    pub compute: Vec<u32>,
     pub settings: Settings,
     pub decided: crate::settings::Decided,
     /// Where the in-game menu writes a change to a setting it shares with the config.
@@ -191,6 +221,11 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         command: "title",
         env: plan.title_env(),
         handoff: TitleHandoff {
+            instruments: crate::benchmark::cli::instruments(false),
+            allocations: false,
+            study_gpu: false,
+            measurement: false,
+            compute: vec![],
             settings: plan.settings.clone(),
             decided: plan.decided.clone(),
             written: menu_written(resolved),
@@ -207,10 +242,76 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
 
 #[derive(Default)]
 struct Wanted<'a> {
+    evidence: bool,
+    allocations: bool,
+    study_gpu: bool,
+    compute: Vec<u32>,
     title_args: &'a [String],
     profiling: bool,
     bench: Option<Bench>,
     scene: Option<pengvin_loader::route::Text<pengvin_loader::route::Scenes>>,
+}
+
+pub(crate) fn emit(event: pengvin_core::measurement::Event<&pengvin_gpu::light::Batch>) {
+    println!("{}",serde_json::to_string(&event).expect("measurement event"));
+}
+
+pub(crate) fn measure(
+    route: pengvin_core::measurement::Route,
+    precompile: Precompile,
+    allocations: bool,
+    study_gpu: bool,
+    compute: Vec<u32>,
+) -> anyhow::Result<ExitCode> {
+    use pengvin_core::measurement::Route;
+    let (bench, scene) = match route {
+        Route::Tour | Route::Visual => (None, Some(scene::measurement()?)),
+        Route::Downtown => (Some(Bench::Downtown), None),
+        Route::Stability => (Some(Bench::Stability), None),
+        Route::Spin => (Some(Bench::Spin), None),
+        Route::Aim => (Some(Bench::Aim), None),
+        Route::Flight => (Some(Bench::Flight), None),
+    };
+    let reporter = Reporter::new(true);
+    let mut asked = Config::measurement()
+        .asked(bench, Some(precompile))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(mute) = crate::benchmark::cli::instruments(false).and_then(|i| i.audio_mute) {
+        let mut audio = SettingsLayer::default();
+        audio.audio.mute = Some(mute);
+        asked.flags.push(Flag {
+            name: "audio.mute".into(),
+            layer: audio,
+        });
+    }
+    if let Some(scene) = &scene {
+        asked.flags.insert(0, scene::flag(scene));
+    }
+    let mut layer = SettingsLayer::default();
+    layer.run.performance_history = Some(true);
+    layer.title.mods = Some(None);
+    asked.flags.insert(
+        0,
+        Flag {
+            name: "measurement".into(),
+            layer,
+        },
+    );
+    Ok(started(
+        &asked,
+        "pengvin measure",
+        &Wanted {
+            evidence: true,
+            allocations,
+            study_gpu,
+            compute,
+            title_args: &[],
+            profiling: false,
+            bench,
+            scene,
+        },
+        &reporter,
+    ))
 }
 
 pub fn run(args: Args) -> ExitCode {
@@ -251,6 +352,10 @@ pub fn run(args: Args) -> ExitCode {
         return dry_run(&asked, &args.title_args, args.json, profiling);
     }
     let wanted = Wanted {
+        evidence: false,
+        allocations: false,
+        study_gpu: false,
+        compute: Vec::new(),
         title_args: &args.title_args,
         profiling,
         bench: args.bench,
@@ -270,12 +375,13 @@ pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, reporter: &Reporter) -> E
 
 /// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, NVIDIA's otherwise), and
 /// that card alone among the ones the driver shows.
-fn gpu_flags((vendor, device): (u32, u32)) -> Result<Vec<Flag>, Failure> {
+pub(crate) fn gpu_settings((vendor, device): (u32, u32)) -> [String; 2] {
     let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
-    Ok(vec![
-        Flag::set(&format!("driver.vulkan={vulkan}"))?,
-        Flag::set(&format!("driver.gpu={vendor:04x}:{device:04x}"))?,
-    ])
+    [format!("driver.vulkan={vulkan}"), format!("driver.gpu={vendor:04x}:{device:04x}")]
+}
+
+fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
+    gpu_settings(card).iter().map(|value| Flag::set(value)).collect()
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
@@ -289,6 +395,7 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
 fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let (title_args, profiling) = (wanted.title_args, wanted.profiling);
     let plan = &session.plan;
+    crate::benchmark::cli::configuration(&plan.settings, &plan.decided);
     let profile = session.resolved.profile.as_deref();
     let started = clock::now();
     let run = format!("{}-{}", clock::compact(started), std::process::id());
@@ -320,6 +427,10 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     record::clear_gpu_dumps(&plan.gpus);
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
+    spec.handoff.allocations = wanted.allocations;
+    spec.handoff.study_gpu = wanted.study_gpu;
+    spec.handoff.measurement = wanted.evidence;
+    spec.handoff.compute = wanted.compute.clone();
     let shots = wanted.scene.as_ref().map(|_| {
         let script = &mut spec.handoff.settings.dev.script;
         let root = script.shots.clone().map_or_else(|| logs.to_path_buf(), PathBuf::from);
@@ -366,7 +477,25 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
             }
         },
         &|message, lost| {
-            if let Message::Performance { batch } = message {
+            if let Message::RouteMarker { at_us } = message && wanted.evidence {
+                emit(pengvin_core::measurement::Event::RouteMarker { at_us: *at_us });
+            } else if let Message::View(view) = message && wanted.evidence {
+                emit(pengvin_core::measurement::Event::View(*view));
+            } else if let Message::RouteProgress { permille } = message && wanted.evidence {
+                emit(pengvin_core::measurement::Event::RouteProgress { permille: *permille });
+            } else if let Message::Dwell { entering, at_us } = message && wanted.evidence {
+                emit(pengvin_core::measurement::Event::Dwell { entering: *entering, at_us: *at_us });
+            } else if let Message::Dispatches { rows, paths } = message
+                && wanted.evidence
+            {
+                emit(pengvin_core::measurement::Event::Dispatches {
+                    rows: rows.clone(),
+                    paths: paths.clone(),
+                });
+            } else if let Message::Performance { batch } = message {
+                if wanted.evidence {
+                    emit(pengvin_core::measurement::Event::Samples { batch });
+                }
                 history.lock().unwrap_or_else(|e| e.into_inner()).receive(batch, reporter);
             } else if let Some(benchmark) = &benchmark {
                 benchmark.heard(message, lost);
@@ -447,6 +576,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         reporter.event(Event::Bench(benched.clone()));
     }
     if let Some(scened) = &scened {
+        if wanted.evidence && !wanted.allocations {
+            scene::pictures(scened).map_err(|e| Failure::Tool(format!("scene captures: {e}")))?;
+        }
         reporter.event(Event::Scene(scened.clone()));
     }
     reporter.event(Event::Ended {

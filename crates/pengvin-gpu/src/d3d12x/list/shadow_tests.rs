@@ -3,7 +3,7 @@ use crate::vk::ffi::*;
 use crate::vk::harness::{Held, Runner, Seen, Shader, compute_to_host};
 use crate::vk::{NativeImage, NativeImageDesc, SharedMemoryHeap};
 
-const VERTEX: &str = r#"#version 460
+pub(super) const VERTEX: &str = r#"#version 460
 void main() {
     gl_Position = vec4(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0, 0.5, 1.0);
 }
@@ -34,7 +34,7 @@ void main() {
 }
 "#;
 
-fn compile(stage: &str, source: &str) -> Vec<u32> {
+pub(super) fn compile(stage: &str, source: &str) -> Vec<u32> {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join(format!("shadow.{stage}"));
     let binary = dir.path().join("shadow.spv");
@@ -49,7 +49,7 @@ fn compile(stage: &str, source: &str) -> Vec<u32> {
     std::fs::read(binary).unwrap().as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
 }
 
-fn handle(image: &NativeImage) -> NativeImageHandle {
+pub(super) fn handle(image: &NativeImage) -> NativeImageHandle {
     NativeImageHandle {
         image: image.image,
         format: image.format_info.vk_format as u32,

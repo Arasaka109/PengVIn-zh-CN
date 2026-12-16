@@ -21,6 +21,7 @@ pub(crate) mod xg;
 pub(crate) mod xgame;
 pub(crate) mod xgameruntime;
 pub(crate) mod xgamesave;
+pub use xgamesave::experiment_preferences;
 pub(crate) mod xgameui;
 pub(crate) mod xmem;
 pub(crate) mod xnetworking;

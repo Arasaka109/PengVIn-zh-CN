@@ -7,13 +7,16 @@ mod fg_replay;
 mod frame_trace;
 mod glass_scene;
 mod graphics_ui;
+#[cfg(feature = "launcher")]
 mod gui;
 mod heat_haze;
 mod input;
 mod inspect;
-mod light;
+#[cfg(feature = "launcher")]
 mod install;
+mod light;
 mod mips;
+mod openxbl;
 mod pengvin_menu;
 mod playtime;
 mod profiling;
@@ -57,17 +60,28 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
     Run(run::Args),
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
-    #[command(about = "Install the graphics driver, upscalers and frame generation.", after_help = "\
-Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build.")]
+    #[command(about = "Run a measurement request inside the isolated runtime.")]
+    Measure { request: PathBuf },
+    #[cfg(feature = "launcher")]
+    #[command(about = "Run experiments or manage the experiment queue.")]
+    Experiments(pengvin_experiments::Cli),
+    #[command(
+        about = "Install the graphics driver, upscalers and frame generation.",
+        after_help = "\
+Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build."
+    )]
     Setup(setup::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.
+    #[cfg(feature = "launcher")]
     Gui(gui::Args),
     /// Make this build the installed one: a copy under ~/.local/share/PengVIn/versions, the
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
+    #[cfg(feature = "launcher")]
     Install(install::Args),
     #[command(about = "Build and install the latest signed source from Radicle.")]
     #[command(after_help = "\
 Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
+    #[cfg(feature = "launcher")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
     Profiling(profiling::Cli),
@@ -131,8 +145,10 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     /// takes triggers and light bar (and whether this user may write it). Changes nothing.
     Input,
     #[command(hide = true)]
+    #[cfg(feature = "launcher")]
     Ask(gui::ask::Args),
     #[command(hide = true)]
+    #[cfg(feature = "launcher")]
     ShadersProgress,
     #[command(hide = true)]
     Title {
@@ -247,6 +263,7 @@ fn device_lost(why: &str) {
 fn route_ended(end: &pengvin_loader::route::End) {
     use pengvin_loader::route::End;
     if let Some(channel) = CHANNEL.get() {
+        channel.flush_instruments();
         channel.send(&match end {
             End::Done => run::channel::Message::RouteDone,
             End::Lost(why) => run::channel::Message::RouteLost { why: why.clone() },
@@ -257,6 +274,7 @@ fn route_ended(end: &pengvin_loader::route::End) {
     }
 }
 
+#[cfg(feature = "launcher")]
 fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -269,6 +287,12 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 
 fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
+        #[cfg(feature = "launcher")]
+        Command::Experiments(cli) => {
+            pengvin_experiments::run(cli, benchmark::cli::services(None))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Measure { request } => return benchmark::cli::measure(request),
         Command::Run(args) => return Ok(run::run(args)),
         Command::FgReplay(args) => {
             fg_replay::run(args)?;
@@ -280,22 +304,27 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
+        #[cfg(feature = "launcher")]
         Command::Gui(args) => return Ok(gui::run(args)),
+        #[cfg(feature = "launcher")]
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
+        #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
+        #[cfg(feature = "launcher")]
         Command::Install(args) => {
             let done = install::install().map(|installed| {
                 println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
             });
             // Kerosene is extra: whatever happens to it, the install stands.
             if let (Ok(()), Some(source)) = (&done, &args.kerosene) {
-                match install::kerosene::from_build(source, &install::mods()) {
-                    Ok(_) => println!("installed Kerosene in {}", install::mods().display()),
+                match install::kerosene::from_build(source, &pengvin_core::paths::mods()) {
+                    Ok(_) => println!("installed Kerosene in {}", pengvin_core::paths::mods().display()),
                     Err(why) => eprintln!("pengvin: Kerosene was not installed: {why:#}"),
                 }
             }
             return Ok(installed(done));
         }
+        #[cfg(feature = "launcher")]
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
                 .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel(), None))
@@ -353,20 +382,63 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Title { handoff_fd, channel_fd, title_args } => {
             let handoff: run::TitleHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
+            if let Some(inputs) = handoff.instruments {
+                if !inputs.points.is_empty() {
+                    pengvin_loader::route::scene::on_dwell(|entering| {
+                        if let Some(channel) = CHANNEL.get() {
+                            channel.send(&run::channel::Message::Dwell {
+                                entering,
+                                at_us: pengvin_gpu::light::at_us(),
+                            });
+                        }
+                    });
+                }
+                let origin = handoff.benchmark.as_ref().map(|b| b.origin_ns);
+                pengvin_core::measurement::instruments::install(inputs, move || match origin {
+                    Some(ns) => benchmark::cli::now_ns().saturating_sub(ns) / 1000,
+                    None => pengvin_gpu::light::at_us(),
+                });
+            }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
             pengvin_loader::route::on_end(route_ended);
-            settings::install(&handoff.settings, &handoff.decided);
+            if handoff.study_gpu {
+                pengvin_gpu::light::enable_study_gpu();
+            }
+            if handoff.allocations {
+                pengvin_gpu::light::enable_allocations();
+            }
+            if handoff.measurement && handoff.settings.run.performance_history {
+                pengvin_loader::route::on_view(|mut view| {
+                    view.at_us = pengvin_gpu::light::at_us();
+                    if let Some(channel) = CHANNEL.get() {
+                        channel.send(&run::channel::Message::View(view));
+                    }
+                });
+            }
+            if handoff.settings.run.performance_history {
+                pengvin_loader::route::on_progress(|permille| {
+                    pengvin_gpu::d3d12x::dispatch_time::progress(permille);
+                    if let Some(channel) = CHANNEL.get() {
+                        channel.send(&run::channel::Message::RouteProgress { permille });
+                    }
+                });
+                pengvin_loader::route::on_marker(|| {
+                    pengvin_gpu::d3d12x::dispatch_time::start();
+                    if let Some(channel) = CHANNEL.get() {
+                        channel.send(&run::channel::Message::RouteMarker { at_us: pengvin_gpu::light::at_us() });
+                    }
+                });
+            }
+            settings::install_title(&handoff.settings, &handoff.decided, handoff.measurement);
             settings::install_written(handoff.written.clone());
+            if !handoff.compute.is_empty() {
+                let game = handoff.exe.parent().ok_or_else(|| anyhow::anyhow!("missing title path"))?;
+                pengvin_gpu::d3d12x::dispatch_time::select(game, &handoff.compute).map_err(anyhow::Error::msg)?;
+            }
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
             if let Some(benchmark) = handoff.benchmark {
-                let installed = run::channel::install_benchmark(
-                    benchmark.origin_ns,
-                    benchmark.ack_fd,
-                    benchmark.presentation,
-                    benchmark.interactive,
-                    CHANNEL.get().expect("title channel"),
-                );
+                let installed = run::channel::install_benchmark(&benchmark, CHANNEL.get().expect("title channel"));
                 if let Err(error) = installed {
                     if !benchmark.interactive {
                         return Err(error);
@@ -383,16 +455,33 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
             pengvin_core::achievements::set_active_profile(handoff.profile.as_deref());
+            pengvin_core::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();
-            title::run(&handoff.exe, title::Mode::Execute { play })?;
+            let execution = title::run(&handoff.exe, title::Mode::Execute { play });
+            if let Some(channel) = CHANNEL.get() {
+                channel.flush_instruments();
+            }
+            execution?;
         }
-        Command::Step { handoff_fd, channel_fd } => {
-            let handoff: run::precompile::StepHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
+        Command::Step {
+            handoff_fd,
+            channel_fd,
+        } => {
+            let mut handoff: run::precompile::StepHandoff =
+                run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
+            if let Some(inputs) = handoff.instruments.take() {
+                let start = std::time::Instant::now();
+                pengvin_core::measurement::instruments::install(inputs, move || {
+                    start.elapsed().as_micros() as u64
+                });
+            }
             let channel = run::channel::Channel::adopt(channel_fd);
             settings::install(&handoff.settings, &handoff.decided);
             pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
             pengvin_core::logging::start_writer();
-            return Ok(shaders::step(handoff, &channel));
+            let exit = shaders::step(handoff, &channel);
+            channel.flush_instruments();
+            return Ok(exit);
         }
     }
     Ok(ExitCode::SUCCESS)

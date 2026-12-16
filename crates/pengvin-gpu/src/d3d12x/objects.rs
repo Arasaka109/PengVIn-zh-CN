@@ -270,7 +270,11 @@ impl<T> Slots<T> {
                     Some(Slot::Making) => {
                         #[cfg(test)]
                         registry.waits(1);
-                        slots = self.changed.wait(slots).unwrap_or_else(|e| e.into_inner());
+                        slots = pengvin_core::measurement::instruments::timed(
+                            "shader.registry_wait_ns",
+                            || self.changed.wait(slots),
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
                         #[cfg(test)]
                         registry.waits(-1);
                     }
@@ -454,11 +458,12 @@ fn stage_in(
     translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
     asker: Asker,
 ) -> Result<(Arc<StageObject>, Made), String> {
+    use pengvin_core::measurement::instruments::timed;
     let key = input.key();
     registry.get_or_make(key, input.stage, |unstored| {
         *unstored = true;
         if let Some(binary) = stored(&key) {
-            match maker.create(&input.desc(ShaderCode::Binary(&binary))) {
+            match timed("shader.binary_ns", || maker.create(&input.desc(ShaderCode::Binary(&binary)))) {
                 Ok(shader) => {
                     *unstored = false;
                     return Ok((registry.compiled(shader, None), Made::Binary));
@@ -473,12 +478,12 @@ fn stage_in(
                 }
             }
         }
-        let spirv = translate();
+        let spirv = timed("shader.translate_ns", translate);
         let words = (*spirv).as_ref().map_err(String::clone)?;
         let spirv_key = input.spirv_key(words);
         let made = registry.compiled.get_or_make(spirv_key, registry, || {
             if let Some(binary) = stored_spirv(&spirv_key) {
-                match maker.create(&input.desc(ShaderCode::Binary(&binary))) {
+                match timed("shader.binary_ns", || maker.create(&input.desc(ShaderCode::Binary(&binary)))) {
                     Ok(shader) => return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary)),
                     Err(err) => {
                         if first_refusal(&spirv_key) {
@@ -487,8 +492,7 @@ fn stage_in(
                     }
                 }
             }
-            maker
-                .create(&input.desc(ShaderCode::Spirv(words)))
+            timed("shader.driver_ns", || maker.create(&input.desc(ShaderCode::Spirv(words))))
                 .map(|shader| (registry.compiled(shader, Some(spirv_key)), Made::Compiled))
         });
         made.map(|(compiled, how)| (compiled, if how == Made::Registry { Made::Shared } else { how }))
@@ -569,6 +573,7 @@ pub(crate) struct Bound {
     len: usize,
     id: BoundId,
     variant: Option<u32>,
+    pub(super) native_compute: bool,
     programs: [u32; 4],
     _objects: Box<[Arc<StageObject>]>,
 }
@@ -606,7 +611,16 @@ impl Bound {
             }
             (shaders[slot], serials[slot]) = (object.compiled.shader, object.compiled.serial);
         }
-        Ok(Self { bits, shaders, len: set.len(), id: BoundId(serials), variant: None, programs: [0; 4], _objects: objects.into() })
+        Ok(Self {
+            bits,
+            shaders,
+            len: set.len(),
+            id: BoundId(serials),
+            variant: None,
+            native_compute: false,
+            programs: [0; 4],
+            _objects: objects.into(),
+        })
     }
 
     pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {

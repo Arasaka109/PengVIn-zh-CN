@@ -141,7 +141,7 @@ fn shadow_batch(launch: &Launch<'_>) -> Decision {
 }
 
 fn batches_shadows(gpus: &[Gpu]) -> bool {
-    gpus.iter().any(|gpu| gpu.vendor == AMD && gpu.rdna4())
+    gpus.iter().any(|gpu| gpu.vendor == AMD && crate::run::driver::rdna4(gpu))
 }
 
 pub fn slot2_demand(decided: &Decision, local_mib: Option<u64>, integrated: bool, retail_hooks: bool) -> (bool, &str) {

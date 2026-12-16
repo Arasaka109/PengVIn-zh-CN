@@ -26,6 +26,11 @@ impl CardViews {
 impl Card for CardViews {
     type Texture = HostTexture;
     type View = VkImageView;
+    type PendingEnd = ();
+
+    fn has_pins(&self) -> bool {
+        false
+    }
 
     fn levels(&self, texture: &HostTexture) -> u32 {
         texture.desc().mip_levels.max(1)
@@ -233,6 +238,7 @@ mod tests {
     impl<const S: u8> Card for Numbered<S> {
         type Texture = u32;
         type View = u64;
+        type PendingEnd = ();
 
         fn levels(&self, _: &u32) -> u32 {
             1

@@ -191,6 +191,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" => display.frame_generation != FrameGeneration::Off,
+        "display.fsr_paced" => fsr_gen && (!mfg || display.frame_generation_frames.get() == 2),
         "display.mfg_lean" | "display.mfg_decisive" => mfg && display.frame_generation_frames.get() >= 3,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
@@ -1095,7 +1096,7 @@ mod tests {
         assert!(rows.iter().all(|(entry, _)| entry.group == "Display"));
         assert_eq!(sections(&rows), ["Window", "Picture", "Camera and HUD", "HDR"]);
         let overlays = super::rows(entries, &["Overlays"], "Overlays", "");
-        assert_eq!(sections(&overlays), ["Performance overlay", "MangoHud"]);
+        assert_eq!(sections(&overlays), ["Performance overlay", "MangoHud", "Achievements"]);
         // The title's own graphics settings wait for "Show advanced"; a search finds them anyway.
         let graphics = super::rows(entries, &["Graphics"], "Graphics", "");
         assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);

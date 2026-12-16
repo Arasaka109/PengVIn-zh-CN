@@ -2807,6 +2807,7 @@ mod x11_host {
             self.held_exit(&connected);
             let touring = pengvin_loader::tour_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
+            let wake_player = pengvin_loader::route::downtown::movement_nudge();
             self.results_pad = if focused {
                 connected
                     .iter()
@@ -2819,7 +2820,7 @@ mod x11_host {
                 [None; PADS],
                 &mut self.pad_slots,
                 &connected,
-                scripts(self.benchmark_accept) || touring.is_some() || downtown_nudge,
+                scripts(self.benchmark_accept) || touring.is_some() || downtown_nudge || wake_player,
             );
             let results = pengvin_gpu::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
@@ -2854,7 +2855,7 @@ mod x11_host {
             }
             let drop_pads = !pad_active && touring.is_none();
             let mirror_scripted = focused || touring.is_some();
-            let (pads, own) = script_slot_zero(
+            let (mut pads, own) = script_slot_zero(
                 pads,
                 drop_pads,
                 mirror_scripted,
@@ -2862,6 +2863,11 @@ mod x11_host {
                 touring,
                 downtown_nudge,
             );
+            if wake_player && !results && !dismissing_pause {
+                if let Some(pad) = &mut pads[0] {
+                    pad.left_y = 1.0;
+                }
+            }
             let (filtered, own) = if mods_active {
                 let input = self.results_pad;
                 let has_pad = self.pad_slots.iter().any(Option::is_some);

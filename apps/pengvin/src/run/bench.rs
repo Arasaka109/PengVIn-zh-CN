@@ -24,6 +24,8 @@ pub enum Bench {
     Downtown,
     /// The camera turned for 60 s at the tour's downtown stop.
     Spin,
+    #[value(hide = true)]
+    Stability,
     /// The camera alone along the streets of six tour stops, then a fast straight road: 289 s.
     Flight,
 }
@@ -46,8 +48,8 @@ impl Bench {
                 ..tour(Tours::Tour)
             },
             Self::Downtown => route(Route::Downtown),
-            Self::Spin => ScriptLayer {
-                spin: Some(SPIN_MS),
+            Self::Spin | Self::Stability => ScriptLayer {
+                spin: Some(if self == Self::Stability { 1_200_000 } else { SPIN_MS }),
                 ..tour(Tours::Spin)
             },
             Self::Flight => route(Route::Flight(Text::BuiltIn(Flights::Streets))),

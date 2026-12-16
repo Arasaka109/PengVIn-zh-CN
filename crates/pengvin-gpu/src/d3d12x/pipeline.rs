@@ -2019,8 +2019,12 @@ fn use_merged(vk: &backend::VkBackend, input: &StageInput, program: u32, counted
 
 fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     let vk = backend::get()?;
-    let opts = compact_compute_options(cs, counted);
+    let mut opts = compact_compute_options(cs, counted);
     let code = cs.patched_code();
+    if super::dispatch_time::studying() {
+        opts.native_override =
+            super::native::select(&code, &backend::shader_options(&code, &opts, false));
+    }
     if backend::shader_target().nvidia_shapes
         && let Some(bound) = use_merged(vk, &compute_input(vk, &code, &opts), cs.code.program_id(), counted)
     {
@@ -2036,7 +2040,10 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     Bound::compute(stage.object)
         .inspect_err(|why| tracing::error!(%why, "a compute stage's object cannot be bound: its dispatches are skipped"))
         .ok()
-        .map(|bound| bound.of_programs([cs.code.program_id(), 0, 0, 0]))
+        .map(|mut bound| {
+            bound.native_compute = opts.native_override.is_some();
+            bound.of_programs([cs.code.program_id(), 0, 0, 0])
+        })
 }
 
 /// `in_store` is false for a key whose stored entry made no object and was not rewritten since

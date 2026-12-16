@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pengvin_core::{achievements, exit_sign};
 
@@ -294,10 +294,14 @@ pub(crate) struct Surface {
     pub(crate) alpha: Vec<u8>,
     pub(crate) x: i32,
     pub(crate) y: i32,
+    pub(crate) rect: Option<[f32; 4]>,
 }
 
 impl Surface {
     fn placement(&self, extent: VkExtent2D) -> [f32; 4] {
+        if let Some(rect) = self.rect {
+            return rect;
+        }
         let w = extent.width.max(1) as f32;
         let h = extent.height.max(1) as f32;
         [
@@ -363,7 +367,7 @@ pub(crate) fn paint_exit_surface(held: f32, extent: VkExtent2D) -> Option<Surfac
 
     let x = ((extent.width as i32 - total_w) / 2).max(0);
     let y = (extent.height as i32 / 20).clamp(0, (extent.height as i32 - total_h).max(0));
-    Some(Surface { canvas, alpha, x, y })
+    Some(Surface { canvas, alpha, x, y, rect: None })
 }
 
 pub(crate) fn paint_achievement_toast(
@@ -373,13 +377,20 @@ pub(crate) fn paint_achievement_toast(
     if extent.width < 320 || extent.height < 180 || toast.alpha <= 0.01 {
         return None;
     }
-    let atlas = font::atlas_for_rows(extent.height);
+    let target_card_h = (extent.height as f32 / 11.0).max(1.0);
+    let disp_card_w = (target_card_h * (432.0 / 74.0)).min((extent.width as f32 * 0.90).max(1.0));
+    let disp_card_h = disp_card_w * (74.0 / 432.0);
+    let atlases = font::atlases();
+    let atlas = atlases
+        .iter()
+        .find(|a| 74.0 * (a.scale_milli as f32 / 1000.0) >= disp_card_h)
+        .unwrap_or_else(|| atlases.last().expect("atlases non-empty"));
     let scale = atlas.scale_milli as f32 / 1000.0;
     let px = |units: f32| -> i32 { (units * scale).round() as i32 };
 
     let shadow = px(10.0).max(4);
-    let card_w = px(432.0).min((extent.width as i32 - 2 * shadow - px(24.0)).max(px(280.0)));
-    let card_h = px(74.0).max(px(56.0));
+    let card_w = px(432.0);
+    let card_h = px(74.0);
     let radius = card_h as f32 * 0.5;
     let bar_h = px(3.0).max(2);
     let total_w = card_w + 2 * shadow;
@@ -402,18 +413,44 @@ pub(crate) fn paint_achievement_toast(
     let right = cx + card_w;
     let mid_y = cy + card_h / 2;
 
-    // Left badge: compact dark circle with PengVIn icon red ring and trophy outline icon
-    let badge_d = px(42.0);
+    // Left badge: dark circle with PengVIn icon red ring and circular-cropped icon (or trophy fallback)
+    let badge_d = px(48.0);
     let badge_r = badge_d as f32 * 0.5;
-    let badge_cx = (cx + px(16.0)) as f32 + badge_r;
+    let badge_cx = (cx + px(14.0)) as f32 + badge_r;
     let badge_cy = mid_y as f32;
     let ring_t = (1.8 * scale).max(1.5);
     fill_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, RAISED);
+    if !toast
+        .icon
+        .as_deref()
+        .is_some_and(|path| draw_badge_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r - ring_t * 0.4, path))
+    {
+        draw_trophy_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_d as f32 * 0.45, scale, ICON_RED);
+    }
+    if toast.gamerscore == 0 {
+        // Platinum highlight: soft pulsing red radial glow all around the circular badge.
+        let pulse = 0.5 + 0.5 * ((1.0 - toast.progress) * std::f32::consts::TAU).sin();
+        for (step, base_alpha) in [(1.0f32, 92.0f32), (2.2, 46.0), (3.5, 22.0)] {
+            let glow_a = (base_alpha * (0.55 + 0.45 * pulse)).round().clamp(0.0, 255.0) as u8;
+            stroke_circle(
+                &mut canvas,
+                &mut alpha,
+                badge_cx,
+                badge_cy,
+                badge_r + ring_t * step,
+                ring_t * 1.4,
+                ICON_RED.alpha(glow_a),
+            );
+        }
+    }
     stroke_circle(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r, ring_t, ICON_RED);
-    draw_trophy_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_d as f32 * 0.45, scale, ICON_RED);
 
-    // Right gamerscore chip: compact dark red pill with lighter red text
-    let chip_label = format!("+{} G", toast.gamerscore);
+    // Right gamerscore / Platinum chip
+    let chip_label = if toast.gamerscore == 0 {
+        "Platinum".to_string()
+    } else {
+        format!("+{} G", toast.gamerscore)
+    };
     let chip_h = px(26.0).max(px(20.0));
     let chip_pad_x = px(11.0);
     let chip_tw = canvas.text_width(Font::Label, &chip_label, 0);
@@ -453,37 +490,52 @@ pub(crate) fn paint_achievement_toast(
     let right_room = ((chip_left - px(10.0)) - pill_center_x).max(px(40.0));
     let text_room = left_room.min(right_room) * 2;
 
-    let unlocked_line = canvas.fit_text(Font::Value, "Achievement unlocked", text_room);
-    let name_line = canvas.fit_text(Font::Value, &toast.name, text_room);
+    const NAME_SIZE_MULT: f64 = 1.25;
+    let name_line = canvas.fit_scaled_text(Font::Value, &toast.name, NAME_SIZE_MULT, text_room);
     let desc_line = canvas.fit_text(Font::Label, &toast.description, text_room);
 
-    canvas.text(
-        pill_center_x,
-        cy + px(23.0),
-        Font::Value,
-        &unlocked_line,
-        ICON_RED,
-        Align::Center,
-        0,
-    );
-    canvas.text(
-        pill_center_x,
-        cy + px(41.0),
-        Font::Value,
-        &name_line,
-        TEXT,
-        Align::Center,
-        0,
-    );
-    canvas.text(
-        pill_center_x,
-        cy + px(58.0),
-        Font::Label,
-        &desc_line,
-        MUTED,
-        Align::Center,
-        0,
-    );
+    let big_atlas = font::atlases().last().expect("atlases non-empty");
+    let big_scale =
+        (f64::from(atlas.scale_milli) * NAME_SIZE_MULT / f64::from(big_atlas.scale_milli)) as f32;
+    let name_cap = (-f32::from(big_atlas.glyph(Font::Value, 'H').top)) * big_scale;
+    let desc_cap = -f32::from(atlas.glyph(Font::Label, 'H').top);
+    let stack_mid_y = (cy + (card_h - bar_h) / 2) as f32;
+
+    if desc_line.is_empty() {
+        let name_y = (stack_mid_y + name_cap * 0.5).round() as i32;
+        canvas.scaled_text(
+            pill_center_x,
+            name_y,
+            Font::Value,
+            NAME_SIZE_MULT,
+            &name_line,
+            TEXT,
+            Align::Center,
+        );
+    } else {
+        let line_gap = 8.0 * scale;
+        let block_h = name_cap + line_gap + desc_cap;
+        let name_y = (stack_mid_y - block_h * 0.5 + name_cap).round() as i32;
+        let desc_y = (stack_mid_y + block_h * 0.5).round() as i32;
+        canvas.scaled_text(
+            pill_center_x,
+            name_y,
+            Font::Value,
+            NAME_SIZE_MULT,
+            &name_line,
+            TEXT,
+            Align::Center,
+        );
+        canvas.text(
+            pill_center_x,
+            desc_y,
+            Font::Label,
+            &desc_line,
+            MUTED,
+            Align::Center,
+            0,
+        );
+    }
 
     // Apply overall toast fade alpha
     let fade = toast.alpha.clamp(0.0, 1.0);
@@ -493,11 +545,28 @@ pub(crate) fn paint_achievement_toast(
         }
     }
 
-    let x = ((extent.width as i32 - total_w) / 2).max(0);
-    let base_y = (extent.height as i32 - total_h - px(28.0)).max(0);
-    let slide_px = (toast.slide.clamp(0.0, 1.0) * px(36.0) as f32).round() as i32;
-    let y = (base_y + slide_px).clamp(0, (extent.height as i32 - total_h).max(0));
-    Some(Surface { canvas, alpha, x, y })
+    let disp_ratio = disp_card_h / card_h as f32;
+    let disp_total_w = total_w as f32 * disp_ratio;
+    let disp_total_h = total_h as f32 * disp_ratio;
+    let ext_w = extent.width as f32;
+    let ext_h = extent.height as f32;
+    let disp_x = ((ext_w - disp_total_w) * 0.5).max(0.0);
+    let disp_margin = 28.0 * scale * disp_ratio;
+    let disp_slide = toast.slide.clamp(0.0, 1.0) * (36.0 * scale * disp_ratio);
+    let disp_y = (ext_h - disp_total_h - disp_margin + disp_slide).clamp(0.0, (ext_h - disp_total_h).max(0.0));
+    let rect = Some([
+        disp_x / ext_w,
+        disp_y / ext_h,
+        (disp_x + disp_total_w) / ext_w,
+        (disp_y + disp_total_h) / ext_h,
+    ]);
+    Some(Surface {
+        canvas,
+        alpha,
+        x: disp_x.round() as i32,
+        y: disp_y.round() as i32,
+        rect,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -827,6 +896,64 @@ fn stroke_circle(canvas: &mut Canvas, alpha: &mut [u8], cx: f32, cy: f32, r: f32
     }
 }
 
+fn draw_badge_icon(
+    canvas: &mut Canvas,
+    alpha: &mut [u8],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    path: &str,
+) -> bool {
+    let side = (r * 2.0).ceil().max(1.0) as u32;
+    let Some(img) = load_cached_badge_icon(path, side) else {
+        return false;
+    };
+    let left = (cx - r).floor() as i32;
+    let top = (cy - r).floor() as i32;
+    let right = (cx + r).ceil() as i32;
+    let bottom = (cy + r).ceil() as i32;
+    let w_f = side as f32;
+    for row in top..=bottom {
+        let py = row as f32 + 0.5;
+        let iy = ((py - (cy - r)) / (2.0 * r) * w_f).floor() as i32;
+        if iy < 0 || iy >= side as i32 {
+            continue;
+        }
+        for col in left..=right {
+            let px = col as f32 + 0.5;
+            let cov = (r + 0.5 - (px - cx).hypot(py - cy)).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let ix = ((px - (cx - r)) / (2.0 * r) * w_f).floor() as i32;
+            if ix < 0 || ix >= side as i32 {
+                continue;
+            }
+            let p = img.get_pixel(ix as u32, iy as u32).0;
+            paint_over(canvas, alpha, col, row, Colour(p[0], p[1], p[2], p[3]), cov);
+        }
+    }
+    true
+}
+
+fn load_cached_badge_icon(path: &str, side: u32) -> Option<image::RgbaImage> {
+    static CACHE: Mutex<Option<(String, u32, Option<image::RgbaImage>)>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_path, cached_side, cached_img)) = guard.as_ref()
+        && cached_path == path
+        && *cached_side == side
+    {
+        return cached_img.clone();
+    }
+    let loaded = image::ImageReader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.decode().ok())
+        .map(|decoded| decoded.resize_to_fill(side, side, image::imageops::FilterType::Triangle).to_rgba8());
+    *guard = Some((path.to_owned(), side, loaded.clone()));
+    loaded
+}
+
 fn draw_trophy_icon(canvas: &mut Canvas, alpha: &mut [u8], cx: f32, cy: f32, size: f32, scale: f32, c: Colour) {
     let t = (1.7 * scale).max(1.2);
     let s = size * 0.5;
@@ -914,18 +1041,61 @@ mod tests {
             name: "Welcome to the Coast".into(),
             description: "Complete the opening prologue.".into(),
             gamerscore: 15,
+            icon: None,
             alpha: 1.0,
             slide: 0.0,
             progress: 1.0,
         };
         let surface = paint_achievement_toast(&full, extent).expect("toast paints");
-        assert!(surface.x >= 0 && surface.y >= 0);
-        assert!(surface.x + surface.canvas.width as i32 <= extent.width as i32);
-        assert!(surface.y + surface.canvas.height as i32 <= extent.height as i32);
+        let [l, t, r, b] = surface.placement(extent);
+        assert!(l >= 0.0 && t >= 0.0 && r <= 1.0 && b <= 1.0);
+        // Same proportional screen-height occupancy across resolutions and aspect ratios (1/11th height).
+        let small = VkExtent2D { width: 800, height: 600 };
+        let ultrawide = VkExtent2D { width: 3440, height: 1440 };
+        let large = VkExtent2D { width: 3840, height: 2160 };
+        let [_, st, _, sb] = paint_achievement_toast(&full, small).unwrap().placement(small);
+        let [_, ut, _, ub] = paint_achievement_toast(&full, ultrawide).unwrap().placement(ultrawide);
+        let [_, lt, _, lb] = paint_achievement_toast(&full, large).unwrap().placement(large);
+        assert!(((sb - st) - (lb - lt)).abs() < 0.005, "height fraction should match across 4:3 and 4K");
+        assert!(((ub - ut) - (lb - lt)).abs() < 0.005, "height fraction should match across 21:9 and 4K");
 
         let mid = achievements::ToastView { progress: 0.5, ..full.clone() };
         let mid_surface = paint_achievement_toast(&mid, extent).expect("mid toast paints");
         assert_ne!(surface.canvas.pixels, mid_surface.canvas.pixels, "progress bar shrinks cleanly");
+
+        let dir = tempfile::tempdir().unwrap();
+        let icon_path = dir.path().join("badge.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0x22, 0xbb, 0x44, 0xff]))
+            .save(&icon_path)
+            .unwrap();
+        let with_icon = achievements::ToastView {
+            icon: Some(icon_path.to_string_lossy().into_owned()),
+            ..full.clone()
+        };
+        let icon_surface = paint_achievement_toast(&with_icon, extent).expect("icon toast paints");
+        assert_ne!(surface.canvas.pixels, icon_surface.canvas.pixels, "cached icon paints inside badge");
+
+        // Missing or unreadable icon paths cache the failure and fall back cleanly to trophy rendering.
+        let broken_path = dir.path().join("corrupt.png");
+        std::fs::write(&broken_path, b"not-an-image").unwrap();
+        let broken_icon = achievements::ToastView {
+            icon: Some(broken_path.to_string_lossy().into_owned()),
+            ..full.clone()
+        };
+        let fallback_surface = paint_achievement_toast(&broken_icon, extent).expect("broken icon falls back");
+        assert_eq!(fallback_surface.canvas.pixels, surface.canvas.pixels);
+        std::fs::write(&broken_path, std::fs::read(&icon_path).unwrap()).unwrap();
+        let cached_miss_surface = paint_achievement_toast(&broken_icon, extent).expect("negative cache avoids re-open");
+        assert_eq!(cached_miss_surface.canvas.pixels, surface.canvas.pixels);
+
+        let no_desc = achievements::ToastView { description: String::new(), ..full.clone() };
+        assert!(paint_achievement_toast(&no_desc, extent).is_some());
+
+        let long_name = achievements::ToastView {
+            name: "A Very Long Achievement Name That Should Truncate Cleanly".into(),
+            ..full.clone()
+        };
+        assert!(paint_achievement_toast(&long_name, extent).is_some());
 
         let hidden = achievements::ToastView { alpha: 0.0, ..full };
         assert!(paint_achievement_toast(&hidden, extent).is_none());

@@ -4,6 +4,7 @@ mod captures;
 mod benchmark;
 mod details;
 mod dev;
+mod experiments;
 mod logs;
 mod mods;
 mod notices;
@@ -24,8 +25,8 @@ use pengvin_core::config::Source;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact, RunStat,
-    SettingItem, StepState, Theme,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact,
+    RunStat, SettingItem, StepState, Theme,
 };
 
 use crate::graphics_ui;
@@ -140,6 +141,10 @@ struct App {
     state: RefCell<State>,
     feed: Arc<Feed>,
     update_timer: slint::Timer,
+    experiment_timer: slint::Timer,
+    experiment_shaders: std::cell::RefCell<shaders::Preparation>,
+    experiments: RefCell<Option<Arc<experiments::Session>>>,
+    studio_data: RefCell<experiments::Studio>,
     settings: Rc<VecModel<SettingItem>>,
     bindings: RefCell<Option<bindings::Editor>>,
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
@@ -364,6 +369,7 @@ impl App {
             summary.unlocked as f32 / summary.total as f32
         };
         let app = self.app();
+        app.set_achievements_populated(pengvin_core::achievements::is_catalog_populated());
         app.set_achievements_count(s(format!("{} / {}", summary.unlocked, summary.total)));
         app.set_achievements_detail(s(format!(
             "{} of {} unlocked · {} / {} G ({pct}%)",
@@ -373,40 +379,65 @@ impl App {
         app.set_achievements_filter(state.achievements_filter);
 
         let filter = state.achievements_filter;
-        let rows: Vec<pengvin_gui::AchievementItem> = items
-            .iter()
-            .filter(|a| match filter {
+        let mut platinum: Option<pengvin_gui::AchievementItem> = None;
+        let mut unlocked_rows = Vec::new();
+        let mut locked_rows = Vec::new();
+        let mut hidden_rows = Vec::new();
+        for a in items {
+            let matches_filter = match filter {
                 1 => a.unlocked,
                 2 => !a.unlocked,
                 _ => true,
-            })
-            .map(|a| {
-                let (has_icon, icon) = a
-                    .icon
-                    .as_deref()
-                    .and_then(|p| slint::Image::load_from_path(Path::new(p)).ok())
-                    .map_or_else(|| (false, slint::Image::default()), |img| (true, img));
-                let revealed = state.revealed_achievements.contains(&a.id);
-                pengvin_gui::AchievementItem {
-                    id: s(&a.id),
-                    name: s(&a.name),
-                    description: s(if a.unlocked || !a.hidden || revealed {
-                        &a.description
-                    } else {
-                        &a.locked_description
-                    }),
-                    gamerscore: a.gamerscore as i32,
-                    unlocked: a.unlocked,
-                    unlocked_at: s(pengvin_core::achievements::format_timestamp(a.unlocked_at)),
-                    progress: a.progress as i32,
-                    hidden: a.hidden,
-                    revealed,
-                    has_icon,
-                    icon,
-                }
-            })
-            .collect();
-        app.set_achievements(view::model(rows));
+            };
+            if !matches_filter {
+                continue;
+            }
+            let (has_icon, icon) = a
+                .icon
+                .as_deref()
+                .and_then(|p| slint::Image::load_from_path(Path::new(p)).ok())
+                .map_or_else(|| (false, slint::Image::default()), |img| (true, img));
+            let revealed = state.revealed_achievements.contains(&a.id);
+            let item = pengvin_gui::AchievementItem {
+                id: s(&a.id),
+                name: s(&a.name),
+                description: s(if a.unlocked || !a.hidden || revealed {
+                    &a.description
+                } else {
+                    &a.locked_description
+                }),
+                gamerscore: a.gamerscore as i32,
+                unlocked: a.unlocked,
+                unlocked_at: s(pengvin_core::achievements::format_timestamp(a.unlocked_at)),
+                progress: a.progress as i32,
+                hidden: a.hidden,
+                revealed,
+                has_icon,
+                icon,
+            };
+            if a.gamerscore == 0 && platinum.is_none() {
+                platinum = Some(item);
+            } else if a.unlocked {
+                unlocked_rows.push(item);
+            } else if a.hidden {
+                hidden_rows.push(item);
+            } else {
+                locked_rows.push(item);
+            }
+        }
+        match platinum {
+            Some(item) => {
+                app.set_has_platinum(true);
+                app.set_platinum_achievement(item);
+            }
+            None => {
+                app.set_has_platinum(false);
+                app.set_platinum_achievement(pengvin_gui::AchievementItem::default());
+            }
+        }
+        app.set_unlocked_achievements(view::model(unlocked_rows));
+        app.set_locked_achievements(view::model(locked_rows));
+        app.set_hidden_achievements(view::model(hidden_rows));
     }
 
     fn fill_steps(&self) {
@@ -962,6 +993,7 @@ impl App {
             (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)), state.config.clone(), without_mods)
         };
         let (profile, gpu, config, without_mods) = profile;
+        let experiments = self.experiments.borrow().clone();
         if activity == Activity::Playing
             && let Some((vendor, device)) = gpu
             && let Err(error) = self.state.borrow_mut().preferences.set_gpu(format!("{vendor:04x}:{device:04x}"))
@@ -985,8 +1017,10 @@ impl App {
         match activity {
             Activity::Idle => {}
             Activity::Playing => work(move || {
+                if let Some(session) = &experiments { session.stop_for_play(); }
                 let flags = if without_mods { vec![settings::Flag::without_mods()] } else { Vec::new() };
                 let _ = run::play(Asked { file: config, profile, flags }, gpu, &reporter);
+                if let Some(session) = &experiments { session.resume(); }
                 Done::Played
             }),
             Activity::SettingUp(step) => {
@@ -1029,7 +1063,12 @@ impl App {
             Activity::Benchmarking => {
                 app.set_page(Page::Benchmark);
                 app.set_benchmark_status(s("Starting benchmark…"));
-                work(move || Done::Benchmarked(benchmark::run(config.as_deref(), profile.as_deref(), &reporter)));
+                work(move || {
+                    if let Some(session) = &experiments { session.stop_for_play(); }
+                    let ran = benchmark::run(config.as_deref(), profile.as_deref(), &reporter);
+                    if let Some(session) = &experiments { session.resume(); }
+                    Done::Benchmarked(ran)
+                });
             }
         }
     }
@@ -1229,7 +1268,6 @@ impl App {
         }
     }
 
-    /// Focus back on the window reads the file again: the in-game menu may have saved since.
     fn window_event(&self, event: &winit::event::WindowEvent) {
         if matches!(event, winit::event::WindowEvent::Focused(true)) {
             self.refresh();
@@ -1297,6 +1335,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.app().set_message(s(""));
+                self.refresh_experiments();
                 self.refresh();
             }
             Err(failure) => self.app().set_message(s(failure.message())),
@@ -1451,6 +1490,18 @@ impl App {
         if let Err(error) = state.preferences.set_profile(profile) {
             self.app().set_message(s(error.message()));
         }
+        drop(state);
+        self.refresh_experiments();
+    }
+
+    fn refresh_experiments(&self) {
+        if self.experiments.borrow().is_some() && (self.lab().get_ready() || self.lab().get_checking() || self.lab().get_session().automatic) {
+            self.lab().set_ready(false);
+            self.lab().set_gpu(s(""));
+            self.lab().set_experiments(ModelRc::default());
+            self.dismiss_experiment_detail();
+            self.experiment_command("refresh", "");
+        }
     }
 
     fn repaired(&self) {
@@ -1535,6 +1586,8 @@ impl App {
         if let Some(profile) = &state.profile {
             next.arg(format!("--profile={profile}"));
         }
+        drop(state);
+        self.close_experiments();
         let error = next.exec();
         self.app().set_update_message(s("Couldn’t restart PengVIn"));
         self.app().set_update_error(s(error.to_string()));
@@ -1592,9 +1645,21 @@ impl App {
             me.bindings.borrow_mut().take();
             me.state.borrow().log_search.store(true, Ordering::Relaxed);
             me.app().set_focus_key(s(""));
+            if me.app().get_page() == Page::Experiments {
+                me.dismiss_experiment_detail();
+            }
             me.app().set_page(page);
             match page {
                 Page::Logs => me.fill_logs(),
+                Page::Experiments => {
+                    if me.state.borrow().preferences.experiments_seen() {
+                        me.lab().invoke_browse();
+                    } else {
+                        me.lab().set_intro(true);
+                        let saved = me.state.borrow_mut().preferences.mark_experiments_seen();
+                        me.preference_saved(saved);
+                    }
+                }
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
                 Page::Setup | Page::Updates => me.show_output(),
@@ -1624,6 +1689,7 @@ impl App {
         });
         let me = self.clone();
         app.on_benchmark(move || me.start(Activity::Benchmarking));
+        self.wire_experiments();
         let me = self.clone();
         app.on_export_benchmark(move |id| me.export_benchmark(&id));
         let me = self.clone();
@@ -1806,15 +1872,26 @@ impl App {
         app.on_search_log(move |_| me.show_log());
         let me = self.clone();
         app.on_open_achievements(move || {
+            me.state.borrow_mut().revealed_achievements.clear();
             me.reload_achievements();
             me.app().set_achievements_edit(false);
             me.app().set_achievements_reset_confirm(false);
             me.app().set_achievements_reset_seconds(3);
+            if !me.app().get_achievements_syncing() {
+                me.app().set_achievements_populate_open(false);
+                me.app().set_achievements_sync_error(s(""));
+            }
             me.app().set_achievements_open(true);
         });
         let me = self.clone();
         app.on_close_achievements(move || {
+            if me.app().get_achievements_syncing() {
+                return;
+            }
+            me.state.borrow_mut().revealed_achievements.clear();
             me.app().set_achievements_reset_confirm(false);
+            me.app().set_achievements_populate_open(false);
+            me.app().set_achievements_sync_error(s(""));
             me.app().set_achievements_edit(false);
             me.app().set_achievements_open(false);
         });
@@ -1876,9 +1953,58 @@ impl App {
             me.reload_achievements();
         });
         let me = self.clone();
+        app.on_open_populate_achievements(move || {
+            me.app().set_achievements_sync_error(s(""));
+            me.app().set_achievements_populate_open(true);
+        });
+        let me = self.clone();
+        app.on_cancel_populate_achievements(move || {
+            if !me.app().get_achievements_syncing() {
+                me.app().set_achievements_populate_open(false);
+                me.app().set_achievements_sync_error(s(""));
+            }
+        });
+        let me = self.clone();
+        app.on_submit_populate_achievements(move |api_key| {
+            if me.app().get_achievements_syncing() {
+                return;
+            }
+            let key = api_key.to_string();
+            let game_dir = me
+                .state
+                .borrow()
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.loaded.as_ref().ok())
+                .and_then(|loaded| loaded.resolved.settings.game.as_deref())
+                .map(Path::to_path_buf);
+            me.app().set_achievements_sync_error(s(""));
+            me.app().set_achievements_syncing(true);
+            std::thread::spawn(move || {
+                let res = crate::openxbl::fetch_and_populate(game_dir.as_deref(), &key);
+                post(move |app| {
+                    app.app().set_achievements_syncing(false);
+                    match res {
+                        Ok(_count) => {
+                            app.app().set_achievements_api_key(s(""));
+                            app.app().set_achievements_populate_open(false);
+                            app.app().set_achievements_sync_error(s(""));
+                            app.reload_achievements();
+                        }
+                        Err(err) => {
+                            app.app().set_achievements_sync_error(s(err));
+                        }
+                    }
+                });
+            });
+        });
+        let me = self.clone();
         self.ui.window().on_winit_window_event(move |_, event| {
             pengvin_gui::controller::window_event(&me.ui, event);
             me.window_event(event);
+            if me.app().get_page() == Page::Experiments && me.experiment_back(event) {
+                return EventResult::PreventDefault;
+            }
             EventResult::Propagate
         });
         let me = self.clone();
@@ -1887,6 +2013,7 @@ impl App {
                 me.app().set_message(s("Save or discard your key changes first."));
                 return CloseRequestResponse::KeepWindowShown;
             }
+            me.close_experiments();
             if me.state.borrow().activity == Activity::Idle {
                 let _ = slint::quit_event_loop();
             } else {
@@ -1916,6 +2043,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("setup", Page::Setup),
         ("updates", Page::Updates),
         ("benchmark", Page::Benchmark),
+        ("experiments", Page::Experiments),
         ("mods", Page::Mods),
     ];
     for (name, page) in pages {
@@ -1944,6 +2072,61 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_new_profile_name(s(""));
+    app.app().set_page(Page::Experiments);
+    app.lab().set_gpu(s("AMD Radeon RX 9070 XT"));
+    app.lab().set_ready(true);
+    app.lab().set_experiments(view::model(vec![
+        pengvin_gui::RunOffer {
+            key: s("1"),
+            title: s("Shader cache comparison"),
+            purpose: s("Shader preparation time"),
+            estimate: s("~18 min"),
+            facts: view::model(vec![
+                experiments::fact("Source", "Build 1\nBuild 2"),
+                experiments::fact("Shader cache", "Cold"),
+                experiments::fact("Shares", "Shader compilation"),
+            ]),
+            ..Default::default()
+        },
+        pengvin_gui::RunOffer {
+            key: s("2"),
+            title: s("AMD GPU performance"),
+            purpose: s("Average FPS, 1% low and frame times"),
+            estimate: s("~7 min"),
+            ..Default::default()
+        },
+    ]));
+    surface.save(&folder.join("experiments.png"))?;
+    pengvin_gui::navigation::activate(&app.ui, "Automatic runs")?;
+    surface.save(&folder.join("experiments-confirm.png"))?;
+    pengvin_gui::navigation::dismiss_popup(&app.ui);
+    use pengvin_experiments::session::{
+        Event, FrameProgress, Mode, Pace, Progress, RouteProgress, Stage,
+    };
+    app.experiment_event(Event::Progress {
+        id: 1,
+        device: false,
+        title: "Shader cache comparison".into(),
+        progress: Progress {
+            stage: Stage::Benchmarking,
+            mode: Mode::Performance,
+            pass: 2,
+            total: 2,
+            elapsed: 134,
+            stage_started: Some(37),
+            shaders: None,
+            frames: Some(FrameProgress {
+                done: 3659,
+                advanced: 134,
+                pace: Some(Pace {
+                    expected: 354,
+                    route: Some(RouteProgress { permille: 200, advanced: 133 }),
+                }),
+            }),
+        },
+        tasks: None,
+    });
+    surface.save(&folder.join("experiments-running.png"))?;
     if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
         app.show_details(&export.run_id);
         let path = folder.join("details.png");
@@ -1965,7 +2148,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     let (dev, dev_refused) = dev::Dev::load();
     let app = Rc::new(App {
         bindings: RefCell::default(),
-        mods: RefCell::new(mods::Shelf::new(crate::install::mods())),
+        mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
         ui,
         state: RefCell::new(State {
@@ -2006,6 +2189,10 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         }),
         feed: Arc::new(Feed::default()),
         update_timer: slint::Timer::default(),
+        experiment_timer: slint::Timer::default(),
+        experiment_shaders: Default::default(),
+        experiments: RefCell::new(None),
+        studio_data: Default::default(),
         settings: Rc::new(VecModel::default()),
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -2092,6 +2279,7 @@ fn opened(args: Args) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let ran = slint::run_event_loop_until_quit().map_err(failed);
+    app.close_experiments();
     startup.abort();
     drop(controllers.borrow_mut().take());
     APP.with(|slot| slot.borrow_mut().take());
@@ -2138,13 +2326,23 @@ mod tests {
         let dirty = app.app().get_bindings_dirty();
         app.app().invoke_discard_bindings();
         app.state.borrow_mut().activity = Activity::Playing;
+        app.app().set_activity(Shown::Playing);
         for action in [Action::PreviousTab, Action::Cancel] {
             dispatch(&app.ui, action);
             settled(&surface);
             pages.push(app.app().get_page());
         }
 
-        assert_eq!(pages, [Page::Bindings, Page::Bindings, Page::Bindings, Page::Home, Page::Home]);
+        assert_eq!(
+            pages,
+            [
+                Page::Bindings,
+                Page::Bindings,
+                Page::Bindings,
+                Page::Experiments,
+                Page::Experiments
+            ]
+        );
         assert!(dirty);
         assert_eq!(app.state.borrow().activity, Activity::Playing);
         assert!(!app.state.borrow().closing);
