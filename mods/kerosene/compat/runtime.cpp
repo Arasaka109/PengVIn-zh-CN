@@ -282,7 +282,7 @@ void *vhshim_plugin_module() {
     return g_module;
 }
 
-bool vhshim_start(const void *session, void *listeners, uint32_t build, void *module, int (*load)(void *),
+bool vhshim_start(const void *host, void *callbacks, uint32_t build, void *module, int (*load)(void *),
                   void (*unload)(void *)) {
     if (!load || !unload)
         return false;
@@ -291,5 +291,5 @@ bool vhshim_start(const void *session, void *listeners, uint32_t build, void *mo
     g_unload = unload;
     g_port = VhshimPort{sizeof(VhshimPort), build, module, loadPlugin, unloadPlugin, runScript, callKeyboard,
                         swapGuard};
-    return vhshim_attach(session, listeners, &g_port);
+    return vhshim_attach(host, callbacks, &g_port);
 }

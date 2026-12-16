@@ -279,7 +279,7 @@ fn call(n: &Natives<'_>, native: Native, args: &[u64], returns: usize) -> [u64; 
 }
 
 fn moving_in(model: u64) -> Moving {
-    use pengvin_core::menu::{VEHICLES, VehicleCategory};
+    use pengvin_core::menu_vehicles::{VEHICLES, VehicleCategory};
     match VEHICLES.iter().find(|v| v.key == model).map(|v| v.category) {
         Some(VehicleCategory::Planes | VehicleCategory::Helicopters) => Moving::Flying,
         Some(VehicleCategory::Boats) => Moving::Sailing,

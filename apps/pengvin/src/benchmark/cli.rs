@@ -668,32 +668,32 @@ fn refuse_ineligible(asked: &run::Asked) -> Result<(), Failure> {
     }
 }
 
-pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
+/// `mods`: a mod in `title.mods`, or a built-in one, is switched on.
+fn blocker_with_mods(settings: &Settings, mods: bool) -> Option<&'static str> {
     if cfg!(feature = "diagnostics") || pengvin_probe::ON {
         Some("Benchmarks require a build without instrumentation.")
     } else if settings.display.hud {
         Some("Turn off MangoHud to run a benchmark.")
-    } else if !instruments_off(settings) {
-        Some("Disable mods, diagnostic tools, and Vulkan overlays to run a benchmark.")
+    } else if !instruments_off_with_mods(settings, mods) {
+        Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
     } else {
         None
     }
 }
 
-pub(crate) fn instruments_off(settings: &Settings) -> bool {
+pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
+    blocker_with_mods(settings, crate::builtin_mods::has_enabled_mods(settings.title.mods.as_deref()))
+}
+
+fn instruments_off_with_mods(settings: &Settings, mods: bool) -> bool {
     !cfg!(feature = "diagnostics")
         && !pengvin_probe::ON
         && settings.dev.threads_log.is_none()
         && !settings.dev.hold_watchdog
         && !settings.dev.marks
         && settings.dev.present_limit.is_none()
-        && !settings.title.mod_menu
+        && !mods
         && !pengvin_loader::mods::is_active()
-        && settings.title.mods.as_deref().is_none_or(|folder| {
-            pengvin_loader::mods::inventory(folder).is_ok_and(|inventory| {
-                inventory.problem.is_none() && !inventory.files.iter().any(|file| file.enabled)
-            })
-        })
         && settings.dev.script.geometry_probe.is_none()
         && settings.dev.draw_probe.is_none()
         && !settings.display.hud
@@ -707,6 +707,10 @@ pub(crate) fn instruments_off(settings: &Settings) -> bool {
             .env
             .iter()
             .any(|(key, value)| key.as_str() == "MANGOHUD" && value == "1")
+}
+
+pub(crate) fn instruments_off(settings: &Settings) -> bool {
+    instruments_off_with_mods(settings, crate::builtin_mods::has_enabled_mods(settings.title.mods.as_deref()))
 }
 
 pub(crate) fn tool_failure(error: impl std::fmt::Display) -> Failure {
@@ -1346,32 +1350,31 @@ wait
         let mut settings = Settings::default();
         let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
 
-        let cases: &[(&str, &[(&str, &str)], bool, bool)] = &[
-            ("empty folder", &[], false, true),
-            ("disabled loose mods", &[("native.so.disabled", ""), ("_Menu.asi", "")], false, true),
-            ("disabled package", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nenabled=false")], false, true),
-            ("enabled native mod", &[("native.so", "")], false, false),
-            ("enabled PE mod", &[("plugins/Menu.asi", "")], false, false),
-            ("enabled package", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nenabled=true")], false, false),
-            ("broken dependencies", &[("package/lib.so", ""), ("package/mod.toml", "library='lib.so'\nrequires=['missing']")], false, false),
-            ("mod menu enabled", &[], true, false),
+        // (case, files, ids switched on, allowed)
+        let cases: &[(&str, &[&str], &[&str], bool)] = &[
+            ("empty folder", &[], &[], true),
+            ("mods never switched on", &["native.so", "package/lib.so"], &[], true),
+            ("enabled native mod", &["native.so"], &["native"], false),
+            ("enabled package", &["package/lib.so"], &["package"], false),
         ];
-        for &(case, files, mod_menu, allowed) in cases {
+        for &(case, files, on, allowed) in cases {
             let folder = home.path().join(case);
             fs::create_dir(&folder).unwrap();
             settings.title.mods = Some(pengvin_core::paths::Place::new(&folder));
-            for &(name, contents) in files {
+            for &name in files {
                 let path = folder.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, contents).unwrap();
+                fs::write(path, "").unwrap();
             }
-            settings.title.mod_menu = mod_menu;
+            if files.iter().any(|name| name.starts_with("package/")) {
+                fs::write(folder.join("package/mod.toml"), "library = 'lib.so'\n").unwrap();
+            }
+            for &id in on {
+                pengvin_loader::mods::packages::save_enabled_override(&folder, id, true).unwrap();
+            }
             assert_eq!(blocker(&settings).is_none(), allowed && !instrumented, "{case}");
             assert_eq!(instruments_off(&settings), allowed && !instrumented, "{case}");
         }
-        settings.title.mod_menu = false;
-        settings.title.mods = Some(pengvin_core::paths::Place::new(home.path().join("missing")));
-        assert!(blocker(&settings).is_some(), "an unreadable folder cannot prove mods are disabled");
     }
 
     #[test]
@@ -1379,15 +1382,19 @@ wait
         let mut settings = Settings::default();
         if cfg!(feature = "diagnostics") || pengvin_probe::ON {
             assert_eq!(
-                blocker(&settings),
+                blocker_with_mods(&settings, false),
                 Some("Benchmarks require a build without instrumentation.")
             );
             return;
         }
-        assert_eq!(blocker(&settings), None);
+        assert_eq!(blocker_with_mods(&settings, false), None);
+        assert_eq!(
+            blocker_with_mods(&settings, true),
+            Some("Disable diagnostic tools and Vulkan overlays to run a benchmark.")
+        );
         settings.display.hud = true;
         assert_eq!(
-            blocker(&settings),
+            blocker_with_mods(&settings, false),
             Some("Turn off MangoHud to run a benchmark.")
         );
     }

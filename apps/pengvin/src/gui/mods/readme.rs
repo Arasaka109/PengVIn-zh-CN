@@ -42,7 +42,7 @@ const PAD: char = '\u{a0}';
 type Picture = SharedPixelBuffer<Rgba8Pixel>;
 
 /// What tells one version of a README from the next.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Stamp {
     modified: Option<SystemTime>,
     len: u64,
@@ -138,10 +138,10 @@ pub(super) fn find(root: &Path, item: &ModFile) -> Option<PathBuf> {
     if item.packaged {
         return named(folder, "README.md");
     }
-    let library = if item.enabled {
-        item.path.clone()
-    } else {
+    let library = if item.path.extension() == Some(OsStr::new("disabled")) {
         library::other_name(&item.path, false).ok()?
+    } else {
+        item.path.clone()
     };
     let stem = library.file_stem()?.to_str()?;
     mods::data_dir(root, &library)
@@ -151,7 +151,7 @@ pub(super) fn find(root: &Path, item: &ModFile) -> Option<PathBuf> {
 }
 
 /// The file called `name` in `folder`, in any case; the exact name first.
-fn named(folder: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn named(folder: &Path, name: &str) -> Option<PathBuf> {
     let mut found: Vec<_> = fs::read_dir(folder)
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.file_name()))
@@ -162,6 +162,16 @@ fn named(folder: &Path, name: &str) -> Option<PathBuf> {
         .collect();
     found.sort_by_key(|file| (file != name, file.clone()));
     found.first().map(|file| folder.join(file))
+}
+
+/// Parses an embedded Markdown README with optional bundled pictures.
+pub(super) fn parse_inline(text: &str, pictures: &[(&str, &[u8])]) -> Vec<Block> {
+    parse(text, &mut |dest| {
+        pictures
+            .iter()
+            .find(|(name, _)| *name == dest)
+            .and_then(|(_, bytes)| decode_picture(bytes))
+    })
 }
 
 /// The README at `path`, or `None` when it can't be read or is the one in `known`.
@@ -208,15 +218,7 @@ fn beneath(folder: &File, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// The picture a README names, if it is a PNG or JPEG in the README's own folder. An address on the
-/// web is only ever looked up as a path there.
-fn picture(folder: &File, dest: &str) -> Option<Picture> {
-    let path = decoded(dest.split(['?', '#']).next()?)?;
-    let file = beneath(folder, Path::new(&path))
-        .ok()
-        .filter(|file| file.metadata().is_ok_and(|info| info.len() <= MAX_PICTURE))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PICTURE).read_to_end(&mut bytes).ok()?;
+fn decode_picture(bytes: &[u8]) -> Option<Picture> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -235,6 +237,18 @@ fn picture(folder: &File, dest: &str) -> Option<Picture> {
         image.width(),
         image.height(),
     ))
+}
+
+/// The picture a README names, if it is a PNG or JPEG in the README's own folder. An address on the
+/// web is only ever looked up as a path there.
+fn picture(folder: &File, dest: &str) -> Option<Picture> {
+    let path = decoded(dest.split(['?', '#']).next()?)?;
+    let file = beneath(folder, Path::new(&path))
+        .ok()
+        .filter(|file| file.metadata().is_ok_and(|info| info.len() <= MAX_PICTURE))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PICTURE).read_to_end(&mut bytes).ok()?;
+    decode_picture(&bytes)
 }
 
 /// `%20` and the like in a path.

@@ -138,20 +138,8 @@ pengvin_core::section! {
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
         #[title = "Mods folder"]
-        #[help = "Loads .asi, .dll, .so and .luau mods from this folder and its plugins folder."]
-        pub mods: Option<Place> = None,
-        #[title = "Mod menu"]
-        #[help = "Press F11 to open the mod menu."]
-        pub mod_menu: bool = false,
-        #[title = "Mod menu folder"]
-        #[help = "Where the mod menu keeps its scripts."]
-        pub mod_menu_dir: Place = Place::new(paths::state_home().join("mod-menu")),
-        #[title = "Villain Wear"]
-        #[help = "Press F5 to open Villain Wear."]
-        pub villain_wear: bool = true,
-        #[title = "Villain Wear folder"]
-        #[help = "Where Villain Wear keeps its data. Unset uses saves/villain-wear."]
-        pub villain_wear_dir: Option<Place> = None,
+        #[help = "Loads native Linux mods from this folder."]
+        pub mods: Option<Place> = Some(Place::new(crate::install::mods())),
     }
 }
 
@@ -1408,6 +1396,99 @@ pub fn written() -> Option<&'static Written> {
     WRITTEN.get()
 }
 
+/// Retired pre-native-loader mod preferences read from the raw config file/profile for
+/// one-time migration into `.pengvin/state.toml` and Villain Wear's data folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LegacyModPrefs {
+    pub villain_wear: Option<bool>,
+    pub cheat_menu: Option<bool>,
+    pub villain_wear_dir: Option<PathBuf>,
+    pub config_found: bool,
+}
+
+impl LegacyModPrefs {
+    pub fn has_any(&self) -> bool {
+        self.villain_wear.is_some()
+            || self.cheat_menu.is_some()
+            || self.villain_wear_dir.is_some()
+    }
+}
+
+/// Reads retired mod keys (`title.villain_wear`, `title.villain_wear_dir`, `title.mod_menu`,
+/// `dev.mod_menu`) from `file` (and `profile` when active) before they are folded away.
+pub fn legacy_mod_prefs(file: &Path, profile: Option<&str>) -> LegacyModPrefs {
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return LegacyModPrefs::default();
+    };
+    let mut prefs = LegacyModPrefs {
+        config_found: true,
+        ..LegacyModPrefs::default()
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&raw) else {
+        return prefs;
+    };
+    apply_legacy_mod_table(&table, &mut prefs);
+    if let Some(name) = profile
+        && let Some(prof) = table
+            .get("profile")
+            .and_then(toml::Value::as_table)
+            .and_then(|profiles| profiles.get(name))
+            .and_then(toml::Value::as_table)
+    {
+        apply_legacy_mod_table(prof, &mut prefs);
+    }
+    prefs
+}
+
+fn expand_legacy_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        paths::home()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        paths::home().join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn apply_legacy_mod_table(table: &toml::Table, out: &mut LegacyModPrefs) {
+    if let Some(dev) = table.get("dev").and_then(toml::Value::as_table)
+        && let Some(val) = dev.get("mod_menu")
+    {
+        match val {
+            toml::Value::Boolean(b) => out.cheat_menu = Some(*b),
+            toml::Value::String(s) if !s.trim().is_empty() => out.cheat_menu = Some(true),
+            _ => {}
+        }
+    }
+    if let Some(title) = table.get("title").and_then(toml::Value::as_table) {
+        if let Some(val) = title.get("mod_menu") {
+            match val {
+                toml::Value::Boolean(b) => out.cheat_menu = Some(*b),
+                toml::Value::String(s) if !s.trim().is_empty() => out.cheat_menu = Some(true),
+                _ => {}
+            }
+        }
+        if let Some(val) = title.get("villain_wear") {
+            match val {
+                toml::Value::Boolean(b) => out.villain_wear = Some(*b),
+                toml::Value::String(s) if !s.trim().is_empty() => {
+                    out.villain_wear = Some(true);
+                    out.villain_wear_dir = Some(expand_legacy_path(s.trim()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(val) = title.get("villain_wear_dir").and_then(toml::Value::as_str)
+            && !val.trim().is_empty()
+        {
+            out.villain_wear_dir = Some(expand_legacy_path(val.trim()));
+            if out.villain_wear.is_none() {
+                out.villain_wear = Some(true);
+            }
+        }
+    }
+}
+
 /// Where a profile made with its own saves keeps them, apart from every other profile's.
 pub fn profile_saves(name: &str) -> PathBuf {
     paths::data_home().join("profiles").join(name).join("saves")
@@ -1442,12 +1523,10 @@ fn with_profile(text: &str, name: &str, saves: Option<&Path>) -> Result<String, 
 }
 
 impl Flag {
-    /// One run with no mods: `title.mods` unset and the built-in ones off, over the file and any profile.
+    /// One run with no mods, built-in ones included: no `title.mods`, over the file and any profile.
     pub fn without_mods() -> Self {
         let mut layer = SettingsLayer::default();
         layer.title.mods = Some(None);
-        layer.title.mod_menu = Some(false);
-        layer.title.villain_wear = Some(false);
         Self { name: "Play without mods".to_owned(), layer }
     }
 
@@ -1558,6 +1637,24 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     })
 }
 
+/// What each setting would be with nothing in `resolved`'s open layer: the base file under a profile, else the
+/// defaults. Graphics settings follow the preset the open layer picks, so their fallback is
+/// [`crate::graphics_ui::Row::inherited`], not this.
+pub fn fallback(resolved: &Resolved) -> Result<Vec<Entry>, Failure> {
+    if resolved.profile.is_some() {
+        return Ok(resolve(Some(&resolved.file), None, &[])?.entries());
+    }
+    let mut settings = Settings::default();
+    let origins = Origins::default();
+    settings.graphics.preset = console_preset(settings.title.console);
+    if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
+        settings.display.output = None;
+    }
+    let mut out = Vec::new();
+    settings.entries("", &origins, &mut out);
+    Ok(out)
+}
+
 /// The graphics preset with none set: the one the title picks for `console`.
 pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Preset {
     use pengvin_loader::graphics_settings::Preset;
@@ -1602,8 +1699,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
         first_person: s.title.first_person,
-        mod_menu: s.title.mod_menu.then(|| s.title.mod_menu_dir.clone()),
-        asi: s.title.mods.clone(),
+        // A folder with nothing to load keeps the plain run's loader.
+        asi: s.title.mods.clone().filter(|root| crate::builtin_mods::has_enabled_mods(Some(root))),
         discord: s.discord.status.then(|| pengvin_loader::presence::Show {
             mission: s.discord.mission,
             location: s.discord.location,
@@ -1636,11 +1733,6 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
 }
 
 impl Settings {
-    /// Where Villain Wear keeps its files.
-    pub fn villain_wear_folder(&self) -> PathBuf {
-        self.title.villain_wear_dir.as_deref().map_or_else(|| self.paths.saves.join("villain-wear"), Path::to_path_buf)
-    }
-
     pub fn dlss_files(&self) -> dlss::Files {
         dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction)
     }
@@ -1896,50 +1988,42 @@ mod tests {
 
     #[test]
     fn playing_without_mods_turns_off_every_mod_of_the_file_and_the_profile() {
-        let on = "mods = \"/mods\"\nmod_menu = true\nvillain_wear = true\n";
+        // The folder's only mod is a built-in one, switched on there.
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("mods");
+        let dir = home.path().join("menu");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libmenu.so"), b"").unwrap();
+        let built_in = pengvin_loader::mods::BuiltinMod {
+            id: "menu".into(),
+            name: "Menu".into(),
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            library: Some(dir.join("libmenu.so")),
+            dir,
+            missing_reason: None,
+            requires: Vec::new(),
+        };
+        pengvin_loader::mods::save_enabled_override(&folder, "menu", true).unwrap();
+        let on = format!("mods = '{}'\n", folder.display());
         let text = format!("game = \"/games/title\"\n[title]\n{on}\n[profile.modded.title]\n{on}");
-        let mods = |profile, flags: &[Flag]| {
-            let title = resolved(&text, profile, flags).settings.title;
-            (title.mods.is_some(), title.mod_menu, title.villain_wear)
+        let loads = |profile, flags: &[Flag]| {
+            let mods = resolved(&text, profile, flags).settings.title.mods;
+            crate::builtin_mods::loaded_root(mods.as_deref(), std::slice::from_ref(&built_in)).is_some()
         };
         for profile in [None, Some("modded")] {
-            assert_eq!(mods(profile, &[]), (true, true, true), "{profile:?}");
-            assert_eq!(mods(profile, &[Flag::without_mods()]), (false, false, false), "{profile:?}");
+            assert!(loads(profile, &[]), "{profile:?}");
+            assert!(!loads(profile, &[Flag::without_mods()]), "{profile:?}");
         }
     }
 
     #[test]
-    fn a_built_in_mod_set_by_its_folder_is_on_with_that_folder() {
-        let menu = |settings: &Settings| (settings.title.mod_menu, settings.title.mod_menu_dir.to_path_buf());
-        let wear = |settings: &Settings| (settings.title.villain_wear, settings.villain_wear_folder());
-        type Read = fn(&Settings) -> (bool, PathBuf);
-        let cases: [(&str, &str, Read, (bool, &str)); 4] = [
-            ("title.mod_menu", "\"/menu\"", menu, (true, "/menu")),
-            ("dev.mod_menu", "\"/menu\"", menu, (true, "/menu")),
-            ("title.villain_wear", "\"/wear\"", wear, (true, "/wear")),
-            ("title.villain_wear", "false", wear, (false, "/saves/villain-wear")),
-        ];
-        let top = "game = \"/games/title\"\n[paths]\nsaves = \"/saves\"\n";
-        for (key, value, read, (on, folder)) in cases {
-            let (table, name) = key.split_once('.').unwrap();
-            let set = Flag::set(&format!("{key}={value}")).unwrap();
-            let places = [
-                ("file", resolved(&format!("{top}[{table}]\n{name} = {value}\n"), None, &[])),
-                ("profile", resolved(&format!("{top}[profile.modded.{table}]\n{name} = {value}\n"), Some("modded"), &[])),
-                ("--set", resolved(top, None, &[set])),
-            ];
-            for (place, resolved) in places {
-                assert_eq!(read(&resolved.settings), (on, folder.into()), "{key} = {value} in {place}");
-            }
-        }
-        // The newer key wins over dev.mod_menu, and an explicit boolean is not overwritten by a legacy folder.
-        let precedence = [
-            ("both folders", "[title]\nmod_menu = \"/newer\"\n[dev]\nmod_menu = \"/older\"\n", (true, "/newer")),
-            ("explicit off over legacy", "[title]\nmod_menu = false\n[dev]\nmod_menu = \"/older\"\n", (false, "/older")),
-        ];
-        for (name, extra, (on, folder)) in precedence {
-            let r = resolved(&format!("{top}{extra}"), None, &[]);
-            assert_eq!(menu(&r.settings), (on, folder.into()), "{name}");
+    fn the_mods_folder_is_the_default_one_unless_the_config_names_another() {
+        let cases = [("", crate::install::mods()), ("[title]\nmods = '/mine'\n", PathBuf::from("/mine"))];
+        for (text, want) in cases {
+            let mods = resolved(&format!("game = \"/games/title\"\n{text}"), None, &[]).settings.title.mods;
+            assert_eq!(mods.as_deref(), Some(want.as_path()), "{text:?}");
         }
     }
 
@@ -2326,17 +2410,48 @@ mod tests {
     }
 
     #[test]
-    fn legacy_string_villain_wear_folds_to_bool_and_dir() {
-        let r = resolved("[title]\nvillain_wear = \"/some/folder\"\n", None, &[]);
-        assert!(r.settings.title.villain_wear);
-        assert_eq!(r.settings.title.villain_wear_dir.as_deref(), Some(Path::new("/some/folder")));
+    fn legacy_villain_wear_keys_leave_the_mods_folder_alone() {
+        let cases = [
+            "villain_wear = \"/some/folder\"\n",
+            "villain_wear = \"/old/folder\"\nvillain_wear_dir = \"/new/folder\"\n",
+            "villain_wear = false\n",
+        ];
+        for case in cases {
+            let r = resolved(&format!("[title]\n{case}"), None, &[]);
+            assert_eq!(r.settings.title.mods, Settings::default().title.mods, "{case:?}");
+        }
+    }
 
-        let r2 = resolved("[title]\nvillain_wear = \"/old/folder\"\nvillain_wear_dir = \"/new/folder\"\n", None, &[]);
-        assert!(r2.settings.title.villain_wear);
-        assert_eq!(r2.settings.title.villain_wear_dir.as_deref(), Some(Path::new("/new/folder")));
+    #[test]
+    fn legacy_mod_prefs_reads_retired_keys_and_profile_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            r#"
+[dev]
+mod_menu = true
 
-        let r3 = resolved("[title]\nvillain_wear = false\n", None, &[]);
-        assert!(!r3.settings.title.villain_wear);
-        assert_eq!(r3.settings.title.villain_wear_dir, None);
+[title]
+villain_wear = "/old/vw"
+villain_wear_dir = "/custom/vw"
+
+[profile.clean.title]
+villain_wear = false
+mod_menu = false
+"#,
+        )
+        .unwrap();
+
+        let top = legacy_mod_prefs(&file, None);
+        assert!(top.config_found);
+        assert_eq!(top.villain_wear, Some(true));
+        assert_eq!(top.cheat_menu, Some(true));
+        assert_eq!(top.villain_wear_dir, Some(PathBuf::from("/custom/vw")));
+
+        let clean = legacy_mod_prefs(&file, Some("clean"));
+        assert_eq!(clean.villain_wear, Some(false));
+        assert_eq!(clean.cheat_menu, Some(false));
+        assert_eq!(clean.villain_wear_dir, Some(PathBuf::from("/custom/vw")));
     }
 }

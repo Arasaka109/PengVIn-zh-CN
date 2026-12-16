@@ -19,7 +19,7 @@ pub fn from_build(source: &Path, mods: &Path) -> Result<Vec<PathBuf>> {
     install(&exe.with_file_name(BUILT), [source.join("upstream/data"), source.join("data")], mods)
 }
 
-/// Writes the files Kerosene ships, those in the folders of `data`, into `mods/.data/Kerosene/`, then the library over
+/// Writes the files Kerosene ships, those in the folders of `data`, into `mods/.pengvin/data/Kerosene/`, then the library over
 /// `Kerosene.so` or `Kerosene.so.disabled`, whichever is there, or as `Kerosene.so.disabled`.
 /// Files Kerosene writes itself are not among the ones it ships, so they are never touched.
 /// Returns the library files written.
@@ -28,10 +28,10 @@ pub fn install(library: &Path, data: [PathBuf; 2], mods: &Path) -> Result<Vec<Pa
     for data in &data {
         ensure!(fs::metadata(data).with_context(|| data.display().to_string())?.is_dir(), "{} is not a folder", data.display());
     }
-    let own = mods.join(".data/Kerosene");
+    let own = mods.join(".pengvin/data/Kerosene");
     fs::create_dir_all(&own).with_context(|| own.display().to_string())?;
     // The host refuses a data folder reached through a link; so does this.
-    for folder in [mods.join(".data"), own.clone()] {
+    for folder in [mods.join(".pengvin"), mods.join(".pengvin/data"), own.clone()] {
         ensure!(folder.symlink_metadata()?.is_dir(), "{} is not a folder", folder.display());
     }
     for data in &data {
@@ -118,7 +118,7 @@ mod tests {
             for name in before {
                 write(&mods.join(name), "old library");
             }
-            let own = mods.join(".data/Kerosene");
+            let own = mods.join(".pengvin/data/Kerosene");
             write(&own.join("vehicles.txt"), "old list");
             write(&own.join("settings.ini"), "language=fr-FR\r\n");
             write(&own.join("backup/settings.ini"), "menu_key=F5");
@@ -130,7 +130,7 @@ mod tests {
             for path in &want {
                 assert_eq!(read(path).as_deref(), Some("new library"), "{before:?}: {}", path.display());
             }
-            let mut listed = vec![".data".to_owned()];
+            let mut listed = vec![".pengvin".to_owned()];
             listed.extend(after.iter().map(|name| name.to_string()));
             assert_eq!(names(mods), listed, "{before:?}: the library files and nothing else");
             let files = [

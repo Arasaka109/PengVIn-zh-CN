@@ -120,25 +120,8 @@ fn pack(local: [f32; 3], cell: [i16; 2]) -> [u8; 16] {
     b
 }
 
-/// After noclip on foot the fall is held until the figure stood this many steps (within 2 cm), at most [`LANDING_MOST`].
-const LANDED_STEPS: u32 = 30;
-const LANDING_MOST: Duration = Duration::from_secs(10);
-/// How often noclip polls for the next present and refreshes camera facing.
-const NOCLIP_POLL: Duration = Duration::from_millis(2);
-const NOCLIP_LONGEST: Duration = Duration::from_millis(50);
-
 pub(crate) fn start(base: usize) {
     let settings = crate::settings::settings();
-    if pengvin_linux::thread::spawn(
-        pengvin_linux::thread::Class::Background,
-        "pengvin-noclip",
-        0,
-        move || title::noclip(base),
-    )
-    .is_err()
-    {
-        tracing::warn!("noclip: no thread; noclip does nothing");
-    }
     if settings.fly_where
         && pengvin_linux::thread::spawn(
             pengvin_linux::thread::Class::Background,
@@ -310,71 +293,6 @@ mod title {
                 presents,
                 "fly: the world is there; the figure's position could not be read"
             ),
-        }
-    }
-
-    /// Noclip's camera-facing publisher and on-foot mover (direct figure position write, once per
-    /// present, avoiding `SET_ENTITY_COORDS_NO_OFFSET` deadlocks). In a vehicle `mod_menu.rs`
-    /// drives velocity instead.
-    pub(super) fn noclip(base: usize) {
-        use pengvin_core::menu;
-        let mut target = None::<([f32; 3], usize)>;
-        let mut landing = None::<(Instant, f32, u32)>;
-        let mut last = Instant::now();
-        let mut frame = pengvin_gpu::presents();
-        loop {
-            if !menu::ready() {
-                std::thread::sleep(Duration::from_millis(500));
-                last = Instant::now();
-                continue;
-            }
-            std::thread::sleep(NOCLIP_POLL);
-            let now = Instant::now();
-            let presents = pengvin_gpu::presents();
-            if presents == frame && now.duration_since(last) < NOCLIP_LONGEST {
-                continue;
-            }
-            frame = presents;
-            let dt = now.duration_since(last).as_secs_f32().min(0.1);
-            last = now;
-            let facing = rows(base + CAMERA).map_or([0.0, 1.0, 0.0], |r| r[1]);
-            menu::set_noclip_facing(facing);
-            let Some(figure) = figure(base) else {
-                (target, landing) = (None, None);
-                continue;
-            };
-            if !menu::noclip_on_foot() {
-                if target.take().is_some() {
-                    landing = Some((now, f32::NAN, 0));
-                    tracing::info!("noclip: off; the fall is held until the figure stands");
-                }
-                if let Some((since, was, still)) = landing.as_mut() {
-                    hold_on_ground(figure);
-                    let z = read::<16>(figure + POSITION).map_or(*was, |b| unpack(&b)[2]);
-                    *still = if (z - *was).abs() < 0.02 { *still + 1 } else { 0 };
-                    *was = z;
-                    if *still >= LANDED_STEPS || now.duration_since(*since) >= LANDING_MOST {
-                        tracing::info!(z, landed = *still >= LANDED_STEPS, "noclip: the fall is let go");
-                        landing = None;
-                    }
-                }
-                continue;
-            }
-            landing = None;
-            let at = match target.filter(|&(_, of)| of == figure) {
-                Some((at, _)) => at,
-                None => {
-                    let Some(at) = read::<16>(figure + POSITION).map(|b| unpack(&b)) else {
-                        continue;
-                    };
-                    tracing::info!(x = at[0], y = at[1], z = at[2], "noclip: on; from where the figure stands");
-                    at
-                }
-            };
-            let step = menu::noclip_motion(menu::noclip_input(), facing, dt);
-            let next = [at[0] + step[0], at[1] + step[1], at[2] + step[2]];
-            place(figure, next);
-            target = Some((next, figure));
         }
     }
 

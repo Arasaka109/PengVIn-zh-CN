@@ -1,29 +1,26 @@
 //! Tier 2: the library cargo built for this run (`libkerosene.so`), as the title's host
 //! sees it. The load test opens it in this test's own process, with a stand-in for PengVIn's
-//! mod host. Every host function the stand-in does not provide aborts the process, so the
-//! test also shows which host functions loading touches.
+//! ABI v1 mod host. Every host function the stand-in does not provide aborts the process, so
+//! the test also shows which host functions loading touches.
 //!
 //! One load test: the library can be loaded only once per process (it pins itself), and the
 //! signal handlers it installs are process-wide.
 //!
 //! The library is built with optimisation in every profile (the workspace's Cargo.toml):
 //! only optimised code keeps a thread-local's address across a fiber's move to another
-//! thread, which the load test checks.
-//!
-//! Script fibers run on glibc's ucontext, which PengVIn's fibers resemble: a fiber can wait
-//! on one OS thread and be resumed on another.
+//! thread, which the load test checks by ticking across two OS threads.
 use pengvin_mod::{
-    Host,
-    hud::Panel,
-    session::{FiberFn, Fibers, InputExt, KeyEdgeFn, Listeners, NativesExt, Pad, Session},
+    ABI_VERSION, EntryFn, HostApi, ModCallbacks, Utf8,
+    hooks::{MemoryApi, NativesApi},
+    input::{InputApi, Pad, PadVendor},
+    overlay::{MeshVertex, Overlay},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst},
-        mpsc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
     thread,
 };
@@ -63,34 +60,26 @@ unsafe extern "C" {
     fn dlerror() -> *const c_char;
     fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
     fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
-    fn mmap(address: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    fn mmap(
+        address: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
     fn mprotect(address: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn alarm(seconds: u32) -> u32;
-    fn getcontext(c: *mut Context) -> c_int;
-    fn makecontext(c: *mut Context, entry: extern "C" fn(), argc: c_int, ...);
-    fn swapcontext(from: *mut Context, to: *const Context) -> c_int;
 }
 
-/// Room for glibc's ucontext_t (968 bytes on x86-64).
-#[repr(C, align(16))]
-struct Context([u64; 256]);
-
-type Entry = unsafe extern "C" fn(*const Session, *const c_char, *mut c_void, *mut Listeners) -> bool;
-
-// ---- the stand-in host ------------------------------------------------------------------
+// ---- the stand-in ABI v1 host -----------------------------------------------------------
 
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static SPAWNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// Each spawned fiber's entry and argument.
-static FIBERS: Mutex<Vec<(FiberFn, usize)>> = Mutex::new(Vec::new());
-/// The fiber the test runs, and the thread running it now: where its waits go back to.
-static FIBER: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
-static HOME: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
-/// Waits that reached the stand-in from a fiber.
-static WAITS: AtomicUsize = AtomicUsize::new(0);
-static CANCELLED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Faults PengVIn's router (here: the stand-in below) was handed.
 static ROUTED: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_RECTS: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_TEXTS: AtomicUsize = AtomicUsize::new(0);
 
 fn missing() -> ! {
     eprintln!("the port called a host function the stand-in does not provide");
@@ -99,95 +88,370 @@ fn missing() -> ! {
 extern "C" fn trap() {
     missing()
 }
-unsafe extern "C" fn read(_: usize, _: *mut u8, _: usize) -> bool {
-    false
-}
-unsafe extern "C" fn log(_: usize, line: *const u8, len: usize) {
-    // SAFETY: the shim lends the line for this call.
-    let line = unsafe { std::slice::from_raw_parts(line, len) };
-    LOG.lock().unwrap().push(String::from_utf8_lossy(line).into_owned());
-}
-unsafe extern "C" fn show(_: usize, _: *const Panel) {
-    missing()
-}
-unsafe extern "C" fn spawn(_: usize, entry: FiberFn, user: usize) -> u64 {
-    FIBERS.lock().unwrap().push((entry, user));
-    let mut spawned = SPAWNED.lock().unwrap();
-    let handle = spawned.len() as u64 + 1;
-    spawned.push(handle);
-    handle
-}
-unsafe extern "C" fn cancel(_: usize, handle: u64) -> bool {
-    CANCELLED.lock().unwrap().push(handle);
-    true
-}
-/// As PengVIn: outside a fiber a wait returns at once; inside, the fiber leaves its thread.
-extern "C" fn wait(_: f64) -> bool {
-    let home = HOME.load(SeqCst);
-    if home.is_null() {
-        return false;
+
+unsafe extern "C" fn host_log(_ctx: usize, _level: u8, msg: Utf8) {
+    // SAFETY: the mod lends `msg` for this synchronous call.
+    if let Some(text) = unsafe { msg.text(8192) } {
+        LOG.lock().unwrap().push(text.to_owned());
     }
-    WAITS.fetch_add(1, SeqCst);
-    // SAFETY: both contexts outlive the switch.
-    unsafe { swapcontext(FIBER.load(SeqCst), home) };
+}
+
+unsafe extern "C" fn host_toast(_ctx: usize, msg: Utf8, _duration_ms: u32) {
+    // SAFETY: the mod lends `msg` for this synchronous call.
+    if let Some(text) = unsafe { msg.text(1024) } {
+        TOASTS.lock().unwrap().push(text.to_owned());
+    }
+}
+
+unsafe extern "C" fn natives_resolve(_name: Utf8) -> u64 {
+    0
+}
+extern "C" fn natives_exists(_hash: u64) -> bool {
+    false
+}
+unsafe extern "C" fn natives_invoke(
+    _hash: u64,
+    _args: *const u64,
+    _arg_count: usize,
+    _results: *mut u64,
+    _result_cap: usize,
+) -> bool {
+    false
+}
+extern "C" fn natives_on_script_thread() -> bool {
     true
 }
-/// Runs Kerosene's second script, its jobs worker, which only waits while no job is queued.
-extern "C" fn fiber_entry() {
-    let (entry, user) = FIBERS.lock().unwrap()[1];
-    entry(user);
-    std::process::abort()
-}
-/// Runs the fiber on this thread until it waits.
-fn resume() {
-    let mut home = Context([0; 256]);
-    HOME.store(&mut home, SeqCst);
-    // SAFETY: the fiber's context is alive and was left at a wait (or never started).
-    unsafe { swapcontext(&mut home, FIBER.load(SeqCst)) };
-    HOME.store(std::ptr::null_mut(), SeqCst);
-}
-extern "C" fn block(_: u32) {}
-unsafe extern "C" fn pad_state(_: *mut Pad) -> bool {
-    false
-}
-extern "C" fn in_view() -> bool {
-    false
-}
-unsafe extern "C" fn subscribe(_: usize, _: KeyEdgeFn, _: usize) -> u64 {
-    missing()
-}
-unsafe extern "C" fn unsubscribe(_: usize, _: u64) -> bool {
-    missing()
-}
-unsafe extern "C" fn exists(_: u64) -> bool {
-    false
-}
-unsafe extern "C" fn invoke16(_: u64, _: *const u64, _: usize, _: *mut u64) -> bool {
-    false
-}
-extern "C" fn script_thread() -> usize {
+extern "C" fn natives_script_thread() -> usize {
     0
 }
 
-/// A full 2.5 session: every table the stand-in does not provide points at `trap`.
-fn session(timestamp: u32, image: usize, image_size: u32, data_dir: &'static CStr) -> Box<Session> {
-    let mut s = Box::<Session>::new_uninit();
-    let p = s.as_mut_ptr();
-    // SAFETY: the box holds a Session; every word is written before it is read.
+unsafe extern "C" fn memory_read(_addr: usize, _out: *mut u8, _len: usize) -> bool {
+    false
+}
+unsafe extern "C" fn memory_write(_addr: usize, _data: *const u8, _len: usize) -> bool {
+    false
+}
+extern "C" fn memory_is_readable(_addr: usize, _len: usize) -> bool {
+    false
+}
+unsafe extern "C" fn memory_find_pattern(_start: usize, _len: usize, _pattern: Utf8) -> usize {
+    0
+}
+unsafe extern "C" fn memory_call_win64(
+    _func: usize,
+    _args: *const u64,
+    _arg_count: usize,
+    _out_rax: *mut u64,
+    _out_signal: *mut u32,
+) -> bool {
+    false
+}
+extern "C" fn memory_title_tls_block() -> usize {
+    0
+}
+extern "C" fn memory_win32_tid() -> u32 {
+    1
+}
+
+extern "C" fn input_focus(_ctx: usize, _active: bool) -> bool {
+    false
+}
+extern "C" fn input_block_title(_ctx: usize, _mask: u32) {}
+extern "C" fn input_is_key_down(_vk: u8) -> bool {
+    false
+}
+unsafe extern "C" fn input_pad_state(_slot: u32, _out: *mut Pad) -> bool {
+    false
+}
+extern "C" fn input_pad_vendor(_slot: u32) -> u8 {
+    PadVendor::Generic as u8
+}
+unsafe extern "C" fn input_pointer_pos(_out_x: *mut f32, _out_y: *mut f32) -> bool {
+    false
+}
+extern "C" fn input_set_cursor_visible(_ctx: usize, _visible: bool) {}
+extern "C" fn input_window_focused() -> bool {
+    true
+}
+
+/// A full ABI v1 `HostApi`: every unused sub-table points at `trap`.
+fn mock_host_api(
+    timestamp: u32,
+    image: usize,
+    image_size: u32,
+    data_dir: &'static str,
+) -> Box<HostApi> {
+    let mut h = Box::<HostApi>::new_uninit();
+    let p = h.as_mut_ptr();
+    // SAFETY: the box holds a `HostApi`; every word is written before it is read.
     unsafe {
         let words = p.cast::<usize>();
-        for i in 0..size_of::<Session>() / size_of::<usize>() {
+        for i in 0..size_of::<HostApi>() / size_of::<usize>() {
             words.add(i).write(trap as *const () as usize);
         }
-        (&raw mut (*p).size).write(size_of::<Session>() as u32);
-        (&raw mut (*p).major).write(2);
-        (&raw mut (*p).minor).write(5);
-        (&raw mut (*p).host).write(Host::new(image, image_size, timestamp, 0, read, log, show));
-        (&raw mut (*p).data_dir).write(data_dir.as_ptr());
-        (&raw mut (*p).fibers).write(Fibers::new(0, spawn, cancel, wait));
-        (&raw mut (*p).input_ext).write(InputExt::new(0, block, pad_state, in_view, subscribe, unsubscribe));
-        (&raw mut (*p).natives_ext).write(NativesExt::new(exists, invoke16, script_thread));
-        s.assume_init()
+        (&raw mut (*p).abi_version).write(ABI_VERSION);
+        (&raw mut (*p).size).write(size_of::<HostApi>() as u32);
+        (&raw mut (*p).title_base).write(image);
+        (&raw mut (*p).title_image_size).write(image_size);
+        (&raw mut (*p).title_timestamp).write(timestamp);
+        (&raw mut (*p).mod_id).write(Utf8::new("Kerosene"));
+        (&raw mut (*p).data_dir).write(Utf8::new(data_dir));
+        (&raw mut (*p).ctx).write(0);
+        (&raw mut (*p).log).write(host_log);
+        (&raw mut (*p).toast).write(host_toast);
+        (&raw mut (*p).natives).write(NativesApi {
+            resolve: natives_resolve,
+            exists: natives_exists,
+            invoke: natives_invoke,
+            on_script_thread: natives_on_script_thread,
+            script_thread: natives_script_thread,
+        });
+        (&raw mut (*p).memory).write(MemoryApi {
+            read: memory_read,
+            write: memory_write,
+            is_readable: memory_is_readable,
+            find_pattern: memory_find_pattern,
+            call_win64: memory_call_win64,
+            title_tls_block: memory_title_tls_block,
+            win32_tid: memory_win32_tid,
+        });
+        (&raw mut (*p).input).write(InputApi {
+            ctx: 0,
+            focus: input_focus,
+            block_title: input_block_title,
+            is_key_down: input_is_key_down,
+            pad_state: input_pad_state,
+            pad_vendor: input_pad_vendor,
+            pointer_pos: input_pointer_pos,
+            set_cursor_visible: input_set_cursor_visible,
+            window_focused: input_window_focused,
+        });
+        h.assume_init()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+mod mock_overlay_fns {
+    use super::*;
+
+    pub unsafe extern "C" fn rect(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) {
+        OVERLAY_RECTS.fetch_add(1, SeqCst);
+    }
+    pub unsafe extern "C" fn outline(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) {
+    }
+    pub unsafe extern "C" fn line(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) {
+    }
+    pub unsafe extern "C" fn text(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: Utf8,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: i32,
+    ) {
+        OVERLAY_TEXTS.fetch_add(1, SeqCst);
+    }
+    pub unsafe extern "C" fn measure(_: usize, _: Utf8, _: f32, _: *mut f32, _: *mut f32) {}
+    pub unsafe extern "C" fn image(
+        _: usize,
+        _: Utf8,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> i32 {
+        1
+    }
+    pub unsafe extern "C" fn push_clip(_: usize, _: f32, _: f32, _: f32, _: f32) {}
+    pub unsafe extern "C" fn pop_clip(_: usize) {}
+    pub unsafe extern "C" fn canvas_create(_: usize, _: u32, _: u32) -> u32 {
+        0
+    }
+    pub unsafe extern "C" fn canvas_update(
+        _: usize,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        _: u32,
+    ) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn canvas_draw(
+        _: usize,
+        _: u32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn canvas_destroy(_: usize, _: u32) {}
+    pub unsafe extern "C" fn image_release(_: usize, _: Utf8) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn image_load_memory(
+        _: usize,
+        _: u64,
+        _: *const u8,
+        _: usize,
+        _: *mut u32,
+        _: *mut u32,
+    ) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn image_draw_memory(
+        _: usize,
+        _: u64,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: i32,
+    ) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn image_release_memory(_: usize, _: u64) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn canvas_update_rect(
+        _: usize,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        _: u32,
+    ) -> i32 {
+        0
+    }
+    pub unsafe extern "C" fn circle(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) {
+    }
+    pub unsafe extern "C" fn triangle(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) {
+    }
+    pub unsafe extern "C" fn rect_gradient(
+        _: usize,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: *const [f32; 4],
+    ) {
+    }
+    pub unsafe extern "C" fn draw_mesh(
+        _: usize,
+        _: u32,
+        _: *const MeshVertex,
+        _: usize,
+        _: *const u32,
+        _: usize,
+    ) {
+    }
+}
+
+fn mock_overlay(width: f32, height: f32) -> Overlay {
+    Overlay {
+        size: size_of::<Overlay>() as u32,
+        ctx: 0,
+        width,
+        height,
+        rect: mock_overlay_fns::rect,
+        outline: mock_overlay_fns::outline,
+        line: mock_overlay_fns::line,
+        text: mock_overlay_fns::text,
+        measure: mock_overlay_fns::measure,
+        image: mock_overlay_fns::image,
+        push_clip: mock_overlay_fns::push_clip,
+        pop_clip: mock_overlay_fns::pop_clip,
+        canvas_create: mock_overlay_fns::canvas_create,
+        canvas_update: mock_overlay_fns::canvas_update,
+        canvas_draw: mock_overlay_fns::canvas_draw,
+        canvas_destroy: mock_overlay_fns::canvas_destroy,
+        image_add: mock_overlay_fns::image,
+        image_release: mock_overlay_fns::image_release,
+        image_load_memory: mock_overlay_fns::image_load_memory,
+        image_draw_memory: mock_overlay_fns::image_draw_memory,
+        image_release_memory: mock_overlay_fns::image_release_memory,
+        canvas_update_rect: mock_overlay_fns::canvas_update_rect,
+        canvas_draw_add: mock_overlay_fns::canvas_draw,
+        circle: mock_overlay_fns::circle,
+        triangle: mock_overlay_fns::triangle,
+        rect_gradient: mock_overlay_fns::rect_gradient,
+        draw_mesh: mock_overlay_fns::draw_mesh,
     }
 }
 
@@ -197,7 +461,10 @@ extern "C" fn router(_: c_int, info: *const u8, _: *mut c_void) {
     // SAFETY: the kernel's siginfo_t; si_addr is at offset 16 on x86-64.
     let address = unsafe { info.add(16).cast::<usize>().read() };
     // SAFETY: a page this test mapped.
-    if address == 0 || unsafe { mprotect((address & !(PAGE - 1)) as *mut c_void, PAGE, PROT_READ | PROT_WRITE) } != 0 {
+    if address == 0
+        || unsafe { mprotect((address & !(PAGE - 1)) as *mut c_void, PAGE, PROT_READ | PROT_WRITE) }
+            != 0
+    {
         missing()
     }
 }
@@ -210,7 +477,12 @@ fn handler_now() -> usize {
 }
 
 fn object_of(address: usize) -> usize {
-    let mut info = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
+    let mut info = DlInfo {
+        fname: std::ptr::null(),
+        fbase: std::ptr::null_mut(),
+        sname: std::ptr::null(),
+        saddr: std::ptr::null_mut(),
+    };
     // SAFETY: dladdr only reads the loader's tables.
     if unsafe { dladdr(address as *const c_void, &mut info) } == 0 {
         return 0;
@@ -266,9 +538,8 @@ fn the_library_exports_only_the_mod_entry_and_carries_the_launchers_metadata() {
         .filter(|s| s.is_definition() && s.is_global())
         .map(|s| s.name().unwrap())
         .collect();
-    assert_eq!(exported, ["pengvin_mod_v2"]);
-    // The launcher's limits (apps/pengvin/src/gui/mods/library.rs): a section of up to 4 KiB,
-    // JSON with short printable fields.
+    assert_eq!(exported, ["pengvin_mod_entry"]);
+    // The launcher's limits: a section of up to 4 KiB, JSON with short printable fields.
     let section = elf.section_by_name(".pengvin.mod").expect("no .pengvin.mod section");
     let raw = section.data().unwrap();
     assert!(raw.len() <= 4096, "{} bytes", raw.len());
@@ -281,17 +552,22 @@ fn the_library_exports_only_the_mod_entry_and_carries_the_launchers_metadata() {
 }
 
 #[test]
-fn the_port_loads_once_guards_its_own_faults_and_its_scripts_wait_on_any_thread() {
+fn the_port_loads_once_guards_its_own_faults_and_runs_scripts_across_threads() {
     // A fault loop or a wait that never ends fails the test instead of hanging it.
     // SAFETY: plain libc call.
     unsafe { alarm(60) };
     let library = library();
     let temp = TempDir(std::env::temp_dir().join(format!("kerosene-smoke-{}", std::process::id())));
-    let data = temp.0.join(".data/Kerosene");
+    let data = temp.0.join(".pengvin/data/Kerosene");
     std::fs::create_dir_all(&data).unwrap();
-    let data: &'static CStr = Box::leak(CString::new(data.to_str().unwrap()).unwrap().into_boxed_c_str());
+    let data_str: &'static str = Box::leak(data.to_str().unwrap().to_owned().into_boxed_str());
 
-    let router_action = SigAction { handler: router as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_NODEFER, restorer: 0 };
+    let router_action = SigAction {
+        handler: router as *const () as usize,
+        mask: [0; 16],
+        flags: SA_SIGINFO | SA_NODEFER,
+        restorer: 0,
+    };
     // SAFETY: the stand-in router, installed before the library as PengVIn does.
     assert_eq!(unsafe { sigaction(SIGSEGV, &router_action, std::ptr::null_mut()) }, 0);
 
@@ -300,45 +576,52 @@ fn the_port_loads_once_guards_its_own_faults_and_its_scripts_wait_on_any_thread(
     let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
     // SAFETY: dlerror's string is valid until the next dl call.
     assert!(!handle.is_null(), "dlopen: {:?}", unsafe { CStr::from_ptr(dlerror()) });
-    // SAFETY: the exported entry point.
-    let symbol = unsafe { dlsym(handle, c"pengvin_mod_v2".as_ptr()) };
-    assert!(!symbol.is_null(), "pengvin_mod_v2 is not exported");
-    // SAFETY: pengvin_mod_v2 has PengVIn's Init signature.
-    let entry: Entry = unsafe { std::mem::transmute(symbol) };
+    // SAFETY: the exported ABI v1 entry point.
+    let symbol = unsafe { dlsym(handle, c"pengvin_mod_entry".as_ptr()) };
+    assert!(!symbol.is_null(), "pengvin_mod_entry is not exported");
+    // SAFETY: pengvin_mod_entry has PengVIn's ABI v1 EntryFn signature.
+    let entry: EntryFn = unsafe { std::mem::transmute(symbol) };
 
     // The title image: every page faults, and Kerosene reads its PE header while loading.
     let image = map(PROT_NONE);
-    let mut install = [0u64; 8];
 
     // Another build of the title: refused, and nothing of the process changed.
-    let other = session(BUILD + 1, image, (16 * PAGE) as u32, data);
-    let mut listeners = Listeners { size: size_of::<Listeners>() as u32, ..Default::default() };
-    // SAFETY: a full session table and zeroed listeners, as PengVIn passes them.
-    let accepted = unsafe { entry(&*other, c"".as_ptr(), install.as_mut_ptr().cast(), &mut listeners) };
-    assert!(!accepted, "a session for another build was accepted");
-    assert_eq!(handler_now(), router as *const () as usize, "a refused load changed the fault handler");
-    assert!(SPAWNED.lock().unwrap().is_empty(), "a refused load started scripts");
-    assert!(listeners.tick.is_none() && listeners.input.captures.is_none(), "a refused load set listeners");
+    let other = mock_host_api(BUILD + 1, image, (16 * PAGE) as u32, data_str);
+    let mut callbacks = ModCallbacks::default();
+    // SAFETY: a full HostApi and zeroed ModCallbacks, as PengVIn passes them.
+    let accepted = unsafe { entry(&*other, &mut callbacks) };
+    assert!(!accepted, "a host for another build was accepted");
+    assert_eq!(
+        handler_now(),
+        router as *const () as usize,
+        "a refused load changed the fault handler"
+    );
+    assert!(
+        callbacks.tick.is_none()
+            && callbacks.overlay.is_none()
+            && callbacks.on_key.is_none()
+            && callbacks.on_mouse.is_none()
+            && callbacks.on_gamepad.is_none()
+            && callbacks.shutdown.is_none(),
+        "a refused load populated callbacks"
+    );
 
     // The title's build: loaded, and the guarded read of the unreadable image stayed inside
     // the library instead of reaching PengVIn's router.
-    let s = session(BUILD, image, (16 * PAGE) as u32, data);
+    let host = mock_host_api(BUILD, image, (16 * PAGE) as u32, data_str);
+    let mut callbacks = ModCallbacks::default();
     // SAFETY: as above.
-    let accepted = unsafe { entry(&*s, c"".as_ptr(), install.as_mut_ptr().cast(), &mut listeners) };
+    let accepted = unsafe { entry(&*host, &mut callbacks) };
     assert!(accepted, "refused: {}", log_lines());
     assert_eq!(ROUTED.load(SeqCst), 0, "a guarded fault reached PengVIn's router: {}", log_lines());
     assert_eq!(object_of(handler_now()), object_of(symbol as usize), "the fault guard is not in front");
-    assert_eq!(SPAWNED.lock().unwrap().len(), 2, "Kerosene's two scripts (menu, jobs) as fibers");
-    assert!(
-        listeners.tick.is_some()
-            && listeners.shutdown.is_some()
-            && listeners.input.keys.is_some()
-            && listeners.input.captures.is_some()
-            && listeners.input.pad.is_some()
-            && listeners.mouse.is_some()
-            && listeners.gamepad_mut.is_some(),
-        "listeners missing"
-    );
+    let tick = callbacks.tick.expect("tick callback missing");
+    let overlay = callbacks.overlay.expect("overlay callback missing");
+    let on_key = callbacks.on_key.expect("on_key callback missing");
+    let on_mouse = callbacks.on_mouse.expect("on_mouse callback missing");
+    let on_gamepad = callbacks.on_gamepad.expect("on_gamepad callback missing");
+    let shutdown = callbacks.shutdown.expect("shutdown callback missing");
+    let user = callbacks.user;
 
     // A fault outside any guarded block goes to PengVIn's router, which lets it through.
     let page = map(PROT_NONE);
@@ -346,46 +629,62 @@ fn the_port_loads_once_guards_its_own_faults_and_its_scripts_wait_on_any_thread(
     let value = unsafe { std::ptr::read_volatile(page as *const u64) };
     assert_eq!((value, ROUTED.load(SeqCst)), (0, 1), "an unguarded fault was not passed on");
 
-    // Frames: F4 held, no player, then a player: the key reaches Kerosene's handler.
-    let keys = [0x73u8];
-    // SAFETY: PengVIn's listener calls, with a borrowed key list.
-    unsafe { (listeners.input.keys.unwrap())(keys.as_ptr(), keys.len()) };
-    (listeners.tick.unwrap())(1, 1.0 / 60.0, false);
-    (listeners.tick.unwrap())(2, 1.0 / 60.0, true);
-    // SAFETY: as above.
-    unsafe { (listeners.input.keys.unwrap())(std::ptr::null(), 0) };
-    (listeners.tick.unwrap())(3, 1.0 / 60.0, true);
-
-    // A script waits on one thread and PengVIn resumes it on another, where its next wait
-    // must reach PengVIn again instead of returning at once and spinning.
-    let stack = vec![0u8; 1 << 20].leak();
-    let fiber = Box::leak(Box::new(Context([0; 256])));
-    // SAFETY: glibc's ucontext_t: uc_link at 8, uc_stack.ss_sp at 16, ss_size at 32.
+    // Pre-player tick: Kerosene's fibers start and yield while waiting for a player.
+    // SAFETY: callbacks come from `pengvin_mod_entry` and `host` stays pinned for this test.
     unsafe {
-        assert_eq!(getcontext(fiber), 0);
-        fiber.0[1] = 0;
-        fiber.0[2] = stack.as_mut_ptr() as u64;
-        fiber.0[4] = stack.len() as u64;
-        makecontext(fiber, fiber_entry, 0);
+        tick(user, 1, 1.0 / 60.0, false);
     }
-    FIBER.store(fiber, SeqCst);
-    let (left, left_rx) = mpsc::channel();
-    let (moved, moved_rx) = mpsc::channel::<()>();
-    let first = thread::spawn(move || {
-        resume();
-        left.send(()).unwrap();
-        // This thread lives on while the script runs elsewhere.
-        moved_rx.recv().unwrap();
-    });
-    left_rx.recv().unwrap();
-    thread::spawn(resume).join().unwrap();
-    moved.send(()).unwrap();
-    first.join().unwrap();
-    assert_eq!(WAITS.load(SeqCst), 2, "the script's waits on its first and second thread: {}", log_lines());
 
-    // The session ends: Kerosene detaches and its scripts stop.
-    (listeners.shutdown.unwrap())();
-    let mut cancelled = CANCELLED.lock().unwrap().clone();
-    cancelled.sort_unstable();
-    assert_eq!(cancelled, *SPAWNED.lock().unwrap(), "scripts left running after the session");
+    // First live player tick on Thread 1: Kerosene initializes menus, posts its ready toast,
+    // and both fibers yield cleanly.
+    thread::spawn(move || {
+        // SAFETY: `user` and `tick` stay valid until `shutdown`.
+        unsafe { tick(user, 2, 1.0 / 60.0, true) };
+    })
+    .join()
+    .unwrap();
+    assert!(
+        !TOASTS.lock().unwrap().is_empty(),
+        "Kerosene's ready notification did not reach host.toast: {}",
+        log_lines()
+    );
+
+    // Press F4 and resume the script fibers on a second OS thread to open the menu and verify
+    // cross-thread fiber resumption and retained 2D overlay replay.
+    // SAFETY: valid ABI v1 input and overlay calls.
+    unsafe {
+        let _ = on_key(user, 0x73, true, 0, 0);
+        let _ = on_mouse(user, 0, 0, 0, 0);
+        let mut pad = Pad::default();
+        let _ = on_gamepad(user, 0, false, &raw mut pad);
+    }
+    // Advance wall clock past 1ms so Kerosene's menu fade-in (`g_fade += dt / 0.14`) crosses
+    // its visibility threshold (`0.001`) on the next tick.
+    thread::sleep(std::time::Duration::from_millis(20));
+    thread::spawn(move || {
+        // SAFETY: `user` and `tick` stay valid until `shutdown`.
+        unsafe { tick(user, 3, 1.0 / 60.0, true) };
+    })
+    .join()
+    .unwrap();
+    // SAFETY: release F4 and replay committed 2D primitives onto a mock Overlay.
+    unsafe {
+        let _ = on_key(user, 0x73, false, 0, 0);
+        let surface = mock_overlay(1280.0, 720.0);
+        overlay(user, &raw const surface);
+    }
+    assert!(
+        OVERLAY_RECTS.load(SeqCst) > 0 || OVERLAY_TEXTS.load(SeqCst) > 0,
+        "opening the menu with F4 emitted no overlay primitives: {}",
+        log_lines()
+    );
+
+    // Clean shutdown: Kerosene detaches and cancels all script fibers.
+    // SAFETY: final lifecycle call before `host` drops.
+    unsafe {
+        shutdown(user);
+        // Subsequent ticks after shutdown must be safe no-ops.
+        tick(user, 4, 1.0 / 60.0, true);
+    }
+    drop(host);
 }

@@ -35,18 +35,7 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
-    pub(crate) fn frozen(&self) -> bool {
-        self.frozen
-    }
-
-    pub(crate) fn empty(&self) -> bool {
-        self.empty
-    }
-
-    pub(crate) fn hidden(&self) -> bool {
-        self.hidden
-    }
-
+    #[cfg(test)]
     pub(crate) fn held(&self) -> bool {
         self.frozen || self.empty || self.hidden
     }

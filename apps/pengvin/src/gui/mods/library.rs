@@ -1,12 +1,12 @@
 //! File operations for the launcher's Mods page. Never load a plug-in into the GUI.
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use object::read::{ReadCache, elf::ElfFile64, pe::PeFile64};
+use object::read::{ReadCache, elf::ElfFile64};
 use object::{Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, SymbolKind};
 use pengvin_loader::mods::{self, LastLoad, ModFile};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -62,38 +62,47 @@ fn native(path: &Path) -> bool {
 
 fn inspect(file: File, path: &Path) -> Result<(&'static str, Metadata)> {
     // Only fetch header, section and symbol ranges. Do not map a library or call a constructor.
+    ensure!(native(path), "Expected a Linux x86-64 shared object.");
     let bytes = ReadCache::new(file);
-    if !native(path) {
-        let pe = PeFile64::parse(&bytes).context("Expected a Windows x86-64 DLL.")?;
-        ensure!(pe.architecture() == Architecture::X86_64 && pe.kind() == ObjectKind::Dynamic,
-            "Expected a Windows x86-64 DLL.");
-        let core = path.extension().is_some_and(|s| s.eq_ignore_ascii_case("dll"));
-        return Ok((if core { "Windows DLL core" } else { "Windows ASI plug-in" }, Metadata::default()));
-    }
     let elf = ElfFile64::<object::LittleEndian, _>::parse(&bytes)
         .context("Expected a Linux x86-64 shared object.")?;
     ensure!(elf.architecture() == Architecture::X86_64 && elf.kind() == ObjectKind::Dynamic,
         "Expected a Linux x86-64 shared object.");
-    let mut label = None;
+    let mut found_native = false;
+    let mut found_compat = false;
+    let mut found_wear_addon = false;
     let mut legacy = false;
     for symbol in elf.dynamic_symbols().filter(|s| s.is_definition() && s.is_global()) {
         let Ok(name) = symbol.name() else { continue };
-        let api = match name {
-            "pengvin_mod_v2" => "PengVIn v2",
-            "pengvin_mod_v1" => "PengVIn v1",
-            "shvi_plugin_load" => "ScriptHook-VI",
-            "vicehook_init" | "vh_plugin_init" => "ViceHook",
-            "vise_plugin_init" => "VISE",
-            "pengvin_mod_load_v1" => { legacy = true; continue; }
-            _ => continue,
-        };
-        ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
-        label.get_or_insert(api);
-    }
-    let Some(label) = label else {
-        if legacy {
-            bail!("Built for an old PengVIn and will not load.");
+        match name {
+            "pengvin_mod_entry" => {
+                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
+                found_native = true;
+            }
+            "pengvin_mod_v2" | "pengvin_mod_v1" => {
+                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
+                found_compat = true;
+            }
+            "villain_wear_addon_v1" => {
+                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
+                found_wear_addon = true;
+            }
+            "pengvin_mod_load_v1" | "shvi_plugin_load"
+            | "vicehook_init" | "vh_plugin_init" | "vise_plugin_init" => {
+                legacy = true;
+            }
+            _ => {}
         }
+    }
+    let label = if found_native {
+        "PengVIn Native"
+    } else if found_compat {
+        "PengVIn Native (compat)"
+    } else if found_wear_addon {
+        "Villain Wear Add-on"
+    } else if legacy {
+        bail!("Built for an old PengVIn and will not load.");
+    } else {
         bail!("Not a mod the title can load.");
     };
     let meta = elf.section_by_name(".pengvin.mod")
@@ -103,24 +112,28 @@ fn inspect(file: File, path: &Path) -> Result<(&'static str, Metadata)> {
     Ok((label, meta))
 }
 
-// The loader ignores a .disabled suffix for loose native files and an underscore
-// prefix for PE files. Never rename a packaged library behind its manifest.
+// The loader ignores a .disabled suffix for loose native files. Packaged libraries
+// stay at their manifest paths and toggle via `.pengvin/state.toml`.
 pub(super) fn other_name(path: &Path, enabled: bool) -> Result<PathBuf> {
-    let file = path.file_name().and_then(|s| s.to_str()).context("Invalid file name.")?;
-    if native(path) {
-        return Ok(if enabled { path.with_added_extension("disabled") } else { path.with_extension("") });
-    }
+    let _file = path.file_name().and_then(|s| s.to_str()).context("Invalid file name.")?;
+    ensure!(native(path), "Expected a Linux shared object.");
     if enabled {
-        return Ok(path.with_file_name(format!("_{file}")));
+        Ok(if path.extension().is_some_and(|s| s == "disabled") {
+            path.to_path_buf()
+        } else {
+            path.with_added_extension("disabled")
+        })
+    } else {
+        Ok(if path.extension().is_some_and(|s| s == "disabled") {
+            path.with_extension("")
+        } else {
+            path.to_path_buf()
+        })
     }
-    let name = file.strip_prefix('_').context("Missing disabled prefix.")?;
-    ensure!(!name.starts_with(['.', '_']) && Path::new(name).extension().is_some(),
-        "Remove extra leading underscores or dots in the file manager.");
-    Ok(path.with_file_name(name))
 }
 
-/// The record of `file` from the last start. A disabled file loaded under its enabled name;
-/// a file written after that start is not the one recorded.
+/// The record of `file` from the last start. A disabled loose `.so.disabled` file loaded under its
+/// `.so` name; a file written after that start is not the one recorded.
 fn last_load(records: &[LastLoad], file: &str, renamed: bool, modified: Option<SystemTime>) -> Option<LastLoad> {
     let loaded_as = if renamed { other_name(Path::new(file), false).ok()? } else { PathBuf::from(file) };
     let record = records.iter().find(|record| Path::new(&record.file) == loaded_as)?;
@@ -151,24 +164,44 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
         };
     };
     let inspection = regular(&path).and_then(|f| inspect(f, &path));
-    let (label, meta, mut problem) = match inspection {
-        Ok((label, meta)) => (label, meta, String::new()),
-        Err(error) => ("Check file", Metadata::default(), error.to_string()),
+    let (label, mut meta, mut problem) = match inspection {
+        Ok((label, meta)) => (label, meta, item.problem),
+        Err(error) => (
+            "Check file",
+            Metadata::default(),
+            if item.problem.is_empty() { error.to_string() } else { item.problem },
+        ),
     };
-    let mut switchable = item.enabled || problem.is_empty();
+    if !item.manifest_name.is_empty() {
+        meta.name = item.manifest_name;
+    }
+    if !item.manifest_author.is_empty() {
+        meta.author = item.manifest_author;
+    }
+    if !item.manifest_version.is_empty() {
+        meta.version = item.manifest_version;
+    }
+    if !item.manifest_description.is_empty() {
+        meta.description = item.manifest_description;
+    }
+    let has_disabled_suffix = path.extension().is_some_and(|s| s == "disabled");
+    let mut switchable = item.mod_id.is_some() && (item.enabled || problem.is_empty());
     if switchable && !item.packaged {
-        let conflict = other_name(&path, item.enabled).and_then(|other| {
-            ensure!(other.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-                "The other file name is already in use. Resolve the conflict in the mods folder.");
-            Ok(())
-        });
-        if let Err(why) = conflict {
-            problem = why.to_string();
-            switchable = false;
+        let target_would_rename = (item.enabled && !has_disabled_suffix) || (!item.enabled && has_disabled_suffix);
+        if target_would_rename {
+            let conflict = other_name(&path, item.enabled).and_then(|other| {
+                ensure!(other.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                    "The other file name is already in use. Resolve the conflict in the mods folder.");
+                Ok(())
+            });
+            if let Err(why) = conflict {
+                problem = why.to_string();
+                switchable = false;
+            }
         }
     }
     let modified = path.symlink_metadata().and_then(|info| info.modified()).ok();
-    let last = last_load(records, file, !item.enabled && !item.packaged, modified);
+    let last = last_load(records, file, has_disabled_suffix && !item.packaged, modified);
     let kerosene = super::kerosene::find(root, file, label, &meta);
     Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme }
 }
@@ -196,74 +229,38 @@ pub(super) fn inspect_file(root: &Path, relative: &str) -> Result<(&'static str,
 }
 
 pub(super) fn toggle(root: &Path, relative: &str, enable: bool) -> Result<PathBuf> {
-    // Re-discover at click time, including the plugins/ fallback. Never build a
-    // path to rename directly from a UI string or stale profile.
+    // Re-discover at click time. Never build a path directly from a UI string or stale profile.
     let item = mods::inventory(root)?.files.into_iter()
         .find(|item| item.enabled != enable &&
               item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
         .context("The mod list changed, so refresh it.")?;
+    let mod_id = item.mod_id.as_deref().context("Rename this file in the file manager.")?;
     if enable {
         inspect(regular(&item.path)?, &item.path)?;
     }
     if item.packaged {
-        set_package_enabled(&item, enable)?;
+        mods::save_enabled_override(root, mod_id, enable)?;
         return Ok(item.path);
     }
-    let target = other_name(&item.path, item.enabled)?;
-    renameat_with(CWD, &item.path, CWD, &target, RenameFlags::NOREPLACE)?;
-    Ok(target)
-}
-
-// The package's manifest owns its switch. Keep library names, dependencies,
-// comments and file permissions intact, and refuse a stale selection.
-fn set_package_enabled(item: &ModFile, enable: bool) -> Result<()> {
-    let folder = item.path.parent().context("Missing package folder.")?;
-    let path = folder.join("mod.toml");
-    let mut file = regular(&path)?;
-    let permissions = file.metadata()?.permissions();
-    let mut original = String::new();
-    file.read_to_string(&mut original)?;
-    let mut document: toml_edit::DocumentMut = original.parse()?;
-    ensure!(document.get("library").and_then(toml_edit::Item::as_str)
-        == item.path.file_name().and_then(|name| name.to_str())
-        && document.get("enabled").and_then(toml_edit::Item::as_bool).unwrap_or(true) == item.enabled,
-        "The mod list changed, so refresh it.");
-    if let Some(value) = document.get_mut("enabled").and_then(toml_edit::Item::as_value_mut) {
-        let decor = value.decor().clone();
-        *value = toml_edit::Value::from(enable);
-        *value.decor_mut() = decor;
-    } else {
-        document["enabled"] = toml_edit::value(enable);
+    let target = other_name(&item.path, !enable)?;
+    if target != item.path {
+        renameat_with(CWD, &item.path, CWD, &target, RenameFlags::NOREPLACE)?;
     }
-    let mut temporary = NamedTempFile::new_in(folder)?;
-    temporary.write_all(document.to_string().as_bytes())?;
-    temporary.as_file().set_permissions(permissions)?;
-    temporary.as_file().sync_all()?;
-    let mut current = String::new();
-    regular(&path)?.read_to_string(&mut current)?;
-    ensure!(current == original, "The mod settings changed, so refresh them.");
-    temporary.persist(&path)?;
-    Ok(())
+    mods::save_enabled_override(root, mod_id, enable)?;
+    Ok(target)
 }
 
 pub(super) fn import(root: &Path, source: &Path) -> Result<PathBuf> {
     let name = source.file_name().and_then(|v| v.to_str()).context("Invalid mod name.")?;
     ensure!(!name.starts_with('.') && !name.chars().any(char::is_control), "Choose a visible mod file.");
-    let dir = match source.extension().and_then(|v| v.to_str()) {
-        Some("so") if name != "libvise_core.so" => root.to_owned(),
-        Some(ext) if ext.eq_ignore_ascii_case("asi") || ext.eq_ignore_ascii_case("dll") => {
-            ensure!(!name.starts_with('_'), "Choose a file without a disabled prefix.");
-            mods::plugins_dir(root)
-        }
-        _ => bail!("Choose a .so, .asi or .dll plug-in."),
-    };
-    let active = dir.join(name);
+    ensure!(source.extension().and_then(|v| v.to_str()) == Some("so"), "Choose a native Linux .so mod.");
+    let active = root.join(name);
     let disabled = other_name(&active, true)?;
     ensure!(active.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
         "A mod with this name is already enabled.");
     let input = regular(source)?;
     let size = input.metadata()?.len();
-    let mut tmp = NamedTempFile::new_in(&dir)?;
+    let mut tmp = NamedTempFile::new_in(root)?;
     let copied = io::copy(&mut input.take(MAX_SIZE + 1), &mut tmp)?;
     ensure!(copied == size && copied <= MAX_SIZE, "File changed during import.");
     inspect(tmp.reopen()?, &active)?;
@@ -277,14 +274,11 @@ mod tests {
 
     #[test]
     fn switching_names_follow_the_loader_rules() {
-        let cases: [(&str, bool, Option<&str>); 7] = [
-            ("SixM.so", true, Some("SixM.so.disabled")),
-            ("SixM.so.disabled", false, Some("SixM.so")),
-            ("plugins/Menu.asi", true, Some("plugins/_Menu.asi")),
-            ("plugins/_Menu.asi", false, Some("plugins/Menu.asi")),
-            ("plugins/Core.dll", true, Some("plugins/_Core.dll")),
-            ("plugins/__Menu.asi", false, None),
-            ("plugins/_Menu", false, None),
+        let cases: [(&str, bool, Option<&str>); 4] = [
+            ("Kerosene.so", true, Some("Kerosene.so.disabled")),
+            ("Kerosene.so.disabled", false, Some("Kerosene.so")),
+            ("Kerosene.so", false, Some("Kerosene.so")),
+            ("Kerosene.so.disabled", true, Some("Kerosene.so.disabled")),
         ];
         for (path, enabled, want) in cases {
             let got = other_name(Path::new(path), enabled).ok();
@@ -297,23 +291,20 @@ mod tests {
         let at = 1_765_749_600;
         let record = |file: &str, error: Option<&str>| LastLoad { file: file.into(), at, error: error.map(Into::into) };
         let records = [
-            record("SixM.so", None),
-            record("plugins/Menu.asi", Some("refused")),
+            record("Kerosene.so", None),
             record("pkg/lib.so", None),
             record("Rebuilt.so", Some("old build")),
         ];
         let then = Some(UNIX_EPOCH + std::time::Duration::from_secs(at));
         let later = Some(UNIX_EPOCH + std::time::Duration::from_secs(at + 1));
         let cases = [
-            ("SixM.so", false, then, Some(0)),
-            ("SixM.so.disabled", true, then, Some(0)),
-            ("plugins/_Menu.asi", true, then, Some(1)),
-            // A package is switched in its manifest and keeps its file name.
-            ("pkg/lib.so", false, then, Some(2)),
-            ("plugins/SixM.so", false, then, None),
+            ("Kerosene.so", false, then, Some(0)),
+            ("Kerosene.so.disabled", true, then, Some(0)),
+            // A package keeps its manifest file name.
+            ("pkg/lib.so", false, then, Some(1)),
             ("Fresh.so", false, then, None),
             ("Rebuilt.so", false, later, None),
-            ("Rebuilt.so", false, None, Some(3)),
+            ("Rebuilt.so", false, None, Some(2)),
         ];
         for (file, renamed, modified, want) in cases {
             let got = last_load(&records, file, renamed, modified);
@@ -325,8 +316,8 @@ mod tests {
     fn metadata_is_kept_only_when_short_and_printable() {
         let long = "x".repeat(65);
         let cases = [
-            (r#"{"name":"SixM Linux","version":"0.2.0"}"#.to_owned(), Some(("SixM Linux", "0.2.0"))),
-            ("{\"name\":\"SixM\"}\0".to_owned(), Some(("SixM", ""))),
+            (r#"{"name":"Kerosene","version":"0.2.0"}"#.to_owned(), Some(("Kerosene", "0.2.0"))),
+            ("{\"name\":\"Kerosene\"}\0".to_owned(), Some(("Kerosene", ""))),
             (format!(r#"{{"name":"{long}"}}"#), None),
             (r#"{"name":"two\nlines"}"#.to_owned(), None),
             ("not json".to_owned(), None),
@@ -341,8 +332,9 @@ mod tests {
     fn a_mod_is_renamed_once_and_a_stale_or_unloadable_choice_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        // A real x86-64 ELF, but without a mod entry point.
+        // A real x86-64 ELF, but without `pengvin_mod_entry`.
         std::fs::copy(std::env::current_exe().unwrap(), root.join("Tool.so")).unwrap();
+        mods::save_enabled_override(root, "Tool", true).unwrap();
         let steps = [
             ("Tool.so", false, Some("Tool.so.disabled")),
             // The same click again names a file that is no longer there.
@@ -354,68 +346,23 @@ mod tests {
             let got = toggle(root, file, enable).ok();
             assert_eq!(got, want.map(|name| root.join(name)), "{file}");
         }
-        let names: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".pengvin")
+            .collect();
         assert_eq!(names, ["Tool.so.disabled"]);
-    }
-
-    #[test]
-    fn packaged_switch_keeps_library_dependencies_comments_and_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let package = root.path().join("spotify-radio");
-        std::fs::create_dir(&package).unwrap();
-        let library = package.join("radio.so");
-        // Disabling a broken library must remain possible. Enabling it through
-        // the UI must still go through ELF validation.
-        std::fs::write(&library, b"broken").unwrap();
-        let manifest = package.join("mod.toml");
-        let original = "# Station\nlibrary = 'radio.so'\nrequires = ['other']\nenabled = true # Keep this\n";
-        std::fs::write(&manifest, original).unwrap();
-        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(list(root.path()).unwrap().entries[0].switchable);
-        assert_eq!(toggle(root.path(), "spotify-radio/radio.so", false).unwrap(), library);
-        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original.replace("true", "false"));
-        assert_eq!(std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(std::fs::read(&library).unwrap(), b"broken");
-        assert!(toggle(root.path(), "spotify-radio/radio.so", false).is_err());
-        assert!(toggle(root.path(), "spotify-radio/radio.so", true).is_err());
-        let item = mods::inventory(root.path()).unwrap().files.remove(0);
-        assert!(!item.enabled && item.packaged);
-        set_package_enabled(&item, true).unwrap();
-        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
-        assert!(mods::inventory(root.path()).unwrap().files[0].enabled);
-        assert!(set_package_enabled(&item, true).is_err());
-    }
-
-    #[test]
-    fn packaged_switch_inserts_missing_enabled_and_refuses_redirected_manifests() {
-        let root = tempfile::tempdir().unwrap();
-        let library = root.path().join("radio.so");
-        let manifest = root.path().join("mod.toml");
-        let item = ModFile { path: library, enabled: true, packaged: true };
-        std::fs::write(&manifest, "library='radio.so'\n").unwrap();
-        set_package_enabled(&item, false).unwrap();
-        let document: toml::Value = toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
-        assert_eq!(document["enabled"].as_bool(), Some(false));
-        std::fs::write(&manifest, "library='another.so'\n").unwrap();
-        assert!(set_package_enabled(&item, false).is_err());
-        std::fs::remove_file(&manifest).unwrap();
-        let outside = root.path().join("outside.toml");
-        std::fs::write(&outside, "library='radio.so'\n").unwrap();
-        std::os::unix::fs::symlink(&outside, &manifest).unwrap();
-        assert!(set_package_enabled(&item, false).is_err());
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "library='radio.so'\n");
     }
 
     #[test]
     fn a_name_the_page_cant_show_gets_a_fixed_row_and_the_rest_stay_usable() {
         use std::os::unix::ffi::OsStrExt;
-        let names: [&[u8]; 3] = [b"Bad\xff.so", b"Bad\n.so", b"plugins/Bad\x07.asi"];
+        let names: [&[u8]; 2] = [b"Bad\xff.so", b"Bad\n.so"];
         for name in names {
             let root = tempfile::tempdir().unwrap();
             let root = root.path();
-            std::fs::create_dir(root.join("plugins")).unwrap();
             std::fs::copy(std::env::current_exe().unwrap(), root.join("Tool.so")).unwrap();
+            mods::save_enabled_override(root, "Tool", true).unwrap();
             std::fs::write(root.join(std::ffi::OsStr::from_bytes(name)), b"").unwrap();
             let listing = list(root).unwrap();
             let rows: Vec<_> = listing.entries.iter().map(|e| (e.file.as_str(), e.switchable)).collect();

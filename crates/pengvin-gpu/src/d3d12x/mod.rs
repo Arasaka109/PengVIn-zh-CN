@@ -7,6 +7,8 @@ pub(crate) mod bound;
 pub(crate) mod last_binds;
 pub(crate) mod marks;
 pub(crate) mod capture;
+mod c2;
+pub use c2::{SunMaps, configure_sun_maps};
 pub(crate) mod compiler;
 mod console_side;
 pub(crate) mod crumbs;
@@ -63,7 +65,7 @@ pub use pipeline::{
 };
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use crate::object::HRESULT;
 pub(crate) use crate::frame::{count_draws, drawn};
@@ -192,6 +194,47 @@ static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
+
+// Shared vertical depth atlas for the enhanced sun shadow presets.
+pub const SHADOW_TILE: u32 = 4096;
+/// The resolve must undo this projection stretch on normalized depth offsets.
+pub const LONG_SHADOW_DEPTH_FACTOR: f32 = 6.;
+// Publish the two decisions together so each resolve sees a consistent pair.
+static SUN_FIT: AtomicU8 = AtomicU8::new(0);
+const OUTER: u8 = 1;
+const MIDDLE: u8 = 2;
+
+pub fn set_sun_fit(middle: bool, outer: bool) {
+    SUN_FIT.store(u8::from(outer) * OUTER | u8::from(middle) * MIDDLE, Ordering::Relaxed);
+}
+
+fn sun_resolve_words(fit: u8) -> [u32; 2] {
+    // At low sun the last few metres of enlarged C2 can lack blockers.
+    // Reserve 1% of the tile (1.55 m on a 155 m fit) for the extended C3.
+    let scale = if fit & OUTER != 0 { LONG_SHADOW_DEPTH_FACTOR.recip() } else { 1.0 };
+    let inset = if fit == (OUTER | MIDDLE) {
+        pengvin_shader::spirv::SUN_INSET
+    } else {
+        0.0
+    };
+    [scale.to_bits(), inset.to_bits()]
+}
+
+#[test]
+fn mixed_tiles_handoff_needs_both_fits() {
+    for flags in [0, MIDDLE, OUTER, MIDDLE | OUTER] {
+        let [scale, inset] = sun_resolve_words(flags).map(f32::from_bits);
+        assert_eq!(scale, if flags & OUTER != 0 { 1. / 6. } else { 1. });
+        if flags == (MIDDLE | OUTER) {
+            // At maximum jitter a bridge blocker is still exclusive to C2.
+            // At minimum jitter the last strip must already be using C3.
+            assert!(0.476 < 0.4903 - inset);
+            assert!(0.490 >= 0.4991 - inset);
+        } else {
+            assert_eq!(inset, 0.);
+        }
+    }
+}
 
 pub fn enable_shadow_batch() {
     SHADOW_BATCH.store(true, Ordering::Relaxed);

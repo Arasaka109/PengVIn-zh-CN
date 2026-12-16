@@ -1064,11 +1064,6 @@ pub fn benchmark_curtain_active() -> bool {
     BENCHMARK_LOADING.load(Ordering::Acquire) || BENCHMARK_PREPARING.load(Ordering::Acquire)
 }
 
-/// A requested run is preparing its route: no flight owns the screen yet, but the menu stays suspended.
-pub(crate) fn preparing() -> bool {
-    BENCHMARK_PREPARING.load(Ordering::Acquire)
-}
-
 pub fn benchmark_preparation_error() -> Option<Arc<str>> {
     // Only a requested run can fail to prepare: every present before one pays a load, not the lock.
     if !requested() {
@@ -1539,7 +1534,7 @@ impl PlayerPosition {
         if let Some(weather) = self.weather {
             n.set_weather(weather.get());
         }
-        n.max_wanted_level(restored_max_wanted(crate::mod_menu::wanted_cap()));
+        n.max_wanted_level(TITLE_MAX_WANTED_LEVEL);
         if same_player {
             n.invincible(self.ped, false);
         }
@@ -1559,13 +1554,8 @@ impl PlayerPosition {
     }
 }
 
-/// The cap a returning flight puts back when the menu did not set one.
+/// The cap a returning flight puts back.
 const TITLE_MAX_WANTED_LEVEL: i32 = 5;
-
-/// The wanted cap a returning flight restores: the mod menu's choice, or the title's own default.
-fn restored_max_wanted(menu: Option<i32>) -> i32 {
-    menu.unwrap_or(TITLE_MAX_WANTED_LEVEL)
-}
 
 pub(crate) fn benchmark_gameplay_ready(ped_exists: bool, n: &Natives<'_>) -> bool {
     ped_exists && collision_loaded(n, n.player())
@@ -1771,7 +1761,7 @@ fn request(request: BenchmarkRequest) -> Result<(), String> {
         return Err(why);
     }
     let session = SESSION_HOOKS.get().ok_or("no benchmark session hooks")?;
-    let pending = BENCHMARK_PREPARATION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = BENCHMARK_PREPARATION.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_some() {
         return Err("benchmark preparation is already in progress".into());
     }
@@ -1801,20 +1791,11 @@ fn request(request: BenchmarkRequest) -> Result<(), String> {
         deadline: Instant::now() + BENCHMARK_PREPARATION_TIMEOUT,
         route,
     };
-    publish_preparation(pending, preparation, pengvin_core::menu::suspend);
+    *pending = Some(preparation);
+    drop(pending);
     // After the lock drops: activate() bumps ASKS, so a hold that read the older count releases the hook again.
     activate();
     Ok(())
-}
-
-/// Suspends the menu before the lock drops, so the script thread cannot start the flight while it can open.
-fn publish_preparation(
-    mut pending: pengvin_probe::MutexGuard<'_, Option<BenchmarkPreparation>>,
-    preparation: BenchmarkPreparation,
-    suspend_menu: impl FnOnce(),
-) {
-    *pending = Some(preparation);
-    suspend_menu();
 }
 
 fn service_benchmark_preparation() {
@@ -2748,28 +2729,6 @@ mod tests {
     }
 
     #[test]
-    fn a_published_preparation_suspends_the_menu_before_the_script_thread_can_take_it() {
-        // Arrange: a preparation slot of its own and a ready route.
-        let slot = Mutex::new(None);
-        let (_reply, route) = mpsc::channel();
-        let preparation = BenchmarkPreparation {
-            request: BenchmarkRequest::Start(BenchmarkOrigin::InGame),
-            deadline: Instant::now() + BENCHMARK_PREPARATION_TIMEOUT,
-            route,
-        };
-        let mut suspended_while_held = None;
-
-        // Act
-        publish_preparation(slot.lock().unwrap(), preparation, || {
-            suspended_while_held = Some(slot.try_lock().is_err());
-        });
-
-        // Assert: the script thread, which takes the slot under its lock, could not have seen it yet.
-        assert_eq!(suspended_while_held, Some(true), "the menu is suspended under the preparation lock");
-        assert!(slot.lock().unwrap().is_some());
-    }
-
-    #[test]
     fn input_poll_accepts_once_per_focused_frontend_entry() {
         let start = Instant::now();
         let mut frontend = BenchmarkFrontend::new(start);
@@ -3416,18 +3375,6 @@ mod tests {
                     assert_eq!(service_results(&mut flight, &mut keys, true, now + RESULTS_IDLE), None);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_returning_flight_restores_the_menu_cap_or_the_title_default() {
-        let cases = [
-            ("menu not running", None, TITLE_MAX_WANTED_LEVEL),
-            ("never wanted", Some(0), 0),
-            ("custom cap", Some(3), 3),
-        ];
-        for (name, menu, want) in cases {
-            assert_eq!(restored_max_wanted(menu), want, "case {name}");
         }
     }
 

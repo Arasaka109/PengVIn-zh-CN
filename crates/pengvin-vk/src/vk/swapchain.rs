@@ -5,7 +5,7 @@ use crate::pacing::Target;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::VkError;
-use super::compose::{Composer, Output, PerfHud, Plane, Space};
+use super::compose::{Composer, Output, Overlays, PerfHud, Plane, Space};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
@@ -1660,7 +1660,7 @@ impl SwapchainPresenter {
         let mut curtain = false;
         let mut hud = HudPresent::default();
         let mut hud_query = false;
-        let mut shown_hud = None;
+        let mut shown_hud = crate::hud::HeldPanels::default();
         let mut recorded = None;
         let level = pengvin_core::hud::level();
         let dlssg_timed = generation.is_some()
@@ -1685,45 +1685,43 @@ impl SwapchainPresenter {
                 },
                 made: counts.map(|(_, made)| made),
             };
-            let plane = if self.framegen.is_none() {
-                let plane = self.hud.prepare(self.ctx, cmd, slot, &picture, &layer, level);
+            if self.framegen.is_none() {
+                let _ = self.hud.prepare(self.ctx, cmd, slot, &picture, &layer, level);
                 hud.cpu_ns = started.map(|start| start.elapsed().as_nanos() as u64);
                 hud.no_plane = !crate::hud::enabled(level);
-                plane.map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool) })
+                let _ = self.hud.prepare_mod_overlay(self.ctx, cmd, slot, &picture, &layer);
+            }
+            let perf_hud = if self.framegen.is_none() {
+                self.hud
+                    .perf_plane(slot)
+                    .map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool) })
             } else {
                 None
             };
-            let overlays = self.menu_overlay.planes();
+            let mod_overlay = if self.framegen.is_none() {
+                self.hud
+                    .mod_overlay_plane(slot)
+                    .map(|plane| PerfHud { plane, query: None })
+            } else {
+                None
+            };
+            let has_perf_hud = perf_hud.is_some();
+            let overlays = Overlays {
+                mod_overlay,
+                perf_hud,
+                layered: Self::layered_perf(&self.layered_uploaded, picture.extent),
+            };
+            let menu_overlays = self.menu_overlay.planes();
             let drawn = if let Some(over) = &over {
                 composer.record_scene(cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                composer.record_layer(cmd, self.extent, over, plane,
-                    Self::layered_perf(&self.layered_uploaded, picture.extent),
-                    &overlays,
-                )
-            } else if let Some(plane) = plane {
-                composer.record_with_perf_hud(
-                    cmd, planes, picture.image, self.views[image], picture.extent,
-                    sdr_output, hdr_composition.as_ref(), plane,
-                    Self::layered_perf(&self.layered_uploaded, picture.extent),
-                    &overlays,
-                )
+                composer.record_layer(cmd, self.extent, over, overlays, &menu_overlays)
             } else {
-                if let Some(composition) = &hdr_composition {
-                    composer.record_prepared_hdr10(
-                        cmd, composition, picture.image, self.views[image], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        Self::layered_perf(&self.layered_uploaded, picture.extent),
-                        &overlays,
-                    );
-                } else {
-                    composer.record(
-                        cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, sdr_output,
-                        Self::layered_perf(&self.layered_uploaded, picture.extent),
-                        &overlays,
-                    );
-                }
-                None
+                composer.record_with_overlays(
+                    cmd, planes, picture.image, self.views[image], picture.extent,
+                    sdr_output, hdr_composition.as_ref(), overlays, &menu_overlays,
+                )
             };
-            if let Some(draw) = drawn {
+            if let Some(draw) = drawn && has_perf_hud {
                 hud.cpu_ns = hud.cpu_ns.map(|prepare| prepare + draw);
                 hud_query = true;
             }

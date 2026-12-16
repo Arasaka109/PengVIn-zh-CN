@@ -1,12 +1,12 @@
 #pragma once
 // SPDX-License-Identifier: GPL-3.0-or-later
 // vhshim: ViceHook's plugin SDK and the old PengVIn Mods runtime's pv_* extensions on
-// PengVIn's merged mod host (mod ABI 2.5, entry pengvin_mod_v2). The SDK functions
+// PengVIn's native Linux mod host (ABI v1, entry pengvin_mod_entry). The SDK functions
 // themselves are declared by the SDK's main.h and by windows.h; this header is the shim's
 // own seam between its Rust half (src/) and its C++ half (compat/).
 //
 // A port of a ViceHook plugin adds one file that defines the `.pengvin.mod` metadata and the
-// start the Rust export pengvin_mod_v2 calls, which calls vhshim_start (compat/runtime.cpp)
+// start the Rust export pengvin_mod_entry calls, which calls vhshim_start (compat/runtime.cpp)
 // with its attach and detach functions. See port/kerosene.cpp.
 #include <cstddef>
 #include <cstdint>
@@ -30,7 +30,7 @@ struct VhshimPort {
 };
 
 // Rust: src/host.rs and src/api.rs.
-bool vhshim_attach(const void *session, void *listeners, const VhshimPort *port);
+bool vhshim_attach(const void *host, void *callbacks, const VhshimPort *port);
 void vhshim_wait(uint32_t ms);
 bool vhshim_in_script();
 bool vhshim_stopping();
@@ -43,7 +43,7 @@ int vhshim_wide_to_utf8(const wchar_t *src, int n, char *out, int cap);
 
 // C++: compat/runtime.cpp.
 // Starts the shim for a plugin: installs the fault guard and attaches. False: refused.
-bool vhshim_start(const void *session, void *listeners, uint32_t build, void *module, int (*load)(void *),
+bool vhshim_start(const void *host, void *callbacks, uint32_t build, void *module, int (*load)(void *),
                   void (*unload)(void *));
 // The HMODULE GetModuleHandleW(L"ViceHook.dll") returns.
 extern char vhshim_vicehook_module;

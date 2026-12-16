@@ -112,7 +112,7 @@ fn a_pad_pick_writes_a_pair_the_menu_can_take() {
 fn only_kerosene_gets_settings_and_they_offer_its_languages_with_a_locale_file() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    let folder = root.join(".data/Kerosene");
+    let folder = root.join(".pengvin/data/Kerosene");
     fs::create_dir_all(folder.join("locales")).unwrap();
     for name in ["de-DE.ini", "es-MX.ini", "it-IT.ini", "fr-FR.txt"] {
         fs::write(folder.join("locales").join(name), "").unwrap();
@@ -121,11 +121,11 @@ fn only_kerosene_gets_settings_and_they_offer_its_languages_with_a_locale_file()
     let kerosene = meta(NAME, AUTHOR);
     // (case, file, API, metadata, settings.ini) -> (language shown, settings found)
     let cases: [(&str, &str, &str, &Metadata, Option<&str>, Option<&str>); 6] = [
-        ("switched off, no settings.ini yet", "Kerosene.so.disabled", "PengVIn v2", &kerosene, None, Some("English (US)")),
-        ("a language it has", "Kerosene.so", "PengVIn v2", &kerosene, Some("language=es-MX\r\n"), Some("Español (Latinoamérica)")),
-        ("a language without its file", "Kerosene.so", "PengVIn v2", &kerosene, Some("language=fr-FR\n"), Some("English (US)")),
-        ("another author", "Kerosene.so", "PengVIn v2", &meta(NAME, "Someone"), None, None),
-        ("another mod", "Kerosene.so", "PengVIn v2", &meta("Menu", AUTHOR), None, None),
+        ("switched off, no settings.ini yet", "Kerosene.so.disabled", "PengVIn Native", &kerosene, None, Some("English (US)")),
+        ("a language it has", "Kerosene.so", "PengVIn Native", &kerosene, Some("language=es-MX\r\n"), Some("Español (Latinoamérica)")),
+        ("a language without its file", "Kerosene.so", "PengVIn Native", &kerosene, Some("language=fr-FR\n"), Some("English (US)")),
+        ("another author", "Kerosene.so", "PengVIn Native", &meta(NAME, "Someone"), None, None),
+        ("another mod", "Kerosene.so", "PengVIn Native", &meta("Menu", AUTHOR), None, None),
         ("another API", "Kerosene.so", "PengVIn v1", &kerosene, None, None),
     ];
     for (case, file, label, meta, ini, want) in cases {
@@ -146,11 +146,11 @@ fn only_kerosene_gets_settings_and_they_offer_its_languages_with_a_locale_file()
     assert!(set_language(&folder, b"", "Français").is_err());
 }
 
-/// A Linux x86-64 shared object as far as the page reads one: `pengvin_mod_v2` and the launcher's
-/// metadata section.
-fn library(name: &str, author: &str) -> Vec<u8> {
+/// A Linux x86-64 shared object as far as the page reads one: `pengvin_mod_entry` and the
+/// launcher's metadata section.
+pub(in super::super) fn library(name: &str, author: &str) -> Vec<u8> {
     let meta = format!(r#"{{"name":"{name}","author":"{author}","version":"1"}}"#);
-    let dynstr = b"\0pengvin_mod_v2\0";
+    let dynstr = b"\0pengvin_mod_entry\0";
     let mut dynsym = vec![0u8; 48];
     dynsym[24..28].copy_from_slice(&1u32.to_le_bytes());
     dynsym[28] = 0x12; // STB_GLOBAL, STT_FUNC
@@ -225,7 +225,7 @@ fn the_page_shows_kerosenes_banner_when_it_decodes_and_edits_its_settings_once_t
     for (case, banner, shown) in cases {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("mods");
-        let folder = root.join(".data/Kerosene");
+        let folder = root.join(".pengvin/data/Kerosene");
         fs::create_dir_all(folder.join("locales")).unwrap();
         fs::write(folder.join("locales/de-DE.ini"), "").unwrap();
         fs::write(root.join("Kerosene.so.disabled"), library(NAME, AUTHOR)).unwrap();
@@ -268,6 +268,6 @@ fn the_page_shows_kerosenes_banner_when_it_decodes_and_edits_its_settings_once_t
 
         let want: &[u8] = b"\xEF\xBB\xBF# Kerosene\r\nlanguage=en-US\r\nclean_key=F1\r\nmenu_key=Page Up\r\nmenu_pad=LB+Y\r\n";
         assert_eq!(fs::read(folder.join(SETTINGS)).unwrap(), want, "{case}");
-        assert!(!root.join(".data/Menu").exists(), "{case}: another mod's folder was written");
+        assert!(!root.join(".pengvin/data/Menu").exists(), "{case}: another mod's folder was written");
     }
 }

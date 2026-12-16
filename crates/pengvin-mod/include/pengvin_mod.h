@@ -1,18 +1,16 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * PengVIn Native Linux Mod ABI v1 (C11 / C++11 compatible)
  *
- * pengvin_mod.h: the pengvin-mod ABI (crates/pengvin-mod) for C and C++ mods.
+ * Export `pengvin_mod_entry` with signature `pengvin_mod_entry_fn`:
  *
- * A mod is a trusted Linux x86-64 shared library. It exports pengvin_mod_v2 (the session ABI)
- * or pengvin_mod_v1; the host prefers v2 when both are exported. Each struct and function
- * pointer here matches its Rust definition field for field: the Rust doc comments in
- * crates/pengvin-mod/src/{lib,hooks,hud,session}.rs are the contract, and the crate's tests fail
- * when this file and the Rust types disagree.
+ *     bool pengvin_mod_entry(const pengvin_host_api_t *host,
+ *                            pengvin_mod_callbacks_t *callbacks);
  *
- * Rules that apply everywhere: never let a C++ exception or a longjmp leave a callback. The host
- * lends the session, the ini path and every pointer argument for the duration of the call only;
- * copy what you keep. The function tables themselves stay valid for the process. A host older
- * than this header hands a shorter session: test a table with PENGVIN_HAS before using it.
+ * Check `host->abi_version == PENGVIN_MOD_ABI_VERSION` and
+ * `host->size >= sizeof(pengvin_host_api_t)`. Never unwind or throw C++
+ * exceptions across any callback boundary.
  */
+
 #ifndef PENGVIN_MOD_H
 #define PENGVIN_MOD_H
 
@@ -24,463 +22,586 @@
 extern "C" {
 #endif
 
-#define PENGVIN_MOD_EXPORT __attribute__((visibility("default")))
-/* Win64 callbacks run on the title's stack with the title's calling convention. */
-#define PENGVIN_WIN64 __attribute__((ms_abi))
+#define PENGVIN_MOD_ABI_VERSION 1u
+#define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
-/* True when the host's session is long enough to hold `table`. */
-#define PENGVIN_HAS(session, table) \
-    ((session)->size >= offsetof(PengvinSession, table) + sizeof((session)->table))
-
-typedef struct PengvinSession PengvinSession;
-typedef struct PengvinCanvas PengvinCanvas;
-typedef struct PengvinOverlay PengvinOverlay;
-
-/* ---- HUD panel (hud.rs) ---- */
-
-typedef struct PengvinColour {
-    uint8_t r, g, b, a;
-} PengvinColour;
-
-typedef uint8_t PengvinFont;
-enum { PENGVIN_FONT_LABEL = 0, PENGVIN_FONT_VALUE = 1, PENGVIN_FONT_HEADING = 2 };
-
-typedef uint8_t PengvinAlign;
-enum { PENGVIN_ALIGN_LEFT = 0, PENGVIN_ALIGN_CENTER = 1, PENGVIN_ALIGN_RIGHT = 2 };
-
-typedef struct PengvinText {
-    int32_t x;
-    int32_t baseline;
-    PengvinFont font;
-    PengvinAlign align;
-    PengvinColour colour;
-    /* Zero measures only. Positive values fit the line to this many pixels. */
-    int32_t width;
-} PengvinText;
-
-typedef void (*PengvinRect)(void *context, int32_t x, int32_t y, int32_t w, int32_t h,
-                            PengvinColour colour);
-typedef void (*PengvinLine)(void *context, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
-                            int32_t thickness, PengvinColour colour);
-typedef int32_t (*PengvinDrawText)(void *context, const uint8_t *text, size_t len,
-                                   PengvinText style);
-
-struct PengvinCanvas {
-    float scale;
-    int32_t caps[3];
-    void *context;
-    PengvinRect rect;
-    PengvinLine line;
-    PengvinDrawText text;
-};
-
-/* One opaque panel per mod, in HUD units (pixels at 1080p). */
-typedef struct PengvinPanel {
-    uint32_t x, y, width, height;
-    PengvinColour ground;
-    void (*draw)(PengvinCanvas *canvas);
-} PengvinPanel;
-
-/* Borrowed UTF-8, no trailing NUL required. */
-typedef struct PengvinUtf8 {
+/* Borrowed UTF-8 byte view (no trailing NUL required). */
+typedef struct pengvin_utf8 {
     const uint8_t *data;
     size_t len;
-} PengvinUtf8;
+} pengvin_utf8_t;
 
-typedef struct PengvinMeshVertex {
-    float x, y, u, v, r, g, b, a;
-} PengvinMeshVertex;
+#ifdef __cplusplus
+#define PENGVIN_UTF8_LIT(literal) \
+    pengvin_utf8_t{ reinterpret_cast<const uint8_t *>(literal), sizeof(literal) - 1u }
+#else
+#define PENGVIN_UTF8_LIT(literal) \
+    ((pengvin_utf8_t){ (const uint8_t *)(literal), sizeof(literal) - 1u })
+#endif
 
-typedef void (*PengvinShape)(uintptr_t ctx, float, float, float, float, float, float, float,
-                             float, float);
-typedef void (*PengvinOutline)(uintptr_t ctx, float, float, float, float, float, float, float,
-                               float, float, float);
+/* Logging severity levels. */
+typedef uint8_t pengvin_log_level_t;
+#define PENGVIN_LOG_ERROR ((pengvin_log_level_t)0u)
+#define PENGVIN_LOG_WARN  ((pengvin_log_level_t)1u)
+#define PENGVIN_LOG_INFO  ((pengvin_log_level_t)2u)
+#define PENGVIN_LOG_DEBUG ((pengvin_log_level_t)3u)
 
-/* Lent to the overlay listener for the call only. Output pixels, straight RGBA in 0..1. */
-struct PengvinOverlay {
+/* Input block bitmasks (1-frame auto-lapsing). */
+#define PENGVIN_BLOCK_KEYBOARD (1u << 0)
+#define PENGVIN_BLOCK_PAD_NAV  (1u << 1)
+#define PENGVIN_BLOCK_ALL_PAD  (1u << 2)
+#define PENGVIN_BLOCK_MOUSE    (1u << 3)
+
+/* Modifier flags for key chords and on_key callbacks. */
+#define PENGVIN_MOD_CTRL  ((uint8_t)(1u << 0))
+#define PENGVIN_MOD_SHIFT ((uint8_t)(1u << 1))
+#define PENGVIN_MOD_ALT   ((uint8_t)(1u << 2))
+
+/* GameInput-compatible gamepad button bitmasks. */
+#define PENGVIN_PAD_MENU           (1u << 0)
+#define PENGVIN_PAD_VIEW           (1u << 1)
+#define PENGVIN_PAD_A              (1u << 2)
+#define PENGVIN_PAD_B              (1u << 3)
+#define PENGVIN_PAD_X              (1u << 4)
+#define PENGVIN_PAD_Y              (1u << 5)
+#define PENGVIN_PAD_DPAD_UP        (1u << 6)
+#define PENGVIN_PAD_DPAD_DOWN      (1u << 7)
+#define PENGVIN_PAD_DPAD_LEFT      (1u << 8)
+#define PENGVIN_PAD_DPAD_RIGHT     (1u << 9)
+#define PENGVIN_PAD_LEFT_SHOULDER  (1u << 10)
+#define PENGVIN_PAD_RIGHT_SHOULDER (1u << 11)
+#define PENGVIN_PAD_LEFT_THUMB     (1u << 12)
+#define PENGVIN_PAD_RIGHT_THUMB    (1u << 13)
+#define PENGVIN_PAD_NAV_MASK \
+    (PENGVIN_PAD_A | PENGVIN_PAD_B | PENGVIN_PAD_DPAD_UP | PENGVIN_PAD_DPAD_DOWN | \
+     PENGVIN_PAD_DPAD_LEFT | PENGVIN_PAD_DPAD_RIGHT)
+#define PENGVIN_PAD_ALL_BUTTONS 0x3FFFu
+
+/* Controller vendor glyph families. */
+typedef uint8_t pengvin_pad_vendor_t;
+#define PENGVIN_PAD_VENDOR_GENERIC     ((pengvin_pad_vendor_t)0u)
+#define PENGVIN_PAD_VENDOR_XBOX        ((pengvin_pad_vendor_t)1u)
+#define PENGVIN_PAD_VENDOR_PLAYSTATION ((pengvin_pad_vendor_t)2u)
+#define PENGVIN_PAD_VENDOR_SWITCH      ((pengvin_pad_vendor_t)3u)
+
+/* Standard Windows virtual-key codes (winuser.h). */
+#define PENGVIN_VK_BACK       ((uint8_t)0x08u)
+#define PENGVIN_VK_TAB        ((uint8_t)0x09u)
+#define PENGVIN_VK_RETURN     ((uint8_t)0x0Du)
+#define PENGVIN_VK_SHIFT      ((uint8_t)0x10u)
+#define PENGVIN_VK_CONTROL    ((uint8_t)0x11u)
+#define PENGVIN_VK_MENU       ((uint8_t)0x12u)
+#define PENGVIN_VK_PAUSE      ((uint8_t)0x13u)
+#define PENGVIN_VK_CAPITAL    ((uint8_t)0x14u)
+#define PENGVIN_VK_ESCAPE     ((uint8_t)0x1Bu)
+#define PENGVIN_VK_SPACE      ((uint8_t)0x20u)
+#define PENGVIN_VK_PRIOR      ((uint8_t)0x21u)
+#define PENGVIN_VK_NEXT       ((uint8_t)0x22u)
+#define PENGVIN_VK_END        ((uint8_t)0x23u)
+#define PENGVIN_VK_HOME       ((uint8_t)0x24u)
+#define PENGVIN_VK_LEFT       ((uint8_t)0x25u)
+#define PENGVIN_VK_UP         ((uint8_t)0x26u)
+#define PENGVIN_VK_RIGHT      ((uint8_t)0x27u)
+#define PENGVIN_VK_DOWN       ((uint8_t)0x28u)
+#define PENGVIN_VK_INSERT     ((uint8_t)0x2Du)
+#define PENGVIN_VK_DELETE     ((uint8_t)0x2Eu)
+
+#define PENGVIN_VK_0          ((uint8_t)0x30u)
+#define PENGVIN_VK_1          ((uint8_t)0x31u)
+#define PENGVIN_VK_2          ((uint8_t)0x32u)
+#define PENGVIN_VK_3          ((uint8_t)0x33u)
+#define PENGVIN_VK_4          ((uint8_t)0x34u)
+#define PENGVIN_VK_5          ((uint8_t)0x35u)
+#define PENGVIN_VK_6          ((uint8_t)0x36u)
+#define PENGVIN_VK_7          ((uint8_t)0x37u)
+#define PENGVIN_VK_8          ((uint8_t)0x38u)
+#define PENGVIN_VK_9          ((uint8_t)0x39u)
+
+#define PENGVIN_VK_A          ((uint8_t)0x41u)
+#define PENGVIN_VK_B          ((uint8_t)0x42u)
+#define PENGVIN_VK_C          ((uint8_t)0x43u)
+#define PENGVIN_VK_D          ((uint8_t)0x44u)
+#define PENGVIN_VK_E          ((uint8_t)0x45u)
+#define PENGVIN_VK_F          ((uint8_t)0x46u)
+#define PENGVIN_VK_G          ((uint8_t)0x47u)
+#define PENGVIN_VK_H          ((uint8_t)0x48u)
+#define PENGVIN_VK_I          ((uint8_t)0x49u)
+#define PENGVIN_VK_J          ((uint8_t)0x4Au)
+#define PENGVIN_VK_K          ((uint8_t)0x4Bu)
+#define PENGVIN_VK_L          ((uint8_t)0x4Cu)
+#define PENGVIN_VK_M          ((uint8_t)0x4Du)
+#define PENGVIN_VK_N          ((uint8_t)0x4Eu)
+#define PENGVIN_VK_O          ((uint8_t)0x4Fu)
+#define PENGVIN_VK_P          ((uint8_t)0x50u)
+#define PENGVIN_VK_Q          ((uint8_t)0x51u)
+#define PENGVIN_VK_R          ((uint8_t)0x52u)
+#define PENGVIN_VK_S          ((uint8_t)0x53u)
+#define PENGVIN_VK_T          ((uint8_t)0x54u)
+#define PENGVIN_VK_U          ((uint8_t)0x55u)
+#define PENGVIN_VK_V          ((uint8_t)0x56u)
+#define PENGVIN_VK_W          ((uint8_t)0x57u)
+#define PENGVIN_VK_X          ((uint8_t)0x58u)
+#define PENGVIN_VK_Y          ((uint8_t)0x59u)
+#define PENGVIN_VK_Z          ((uint8_t)0x5Au)
+
+#define PENGVIN_VK_NUMPAD0    ((uint8_t)0x60u)
+#define PENGVIN_VK_NUMPAD1    ((uint8_t)0x61u)
+#define PENGVIN_VK_NUMPAD2    ((uint8_t)0x62u)
+#define PENGVIN_VK_NUMPAD3    ((uint8_t)0x63u)
+#define PENGVIN_VK_NUMPAD4    ((uint8_t)0x64u)
+#define PENGVIN_VK_NUMPAD5    ((uint8_t)0x65u)
+#define PENGVIN_VK_NUMPAD6    ((uint8_t)0x66u)
+#define PENGVIN_VK_NUMPAD7    ((uint8_t)0x67u)
+#define PENGVIN_VK_NUMPAD8    ((uint8_t)0x68u)
+#define PENGVIN_VK_NUMPAD9    ((uint8_t)0x69u)
+#define PENGVIN_VK_MULTIPLY   ((uint8_t)0x6Au)
+#define PENGVIN_VK_ADD        ((uint8_t)0x6Bu)
+#define PENGVIN_VK_SUBTRACT   ((uint8_t)0x6Du)
+#define PENGVIN_VK_DECIMAL    ((uint8_t)0x6Eu)
+#define PENGVIN_VK_DIVIDE     ((uint8_t)0x6Fu)
+
+#define PENGVIN_VK_F1         ((uint8_t)0x70u)
+#define PENGVIN_VK_F2         ((uint8_t)0x71u)
+#define PENGVIN_VK_F3         ((uint8_t)0x72u)
+#define PENGVIN_VK_F4         ((uint8_t)0x73u)
+#define PENGVIN_VK_F5         ((uint8_t)0x74u)
+#define PENGVIN_VK_F6         ((uint8_t)0x75u)
+#define PENGVIN_VK_F7         ((uint8_t)0x76u)
+#define PENGVIN_VK_F8         ((uint8_t)0x77u)
+#define PENGVIN_VK_F9         ((uint8_t)0x78u)
+#define PENGVIN_VK_F10        ((uint8_t)0x79u)
+#define PENGVIN_VK_F11        ((uint8_t)0x7Au)
+#define PENGVIN_VK_F12        ((uint8_t)0x7Bu)
+
+#define PENGVIN_VK_LSHIFT     ((uint8_t)0xA0u)
+#define PENGVIN_VK_RSHIFT     ((uint8_t)0xA1u)
+#define PENGVIN_VK_LCONTROL   ((uint8_t)0xA2u)
+#define PENGVIN_VK_RCONTROL   ((uint8_t)0xA3u)
+#define PENGVIN_VK_LMENU      ((uint8_t)0xA4u)
+#define PENGVIN_VK_RMENU      ((uint8_t)0xA5u)
+
+#define PENGVIN_VK_OEM_1      ((uint8_t)0xBAu)
+#define PENGVIN_VK_OEM_PLUS   ((uint8_t)0xBBu)
+#define PENGVIN_VK_OEM_COMMA  ((uint8_t)0xBCu)
+#define PENGVIN_VK_OEM_MINUS  ((uint8_t)0xBDu)
+#define PENGVIN_VK_OEM_PERIOD ((uint8_t)0xBEu)
+#define PENGVIN_VK_OEM_2      ((uint8_t)0xBFu)
+#define PENGVIN_VK_OEM_3      ((uint8_t)0xC0u)
+#define PENGVIN_VK_OEM_4      ((uint8_t)0xDBu)
+#define PENGVIN_VK_OEM_5      ((uint8_t)0xDCu)
+#define PENGVIN_VK_OEM_6      ((uint8_t)0xDDu)
+#define PENGVIN_VK_OEM_7      ((uint8_t)0xDEu)
+
+#define PENGVIN_VK_GAMEPAD_A                        ((uint8_t)0xC3u)
+#define PENGVIN_VK_GAMEPAD_B                        ((uint8_t)0xC4u)
+#define PENGVIN_VK_GAMEPAD_X                        ((uint8_t)0xC5u)
+#define PENGVIN_VK_GAMEPAD_Y                        ((uint8_t)0xC6u)
+#define PENGVIN_VK_GAMEPAD_RIGHT_SHOULDER           ((uint8_t)0xC7u)
+#define PENGVIN_VK_GAMEPAD_LEFT_SHOULDER            ((uint8_t)0xC8u)
+#define PENGVIN_VK_GAMEPAD_LEFT_TRIGGER             ((uint8_t)0xC9u)
+#define PENGVIN_VK_GAMEPAD_RIGHT_TRIGGER            ((uint8_t)0xCAu)
+#define PENGVIN_VK_GAMEPAD_DPAD_UP                  ((uint8_t)0xCBu)
+#define PENGVIN_VK_GAMEPAD_DPAD_DOWN                ((uint8_t)0xCCu)
+#define PENGVIN_VK_GAMEPAD_DPAD_LEFT                ((uint8_t)0xCDu)
+#define PENGVIN_VK_GAMEPAD_DPAD_RIGHT               ((uint8_t)0xCEu)
+#define PENGVIN_VK_GAMEPAD_MENU                     ((uint8_t)0xCFu)
+#define PENGVIN_VK_GAMEPAD_VIEW                     ((uint8_t)0xD0u)
+#define PENGVIN_VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON   ((uint8_t)0xD1u)
+#define PENGVIN_VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON  ((uint8_t)0xD2u)
+
+/* Event flags. */
+#define PENGVIN_EVENT_DEFERRED     (1u << 0)
+#define PENGVIN_EVENT_EXCLUDE_SELF (1u << 1)
+
+/* File watcher constants. */
+#define PENGVIN_PLAN_AS_USUAL      0u
+#define PENGVIN_PLAN_PREFIX        1u
+#define PENGVIN_PLAN_SKIP          2u
+#define PENGVIN_PATH_DSTORAGE      0u
+#define PENGVIN_PATH_READFILE      1u
+#define PENGVIN_COMPRESSION_NONE   0u
+#define PENGVIN_COMPRESSION_ZLIB   1u
+#define PENGVIN_COMPRESSION_BCPACK 2u
+
+/* --- Actions --- */
+
+typedef uint32_t pengvin_action_id_t;
+typedef void (*pengvin_action_fn)(uintptr_t user, pengvin_action_id_t id);
+
+typedef struct pengvin_key_chord {
+    uint8_t vk;
+    uint8_t modifiers;
+} pengvin_key_chord_t;
+
+typedef struct pengvin_pad_chord {
+    uint32_t buttons;
+} pengvin_pad_chord_t;
+
+typedef struct pengvin_action_desc {
+    uint32_t size;
+    pengvin_utf8_t id;
+    pengvin_utf8_t label;
+    pengvin_utf8_t description;
+    pengvin_key_chord_t default_key;
+    bool consume;
+    pengvin_pad_chord_t default_pad;
+    pengvin_action_fn callback;
+    uintptr_t user;
+} pengvin_action_desc_t;
+
+typedef struct pengvin_actions_api {
+    uintptr_t ctx;
+    pengvin_action_id_t (*register_action)(uintptr_t ctx, const pengvin_action_desc_t *desc);
+} pengvin_actions_api_t;
+
+typedef struct pengvin_actions_ext_api {
+    uintptr_t ctx;
+    bool (*is_down)(uintptr_t ctx, pengvin_action_id_t id);
+    bool (*get_binding)(
+        uintptr_t ctx,
+        pengvin_action_id_t id,
+        pengvin_key_chord_t *out_key,
+        pengvin_pad_chord_t *out_pad);
+    size_t (*format_binding)(uintptr_t ctx, pengvin_action_id_t id, uint8_t *buf, size_t cap);
+} pengvin_actions_ext_api_t;
+
+/* --- Config --- */
+
+typedef uint32_t pengvin_config_id_t;
+typedef void (*pengvin_config_bool_fn)(uintptr_t user, pengvin_config_id_t id, bool value);
+typedef void (*pengvin_config_int_fn)(uintptr_t user, pengvin_config_id_t id, int64_t value);
+typedef void (*pengvin_config_float_fn)(uintptr_t user, pengvin_config_id_t id, double value);
+typedef void (*pengvin_config_choice_fn)(uintptr_t user, pengvin_config_id_t id, uint32_t index);
+typedef void (*pengvin_config_button_fn)(uintptr_t user, pengvin_config_id_t id);
+
+typedef struct pengvin_config_api {
+    uintptr_t ctx;
+    pengvin_config_id_t (*register_bool)(
+        uintptr_t ctx,
+        pengvin_utf8_t key,
+        pengvin_utf8_t label,
+        pengvin_utf8_t description,
+        bool default_val,
+        pengvin_config_bool_fn on_change,
+        uintptr_t user);
+    pengvin_config_id_t (*register_int)(
+        uintptr_t ctx,
+        pengvin_utf8_t key,
+        pengvin_utf8_t label,
+        pengvin_utf8_t description,
+        int64_t default_val,
+        int64_t min_val,
+        int64_t max_val,
+        int64_t step,
+        pengvin_config_int_fn on_change,
+        uintptr_t user);
+    pengvin_config_id_t (*register_float)(
+        uintptr_t ctx,
+        pengvin_utf8_t key,
+        pengvin_utf8_t label,
+        pengvin_utf8_t description,
+        double default_val,
+        double min_val,
+        double max_val,
+        double step,
+        pengvin_config_float_fn on_change,
+        uintptr_t user);
+    pengvin_config_id_t (*register_choice)(
+        uintptr_t ctx,
+        pengvin_utf8_t key,
+        pengvin_utf8_t label,
+        pengvin_utf8_t description,
+        const pengvin_utf8_t *options,
+        size_t option_count,
+        uint32_t default_index,
+        pengvin_config_choice_fn on_change,
+        uintptr_t user);
+    pengvin_config_id_t (*register_button)(
+        uintptr_t ctx,
+        pengvin_utf8_t key,
+        pengvin_utf8_t label,
+        pengvin_utf8_t description,
+        pengvin_config_button_fn on_press,
+        uintptr_t user);
+    bool (*get_bool)(uintptr_t ctx, pengvin_config_id_t id);
+    bool (*set_bool)(uintptr_t ctx, pengvin_config_id_t id, bool value);
+    int64_t (*get_int)(uintptr_t ctx, pengvin_config_id_t id);
+    bool (*set_int)(uintptr_t ctx, pengvin_config_id_t id, int64_t value);
+    double (*get_float)(uintptr_t ctx, pengvin_config_id_t id);
+    bool (*set_float)(uintptr_t ctx, pengvin_config_id_t id, double value);
+    uint32_t (*get_choice)(uintptr_t ctx, pengvin_config_id_t id);
+    bool (*set_choice)(uintptr_t ctx, pengvin_config_id_t id, uint32_t index);
+} pengvin_config_api_t;
+
+/* --- Natives, Memory, Hooks --- */
+
+typedef struct pengvin_natives_api {
+    uint64_t (*resolve)(pengvin_utf8_t name);
+    bool (*exists)(uint64_t hash);
+    bool (*invoke)(
+        uint64_t hash,
+        const uint64_t *args,
+        size_t arg_count,
+        uint64_t *results,
+        size_t result_cap);
+    bool (*on_script_thread)(void);
+    uintptr_t (*script_thread)(void);
+} pengvin_natives_api_t;
+
+typedef struct pengvin_memory_api {
+    bool (*read)(uintptr_t addr, uint8_t *out, size_t len);
+    bool (*write)(uintptr_t addr, const uint8_t *data, size_t len);
+    bool (*is_readable)(uintptr_t addr, size_t len);
+    uintptr_t (*find_pattern)(uintptr_t start, size_t len, pengvin_utf8_t pattern);
+    bool (*call_win64)(
+        uintptr_t func,
+        const uint64_t *args,
+        size_t arg_count,
+        uint64_t *out_rax,
+        uint32_t *out_signal);
+    uintptr_t (*title_tls_block)(void);
+    uint32_t (*win32_tid)(void);
+} pengvin_memory_api_t;
+
+typedef bool (*pengvin_script_observer_fn)(uintptr_t user, uintptr_t thread, uint32_t frame);
+typedef void (*pengvin_guarded_fn)(uintptr_t arg);
+
+typedef struct pengvin_memory_ext_api {
+    uintptr_t ctx;
+    bool (*run_guarded)(
+        uintptr_t ctx,
+        pengvin_guarded_fn func,
+        uintptr_t arg,
+        uint32_t *out_signal,
+        uintptr_t *out_addr);
+    uintptr_t (*current_script_thread)(uintptr_t ctx);
+    uint64_t (*register_script_observer)(
+        uintptr_t ctx,
+        pengvin_script_observer_fn cb,
+        uintptr_t user);
+    bool (*unregister_script_observer)(uintptr_t ctx, uint64_t handle);
+    bool (*patch_live)(
+        uintptr_t ctx,
+        uintptr_t addr,
+        const uint8_t *expected,
+        const uint8_t *new_bytes,
+        size_t len);
+    void (*output_size)(uintptr_t ctx, uint32_t *out_w, uint32_t *out_h);
+} pengvin_memory_ext_api_t;
+
+/* Saved Win64 register frame (0x190 bytes, 8-byte aligned). */
+typedef struct pengvin_regs {
+    uint64_t xmm[16][2];
+    uint64_t rsp;
+    uint64_t r15;
+    uint64_t r14;
+    uint64_t r13;
+    uint64_t r12;
+    uint64_t rbp;
+    uint64_t rdi;
+    uint64_t rsi;
+    uint64_t rbx;
+    uint64_t r11;
+    uint64_t r10;
+    uint64_t r9;
+    uint64_t r8;
+    uint64_t rdx;
+    uint64_t rcx;
+    uint64_t rax;
+    uint64_t flags;
+    uint64_t ret;
+} pengvin_regs_t;
+
+/* Linux System V ABI hook callback. */
+typedef void (*pengvin_hook_callback_fn)(uintptr_t user, pengvin_regs_t *regs);
+
+typedef struct pengvin_hooks_api {
+    uintptr_t ctx;
+    bool (*stage_patch)(
+        uintptr_t ctx,
+        uintptr_t addr,
+        const uint8_t *expected,
+        const uint8_t *new_bytes,
+        size_t len);
+    bool (*stage_entry)(
+        uintptr_t ctx,
+        uintptr_t addr,
+        const uint8_t *expected,
+        size_t expected_len,
+        pengvin_hook_callback_fn before,
+        pengvin_hook_callback_fn after,
+        uintptr_t user,
+        const uint64_t *gate);
+    bool (*stage_call)(
+        uintptr_t ctx,
+        uintptr_t site,
+        uintptr_t target,
+        pengvin_hook_callback_fn before,
+        pengvin_hook_callback_fn after,
+        uintptr_t user,
+        const uint64_t *gate,
+        bool skippable);
+    bool (*install_detour)(
+        uintptr_t ctx,
+        uintptr_t target,
+        const uint8_t *expected,
+        size_t expected_len,
+        uintptr_t detour,
+        uintptr_t *out_trampoline);
+    bool (*remove_detour)(uintptr_t ctx, uintptr_t target);
+    uintptr_t (*trampoline_for)(uintptr_t addr);
+    uintptr_t (*alloc_near_stub)(const uint8_t *code, size_t len);
+} pengvin_hooks_api_t;
+
+/* --- Input --- */
+
+typedef struct pengvin_pad {
+    uint32_t buttons;
+    float left_trigger;
+    float right_trigger;
+    float left_x;
+    float left_y;
+    float right_x;
+    float right_y;
+} pengvin_pad_t;
+
+typedef struct pengvin_input_api {
+    uintptr_t ctx;
+    bool (*focus)(uintptr_t ctx, bool active);
+    void (*block_title)(uintptr_t ctx, uint32_t mask);
+    bool (*is_key_down)(uint8_t vk);
+    bool (*pad_state)(uint32_t slot, pengvin_pad_t *out);
+    pengvin_pad_vendor_t (*pad_vendor)(uint32_t slot);
+    bool (*pointer_pos)(float *out_x, float *out_y);
+    void (*set_cursor_visible)(uintptr_t ctx, bool visible);
+    bool (*window_focused)(void);
+} pengvin_input_api_t;
+
+/* --- Overlay --- */
+
+typedef void (*pengvin_shape_fn)(
+    uintptr_t ctx, float, float, float, float, float, float, float, float, float);
+typedef void (*pengvin_outline_fn)(
+    uintptr_t ctx, float, float, float, float, float, float, float, float, float, float);
+
+typedef struct pengvin_mesh_vertex {
+    float x;
+    float y;
+    float u;
+    float v;
+    float r;
+    float g;
+    float b;
+    float a;
+} pengvin_mesh_vertex_t;
+
+typedef struct pengvin_overlay {
     uint32_t size;
     uintptr_t ctx;
     float width;
     float height;
-    PengvinShape rect;
-    PengvinOutline outline;
-    PengvinShape line;
-    void (*text)(uintptr_t ctx, float x, float y, PengvinUtf8 text, float scale, float r, float g,
-                 float b, float a, int32_t align);
-    void (*measure)(uintptr_t ctx, PengvinUtf8 text, float scale, float *width, float *height);
-    int32_t (*image)(uintptr_t ctx, PengvinUtf8 path, float x, float y, float w, float h, float r,
-                     float g, float b, float a);
+    pengvin_shape_fn rect;
+    pengvin_outline_fn outline;
+    pengvin_shape_fn line;
+    void (*text)(
+        uintptr_t ctx, float x, float y, pengvin_utf8_t text, float scale,
+        float r, float g, float b, float a, int32_t align);
+    void (*measure)(
+        uintptr_t ctx, pengvin_utf8_t text, float scale, float *out_w, float *out_h);
+    int32_t (*image)(
+        uintptr_t ctx, pengvin_utf8_t path, float x, float y, float w, float h,
+        float r, float g, float b, float a);
     void (*push_clip)(uintptr_t ctx, float x, float y, float w, float h);
     void (*pop_clip)(uintptr_t ctx);
     uint32_t (*canvas_create)(uintptr_t ctx, uint32_t width, uint32_t height);
-    int32_t (*canvas_update)(uintptr_t ctx, uint32_t id, const uint8_t *rgba, size_t len,
-                             uint32_t stride);
-    int32_t (*canvas_draw)(uintptr_t ctx, uint32_t id, float x, float y, float w, float h, float r,
-                           float g, float b, float a);
+    int32_t (*canvas_update)(
+        uintptr_t ctx, uint32_t id, const uint8_t *rgba, size_t byte_len, uint32_t stride_bytes);
+    int32_t (*canvas_draw)(
+        uintptr_t ctx, uint32_t id, float x, float y, float w, float h,
+        float r, float g, float b, float a);
     void (*canvas_destroy)(uintptr_t ctx, uint32_t id);
-    /* ABI 2.5 */
-    int32_t (*image_add)(uintptr_t ctx, PengvinUtf8 path, float x, float y, float w, float h,
-                         float r, float g, float b, float a);
-    int32_t (*image_release)(uintptr_t ctx, PengvinUtf8 path);
-    int32_t (*image_load_memory)(uintptr_t ctx, uint64_t key, const uint8_t *bytes, size_t len,
-                                 uint32_t *width, uint32_t *height);
-    int32_t (*image_draw_memory)(uintptr_t ctx, uint64_t key, float x, float y, float w, float h,
-                                 float r, float g, float b, float a, int32_t additive);
+    int32_t (*image_add)(
+        uintptr_t ctx, pengvin_utf8_t path, float x, float y, float w, float h,
+        float r, float g, float b, float a);
+    int32_t (*image_release)(uintptr_t ctx, pengvin_utf8_t path);
+    int32_t (*image_load_memory)(
+        uintptr_t ctx, uint64_t key, const uint8_t *bytes, size_t len,
+        uint32_t *out_w, uint32_t *out_h);
+    int32_t (*image_draw_memory)(
+        uintptr_t ctx, uint64_t key, float x, float y, float w, float h,
+        float r, float g, float b, float a, int32_t additive);
     int32_t (*image_release_memory)(uintptr_t ctx, uint64_t key);
-    int32_t (*canvas_update_rect)(uintptr_t ctx, uint32_t id, uint32_t x, uint32_t y, uint32_t w,
-                                  uint32_t h, const uint8_t *rgba, size_t len, uint32_t stride);
-    int32_t (*canvas_draw_add)(uintptr_t ctx, uint32_t id, float x, float y, float w, float h,
-                               float r, float g, float b, float a);
-    void (*circle)(uintptr_t ctx, float cx, float cy, float radius, float r, float g, float b,
-                   float a, float thickness);
-    void (*triangle)(uintptr_t ctx, float x0, float y0, float x1, float y1, float x2, float y2,
-                     float r, float g, float b, float a);
-    void (*rect_gradient)(uintptr_t ctx, float x, float y, float w, float h,
-                          const float (*corners)[4]);
-    void (*draw_mesh)(uintptr_t ctx, uint32_t canvas, const PengvinMeshVertex *vertices,
-                      size_t vertex_count, const uint32_t *indices, size_t index_count);
-};
+    int32_t (*canvas_update_rect)(
+        uintptr_t ctx, uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+        const uint8_t *rgba, size_t byte_len, uint32_t stride_bytes);
+    int32_t (*canvas_draw_add)(
+        uintptr_t ctx, uint32_t id, float x, float y, float w, float h,
+        float r, float g, float b, float a);
+    void (*circle)(
+        uintptr_t ctx, float cx, float cy, float radius,
+        float r, float g, float b, float a, float thickness);
+    void (*triangle)(
+        uintptr_t ctx, float x0, float y0, float x1, float y1, float x2, float y2,
+        float r, float g, float b, float a);
+    void (*rect_gradient)(
+        uintptr_t ctx, float x, float y, float w, float h, const float (*corners)[4]);
+    void (*draw_mesh)(
+        uintptr_t ctx, uint32_t canvas_id, const pengvin_mesh_vertex_t *vertices,
+        size_t vertex_count, const uint32_t *indices, size_t index_count);
+} pengvin_overlay_t;
 
-/* ---- Host, hooks and the v1 entry (lib.rs, hooks.rs) ---- */
+/* --- Audio --- */
 
-typedef struct PengvinHost {
-    uintptr_t base;
-    uint32_t image_size;
-    uint32_t timestamp;
-    uintptr_t context;
-    /* Guarded read of title memory: (address, out, len). */
-    bool (*read)(uintptr_t address, uint8_t *out, size_t len);
-    void (*log)(uintptr_t context, const uint8_t *line, size_t len);
-    /* NULL releases the panel. */
-    void (*show)(uintptr_t context, const PengvinPanel *panel);
-} PengvinHost;
+typedef void (*pengvin_pcm_tap_fn)(
+    uintptr_t user, uint32_t rate, uint16_t channels, float *samples, size_t sample_count);
 
-typedef struct PengvinCallbacks {
-    void (*reload)(void);
-    void (*keys)(const uint8_t *held, size_t count);
-    bool (*captures)(uint8_t vk);
-    uint32_t (*pad)(uint32_t buttons, float left_trigger, float right_trigger);
-    bool (*wheel)(int32_t notches);
-} PengvinCallbacks;
-
-/* Saved Win64 registers, followed on the title stack by shadow space and stack arguments. */
-typedef struct PengvinRegs {
-    uint64_t r11, r10, r9, r8, rdx, rcx, rax, flags, ret;
-} PengvinRegs;
-
-typedef void(PENGVIN_WIN64 *PengvinBefore)(PengvinRegs *regs);
-
-typedef struct PengvinHook {
-    PengvinBefore before;
-    const uint64_t *gate;
-    uintptr_t call_target;
-    bool skippable;
-} PengvinHook;
-
-/* Full Win64 register frame (0x190 bytes). */
-typedef struct PengvinRegsEx {
-    uint8_t xmm[16][16];
-    uint64_t rsp, r15, r14, r13, r12, rbp, rdi, rsi, rbx;
-    uint64_t r11, r10, r9, r8, rdx, rcx, rax, flags, ret;
-} PengvinRegsEx;
-
-typedef void(PENGVIN_WIN64 *PengvinCallbackEx)(PengvinRegsEx *regs);
-
-typedef struct PengvinHookEx {
-    uint32_t size; /* sizeof(PengvinHookEx) */
-    PengvinCallbackEx before;
-    PengvinCallbackEx after;
-    const uint64_t *gate;
-    uintptr_t call_target;
-    bool skippable;
-} PengvinHookEx;
-
-/* (context, address, expected, len, replacement or NULL, hook or NULL) */
-typedef bool (*PengvinStage)(void *context, uintptr_t address, const uint8_t *expected,
-                             size_t len, const uint8_t *replacement, const PengvinHook *hook);
-typedef bool (*PengvinStageEx)(void *context, uintptr_t address, const uint8_t *expected,
-                               size_t len, const PengvinHookEx *hook);
-
-/* Exclusively lent to the entry point. stage_ex is NULL on a host without extended hooks. */
-typedef struct PengvinInstall {
-    void *context;
-    PengvinStage stage;
-    PengvinStageEx stage_ex;
-} PengvinInstall;
-
-typedef bool (*PengvinModV1)(PengvinHost host, const char *ini, PengvinInstall *install,
-                             PengvinCallbacks *callbacks);
-
-/* ---- The session (session.rs) ---- */
-
-typedef struct PengvinPad {
-    uint32_t buttons;
-    float left_trigger, right_trigger, left_x, left_y, right_x, right_y;
-} PengvinPad;
-
-typedef struct PengvinListeners {
-    uint32_t size;
-    PengvinCallbacks input;
-    /* Once per eligible title frame: frame, seconds since the previous tick, player present. */
-    void (*tick)(uint32_t frame, double elapsed, bool player);
-    void (*shutdown)(void);
-    uint32_t (*gamepad)(uint32_t slot, bool connected, PengvinPad pad);
-    bool (*mouse)(uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel);
-    /* ABI 2.1 */
-    void (*overlay)(const PengvinOverlay *overlay);
-    /* ABI 2.5 */
-    uint32_t (*gamepad_mut)(uint32_t slot, bool connected, PengvinPad *pad);
-} PengvinListeners;
-
-typedef struct PengvinAudio {
+typedef struct pengvin_audio_api {
     uintptr_t ctx;
-    bool (*play_file)(uintptr_t ctx, const char *path, float gain);
-    bool (*play_pcm)(uintptr_t ctx, uint32_t rate, uint16_t channels, const float *samples,
-                     size_t len, float gain);
-    void (*volume)(uintptr_t ctx, float gain);
-    void (*stop)(uintptr_t ctx);
-} PengvinAudio;
+    bool (*clip_play_file)(uintptr_t ctx, uint32_t slot, pengvin_utf8_t path, float gain);
+    bool (*clip_play_pcm)(
+        uintptr_t ctx, uint32_t slot, uint32_t rate, uint16_t channels,
+        const float *samples, size_t sample_count, float gain);
+    void (*clip_set_volume)(uintptr_t ctx, uint32_t slot, float gain);
+    void (*clip_stop)(uintptr_t ctx, uint32_t slot);
+    bool (*clip_is_playing)(uintptr_t ctx, uint32_t slot);
 
-#define PENGVIN_EVENT_DEFERRED (1u << 0)
-#define PENGVIN_EVENT_EXCLUDE_SELF (1u << 1)
-
-typedef void (*PengvinEventFn)(uintptr_t user, const uint8_t *name, size_t name_len,
-                               const uint8_t *payload, size_t payload_len);
-
-typedef struct PengvinEvents {
-    uintptr_t ctx;
-    uint64_t (*subscribe)(uintptr_t ctx, const uint8_t *name, size_t len, PengvinEventFn callback,
-                          uintptr_t user);
-    bool (*unsubscribe)(uintptr_t ctx, uint64_t handle);
-    bool (*emit)(uintptr_t ctx, const uint8_t *name, size_t name_len, const uint8_t *payload,
-                 size_t payload_len, uint32_t flags);
-} PengvinEvents;
-
-typedef struct PengvinStreams {
-    uintptr_t ctx;
-    uint32_t (*open)(uintptr_t ctx, uint32_t rate, uint16_t channels, float gain);
-    size_t (*write)(uintptr_t ctx, uint32_t handle, const float *samples, size_t len);
-    size_t (*queued)(uintptr_t ctx, uint32_t handle);
-    void (*volume)(uintptr_t ctx, uint32_t handle, float gain);
-    void (*close)(uintptr_t ctx, uint32_t handle);
-} PengvinStreams;
-
-typedef void (*PengvinPcmTapFn)(uintptr_t user, uint32_t rate, uint16_t channels, float *samples,
-                                size_t len);
-
-typedef struct PengvinApuTap {
-    uintptr_t ctx;
-    /* `register` and `unregister` in Rust; `register` is a C keyword. */
-    uint64_t (*register_tap)(uintptr_t ctx, PengvinPcmTapFn callback, uintptr_t user);
-    bool (*unregister_tap)(uintptr_t ctx, uint64_t handle);
-} PengvinApuTap;
-
-#define PENGVIN_BLOCK_KEYBOARD (1u << 0)
-#define PENGVIN_BLOCK_PAD_NAV (1u << 1)
-#define PENGVIN_BLOCK_ALL_PAD (1u << 2)
-#define PENGVIN_BLOCK_MOUSE (1u << 3)
-
-#define PENGVIN_VK_GAMEPAD_A 0xC3u
-#define PENGVIN_VK_GAMEPAD_B 0xC4u
-#define PENGVIN_VK_GAMEPAD_X 0xC5u
-#define PENGVIN_VK_GAMEPAD_Y 0xC6u
-#define PENGVIN_VK_GAMEPAD_RIGHT_SHOULDER 0xC7u
-#define PENGVIN_VK_GAMEPAD_LEFT_SHOULDER 0xC8u
-#define PENGVIN_VK_GAMEPAD_LEFT_TRIGGER 0xC9u
-#define PENGVIN_VK_GAMEPAD_RIGHT_TRIGGER 0xCAu
-#define PENGVIN_VK_GAMEPAD_DPAD_UP 0xCBu
-#define PENGVIN_VK_GAMEPAD_DPAD_DOWN 0xCCu
-#define PENGVIN_VK_GAMEPAD_DPAD_LEFT 0xCDu
-#define PENGVIN_VK_GAMEPAD_DPAD_RIGHT 0xCEu
-#define PENGVIN_VK_GAMEPAD_MENU 0xCFu
-#define PENGVIN_VK_GAMEPAD_VIEW 0xD0u
-#define PENGVIN_VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON 0xD1u
-#define PENGVIN_VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON 0xD2u
-
-/* ABI 2.4 */
-typedef struct PengvinNativesExt {
-    bool (*exists)(uint64_t hash);
-    /* Up to 32 argument and 16 return cells, script thread only. */
-    bool (*invoke16)(uint64_t hash, const uint64_t *args, size_t len, uint64_t *out);
-    uintptr_t (*script_thread)(void);
-} PengvinNativesExt;
-
-typedef void (*PengvinFiberFn)(uintptr_t user);
-
-/* ABI 2.4. Cooperative fibers on the script tick thread (1 MiB stacks). */
-typedef struct PengvinFibers {
-    uintptr_t ctx;
-    uint64_t (*spawn)(uintptr_t ctx, PengvinFiberFn entry, uintptr_t user);
-    bool (*cancel)(uintptr_t ctx, uint64_t handle);
-    /* From inside a fiber: resume after at least ms milliseconds (0..=60000; 0 = next tick). */
-    bool (*wait)(double ms);
-} PengvinFibers;
-
-/* (user, vk, down, modifiers): bit 0 Shift, bit 1 Ctrl, bit 2 Alt. */
-typedef void (*PengvinKeyEdgeFn)(uintptr_t user, uint32_t vk, bool down, uint32_t modifiers);
-
-/* ABI 2.4 */
-typedef struct PengvinInputExt {
-    uintptr_t ctx;
-    void (*block_input)(uint32_t mask);
-    bool (*pad_state)(PengvinPad *out);
-    bool (*in_view)(void);
-    uint64_t (*subscribe_key_edges)(uintptr_t ctx, PengvinKeyEdgeFn callback, uintptr_t user);
-    bool (*unsubscribe_key_edges)(uintptr_t ctx, uint64_t handle);
-} PengvinInputExt;
-
-/* ABI 2.4. Drawn on the script tick: issue every frame. Coordinates are fractions of the view
- * (0..1), colours 0xRRGGBBAA, align 0 left, 1 centre, 2 right. */
-typedef struct PengvinDraw2d {
-    uintptr_t ctx;
-    void (*rect)(uintptr_t ctx, float x, float y, float w, float h, uint32_t rgba);
-    void (*text)(uintptr_t ctx, const uint8_t *text, size_t len, float x, float y, float size,
-                 uint32_t rgba, int32_t align);
-    int32_t (*create_texture)(uintptr_t ctx, const uint8_t *path, size_t len);
-    void (*draw_image)(uintptr_t ctx, int32_t id, float x, float y, float w, float h,
-                       float alpha);
-    void (*notify)(uintptr_t ctx, const uint8_t *text, size_t len);
-} PengvinDraw2d;
-
-/* (user, vk, down, was_down, repeats, modifiers) */
-typedef void (*PengvinKeyEdgeExFn)(uintptr_t user, uint32_t vk, bool down, bool was_down,
-                                   uint32_t repeats, uint32_t modifiers);
-typedef bool (*PengvinScriptStartFilterFn)(uintptr_t user, uint32_t script);
-typedef void (*PengvinReplyFn)(uintptr_t reply_ctx, const uint8_t *text, size_t len);
-typedef void (*PengvinCommandFn)(uintptr_t user, const uint8_t *args, size_t len,
-                                 PengvinReplyFn reply, uintptr_t reply_ctx);
-typedef void (*PengvinFarewellFn)(uintptr_t user, uint32_t reason);
-
-typedef uint8_t PengvinPadVendor;
-enum {
-    PENGVIN_PAD_GENERIC = 0,
-    PENGVIN_PAD_XBOX = 1,
-    PENGVIN_PAD_PLAYSTATION = 2,
-    PENGVIN_PAD_SWITCH = 3
-};
-
-/* ABI 2.5 */
-typedef struct PengvinHostExt {
-    bool (*write)(uintptr_t address, const uint8_t *bytes, size_t len);
-    bool (*is_readable)(uintptr_t address, size_t len);
-    /* (target, args, count <= 8, out_rax, out_signal) */
-    bool (*call_win64)(uintptr_t target, const uint64_t *args, size_t count, uint64_t *out_rax,
-                       uint32_t *out_signal);
-    uintptr_t (*find_pattern)(uintptr_t start, size_t len, const uint8_t *pattern,
-                              size_t pattern_len);
-    uintptr_t (*title_tls_block)(void);
-    uint32_t (*win32_tid)(void);
-} PengvinHostExt;
-
-/* ABI 2.5 */
-typedef struct PengvinHooksExt {
-    uintptr_t (*trampoline_for)(uintptr_t target);
-    uintptr_t (*alloc_near_stub)(const uint8_t *code, size_t len);
-    uintptr_t (*runtime_hook)(uintptr_t target, uintptr_t detour, const uint8_t *expected,
-                              size_t len);
-    bool (*runtime_unhook)(uintptr_t target);
-} PengvinHooksExt;
-
-/* ABI 2.5 */
-typedef struct PengvinInputV25 {
-    uintptr_t ctx;
-    void (*block_key)(uintptr_t ctx, uint8_t vk);
-    uint64_t (*subscribe_key_edges_ex)(uintptr_t ctx, PengvinKeyEdgeExFn callback,
-                                       uintptr_t user);
-    void (*set_want_text)(uintptr_t ctx, bool want);
-    size_t (*drain_typed)(uint32_t *out, size_t cap);
-    void (*pointer_abs)(float *x, float *y, float *width, float *height);
-    void (*set_cursor_visible)(uintptr_t ctx, bool visible);
-    bool (*inject_key)(uintptr_t ctx, uint8_t vk, bool down);
-    uint8_t (*pad_vendor)(uint32_t slot);
-} PengvinInputV25;
-
-/* ABI 2.5 */
-typedef struct PengvinAudioV25 {
-    uintptr_t ctx;
-    bool (*stream_pause)(uintptr_t ctx, uint32_t handle, bool paused);
+    uint32_t (*stream_open)(uintptr_t ctx, uint32_t rate, uint16_t channels, float gain);
+    size_t (*stream_write)(
+        uintptr_t ctx, uint32_t handle, const float *samples, size_t sample_count);
+    size_t (*stream_queued)(uintptr_t ctx, uint32_t handle);
+    void (*stream_set_volume)(uintptr_t ctx, uint32_t handle, float gain);
+    bool (*stream_set_paused)(uintptr_t ctx, uint32_t handle, bool paused);
     bool (*stream_flush)(uintptr_t ctx, uint32_t handle);
-    bool (*clip_play_file_slot)(uintptr_t ctx, uint32_t slot, const char *path, float gain);
-    bool (*clip_play_pcm_slot)(uintptr_t ctx, uint32_t slot, uint32_t rate, uint16_t channels,
-                               const float *samples, size_t len, float gain);
-    void (*clip_volume_slot)(uintptr_t ctx, uint32_t slot, float gain);
-    void (*clip_stop_slot)(uintptr_t ctx, uint32_t slot);
-    bool (*clip_is_playing_slot)(uintptr_t ctx, uint32_t slot);
-    void (*spatial_set_listener)(uintptr_t ctx, float x, float y, float z, float heading);
-    uint32_t (*spatial_play_at)(uintptr_t ctx, const float *samples, size_t len, uint32_t rate,
-                                uint16_t channels, float x, float y, float z, float gain,
-                                float min_distance, float max_distance);
+    void (*stream_close)(uintptr_t ctx, uint32_t handle);
+
+    void (*spatial_set_listener)(uintptr_t ctx, float x, float y, float z, float yaw_rad);
+    uint32_t (*spatial_play_at)(
+        uintptr_t ctx, const float *samples, size_t sample_count, uint32_t rate,
+        uint16_t channels, float x, float y, float z, float near_dist, float far_dist,
+        float volume);
     bool (*spatial_move_voice)(uintptr_t ctx, uint32_t voice, float x, float y, float z);
-    bool (*spatial_set_volume)(uintptr_t ctx, uint32_t voice, float gain);
-    bool (*spatial_set_filter)(uintptr_t ctx, uint32_t voice, float cutoff);
+    bool (*spatial_set_volume)(uintptr_t ctx, uint32_t voice, float volume);
+    bool (*spatial_set_filter)(uintptr_t ctx, uint32_t voice, float cutoff_hz);
     bool (*spatial_stop_voice)(uintptr_t ctx, uint32_t voice);
     bool (*spatial_is_playing)(uintptr_t ctx, uint32_t voice);
-} PengvinAudioV25;
 
-/* ABI 2.5 */
-typedef struct PengvinDraw2dV25 {
+    uint64_t (*register_apu_tap)(uintptr_t ctx, pengvin_pcm_tap_fn callback, uintptr_t user);
+    bool (*unregister_apu_tap)(uintptr_t ctx, uint64_t handle);
+} pengvin_audio_api_t;
+
+/* --- Events & World --- */
+
+typedef void (*pengvin_event_fn)(uintptr_t user, pengvin_utf8_t name, pengvin_utf8_t payload);
+
+typedef struct pengvin_events_api {
     uintptr_t ctx;
-    void (*notify_for)(uintptr_t ctx, const uint8_t *text, size_t len, uint32_t ms);
-    int32_t (*create_texture_memory)(uintptr_t ctx, const uint8_t *bytes, size_t len);
-    bool (*release_texture)(uintptr_t ctx, int32_t id);
-    void (*draw_image_add)(uintptr_t ctx, int32_t id, float x, float y, float w, float h,
-                           uint32_t rgba_overdrive);
-    void (*line)(uintptr_t ctx, float x0, float y0, float x1, float y1, float thickness,
-                 uint32_t rgba);
-    void (*circle)(uintptr_t ctx, float cx, float cy, float radius, uint32_t rgba);
-} PengvinDraw2dV25;
+    uint64_t (*subscribe)(
+        uintptr_t ctx, pengvin_utf8_t name, pengvin_event_fn callback, uintptr_t user);
+    bool (*unsubscribe)(uintptr_t ctx, uint64_t handle);
+    bool (*emit)(uintptr_t ctx, pengvin_utf8_t name, pengvin_utf8_t payload, uint32_t flags);
+} pengvin_events_api_t;
 
-typedef void (*PengvinVkVoidFunction)(void);
-typedef PengvinVkVoidFunction (*PengvinVkGetDeviceProcAddr)(uintptr_t device, const char *name);
-
-typedef struct PengvinPreUpscaleFrame {
-    uint32_t size;
-    uintptr_t device;
-    uintptr_t physical_device;
-    PengvinVkGetDeviceProcAddr get_device_proc_addr;
-    uintptr_t cmd;
-    uint64_t color_image;
-    uint32_t color_width;
-    uint32_t color_height;
-    uint64_t depth_image;
-    uint64_t motion_image;
-    uint64_t output_image;
-} PengvinPreUpscaleFrame;
-
-typedef void (*PengvinPreUpscaleHookFn)(uintptr_t user, const PengvinPreUpscaleFrame *frame);
-
-/* ABI 2.5 */
-typedef struct PengvinWorldExt {
-    uintptr_t ctx;
-    uint64_t (*register_script_start_filter)(PengvinScriptStartFilterFn filter, uintptr_t user);
-    bool (*unregister_script_start_filter)(uint64_t handle);
-    void (*set_bare_content)(uintptr_t ctx, bool bare);
-    uint64_t (*register_command)(const uint8_t *name, size_t len, PengvinCommandFn callback,
-                                 uintptr_t user);
-    bool (*unregister_command)(uint64_t handle);
-    uint64_t (*register_farewell)(PengvinFarewellFn callback, uintptr_t user);
-    bool (*unregister_farewell)(uint64_t handle);
-    /* Copies up to max (lo, hi) handle pairs of a kind: 0 ped, 1 vehicle, 2 object, 3 pickup. */
-    size_t (*world_get_all)(uint32_t kind, uint64_t (*out)[2], size_t max);
-    uintptr_t (*entity_ptr)(uint64_t lo, uint64_t hi);
-    uint64_t (*vfs_register_override)(const uint8_t *suffix, size_t len, uint64_t file_offset,
-                                      const uint8_t *bytes, size_t bytes_len);
-    bool (*vfs_unregister_override)(uint64_t handle);
-    uint64_t (*register_pre_upscale)(PengvinPreUpscaleHookFn callback, uintptr_t user);
-    bool (*unregister_pre_upscale)(uint64_t handle);
-} PengvinWorldExt;
-
-#define PENGVIN_PLAN_AS_USUAL 0u
-#define PENGVIN_PLAN_PREFIX 1u
-#define PENGVIN_PLAN_SKIP 2u
-#define PENGVIN_PATH_DSTORAGE 0u
-#define PENGVIN_PATH_READFILE 1u
-#define PENGVIN_COMPRESSION_ZLIB 1u
-#define PENGVIN_COMPRESSION_BCPACK 2u
-/* The smallest PengvinFileWatcher.size a host accepts. */
-#define PENGVIN_FILE_WATCHER_SIZE_V2_6 40u
-
-typedef struct PengvinReadInfo {
+typedef struct pengvin_read_info {
     uint32_t size;
     uint32_t path_kind;
     uint32_t compression;
@@ -490,75 +611,279 @@ typedef struct PengvinReadInfo {
     uint64_t destination;
     const uint8_t *name;
     size_t name_len;
-} PengvinReadInfo;
+} pengvin_read_info_t;
 
-typedef struct PengvinReadPlan {
+typedef struct pengvin_read_plan {
     uint32_t kind;
     uint64_t len;
     uint64_t cookie;
-} PengvinReadPlan;
+} pengvin_read_plan_t;
 
-typedef struct PengvinFileWatcher {
-    uint32_t size; /* sizeof(PengvinFileWatcher) */
+typedef struct pengvin_file_watcher {
+    uint32_t size;
     uint64_t (*on_open)(uintptr_t user, const uint8_t *path, size_t path_len, uint64_t file_len);
     void (*on_close)(uintptr_t user, uint64_t token);
-    PengvinReadPlan (*before_read)(uintptr_t user, uint64_t token, const PengvinReadInfo *read);
-    int64_t (*after_read)(uintptr_t user, uint64_t token, const PengvinReadInfo *read,
-                          uint8_t *out, size_t out_len, size_t filled, uint64_t cookie);
-} PengvinFileWatcher;
+    pengvin_read_plan_t (*before_read)(
+        uintptr_t user, uint64_t token, const pengvin_read_info_t *read);
+    int64_t (*after_read)(
+        uintptr_t user, uint64_t token, const pengvin_read_info_t *read,
+        uint8_t *out, size_t out_len, size_t filled, uint64_t cookie);
+} pengvin_file_watcher_t;
 
-/* ABI 2.6 */
-typedef struct PengvinFileHooks {
-    uintptr_t ctx;
-    uint64_t (*watch)(uintptr_t ctx, const PengvinFileWatcher *watcher, uintptr_t user);
-    bool (*unwatch)(uintptr_t ctx, uint64_t handle);
-} PengvinFileHooks;
+typedef void (*pengvin_vk_proc_fn)(void);
+typedef pengvin_vk_proc_fn (*pengvin_vk_get_device_proc_addr_fn)(
+    uintptr_t device, const char *name);
 
-/* Lent to pengvin_mod_v2 for the call only: copy min(size, sizeof) bytes to keep it. */
-struct PengvinSession {
+typedef struct pengvin_pre_upscale_frame {
     uint32_t size;
-    uint16_t major;
-    uint16_t minor;
-    PengvinHost host;
-    /* "NAMESPACE::NAME" to a native hash, 0 if unknown. */
-    uint64_t (*resolve)(const uint8_t *name, size_t len);
-    /* Script thread only. Up to 32 argument and 4 return cells. */
-    bool (*invoke)(uint64_t hash, const uint64_t *args, size_t len, uint64_t *out);
-    bool (*focus)(uintptr_t context, bool active);
-    /* ABI 2.2 */
-    PengvinAudio audio;
-    /* ABI 2.3 */
-    const char *data_dir;
-    PengvinEvents events;
-    PengvinStreams streams;
-    PengvinApuTap apu;
-    /* ABI 2.4 */
-    PengvinNativesExt natives_ext;
-    PengvinFibers fibers;
-    PengvinInputExt input_ext;
-    PengvinDraw2d draw2d;
-    /* ABI 2.5 */
-    PengvinHostExt host_ext;
-    PengvinHooksExt hooks_ext;
-    PengvinInputV25 input_v25;
-    PengvinAudioV25 audio_v25;
-    PengvinDraw2dV25 draw2d_v25;
-    PengvinWorldExt world_ext;
-    /* ABI 2.6 */
-    PengvinFileHooks file_hooks;
-};
+    uintptr_t device;
+    uintptr_t physical_device;
+    pengvin_vk_get_device_proc_addr_fn get_device_proc_addr;
+    uintptr_t cmd;
+    uint64_t color_image;
+    uint32_t color_width;
+    uint32_t color_height;
+    uint64_t depth_image;
+    uint64_t motion_image;
+    uint64_t output_image;
+} pengvin_pre_upscale_frame_t;
 
-typedef bool (*PengvinModV2)(const PengvinSession *session, const char *ini,
-                             PengvinInstall *install, PengvinListeners *listeners);
+typedef void (*pengvin_pre_upscale_hook_fn)(
+    uintptr_t user, const pengvin_pre_upscale_frame_t *frame);
 
-/* The entry points the host looks up. Define one (or both) in exactly one translation unit. */
-PENGVIN_MOD_EXPORT bool pengvin_mod_v1(PengvinHost host, const char *ini, PengvinInstall *install,
-                                       PengvinCallbacks *callbacks);
-PENGVIN_MOD_EXPORT bool pengvin_mod_v2(const PengvinSession *session, const char *ini,
-                                       PengvinInstall *install, PengvinListeners *listeners);
+typedef struct pengvin_world_api {
+    uintptr_t ctx;
+    uint64_t (*watch_files)(uintptr_t ctx, const pengvin_file_watcher_t *watcher, uintptr_t user);
+    bool (*unwatch_files)(uintptr_t ctx, uint64_t handle);
+    uint64_t (*register_vfs_override)(
+        uintptr_t ctx, pengvin_utf8_t path_suffix, uint64_t file_offset,
+        const uint8_t *data, size_t len);
+    bool (*unregister_vfs_override)(uintptr_t ctx, uint64_t handle);
+    uint64_t (*register_pre_upscale)(
+        uintptr_t ctx, pengvin_pre_upscale_hook_fn callback, uintptr_t user);
+    bool (*unregister_pre_upscale)(uintptr_t ctx, uint64_t handle);
+} pengvin_world_api_t;
+
+/* --- GPU Ext (ABI v1.1) --- */
+
+typedef struct pengvin_external_overlay_frame {
+    uint32_t width;
+    uint32_t height;
+    uint64_t generation;
+    const uint8_t *rgba_ptr;
+    size_t rgba_len;
+    float placement[4];
+} pengvin_external_overlay_frame_t;
+
+typedef bool (*pengvin_external_overlay_provider_fn)(
+    uintptr_t user,
+    uint32_t width,
+    uint32_t height,
+    pengvin_external_overlay_frame_t *out_frame);
+
+typedef void (*pengvin_card_grab_notify_fn)(uintptr_t user);
+
+typedef void (*pengvin_card_grab_take_fn)(
+    uintptr_t user,
+    uint32_t seq,
+    uint32_t width,
+    uint32_t height,
+    bool has_rect,
+    const uint32_t (*rect)[4],
+    const uint8_t *rgba_ptr,
+    size_t rgba_len);
+
+typedef void (*pengvin_custom_bc7_patch_fn)(
+    uint8_t *rgba,
+    size_t w,
+    size_t h,
+    size_t y0,
+    size_t uv_w,
+    size_t uv_h,
+    uint64_t name_hash,
+    uintptr_t user_data);
+
+typedef struct pengvin_gpu_ext_api {
+    uintptr_t ctx;
+    void (*set_external_overlay)(
+        uintptr_t ctx,
+        pengvin_external_overlay_provider_fn provider,
+        uintptr_t user);
+    void (*card_grab_set_notify)(
+        uintptr_t ctx,
+        pengvin_card_grab_notify_fn cb,
+        uintptr_t user);
+    bool (*card_grab_last_extent)(uintptr_t ctx, uint32_t *out_w, uint32_t *out_h);
+    void (*card_grab_request_cropped)(
+        uintptr_t ctx,
+        uint32_t seq,
+        bool has_rect,
+        const uint32_t (*rect)[4]);
+    bool (*card_grab_has_ready)(uintptr_t ctx);
+    bool (*card_grab_take_cropped)(
+        uintptr_t ctx,
+        pengvin_card_grab_take_fn cb,
+        uintptr_t user);
+    void (*tex_set_enabled)(uintptr_t ctx, bool on);
+    bool (*tex_enabled)(uintptr_t ctx);
+    bool (*tex_set_mask_colours_styled)(
+        uintptr_t ctx,
+        uint64_t name_hash,
+        uint8_t zones_present,
+        const uint8_t (*zones_rgb)[3][3],
+        bool has_eye,
+        const uint8_t (*eye_rgb)[3],
+        uint8_t eye_style);
+    bool (*tex_set_eye_scope)(uintptr_t ctx, uint8_t scope);
+    bool (*tex_set_eye_colour)(
+        uintptr_t ctx,
+        uint8_t lead,
+        bool has_rgb,
+        const uint8_t (*rgb)[3]);
+    bool (*tex_set_player_eye)(uintptr_t ctx, bool has_rgb, const uint8_t (*rgb)[3]);
+    uint64_t (*tex_private_eye_texture)(uintptr_t ctx);
+    void (*tex_register_custom_bc7)(
+        uintptr_t ctx,
+        uint64_t name_hash,
+        float v_min,
+        float v_max,
+        pengvin_custom_bc7_patch_fn patch,
+        uintptr_t user_data);
+    bool (*tex_bump_custom_bc7)(uintptr_t ctx, uint64_t name_hash);
+} pengvin_gpu_ext_api_t;
+
+/* --- ABI v1.2: fibers, drawing from the tick, input and native extras --- */
+
+typedef void (*pengvin_fiber_fn)(uintptr_t user);
+
+typedef struct pengvin_fibers_api {
+    uintptr_t ctx;
+    /* Starts entry(user) on its own stack, resumed on the script thread each tick; 0 when refused. */
+    uint64_t (*spawn)(uintptr_t ctx, pengvin_fiber_fn entry, uintptr_t user);
+    bool (*cancel)(uintptr_t ctx, uint64_t handle);
+    /* From inside a fiber: yield for at least ms (0 = next tick). False outside a fiber. */
+    bool (*wait)(uintptr_t ctx, double ms);
+} pengvin_fibers_api_t;
+
+/* Drawn from the tick or a fiber, shown on the next overlay frames; each tick replaces the last. */
+typedef struct pengvin_draw2d_api {
+    uintptr_t ctx;
+    void (*rect)(uintptr_t ctx, float x, float y, float w, float h, uint32_t rgba);
+    void (*line)(uintptr_t ctx, float x0, float y0, float x1, float y1, float thickness, uint32_t rgba);
+    void (*circle)(uintptr_t ctx, float cx, float cy, float radius, uint32_t rgba);
+    /* align: 0 left, 1 centre, 2 right. */
+    void (*text)(uintptr_t ctx, pengvin_utf8_t text, float x, float y, float scale, uint32_t rgba, int32_t align);
+    int32_t (*create_texture)(uintptr_t ctx, pengvin_utf8_t path);
+    int32_t (*create_texture_memory)(uintptr_t ctx, const uint8_t *data, size_t len);
+    bool (*release_texture)(uintptr_t ctx, int32_t id);
+    void (*draw_image)(uintptr_t ctx, int32_t id, float x, float y, float w, float h, float alpha);
+    void (*draw_image_add)(uintptr_t ctx, int32_t id, float x, float y, float w, float h, uint32_t rgba);
+} pengvin_draw2d_api_t;
+
+typedef struct pengvin_input_ext_api {
+    uintptr_t ctx;
+    /* Keeps vk from the title for this frame. */
+    void (*block_key)(uintptr_t ctx, uint8_t vk);
+    bool (*inject_key)(uintptr_t ctx, uint8_t vk, bool down);
+    void (*set_want_text)(uintptr_t ctx, bool want);
+    size_t (*drain_typed)(uintptr_t ctx, uint32_t *out, size_t cap);
+    bool (*focus_held)(uintptr_t ctx);
+    /* While on, pad buttons and triggers also reach on_key as PENGVIN_VK_GAMEPAD_* edges. */
+    void (*set_pad_keys)(uintptr_t ctx, bool on);
+} pengvin_input_ext_api_t;
+
+typedef struct pengvin_natives_ext_api {
+    uintptr_t ctx;
+    size_t (*count)(uintptr_t ctx);
+    /* Name of native hash into out (no NUL); returns its full length, 0 when unknown. */
+    size_t (*name_of)(uintptr_t ctx, uint64_t hash, uint8_t *out, size_t cap);
+    /* Up to cap match addresses into out; returns the total number of matches. */
+    size_t (*find_pattern_all)(uintptr_t ctx, uintptr_t start, size_t len, pengvin_utf8_t pattern, uintptr_t *out, size_t cap);
+} pengvin_natives_ext_api_t;
+
+/* --- Root HostApi & ModCallbacks --- */
+
+typedef struct pengvin_host_api {
+    uint32_t abi_version;
+    uint32_t size;
+    uintptr_t title_base;
+    uint32_t title_image_size;
+    uint32_t title_timestamp;
+    pengvin_utf8_t mod_id;
+    pengvin_utf8_t data_dir;
+    uintptr_t ctx;
+    void (*log)(uintptr_t ctx, pengvin_log_level_t level, pengvin_utf8_t msg);
+    void (*toast)(uintptr_t ctx, pengvin_utf8_t msg, uint32_t duration_ms);
+    pengvin_actions_api_t actions;
+    pengvin_config_api_t config;
+    pengvin_natives_api_t natives;
+    pengvin_memory_api_t memory;
+    pengvin_hooks_api_t hooks;
+    pengvin_input_api_t input;
+    pengvin_audio_api_t audio;
+    pengvin_events_api_t events;
+    pengvin_world_api_t world;
+    pengvin_utf8_t mod_dir;
+    pengvin_actions_ext_api_t actions_ext;
+    pengvin_memory_ext_api_t memory_ext;
+    pengvin_gpu_ext_api_t gpu_ext;
+    /* ABI v1.2 */
+    pengvin_fibers_api_t fibers;
+    pengvin_draw2d_api_t draw2d;
+    pengvin_input_ext_api_t input_ext;
+    pengvin_natives_ext_api_t natives_ext;
+} pengvin_host_api_t;
+
+typedef struct pengvin_mod_callbacks {
+    uint32_t size;
+    uintptr_t user;
+    void (*tick)(uintptr_t user, uint32_t frame, double dt, bool player_ready);
+    void (*overlay)(uintptr_t user, const pengvin_overlay_t *surface);
+    bool (*on_key)(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t modifiers);
+    bool (*on_mouse)(uintptr_t user, uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel);
+    uint32_t (*on_gamepad)(uintptr_t user, uint32_t slot, bool connected, pengvin_pad_t *pad);
+    void (*shutdown)(uintptr_t user);
+} pengvin_mod_callbacks_t;
+
+typedef bool (*pengvin_mod_entry_fn)(
+    const pengvin_host_api_t *host,
+    pengvin_mod_callbacks_t *callbacks);
+
+#if defined(__cplusplus)
+#define PENGVIN_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define PENGVIN_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#else
+#define PENGVIN_STATIC_ASSERT(cond, msg)
+#endif
+
+#if defined(__x86_64__) || defined(__LP64__)
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_utf8_t) == 16, "pengvin_utf8_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_key_chord_t) == 2, "pengvin_key_chord_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_pad_chord_t) == 4, "pengvin_pad_chord_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_action_desc_t) == 80, "pengvin_action_desc_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_pad_t) == 28, "pengvin_pad_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_regs_t) == 0x190, "pengvin_regs_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_mesh_vertex_t) == 32, "pengvin_mesh_vertex_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_overlay_t) == 208, "pengvin_overlay_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_file_watcher_t) == 40, "pengvin_file_watcher_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_read_info_t) == 64, "pengvin_read_info_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_read_plan_t) == 24, "pengvin_read_plan_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_pre_upscale_frame_t) == 80, "pengvin_pre_upscale_frame_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_actions_ext_api_t) == 32, "pengvin_actions_ext_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_memory_ext_api_t) == 56, "pengvin_memory_ext_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_external_overlay_frame_t) == 48, "pengvin_external_overlay_frame_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_gpu_ext_api_t) == 128, "pengvin_gpu_ext_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_mod_callbacks_t) == 64, "pengvin_mod_callbacks_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_fibers_api_t) == 32, "pengvin_fibers_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_draw2d_api_t) == 80, "pengvin_draw2d_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_input_ext_api_t) == 56, "pengvin_input_ext_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_natives_ext_api_t) == 32, "pengvin_natives_ext_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1136, "pengvin_host_api_t size mismatch");
+#endif
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif /* PENGVIN_MOD_H */

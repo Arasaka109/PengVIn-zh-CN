@@ -1,7 +1,7 @@
 # C++ mods for PengVIn
 
 `pengvin-mod` builds C++ into a Linux library that PengVIn's native mod host starts through
-`pengvin_mod_v2`, the session ABI of [`crates/pengvin-mod`](../../crates/pengvin-mod). It needs
+`pengvin_mod_entry`, ABI v1 of [`crates/pengvin-mod`](../../crates/pengvin-mod). It needs
 GCC or Clang with C++17; the mod itself needs no Rust. A mod is trusted native code: it runs
 in the title's process with your permissions. Build and load only code you trust.
 
@@ -31,19 +31,23 @@ Start from the closest template or example:
 
 | Starting point | Template | Example | How it runs |
 | --- | --- | --- | --- |
-| A Script Hook-style loop | `script` | [`examples/hola`](examples/hola/src/main.cpp) | A fiber on the title's script thread. `pengvin::wait(ms)` gives each frame back. |
+| A Script Hook-style loop | `script` | [`examples/hola`](examples/hola/src/main.cpp) | A fiber on the title's script thread, on its own 1 MiB stack. `pengvin::wait(ms)` gives each frame back. |
 | A per-frame or periodic callback | `tick` | [`examples/pulse`](examples/pulse/src/main.cpp) | Called on the script thread on the first frame, then after the milliseconds it returns. |
 
 The examples are projects: `pengvin-mod build mods/sdk/examples/hola`.
 
 ## Install
 
-Copy `build/MyMod.so` into your mods folder (**Settings → Mods folder**, `title.mods` in
-`config.toml`). The host takes the mod's name from the file name:
+Copy `build/MyMod.so` into your mods folder (**PengVIn Launcher → Mods**, `title.mods` in
+`config.toml`) and enable it there: a new mod starts disabled. The host takes the mod's id from the
+file name (see [`mods.md`](../mods.md) for the folder layout):
 
 - `MyMod.ini` beside the library is the path `pengvin::ini_path` holds; read your settings there.
-- `MyMod.log` beside it receives `pengvin::log` lines.
-- `.data/MyMod/` in the mods folder is the mod's own folder, `pengvin::session.data_dir`.
+- `.pengvin/logs/MyMod.log` receives `pengvin::log` lines.
+- `.pengvin/data/MyMod/` is the mod's own folder, `pengvin::host->data_dir`.
+
+To ship a name, version and author, put the library in a `MyMod/` folder with a `mod.toml` whose
+`library = "MyMod.so"`; `pengvin::ini_path` then points into that folder.
 
 Mods load when the title starts; a rebuilt library takes effect at the next start. They do not
 load on downtown or flight route runs.
@@ -78,33 +82,35 @@ is compiled, so move whatever should not be built (Windows UI, tools, tests) to 
 | `scriptRegister(ScriptMain)` | `PENGVIN_SCRIPT(ScriptMain)` |
 | `WAIT(ms)`, `Sleep` in the loop | `pengvin::wait(ms)`, from a script only |
 | `nativeInit`, `nativePush64`, `nativeCall` | `pengvin::invoke(pengvin::native("NAMESPACE::NAME"), {args...}, out)`; a float argument is `pengvin::cell(value)` |
-| `drawRect`, `drawText`, `showNotification` | `pengvin::rect`, `pengvin::text` (on every frame), `pengvin::notify`; images through `pengvin::session.draw2d` |
-| `GetAsyncKeyState`, keyboard handlers, XInput | `pengvin::session.input_ext` (key edges, `pad_state`) or the listeners |
+| `drawRect`, `drawText`, `showNotification` | `pengvin::rect`, `pengvin::text` (on every frame), `pengvin::notify`; images through an overlay callback |
+| `GetAsyncKeyState`, keyboard handlers, XInput | `pengvin::host->input` (`is_key_down`, `pad_state`), or actions and `on_key` in your own entry |
 | Threads that call the title | A script or the tick function only. Other threads may log, play audio and send events. |
-| Direct3D, ImGui | `pengvin::session.draw2d`, or the overlay listener |
-| `.ini` and folder APIs | `pengvin::ini_path` and `pengvin::session.data_dir`, UTF-8 and case-sensitive |
-| `VirtualProtect`, detours, patches | `PengvinInstall` in your own `pengvin_mod_v2`; `host_ext` and `hooks_ext` in the session |
+| Direct3D, ImGui | `pengvin::rect` and `pengvin::text`, or an overlay callback |
+| `.ini` and folder APIs | `pengvin::ini_path` and `pengvin::host->data_dir`, UTF-8 and case-sensitive; or typed settings through `host->config` in your own entry |
+| `VirtualProtect`, detours, patches | `host->hooks` in your own entry; `pengvin::host->memory` reads and writes title memory |
 
 Code ported from Windows also meets a 32-bit `long` turned 64-bit, a 4-byte `wchar_t` and the
-System V calling convention: a pointer to a function in the title takes `PENGVIN_WIN64`. Keep
-exceptions inside your code; the entry points catch what a script or tick function throws.
+System V calling convention: call a function in the title through `pengvin::host->memory.call_win64`.
+Keep exceptions inside your code; the entry points catch what a script or tick function throws.
 
 ## The headers
 
 - [`pengvin_mod.h`](../../crates/pengvin-mod/include/pengvin_mod.h) is the C view of the whole
-  ABI: the session and its tables, the listeners, the v1 entry, hooks, the HUD panel and the
-  overlay. It matches the Rust types field for field (the `pengvin-mod` crate's tests compare
-  them), and the Rust doc comments are the contract. Test a table with `PENGVIN_HAS(session,
-  table)` before using it: an older host hands a shorter session.
+  ABI: the host table and its sub-tables (actions, settings, natives, memory, hooks, input,
+  audio, events, world), the callbacks and the overlay. It matches the Rust types field for field
+  (the `pengvin-mod` crate's tests compare them), and the Rust doc comments are the contract.
+  The thread each callback runs on is in [`mods.md`](../mods.md).
 - [`pengvin_mod.hpp`](include/pengvin_mod.hpp) adds the two entry points and the `pengvin::`
-  helpers. Both entry points copy the session (the host only lends it) and refuse a host older
-  than ABI 2.4.
+  helpers. Both entry points keep the host table in `pengvin::host` and refuse a host whose ABI
+  version differs or whose table is shorter than the header's.
 
-For anything the helpers do not cover (hooks, the overlay, file hooks), define
-`pengvin_mod_v2` yourself with `PENGVIN_MOD_EXPORT`, in one translation unit: copy
-`min(session->size, sizeof(PengvinSession))` bytes of the session, stage patches and hooks
-through `install` before returning, fill the listeners you need, and return `false` to refuse to
-start, which discards what you staged. Never let an exception or a `longjmp` leave a callback.
+Actions, typed settings and staged hooks can only be registered inside `pengvin_mod_entry`. For
+those, define it yourself with `PENGVIN_MOD_EXPORT`, in one translation unit, register what you
+need through `host`, and end with `return pengvin::start_script(host, callbacks, ScriptMain);`
+(or `start_tick`). Returning `false` refuses to start and discards what you staged. The entry
+points take the tick callback; if you fill `callbacks->overlay` yourself, call
+`pengvin::draw(surface)` in it to keep `pengvin::rect` and `pengvin::text`. Never let an
+exception or a `longjmp` leave a callback.
 
 ## Build and check
 
@@ -116,9 +122,11 @@ unresolved (a Windows call, a missing source) fails the build instead of the tit
 `pengvin-mod build MyMod -- -DMY_OPTION -lz`.
 
 `pengvin-mod check MyMod.so` reads a library without loading it and tells which entry the host
-would call. It refuses a library that is not a Linux x86-64 shared object, exports neither
-`pengvin_mod_v2` nor `pengvin_mod_v1`, exports one that is not a function, was built for the old
-PengVIn Mods runtime (`pengvin_mod_load_v1`), or has GNU unique symbols. It cannot tell whether
-a mod works with your build of the title: test it with a copy of your save, then read
-`MyMod.log` and the run log, which names a library the host could not load or that refused to
-start.
+would call: `pengvin_mod_entry`, or a legacy `pengvin_mod_v2` or `pengvin_mod_v1` it starts through
+its compatibility shim.
+It refuses a library that is not a Linux x86-64 shared object, exports no entry the host knows,
+exports one that is not a function, exports only an entry the host no longer starts
+(`pengvin_mod_load_v1`), or has GNU unique symbols. It cannot tell whether a
+mod works with your build of the title: test it with a copy of your save, then read
+`.pengvin/logs/MyMod.log` and the run log, which names a library the host could not load or that
+refused to start.

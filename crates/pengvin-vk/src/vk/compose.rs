@@ -110,6 +110,49 @@ pub(crate) struct PerfHud<'a> {
     pub query: Option<VkQueryPool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayKind {
+    ModOverlay,
+    PerfHud,
+    Layered,
+}
+
+/// Overlay planes composed above the title's scene and UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Overlays<T> {
+    pub mod_overlay: Option<T>,
+    pub perf_hud: Option<T>,
+    pub layered: Option<T>,
+}
+
+impl<T> Default for Overlays<T> {
+    fn default() -> Self {
+        Self {
+            mod_overlay: None,
+            perf_hud: None,
+            layered: None,
+        }
+    }
+}
+
+impl<T> Overlays<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mod_overlay.is_none() && self.perf_hud.is_none() && self.layered.is_none()
+    }
+
+    /// Takes overlays in draw order (bottom to top): mod overlay, then F3 performance HUD
+    /// (so F3 remains readable above mod overlays), then any Win32 layered surface.
+    pub(crate) fn take_in_order(&mut self) -> impl Iterator<Item = (OverlayKind, T)> {
+        [
+            self.mod_overlay.take().map(|v| (OverlayKind::ModOverlay, v)),
+            self.perf_hud.take().map(|v| (OverlayKind::PerfHud, v)),
+            self.layered.take().map(|v| (OverlayKind::Layered, v)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Hdr {
     Grid((VkImage, VkImageView, VkExtent2D)),
@@ -1047,6 +1090,7 @@ impl Composer {
         );
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
@@ -1077,11 +1121,12 @@ impl Composer {
         final_layout: VkImageLayout,
     ) {
         let (image, view) = target;
-        self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None, None,
-            None,
+        self.record_into(cmd, planes, image, view, extent, final_layout, Composition::PreserveNativeSdr, None,
+            Overlays::default(),
             &[]);
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn record_composition(
         &self,
@@ -1095,8 +1140,8 @@ impl Composer {
         layered: Option<PerfHud<'_>>,
         overlays: &[Option<PerfHud<'_>>],
     ) {
-        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None, None,
-            layered, overlays);
+        self.record_into(cmd, planes, target, view, extent, final_layout, mode, None,
+            Overlays { layered, ..Default::default() }, overlays);
     }
 
     /// An HDR10 composition of `planes`, whatever their spaces, in their order.
@@ -1131,6 +1176,7 @@ impl Composer {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_prepared_hdr10(
         &self,
@@ -1151,8 +1197,7 @@ impl Composer {
             final_layout,
             Composition::Legacy,
             Some(composition.hdr),
-            None,
-            layered,
+            Overlays { layered, ..Default::default() },
             overlays,
         );
     }
@@ -1168,7 +1213,7 @@ impl Composer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_with_perf_hud(
+    pub(crate) fn record_with_overlays(
         &self,
         cmd: VkCommandBuffer,
         planes: &[Plane],
@@ -1177,15 +1222,14 @@ impl Composer {
         extent: VkExtent2D,
         sdr_output: bool,
         hdr: Option<&HdrComposition<'_>>,
-        hud: PerfHud<'_>,
-        layered: Option<PerfHud<'_>>,
-        overlays: &[Option<PerfHud<'_>>],
+        overlays: Overlays<PerfHud<'_>>,
+        extra: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
         let planes = hdr.map_or(planes, |prepared| prepared.planes.as_slice());
+        let extent = hdr.map_or(extent, |prepared| prepared.extent);
         let mode = if sdr_output { Composition::PreserveNativeSdr } else { Composition::Legacy };
         self.record_into(cmd, planes, target, view, extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            mode, hdr.map(|prepared| prepared.hdr), Some(hud),
-            layered, overlays)
+            mode, hdr.map(|prepared| prepared.hdr), overlays, extra)
     }
 
     fn draw_perf_hud(&self, cmd: VkCommandBuffer, onto: usize, extent: VkExtent2D, hud: PerfHud<'_>) -> u64 {
@@ -1237,18 +1281,16 @@ impl Composer {
         final_layout: VkImageLayout,
         mode: Composition,
         mut hdr: Option<Hdr>,
-        mut hud: Option<PerfHud<'_>>,
-        mut layered: Option<PerfHud<'_>>,
-        mut overlays: &[Option<PerfHud<'_>>],
+        mut overlays: Overlays<PerfHud<'_>>,
+        mut extra: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
-        let has_overlays = overlays.iter().any(Option::is_some);
-        if (hud.is_some() || layered.is_some() || has_overlays) && matches!(hdr, Some(Hdr::Unchanged)) {
+        let has_extra = extra.iter().any(Option::is_some);
+        if (!overlays.is_empty() || has_extra) && matches!(hdr, Some(Hdr::Unchanged)) {
             if let Some(grid) = self.grid(extent) {
                 hdr = Some(Hdr::Grid(grid));
             } else {
-                hud = None;
-                layered = None;
-                overlays = &[];
+                overlays = Overlays::default();
+                extra = &[];
             }
         }
         let mut hud_cpu_ns = None;
@@ -1315,16 +1357,16 @@ impl Composer {
                 self.begin(cmd, grid_view, want, VK_ATTACHMENT_LOAD_OP_CLEAR);
                 self.draw_planes(cmd, 1, planes, &place(&shapes, want));
                 if hdr.is_some() {
-                    if let Some(hud) = hud.take() {
-                        hud_cpu_ns = Some(self.draw_perf_hud(cmd, 1, want, hud));
+                    for (kind, overlay) in overlays.take_in_order() {
+                        let cost = self.draw_perf_hud(cmd, 1, want, overlay);
+                        if kind == OverlayKind::PerfHud {
+                            hud_cpu_ns = Some(cost);
+                        }
                     }
-                    if let Some(layered) = layered.take() {
-                        self.draw_perf_hud(cmd, 1, want, layered);
-                    }
-                    for overlay in overlays.iter().flatten() {
+                    for overlay in extra.iter().flatten() {
                         self.draw_perf_hud(cmd, 1, want, *overlay);
                     }
-                    overlays = &[];
+                    extra = &[];
                 }
                 unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
                 let to_read = transition(
@@ -1389,14 +1431,14 @@ impl Composer {
                 }
             }
         }
-        if let Some(hud) = hud {
-            hud_cpu_ns = Some(self.draw_perf_hud(cmd, 0, extent, hud));
-        }
         if self.output == Output::Sdr {
-            if let Some(layered) = layered {
-                self.draw_perf_hud(cmd, 0, extent, layered);
+            for (kind, overlay) in overlays.take_in_order() {
+                let cost = self.draw_perf_hud(cmd, 0, extent, overlay);
+                if kind == OverlayKind::PerfHud {
+                    hud_cpu_ns = Some(cost);
+                }
             }
-            for overlay in overlays.iter().flatten() {
+            for overlay in extra.iter().flatten() {
                 self.draw_perf_hud(cmd, 0, extent, *overlay);
             }
         }

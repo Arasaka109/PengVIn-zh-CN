@@ -40,12 +40,7 @@ pub mod ultrawide;
 pub mod resolve;
 pub mod script_heap;
 pub mod route;
-mod asi_natives;
-
-/// Verified build 1.0.2.1 native table `(name, hash, handler_rva)` (from VISE, MIT).
-pub fn builtin_natives() -> &'static [(&'static str, u64, u32)] {
-    asi_natives::NATIVES
-}
+mod native_catalog;
 pub mod mods;
 pub mod script_hook;
 pub mod settings;
@@ -53,9 +48,7 @@ pub mod gate_store;
 pub mod crash;
 pub mod flight_check;
 mod geometry_probe;
-mod mod_menu;
 pub mod presence;
-mod mod_menu_wallet;
 pub use route::tour::{TourPad, tour_pad, tour_stick};
 pub mod pool_sizes;
 pub mod transient_pages;

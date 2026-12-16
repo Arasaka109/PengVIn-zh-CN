@@ -102,28 +102,24 @@ weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene
 The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
-## VISE native catalog and ASI host ABI header
+## VISE native catalog
 
-`crates/pengvin-loader/src/asi_natives.rs` is generated from VISE's
+`crates/pengvin-loader/src/native_catalog.rs` is generated from VISE's
 `profiles/natives.1.0.2.1.json` at commit
 `f0e28445c64387e5fc266a31fc62cb4092ddb3ea`
 (<https://github.com/letilav0/VISE>, MIT), pinned by SHA-256
 `3b6db1b775748ce3fd73008fefb1fd9264aeb4512bc00c2547292ecc4c1f18df`
-(verified by `scripts/gen-asi-natives.py`). Regenerate and check with:
+(verified by `scripts/gen-asi-natives.py`). Copyright (c) 2026 letilav0.
+The MIT permission notice reproduced above applies to this work with
+letilav0 as the copyright holder in place of the holder named there.
+Regenerate and check with:
 
 ```sh
 curl -fsSL -o /tmp/natives.1.0.2.1.json \
   https://raw.githubusercontent.com/letilav0/VISE/f0e28445c64387e5fc266a31fc62cb4092ddb3ea/profiles/natives.1.0.2.1.json
 python3 scripts/gen-asi-natives.py /tmp/natives.1.0.2.1.json
-git diff --exit-code crates/pengvin-loader/src/asi_natives.rs
+git diff --exit-code crates/pengvin-loader/src/native_catalog.rs
 ```
-
-`examples/asi-godmode/vise.h` is VISE's public SDK header
-(`sdk/include/vise.h`, MIT), vendored so example mods build without a
-VISE checkout; `crates/pengvin-loader/src/asi.rs` mirrors the same ABI
-structs in Rust. Copyright (c) 2026 letilav0. The MIT permission notice
-reproduced above applies to this work with letilav0 as the copyright
-holder in place of the holder named there.
 
 ## Discord status
 
@@ -139,6 +135,7 @@ Kerosene took the positions from the landmarks data by gtadb.org and contributor
 https://map.gtadb.org, licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
 
 The status names the title through Discord's own entry for it (application 1445160676522856458).
+
 
 ## Vignette and depth of field
 
@@ -601,17 +598,3 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 `src/joystick/linux/SDL_sysjoystick.c`.
 
 Copyright (C) Valve Corporation
-
-## Clean-room mod host ABIs (VISE, ViceHook, ScriptHook-VI)
-
-PengVIn's native mod host in `crates/pengvin-loader/src/mods/` implements clean-room Rust host
-bridges for three community plugin ABIs; no upstream source code or binaries are vendored:
-
-- **VISE SDK ABI 1.1–1.5** (`vise.rs`, `vise_win64.rs`, `vise/ui.rs`): struct layouts, status
-  codes, and `vise_luau_ui_bridge_v1` callback signatures follow the MIT-licensed VISE SDK
-  (<https://github.com/letilav0/VISE>, `sdk/include/vise/vise.h`, `plugins/luau/src/ui_bridge.hpp`).
-- **ViceHook C ABI** (`vicehook.rs`, `vicehook_win64.rs`): exported function names, callback
-  signatures, and `VhHostApi` slot order follow the public ViceHook SDK header
-  (<https://github.com/0x000NULL/vicehook>, MIT).
-- **ScriptHook-VI ABI 1.0–1.14** (`shvi.rs`, `shvi_win64.rs`): `ShviApi` table layout and error
-  codes follow the public ScriptHook-VI SDK header (`shvi.h`).

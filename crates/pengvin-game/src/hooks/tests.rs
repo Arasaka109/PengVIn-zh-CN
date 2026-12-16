@@ -73,6 +73,44 @@ fn bytes_the_image_does_not_have_are_a_mismatch() {
 
 #[test]
 #[ignore = "reads the configured retail executable"]
+fn shadows_match_the_configured_retail_image() {
+    let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+    let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");
+    let image = FileImage::parse(&data).expect("a PE32+ image");
+    let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
+    let shadows = hooks.shadows.unwrap();
+    assert!(shadows.sizing.iter().all(|site| site.target() == 0x1CE_8BB0));
+    assert_eq!(shadows.levels.target(), 0x328_F680);
+    assert_eq!(shadows.depth.target(), 0x98_0150);
+    assert_eq!(shadows.restriction.target(), 0x4E6_BF20);
+    assert_eq!(shadows.fit.target(), 0x98_05C0);
+    assert_eq!(shadows.publish.target(), 0x53D_0280);
+
+}
+
+#[test]
+fn shadows_verify_calls_before_installation() {
+    let hooks = retail();
+    let sites = hooks.shadows.unwrap();
+    for (name, site) in [
+        ("fit", sites.fit), ("publish", sites.publish), ("depth", sites.depth),
+        ("restriction", sites.restriction), ("levels", sites.levels),
+        ("sizing_0", sites.sizing[0]), ("sizing_1", sites.sizing[1]),
+        ("sizing_2", sites.sizing[2]), ("sizing_3", sites.sizing[3]),
+    ] {
+        let mut image = Synthetic::of(hooks);
+        image.0[site.rva + 2] ^= 1;
+        let HookError::Mismatch(all) = hooks.verify(&image).unwrap_err() else {
+            panic!("a mismatch")
+        };
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].group, "shadows");
+        assert_eq!(all[0].entry, name);
+    }
+}
+
+#[test]
+#[ignore = "reads the configured retail executable"]
 fn tree_lod_matches_the_configured_retail_image() {
     let game = pengvin_core::paths::configured("game").expect("game in config.toml");
     let data = std::fs::read(game.join("game_scarlett_master.exe")).expect("the executable");

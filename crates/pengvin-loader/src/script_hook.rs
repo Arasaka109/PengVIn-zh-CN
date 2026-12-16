@@ -752,7 +752,7 @@ struct Hook {
     stub: Stub,
     handlers: [usize; TOTAL_NATIVES],
     downtown: bool,
-    menu: bool,
+    presence: bool,
     asi: bool,
     flight: bool,
     /// The camera natives are bound: each tick gives frame generation the rendered camera.
@@ -923,7 +923,10 @@ impl Natives<'_> {
     pub(crate) fn call(&self, native: Native, args: &mut Cells, argc: usize, retc: usize) -> Cells {
         let mut ret = Cells([0; 16]);
         assert!(argc <= args.0.len() && retc <= ret.0.len());
-        let handler = self.0.handlers[native as usize];
+        let mut handler = self.0.handlers[native as usize];
+        if handler == 0 && native == Native::CreateVehicle {
+            handler = crate::mods::natives::handler_for_hash(0xE964_9529_58DE_F7B3).unwrap_or(0);
+        }
         assert_ne!(handler, 0, "unbound native {native:?}");
         let mut context = Context {
             args: args.0.as_mut_ptr(),
@@ -944,47 +947,6 @@ impl Natives<'_> {
         IN_NATIVE.store(0, Ordering::Relaxed);
         ret
     }
-}
-
-/// Callback invoked on `script_interpret` (`+0x3de_2550`) with the active title script `thread`.
-/// Return `true` once done for the current frame, or `false` to keep receiving subsequent script
-/// threads on the same frame until the desired script thread runs.
-pub type ModScriptTick = fn(usize) -> bool;
-
-static MOD_SCRIPT_TICKS: std::sync::RwLock<Vec<ModScriptTick>> = std::sync::RwLock::new(Vec::new());
-static HAS_MOD_SCRIPT_TICKS: AtomicBool = AtomicBool::new(false);
-
-/// Register a mod callback invoked on `script_interpret` (`+0x3de_2550`) entry with the
-/// active title script `thread` pointer. Multiple mods may register concurrently; duplicates are ignored.
-pub fn register_mod_script_tick(cb: ModScriptTick) {
-    let mut list = MOD_SCRIPT_TICKS.write().unwrap_or_else(|e| e.into_inner());
-    if !list.iter().any(|&f| std::ptr::fn_addr_eq(f, cb)) {
-        list.push(cb);
-        HAS_MOD_SCRIPT_TICKS.store(true, Ordering::Release);
-    }
-}
-
-/// Whether `script_hook` installed its hook at `SCRIPT_INTERPRET` (`+0x3de_2550`).
-pub fn interpret_hook_active() -> bool {
-    HOOK.get().is_some_and(|h| h.downtown || h.menu || h.asi)
-}
-
-fn dispatch_mod_script_ticks(thread: usize) -> bool {
-    if !HAS_MOD_SCRIPT_TICKS.load(Ordering::Acquire) {
-        return true;
-    }
-    let callbacks: Vec<ModScriptTick> = MOD_SCRIPT_TICKS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let mut all_done = true;
-    for cb in callbacks {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(thread))) {
-            Ok(done) => all_done &= done,
-            Err(_) => {}
-        }
-    }
-    all_done
 }
 
 extern "win64" fn script_tick(thread: usize) {
@@ -1151,6 +1113,198 @@ pub(crate) fn current_script_thread() -> usize {
     CURRENT_SCRIPT_THREAD.get()
 }
 
+enum ModVehicleSpawn {
+    Looking {
+        model_key: u64,
+        at: [f32; 3],
+        heading: f32,
+        since: std::time::Instant,
+        checked: std::collections::HashSet<u64>,
+        probes: usize,
+        last_error: Option<crate::route::downtown::RouteError>,
+    },
+    Creating {
+        task: crate::route::downtown::Spawning,
+        thread: usize,
+        since: std::time::Instant,
+    },
+}
+
+static MOD_VEHICLE_SPAWN: pengvin_probe::Mutex<Option<ModVehicleSpawn>> =
+    pengvin_probe::Mutex::new(None);
+static MOD_VEHICLE_SPAWN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn queue_mod_vehicle_spawn(model_key: u64, at: [f32; 3], heading: f32) {
+    let mut slot = MOD_VEHICLE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(ModVehicleSpawn::Looking {
+        model_key,
+        at,
+        heading,
+        since: std::time::Instant::now(),
+        checked: std::collections::HashSet::new(),
+        probes: 0,
+        last_error: None,
+    });
+    MOD_VEHICLE_SPAWN_ACTIVE.store(true, Ordering::Release);
+}
+
+pub(crate) fn clear_mod_vehicle_spawn() {
+    MOD_VEHICLE_SPAWN_ACTIVE.store(false, Ordering::Release);
+    *MOD_VEHICLE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn poll_mod_vehicle_spawn(ped_exists: bool, n: &Natives<'_>) -> bool {
+    if !MOD_VEHICLE_SPAWN_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    if !ped_exists {
+        return false;
+    }
+    let spawn = {
+        let mut slot = MOD_VEHICLE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    let Some(spawn) = spawn else {
+        MOD_VEHICLE_SPAWN_ACTIVE.store(false, Ordering::Release);
+        return false;
+    };
+    let next = match spawn {
+        ModVehicleSpawn::Looking {
+            model_key,
+            at,
+            heading,
+            since,
+            mut checked,
+            mut probes,
+            mut last_error,
+        } => {
+            if since.elapsed() >= std::time::Duration::from_secs(30) {
+                tracing::warn!(
+                    model_key = format_args!("{model_key:#x}"),
+                    probes,
+                    ?last_error,
+                    "mods: vehicle script search timed out"
+                );
+                crate::mods::emit_host_event(
+                    "pengvin:spawn_vehicle_result",
+                    b"err:No active vehicle script",
+                );
+                None
+            } else if n.0.handlers[Native::CreateVehicle as usize] == 0
+                && crate::mods::natives::handler_for_hash(0xE964_9529_58DE_F7B3).is_none()
+            {
+                crate::mods::emit_host_event(
+                    "pengvin:spawn_vehicle_result",
+                    b"err:CreateVehicle native unavailable",
+                );
+                None
+            } else {
+                let candidate = match crate::route::downtown::current_program(n) {
+                    Ok(program) if checked.insert(program) => {
+                        probes += 1;
+                        match crate::route::downtown::vehicle_task_token(program) {
+                            Ok(token) => Some((program, token)),
+                            Err(why) => {
+                                last_error = Some(why);
+                                None
+                            }
+                        }
+                    }
+                    Ok(_) => None,
+                    Err(why) => {
+                        last_error = Some(why);
+                        None
+                    }
+                };
+                if let Some((program, token)) = candidate {
+                    tracing::info!(
+                        model_key = format_args!("{model_key:#x}"),
+                        program = format_args!("{program:#x}"),
+                        token,
+                        "mods: creating vehicle"
+                    );
+                    match crate::route::downtown::spawn_vehicle(n, model_key, at, heading, token) {
+                        Ok(task) => Some(ModVehicleSpawn::Creating {
+                            task,
+                            thread: n.script_thread(),
+                            since,
+                        }),
+                        Err(why) => {
+                            let msg = format!("err:{why}");
+                            crate::mods::emit_host_event(
+                                "pengvin:spawn_vehicle_result",
+                                msg.as_bytes(),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    Some(ModVehicleSpawn::Looking {
+                        model_key,
+                        at,
+                        heading,
+                        since,
+                        checked,
+                        probes,
+                        last_error,
+                    })
+                }
+            }
+        }
+        ModVehicleSpawn::Creating {
+            mut task,
+            thread,
+            since,
+        } => {
+            if n.script_thread() == thread {
+                match task.poll(n) {
+                    Ok(Some(_)) => {
+                        crate::mods::emit_host_event("pengvin:spawn_vehicle_result", b"ok");
+                        None
+                    }
+                    Err(why) => {
+                        let msg = format!("err:{why}");
+                        crate::mods::emit_host_event(
+                            "pengvin:spawn_vehicle_result",
+                            msg.as_bytes(),
+                        );
+                        None
+                    }
+                    Ok(None) => Some(ModVehicleSpawn::Creating {
+                        task,
+                        thread,
+                        since,
+                    }),
+                }
+            } else if since.elapsed() < std::time::Duration::from_secs(60) {
+                Some(ModVehicleSpawn::Creating {
+                    task,
+                    thread,
+                    since,
+                })
+            } else {
+                crate::mods::emit_host_event(
+                    "pengvin:spawn_vehicle_result",
+                    b"err:Vehicle script ended before confirmation",
+                );
+                None
+            }
+        }
+    };
+    let active = next.is_some();
+    if let Some(next) = next {
+        let mut slot = MOD_VEHICLE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(next);
+        }
+        MOD_VEHICLE_SPAWN_ACTIVE.store(true, Ordering::Release);
+    } else {
+        let slot = MOD_VEHICLE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        MOD_VEHICLE_SPAWN_ACTIVE.store(slot.is_some(), Ordering::Release);
+    }
+    active
+}
+
 pub(crate) fn with_current_script_thread<R>(thread: usize, run: impl FnOnce() -> R) -> R {
     struct Guard(usize);
     impl Drop for Guard {
@@ -1172,7 +1326,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let running = |t: usize| t != 0 && ((t + THREAD_CALLS) as *const u32).read() != 0;
         let eligible = if thread == 0 || ((block + TLS_VM_READY) as *const u8).read() == 0 {
             false
-        } else if hook.downtown || hook.menu || hook.asi {
+        } else if hook.downtown || hook.presence || hook.asi {
             // Do not enter from recursive interpreter calls.
             was == thread && ((thread + THREAD_CALLS) as *const u32).read() == 1
         } else {
@@ -1218,7 +1372,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 }
                 return None;
             }
-        } else if !hook.menu && !hook.asi {
+        } else if !hook.presence && !hook.asi {
             current.write(thread);
             id.write(thread_id);
         }
@@ -1237,18 +1391,20 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         } else {
             false
         };
-        let mod_ticks_done = if hook.downtown || hook.menu || hook.asi {
-            dispatch_mod_script_ticks(thread)
-        } else {
-            true
-        };
-        if !hook.menu && (!mods_ticking || mod_owns) && mod_ticks_done {
-            hook.stub.last_frame().store(frame, Ordering::Relaxed);
-        }
-        if mods_ticking && mod_owns && MOD_TICK_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        let mut observer_wants_more = false;
+        if mods_ticking {
             with_current_script_thread(thread, || {
-                crate::mods::tick(frame, ped != 0);
+                observer_wants_more = crate::mods::notify_script_observers(thread, frame);
+                if mod_owns && MOD_TICK_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    crate::mods::tick(frame, ped != 0);
+                }
             });
+        }
+        let mod_spawn_active = poll_mod_vehicle_spawn(ped != 0, &natives);
+        let keep_unlatched = observer_wants_more || mod_spawn_active;
+        let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
+        if !keep_unlatched && mod_done {
+            hook.stub.last_frame().store(frame, Ordering::Relaxed);
         }
         if tick_world && !hook.downtown && crate::route::tour::wants_chain() {
             let chain: Vec<String> = title_chain(hook.base, hook.size, 10)
@@ -1302,12 +1458,8 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 crate::route::scene::tick(frame, ped != 0, &natives);
             }
             // Another script of this frame gets its turn otherwise.
-            let menu = hook.menu && script_is_found(hook.base + THIS_SCRIPT);
-            if menu && tick_world {
+            if hook.presence && tick_world && script_is_found(hook.base + THIS_SCRIPT) {
                 crate::presence::tick(frame, ped != 0, &natives);
-            }
-            if menu && !crate::mod_menu::tick(frame, ped != 0, &natives) && mod_ticks_done {
-                hook.stub.last_frame().store(frame, Ordering::Relaxed);
             }
         }
     }
@@ -1402,7 +1554,6 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     let scene = (!downtown && flight.is_none())
         .then(crate::route::scene::asked)
         .flatten();
-    let menu = (!downtown && flight.is_none()).then(crate::mod_menu::requested).flatten();
     let asi = if !downtown && flight.is_none() {
         settings.asi.as_ref()
     } else {
@@ -1417,21 +1568,20 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
         }
         None => None,
     };
-    // The Discord status reads the player through the menu's natives when mission or location is on.
-    let menu_natives = menu.is_some() || presence_for_hook.is_some();
+    let presence_natives = presence_for_hook.is_some();
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
     // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
-    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && !menu_natives && asi.is_none()
+    let held = session && flight.is_none() && tour.is_none() && scene.is_none() && !presence_natives && asi.is_none()
         && !camera;
-    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && !menu_natives && asi.is_none()
+    if !downtown && flight.is_none() && tour.is_none() && scene.is_none() && !presence_natives && asi.is_none()
         && !session && !camera {
         return;
     }
     let route_natives = |flight: bool| {
         downtown
             || flight
-            || menu_natives
+            || presence_natives
             || asi.is_some()
             || tour.as_ref().is_some_and(crate::route::tour::Switches::sets_camera)
             // A scene's weather step calls SET_WEATHER_TYPE, one of these.
@@ -1445,7 +1595,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             Modes {
                 downtown,
                 route_natives: route_natives(flight.is_some() || session),
-                menu: menu_natives,
+                presence: presence_natives,
                 asi: asi.is_some(),
                 flight: flight.is_some() || session,
                 camera,
@@ -1467,7 +1617,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             install(base, info,
                 Modes {
                     downtown,
-                    route_natives: route_natives(false), menu: menu_natives,
+                    route_natives: route_natives(false), presence: presence_natives,
                     asi: asi.is_some(),
                     flight: false, camera,
                     held: false,
@@ -1490,16 +1640,11 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             if let Some(scene) = scene {
                 crate::route::scene::start(scene);
             }
-            if let Some(dir) = menu {
-                // SAFETY: image is mapped and no title code has run yet.
-                unsafe { crate::mod_menu::install_movement(base, info.size_of_image as usize) };
-                crate::mod_menu::start(dir);
-            }
             if let Some(show) = presence_for_hook {
                 crate::presence::start(show);
             }
         }
-        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, menu_natives,
+        Err(why) => match install_loss(downtown, flight.is_some(), tour.is_some() || scene.is_some(), held, presence_natives,
             asi.is_some(),
         ) {
             InstallLoss::Flight => {
@@ -1520,8 +1665,8 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
             InstallLoss::Session => {
                 tracing::error!("benchmark: off: script hook not installed: {why:#}")
             }
-            InstallLoss::Menu => {
-                tracing::error!("mod menu: off: script hook not installed: {why:#}")
+            InstallLoss::Presence => {
+                tracing::error!("discord presence: off: script hook not installed: {why:#}")
             }
             InstallLoss::Asi => {
                 tracing::error!("asi: off: script hook not installed: {why:#}")
@@ -1539,15 +1684,15 @@ enum InstallLoss {
     Downtown,
     Tour,
     Session,
-    Menu,
+    Presence,
     Asi,
     Camera,
 }
 
 /// Which failure a refused install reports, and for a flight or tour marks the run lost. A tour
-/// comes before the mod menu and the benchmark session, both of which can be on at the same time:
-/// a tour that lost its hook is lost whatever else was asked for.
-fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: bool,
+/// comes before Discord presence and the benchmark session, both of which can be on at the same
+/// time: a tour that lost its hook is lost whatever else was asked for.
+fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, presence: bool,
     asi: bool) -> InstallLoss {
     if flight {
         InstallLoss::Flight
@@ -1557,8 +1702,8 @@ fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: b
         InstallLoss::Tour
     } else if session {
         InstallLoss::Session
-    } else if menu {
-        InstallLoss::Menu
+    } else if presence {
+        InstallLoss::Presence
     } else if asi {
         InstallLoss::Asi
     } else {
@@ -1570,7 +1715,7 @@ fn install_loss(downtown: bool, flight: bool, tour: bool, session: bool, menu: b
 struct Modes {
     downtown: bool,
     route_natives: bool,
-    menu: bool,
+    presence: bool,
     asi: bool,
     flight: bool,
     camera: bool,
@@ -1586,7 +1731,7 @@ unsafe fn install(
     let Modes {
         downtown,
         route_natives,
-        menu,
+        presence,
         asi,
         flight,
         camera,
@@ -1608,7 +1753,7 @@ unsafe fn install(
         bail!("the mapped header's timestamp is {mapped}, not {TIMESTAMP}");
     }
     let size = info.size_of_image as usize;
-    let (site, expected): (usize, &[u8]) = if downtown || menu || asi {
+    let (site, expected): (usize, &[u8]) = if downtown || presence || asi {
         (SCRIPT_INTERPRET, &SCRIPT_INTERPRET_HEAD)
     } else {
         (SCRIPT_CALL, &SCRIPT_CALL_HEAD)
@@ -1639,15 +1784,15 @@ unsafe fn install(
                 .iter()
                 .take(if route_natives { DOWNTOWN_NATIVES.len() } else { 0 }),
         )
-        .chain(MENU_NATIVES.iter().take(if menu { MENU_NATIVES.len() } else { 0 }))
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
         .chain(CAMERA_NATIVES.iter().take(if camera { CAMERA_NATIVES.len() } else { 0 }))
-        // The scene and the mod menu hold the world (`route/hold.rs`).
+        // The scene holds the world (`route/hold.rs`).
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
-    let flight_restore = MENU_NATIVES.iter().filter(|native| {
-        flight && !menu && matches!(native.0, Native::GetHeading | Native::GetWeather)
+    let extra_menu = MENU_NATIVES.iter().filter(|native| {
+        (presence && matches!(native.0, Native::GetEntityModel))
+            || (flight && matches!(native.0, Native::GetHeading | Native::GetWeather))
     });
-    let active = active.chain(flight_restore);
+    let active = active.chain(extra_menu);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -1690,7 +1835,7 @@ unsafe fn install(
         }
         Some(std::sync::Mutex::new(probe))
     });
-    if downtown || menu {
+    if downtown || asi {
         for (rva, expected) in [
             (
                 crate::route::downtown::PIN,
@@ -1715,7 +1860,7 @@ unsafe fn install(
             }
         }
     }
-    if menu
+    if presence
         && (!text_range.contains(&THIS_SCRIPT)
             || bytes.get(THIS_SCRIPT..THIS_SCRIPT + THIS_SCRIPT_HEAD.len())
                 != Some(&THIS_SCRIPT_HEAD))
@@ -1752,7 +1897,7 @@ unsafe fn install(
         stub,
         handlers,
         downtown,
-        menu,
+        presence,
         asi,
         flight,
         camera,
@@ -1779,8 +1924,8 @@ pub(crate) unsafe fn ensure_mod_tick(base: usize, info: &pengvin_pe::ImageInfo) 
                 info,
                 Modes {
                     downtown: false,
-                    route_natives: false,
-                    menu: false,
+                    route_natives: true,
+                    presence: false,
                     asi: true,
                     flight: false,
                     camera: false,
@@ -2001,7 +2146,7 @@ mod tests {
                 Flight),
             ("the bench route", true, false, true,
                 false, false, false, Downtown),
-            ("a tour with the mod menu on", false, false, true, false, true,
+            ("a tour with discord presence on", false, false, true, false, true,
                 false,
                 Tour),
             ("a tour with a benchmark session", false, false, true, true,
@@ -2009,19 +2154,19 @@ mod tests {
             ("a benchmark session alone", false, false, false, true, false,
                 false,
                 Session),
-            ("nothing but the mod menu", false, false, false, false, true,
+            ("nothing but discord presence", false, false, false, false, true,
                 false,
-                Menu,
+                Presence,
             ),
             (
-                "the mod menu with asi mods",
+                "discord presence with asi mods",
                 false,
                 false,
                 false,
                 false,
                 true,
                 true,
-                Menu,
+                Presence,
             ),
             (
                 "nothing but asi mods",
@@ -2034,9 +2179,9 @@ mod tests {
                 Asi,
             ),
         ];
-        for (case, downtown, flight, tour, session, menu, asi, want) in cases {
+        for (case, downtown, flight, tour, session, presence, asi, want) in cases {
             assert_eq!(
-                install_loss(downtown, flight, tour, session, menu, asi),
+                install_loss(downtown, flight, tour, session, presence, asi),
                 want,
                 "case {case}"
             );

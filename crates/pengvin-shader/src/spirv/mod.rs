@@ -1,4 +1,6 @@
 mod builder;
+mod c2;
+pub use c2::{SUN_BIAS_WORD, SUN_INSET, sun_caster_program, sun_mask_program};
 mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;
@@ -317,6 +319,10 @@ impl std::hash::Hash for HashedTableCbvs {
 
 #[derive(Debug, Clone)]
 pub struct ShaderOptions {
+    /// Resolve the third sun cascade through its own depth descriptor.
+    pub separate_sun_depth: bool,
+    /// Match caster overlap and receiver bias on the extended fourth sun cascade.
+    pub long_sun_depth: bool,
     pub stage: ShaderStage,
     pub target: Target,
     pub wave64: bool,
@@ -433,7 +439,15 @@ impl std::hash::Hash for ShaderOptions {
             rq_part_off,
             variants,
             pixel_reads,
+            separate_sun_depth,
+            long_sun_depth,
         } = self;
+        if *long_sun_depth {
+            state.write(b"sun-c3-handoff-v5");
+        }
+        if *separate_sun_depth {
+            state.write(b"sun-depth-8192-v3");
+        }
         let Target {
             gfx,
             descriptors: _,
@@ -561,6 +575,8 @@ impl std::hash::Hash for ShaderOptions {
 impl Default for ShaderOptions {
     fn default() -> Self {
         Self {
+            separate_sun_depth: false,
+            long_sun_depth: false,
             stage: ShaderStage::Compute,
             target: Target::default(),
             wave64: true,

@@ -553,6 +553,29 @@ mod tests {
     }
 
     #[test]
+    fn series_x_sun_settings_are_saved_for_the_next_boot_only() {
+        let tree = tree("[graphics]\npreset = \"series_x\"\n", None, &[]);
+        let resolve = || settings::resolve(Some(&tree.written.file), None, &[]).unwrap().settings.graphics;
+        let boot = resolve();
+        let mut rows = open(&tree);
+        let sun = "graphics.sun_shadow_quality";
+        let long = "graphics.shadow_long_shadows";
+        assert_eq!(shown(&mut rows, sun), "Medium *");
+        assert_eq!(shown(&mut rows, long), "Off *");
+        save(&tree, [pick(&mut rows, sun, "High"), pick(&mut rows, long, "On")]);
+        assert!(!crate::shadows::Preset::from_graphics(&boot).needs_hooks());
+        assert!(!boot.needs_larger_pools());
+        let next = resolve();
+        assert!(crate::shadows::Preset::from_graphics(&next).needs_hooks());
+        assert_eq!(next.shadow_long_shadows, Some(true));
+        assert_eq!(shown(&mut open(&tree), sun), "High");
+        save(&tree, [pick(&mut rows, long, "Off")]);
+        assert!(resolve().needs_larger_pools(), "High still needs the larger atlas");
+        save(&tree, [pick(&mut rows, sun, "Medium *")]);
+        assert!(!resolve().needs_larger_pools());
+    }
+
+    #[test]
     fn a_listed_row_offers_its_values_and_stands_at_the_saved_one() {
         let tree = tree("[audio]\nmute = true\n[display]\nrender_scale = 0.7\n", None, &[]);
         let resolved = settings::resolve_run(&tree.written.file, None).expect("resolves");

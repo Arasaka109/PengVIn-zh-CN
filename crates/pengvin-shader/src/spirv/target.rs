@@ -444,6 +444,8 @@ mod tests {
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
+            separate_sun_depth: false,
+            long_sun_depth: false,
             float_mode: 0xc3,
             entry_point: "entry".to_string(),
             strip_custom_ext_for_validation: true,
@@ -498,6 +500,17 @@ mod tests {
             }
         }
         targets
+    }
+
+    #[test]
+    fn separate_sun_depth_does_not_reuse_the_atlas_translation() {
+        let original = ShaderOptions::default();
+        let separate = ShaderOptions { separate_sun_depth: true, ..original.clone() };
+        let keys = [original, separate].into_iter().flat_map(|opts| {
+            let extended = ShaderOptions { long_sun_depth: true, ..opts.clone() };
+            [bytes(&opts), bytes(&extended)]
+        });
+        assert_eq!(keys.collect::<HashSet<_>>().len(), 4);
     }
 
     #[test]

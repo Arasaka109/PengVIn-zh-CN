@@ -4,8 +4,7 @@ pub mod config;
 pub mod exit_sign;
 pub mod hud;
 pub mod logging;
-pub mod menu;
-mod menu_vehicles;
+pub mod menu_vehicles;
 pub mod paths;
 pub mod policy;
 

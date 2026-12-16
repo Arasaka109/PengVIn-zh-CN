@@ -51,6 +51,10 @@ impl Mouse {
         }
     }
 
+    pub fn captured(&self) -> bool {
+        self.capture
+    }
+
     pub fn down(&self, vk: i32) -> bool {
         matches!(vk, 1 | 2) && self.frame & LEFT_AND_RIGHT & vk as u8 != 0
     }

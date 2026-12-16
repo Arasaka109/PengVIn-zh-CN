@@ -1,8 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/villain-wear/cac-menu/*", "apps/*", "mods/*"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+members = [
+    "crates/*",
+    "apps/*",
+    "mods/cheat-menu",
+    "mods/kerosene",
+    "mods/sdk",
+    "mods/villain-wear",
+    "mods/villain-wear/cac-menu/*",
+]
+# Fixtures are standalone crates built on demand by integration tests;
+# example-mod stays standalone to demonstrate out-of-tree native mod builds.
+exclude = ["tests/fixtures", "mods/example-mod"]
 
 [workspace.package]
 version = "0.2.3"
@@ -30,7 +39,6 @@ rico = { path = "crates/rico" }
 pengvin-probe = { path = "crates/pengvin-probe" }
 pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
-villain-wear = { path = "crates/villain-wear" }
 
 # External crates
 # Pure-Rust font outlines for the DirectWrite slice's text rasterization

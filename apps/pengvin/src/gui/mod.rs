@@ -443,7 +443,10 @@ impl App {
             groups.first().copied().unwrap_or_default().to_owned()
         };
         let own = snapshot.own();
-        app.set_group_reset(!snapshot.reset(&group).is_empty());
+        // Offered only where it changes a value; it still removes every key the group sets.
+        app.set_group_reset(snapshot.loaded.as_ref().is_ok_and(|loaded| {
+            snapshot.reset(&group).iter().any(|key| loaded.resettable.contains(key))
+        }));
         let diagnostics = state.diagnostics;
         let entries = snapshot.loaded.iter().flat_map(|loaded| &loaded.entries).filter(|entry| diagnostics || !entry.diagnostic);
         let monitors = state.monitors.clone();
@@ -468,6 +471,7 @@ impl App {
         let items: Vec<SettingItem> = view::rows(entries, &groups, &group, &state.query).into_iter().map(|(entry, section)| {
             let mut item = view::setting(entry, &section, &own);
             if let Ok(loaded) = &snapshot.loaded {
+                item.resettable = loaded.resettable.contains(&entry.key);
                 if let Some(row) = loaded.graphics.iter().find(|row| row.entry.key == entry.key) {
                     view::graphics(&mut item, row);
                 }
@@ -2526,6 +2530,60 @@ mod tests {
         app.select_profile(0);
         refreshed(&app, &file);
         assert_eq!((item(&app, STREAMING).shown.as_str(), vehicles().as_str()), ("Medium *", "2 *"));
+    }
+
+    #[test]
+    fn a_row_offers_a_reset_only_where_removing_its_key_changes_the_value() {
+        // (case, file, profile, set here, resettable)
+        let cases = [
+            ("the default, written", "[audio]\nmute = false\n", None, true, false),
+            ("off the default", "[audio]\nmute = true\n", None, true, true),
+            ("not written", "", None, false, false),
+            ("the base file's value, in a profile", "[audio]\nmute = true\n[profile.p.audio]\nmute = true\n", Some("p"), true, false),
+            ("off the base file's value", "[audio]\nmute = true\n[profile.p.audio]\nmute = false\n", Some("p"), true, true),
+            ("the default under a base that sets none", "[profile.p.audio]\nmute = false\n", Some("p"), true, false),
+        ];
+        let (_surface, _folder, file, app) = settings_window("", None, "General");
+        for (case, config, profile, here, resettable) in cases {
+            std::fs::write(&file, config).unwrap();
+            app.state.borrow_mut().profile = profile.map(str::to_owned);
+            refreshed(&app, &file);
+            let row = item(&app, "audio.mute");
+            assert_eq!((row.here, row.resettable), (here, resettable), "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_preset_pick_leaves_nothing_to_reset_until_a_value_moves_off_it() {
+        const STREAMING: &str = "graphics.texture_streaming_quality";
+        // The advanced rows shown from the base file, so the profile sets nothing but what the test picks.
+        let (_surface, _folder, file, app) = settings_window("[display]\nadvanced_graphics = true\n[profile.p]\n", Some("p"), "Graphics");
+        let pick = |key: &str, label: &str| {
+            let index = choices(&item(&app, key)).iter().position(|listed| listed == label);
+            app.choose(key, index.unwrap_or_else(|| panic!("{key} does not offer {label}")));
+            app.accept_confirm();
+            refreshed(&app, &file);
+        };
+        let resettable = || -> Vec<String> {
+            app.settings.iter().filter(|row| row.resettable).map(|row| row.key.to_string()).collect()
+        };
+
+        // The console's own preset: every key written, none a reset would change.
+        pick("graphics.preset", "Xbox Series X");
+        assert!(graphics_ui::KEYS.iter().all(|key| item(&app, key).here));
+        assert_eq!(resettable(), Vec::<String>::new());
+        assert!(!app.app().get_group_reset());
+
+        // Another preset: only its own row differs from what removing it leaves.
+        pick("graphics.preset", "Xbox Series S");
+        assert_eq!(resettable(), ["graphics.preset"]);
+        assert!(app.app().get_group_reset());
+
+        // A row moved off the preset's value offers a reset too, and one moved back does not.
+        pick(STREAMING, "High");
+        assert_eq!(resettable(), ["graphics.preset", STREAMING]);
+        pick(STREAMING, "Low");
+        assert_eq!(resettable(), ["graphics.preset"]);
     }
 
     #[test]

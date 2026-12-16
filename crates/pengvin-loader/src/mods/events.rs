@@ -1,10 +1,12 @@
-//! Cross-mod event bus shared by native `pengvin_mod_v2` sessions and VISE plugins.
+//! Cross-mod pub/sub event bus mapped to [`pengvin_mod::events::EventsApi`].
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pengvin_mod::session::{EVENT_DEFERRED, EVENT_EXCLUDE_SELF, EventFn, Events};
+use pengvin_mod::Utf8;
+use pengvin_mod::events::{EVENT_DEFERRED, EVENT_EXCLUDE_SELF, EventFn, EventsApi};
 
 pub(super) const DEFERRED: u32 = EVENT_DEFERRED;
 pub(super) const EXCLUDE_SELF: u32 = EVENT_EXCLUDE_SELF;
@@ -96,6 +98,49 @@ impl Bus {
         }
     }
 
+    /// Drains queued init-time cross-mod events once all mod entry points have returned.
+    /// Bounded to a few passes so multi-step startup handshakes (e.g. `ready` -> `register`)
+    /// complete before the title starts without spinning on cyclic emitters.
+    pub(super) fn drain_init(&self) {
+        const MAX_INIT_DRAIN_PASSES: usize = 8;
+        for _ in 0..MAX_INIT_DRAIN_PASSES {
+            let pending =
+                std::mem::take(&mut *self.0.queue.lock().unwrap_or_else(|e| e.into_inner()));
+            if pending.is_empty() {
+                break;
+            }
+            for msg in pending {
+                self.deliver(msg);
+            }
+        }
+    }
+
+    /// Publishes a host-originated event (`sender = 0`) without requiring JSON formatting so
+    /// host bridge topics can deliver plain UTF-8 strings (e.g. `"Off"`, `"ok"`, `"err:..."`).
+    pub(super) fn emit_host(&self, name: &str, payload: &str) {
+        if !valid_name(name)
+            || name == "*"
+            || payload.len() > MAX_PAYLOAD_LEN
+            || payload.contains('\0')
+        {
+            return;
+        }
+        let msg = Message {
+            sender: 0,
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+            exclude_self: false,
+        };
+        if super::natives::on_script_thread() {
+            self.deliver(msg);
+        } else {
+            let mut queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() < MAX_QUEUED {
+                queue.push_back(msg);
+            }
+        }
+    }
+
     fn deliver(&self, msg: Message) {
         thread_local! {
             static DEPTH: Cell<u8> = const { Cell::new(0) };
@@ -160,15 +205,14 @@ impl Bus {
 }
 
 impl Client {
-    /// SAFETY: this client must outlive all copies of the returned table.
-    pub(super) unsafe fn api(&self) -> Events {
-        unsafe {
-            Events::new(
-                std::ptr::from_ref(self) as usize,
-                subscribe_ffi,
-                unsubscribe_ffi,
-                emit_ffi,
-            )
+    /// # Safety
+    /// This client must remain pinned and outlive all copies of the returned [`EventsApi`].
+    pub(super) unsafe fn api(&self) -> EventsApi {
+        EventsApi {
+            ctx: std::ptr::from_ref(self) as usize,
+            subscribe: subscribe_ffi,
+            unsubscribe: unsubscribe_ffi,
+            emit: emit_ffi,
         }
     }
 
@@ -235,13 +279,23 @@ impl Client {
             || name == "*"
             || payload.len() > MAX_PAYLOAD_LEN
             || payload.contains('\0')
-            || (!payload.is_empty()
-                && serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err())
         {
             return Err(EmitError::Invalid);
         }
         if self.closed.load(Ordering::Acquire) {
             return Err(EmitError::Unavailable);
+        }
+        if let Some(handled) = super::try_handle_host_event(&self.bus, name, payload) {
+            return if handled {
+                Ok(())
+            } else {
+                Err(EmitError::Invalid)
+            };
+        }
+        if !payload.is_empty()
+            && serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err()
+        {
+            return Err(EmitError::Invalid);
         }
         let msg = Message {
             sender: self.id,
@@ -249,7 +303,7 @@ impl Client {
             payload: payload.to_owned(),
             exclude_self: flags & EXCLUDE_SELF != 0,
         };
-        if super::natives::in_tick() && flags & DEFERRED == 0 {
+        if super::natives::on_script_thread() && flags & DEFERRED == 0 {
             self.bus.deliver(msg);
         } else {
             let mut queue = self.bus.0.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -280,99 +334,72 @@ fn valid_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len()) && !name.contains('\0')
 }
 
-unsafe fn slice_utf8<'a>(ptr: *const u8, len: usize, limit: usize) -> Option<&'a str> {
-    if len == 0 {
-        return Some("");
-    }
-    if ptr.is_null() || len > limit {
-        return None;
-    }
-    std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).ok()
+// SAFETY: `ctx` is a live pinned `Client` address when non-zero.
+unsafe fn client_ref<'a>(ctx: usize) -> Option<&'a Client> {
+    (ctx != 0).then(|| unsafe { &*(ctx as *const Client) })
 }
 
-// SAFETY: ctx is a Client inside a pinned Services or VISE client, even after shutdown.
-unsafe fn client<'a>(ctx: usize) -> &'a Client {
-    unsafe { &*(ctx as *const Client) }
-}
-
-unsafe extern "C" fn subscribe_ffi(
-    ctx: usize,
-    name: *const u8,
-    name_len: usize,
-    callback: EventFn,
-    user: usize,
-) -> u64 {
-    let Some(name) = (unsafe { slice_utf8(name, name_len, MAX_NAME_LEN) }) else {
+unsafe extern "C" fn subscribe_ffi(ctx: usize, name: Utf8, callback: EventFn, user: usize) -> u64 {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
         return 0;
     };
-    unsafe { client(ctx) }
-        .subscribe(name, move |event, payload| {
-            // SAFETY: the subscriber registered this C callback and user context;
-            // event and payload slices remain valid for the duration of the call.
-            unsafe {
-                callback(
-                    user,
-                    event.as_ptr(),
-                    event.len(),
-                    payload.as_ptr(),
-                    payload.len(),
-                );
-            }
-        })
-        .map_or(0, Handle::to_u64)
+    let Some(name) = (unsafe { name.text(MAX_NAME_LEN) }) else {
+        return 0;
+    };
+    c.subscribe(name, move |event, payload| {
+        // SAFETY: the subscriber registered this C callback and user context;
+        // event and payload views remain valid for the duration of the call.
+        unsafe {
+            callback(user, Utf8::new(event), Utf8::new(payload));
+        }
+    })
+    .map_or(0, Handle::to_u64)
 }
 
 unsafe extern "C" fn unsubscribe_ffi(ctx: usize, raw: u64) -> bool {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
+        return false;
+    };
     let Some(handle) = Handle::from_u64(raw) else {
         return false;
     };
-    unsafe { client(ctx) }.unsubscribe(handle)
+    c.unsubscribe(handle)
 }
 
-unsafe extern "C" fn emit_ffi(
-    ctx: usize,
-    name: *const u8,
-    name_len: usize,
-    payload: *const u8,
-    payload_len: usize,
-    flags: u32,
-) -> bool {
-    let (Some(name), Some(payload)) = (
-        unsafe { slice_utf8(name, name_len, MAX_NAME_LEN) },
-        unsafe { slice_utf8(payload, payload_len, MAX_PAYLOAD_LEN) },
-    ) else {
+unsafe extern "C" fn emit_ffi(ctx: usize, name: Utf8, payload: Utf8, flags: u32) -> bool {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
         return false;
     };
-    unsafe { client(ctx) }.emit(name, payload, flags).is_ok()
+    let (Some(name), Some(payload)) = (unsafe { name.text(MAX_NAME_LEN) }, unsafe {
+        payload.text(MAX_PAYLOAD_LEN)
+    }) else {
+        return false;
+    };
+    c.emit(name, payload, flags).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mods::natives;
+    use pengvin_mod::events::Events;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn events_dispatch_synchronously_in_tick_and_defer_otherwise_with_wildcard_and_self_exclusion()
     {
-        unsafe extern "C" fn record(
-            user: usize,
-            name_ptr: *const u8,
-            name_len: usize,
-            payload_ptr: *const u8,
-            payload_len: usize,
-        ) {
+        unsafe extern "C" fn record(user: usize, name: Utf8, payload: Utf8) {
             let log = unsafe { &mut *(user as *mut Vec<(String, String)>) };
-            let name = unsafe { slice_utf8(name_ptr, name_len, MAX_NAME_LEN) }.unwrap();
-            let payload = unsafe { slice_utf8(payload_ptr, payload_len, MAX_PAYLOAD_LEN) }.unwrap();
+            let name = unsafe { name.text(MAX_NAME_LEN) }.unwrap();
+            let payload = unsafe { payload.text(MAX_PAYLOAD_LEN) }.unwrap();
             log.push((name.to_owned(), payload.to_owned()));
         }
 
         let bus = Bus::default();
         let client_a = bus.client();
         let client_b = bus.client();
-        let api_a = unsafe { client_a.api() };
-        let api_b = unsafe { client_b.api() };
+        let api_a = Events::new(unsafe { client_a.api() });
+        let api_b = Events::new(unsafe { client_b.api() });
 
         let mut seen_a = Vec::<(String, String)>::new();
         let mut seen_b = Vec::<(String, String)>::new();
@@ -429,11 +456,11 @@ mod tests {
 
     #[test]
     fn invalid_names_payloads_and_flags_are_rejected_at_boundaries() {
-        unsafe extern "C" fn noop(_: usize, _: *const u8, _: usize, _: *const u8, _: usize) {}
+        unsafe extern "C" fn noop(_: usize, _: Utf8, _: Utf8) {}
 
         let bus = Bus::default();
         let client = bus.client();
-        let api = unsafe { client.api() };
+        let api = Events::new(unsafe { client.api() });
 
         let max_name = "x".repeat(MAX_NAME_LEN);
         let over_name = "x".repeat(MAX_NAME_LEN + 1);
@@ -444,14 +471,20 @@ mod tests {
             unsafe {
                 subscribe_ffi(
                     std::ptr::from_ref(&client) as usize,
-                    std::ptr::null(),
-                    1,
+                    Utf8 {
+                        data: std::ptr::null(),
+                        len: 1,
+                    },
                     noop,
                     0,
                 )
             },
             0
         );
+        assert_eq!(unsafe { subscribe_ffi(0, Utf8::new("ok"), noop, 0) }, 0);
+        assert!(!unsafe { unsubscribe_ffi(0, 1) });
+        assert!(!unsafe { emit_ffi(0, Utf8::new("ok"), Utf8::empty(), 0) });
+
         assert!(api.subscribe(&max_name, noop, 0).is_some());
         assert!(api.subscribe("*", noop, 0).is_some());
 
@@ -481,10 +514,8 @@ mod tests {
         assert!(unsafe {
             emit_ffi(
                 std::ptr::from_ref(&client) as usize,
-                b"ok".as_ptr(),
-                2,
-                std::ptr::null(),
-                0,
+                Utf8::new("ok"),
+                Utf8::empty(),
                 0,
             )
         });
@@ -556,5 +587,80 @@ mod tests {
         drop(log);
 
         assert_eq!(sender.emit("q", "0", 0), Ok(()));
+    }
+
+    #[test]
+    fn drain_init_completes_two_hop_addon_handshake_in_both_load_orders() {
+        for host_first in [true, false] {
+            let bus = Bus::default();
+            let host = Arc::new(bus.client());
+            let addon = Arc::new(bus.client());
+            let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+            let setup_host = || {
+                let order_reg = Arc::clone(&order);
+                host.subscribe("villain_wear:register_addon", move |_, payload| {
+                    assert!(payload.contains("0x1234"));
+                    let mut g = order_reg.lock().unwrap();
+                    if !g.contains(&"addon_registered") {
+                        g.push("addon_registered");
+                    }
+                })
+                .unwrap();
+                let host_bar = Arc::clone(&host);
+                let order_bar = Arc::clone(&order);
+                host.subscribe("villain_wear:startup_barrier", move |_, payload| match payload {
+                    "1" => {
+                        host_bar
+                            .emit("villain_wear:startup_barrier", "2", 0)
+                            .unwrap();
+                    }
+                    "2" => {
+                        order_bar.lock().unwrap().push("catalog_started");
+                    }
+                    _ => {}
+                })
+                .unwrap();
+                host.emit("villain_wear:ready", "", EXCLUDE_SELF).unwrap();
+                host.emit("villain_wear:startup_barrier", "1", 0).unwrap();
+            };
+
+            let setup_addon = || {
+                let addon_cb = Arc::clone(&addon);
+                addon
+                    .subscribe("villain_wear:ready", move |_, _| {
+                        addon_cb
+                            .emit(
+                                "villain_wear:register_addon",
+                                r#"{"init":"0x1234","dir":"/mods/NSFWear"}"#,
+                                0,
+                            )
+                            .unwrap();
+                    })
+                    .unwrap();
+                addon
+                    .emit(
+                        "villain_wear:register_addon",
+                        r#"{"init":"0x1234","dir":"/mods/NSFWear"}"#,
+                        0,
+                    )
+                    .unwrap();
+            };
+
+            if host_first {
+                setup_host();
+                setup_addon();
+            } else {
+                setup_addon();
+                setup_host();
+            }
+
+            bus.drain_init();
+            assert_eq!(
+                *order.lock().unwrap(),
+                vec!["addon_registered", "catalog_started"],
+                "host_first={host_first}"
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -33,6 +34,8 @@ pub struct Loaded {
     pub resolved: Resolved,
     pub entries: Vec<Entry>,
     pub graphics: Vec<graphics_ui::Row>,
+    /// The keys the open layer sets off the value they would fall back to: those a reset would change.
+    pub resettable: BTreeSet<String>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
@@ -63,9 +66,11 @@ impl Snapshot {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::of(&gpus);
+            let graphics = graphics_ui::rows(&resolved)?;
             Ok(Loaded {
                 entries: entries(&resolved, &connectors),
-                graphics: graphics_ui::rows(&resolved)?,
+                resettable: resettable(&resolved, &graphics)?,
+                graphics,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
                 bus,
                 components: setup::status(&resolved.settings, &driver),
@@ -144,6 +149,28 @@ impl Snapshot {
         groups.sort_by_key(|name| layout::GROUPS.iter().position(|group| group == name).unwrap_or(layout::GROUPS.len()));
         groups
     }
+}
+
+/// The keys a reset would change, from the raw values: [`entries`] rewrites some for display. Graphics rows
+/// fall back to their preset's values, the rest to [`settings::fallback`].
+fn resettable(resolved: &Resolved, graphics: &[graphics_ui::Row]) -> Result<BTreeSet<String>, Failure> {
+    let own = resolved.profile.clone().map_or(Source::File, Source::Profile);
+    let fallback = settings::fallback(resolved)?;
+    let mut keys: BTreeSet<String> = graphics.iter().filter(|row| row.resettable()).map(|row| row.entry.key.clone()).collect();
+    for entry in resolved.entries() {
+        if entry.source != own || graphics.iter().any(|row| row.entry.key == entry.key) {
+            continue;
+        }
+        let under = fallback.iter().find(|under| under.key == entry.key).and_then(|under| under.value.as_ref());
+        let differs = match (entry.value.as_ref(), under) {
+            (Some(value), Some(under)) => !graphics_ui::same(value, under),
+            (value, under) => value.is_some() || under.is_some(),
+        };
+        if differs {
+            keys.insert(entry.key);
+        }
+    }
+    Ok(keys)
 }
 
 /// A setting's group from the layout; a diagnostic one keeps its section's.
@@ -797,6 +824,8 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         shown: s(label(entry)),
         open,
         here: entry.source == *own,
+        // Until the snapshot says otherwise: a set key offers a reset.
+        resettable: entry.source == *own,
         unavailable: false,
         warn: false,
     }

@@ -144,17 +144,18 @@ impl Plan {
             git(&["merge", "--no-edit", "--no-gpg-sign", rev])
                 .map_err(|_| format!("Could not merge #{number}. See the build log."))?;
         }
-        run(Command::new("cargo")
-            .args([
-                "build",
-                "--locked",
-                "--profile",
-                "quick",
-                "-p",
-                "pengvin",
-                "--target-dir",
-            ])
-            .arg(&target))?;
+        let mut build = Command::new("cargo");
+        build.args(["build", "--locked", "--profile", "quick", "-p", "pengvin"]);
+        let builtins = [
+            ("villain-wear", "libvillain_wear.so"),
+            ("cheat-menu", "libcheat_menu.so"),
+        ];
+        for (id, _) in builtins {
+            if source.join("mods").join(id).join("Cargo.toml").is_file() {
+                build.args(["-p", id]);
+            }
+        }
+        run(build.arg("--target-dir").arg(&target))?;
         if child::stopped() {
             return Err("Cancelled".to_owned());
         }
@@ -164,6 +165,20 @@ impl Plan {
         let folder = root.join(tool::sha1(&inputs));
         std::fs::create_dir_all(&folder).map_err(io)?;
         std::fs::rename(target.join("quick/pengvin"), folder.join("pengvin")).map_err(io)?;
+        for (id, lib) in builtins {
+            let built = target.join("quick").join(lib);
+            if built.is_file() {
+                let dest = folder.join("mods").join(id);
+                std::fs::create_dir_all(&dest).map_err(io)?;
+                std::fs::rename(&built, dest.join(lib)).map_err(io)?;
+                for extra in ["mod.toml", "release-render.txt"] {
+                    let src = source.join("mods").join(id).join(extra);
+                    if src.is_file() {
+                        std::fs::copy(&src, dest.join(extra)).map_err(io)?;
+                    }
+                }
+            }
+        }
         Ok(folder)
     }
 }

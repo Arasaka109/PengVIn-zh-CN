@@ -176,7 +176,8 @@ fn available_mib() -> u64 {
     available + pooled
 }
 
-fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, String> {
+/// `mods`: the title loads a mod from `title.mods`.
+fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut set = |key: &str, value: &str| {
         env.insert(key.to_owned(), value.to_owned());
@@ -185,7 +186,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool) -> BTreeMap<String, St
     set("DISABLE_LSFGVK", "1");
     let tunables = if !title {
         STEP_TUNABLES
-    } else if settings.title.mods.is_some() {
+    } else if mods {
         TITLE_MODS_TUNABLES
     } else {
         TITLE_TUNABLES
@@ -268,7 +269,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     for gpu in gpus {
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
-    for (key, value) in env(settings, driver, false) {
+    for (key, value) in env(settings, driver, false, false) {
         if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
             continue;
         }
@@ -359,13 +360,14 @@ impl Plan {
     }
 
     pub fn title_env(&self) -> BTreeMap<String, String> {
-        env(&self.settings, &self.driver, true)
+        let mods = crate::builtin_mods::has_enabled_mods(self.settings.title.mods.as_deref());
+        env(&self.settings, &self.driver, true, mods)
     }
 
     pub fn steps(&self) -> Steps {
         Steps {
             exe: self.exe.clone(),
-            env: env(&self.settings, &self.driver, false),
+            env: env(&self.settings, &self.driver, false, false),
             game: self.game.clone(),
             stamp: self.stamp.clone(),
             memory_mib: self.memory_max_mib,
@@ -398,7 +400,7 @@ mod tests {
         let original = stamp(&game, &driver, &[], &settings, &plain).unwrap();
 
         settings.paths.cache = Place::new(temp.path().join("new"));
-        let vars = env(&settings, &driver, false);
+        let vars = env(&settings, &driver, false, false);
         assert_eq!(vars["__GL_SHADER_DISK_CACHE_PATH"], settings.paths.cache.join("nvidia").to_string_lossy());
         assert_eq!(stamp(&game, &driver, &[], &settings, &plain).unwrap(), original);
 
@@ -490,21 +492,19 @@ mod tests {
     }
 
     #[test]
-    fn title_env_reserves_optional_static_tls_only_when_dev_asi_is_set() {
+    fn title_env_reserves_optional_static_tls_only_when_the_title_loads_a_mod() {
         use super::{Driver, Family, STEP_TUNABLES, TITLE_MODS_TUNABLES, TITLE_TUNABLES, env};
 
         let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
         let cases = [
-            (false, None, STEP_TUNABLES),
-            (false, Some("/mods"), STEP_TUNABLES),
-            (true, None, TITLE_TUNABLES),
-            (true, Some("/mods"), TITLE_MODS_TUNABLES),
+            (false, false, STEP_TUNABLES),
+            (false, true, STEP_TUNABLES),
+            (true, false, TITLE_TUNABLES),
+            (true, true, TITLE_MODS_TUNABLES),
         ];
-        for (title, asi, expected) in cases {
-            let mut settings = Settings::default();
-            settings.title.mods = asi.map(Place::new);
-            let vars = env(&settings, &driver, title);
-            assert_eq!(vars["GLIBC_TUNABLES"], expected, "title={title} asi={asi:?}");
+        for (title, mods, expected) in cases {
+            let vars = env(&Settings::default(), &driver, title, mods);
+            assert_eq!(vars["GLIBC_TUNABLES"], expected, "title={title} mods={mods}");
         }
     }
 }

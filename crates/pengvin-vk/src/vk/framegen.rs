@@ -532,12 +532,11 @@ fn layout_of(state: u32) -> VkImageLayout {
 pub(crate) struct Shown<'a> {
     pub composer: Option<&'a Composer>,
     pub over: Option<Over<'a>>,
-    /// The performance HUD's panel, copied over last.
-    pub hud: Option<crate::hud::Held>,
+    /// The mod overlay and performance HUD panels, copied over last in order.
+    pub hud: crate::hud::HeldPanels,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
-    /// PengVIn's mod menu, hold-to-exit, and achievement toast overlays.
-    pub overlays: [Option<PerfHud<'a>>; 3],
+    pub overlays: [Option<PerfHud<'a>>; 2],
 }
 
 thread_local! {
@@ -638,7 +637,7 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 plane: hud.plane,
                 query: hud.query,
             });
-            let overlays = shown.map_or([None, None, None], |s| s.overlays);
+            let overlays = shown.map_or([None, None], |s| s.overlays);
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
             composer.record_shown(cmd, source, (image, view, layout), extent, over, layered, &overlays);
         }
@@ -647,10 +646,12 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
             super::compose::copy_shown(ctx, cmd, source, (image, shown), extent);
         }
     }
-    if let Some(hud) = shown.and_then(|s| s.hud.as_ref()) {
+    if let Some(shown) = shown {
         let shown_size = (output.description[2], output.description[3]);
-        if let Some(at) = hud.place.at(hud.size, shown_size) {
-            crate::hud::copy(ctx, cmd, hud.buffer, image, layout, at, hud.size, shown_size, hud.regions.as_deref());
+        for hud in shown.hud.iter() {
+            if let Some(at) = hud.place.at(hud.size, shown_size) {
+                crate::hud::copy(ctx, cmd, hud.buffer, image, layout, at, hud.size, shown_size, hud.regions.as_deref());
+            }
         }
     }
     OK

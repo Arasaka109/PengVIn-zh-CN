@@ -96,7 +96,7 @@ pub(super) struct Settings {
 
 /// A file named in the folder the page lists is Kerosene's build, by the API and metadata it carries.
 pub(super) fn is_kerosene(label: &str, meta: &Metadata) -> bool {
-    label == "PengVIn v2" && meta.name == NAME && meta.author == AUTHOR
+    label == "PengVIn Native" && meta.name == NAME && meta.author == AUTHOR
 }
 
 /// The folder the host gives the library `file` (as listed, maybe switched off) in `root`.
@@ -171,7 +171,9 @@ fn read(folder: &Path) -> io::Result<Vec<u8>> {
 /// Writes settings.ini under a temporary name in its folder, then renames it into place.
 fn write(folder: &Path, text: &[u8]) -> Result<()> {
     // As the host makes it: a local folder, not a link to another.
-    for dir in [folder.parent().context("Kerosene's folder")?, folder] {
+    let data_dir = folder.parent().context("Kerosene's data folder")?;
+    let state_dir = data_dir.parent().context("PengVIn's state folder")?;
+    for dir in [state_dir, data_dir, folder] {
         match fs::create_dir(dir) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error).context(dir.display().to_string()),
             _ => ensure!(dir.symlink_metadata()?.is_dir(), "{} is not a folder", dir.display()),
@@ -434,4 +436,4 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

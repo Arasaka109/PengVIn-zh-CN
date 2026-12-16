@@ -948,12 +948,17 @@ fn step_const_vals(vals: &mut [Option<u32>; 128], inst: &Instruction, wave64: bo
         };
         if let Some(v) = computed_32 {
             out_pair = Some((c, v, None));
-        } else if matches!(name, "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_not_b64")
-            && c + 1 < 106
+        } else if matches!(
+            name,
+            "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_not_b64" | "s_bfm_b64"
+        ) && c + 1 < 106
         {
             let a = src.first().and_then(|o| eval_const_u64(o, vals));
             let b = src.get(1).and_then(|o| eval_const_u64(o, vals));
             let res64 = match name {
+                "s_bfm_b64" => s0()
+                    .zip(s1())
+                    .map(|(width, offset)| ((1u64 << (width & 63)) - 1) << (offset & 63)),
                 "s_mov_b64" => a,
                 "s_not_b64" => a.map(|x| !x),
                 "s_and_b64" => a.zip(b).map(|(x, y)| x & y),

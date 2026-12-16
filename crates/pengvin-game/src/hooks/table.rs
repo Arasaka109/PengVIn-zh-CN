@@ -680,6 +680,28 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48],
         rip_relative: &[],
     }),
+    // Cascade builder: resolution query before fitting the cameras, then
+    // mode predicate after caster filtering parameters have been computed.
+    shadows: Some(Shadows {
+        // Both depth textures, their companion allocations and the primary scale.
+        sizing: [
+            CallSite { rva: 0xCC_38E6, bytes: &[0xE8, 0xC5, 0x52, 0x02, 0x01] },
+            CallSite { rva: 0xCC_39E2, bytes: &[0xE8, 0xC9, 0x51, 0x02, 0x01] },
+            CallSite { rva: 0x5A4_0F85, bytes: &[0xE8, 0x26, 0x7C, 0x2A, 0xFC] },
+            CallSite { rva: 0x5AD_0AAE, bytes: &[0xE8, 0xFD, 0x80, 0x21, 0xFC] },
+        ],
+        levels: CallSite { rva: 0x1CE_8C0B, bytes: &[0xE8, 0x70, 0x6A, 0x5A, 0x01] },
+        depth: CallSite { rva: 0x97_E579, bytes: &[0xE8, 0xD2, 0x1B, 0x00, 0x00] },
+        restriction: CallSite { rva: 0x98_0721, bytes: &[0xE8, 0xFA, 0xB7, 0x4E, 0x04] },
+        fit: CallSite {
+            rva: 0x97_E023,
+            bytes: &[0xE8, 0x98, 0x25, 0x00, 0x00],
+        },
+        publish: CallSite {
+            rva: 0x97_F542,
+            bytes: &[0xE8, 0x39, 0x0D, 0xA5, 0x04],
+        },
+    }),
     depth_of_field: Some(DepthOfField {
         mode_store: 0x574_5131,
         mode_store_code: &[0x89, 0x86, 0xB8, 0x01, 0x00, 0x00],

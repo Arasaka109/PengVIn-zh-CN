@@ -5447,8 +5447,7 @@ fn indexed_normalized_literal_keeps_implicit_sampling() {
 #[test]
 fn indexed_descriptors_sample_uav_atomic_resinfo_cube_and_literal_sampler_validates() {
     let words = [
-        0xBE90_0380, // s_mov_b32 s16, 0
-        0xBE91_03FF, 0x0000_0F00, // s_mov_b32 s17, 0x0000_0F00
+        0x9290_A884, // s_bfm_b64 s[16:17], 4, 40
         0xBE92_03FF, 0x0050_0000, // s_mov_b32 s18, 0x0050_0000
         0xBE93_0380, // s_mov_b32 s19, 0
         // Removing the overwritten add also removes its decoration before the sampler constant.

@@ -130,14 +130,34 @@ fn parse_ida_pattern(pattern: &str) -> Option<Vec<Option<u8>>> {
 /// Scans `[start, start + len)` for an IDA-style hex pattern (e.g. `"48 8B 05 ? ? ? ? 48 85 C0"`
 /// or `"48 8B ?? 10"`) using chunked guarded reads across page boundaries.
 pub fn find_pattern(start: usize, len: usize, pattern: &str) -> Option<usize> {
+    let mut first = None;
+    for_each_pattern_match(start, len, pattern, |at| {
+        first = Some(at);
+        false
+    });
+    first
+}
+
+/// Like [`find_pattern`], but hands every match, in address order, to `on_match` until it
+/// returns `false`. Returns `false` for an invalid range or pattern.
+pub fn for_each_pattern_match(
+    start: usize,
+    len: usize,
+    pattern: &str,
+    mut on_match: impl FnMut(usize) -> bool,
+) -> bool {
     if start < MIN_VALID_ADDR {
-        return None;
+        return false;
     }
-    let end = start.checked_add(len)?;
-    let needle = parse_ida_pattern(pattern)?;
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let Some(needle) = parse_ida_pattern(pattern) else {
+        return false;
+    };
     let pat_len = needle.len();
     if len < pat_len {
-        return None;
+        return true;
     }
 
     let anchor = needle
@@ -179,8 +199,8 @@ pub fn find_pattern(start: usize, len: usize, pattern: &str) -> Option<usize> {
                     .iter()
                     .enumerate()
                     .all(|(i, want)| want.is_none_or(|b| hay[pos + i] == b));
-                if matched {
-                    return Some(cur - carry + pos);
+                if matched && !on_match(cur - carry + pos) {
+                    return true;
                 }
                 pos += 1;
             }
@@ -192,7 +212,7 @@ pub fn find_pattern(start: usize, len: usize, pattern: &str) -> Option<usize> {
         carry = next_carry;
         cur = page_end;
     }
-    None
+    true
 }
 
 // ---------------------------------------------------------------------------

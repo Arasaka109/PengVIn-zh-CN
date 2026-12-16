@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Kerosene as a PengVIn mod (ABI 2.5), on vhshim.
+// Kerosene as a PengVIn mod (ABI v1), on vhshim.
 //
 // Kerosene (MIT, ACDevkit) is compiled from its sources in upstream/. This file is the C++
-// side of the port: the `.pengvin.mod` metadata, the start the Rust export pengvin_mod_v2
+// side of the port: the `.pengvin.mod` metadata, the start the Rust export pengvin_mod_entry
 // (src/lib.rs) calls, and the SDK's three spawn functions, which ViceHook implemented and
 // Kerosene's own spawn code provides here.
 #include "kerosene.h"
@@ -44,8 +44,8 @@ void unload(void *module) {
 }
 }  // namespace
 
-extern "C" bool kerosene_start(const void *session, void *listeners) {
-    return vhshim_start(session, listeners, KEROSENE_GAME_BUILD, &g_self, load, unload);
+extern "C" bool kerosene_start(const void *host, void *callbacks) {
+    return vhshim_start(host, callbacks, KEROSENE_GAME_BUILD, &g_self, load, unload);
 }
 
 BOOL spawnObject(uint64_t key, Vector3 pos, Object *out) {

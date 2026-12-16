@@ -129,6 +129,8 @@ mod commands;
 pub(crate) mod deferred;
 mod stock;
 
+include!("c2_draw.rs");
+
 pub(crate) use commands::{Records, report_refused};
 use deferred::DrawCall;
 
@@ -1142,6 +1144,7 @@ pub(crate) struct CommandList {
     graphics_resolved: Resolved<pipeline::Targets, GRAPHICS_RESOLVED>,
     readback: ReadbackListState,
     binds: Arc<super::last_binds::Binds>,
+    c2_pass: Option<BoundAttachment>,
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1327,6 +1330,7 @@ impl CommandList {
         self.unbiased = std::ptr::null_mut();
         self.closed = false;
         self.rendering = false;
+        self.c2_pass = None;
         self.twin_same = None;
         self.targets = pipeline::Targets::default();
         self.reset_api_state();
@@ -1369,7 +1373,7 @@ impl CommandList {
         crate::vk::probe::tag(self.cmd, self.calls);
     }
 
-    fn pass_begins(&mut self) {
+    fn pass_begins(&mut self, depth_attachment: Option<BoundAttachment>) {
         if !pengvin_probe::attached() {
             return;
         }
@@ -1380,7 +1384,7 @@ impl CommandList {
                 colors |= u64::from(rtv.dxgi_format as u8) << (8 * at.min(7));
             }
         }
-        let depth = self.dsv.filter(|dsv| dsv.view != VK_NULL_HANDLE).map_or(0, |dsv| {
+        let depth = depth_attachment.filter(|dsv| dsv.view != VK_NULL_HANDLE).map_or(0, |dsv| {
             (width, height) = (width.min(dsv.width), height.min(dsv.height));
             dsv.dxgi_format
         });
@@ -1540,6 +1544,9 @@ impl CommandList {
             self.pass_ends();
             self.rendering = false;
             self.flush_pending_clocks(vk);
+            if let Some(pass) = self.c2_pass.take() {
+                self.c2_publish(vk, pass);
+            }
             if let Some(dsv) = self.dsv {
                 self.twin_to(&dsv, false);
             }
@@ -1604,8 +1611,9 @@ impl CommandList {
         self.before_rendering();
         // After predication closes: a false predicate must not skip the unpack's kernel (#573).
         self.packed4_to(true);
-        self.pass_begins();
-        begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], self.dsv);
+        let depth = self.c2_pass.or(self.dsv);
+        self.pass_begins(depth);
+        begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], depth);
         self.rendering = true;
         if self.targets.stencil != 0 {
             self.dynamic_dirty |= DYN_STENCIL;
@@ -1637,7 +1645,12 @@ impl CommandList {
         let deferred = self.deferred_dynamic(mesh);
         let active = self.dynamic_dirty & !deferred;
         if active != 0 || !self.applied_dynamic.fixed {
+            let restore = self.c2_raster_state(active);
             self.apply_dynamic_state(vk, active);
+            if let Some((vp, rect)) = restore {
+                self.viewports[0] = vp;
+                self.scissors[0] = rect;
+            }
             self.dynamic_dirty &= deferred;
         }
     }
@@ -2307,6 +2320,30 @@ impl CommandList {
         true
     }
 
+    // Only the fourth tile of the directional depth atlas.
+    // Filter on both program IDs without reading title-owned GPU virtual addresses.
+    fn outer_cable(&self) -> bool {
+        let Some(tile) = self.dsv.map(|d| d.width) else { return false };
+        if !matches!(tile, 1024 | 2048 | 4096) { return false; }
+        if self.scissor_count != 1 || self.viewport_count != 1 || self.has_rtv
+            || !self.dsv.is_some_and(|d| d.width == tile && d.height == tile * 4)
+            || !self.applied_dynamic.draw.is_some_and(|d| d.can_expand_cables())
+        {
+            return false;
+        }
+        let r = self.scissors[0];
+        let vp = self.viewports[0];
+        if (r.offset.x, r.offset.y, r.extent.width, r.extent.height) != (0, (3 * tile) as i32, tile, tile)
+            || vp.width != tile as f32 || vp.height.abs() != tile as f32
+        {
+            return false;
+        }
+        self.graphics_resolved.held(self.graphics.resolved).is_some_and(|held| {
+            let ids = held.bound.programs();
+            ids.contains(&0xbbd7_7fec) && ids.contains(&0xeec1_2969)
+        })
+    }
+
     fn draw(&mut self, mesh: bool, call: DrawCall) {
         self.draws_recorded += 1;
         if self.cmd == 0 {
@@ -2393,6 +2430,9 @@ impl CommandList {
         {
             return;
         }
+        if super::c2::enabled() {
+            self.c2_select_pass();
+        }
         if !self.rendering {
             self.ensure_rendering();
         }
@@ -2438,6 +2478,21 @@ impl CommandList {
         self.push(vk, true, pso, None, None);
         if call.indexed() && !self.bind_index_buffer() {
             return;
+        }
+        if matches!(call, DrawCall::Mesh(_))
+            && super::SUN_FIT.load(std::sync::atomic::Ordering::Relaxed) & super::OUTER != 0
+            && self.outer_cable()
+        {
+            if let Some(set) = vk.fns.cmd_set_conservative_rasterization_mode {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!("sun shadows: conservative C3 cable draw"));
+                // SAFETY: active command buffer, extension enabled, known disabled prior state.
+                unsafe { set(self.cmd, 1) };
+                deferred::emit(vk, self.cmd, call, programs, None);
+                unsafe { set(self.cmd, 0) };
+                return;
+            }
+            warn_once!("sun shadows: conservative rasterization unavailable, keeping ordinary cable draws");
         }
         deferred::emit(vk, self.cmd, call, programs, None);
     }
@@ -2555,6 +2610,7 @@ impl CommandList {
         };
         let decompress_header = held.bound.programs()[0] == 0xd890_eade;
         let programs = marks::enabled().then(|| held.bound.programs());
+        let c2_program = held.bound.programs()[0];
         if !same || self.compute.bound.is_none() {
             let id = held.bound.id();
             let changed = self.compute.bound != Some(id);
@@ -2572,8 +2628,34 @@ impl CommandList {
             }
         }
         self.push(vk, false, pso, threads, self.compute.variant);
+        if super::c2::resolve(c2_program) {
+            // Keep the command-list shadow of the shared graphics push range coherent.
+            let words = super::c2::words(c2_program, self.cmd_pushed[4]);
+            unsafe {
+                (vk.fns.cmd_push_constants)(self.cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL,
+                    40 * 4, 32, words.as_ptr().cast());
+            }
+            self.cmd_pushed[40..48].copy_from_slice(&words);
+        }
         if decompress_header && super::readback::values_copied() {
             self.readback.decompressed_header(&self.cmd_pushed);
+        }
+        if super::c2::long_program(c2_program) {
+            // Always publish both values, including when a camera rejects a fit.
+            const AT: u32 = pengvin_shader::spirv::SUN_BIAS_WORD;
+            let fit = super::SUN_FIT.load(std::sync::atomic::Ordering::Relaxed);
+            let words = super::sun_resolve_words(fit);
+            if words[1] != 0 && pengvin_shader::spirv::sun_caster_program(c2_program) {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(program = c2_program,
+                    "sun shadows: C2/C3 overlap requested for four-region caster culling"));
+            }
+            self.cmd_pushed[AT as usize..AT as usize + 2].copy_from_slice(&words);
+            // SAFETY: words 48 and 49 follow the descriptor in the 64-word push range.
+            unsafe {
+                (vk.fns.cmd_push_constants)(self.cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL,
+                    AT * 4, 8, words.as_ptr().cast());
+            }
         }
         self.title_work_outside();
         let root_args = programs.map(|_| compute_push_words_from(&self.cmd_pushed, threads));
@@ -3179,6 +3261,7 @@ impl CommandList {
             graphics_resolved: Resolved::new(),
             readback: ReadbackListState::default(),
             binds: super::last_binds::Binds::kept(),
+            c2_pass: None,
         })
     }
 }
@@ -3910,6 +3993,9 @@ fn clear_attachment(
     if packed4_bound {
         l.compute_clobbered();
         l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+    }
+    if depth && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && att.width == C2_TILE {
+        l.c2_clear(att, value, rects);
     }
     true
 }

@@ -1,12 +1,10 @@
 //! Libraries the tool builds, started as the mod host starts them: opened with RTLD_NOW |
-//! RTLD_LOCAL and called through `pengvin_mod_v2` with a session laid out by the Rust ABI
-//! (`crates/pengvin-mod`), whose tables record which of them the mod calls. Needs `c++`.
+//! RTLD_LOCAL and called through `pengvin_mod_entry` with a `HostApi` and an `Overlay` laid out
+//! by the Rust ABI (`crates/pengvin-mod`), whose slots record what the mod calls. Needs `c++`.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::c_char;
 use std::io::Write as _;
-use std::mem::offset_of;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -14,31 +12,30 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{fs, thread};
 
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-use pengvin_mod::hud::Panel;
-use pengvin_mod::session::{Draw2d, FiberFn, Fibers, Listeners, Session};
-use pengvin_mod::{Hook, Host, Install};
+use pengvin_mod::overlay::Overlay;
+use pengvin_mod::{ABI_VERSION, ENTRY_SYMBOL, EntryFn, HostApi, ModCallbacks, Utf8};
 use pengvin_mod_sdk::{Api, Kind, Refusal};
 
 /// What a mod called, per host slot.
 #[derive(Default)]
 struct Calls {
-    log: AtomicU32,
-    notify: AtomicU32,
+    log: Mutex<Vec<String>>,
+    toast: AtomicU32,
     rect: AtomicU32,
     text: AtomicU32,
-    fibers: Mutex<Vec<(FiberFn, usize)>>,
 }
 
 impl Calls {
     fn slots(&self) -> Vec<&'static str> {
+        let logged = self.log.lock().unwrap().len() as u32;
         [
-            ("log", &self.log),
-            ("notify", &self.notify),
-            ("rect", &self.rect),
-            ("text", &self.text),
+            ("log", logged),
+            ("toast", self.toast.load(Ordering::Relaxed)),
+            ("rect", self.rect.load(Ordering::Relaxed)),
+            ("text", self.text.load(Ordering::Relaxed)),
         ]
         .into_iter()
-        .filter(|(_, count)| count.load(Ordering::Relaxed) > 0)
+        .filter(|(_, count)| *count > 0)
         .map(|(slot, _)| slot)
         .collect()
     }
@@ -49,103 +46,112 @@ fn calls(ctx: usize) -> &'static Calls {
     unsafe { &*(ctx as *const Calls) }
 }
 
-unsafe extern "C" fn read(_: usize, _: *mut u8, _: usize) -> bool {
+unsafe extern "C" fn log(ctx: usize, _: u8, msg: Utf8) {
+    // SAFETY: the mod lends the bytes for the call.
+    let line = unsafe { msg.text(4096) }.expect("a UTF-8 log line");
+    calls(ctx).log.lock().unwrap().push(line.to_owned());
+}
+unsafe extern "C" fn toast(ctx: usize, _: Utf8, _: u32) {
+    calls(ctx).toast.fetch_add(1, Ordering::Relaxed);
+}
+unsafe extern "C" fn resolve(_: Utf8) -> u64 {
+    0
+}
+unsafe extern "C" fn invoke(_: u64, _: *const u64, _: usize, _: *mut u64, _: usize) -> bool {
     false
 }
-unsafe extern "C" fn log(ctx: usize, _: *const u8, _: usize) {
-    calls(ctx).log.fetch_add(1, Ordering::Relaxed);
-}
-unsafe extern "C" fn show(_: usize, _: *const Panel) {}
-unsafe extern "C" fn spawn(ctx: usize, entry: FiberFn, user: usize) -> u64 {
-    calls(ctx).fibers.lock().unwrap().push((entry, user));
-    1
-}
-unsafe extern "C" fn cancel(_: usize, _: u64) -> bool {
-    false
-}
-thread_local! {
-    /// How many more waits of a script on this thread return true.
-    static WAITS: Cell<u32> = const { Cell::new(0) };
-}
-extern "C" fn wait(_: f64) -> bool {
-    WAITS.with(|waits| waits.replace(waits.get().saturating_sub(1)) > 0)
-}
-unsafe extern "C" fn rect(ctx: usize, _: f32, _: f32, _: f32, _: f32, _: u32) {
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn rect(
+    ctx: usize,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+) {
     calls(ctx).rect.fetch_add(1, Ordering::Relaxed);
 }
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn text(
     ctx: usize,
-    _: *const u8,
-    _: usize,
+    _: f32,
+    _: f32,
+    _: Utf8,
     _: f32,
     _: f32,
     _: f32,
-    _: u32,
+    _: f32,
+    _: f32,
     _: i32,
 ) {
     calls(ctx).text.fetch_add(1, Ordering::Relaxed);
 }
-unsafe extern "C" fn texture(_: usize, _: *const u8, _: usize) -> i32 {
-    -1
-}
-unsafe extern "C" fn image(_: usize, _: i32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
-unsafe extern "C" fn notify(ctx: usize, _: *const u8, _: usize) {
-    calls(ctx).notify.fetch_add(1, Ordering::Relaxed);
-}
-unsafe extern "C" fn stage(
-    _: *mut std::ffi::c_void,
-    _: usize,
-    _: *const u8,
-    _: usize,
-    _: *const u8,
-    _: *const Hook,
-) -> bool {
-    false
+unsafe extern "C" fn measure(_: usize, text: Utf8, scale: f32, w: *mut f32, _: *mut f32) {
+    // SAFETY: the mod passes a writable width.
+    unsafe { *w = text.len as f32 * 8.0 * scale };
 }
 
-/// A session of `size` bytes, as a host of that ABI hands it: zero past what it fills. Only
-/// the tables the SDK's helpers use are filled, so it is kept as raw cells and never read as
-/// a Rust `Session`.
-fn session(calls: &'static Calls, size: usize) -> Vec<u64> {
-    let mut cells = vec![0u64; size_of::<Session>() / 8];
-    let ctx = std::ptr::from_ref(calls) as usize;
-    let s = cells.as_mut_ptr().cast::<Session>();
-    // SAFETY: the cells are as large and aligned as a Session; each write fills one field.
+/// A host table as the loader hands it, holding only the slots the SDK's helpers use. It is
+/// kept zeroed past them and never read as a Rust `HostApi`.
+fn host(
+    calls: &'static Calls,
+    abi_version: u32,
+    mod_id: &'static str,
+) -> Box<MaybeUninit<HostApi>> {
+    let mut api = Box::new(MaybeUninit::<HostApi>::zeroed());
+    let h = api.as_mut_ptr();
+    // SAFETY: each write fills one field of the zeroed table.
     unsafe {
-        (&raw mut (*s).size).write(size as u32);
-        (&raw mut (*s).major).write(2);
-        (&raw mut (*s).minor).write(6);
-        (&raw mut (*s).host).write(Host::new(0, 0, 0, ctx, read, log, show));
-        (&raw mut (*s).fibers).write(Fibers::new(ctx, spawn, cancel, wait));
-        (&raw mut (*s).draw2d).write(Draw2d::new(ctx, rect, text, texture, image, notify));
+        (&raw mut (*h).abi_version).write(abi_version);
+        (&raw mut (*h).size).write(size_of::<HostApi>() as u32);
+        (&raw mut (*h).mod_id).write(Utf8::new(mod_id));
+        (&raw mut (*h).mod_dir).write(Utf8::new("/mods"));
+        (&raw mut (*h).data_dir).write(Utf8::new("/mods/.pengvin/data/mod"));
+        (&raw mut (*h).ctx).write(std::ptr::from_ref(calls) as usize);
+        (&raw mut (*h).log).write(log);
+        (&raw mut (*h).toast).write(toast);
+        (&raw mut (*h).natives.resolve).write(resolve);
+        (&raw mut (*h).natives.invoke).write(invoke);
     }
-    cells
+    api
 }
 
-type Entry =
-    unsafe extern "C" fn(*const Session, *const c_char, *mut Install, *mut Listeners) -> bool;
+/// A 1920x1080 overlay surface with only the slots the helpers draw with.
+fn draw(calls: &'static Calls, callbacks: &ModCallbacks) {
+    let mut surface = MaybeUninit::<Overlay>::zeroed();
+    let s = surface.as_mut_ptr();
+    // SAFETY: each write fills one field of the zeroed surface.
+    unsafe {
+        (&raw mut (*s).size).write(size_of::<Overlay>() as u32);
+        (&raw mut (*s).ctx).write(std::ptr::from_ref(calls) as usize);
+        (&raw mut (*s).width).write(1920.0);
+        (&raw mut (*s).height).write(1080.0);
+        (&raw mut (*s).rect).write(rect);
+        (&raw mut (*s).text).write(text);
+        (&raw mut (*s).measure).write(measure);
+    }
+    let overlay = callbacks.overlay.expect("an overlay callback");
+    // SAFETY: the surface is lent for the call, as the HUD thread lends it.
+    unsafe { overlay(callbacks.user, surface.as_ptr()) };
+}
 
-fn start(library: &Library, session: &[u64]) -> (bool, Listeners) {
-    // SAFETY: the C header declares pengvin_mod_v2 with this signature (pengvin-mod's tests).
-    let entry = unsafe { library.get::<Entry>(b"pengvin_mod_v2\0") }.expect("pengvin_mod_v2");
-    let mut listeners = Listeners {
-        size: size_of::<Listeners>() as u32,
-        ..Listeners::default()
-    };
-    // SAFETY: the stage function never reads its context.
-    let mut install = unsafe { Install::new(std::ptr::null_mut(), stage) };
-    let ini = c"/mods/mod.ini";
-    // SAFETY: as the host calls it: everything lent for the call.
-    let accepted = unsafe {
-        entry(
-            session.as_ptr().cast(),
-            ini.as_ptr(),
-            &mut install,
-            &mut listeners,
-        )
-    };
-    (accepted, listeners)
+fn tick(callbacks: &ModCallbacks, frame: u32, dt: f64) {
+    let tick = callbacks.tick.expect("a tick callback");
+    // SAFETY: as the script thread calls it.
+    unsafe { tick(callbacks.user, frame, dt, true) };
+}
+
+fn start(library: &Library, host: &MaybeUninit<HostApi>) -> (bool, ModCallbacks) {
+    // SAFETY: the C header declares pengvin_mod_entry with this signature (pengvin-mod's tests).
+    let entry = unsafe { library.get::<EntryFn>(ENTRY_SYMBOL) }.expect("pengvin_mod_entry");
+    let mut callbacks = ModCallbacks::default();
+    // SAFETY: as the loader calls it: the table outlives the mod, the callbacks are lent.
+    let accepted = unsafe { entry(host.as_ptr(), &mut callbacks) };
+    (accepted, callbacks)
 }
 
 fn open(path: &Path) -> Library {
@@ -153,7 +159,7 @@ fn open(path: &Path) -> Library {
     unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.expect("the host's dlopen")
 }
 
-fn leak() -> &'static Calls {
+fn leak<T: Default>() -> &'static T {
     Box::leak(Box::default())
 }
 
@@ -177,10 +183,10 @@ fn templates_and_examples_build_into_mods_the_host_starts() {
     // Project, its template (None: the example of that name), the host slots its first frame
     // calls.
     let cases: [(&str, Option<Kind>, &[&str]); 4] = [
-        ("Script", Some(Kind::Script), &["notify"]),
-        ("Tick", Some(Kind::Tick), &["notify"]),
-        ("hola", None, &["log", "notify", "rect", "text"]),
-        ("pulse", None, &["log", "notify"]),
+        ("Script", Some(Kind::Script), &["toast"]),
+        ("Tick", Some(Kind::Tick), &["toast"]),
+        ("hola", None, &["log", "toast", "rect", "text"]),
+        ("pulse", None, &["log", "toast"]),
     ];
     let libraries = thread::scope(|scope| {
         let builds = cases.map(|(name, kind, _)| {
@@ -200,32 +206,35 @@ fn templates_and_examples_build_into_mods_the_host_starts() {
     });
 
     for ((name, _, first_frame), path) in cases.into_iter().zip(libraries) {
-        assert_eq!(pengvin_mod_sdk::check(&path), Ok(Api::V2), "{name}");
+        assert_eq!(pengvin_mod_sdk::check(&path), Ok(Api::Native), "{name}");
         let library = open(&path);
-        let calls = leak();
+        let calls = leak::<Calls>();
 
-        // A 2.3 host has no fibers and no drawing, which every helper needs.
-        let (accepted, listeners) =
-            start(&library, &session(calls, offset_of!(Session, natives_ext)));
-        let spawned = calls.fibers.lock().unwrap().len();
+        let (accepted, callbacks) = start(&library, &host(calls, ABI_VERSION + 1, name));
         assert!(
-            !accepted && listeners.tick.is_none() && spawned == 0,
-            "{name} started on a 2.3 host"
+            !accepted && callbacks.tick.is_none() && callbacks.overlay.is_none(),
+            "{name} started on a host of another ABI"
         );
 
-        let (accepted, listeners) = start(&library, &session(calls, size_of::<Session>()));
-        assert!(accepted, "{name} refused a 2.6 host");
-        let fibers = calls.fibers.lock().unwrap().clone();
-        match (listeners.tick, fibers.as_slice()) {
-            (Some(tick), []) => tick(0, 0.0, true),
-            (None, &[(script, user)]) => {
-                // Until its first wait, which ends it.
-                WAITS.with(|waits| waits.set(0));
-                script(user);
-            }
-            _ => panic!("{name} started neither one script nor a tick"),
-        }
+        let api = Box::leak(host(calls, ABI_VERSION, name));
+        let (accepted, callbacks) = start(&library, api);
+        assert!(accepted, "{name} refused the host");
+        tick(&callbacks, 0, 0.0);
+        draw(calls, &callbacks);
         assert_eq!(calls.slots(), first_frame, "{name}");
+
+        if name == "hola" {
+            // The script resumes on every frame and draws its banner again, until frame 300.
+            let mut drawn = Vec::new();
+            for frame in 1..=300 {
+                calls.rect.store(0, Ordering::Relaxed);
+                tick(&callbacks, frame, 1.0 / 60.0);
+                draw(calls, &callbacks);
+                drawn.push(calls.rect.load(Ordering::Relaxed));
+            }
+            assert_eq!(drawn[..299], [2; 299]);
+            assert_eq!(drawn[299], 0, "the banner outlived the script");
+        }
     }
 }
 
@@ -243,7 +252,7 @@ fn a_project_builds_from_inside_its_own_folder() {
         let errors = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "build {path}: {errors}");
         let library = project.join("build/Inside.so");
-        assert_eq!(pengvin_mod_sdk::check(&library), Ok(Api::V2), "{path}");
+        assert_eq!(pengvin_mod_sdk::check(&library), Ok(Api::Native), "{path}");
         std::fs::remove_file(library).unwrap();
     }
 }
@@ -274,7 +283,7 @@ fn port_copies_an_original_and_ticks_its_entry_at_the_interval() {
         (
             "code/tick.cpp",
             "#include <pengvin_mod.hpp>\n#include \"../shared.hpp\"\n\
-             void OnTick() { pengvin::log(GREETING); }\n",
+             void OnTick() { pengvin::log(GREETING); pengvin::log(pengvin::ini_path); }\n",
         ),
         ("shared.hpp", "#define GREETING \"tick\"\n"),
         (
@@ -327,16 +336,17 @@ fn port_copies_an_original_and_ticks_its_entry_at_the_interval() {
             .unwrap()
             .library,
     );
-    let calls = leak();
-    let (accepted, listeners) = start(&library, &session(calls, size_of::<Session>()));
-    let tick = listeners.tick.filter(|_| accepted).expect("a tick");
-    // OnTick logs once per call: on the first frame, then once 100 ms have passed.
+    let calls = leak::<Calls>();
+    let (accepted, callbacks) = start(&library, Box::leak(host(calls, ABI_VERSION, "Ported")));
+    assert!(accepted);
+    // OnTick runs on the first frame, then once 100 ms have passed.
     let mut logged = Vec::new();
     for (frame, elapsed) in [(0, 0.0), (1, 0.06), (2, 0.06)] {
-        tick(frame, elapsed, true);
-        logged.push(calls.log.load(Ordering::Relaxed));
+        tick(&callbacks, frame, elapsed);
+        logged.push(calls.log.lock().unwrap().len());
     }
-    assert_eq!(logged, [1, 1, 2]);
+    assert_eq!(logged, [2, 2, 4]);
+    assert_eq!(calls.log.lock().unwrap()[..2], ["tick", "/mods/Ported.ini"]);
 
     // A Windows call left in: the host's RTLD_NOW could not open it, so it must not build.
     let leftover = "void Sleep(unsigned);\nvoid Nap() { Sleep(5); }\n";
@@ -396,31 +406,37 @@ fn compile(source: &str, out: &Path) {
 
 #[test]
 fn check_refuses_what_the_host_would_not_start() {
-    const V1: &str = "extern \"C\" bool pengvin_mod_v1() { return true; }\n";
+    const ENTRY: &str = "extern \"C\" bool pengvin_mod_entry() { return true; }\n";
     const V2: &str = "extern \"C\" bool pengvin_mod_v2() { return true; }\n";
     let root = tempfile::tempdir().unwrap();
     let unique = format!(
-        "{V2}asm(\".pushsection .bss\\n.type shared_by_mods, @gnu_unique_object\\n\
+        "{ENTRY}asm(\".pushsection .bss\\n.type shared_by_mods, @gnu_unique_object\\n\
          shared_by_mods: .zero 4\\n.size shared_by_mods, 4\\n.popsection\");\n"
     );
     let cases = [
-        ("v1", V1.to_owned(), Ok(Api::V1)),
-        ("v1 and v2", format!("{V1}{V2}"), Ok(Api::V2)),
+        ("entry", ENTRY.to_owned(), Ok(Api::Native)),
+        ("entry and v2", format!("{ENTRY}{V2}"), Ok(Api::Native)),
+        ("v2", V2.to_owned(), Ok(Api::Legacy("pengvin_mod_v2"))),
+        (
+            "v1",
+            "extern \"C\" bool pengvin_mod_v1() { return true; }\n".to_owned(),
+            Ok(Api::Legacy("pengvin_mod_v1")),
+        ),
         (
             "old runtime",
             "extern \"C\" int pengvin_mod_load_v1(void *) { return 1; }\n".to_owned(),
-            Err(Refusal::OldRuntime),
+            Err(Refusal::OldEntry("pengvin_mod_load_v1")),
         ),
         (
             "hidden entry",
-            "extern \"C\" __attribute__((visibility(\"hidden\"))) bool pengvin_mod_v2() { return true; }\n"
+            "extern \"C\" __attribute__((visibility(\"hidden\"))) bool pengvin_mod_entry() { return true; }\n"
                 .to_owned(),
             Err(Refusal::NoEntry),
         ),
         (
             "entry as data",
-            "extern \"C\" { int pengvin_mod_v2 = 1; }\n".to_owned(),
-            Err(Refusal::EntryNotFunction("pengvin_mod_v2")),
+            "extern \"C\" { int pengvin_mod_entry = 1; }\n".to_owned(),
+            Err(Refusal::EntryNotFunction("pengvin_mod_entry")),
         ),
         (
             "unique variable",

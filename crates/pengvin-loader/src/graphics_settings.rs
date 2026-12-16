@@ -361,7 +361,7 @@ macro_rules! graphics {
 // them to Custom, a value the settings here do not offer) and the members whose names are not known.
 graphics! {
     ambient_lighting_quality: Quality = "ambientLightingQuality", FW_GRAPHICS, 8, 0x34, 0x6c36_c3f, [Medium, Medium, Medium, Medium], "Ambient Lighting Quality", "The quality of ambient lighting and ambient occlusion.";
-    directional_shadow_quality: Quality = "directionalShadowQuality", FW_GRAPHICS, 11, 0x40, 0x6c36_cce, [Medium, High, High, Low], "Sun Shadow Quality", "The resolution and detail of shadows cast by the sun and moon.";
+    sun_shadow_quality: Quality = "directionalShadowQuality", FW_GRAPHICS, 11, 0x40, 0x6c36_cce, [Medium, Medium, Medium, Low], "Sun Shadow Quality", "Medium keeps Series X shadows, High extends fine detail farther, and Ultra sharpens it.";
     global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting bounced around the world. Ray Tracing set to Off, or to Custom without lighting, turns it off.";
     hair_quality: Quality = "hairQuality", FW_GRAPHICS, 15, 0x50, 0x6c36_d94, [Medium, High, High, High], "Hair Quality", "The detail of hair rendering on characters.";
     lighting_quality: Quality = "lightingQuality", FW_GRAPHICS, 16, 0x54, 0x6c36_dcb, [Medium, Medium, Medium, Medium], "Lighting Quality", "The quality of direct lighting from light sources.";
@@ -399,7 +399,7 @@ graphics! {
     shadow_alpha_shadow_quality: Quality = "shadowAlphaShadowQuality", FW_ADVANCED, 43, 0xbc, 0x6c37_e9b, [Low, Medium, Medium, High], "Transparency Shadow Quality", "The quality of shadows cast by transparent surfaces and particles.";
     shadow_alpha_tinted_shadows: bool = "shadowAlphaTintedShadows", FW_ADVANCED, 44, 0xc0, 0x6c37_ed2, [Off, On, On, On], "Tinted Shadows", "Choose whether transparent surfaces such as colored glass tint the shadows they cast.";
     shadow_grass_shadows: Quality = "shadowGrassShadows", FW_ADVANCED, 45, 0xc4, 0x6c37_efe, [Low, Medium, Medium, Medium], "Grass Shadows", "The quality of shadows cast by grass.";
-    shadow_long_shadows: bool = "shadowLongShadows", FW_ADVANCED, 46, 0xc8, 0x6c37_f35, [Off, Off, Off, Off], "Long Shadows", "Probably: longer shadows at sunrise and sunset.";
+    shadow_long_shadows: bool = "shadowLongShadows", FW_ADVANCED, 46, 0xc8, 0x6c37_f35, [Off, Off, Off, Off], "Long Shadows", "Extends distant sun and moon shadows and keeps smaller objects visible in them.";
     shadow_particle_shadows: bool = "shadowParticleShadows", FW_ADVANCED, 47, 0xc9, 0x6c37_f61, [On, On, On, On], "Particle Shadows", "Choose whether particle effects such as smoke cast shadows.";
     shadow_soft_shadows: Quality = "shadowSoftShadows", FW_ADVANCED, 48, 0xcc, 0x6c37_f8d, [High, High, High, High], "Soft Shadows", "The quality of shadow edge softening.";
     sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [On, On, On, On], "Built-in Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
@@ -713,9 +713,12 @@ mod tests {
             assert!(field.at + field.value.bytes().len() <= field.of.size as usize, "{}", field.name);
             assert!(seen.insert(field.in_container()), "{} shares its place", field.name);
         }
-        // Setting keys are the members' names in snake case.
-        for (key, name, ..) in MEMBERS {
-            assert_eq!(key.replace('_', ""), name.to_lowercase(), "{key}");
+        for &(key, name, ..) in MEMBERS {
+            if key == "sun_shadow_quality" {
+                assert_eq!(name, "directionalShadowQuality");
+            } else {
+                assert_eq!(key.replace('_', ""), name.to_lowercase(), "{key}");
+            }
         }
     }
 

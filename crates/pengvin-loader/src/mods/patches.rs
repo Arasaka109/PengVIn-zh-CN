@@ -1,33 +1,38 @@
+//! Unified pre-boot code patches/hooks and runtime detours for ABI v1 native mods.
+//!
+//! All hook callbacks use the Linux System V ABI (`pengvin_mod::hooks::HookCallback`),
+//! bridged internally from the Win64 title trampoline frame (`0x190`-byte [`Regs`]).
+//! Every staged edit and runtime detour tracks its owning `mod_id` so cross-mod address
+//! collisions are recorded cleanly and failed mods can be rolled back without affecting
+//! earlier mods.
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::mem::offset_of;
+use std::fmt;
+use std::mem::{align_of, offset_of};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
-use pengvin_mod::hooks::{CallbackEx, HookEx, RegsEx};
-use pengvin_mod::{Before, Hook, Regs};
+use pengvin_mod::hooks::{HookCallback, Regs};
 
 use crate::near;
 use crate::x86_decode::{Flow, decode_insn};
 
+pub(crate) use super::packages::HookCollision;
+
 const MAX_ENTRY_PROLOGUE: usize = 32;
-#[allow(dead_code)]
 const MIN_VALID_ADDR: usize = 0x1_0000;
 
-const V1_REGS_OFFSET: usize = offset_of!(RegsEx, r11);
 const _: () = {
-    assert!(size_of::<RegsEx>() == 0x190);
-    assert!(offset_of!(RegsEx, xmm) == 0x000);
-    assert!(offset_of!(RegsEx, rsp) == 0x100);
-    assert!(offset_of!(RegsEx, r15) == 0x108);
-    assert!(offset_of!(RegsEx, rax) == 0x178);
-    assert!(offset_of!(RegsEx, flags) == 0x180);
-    assert!(offset_of!(RegsEx, ret) == 0x188);
-    assert!(V1_REGS_OFFSET == 0x148);
-    assert!(V1_REGS_OFFSET + size_of::<Regs>() == size_of::<RegsEx>());
+    assert!(size_of::<Regs>() == 0x190);
+    assert!(offset_of!(Regs, xmm) == 0x000);
+    assert!(offset_of!(Regs, rsp) == 0x100);
+    assert!(offset_of!(Regs, r15) == 0x108);
+    assert!(offset_of!(Regs, rax) == 0x178);
+    assert!(offset_of!(Regs, flags) == 0x180);
+    assert!(offset_of!(Regs, ret) == 0x188);
 };
 
 static APPLIED_TRAMPOLINES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
@@ -41,48 +46,41 @@ fn runtime_hooks() -> &'static RuntimeHooks {
     RUNTIME_HOOKS.get_or_init(RuntimeHooks::new)
 }
 
-/// Returns the callable original-prologue trampoline address for `address`, if either a staged
-/// entry hook (post-`Changes::apply`) or an active runtime detour is installed there.
-#[allow(dead_code)]
-pub fn trampoline_for(address: usize) -> Option<usize> {
-    if let Some(addr) = runtime_hooks().trampoline(address) {
-        return Some(addr);
+/// Returns the callable original-prologue trampoline address for `addr`, if either a staged
+/// entry hook (post-[`Changes::apply`]) or an active runtime detour is installed there.
+pub(crate) fn trampoline_for(addr: usize) -> Option<usize> {
+    if let Some(trampoline) = runtime_hooks().trampoline(addr) {
+        return Some(trampoline);
     }
     applied_trampolines()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&address)
+        .get(&addr)
         .copied()
 }
 
-/// Allocates a read-execute Win64 stub within ±2 GiB of `[base, base + image_size)`.
-#[allow(dead_code)]
-pub fn alloc_near_stub(base: usize, image_size: usize, code: &[u8]) -> Option<usize> {
+/// Allocates a read-execute Win64 stub within ±2 GiB of `[base, base + size)`.
+pub(crate) fn alloc_near_stub(base: usize, size: usize, code: &[u8]) -> Option<usize> {
     if code.is_empty() {
         return None;
     }
-    let end = base.checked_add(image_size)?;
+    let end = base.checked_add(size)?;
     near::place_near_reaching("native mod stub", base..end, code)
 }
 
-#[derive(Clone, Copy)]
-enum BeforeCallback {
-    V1(Before),
-    V2(CallbackEx),
-}
-
-#[derive(Clone, Copy)]
 struct HookEntry {
-    before: Option<BeforeCallback>,
-    after: Option<CallbackEx>,
+    before: Option<HookCallback>,
+    after: Option<HookCallback>,
+    user: usize,
     gate: *const u64,
     skippable: bool,
+    owner: String,
 }
 
 impl HookEntry {
     fn is_enabled(&self) -> bool {
         self.gate.is_null() || {
-            // SAFETY: non-null gates point to aligned, process-lifetime atomic words.
+            // SAFETY: non-null gates are validated aligned and live for the process.
             unsafe { (*self.gate.cast::<AtomicU64>()).load(Ordering::Acquire) != 0 }
         }
     }
@@ -114,12 +112,12 @@ enum SiteKind {
 
 enum EditKind {
     Patch {
+        owner: String,
         replacement: Vec<u8>,
     },
     Hook {
         kind: SiteKind,
         hooks: Vec<HookEntry>,
-        trampoline_slots: Vec<Arc<AtomicUsize>>,
     },
 }
 
@@ -129,123 +127,165 @@ struct Edit {
     kind: EditKind,
 }
 
-pub(super) struct Changes {
+impl Edit {
+    fn conflicting_owner(&self, requester: &str) -> &str {
+        match &self.kind {
+            EditKind::Patch { owner, .. } => owner.as_str(),
+            EditKind::Hook { hooks, .. } => hooks
+                .iter()
+                .find(|h| !h.owner.is_empty() && h.owner != requester)
+                .or_else(|| hooks.first())
+                .map_or("", |h| h.owner.as_str()),
+        }
+    }
+}
+
+/// Pre-boot batch of staged patches and entry/call hooks with per-mod ownership, rollback,
+/// and cross-mod collision recording.
+pub(crate) struct Changes {
     image: Range<usize>,
+    current_mod: String,
     edits: Vec<Edit>,
+    collisions: Vec<HookCollision>,
 }
 
 impl Changes {
-    pub(super) fn new(base: usize, size: u32) -> Self {
+    pub(crate) fn new(base: usize, size: u32) -> Self {
         Self {
             image: base..base + size as usize,
+            current_mod: String::new(),
             edits: Vec::new(),
+            collisions: Vec::new(),
         }
     }
 
-    /// Returns the callable original trampoline for `address` if already emitted (via
-    /// [`Changes::apply`] or an active runtime detour).
-    #[allow(dead_code)]
-    pub(super) fn entry_trampoline(&self, address: usize) -> Option<usize> {
-        if let Some(edit) = self.edits.iter().find(|e| e.at.start == address)
-            && let EditKind::Hook {
-                kind: SiteKind::Entry { .. },
-                trampoline_slots,
-                ..
-            } = &edit.kind
-            && let Some(addr) = trampoline_slots
-                .iter()
-                .map(|slot| slot.load(Ordering::Acquire))
-                .find(|&addr| addr != 0)
-        {
-            return Some(addr);
-        }
-        trampoline_for(address)
+    /// Sets the active mod identifier that will own subsequent staged patches and hooks.
+    pub(crate) fn begin_mod(&mut self, mod_id: &str) {
+        self.current_mod.clear();
+        self.current_mod.push_str(mod_id);
     }
 
-    /// Attaches a trampoline slot to an already-staged entry hook at `address`. Once
-    /// [`Changes::apply`] emits the stub, the slot is populated with the relocated original
-    /// prologue + `jmp target + len` address (`Ordering::Release`).
-    #[allow(dead_code)]
-    pub(super) fn trampoline_slot(&mut self, address: usize) -> Option<Arc<AtomicUsize>> {
-        let edit = self.edits.iter_mut().find(|e| e.at.start == address)?;
-        let EditKind::Hook {
-            kind: SiteKind::Entry { .. },
-            trampoline_slots,
-            ..
-        } = &mut edit.kind
-        else {
-            return None;
-        };
-        let slot = Arc::new(AtomicUsize::new(0));
-        trampoline_slots.push(Arc::clone(&slot));
-        Some(slot)
+    /// Returns whether `mod_id` is the mod currently executing `pengvin_mod_entry`.
+    pub(crate) fn is_current_mod(&self, mod_id: &str) -> bool {
+        !mod_id.is_empty() && self.current_mod == mod_id
     }
 
-    /// Stages an extended entry hook and binds `out_original` so [`Changes::apply`] publishes
-    /// the callable original-prologue trampoline before patching the entry point.
-    #[allow(dead_code)]
-    pub(super) fn stage_ex_with_trampoline(
-        &mut self,
-        address: usize,
-        old: &[u8],
-        hook: &HookEx,
-        out_original: Arc<AtomicUsize>,
-    ) -> bool {
-        if hook.call_target != 0 || (hook.size as usize) < size_of::<HookEx>() {
+    /// Removes every staged patch, hook entry, and recorded collision belonging to `mod_id`,
+    /// preserving earlier mods' edits (including hooks chained at shared sites).
+    pub(crate) fn rollback_mod(&mut self, mod_id: &str) {
+        self.edits.retain_mut(|edit| match &mut edit.kind {
+            EditKind::Patch { owner, .. } => owner != mod_id,
+            EditKind::Hook { hooks, .. } => {
+                hooks.retain(|h| h.owner != mod_id);
+                !hooks.is_empty()
+            }
+        });
+        self.collisions
+            .retain(|c| c.requester != mod_id && c.owner != mod_id);
+    }
+
+    /// Returns all cross-mod hook/patch collisions recorded during staging.
+    pub(crate) fn collisions(&self) -> &[HookCollision] {
+        &self.collisions
+    }
+
+    /// Stages a raw byte patch at `addr` verifying that the idle title image currently holds `expected`.
+    pub(crate) fn stage_patch(&mut self, addr: usize, expected: &[u8], new: &[u8]) -> bool {
+        if expected.is_empty() || expected.len() != new.len() {
             return false;
         }
-        self.stage_hook(
-            address,
-            old.as_ptr(),
-            old.len(),
-            0,
-            HookEntry {
-                before: hook.before.map(BeforeCallback::V2),
-                after: hook.after,
-                gate: hook.gate,
-                skippable: hook.skippable,
-            },
-            Some(out_original),
-        )
-    }
-
-    fn stage_patch(&mut self, address: usize, expected: &[u8], replacement: &[u8]) -> bool {
-        if expected.is_empty() || expected.len() != replacement.len() {
-            return false;
-        }
-        let Some(end) = address.checked_add(expected.len()) else {
+        let Some(end) = addr.checked_add(expected.len()) else {
             return false;
         };
-        if address < self.image.start
-            || end > self.image.end
-            || self
-                .edits
-                .iter()
-                .any(|e| address < e.at.end && e.at.start < end)
-        {
+        if addr < self.image.start || end > self.image.end {
             return false;
         }
-        if !matches_title(address, expected) {
+        if let Some(existing) = self
+            .edits
+            .iter()
+            .find(|e| addr < e.at.end && e.at.start < end)
+        {
+            let owner = existing.conflicting_owner(&self.current_mod).to_owned();
+            self.record_collision(addr, &owner, "patch");
+            return false;
+        }
+        if !matches_title(addr, expected) {
             return false;
         }
         self.edits.push(Edit {
-            at: address..end,
+            at: addr..end,
             expected: expected.to_vec(),
             kind: EditKind::Patch {
-                replacement: replacement.to_vec(),
+                owner: self.current_mod.clone(),
+                replacement: new.to_vec(),
             },
         });
         true
     }
 
+    /// Stages a pre-boot entry hook at `addr` with a relocatable `expected` prologue.
+    pub(crate) fn stage_entry(
+        &mut self,
+        addr: usize,
+        expected: &[u8],
+        before: Option<HookCallback>,
+        after: Option<HookCallback>,
+        user: usize,
+        gate: *const u64,
+    ) -> bool {
+        if !(5..=MAX_ENTRY_PROLOGUE).contains(&expected.len()) {
+            return false;
+        }
+        let Some(prologue) = decode_prologue(addr, expected) else {
+            return false;
+        };
+        let entry = HookEntry {
+            before,
+            after,
+            user,
+            gate,
+            skippable: false,
+            owner: self.current_mod.clone(),
+        };
+        self.stage_hook(addr, expected, SiteKind::Entry { prologue }, entry)
+    }
+
+    /// Stages a pre-boot direct-call hook at `site` targeting `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_call(
+        &mut self,
+        site: usize,
+        target: usize,
+        before: Option<HookCallback>,
+        after: Option<HookCallback>,
+        user: usize,
+        gate: *const u64,
+        skippable: bool,
+    ) -> bool {
+        if target == 0 || !self.image.contains(&site) || !self.image.contains(&target) {
+            return false;
+        }
+        let Some(mut call_bytes) = near::jump(site, target) else {
+            return false;
+        };
+        call_bytes[0] = 0xE8;
+        let entry = HookEntry {
+            before,
+            after,
+            user,
+            gate,
+            skippable,
+            owner: self.current_mod.clone(),
+        };
+        self.stage_hook(site, &call_bytes, SiteKind::Call { target }, entry)
+    }
+
     fn stage_hook(
         &mut self,
         address: usize,
-        old: *const u8,
-        len: usize,
-        call_target: usize,
+        expected: &[u8],
+        site_kind: SiteKind,
         entry: HookEntry,
-        out_original: Option<Arc<AtomicUsize>>,
     ) -> bool {
         if entry.before.is_none() && entry.after.is_none() {
             return false;
@@ -253,33 +293,9 @@ impl Changes {
         if entry.skippable && entry.before.is_none() {
             return false;
         }
-        let mut call_bytes;
-        let (expected, site_kind) = if call_target != 0 {
-            if !self.image.contains(&address) || !self.image.contains(&call_target) {
-                return false;
-            }
-            let Some(bytes) = near::jump(address, call_target) else {
-                return false;
-            };
-            call_bytes = bytes;
-            call_bytes[0] = 0xe8;
-            (
-                &call_bytes[..],
-                SiteKind::Call {
-                    target: call_target,
-                },
-            )
-        } else {
-            if !(5..=MAX_ENTRY_PROLOGUE).contains(&len) || old.is_null() {
-                return false;
-            }
-            // SAFETY: the caller lends `len` readable bytes at non-null `old` until return.
-            let bytes = unsafe { std::slice::from_raw_parts(old, len) };
-            let Some(prologue) = decode_prologue(address, bytes) else {
-                return false;
-            };
-            (bytes, SiteKind::Entry { prologue })
-        };
+        if !entry.gate.is_null() && !(entry.gate as usize).is_multiple_of(align_of::<AtomicU64>()) {
+            return false;
+        }
 
         let Some(end) = address.checked_add(expected.len()) else {
             return false;
@@ -288,37 +304,36 @@ impl Changes {
             return false;
         }
         let range = address..end;
-        if let Some(existing) = self.edits.iter_mut().find(|e| e.at == range) {
-            let EditKind::Hook {
-                kind,
-                hooks,
-                trampoline_slots,
-            } = &mut existing.kind
-            else {
-                return false;
+        if let Some(pos) = self.edits.iter().position(|e| e.at == range) {
+            let can_chain = match &self.edits[pos].kind {
+                EditKind::Hook { kind, .. } => {
+                    *kind == site_kind && self.edits[pos].expected == expected
+                }
+                EditKind::Patch { .. } => false,
             };
-            if *kind != site_kind || existing.expected != expected {
-                return false;
+            if can_chain {
+                if let EditKind::Hook { hooks, .. } = &mut self.edits[pos].kind {
+                    hooks.push(entry);
+                }
+                return true;
             }
-            hooks.push(entry);
-            if let Some(slot) = out_original {
-                trampoline_slots.push(slot);
-            }
-            return true;
+            let owner = self.edits[pos]
+                .conflicting_owner(&self.current_mod)
+                .to_owned();
+            self.record_collision(address, &owner, "hook");
+            return false;
         }
-        if self
+        if let Some(existing) = self
             .edits
             .iter()
-            .any(|e| address < e.at.end && e.at.start < end)
+            .find(|e| address < e.at.end && e.at.start < end)
         {
+            let owner = existing.conflicting_owner(&self.current_mod).to_owned();
+            self.record_collision(address, &owner, "hook");
             return false;
         }
         if !matches_title(address, expected) {
             return false;
-        }
-        let mut trampoline_slots = Vec::new();
-        if let Some(slot) = out_original {
-            trampoline_slots.push(slot);
         }
         self.edits.push(Edit {
             at: range,
@@ -326,26 +341,43 @@ impl Changes {
             kind: EditKind::Hook {
                 kind: site_kind,
                 hooks: vec![entry],
-                trampoline_slots,
             },
         });
         true
     }
 
+    fn record_collision(&mut self, address: usize, owner: &str, kind: &'static str) {
+        if owner.is_empty() || self.current_mod.is_empty() || owner == self.current_mod {
+            return;
+        }
+        let collision = HookCollision {
+            address,
+            owner: owner.to_owned(),
+            requester: self.current_mod.clone(),
+            kind,
+        };
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            owner = %collision.owner,
+            requester = %collision.requester,
+            kind,
+            "mods: staged hook/patch collision rejected"
+        );
+        if !self.collisions.contains(&collision) {
+            self.collisions.push(collision);
+        }
+    }
+
     /// # Safety
-    /// The image is still idle. Stop the launch if even one write fails.
-    pub(super) unsafe fn apply(self) -> Result<()> {
+    /// The title image is still idle. Stop the launch if even one write fails.
+    pub(crate) unsafe fn apply(self) -> Result<()> {
         let mut prepared = Vec::with_capacity(self.edits.len());
         let mut allocated_sites = Vec::new();
         let mut trampolines_to_publish = Vec::new();
         for edit in self.edits {
             let replacement = match edit.kind {
-                EditKind::Patch { replacement } => replacement,
-                EditKind::Hook {
-                    kind,
-                    hooks,
-                    trampoline_slots,
-                } => {
+                EditKind::Patch { replacement, .. } => replacement,
+                EditKind::Hook { kind, hooks } => {
                     let Some((bytes, site, trampoline)) =
                         build_site(&edit.at, &edit.expected, kind, hooks)
                     else {
@@ -360,11 +392,7 @@ impl Changes {
                     };
                     allocated_sites.push(site);
                     if let Some(trampoline_addr) = trampoline {
-                        trampolines_to_publish.push((
-                            edit.at.start,
-                            trampoline_addr,
-                            trampoline_slots,
-                        ));
+                        trampolines_to_publish.push((edit.at.start, trampoline_addr));
                     }
                     bytes
                 }
@@ -375,10 +403,7 @@ impl Changes {
             let mut registry = applied_trampolines()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (target, trampoline_addr, slots) in trampolines_to_publish {
-                for slot in slots {
-                    slot.store(trampoline_addr, Ordering::Release);
-                }
+            for (target, trampoline_addr) in trampolines_to_publish {
                 registry.insert(target, trampoline_addr);
             }
         }
@@ -556,81 +581,6 @@ fn emit_relocated_prologue(
     Some(())
 }
 
-pub(super) unsafe extern "C" fn stage(
-    context: *mut c_void,
-    address: usize,
-    old: *const u8,
-    len: usize,
-    new: *const u8,
-    hook: *const Hook,
-) -> bool {
-    if context.is_null() {
-        return false;
-    }
-    // SAFETY: initialization exclusively borrows the batch. The mod lends either a
-    // hook descriptor or a pair of equally sized buffers until return.
-    let changes = unsafe { &mut *context.cast::<Changes>() };
-    if let Some(hook) = unsafe { hook.as_ref() } {
-        changes.stage_hook(
-            address,
-            old,
-            len,
-            hook.call_target,
-            HookEntry {
-                before: Some(BeforeCallback::V1(hook.before)),
-                after: None,
-                gate: hook.gate,
-                skippable: hook.skippable,
-            },
-            None,
-        )
-    } else {
-        if len == 0 || old.is_null() || new.is_null() {
-            return false;
-        }
-        // SAFETY: non-null `old` and `new` point to `len` borrowed bytes for this call.
-        let (expected, replacement) = unsafe {
-            (
-                std::slice::from_raw_parts(old, len),
-                std::slice::from_raw_parts(new, len),
-            )
-        };
-        changes.stage_patch(address, expected, replacement)
-    }
-}
-
-pub(super) unsafe extern "C" fn stage_ex(
-    context: *mut c_void,
-    address: usize,
-    old: *const u8,
-    len: usize,
-    hook: *const HookEx,
-) -> bool {
-    if context.is_null() || hook.is_null() {
-        return false;
-    }
-    // SAFETY: read the leading `size` word before dereferencing the full descriptor.
-    if (unsafe { (&raw const (*hook).size).read() } as usize) < size_of::<HookEx>() {
-        return false;
-    }
-    // SAFETY: initialization exclusively borrows the batch; `hook` covers `HookEx` until return.
-    let hook = unsafe { &*hook };
-    let changes = unsafe { &mut *context.cast::<Changes>() };
-    changes.stage_hook(
-        address,
-        old,
-        len,
-        hook.call_target,
-        HookEntry {
-            before: hook.before.map(BeforeCallback::V2),
-            after: hook.after,
-            gate: hook.gate,
-            skippable: hook.skippable,
-        },
-        None,
-    )
-}
-
 struct Site {
     hooks: Vec<HookEntry>,
     after_stub: AtomicUsize,
@@ -646,10 +596,9 @@ thread_local! {
     static SHADOW_RET: RefCell<Vec<ReturnFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-unsafe extern "win64" fn dispatch_before(site: *const Site, regs: *mut RegsEx) -> u64 {
+unsafe extern "win64" fn dispatch_before(site: *const Site, regs: *mut Regs) -> u64 {
     // SAFETY: `site` is a pinned `Site` allocated by `build_site`; `regs` points to the
-    // current thread's `RegsEx` frame on the stack. Keep `regs` as a raw pointer across
-    // callbacks so v1 `Regs` tail projection retains full stack provenance.
+    // current thread's `0x190`-byte `Regs` frame on the title stack.
     let site = unsafe { &*site };
     let mut after_mask = 0u64;
     let mut any_extra_after = false;
@@ -658,17 +607,8 @@ unsafe extern "win64" fn dispatch_before(site: *const Site, regs: *mut RegsEx) -
             continue;
         }
         if let Some(before) = hook.before {
-            match before {
-                BeforeCallback::V1(cb) => {
-                    // SAFETY: `RegsEx` ends at `0x148..0x190` with the exact layout of `Regs`,
-                    // followed on the title stack by shadow space and stack arguments.
-                    let v1 = unsafe { regs.cast::<u8>().add(V1_REGS_OFFSET).cast::<Regs>() };
-                    unsafe { cb(v1) };
-                }
-                BeforeCallback::V2(cb) => {
-                    unsafe { cb(regs) };
-                }
-            }
+            // SAFETY: System V ABI bridge from Win64 stub into `HookCallback(user, regs)`.
+            unsafe { before(hook.user, regs) };
             if hook.skippable && unsafe { (*regs).rax } != 0 {
                 return 1;
             }
@@ -702,8 +642,8 @@ unsafe extern "win64" fn dispatch_before(site: *const Site, regs: *mut RegsEx) -
     0
 }
 
-unsafe extern "win64" fn dispatch_after(site: *const Site, regs: *mut RegsEx) {
-    // SAFETY: `site` is a pinned `Site`; `regs` is this thread's saved `RegsEx` frame.
+unsafe extern "win64" fn dispatch_after(site: *const Site, regs: *mut Regs) {
+    // SAFETY: `site` is a pinned `Site`; `regs` is this thread's saved `Regs` frame.
     let site = unsafe { &*site };
     let frame = SHADOW_RET
         .with(|stack| stack.borrow_mut().pop())
@@ -720,7 +660,8 @@ unsafe extern "win64" fn dispatch_after(site: *const Site, regs: *mut RegsEx) {
             hook.is_enabled()
         };
         if active {
-            unsafe { after(regs) };
+            // SAFETY: System V ABI bridge from Win64 stub into `HookCallback(user, regs)`.
+            unsafe { after(hook.user, regs) };
         }
     }
 }
@@ -734,9 +675,9 @@ fn build_site(
     let (is_entry, prologue, resume, opcode, reach) = match &kind {
         SiteKind::Entry { prologue } => {
             let reach = prologue_reach(at.clone(), prologue);
-            (true, &prologue[..], at.end, 0xe9, reach)
+            (true, &prologue[..], at.end, 0xE9, reach)
         }
-        SiteKind::Call { target } => (false, &[][..], *target, 0xe8, at.clone()),
+        SiteKind::Call { target } => (false, &[][..], *target, 0xE8, at.clone()),
     };
 
     let site = Box::into_raw(Box::new(Site {
@@ -836,7 +777,7 @@ fn emit_dispatch_call(c: &mut Vec<u8>, site_ptr: usize, helper: usize) {
     c.extend([0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20 (Win64 shadow space)
     c.extend([0x48, 0xB9]);
     c.extend((site_ptr as u64).to_le_bytes()); // movabs rcx, site_ptr
-    c.extend([0x48, 0x89, 0xEA]); // mov rdx, rbp (regs: *mut RegsEx)
+    c.extend([0x48, 0x89, 0xEA]); // mov rdx, rbp (regs: *mut Regs)
     c.extend([0x48, 0xB8]);
     c.extend((helper as u64).to_le_bytes()); // movabs rax, helper
     c.extend([0xFF, 0xD0]); // call rax
@@ -930,71 +871,139 @@ fn emit_thunk(
 // Runtime dynamic detours
 // ---------------------------------------------------------------------------
 
+/// Error returned when [`install_runtime_detour`] rejects a detour request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuntimeDetourError {
+    Collision(HookCollision),
+    Invalid(&'static str),
+}
+
+impl fmt::Display for RuntimeDetourError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Collision(col) => write!(
+                f,
+                "runtime detour collision at {:#x}: owned by '{}', requested by '{}'",
+                col.address, col.owner, col.requester
+            ),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeDetourError {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeDetour {
-    pub owner: usize,
-    pub target: usize,
-    pub detour: usize,
-    pub trampoline: usize,
-    pub original_bytes: Vec<u8>,
+struct RuntimeDetour {
+    owner: String,
+    target: usize,
+    trampoline: usize,
+    original_bytes: Vec<u8>,
 }
 
-/// Thread-safe registry of dynamically installed runtime function detours.
-pub struct RuntimeHooks {
+/// Thread-safe registry of dynamically installed runtime function detours with per-mod
+/// ownership and cross-mod collision tracking.
+pub(crate) struct RuntimeHooks {
     active: Mutex<HashMap<usize, RuntimeDetour>>,
+    collisions: Mutex<Vec<HookCollision>>,
 }
 
-#[allow(dead_code)]
 impl RuntimeHooks {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
+            collisions: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn install(
+    fn check_overlap(
         &self,
+        active: &HashMap<usize, RuntimeDetour>,
+        mod_id: &str,
         target: usize,
-        detour: usize,
-        expected: Option<&[u8]>,
-    ) -> std::result::Result<RuntimeDetour, &'static str> {
-        self.install_owned(0, target, detour, expected)
+        end: usize,
+    ) -> std::result::Result<(), RuntimeDetourError> {
+        let Some(existing) = active.values().find(|existing| {
+            let existing_end = existing
+                .target
+                .saturating_add(existing.original_bytes.len());
+            target < existing_end && existing.target < end
+        }) else {
+            return Ok(());
+        };
+        if !existing.owner.is_empty() && !mod_id.is_empty() && existing.owner != mod_id {
+            let collision = HookCollision {
+                address: target,
+                owner: existing.owner.clone(),
+                requester: mod_id.to_owned(),
+                kind: "detour",
+            };
+            tracing::warn!(
+                address = format_args!("{target:#x}"),
+                owner = %collision.owner,
+                requester = %collision.requester,
+                "mods: runtime detour collision rejected"
+            );
+            let mut log = self.collisions.lock().unwrap_or_else(|e| e.into_inner());
+            if !log.contains(&collision) {
+                log.push(collision.clone());
+            }
+            return Err(RuntimeDetourError::Collision(collision));
+        }
+        Err(RuntimeDetourError::Invalid(
+            "target overlaps an active runtime detour",
+        ))
     }
 
-    pub fn install_owned(
+    pub(crate) fn install(
         &self,
-        owner: usize,
+        mod_id: &str,
         target: usize,
-        detour: usize,
         expected: Option<&[u8]>,
-    ) -> std::result::Result<RuntimeDetour, &'static str> {
+        detour: usize,
+    ) -> std::result::Result<usize, RuntimeDetourError> {
         if target < MIN_VALID_ADDR || detour < MIN_VALID_ADDR {
-            return Err("invalid target or detour address");
+            return Err(RuntimeDetourError::Invalid(
+                "invalid target or detour address",
+            ));
         }
+        let expected = expected.filter(|slice| !slice.is_empty());
+        if let Some(exp) = expected
+            && !(5..=MAX_ENTRY_PROLOGUE).contains(&exp.len())
+        {
+            return Err(RuntimeDetourError::Invalid("invalid prologue length"));
+        }
+
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Check for an existing detour before comparing expected bytes, because an active
+        // detour has already overwritten the leading bytes at `target`.
+        let probe_len = expected.map_or(5, <[u8]>::len);
+        let probe_end = target
+            .checked_add(probe_len)
+            .ok_or(RuntimeDetourError::Invalid("target range overflow"))?;
+        self.check_overlap(&active, mod_id, target, probe_end)?;
+
         let original_bytes = match expected {
             Some(exp) => {
-                if !(5..=MAX_ENTRY_PROLOGUE).contains(&exp.len()) {
-                    return Err("invalid prologue length");
-                }
                 if !matches_title(target, exp) {
-                    return Err("target bytes do not match expected prologue");
+                    return Err(RuntimeDetourError::Invalid(
+                        "target bytes do not match expected prologue",
+                    ));
                 }
                 exp.to_vec()
             }
-            None => read_auto_prologue(target)?,
+            None => read_auto_prologue(target).map_err(RuntimeDetourError::Invalid)?,
         };
-        let len = original_bytes.len();
-        let end = target.checked_add(len).ok_or("target range overflow")?;
-        if active.values().any(|existing| {
-            let existing_end = existing.target.saturating_add(existing.original_bytes.len());
-            target < existing_end && existing.target < end
-        }) {
-            return Err("target overlaps an active runtime detour");
-        }
 
-        let prologue =
-            decode_prologue(target, &original_bytes).ok_or("prologue cannot be relocated")?;
+        let len = original_bytes.len();
+        let end = target
+            .checked_add(len)
+            .ok_or(RuntimeDetourError::Invalid("target range overflow"))?;
+        self.check_overlap(&active, mod_id, target, end)?;
+
+        let prologue = decode_prologue(target, &original_bytes)
+            .ok_or(RuntimeDetourError::Invalid("prologue cannot be relocated"))?;
         let reach = prologue_reach(target..end, &prologue);
         let trampoline = Cell::new(0usize);
         let jump = near::emit_near_stub_reaching("runtime detour", target, reach, |stub_base| {
@@ -1007,36 +1016,36 @@ impl RuntimeHooks {
             trampoline.set(tramp_addr);
             Some(c)
         })
-        .ok_or("could not allocate near runtime detour stub")?;
+        .ok_or(RuntimeDetourError::Invalid(
+            "could not allocate near runtime detour stub",
+        ))?;
 
         let mut patch_bytes = jump.to_vec();
         patch_bytes.resize(len, 0x90);
         // SAFETY: `target..end` is verified readable code; `patch_code_atomic` temporarily opens
         // RWX, writes the leading jump atomically, flushes ordering, and restores RX.
         unsafe { patch_code_atomic(target, &patch_bytes) }
-            .map_err(|_err| "failed to patch target code")?;
+            .map_err(|_err| RuntimeDetourError::Invalid("failed to patch target code"))?;
 
-        let record = RuntimeDetour {
-            owner,
+        let tramp_addr = trampoline.get();
+        active.insert(
             target,
-            detour,
-            trampoline: trampoline.get(),
-            original_bytes,
-        };
-        active.insert(target, record.clone());
-        Ok(record)
+            RuntimeDetour {
+                owner: mod_id.to_owned(),
+                target,
+                trampoline: tramp_addr,
+                original_bytes,
+            },
+        );
+        Ok(tramp_addr)
     }
 
-    pub fn remove(&self, target: usize) -> bool {
-        self.remove_owned(0, target)
-    }
-
-    pub fn remove_owned(&self, owner: usize, target: usize) -> bool {
+    pub(crate) fn remove(&self, mod_id: &str, target: usize) -> bool {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(existing) = active.get(&target) else {
             return false;
         };
-        if owner != 0 && existing.owner != 0 && existing.owner != owner {
+        if existing.owner != mod_id {
             return false;
         }
         let Some(record) = active.remove(&target) else {
@@ -1050,17 +1059,11 @@ impl RuntimeHooks {
         true
     }
 
-    /// Removes every detour owned by a module within `[base, base + size)` or redirecting into it.
-    pub fn remove_in_range(&self, base: usize, size: usize) -> usize {
-        if base == 0 || size == 0 {
-            return 0;
-        }
-        let end = base.saturating_add(size);
-        let in_range = |addr: usize| addr >= base && addr < end;
+    pub(crate) fn remove_all_for_mod(&self, mod_id: &str) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let targets: Vec<usize> = active
             .values()
-            .filter(|d| in_range(d.owner) || in_range(d.detour))
+            .filter(|d| d.owner == mod_id)
             .map(|d| d.target)
             .collect();
         let mut removed = 0;
@@ -1077,12 +1080,26 @@ impl RuntimeHooks {
         removed
     }
 
-    pub fn trampoline(&self, target: usize) -> Option<usize> {
+    pub(crate) fn trampoline(&self, target: usize) -> Option<usize> {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&target)
             .map(|d| d.trampoline)
+    }
+
+    pub(crate) fn collisions(&self) -> Vec<HookCollision> {
+        self.collisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn clear_collisions(&self) {
+        self.collisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -1092,36 +1109,40 @@ impl Default for RuntimeHooks {
     }
 }
 
-pub fn install_runtime_detour_owned(
-    owner: usize,
+/// Installs a runtime detour owned by `mod_id` at `target` jumping to `detour`.
+///
+/// Passing `None` or `Some(&[])` for `expected` auto-decodes the leading >= 5 instruction bytes.
+/// Returns the callable original-prologue trampoline on success, or a structured collision/error.
+pub(crate) fn install_runtime_detour(
+    mod_id: &str,
     target: usize,
-    detour: usize,
     expected: Option<&[u8]>,
-) -> std::result::Result<RuntimeDetour, &'static str> {
-    runtime_hooks().install_owned(owner, target, detour, expected)
-}
-
-#[cfg(test)]
-pub fn install_runtime_detour(
-    target: usize,
     detour: usize,
-    expected: Option<&[u8]>,
-) -> std::result::Result<RuntimeDetour, &'static str> {
-    runtime_hooks().install(target, detour, expected)
+) -> std::result::Result<usize, RuntimeDetourError> {
+    runtime_hooks().install(mod_id, target, expected, detour)
 }
 
-/// Removes a previously installed runtime detour at `target`, restoring its original bytes
-/// atomically. Returns `false` if no active detour was registered at `target`.
-pub fn remove_runtime_detour(target: usize) -> bool {
-    runtime_hooks().remove(target)
+/// Removes a runtime detour at `target` if and only if it is owned by `mod_id`.
+pub(crate) fn remove_runtime_detour(mod_id: &str, target: usize) -> bool {
+    runtime_hooks().remove(mod_id, target)
 }
 
-/// Removes every runtime detour owned by or targeting `[base, base + size)`.
-pub fn remove_runtime_detours_in_range(base: usize, size: usize) -> usize {
-    runtime_hooks().remove_in_range(base, size)
+/// Removes every runtime detour owned by `mod_id`, restoring original bytes.
+pub(crate) fn remove_all_for_mod(mod_id: &str) -> usize {
+    runtime_hooks().remove_all_for_mod(mod_id)
 }
 
+/// Returns a snapshot of all cross-mod collisions recorded by runtime detour installs.
+pub(crate) fn runtime_collisions() -> Vec<HookCollision> {
+    runtime_hooks().collisions()
+}
+
+/// Clears recorded runtime detour collisions (called on session reset).
 #[allow(dead_code)]
+pub(crate) fn clear_runtime_collisions() {
+    runtime_hooks().clear_collisions();
+}
+
 fn read_auto_prologue(target: usize) -> std::result::Result<Vec<u8>, &'static str> {
     let page = pengvin_linux::mem::page_size();
     let page_rem = page - (target & (page - 1));
@@ -1137,9 +1158,11 @@ fn read_auto_prologue(target: usize) -> std::result::Result<Vec<u8>, &'static st
     };
     let mut offset = 0usize;
     while offset < 5 {
-        let ip = target.checked_add(offset).ok_or("target address overflow")? as u64;
-        let insn = decode_insn(&probe[offset..probe_len], ip)
-            .ok_or("could not decode target prologue")?;
+        let ip = target
+            .checked_add(offset)
+            .ok_or("target address overflow")? as u64;
+        let insn =
+            decode_insn(&probe[offset..probe_len], ip).ok_or("could not decode target prologue")?;
         offset = offset
             .checked_add(insn.len)
             .ok_or("prologue length overflow")?;
@@ -1156,7 +1179,6 @@ fn read_auto_prologue(target: usize) -> std::result::Result<Vec<u8>, &'static st
 ///
 /// # Safety
 /// `target..target + new_bytes.len()` must be mapped code with `new_bytes.len() >= 5`.
-#[allow(dead_code)]
 unsafe fn patch_code_atomic(target: usize, new_bytes: &[u8]) -> std::io::Result<()> {
     let page = pengvin_linux::mem::page_size();
     let len = new_bytes.len();
@@ -1191,104 +1213,146 @@ unsafe fn patch_code_atomic(target: usize, new_bytes: &[u8]) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_mod::Install;
-
-    fn installer(changes: &mut Changes) -> Install {
-        // SAFETY: the caller keeps this batch alive for the installation.
-        unsafe { Install::new(std::ptr::from_mut(changes).cast(), stage) }
-    }
-
-    fn installer_ex(changes: &mut Changes) -> Install {
-        // SAFETY: the caller keeps this batch alive for the installation.
-        unsafe { Install::with_ex(std::ptr::from_mut(changes).cast(), stage, stage_ex) }
-    }
 
     #[test]
-    fn changes_are_deferred_and_cannot_overlap_or_escape_the_image() {
+    fn changes_are_deferred_reject_bounds_and_record_cross_mod_patch_collisions() {
         let code = pengvin_linux::mem::code(&[0x90; 8]).unwrap();
         let base = code.as_ptr() as usize;
         let mut batch = Changes::new(base, 8);
-        let mut install = installer(&mut batch);
-        // SAFETY: private, idle test image. Invalid requests must be rejected before a write.
+        batch.begin_mod("alpha");
+        assert!(batch.stage_patch(base + 2, &[0x90; 2], &[0xCC; 2]));
+
+        // Out-of-bounds, overflow, wrong expected bytes, and same-mod overlap are rejected without
+        // recording a cross-mod collision.
+        for (at, bytes) in [
+            (base - 1, [0x90; 2]),
+            (base + 7, [0x90; 2]),
+            (usize::MAX, [0x90; 2]),
+            (base + 1, [0x90; 2]),
+            (base + 3, [0x90; 2]),
+            (base + 4, [0xCC; 2]),
+        ] {
+            assert!(!batch.stage_patch(at, &bytes, &[0xCC; 2]));
+        }
+        assert!(batch.collisions().is_empty());
+
+        // Another mod overlapping `alpha`'s staged bytes records a structured collision.
+        batch.begin_mod("beta");
+        assert!(!batch.stage_patch(base + 1, &[0x90; 2], &[0xCC; 2]));
+        assert_eq!(
+            batch.collisions(),
+            &[HookCollision {
+                address: base + 1,
+                owner: "alpha".to_owned(),
+                requester: "beta".to_owned(),
+                kind: "patch",
+            }]
+        );
+
+        // Non-overlapping bytes succeed and remain deferred until `apply`.
+        assert!(batch.stage_patch(base + 4, &[0x90; 2], &[0xCC; 2]));
+        // SAFETY: private, idle test code page.
         unsafe {
-            assert!(install.patch(base + 2, &[0x90; 2], &[0xcc; 2]));
-            for (at, bytes) in [
-                (base - 1, [0x90; 2]),
-                (base + 7, [0x90; 2]),
-                (usize::MAX, [0x90; 2]),
-                (base + 1, [0x90; 2]),
-                (base + 3, [0x90; 2]),
-                (base + 4, [0xcc; 2]),
-            ] {
-                assert!(!install.patch(at, &bytes, &[0xcc; 2]));
-            }
-            assert!(install.patch(base + 4, &[0x90; 2], &[0xcc; 2]));
             assert_eq!(code.as_ptr().cast::<[u8; 8]>().read(), [0x90; 8]);
             batch.apply().unwrap();
             assert_eq!(
                 code.as_ptr().cast::<[u8; 8]>().read(),
-                [0x90, 0x90, 0xcc, 0xcc, 0xcc, 0xcc, 0x90, 0x90]
+                [0x90, 0x90, 0xCC, 0xCC, 0xCC, 0xCC, 0x90, 0x90]
             );
         }
     }
 
     #[test]
     fn an_entry_rejects_truncated_internal_branch_indirect_or_returning_prologues() {
-        unsafe extern "win64" fn v1(_: *mut Regs) {}
-        unsafe extern "win64" fn v2(_: *mut RegsEx) {}
+        unsafe extern "C" fn noop(_: usize, _: *mut Regs) {}
         let rejected: &[(&str, &[u8])] = &[
-            ("truncated sub rsp, imm32", &[0x48, 0x81, 0xec, 0x08, 0x01]),
-            ("internal jz into displaced prologue", &[0x74, 0x01, 0x90, 0x90, 0x90]),
-            ("internal jmp into displaced prologue", &[0xeb, 0x01, 0x90, 0x90, 0x90]),
-            ("unsupported jrcxz branch", &[0xe3, 0x10, 0x90, 0x90, 0x90]),
-            ("RIP-relative indirect call", &[0xff, 0x15, 0, 0, 0, 0]),
-            ("RIP-relative indirect jmp", &[0xff, 0x25, 0, 0, 0, 0]),
-            ("near return inside prologue", &[0xc3, 0x90, 0x90, 0x90, 0x90]),
+            ("truncated sub rsp, imm32", &[0x48, 0x81, 0xEC, 0x08, 0x01]),
+            (
+                "internal jz into displaced prologue",
+                &[0x74, 0x01, 0x90, 0x90, 0x90],
+            ),
+            (
+                "internal jmp into displaced prologue",
+                &[0xEB, 0x01, 0x90, 0x90, 0x90],
+            ),
+            ("unsupported jrcxz branch", &[0xE3, 0x10, 0x90, 0x90, 0x90]),
+            ("RIP-relative indirect call", &[0xFF, 0x15, 0, 0, 0, 0]),
+            ("RIP-relative indirect jmp", &[0xFF, 0x25, 0, 0, 0, 0]),
+            (
+                "near return inside prologue",
+                &[0xC3, 0x90, 0x90, 0x90, 0x90],
+            ),
             ("too long (>32 bytes)", &[0x90; 33]),
         ];
         for (name, code) in rejected {
             let base = code.as_ptr() as usize;
             let mut batch = Changes::new(base, code.len() as u32);
-            // SAFETY: the test discards the batch without applying it.
-            unsafe {
-                assert!(
-                    !installer(&mut batch).entry(base, code, v1, None),
-                    "v1 accepted {name}"
-                );
-                assert!(
-                    !installer_ex(&mut batch).entry_ex(base, code, Some(v2), None, None),
-                    "v2 accepted {name}"
-                );
-            }
+            batch.begin_mod("alpha");
+            assert!(
+                !batch.stage_entry(base, code, Some(noop), None, 0, std::ptr::null()),
+                "entry accepted {name}"
+            );
         }
     }
 
     #[test]
-    fn a_direct_call_can_skip_a_gated_entry_without_losing_arguments() {
+    fn a_direct_call_can_skip_a_gated_entry_and_passes_system_v_user_context() {
         // Win64 caller reserves shadow space and calls the adjacent add function.
         let image = [
-            0x48, 0x83, 0xec, 0x28, 0xe8, 5, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3, 0x8d, 0x04,
-            0x11, 0x90, 0x90, 0xc3, // lea eax,[rcx+rdx]; nop; nop; ret
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 5, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x8D, 0x04,
+            0x11, 0x90, 0x90, 0xC3, // lea eax,[rcx+rdx]; nop; nop; ret
         ];
         let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
-        let mut install = installer(&mut batch);
-        unsafe extern "win64" fn entry(regs: *mut Regs) {
-            // SAFETY: the thunk passes its saved Win64 registers.
-            unsafe { (*regs).rdx = 100 };
+        batch.begin_mod("alpha");
+
+        unsafe extern "C" fn entry(user: usize, regs: *mut Regs) {
+            // SAFETY: the thunk passes `user` and its saved `Regs` frame via System V ABI.
+            unsafe { (*regs).rdx = user as u64 };
         }
-        unsafe extern "win64" fn call(regs: *mut Regs) {
+        unsafe extern "C" fn call(user: usize, regs: *mut Regs) {
             // SAFETY: as above.
             let regs = unsafe { &mut *regs };
-            regs.rax = if regs.rcx == 1 { 42 } else { 0 };
+            regs.rax = if regs.rcx == 1 { user as u64 } else { 0 };
         }
+
         let gate = AtomicU64::new(0);
-        // SAFETY: the test owns this function and gate until the last call. No other thread calls it.
+        assert!(!batch.stage_entry(
+            base + 14,
+            &image[14..18],
+            Some(entry),
+            None,
+            100,
+            gate.as_ptr().cast_const()
+        ));
+        assert!(batch.stage_entry(
+            base + 14,
+            &image[14..19],
+            Some(entry),
+            None,
+            100,
+            gate.as_ptr().cast_const()
+        ));
+        assert!(!batch.stage_call(
+            base + 4,
+            base + 13,
+            Some(call),
+            None,
+            42,
+            std::ptr::null(),
+            true
+        ));
+        assert!(batch.stage_call(
+            base + 4,
+            base + 14,
+            Some(call),
+            None,
+            42,
+            std::ptr::null(),
+            true
+        ));
+        // SAFETY: the test owns this function and gate until the last call.
         let add = unsafe {
-            assert!(!install.entry(base + 14, &image[14..18], entry, Some(&gate)));
-            assert!(install.entry(base + 14, &image[14..19], entry, Some(&gate)));
-            assert!(!install.call(base + 4, base + 13, call, None, true));
-            assert!(install.call(base + 4, base + 14, call, None, true));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(base)
         };
@@ -1304,54 +1368,63 @@ mod tests {
         let disp = i32::try_from(page as isize - 6).unwrap();
         let [d0, d1, d2, d3] = disp.to_le_bytes();
         // mov eax, [rip + disp32] (6 bytes); add eax, ecx; ret
-        let code = [0x8b, 0x05, d0, d1, d2, d3, 0x01, 0xc8, 0xc3];
+        let code = [0x8B, 0x05, d0, d1, d2, d3, 0x01, 0xC8, 0xC3];
         let (code_ptr, data_ptr) = pengvin_linux::mem::code_with_data(&code, 4).unwrap();
         let base = code_ptr.as_ptr() as usize;
         let slot = data_ptr.as_ptr().cast::<u32>();
         // SAFETY: `code_with_data` allocated a writable data page adjacent to `code_ptr`.
         unsafe { slot.write(100) };
 
-        unsafe extern "win64" fn before(regs: *mut RegsEx) {
-            // SAFETY: saved `RegsEx` frame on the test thread stack.
-            unsafe { (*regs).rcx += 10 };
+        unsafe extern "C" fn before(user: usize, regs: *mut Regs) {
+            // SAFETY: saved `Regs` frame on the test thread stack.
+            unsafe { (*regs).rcx += user as u64 };
         }
-        unsafe extern "win64" fn after(regs: *mut RegsEx) {
+        unsafe extern "C" fn after(user: usize, regs: *mut Regs) {
             // SAFETY: as above.
-            unsafe { (*regs).rax *= 3 };
+            unsafe { (*regs).rax *= (user / 3) as u64 };
         }
 
         let mut batch = Changes::new(base, (page + 4) as u32);
-        let mut install = installer_ex(&mut batch);
+        batch.begin_mod("alpha");
+        assert!(batch.stage_entry(
+            base,
+            &code[..6],
+            Some(before),
+            Some(after),
+            10,
+            std::ptr::null()
+        ));
         // SAFETY: 6-byte RIP-relative load is one whole sequential instruction in an idle image.
         let run = unsafe {
-            assert!(install.entry_ex(base, &code[..6], Some(before), Some(after), None));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(base)
         };
 
+        // 10 / 3 = 3 -> (100 + (23 + 10)) * 3 = 399
         assert_eq!(run(23), 399);
         // SAFETY: exclusive test data page.
         unsafe { slot.write(200) };
+        // (200 + (2 + 10)) * 3 = 636
         assert_eq!(run(2), 636);
     }
 
     #[test]
     fn call_after_hook_preserves_stack_arguments_and_mutates_xmm0() {
         let image = [
-            0x48, 0x83, 0xec, 0x38, // 0..4:   sub rsp, 0x38
-            0x8b, 0x44, 0x24, 0x60, // 4..8:   mov eax, [rsp + 0x60] (5th arg)
+            0x48, 0x83, 0xEC, 0x38, // 0..4:   sub rsp, 0x38
+            0x8B, 0x44, 0x24, 0x60, // 4..8:   mov eax, [rsp + 0x60] (5th arg)
             0x89, 0x44, 0x24, 0x20, // 8..12:  mov [rsp + 0x20], eax (outgoing 5th arg)
-            0xe8, 0x05, 0x00, 0x00, 0x00, // 12..17: call +5 (target = 22)
-            0x48, 0x83, 0xc4, 0x38, // 17..21: add rsp, 0x38
-            0xc3, // 21..22: ret
-            0xf3, 0x0f, 0x58, 0x44, 0x24, 0x28, // 22..28: addss xmm0, [rsp + 0x28]
-            0xc3, // 28..29: ret
+            0xE8, 0x05, 0x00, 0x00, 0x00, // 12..17: call +5 (target = 22)
+            0x48, 0x83, 0xC4, 0x38, // 17..21: add rsp, 0x38
+            0xC3, // 21..22: ret
+            0xF3, 0x0F, 0x58, 0x44, 0x24, 0x28, // 22..28: addss xmm0, [rsp + 0x28]
+            0xC3, // 28..29: ret
         ];
         let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
-        let mut install = installer_ex(&mut batch);
+        batch.begin_mod("alpha");
 
-        unsafe extern "win64" fn before(regs: *mut RegsEx) {
+        unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
             // SAFETY: `regs` is the active frame; `[regs.rsp + 0x28]` is the outgoing 5th argument.
             let regs = unsafe { &mut *regs };
             let fifth = unsafe {
@@ -1361,19 +1434,25 @@ mod tests {
                     .read_unaligned()
             };
             assert_eq!(fifth, 4.25);
-            let x0 = f32::from_le_bytes(regs.xmm[0][..4].try_into().unwrap());
-            regs.xmm[0][..4].copy_from_slice(&(x0 + 0.5).to_le_bytes());
+            regs.set_xmm_f32(0, regs.xmm_f32(0) + 0.5);
         }
-        unsafe extern "win64" fn after(regs: *mut RegsEx) {
+        unsafe extern "C" fn after(_user: usize, regs: *mut Regs) {
             // SAFETY: `regs` holds callee return registers, including `xmm0`.
             let regs = unsafe { &mut *regs };
-            let x0 = f32::from_le_bytes(regs.xmm[0][..4].try_into().unwrap());
-            regs.xmm[0][..4].copy_from_slice(&(x0 * 2.0).to_le_bytes());
+            regs.set_xmm_f32(0, regs.xmm_f32(0) * 2.0);
         }
 
+        assert!(batch.stage_call(
+            base + 12,
+            base + 22,
+            Some(before),
+            Some(after),
+            0,
+            std::ptr::null(),
+            false
+        ));
         // SAFETY: `base + 12` is a direct Win64 call to `base + 22` in an idle private page.
         let run = unsafe {
-            assert!(install.call_ex(base + 12, base + 22, Some(before), Some(after), None, false));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(f32, f32, f32, f32, f32) -> f32>(base)
         };
@@ -1381,90 +1460,93 @@ mod tests {
     }
 
     #[test]
-    fn regs_ex_preserves_and_mutates_callee_saved_gprs_and_high_xmms() {
+    fn regs_preserves_and_mutates_callee_saved_gprs_and_high_xmms_across_system_v_bridge() {
         let mut code = Vec::new();
         code.extend([0x41, 0x54]); // push r12
         code.extend([0x41, 0x57]); // push r15
         code.push(0x53); // push rbx
-        code.extend([0x48, 0x83, 0xec, 0x30]); // sub rsp, 0x30
-        code.extend([0x44, 0x0f, 0x11, 0x7c, 0x24, 0x20]); // movups [rsp + 0x20], xmm15
-        code.extend([0x48, 0x89, 0xcb]); // mov rbx, rcx
-        code.extend([0x49, 0xbc]);
+        code.extend([0x48, 0x83, 0xEC, 0x30]); // sub rsp, 0x30
+        code.extend([0x44, 0x0F, 0x11, 0x7C, 0x24, 0x20]); // movups [rsp + 0x20], xmm15
+        code.extend([0x48, 0x89, 0xCB]); // mov rbx, rcx
+        code.extend([0x49, 0xBC]);
         code.extend(0x1111_2222_3333_4444u64.to_le_bytes()); // movabs r12, ...
-        code.extend([0x49, 0xbf]);
+        code.extend([0x49, 0xBF]);
         code.extend(0x5555_6666_7777_8888u64.to_le_bytes()); // movabs r15, ...
-        code.extend([0x44, 0x0f, 0x10, 0x3b]); // movups xmm15, [rbx]
+        code.extend([0x44, 0x0F, 0x10, 0x3B]); // movups xmm15, [rbx]
         let call_off = code.len();
-        code.extend([0xe8, 0, 0, 0, 0]); // call inner
-        code.extend([0x44, 0x0f, 0x11, 0x3b]); // movups [rbx], xmm15
-        code.extend([0x4c, 0x89, 0xe0]); // mov rax, r12
-        code.extend([0x4c, 0x01, 0xf8]); // add rax, r15
-        code.extend([0x44, 0x0f, 0x10, 0x7c, 0x24, 0x20]); // movups xmm15, [rsp + 0x20]
-        code.extend([0x48, 0x83, 0xc4, 0x30]); // add rsp, 0x30
-        code.push(0x5b); // pop rbx
-        code.extend([0x41, 0x5f]); // pop r15
-        code.extend([0x41, 0x5c]); // pop r12
-        code.push(0xc3); // ret
+        code.extend([0xE8, 0, 0, 0, 0]); // call inner
+        code.extend([0x44, 0x0F, 0x11, 0x3B]); // movups [rbx], xmm15
+        code.extend([0x4C, 0x89, 0xE0]); // mov rax, r12
+        code.extend([0x4C, 0x01, 0xF8]); // add rax, r15
+        code.extend([0x44, 0x0F, 0x10, 0x7C, 0x24, 0x20]); // movups xmm15, [rsp + 0x20]
+        code.extend([0x48, 0x83, 0xC4, 0x30]); // add rsp, 0x30
+        code.push(0x5B); // pop rbx
+        code.extend([0x41, 0x5F]); // pop r15
+        code.extend([0x41, 0x5C]); // pop r12
+        code.push(0xC3); // ret
         let inner_off = code.len();
-        code.extend([0x90, 0x90, 0x90, 0x90, 0x90, 0xc3]); // nop * 5; ret
+        code.extend([0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]); // nop * 5; ret
         let rel = (inner_off as i32) - ((call_off + 5) as i32);
         code[call_off + 1..call_off + 5].copy_from_slice(&rel.to_le_bytes());
 
         let base = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, code.len() as u32);
-        let mut install = installer_ex(&mut batch);
+        batch.begin_mod("alpha");
 
-        unsafe extern "win64" fn inspect_and_mutate(regs: *mut RegsEx) {
-            // SAFETY: `regs` points to the thunk's saved `RegsEx` frame.
+        unsafe extern "C" fn inspect_and_mutate(user: usize, regs: *mut Regs) {
+            assert_eq!(user, 0xCAFE_BABE);
+            // SAFETY: `regs` points to the thunk's saved `Regs` frame.
             let regs = unsafe { &mut *regs };
             assert_eq!(regs.r12, 0x1111_2222_3333_4444);
             assert_eq!(regs.r15, 0x5555_6666_7777_8888);
-            assert_eq!(
-                regs.xmm[15],
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-            );
+            let want_lo = u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
+            let want_hi = u64::from_le_bytes([9, 10, 11, 12, 13, 14, 15, 16]);
+            assert_eq!(regs.xmm[15], [want_lo, want_hi]);
             regs.r12 = 10;
             regs.r15 = 32;
-            regs.xmm[15] = [0xaa; 16];
+            regs.xmm[15] = [0xAAAA_AAAA_AAAA_AAAA, 0xAAAA_AAAA_AAAA_AAAA];
         }
 
+        assert!(batch.stage_entry(
+            base + inner_off,
+            &[0x90; 5],
+            Some(inspect_and_mutate),
+            None,
+            0xCAFE_BABE,
+            std::ptr::null(),
+        ));
         // SAFETY: `inner_off` starts with 5 NOPs in an idle private code page.
         let run = unsafe {
-            assert!(install.entry_ex(
-                base + inner_off,
-                &[0x90; 5],
-                Some(inspect_and_mutate),
-                None,
-                None,
-            ));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(*mut [u8; 16]) -> u64>(base)
         };
 
         let mut xmm_buf = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         assert_eq!(run(&mut xmm_buf), 42);
-        assert_eq!(xmm_buf, [0xaa; 16]);
+        assert_eq!(xmm_buf, [0xAA; 16]);
     }
 
     #[test]
-    fn chained_hooks_run_before_in_order_after_in_reverse_and_stop_on_skip() {
-        static TRACE: AtomicU64 = AtomicU64::new(0);
-        fn record(tag: u64) {
-            let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    fn chained_hooks_across_mods_run_before_in_order_after_in_reverse_and_stop_on_skip() {
+        let trace = AtomicU64::new(0);
+        fn record(user: usize, tag: u64) {
+            // SAFETY: `user` points at the test-local `AtomicU64`.
+            let slot = unsafe { &*(user as *const AtomicU64) };
+            let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some((v << 4) | tag)
             });
         }
 
         let image = [
-            0x48, 0x83, 0xec, 0x28, 0xe8, 5, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3, 0x8d, 0x04,
-            0x11, 0x90, 0x90, 0xc3,
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 5, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x8D, 0x04,
+            0x11, 0x90, 0x90, 0xC3,
         ];
         let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
-        let mut install = installer_ex(&mut batch);
+        let trace_ptr = std::ptr::from_ref(&trace) as usize;
 
-        unsafe extern "win64" fn c1_before(regs: *mut RegsEx) {
-            record(1);
+        unsafe extern "C" fn c1_before(user: usize, regs: *mut Regs) {
+            record(user, 1);
             let regs = unsafe { &mut *regs };
             if regs.rcx == 99 {
                 regs.rax = 777;
@@ -1473,330 +1555,311 @@ mod tests {
                 regs.rcx += 1;
             }
         }
-        unsafe extern "win64" fn c1_after(regs: *mut RegsEx) {
-            record(9);
+        unsafe extern "C" fn c1_after(user: usize, regs: *mut Regs) {
+            record(user, 9);
             unsafe { (*regs).rax += 1000 };
         }
-        unsafe extern "win64" fn c2_before(regs: *mut RegsEx) {
-            record(2);
+        unsafe extern "C" fn c2_before(user: usize, regs: *mut Regs) {
+            record(user, 2);
             unsafe { (*regs).rcx *= 2 };
         }
-        unsafe extern "win64" fn c2_after(regs: *mut RegsEx) {
-            record(8);
+        unsafe extern "C" fn c2_after(user: usize, regs: *mut Regs) {
+            record(user, 8);
             unsafe { (*regs).rax *= 2 };
         }
-        unsafe extern "win64" fn e1_before(regs: *mut RegsEx) {
-            record(3);
+        unsafe extern "C" fn e1_before(user: usize, regs: *mut Regs) {
+            record(user, 3);
             unsafe { (*regs).rdx += 10 };
         }
-        unsafe extern "win64" fn e1_after(regs: *mut RegsEx) {
-            record(7);
+        unsafe extern "C" fn e1_after(user: usize, regs: *mut Regs) {
+            record(user, 7);
             unsafe { (*regs).rax += 100 };
         }
-        unsafe extern "win64" fn e2_before_v1(regs: *mut Regs) {
-            record(4);
+        unsafe extern "C" fn e2_before(user: usize, regs: *mut Regs) {
+            record(user, 4);
             unsafe { (*regs).rdx *= 2 };
         }
-        unsafe extern "win64" fn e3_before(regs: *mut RegsEx) {
-            record(5);
+        unsafe extern "C" fn e3_before(user: usize, regs: *mut Regs) {
+            record(user, 5);
             unsafe { (*regs).rdx += 1 };
         }
-        unsafe extern "win64" fn e3_after(regs: *mut RegsEx) {
-            record(6);
+        unsafe extern "C" fn e3_after(user: usize, regs: *mut Regs) {
+            record(user, 6);
             unsafe { (*regs).rax += 5 };
         }
 
         let gate_e1 = AtomicU64::new(1);
-        // SAFETY: private idle image; `gate_e1` outlives all calls in this test.
+
+        batch.begin_mod("mod-a");
+        assert!(batch.stage_call(
+            base + 4,
+            base + 14,
+            Some(c1_before),
+            Some(c1_after),
+            trace_ptr,
+            std::ptr::null(),
+            true
+        ));
+        assert!(batch.stage_entry(
+            base + 14,
+            &image[14..19],
+            Some(e1_before),
+            Some(e1_after),
+            trace_ptr,
+            gate_e1.as_ptr().cast_const(),
+        ));
+
+        batch.begin_mod("mod-b");
+        assert!(batch.stage_call(
+            base + 4,
+            base + 14,
+            Some(c2_before),
+            Some(c2_after),
+            trace_ptr,
+            std::ptr::null(),
+            false
+        ));
+        assert!(batch.stage_entry(
+            base + 14,
+            &image[14..19],
+            Some(e2_before),
+            None,
+            trace_ptr,
+            std::ptr::null(),
+        ));
+
+        batch.begin_mod("mod-c");
+        assert!(batch.stage_entry(
+            base + 14,
+            &image[14..19],
+            Some(e3_before),
+            Some(e3_after),
+            trace_ptr,
+            std::ptr::null(),
+        ));
+
+        assert!(
+            batch.collisions().is_empty(),
+            "exact-site hook chaining across mods must not record collisions"
+        );
+
+        // SAFETY: private idle image; `gate_e1` and `trace` outlive all calls in this test.
         let add = unsafe {
-            assert!(install.call_ex(
-                base + 4,
-                base + 14,
-                Some(c1_before),
-                Some(c1_after),
-                None,
-                true
-            ));
-            assert!(install.call_ex(
-                base + 4,
-                base + 14,
-                Some(c2_before),
-                Some(c2_after),
-                None,
-                false
-            ));
-            assert!(install.entry_ex(
-                base + 14,
-                &image[14..19],
-                Some(e1_before),
-                Some(e1_after),
-                Some(&gate_e1),
-            ));
-            assert!(install.entry(base + 14, &image[14..19], e2_before_v1, None));
-            assert!(install.entry_ex(
-                base + 14,
-                &image[14..19],
-                Some(e3_before),
-                Some(e3_after),
-                None,
-            ));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(base)
         };
 
-        TRACE.store(0, Ordering::Relaxed);
+        trace.store(0, Ordering::Relaxed);
         assert_eq!(add(3, 4), 1284);
-        assert_eq!(TRACE.load(Ordering::Relaxed), 0x1_2345_6789);
+        assert_eq!(trace.load(Ordering::Relaxed), 0x1_2345_6789);
 
         gate_e1.store(0, Ordering::Relaxed);
-        TRACE.store(0, Ordering::Relaxed);
+        trace.store(0, Ordering::Relaxed);
         assert_eq!(add(3, 4), 1044);
-        assert_eq!(TRACE.load(Ordering::Relaxed), 0x124_5689);
+        assert_eq!(trace.load(Ordering::Relaxed), 0x124_5689);
 
-        TRACE.store(0, Ordering::Relaxed);
+        trace.store(0, Ordering::Relaxed);
         assert_eq!(add(99, 4), 777);
-        assert_eq!(TRACE.load(Ordering::Relaxed), 0x1);
+        assert_eq!(trace.load(Ordering::Relaxed), 0x1);
     }
 
     #[test]
-    fn shared_sites_reject_partial_overlaps_mismatched_expectations_and_patch_mixing() {
-        unsafe extern "win64" fn noop(_: *mut RegsEx) {}
+    fn shared_sites_reject_and_record_collisions_for_overlaps_and_patch_mixing() {
+        unsafe extern "C" fn noop(_: usize, _: *mut Regs) {}
 
         // 0..14: Win64 caller (`call` at 4..9 -> 14); 14..23: `lea eax,[rcx+rdx]; nop*5; ret`;
         // 23..29: `nop*6` scratch sled for patch/hook overlap checks.
         let image = [
-            0x48, 0x83, 0xec, 0x28, 0xe8, 5, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3, 0x8d, 0x04,
-            0x11, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 5, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x8D, 0x04,
+            0x11, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         ];
         let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
-        let mut install = installer_ex(&mut batch);
 
-        // SAFETY: private idle image; invalid staging calls mutate nothing.
-        unsafe {
-            assert!(install.patch(base + 23, &[0x90; 5], &[0xcc; 5]));
-            assert!(install.entry_ex(base + 14, &image[14..19], Some(noop), None, None));
-            assert!(install.call_ex(base + 4, base + 14, Some(noop), None, None, false));
+        batch.begin_mod("alpha");
+        assert!(batch.stage_patch(base + 23, &[0x90; 5], &[0xCC; 5]));
+        assert!(batch.stage_entry(
+            base + 14,
+            &image[14..19],
+            Some(noop),
+            None,
+            0,
+            std::ptr::null()
+        ));
+        assert!(batch.stage_call(
+            base + 4,
+            base + 14,
+            Some(noop),
+            None,
+            0,
+            std::ptr::null(),
+            false
+        ));
 
-            // Mixing raw patches and hooks (exact range or partial overlap).
-            assert!(!install.entry_ex(base + 23, &[0x90; 5], Some(noop), None, None));
-            assert!(!install.entry_ex(base + 24, &[0x90; 5], Some(noop), None, None));
-            assert!(!install.patch(base + 14, &image[14..19], &[0x90; 5]));
-            assert!(!install.patch(base + 4, &image[4..9], &[0x90; 5]));
+        batch.begin_mod("beta");
+        // Mixing raw patches and hooks across mods records collisions.
+        assert!(!batch.stage_entry(base + 23, &[0x90; 5], Some(noop), None, 0, std::ptr::null()));
+        assert!(!batch.stage_entry(base + 24, &[0x90; 5], Some(noop), None, 0, std::ptr::null()));
+        assert!(!batch.stage_patch(base + 14, &image[14..19], &[0x90; 5]));
+        assert!(!batch.stage_patch(base + 4, &image[4..9], &[0x90; 5]));
 
-            // Entry hook partial overlap, length mismatch, and expected-bytes mismatch.
-            assert!(!install.entry_ex(base + 17, &image[17..22], Some(noop), None, None));
-            assert!(!install.entry_ex(base + 14, &image[14..20], Some(noop), None, None));
-            assert!(!install.entry_ex(base + 14, &[0x90; 5], Some(noop), None, None));
+        // Entry hook partial overlap and length mismatch record hook collisions.
+        assert!(!batch.stage_entry(
+            base + 17,
+            &image[17..22],
+            Some(noop),
+            None,
+            0,
+            std::ptr::null()
+        ));
+        assert!(!batch.stage_entry(
+            base + 14,
+            &image[14..20],
+            Some(noop),
+            None,
+            0,
+            std::ptr::null()
+        ));
 
-            // Call hook target mismatch, invalid skippable-without-before, empty callbacks, bad size.
-            assert!(!install.call_ex(base + 4, base + 15, Some(noop), None, None, false));
-            assert!(!install.call_ex(base + 4, base + 14, None, Some(noop), None, true));
-            assert!(!install.entry_ex(base + 14, &image[14..19], None, None, None));
+        // Invalid callbacks/args rejected cleanly.
+        assert!(!batch.stage_call(
+            base + 4,
+            base + 14,
+            None,
+            Some(noop),
+            0,
+            std::ptr::null(),
+            true
+        ));
+        assert!(!batch.stage_entry(base + 14, &image[14..19], None, None, 0, std::ptr::null()));
 
-            let skippable_no_before = HookEx {
-                size: size_of::<HookEx>() as u32,
-                before: None,
-                after: Some(noop),
-                gate: std::ptr::null(),
-                call_target: 0,
-                skippable: true,
-            };
-            assert!(!stage_ex(
-                std::ptr::from_mut(&mut batch).cast(),
-                base + 14,
-                image[14..19].as_ptr(),
-                5,
-                &skippable_no_before
-            ));
-
-            let undersized = HookEx {
-                size: 8,
-                before: Some(noop),
-                after: None,
-                gate: std::ptr::null(),
-                call_target: 0,
-                skippable: false,
-            };
-            assert!(!stage_ex(
-                std::ptr::from_mut(&mut batch).cast(),
-                base + 14,
-                image[14..19].as_ptr(),
-                5,
-                &undersized
-            ));
-        }
+        let cols = batch.collisions();
+        assert_eq!(cols.len(), 6);
+        assert!(
+            cols.iter()
+                .all(|c| c.owner == "alpha" && c.requester == "beta")
+        );
+        assert_eq!(
+            cols[0],
+            HookCollision {
+                address: base + 23,
+                owner: "alpha".into(),
+                requester: "beta".into(),
+                kind: "hook"
+            }
+        );
+        assert_eq!(
+            cols[2],
+            HookCollision {
+                address: base + 14,
+                owner: "alpha".into(),
+                requester: "beta".into(),
+                kind: "patch"
+            }
+        );
     }
 
     #[test]
-    fn skippable_entry_ex_returns_early_on_nonzero_rax_and_proceeds_on_zero() {
-        static TRACE: AtomicU64 = AtomicU64::new(0);
-        fn note(tag: u64) {
-            let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some((v << 4) | tag)
-            });
-        }
-
-        // Body: `lea eax, [rcx + rdx]; nop; nop; ret` (6 bytes, prologue is first 5 bytes).
-        let image = [0x8d, 0x04, 0x11, 0x90, 0x90, 0xc3];
-        let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
+    fn rollback_mod_removes_failed_mod_patches_hooks_and_collisions_preserving_earlier_mods() {
+        // 0..6: `lea eax, [rcx + rdx]; nop; nop; ret`; 6..10: `nop * 4` patch area.
+        let image = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90];
+        let code = pengvin_linux::mem::code(&image).unwrap();
+        let base = code.as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
 
-        unsafe extern "win64" fn first_before(regs: *mut RegsEx) {
-            note(1);
-            // SAFETY: saved `RegsEx` frame on this thread's stack.
-            let regs = unsafe { &mut *regs };
-            if regs.rcx == 7 {
-                regs.rax = 999;
-            } else {
-                regs.rax = 0;
-                regs.rcx += 10;
-            }
-        }
-        unsafe extern "win64" fn first_after(regs: *mut RegsEx) {
-            note(4);
-            // SAFETY: as above.
-            unsafe { (*regs).rax += 1 };
-        }
-        unsafe extern "win64" fn second_before(regs: *mut RegsEx) {
-            note(2);
-            // SAFETY: as above.
-            unsafe { (*regs).rdx += 20 };
-        }
-        unsafe extern "win64" fn second_after(regs: *mut RegsEx) {
-            note(3);
-            // SAFETY: as above.
-            unsafe { (*regs).rax *= 2 };
+        unsafe extern "C" fn add_user_to_rcx(user: usize, regs: *mut Regs) {
+            // SAFETY: saved `Regs` frame.
+            unsafe { (*regs).rcx += user as u64 };
         }
 
-        let hook1 = HookEx {
-            size: size_of::<HookEx>() as u32,
-            before: Some(first_before),
-            after: Some(first_after),
-            gate: std::ptr::null(),
-            call_target: 0,
-            skippable: true,
-        };
-        let hook2 = HookEx {
-            size: size_of::<HookEx>() as u32,
-            before: Some(second_before),
-            after: Some(second_after),
-            gate: std::ptr::null(),
-            call_target: 0,
-            skippable: false,
-        };
+        batch.begin_mod("good-mod");
+        assert!(batch.stage_entry(
+            base,
+            &image[..5],
+            Some(add_user_to_rcx),
+            None,
+            10,
+            std::ptr::null()
+        ));
+        assert!(batch.stage_patch(base + 6, &[0x90; 2], &[0xCC; 2]));
+
+        batch.begin_mod("failing-mod");
+        // Chained hook at same site, non-overlapping patch, and a collision against good-mod.
+        assert!(batch.stage_entry(
+            base,
+            &image[..5],
+            Some(add_user_to_rcx),
+            None,
+            1000,
+            std::ptr::null()
+        ));
+        assert!(batch.stage_patch(base + 8, &[0x90; 2], &[0xDD; 2]));
+        assert!(!batch.stage_patch(base + 6, &[0x90; 2], &[0xEE; 2]));
+        assert_eq!(batch.collisions().len(), 1);
+
+        // Rolling back `failing-mod` strips all of its staged work and collisions while keeping `good-mod`.
+        batch.rollback_mod("failing-mod");
+        assert!(batch.collisions().is_empty());
 
         // SAFETY: private idle code page.
         let func = unsafe {
-            assert!(stage_ex(
-                std::ptr::from_mut(&mut batch).cast(),
-                base,
-                image[..5].as_ptr(),
-                5,
-                &hook1,
-            ));
-            assert!(stage_ex(
-                std::ptr::from_mut(&mut batch).cast(),
-                base,
-                image[..5].as_ptr(),
-                5,
-                &hook2,
-            ));
             batch.apply().unwrap();
             std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(base)
         };
-
-        // Skip path: `first_before` sets rax = 999, skipping `second_before`, body, and both `after` hooks.
-        TRACE.store(0, Ordering::Relaxed);
-        assert_eq!(func(7, 5), 999);
-        assert_eq!(TRACE.load(Ordering::Relaxed), 0x1);
-
-        // Proceed path: `rcx` becomes 15, `rdx` becomes 25, body returns 40, `second_after` -> 80, `first_after` -> 81.
-        TRACE.store(0, Ordering::Relaxed);
-        assert_eq!(func(5, 5), 81);
-        assert_eq!(TRACE.load(Ordering::Relaxed), 0x1234);
+        // Only `good-mod`'s +10 hook runs (not `failing-mod`'s +1000).
+        assert_eq!(func(3, 4), 17);
+        // Only `good-mod`'s patch at 6..8 was written; 8..10 stays untouched NOPs.
+        let tail = unsafe { std::slice::from_raw_parts((base + 6) as *const u8, 4) };
+        assert_eq!(tail, &[0xCC, 0xCC, 0x90, 0x90]);
     }
 
     #[test]
     fn entry_trampoline_invokes_original_directly_bypassing_hook() {
-        static HOOK_HITS: AtomicU64 = AtomicU64::new(0);
+        let hits = AtomicU64::new(0);
+        let hits_ptr = std::ptr::from_ref(&hits) as usize;
 
         // `lea eax, [rcx + rdx]; nop; nop; ret`
-        let image = [0x8d, 0x04, 0x11, 0x90, 0x90, 0xc3];
+        let image = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
         let base = pengvin_linux::mem::code(&image).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, image.len() as u32);
-        let original_slot = Arc::new(AtomicUsize::new(0));
+        batch.begin_mod("alpha");
 
-        unsafe extern "win64" fn before(regs: *mut RegsEx) {
-            HOOK_HITS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: saved `RegsEx` frame.
-            unsafe { (*regs).rcx += 100 };
+        unsafe extern "C" fn before(user: usize, regs: *mut Regs) {
+            // SAFETY: `user` points at test-local `AtomicU64`; `regs` is the saved frame.
+            unsafe {
+                (*(user as *const AtomicU64)).fetch_add(1, Ordering::Relaxed);
+                (*regs).rcx += 100;
+            }
         }
-        let hook = HookEx {
-            size: size_of::<HookEx>() as u32,
-            before: Some(before),
-            after: None,
-            gate: std::ptr::null(),
-            call_target: 0,
-            skippable: false,
-        };
-        assert!(batch.stage_ex_with_trampoline(base, &image[..5], &hook, Arc::clone(&original_slot)));
-        assert_eq!(original_slot.load(Ordering::Acquire), 0);
+        assert!(batch.stage_entry(
+            base,
+            &image[..5],
+            Some(before),
+            None,
+            hits_ptr,
+            std::ptr::null()
+        ));
 
         // SAFETY: private idle code page.
         unsafe { batch.apply().unwrap() };
 
-        let tramp_addr = original_slot.load(Ordering::Acquire);
-        assert_ne!(tramp_addr, 0);
-        assert_eq!(trampoline_for(base), Some(tramp_addr));
-
+        let tramp_addr = trampoline_for(base).expect("staged entry publishes trampoline");
         // SAFETY: `base` and `tramp_addr` share the Win64 `fn(u32, u32) -> u32` signature.
-        let hooked = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(base) };
+        let hooked =
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(base) };
         let original =
             unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(tramp_addr) };
 
-        HOOK_HITS.store(0, Ordering::Relaxed);
         assert_eq!(hooked(3, 4), 107);
-        assert_eq!(HOOK_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Direct trampoline call runs the original prologue + body without triggering `before`.
         assert_eq!(original(3, 4), 7);
-        assert_eq!(HOOK_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn prologue_relocates_short_jcc_jmp_call_and_prologues_longer_than_19_bytes() {
-        // Function A (24-byte displaced prologue with `test ecx, ecx`, `jz short .zero`, `call helper`,
-        // `nop` sled, followed by `add eax, 100; ret`):
-        //   0..2:   test ecx, ecx          (85 C9)
-        //   2..4:   jz short .zero         (74 rel8 -> targets offset 32)
-        //   4..9:   call helper            (E8 rel32 -> targets offset 40)
-        //   9..24:  15 x nop               (total displaced prologue = 24 bytes > 19)
-        //  24..27:  add eax, 100           (83 C0 64)
-        //  27..31:  add rsp, 0x28          (48 83 C4 28)
-        //  31..32:  ret                    (C3)
-        // Wait: caller needs stack alignment for `call helper`, so put `sub rsp, 0x28` first:
-        //   0..4:   sub rsp, 0x28          (48 83 EC 28)
-        //   4..6:   test ecx, ecx          (85 C9)
-        //   6..8:   jz short .zero         (74 rel8)
-        //   8..13:  call helper            (E8 rel32)
-        //  13..24:  11 x nop               (total displaced prologue = 24 bytes!)
-        //  24..27:  add eax, 100           (83 C0 64)
-        //  27..31:  add rsp, 0x28          (48 83 C4 28)
-        //  31..32:  ret                    (C3)
-        // .zero (offset 32):
-        //  32..37:  mov eax, 777           (B8 09 03 00 00)
-        //  37..41:  add rsp, 0x28          (48 83 C4 28)
-        //  41..42:  ret                    (C3)
-        // helper (offset 48):
-        //  48..52:  lea eax, [rcx*2 + 1]   (8D 44 09 01)
-        //  52..53:  ret                    (C3)
-        //
-        // Function B (at offset 64, displaced prologue = 5 bytes: `eb +5` short jmp + 3 nops):
-        //  64..66:  jmp short +5 (to 71)   (EB 05)
-        //  66..69:  nop * 3                (90 90 90)
-        //  69..71:  ud2                    (0F 0B - must be jumped over!)
-        //  71..77:  mov eax, ecx; add eax, 5; ret (89 C8 83 C0 05 C3)
         let mut code = vec![0x90u8; 80];
         // Func A
         code[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
@@ -1805,7 +1868,6 @@ mod tests {
         let call_rel = (48i32) - 13i32;
         code[8] = 0xE8;
         code[9..13].copy_from_slice(&call_rel.to_le_bytes());
-        // 13..24 are already 0x90 (11 nops -> 24-byte prologue)
         code[24..32].copy_from_slice(&[0x83, 0xC0, 0x64, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
         // .zero at 32
         code[32..42].copy_from_slice(&[0xB8, 0x09, 0x03, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
@@ -1818,38 +1880,40 @@ mod tests {
 
         let base = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
         let mut batch = Changes::new(base, code.len() as u32);
-        let mut install = installer_ex(&mut batch);
+        batch.begin_mod("alpha");
 
-        unsafe extern "win64" fn bump_arg(regs: *mut RegsEx) {
-            // SAFETY: saved `RegsEx` frame.
+        unsafe extern "C" fn bump_arg(_user: usize, regs: *mut Regs) {
+            // SAFETY: saved `Regs` frame.
             let regs = unsafe { &mut *regs };
             if regs.rcx != 0 {
                 regs.rcx += 1;
             }
         }
 
+        assert!(batch.stage_entry(base, &code[..24], Some(bump_arg), None, 0, std::ptr::null()));
+        assert!(batch.stage_entry(
+            base + 64,
+            &code[64..69],
+            Some(bump_arg),
+            None,
+            0,
+            std::ptr::null()
+        ));
         // SAFETY: private idle code page.
-        unsafe {
-            assert!(install.entry_ex(base, &code[..24], Some(bump_arg), None, None));
-            assert!(install.entry_ex(base + 64, &code[64..69], Some(bump_arg), None, None));
-            batch.apply().unwrap();
-        }
+        unsafe { batch.apply().unwrap() };
 
         // SAFETY: valid Win64 functions on our private code page.
         let func_a = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(base) };
         let func_b =
             unsafe { std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(base + 64) };
 
-        // Branch taken (rcx == 0): jz promoted to rel32 lands on `.zero` -> 777.
         assert_eq!(func_a(0), 777);
-        // Branch not taken (rcx == 5 -> hooked to 6): relocated `call helper` returns 6*2+1=13, +100 = 113.
         assert_eq!(func_a(5), 113);
-        // Short jmp promoted to rel32 jumps over ud2 to `mov eax, ecx; add eax, 5`: (10+1)+5 = 16.
         assert_eq!(func_b(10), 16);
     }
 
     #[test]
-    fn runtime_detour_installs_calls_trampoline_and_restores_original_on_remove() {
+    fn runtime_detour_verifies_expected_bytes_calls_trampoline_and_restores_on_remove() {
         static TRAMP: AtomicUsize = AtomicUsize::new(0);
 
         extern "win64" fn detour_fn(a: u32, b: u32) -> u32 {
@@ -1862,42 +1926,118 @@ mod tests {
         }
 
         // `lea eax, [rcx + rdx]; nop; nop; ret` (6 bytes)
-        let original_code = [0x8d, 0x04, 0x11, 0x90, 0x90, 0xc3];
+        let original_code = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
         let target = pengvin_linux::mem::code(&original_code).unwrap().as_ptr() as usize;
         // SAFETY: private Win64 function on an RX code page.
-        let call = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(target) };
-
+        let call =
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(target) };
         assert_eq!(call(2, 5), 7);
 
-        let installed =
-            install_runtime_detour(target, detour_fn as *const () as usize, None).unwrap();
-        TRAMP.store(installed.trampoline, Ordering::Release);
-        assert_eq!(installed.target, target);
-        assert_eq!(installed.original_bytes, original_code[..5]);
-        assert_eq!(trampoline_for(target), Some(installed.trampoline));
+        // Wrong expected bytes are rejected before patching.
+        assert_eq!(
+            install_runtime_detour(
+                "mod-a",
+                target,
+                Some(&[0x90; 5]),
+                detour_fn as *const () as usize
+            ),
+            Err(RuntimeDetourError::Invalid(
+                "target bytes do not match expected prologue"
+            ))
+        );
+        assert_eq!(call(2, 5), 7);
 
-        // Duplicate install on same target is refused cleanly.
-        assert!(install_runtime_detour(target, detour_fn as *const () as usize, None).is_err());
-
-        // Calling target now routes through detour -> trampoline -> original.
+        // Matching expected bytes install cleanly and expose trampoline.
+        let trampoline = install_runtime_detour(
+            "mod-a",
+            target,
+            Some(&original_code[..5]),
+            detour_fn as *const () as usize,
+        )
+        .unwrap();
+        TRAMP.store(trampoline, Ordering::Release);
+        assert_eq!(trampoline_for(target), Some(trampoline));
         assert_eq!(call(2, 5), 73);
 
-        // Removing restores original bytes and behavior.
-        assert!(remove_runtime_detour(target));
-        assert!(!remove_runtime_detour(target));
+        // Non-owner cannot remove `mod-a`'s detour.
+        assert!(!remove_runtime_detour("mod-b", target));
+        assert_eq!(call(2, 5), 73);
+
+        // Owner removal restores original bytes and behavior.
+        assert!(remove_runtime_detour("mod-a", target));
+        assert!(!remove_runtime_detour("mod-a", target));
         assert_eq!(call(2, 5), 7);
         // SAFETY: target page is readable and restored to original code.
         assert_eq!(
             unsafe { std::slice::from_raw_parts(target as *const u8, original_code.len()) },
             original_code
         );
+
+        // Empty `expected` slice skips verification just like `None`.
+        let tramp2 =
+            install_runtime_detour("mod-a", target, Some(&[]), detour_fn as *const () as usize)
+                .unwrap();
+        TRAMP.store(tramp2, Ordering::Release);
+        assert_eq!(call(2, 5), 73);
+        assert!(remove_runtime_detour("mod-a", target));
+        assert_eq!(call(2, 5), 7);
+    }
+
+    #[test]
+    fn runtime_detour_records_cross_mod_collision_and_scopes_bulk_removal_to_owner() {
+        extern "win64" fn detour_a(a: u32, b: u32) -> u32 {
+            a + b + 100
+        }
+        extern "win64" fn detour_b(a: u32, b: u32) -> u32 {
+            a + b + 200
+        }
+
+        let code = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
+        let target1 = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
+        let target2 = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
+
+        let hooks = RuntimeHooks::new();
+        hooks
+            .install("alpha", target1, None, detour_a as *const () as usize)
+            .unwrap();
+        hooks
+            .install("gamma", target2, None, detour_b as *const () as usize)
+            .unwrap();
+
+        // Cross-mod collision at `target1` (even when passing original expected bytes) records a collision.
+        let want_collision = HookCollision {
+            address: target1,
+            owner: "alpha".to_owned(),
+            requester: "beta".to_owned(),
+            kind: "detour",
+        };
+        assert_eq!(
+            hooks.install(
+                "beta",
+                target1,
+                Some(&code[..5]),
+                detour_b as *const () as usize
+            ),
+            Err(RuntimeDetourError::Collision(want_collision.clone()))
+        );
+        assert_eq!(hooks.collisions(), vec![want_collision]);
+
+        // Bulk removal for `alpha` restores only `target1` and leaves `gamma`'s `target2` active.
+        assert!(!hooks.remove("beta", target1));
+        assert_eq!(hooks.remove_all_for_mod("alpha"), 1);
+        assert_eq!(hooks.trampoline(target1), None);
+        assert!(hooks.trampoline(target2).is_some());
+
+        // Cleanup `gamma`.
+        assert_eq!(hooks.remove_all_for_mod("gamma"), 1);
+        assert_eq!(hooks.trampoline(target2), None);
     }
 
     #[test]
     fn alloc_near_stub_places_executable_code_within_2gib_of_image() {
-        let image = pengvin_linux::mem::code(&[0xc3; 16]).unwrap().as_ptr() as usize;
+        let image = pengvin_linux::mem::code(&[0xC3; 16]).unwrap().as_ptr() as usize;
         // `mov eax, 42; ret`
-        let stub_code = [0xb8, 42, 0, 0, 0, 0xc3];
+        let stub_code = [0xB8, 42, 0, 0, 0, 0xC3];
         let stub = alloc_near_stub(image, 4096, &stub_code).expect("near stub allocated");
         assert!(near::jump(image, stub).is_some());
         // SAFETY: `stub` is sealed RX machine code `mov eax, 42; ret`.

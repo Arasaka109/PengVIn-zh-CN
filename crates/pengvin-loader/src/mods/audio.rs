@@ -1,13 +1,18 @@
-//! One independently stoppable clip per native session. Decoding and opening
-//! a stream are synchronous. Request playback from a mod worker, off the tick.
-use std::ffi::{CStr, c_char, c_void};
+//! Unified ABI v1 mod audio host: 8-slot clips, multi-voice PCM streams, 3D spatial
+//! mixer/driver, and APU PCM tap ownership mapped to [`pengvin_mod::audio::AudioApi`].
+//!
+//! Decoding files and opening streams are synchronous; mods should request playback off
+//! the script tick thread.
+
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use libloading::Library;
-use pengvin_mod::session::{Audio, Streams};
+use pengvin_mod::Utf8;
+use pengvin_mod::audio::{AudioApi, PcmTapFn};
 
 pub trait Clip: Send {
     fn volume(&self, level: f32);
@@ -26,13 +31,30 @@ pub trait StreamSink: Send {
 }
 pub type OpenStream = fn(u32, u16, f32) -> Option<Box<dyn StreamSink>>;
 
+pub type RegisterPcmTap = fn(PcmTapFn, usize) -> u64;
+pub type UnregisterPcmTap = fn(u64) -> bool;
+
+/// Host-supplied audio backend callbacks passed into the mod loader at startup.
+#[derive(Clone, Copy)]
+pub struct AudioHost {
+    pub play_clip: Play,
+    pub open_stream: OpenStream,
+    pub register_pcm_tap: RegisterPcmTap,
+    pub unregister_pcm_tap: UnregisterPcmTap,
+}
+
 pub const MAX_STREAMS: usize = 64;
 pub const MAX_CLIP_SECONDS: usize = 300;
 pub const MAX_CLIP_SLOTS: usize = 8;
+pub const MAX_STREAM_WRITE_SAMPLES: usize = 1 << 20;
 pub const SPATIAL_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_SPATIAL_VOICES: usize = 32;
 
-pub(super) struct Channel {
+const _: () = assert!(MAX_STREAM_WRITE_SAMPLES <= (isize::MAX as usize) / size_of::<f32>());
+
+const MAX_FILE_PATH_BYTES: usize = 4096;
+
+pub(crate) struct Channel {
     play: Play,
     state: Mutex<ChannelState>,
 }
@@ -43,7 +65,7 @@ struct ChannelState {
 }
 
 impl Channel {
-    pub(super) fn new(play: Play) -> Self {
+    pub(crate) fn new(play: Play) -> Self {
         Self {
             play,
             state: Mutex::new(ChannelState {
@@ -53,20 +75,7 @@ impl Channel {
         }
     }
 
-    /// SAFETY: this channel must outlive all copies of the returned table.
-    pub(super) unsafe fn api(&self) -> Audio {
-        unsafe {
-            Audio::new(
-                std::ptr::from_ref(self) as usize,
-                play_file,
-                play_pcm,
-                volume,
-                stop,
-            )
-        }
-    }
-
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let drained = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
@@ -77,7 +86,7 @@ impl Channel {
         drop(drained);
     }
 
-    pub(super) fn play_pcm_slot(
+    pub(crate) fn play_pcm_slot(
         &self,
         slot: u32,
         rate: u32,
@@ -100,7 +109,7 @@ impl Channel {
             if state.closed {
                 return false;
             }
-            let Some(clip) = (self.play)(rate, channels, samples, gain.clamp(0., 1.)) else {
+            let Some(clip) = (self.play)(rate, channels, samples, gain.clamp(0.0, 1.0)) else {
                 return false;
             };
             state.slots[idx].replace(clip)
@@ -109,7 +118,7 @@ impl Channel {
         true
     }
 
-    pub(super) fn play_file_slot(&self, slot: u32, path: &CStr, gain: f32) -> bool {
+    pub(crate) fn play_file_slot(&self, slot: u32, path: &CStr, gain: f32) -> bool {
         if (slot as usize) >= MAX_CLIP_SLOTS {
             return false;
         }
@@ -123,31 +132,26 @@ impl Channel {
         self.play_pcm_slot(slot, rate, channels, &samples, gain)
     }
 
-    pub(super) fn volume_slot(&self, slot: u32, gain: f32) {
+    pub(crate) fn volume_slot(&self, slot: u32, gain: f32) {
         if !gain.is_finite() || (slot as usize) >= MAX_CLIP_SLOTS {
             return;
         }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(clip) = &state.slots[slot as usize] {
-            clip.volume(gain.clamp(0., 1.));
+            clip.volume(gain.clamp(0.0, 1.0));
         }
     }
 
-    pub(super) fn stop_slot(&self, slot: u32) {
+    pub(crate) fn stop_slot(&self, slot: u32) {
         if (slot as usize) >= MAX_CLIP_SLOTS {
             return;
         }
-        let removed = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .slots[slot as usize]
-            .take();
+        let removed =
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).slots[slot as usize].take();
         drop(removed);
     }
 
-    #[allow(dead_code)]
-    pub(super) fn is_playing_slot(&self, slot: u32) -> bool {
+    pub(crate) fn is_playing_slot(&self, slot: u32) -> bool {
         if (slot as usize) >= MAX_CLIP_SLOTS {
             return false;
         }
@@ -170,11 +174,6 @@ impl Channel {
         drop(finished);
         playing
     }
-
-    #[allow(dead_code)]
-    pub(super) fn is_playing(&self) -> bool {
-        self.is_playing_slot(0)
-    }
 }
 
 fn valid(rate: u32, channels: u16, len: usize) -> bool {
@@ -184,34 +183,6 @@ fn valid(rate: u32, channels: u16, len: usize) -> bool {
         && len != 0
         && len.is_multiple_of(channels as usize)
         && (len as u64) <= max_len
-}
-
-// SAFETY: ctx is the channel inside a pinned Services, even after shutdown.
-unsafe fn channel<'a>(ctx: usize) -> &'a Channel {
-    unsafe { &*(ctx as *const Channel) }
-}
-
-unsafe extern "C" fn stop(ctx: usize) {
-    unsafe { channel(ctx) }.stop_slot(0);
-}
-unsafe extern "C" fn volume(ctx: usize, gain: f32) {
-    unsafe { channel(ctx) }.volume_slot(0, gain);
-}
-unsafe extern "C" fn play_pcm(
-    ctx: usize,
-    rate: u32,
-    channels: u16,
-    data: *const f32,
-    len: usize,
-    gain: f32,
-) -> bool {
-    if data.is_null() || !valid(rate, channels, len) {
-        return false;
-    }
-    // SAFETY: the plugin lends interleaved samples for this call.
-    unsafe {
-        channel(ctx).play_pcm_slot(0, rate, channels, std::slice::from_raw_parts(data, len), gain)
-    }
 }
 
 #[derive(Default)]
@@ -260,19 +231,10 @@ fn decode(path: &CStr) -> Option<(u32, u16, Vec<f32>)> {
     if !valid(rate, channels, len) {
         return None;
     }
-    let mut samples = vec![0.; len];
+    let mut samples = vec![0.0; len];
     // SAFETY: len holds exactly the requested frames in the file's channel layout.
     (unsafe { read(file.0, samples.as_mut_ptr(), info.frames) } == info.frames)
         .then_some((rate, channels, samples))
-}
-
-unsafe extern "C" fn play_file(ctx: usize, path: *const c_char, gain: f32) -> bool {
-    if path.is_null() {
-        return false;
-    }
-    // SAFETY: the plugin lends a terminated local filename for this call.
-    let path = unsafe { CStr::from_ptr(path) };
-    unsafe { channel(ctx) }.play_file_slot(0, path, gain)
 }
 
 struct ActiveStream {
@@ -288,13 +250,13 @@ struct PoolState {
     streams: Vec<ActiveStream>,
 }
 
-pub(super) struct StreamPool {
+pub(crate) struct StreamPool {
     open: OpenStream,
     state: Mutex<PoolState>,
 }
 
 impl StreamPool {
-    pub(super) fn new(open: OpenStream) -> Self {
+    pub(crate) fn new(open: OpenStream) -> Self {
         Self {
             open,
             state: Mutex::new(PoolState {
@@ -306,54 +268,7 @@ impl StreamPool {
         }
     }
 
-    /// SAFETY: this pool must outlive all copies of the returned table.
-    pub(super) unsafe fn api(&self) -> Streams {
-        unsafe {
-            Streams::new(
-                std::ptr::from_ref(self) as usize,
-                stream_open,
-                stream_write,
-                stream_queued,
-                stream_volume,
-                stream_close,
-            )
-        }
-    }
-
-    pub(super) fn pause(&self, handle: u32, paused: bool) -> bool {
-        if handle == 0 {
-            return false;
-        }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
-            return false;
-        };
-        stream.sink.set_paused(paused);
-        true
-    }
-
-    pub(super) fn flush(&self, handle: u32) -> bool {
-        if handle == 0 {
-            return false;
-        }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
-            return false;
-        };
-        stream.sink.flush();
-        true
-    }
-
-    pub(super) fn close_all(&self) {
-        let drained = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-            std::mem::take(&mut state.streams)
-        };
-        drop(drained);
-    }
-
-    fn open_voice(&self, rate: u32, channels: u16, gain: f32) -> u32 {
+    pub(crate) fn open_voice(&self, rate: u32, channels: u16, gain: f32) -> u32 {
         if !(8000..=192000).contains(&rate) || !(1..=2).contains(&channels) || !gain.is_finite() {
             return 0;
         }
@@ -379,7 +294,7 @@ impl StreamPool {
             state: &self.state,
             active: true,
         };
-        let opened = (self.open)(rate, channels, gain.clamp(0., 1.));
+        let opened = (self.open)(rate, channels, gain.clamp(0.0, 1.0));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.opening -= 1;
         guard.active = false;
@@ -407,83 +322,90 @@ impl StreamPool {
         });
         handle
     }
-}
 
-// SAFETY: ctx is the pool inside a pinned Services, even after shutdown.
-unsafe fn pool<'a>(ctx: usize) -> &'a StreamPool {
-    unsafe { &*(ctx as *const StreamPool) }
-}
+    pub(crate) fn write(&self, handle: u32, samples: &[f32]) -> usize {
+        if handle == 0 || samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
+            return 0;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
+            return 0;
+        };
+        if !samples.len().is_multiple_of(usize::from(stream.channels)) {
+            return 0;
+        }
+        stream.sink.write(samples)
+    }
 
-unsafe extern "C" fn stream_open(ctx: usize, rate: u32, channels: u16, gain: f32) -> u32 {
-    unsafe { pool(ctx) }.open_voice(rate, channels, gain)
-}
-
-unsafe extern "C" fn stream_write(ctx: usize, handle: u32, data: *const f32, len: usize) -> usize {
-    if handle == 0 || len == 0 || data.is_null() {
-        return 0;
-    }
-    // SAFETY: the plugin lends interleaved samples for this call.
-    let samples = unsafe { std::slice::from_raw_parts(data, len) };
-    if samples.iter().any(|v| !v.is_finite()) {
-        return 0;
-    }
-    let state = unsafe { pool(ctx) }
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
-        return 0;
-    };
-    if !samples.len().is_multiple_of(usize::from(stream.channels)) {
-        return 0;
-    }
-    stream.sink.write(samples)
-}
-
-unsafe extern "C" fn stream_queued(ctx: usize, handle: u32) -> usize {
-    if handle == 0 {
-        return 0;
-    }
-    let state = unsafe { pool(ctx) }
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state
-        .streams
-        .iter()
-        .find(|s| s.handle == handle)
-        .map_or(0, |s| s.sink.queued_frames())
-}
-
-unsafe extern "C" fn stream_volume(ctx: usize, handle: u32, gain: f32) {
-    if handle == 0 || !gain.is_finite() {
-        return;
-    }
-    let state = unsafe { pool(ctx) }
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(stream) = state.streams.iter().find(|s| s.handle == handle) {
-        stream.sink.volume(gain.clamp(0., 1.));
-    }
-}
-
-unsafe extern "C" fn stream_close(ctx: usize, handle: u32) {
-    if handle == 0 {
-        return;
-    }
-    let removed = {
-        let mut state = unsafe { pool(ctx) }
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn queued(&self, handle: u32) -> usize {
+        if handle == 0 {
+            return 0;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .streams
             .iter()
-            .position(|s| s.handle == handle)
-            .map(|idx| state.streams.swap_remove(idx))
-    };
-    drop(removed);
+            .find(|s| s.handle == handle)
+            .map_or(0, |s| s.sink.queued_frames())
+    }
+
+    pub(crate) fn set_volume(&self, handle: u32, gain: f32) {
+        if handle == 0 || !gain.is_finite() {
+            return;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stream) = state.streams.iter().find(|s| s.handle == handle) {
+            stream.sink.volume(gain.clamp(0.0, 1.0));
+        }
+    }
+
+    pub(crate) fn set_paused(&self, handle: u32, paused: bool) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
+            return false;
+        };
+        stream.sink.set_paused(paused);
+        true
+    }
+
+    pub(crate) fn flush(&self, handle: u32) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = state.streams.iter().find(|s| s.handle == handle) else {
+            return false;
+        };
+        stream.sink.flush();
+        true
+    }
+
+    pub(crate) fn close_voice(&self, handle: u32) {
+        if handle == 0 {
+            return;
+        }
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .streams
+                .iter()
+                .position(|s| s.handle == handle)
+                .map(|idx| state.streams.swap_remove(idx))
+        };
+        drop(removed);
+    }
+
+    pub(crate) fn close_all(&self) {
+        let drained = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            std::mem::take(&mut state.streams)
+        };
+        drop(drained);
+    }
 }
 
 const SVF_Q_DAMP: f32 = std::f32::consts::SQRT_2;
@@ -740,7 +662,11 @@ impl SpatialMixer {
                 }
                 let frac = (voice.pos - idx as f64) as f32;
                 let s0 = voice.samples[idx];
-                let s1 = if idx + 1 < len { voice.samples[idx + 1] } else { 0.0 };
+                let s1 = if idx + 1 < len {
+                    voice.samples[idx + 1]
+                } else {
+                    0.0
+                };
                 let sample = s0 + (s1 - s0) * frac;
                 let filtered = voice.svf_step(sample);
                 out_stereo[frame * 2] += filtered * gain_l;
@@ -915,42 +841,378 @@ impl Drop for SpatialDriver {
     }
 }
 
+/// Per-mod audio service owning 8 clip slots, a stream pool, a lazy spatial driver,
+/// and tracked APU PCM tap handles for [`pengvin_mod::audio::AudioApi`].
+pub(crate) struct Client {
+    clips: Channel,
+    streams: StreamPool,
+    open_stream: OpenStream,
+    spatial: Mutex<Option<SpatialDriver>>,
+    register_pcm_tap: RegisterPcmTap,
+    unregister_pcm_tap: UnregisterPcmTap,
+    apu_taps: Mutex<Vec<u64>>,
+    closed: AtomicBool,
+}
+
+impl Client {
+    pub(crate) fn new(host: AudioHost) -> Self {
+        Self {
+            clips: Channel::new(host.play_clip),
+            streams: StreamPool::new(host.open_stream),
+            open_stream: host.open_stream,
+            spatial: Mutex::new(None),
+            register_pcm_tap: host.register_pcm_tap,
+            unregister_pcm_tap: host.unregister_pcm_tap,
+            apu_taps: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// # Safety
+    /// This client must remain pinned and outlive all copies of the returned [`AudioApi`].
+    pub(crate) unsafe fn api(&self) -> AudioApi {
+        AudioApi {
+            ctx: std::ptr::from_ref(self) as usize,
+            clip_play_file: clip_play_file_ffi,
+            clip_play_pcm: clip_play_pcm_ffi,
+            clip_set_volume: clip_set_volume_ffi,
+            clip_stop: clip_stop_ffi,
+            clip_is_playing: clip_is_playing_ffi,
+            stream_open: stream_open_ffi,
+            stream_write: stream_write_ffi,
+            stream_queued: stream_queued_ffi,
+            stream_set_volume: stream_set_volume_ffi,
+            stream_set_paused: stream_set_paused_ffi,
+            stream_flush: stream_flush_ffi,
+            stream_close: stream_close_ffi,
+            spatial_set_listener: spatial_set_listener_ffi,
+            spatial_play_at: spatial_play_at_ffi,
+            spatial_move_voice: spatial_move_voice_ffi,
+            spatial_set_volume: spatial_set_volume_ffi,
+            spatial_set_filter: spatial_set_filter_ffi,
+            spatial_stop_voice: spatial_stop_voice_ffi,
+            spatial_is_playing: spatial_is_playing_ffi,
+            register_apu_tap: register_apu_tap_ffi,
+            unregister_apu_tap: unregister_apu_tap_ffi,
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.clips.close();
+        self.streams.close_all();
+        let driver = self
+            .spatial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(driver);
+        let taps = std::mem::take(&mut *self.apu_taps.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in taps {
+            (self.unregister_pcm_tap)(handle);
+        }
+    }
+
+    fn with_spatial<R>(&self, spawn: bool, f: impl FnOnce(&SpatialDriver) -> R) -> Option<R> {
+        let mut guard = self.spatial.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if guard.is_none() && spawn {
+            *guard = SpatialDriver::start(self.open_stream);
+        }
+        guard.as_ref().map(f)
+    }
+
+    fn register_apu_tap(&self, callback: PcmTapFn, user: usize) -> u64 {
+        if self.closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut taps = self.apu_taps.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let handle = (self.register_pcm_tap)(callback, user);
+        if handle != 0 {
+            taps.push(handle);
+        }
+        handle
+    }
+
+    fn unregister_apu_tap(&self, handle: u64) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        {
+            let mut taps = self.apu_taps.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = taps.iter().position(|&h| h == handle) else {
+                return false;
+            };
+            taps.swap_remove(pos);
+        }
+        (self.unregister_pcm_tap)(handle)
+    }
+}
+
+// SAFETY: `ctx` is a live pinned `Client` address when non-zero.
+unsafe fn client_ref<'a>(ctx: usize) -> Option<&'a Client> {
+    (ctx != 0).then(|| unsafe { &*(ctx as *const Client) })
+}
+
+unsafe extern "C" fn clip_play_file_ffi(ctx: usize, slot: u32, path: Utf8, gain: f32) -> bool {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
+        return false;
+    };
+    let Some(text) = (unsafe { path.text(MAX_FILE_PATH_BYTES) }) else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let Ok(cstr) = CString::new(text) else {
+        return false;
+    };
+    c.clips.play_file_slot(slot, &cstr, gain)
+}
+
+unsafe extern "C" fn clip_play_pcm_ffi(
+    ctx: usize,
+    slot: u32,
+    rate: u32,
+    channels: u16,
+    samples: *const f32,
+    sample_count: usize,
+    gain: f32,
+) -> bool {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
+        return false;
+    };
+    if samples.is_null() || !samples.is_aligned() || !valid(rate, channels, sample_count) {
+        return false;
+    }
+    // SAFETY: caller lends `sample_count` interleaved samples for this call.
+    let slice = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+    c.clips.play_pcm_slot(slot, rate, channels, slice, gain)
+}
+
+unsafe extern "C" fn clip_set_volume_ffi(ctx: usize, slot: u32, gain: f32) {
+    if let Some(c) = unsafe { client_ref(ctx) } {
+        c.clips.volume_slot(slot, gain);
+    }
+}
+
+unsafe extern "C" fn clip_stop_ffi(ctx: usize, slot: u32) {
+    if let Some(c) = unsafe { client_ref(ctx) } {
+        c.clips.stop_slot(slot);
+    }
+}
+
+unsafe extern "C" fn clip_is_playing_ffi(ctx: usize, slot: u32) -> bool {
+    unsafe { client_ref(ctx) }.is_some_and(|c| c.clips.is_playing_slot(slot))
+}
+
+unsafe extern "C" fn stream_open_ffi(ctx: usize, rate: u32, channels: u16, gain: f32) -> u32 {
+    unsafe { client_ref(ctx) }.map_or(0, |c| c.streams.open_voice(rate, channels, gain))
+}
+
+unsafe extern "C" fn stream_write_ffi(
+    ctx: usize,
+    handle: u32,
+    samples: *const f32,
+    sample_count: usize,
+) -> usize {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
+        return 0;
+    };
+    if handle == 0
+        || sample_count == 0
+        || sample_count > MAX_STREAM_WRITE_SAMPLES
+        || samples.is_null()
+        || !samples.is_aligned()
+    {
+        return 0;
+    }
+    // SAFETY: caller lends `sample_count` interleaved samples for this call.
+    let slice = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+    c.streams.write(handle, slice)
+}
+
+unsafe extern "C" fn stream_queued_ffi(ctx: usize, handle: u32) -> usize {
+    unsafe { client_ref(ctx) }.map_or(0, |c| c.streams.queued(handle))
+}
+
+unsafe extern "C" fn stream_set_volume_ffi(ctx: usize, handle: u32, gain: f32) {
+    if let Some(c) = unsafe { client_ref(ctx) } {
+        c.streams.set_volume(handle, gain);
+    }
+}
+
+unsafe extern "C" fn stream_set_paused_ffi(ctx: usize, handle: u32, paused: bool) -> bool {
+    unsafe { client_ref(ctx) }.is_some_and(|c| c.streams.set_paused(handle, paused))
+}
+
+unsafe extern "C" fn stream_flush_ffi(ctx: usize, handle: u32) -> bool {
+    unsafe { client_ref(ctx) }.is_some_and(|c| c.streams.flush(handle))
+}
+
+unsafe extern "C" fn stream_close_ffi(ctx: usize, handle: u32) {
+    if let Some(c) = unsafe { client_ref(ctx) } {
+        c.streams.close_voice(handle);
+    }
+}
+
+unsafe extern "C" fn spatial_set_listener_ffi(ctx: usize, x: f32, y: f32, z: f32, yaw_rad: f32) {
+    if let Some(c) = unsafe { client_ref(ctx) } {
+        let _ = c.with_spatial(true, |d| d.set_listener(x, y, z, yaw_rad));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn spatial_play_at_ffi(
+    ctx: usize,
+    samples: *const f32,
+    sample_count: usize,
+    rate: u32,
+    channels: u16,
+    x: f32,
+    y: f32,
+    z: f32,
+    near: f32,
+    far: f32,
+    volume: f32,
+) -> u32 {
+    let Some(c) = (unsafe { client_ref(ctx) }) else {
+        return 0;
+    };
+    if samples.is_null() || !samples.is_aligned() || !valid(rate, channels, sample_count) {
+        return 0;
+    }
+    // SAFETY: caller lends `sample_count` samples for this synchronous call.
+    let pcm = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+    c.with_spatial(true, |d| {
+        d.play_at(pcm, rate, channels, x, y, z, near, far, volume)
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn spatial_move_voice_ffi(
+    ctx: usize,
+    voice: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> bool {
+    unsafe { client_ref(ctx) }
+        .and_then(|c| c.with_spatial(false, |d| d.move_voice(voice, x, y, z)))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn spatial_set_volume_ffi(ctx: usize, voice: u32, volume: f32) -> bool {
+    unsafe { client_ref(ctx) }
+        .and_then(|c| c.with_spatial(false, |d| d.set_voice_volume(voice, volume)))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn spatial_set_filter_ffi(ctx: usize, voice: u32, cutoff_hz: f32) -> bool {
+    unsafe { client_ref(ctx) }
+        .and_then(|c| c.with_spatial(false, |d| d.set_voice_filter(voice, cutoff_hz)))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn spatial_stop_voice_ffi(ctx: usize, voice: u32) -> bool {
+    unsafe { client_ref(ctx) }
+        .and_then(|c| c.with_spatial(false, |d| d.stop_voice(voice)))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn spatial_is_playing_ffi(ctx: usize, voice: u32) -> bool {
+    unsafe { client_ref(ctx) }
+        .and_then(|c| c.with_spatial(false, |d| d.is_voice_playing(voice)))
+        .unwrap_or(false)
+}
+
+unsafe extern "C" fn register_apu_tap_ffi(ctx: usize, callback: PcmTapFn, user: usize) -> u64 {
+    unsafe { client_ref(ctx) }.map_or(0, |c| c.register_apu_tap(callback, user))
+}
+
+unsafe extern "C" fn unregister_apu_tap_ffi(ctx: usize, handle: u64) -> bool {
+    unsafe { client_ref(ctx) }.is_some_and(|c| c.unregister_apu_tap(handle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pengvin_mod::audio::Audio;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    fn noop_play(_: u32, _: u16, _: &[f32], _: f32) -> Option<Box<dyn Clip>> {
+        None
+    }
+
+    fn noop_stream(_: u32, _: u16, _: f32) -> Option<Box<dyn StreamSink>> {
+        None
+    }
+
+    fn noop_reg_tap(_: PcmTapFn, _: usize) -> u64 {
+        0
+    }
+
+    fn noop_unreg_tap(_: u64) -> bool {
+        false
+    }
 
     #[test]
-    fn clip_replacement_validates_frames_and_cannot_reopen_a_closed_channel() {
+    fn clip_replacement_validates_frames_and_cannot_reopen_a_closed_client() {
         struct Voice;
         impl Clip for Voice {
             fn volume(&self, _: f32) {}
         }
-        let channel = Channel::new(|_, _, _, gain| {
-            assert_eq!(gain, 1.);
-            Some(Box::new(Voice))
+        let client = Client::new(AudioHost {
+            play_clip: |_, _, _, gain| {
+                assert_eq!(gain, 1.0);
+                Some(Box::new(Voice))
+            },
+            open_stream: noop_stream,
+            register_pcm_tap: noop_reg_tap,
+            unregister_pcm_tap: noop_unreg_tap,
         });
-        let audio = unsafe { channel.api() };
-        assert!(audio.pcm(48000, 2, &[0., 1.], 2.));
+        let audio = Audio::new(unsafe { client.api() });
+
+        assert!(audio.play_pcm(0, 48000, 2, &[0.0, 1.0], 2.0));
         for (rate, ch, data) in [
-            (7999, 2, &[0., 1.][..]),
-            (48000, 3, &[0., 1.]),
-            (48000, 2, &[0.]),
-            (48000, 2, &[0., f32::NAN]),
+            (7999, 2, &[0.0, 1.0][..]),
+            (48000, 3, &[0.0, 1.0]),
+            (48000, 2, &[0.0]),
+            (48000, 2, &[0.0, f32::NAN]),
         ] {
-            assert!(!audio.pcm(rate, ch, data, 1.));
+            assert!(!audio.play_pcm(0, rate, ch, data, 1.0));
         }
-        assert!(channel.is_playing());
-        audio.stop();
-        assert!(!channel.is_playing());
-        channel.close();
-        audio.stop();
-        assert!(!audio.pcm(48000, 2, &[0., 1.], 1.));
+        assert!(audio.is_clip_playing(0));
+        audio.stop_clip(0);
+        assert!(!audio.is_clip_playing(0));
+        let raw_words = [0u32; 8];
+        // SAFETY: offset by 1 byte inside an aligned `[u32; 8]` produces a non-null, unaligned `*const f32`.
+        let unaligned_f32 = unsafe { raw_words.as_ptr().cast::<u8>().add(1).cast::<f32>() };
+        assert!(!unaligned_f32.is_aligned());
+        assert!(!unsafe {
+            clip_play_pcm_ffi(
+                std::ptr::from_ref(&client) as usize,
+                0,
+                48000,
+                2,
+                unaligned_f32,
+                2,
+                1.0,
+            )
+        });
+        assert!(!audio.is_clip_playing(0));
+        client.close();
+        audio.stop_clip(0);
+        assert!(!audio.play_pcm(0, 48000, 2, &[0.0, 1.0], 1.0));
     }
 
     #[test]
     fn multi_slot_clips_track_eight_independent_slots_idle_state_and_five_minute_limit() {
-        use std::sync::atomic::AtomicBool;
-
         struct IdleVoice(Arc<AtomicBool>);
         impl Clip for IdleVoice {
             fn volume(&self, _: f32) {}
@@ -960,14 +1222,20 @@ mod tests {
         }
 
         static NEXT_IDLE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-        let channel = Channel::new(|_, _, _, _| {
-            let flag = NEXT_IDLE
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-            Some(Box::new(IdleVoice(flag)))
+        let client = Client::new(AudioHost {
+            play_clip: |_, _, _, _| {
+                let flag = NEXT_IDLE
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                Some(Box::new(IdleVoice(flag)))
+            },
+            open_stream: noop_stream,
+            register_pcm_tap: noop_reg_tap,
+            unregister_pcm_tap: noop_unreg_tap,
         });
+        let audio = Audio::new(unsafe { client.api() });
 
         // 300-second ceiling accepted, 300s + 1 frame rejected.
         assert!(valid(8000, 1, 8000 * 300));
@@ -981,36 +1249,31 @@ mod tests {
         for (slot, flag) in flags.iter().enumerate() {
             *NEXT_IDLE.lock().unwrap() = Some(Arc::clone(flag));
             assert!(
-                channel.play_pcm_slot(slot as u32, 48000, 2, &[0.25, -0.25], 0.8),
+                audio.play_pcm(slot as u32, 48000, 2, &[0.25, -0.25], 0.8),
                 "slot {slot}"
             );
-            assert!(channel.is_playing_slot(slot as u32), "slot {slot}");
+            assert!(audio.is_clip_playing(slot as u32), "slot {slot}");
         }
-        assert!(channel.is_playing());
-        assert!(!channel.play_pcm_slot(MAX_CLIP_SLOTS as u32, 48000, 2, &[0.0, 0.0], 1.0));
-        assert!(!channel.is_playing_slot(MAX_CLIP_SLOTS as u32));
+        assert!(!audio.play_pcm(MAX_CLIP_SLOTS as u32, 48000, 2, &[0.0, 0.0], 1.0));
+        assert!(!audio.is_clip_playing(MAX_CLIP_SLOTS as u32));
 
-        // Finishing one clip via `is_idle()` clears only that slot; stopping another clears only its slot.
         flags[3].store(true, Ordering::Release);
-        assert!(!channel.is_playing_slot(3));
-        assert!(channel.is_playing_slot(2));
-        assert!(channel.is_playing_slot(4));
+        assert!(!audio.is_clip_playing(3));
+        assert!(audio.is_clip_playing(2));
+        assert!(audio.is_clip_playing(4));
 
-        channel.stop_slot(0);
-        assert!(!channel.is_playing());
-        assert!(channel.is_playing_slot(7));
+        audio.stop_clip(0);
+        assert!(!audio.is_clip_playing(0));
+        assert!(audio.is_clip_playing(7));
 
-        channel.close();
+        client.close();
         for slot in 0..MAX_CLIP_SLOTS {
-            assert!(!channel.is_playing_slot(slot as u32));
+            assert!(!audio.is_clip_playing(slot as u32));
         }
     }
 
     #[test]
     fn stream_pool_caps_concurrency_validates_writes_and_closes_cleanly() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         static LAST_GAIN_BITS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1045,15 +1308,20 @@ mod tests {
         }
 
         DROPPED.store(0, Ordering::Relaxed);
-        let pool = StreamPool::new(|_, channels, gain| {
-            LAST_GAIN_BITS.store(gain.to_bits() as usize, Ordering::Relaxed);
-            Some(Box::new(Voice {
-                channels,
-                buffered: Arc::new(Mutex::new(Vec::new())),
-                paused: Arc::new(AtomicBool::new(false)),
-            }))
+        let client = Client::new(AudioHost {
+            play_clip: noop_play,
+            open_stream: |_, channels, gain| {
+                LAST_GAIN_BITS.store(gain.to_bits() as usize, Ordering::Relaxed);
+                Some(Box::new(Voice {
+                    channels,
+                    buffered: Arc::new(Mutex::new(Vec::new())),
+                    paused: Arc::new(AtomicBool::new(false)),
+                }))
+            },
+            register_pcm_tap: noop_reg_tap,
+            unregister_pcm_tap: noop_unreg_tap,
         });
-        let streams = unsafe { pool.api() };
+        let audio = Audio::new(unsafe { client.api() });
 
         assert_eq!(MAX_STREAMS, 64);
 
@@ -1065,12 +1333,16 @@ mod tests {
             (48000, 2, f32::NAN),
             (48000, 2, f32::INFINITY),
         ] {
-            assert_eq!(streams.open(rate, ch, gain), None, "rate={rate} ch={ch}");
+            assert_eq!(
+                audio.stream_open(rate, ch, gain),
+                None,
+                "rate={rate} ch={ch}"
+            );
         }
 
         let mut handles = Vec::new();
         for _ in 0..MAX_STREAMS {
-            let h = streams.open(48000, 2, 2.0).unwrap();
+            let h = audio.stream_open(48000, 2, 2.0).unwrap();
             assert!(!handles.contains(&h));
             handles.push(h);
         }
@@ -1078,11 +1350,11 @@ mod tests {
             f32::from_bits(LAST_GAIN_BITS.load(Ordering::Relaxed) as u32),
             1.0
         );
-        assert_eq!(streams.open(48000, 2, 1.0), None);
+        assert_eq!(audio.stream_open(48000, 2, 1.0), None);
 
         let h0 = handles[0];
-        assert_eq!(streams.write(h0, &[0.25, -0.25, 0.5, -0.5]), 4);
-        assert_eq!(streams.queued(h0), 2);
+        assert_eq!(audio.stream_write(h0, &[0.25, -0.25, 0.5, -0.5]), 4);
+        assert_eq!(audio.stream_queued(h0), 2);
 
         for bad_samples in [
             &[0.25, -0.25, 0.5][..],
@@ -1090,54 +1362,128 @@ mod tests {
             &[f32::INFINITY, 0.0],
             &[0.0, f32::NEG_INFINITY],
         ] {
-            assert_eq!(streams.write(h0, bad_samples), 0);
-            assert_eq!(streams.queued(h0), 2);
+            assert_eq!(audio.stream_write(h0, bad_samples), 0);
+            assert_eq!(audio.stream_queued(h0), 2);
         }
 
-        streams.volume(h0, 0.5);
+        // Oversized stream writes and unaligned sample pointers are rejected before slicing.
+        let ctx = std::ptr::from_ref(&client) as usize;
+        let raw_words = [0u32; 8];
+        // SAFETY: offset by 1 byte inside an aligned `[u32; 8]` produces a non-null, unaligned `*const f32`.
+        let unaligned_f32 = unsafe { raw_words.as_ptr().cast::<u8>().add(1).cast::<f32>() };
+        assert!(!unaligned_f32.is_aligned());
+        let valid_samples = [0.25_f32, -0.25];
+        assert_eq!(
+            unsafe {
+                stream_write_ffi(
+                    ctx,
+                    h0,
+                    valid_samples.as_ptr(),
+                    MAX_STREAM_WRITE_SAMPLES + 1,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { stream_write_ffi(ctx, h0, valid_samples.as_ptr(), usize::MAX) },
+            0
+        );
+        assert_eq!(unsafe { stream_write_ffi(ctx, h0, unaligned_f32, 2) }, 0);
+        assert_eq!(
+            unsafe {
+                spatial_play_at_ffi(
+                    ctx,
+                    unaligned_f32,
+                    2,
+                    48000,
+                    2,
+                    0.0,
+                    1.0,
+                    0.0,
+                    1.0,
+                    10.0,
+                    1.0,
+                )
+            },
+            0
+        );
+        assert_eq!(audio.stream_queued(h0), 2);
+
+        audio.stream_set_volume(h0, 0.5);
         assert_eq!(
             f32::from_bits(LAST_GAIN_BITS.load(Ordering::Relaxed) as u32),
             0.5
         );
-        streams.volume(h0, f32::NAN);
+        audio.stream_set_volume(h0, f32::NAN);
         assert_eq!(
             f32::from_bits(LAST_GAIN_BITS.load(Ordering::Relaxed) as u32),
             0.5
         );
 
-        // Pause and flush operate on valid handles and reject invalid/zero handles.
-        assert!(pool.pause(h0, true));
-        assert!(pool.pause(h0, false));
-        assert!(pool.flush(h0));
-        assert_eq!(streams.queued(h0), 0);
-        assert!(!pool.pause(0, true));
-        assert!(!pool.pause(999_999, true));
-        assert!(!pool.flush(0));
-        assert!(!pool.flush(999_999));
+        assert!(audio.stream_set_paused(h0, true));
+        assert!(audio.stream_set_paused(h0, false));
+        assert!(audio.stream_flush(h0));
+        assert_eq!(audio.stream_queued(h0), 0);
+        assert!(!audio.stream_set_paused(0, true));
+        assert!(!audio.stream_set_paused(999_999, true));
+        assert!(!audio.stream_flush(0));
+        assert!(!audio.stream_flush(999_999));
 
-        streams.close(h0);
+        audio.stream_close(h0);
         assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
-        assert_eq!(streams.write(h0, &[0.25, -0.25]), 0);
-        assert_eq!(streams.queued(h0), 0);
+        assert_eq!(audio.stream_write(h0, &[0.25, -0.25]), 0);
+        assert_eq!(audio.stream_queued(h0), 0);
 
-        let replacement = streams.open(48000, 1, 0.25).unwrap();
+        let replacement = audio.stream_open(48000, 1, 0.25).unwrap();
         assert_ne!(replacement, h0);
-        assert_eq!(streams.write(replacement, &[0.25, 0.5, 0.75]), 3);
-        assert_eq!(streams.queued(replacement), 3);
+        assert_eq!(audio.stream_write(replacement, &[0.25, 0.5, 0.75]), 3);
+        assert_eq!(audio.stream_queued(replacement), 3);
 
-        pool.close_all();
+        client.close();
         assert_eq!(DROPPED.load(Ordering::Relaxed), MAX_STREAMS + 1);
-        assert_eq!(streams.queued(replacement), 0);
-        assert_eq!(streams.open(48000, 2, 1.0), None);
+        assert_eq!(audio.stream_queued(replacement), 0);
+        assert_eq!(audio.stream_open(48000, 2, 1.0), None);
+    }
+
+    #[test]
+    fn apu_tap_registration_enforces_client_ownership_and_unregisters_on_close() {
+        static NEXT_TAP: AtomicU64 = AtomicU64::new(1);
+        static UNREGISTERED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn dummy_tap(_: usize, _: u32, _: u16, _: *mut f32, _: usize) {}
+
+        let host = AudioHost {
+            play_clip: noop_play,
+            open_stream: noop_stream,
+            register_pcm_tap: |_, _| NEXT_TAP.fetch_add(1, Ordering::Relaxed),
+            unregister_pcm_tap: |handle| {
+                UNREGISTERED.lock().unwrap().push(handle);
+                true
+            },
+        };
+        let c1 = Client::new(host);
+        let c2 = Client::new(host);
+        let a1 = Audio::new(unsafe { c1.api() });
+        let a2 = Audio::new(unsafe { c2.api() });
+
+        let h1 = a1.register_apu_tap(dummy_tap, 1).unwrap();
+        let h2 = a1.register_apu_tap(dummy_tap, 2).unwrap();
+        // Foreign client cannot unregister c1's tap.
+        assert!(!a2.unregister_apu_tap(h1));
+        assert!(a1.unregister_apu_tap(h1));
+        assert!(!a1.unregister_apu_tap(h1));
+
+        // Closing c1 automatically unregisters remaining tap h2 and refuses new registrations.
+        c1.close();
+        assert!(UNREGISTERED.lock().unwrap().contains(&h2));
+        assert_eq!(a1.register_apu_tap(dummy_tap, 3), None);
     }
 
     #[test]
     fn spatial_mixer_pans_attenuates_filters_and_retires_voices_deterministically() {
         let dc = vec![1.0_f32; 64];
 
-        // Table-driven spatial positioning: hard left, center front, hard right, rear cone, distance rolloff.
         let spatial_cases = [
-            // (name, x, y, z, near, far, want_l, want_r)
             ("hard left", -2.0, 0.0, 0.0, 5.0, 20.0, 1.0, 0.0),
             (
                 "center front",
@@ -1170,7 +1516,16 @@ mod tests {
                 0.25 * std::f32::consts::FRAC_1_SQRT_2,
                 0.25 * std::f32::consts::FRAC_1_SQRT_2,
             ),
-            ("beyond far clips to silence", 0.0, 25.0, 0.0, 1.0, 20.0, 0.0, 0.0),
+            (
+                "beyond far clips to silence",
+                0.0,
+                25.0,
+                0.0,
+                1.0,
+                20.0,
+                0.0,
+                0.0,
+            ),
         ];
         for (name, x, y, z, near, far, want_l, want_r) in spatial_cases {
             let mut mixer = SpatialMixer::new();
@@ -1187,18 +1542,16 @@ mod tests {
             );
         }
 
-        // Yaw rotation: facing +X (yaw = -PI/2) puts emitter at (+5, 0, 0) dead-center in front.
         let mut rotated = SpatialMixer::new();
         rotated.set_listener(0.0, 0.0, 0.0, -std::f32::consts::FRAC_PI_2);
         let vid = rotated.play_at(&dc, SPATIAL_SAMPLE_RATE, 1, 5.0, 0.0, 0.0, 10.0, 20.0, 1.0);
         let mut block = [0.0_f32; 8];
         rotated.mix_block(&mut block);
         assert!((block[0] - block[1]).abs() < 1e-4 && block[0] > 0.7);
-        assert!(rotated.move_voice(vid, 0.0, -5.0, 0.0)); // now to listener's right
+        assert!(rotated.move_voice(vid, 0.0, -5.0, 0.0));
         rotated.mix_block(&mut block);
         assert!(block[1] > 0.99 && block[0].abs() < 1e-3);
 
-        // Chamberlin SVF low-pass attenuates high-frequency sine much more than low-frequency sine.
         let sine = |freq_hz: f32, frames: usize| -> Vec<f32> {
             (0..frames)
                 .map(|i| {
@@ -1215,13 +1568,33 @@ mod tests {
         let high_tone = sine(10_000.0, 512);
 
         let mut low_mixer = SpatialMixer::new();
-        let low_id = low_mixer.play_at(&low_tone, SPATIAL_SAMPLE_RATE, 1, 0.0, 1.0, 0.0, 5.0, 20.0, 1.0);
+        let low_id = low_mixer.play_at(
+            &low_tone,
+            SPATIAL_SAMPLE_RATE,
+            1,
+            0.0,
+            1.0,
+            0.0,
+            5.0,
+            20.0,
+            1.0,
+        );
         assert!(low_mixer.set_voice_filter(low_id, 600.0));
         let mut low_out = vec![0.0_f32; 512 * 2];
         low_mixer.mix_block(&mut low_out);
 
         let mut high_mixer = SpatialMixer::new();
-        let high_id = high_mixer.play_at(&high_tone, SPATIAL_SAMPLE_RATE, 1, 0.0, 1.0, 0.0, 5.0, 20.0, 1.0);
+        let high_id = high_mixer.play_at(
+            &high_tone,
+            SPATIAL_SAMPLE_RATE,
+            1,
+            0.0,
+            1.0,
+            0.0,
+            5.0,
+            20.0,
+            1.0,
+        );
         assert!(high_mixer.set_voice_filter(high_id, 600.0));
         let mut high_out = vec![0.0_f32; 512 * 2];
         high_mixer.mix_block(&mut high_out);
@@ -1232,11 +1605,9 @@ mod tests {
             low_rms > 0.4 && high_rms < low_rms * 0.1,
             "low-pass should pass 150 Hz ({low_rms}) and strongly attenuate 10 kHz ({high_rms})"
         );
-        // Voices finished after mixing all 512 frames.
         assert!(!low_mixer.is_voice_playing(low_id));
         assert!(!high_mixer.is_voice_playing(high_id));
 
-        // 32-voice cap, volume update, and explicit stop.
         let mut cap_mixer = SpatialMixer::new();
         let mut ids = Vec::new();
         for _ in 0..MAX_SPATIAL_VOICES {
@@ -1257,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn spatial_driver_pumps_mixed_blocks_into_stream_sink_and_shuts_down_cleanly() {
+    fn spatial_driver_pumps_mixed_blocks_through_audio_api_and_shuts_down_cleanly() {
         use std::sync::mpsc;
 
         static TX: Mutex<Option<mpsc::Sender<Vec<f32>>>> = Mutex::new(None);
@@ -1280,33 +1651,41 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         *TX.lock().unwrap() = Some(tx);
-        let mut driver = SpatialMixer::spawn_driver(|rate, ch, gain| {
-            assert_eq!((rate, ch, gain), (SPATIAL_SAMPLE_RATE, 2, 1.0));
-            Some(Box::new(SinkProbe {
-                tx: TX.lock().unwrap().take().unwrap(),
-                frames: Mutex::new(0),
-            }))
-        })
-        .unwrap();
+        let client = Client::new(AudioHost {
+            play_clip: noop_play,
+            open_stream: |rate, ch, gain| {
+                assert_eq!((rate, ch, gain), (SPATIAL_SAMPLE_RATE, 2, 1.0));
+                Some(Box::new(SinkProbe {
+                    tx: TX.lock().unwrap().take().unwrap(),
+                    frames: Mutex::new(0),
+                }))
+            },
+            register_pcm_tap: noop_reg_tap,
+            unregister_pcm_tap: noop_unreg_tap,
+        });
+        let audio = Audio::new(unsafe { client.api() });
 
-        driver.set_listener(0.0, 0.0, 0.0, 0.0);
-        let id = driver.play_at(
-            &vec![0.5_f32; SPATIAL_BLOCK_FRAMES],
-            SPATIAL_SAMPLE_RATE,
-            1,
-            2.0,
-            0.0,
-            0.0,
-            5.0,
-            20.0,
-            1.0,
-        );
+        audio.spatial_set_listener(0.0, 0.0, 0.0, 0.0);
+        let id = audio
+            .spatial_play_at(
+                &vec![0.5_f32; SPATIAL_BLOCK_FRAMES],
+                SPATIAL_SAMPLE_RATE,
+                1,
+                2.0,
+                0.0,
+                0.0,
+                5.0,
+                20.0,
+                1.0,
+            )
+            .unwrap();
         assert_ne!(id, 0);
 
         let mixed = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(mixed.len(), SPATIAL_BLOCK_FRAMES * 2);
         // Hard right emitter at (+2, 0, 0) with amplitude 0.5 -> L≈0, R≈0.5.
         assert!(mixed[0].abs() < 1e-3 && (mixed[1] - 0.5).abs() < 1e-3);
-        driver.close();
+        client.close();
+        assert!(!audio.spatial_is_playing(id));
     }
 }

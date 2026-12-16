@@ -100,7 +100,19 @@ impl<'a> LoweringCtx<'a> {
         format: Option<u8>,
         lds: bool,
     ) -> Result<(), SpirvError> {
-        self.lower_buffer_access(inst, name, data, addr, rsrc, soffset, offset, offen, idxen, format, lds)
+        self.lower_buffer_access(inst, name, data, addr, rsrc, soffset, offset, offen, idxen, format, lds)?;
+        if self.opts.long_sun_depth && self.opts.stage == ShaderStage::Compute
+            && self.opts.variants.is_none() && name == "buffer_load_dword" && offen && !idxen
+            && let Some(Operand::Vector { reg, dwords: 1 }) = data
+            && let Operand::Vector { reg: index, .. } = addr
+            && super::c2::bias_load(&self.plan.program, inst.offset, offset)
+        {
+            let byte_index = self.read_vgpr(index);
+            let value = self.read_vgpr(reg);
+            let corrected = super::c2::receiver_bias(&mut self.b, byte_index, value);
+            self.write_vgpr(reg, corrected);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

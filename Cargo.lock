@@ -638,6 +638,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheat-menu"
+version = "0.1.0"
+dependencies = [
+ "pengvin-mod",
+ "tempfile",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3296,7 +3304,6 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
- "villain-wear",
  "walkdir",
 ]
 
@@ -5081,11 +5088,7 @@ dependencies = [
  "cac-render",
  "cac-ui",
  "libc",
- "pengvin-gpu",
- "pengvin-hle",
- "pengvin-linux",
- "pengvin-win32",
- "tracing",
+ "pengvin-mod",
 ]
 
 [[package]]

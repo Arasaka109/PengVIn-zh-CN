@@ -26,7 +26,7 @@ fn a_readme_is_found_by_the_hosts_folder_rule_then_beside_the_library() {
     const PACKAGE: bool = true;
     const LOOSE: bool = false;
     // (library, packaged, files there) -> README
-    let cases: [(&str, bool, &[&str], Option<&str>); 12] = [
+    let cases: [(&str, bool, &[&str], Option<&str>); 8] = [
         (
             "pack/mod.so",
             PACKAGE,
@@ -36,64 +36,40 @@ fn a_readme_is_found_by_the_hosts_folder_rule_then_beside_the_library() {
         (
             "pack/mod.so",
             PACKAGE,
-            &["pack/mod.md", ".data/pack/README.md"],
+            &["pack/mod.md", ".pengvin/data/pack/README.md"],
             None,
         ),
         (
             "Mod.so",
             LOOSE,
-            &[".data/Mod/README.md", "Mod.md"],
-            Some(".data/Mod/README.md"),
+            &[".pengvin/data/Mod/README.md", "Mod.md"],
+            Some(".pengvin/data/Mod/README.md"),
         ),
         (
             "Mod.so.disabled",
             LOOSE,
-            &[".data/Mod/README.md"],
-            Some(".data/Mod/README.md"),
+            &[".pengvin/data/Mod/README.md"],
+            Some(".pengvin/data/Mod/README.md"),
         ),
         (
             "Mod.so",
             LOOSE,
-            &[".data/Mod/Readme.MD"],
-            Some(".data/Mod/Readme.MD"),
+            &[".pengvin/data/Mod/Readme.MD"],
+            Some(".pengvin/data/Mod/Readme.MD"),
         ),
         (
             "Mod.so",
             LOOSE,
-            &[".data/Mod/Readme.md", ".data/Mod/README.md"],
-            Some(".data/Mod/README.md"),
+            &[".pengvin/data/Mod/Readme.md", ".pengvin/data/Mod/README.md"],
+            Some(".pengvin/data/Mod/README.md"),
         ),
         (
             "Mod.so",
             LOOSE,
-            &[".data/Other/README.md", "Other.md", "README.md"],
+            &[".pengvin/data/Other/README.md", "Other.md", "README.md"],
             None,
         ),
         ("Mod.so.disabled", LOOSE, &["Mod.md"], Some("Mod.md")),
-        (
-            "plugins/Menu.asi",
-            LOOSE,
-            &[".data/plugins/README.md", "plugins/Menu.md"],
-            Some("plugins/Menu.md"),
-        ),
-        (
-            "plugins/_Menu.asi",
-            LOOSE,
-            &["plugins/Menu.md"],
-            Some("plugins/Menu.md"),
-        ),
-        (
-            "plugins/Menu.asi",
-            LOOSE,
-            &[".data/plugins/README.md", "plugins/README.md"],
-            None,
-        ),
-        (
-            "vise/plugins/Menu.so",
-            LOOSE,
-            &[".data/Menu/README.md"],
-            Some(".data/Menu/README.md"),
-        ),
     ];
     for (library, packaged, files, want) in cases {
         let root = tempfile::tempdir().unwrap();
@@ -101,11 +77,17 @@ fn a_readme_is_found_by_the_hosts_folder_rule_then_beside_the_library() {
             write(&root.path().join(file), "text");
         }
         let name = Path::new(library).file_name().unwrap().to_str().unwrap();
-        let enabled = !name.starts_with('_') && !name.ends_with(".disabled");
+        let enabled = !name.ends_with(".disabled");
         let item = ModFile {
             path: root.path().join(library),
+            mod_id: None,
             enabled,
             packaged,
+            manifest_name: String::new(),
+            manifest_author: String::new(),
+            manifest_version: String::new(),
+            manifest_description: String::new(),
+            problem: String::new(),
         };
         assert_eq!(
             find(root.path(), &item),

@@ -89,11 +89,17 @@ const PROMPT_MANAGER: usize = 0x9e2_5800;
 const ACTIVE_PROMPTS: (usize, usize) = (0x118, 0x120);
 const PROMPT_LABEL_HASH: usize = 0xb50 + 0x10;
 
-/// The trigger prompts' labels, by hash: "Pull" (leg press), "Lift" (bench and squat), "Lift"
-/// (dip station), "Push" (chest fly).
-const RAISE_LABELS: [u32; 4] = [0x9d78_f1a8, 0x6335_312a, 0x0031_645f, 0x8d6b_6e6e];
-/// "Return" (leg press, chest fly), "Lower" (bench and squat), "Lower" (dip station).
-const LOWER_LABELS: [u32; 3] = [0x8b54_8ac6, 0x82d7_ad42, 0xd21a_514c];
+/// The trigger prompts' labels, by hash: "Pull" (leg press), "Lift" (bench and squat), "Push"
+/// (chest fly). Only machines that fail a quick release: the dip station's and the pull-up bar's
+/// "Lift" / "Lower" (0x0031_645f / 0xd21a_514c, the same on both) are left out, as their reps
+/// count with the mouse's all-or-nothing clicks and a typed word only slows them.
+const RAISE_LABELS: [u32; 3] = [0x9d78_f1a8, 0x6335_312a, 0x8d6b_6e6e];
+/// "Return" (leg press, chest fly), "Lower" (bench and squat).
+const LOWER_LABELS: [u32; 2] = [0x8b54_8ac6, 0x82d7_ad42];
+/// "Put Down": the dumbbells (curls, shoulder press). They count each arm on its own, with a
+/// trigger prompt per arm, so one arm gets a rep ahead and the two ask different ways; and the
+/// mouse's clicks count there. No test with it on screen.
+const PUT_DOWN: u32 = 0x10d3_78cc;
 
 /// Which way a screen's trigger prompt asks the triggers to go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +109,11 @@ pub(super) enum Ask {
 }
 
 /// The way the trigger prompt among `labels` asks, or `None` with no trigger prompt known to
-/// this test (or one asking both ways).
+/// this test, one asking both ways, or the dumbbells' "Put Down".
 pub(super) fn ask(labels: &[u32]) -> Option<Ask> {
+    if labels.contains(&PUT_DOWN) {
+        return None;
+    }
     let raise = labels.iter().any(|l| RAISE_LABELS.contains(l));
     let lower = labels.iter().any(|l| LOWER_LABELS.contains(l));
     match (raise, lower) {
@@ -394,13 +403,26 @@ mod tests {
         assert_eq!(ask(&[0, 0, RETURN, GET_UP]), Some(Ask::Lower), "leg press, the rep counted");
         assert_eq!(ask(&[0, 0, LIFT, RERACK]), Some(Ask::Raise), "bench or squat, bar off the rack");
         assert_eq!(ask(&[0, 0, LOWER, RERACK]), Some(Ask::Lower));
-        assert_eq!(ask(&[0x0031_645f, RELEASE]), Some(Ask::Raise), "dip station");
-        assert_eq!(ask(&[0xd21a_514c, RELEASE]), Some(Ask::Lower), "dip station");
         assert_eq!(ask(&[0, 0, 0x8d6b_6e6e, GET_UP]), Some(Ask::Raise), "chest fly: Push");
+        assert_eq!(ask(&[0, 0, LIFT, RELEASE]), Some(Ask::Raise), "the barbell");
         assert_eq!(ask(&[0, 0, RERACK]), None, "the squat's walk-out: no trigger prompt");
         assert_eq!(ask(&[0, 0]), None, "no prompt with a label (the curls' are not read)");
         assert_eq!(ask(&[0, 0, 0x1234_5678, RELEASE]), None, "a machine the test has not met");
         assert_eq!(ask(&[LIFT, LOWER]), None, "both ways at once");
+    }
+
+    #[test]
+    fn machines_whose_reps_count_with_clicks_ask_nothing() {
+        // Logged 2026-12-16: the pull-up bar's labels are the dip station's.
+        assert_eq!(ask(&[0, 0, 0x0031_645f, RELEASE]), None, "dips or pull-ups: Lift");
+        assert_eq!(ask(&[0, 0, 0xd21a_514c, RELEASE]), None, "dips or pull-ups: Lower");
+        // The shoulder press: a prompt per arm and Put Down, both arms asking the same way...
+        assert_eq!(ask(&[0, 0, 0x23c5_272b, LIFT, PUT_DOWN]), None);
+        assert_eq!(ask(&[0, 0, 0x39fb_fe70, LOWER, PUT_DOWN]), None);
+        // ...or, one arm a rep ahead, different ways.
+        assert_eq!(ask(&[0, 0, 0x23c5_272b, LOWER, PUT_DOWN]), None);
+        assert!(!stays_on(false, Some(&[0, 0, 0x23c5_272b, LIFT, PUT_DOWN])));
+        assert!(!stays_on(false, Some(&[0, 0, 0x0031_645f, RELEASE])));
     }
 
     #[test]

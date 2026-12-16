@@ -20,7 +20,6 @@ pengvin-linux.workspace = true
 pengvin-probe.workspace = true
 pengvin-profile.workspace = true
 pengvin-gui.workspace = true
-villain-wear.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 object = { workspace = true, features = ["elf"] }

@@ -401,8 +401,8 @@ pub(crate) fn teb_stack() -> Option<(usize, usize)> {
     Some((teb.stack_limit as usize, teb.stack_base as usize))
 }
 
-/// Replaces this thread's TEB `(StackLimit, StackBase)` and returns the previous pair, if a TEB
-/// is installed. Used across cooperative fiber switches so Win64 `__chkstk` probes the active stack.
+/// Publishes `[low, high)` as this thread's TEB stack bounds and returns the previous ones, if
+/// the thread has a TEB.
 ///
 /// # Safety
 /// `[low, high)` must bound the stack active while the swapped TEB bounds remain published.

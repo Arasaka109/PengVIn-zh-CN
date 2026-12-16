@@ -1,25 +1,58 @@
 //! Optional asset pack for Villain Wear (`villain-wear-meshpatch/` and `villain-wear-styles.tsv`),
-//! downloaded on demand from the Mods page into Villain Wear's configured data folder.
+//! downloaded on demand from the Mods page into Villain Wear's data folder.
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use pengvin_gui::StylePack;
 
-pub(super) const VILLAIN_WEAR_KEY: &str = "title.villain_wear";
+pub(super) const VILLAIN_WEAR_KEY: &str = "/villain-wear";
 
-const ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/8676832dfbf06635f830e081d682043d2f39ab94";
-const ARCHIVE_SHA256: &str = "e709145cf5c606e8362aa4afc9aee47c703e59ffa2e1c2a74b7e33a8c9cb6b1f";
+const ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/8ad7e20cc5cf0d09965f1f1988c7c24c4cad2e3b";
+const ARCHIVE_SHA256: &str = "fd418838fa4717dc93915175398b8d9e57e11d90f78507c7dec883e9cb8cd4d2";
+const HAIR_ONLY_ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/28d993c904c8234f6fde4f93315d665062313305";
+const HAIR_ONLY_ARCHIVE_SHA256: &str = "116f151fd58f83b77ed3c49946b516942a886e6abdd1a1814f1d54a8139bdccc";
 const MESHPATCH_DIR: &str = "villain-wear-meshpatch";
 const MESHPATCH_INDEX: &str = "index.tsv";
 const STYLES_FILE: &str = "villain-wear-styles.tsv";
+const CARDS_DIR: &str = "villain-wear-captures-cutout";
 
-/// True when both the fursuit mesh-patch index and style catalog are present in `folder`.
-pub(super) fn installed(folder: &Path) -> bool {
-    folder.join(MESHPATCH_DIR).join(MESHPATCH_INDEX).is_file() && folder.join(STYLES_FILE).is_file()
+fn complete(folder: &Path) -> bool {
+    folder.join(STYLES_FILE).is_file() && folder.join(MESHPATCH_DIR).join(MESHPATCH_INDEX).is_file()
 }
 
-pub(super) fn download_and_install(dest: &Path) -> Result<()> {
+pub(super) fn discover(folder: &Path, package: &Path, mods: &Path) -> StylePack {
+    match installed(folder) {
+        StylePack::Missing if complete(package)
+            || complete(mods)
+            || complete(&mods.join("villain-wear-assets"))
+            || complete(&pengvin_core::paths::data_home().join("saves/villain-wear")) => StylePack::External,
+        pack => pack,
+    }
+}
+
+fn installed(folder: &Path) -> StylePack {
+    if !complete(folder) {
+        return StylePack::Missing;
+    }
+    let index = folder.join(MESHPATCH_DIR).join(MESHPATCH_INDEX);
+    if !index.metadata().is_ok_and(|meta| meta.len() <= 4 * 1024 * 1024) {
+        return StylePack::Other;
+    }
+    match crate::setup::tool::sha256_of(&index).as_deref() {
+        Ok("8593ffddfd28a6550ec72521af7e44ba96bcaa0759be012936278d400efed28a") => StylePack::Full,
+        Ok("256273f2da931e68b4ad7baae6ed8965ab1ed1814fe0b576b507658edcd91ccb") => StylePack::Hair,
+        _ => StylePack::Other,
+    }
+}
+
+pub(super) fn download_and_install(dest: &Path, include_fur: bool) -> Result<()> {
+    let (url, expected_sha) = if include_fur {
+        (ARCHIVE_URL, ARCHIVE_SHA256)
+    } else {
+        (HAIR_ONLY_ARCHIVE_URL, HAIR_ONLY_ARCHIVE_SHA256)
+    };
     fs::create_dir_all(dest).with_context(|| format!("create {}", dest.display()))?;
     let staging =
         tempfile::tempdir_in(dest).with_context(|| format!("staging in {}", dest.display()))?;
@@ -35,11 +68,11 @@ pub(super) fn download_and_install(dest: &Path) -> Result<()> {
             "--max-time",
             "300",
             "--max-filesize",
-            "134217728",
+            "268435456",
             "-o",
         ])
         .arg(&archive)
-        .arg(ARCHIVE_URL)
+        .arg(url)
         .output()
         .context("running curl to download villain-wear-assets")?;
     if !out.status.success() {
@@ -51,7 +84,7 @@ pub(super) fn download_and_install(dest: &Path) -> Result<()> {
         bail!("download failed: {msg}");
     }
     ensure!(
-        crate::setup::tool::sha256_of(&archive)? == ARCHIVE_SHA256,
+        crate::setup::tool::sha256_of(&archive)? == expected_sha,
         "The downloaded asset pack did not match this release."
     );
     install_from_archive(&archive, dest)
@@ -88,6 +121,8 @@ pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
     let new_meshpatch = extracted.join(MESHPATCH_DIR);
     let new_index = new_meshpatch.join(MESHPATCH_INDEX);
     let new_styles = extracted.join(STYLES_FILE);
+    let new_cards = extracted.join(CARDS_DIR);
+    let has_new_cards = new_cards.symlink_metadata().is_ok_and(|m| m.is_dir());
     ensure!(
         new_meshpatch.symlink_metadata().is_ok_and(|m| m.is_dir()),
         "archive is missing {MESHPATCH_DIR}/"
@@ -107,7 +142,10 @@ pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
         .context("Another asset update is in progress.")?;
     let target_meshpatch = dest.join(MESHPATCH_DIR);
     let target_styles = dest.join(STYLES_FILE);
+    let target_cards = dest.join(CARDS_DIR);
     let backup = work.path().join("old-meshpatch");
+    let backup_styles = work.path().join("old-styles.tsv");
+    let backup_cards = work.path().join("old-cards");
     let had_old = target_meshpatch.try_exists()?;
     if had_old {
         ensure!(
@@ -115,20 +153,64 @@ pub(super) fn install_from_archive(archive: &Path, dest: &Path) -> Result<()> {
             "Expected a folder at {}",
             target_meshpatch.display()
         );
-        fs::rename(&target_meshpatch, &backup)
-            .with_context(|| format!("move {}", target_meshpatch.display()))?;
     }
-    let mut moved = false;
-    let install = fs::rename(&new_meshpatch, &target_meshpatch).and_then(|()| {
-        moved = true;
-        fs::rename(&new_styles, &target_styles)
-    });
+    let had_old_styles = target_styles.try_exists()?;
+    let had_old_cards = has_new_cards && target_cards.try_exists()?;
+    if had_old_cards {
+        ensure!(
+            target_cards.symlink_metadata()?.is_dir(),
+            "Expected a folder at {}",
+            target_cards.display()
+        );
+    }
+
+    let mut backed_mesh = false;
+    let mut backed_styles = false;
+    let mut backed_cards = false;
+    let mut moved_mesh = false;
+    let mut moved_styles = false;
+    let mut moved_cards = false;
+    let install = (|| -> std::io::Result<()> {
+        if had_old {
+            fs::rename(&target_meshpatch, &backup)?;
+            backed_mesh = true;
+        }
+        if had_old_styles {
+            fs::rename(&target_styles, &backup_styles)?;
+            backed_styles = true;
+        }
+        if had_old_cards {
+            fs::rename(&target_cards, &backup_cards)?;
+            backed_cards = true;
+        }
+        fs::rename(&new_meshpatch, &target_meshpatch)?;
+        moved_mesh = true;
+        fs::rename(&new_styles, &target_styles)?;
+        moved_styles = true;
+        if has_new_cards {
+            fs::rename(&new_cards, &target_cards)?;
+            moved_cards = true;
+        }
+        Ok(())
+    })();
     if let Err(why) = install {
         let rollback = (|| -> std::io::Result<()> {
-            if moved {
+            if moved_cards {
+                fs::rename(&target_cards, &new_cards)?;
+            }
+            if moved_styles {
+                fs::rename(&target_styles, &new_styles)?;
+            }
+            if moved_mesh {
                 fs::rename(&target_meshpatch, &new_meshpatch)?;
             }
-            if had_old {
+            if backed_cards {
+                fs::rename(&backup_cards, &target_cards)?;
+            }
+            if backed_styles {
+                fs::rename(&backup_styles, &target_styles)?;
+            }
+            if backed_mesh {
                 fs::rename(&backup, &target_meshpatch)?;
             }
             Ok(())
@@ -174,7 +256,7 @@ mod tests {
     fn install_from_archive_replaces_assets_and_preserves_user_files() {
         let src = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
-        assert!(!installed(dest.path()));
+        assert_eq!(installed(dest.path()), StylePack::Missing);
 
         // Existing user config and saves must survive install and update.
         fs::write(dest.path().join("villain-wear.cfg"), "body_shape = on\n").unwrap();
@@ -188,7 +270,7 @@ mod tests {
             ],
         );
         install_from_archive(&v1, dest.path()).unwrap();
-        assert!(installed(dest.path()));
+        assert_eq!(installed(dest.path()), StylePack::Other);
         assert_eq!(
             fs::read_to_string(dest.path().join("villain-wear-meshpatch/index.tsv")).unwrap(),
             "v1\n"
@@ -248,6 +330,71 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dest.path().join("villain-wear-styles.tsv")).unwrap(),
             "keep-styles\n"
+        );
+    }
+
+    #[test]
+    fn install_from_archive_installs_and_replaces_cutout_cards() {
+        let src1 = tempfile::tempdir().unwrap();
+        let src2 = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let v1 = make_archive(
+            src1.path(),
+            &[
+                ("villain-wear-meshpatch/index.tsv", "v1\n"),
+                ("villain-wear-styles.tsv", "styles-v1\n"),
+                ("villain-wear-captures-cutout/index.tsv", "cards-v1\n"),
+                ("villain-wear-captures-cutout/cards.pack", "pack-v1"),
+            ],
+        );
+        install_from_archive(&v1, dest.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.path().join("villain-wear-captures-cutout/index.tsv")).unwrap(),
+            "cards-v1\n"
+        );
+
+        let v2 = make_archive(
+            src2.path(),
+            &[
+                ("villain-wear-meshpatch/index.tsv", "v2\n"),
+                ("villain-wear-styles.tsv", "styles-v2\n"),
+                ("villain-wear-captures-cutout/index.tsv", "cards-v2\n"),
+            ],
+        );
+        install_from_archive(&v2, dest.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.path().join("villain-wear-captures-cutout/index.tsv")).unwrap(),
+            "cards-v2\n"
+        );
+        assert!(!dest.path().join("villain-wear-captures-cutout/cards.pack").exists());
+    }
+
+    #[test]
+    fn non_dir_cutout_target_aborts_before_touching_meshpatch_or_styles() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dest.path().join("villain-wear-meshpatch")).unwrap();
+        fs::write(dest.path().join("villain-wear-meshpatch/index.tsv"), "orig\n").unwrap();
+        fs::write(dest.path().join("villain-wear-styles.tsv"), "orig-styles\n").unwrap();
+        fs::write(dest.path().join("villain-wear-captures-cutout"), "not-a-dir").unwrap();
+
+        let v1 = make_archive(
+            src.path(),
+            &[
+                ("villain-wear-meshpatch/index.tsv", "new\n"),
+                ("villain-wear-styles.tsv", "new-styles\n"),
+                ("villain-wear-captures-cutout/index.tsv", "cards\n"),
+            ],
+        );
+        assert!(install_from_archive(&v1, dest.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(dest.path().join("villain-wear-meshpatch/index.tsv")).unwrap(),
+            "orig\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.path().join("villain-wear-styles.tsv")).unwrap(),
+            "orig-styles\n"
         );
     }
 }

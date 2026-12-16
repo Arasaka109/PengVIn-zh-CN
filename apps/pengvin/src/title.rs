@@ -534,101 +534,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             base
         }))
     }));
-    // Unified PE mod reloader for drop-in `.dll` cores and `.asi` plugins under `title.mods`.
-    // Resolves against HLE/title DLLs and falls back to PengVIn's built-in Win64 hosts
-    // (ViceHook / ScriptHook-VI) only when the user did not supply that `.dll` core.
-    pengvin_loader::mods::install_pe_reloader(Box::new(
-        |real, shadow_dir, shadow_file, strict, present_cores| {
-            struct ModImportChain<'a, R: pengvin_loader::ImportResolver> {
-                inner: &'a R,
-                present_cores: &'a std::collections::HashSet<String>,
-            }
-            impl<R: pengvin_loader::ImportResolver> pengvin_loader::ImportResolver
-                for ModImportChain<'_, R>
-            {
-                fn resolve(
-                    &self,
-                    dll: &str,
-                    symbol: &pengvin_pe::ImportSymbol,
-                ) -> pengvin_loader::Resolution {
-                    let hit = self.inner.resolve(dll, symbol);
-                    if !matches!(hit, pengvin_loader::Resolution::Missing) {
-                        return hit;
-                    }
-                    if !self.present_cores.contains(&dll.to_ascii_lowercase())
-                        && let Some(address) = pengvin_loader::mods::resolve_synthetic_host_export(
-                            dll,
-                            &symbol.to_string(),
-                        )
-                    {
-                        return pengvin_loader::Resolution::Found {
-                            address,
-                            provenance: pengvin_loader::Provenance::Host,
-                        };
-                    }
-                    pengvin_loader::Resolution::Missing
-                }
-            }
-            let host = HostPolicy::default();
-            let wanted = |dll: &str| {
-                host.allows(dll) || !pengvin_hle::registry().iter().any(|m| m.serves(dll))
-            };
-            let resolver = HleResolver::new(HostPolicy::none());
-            let bink = pengvin_hle::modules::bink::SkipMovies { inner: &resolver };
-            let chain = ModImportChain {
-                inner: &bink,
-                present_cores,
-            };
-            let path_of = |name: &str| {
-                if name.eq_ignore_ascii_case(shadow_file) {
-                    return real.to_path_buf();
-                }
-                real.parent()
-                    .map(|dir| dir.join(name))
-                    .filter(|p| p.exists())
-                    .unwrap_or_else(|| shadow_dir.join(name))
-            };
-            // SAFETY: caller's thread has a TEB and the title image is finished.
-            let loaded = unsafe {
-                pengvin_loader::load_late_as(
-                    shadow_file,
-                    shadow_dir,
-                    &wanted,
-                    &chain,
-                    strict,
-                    &path_of,
-                )
-            }
-            .map_err(|e| format!("{e:#}"))?;
-            Ok(loaded.map(|(_, loaded)| {
-                let mut lines = Vec::new();
-                for dll in &loaded {
-                    lines.push(format!(
-                        "bound          {}: {} hle/title, {} win32, {} missing",
-                        dll.name,
-                        dll.bound.hle,
-                        dll.bound.win32,
-                        dll.bound.missing.len()
-                    ));
-                    pengvin_hle::runtime::set_image_path(dll.base, &path_of(&dll.name));
-                }
-                let base = loaded
-                    .iter()
-                    .rev()
-                    .find(|dll| dll.name.eq_ignore_ascii_case(shadow_file))
-                    .map(|dll| dll.base)
-                    .unwrap_or(0);
-                let image_size = pengvin_loader::image_range(base)
-                    .map(|range| range.end.saturating_sub(range.start))
-                    .unwrap_or(0);
-                pengvin_loader::mods::PeLoadedInfo {
-                    base,
-                    image_size,
-                    lines,
-                }
-            }))
-        },
-    ));
     let (tls_images, callbacks) = pengvin_loader::tls_summary();
     println!("tls            {tls_images} images with static TLS, {callbacks} TLS callbacks");
     if !execute {
@@ -638,6 +543,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let mut mips_hooks = None;
     let mut vignette = None;
     let mut heat_haze = None;
+    let mut sun_sites = None;
     let mut tree_lod = None;
     let mut depth_of_field = None;
     let mut glass_scene = None;
@@ -651,6 +557,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         mips_hooks = hooks.mips.as_ref();
         vignette = hooks.vignette;
         heat_haze = hooks.heat_haze;
+        sun_sites = hooks.shadows;
         tree_lod = hooks.tree_lod;
         depth_of_field = hooks.depth_of_field;
         glass_scene = hooks.glass_scene;
@@ -794,7 +701,19 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     unsafe { pengvin_loader::weather::apply(base, size) };
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::console_preset::apply(base, size, graphics.preset.key()) };
-    let fields = graphics.fields();
+    let sun = crate::shadows::Preset::from_graphics(graphics);
+    let mut fields = graphics.fields();
+    if let Some(sites) = sun_sites {
+        if sun.needs_hooks() {
+            // SAFETY: all retail sites were verified before starting title threads.
+            unsafe { crate::shadows::place(base, sites, sun) }
+                .map_err(|why| anyhow::anyhow!("could not install directional shadows: {why}"))?;
+        }
+        sun.map_fields(&mut fields);
+        tracing::info!(?sun, "directional shadows at startup");
+    } else if sun.needs_hooks() {
+        tracing::warn!("enhanced directional shadows require the verified retail build");
+    }
     let text = match fields.len() {
         0 => format!("graphics: {:?} preset", graphics.preset),
         n => format!("graphics: {:?} preset, custom ({n} settings set over it)", graphics.preset),
@@ -1076,20 +995,35 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
         Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
     );
-    if let Some(folder) = &crate::settings::get().title.mods {
+    let builtins = crate::builtin_mods::locate();
+    let mods = crate::settings::get().title.mods.as_deref();
+    if let Some(mods_root) = mods {
+        let prefs = crate::settings::written()
+            .map(|w| crate::settings::legacy_mod_prefs(&w.file, w.profile.as_deref()))
+            .unwrap_or_default();
+        crate::builtin_mods::migrate_legacy_setup(
+            mods_root,
+            &crate::install::mods(),
+            &crate::settings::get().paths.saves,
+            crate::settings::get().game.is_some(),
+            &prefs,
+        );
+    }
+    if let Some(mods_root) = crate::builtin_mods::loaded_root(mods, &builtins) {
         if route_run {
             tracing::info!(
-                folder = %folder.display(),
+                folder = %mods_root.display(),
                 "mods: skipped on downtown/flight route run"
             );
         } else {
             // SAFETY: all built-in patches are in place and no title thread has started.
             if let Err(why) = unsafe {
-                pengvin_loader::mods::load(
-                    folder,
+                pengvin_loader::mods::load_with_builtins(
+                    mods_root,
+                    &builtins,
                     base,
                     &title.main.info,
-                    pengvin_loader::mods::AudioHost {
+                    pengvin_loader::mods::HostServices {
                         play_clip: pengvin_hle::modules::audio::sink::play_mod_clip,
                         open_stream: pengvin_hle::modules::audio::sink::open_mod_stream,
                         register_pcm_tap: pengvin_hle::modules::apu::register_mod_pcm_tap,
@@ -1100,47 +1034,18 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                         clear_vfs_overrides: pengvin_hle::modules::dstorage::clear_mod_overrides,
                         register_pre_upscale: pengvin_gpu::external::register_pre_upscale_hook,
                         unregister_pre_upscale: pengvin_gpu::external::unregister_pre_upscale_hook,
+                        clear_pre_upscale: pengvin_gpu::external::clear_pre_upscale_hooks,
+                        notify_vram_write: crate::stream_pager::vram::written,
+                        gpu: mod_gpu_services(),
                     },
                 )
             } {
                 tracing::error!(
-                    folder = %folder.display(),
+                    folder = %mods_root.display(),
                     %why,
                     "mods: failed to load; continuing without mods"
                 );
             }
-        }
-    }
-    if execute
-        && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
-        && crate::settings::get().title.villain_wear
-    {
-        let folder = crate::settings::get().villain_wear_folder();
-        if route_run {
-            tracing::info!(
-                folder = %folder.display(),
-                "villain-wear: skipped on downtown/flight route run"
-            );
-        } else if !folder.is_dir() && let Err(why) = std::fs::create_dir_all(&folder) {
-            tracing::warn!(
-                folder = %folder.display(),
-                %why,
-                "villain-wear: could not create data folder; skipping"
-            );
-        } else {
-            villain_wear::set_title_wrote(crate::stream_pager::vram::written);
-            villain_wear::set_title_frame(pengvin_loader::resolution::output);
-            villain_wear::set_builtin_natives(pengvin_loader::builtin_natives());
-            if pengvin_loader::script_hook::interpret_hook_active() {
-                villain_wear::set_script_tick_registrar(
-                    pengvin_loader::script_hook::register_mod_script_tick,
-                );
-            }
-            for (dir, init_fn) in pengvin_loader::mods::wear_addons() {
-                villain_wear::register_addon(dir, init_fn);
-            }
-            // SAFETY: title image is mapped and patched, and no title thread has started yet.
-            unsafe { villain_wear::install(base, folder) };
         }
     }
     let entry = base + title.main.info.entry_rva as usize;
@@ -1188,7 +1093,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {
                     println!("upscaler: {what}");
                 }
-                pengvin_loader::mods::load_pe_mods();
                 pengvin_loader::run_module_tls_callbacks(base, pengvin_loader::DLL_PROCESS_ATTACH);
                 pengvin_loader::module_attached(base);
                 println!(
@@ -1320,6 +1224,164 @@ fn boot_render_size(
     Some(pengvin_loader::pool_sizes::render_size(output, scale))
 }
 
+type ModExtOverlaySlot = Option<(pengvin_loader::mods::api::gpu::ExternalOverlayProviderFn, usize)>;
+type ModExtOverlayCache = Option<(u32, u32, u64, std::sync::Arc<[u8]>)>;
+type ModCardGrabNotifySlot = Option<(pengvin_loader::mods::api::gpu::CardGrabNotifyFn, usize)>;
+
+static MOD_EXT_OVERLAY: std::sync::Mutex<ModExtOverlaySlot> = std::sync::Mutex::new(None);
+static MOD_EXT_OVERLAY_CACHE: std::sync::Mutex<ModExtOverlayCache> = std::sync::Mutex::new(None);
+static MOD_CARD_GRAB_NOTIFY: std::sync::Mutex<ModCardGrabNotifySlot> = std::sync::Mutex::new(None);
+
+fn mod_ext_overlay_provide(w: u32, h: u32) -> Option<pengvin_gpu::ExternalFrame> {
+    let (provider, user) = (*MOD_EXT_OVERLAY.lock().ok()?)?;
+    let mut raw = pengvin_loader::mods::api::gpu::ExternalOverlayFrame::default();
+    // SAFETY: `provider` and `user` stay valid until cleared via `mod_set_external_overlay(None, 0)`.
+    if !unsafe { provider(user, w, h, &raw mut raw) } || raw.width == 0 || raw.height == 0 {
+        if let Ok(mut cache) = MOD_EXT_OVERLAY_CACHE.lock() {
+            *cache = None;
+        }
+        return None;
+    }
+    let mut cache = MOD_EXT_OVERLAY_CACHE.lock().ok()?;
+    if raw.generation != 0
+        && let Some((cw, ch, cgen, ref arc)) = *cache
+        && (cw, ch, cgen) == (raw.width, raw.height, raw.generation)
+    {
+        return Some(pengvin_gpu::ExternalFrame {
+            width: cw,
+            height: ch,
+            generation: cgen,
+            rgba_premul: std::sync::Arc::clone(arc),
+            placement: raw.placement,
+        });
+    }
+    let byte_len = (raw.width as usize)
+        .checked_mul(raw.height as usize)?
+        .checked_mul(4)?;
+    if raw.rgba_ptr.is_null() || raw.rgba_len < byte_len {
+        *cache = None;
+        return None;
+    }
+    // SAFETY: `provider` returned `true` with at least `byte_len` readable RGBA bytes.
+    let slice = unsafe { std::slice::from_raw_parts(raw.rgba_ptr, byte_len) };
+    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(slice);
+    *cache = Some((
+        raw.width,
+        raw.height,
+        raw.generation,
+        std::sync::Arc::clone(&arc),
+    ));
+    Some(pengvin_gpu::ExternalFrame {
+        width: raw.width,
+        height: raw.height,
+        generation: raw.generation,
+        rgba_premul: arc,
+        placement: raw.placement,
+    })
+}
+
+fn mod_set_external_overlay(
+    provider: Option<pengvin_loader::mods::api::gpu::ExternalOverlayProviderFn>,
+    user: usize,
+) {
+    if let Ok(mut slot) = MOD_EXT_OVERLAY.lock() {
+        *slot = provider.map(|p| (p, user));
+    }
+    if let Ok(mut cache) = MOD_EXT_OVERLAY_CACHE.lock() {
+        *cache = None;
+    }
+    if provider.is_some() {
+        pengvin_gpu::set_external_overlay_provider(mod_ext_overlay_provide);
+    }
+}
+
+fn mod_card_grab_notify_trampoline() {
+    let cb = MOD_CARD_GRAB_NOTIFY.lock().ok().and_then(|g| *g);
+    if let Some((f, user)) = cb {
+        // SAFETY: `f` and `user` stay valid until cleared or mod shutdown.
+        unsafe { f(user) };
+    }
+}
+
+fn mod_card_grab_set_notify(
+    cb: Option<pengvin_loader::mods::api::gpu::CardGrabNotifyFn>,
+    user: usize,
+) {
+    if let Ok(mut slot) = MOD_CARD_GRAB_NOTIFY.lock() {
+        *slot = cb.map(|f| (f, user));
+    }
+    if cb.is_some() {
+        pengvin_gpu::card_grab::set_notify(mod_card_grab_notify_trampoline);
+    }
+}
+
+fn mod_tex_set_mask_colours_styled(
+    name_hash: u64,
+    zones: [Option<[u8; 3]>; 3],
+    eye: Option<[u8; 3]>,
+    eye_style: u8,
+) -> bool {
+    pengvin_gpu::d3d12x::texture_override::set_mask_colours_styled(
+        name_hash,
+        zones,
+        eye,
+        pengvin_gpu::d3d12x::texture_override::EyeStyle::from_u8(eye_style),
+    )
+}
+
+fn mod_tex_set_eye_scope(scope: u8) -> bool {
+    let scope = match scope {
+        1 => pengvin_gpu::d3d12x::texture_override::EyeScope::Global,
+        _ => pengvin_gpu::d3d12x::texture_override::EyeScope::Lead,
+    };
+    pengvin_gpu::d3d12x::texture_override::set_eye_scope(scope)
+}
+
+fn mod_tex_set_eye_colour(lead: u8, rgb: Option<[u8; 3]>) -> bool {
+    let lead = match lead {
+        1 => pengvin_gpu::d3d12x::texture_override::Lead::Jason,
+        _ => pengvin_gpu::d3d12x::texture_override::Lead::Lucia,
+    };
+    pengvin_gpu::d3d12x::texture_override::set_eye_colour(lead, rgb)
+}
+
+fn mod_tex_register_custom_bc7(
+    name_hash: u64,
+    v_min: f32,
+    v_max: f32,
+    patch: pengvin_loader::mods::api::gpu::CustomBc7PatchFn,
+    user_data: usize,
+) {
+    // SAFETY: `pengvin_mod::gpu::CustomBc7PatchFn` and
+    // `pengvin_gpu::d3d12x::texture_override::CustomBc7PatchFn` share identical C-ABI arguments;
+    // `pengvin_gpu` supplies a valid decoded RGBA8 buffer of `w * h * 4` bytes.
+    let gpu_patch: pengvin_gpu::d3d12x::texture_override::CustomBc7PatchFn =
+        unsafe { std::mem::transmute(patch) };
+    pengvin_gpu::d3d12x::texture_override::register_custom_bc7(
+        name_hash, v_min, v_max, gpu_patch, user_data,
+    );
+}
+
+fn mod_gpu_services() -> pengvin_loader::mods::GpuServices {
+    pengvin_loader::mods::GpuServices {
+        set_external_overlay: mod_set_external_overlay,
+        card_grab_set_notify: mod_card_grab_set_notify,
+        card_grab_last_extent: pengvin_gpu::card_grab::last_extent,
+        card_grab_request_cropped: pengvin_gpu::card_grab::request_cropped,
+        card_grab_has_ready: pengvin_gpu::card_grab::has_ready,
+        card_grab_take_cropped: pengvin_gpu::card_grab::take_cropped,
+        tex_set_enabled: pengvin_gpu::d3d12x::texture_override::set_enabled,
+        tex_enabled: pengvin_gpu::d3d12x::texture_override::enabled,
+        tex_set_mask_colours_styled: mod_tex_set_mask_colours_styled,
+        tex_set_eye_scope: mod_tex_set_eye_scope,
+        tex_set_eye_colour: mod_tex_set_eye_colour,
+        tex_set_player_eye: pengvin_gpu::d3d12x::texture_override::set_player_eye,
+        tex_private_eye_texture: pengvin_gpu::d3d12x::texture_override::private_eye_texture,
+        tex_register_custom_bc7: mod_tex_register_custom_bc7,
+        tex_bump_custom_bc7: pengvin_gpu::d3d12x::texture_override::bump_custom_bc7,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1434,5 +1496,61 @@ mod tests {
         for (name, output, fsr4, menu_scale, asked_scale, want) in cases {
             assert_eq!(boot_render_size(output, fsr4, menu_scale, asked_scale), want, "case {name}");
         }
+    }
+
+    #[test]
+    fn mod_external_overlay_reuses_arc_on_unchanged_generation() {
+        use pengvin_loader::mods::api::gpu::ExternalOverlayFrame;
+
+        struct FakeMod {
+            generation: u64,
+            pixels: [u8; 16],
+        }
+        unsafe extern "C" fn provide(
+            user: usize,
+            _w: u32,
+            _h: u32,
+            out: *mut ExternalOverlayFrame,
+        ) -> bool {
+            let st = unsafe { &*(user as *const std::sync::Mutex<FakeMod>) }
+                .lock()
+                .unwrap();
+            unsafe {
+                out.write(ExternalOverlayFrame {
+                    width: 2,
+                    height: 2,
+                    generation: st.generation,
+                    rgba_ptr: st.pixels.as_ptr(),
+                    rgba_len: st.pixels.len(),
+                    placement: [0.0, 0.0, 1.0, 1.0],
+                });
+            }
+            true
+        }
+
+        let fake = std::sync::Mutex::new(FakeMod {
+            generation: 1,
+            pixels: [0xAA; 16],
+        });
+        mod_set_external_overlay(Some(provide), std::ptr::from_ref(&fake) as usize);
+
+        let f1 = mod_ext_overlay_provide(1920, 1080).unwrap();
+        let f2 = mod_ext_overlay_provide(1920, 1080).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&f1.rgba_premul, &f2.rgba_premul),
+            "unchanged generation must reuse cached Arc without copying"
+        );
+
+        {
+            let mut st = fake.lock().unwrap();
+            st.generation = 2;
+            st.pixels = [0x55; 16];
+        }
+        let f3 = mod_ext_overlay_provide(1920, 1080).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&f1.rgba_premul, &f3.rgba_premul));
+        assert_eq!(&*f3.rgba_premul, &[0x55; 16]);
+
+        mod_set_external_overlay(None, 0);
+        assert!(mod_ext_overlay_provide(1920, 1080).is_none());
     }
 }

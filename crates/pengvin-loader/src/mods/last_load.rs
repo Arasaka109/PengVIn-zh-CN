@@ -103,8 +103,8 @@ impl<'a> Record<'a> {
             .extend(LastLoad::now(self.folder, path, Ok(())));
     }
 
-    pub(super) fn failed(&mut self, path: &Path, why: &anyhow::Error) {
-        let failed = LastLoad::now(self.folder, path, Err(format!("{why:#}")));
+    pub(super) fn failed_msg(&mut self, path: &Path, why: &str) {
+        let failed = LastLoad::now(self.folder, path, Err(why.to_owned()));
         put(&mut self.entries, failed);
     }
 
@@ -131,17 +131,6 @@ fn write(folder: &Path, entries: &[LastLoad]) {
         let _ = fs::remove_file(&temporary);
         tracing::warn!(path = %file.display(), %why, "mods: could not record the last load");
     }
-}
-
-/// Record one library again and keep the rest of this start, such as a PE plug-in
-/// loaded after the native mods.
-pub(super) fn update(folder: &Path, entry: Option<LastLoad>) {
-    if entry.is_none() {
-        return;
-    }
-    let mut entries = last_loads(folder);
-    put(&mut entries, entry);
-    write(folder, &entries);
 }
 
 #[cfg(test)]

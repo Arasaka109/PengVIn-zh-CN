@@ -16,10 +16,6 @@ pub(crate) trait World {
     fn freeze(&self, ped: Ped, on: bool);
     fn request_collision(&self, at: [f32; 3]);
     fn max_wanted_level(&self, level: i32);
-    fn wanted_level(&self) -> i32 {
-        0
-    }
-    fn clear_wanted_level(&self) {}
     fn invincible(&self, ped: Ped, on: bool);
     fn start_teleport(&self, _at: [f32; 3], _radians: f32) {}
     fn teleport_active(&self) -> bool {
@@ -108,14 +104,6 @@ impl World for Natives<'_> {
             1,
             0,
         );
-    }
-    fn wanted_level(&self) -> i32 {
-        let ped = self.player();
-        self.call(Native::GetWantedLevel, &mut cells(&ped), 2, 1).0[0] as i32
-    }
-    fn clear_wanted_level(&self) {
-        let ped = self.player();
-        self.call(Native::ClearWantedLevel, &mut cells(&ped), 2, 0);
     }
     fn invincible(&self, ped: Ped, on: bool) {
         self.call(

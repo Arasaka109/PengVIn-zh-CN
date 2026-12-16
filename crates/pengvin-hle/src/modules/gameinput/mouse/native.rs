@@ -135,7 +135,16 @@ fn motion(state: &mut Capture, pointer: &Pointer) -> (i32, i32) {
 /// Whether the pointer is hidden over the title window because keyboard and mouse are off.
 static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn allow_look(state: &mut Capture, keyboard_mouse: bool) -> bool {
+fn allow_look(state: &mut Capture, keyboard_mouse: bool, mod_cursor: bool) -> bool {
+    if mod_cursor {
+        if state.captured {
+            release(state, "mod cursor visible");
+        }
+        if HIDDEN_FOR_PAD.swap(false, Relaxed) {
+            window::hide_cursor(false);
+        }
+        return true;
+    }
     if !keyboard_mouse {
         release(state, "keyboard_mouse off");
         // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
@@ -153,13 +162,13 @@ fn allow_look(state: &mut Capture, keyboard_mouse: bool) -> bool {
 }
 
 fn look(state: &mut Capture, now: Instant) -> Option<u8> {
-    // A mod that owns the mouse (Villain Wear's menu) reads the wheel itself: take it only after that check.
-    if !window::focused() || crate::modules::gameinput::mod_captures_mouse() {
+    if !window::focused() {
         release(state, "focus lost");
         return None;
     }
     let wheel = window::take_wheel();
-    if !allow_look(state, crate::settings::settings().keyboard_mouse) {
+    let mod_cursor = pengvin_loader::mods::is_active() && pengvin_loader::mods::cursor_visible();
+    if !allow_look(state, crate::settings::settings().keyboard_mouse, mod_cursor) {
         return None;
     }
     let pointer = window::pointer()
@@ -176,8 +185,16 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
             pointer.height as f32,
         );
     }
-    layout_keys(state);
     let held = buttons(&pointer);
+    if mod_cursor {
+        if state.captured {
+            release(state, "mod cursor visible");
+        }
+        state.held = held;
+        state.wheel = state.wheel.saturating_add(wheel);
+        return Some(held);
+    }
+    layout_keys(state);
     let inside = pointer.same_screen
         && (0..pointer.width).contains(&pointer.x)
         && (0..pointer.height).contains(&pointer.y);
@@ -273,6 +290,16 @@ pub(in crate::modules::gameinput) fn read(keys: &[KeyState]) -> PadState {
     let Some(held) = held else {
         return pc_keyboard(keys, driving);
     };
+    if pengvin_loader::mods::is_active() {
+        let raw = std::mem::take(&mut state.raw_delta);
+        let wheel = std::mem::take(&mut state.wheel);
+        if pengvin_loader::mods::mouse(held, raw, wheel)
+            || !crate::settings::settings().keyboard_mouse
+            || pengvin_loader::mods::mouse_suppressed()
+        {
+            return pc_keyboard(keys, driving);
+        }
+    }
     let pressed = unblocked(&mut state.blocked, held);
     pc_pad(keys, pressed, state.motion.last_stick, driving)
 }
@@ -330,14 +357,25 @@ mod tests {
             held: 0b0011,
             ..Capture::default()
         };
-        assert!(allow_look(&mut active, true));
+        assert!(allow_look(&mut active, true, false));
         assert!(active.captured);
         assert_eq!(active.anchor, Some((10, 20)));
 
-        assert!(!allow_look(&mut active, false));
+        assert!(!allow_look(&mut active, false, false));
         assert!(!active.captured);
         assert_eq!(active.anchor, None);
         assert_eq!(active.keys, 0b0101);
         assert_eq!(active.held, 0b0011);
+
+        // When a mod requests a visible cursor, mouse polling stays enabled even with keyboard_mouse off,
+        // while releasing pointer lock so the title cannot hijack the cursor.
+        let mut locked = Capture {
+            captured: true,
+            anchor: Some((50, 60)),
+            ..Capture::default()
+        };
+        assert!(allow_look(&mut locked, false, true));
+        assert!(!locked.captured);
+        assert_eq!(locked.anchor, None);
     }
 }

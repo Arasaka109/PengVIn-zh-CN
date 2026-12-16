@@ -1,6 +1,6 @@
-# Kerosene (MIT, ACDevkit, upstream/), a trainer for the title, as a PengVIn mod on the mod
-# ABI 2.5: build.rs compiles its C++ and the Win32 and ViceHook stand-ins in compat/, and the
-# Rust in src/ carries ViceHook's plug-in API over the session. `pengvin install` ships the
+# Kerosene (MIT, ACDevkit, upstream/), a trainer for the title, as a PengVIn mod on the native
+# Linux Mod ABI v1: build.rs compiles its C++ and the Win32 and ViceHook stand-ins in compat/,
+# and the Rust in src/ carries ViceHook's plug-in API over HostApi. `pengvin install` ships the
 # library as Kerosene.so.disabled in the default mods folder.
 [package]
 name = "kerosene"

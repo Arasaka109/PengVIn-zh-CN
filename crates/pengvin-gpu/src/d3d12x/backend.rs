@@ -3316,9 +3316,12 @@ pub(crate) fn shader_options(
 ) -> pengvin_shader::ShaderOptions {
     let target = shader_target();
     let rq_null_tlas_counter = crate::d3d12x::rq_null_tlas::counter(&target);
-    let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, pengvin_shader::spirv::program_id(code));
+    let id = pengvin_shader::spirv::program_id(code);
+    let rq_part_off = crate::d3d12x::rq_null_tlas::part_switch(&target, id);
     pengvin_shader::ShaderOptions {
         strip_custom_ext_for_validation,
+        separate_sun_depth: super::c2::resolve(id),
+        long_sun_depth: super::c2::long_program(id),
         stage: pengvin_shader::ShaderStage::from(opts.stage),
         target,
         wave64: opts.wave64,

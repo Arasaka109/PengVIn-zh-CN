@@ -1,6 +1,6 @@
 //! The Mods page: the libraries and plug-ins in the folder `title.mods` names, as the
-//! title's loader will see them, or in the default mods folder while `title.mods` is unset, and
-//! the mods PengVIn carries itself. Files are inspected and renamed here, never loaded.
+//! title's loader will see them, and the mods PengVIn carries itself, switched in that same
+//! folder. Files are inspected and renamed here, never loaded.
 mod assets;
 mod builtin;
 mod kerosene;
@@ -15,6 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use pengvin_gui::slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use pengvin_gui::{ModEntry, Mods};
+use pengvin_loader::mods::BuiltinMod;
 
 use super::{Activity, App, open, post, s, view};
 use crate::settings::Settings;
@@ -23,12 +24,12 @@ use crate::settings::Settings;
 #[derive(Default)]
 pub(super) struct Shelf {
     root: Option<PathBuf>,
-    /// The root is the profile's `title.mods`, not the default folder.
-    in_profile: bool,
-    /// The folder the install fills, listed while `title.mods` is unset.
+    /// The folder the install fills: `title.mods` while the config names no other.
     fallback: PathBuf,
     /// The folder's, then the built-in ones.
     all: Vec<ModEntry>,
+    /// The built-in mods, when fixed here instead of found beside the program at each read.
+    located: Option<Vec<BuiltinMod>>,
     reading: u64,
     reader: Reader,
 }
@@ -47,12 +48,14 @@ impl Shelf {
     }
 }
 
-/// The folder the page lists, and whether the profile names it: `title.mods`, or while that is
-/// unset the default mods folder once the install made it.
+/// The folder the page lists, and whether the config names it: `title.mods`, the default one only
+/// once the install made it.
 fn listed(asi: Option<&Path>, fallback: &Path) -> Option<(PathBuf, bool)> {
-    match asi {
-        Some(folder) => Some((folder.to_path_buf(), true)),
-        None => fallback.is_dir().then(|| (fallback.to_path_buf(), false)),
+    let folder = asi?;
+    if folder == fallback {
+        fallback.is_dir().then(|| (folder.to_path_buf(), false))
+    } else {
+        Some((folder.to_path_buf(), true))
     }
 }
 
@@ -115,10 +118,19 @@ impl App {
         Some(read(&loaded.resolved.settings))
     }
 
+    /// The folder built-in mods are switched in: `title.mods`, while the config can be read.
+    fn built_in_root(&self) -> Option<PathBuf> {
+        self.with_settings(|settings| settings.title.mods.as_deref().map(Path::to_path_buf)).flatten()
+    }
+
+    fn located(&self) -> Vec<BuiltinMod> {
+        self.mods.borrow().located.clone().unwrap_or_else(crate::builtin_mods::locate)
+    }
+
     /// The folder a row keeps its files in: the mods folder for no row.
     fn mod_folder(&self, row: &str) -> Option<PathBuf> {
         match builtin::find(row) {
-            Some(built_in) => self.with_settings(|settings| built_in.path(settings)),
+            Some(built_in) => self.built_in_root().map(|root| builtin::folder(&root, built_in.id)),
             None => self.mods.borrow().root.clone(),
         }
     }
@@ -134,10 +146,14 @@ impl App {
     }
 
     fn read_mods(&self, select: Option<String>, offscreen: bool) {
-        let (root, in_profile) = self
-            .with_settings(|settings| listed(settings.title.mods.as_deref(), &self.mods.borrow().fallback))
-            .flatten()
+        // The built-in rows need a config that reads; with `title.mods` off they can't be switched.
+        let (listed, built_in_root) = self
+            .with_settings(|settings| {
+                let asi = settings.title.mods.as_deref();
+                (listed(asi, &self.mods.borrow().fallback), asi.map(Path::to_path_buf))
+            })
             .unzip();
+        let (root, in_profile) = listed.flatten().unzip();
         let in_profile = in_profile.unwrap_or(false);
         let ui = self.mods_ui();
         ui.set_folder(s(root.as_deref().map(|r| r.display().to_string()).unwrap_or_default()));
@@ -147,29 +163,67 @@ impl App {
             let mut shelf = self.mods.borrow_mut();
             shelf.reading += 1;
             shelf.root = root.clone();
-            shelf.in_profile = in_profile;
             shelf.reading
         };
-        let Some(root) = root else {
-            self.listed_mods(id, Ok(library::Listing::default()), select);
-            return self.show_readme(offscreen);
+        let located = self.mods.borrow().located.clone();
+        let fallback = self.mods.borrow().fallback.clone();
+        let migration = {
+            let state = self.state.borrow();
+            state.snapshot.as_ref().and_then(|snapshot| {
+                let loaded = snapshot.loaded.as_ref().ok()?;
+                let resolved = &loaded.resolved;
+                Some((
+                    resolved.file.clone(),
+                    resolved.profile.clone(),
+                    resolved.settings.paths.saves.to_path_buf(),
+                    resolved.settings.game.is_some(),
+                ))
+            })
         };
-        let read = move || library::list(&root).map_err(|why| format!("{why:#}"));
+        let read = move || {
+            if let Some((config_file, profile, saves_dir, game_configured)) = migration
+                && let Some(target_root) = built_in_root.as_ref().and_then(|r| r.as_deref()).or(root.as_deref())
+            {
+                let prefs = crate::settings::legacy_mod_prefs(&config_file, profile.as_deref());
+                crate::builtin_mods::migrate_legacy_setup(
+                    target_root,
+                    &fallback,
+                    &saves_dir,
+                    game_configured,
+                    &prefs,
+                );
+            }
+            let listing = root.map_or_else(
+                || Ok(library::Listing::default()),
+                |root| library::list(&root).map_err(|why| format!("{why:#}")),
+            );
+            let built_in = built_in_root
+                .map(|root| builtin::read(root.as_deref(), &located.unwrap_or_else(crate::builtin_mods::locate)))
+                .unwrap_or_default();
+            (listing, built_in)
+        };
         if offscreen {
-            self.listed_mods(id, read(), select);
+            let (listing, built_in) = read();
+            self.listed_mods(id, listing, built_in, select);
             return self.show_readme(true);
         }
         ui.set_busy(true);
         std::thread::spawn(move || {
-            let listing = read();
+            let (listing, built_in) = read();
             post(move |app| {
-                app.listed_mods(id, listing, select);
+                app.listed_mods(id, listing, built_in, select);
                 app.show_readme(false);
             });
         });
     }
 
-    fn listed_mods(&self, id: u64, listing: Result<library::Listing, String>, select: Option<String>) {
+    fn listed_mods(
+        &self,
+        id: u64,
+        listing: Result<library::Listing, String>,
+        built_in: Vec<builtin::Found>,
+        select: Option<String>,
+    ) {
         if self.mods.borrow().reading != id {
             return;
         }
@@ -180,11 +234,12 @@ impl App {
             Err(why) => (Vec::new(), why),
         };
         // Mods in a folder that has a problem are not started, so there is a choice to make there too.
-        let folder = self.mods.borrow().in_profile && (!problem.is_empty() || entries.iter().any(|entry| entry.enabled));
-        ui.set_modded(folder || self.with_settings(builtin::chosen).unwrap_or(false));
+        let modded = !problem.is_empty()
+            || entries.iter().any(|entry| entry.enabled)
+            || built_in.iter().any(|entry| entry.enabled);
+        ui.set_modded(modded);
         ui.set_problem(s(problem));
-        let built_in = self.with_settings(|settings| builtin::BUILT_IN.each_ref().map(|mod_| mod_.row(settings)));
-        self.mods.borrow_mut().all = entries.into_iter().map(library::Entry::row).chain(built_in.into_iter().flatten()).collect();
+        self.mods.borrow_mut().all = entries.into_iter().map(library::Entry::row).chain(built_in.into_iter().map(builtin::Found::row)).collect();
         self.show_mods(select);
         self.fill_benchmark_blocker();
     }
@@ -214,7 +269,23 @@ impl App {
     /// the same place, until the file changes.
     fn show_readme(&self, offscreen: bool) {
         let ui = self.mods_ui();
-        let path = ui.get_chosen().readme;
+        let chosen = ui.get_chosen();
+        if let Some((md, pictures)) = builtin::find(chosen.file.as_str()).and_then(|b| b.readme.map(|md| (md, b.pictures))) {
+            let key = s(format!("builtin:{}", chosen.file));
+            let id = {
+                let mut shelf = self.mods.borrow_mut();
+                let reader = &mut shelf.reader;
+                if reader.path == key && reader.stamp.is_some() {
+                    return;
+                }
+                reader.reading += 1;
+                *reader = Reader { path: key, stamp: None, reading: reader.reading };
+                reader.reading
+            };
+            self.read_readme(id, Some((readme::Stamp::default(), readme::parse_inline(md, pictures))));
+            return;
+        }
+        let path = chosen.readme;
         let (known, id) = {
             let mut shelf = self.mods.borrow_mut();
             let reader = &mut shelf.reader;
@@ -260,13 +331,14 @@ impl App {
             return self.fill_mods(None);
         }
         if let Some(built_in) = builtin::find(file) {
-            return self.write(built_in.key, Some(&toml::Value::Boolean(enable)));
+            let Some(root) = self.built_in_root() else { return };
+            match builtin::toggle(&root, &self.located(), built_in.id, enable) {
+                Ok(()) => self.app().set_message(s("")),
+                Err(why) => self.app().set_message(s(format!("{why:#}"))),
+            }
+            return self.fill_mods(None);
         }
-        let (root, in_profile) = {
-            let shelf = self.mods.borrow();
-            let Some(root) = shelf.root.clone() else { return };
-            (root, shelf.in_profile)
-        };
+        let Some(root) = self.mods.borrow().root.clone() else { return };
         match library::toggle(&root, file, enable) {
             Ok(target) => {
                 let renamed = target.strip_prefix(&root).ok().and_then(Path::to_str).map(str::to_owned);
@@ -279,10 +351,6 @@ impl App {
                 }
                 self.app().set_message(s(""));
                 self.fill_mods(renamed);
-                // A mod switched on in the default folder: the profile loads mods from there.
-                if enable && !in_profile {
-                    self.write("title.mods", Some(&toml::Value::String(root.display().to_string())));
-                }
             }
             Err(why) => {
                 self.app().set_message(s(format!("{why:#}")));
@@ -311,21 +379,31 @@ impl App {
         });
     }
 
-    fn download_assets(&self, row: &str) {
+    fn download_assets(&self, row: &str, include_fur: bool) {
         if row != assets::VILLAIN_WEAR_KEY || !self.app().get_free() || self.mods_ui().get_assets_busy() {
             return;
         }
         let Some(folder) = self.mod_folder(row) else { return };
         let row = row.to_owned();
         self.mods_ui().set_assets_busy(true);
-        self.app().set_message(s("Downloading Villain Wear assets..."));
+        let start_msg = if include_fur {
+            "Downloading Villain Wear assets..."
+        } else {
+            "Downloading Villain Wear hairstyles..."
+        };
+        self.app().set_message(s(start_msg));
         std::thread::spawn(move || {
-            let result = assets::download_and_install(&folder).map_err(|why| format!("{why:#}"));
+            let result = assets::download_and_install(&folder, include_fur).map_err(|why| format!("{why:#}"));
             post(move |app| {
                 app.mods_ui().set_assets_busy(false);
                 match result {
                     Ok(()) => {
-                        app.app().set_message(s("Villain Wear assets installed."));
+                        let done_msg = if include_fur {
+                            "Villain Wear assets installed."
+                        } else {
+                            "Villain Wear hairstyles installed."
+                        };
+                        app.app().set_message(s(done_msg));
                         app.fill_mods(Some(row));
                     }
                     Err(why) => app.app().set_message(s(format!("Villain Wear assets: {why}"))),
@@ -358,10 +436,9 @@ impl App {
         let me = self.clone();
         ui.on_install(move || me.import_mod());
         let me = self.clone();
-        ui.on_choose_folder(move |row| {
-            let key = builtin::find(&row).map_or("title.mods", |built_in| built_in.folder);
+        ui.on_choose_folder(move || {
             if let Some(folder) = pengvin_gui::pick_folder("Choose a folder") {
-                me.write(key, Some(&toml::Value::String(folder.display().to_string())));
+                me.write("title.mods", Some(&toml::Value::String(folder.display().to_string())));
             }
         });
         let me = self.clone();
@@ -369,14 +446,14 @@ impl App {
         let me = self.clone();
         ui.on_browse(move |row| {
             let Some(folder) = me.mod_folder(&row) else { return };
-            // The title makes a built-in mod's folder at its first start with it.
+            // The title makes a built-in mod's folder when it first loads it.
             if builtin::find(&row).is_some() && let Err(why) = std::fs::create_dir_all(&folder) {
                 return me.app().set_message(s(format!("{}: {why}", folder.display())));
             }
             open(&folder.to_string_lossy());
         });
         let me = self.clone();
-        ui.on_download_assets(move |row| me.download_assets(&row));
+        ui.on_download_assets(move |row, include_fur| me.download_assets(&row, include_fur));
         self.wire_kerosene();
         let me = self.clone();
         ui.on_launch(move |with_mods| {

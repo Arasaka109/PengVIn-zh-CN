@@ -18,7 +18,6 @@ pub struct Settings {
     pub frame_generation: bool,
     pub separate_ui: bool,
     pub first_person: bool,
-    pub mod_menu: Option<Place>,
     pub asi: Option<Place>,
     pub discord: Option<crate::presence::Show>,
     pub script: Option<Script>,

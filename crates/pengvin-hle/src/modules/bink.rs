@@ -1,4 +1,4 @@
-//! Skipping the title's Bink movies (`title.skip_bink`): a skipped movie is put on its last frame before its first is shown.
+//! Skipping the title's Bink movies (`title.skip_bink`): finish one-shot movies and advance loops without decoding.
 //! Wrappers take the movie first and at most three integer or pointer arguments, so all four argument registers pass on unchanged.
 //! Wraps imports bound by the loader, not exports looked up with `GetProcAddress`.
 
@@ -62,6 +62,8 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
+const NEXT_FRAME: usize = 7;
+const GOTO: usize = 8;
 
 type Export = extern "win64" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -125,7 +127,27 @@ fn movies() -> pengvin_probe::MutexGuard<'static, Option<HashMap<usize, bool>>> 
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn skipped(movie: *mut Movie) -> bool {
+impl Movie {
+    // The title holds its movie lock while catching up to a requested frame
+    // (+0x2ef1dc, +0x442fa20). A loop pinned to its end can never reach frame 1.
+    // BinkSetWillLoop updates open_flags at runtime, even after the skip decision.
+    fn skip_frame(&mut self, export: usize, arg: usize) {
+        let frame = if self.open_flags & WILL_LOOP == 0 {
+            self.frames
+        } else {
+            match export {
+                NEXT_FRAME if self.frame_num >= self.frames => 1,
+                NEXT_FRAME => self.frame_num + 1,
+                GOTO => (arg as u32).clamp(1, self.frames),
+                _ => self.frame_num.clamp(1, self.frames),
+            }
+        };
+        self.frame_num = frame;
+        self.last_frame_num = frame;
+    }
+}
+
+fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
     if movie.is_null() {
         return false;
     }
@@ -153,13 +175,9 @@ fn skipped(movie: *mut Movie) -> bool {
         skip
     });
     if skip {
-        // SAFETY: as above; the title reads these fields, the DLL does not
-        // run for this movie any more (except to close it).
-        unsafe {
-            let frames = (*movie).frames;
-            (*movie).frame_num = frames;
-            (*movie).last_frame_num = frames;
-        }
+        // SAFETY: the open movie is valid as above. The wrappers serialize
+        // frame updates under the movies lock and bypass the decoder.
+        unsafe { (*movie).skip_frame(export, arg) };
     }
     skip
 }
@@ -172,13 +190,15 @@ extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usiz
 }
 
 fn skips(movie: *mut Movie) -> bool {
-    MODE.load(Ordering::Relaxed) != SkipBink::Off as u8 && skipped(movie)
+    // The wrapped decode has already recorded the decision.
+    MODE.load(Ordering::Relaxed) != SkipBink::Off as u8
+        && movies().as_ref().is_some_and(|m| m.get(&(movie as usize)) == Some(&true))
 }
 
 macro_rules! wrapper {
-    ($name:ident, $i:literal, $skipped:expr) => {
+    ($name:ident, $i:expr, $skipped:expr) => {
         extern "win64" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-            if skipped(movie) {
+            if skipped(movie, $i, a) {
                 return $skipped;
             }
             forward($i, movie, a, b, c)
@@ -186,15 +206,15 @@ macro_rules! wrapper {
     };
 }
 
-// A skipped movie: no waiting, nothing to skip, decoding done at once, no advancing or seeking off the last frame.
+// A skipped movie: no waiting, nothing to skip, decoding done at once.
 wrapper!(wait, 1, 0);
 wrapper!(should_skip, 2, 0);
 wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
-wrapper!(goto, 8, 0);
+wrapper!(next_frame, NEXT_FRAME, 0);
+wrapper!(goto, GOTO, 0);
 
 pub struct SkipMovies<'a> {
     pub inner: &'a dyn ImportResolver,

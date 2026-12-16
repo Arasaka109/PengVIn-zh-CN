@@ -349,14 +349,26 @@ pub fn keys_down() -> Vec<u8> {
 /// The letter at a physical gameplay key in the desktop's active layout.
 /// Only unavailable layout data falls back to the existing QWERTY mapping.
 pub fn key_letter(vk: u8) -> Option<u8> {
-    let character = match display().ok() {
+    crate::keyboard_layout::letter(layout_character(vk).unwrap_or_else(|| {
+        if vk.is_ascii_uppercase() { u32::from(vk) } else { 0 }
+    }))
+}
+
+/// The character `vk` types in the desktop's layout with the modifiers held now.
+/// Without layout data, US QWERTY with `shift`.
+pub fn key_text(vk: u8, shift: bool) -> Option<char> {
+    match layout_character(vk) {
+        Some(c) => char::from_u32(c).filter(|&c| c != '\0'),
+        None => char_for(vk, shift),
+    }
+}
+
+fn layout_character(vk: u8) -> Option<u32> {
+    match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.key_character(vk),
         Some(DisplayServer::X11(d)) => d.key_character(vk),
         None => None,
-    };
-    crate::keyboard_layout::letter(character.unwrap_or_else(|| {
-        if vk.is_ascii_uppercase() { u32::from(vk) } else { 0 }
-    }))
+    }
 }
 
 /// Whether `vk` is currently down — `keys_down().contains(vk)` without

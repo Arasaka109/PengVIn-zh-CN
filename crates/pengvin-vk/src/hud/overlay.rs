@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use image::RgbaImage;
-pub use pengvin_loader::mods::hud::MeshVertex;
-use pengvin_loader::mods::hud::{Overlay, Utf8};
+pub use pengvin_loader::mods::MeshVertex;
+use pengvin_loader::mods::{Overlay, Utf8};
 
 use super::font::{self, Font};
 use super::paint::{Canvas, Colour};

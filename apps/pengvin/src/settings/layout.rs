@@ -60,10 +60,6 @@ rows! {
         // On the launcher's Mods page.
         "Mods": [
             "title.mods" Hidden NextLaunch,
-            "title.mod_menu" Hidden NextLaunch,
-            "title.mod_menu_dir" Hidden NextLaunch,
-            "title.villain_wear" Hidden NextLaunch,
-            "title.villain_wear_dir" Hidden NextLaunch,
         ],
         "Shaders": [
             "run.precompile" Launcher NextLaunch,

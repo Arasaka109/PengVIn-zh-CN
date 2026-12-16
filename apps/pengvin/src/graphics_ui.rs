@@ -36,7 +36,7 @@ groups! {
         volumetrics_raymarch_quality, volumetrics_raymarch_resolution_unclamped, timecycle_quality,
     ],
     "Shadows": [
-        directional_shadow_quality, local_shadow_quality, directional_screen_space_shadow_quality,
+        sun_shadow_quality, local_shadow_quality, directional_screen_space_shadow_quality,
         shadow_alpha_shadow_quality, shadow_alpha_tinted_shadows, shadow_grass_shadows, shadow_long_shadows,
         shadow_particle_shadows, shadow_soft_shadows, terrain_shadow_quality, world_height_shadow_quality,
     ],
@@ -199,6 +199,11 @@ impl Row {
             .value
             .clone()
             .expect("every setting has a value under every preset")
+    }
+
+    /// Whether removing the key from the open layer changes the value: it is set there, off what it would inherit.
+    pub fn resettable(&self) -> bool {
+        self.here && self.entry.value.as_ref().is_some_and(|value| !same(value, &self.inherited()))
     }
 
     /// The list entry and field placeholder of a row the open layer does not set.
@@ -376,7 +381,7 @@ fn offered(entry: &Entry) -> Vec<toml::Value> {
 }
 
 // Settings hold f32, so a float from a resolved config only equals the written one at that width.
-fn same(a: &toml::Value, b: &toml::Value) -> bool {
+pub(crate) fn same(a: &toml::Value, b: &toml::Value) -> bool {
     match (a, b) {
         (toml::Value::Float(a), toml::Value::Float(b)) => *a as f32 == *b as f32,
         _ => a == b,

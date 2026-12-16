@@ -572,6 +572,7 @@ impl<'a> LoweringCtx<'a> {
             "v_add_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
+                let b = if v.clamp { super::c2::mask_operand(self, b, true) } else { b };
                 let r = self
                     .fold_const_f32_bin(a, b, |x, y| x + y)
                     .unwrap_or_else(|| self.b.emit_res(OP_F_ADD, f32_ty, &[a, b]));
@@ -630,6 +631,7 @@ impl<'a> LoweringCtx<'a> {
             "v_fma_f32" | "v_mad_f32" | "v_mad_legacy_f32" | "v_fma_legacy_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
+                let b = if v.clamp && name == "v_fma_f32" { super::c2::mask_operand(self, b, false) } else { b };
                 let c = self.read_valu_f32(v, 2);
                 if name == "v_mad_f32" {
                     self.write_mad_f32(v, [a, b, c]);
@@ -1953,6 +1955,15 @@ impl<'a> LoweringCtx<'a> {
             "v_ffbl_b32" => {
                 let a = self.read_valu_u32(v, 0);
                 let r = self.b.glsl(u32_ty, GLSL_FIND_I_LSB, &[a]);
+                let r = if self.opts.long_sun_depth && self.opts.stage == super::ShaderStage::Compute
+                    && self.opts.harness.is_none() && self.opts.variants.is_none()
+                    && let Some(regs) = super::c2::edge_registers(&self.plan.program, self.at)
+                {
+                    let scores = regs.map(|reg| self.read_vgpr(reg));
+                    super::c2::handoff(&mut self.b, a, r, scores)
+                } else {
+                    r
+                };
                 self.write_valu_dst_u32(v, r);
             }
             "v_ffbh_u32" | "v_ffbh_i32" => {
@@ -2216,6 +2227,18 @@ impl<'a> LoweringCtx<'a> {
                 "f32" => {
                     let a = self.read_valu_f32(v, 0);
                     let b = self.read_valu_f32(v, 1);
+                    let b = if self.opts.long_sun_depth && self.opts.stage == super::ShaderStage::Compute
+                        && self.opts.harness.is_none() && self.opts.variants.is_none()
+                        && name == "v_cmp_ge_f32" && v.neg & 1 != 0
+                        && let Some(site) = super::c2::caster_site(&self.plan.program, inst.offset)
+                    {
+                        let count = self.read_sgpr(site.count);
+                        let flags = self.read_sgpr(site.flags);
+                        let radius = self.read_sgpr(site.radius);
+                        site.distance(&mut self.b, b, count, flags, radius)
+                    } else {
+                        b
+                    };
                     self.emit_float_cmp(cond_str, a, b)
                 }
                 "f16" => {

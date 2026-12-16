@@ -535,7 +535,6 @@ pub(crate) enum BenchmarkLayer {
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
     Typing(pengvin_loader::keyboard_events::TypingView),
-    Mod(std::sync::Arc<pengvin_loader::mods::hud::Panel>),
     Results(
         std::sync::Arc<super::results::Report>,
         std::sync::Arc<super::results::ExportStatus>,

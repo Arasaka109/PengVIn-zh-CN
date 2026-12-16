@@ -1,5 +1,5 @@
 //! The pengvin-mod tool: C++ projects that build into native mods the mod host starts
-//! (`pengvin_mod_v2`, see `crates/pengvin-mod`).
+//! (`pengvin_mod_entry`, ABI v1, see `crates/pengvin-mod`).
 //!
 //! A project is a folder named after the mod, with no manifest:
 //! - `src/`: every `.cpp`, `.cc` and `.cxx` file under it is compiled; `src/` and
@@ -7,8 +7,9 @@
 //! - `reference/`: files `port` keeps for reading only.
 //! - `build/<name>.so`: the library. `build/include/` holds the headers it was built with.
 //!
-//! The host loads `<name>.so` from the mods folder, with `<name>.ini` and `<name>.log` beside it
-//! and `.data/<name>/` as its data folder, so the folder name is the mod's name.
+//! The host loads `<name>.so` placed loose in the mods folder as the mod `<name>`, with
+//! `<name>.ini` beside it, its log in `.pengvin/logs/<name>.log` and `.pengvin/data/<name>/` as
+//! its data folder, so the folder name is the mod's name.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -66,7 +67,7 @@ impl fmt::Display for Hint {
 const RULES: &[(&[&str], &str)] = &[
     (
         &["DllMain", "DLL_PROCESS_ATTACH", "DLL_PROCESS_DETACH"],
-        "The host calls pengvin_mod_v2 instead: start from PENGVIN_SCRIPT or PENGVIN_TICK. \
+        "The host calls pengvin_mod_entry instead: start from PENGVIN_SCRIPT or PENGVIN_TICK. \
          A mod is never unloaded.",
     ),
     (
@@ -100,7 +101,7 @@ const RULES: &[(&[&str], &str)] = &[
             "showNotification",
         ],
         "Draw with pengvin::rect and pengvin::text on every frame and toast with \
-         pengvin::notify; images go through session.draw2d.",
+         pengvin::notify; images go through an overlay callback of your own pengvin_mod_entry.",
     ),
     (
         &[
@@ -113,13 +114,13 @@ const RULES: &[(&[&str], &str)] = &[
             "SetWindowLongPtr*",
             "SetWindowsHookEx*",
         ],
-        "Take keys and pads from the session: input_ext.subscribe_key_edges, \
-         input_ext.pad_state or the listeners.",
+        "Poll keys and pads with pengvin::host->input (is_key_down, pad_state), or register \
+         actions or on_key in your own pengvin_mod_entry.",
     ),
     (
         &["Direct3D*", "D3D*", "IDXGISwapChain", "ImGui"],
-        "The title's swap chain is out of reach: draw with session.draw2d or the overlay \
-         listener.",
+        "The title's swap chain is out of reach: draw with pengvin::rect and pengvin::text or \
+         an overlay callback.",
     ),
     (
         &[
@@ -134,8 +135,8 @@ const RULES: &[(&[&str], &str)] = &[
             "__except",
             "__asm",
         ],
-        "Review by hand: patch and hook through PengvinInstall, read title memory with \
-         host.read and write it with host_ext.write.",
+        "Review by hand: stage patches and hooks through host->hooks in your own \
+         pengvin_mod_entry, read and write title memory with pengvin::host->memory.",
     ),
     (
         &[
@@ -145,12 +146,12 @@ const RULES: &[(&[&str], &str)] = &[
             "SHGetKnownFolderPath",
         ],
         "Read settings from pengvin::ini_path, the ini beside the library, and keep files \
-         under session.data_dir.",
+         under pengvin::host->data_dir.",
     ),
     (
         &["__declspec", "__stdcall", "__cdecl", "__fastcall"],
-        "Linux has one calling convention: drop it. A pointer to a title function takes \
-         PENGVIN_WIN64.",
+        "Linux has one calling convention: drop it. Call a title function through \
+         pengvin::host->memory.call_win64.",
     ),
 ];
 
@@ -517,10 +518,11 @@ pub struct Built {
 /// The entry point a library offers the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Api {
-    /// `pengvin_mod_v2`, the session. The host prefers it when both are exported.
-    V2,
-    /// `pengvin_mod_v1` alone.
-    V1,
+    /// `pengvin_mod_entry`, ABI v1. The host prefers it when a legacy entry is exported too.
+    Native,
+    /// `pengvin_mod_v2`, `pengvin_mod_v1` or `villain_wear_addon_v1` alone, started through the
+    /// host's compatibility shim.
+    Legacy(&'static str),
 }
 
 /// Why the host would not start a library, or should not.
@@ -529,11 +531,10 @@ pub enum Refusal {
     Unreadable(String),
     /// Not an x86-64 ELF64 shared object.
     NotSharedObject,
-    /// Exports neither `pengvin_mod_v2` nor `pengvin_mod_v1`.
+    /// Exports no entry point the host knows.
     NoEntry,
-    /// Exports only `pengvin_mod_load_v1`, the entry of the separate runtime PengVIn does not
-    /// have.
-    OldRuntime,
+    /// Exports only `pengvin_mod_load_v1`, an entry the host no longer starts.
+    OldEntry(&'static str),
     /// The entry point is exported but is not a function.
     EntryNotFunction(&'static str),
     /// GNU unique symbols, which the loader shares between libraries: two mods would share
@@ -548,13 +549,13 @@ impl fmt::Display for Refusal {
             Refusal::NotSharedObject => write!(f, "not a Linux x86-64 shared library"),
             Refusal::NoEntry => write!(
                 f,
-                "exports neither pengvin_mod_v2 nor pengvin_mod_v1: use PENGVIN_SCRIPT or \
-                 PENGVIN_TICK, or define one with PENGVIN_MOD_EXPORT"
+                "does not export pengvin_mod_entry: use PENGVIN_SCRIPT or PENGVIN_TICK, or \
+                 define it with PENGVIN_MOD_EXPORT"
             ),
-            Refusal::OldRuntime => write!(
+            Refusal::OldEntry(name) => write!(
                 f,
-                "built for the old PengVIn Mods runtime (pengvin_mod_load_v1): rebuild it \
-                 with PENGVIN_SCRIPT or PENGVIN_TICK"
+                "exports only {name}, which the host no longer starts: rebuild it with \
+                 PENGVIN_SCRIPT or PENGVIN_TICK"
             ),
             Refusal::EntryNotFunction(name) => write!(f, "{name} is exported but not a function"),
             Refusal::UniqueSymbols(names) => write!(
@@ -582,15 +583,20 @@ pub fn check(path: &Path) -> Result<Api, Refusal> {
         file.dynamic_symbols()
             .find(|s| !s.is_undefined() && s.name() == Ok(name))
     };
-    let api = [("pengvin_mod_v2", Api::V2), ("pengvin_mod_v1", Api::V1)]
-        .into_iter()
-        .find_map(|(name, api)| exported(name).map(|symbol| (name, api, symbol)));
+    let api = [
+        ("pengvin_mod_entry", Api::Native),
+        ("pengvin_mod_v2", Api::Legacy("pengvin_mod_v2")),
+        ("pengvin_mod_v1", Api::Legacy("pengvin_mod_v1")),
+        (
+            "villain_wear_addon_v1",
+            Api::Legacy("villain_wear_addon_v1"),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, api)| exported(name).map(|symbol| (name, api, symbol)));
     let Some((name, api, symbol)) = api else {
-        return Err(if exported("pengvin_mod_load_v1").is_some() {
-            Refusal::OldRuntime
-        } else {
-            Refusal::NoEntry
-        });
+        let old = Some("pengvin_mod_load_v1").filter(|name| exported(name).is_some());
+        return Err(old.map_or(Refusal::NoEntry, Refusal::OldEntry));
     };
     if symbol.elf_symbol().st_type() != elf::STT_FUNC {
         return Err(Refusal::EntryNotFunction(name));

@@ -1,3 +1,0 @@
-; asi-godmode settings. Copy to godmode.ini beside godmode.asi and edit.
-; The mod re-reads this every 30 ticks; no restart needed.
-enabled=1

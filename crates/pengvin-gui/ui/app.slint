@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ModsPage, Mods, ModEntry, KeroseneSettings, BlockKind, ReadmeBlock } from "mods.slint";
-export { Mods, ModEntry, KeroseneSettings, BlockKind, ReadmeBlock }
+import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock } from "mods.slint";
+export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock }
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
 import { ShaderCard } from "shaders.slint";
@@ -32,7 +32,7 @@ export struct ProfileItem { name: string, colour: color, active: bool, overrides
 export struct CheckPart { title: string, detail: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart] }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
-export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, unavailable: bool, warn: bool }
+export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
@@ -1039,7 +1039,7 @@ component SettingRow inherits Rectangle {
                     text: root.item.title; color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
                     Tooltip { text: @markdown("`\{root.item.key}`"); }
                 }
-                if root.item.here: TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.custom = false; App.clear(root.item.key); } }
+                if root.item.resettable: TextLink { label: App.default-profile ? "Reset" : "Inherit"; enabled: App.free; activate => { root.custom = false; App.clear(root.item.key); } }
             }
             if root.item.help != "": Text { text: root.item.help; color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
             if root.item.problem != "": Text { text: root.item.problem; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }

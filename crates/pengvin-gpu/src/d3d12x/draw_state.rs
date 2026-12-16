@@ -77,6 +77,10 @@ pub(crate) struct Changes {
 }
 
 impl DrawState {
+    pub(super) fn can_expand_cables(&self) -> bool {
+        self.depth_test != 0 && self.depth_write != 0 && self.conservative == 0
+    }
+
     /// What of this state `was` (the state last set on the command buffer) does not set: all of it when nothing is known; an attachment `was` lacked is set whatever came before.
     pub(crate) fn changes(&self, was: Option<&DrawState>) -> Changes {
         let Some(was) = was else {

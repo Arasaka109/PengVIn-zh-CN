@@ -70,7 +70,7 @@ pub fn device() -> Option<Device> {
     })
 }
 
-pub use pengvin_loader::mods::session::{PreUpscaleFrame, PreUpscaleHookFn};
+pub use pengvin_loader::mods::api::events::{PreUpscaleFrame, PreUpscaleHookFn};
 
 struct PreUpscaleEntry {
     handle: u64,

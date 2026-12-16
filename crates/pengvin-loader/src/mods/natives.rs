@@ -1,8 +1,9 @@
 //! Resolve native handlers once at launch by live `.text` discovery.
+//!
 //! Every callable handler must be located by the install-time scan (unique `mov rcx, id` in a
 //! `.pdata` function of handler shape); on the pinned 1.0.2.1 build, catalog and profile entries
 //! act as a cross-check (disagreements and scan misses are refused fail-closed).
-pub(crate) use crate::asi_natives as catalog;
+pub(crate) use crate::native_catalog as catalog;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -10,12 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
+use pengvin_mod::Utf8;
+use pengvin_mod::hooks::NativesApi;
 use serde::Deserialize;
 
 use crate::script_hook;
 
 /// PE `TimeDateStamp` of the title build 1.0.2.1 (`1794606036`).
 const BUILD_1_0_2_1_TIMESTAMP: u32 = 0x6af7_83d4;
+
+/// Maximum argument cells accepted by [`invoke`].
+pub(super) const MAX_NATIVE_ARGS: usize = 32;
+/// Maximum return cells accepted by [`invoke`].
+pub(super) const MAX_NATIVE_RESULTS: usize = 16;
 
 #[derive(Deserialize)]
 struct Profile {
@@ -56,8 +64,15 @@ pub(super) fn during_tick(run: impl FnOnce()) {
     }
 }
 
-pub(super) fn in_tick() -> bool {
+pub(super) fn on_script_thread() -> bool {
     IN_TICK.get()
+}
+
+pub(crate) fn handler_for_hash(hash: u64) -> Option<usize> {
+    if hash == 0 {
+        return None;
+    }
+    REGISTRY.get()?.handlers.get(&hash).copied()
 }
 
 struct ImageLayout<'a> {
@@ -93,6 +108,18 @@ impl Registry {
 
     fn contains(&self, hash: u64) -> bool {
         hash != 0 && self.handlers.contains_key(&hash)
+    }
+
+    /// The name `lookup` maps to callable `hash`; the smallest when several alias it.
+    fn name_of(&self, hash: u64) -> Option<&str> {
+        if !self.contains(hash) {
+            return None;
+        }
+        self.names
+            .iter()
+            .filter(|&(_, &h)| h == hash)
+            .map(|(name, _)| name.as_str())
+            .min()
     }
 
     fn lookup(&self, name: &str) -> Option<u64> {
@@ -170,21 +197,19 @@ impl Registry {
     }
 
     fn candidates(profile: Option<Profile>) -> Result<Vec<(String, u64, usize)>> {
-        // A profile adds or overrides qualified VISE names. Existing native
-        // plugins may still use the short built-in names in the same session.
         let mut candidates: Vec<_> = script_hook::known_natives()
             .map(|(name, hash, rva)| (name.to_owned(), hash, rva))
             .collect();
         if let Some(profile) = profile {
             ensure!(
                 profile.schema == "vise.native_map.v1" && profile.build == "1.0.2.1",
-                "incompatible VISE native map"
+                "incompatible native profile map"
             );
             let mut names = std::collections::HashSet::new();
             for entry in profile.natives {
                 ensure!(
                     entry.name.contains("::") && names.insert(entry.name.clone()),
-                    "invalid or duplicate VISE native {}",
+                    "invalid or duplicate native profile entry {}",
                     entry.name
                 );
                 let number = |s: &str| {
@@ -219,7 +244,8 @@ fn find_profile_path(root: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// SAFETY: called serially while the image and its section headers are mapped.
+/// # Safety
+/// Called serially while the title image and its section headers are mapped.
 unsafe fn build_registry(
     root: &Path,
     base: usize,
@@ -229,7 +255,8 @@ unsafe fn build_registry(
     unsafe { build_registry_with_catalog(root, base, info, catalog::NATIVES) }
 }
 
-/// SAFETY: called serially while the image and its section headers are mapped.
+/// # Safety
+/// Called serially while the title image and its section headers are mapped.
 unsafe fn build_registry_with_catalog(
     root: &Path,
     base: usize,
@@ -259,7 +286,7 @@ unsafe fn build_registry_with_catalog(
         Vec::new()
     };
     let functions = script_hook::functions(base, pdata);
-    // SAFETY: the loader has mapped the headers and code through the end of .text.
+    // SAFETY: the loader has mapped the headers and code through the end of `.text`.
     let image = unsafe { std::slice::from_raw_parts(base as *const u8, range.end) };
     let verified = script_hook::discover_all_handlers(image, range.clone(), &functions);
     let layout = ImageLayout {
@@ -276,7 +303,8 @@ unsafe fn build_registry_with_catalog(
     Ok(registry)
 }
 
-/// SAFETY: called serially while the image and its section headers are mapped.
+/// # Safety
+/// Called serially while the title image and its section headers are mapped.
 pub(super) unsafe fn prepare(root: &Path, base: usize, info: &pengvin_pe::ImageInfo) -> Result<()> {
     if REGISTRY.get().is_some() {
         return Ok(());
@@ -287,156 +315,130 @@ pub(super) unsafe fn prepare(root: &Path, base: usize, info: &pengvin_pe::ImageI
     Ok(())
 }
 
-pub(super) fn lookup(name: &str) -> Option<u64> {
-    REGISTRY.get()?.lookup(name)
-}
-
-#[allow(dead_code)]
-pub(super) fn lookup_name_by_hash(hash: u64) -> Option<&'static str> {
-    catalog::by_hash(hash).map(|(name, _, _)| name)
-}
-
-fn resolve_with_catalog_in(registry: Option<&Registry>, name: &str) -> Option<u64> {
-    registry
-        .and_then(|r| r.lookup(name))
-        .or_else(|| catalog::by_name(name).map(|(_, hash, _)| hash))
-}
-
-#[allow(dead_code)]
-pub(super) fn resolve_with_catalog(name: &str) -> Option<u64> {
-    resolve_with_catalog_in(REGISTRY.get(), name)
-}
-
-unsafe fn resolve_in(registry: Option<&Registry>, name: *const u8, len: usize) -> u64 {
-    if name.is_null() || len > 1024 {
-        return 0;
-    }
-    // SAFETY: the plugin lends the name through this call.
-    let name = unsafe { std::slice::from_raw_parts(name, len) };
-    std::str::from_utf8(name)
-        .ok()
-        .and_then(|name| registry?.lookup(name))
-        .unwrap_or(0)
-}
-
-pub(super) unsafe extern "C" fn resolve(name: *const u8, len: usize) -> u64 {
-    // SAFETY: forwarded under the caller's contract against the published registry.
-    unsafe { resolve_in(REGISTRY.get(), name, len) }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CallError {
-    Unavailable,
-    Missing,
-    Fault,
-}
-
-pub(super) unsafe fn call_checked(hash: u64, args: &[u64]) -> Result<[u64; 4], CallError> {
-    if !in_tick() || args.len() > 32 {
-        return Err(CallError::Unavailable);
-    }
-    let Some(&address) = REGISTRY.get().and_then(|r| r.handlers.get(&hash)) else {
-        return Err(CallError::Missing);
-    };
-    // SAFETY: checked thread, length and handler. Guarded against handler faults.
-    unsafe { script_hook::mod_call_guarded(hash, address, args) }.map_err(|_fault| CallError::Fault)
-}
-
-pub(super) unsafe fn call(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
-    unsafe { call_checked(hash, args) }.ok()
+fn count_in(registry: Option<&Registry>) -> usize {
+    registry.map_or(0, |r| r.handlers.len())
 }
 
 pub(super) fn count() -> usize {
-    REGISTRY.get().map_or(0, |r| r.handlers.len())
+    count_in(REGISTRY.get())
 }
 
-pub(super) unsafe extern "C" fn invoke(
-    hash: u64,
-    args: *const u64,
-    len: usize,
-    out: *mut u64,
-) -> bool {
-    if len > 32 || (args.is_null() && len != 0) || out.is_null() {
-        return false;
-    }
-    let args = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(args, len) }
-    };
-    let Some(result) = (unsafe { call(hash, args) }) else {
-        return false;
-    };
-    unsafe { out.cast::<[u64; 4]>().write(result) };
-    true
+pub(super) fn name_of(hash: u64) -> Option<&'static str> {
+    REGISTRY.get()?.name_of(hash)
 }
 
-#[allow(dead_code)]
 pub(super) fn exists(hash: u64) -> bool {
     hash != 0 && REGISTRY.get().is_some_and(|r| r.contains(hash))
 }
 
-#[allow(dead_code)]
+unsafe fn resolve_in(registry: Option<&Registry>, name: Utf8) -> u64 {
+    // SAFETY: caller lends the UTF-8 byte view for this synchronous lookup.
+    let Some(name) = (unsafe { name.text(1024) }) else {
+        return 0;
+    };
+    if name.is_empty() {
+        return 0;
+    }
+    registry.and_then(|r| r.lookup(name)).unwrap_or(0)
+}
+
+unsafe fn call_in(
+    registry: Option<&Registry>,
+    hash: u64,
+    args: &[u64],
+) -> Option<[u64; MAX_NATIVE_RESULTS]> {
+    if !on_script_thread() || hash == 0 || args.len() > MAX_NATIVE_ARGS {
+        return None;
+    }
+    let address = *registry?.handlers.get(&hash)?;
+    // SAFETY: checked script thread, arg bound, and verified handler address; guarded against faults.
+    unsafe { script_hook::mod_call_16_guarded(hash, address, args) }.ok()
+}
+
+unsafe fn invoke_in(
+    registry: Option<&Registry>,
+    hash: u64,
+    args: *const u64,
+    arg_count: usize,
+    results: *mut u64,
+    result_cap: usize,
+) -> bool {
+    if arg_count > MAX_NATIVE_ARGS
+        || result_cap > MAX_NATIVE_RESULTS
+        || (arg_count != 0 && (args.is_null() || !args.is_aligned()))
+        || (result_cap != 0 && (results.is_null() || !results.is_aligned()))
+    {
+        return false;
+    }
+    let arg_slice = if arg_count == 0 {
+        &[]
+    } else {
+        // SAFETY: caller lends `arg_count` readable argument cells for this synchronous call.
+        unsafe { std::slice::from_raw_parts(args, arg_count) }
+    };
+    let Some(output) = (unsafe { call_in(registry, hash, arg_slice) }) else {
+        return false;
+    };
+    if result_cap > 0 {
+        // SAFETY: caller lends `result_cap <= MAX_NATIVE_RESULTS` writable result cells.
+        unsafe {
+            std::ptr::copy_nonoverlapping(output.as_ptr(), results, result_cap);
+        }
+    }
+    true
+}
+
+/// Invokes a verified title script native on the script thread (up to 32 args, up to 16 results).
+///
+/// # Safety
+/// Must be called on the script thread with valid readable `args` (when `arg_count > 0`) and
+/// writable `results` (when `result_cap > 0`).
+pub(super) unsafe fn invoke(
+    hash: u64,
+    args: *const u64,
+    arg_count: usize,
+    results: *mut u64,
+    result_cap: usize,
+) -> bool {
+    // SAFETY: forwarded against the published global registry.
+    unsafe { invoke_in(REGISTRY.get(), hash, args, arg_count, results, result_cap) }
+}
+
+pub(super) unsafe extern "C" fn resolve_ffi(name: Utf8) -> u64 {
+    // SAFETY: forwarded under the FFI caller's contract.
+    unsafe { resolve_in(REGISTRY.get(), name) }
+}
+
 pub(super) extern "C" fn exists_ffi(hash: u64) -> bool {
     exists(hash)
 }
 
-unsafe fn call16_in(registry: Option<&Registry>, hash: u64, args: &[u64]) -> Option<[u64; 16]> {
-    if !in_tick() || args.len() > 32 {
-        return None;
-    }
-    let address = *registry?.handlers.get(&hash)?;
-    // SAFETY: checked thread, length and handler. Guarded against handler faults.
-    unsafe { script_hook::mod_call_16_guarded(hash, address, args) }.ok()
+pub(super) extern "C" fn on_script_thread_ffi() -> bool {
+    on_script_thread()
 }
 
-#[allow(dead_code)]
-pub(super) unsafe fn call16(hash: u64, args: &[u64]) -> Option<[u64; 16]> {
-    // SAFETY: forwarded under the caller's contract against the published registry.
-    unsafe { call16_in(REGISTRY.get(), hash, args) }
-}
-
-unsafe fn invoke16_in(
-    registry: Option<&Registry>,
-    hash: u64,
-    args: *const u64,
-    len: usize,
-    out: *mut u64,
-) -> bool {
-    if len > 32 || (args.is_null() && len != 0) || out.is_null() {
-        return false;
-    }
-    let args = if len == 0 {
-        &[]
-    } else {
-        // SAFETY: the plugin lends `len` argument cells through this call.
-        unsafe { std::slice::from_raw_parts(args, len) }
-    };
-    let Some(result) = (unsafe { call16_in(registry, hash, args) }) else {
-        return false;
-    };
-    // SAFETY: the plugin lends 16 result cells through this call.
-    unsafe { out.cast::<[u64; 16]>().write(result) };
-    true
-}
-
-#[allow(dead_code)]
-pub(super) unsafe extern "C" fn invoke16(
-    hash: u64,
-    args: *const u64,
-    len: usize,
-    out: *mut u64,
-) -> bool {
-    // SAFETY: forwarded under the FFI caller's contract against the published registry.
-    unsafe { invoke16_in(REGISTRY.get(), hash, args, len, out) }
-}
-
-#[allow(dead_code)]
 pub(super) extern "C" fn script_thread_ffi() -> usize {
-    if in_tick() {
-        script_hook::current_script_thread()
-    } else {
-        0
+    crate::script_hook::current_script_thread()
+}
+
+pub(super) unsafe extern "C" fn invoke_ffi(
+    hash: u64,
+    args: *const u64,
+    arg_count: usize,
+    results: *mut u64,
+    result_cap: usize,
+) -> bool {
+    // SAFETY: forwarded under the FFI caller's contract.
+    unsafe { invoke(hash, args, arg_count, results, result_cap) }
+}
+
+pub(super) fn api() -> NativesApi {
+    NativesApi {
+        resolve: resolve_ffi,
+        exists: exists_ffi,
+        invoke: invoke_ffi,
+        on_script_thread: on_script_thread_ffi,
+        script_thread: script_thread_ffi,
     }
 }
 
@@ -457,11 +459,13 @@ mod tests {
     #[test]
     fn a_script_call_cannot_reenter_dispatch_or_run_on_another_thread() {
         during_tick(|| {
-            assert!(in_tick());
+            assert!(on_script_thread());
+            assert!(on_script_thread_ffi());
             during_tick(|| panic!("recursive dispatch"));
-            assert!(!std::thread::spawn(in_tick).join().unwrap());
+            assert!(!std::thread::spawn(on_script_thread).join().unwrap());
         });
-        assert!(!in_tick());
+        assert!(!on_script_thread());
+        assert!(!on_script_thread_ffi());
     }
 
     #[test]
@@ -504,6 +508,30 @@ mod tests {
         assert!(registry.contains(0x20));
         assert!(registry.contains(0x30));
         assert!(!registry.contains(0x40));
+    }
+
+    #[test]
+    fn count_and_name_of_cover_callable_natives_only() {
+        let verified = HashMap::from([(0x10, 0x100), (0x20, 0x200)]);
+        let base = 0x1000;
+        let mut registry = Registry::from_discovered(base, &verified);
+        for name in ["PLAYER::B", "PLAYER::A"] {
+            registry.bind(base, name.to_owned(), 0x10, 0x100, Some(0x100));
+        }
+        registry.names.insert("STALE".to_owned(), 0x40);
+
+        assert_eq!(count_in(None), 0);
+        assert_eq!(count_in(Some(&registry)), 2);
+        let cases = [
+            ("aliased name picks the smallest", 0x10, Some("PLAYER::A")),
+            ("hash-only handler has no name", 0x20, None),
+            ("named but not callable", 0x40, None),
+            ("unknown", 0x99, None),
+            ("zero", 0, None),
+        ];
+        for (label, hash, want) in cases {
+            assert_eq!(registry.name_of(hash), want, "{label}");
+        }
     }
 
     #[test]
@@ -582,9 +610,9 @@ mod tests {
     }
 
     #[test]
-    fn invoke16_validates_tick_bounds_and_pointers_and_writes_all_sixteen_cells() {
+    fn invoke_validates_thread_bounds_and_partial_or_void_result_slices() {
         extern "win64" fn echo16(raw: *mut script_hook::Context) {
-            // SAFETY: mod_call_16 supplies 32 argument cells and 16 result cells.
+            // SAFETY: `mod_call_16_guarded` supplies 32 argument cells and 16 result cells.
             unsafe {
                 let ctx = &mut *raw;
                 for i in 0..16 {
@@ -607,73 +635,141 @@ mod tests {
         let args33 = [7u64; 33];
         let mut out = [0xFFFFu64; 16];
 
-        assert_eq!(
-            unsafe { call16_in(Some(&registry), hash, &args33[..4]) },
-            None
-        );
+        // Off script thread: rejected without mutating output.
         assert!(!unsafe {
-            invoke16_in(Some(&registry), hash, args33.as_ptr(), 4, out.as_mut_ptr())
+            invoke_in(
+                Some(&registry),
+                hash,
+                args33.as_ptr(),
+                4,
+                out.as_mut_ptr(),
+                16,
+            )
         });
         assert_eq!(out, [0xFFFF; 16]);
 
         during_tick(|| {
             assert!(!exists_ffi(0));
             assert!(!exists_ffi(hash));
-            assert_eq!(unsafe { call16(hash, &[]) }, None);
-            assert!(!unsafe { invoke16(hash, std::ptr::null(), 0, out.as_mut_ptr()) });
+            assert!(!unsafe { invoke(hash, std::ptr::null(), 0, out.as_mut_ptr(), 16) });
 
-            assert_eq!(unsafe { call16_in(Some(&registry), hash, &args33) }, None);
-            assert!(!unsafe {
-                invoke16_in(Some(&registry), hash, args33.as_ptr(), 33, out.as_mut_ptr())
-            });
-            assert!(!unsafe {
-                invoke16_in(Some(&registry), hash, std::ptr::null(), 1, out.as_mut_ptr())
-            });
-            assert!(!unsafe {
-                invoke16_in(
-                    Some(&registry),
+            let mut unaligned_buf = [0u64; 4];
+            // SAFETY: offset by 1 byte inside an 8-byte-aligned `[u64; 4]` gives non-null, unaligned `u64` ptrs.
+            let unaligned_ptr =
+                unsafe { unaligned_buf.as_mut_ptr().cast::<u8>().add(1).cast::<u64>() };
+            let unaligned_args: *const u64 = unaligned_ptr;
+            let unaligned_results: *mut u64 = unaligned_ptr;
+            assert!(!unaligned_args.is_aligned() && !unaligned_results.is_aligned());
+
+            // Invalid argument / result bounds, null pointers, and unaligned pointers rejected.
+            let invalid_cases: &[(&str, u64, *const u64, usize, *mut u64, usize)] = &[
+                (
+                    "arg_count > 32",
+                    hash,
+                    args33.as_ptr(),
+                    33,
+                    out.as_mut_ptr(),
+                    16,
+                ),
+                (
+                    "null args with nonzero count",
+                    hash,
+                    std::ptr::null(),
+                    1,
+                    out.as_mut_ptr(),
+                    16,
+                ),
+                (
+                    "unaligned args with nonzero count",
+                    hash,
+                    unaligned_args,
+                    1,
+                    out.as_mut_ptr(),
+                    16,
+                ),
+                (
+                    "result_cap > 16",
+                    hash,
+                    args33.as_ptr(),
+                    1,
+                    out.as_mut_ptr(),
+                    17,
+                ),
+                (
+                    "null results with nonzero cap",
                     hash,
                     args33.as_ptr(),
                     1,
                     std::ptr::null_mut(),
-                )
-            });
-            assert!(!unsafe {
-                invoke16_in(
-                    Some(&registry),
+                    1,
+                ),
+                (
+                    "unaligned results with nonzero cap",
+                    hash,
+                    args33.as_ptr(),
+                    1,
+                    unaligned_results,
+                    1,
+                ),
+                (
+                    "unknown hash",
                     0x9999,
                     std::ptr::null(),
                     0,
                     out.as_mut_ptr(),
-                )
-            });
+                    16,
+                ),
+                ("zero hash", 0, std::ptr::null(), 0, out.as_mut_ptr(), 0),
+            ];
+            for &(label, h, a_ptr, a_len, r_ptr, r_cap) in invalid_cases {
+                assert!(
+                    !unsafe { invoke_in(Some(&registry), h, a_ptr, a_len, r_ptr, r_cap) },
+                    "invalid case {label}"
+                );
+            }
             assert_eq!(out, [0xFFFF; 16]);
 
+            // Void call: null results with result_cap == 0 succeeds.
             assert!(unsafe {
-                invoke16_in(Some(&registry), hash, std::ptr::null(), 0, out.as_mut_ptr())
+                invoke_in(
+                    Some(&registry),
+                    hash,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
             });
-            let want0: [u64; 16] = std::array::from_fn(|i| 0xA000 + i as u64);
-            assert_eq!(out, want0);
 
+            // Partial result slice (cap == 4): only cells 0..4 are written; 4..16 remain untouched.
+            assert!(unsafe {
+                invoke_in(
+                    Some(&registry),
+                    hash,
+                    std::ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    4,
+                )
+            });
+            assert_eq!(&out[..4], &[0xA000, 0xA001, 0xA002, 0xA003]);
+            assert_eq!(&out[4..], &[0xFFFF; 12]);
+
+            // Full 32 args + 16 result cells.
             let args32: [u64; 32] = std::array::from_fn(|i| (i as u64) + 1);
             assert!(unsafe {
-                invoke16_in(Some(&registry), hash, args32.as_ptr(), 32, out.as_mut_ptr())
+                invoke_in(
+                    Some(&registry),
+                    hash,
+                    args32.as_ptr(),
+                    32,
+                    out.as_mut_ptr(),
+                    16,
+                )
             });
             let want32: [u64; 16] =
                 std::array::from_fn(|i| 0xA000 + 32 * 0x100 + i as u64 + args32[i]);
             assert_eq!(out, want32);
-        });
-    }
-
-    #[test]
-    fn script_thread_ffi_exposes_thread_only_during_a_tick() {
-        assert_eq!(script_thread_ffi(), 0);
-        script_hook::with_current_script_thread(0x7FFF_1234_5678, || {
-            assert_eq!(script_thread_ffi(), 0);
-            during_tick(|| {
-                assert_eq!(script_thread_ffi(), 0x7FFF_1234_5678);
-            });
-            assert_eq!(script_thread_ffi(), 0);
         });
     }
 
@@ -793,43 +889,12 @@ mod tests {
             assert_eq!(catalog::by_name(query), want, "by_name case {label}");
         }
 
-        let hash_cases = [
-            ("known", INVINCIBLE_HASH, Some(INVINCIBLE_NAME)),
-            ("zero", 0, None),
-            ("unknown", 0xDEAD_BEEF_0000_0001, None),
-        ];
-        for (label, query, want) in hash_cases {
-            assert_eq!(
-                lookup_name_by_hash(query),
-                want,
-                "lookup_name_by_hash case {label}"
-            );
-        }
         assert_eq!(
             catalog::by_hash(INVINCIBLE_HASH),
             Some((INVINCIBLE_NAME, INVINCIBLE_HASH, INVINCIBLE_RVA))
         );
-
-        let mut override_reg = Registry::default();
-        override_reg
-            .names
-            .insert(INVINCIBLE_NAME.to_owned(), 0x1111_2222_3333_4444);
-        assert_eq!(
-            resolve_with_catalog_in(None, INVINCIBLE_NAME),
-            Some(INVINCIBLE_HASH)
-        );
-        assert_eq!(
-            resolve_with_catalog_in(Some(&override_reg), INVINCIBLE_NAME),
-            Some(0x1111_2222_3333_4444)
-        );
-        assert_eq!(
-            resolve_with_catalog_in(Some(&override_reg), "PLAYER::PLAYER_PED_ID"),
-            Some(0x6471_F11F_F69D_8A77)
-        );
-        assert_eq!(
-            resolve_with_catalog_in(Some(&override_reg), "NOPE::X"),
-            None
-        );
+        assert_eq!(catalog::by_hash(0), None);
+        assert_eq!(catalog::by_hash(0xDEAD_BEEF_0000_0001), None);
     }
 
     #[test]
@@ -866,9 +931,13 @@ mod tests {
                 Some(0x1001),
                 Some(base + 0x0040),
             ),
-            // On build 1.0.2.1, catalog/scan RVA disagreement refuses both name and handler.
-            ("scanned_mismatch", "CAT::SCANNED_MISMATCH", 0x1002, None, None),
-            // Scan miss fails closed even when the catalog RVA is a `.pdata` start.
+            (
+                "scanned_mismatch",
+                "CAT::SCANNED_MISMATCH",
+                0x1002,
+                None,
+                None,
+            ),
             ("scan_miss", "CAT::SCAN_MISS", 0x1003, None, None),
             ("mid_function", "CAT::MID_FUNCTION", 0x1004, None, None),
             ("outside_text", "CAT::OUTSIDE_TEXT", 0x1005, None, None),
@@ -882,11 +951,9 @@ mod tests {
                 "handler case {label}"
             );
         }
-        // Scan-only hits outside the catalog remain callable by hash.
         assert_eq!(registry.handlers.get(&0x1099).copied(), Some(base + 0x00A0));
 
-        // End-to-end through `build_registry_with_catalog` with a build 1.0.2.1 PE image:
-        // function at 0xA0 is a plain `ret` (scan miss) and must be refused fail-closed.
+        // End-to-end through `build_registry_with_catalog` with a build 1.0.2.1 PE image.
         let scanned_hash = 0xAA00_0000_0000_0001u64;
         let scan_miss_hash = 0xAA00_0000_0000_0002u64;
         let scanned_bytes = make_scanned_handler_bytes(scanned_hash);
@@ -972,7 +1039,6 @@ mod tests {
         const TARGET_HASH: u64 = 0x3BD9_0347_5A3C_78C9;
         const TARGET_RVA: u32 = 0x03C1_4370;
 
-        // Part A: zero external JSON on disk — embedded 6,829-native catalog resolves out of the box.
         let empty_dir = tempfile::tempdir().unwrap();
         assert_eq!(find_profile_path(empty_dir.path()).unwrap(), None);
         let functions = [(TARGET_RVA, TARGET_RVA + 0x70)];
@@ -984,14 +1050,31 @@ mod tests {
         };
         let verified = HashMap::from([(TARGET_HASH, TARGET_RVA as usize)]);
         let registry = Registry::populate(&layout, &verified, catalog::NATIVES, Vec::new());
-        for query in [TARGET_NAME, "entity::set_entity_invincible"] {
-            let resolved = unsafe { resolve_in(Some(&registry), query.as_ptr(), query.len()) };
-            assert_eq!(resolved, TARGET_HASH, "resolve_in query {query}");
+
+        let resolve_cases = [
+            ("exact", Utf8::new(TARGET_NAME), TARGET_HASH),
+            (
+                "lowercase",
+                Utf8::new("entity::set_entity_invincible"),
+                TARGET_HASH,
+            ),
+            ("empty", Utf8::empty(), 0),
+            (
+                "null_nonzero",
+                Utf8 {
+                    data: std::ptr::null(),
+                    len: 4,
+                },
+                0,
+            ),
+            ("unknown", Utf8::new("NOPE::MISSING"), 0),
+        ];
+        for (label, query, want) in resolve_cases {
+            let got = unsafe { resolve_in(Some(&registry), query) };
+            assert_eq!(got, want, "resolve_in case {label}");
         }
         assert!(registry.contains(TARGET_HASH));
 
-        // Part B: external `natives.1.0.2.1.json` in any of the three search paths overrides
-        // and augments entries while still enforcing `.pdata` exact-function-start verification.
         let profile_locations = [
             "natives.1.0.2.1.json",
             "profiles/natives.1.0.2.1.json",
@@ -1010,8 +1093,8 @@ mod tests {
         let mini_catalog: &[(&str, u64, u32)] = &[(TARGET_NAME, TARGET_HASH, 0x40)];
         let make_handler = |hash: u64| {
             let mut code = vec![
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE,
-                0x78, 0x01, 0x90, 0x48, 0x8B, 0x16, 0x48, 0xB9,
+                0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
+                0x01, 0x90, 0x48, 0x8B, 0x16, 0x48, 0xB9,
             ];
             code.extend_from_slice(&hash.to_le_bytes());
             code.push(0xC3);
@@ -1043,8 +1126,7 @@ mod tests {
             let reg = unsafe { build_registry_with_catalog(dir.path(), base, &info, mini_catalog) }
                 .unwrap();
 
-            let resolved_override =
-                unsafe { resolve_in(Some(&reg), TARGET_NAME.as_ptr(), TARGET_NAME.len()) };
+            let resolved_override = unsafe { resolve_in(Some(&reg), Utf8::new(TARGET_NAME)) };
             assert_eq!(
                 resolved_override, 0xCC00_0000_0000_0001,
                 "override failed for {rel}"

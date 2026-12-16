@@ -1,6 +1,8 @@
-//! Keys: PengVIn lends the held keys on every input poll; a ViceHook plugin wants one
-//! transition per key and script frame, modifiers first, and quick taps between frames.
+//! Keys: PengVIn delivers low-level keyboard edges via `ModCallbacks::on_key`; a ViceHook
+//! plugin wants one transition per key and script frame, modifiers first, and quick taps
+//! between frames.
 use crate::pad::{self, XPad};
+use pengvin_mod::input::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
 
 const VK_SHIFT: usize = 0x10;
 const VK_CONTROL: usize = 0x11;
@@ -18,7 +20,9 @@ pub struct Transition {
 }
 
 pub struct Keyboard {
-    /// Held on the last poll, with the generic modifiers Windows reports beside left and right.
+    /// Exact held state per VK from `on_key` edges.
+    raw: [bool; 256],
+    /// Held now, with the generic modifiers Windows reports beside left and right.
     physical: [bool; 256],
     /// Pressed since the last frame: a tap that ends between two frames is still a press.
     latched: [bool; 256],
@@ -36,26 +40,64 @@ impl Default for Keyboard {
 
 impl Keyboard {
     pub const fn new() -> Self {
-        Self { physical: [false; 256], latched: [false; 256], sent: [false; 256], kept: [false; 256] }
+        Self {
+            raw: [false; 256],
+            physical: [false; 256],
+            latched: [false; 256],
+            sent: [false; 256],
+            kept: [false; 256],
+        }
     }
 
-    /// One input poll. `taken` says whether the plugin takes a key from the title now.
-    pub fn poll(&mut self, down: &[u8], taken: impl Fn(usize) -> bool) {
-        let mut now = [false; 256];
-        for &k in down {
-            now[k as usize] = true;
+    /// Processes one keyboard edge from `ModCallbacks::on_key`.
+    ///
+    /// `taken` reports whether the plugin captures a key from the title right now. Returns `true`
+    /// when this key should be consumed from the title (including repeats while kept until release).
+    pub fn on_key(
+        &mut self,
+        vk: u8,
+        down: bool,
+        _repeats: u16,
+        modifiers: u8,
+        taken: impl Fn(usize) -> bool,
+    ) -> bool {
+        let k = vk as usize;
+        if k == 0 {
+            return false;
         }
-        now[VK_SHIFT] |= now[0xA0] || now[0xA1];
-        now[VK_CONTROL] |= now[0xA2] || now[0xA3];
-        now[VK_MENU] |= now[0xA4] || now[0xA5];
-        for k in 1..256 {
-            self.kept[k] &= now[k];
-            if now[k] && !self.physical[k] {
+        let was_down = self.physical[k];
+        self.raw[k] = down;
+        self.physical[k] = down;
+
+        if down {
+            if !was_down {
                 self.latched[k] = true;
                 self.kept[k] |= taken(k);
             }
+        } else {
+            self.kept[k] = false;
         }
-        self.physical = now;
+
+        let shift =
+            self.raw[VK_SHIFT] || self.raw[0xA0] || self.raw[0xA1] || (modifiers & MOD_SHIFT != 0);
+        let ctrl =
+            self.raw[VK_CONTROL] || self.raw[0xA2] || self.raw[0xA3] || (modifiers & MOD_CTRL != 0);
+        let alt =
+            self.raw[VK_MENU] || self.raw[0xA4] || self.raw[0xA5] || (modifiers & MOD_ALT != 0);
+        for (mod_vk, is_down) in [(VK_SHIFT, shift), (VK_CONTROL, ctrl), (VK_MENU, alt)] {
+            let mod_was = self.physical[mod_vk];
+            self.physical[mod_vk] = is_down;
+            if is_down {
+                if !mod_was {
+                    self.latched[mod_vk] = true;
+                    self.kept[mod_vk] |= taken(mod_vk);
+                }
+            } else {
+                self.kept[mod_vk] = false;
+            }
+        }
+
+        down && self.kept[k]
     }
 
     pub fn kept(&self, vk: usize) -> bool {
@@ -160,12 +202,12 @@ mod tests {
     const BACK: u8 = 0x08;
     const LALT: u8 = 0xA4;
 
-    fn frames(polls: &[&[&[u8]]]) -> Vec<(u32, bool)> {
+    fn frames(edges: &[&[(u8, bool)]]) -> Vec<(u32, bool)> {
         let mut k = Keyboard::new();
         let mut out = Vec::new();
-        for frame in polls {
-            for poll in *frame {
-                k.poll(poll, |_| false);
+        for frame in edges {
+            for &(vk, down) in *frame {
+                k.on_key(vk, down, 0, 0, |_| false);
             }
             k.frame(&XPad::default(), &mut out);
         }
@@ -175,15 +217,15 @@ mod tests {
     #[test]
     fn each_frame_sends_one_transition_per_changed_key() {
         let w = W as u32;
-        // Frames, each a list of polls of held keys.
-        let cases: [(&str, &[&[&[u8]]], &[(u32, bool)]); 4] = [
-            ("held over frames", &[&[&[W]], &[&[W]], &[&[]]], &[(w, true), (w, false)]),
-            ("a tap between two frames", &[&[&[W], &[]], &[&[]]], &[(w, true), (w, false)]),
-            ("released and pressed again in one frame", &[&[&[W]], &[&[], &[W]]], &[(w, true)]),
-            ("nothing", &[&[&[]], &[&[]]], &[]),
+        // Frames, each a list of (vk, down) edge events.
+        let cases: [(&str, &[&[(u8, bool)]], &[(u32, bool)]); 4] = [
+            ("held over frames", &[&[(W, true)], &[], &[(W, false)]], &[(w, true), (w, false)]),
+            ("a tap between two frames", &[&[(W, true), (W, false)], &[]], &[(w, true), (w, false)]),
+            ("released and pressed again in one frame", &[&[(W, true)], &[(W, false), (W, true)]], &[(w, true)]),
+            ("nothing", &[&[], &[]], &[]),
         ];
-        for (name, polls, want) in cases {
-            assert_eq!(frames(polls), want, "case {name}");
+        for (name, edges, want) in cases {
+            assert_eq!(frames(edges), want, "case {name}");
         }
     }
 
@@ -191,7 +233,8 @@ mod tests {
     fn modifiers_go_first_with_their_generic_key_and_alt_rides_along() {
         let mut k = Keyboard::new();
         let mut out = Vec::new();
-        k.poll(&[b'E', LALT], |_| false);
+        k.on_key(b'E', true, 0, MOD_ALT, |_| false);
+        k.on_key(LALT, true, 0, MOD_ALT, |_| false);
         k.frame(&XPad::default(), &mut out);
         let got: Vec<(u32, bool, bool)> = out.iter().map(|t| (t.vk, t.down, t.alt)).collect();
         assert_eq!(got, [(0x12, true, true), (0xA4, true, true), (b'E' as u32, true, true)]);
@@ -211,33 +254,38 @@ mod tests {
     fn presses_made_without_a_live_frame_are_dropped() {
         let mut k = Keyboard::new();
         let mut out = Vec::new();
-        k.poll(&[W], |_| false);
-        k.poll(&[], |_| false);
+        k.on_key(W, true, 0, 0, |_| false);
+        k.on_key(W, false, 0, 0, |_| false);
         k.idle();
         k.frame(&XPad::default(), &mut out);
         assert!(out.is_empty(), "{out:?}");
     }
 
-    // Polls of held keys, each with whether the plugin took every key then.
     #[test]
     fn a_key_pressed_while_taken_stays_with_the_plugin_until_released() {
-        let cases: [(&str, &[(&[u8], bool)], &[u8]); 5] = [
-            ("Esc ends a capture and is still down", &[(&[ESC], true), (&[ESC], false)], &[ESC]),
-            ("Esc released, pressed again", &[(&[ESC], true), (&[], false), (&[ESC], false)], &[]),
-            ("walking keys held before stay the title's", &[(&[W], false), (&[W], true), (&[W], false)], &[]),
-            ("Back closes the menu while W is held", &[(&[W], true), (&[W, BACK], true), (&[W, BACK], false)], &[W, BACK]),
-            ("pressed after the menu closed", &[(&[], true), (&[W], false)], &[]),
-        ];
-        for (name, polls, kept) in cases {
-            let mut k = Keyboard::new();
-            for (down, taken) in polls {
-                k.poll(down, |_| *taken);
-            }
-            let got: Vec<u8> = (0..=255u8).filter(|&v| k.kept(v as usize)).collect();
-            let mut want = kept.to_vec();
-            want.sort();
-            assert_eq!(got, want, "case {name}");
-        }
+        // (vk, down, repeats, taken_now) -> expected consumed return
+        let mut k = Keyboard::new();
+        assert!(k.on_key(ESC, true, 0, 0, |_| true), "Esc pressed while taken");
+        assert!(k.kept(ESC as usize));
+        assert!(k.on_key(ESC, true, 1, 0, |_| false), "Esc repeat still consumed after capture ends");
+        assert!(k.kept(ESC as usize));
+        assert!(!k.on_key(ESC, false, 0, 0, |_| false), "Esc released");
+        assert!(!k.kept(ESC as usize));
+        assert!(!k.on_key(ESC, true, 0, 0, |_| false), "Esc pressed again after capture ended");
+
+        // Walking key held before capture stays the title's once capture ends.
+        let mut k = Keyboard::new();
+        assert!(!k.on_key(W, true, 0, 0, |_| false));
+        assert!(!k.on_key(W, true, 1, 0, |_| true));
+        assert!(!k.kept(W as usize));
+
+        // Multiple keys pressed while taken stay kept until released.
+        let mut k = Keyboard::new();
+        assert!(k.on_key(W, true, 0, 0, |_| true));
+        assert!(k.on_key(BACK, true, 0, 0, |_| true));
+        assert!(k.kept(W as usize) && k.kept(BACK as usize));
+        k.on_key(BACK, false, 0, 0, |_| false);
+        assert!(k.kept(W as usize) && !k.kept(BACK as usize));
     }
 
     #[test]

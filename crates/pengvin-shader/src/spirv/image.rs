@@ -318,21 +318,20 @@ impl<'a> LoweringCtx<'a> {
                 let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
                 let flags_c = ctx.b.const_u32(flags);
                 let ext = ctx.b.radv_raw_desc_ext();
-                ctx.b.ext_inst(
-                    res_ty,
-                    ext,
-                    RADV_RAW_DESC_SAMPLE,
-                    &[
-                        flags_c,
-                        t_sharp,
-                        s_sharp,
-                        coords_v,
-                        aux_v,
-                        ddx_v,
-                        ddy_v,
-                        offset_packed,
-                    ],
-                )
+                let args = [flags_c, t_sharp, s_sharp, coords_v, aux_v, ddx_v, ddy_v, offset_packed];
+                if ctx.opts.separate_sun_depth
+                    && ctx.opts.stage == super::ShaderStage::Compute
+                    && ctx.opts.harness.is_none()
+                    && ctx.opts.variants.is_none()
+                    && raw_dim == RAW_DESC_DIM_2D
+                    && !d16
+                    && matches!(name, "image_sample_lz" | "image_sample_c_lz")
+                    && let Some(center) = super::c2::atlas_center(&ctx.plan.program, inst.offset, rsrc)
+                {
+                    let xy = [ctx.read_vgpr(center), ctx.read_vgpr(center + 1)];
+                    return super::c2::sample(&mut ctx.b, ext, args, coord_arr, xy);
+                }
+                ctx.b.ext_inst(res_ty, ext, RADV_RAW_DESC_SAMPLE, &args)
             });
 
             if halves {

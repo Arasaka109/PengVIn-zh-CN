@@ -1,14 +1,17 @@
 //! The plugin API: ViceHook's SDK (`vicehook/inc/main.h`, Script Hook V's shape) and the
-//! `pv_*` extensions of the old PengVIn Mods runtime, over the session. Names and C
+//! `pv_*` extensions of the old PengVIn Mods runtime, over `pengvin_mod::Host`. Names and C
 //! signatures are the SDK's; `compat/include/vhshim.h` lists the shim's own helpers.
 #![allow(non_snake_case)]
 use crate::{
-    host::{self, KeyboardHandler, ScriptMain, guarded, input, lock, log, session},
+    draw,
+    host::{self, KeyboardHandler, ScriptMain, guarded, input, lock, log},
+    keyboard,
     native::{Builder, RESULT_CELLS},
     near,
     pad::XPad,
     text,
 };
+use pengvin_mod::input::{BLOCK_ALL_PAD, BLOCK_KEYBOARD, BLOCK_MOUSE, BLOCK_PAD_NAV};
 use std::{
     cell::UnsafeCell,
     ffi::{CStr, CString, c_char, c_void},
@@ -77,14 +80,14 @@ fn warn_once(hash: u64, why: &str) {
 }
 
 fn invoke(hash: u64, args: &[u64]) -> Option<[u64; RESULT_CELLS]> {
-    let s = session()?;
-    if !s.natives_ext.exists(hash) {
+    let h = host::host()?;
+    if !h.natives().exists(hash) {
         warn_once(hash, "not bound in this title");
         return None;
     }
     // SAFETY: the plugin answers for the signature, as with ViceHook; PengVIn checks the
     // thread and argument count and recovers a faulting handler.
-    host::unguarded(|| unsafe { s.natives_ext.call16(hash, args) })
+    host::unguarded(|| unsafe { h.natives().call::<RESULT_CELLS>(hash, args) })
 }
 
 #[unsafe(no_mangle)]
@@ -112,7 +115,7 @@ pub extern "C" fn nativeCall() -> *mut u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nativeExists(hash: u64) -> i32 {
-    guarded(0, || i32::from(session().is_some_and(|s| s.natives_ext.exists(hash))))
+    guarded(0, || i32::from(host::host().is_some_and(|h| h.natives().exists(hash))))
 }
 
 // ---- Keyboard and pad -------------------------------------------------------------------
@@ -139,7 +142,26 @@ pub extern "C" fn keyboardHandlerUnregister(handler: Option<KeyboardHandler>) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn blockGameInput(what: u32) {
-    guarded((), || input().capture.request(what))
+    guarded((), || {
+        input().capture.request(what);
+        let mut mask = 0u32;
+        if what & keyboard::BLOCK_KEYBOARD != 0 {
+            mask |= BLOCK_KEYBOARD;
+        }
+        if what & keyboard::BLOCK_PAD_NAV != 0 {
+            mask |= BLOCK_PAD_NAV;
+        }
+        if what & (keyboard::BLOCK_PAD_MOVEMENT | keyboard::BLOCK_PAD_LOOK)
+            == (keyboard::BLOCK_PAD_MOVEMENT | keyboard::BLOCK_PAD_LOOK)
+        {
+            mask |= BLOCK_ALL_PAD;
+        }
+        if mask != 0
+            && let Some(h) = host::host()
+        {
+            h.input().block_title(mask);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -175,7 +197,7 @@ pub extern "C" fn gameInView() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vhshim_in_view() -> bool {
-    guarded(false, || session().is_some_and(|s| s.input_ext.in_view()))
+    guarded(false, || host::host().is_some_and(|h| h.input().window_focused()))
 }
 
 /// PengVIn has neither ViceHook's console nor its plugin reload: no keys of its own.
@@ -195,6 +217,12 @@ pub extern "C" fn pv_capture_mouse(on: i32) {
     guarded((), || {
         let focus = vhshim_in_view();
         input().mouse.set_capture(on != 0, focus);
+        if on != 0
+            && focus
+            && let Some(h) = host::host()
+        {
+            h.input().block_title(BLOCK_MOUSE);
+        }
     })
 }
 
@@ -212,77 +240,68 @@ pub extern "C" fn pv_take_wheel() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn drawRect(x: f32, y: f32, w: f32, h: f32, rgba: u32) {
-    guarded((), || {
-        if let Some(s) = session() {
-            s.draw2d.rect(x, y, w, h, rgba);
-        }
-    })
+    guarded((), || draw::rect(x, y, w, h, rgba))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn drawText(utf8: *const c_char, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
     guarded((), || {
-        if let (Some(s), Some(t)) = (session(), c_text(utf8)) {
-            s.draw2d.text(&text::fold(&t), x, y, size, rgba, align);
+        if let Some(t) = c_text(utf8) {
+            draw::text(&text::fold(&t), x, y, size, rgba, align);
         }
     })
 }
 
-/// A path relative to the plugin's folder, or an absolute one inside it.
+/// A path relative to the plugin's data folder, or an absolute one inside it.
 #[unsafe(no_mangle)]
 pub extern "C" fn createTexture(utf8_path: *const c_char) -> i32 {
-    guarded(-1, || match (session(), utf8_path.is_null()) {
+    guarded(-1, || match (host::data_dir_path(), utf8_path.is_null()) {
         // SAFETY: a nul-terminated path, valid for the call.
-        (Some(s), false) => s.draw2d.create_texture(unsafe { CStr::from_ptr(utf8_path) }.to_bytes()),
+        (Some(dir), false) => match unsafe { CStr::from_ptr(utf8_path) }.to_str() {
+            Ok(path) => draw::create_texture(dir, path),
+            Err(_) => -1,
+        },
         _ => -1,
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn drawImage(texture: i32, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
-    guarded((), || {
-        if let Some(s) = session() {
-            s.draw2d.draw_image(texture, x, y, w, h, opacity);
-        }
-    })
+    guarded((), || draw::draw_image(texture, x, y, w, h, opacity))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn showNotification(utf8: *const c_char) {
     guarded((), || {
-        if let (Some(s), Some(t)) = (session(), c_text(utf8)) {
-            s.draw2d.notify(&text::fold(&t));
+        if let (Some(h), Some(t)) = (host::host(), c_text(utf8)) {
+            h.toast(&text::fold(&t), 5000);
         }
     })
 }
 
-/// The window's size: PengVIn reports it with the pointer in its native mouse mode only.
+/// The cached overlay viewport size, falling back to 1920x1080 before the first overlay frame.
 ///
 /// # Safety
 /// Both pointers are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vhshim_window_size(w: *mut i32, h: *mut i32) {
-    let (mut pw, mut ph) = (0f32, 0f32);
-    guarded((), || {
-        if let Some(s) = session() {
-            let (mut x, mut y) = (0f32, 0f32);
-            // SAFETY: four writable floats.
-            unsafe { (s.input_v25.pointer_abs)(&mut x, &mut y, &mut pw, &mut ph) };
-        }
-    });
-    let (pw, ph) = if pw > 64. && ph > 64. && pw.is_finite() && ph.is_finite() { (pw, ph) } else { (1920., 1080.) };
+    let (pw, ph) = host::window_size();
     // SAFETY: the caller's promise.
     unsafe {
-        w.write(pw as i32);
-        h.write(ph as i32);
+        if !w.is_null() {
+            w.write(pw);
+        }
+        if !h.is_null() {
+            h.write(ph);
+        }
     }
 }
 
-// ---- The title and the session ----------------------------------------------------------
+// ---- The title and the host -------------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub extern "C" fn getGameVersion() -> u32 {
-    session().map_or(0, |s| s.host.timestamp)
+    host::host().map_or(0, |h| h.title_timestamp())
 }
 
 /// The ViceHook version the old runtime reported.
@@ -293,7 +312,7 @@ pub extern "C" fn getHookVersion() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn getGameBase() -> *mut c_void {
-    session().map_or(null_mut(), |s| s.host.base as *mut c_void)
+    host::host().map_or(null_mut(), |h| h.title_base() as *mut c_void)
 }
 
 #[unsafe(no_mangle)]
@@ -309,7 +328,7 @@ pub extern "C" fn logLine(utf8: *const c_char) {
 /// Both pointers are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vhshim_image(base: *mut usize, size: *mut usize) {
-    let (b, n) = session().map_or((0, 0), |s| (s.host.base, s.host.image_size as usize));
+    let (b, n) = host::host().map_or((0, 0), |h| (h.title_base(), h.title_image_size() as usize));
     // SAFETY: the caller's promise.
     unsafe {
         base.write(b);
@@ -317,15 +336,15 @@ pub unsafe extern "C" fn vhshim_image(base: *mut usize, size: *mut usize) {
     }
 }
 
-/// PengVIn's data folder for the plugin, `<mods>/.data/<name>`.
+/// PengVIn's data folder for the plugin, `<mods>/.pengvin/data/<mod-id>`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vhshim_data_dir() -> *const c_char {
-    session().map_or(c"".as_ptr(), |s| s.data_dir)
+    host::data_dir_cstr()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pv_tls_block() -> u64 {
-    guarded(0, || session().map_or(0, |s| (s.host_ext.title_tls_block)() as u64))
+    guarded(0, || host::host().map_or(0, |h| h.memory().title_tls_block() as u64))
 }
 
 /// The script program of the title's current script thread: thread +0x48 is its frame,
@@ -333,12 +352,16 @@ pub extern "C" fn pv_tls_block() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pv_script_program() -> u64 {
     guarded(0, || {
-        let Some(s) = session() else { return 0 };
+        let Some(h) = host::host() else { return 0 };
         let word = |at: usize| {
             let mut b = [0; 8];
-            if s.host.read(at, &mut b) { u64::from_le_bytes(b) as usize } else { 0 }
+            if h.memory().read(at, &mut b) {
+                u64::from_le_bytes(b) as usize
+            } else {
+                0
+            }
         };
-        let thread = s.natives_ext.script_thread();
+        let thread = h.natives().script_thread();
         if thread == 0 {
             return 0;
         }
@@ -381,7 +404,7 @@ pub extern "C" fn pv_persistent(name: *const c_char, value: *mut c_void) -> *mut
     })
 }
 
-/// The merged host shows a plugin no other mod: add-ons that the old runtime loaded beside
+/// The native host shows a plugin no other mod: add-ons that the old runtime loaded beside
 /// Kerosene are not loaded here.
 #[unsafe(no_mangle)]
 pub extern "C" fn pv_enumerate(_callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>) {}
@@ -441,20 +464,18 @@ unsafe extern "C" {
 }
 
 fn call_win64(f: usize, args: &[u64]) -> Option<u64> {
-    let s = session()?;
-    let (mut rax, mut signal) = (0u64, 0u32);
+    let h = host::host()?;
     // SAFETY: PengVIn guards the call; the arguments are the function's.
-    let ok = host::unguarded(|| unsafe { (s.host_ext.call_win64)(f, args.as_ptr(), args.len(), &mut rax, &mut signal) });
-    ok.then_some(rax)
+    host::unguarded(|| unsafe { h.memory().call_win64(f, args) }).ok()
 }
 
 fn near_code(at: usize, code: &[u8]) -> Option<usize> {
-    let s = session()?;
-    let image = s.host.base..s.host.base + s.host.image_size as usize;
+    let h = host::host()?;
+    let image = h.title_base()..h.title_base() + h.title_image_size() as usize;
     if !image.contains(&at) || code.is_empty() || code.len() > PAGE {
         return None;
     }
-    let read = |a: usize, out: &mut [u8]| s.host.read(a, out);
+    let read = |a: usize, out: &mut [u8]| h.memory().read(a, out);
     // Two pages: the code, then the data page the old runtime's stubs write to.
     let len = 2 * PAGE;
     let (alloc, two) = match near::find_import(&read, image.start, b"VirtualAlloc") {
@@ -462,14 +483,14 @@ fn near_code(at: usize, code: &[u8]) -> Option<usize> {
         None => (near::find_import(&read, image.start, b"VirtualAlloc2")?, true),
     };
     for hint in near::hints(image, at, len, 4096) {
-        let (h, l) = (hint as u64, len as u64);
+        let (h_addr, l) = (hint as u64, len as u64);
         let got = if two {
-            call_win64(alloc, &[u64::MAX, h, l, MEM_COMMIT_RESERVE, PAGE_READWRITE, 0, 0])
+            call_win64(alloc, &[u64::MAX, h_addr, l, MEM_COMMIT_RESERVE, PAGE_READWRITE, 0, 0])
         } else {
-            call_win64(alloc, &[h, l, MEM_COMMIT_RESERVE, PAGE_READWRITE])
+            call_win64(alloc, &[h_addr, l, MEM_COMMIT_RESERVE, PAGE_READWRITE])
         };
         match got {
-            Some(p) if p == h => {
+            Some(p) if p == h_addr => {
                 // SAFETY: two fresh, committed, writable pages; seal the code page RX, leave data RW.
                 unsafe {
                     std::ptr::copy_nonoverlapping(code.as_ptr(), hint as *mut u8, code.len());

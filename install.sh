@@ -3,8 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=23376d0b1deb0dfa6a8473d3ac7fa60f442c3153
-unstable_base=a0d914e0ac6ba6685e6edf4eb7a87b34dfa75f8b
+stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
+unstable_base=4618448039b293ba7a8f9708c136061adb94e1ec
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -153,7 +153,7 @@ build_release() {
   save_revision
   progress build
   step "Building PengVIn"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
+  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin -p villain-wear -p cheat-menu) || stop "Build failed." 40
   "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   local kerosene=()
   if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then

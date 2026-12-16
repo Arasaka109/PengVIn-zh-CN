@@ -1,6 +1,6 @@
 //! Pads: PengVIn's GameInput state as the XInput layout of ViceHook's `getPadState`, the
 //! pad's buttons as `VK_GAMEPAD_*` keys, and what a plugin takes from the title.
-use pengvin_mod::session::{Pad, PadVendor};
+use pengvin_mod::input::{Pad, PadVendor};
 
 /// GameInput button bits, as PengVIn reports them.
 pub mod gi {
@@ -146,16 +146,16 @@ pub fn mark_keys(pad: &XPad, sent: &[bool; 256], state: &mut [bool; 256]) {
 
 /// The old runtime's pad family: -1 without a pad, 1 PlayStation, 2 Switch, else 0.
 /// `vendor` answers per slot; the first slot with a known pad decides.
-pub fn family(connected: bool, vendor: impl Fn(u32) -> u8) -> i32 {
+pub fn family(connected: bool, vendor: impl Fn(u32) -> PadVendor) -> i32 {
     if !connected {
         return -1;
     }
     for slot in 0..8 {
         match vendor(slot) {
-            v if v == PadVendor::PlayStation as u8 => return 1,
-            v if v == PadVendor::Switch as u8 => return 2,
-            v if v == PadVendor::Xbox as u8 => return 0,
-            _ => {}
+            PadVendor::PlayStation => return 1,
+            PadVendor::Switch => return 2,
+            PadVendor::Xbox => return 0,
+            PadVendor::Generic => {}
         }
     }
     0
@@ -262,7 +262,7 @@ mod tests {
             (true, &[Xbox, Switch], 0),
         ];
         for (connected, slots, want) in cases {
-            let vendor = |slot: u32| slots.get(slot as usize).map_or(Generic as u8, |v| *v as u8);
+            let vendor = |slot: u32| slots.get(slot as usize).copied().unwrap_or(Generic);
             assert_eq!(family(connected, vendor), want, "{connected} {slots:?}");
         }
     }

@@ -40,6 +40,16 @@ pub struct Function {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct Shadows {
+    pub sizing: [CallSite; 4],
+    pub levels: CallSite,
+    pub depth: CallSite,
+    pub restriction: CallSite,
+    pub fit: CallSite,
+    pub publish: CallSite,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct TreeLod {
     pub bounds: Function,
     pub classify: CallSite,
@@ -71,6 +81,7 @@ pub struct Hooks {
     pub sphere_select: Option<Function>,
     pub recycle_buckets: Option<Function>,
     pub release_dependencies: Option<Function>,
+    pub shadows: Option<Shadows>,
     pub depth_of_field: Option<DepthOfField>,
     pub glass_scene: Option<GlassScene>,
     pub slot2: Option<Slot2>,
@@ -243,6 +254,22 @@ impl Hooks {
         }
         if let Some(g) = &self.heat_haze {
             g.push("heat_haze", "active", &mut out);
+        }
+        if let Some(g) = &self.shadows {
+            for (i, site) in g.sizing.iter().enumerate() {
+                site.push("shadows", &format!("sizing_{i}"), &mut out);
+            }
+            g.levels.push("shadows", "levels", &mut out);
+            g.depth.push("shadows", "depth", &mut out);
+            g.restriction.push("shadows", "restriction", &mut out);
+            out.push(Check {
+                group: "shadows",
+                entry: "restriction_writer".to_owned(),
+                rva: 0x98_06FD,
+                expect: &[0x0F, 0x9C, 0x05, 0x20, 0xD8, 0xB5, 0x07],
+            });
+            g.fit.push("shadows", "fit", &mut out);
+            g.publish.push("shadows", "publish", &mut out);
         }
         if let Some(g) = &self.tree_lod {
             g.refresh.push("tree_lod", "refresh", &mut out);

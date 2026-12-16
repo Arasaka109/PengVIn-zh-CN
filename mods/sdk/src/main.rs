@@ -97,12 +97,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{}", built.library.display());
         }
         Cli::Check { library } => {
-            let api = pengvin_mod_sdk::check(&library)?;
-            let entry = match api {
-                Api::V2 => "pengvin_mod_v2",
-                Api::V1 => "pengvin_mod_v1",
+            let how = match pengvin_mod_sdk::check(&library)? {
+                Api::Native => "pengvin_mod_entry".to_owned(),
+                Api::Legacy(entry) => format!("{entry} through its compatibility shim"),
             };
-            println!("{}: the host would call {entry}", library.display());
+            println!("{}: the host would call {how}", library.display());
         }
     }
     Ok(())

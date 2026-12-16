@@ -645,7 +645,7 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         );
         composer
-            .record_layer(cmd, extent, &over, None, Some(layered), &[])
+            .record_layer(cmd, extent, &over, Overlays { layered: Some(layered), ..Default::default() }, &[])
             .expect("cached layer");
         composer.combine_layer(
             cmd,
@@ -1011,7 +1011,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, true).expect("AMD SDR cache_layer");
         sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        sdr.record_layer(cmd, extent, &over, None, None, &[]);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
         sdr.record_shown(
             cmd,
             (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1043,7 +1043,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, false).expect("DLSS-G/Apex NR/XeFG SDR cache_layer");
         sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_GENERAL);
-        sdr.record_layer(cmd, extent, &over, None, None, &[]);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
         sdr.combine_layer(
             cmd,
             (frame_view, VK_IMAGE_LAYOUT_GENERAL),
@@ -1079,7 +1079,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = hdr.split(&combined, extent, false).expect("HDR10 split with mod overlay");
         hdr.cache_layer(&mut over, extent, true).expect("AMD HDR10 cache_layer");
         hdr.record_scene(cmd, &combined, hdr_frame.image, hdr_frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        hdr.record_layer(cmd, extent, &over, None, None, &[]);
+        hdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
         hdr.record_shown(
             cmd,
             (hdr_frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1101,4 +1101,41 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
     }
 
     mod_overlays.destroy(ctx);
+}
+
+#[test]
+fn overlays_keep_mod_overlay_perf_hud_and_layered_together_in_draw_order() {
+    let mut empty: Overlays<&str> = Overlays::default();
+    assert!(empty.is_empty());
+    assert!(empty.take_in_order().next().is_none());
+
+    // When both mod overlay and F3 perf HUD are present, neither suppresses the other,
+    // and F3 perf HUD draws after (above) the mod overlay so it remains readable.
+    let mut mod_and_perf = Overlays {
+        mod_overlay: Some("mod"),
+        perf_hud: Some("perf"),
+        layered: None,
+    };
+    assert!(!mod_and_perf.is_empty());
+    assert_eq!(
+        mod_and_perf.take_in_order().collect::<Vec<_>>(),
+        [(OverlayKind::ModOverlay, "mod"), (OverlayKind::PerfHud, "perf")]
+    );
+    assert!(mod_and_perf.is_empty(), "draining on the HDR grid prevents a second draw on the target");
+
+    // All three overlays coexist in bottom-to-top draw order.
+    let mut all_three = Overlays {
+        mod_overlay: Some("mod"),
+        perf_hud: Some("perf"),
+        layered: Some("layered"),
+    };
+    assert_eq!(
+        all_three.take_in_order().collect::<Vec<_>>(),
+        [
+            (OverlayKind::ModOverlay, "mod"),
+            (OverlayKind::PerfHud, "perf"),
+            (OverlayKind::Layered, "layered"),
+        ]
+    );
+    assert!(all_three.is_empty());
 }

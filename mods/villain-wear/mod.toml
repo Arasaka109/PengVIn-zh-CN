@@ -1,0 +1,6 @@
+name = "Villain Wear"
+version = "0.1.0"
+author = "Villain-GH"
+description = "In-title wardrobe studio, appearance editor, animation wheel, and protagonist swap."
+library = "libvillain_wear.so"
+enabled = false

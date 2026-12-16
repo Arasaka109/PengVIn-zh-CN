@@ -563,7 +563,7 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         if story_save(&self.name) {
-            pengvin_core::menu::story_save_committed();
+            pengvin_loader::mods::emit_host_event("pengvin:story_save_committed", b"");
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {

@@ -128,8 +128,7 @@ impl Composer {
             final_layout,
             Composition::Scene,
             hdr,
-            None,
-            None,
+            Overlays::default(),
             &[],
         );
     }
@@ -139,9 +138,8 @@ impl Composer {
         cmd: VkCommandBuffer,
         extent: VkExtent2D,
         over: &Over,
-        hud: Option<PerfHud>,
-        layered: Option<PerfHud<'_>>,
-        overlays: &[Option<PerfHud<'_>>],
+        mut overlays: Overlays<PerfHud<'_>>,
+        extra: &[Option<PerfHud<'_>>],
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
         let onto = usize::from(self.output == Output::Hdr10);
@@ -154,12 +152,14 @@ impl Composer {
         for (plane, placed) in &over.planes {
             self.draw_plane(cmd, onto, true, plane, placed);
         }
-        let mut cost = hud.map(|hud| self.draw_perf_hud(cmd, onto, extent, hud));
-        if let Some(layered) = layered {
-            let layered_cost = self.draw_perf_hud(cmd, onto, extent, layered);
-            cost = Some(cost.map_or(layered_cost, |c| c + layered_cost));
+        let mut cost = None;
+        for (kind, overlay) in overlays.take_in_order() {
+            let draw_cost = self.draw_perf_hud(cmd, onto, extent, overlay);
+            if kind == OverlayKind::PerfHud || cost.is_none() {
+                cost = Some(draw_cost);
+            }
         }
-        for overlay in overlays.iter().flatten() {
+        for overlay in extra.iter().flatten() {
             let overlay_cost = self.draw_perf_hud(cmd, onto, extent, *overlay);
             cost = Some(cost.map_or(overlay_cost, |c| c + overlay_cost));
         }

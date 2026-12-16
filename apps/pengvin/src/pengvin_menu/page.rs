@@ -8,8 +8,9 @@ use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image}
 use super::shared;
 use super::sys;
 use pengvin_hle::{SettingsAcceptPress, SettingsAcceptTarget};
+use pengvin_loader::mods::{ConfigKind, ModHotkeyRow};
 use pengvin_loader::script_hook::{BenchmarkAvailability, benchmark_availability};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -117,6 +118,7 @@ const TAB_GENERAL_ID: u32 = 0x5056_1007;
 const TAB_DISPLAY_ID: u32 = 0x5056_1001;
 const TAB_GRAPHICS_ID: u32 = 0x5056_1003;
 const TAB_ADVANCED_ID: u32 = 0x5056_1005;
+const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
 const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
 
@@ -127,11 +129,18 @@ const H_GFX_DESC: u32 = 0x505a_0000;
 const _: () = assert!(KEYS.len() <= 0x100);
 const GFX_MAX_CHOICES: u32 = 16;
 
+// Dynamic strings, setting IDs, and actions for native mods in Settings -> PengVIn -> Mods.
+const H_MOD_TEXT_BASE: u32 = 0x505c_0000;
+const SID_MOD_CONFIG_BASE: u32 = 0x4000_0000;
+const ACT_MOD_BUTTON_BASE: u32 = 0x505d_0000;
+const ACT_MOD_HOTKEY_BASE: u32 = 0x505e_0000;
+
 const H_TAB_GENERAL: u32 = 0x5056_0002;
 const H_TAB_DISPLAY: u32 = 0x5056_0001;
 const H_TAB_INPUT: u32 = 0x5056_0004;
 const H_TAB_GRAPHICS: u32 = 0x5056_0003;
 const H_TAB_ADVANCED: u32 = 0x5056_0005;
+const H_TAB_MODS: u32 = 0x5056_0007;
 const H_TAB_OVERLAYS: u32 = 0x5056_0006;
 
 const H_SEC_DISPLAY: u32 = 0x5056_0101;
@@ -144,6 +153,7 @@ const H_SEC_RUNTIME: u32 = 0x5056_010b;
 const H_SEC_BENCHMARK: u32 = 0x5056_010c;
 const H_SEC_PERF_HUD: u32 = 0x5056_010e;
 const H_SEC_CONTROLLER: u32 = 0x5056_010d;
+const H_SEC_MODS_EMPTY: u32 = 0x5056_0116;
 const H_SEC_GAME: u32 = 0x5056_0104;
 const H_SEC_SHADERS: u32 = 0x5056_0107;
 const H_SEC_PICTURE: u32 = 0x5056_0109;
@@ -267,6 +277,8 @@ const H_OPT_DIAG: u32 = 0x5056_0609;
 const H_DESC_DIAG: u32 = 0x5056_060a;
 const H_OPT_RUN_BENCHMARK: u32 = 0x5056_060b;
 const H_DESC_RUN_BENCHMARK: u32 = 0x5056_060c;
+const H_OPT_MODS_EMPTY: u32 = 0x5056_0610;
+const H_DESC_MODS_EMPTY: u32 = 0x5056_0611;
 const H_DIS_BENCHMARK: u32 = 0x5056_070e;
 const H_DIS_FRAME_GEN: u32 = 0x5056_070f;
 const H_DIS_RT_NOT_LOADED: u32 = 0x5056_0710;
@@ -304,6 +316,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_TAB_DISPLAY, b"DISPLAY\0"),
     (H_TAB_INPUT, b"INPUT\0"),
     (H_TAB_GRAPHICS, b"GRAPHICS\0"),
+    (H_TAB_MODS, b"MODS\0"),
     (H_TAB_ADVANCED, b"DIAGNOSTICS\0"),
     (H_TAB_OVERLAYS, b"OVERLAYS\0"),
 
@@ -352,6 +365,9 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_PERF_HUD_NO_PANEL, b"Mini has no background.\0"),
     (H_DIS_PINNED, b"Set by a launch option.\0"),
     (H_SEC_CONTROLLER, b"CONTROLLER\0"),
+    (H_SEC_MODS_EMPTY, b"MODS\0"),
+    (H_OPT_MODS_EMPTY, b"No mod settings or hotkeys registered.\0"),
+    (H_DESC_MODS_EMPTY, b"Mods can register settings and hotkeys when the title starts.\0"),
     (H_OPT_RUN_BENCHMARK, b"Run benchmark\0"),
     (H_DESC_RUN_BENCHMARK, b"Plays a fixed scene and records performance.\0"),
     (H_DIS_BENCHMARK, b"Benchmark unavailable.\0"),
@@ -525,8 +541,123 @@ fn graphics_text(hash: u32) -> Option<&'static [u8]> {
     Some(intern(&text))
 }
 
+/// Interned dynamic mod text hashes (`H_MOD_TEXT_BASE + index`), kept allocated for the process.
+static MOD_TEXTS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+/// Active mod choice stepper option labels, keyed by `SID_MOD_CONFIG_BASE + config_id`.
+static MOD_CHOICE_OPTIONS: Mutex<BTreeMap<u32, Vec<&'static [u8]>>> = Mutex::new(BTreeMap::new());
+
+fn is_graphics_sid(sid: u32) -> bool {
+    (FIRST_SID..FIRST_SID + KEYS.len() as u32).contains(&sid)
+}
+
+fn is_mod_config_sid(sid: u32) -> bool {
+    sid >= SID_MOD_CONFIG_BASE
+}
+
+fn mod_config_id(sid: u32) -> u32 {
+    sid - SID_MOD_CONFIG_BASE
+}
+
+fn is_mod_choice_sid(sid: u32) -> bool {
+    is_mod_config_sid(sid)
+        && MOD_CHOICE_OPTIONS
+            .lock()
+            .ok()
+            .is_some_and(|choices| choices.contains_key(&sid))
+}
+
+fn mod_button_action_hash(config_id: u32) -> u32 {
+    ACT_MOD_BUTTON_BASE | (config_id & 0xffff)
+}
+
+fn mod_button_config_id(action_hash: u32) -> Option<u32> {
+    ((action_hash & 0xffff_0000) == ACT_MOD_BUTTON_BASE).then_some(action_hash & 0xffff)
+}
+
+fn mod_hotkey_action_hash(action_id: u32) -> u32 {
+    ACT_MOD_HOTKEY_BASE | (action_id & 0xffff)
+}
+
+fn mod_hotkey_action_id(action_hash: u32) -> Option<u32> {
+    ((action_hash & 0xffff_0000) == ACT_MOD_HOTKEY_BASE).then_some(action_hash & 0xffff)
+}
+
+fn clamp_i64_to_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn mod_text_hash(text: &str) -> u32 {
+    let bytes = if text.as_bytes().contains(&0) {
+        intern(&text.replace('\0', ""))
+    } else {
+        intern(text)
+    };
+    let mut texts = MOD_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = texts.iter().position(|&existing| existing == bytes) {
+        return H_MOD_TEXT_BASE + index as u32;
+    }
+    let Ok(index) = u16::try_from(texts.len()) else {
+        return H_DESC_MODS_EMPTY;
+    };
+    texts.push(bytes);
+    H_MOD_TEXT_BASE + u32::from(index)
+}
+
+fn mod_text_bytes(hash: u32) -> Option<&'static [u8]> {
+    if (hash & 0xffff_0000) != H_MOD_TEXT_BASE {
+        return None;
+    }
+    let index = (hash & 0xffff) as usize;
+    let texts = MOD_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    texts.get(index).copied()
+}
+
+fn lookup_mod_choice_label(sid: u32, idx: usize) -> Option<&'static [u8]> {
+    let choices = MOD_CHOICE_OPTIONS.lock().ok()?;
+    choices.get(&sid)?.get(idx).copied()
+}
+
+fn mod_config_kind(sid: u32) -> Option<ConfigKind> {
+    let id = mod_config_id(sid);
+    pengvin_loader::mods::settings_sections()
+        .into_iter()
+        .flat_map(|section| section.configs)
+        .find(|cfg| cfg.id == id)
+        .map(|cfg| cfg.kind)
+}
+
+fn format_mod_hotkey_title(hk: &ModHotkeyRow) -> String {
+    if hk.capturing {
+        format!("{}  —  Press a key...", hk.label)
+    } else if !hk.conflicts.is_empty() {
+        format!("{}  —  {} [Conflict]", hk.label, hk.combined_display)
+    } else {
+        format!("{}  —  {}", hk.label, hk.combined_display)
+    }
+}
+
+fn format_mod_hotkey_desc(hk: &ModHotkeyRow) -> String {
+    if hk.capturing {
+        return "Press a key combo or gamepad buttons. Esc cancels, Backspace clears.".to_owned();
+    }
+    let mut parts = Vec::new();
+    let desc = hk.description.trim();
+    if !desc.is_empty() {
+        parts.push(desc.to_owned());
+    }
+    parts.push(format!("Keyboard: {} | Gamepad: {}", hk.key_display, hk.pad_display));
+    if !hk.conflicts.is_empty() {
+        parts.push(format!("Conflicts with: {}", hk.conflicts.join(", ")));
+    }
+    parts.push("Select to rebind.".to_owned());
+    parts.join("\n")
+}
+
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
+    if hash & 0xffff_0000 == H_MOD_TEXT_BASE {
+        return mod_text_bytes(hash);
+    }
     if hash & 0xffff_0000 != 0x5056_0000 {
         return graphics_text(hash);
     }
@@ -960,9 +1091,6 @@ fn note_row(map: &mut Vec<(usize, u32)>, node: usize, sid: Option<u32>) {
     }
 }
 
-/// The most positions a stepper's labels cover: the FOV rows' 37.
-const MAX_STEPPER_LABELS: usize = 40;
-
 /// The FOV row with setting id `sid`.
 fn fov_cam(sid: u32) -> Option<gameplay_fov::Cam> {
     match sid {
@@ -987,7 +1115,10 @@ fn fov_row(cam: gameplay_fov::Cam) -> (u32, u32) {
 
 fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     let idx = num_1based.checked_sub(1)?;
-    if sid >= FIRST_SID {
+    if is_mod_config_sid(sid) {
+        return lookup_mod_choice_label(sid, idx);
+    }
+    if is_graphics_sid(sid) {
         return graphics::row(sid)?.labels.into_iter().nth(idx).map(|label| intern(&label));
     }
     if sid == SID_UPS_ACTIVE {
@@ -1264,7 +1395,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     }
 
     let num: usize = s.parse().ok()?;
-    if !(1..=MAX_STEPPER_LABELS).contains(&num) || !is_stepper_numerator(node) {
+    if !(1..=256).contains(&num) || !is_stepper_numerator(node) {
         return None;
     }
     let label = lookup_stepper_label(row_sid(node)?, num)?;
@@ -1345,6 +1476,21 @@ fn handle_action_hash(h: u32) -> bool {
                 crate::settings::written().map_or_else(|| "none".to_owned(), |written| written.file.display().to_string()),
                 config::summary()
             ));
+            true
+        }
+        _ if mod_button_config_id(h).is_some() => {
+            let id = mod_button_config_id(h).unwrap();
+            pengvin_loader::mods::trigger_config_button(id);
+            super::log(&format!("[PengVIn] Mod button triggered: id={id}"));
+            true
+        }
+        _ if mod_hotkey_action_id(h).is_some() => {
+            let action_id = mod_hotkey_action_id(h).unwrap();
+            if pengvin_loader::mods::start_hotkey_capture(action_id) {
+                PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+                super::log(&format!("[PengVIn] Started hotkey capture for mod action id={action_id}"));
+            }
             true
         }
         _ => false,
@@ -1459,6 +1605,10 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
         bind_row(this as usize, ItemKind::Bool, path);
         let item = &mut *this;
         let val = match item.setting_id {
+            sid if is_mod_config_sid(sid) => match mod_config_kind(sid) {
+                Some(ConfigKind::Bool { value, .. }) => u8::from(value),
+                _ => item.value,
+            },
             SID_VSYNC => u8::from(draft::vsync_enabled()),
             SID_MBLUR => u8::from(draft::motion_blur()),
             SID_VIGNETTE => u8::from(draft::vignette()),
@@ -1488,6 +1638,10 @@ unsafe extern "win64" fn push_binding_float(this: *mut PengFloatItem, path: usiz
         bind_row(this as usize, ItemKind::Float, path);
         let item = &mut *this;
         let val = match item.setting_id {
+            sid if is_mod_config_sid(sid) => match mod_config_kind(sid) {
+                Some(ConfigKind::Float { value, .. }) => value as f32,
+                _ => item.value,
+            },
             SID_GAMMA => draft::gamma(),
             SID_HUD => draft::hud_scale(),
             SID_SHARPNESS => draft::fsr_sharpness(),
@@ -1520,7 +1674,12 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
         bind_row(this as usize, ItemKind::Int, path);
         let item = &mut *this;
         let val = match item.setting_id {
-            sid if sid >= FIRST_SID => graphics::row(sid).map_or(item.value, |row| row.selected as i32),
+            sid if is_mod_config_sid(sid) => match mod_config_kind(sid) {
+                Some(ConfigKind::Int { value, .. }) => clamp_i64_to_i32(value),
+                Some(ConfigKind::Choice { value, .. }) => value as i32,
+                _ => item.value,
+            },
+            sid if is_graphics_sid(sid) => graphics::row(sid).map_or(item.value, |row| row.selected as i32),
             SID_WIN_MODE => draft::window_mode(),
             SID_ASPECT_RATIO => config::aspect_ratio(),
             SID_MINIMAP_ZOOM => draft::minimap_zoom(),
@@ -1550,9 +1709,9 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
         push_bool(&mut item.hdr.cached_enabled, en, path, PROP_ENABLED);
         push_bool(&mut item.hdr.cached_vis, en, path, PROP_ENABLED_VIS);
         push_int(&mut item.value, val, path, PROP_VALUE);
-        let vmin = item.value - item.min;
+        let vmin = item.value.saturating_sub(item.min);
         push_int(&mut item.val_minus_min, vmin, path, PROP_VAL_MINUS_MIN);
-        let mmax = item.max.max(item.value) - item.min;
+        let mmax = item.max.max(item.value).saturating_sub(item.min);
         push_int(&mut item.max_minus_min, mmax, path, PROP_MAX_MINUS_MIN);
     }
 }
@@ -1579,6 +1738,10 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         unsafe { push_bool(&mut item.val_minus_min, vmin, path_ptr, PROP_VAL_MINUS_MIN) };
     }
     let name = match item.setting_id {
+        sid if is_mod_config_sid(sid) => {
+            pengvin_loader::mods::set_config_bool(mod_config_id(sid), v);
+            "Mod Toggle"
+        }
         SID_VSYNC => { draft::set_vsync_enabled(v); "VSync" }
         SID_MBLUR => {
             draft::set_motion_blur(v);
@@ -1621,6 +1784,10 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
         unsafe { push_float(&mut item.val_minus_min, vmin, path_ptr, PROP_VAL_MINUS_MIN) };
     }
     let name = match item.setting_id {
+        sid if is_mod_config_sid(sid) => {
+            pengvin_loader::mods::set_config_float(mod_config_id(sid), f64::from(v));
+            "Mod Slider"
+        }
         SID_GAMMA => { draft::set_gamma(v); "Gamma" }
         SID_HUD => { draft::set_hud_scale(v); "HUD and Minimap Size" }
         SID_SHARPNESS => { draft::set_fsr_sharpness(v); "FSR Sharpness" }
@@ -1654,14 +1821,23 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
     if item.has_path != 0 {
         item.saved_path.ptr = item.saved_path.data.as_ptr();
         let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
-        let vmin = v - item.min;
+        let vmin = v.saturating_sub(item.min);
         unsafe {
             push_int(&mut item.val_minus_min, vmin, path_ptr, PROP_VAL_MINUS_MIN);
         }
     }
 
     match item.setting_id {
-        sid if sid >= FIRST_SID => {
+        sid if is_mod_config_sid(sid) => {
+            let id = mod_config_id(sid);
+            if is_mod_choice_sid(sid) {
+                pengvin_loader::mods::set_config_choice(id, v.max(0) as u32);
+            } else {
+                pengvin_loader::mods::set_config_int(id, i64::from(v));
+            }
+            super::log(&format!("[PengVIn] Mod setting changed: id={id} = {v}"));
+        }
+        sid if is_graphics_sid(sid) => {
             edit_row(sid, || graphics::choose(sid, v as usize));
             if let Some(row) = graphics::row(sid) {
                 let label = row.labels.get(row.selected).map_or("", String::as_str);
@@ -1872,7 +2048,7 @@ fn new_int_item(
         ),
         vt60: (&raw const VT_INT_OBS) as *const usize,
         value: val, min, max, step,
-        val_minus_min: val - min, max_minus_min: max - min,
+        val_minus_min: val.saturating_sub(min), max_minus_min: max.saturating_sub(min),
         has_path: 0, _pad81: [0; 7], saved_path: FwuiPath::default(),
         setting_id: sid,
     });
@@ -2042,6 +2218,10 @@ unsafe fn push_item_to_section(base: usize, sec: *mut SectionVec, item: *mut u8)
 unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
     if was_pengvin {
+        pengvin_loader::mods::cancel_hotkey_capture();
+        if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
+            choices.clear();
+        }
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);
         pengvin_hle::capture_settings_back(None);
@@ -2094,7 +2274,7 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
 
 /// Runs `edit` on row `sid`; a graphics row's new value or help is read again, the tab staying as it is.
 fn edit_row<T>(sid: u32, edit: impl FnOnce() -> T) -> T {
-    let shown = || (sid >= FIRST_SID).then(|| graphics::row(sid)).flatten();
+    let shown = || is_graphics_sid(sid).then(|| graphics::row(sid)).flatten();
     let before = shown();
     let out = edit();
     if let Some((before, row)) = before.zip(shown())
@@ -2402,6 +2582,12 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         if previous != 0 && previous != text {
             PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
         }
+        if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
+            && pengvin_loader::mods::take_settings_dirty()
+        {
+            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+        }
         let reread = PENDING_INFO_REFRESH.swap(false, Ordering::SeqCst);
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
             let base = GAME_BASE.load(Ordering::Relaxed);
@@ -2434,9 +2620,12 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
     {
         return Err("page_detached");
     }
+    if pengvin_loader::mods::hotkey_capture_active() {
+        return Err("capturing_hotkey");
+    }
     if sys::peek(app + SETTINGS_APP_STATE, 1).as_deref() != Some(&[SETTINGS_APP_ACTIVE])
         || !pengvin_win32::window::focused()
-        || pengvin_core::menu::captures(0x0d)
+        || pengvin_loader::mods::captures(0x0d)
     {
         return Err("page_inactive");
     }
@@ -2444,8 +2633,12 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 }
 
 pub(super) fn queue_native_action(hash: u32) -> bool {
-    if !matches!(hash, ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE)
-    {
+    let is_known = matches!(
+        hash,
+        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE
+    ) || mod_button_config_id(hash).is_some()
+        || mod_hotkey_action_id(hash).is_some();
+    if !is_known {
         return false;
     }
     let app = SETTINGS_ACCEPT_APP.load(Ordering::Acquire);
@@ -2578,11 +2771,39 @@ fn perf_hud_row_disabled(sid: u32) -> (bool, u32) {
 }
 
 fn restore_focused_item(vm: usize, tag: &str) {
+    if pengvin_loader::mods::hotkey_capture_active() {
+        return;
+    }
     let focused_idx = read32(vm + 0x1b70).unwrap_or(0) as usize;
     let entry = ACTIVE_TAB_ITEMS
         .lock()
         .ok()
         .and_then(|v| v.get(focused_idx).copied());
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID {
+        if let Some((sid, ptr, kind)) = entry {
+            if is_mod_config_sid(sid) {
+                let id = mod_config_id(sid);
+                if pengvin_loader::mods::reset_config_item(id) {
+                    unsafe { push_item_in_place(ptr, kind) };
+                    PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                    super::log(&format!("[PengVIn] {tag} -> reset focused mod setting id={id}"));
+                }
+                return;
+            }
+            if kind == ItemKind::Action
+                && let Some(action_hash) = read32(ptr + std::mem::offset_of!(PengItemHeader, action_hash))
+                && let Some(action_id) = mod_hotkey_action_id(action_hash)
+            {
+                if pengvin_loader::mods::reset_action_hotkey(action_id) {
+                    PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                    PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+                    super::log(&format!("[PengVIn] {tag} -> reset focused mod hotkey id={action_id}"));
+                }
+                return;
+            }
+        }
+        return;
+    }
     if let Some((sid, ptr, kind)) = entry
         && sid != 0 {
             edit_row(sid, || draft::reset_single(sid));
@@ -2616,6 +2837,17 @@ pub(super) fn show_tab_in_place() {
 }
 
 fn restore_current_tab_items(tag: &str) {
+    if pengvin_loader::mods::hotkey_capture_active() {
+        return;
+    }
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID {
+        pengvin_loader::mods::reset_all_settings();
+        pengvin_loader::mods::reset_all_hotkeys();
+        PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+        PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+        super::log(&format!("[PengVIn] {tag} -> reset all mod settings and hotkeys"));
+        return;
+    }
     let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
         .lock()
         .map(|v| v.clone())
@@ -2895,7 +3127,7 @@ unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -
 }
 
 /// Each tab's id and title: the launcher's groups that have rows here, then Diagnostics when asked for.
-fn menu_tabs(diagnostics: bool) -> impl Iterator<Item = (u32, u32)> {
+fn menu_tabs(diagnostics: bool, mods: bool) -> impl Iterator<Item = (u32, u32)> {
     [
         (TAB_GENERAL_ID, H_TAB_GENERAL),
         (TAB_DISPLAY_ID, H_TAB_DISPLAY),
@@ -2904,6 +3136,7 @@ fn menu_tabs(diagnostics: bool) -> impl Iterator<Item = (u32, u32)> {
         (TAB_OVERLAYS_ID, H_TAB_OVERLAYS),
     ]
         .into_iter()
+        .chain(mods.then_some((TAB_MODS_ID, H_TAB_MODS)))
         .chain(diagnostics.then_some((TAB_ADVANCED_ID, H_TAB_ADVANCED)))
 }
 
@@ -2941,7 +3174,10 @@ unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
 
         let add_tab: extern "win64" fn(usize, *const u32, u32, u32, u32) =
             std::mem::transmute(base + FN_ADD_TAB_RVA);
-        for (tab_id, title_hash) in menu_tabs(crate::settings::get().dev.menu_diagnostics) {
+        for (tab_id, title_hash) in menu_tabs(
+            crate::settings::get().dev.menu_diagnostics,
+            pengvin_loader::mods::has_settings_tab(),
+        ) {
             add_tab(vm, &tab_id, title_hash, title_hash, TAB_LAYOUT_LIST);
         }
     }
@@ -2978,6 +3214,9 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
     }
 
     BENCHMARK_ACCEPT_ROW_TRACED.store(false, Ordering::Relaxed);
+    if prev_tab == TAB_MODS_ID && tab_id != TAB_MODS_ID {
+        pengvin_loader::mods::cancel_hotkey_capture();
+    }
     if prev_tab != tab_id {
         if let Ok(mut map) = ROW_SID_MAP.lock() {
             map.clear();
@@ -3135,6 +3374,78 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, controller, new_bool_item(H_OPT_CONTROLLER_SPEAKER, H_DESC_CONTROLLER_SPEAKER, SID_CONTROLLER_SPEAKER, draft::controller_speaker(), false, 0));
                 push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, false, 0));
                 push_listed(base, controller, "input.background_gamepad");
+            }
+            TAB_MODS_ID => {
+                if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
+                    choices.clear();
+                }
+                let sections = pengvin_loader::mods::settings_sections();
+                if sections.is_empty() {
+                    let sec = get_sec(items, &SectionKey { hash: H_SEC_MODS_EMPTY, sort_order: 100 });
+                    push_item_to_section(
+                        base,
+                        sec,
+                        new_action_item(H_OPT_MODS_EMPTY, H_DESC_MODS_EMPTY, 0, Some(H_DESC_MODS_EMPTY)),
+                    );
+                } else {
+                    for (idx, section) in sections.into_iter().enumerate() {
+                        let sec = get_sec(
+                            items,
+                            &SectionKey {
+                                hash: mod_text_hash(&section.mod_name),
+                                sort_order: 1000u32.saturating_sub(idx as u32),
+                            },
+                        );
+                        for hk in &section.hotkeys {
+                            let title = mod_text_hash(&format_mod_hotkey_title(hk));
+                            let desc = mod_text_hash(&format_mod_hotkey_desc(hk));
+                            push_item_to_section(
+                                base,
+                                sec,
+                                new_action_item(title, desc, mod_hotkey_action_hash(hk.id), None),
+                            );
+                        }
+                        for cfg in section.configs {
+                            let title = mod_text_hash(&cfg.label);
+                            let desc = mod_text_hash(&cfg.description);
+                            let sid = SID_MOD_CONFIG_BASE + cfg.id;
+                            let item = match cfg.kind {
+                                ConfigKind::Bool { value, .. } => {
+                                    new_bool_item(title, desc, sid, value, false, 0)
+                                }
+                                ConfigKind::Int { value, min, max, step, .. } => {
+                                    let min = clamp_i64_to_i32(min);
+                                    let max = clamp_i64_to_i32(max).max(min);
+                                    let val = clamp_i64_to_i32(value).clamp(min, max);
+                                    let step = clamp_i64_to_i32(step).max(1);
+                                    new_int_item(title, desc, sid, val, min, max, step, false, 0)
+                                }
+                                ConfigKind::Float { value, min, max, step, .. } => {
+                                    let min = min as f32;
+                                    let max = (max as f32).max(min);
+                                    let val = (value as f32).clamp(min, max);
+                                    let step = (step as f32).max(1e-4);
+                                    new_float_item(title, desc, sid, val, min, max, step, false, 0)
+                                }
+                                ConfigKind::Choice { value, options, .. } => {
+                                    let last = options.len().saturating_sub(1) as i32;
+                                    let val = (value as i32).clamp(0, last);
+                                    if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
+                                        choices.insert(
+                                            sid,
+                                            options.iter().map(|opt| intern(opt)).collect(),
+                                        );
+                                    }
+                                    new_int_item(title, desc, sid, val, 0, last, 1, false, 0)
+                                }
+                                ConfigKind::Button => {
+                                    new_action_item(title, desc, mod_button_action_hash(cfg.id), None)
+                                }
+                            };
+                            push_item_to_section(base, sec, item);
+                        }
+                    }
+                }
             }
             TAB_ADVANCED_ID => {
                 let diagnostics = get_sec(items, &SectionKey { hash: H_SEC_RUNTIME, sort_order: 100 });
@@ -3439,9 +3750,9 @@ mod tests {
 
     #[test]
     fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
-        let ids = |diagnostics| menu_tabs(diagnostics).map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID]);
-        assert_eq!(ids(true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, TAB_ADVANCED_ID]);
+        let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID]);
+        assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
     }
 
     #[test]
@@ -3454,6 +3765,101 @@ mod tests {
             assert!(!shared::KEYS.contains(key), "{key} already has its own row");
             let (row, _) = crate::settings::layout::find(key).expect("placed");
             assert_eq!(row.ui, crate::settings::layout::Ui::Both, "{key}");
+        }
+    }
+
+    #[test]
+    fn mod_text_hashes_deduplicate_and_resolve_via_own_text() {
+        let h1 = mod_text_hash("Example Native Mod");
+        let h2 = mod_text_hash("Example Native Mod");
+        let h3 = mod_text_hash("Other Mod");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_eq!(h1 & 0xffff_0000, H_MOD_TEXT_BASE);
+        assert_eq!(own_text(h1), Some(b"Example Native Mod\0".as_slice()));
+        assert_eq!(own_text(h3), Some(b"Other Mod\0".as_slice()));
+
+        // Embedded NUL bytes are stripped rather than failing to allocate a C string.
+        let nul_hash = mod_text_hash("bad\0text");
+        assert_eq!(own_text(nul_hash), Some(b"badtext\0".as_slice()));
+    }
+
+    #[test]
+    fn mod_sids_and_action_hashes_do_not_overlap_stock_or_graphics_ranges() {
+        assert!(!is_mod_config_sid(FIRST_SID));
+        assert!(!is_mod_config_sid(FIRST_SID + KEYS.len() as u32));
+        assert!(is_graphics_sid(FIRST_SID));
+        assert!(!is_graphics_sid(SID_MOD_CONFIG_BASE));
+        assert!(!is_graphics_sid(SID_MOD_CONFIG_BASE + 1));
+        assert!(is_mod_config_sid(SID_MOD_CONFIG_BASE + 1));
+        assert_eq!(mod_config_id(SID_MOD_CONFIG_BASE + 42), 42);
+
+        let btn = mod_button_action_hash(7);
+        let hk = mod_hotkey_action_hash(7);
+        assert_eq!(mod_button_config_id(btn), Some(7));
+        assert_eq!(mod_hotkey_action_id(btn), None);
+        assert_eq!(mod_hotkey_action_id(hk), Some(7));
+        assert_eq!(mod_button_config_id(hk), None);
+        assert_eq!(mod_button_config_id(ACT_RUN_BENCHMARK), None);
+        assert_eq!(mod_hotkey_action_id(ACT_RUN_BENCHMARK), None);
+    }
+
+    #[test]
+    fn mod_hotkey_rows_format_normal_unbound_conflict_and_capturing_states() {
+        let base = ModHotkeyRow {
+            id: 1,
+            action_id: "toggle_badge".into(),
+            label: "Toggle HUD badge".into(),
+            description: "Show or hide the example HUD badge.".into(),
+            key_display: "Ctrl+F7".into(),
+            pad_display: "Unbound".into(),
+            combined_display: "Ctrl+F7".into(),
+            conflicts: Vec::new(),
+            capturing: false,
+        };
+
+        let cases = [
+            (
+                "normal",
+                base.clone(),
+                "Toggle HUD badge  —  Ctrl+F7",
+                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nSelect to rebind.",
+            ),
+            (
+                "unbound",
+                ModHotkeyRow {
+                    description: String::new(),
+                    key_display: "Unbound".into(),
+                    pad_display: "Unbound".into(),
+                    combined_display: "Unbound".into(),
+                    ..base.clone()
+                },
+                "Toggle HUD badge  —  Unbound",
+                "Keyboard: Unbound | Gamepad: Unbound\nSelect to rebind.",
+            ),
+            (
+                "conflict",
+                ModHotkeyRow {
+                    conflicts: vec!["other-mod: Other action".into()],
+                    ..base.clone()
+                },
+                "Toggle HUD badge  —  Ctrl+F7 [Conflict]",
+                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nConflicts with: other-mod: Other action\nSelect to rebind.",
+            ),
+            (
+                "capturing",
+                ModHotkeyRow {
+                    capturing: true,
+                    ..base.clone()
+                },
+                "Toggle HUD badge  —  Press a key...",
+                "Press a key combo or gamepad buttons. Esc cancels, Backspace clears.",
+            ),
+        ];
+
+        for (name, row, want_title, want_desc) in cases {
+            assert_eq!(format_mod_hotkey_title(&row), want_title, "{name} title");
+            assert_eq!(format_mod_hotkey_desc(&row), want_desc, "{name} desc");
         }
     }
 

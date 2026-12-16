@@ -1,5 +1,6 @@
 mod arena;
 mod benchmark;
+mod builtin_mods;
 mod census;
 mod dev_builds;
 mod fg_replay;
@@ -23,6 +24,7 @@ mod setup;
 mod shaders;
 mod slot2;
 mod stream_pager;
+mod shadows;
 mod title;
 mod upscaler_replay;
 mod tree_lod;

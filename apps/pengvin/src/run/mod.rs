@@ -327,8 +327,8 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         script.shots = Some(pengvin_core::paths::Place::new(&shots));
         shots
     });
-    // Only the PengVIn page, its landing shortcut and the mod menu can ask for a run in play.
-    let in_game_benchmark = plan.settings.title.menu || plan.settings.title.mod_menu;
+    // Only the PengVIn page and its landing shortcut can ask for a run in play.
+    let in_game_benchmark = plan.settings.title.menu;
     let benchmark = match in_game_benchmark.then(|| session.interactive_benchmark(reporter)) {
         Some(Ok(benchmark)) => {
             benchmark.wire(&mut spec);
