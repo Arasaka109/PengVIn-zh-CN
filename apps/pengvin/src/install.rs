@@ -228,12 +228,13 @@ pub struct Releases {
     pub previous: Vec<Build>,
 }
 
-pub fn available(channel: Channel) -> Result<Releases, Failure> {
+pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
-    let output = installer("--check", channel)
-        .arg("--history")
-        .output()
-        .at("update check")?;
+    let mut command = installer("--check", channel);
+    if refresh {
+        command.arg("--refresh");
+    }
+    let output = command.arg("--history").output().at("update check")?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) {

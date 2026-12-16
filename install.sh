@@ -3,14 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-key=MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=
-identity=d46a0e37432b76d7589eca41e84a4f349a6ab68d
-floor=db2be06c271ad0ac34a8b0516d107f023cd7da4c
 stable_base=23376d0b1deb0dfa6a8473d3ac7fa60f442c3153
-seeds=(
-  iris.radicle.network seed.radicle.garden seed.pipapo.org radicle.jarg.io
-  radicle.jobby.work seed.mandos.site seed.clem.gleeze.com
-)
+unstable_base=a0d914e0ac6ba6685e6edf4eb7a87b34dfa75f8b
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -41,7 +35,7 @@ require_build_tools() {
     done
     stop "Install a C compiler first."
   fi
-  if ! command -v glslangValidator >/dev/null; then
+  if [[ -f $build/crates/pengvin-gpu/build.rs ]] && ! command -v glslangValidator >/dev/null; then
     local id
     for id in $(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}"); do
       case $id in
@@ -57,84 +51,36 @@ require_build_tools() {
   fi
 }
 
-fetch_https() {
-  local repo=$1 url=$2 limit=$3
-  shift 3
-  timeout --foreground -k 3 "$limit" git -C "$repo" -c fetch.fsckObjects=true -c http.lowSpeedLimit=1024 \
-    -c http.lowSpeedTime=10 fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules --no-auto-maintenance \
-    "$url" "$@" 2>/dev/null
+sync_release() {
+  rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
+  progress sync
+  if [[ ! -d $store ]]; then
+    rad seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
+  fi
+  timeout -k 3 120 rad sync --fetch --replicas 1 --timeout 90s --signed-refs-feature-level parent "rad:$rid" >&2 ||
+    stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
 }
 
-signed_ref() {
-  local oid name
-  while read -r oid name; do
-    if [[ $name == "$2" && $oid =~ ^[a-f0-9]{40}$ ]]; then
-      echo "$oid"
-      return
-    fi
-  done <"$1"
-  return 1
-}
-
-verify_refs() {
-  local tip=refs/seeds/$1 file=$tmp/$1
-  git -C "$tmp/git" cat-file blob "$tip:refs" >"$file" &&
-    git -C "$tmp/git" cat-file blob "$tip:signature" >"$file.sig" &&
-    openssl pkeyutl -verify -rawin -pubin -inkey "$tmp/delegate.pem" -sigfile "$file.sig" -in "$file" >/dev/null &&
-    [[ $(signed_ref "$file" refs/rad/root) == "$identity" ]] &&
-    signed_ref "$file" refs/rad/sigrefs-parent
+revision() {
+  local commit base=$stable_base
+  if [[ $1 == unstable ]]; then base=$unstable_base; fi
+  commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
+    [[ $commit =~ ^[a-f0-9]{40}$ ]] || stop "The $1 branch is unavailable on Radicle." 20
+  git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null ||
+    stop "Your Radicle copy of $1 is out of date. Check for updates again." 20
+  echo "$commit"
 }
 
 repository() {
   [[ $(git -C "$1" rev-parse --is-inside-work-tree --show-prefix 2>/dev/null) == true ]]
 }
 
-sound() {
-  local depth=--connectivity-only
-  [[ $mode == --check ]] || depth=--full
-  repository "$src" && git -C "$src" fsck "$depth" --no-dangling --no-progress >/dev/null 2>&1
-}
-
-sync_release() {
-  local host parent newest='' kept i
-  local jobs=() verified=()
-  [[ $(openssl version 2>/dev/null) =~ ^OpenSSL\ ([0-9]+) && ${BASH_REMATCH[1]} -ge 3 ]] || stop "Install OpenSSL 3 first."
-  tmp=$(mktemp -d "$data/release.XXXXXXXX")
-  trap "$(printf 'rm -rf -- %q' "$tmp")" EXIT
-  printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$key" '-----END PUBLIC KEY-----' >"$tmp/delegate.pem"
-  progress sync
-  git init -q --bare "$tmp/git"
-  for host in "${seeds[@]}"; do
-    fetch_https "$tmp/git" "https://$host/$rid.git" 15 "+refs/namespaces/$delegate/refs/rad/sigrefs:refs/seeds/$host" &
-    jobs+=($!)
-  done
-  for i in "${!seeds[@]}"; do
-    host=${seeds[i]}
-    wait "${jobs[i]}" || continue
-    parent=$(verify_refs "$host" 2>/dev/null) || continue
-    git -C "$tmp/git" merge-base --is-ancestor "$floor" "$parent" 2>/dev/null || continue
-    verified+=("$host")
-    if [[ $parent == "$newest" ]]; then
-      cmp -s "$tmp/$host" "$signed" || stop "The seeds serve conflicting signed releases." 20
-    elif [[ -z $newest ]] || git -C "$tmp/git" merge-base --is-ancestor "$newest" "$parent"; then
-      newest=$parent
-      signed=$tmp/$host
-    elif ! git -C "$tmp/git" merge-base --is-ancestor "$parent" "$newest"; then
-      stop "The seeds serve conflicting signed releases." 20
-    fi
-  done
-  [[ -n $newest ]] || stop "No mirror returned a recent signed release. Try again later." 20
-  release=$(signed_ref "$signed" "refs/heads/$branch") || stop "The $branch branch is unavailable on Radicle." 20
-  for host in "${verified[@]}"; do
-    if [[ $(signed_ref "$tmp/$host" "refs/heads/$branch") == "$release" ]]; then
-      sources+=("https://$host/$rid.git")
-    fi
-  done
-  [[ $mode != --check ]] || return 0
-  if [[ -e $src || -L $src ]] && ! sound; then
+prepare_source() {
+  local kept
+  if [[ -e $src || -L $src ]] && ! { repository "$src" && git -C "$src" fsck --full --no-dangling --no-progress >/dev/null 2>&1; }; then
     kept=$src.$(date +%Y%m%d-%H%M%S)
     mv -T "$src" "$kept" || stop "Cannot move $src out of the way." 30
-    printf 'Downloading the source again, because the copy on disk is damaged. The old one is in %s\n' "$kept" >&2
+    printf 'The damaged checkout was moved to %s.\n' "$kept" >&2
   fi
   if [[ ! -e $src ]]; then
     git init -q "$src" || stop "Cannot create $src" 30
@@ -143,42 +89,25 @@ sync_release() {
 
 fetch_commit() {
   git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
-  local count=${#sources[@]} start i source
-  start=$((RANDOM % count))
-  for ((i = 0; i < count; i++)); do
-    source=${sources[(start + i) % count]}
-    [[ $mode != install ]] || step "Downloading PengVIn from ${source%/*}"
-    fetch_https "$src" "$source" 600 "$1" &&
-      git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
-  done
-  stop "Could not fetch the signed source." 20
+  git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
+    "rad://$rid/$delegate" "$1" || stop "Could not read the signed source from Radicle." 20
 }
 
 fetch_source() {
   local target=${restore:-$release}
   progress verify "${target:0:12}"
   fetch_commit "$release"
-  if [[ $branch == main ]]; then
-    git -C "$src" merge-base --is-ancestor "$stable_base" "$release" 2>/dev/null || stop "The stable mirrors are out of date. Try again later." 20
-  fi
-  local head previous other
-  previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch") || previous=
-  if [[ -n $previous ]]; then
-    git -C "$src" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
-  fi
+  local head other channel=main
   head=$(installed_commit) || return 0
   if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
     return
   fi
-  if [[ $branch == unstable ]]; then
-    if ! other=$(git -C "$src" rev-parse --verify -q refs/pengvin/main); then
-      other=$(signed_ref "$signed" refs/heads/main) || stop "The main branch is unavailable on Radicle." 20
-      fetch_commit "$other"
-      git -C "$src" merge-base --is-ancestor "$head" "$other" || stop "The installed build is not in the stable history." 30
-      other=$head
-    fi
-  else
-    other=$(git -C "$src" rev-parse --verify -q refs/pengvin/unstable) || other=
+  if [[ $branch == main ]]; then channel=unstable; fi
+  if ! other=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$channel"); then
+    other=$(revision "$channel")
+    git -C "$store" merge-base --is-ancestor "$head" "$other" || stop "The installed build is not in the $channel history." 30
+    git -C "$src" update-ref "refs/pengvin/$channel" "$head" || stop "Cannot save the $channel revision." 30
+    other=$head
   fi
   if [[ $head != "$other" ]]; then
     local restored
@@ -203,8 +132,6 @@ check_out() {
     git -C "$build" clean -qfdx
 }
 
-# Kerosene ships beside PengVIn, switched off. It needs a C++ compiler, which PengVIn itself
-# does not: without one, or when Kerosene does not build, the install goes on without it.
 build_kerosene() {
   local cxx=${CXX:-c++}
   if ! command -v "${cxx%% *}" >/dev/null; then
@@ -229,7 +156,7 @@ build_release() {
   (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
   "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   local kerosene=()
-  if build_kerosene; then
+  if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then
     kerosene=(--kerosene "$build/mods/kerosene")
   fi
   progress install
@@ -244,8 +171,6 @@ installed_commit() {
   [[ $current =~ ^[a-f0-9]{12}$ ]] && git -C "$src" rev-parse --verify -q "$current^{commit}"
 }
 
-# The installed build keeps the channel that put it there, with its commit, so the launcher knows which one it is on.
-# Only how it looks depends on this, so a failure to write it leaves the update installed.
 record_channel() {
   local folder
   folder=$(readlink -f "$data/current") || return 0
@@ -264,13 +189,16 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=${1:-install} report= tool release
-  local branch=main option tip stable restore= history=false known=false tmp signed
-  local sources=()
-  for option in "${@:2}"; do
+  local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
+  local branch=main option tip restore= history=false refresh=false store signed previous
+  case ${1:-} in
+    install | --check | --update) mode=$1; shift ;;
+  esac
+  for option; do
     case $option in
       --unstable) branch=unstable ;;
       --progress) report=--progress ;;
+      --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
       --restore=*)
         restore=${option#*=}
@@ -279,42 +207,46 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
-  for tool in timeout flock sha256sum; do
+  PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+  for tool in git timeout flock awk; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
-  mkdir -p "$data"
+  command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
+  store=$(rad self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with 'rad auth'."
   if [[ $mode != --check ]]; then
+    mkdir -p "$data"
     exec 9>>"$data/update.lock"
     flock -n 9 || stop "Another update is running." 14
     if [[ -d $src/target && ! -L $src/target && ! -e $data/target ]]; then
       mv -T "$src/target" "$data/target" 2>/dev/null || :
     fi
   fi
-  PATH=${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
-  command -v git >/dev/null || stop "Install git first."
   [[ $mode != install ]] || step "Looking for the latest signed release"
-  sync_release
+  if [[ $refresh == true || $mode == --update && -z $restore || $mode == install && ! -d $store ]]; then
+    sync_release
+  fi
+  [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
+  signed=$(rad inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
+    [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
+  release=$(revision "$branch")
+  if previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null); then
+    git -C "$store" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
+  fi
   if [[ $mode == --check ]]; then
-    if sound; then
-      known=true
-      fetch_source
-    fi
     echo "$release"
-    if [[ $history == true && $known == true ]]; then
-      git -C "$src" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
+    if [[ $history == true ]]; then
+      git -C "$store" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
         stop "Cannot read the $branch history." 30
     fi
     return
   fi
+  prepare_source
   fetch_source
   tip=$release
   if [[ -n $restore ]]; then
     git -C "$src" rev-list --first-parent --skip=1 "$tip" -- | grep -Fx "$restore" >/dev/null ||
       stop "That build is not in the $branch history." 30
     release=$restore
-  fi
-  if [[ $branch == unstable ]] && ! git -C "$src" show-ref --verify --quiet refs/pengvin/main && stable=$(installed_commit); then
-    git -C "$src" update-ref refs/pengvin/main "$stable" || stop "Cannot save the stable revision." 30
   fi
   if installed; then
     save_revision

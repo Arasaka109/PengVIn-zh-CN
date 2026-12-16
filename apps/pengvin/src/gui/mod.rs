@@ -895,7 +895,7 @@ impl App {
         };
         self.fill_notices();
         std::thread::spawn(move || {
-            let found = install::available(channel);
+            let found = install::available(channel, manual);
             post(move |app| {
                 let mut state = app.state.borrow_mut();
                 if state.notices.check != Check::Checking || state.notices.check_id != check_id {
