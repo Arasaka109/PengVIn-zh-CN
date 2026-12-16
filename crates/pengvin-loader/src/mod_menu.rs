@@ -51,7 +51,8 @@ pub(crate) enum Command {
     WeatherIntervalStep(i32),
     Destination(Destination),
     Spawn(&'static Vehicle),
-    AddCash,
+    AddCash(i64),
+    RemoveCash(i64),
     Save,
     RepairVehicle,
     Heal,
@@ -70,6 +71,17 @@ fn number(word: Option<&str>, what: &str) -> Result<f32, String> {
         .ok()
         .filter(|v| v.is_finite())
         .ok_or_else(|| format!("{what}: `{word}` is not a number"))
+}
+
+fn parse_cash_amount(verb: &str, word: Option<&str>) -> Result<i64, String> {
+    match word {
+        None => Ok(menu::CASH_AMOUNTS[0].0),
+        Some(word) => word
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("{verb}: `{word}` is not a positive amount")),
+    }
 }
 
 pub(crate) fn parse(line: &str) -> Result<Option<Command>, String> {
@@ -148,7 +160,17 @@ pub(crate) fn parse(line: &str) -> Result<Option<Command>, String> {
                 ));
             }
         },
-        "add_cash" => Command::AddCash,
+        action @ ("add_cash" | "remove_cash") => {
+            let amount = parse_cash_amount(action, words.next())?;
+            if words.next().is_some() {
+                return Err(format!("{action}: expected a single amount"));
+            }
+            if action == "add_cash" {
+                Command::AddCash(amount)
+            } else {
+                Command::RemoveCash(amount)
+            }
+        }
         "save" => Command::Save,
         "repair" => Command::RepairVehicle,
         "heal" => Command::Heal,
@@ -630,7 +652,8 @@ impl Menu {
                 Request::WeatherIntervalStep(delta) => Command::WeatherIntervalStep(delta),
                 Request::Teleport(destination) => Command::Destination(destination),
                 Request::Spawn(vehicle) => Command::Spawn(vehicle),
-                Request::AddCash => Command::AddCash,
+                Request::AddCash(amount) => Command::AddCash(amount),
+                Request::RemoveCash(amount) => Command::RemoveCash(amount),
                 Request::Save => Command::Save,
                 Request::RepairVehicle => Command::RepairVehicle,
                 Request::Heal => Command::Heal,
@@ -856,10 +879,15 @@ impl Menu {
                 });
                 self.feedback(format!("Spawning {}...", vehicle.name));
             }
-            Command::AddCash => {
+            Command::AddCash(amount) | Command::RemoveCash(amount) => {
+                let apply = if matches!(command, Command::AddCash(_)) {
+                    crate::mod_menu_wallet::add
+                } else {
+                    crate::mod_menu_wallet::remove
+                };
                 let result = natives
                     .ok_or("Wallet unavailable")
-                    .and_then(|n| crate::mod_menu_wallet::add(n.title_base(), menu::CASH_STEP));
+                    .and_then(|n| apply(n.title_base(), amount));
                 match result {
                     Ok((_, after)) => {
                         self.feedback(format!("Wallet ${after} (HUD updates after next buy)"))
@@ -1860,5 +1888,16 @@ mod tests {
         for (name, never_wanted, wanted_max, want) in cases {
             assert_eq!(menu_wanted_cap(never_wanted, wanted_max), want, "case {name}");
         }
+    }
+
+    #[test]
+    fn cash_commands_default_to_smallest_step_and_validate_amounts() {
+        assert!(matches!(parse("add_cash"), Ok(Some(Command::AddCash(1_000)))));
+        assert!(matches!(parse("add_cash 1000000"), Ok(Some(Command::AddCash(1_000_000)))));
+        assert!(matches!(parse("remove_cash"), Ok(Some(Command::RemoveCash(1_000)))));
+        assert!(matches!(parse("remove_cash 25000"), Ok(Some(Command::RemoveCash(25_000)))));
+        assert!(parse("add_cash 0").is_err());
+        assert!(parse("remove_cash -5").is_err());
+        assert!(parse("remove_cash abc").is_err());
     }
 }

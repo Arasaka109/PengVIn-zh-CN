@@ -2547,71 +2547,173 @@ pub unsafe extern "win64" fn SetWindowDisplayAffinity(hwnd: usize, _affinity: u3
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn UpdateLayeredWindow(
     hwnd: usize,
-    _dst_dc: *mut c_void,
+    dst_dc: *mut c_void,
     dst_point: *const [i32; 2],
     size: *const [i32; 2],
     src_dc: *mut c_void,
     src_point: *const [i32; 2],
-    _opacity: u8,
-    _blend: *const u8,
-    _flags: u32,
+    color_key: u32,
+    blend: *const u8,
+    flags: u32,
 ) -> i32 {
+    let info = UpdateLayeredWindowInfo {
+        cb_size: std::mem::size_of::<UpdateLayeredWindowInfo>() as u32,
+        hdc_dst: dst_dc,
+        dst_point,
+        size,
+        hdc_src: src_dc,
+        src_point,
+        color_key,
+        blend,
+        flags,
+        prc_dirty: std::ptr::null(),
+    };
+    unsafe { UpdateLayeredWindowIndirect(hwnd, &info) }
+}
+
+/// `UPDATELAYEREDWINDOWINFO` as a Win64 caller passes it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UpdateLayeredWindowInfo {
+    pub cb_size: u32,
+    pub hdc_dst: *mut c_void,
+    pub dst_point: *const [i32; 2],
+    pub size: *const [i32; 2],
+    pub hdc_src: *mut c_void,
+    pub src_point: *const [i32; 2],
+    pub color_key: u32,
+    pub blend: *const u8,
+    pub flags: u32,
+    pub prc_dirty: *const [i32; 4],
+}
+
+/// # Safety
+/// `info` is null or points to a readable `UPDATELAYEREDWINDOWINFO` whose
+/// pointed-to fields follow the `UpdateLayeredWindow` contract.
+pub unsafe extern "win64" fn UpdateLayeredWindowIndirect(
+    hwnd: usize,
+    info: *const UpdateLayeredWindowInfo,
+) -> i32 {
+    const ULW_COLORKEY: u32 = 1;
+    const ULW_ALPHA: u32 = 2;
+    const ULW_OPAQUE: u32 = 4;
+    const ULW_EX_NORESIZE: u32 = 8;
+    let invalid = || {
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
+        0
+    };
+    if info.is_null()
+        || unsafe { (*info).cb_size } as usize != std::mem::size_of::<UpdateLayeredWindowInfo>()
+    {
+        return invalid();
+    }
+    let info = unsafe { &*info };
     if !virtual_present(hwnd) {
         crate::thread::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    let Some((pixels, bitmap_w, bitmap_h)) = crate::stubs::dc_pixels(src_dc as usize) else {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+    let Some((mut pixels, w, h)) = crate::stubs::dc_pixels(info.hdc_src as usize) else {
+        return invalid();
     };
-    // SAFETY: the caller's contract for both optional structs.
-    let (src_x, src_y) = if src_point.is_null() {
-        (0, 0)
-    } else {
-        unsafe { ((*src_point)[0], (*src_point)[1]) }
-    };
-    let (want_w, want_h) = if size.is_null() {
-        (bitmap_w, bitmap_h)
-    } else {
-        // SAFETY: as above.
-        unsafe { ((*size)[0], (*size)[1]) }
-    };
-    let (dst_x, dst_y) = if dst_point.is_null() {
-        (state_rect(hwnd, 0), state_rect(hwnd, 1))
-    } else {
-        // SAFETY: as above.
-        unsafe { ((*dst_point)[0], (*dst_point)[1]) }
-    };
-    let width = want_w.max(0).min(bitmap_w - src_x.max(0)).max(0);
-    let height = want_h.max(0).min(bitmap_h - src_y.max(0)).max(0);
-    if width == 0 || height == 0 {
-        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+    let [sx, sy] = unsafe { info.src_point.as_ref() }
+        .copied()
+        .unwrap_or_default();
+    if !(0..w).contains(&sx) || !(0..h).contains(&sy) {
+        return invalid();
     }
-    let mut frame = vec![0u8; (width * height * 4) as usize];
-    for row in 0..height {
-        let src_row = (src_y.max(0) + row) as usize * bitmap_w.max(0) as usize * 4;
-        let dst_row = row as usize * width as usize * 4;
-        let src_at = src_row + src_x.max(0) as usize * 4;
-        frame[dst_row..dst_row + width as usize * 4]
-            .copy_from_slice(&pixels[src_at..src_at + width as usize * 4]);
+    let [width, height] = unsafe { info.size.as_ref() }
+        .copied()
+        .unwrap_or([w - sx, h - sy]);
+    if !(1..=w - sx).contains(&width) || !(1..=h - sy).contains(&height) {
+        return invalid();
     }
+    let [left, top, right, bottom] = unsafe { info.prc_dirty.as_ref() }
+        .copied()
+        .unwrap_or([0, 0, width, height]);
+    let (left, top, right, bottom) = (
+        left.max(0),
+        top.max(0),
+        right.min(width),
+        bottom.min(height),
+    );
+    if left >= right || top >= bottom {
+        return invalid();
+    }
+    let dst = unsafe { info.dst_point.as_ref() }.copied();
+    let flags = info.flags;
+    let (alpha, per_pixel) = if flags & ULW_ALPHA != 0 {
+        let Some(&[0, 0, alpha, format @ (0 | 1)]) =
+            (unsafe { info.blend.cast::<[u8; 4]>().as_ref() })
+        else {
+            return invalid();
+        };
+        (alpha, format == 1)
+    } else {
+        (255, flags & (ULW_COLORKEY | ULW_OPAQUE) == 0)
+    };
+    let [r, g, b, _] = info.color_key.to_le_bytes();
+    let stride = width as usize * 4;
+    let span = (right - left) as usize * 4;
+    let first = left as usize * 4;
+    let rows = top as usize..bottom as usize;
+    for y in rows.clone() {
+        let src = ((sy as usize + y) * w as usize + sx as usize) * 4 + first;
+        let dst = y * stride + first;
+        if src != dst {
+            pixels.copy_within(src..src + span, dst);
+        }
+        if alpha == 255 && per_pixel && flags & ULW_COLORKEY == 0 {
+            continue;
+        }
+        for p in pixels[dst..dst + span].as_chunks_mut::<4>().0 {
+            if flags & ULW_COLORKEY != 0 && p[..3] == [b, g, r] {
+                p.fill(0);
+                continue;
+            }
+            if !per_pixel {
+                p[3] = 255;
+            }
+            if alpha != 255 {
+                for channel in p {
+                    *channel = ((*channel as u16 * alpha as u16 + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+    let len = stride * height as usize;
+    pixels.truncate(len);
     let stored = with_virtual(hwnd, |window| {
+        let [x, y, old_w, old_h] = window.rect;
+        if flags & ULW_EX_NORESIZE != 0 && [old_w, old_h] != [width, height] {
+            return invalid();
+        }
+        let [x, y] = dst.unwrap_or([x, y]);
+        if [left, top, right, bottom] != [0, 0, width, height] {
+            let mut previous = window
+                .layered
+                .take()
+                .filter(|last| last.width == width && last.height == height)
+                .map(|last| Arc::unwrap_or_clone(last).bgra)
+                .unwrap_or_else(|| vec![0; len]);
+            for y in rows {
+                let start = y * stride + first;
+                previous[start..start + span].copy_from_slice(&pixels[start..start + span]);
+            }
+            pixels = previous;
+        }
+        window.rect = [x, y, width, height];
         window.layered = Some(Arc::new(LayeredFrame {
-            x: dst_x,
-            y: dst_y,
+            x,
+            y,
             width,
             height,
-            bgra: frame,
+            bgra: pixels,
             generation: LAYERED_GENERATION.fetch_add(1, Ordering::Relaxed),
         }));
-        true
-    });
-    let stored = stored.unwrap_or(false);
-    if stored {
         LAYERED_EVER_PUBLISHED.store(true, Ordering::Relaxed);
-    }
-    i32::from(stored)
+        1
+    });
+    stored.unwrap_or(0)
 }
 
 /// There is no sound scheme here, so every kind of beep is the silent one.
@@ -2712,6 +2814,11 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
             &raw mut crate::stubs::pengvin_win_updatelayeredwindow_impl_slot,
             UpdateLayeredWindow as *const () as usize,
             crate::stubs::pengvin_win_updatelayeredwindow_align as *const () as usize,
+        ),
+        "UpdateLayeredWindowIndirect" => crate::stubs::aligned_export(
+            &raw mut crate::stubs::pengvin_win_updatelayeredwindowindirect_impl_slot,
+            UpdateLayeredWindowIndirect as *const () as usize,
+            crate::stubs::pengvin_win_updatelayeredwindowindirect_align as *const () as usize,
         ),
         _ => return None,
     };
@@ -3035,6 +3142,119 @@ mod tests {
             "destroying a layered window bumps the generation"
         );
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
+    }
+
+    #[test]
+    fn update_layered_window_indirect_validates_info_and_publishes() {
+        assert_eq!(std::mem::size_of::<UpdateLayeredWindowInfo>(), 80);
+        let _guard = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let indirect_addr = resolve("user32.dll", "UpdateLayeredWindowIndirect")
+            .expect("user32!UpdateLayeredWindowIndirect export");
+        // SAFETY: the resolved export has the UpdateLayeredWindowIndirect signature.
+        let indirect: unsafe extern "win64" fn(usize, *const UpdateLayeredWindowInfo) -> i32 =
+            unsafe { std::mem::transmute(indirect_addr) };
+
+        let class_name: Vec<u16> = "AsiIndirectClass".encode_utf16().chain([0]).collect();
+        let mut class_buf = [0u8; 72];
+        class_buf[8..16].copy_from_slice(&(test_wndproc as *const () as usize).to_ne_bytes());
+        class_buf[64..72].copy_from_slice(&(class_name.as_ptr() as u64).to_ne_bytes());
+        assert_ne!(
+            unsafe { RegisterClassW(class_buf.as_ptr().cast::<u16>()) },
+            0
+        );
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_VISIBLE,
+                10,
+                20,
+                300,
+                200,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+
+        let src_dc = unsafe { crate::stubs::CreateCompatibleDC(std::ptr::null_mut()) };
+        assert!(!src_dc.is_null());
+        let mut dib = [0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        dib[4..8].copy_from_slice(&2i32.to_ne_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_ne_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_ne_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_ne_bytes());
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = unsafe {
+            crate::stubs::CreateDIBSection(
+                src_dc,
+                dib.as_ptr(),
+                0,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!bmp.is_null() && !bits.is_null());
+        unsafe {
+            crate::stubs::SelectObject(src_dc, bmp);
+            // A bottom-up DIB stores the bottom row first.
+            std::ptr::copy_nonoverlapping(
+                [10u8, 11, 12, 13, 10, 11, 12, 13].as_ptr(),
+                bits.cast::<u8>(),
+                8,
+            );
+            std::ptr::copy_nonoverlapping(
+                [20u8, 21, 22, 23, 20, 21, 22, 23].as_ptr(),
+                bits.cast::<u8>().add(8),
+                8,
+            );
+        }
+
+        let blend = [0u8, 0, 0xFF, 1];
+        let valid = UpdateLayeredWindowInfo {
+            cb_size: std::mem::size_of::<UpdateLayeredWindowInfo>() as u32,
+            hdc_dst: std::ptr::null_mut(),
+            dst_point: std::ptr::null(),
+            size: std::ptr::null(),
+            hdc_src: src_dc,
+            src_point: std::ptr::null(),
+            color_key: 0,
+            blend: blend.as_ptr(),
+            flags: 2,
+            prc_dirty: std::ptr::null(),
+        };
+
+        crate::thread::set_last_error(0);
+        assert_eq!(unsafe { indirect(hwnd, std::ptr::null()) }, 0);
+        assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+        crate::thread::set_last_error(0);
+        assert_eq!(
+            unsafe {
+                indirect(
+                    hwnd,
+                    &UpdateLayeredWindowInfo {
+                        cb_size: 0,
+                        ..valid
+                    },
+                )
+            },
+            0
+        );
+        assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+
+        assert_eq!(unsafe { indirect(hwnd, &valid) }, 1);
+        let frame = layered_surface(hwnd).expect("layered frame published");
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(frame.bgra[0..4], [20, 21, 22, 23]);
+        assert_eq!(frame.bgra[8..12], [10, 11, 12, 13]);
+
+        assert_eq!(unsafe { DestroyWindow(hwnd) }, 1);
         assert_eq!(unsafe { UnregisterClassW(class_name.as_ptr(), 0) }, 1);
     }
 

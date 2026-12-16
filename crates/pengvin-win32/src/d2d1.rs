@@ -976,7 +976,7 @@ fn transform_point(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
 }
 
-fn transform_aabb(m: [f32; 6], rect: [f32; 4]) -> [f32; 4] {
+pub(crate) fn transform_aabb(m: [f32; 6], rect: [f32; 4]) -> [f32; 4] {
     let corners = [
         transform_point(m, rect[0], rect[1]),
         transform_point(m, rect[2], rect[1]),
@@ -1233,6 +1233,8 @@ unsafe extern "win64" fn dcrt_draw_text(
     let state = crate::dwrite::state_of(format);
     // SAFETY: the caller's string.
     let slice = unsafe { std::slice::from_raw_parts(text, text_length as usize) };
+    let transform = target.transform;
+    let clip = target.effective_clip();
     crate::dwrite::draw_text(
         &mut target.surface,
         target.width,
@@ -1242,6 +1244,8 @@ unsafe extern "win64" fn dcrt_draw_text(
         unsafe { *layout_rect },
         brush_premult(brush),
         options & 0x2 != 0,
+        transform,
+        clip,
     );
 }
 
@@ -1261,6 +1265,8 @@ unsafe extern "win64" fn dcrt_draw_text_layout(
     let target = unsafe { &mut *this };
     let (text, max_w, max_h) = crate::dwrite::layout_text(layout);
     let state = crate::dwrite::state_of(layout);
+    let transform = target.transform;
+    let clip = target.effective_clip();
     crate::dwrite::draw_text(
         &mut target.surface,
         target.width,
@@ -1270,6 +1276,8 @@ unsafe extern "win64" fn dcrt_draw_text_layout(
         [origin_x, origin_y, origin_x + max_w, origin_y + max_h],
         brush_premult(brush),
         options & 0x2 != 0,
+        transform,
+        clip,
     );
 }
 
@@ -1846,6 +1854,139 @@ mod tests {
             assert_eq!(((*(*dec).vtbl).Release)(dec), 0);
             assert_eq!(((*(*stream).vtbl).Release)(stream), 0);
             assert_eq!((wvtbl.Release)(wic), 0);
+            assert_eq!(DeleteObject(dib), 1);
+            assert_eq!(DeleteDC(dc), 1);
+        }
+    }
+
+    #[test]
+    fn draw_text_layout_applies_the_target_transform_inside_a_bound_subrect() {
+        use crate::dwrite::{
+            DWriteCreateFactory, IID_IDWRITE_FACTORY, TextFormat, TextLayout, WriteFactory,
+        };
+        use crate::stubs::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, dc_pixels,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut bmi = [0u8; 40];
+            bmi[0..4].copy_from_slice(&40u32.to_ne_bytes());
+            bmi[4..8].copy_from_slice(&64i32.to_ne_bytes());
+            bmi[8..12].copy_from_slice(&(-48i32).to_ne_bytes()); // top-down
+            bmi[12..14].copy_from_slice(&1u16.to_ne_bytes());
+            bmi[14..16].copy_from_slice(&32u16.to_ne_bytes());
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(dc, bmi.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!dib.is_null());
+            SelectObject(dc, dib);
+
+            let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                D2D1CreateFactory(0, &IID_FACTORY, std::ptr::null(), &mut factory_ptr),
+                S_OK
+            );
+            let factory = factory_ptr.cast::<Factory>();
+            let fvtbl = &*(*factory).vtbl;
+            let mut rt_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (fvtbl.CreateDCRenderTarget)(factory, std::ptr::null(), &mut rt_ptr),
+                S_OK
+            );
+            let rt = rt_ptr.cast::<DcRenderTarget>();
+            let rvtbl = &*(*rt).vtbl;
+
+            let mut dw_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DWriteCreateFactory(0, &IID_IDWRITE_FACTORY, &mut dw_ptr),
+                S_OK
+            );
+            let dw = dw_ptr.cast::<WriteFactory>();
+            let dvtbl = &*(*dw).vtbl;
+            let family: Vec<u16> = "Inter".encode_utf16().chain([0]).collect();
+            let mut fmt_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvtbl.CreateTextFormat)(
+                    dw,
+                    family.as_ptr(),
+                    std::ptr::null(),
+                    400,
+                    5,
+                    5,
+                    18.0,
+                    std::ptr::null(),
+                    &mut fmt_ptr,
+                ),
+                S_OK
+            );
+            let units: Vec<u16> = "M".encode_utf16().collect();
+            let mut layout_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvtbl.CreateTextLayout)(
+                    dw,
+                    units.as_ptr(),
+                    units.len() as u32,
+                    fmt_ptr,
+                    40.0,
+                    24.0,
+                    &mut layout_ptr,
+                ),
+                S_OK
+            );
+            let mut brush_ptr: *mut c_void = std::ptr::null_mut();
+            let white = [1.0f32, 1.0, 1.0, 1.0];
+            assert_eq!(
+                (rvtbl.CreateSolidColorBrush)(rt, &white, std::ptr::null(), &mut brush_ptr),
+                S_OK
+            );
+
+            // Dirty subrect [0,16..64,48): the paint translates absolute menu
+            // coordinates by its origin before drawing.
+            let bind = [0i32, 16, 64, 48];
+            assert_eq!((rvtbl.BindDC)(rt, dc, &bind), S_OK);
+            (rvtbl.BeginDraw)(rt);
+            let clear = [0.0f32; 4];
+            (rvtbl.Clear)(rt, &clear);
+            let shift = [1.0f32, 0.0, 0.0, 1.0, 0.0, -16.0];
+            (rvtbl.SetTransform)(rt, shift.as_ptr().cast());
+            let origin = u64::from(8.0f32.to_bits()) | (u64::from(20.0f32.to_bits()) << 32);
+            (rvtbl.DrawTextLayout)(rt, origin, layout_ptr, brush_ptr, 0);
+            assert_eq!(
+                (rvtbl.EndDraw)(rt, std::ptr::null_mut(), std::ptr::null_mut()),
+                S_OK
+            );
+
+            let (pixels, w, h) = dc_pixels(dc as usize).expect("dib pixels");
+            assert_eq!((w, h), (64, 48));
+            let alpha_at = |x: usize, y: usize| pixels[(y * 64 + x) * 4 + 3];
+            let (mut expected, mut shifted) = (0u32, 0u32);
+            for y in 0..48 {
+                for x in 0..64 {
+                    if alpha_at(x, y) != 0 {
+                        if (20..36).contains(&y) {
+                            expected += 1;
+                        }
+                        if y >= 36 {
+                            shifted += 1;
+                        }
+                    }
+                }
+            }
+            assert!(expected > 0, "text drawn in the transformed location");
+            assert_eq!(
+                shifted, 0,
+                "no text shifted below the bound subrect's local origin"
+            );
+
+            let brush = brush_ptr.cast::<SolidColorBrush>();
+            assert_eq!(((*(*brush).vtbl).Release)(brush), 0);
+            let layout = layout_ptr.cast::<TextLayout>();
+            assert_eq!(((*(*layout).vtbl).base.Release)(layout_ptr.cast()), 0);
+            let format = fmt_ptr.cast::<TextFormat>();
+            assert_eq!(((*(*format).vtbl).Release)(format), 0);
+            assert_eq!((dvtbl.Release)(dw), 0);
+            assert_eq!((rvtbl.Release)(rt), 0);
+            assert_eq!((fvtbl.Release)(factory), 0);
             assert_eq!(DeleteObject(dib), 1);
             assert_eq!(DeleteDC(dc), 1);
         }

@@ -41,6 +41,8 @@ pub struct Function {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TreeLod {
+    pub bounds: Function,
+    pub classify: CallSite,
     pub approach: CallSite,
     pub model: CallSite,
     pub refresh: CallSite,
@@ -250,6 +252,8 @@ impl Hooks {
             g.mesh.push("tree_lod", "mesh", &mut out);
             g.fade.push("tree_lod", "fade", &mut out);
             g.coverage.push("tree_lod", "coverage", &mut out);
+            g.bounds.push("tree_lod", "bounds", &mut out);
+            g.classify.push("tree_lod", "classify", &mut out);
             g.approach.push("tree_lod", "approach", &mut out);
             g.activation.push("tree_lod", "activation", &mut out);
             g.selection.push("tree_lod", "selection", &mut out);

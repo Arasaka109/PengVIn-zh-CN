@@ -243,6 +243,8 @@ pub(crate) fn draw_text(
     rect: [f32; 4],
     brush_bgra: [u8; 4],
     clip: bool,
+    transform: [f32; 6],
+    target_clip: [f32; 4],
 ) {
     let text = String::from_utf16_lossy(text);
     let raster = rasterize_with_font(&text, state.size_px, brush_bgra, state.font);
@@ -264,16 +266,50 @@ pub(crate) fn draw_text(
     } else {
         (i32::MIN, i32::MAX, i32::MIN, i32::MAX)
     };
-    let origin_x = start_x.round() as i32;
-    let origin_y = rect[1].round() as i32;
-    for row in 0..raster.height {
-        let dy = origin_y + row;
-        if dy < 0 || dy >= surf_h || dy < clip_y0 || dy >= clip_y1 {
+    let origin_x = start_x.round();
+    let origin_y = rect[1].round();
+    let [a, b, c, d, e, f] = transform;
+    let det = a * d - b * c;
+    if det.abs() < 1e-12 {
+        return;
+    }
+    let [min_x, min_y, max_x, max_y] = crate::d2d1::transform_aabb(
+        transform,
+        [
+            origin_x,
+            origin_y,
+            origin_x + raster.width as f32,
+            origin_y + raster.height as f32,
+        ],
+    );
+    let x0 = (min_x.max(target_clip[0]).floor() as i32).max(0);
+    let y0 = (min_y.max(target_clip[1]).floor() as i32).max(0);
+    let x1 = (max_x.min(target_clip[2]).ceil() as i32).min(surf_w);
+    let y1 = (max_y.min(target_clip[3]).ceil() as i32).min(surf_h);
+    for dy in y0..y1 {
+        let py = dy as f32 + 0.5;
+        if py < target_clip[1] || py >= target_clip[3] {
             continue;
         }
-        for column in 0..raster.width {
-            let dx = origin_x + column;
-            if dx < 0 || dx >= surf_w || dx < clip_x0 || dx >= clip_x1 {
+        for dx in x0..x1 {
+            let px = dx as f32 + 0.5;
+            if px < target_clip[0] || px >= target_clip[2] {
+                continue;
+            }
+            let tx = px - e;
+            let ty = py - f;
+            let lx = (tx * d - ty * c) / det;
+            let ly = (-tx * b + ty * a) / det;
+            if clip {
+                let ix = lx.floor() as i32;
+                let iy = ly.floor() as i32;
+                if ix < clip_x0 || ix >= clip_x1 || iy < clip_y0 || iy >= clip_y1 {
+                    continue;
+                }
+            }
+            let column = (lx - origin_x).floor() as i32;
+            let row = (ly - origin_y).floor() as i32;
+            if column < 0 || column >= raster.width || row < 0 || row >= raster.height {
                 continue;
             }
             let at = (row as usize * raster.width as usize + column as usize) * 4;
@@ -342,7 +378,7 @@ type STHr<T> = unsafe extern "win64" fn(*mut T) -> HRESULT;
     reason = "COM layout fields are accessed through the shared offset helpers"
 )]
 pub struct WriteFactory {
-    vtbl: *const WriteFactoryVtbl,
+    pub(crate) vtbl: *const WriteFactoryVtbl,
     refs: AtomicU32,
 }
 
@@ -447,7 +483,7 @@ unsafe extern "win64" fn write_factory_release(this: *mut WriteFactory) -> u32 {
     reason = "COM layout fields are accessed through the shared offset helpers"
 )]
 pub struct TextFormat {
-    vtbl: *const TextFormatVtbl,
+    pub(crate) vtbl: *const TextFormatVtbl,
     refs: AtomicU32,
     pub(crate) size_px: f32,
     pub(crate) align: u32,
@@ -620,7 +656,7 @@ static TEXT_FORMAT_VTBL: TextFormatVtbl = format_vtbl!(format_qi, format_release
 )]
 pub struct TextLayout {
     // TextFormat prefix (slots 0..28 shared).
-    vtbl: *const TextLayoutVtbl,
+    pub(crate) vtbl: *const TextLayoutVtbl,
     refs: AtomicU32,
     size_px: f32,
     align: u32,

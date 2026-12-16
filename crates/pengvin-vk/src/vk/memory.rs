@@ -2278,7 +2278,7 @@ struct ExitGuard<'a>(&'a ExitGate);
 impl<'a> ExitGuard<'a> {
     fn bind_current_thread(self) -> LocalGuard<'a> {
         HELD_GUARDS.with(|count| count.set(count.get() + 1));
-        LocalGuard(self)
+        LocalGuard { _exit: self }
     }
 }
 
@@ -2292,7 +2292,10 @@ impl Drop for ExitGuard<'_> {
     }
 }
 
-struct LocalGuard<'a>(ExitGuard<'a>);
+/// Held only for its drop: dropping it releases the `ExitGuard` and its slot in the gate.
+struct LocalGuard<'a> {
+    _exit: ExitGuard<'a>,
+}
 
 impl Drop for LocalGuard<'_> {
     fn drop(&mut self) {

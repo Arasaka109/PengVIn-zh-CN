@@ -500,14 +500,11 @@ unsafe fn alloc2(
         let Some(start) = self::reserve(place, len, align, note) else {
             return null;
         };
-        if commit {
-            let at = if base == 0 { start } else { base };
-            if !self::commit(at, size, prot) {
-                let why = errno();
-                release(start);
-                set_errno(why);
-                return null;
-            }
+        if commit && !self::commit(start, len, prot) {
+            let why = errno();
+            release(start);
+            set_errno(why);
+            return null;
         }
         if watch && let Some(held) = mem::reservation(start) {
             watch::reserved(held.range.start, held.range.end);
@@ -1637,7 +1634,8 @@ pub(crate) mod tests {
             PAGE_READONLY,
         );
         assert_eq!(got, window);
-        assert_eq!(query(window).State, MEM_RESERVE);
+        let info = query(window);
+        assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READONLY));
         let info = query(window + 3 * PAGE);
         assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READONLY));
         assert!(write_faults(window + 3 * PAGE));

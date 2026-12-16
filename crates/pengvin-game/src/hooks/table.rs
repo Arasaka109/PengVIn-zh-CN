@@ -599,6 +599,17 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
     // Cap the distances after the title applies its factors. Keep the
     // earlier batch request separate so a fallback can be streamed in.
     tree_lod: Some(TreeLod {
+        // Spatial bounds writer shared with other stores. Three whole pushes.
+        bounds: Function {
+            rva: 0x548_32E0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // Map class assignment can leave the sphere untouched.
+        classify: CallSite {
+            rva: 0x23D_861E,
+            bytes: &[0xE8, 0x6D, 0x03, 0x00, 0x00],
+        },
         // Map streaming point query, before the 3D vegetation group exists.
         approach: CallSite {
             rva: 0x23D_4EEB,

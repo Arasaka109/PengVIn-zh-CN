@@ -214,6 +214,28 @@ pub unsafe fn replace_all(
     entries: &[Entry],
     calls: &[Call],
 ) -> Result<Vec<Replaced>, ReplaceError> {
+    unsafe { replace_reporting(entries, calls, trace_write) }
+}
+
+fn trace_write(w: &Write<'_>) {
+    tracing::trace!(
+        at = format_args!("{:#x}", w.at),
+        relay = format_args!("{:#x?}", w.relay),
+        "replace: {} {}",
+        if w.new[0] == JMP {
+            "replaced"
+        } else {
+            "call rewritten"
+        },
+        w.name
+    );
+}
+
+unsafe fn replace_reporting(
+    entries: &[Entry],
+    calls: &[Call],
+    report: impl Fn(&Write<'_>),
+) -> Result<Vec<Replaced>, ReplaceError> {
     let mut placed = PLACED.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: as this function's contract.
     let plan = unsafe { checked(entries, calls, &placed) }?;
@@ -262,17 +284,7 @@ pub unsafe fn replace_all(
     );
     drop(placed);
     for w in &writes {
-        tracing::trace!(
-            at = format_args!("{:#x}", w.at),
-            relay = format_args!("{:#x?}", w.relay),
-            "replace: {} {}",
-            if w.new[0] == JMP {
-                "replaced"
-            } else {
-                "call rewritten"
-            },
-            w.name
-        );
+        report(w);
     }
     Ok(writes
         .iter()
@@ -986,26 +998,8 @@ mod tests {
         unsafe { replace("callee", at + CALLEE, CALLEE_ENTRY, ours()) }.unwrap();
     }
 
-    struct Panicking;
-
-    impl tracing::Subscriber for Panicking {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, _: &tracing::Event<'_>) {
-            panic!("the subscriber panics");
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[test]
-    fn a_subscriber_that_panics_leaves_the_whole_group_remembered() {
+    fn a_reporter_panic_leaves_the_whole_group_remembered() {
         let (a, b) = (title(), title());
         let entries = [("a", a), ("b", b)].map(|(name, page)| Entry {
             name,
@@ -1013,17 +1007,11 @@ mod tests {
             expected: CALLEE_ENTRY,
             with: ours(),
         });
-        // With one dispatcher of a scope alive, `tracing` asks only the default of the thread that
-        // first meets a callsite whether it is wanted, and another test's thread (no subscriber)
-        // may meet the trace in `replace_all` first. With two, it asks every live one.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let panicked = std::panic::catch_unwind(|| {
-            tracing::subscriber::with_default(Panicking, || {
-                // SAFETY: the callee's whole first instruction of each page, which nothing runs.
-                unsafe { replace_all(&entries, &[]) }
-            })
-        });
-        assert!(panicked.is_err(), "the trace of the first write panics");
+        let panic = std::panic::catch_unwind(|| unsafe {
+            replace_reporting(&entries, &[], |w| std::panic::panic_any(w.at))
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<usize>(), Some(&entries[0].at));
         for page in [a, b] {
             // SAFETY: refused before anything is written.
             let again = unsafe { replace("again", page + CALLEE, CALLEE_ENTRY, ours()) };

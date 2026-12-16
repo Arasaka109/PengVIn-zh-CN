@@ -1464,17 +1464,14 @@ mod tests {
 
         let table = Arc::new(MarkTable::new(TEST_SLOTS));
         let stop = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(4));
-        let writes = Arc::new(AtomicU64::new(0));
+        let wrapped = Arc::new(Barrier::new(4));
         let mut writers = Vec::new();
         for _ in 0..3 {
             let t = Arc::clone(&table);
             let s = Arc::clone(&stop);
-            let b = Arc::clone(&start);
-            let w = Arc::clone(&writes);
+            let ready = Arc::clone(&wrapped);
             writers.push(std::thread::spawn(move || {
-                b.wait();
-                while !s.load(Ordering::Relaxed) {
+                let write = || {
                     let tag = (t.next_id() as u32).wrapping_add(1);
                     let mut root = [0u32; COMPUTE_ROOT_WORDS];
                     root[0] = tag;
@@ -1487,12 +1484,18 @@ mod tests {
                         Some(tag % 100),
                         Some(&root),
                     );
-                    w.fetch_add(1, Ordering::Relaxed);
+                };
+                for _ in 0..=TEST_SLOTS {
+                    write();
+                }
+                ready.wait();
+                while !s.load(Ordering::Relaxed) {
+                    write();
                 }
             }));
         }
 
-        start.wait();
+        wrapped.wait();
         let mut verified = 0usize;
         let mut iters = 0usize;
         while iters < 20_000 || (verified == 0 && iters < 200_000) {
@@ -1518,7 +1521,7 @@ mod tests {
             w.join().expect("writer exits");
         }
         assert!(
-            writes.load(Ordering::Acquire) > TEST_SLOTS as u64,
+            table.next_id() - 1 > TEST_SLOTS as u64,
             "writers must wrap around the ring"
         );
         assert!(

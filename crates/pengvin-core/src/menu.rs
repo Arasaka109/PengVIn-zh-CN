@@ -148,7 +148,18 @@ const DESTINATIONS: [(Destination, &str); 5] = [
     (Destination::GolfIsland, "Golf Island"),
 ];
 
-pub const CASH_STEP: i64 = 1_000;
+pub const CASH_AMOUNTS: [(i64, &str); 10] = [
+    (1_000, "$1K"),
+    (5_000, "$5K"),
+    (10_000, "$10K"),
+    (25_000, "$25K"),
+    (100_000, "$100K"),
+    (500_000, "$500K"),
+    (1_000_000, "$1M"),
+    (10_000_000, "$10M"),
+    (100_000_000, "$100M"),
+    (1_000_000_000, "$1B"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -168,7 +179,8 @@ pub enum Request {
     WeatherIntervalStep(i32),
     Teleport(Destination),
     Spawn(&'static Vehicle),
-    AddCash,
+    AddCash(i64),
+    RemoveCash(i64),
     Save,
     RepairVehicle,
     Heal,
@@ -287,10 +299,11 @@ enum PlayerRow {
     ClearWanted,
     NeverWanted,
     AddCash,
+    RemoveCash,
     HidePlayer,
 }
 
-const PLAYER_ROWS: [PlayerRow; 13] = [
+const PLAYER_ROWS: [PlayerRow; 14] = [
     PlayerRow::Back,
     PlayerRow::God,
     PlayerRow::Heal,
@@ -303,6 +316,7 @@ const PLAYER_ROWS: [PlayerRow; 13] = [
     PlayerRow::ClearWanted,
     PlayerRow::NeverWanted,
     PlayerRow::AddCash,
+    PlayerRow::RemoveCash,
     PlayerRow::HidePlayer,
 ];
 
@@ -401,6 +415,7 @@ struct State {
     selected: usize,
     destination: usize,
     category: usize,
+    cash_amount: usize,
     submenu: Option<ActiveSubmenu>,
     god: bool,
     infinite_stamina: bool,
@@ -434,6 +449,7 @@ impl Default for State {
             selected: 0,
             destination: 0,
             category: 0,
+            cash_amount: 0,
             submenu: None,
             god: false,
             infinite_stamina: false,
@@ -604,7 +620,20 @@ impl State {
                     choice(None, "Noclip speed", None, nc_speed.into(), None),
                     action(Some("CHARACTER"), "Clear wanted", None),
                     toggle(None, "Never wanted", None, self.never_wanted),
-                    action(None, "Add $1,000", None),
+                    choice(
+                        None,
+                        "Add cash",
+                        None,
+                        CASH_AMOUNTS[self.cash_amount].1.into(),
+                        Some("Add"),
+                    ),
+                    choice(
+                        None,
+                        "Remove cash",
+                        None,
+                        CASH_AMOUNTS[self.cash_amount].1.into(),
+                        Some("Remove"),
+                    ),
                     toggle(None, "Hide player", None, self.hold.hidden),
                 ];
                 return Shown {
@@ -612,7 +641,10 @@ impl State {
                         parent: "PENGVIN  ·  MOD MENU",
                         category: "Player",
                         position: if noclip { "NOCLIP".into() } else { "Player".into() },
-                        action_label: "Run",
+                        action_label: match items.get(selected).map(|item| &item.kind) {
+                            Some(ItemKind::Choice { enter_label: Some(label), .. }) => label,
+                            _ => "Run",
+                        },
                         scroll: None,
                     },
                     title: "Player".into(),
@@ -838,7 +870,16 @@ impl State {
                     (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::NeverWanted) => {
                         Request::NeverWantedToggle
                     }
-                    (KEY_ENTER, PlayerRow::AddCash) => Request::AddCash,
+                    (KEY_LEFT | KEY_RIGHT, PlayerRow::AddCash | PlayerRow::RemoveCash) => {
+                        self.cash_amount = cycle(self.cash_amount, delta, CASH_AMOUNTS.len());
+                        return;
+                    }
+                    (KEY_ENTER, PlayerRow::AddCash) => {
+                        Request::AddCash(CASH_AMOUNTS[self.cash_amount].0)
+                    }
+                    (KEY_ENTER, PlayerRow::RemoveCash) => {
+                        Request::RemoveCash(CASH_AMOUNTS[self.cash_amount].0)
+                    }
                     (KEY_ENTER | KEY_LEFT | KEY_RIGHT, PlayerRow::HidePlayer) => {
                         Request::Hold(Switch::HidePlayer)
                     }
@@ -1701,5 +1742,58 @@ mod tests {
 
         crate::hud::set(saved_hud);
         set_noclip(saved_noclip);
+    }
+
+    #[test]
+    fn cash_rows_cycle_all_ten_amounts_and_dispatch_add_and_remove() {
+        let mut state = State { visible: true, ..State::default() };
+        let expected = [
+            (1_000, "$1K"),
+            (5_000, "$5K"),
+            (10_000, "$10K"),
+            (25_000, "$25K"),
+            (100_000, "$100K"),
+            (500_000, "$500K"),
+            (1_000_000, "$1M"),
+            (10_000_000, "$10M"),
+            (100_000_000, "$100M"),
+            (1_000_000_000, "$1B"),
+        ];
+        let add_idx = PLAYER_ROWS
+            .iter()
+            .position(|row| *row == PlayerRow::AddCash)
+            .expect("AddCash listed");
+        state.submenu = Some(ActiveSubmenu::Player { selected: add_idx });
+        for (amount, label) in expected {
+            assert_eq!(
+                state.shown().items[add_idx].kind,
+                ItemKind::Choice {
+                    value: label.into(),
+                    enter_label: Some("Add"),
+                }
+            );
+            state.key(KEY_ENTER);
+            assert_eq!(state.requests.pop(), Some(Request::AddCash(amount)));
+            state.key(KEY_RIGHT);
+        }
+        // Wraps back to $1K and applies to RemoveCash as well.
+        state.key(KEY_ENTER);
+        assert_eq!(state.requests.pop(), Some(Request::AddCash(1_000)));
+
+        let remove_idx = PLAYER_ROWS
+            .iter()
+            .position(|row| *row == PlayerRow::RemoveCash)
+            .expect("RemoveCash listed");
+        state.submenu = Some(ActiveSubmenu::Player { selected: remove_idx });
+        assert_eq!(
+            state.shown().items[remove_idx].kind,
+            ItemKind::Choice {
+                value: "$1K".into(),
+                enter_label: Some("Remove"),
+            }
+        );
+        state.key(KEY_RIGHT);
+        state.key(KEY_ENTER);
+        assert_eq!(state.requests.pop(), Some(Request::RemoveCash(5_000)));
     }
 }

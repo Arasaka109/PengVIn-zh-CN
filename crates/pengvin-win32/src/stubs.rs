@@ -4855,6 +4855,7 @@ std::arch::global_asm!(
     ".globl pengvin_win_showwindow_impl_slot\npengvin_win_showwindow_impl_slot: .quad 0\n",
     ".globl pengvin_win_destroywindow_impl_slot\npengvin_win_destroywindow_impl_slot: .quad 0\n",
     ".globl pengvin_win_updatelayeredwindow_impl_slot\npengvin_win_updatelayeredwindow_impl_slot: .quad 0\n",
+    ".globl pengvin_win_updatelayeredwindowindirect_impl_slot\npengvin_win_updatelayeredwindowindirect_impl_slot: .quad 0\n",
     ".globl pengvin_win_getasynckeystate_impl_slot\npengvin_win_getasynckeystate_impl_slot: .quad 0\n",
 );
 
@@ -4873,6 +4874,7 @@ align_trampoline8!("pengvin_win_createwindowexw_align", "pengvin_win_createwindo
 align_trampoline8!("pengvin_win_showwindow_align", "pengvin_win_showwindow_impl_slot");
 align_trampoline8!("pengvin_win_destroywindow_align", "pengvin_win_destroywindow_impl_slot");
 align_trampoline8!("pengvin_win_updatelayeredwindow_align", "pengvin_win_updatelayeredwindow_impl_slot");
+align_trampoline8!("pengvin_win_updatelayeredwindowindirect_align", "pengvin_win_updatelayeredwindowindirect_impl_slot");
 align_trampoline8!("pengvin_win_getasynckeystate_align", "pengvin_win_getasynckeystate_impl_slot");
 
 unsafe extern "C" {
@@ -4891,6 +4893,7 @@ unsafe extern "C" {
     pub(crate) fn pengvin_win_showwindow_align();
     pub(crate) fn pengvin_win_destroywindow_align();
     pub(crate) fn pengvin_win_updatelayeredwindow_align();
+    pub(crate) fn pengvin_win_updatelayeredwindowindirect_align();
     pub(crate) fn pengvin_win_getasynckeystate_align();
     static mut pengvin_gdi_settextcolor_impl_slot: usize;
     static mut pengvin_gdi_setbkmode_impl_slot: usize;
@@ -4907,6 +4910,7 @@ unsafe extern "C" {
     pub(crate) static mut pengvin_win_showwindow_impl_slot: usize;
     pub(crate) static mut pengvin_win_destroywindow_impl_slot: usize;
     pub(crate) static mut pengvin_win_updatelayeredwindow_impl_slot: usize;
+    pub(crate) static mut pengvin_win_updatelayeredwindowindirect_impl_slot: usize;
     pub(crate) static mut pengvin_win_getasynckeystate_impl_slot: usize;
 }
 

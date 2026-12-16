@@ -79,6 +79,7 @@ fn tree_lod_matches_the_configured_retail_image() {
     let image = FileImage::parse(&data).expect("a PE32+ image");
     let hooks = for_build(&blake3::hash(&data).to_hex(), &image).unwrap();
     let sites = hooks.tree_lod.unwrap();
+    assert_eq!(sites.classify.target(), 0x23D_8990);
     assert_eq!(sites.approach.target(), 0x109_9DD0);
     assert_eq!(sites.activation.target(), 0x4F2_EA90);
     assert_eq!(sites.model.rva, 0x68_DA29);
@@ -109,6 +110,7 @@ fn tree_lod_checks_each_transition_call() {
     let hooks = retail();
     let sites = hooks.tree_lod.unwrap();
     for (name, site, target) in [
+        ("classify", sites.classify, 0x23D_8990),
         ("approach", sites.approach, 0x109_9DD0),
         ("activation", sites.activation, 0x4F2_EA90),
         ("model", sites.model, 0x4E6_7170),

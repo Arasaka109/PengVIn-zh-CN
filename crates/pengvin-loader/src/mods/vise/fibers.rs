@@ -464,105 +464,105 @@ mod tests {
 
     #[test]
     fn fibers_yield_in_registration_order_and_reclaim_on_natural_return() {
+        use std::cell::RefCell;
+
         extern "C" fn two_step(user: usize) {
             // SAFETY: `trace` outlives synchronous tick execution.
-            let trace = unsafe { &mut *(user as *mut Vec<&'static str>) };
-            trace.push("a1");
+            let trace = unsafe { &*(user as *const RefCell<Vec<&'static str>>) };
+            trace.borrow_mut().push("a1");
             assert_eq!(wait(1, 0.0), OK);
-            trace.push("a2");
+            trace.borrow_mut().push("a2");
         }
         extern "C" fn three_step(user: usize) {
             // SAFETY: `trace` outlives synchronous tick execution.
-            let trace = unsafe { &mut *(user as *mut Vec<&'static str>) };
-            trace.push("b1");
+            let trace = unsafe { &*(user as *const RefCell<Vec<&'static str>>) };
+            trace.borrow_mut().push("b1");
             assert_eq!(wait(1, 0.0), OK);
-            trace.push("b2");
+            trace.borrow_mut().push("b2");
             assert_eq!(wait(1, 0.0), OK);
-            trace.push("b3");
+            trace.borrow_mut().push("b3");
         }
 
         let scheduler = Scheduler::default();
-        let mut trace = Vec::<&'static str>::new();
-        let user = std::ptr::from_mut(&mut trace) as usize;
+        let trace = RefCell::new(Vec::<&'static str>::new());
+        let user = std::ptr::from_ref(&trace) as usize;
         let first = spawn(&scheduler, 1, two_step, user);
         let second = spawn(&scheduler, 1, three_step, user);
-        assert!(trace.is_empty());
+        assert!(trace.borrow().is_empty());
 
         scheduler.tick(0.016);
-        assert_eq!(trace, ["a1", "b1"]);
+        assert_eq!(*trace.borrow(), ["a1", "b1"]);
 
         scheduler.tick(0.0);
-        assert_eq!(trace, ["a1", "b1", "a2", "b2"]);
+        assert_eq!(*trace.borrow(), ["a1", "b1", "a2", "b2"]);
         assert_eq!(scheduler.unregister(first), MISSING);
 
         scheduler.tick(0.016);
-        assert_eq!(trace, ["a1", "b1", "a2", "b2", "b3"]);
+        assert_eq!(*trace.borrow(), ["a1", "b1", "a2", "b2", "b3"]);
         assert_eq!(scheduler.unregister(second), MISSING);
     }
 
     #[test]
     fn timed_wait_accumulates_partial_ticks_on_the_dispatch_thread() {
+        #[derive(Default)]
         struct TimedState {
-            stage: u32,
-            on_tick_thread: [bool; 2],
+            stage: Cell<u32>,
+            on_tick_thread: [Cell<bool>; 2],
         }
         extern "C" fn timed(user: usize) {
             // SAFETY: `state` lives for the test's duration.
-            let state = unsafe { &mut *(user as *mut TimedState) };
-            state.on_tick_thread[0] = natives::in_tick();
-            state.stage = 1;
+            let state = unsafe { &*(user as *const TimedState) };
+            state.on_tick_thread[0].set(natives::in_tick());
+            state.stage.set(1);
             assert_eq!(wait(1, 50.0), OK);
-            state.on_tick_thread[1] = natives::in_tick();
-            state.stage = 2;
+            state.on_tick_thread[1].set(natives::in_tick());
+            state.stage.set(2);
         }
 
         let scheduler = Scheduler::default();
-        let mut state = TimedState {
-            stage: 0,
-            on_tick_thread: [false; 2],
-        };
+        let state = TimedState::default();
         spawn(
             &scheduler,
             1,
             timed,
-            std::ptr::from_mut(&mut state) as usize,
+            std::ptr::from_ref(&state) as usize,
         );
 
         natives::during_tick(|| {
             scheduler.tick(0.016);
-            assert_eq!(state.stage, 1);
+            assert_eq!(state.stage.get(), 1);
             for dt in [-0.5, 0.02, 0.029] {
                 scheduler.tick(dt);
-                assert_eq!(state.stage, 1, "resumed early after dt={dt}");
+                assert_eq!(state.stage.get(), 1, "resumed early after dt={dt}");
             }
             scheduler.tick(0.001);
-            assert_eq!(state.stage, 2);
+            assert_eq!(state.stage.get(), 2);
         });
-        assert_eq!(state.on_tick_thread, [true, true]);
+        assert!(state.on_tick_thread.iter().all(Cell::get));
     }
 
     #[test]
     fn cancelling_suspended_or_self_unregistering_fibers_prevents_resume() {
         struct CancelCtx<'a> {
             scheduler: &'a Scheduler,
-            self_handle: Handle,
-            steps: u32,
+            self_handle: Cell<Handle>,
+            steps: Cell<u32>,
         }
         extern "C" fn suspended(user: usize) {
             // SAFETY: `steps` outlives the scheduler.
-            let steps = unsafe { &mut *(user as *mut u32) };
-            *steps += 1;
+            let steps = unsafe { &*(user as *const Cell<u32>) };
+            steps.set(steps.get() + 1);
             let _ = wait(1, 0.0);
-            *steps += 100;
+            steps.set(steps.get() + 100);
         }
         extern "C" fn self_cancel(user: usize) {
             // SAFETY: `ctx` outlives the scheduler.
-            let ctx = unsafe { &mut *(user as *mut CancelCtx<'_>) };
-            ctx.steps += 1;
-            assert_eq!(ctx.scheduler.unregister(ctx.self_handle), OK);
-            assert_eq!(ctx.scheduler.unregister(ctx.self_handle), MISSING);
+            let ctx = unsafe { &*(user as *const CancelCtx<'_>) };
+            ctx.steps.set(ctx.steps.get() + 1);
+            assert_eq!(ctx.scheduler.unregister(ctx.self_handle.get()), OK);
+            assert_eq!(ctx.scheduler.unregister(ctx.self_handle.get()), MISSING);
             let _ = wait(1, 0.0);
-            ctx.steps += 100;
+            ctx.steps.set(ctx.steps.get() + 100);
         }
 
         let scheduler = Scheduler::default();
@@ -576,37 +576,37 @@ mod tests {
             INVALID
         );
 
-        let mut ext_steps = 0u32;
+        let ext_steps = Cell::new(0u32);
         let h_ext = spawn(
             &scheduler,
             1,
             suspended,
-            std::ptr::from_mut(&mut ext_steps) as usize,
+            std::ptr::from_ref(&ext_steps) as usize,
         );
         scheduler.tick(0.016);
-        assert_eq!(ext_steps, 1);
+        assert_eq!(ext_steps.get(), 1);
         assert_eq!(scheduler.unregister(h_ext), OK);
         assert_eq!(scheduler.unregister(h_ext), MISSING);
 
-        let mut self_ctx = CancelCtx {
+        let self_ctx = CancelCtx {
             scheduler: &scheduler,
-            self_handle: Handle::default(),
-            steps: 0,
+            self_handle: Cell::default(),
+            steps: Cell::default(),
         };
         let h_self = spawn(
             &scheduler,
             1,
             self_cancel,
-            std::ptr::from_mut(&mut self_ctx) as usize,
+            std::ptr::from_ref(&self_ctx) as usize,
         );
         assert_ne!(h_self, h_ext);
         assert_eq!(scheduler.unregister(h_ext), MISSING);
-        self_ctx.self_handle = h_self;
+        self_ctx.self_handle.set(h_self);
 
         scheduler.tick(0.016);
         scheduler.tick(0.016);
-        assert_eq!(ext_steps, 1);
-        assert_eq!(self_ctx.steps, 1);
+        assert_eq!(ext_steps.get(), 1);
+        assert_eq!(self_ctx.steps.get(), 1);
     }
 
     #[test]
@@ -616,7 +616,7 @@ mod tests {
 
         extern "C" fn check_bounds(user: usize) {
             // SAFETY: `done` outlives the fiber.
-            let done = unsafe { &mut *(user as *mut bool) };
+            let done = unsafe { &*(user as *const Cell<bool>) };
             let invalid_cases = [
                 ("negative", 7, -1.0, INVALID),
                 ("nan", 7, f64::NAN, INVALID),
@@ -629,23 +629,23 @@ mod tests {
                 assert_eq!(wait(ctx, ms), want, "case {name}");
             }
             assert_eq!(wait(7, 60_000.0), OK);
-            *done = true;
+            done.set(true);
         }
 
         let scheduler = Scheduler::default();
-        let mut done = false;
+        let done = Cell::new(false);
         spawn(
             &scheduler,
             7,
             check_bounds,
-            std::ptr::from_mut(&mut done) as usize,
+            std::ptr::from_ref(&done) as usize,
         );
         scheduler.tick(0.0);
-        assert!(!done);
+        assert!(!done.get());
         scheduler.tick(59.5);
-        assert!(!done);
+        assert!(!done.get());
         scheduler.tick(0.5);
-        assert!(done);
+        assert!(done.get());
     }
 
     #[cfg(target_arch = "x86_64")]

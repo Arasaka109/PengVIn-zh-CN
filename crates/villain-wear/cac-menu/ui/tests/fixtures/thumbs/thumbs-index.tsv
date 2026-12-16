@@ -1,6 +1,6 @@
 # made by tools/thumbs/bake.py from catalog-assets.tsv + catalog-basemesh.tsv + catalog-kerosene.tsv + renders (SYNTHETIC fixture: tools/thumbs/make_fixture.py; no game imagery)
 # format 3 (tools/thumbs/FORMAT.md)
-# atlas thumbs-atlas.bin sha256 c283202f25a3514d072501cb46f7b1b2dbe756462801ef85d017cf5bc7a89df0 card_w 64 card_h 80 cards 21 swatch_px 40 swatches 21 pattern_px 96 patterns 15
+# atlas thumbs-atlas.bin sha256 cffae609420795a1afcf3eeb66defe3465a88d03e3d882791ccf7ed7a8b96389 card_w 64 card_h 80 cards 21 swatch_px 40 swatches 21 pattern_px 96 patterns 15
 # LOCAL GAME DATA: never ship in a release zip
 # columns: item card swatch colour card_type swatch_type card_src card_sha256 card_from swatch_src swatch_sha256 evidence card_verified card_render pattern pattern_src pattern_sha256 swatch_verified colour_verified card_suspect
 # card_type garment-render (card_render mesh-material: own only | mesh-only: may come from the same UI card: card_from) | garment-icon (may come from the same UI card) | print-artwork (own only)

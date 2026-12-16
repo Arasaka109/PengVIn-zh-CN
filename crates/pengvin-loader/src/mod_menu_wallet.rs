@@ -2,7 +2,7 @@ use crate::title_read::read as read_title;
 
 const CASH_ITEM: u32 = 0x7C40_7083;
 const WALLET_BUCKET: u32 = 0x96F2_DE61;
-const LIMIT: i64 = 20_000;
+const LIMIT: i64 = 2_000_000_000;
 
 type Lookup = extern "win64" fn(u64, u16, u32, u32) -> u64;
 
@@ -60,6 +60,20 @@ fn verify(base: usize) -> bool {
 }
 
 pub(crate) fn add(base: usize, amount: i64) -> Result<(i64, i64), &'static str> {
+    if amount < 1 {
+        return Err("Wallet amount must be positive");
+    }
+    adjust(base, amount)
+}
+
+pub(crate) fn remove(base: usize, amount: i64) -> Result<(i64, i64), &'static str> {
+    if amount < 1 {
+        return Err("Wallet amount must be positive");
+    }
+    adjust(base, -amount)
+}
+
+fn adjust(base: usize, delta: i64) -> Result<(i64, i64), &'static str> {
     if !verify(base) {
         return Err("Wallet unsupported on this build");
     }
@@ -86,10 +100,10 @@ pub(crate) fn add(base: usize, amount: i64) -> Result<(i64, i64), &'static str> 
         return Err("Wallet owner handle did not resolve");
     }
     let before = balance();
-    if before < 1 {
+    if before < 0 {
         return Err("Wallet has no cash item");
     }
-    if before >= LIMIT {
+    if delta > 0 && before >= LIMIT {
         return Err("Wallet is full");
     }
     let id = read(ped + 0xc)
@@ -127,8 +141,16 @@ pub(crate) fn add(base: usize, amount: i64) -> Result<(i64, i64), &'static str> 
     if !(0..=before).contains(&quantity) {
         return Err("Wallet balance validation failed");
     }
-    let expected = (before + amount).min(LIMIT);
-    let updated = quantity + expected - before;
+    let change = if delta > 0 {
+        delta.min(LIMIT - before)
+    } else {
+        delta.max(-quantity)
+    };
+    if change == 0 {
+        return Err("Wallet is empty");
+    }
+    let expected = before + change;
+    let updated = quantity + change;
     let address = (item + 0x18) as usize;
     let written = pengvin_linux::mem::transact(|table| {
         use pengvin_linux::mem::{Access, State};

@@ -40,6 +40,7 @@
 *.bin
 !/crates/pengvin-formats/src/bcpack-tables.bin
 !/crates/pengvin-vk/src/hud/font.bin
+!/crates/villain-wear/cac-menu/ui/tests/fixtures/thumbs/thumbs-atlas.bin
 !/first-uses/*.bin
 *.dat
 *.pak

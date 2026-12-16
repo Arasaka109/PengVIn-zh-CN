@@ -7,7 +7,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pengvin_game::hooks::TreeLod;
-use pengvin_loader::detour::{DetourError, call_site};
+use pengvin_loader::detour::{DetourError, call_site, detour};
 
 pub const DEFAULT: f32 = 1.0;
 pub const MIN: f32 = DEFAULT;
@@ -137,8 +137,54 @@ fn request_radius2(stock: f32, outer: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct Radii([f32; 8]);
 
+// The packed low flags and payload pointers change with residency, even
+// when the request spheres do not. Invalidate all thread-local copies on
+// bounds edits (including -1 clears) and on map classification. The latter
+// can change the high flag bits without writing a new sphere.
+static BOUNDS: AtomicUsize = AtomicUsize::new(0);
+static CLASSIFY: AtomicUsize = AtomicUsize::new(0);
+static MAP_REVISION: AtomicUsize = AtomicUsize::new(0);
+
+extern "win64" fn bounds_changed(grid: usize, slot: u32, bounds: usize, sphere: usize) {
+    type Update = extern "win64" fn(usize, u32, usize, usize);
+    // SAFETY: the checked bounds writer accepts a grid, handle and two boxes.
+    let original = unsafe { std::mem::transmute::<usize, Update>(BOUNDS.load(Ordering::Acquire)) };
+    original(grid, slot, bounds, sphere);
+    if grid == MAP_STORE.load(Ordering::Relaxed) + 0xc8 {
+        MAP_REVISION.fetch_add(1, Ordering::Release);
+    }
+}
+
+extern "win64" fn classify(slot: u32, descriptor: usize) {
+    type Classify = extern "win64" fn(u32, usize);
+    // SAFETY: this call assigns the class of a slot in the map store.
+    let original =
+        unsafe { std::mem::transmute::<usize, Classify>(CLASSIFY.load(Ordering::Acquire)) };
+    original(slot, descriptor);
+    MAP_REVISION.fetch_add(1, Ordering::Release);
+}
+
+#[derive(PartialEq)]
+struct RequestKey {
+    revision: usize,
+    multiplier: f32,
+    count: usize,
+    records: usize,
+    occupancy: usize,
+    flags: usize,
+    radii: usize,
+}
+
+#[derive(Default)]
+struct Requests {
+    key: Option<RequestKey>,
+    occupied: Vec<u8>,
+    expanded: Vec<Radii>,
+    changed: usize,
+}
+
 thread_local! {
-    static REQUESTS: RefCell<Vec<Radii>> = const { RefCell::new(Vec::new()) };
+    static REQUESTS: RefCell<Requests> = RefCell::default();
 }
 
 type Query = extern "win64" fn(usize, usize, u32, usize, u8);
@@ -169,7 +215,7 @@ unsafe fn approach_input(
     store: usize,
     x: f32,
     outer: f32,
-    scratch: &mut Vec<Radii>,
+    scratch: &mut Requests,
 ) -> Option<Spatial> {
     unsafe {
         let word = |offset: usize| *((grid + offset) as *const usize);
@@ -190,24 +236,43 @@ unsafe fn approach_input(
         {
             return None;
         }
-        let radii = word(0x80) as *const Radii;
-        let xs = word(0x50) as *const f32;
-        let flags = word(0x18) as *const u16;
-        let blocks = count.div_ceil(8);
-        scratch.resize(blocks, Radii([0.; 8]));
-        std::ptr::copy_nonoverlapping(radii, scratch.as_mut_ptr(), blocks);
-        let mut changed = 0;
-        for i in 0..count {
-            let r2 = scratch[i / 8].0[i % 8];
-            // Avoid touching distant descriptors. The radius can only
-            // grow by MAX_DISTANCE, even for the largest multiplier.
-            let gap = (*xs.add(i) - x).abs() - f32::from(MAX_DISTANCE);
-            if (gap > 0. && gap * gap > r2) || *flags.add(i) >> 9 != 4 || !mesh_map(store, i) {
-                continue;
+        let key = RequestKey {
+            revision: MAP_REVISION.load(Ordering::Acquire),
+            multiplier: outer,
+            count,
+            records: *((store + 0x38) as *const usize),
+            occupancy: *((store + 0x60) as *const usize),
+            flags: word(0x18),
+            radii: word(0x80),
+        };
+        // The live store has one occupancy bit per slot. Check the bitmap
+        // itself so swaps with no change in population cannot hide reuse.
+        let occupied = std::slice::from_raw_parts(key.occupancy as *const u8, count.div_ceil(8));
+        if scratch.key.as_ref() != Some(&key) || scratch.occupied != occupied {
+            let blocks = count.div_ceil(8);
+            scratch.expanded.resize(blocks, Radii([0.; 8]));
+            std::ptr::copy_nonoverlapping(
+                key.radii as *const Radii,
+                scratch.expanded.as_mut_ptr(),
+                blocks,
+            );
+            let flags = key.flags as *const u16;
+            let mut changed = 0;
+            // Expand every eligible row, including those outside the current
+            // camera's X range. Later queries reuse this column at other points.
+            for i in 0..count {
+                if *flags.add(i) >> 9 == 4 && mesh_map(store, i) {
+                    let r2 = &mut scratch.expanded[i / 8].0[i % 8];
+                    *r2 = request_radius2(*r2, outer);
+                    changed += 1;
+                }
             }
-            scratch[i / 8].0[i % 8] = request_radius2(r2, outer);
-            changed += 1;
+            scratch.occupied.clear();
+            scratch.occupied.extend_from_slice(occupied);
+            scratch.changed = changed;
+            scratch.key = Some(key);
         }
+        let changed = scratch.changed;
         if changed == 0 {
             return None;
         }
@@ -217,7 +282,7 @@ unsafe fn approach_input(
         for off in [8, 0x18, 0x20, 0x48, 0x50, 0x60, 0x70, 0x108] {
             copy.0[off / 8] = ((grid + off) as *const MaybeUninit<usize>).read();
         }
-        copy.0[0x80 / 8].write(scratch.as_ptr() as usize);
+        copy.0[0x80 / 8].write(scratch.expanded.as_ptr() as usize);
         Some(copy)
     }
 }
@@ -552,6 +617,7 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
         return Err(DetourError::OtherCode(base + sites.fade.rva));
     }
     MAP_STORE.store(base + 0xA02_4230, Ordering::Relaxed);
+    CLASSIFY.store(base + sites.classify.target(), Ordering::Release);
     APPROACH.store(base + sites.approach.target(), Ordering::Release);
     GROUP_VTABLE.store(base + 0x62E_6BF0, Ordering::Relaxed);
     TYPES.store(base + 0x767_65A8, Ordering::Relaxed);
@@ -566,6 +632,18 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     // SAFETY: each call site has a build-specific signature and checked
     // destination. Until all bindings are installed each path uses stock.
     unsafe {
+        detour(
+            base + sites.bounds.rva,
+            sites.bounds.entry,
+            sites.bounds.rip_relative,
+            bounds_changed as *const () as usize,
+            &BOUNDS,
+        )?;
+        call_site(
+            base + sites.classify.rva,
+            sites.classify.bytes,
+            classify as *const () as usize,
+        )?;
         call_site(
             base + sites.approach.rva,
             sites.approach.bytes,
@@ -656,22 +734,22 @@ mod tests {
         }
         records[1][10] = 0x402;
         records[2][8] = 0x0200_1ffe;
-        let used = [0xf7_u8, 1];
+        let used = [std::cell::Cell::new(0xf7_u8), std::cell::Cell::new(1)];
         store[7] = records.as_ptr() as usize;
         store[8] = (9 << 32) | 0x30;
         store[12] = used.as_ptr() as usize;
-        let mut flags = [0x800u16; 9];
-        flags[4] = 0xa00;
+        let flags = [const { std::cell::Cell::new(0x800u16) }; 9];
+        flags[4].set(0xa00);
         let mut xs = [0_f32; 16];
         xs[5] = 1200.;
-        let stock = [Radii([41516.45; 8]); 2];
+        let mut stock = [Radii([41516.45; 8]); 2];
         let mut grid = [0usize; 34];
         grid[1] = store.as_ptr() as usize;
         grid[3] = flags.as_ptr() as usize;
         grid[9] = 9 << 32;
         grid[10..=14].fill(xs.as_ptr() as usize);
-        grid[16] = stock.as_ptr() as usize;
-        let mut scratch = Vec::new();
+        grid[16] = stock.as_mut_ptr() as usize;
+        let mut scratch = Requests::default();
         // SAFETY: live test fixture with the checked layout and SIMD padding.
         let input =
             unsafe { approach_input(grid.as_ptr() as usize, grid[1], 0., MAX, &mut scratch) }
@@ -679,14 +757,46 @@ mod tests {
         // SAFETY: the adjusted input initializes the squared-radius pointer.
         assert_eq!(
             unsafe { input.0[16].assume_init() },
-            scratch.as_ptr() as usize
+            scratch.expanded.as_ptr() as usize
         );
         for i in 0..16 {
             assert_eq!(
-                scratch[i / 8].0[i % 8] > 41516.45,
-                matches!(i, 0 | 6 | 7 | 8)
+                scratch.expanded[i / 8].0[i % 8] > 41516.45,
+                matches!(i, 0 | 5..=8)
             );
             assert_eq!(stock[i / 8].0[i % 8], 41516.45);
+        }
+        // SAFETY: the fixture stays allocated across changes to its contents.
+        let query = |x, outer, scratch: &mut Requests| unsafe {
+            approach_input(grid.as_ptr() as usize, grid[1], x, outer, scratch).unwrap()
+        };
+        let far = scratch.expanded[0].0[5];
+        query(1200., MAX, &mut scratch);
+        assert_eq!(scratch.expanded[0].0[5], far);
+        query(1200., 2., &mut scratch);
+        assert!(scratch.expanded[0].0[5] < far);
+        query(1200., MAX, &mut scratch);
+        assert_eq!(scratch.expanded[0].0[5], far);
+
+        // Swap an occupied slot for a previously vacant one at the same count.
+        used[0].set(used[0].get() ^ 0b1001);
+        query(0., MAX, &mut scratch);
+        assert_eq!(scratch.expanded[0].0[0], stock[0].0[0]);
+        assert_eq!(scratch.expanded[0].0[3], far);
+
+        // A bounds clear, an unrelated map edit and a new classification
+        // all need to reach every thread even if the storage did not move.
+        let mut other = Requests::default();
+        query(0., MAX, &mut other);
+        stock[0].0[3] = -1.;
+        stock[0].0[1] = 900.;
+        flags[5].set(0xa00);
+        MAP_REVISION.fetch_add(1, Ordering::Release);
+        for cache in [&mut scratch, &mut other] {
+            query(0., MAX, cache);
+            assert_eq!(cache.expanded[0].0[3], -1.);
+            assert_eq!(cache.expanded[0].0[1], 900.);
+            assert_eq!(cache.expanded[0].0[5], stock[0].0[5]);
         }
         // SAFETY: the same fixture remains live.
         assert!(
