@@ -1311,3 +1311,83 @@ fn guarded_write_marks_fault_watched_page_dirty() {
     pages.driver_drops(3, 1);
     assert!(!write(pages.at(3), &payload));
 }
+
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn parallel_pagemap_scan_drains_and_resets_large_watched_range() {
+    let _serial = serial();
+    const SIZE: usize = 24 << 20;
+    let base = mem::reserve(Place::Anywhere, SIZE, 64 << 10, Owner::Title).unwrap();
+    mem::commit(base, SIZE, Access::ReadWrite).unwrap();
+    watch(base, Faults::Afforded).unwrap();
+    reset(base, SIZE).unwrap();
+
+    // Touch pages across multiple 2 MiB PMD boundaries (start, interior, and end).
+    let offsets = [
+        0,
+        PAGE,
+        (2 << 20) - PAGE,
+        2 << 20,
+        (9 << 20) + 3 * PAGE,
+        (16 << 20) + PAGE,
+        SIZE - PAGE,
+    ];
+    for &off in &offsets {
+        // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+        unsafe { ((base + off) as *mut u8).write_volatile(0x5A) };
+    }
+    let expected: Vec<usize> = offsets.iter().map(|&off| base + off).collect();
+
+    let (found, every) = drain(base, SIZE).unwrap();
+    assert!(!every);
+    assert_eq!(found.blind, 0);
+    assert_eq!(found.pages, expected, "parallel PMD-aligned drain must return exact sorted pages");
+
+    let (second, _) = drain(base, SIZE).unwrap();
+    assert_eq!(second.blind, 0);
+    assert!(second.pages.is_empty(), "parallel drain must write-protect drained pages");
+
+    // Also exercise the chunked parallel helper directly so multi-chunk reassembly is covered even
+    // on hosts with fewer than 4 hardware threads.
+    for &off in &offsets {
+        // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+        unsafe { ((base + off) as *mut u8).write_volatile(0xA5) };
+    }
+    let mut direct = Vec::new();
+    kernel::drain_parallel_for_test(base, base + SIZE, &mut direct).unwrap();
+    assert_eq!(direct, expected, "chunked parallel helper must preserve exact sorted order");
+
+    mem::release(base).unwrap();
+}
+
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn parallel_pagemap_scan_reports_blind_on_chunk_error() {
+    let _serial = serial();
+    const SIZE: usize = 24 << 20;
+    let base = mem::reserve(Place::Anywhere, SIZE, 64 << 10, Owner::Title).unwrap();
+    mem::commit(base, SIZE, Access::ReadWrite).unwrap();
+    watch(base, Faults::Afforded).unwrap();
+    reset(base, SIZE).unwrap();
+    // SAFETY: `base..base + SIZE` is committed read-write memory owned by this test.
+    unsafe { (base as *mut u8).write_volatile(0x33) };
+
+    struct ClearFail;
+    impl Drop for ClearFail {
+        fn drop(&mut self) {
+            FAIL_AFTER_WALK.store(false, Ordering::Relaxed);
+        }
+    }
+    FAIL_AFTER_WALK.store(true, Ordering::Relaxed);
+    let _clear = ClearFail;
+    let (found, every) = drain(base, SIZE).unwrap();
+    assert!(!every);
+    assert_eq!(
+        found.blind,
+        SIZE / PAGE,
+        "a failing parallel chunk must report the entire row blind so no reset chunk loses writes"
+    );
+    assert_eq!(found.pages.len(), SIZE / PAGE);
+
+    mem::release(base).unwrap();
+}

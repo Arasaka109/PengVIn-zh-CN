@@ -2,6 +2,8 @@
 //! over the window takes the first click for itself (the opening's window-wide key catcher once did, so every
 //! control needed two). A click or a key during the opening also ends it.
 
+mod common;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -17,12 +19,14 @@ fn click(ui: &AppWindow, x: f32, y: f32) {
     window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
 }
 
+fn tab_center_x(ui: &AppWindow, label: &str) -> f32 {
+    common::tab_center(ui, label).0
+}
+
 #[test]
 fn one_click_on_each_tab_opens_its_page_after_the_opening() {
-    let _surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
     let ui = AppWindow::new().expect("window");
-    // The header's tabs, left-aligned and fixed in size, at y = 32 in a 1280-wide window.
-    let tabs = [(250.0, Page::Benchmark), (372.0, Page::Experiments), (465.0, Page::Settings), (182.0, Page::Home)];
     let opened = Rc::new(RefCell::new(Vec::new()));
     let seen = opened.clone();
     ui.global::<App>().on_navigate(move |page| seen.borrow_mut().push(page));
@@ -31,6 +35,15 @@ fn one_click_on_each_tab_opens_its_page_after_the_opening() {
     // Without motion the opening ends as it starts, as when the launcher has shown itself.
     ui.global::<Ink>().set_motion(false);
     ui.invoke_play_intro();
+    surface.frame();
+
+    let tabs = [
+        (tab_center_x(&ui, "Mods"), Page::Mods),
+        (tab_center_x(&ui, "Settings"), Page::Settings),
+        (tab_center_x(&ui, "Experiments"), Page::Experiments),
+        (tab_center_x(&ui, "Benchmarks"), Page::Benchmark),
+        (tab_center_x(&ui, "PengVIn"), Page::Home),
+    ];
     for (x, _) in tabs {
         click(&ui, x, 32.0);
     }
@@ -40,18 +53,46 @@ fn one_click_on_each_tab_opens_its_page_after_the_opening() {
 }
 
 #[test]
+fn header_centers_pengvin_with_symmetric_wings_and_no_overlap() {
+    let surface = Offscreen::new(1360, 860).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_profile("personal".into());
+    ui.show().expect("show");
+    surface.frame();
+
+    let rects = common::tab_rects(&ui);
+    assert_eq!(
+        rects.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(),
+        vec!["Experiments", "Settings", "PengVIn", "Mods", "Benchmarks"]
+    );
+    let (_, home_x, home_w) = rects[2];
+    let home_cx = home_x + home_w / 2.0;
+    assert!((home_cx - 680.0).abs() <= 1.0, "PengVIn center {home_cx} must sit on 680");
+
+    let settings_right = rects[1].1 + rects[1].2;
+    let mods_left = rects[3].1;
+    let left_gap = home_x - settings_right;
+    let right_gap = mods_left - (home_x + home_w);
+    assert!((left_gap - right_gap).abs() <= 1.0, "flanking gaps differ: {left_gap} vs {right_gap}");
+}
+
+#[test]
 fn a_click_during_the_opening_acts_and_ends_it() {
-    let _surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
     let ui = AppWindow::new().expect("window");
     let opened = Rc::new(RefCell::new(Vec::new()));
     let seen = opened.clone();
     ui.global::<App>().on_navigate(move |page| seen.borrow_mut().push(page));
     ui.show().expect("show");
 
-    // With motion the opening has only begun when the click comes.
+    // Layout first frame with motion still active so the opening has only begun when clicked.
     ui.invoke_play_intro();
+    surface.frame();
+    let settings_x = tab_center_x(&ui, "Settings");
     assert!(!ui.get_intro_over(), "the opening plays");
-    click(&ui, 465.0, 32.0);
+    click(&ui, settings_x, 32.0);
 
     assert_eq!(*opened.borrow(), vec![Page::Settings], "the tab must open on the first click");
     assert!(ui.get_intro_over(), "the click must end the opening");
@@ -63,8 +104,8 @@ fn a_click_on_the_page_or_a_key_ends_the_opening() {
     let ui = AppWindow::new().expect("window");
     ui.show().expect("show");
     ui.invoke_play_intro();
-    // An empty spot of the page, right of the tabs.
-    click(&ui, 900.0, 32.0);
+    // An empty spot on the left side of the header, left of the centered tabs.
+    click(&ui, 100.0, 32.0);
     assert!(ui.get_intro_over(), "a click on the page must end the opening");
 
     let ui = AppWindow::new().expect("window");
@@ -85,9 +126,10 @@ fn a_click_on_a_control_that_is_off_ends_the_opening() {
     ui.global::<App>().on_play(move || *seen.borrow_mut() += 1);
     ui.show().expect("show");
     ui.invoke_play_intro();
-    // Play, off while nothing is ready, on Home's left at y = 269.
+    // Play, off while nothing is ready, on Home's left.
     assert!(!ui.global::<App>().get_ready());
-    click(&ui, 100.0, 269.0);
+    let (px, py) = common::button_center(&ui, "Play");
+    click(&ui, px, py);
     assert_eq!(*played.borrow(), 0, "Play is off");
     assert!(ui.get_intro_over(), "the click falls through to the opening's skip");
 }
@@ -103,7 +145,8 @@ fn play_works_from_the_first_frame_of_the_opening() {
     ui.show().expect("show");
     ui.invoke_play_intro();
     assert!(!ui.get_intro_over(), "the opening plays");
-    click(&ui, 100.0, 269.0);
+    let (px, py) = common::button_center(&ui, "Play");
+    click(&ui, px, py);
     assert_eq!(*played.borrow(), 1, "one click on Play starts the game while the opening still plays");
     assert!(ui.get_intro_over(), "and ends the opening");
 }

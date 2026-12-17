@@ -15,6 +15,7 @@ fn entry(file: &str, name: &str, author: &str, version: &str) -> Entry {
         kerosene: None,
         readme: None,
         data: None,
+        network: false,
     }
 }
 
@@ -45,6 +46,19 @@ fn a_row_is_titled_by_its_metadata_or_by_the_file_without_switch_marks() {
 }
 
 #[test]
+fn a_row_is_captioned_by_its_author_or_else_by_its_kind() {
+    let cases = [
+        ("an author", entry("PengTube/pengtube.so", "PengTube", "ę", "1.0.0"), "", "ę"),
+        ("no author", entry("SixM.so", "SixM", "", "0.2.0"), "", "PengVIn Native"),
+        ("a problem", entry("Broken.so", "Broken", "Ann", "1"), "Rename this file.", "PengVIn Native"),
+    ];
+    for (name, mut entry, problem, want) in cases {
+        entry.problem = problem.into();
+        assert_eq!(entry.row().caption.as_str(), want, "{name}");
+    }
+}
+
+#[test]
 fn a_row_states_the_last_load_and_its_error_only_for_a_time_it_can_place() {
     let cases = [
         (1_765_749_600, None, (false, true)),
@@ -56,6 +70,28 @@ fn a_row_states_the_last_load_and_its_error_only_for_a_time_it_can_place() {
         entry.last = Some(LastLoad { file: entry.file.clone(), at, error: error.map(Into::into) });
         let row = entry.row();
         assert_eq!((row.last_load.is_empty(), row.load_error.is_empty()), want, "{at} {error:?}");
+    }
+}
+
+#[test]
+fn a_row_says_its_mod_uses_the_internet_only_when_its_package_asks_and_can_load() {
+    let cases = [
+        ("asks", "network = true\n", true, true),
+        ("declines", "network = false\n", true, false),
+        ("says-nothing", "", true, false),
+        ("asks-but-its-library-is-missing", "network = true\n", false, false),
+    ];
+    for (id, line, library, want) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let named = if library { "lib.so" } else { "missing.so" };
+        std::fs::write(folder.join("mod.toml"), format!("name = '{id}'\nlibrary = '{named}'\nenabled = false\n{line}")).unwrap();
+        std::fs::write(folder.join("lib.so"), super::kerosene::tests::library(id, "PengVIn")).unwrap();
+        let listing = super::library::list(root.path()).unwrap();
+        let rows: Vec<_> = listing.entries.into_iter().map(|entry| entry.row()).collect();
+        assert_eq!(rows.len(), 1, "{id}");
+        assert_eq!(rows[0].network, want, "{id}");
     }
 }
 

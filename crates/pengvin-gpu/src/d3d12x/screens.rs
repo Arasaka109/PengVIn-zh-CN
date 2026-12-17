@@ -4,8 +4,9 @@
 //! through `screen_look`. `pengvin_loader::screens` keeps the watchers; the list decides when.
 //!
 //! A paint's pixels and a read's are kept in [`HostMemory`], which the mods write and read where
-//! the card does. The first list that lays a paint copies it onto the card too, and lists lay it
-//! from there once that copy is done ([`OnCard`]); the work `screen_look` does stays on the card.
+//! the card does. The first list that lays a paint copies it onto the card and lays it from there,
+//! as do the lists after that copy is done ([`OnCard`]); the work `screen_look` does stays on the
+//! card.
 //! Every buffer goes back to a pool of its kind when the last list that uses it has run.
 
 use std::any::Any;
@@ -220,8 +221,9 @@ pub(crate) fn memory(bytes: usize) -> Option<Box<dyn Memory>> {
 }
 
 /// A paint's pixels and points in host memory, and a copy of them on the card, made by the first
-/// list that lays the paint. Until that list has run, lists lay the paint from host memory; if it
-/// never ran, the next list to lay the paint copies it again.
+/// list that lays the paint, which lays it from that copy. Other lists lay the paint from host
+/// memory until that list has run; if it never ran, the next list to lay the paint copies it
+/// again.
 struct OnCard {
     host: HostMemory,
     card: CardMemory,
@@ -289,9 +291,10 @@ impl Memory for Moving {
     }
 }
 
-/// The buffer `paint` is laid from in `cmd`: its copy on the card once that is done, or else its
-/// host memory, recording the copy onto the card when no list is making it and pushing the word
-/// to say it is done onto `done`. A paint made before the card was up is in ordinary memory, and
+/// The buffer `paint` is laid from in `cmd`: its copy on the card once that is done or when `cmd`
+/// makes it, or else its host memory. The copy onto the card is recorded when no list is making
+/// it, and the word to say it is done pushed onto `done`; [`record`] puts a barrier after the
+/// copies before any paint is laid. A paint made before the card was up is in ordinary memory, and
 /// moves into host memory first.
 fn paint_buffer(
     vk: &Gpu,
@@ -305,11 +308,12 @@ fn paint_buffer(
         if on_card.done() {
             return Some(on_card.card.0.buffer);
         }
-        if !on_card.copying.load(Ordering::Acquire) {
-            hold(Box::new(on_card.copy(vk, cmd, done)));
-            hold(Box::new(Arc::clone(paint)));
+        if on_card.copying.load(Ordering::Acquire) {
+            return Some(on_card.host.buffer.buffer);
         }
-        return Some(on_card.host.buffer.buffer);
+        hold(Box::new(on_card.copy(vk, cmd, done)));
+        hold(Box::new(Arc::clone(paint)));
+        return Some(on_card.card.0.buffer);
     }
     let host = if (&**memory as &dyn Any).is::<HostMemory>() {
         let moving: Box<dyn Memory> = Box::new(Moving);
@@ -321,12 +325,12 @@ fn paint_buffer(
         host.bytes_mut().copy_from_slice(memory.bytes());
         host
     };
-    let buffer = host.buffer.buffer;
     let len = host.len as u64;
     let card = CARD.take(vk, len).map(CardMemory);
     let word = HostMemory::new(vk, 4, 4);
     let (Some(card), Some(word)) = (card, word) else {
         // No room on the card now: laid from host memory, and tried again next time.
+        let buffer = host.buffer.buffer;
         *memory = Box::new(host);
         return Some(buffer);
     };
@@ -338,6 +342,7 @@ fn paint_buffer(
     };
     hold(Box::new(on_card.copy(vk, cmd, done)));
     hold(Box::new(Arc::clone(paint)));
+    let buffer = on_card.card.0.buffer;
     *memory = Box::new(on_card);
     Some(buffer)
 }
@@ -669,7 +674,12 @@ pub(super) fn record(
         .map(|paint| paint_buffer(vk, cmd, paint, &mut done, &mut hold))
         .collect();
     if !done.is_empty() {
-        barrier(vk, cmd, COPY_WRITE, FILL);
+        // The paints copied onto the card are laid from there below, by a copy or `screen_look`.
+        let laid = (
+            FILL.0 | COPY_READ.0 | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            FILL.1 | COPY_READ.1 | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        );
+        barrier(vk, cmd, COPY_WRITE, laid);
         for word in done {
             // SAFETY: a 4-byte buffer the list holds.
             unsafe { (vk.fns.cmd_fill_buffer)(cmd, word, 0, 4, 1) };
@@ -820,6 +830,23 @@ mod tests {
             ran?;
             self.runner.read_image(&image)
         }
+
+        /// Whether a list that is never run would lay `paint` from its copy on the card, and what
+        /// that list held, to keep or drop.
+        fn from_card(&self, paint: &Arc<Paint>) -> (bool, Vec<Box<dyn Send>>) {
+            let mut held = Vec::new();
+            let mut on_card = false;
+            let ctx = self.gpu.ctx;
+            let _never_run = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+                let mut hold = |thing| held.push(thing);
+                let laid = super::paint_buffer(&self.gpu, cmd, paint, &mut Vec::new(), &mut hold);
+                let memory = paint.memory();
+                let card = (&**memory as &dyn std::any::Any).downcast_ref::<OnCard>();
+                on_card = laid.is_some() && laid == card.map(|c| c.card.0.buffer);
+                Err(VkError::InvalidArgument("not run".into()))
+            });
+            (on_card, held)
+        }
     }
 
     fn paint(
@@ -933,5 +960,19 @@ mod tests {
         // From the card now: the host copy no longer says what is laid.
         red.memory().bytes_mut()[..4].copy_from_slice(&[0, 0, 200, 255]);
         assert_eq!(card.lay(std::slice::from_ref(&red), true).unwrap(), laid);
+    }
+
+    #[test]
+    fn a_paint_is_laid_from_the_card_unless_another_list_is_copying_it_there() {
+        let card = Card::new();
+        let red = paint(rect(1, 0, 1, 1), &[[200, 0, 0, 255]], false, &[], 0);
+
+        assert!(card.from_card(&red).0, "by the list that first copies it");
+        assert!(card.from_card(&red).0, "by the list that copies it again");
+        let (_, copying) = card.from_card(&red);
+        assert!(!card.from_card(&red).0, "while another list is copying it");
+        drop(copying);
+        card.lay(std::slice::from_ref(&red), true).unwrap();
+        assert!(card.from_card(&red).0, "once the copy is done");
     }
 }

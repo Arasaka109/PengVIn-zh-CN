@@ -108,6 +108,10 @@ export global Ink {
     out property <length> card-radius: 12px;
     // Off for offscreen captures, so every frame shows a settled state.
     in-out property <bool> motion: true;
+    // Active popup tracking so dropdown triggers keep their hover fill while open without getting stuck.
+    in-out property <int> active-popup: 0;
+    in-out property <int> popup-seq: 10;
+    callback popup-shown();
 }
 
 // Motion tokens: one family of curves and a few durations; nothing loops and nothing moves on idle.
@@ -163,6 +167,7 @@ export component Pressable inherits FocusScope {
     // Hover and press feedback: a light wash on hover, a darker one while pressed, faded in and out. Controls whose
     // shape is not a rounded rectangle, and text links, turn it off and give their own feedback.
     in property <bool> feedback: true;
+    in property <bool> active: false;
     in property <length> feedback-radius: Ink.control-radius;
     in property <bool> focus-ring: true;
     callback activate();
@@ -180,7 +185,7 @@ export component Pressable inherits FocusScope {
     if root.feedback: Rectangle {
         border-radius: root.feedback-radius;
         background: root.pressed ? #000000 : Ink.hover-wash;
-        opacity: !root.enabled ? 0 : root.pressed ? 0.14 : root.hovered ? 0.04 : 0;
+        opacity: !root.enabled ? 0 : root.pressed ? 0.14 : (root.hovered || root.active) ? 0.04 : 0;
         animate opacity { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     }
     if root.focus-ring && Ink.focus-visible && root.has-focus: Rectangle { border-radius: root.feedback-radius; border-width: 2px; border-color: Ink.focus; }
@@ -230,6 +235,7 @@ export component Glyph inherits Path {
         : root.name == "contrast" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 2 V 22 M 12 7 H 17 M 12 12 H 21.5 M 12 17 H 17"
         : root.name == "search" ? "M 11 3 a 8 8 0 1 0 0 16 a 8 8 0 1 0 0 -16 Z M 21 21 L 16.65 16.65"
         : root.name == "alert" ? "M 10.3 3.9 L 1.8 18 a 2 2 0 0 0 1.7 3 h 17 a 2 2 0 0 0 1.7 -3 L 13.7 3.9 a 2 2 0 0 0 -3.4 0 Z M 12 9 v 4 M 12 17 h 0.01"
+        : root.name == "globe" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 2 a 14.5 14.5 0 0 0 0 20 a 14.5 14.5 0 0 0 0 -20 M 2 12 H 22"
         : root.name == "info" ? "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 M 12 16 V 12 M 12 8 h 0.01"
         : root.name == "box" ? "M 21 8 L 12 3 L 3 8 V 16 L 12 21 L 21 16 Z M 3 8 L 12 13 L 21 8 M 12 13 V 21"
         : root.name == "gauge" ? "M 12 14 L 16 10 M 3.34 19 a 10 10 0 1 1 17.32 0"
@@ -248,21 +254,27 @@ export component Action inherits Pressable {
     in property <bool> icon-after;
     // The leading icon leans forward a little on hover, for the one action that starts something.
     in property <bool> nudge;
-    property <bool> tall: root.target-height > Ink.control-height;
-    property <length> glyph: root.tall ? Ink.icon-size-large : Ink.icon-size;
+    in property <length> corner-radius: Ink.control-radius;
+    in property <bool> subtle-edge: false;
+    property <bool> tall: root.target-height >= 54px;
+    in property <length> font-size: root.tall ? Ink.section-size : Ink.body-size;
+    in property <length> icon-size: root.tall ? Ink.icon-size-large : Ink.icon-size;
+    in property <length> icon-gap: Ink.space-2;
+    in property <length> optical-offset: 0px;
+    property <length> glyph: root.icon-size;
     property <color> fg: !root.enabled ? Ink.disabled : root.kind == ActionKind.primary ? Ink.on-accent
         : root.kind == ActionKind.danger ? Ink.warn-text : Ink.text;
-    min-width: caption.preferred-width + (root.icon != "" ? root.glyph + Ink.space-2 : 0px) + root.horizontal-padding * 2;
+    min-width: caption.preferred-width + (root.icon != "" ? root.glyph + root.icon-gap : 0px) + root.horizontal-padding * 2;
     // As wide as the label unless a layout or an explicit width says otherwise.
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     height: root.target-height;
     accessible-role: button;
     accessible-label: Locale.t(root.label);
-    feedback-radius: Ink.control-radius;
+    feedback-radius: root.corner-radius;
     focus-ring: false;
     Rectangle {
-        border-radius: Ink.control-radius;
+        border-radius: root.corner-radius;
         transform-scale: root.pressed && root.enabled ? Motion.press-scale : 1;
         animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
@@ -271,10 +283,13 @@ export component Action inherits Pressable {
             : root.kind == ActionKind.danger ? (root.hovered ? Ink.control : transparent)
             : root.kind == ActionKind.quiet ? (root.hovered ? Ink.control : transparent)
             : (root.hovered ? Ink.control-hover : Ink.control);
-        border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.kind == ActionKind.danger ? 1px : 0px;
-        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.warn;
+        border-width: (Ink.focus-visible && root.has-focus) ? 2px : (root.kind == ActionKind.danger || root.subtle-edge) ? 1px : 0px;
+        border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus
+            : root.kind == ActionKind.danger ? Ink.warn
+            : root.kind == ActionKind.primary ? Ink.accent-hover.transparentize(40%)
+            : Ink.line.transparentize(15%);
         HorizontalLayout {
-                alignment: center; spacing: Ink.space-2;
+                alignment: center; spacing: root.icon-gap; padding-right: root.optical-offset;
                 if root.icon != "" && !root.icon-after: VerticalLayout { alignment: center; Rectangle {
                     width: root.glyph; height: root.glyph;
                     Glyph {
@@ -284,7 +299,7 @@ export component Action inherits Pressable {
                 caption := Text {
                     text: Locale.t(root.label);
                     color: root.fg;
-                    font-size: root.tall ? Ink.section-size : Ink.body-size;
+                    font-size: root.font-size;
                     font-weight: root.tall ? Ink.bold : Ink.semibold;
                     vertical-alignment: center;
                 }
@@ -363,15 +378,17 @@ export component Tab inherits Pressable {
     in property <bool> selected;
     // A small accent dot after the label, for something waiting there.
     in property <bool> dot;
+    in property <length> pad-x: Ink.space-3;
+    in property <length> min-tab-width: 0px;
     // Where the label sits, for the underline the tab bar slides between tabs.
     out property <{x: length, w: length}> indicator: {x: caption.absolute-position.x, w: caption.width};
     height: Ink.header-height;
-    min-width: caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + Ink.space-3 * 2;
+    min-width: max(root.min-tab-width, caption.preferred-width + (root.dot ? Ink.space-3 : 0px) + root.pad-x * 2);
     preferred-width: self.min-width;
     feedback: false; focus-ring: false;
     accessible-role: tab; accessible-label: Locale.t(root.label); accessible-item-selected: root.selected;
     caption := Text {
-        x: Ink.space-3;
+        x: (parent.width - self.width - (root.dot ? Ink.space-3 : 0px)) / 2;
         text: Locale.t(root.label);
         color: root.selected ? Ink.text : root.hovered ? Ink.text.transparentize(15%) : Ink.muted;
         animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
@@ -423,16 +440,18 @@ export component Segmented inherits Rectangle {
     callback picked(int);
     property <length> share: (root.width - Ink.space-1 * (root.model.length + 1)) / max(1, root.model.length);
     height: Ink.control-height;
-    background: Ink.control;
+    background: Ink.well;
+    border-width: 1px;
+    border-color: Ink.line;
     border-radius: Ink.control-radius;
     accessible-role: AccessibleRole.tab-list; accessible-label: Locale.t(root.label);
-    // The chosen option's thumb, which slides to the next choice.
+    // The chosen option's thumb, which slides to the next choice and eases out softly.
     if root.current >= 0: Rectangle {
         x: Ink.space-1 + root.current * (root.share + Ink.space-1); y: Ink.space-1;
         width: root.share; height: parent.height - Ink.space-1 * 2;
         border-radius: Ink.control-radius - Ink.space-1 / 2;
-        background: Ink.raised; border-width: 1px; border-color: Ink.line;
-        animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
+        background: Ink.accent;
+        animate x { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
     }
     HorizontalLayout {
         padding: Ink.space-1; spacing: Ink.space-1;
@@ -449,10 +468,10 @@ export component Segmented inherits Rectangle {
                 border-color: Ink.focus;
                 animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
                 Text {
-                    text: Locale.t(option); color: i == root.current ? Ink.text : Ink.muted;
+                    text: Locale.t(option); color: i == root.current ? Ink.on-accent : Ink.muted;
                     font-size: Ink.label-size; font-weight: i == root.current ? Ink.semibold : Ink.medium;
                     horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-                    animate color { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
+                    animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
                 }
             }
         }
@@ -538,16 +557,17 @@ export component Select inherits Rectangle {
     in property <int> current-index: -1;
     in property <string> display-value: root.current-index >= 0 ? root.model[root.current-index] : "";
     callback picked(int);
-    height: Ink.control-height; background: hover.has-hover && root.enabled ? Ink.control-hover : Ink.control; border-radius: Ink.control-radius;
+    property <int> popup-token: -1;
+    height: Ink.control-height; background: (hover.has-hover || (Ink.active-popup != 0 && Ink.active-popup == root.popup-token)) && root.enabled ? Ink.control-hover : Ink.control; border-radius: Ink.control-radius;
     border-width: Ink.focus-visible && box.has-focus ? 2px : box.has-focus ? 1px : 0px;
     border-color: Ink.focus-visible && box.has-focus ? Ink.focus : Ink.accent;
     animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     changed current-index => { box.current-index = root.current-index; }
     box := ComboBox { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; opacity: 0; enabled: root.enabled; model: root.model; current-index: root.current-index;
-        selected(value) => { root.picked(self.current-index); self.current-index = root.current-index; } }
+        selected(value) => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } root.picked(self.current-index); self.current-index = root.current-index; } }
     // The pointer cursor, as on every other control: Slint's ComboBox keeps the arrow, so a click lands here and
     // opens its list.
-    hover := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { box.focus(); box.accessible-action-expand(); } }
+    hover := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; box.focus(); box.accessible-action-expand(); Ink.popup-shown(); } }
     Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
     Glyph { x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: Ink.muted; }
 }

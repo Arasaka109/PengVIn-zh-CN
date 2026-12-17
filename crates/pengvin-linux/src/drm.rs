@@ -372,6 +372,75 @@ fn card_connectors(file: &File, out: &mut Vec<ConnectorInfo>) {
     }
 }
 
+/// Extracts the ASCII monitor product name from raw EDID descriptor blocks (tag `0xFC`, else `0xFE`).
+pub fn parse_edid_monitor_name(edid: &[u8]) -> Option<String> {
+    if edid.len() < 128 || edid[..8] != [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00] {
+        return None;
+    }
+    for wanted in [0xfc, 0xfe] {
+        for offset in [54usize, 72, 90, 108] {
+            let block = &edid[offset..offset + 18];
+            if block[..4] == [0x00, 0x00, 0x00, wanted] {
+                let raw = &block[5..18];
+                let end = raw.iter().position(|&b| b == b'\n' || b == 0).unwrap_or(raw.len());
+                let Ok(raw_text) = std::str::from_utf8(&raw[..end]) else {
+                    continue;
+                };
+                let text = raw_text.trim();
+                if !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Maps connected DRM connector port names (such as `DP-1`, `HDMI-A-1`) to their EDID display
+/// names from `/sys/class/drm`, returning an empty map when sysfs entries are unavailable.
+/// Ambiguous port names shared across multiple connected GPUs are omitted so callers fall back
+/// to the port name rather than picking the wrong monitor's name.
+pub fn connector_display_names() -> std::collections::HashMap<String, String> {
+    let mut map: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return std::collections::HashMap::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((_, port)) = dir_name.split_once('-') else {
+            continue;
+        };
+        if !dir_name.starts_with("card") || port.starts_with("Writeback") {
+            continue;
+        }
+        let Ok(status) = std::fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        if status.trim() != "connected" {
+            continue;
+        }
+        let Ok(edid) = std::fs::read(path.join("edid")) else {
+            continue;
+        };
+        if let Some(name) = parse_edid_monitor_name(&edid) {
+            match map.get_mut(port) {
+                None => {
+                    map.insert(port.to_owned(), Some(name));
+                }
+                Some(existing) if existing.as_deref() != Some(name.as_str()) => {
+                    *existing = None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    map.into_iter().filter_map(|(k, v)| v.map(|name| (k, name))).collect()
+}
+
 /// Lists connected DRM display connectors across `/dev/dri/card*` with their `vrr_capable`
 /// property and active CRTC refresh rate. Returns an empty vector when DRM nodes are unavailable.
 pub fn connected_connectors() -> Vec<ConnectorInfo> {
@@ -472,5 +541,24 @@ mod tests {
         for (case, mode, want) in modes {
             assert_eq!(mode_refresh_hz(&mode), want, "{case}");
         }
+    }
+
+    #[test]
+    fn extracts_edid_monitor_product_name() {
+        let mut edid = vec![0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[54..59].copy_from_slice(&[0x00, 0x00, 0x00, 0xfc, 0x00]);
+        edid[59..72].copy_from_slice(b"AW3423DWF\n   ");
+        assert_eq!(parse_edid_monitor_name(&edid).as_deref(), Some("AW3423DWF"));
+        assert_eq!(parse_edid_monitor_name(&edid[..64]), None);
+
+        // Non-UTF-8 0xFC block should fall through to remaining 0xFE descriptor instead of aborting.
+        let mut fallback = vec![0u8; 128];
+        fallback[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        fallback[54..59].copy_from_slice(&[0x00, 0x00, 0x00, 0xfc, 0x00]);
+        fallback[59..72].copy_from_slice(&[0xff, 0xfe, b'\n', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        fallback[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xfe, 0x00]);
+        fallback[77..90].copy_from_slice(b"LG ULTRAGEAR\n");
+        assert_eq!(parse_edid_monitor_name(&fallback).as_deref(), Some("LG ULTRAGEAR"));
     }
 }

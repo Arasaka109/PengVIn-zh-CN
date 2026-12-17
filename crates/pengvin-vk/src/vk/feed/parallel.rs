@@ -1,10 +1,10 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
+
+use pengvin_linux::work_pool::{self, MAX_THREADS};
 
 use super::PAGE;
-
-const MAX_THREADS: usize = 8;
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
@@ -75,7 +75,6 @@ enum Task {
         jobs: usize,
         entries: usize,
         len: usize,
-        threads: usize,
         direct_dst: usize,
     },
     Patch {
@@ -85,25 +84,15 @@ enum Task {
     },
 }
 
-struct JobState {
-    generation: u64,
-    task: Option<Task>,
-}
-
 #[cfg(target_arch = "x86_64")]
 struct SyncCell(UnsafeCell<WorkerDiffOut>);
 
-// SAFETY: Each thread `t` exclusively writes `outs[t]` while its slice is active; after
-// `remaining` reaches 0 with Acquire/Release synchronization, the caller reads all slices under
-// `dispatch_lock`.
+// SAFETY: Each thread `t` exclusively writes `outs[t]` while `work_pool::run` is active; after
+// `work_pool::run` returns, the caller reads all slices under `dispatch_lock`.
 #[cfg(target_arch = "x86_64")]
 unsafe impl Sync for SyncCell {}
 
 struct Shared {
-    state: Mutex<JobState>,
-    wake: Condvar,
-    done: Condvar,
-    remaining: AtomicUsize,
     #[cfg(target_arch = "x86_64")]
     next_diff: AtomicUsize,
     #[cfg(target_arch = "x86_64")]
@@ -116,8 +105,8 @@ struct Shared {
 }
 
 // SAFETY: `diff_entries` is resized only by the caller under `dispatch_lock` before dispatch,
-// written at pairwise-disjoint indices via `next_diff.fetch_add`, and read only after `remaining`
-// reaches 0 under `dispatch_lock`.
+// written at pairwise-disjoint indices via `next_diff.fetch_add`, and read only after
+// `work_pool::run` returns under `dispatch_lock`.
 unsafe impl Sync for Shared {}
 
 struct FeedPool {
@@ -271,26 +260,12 @@ impl Shared {
 }
 
 static POOL: LazyLock<FeedPool> = LazyLock::new(|| {
-    // Use at most half the host's hardware threads (capped at MAX_THREADS) so feed diffing leaves
-    // headroom for the title's threads and pipeline compilation on 6- and 8-core CPUs.
-    let max_workers = (std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        / 2)
-        .clamp(1, MAX_THREADS)
-        - 1;
+    let threads = work_pool::threads();
     #[cfg(target_arch = "x86_64")]
-    let diff_outs: Box<[SyncCell]> = (0..max_workers + 1)
+    let diff_outs: Box<[SyncCell]> = (0..threads)
         .map(|_| SyncCell(UnsafeCell::new(WorkerDiffOut::new())))
         .collect();
     let shared: &'static Shared = Box::leak(Box::new(Shared {
-        state: Mutex::new(JobState {
-            generation: 0,
-            task: None,
-        }),
-        wake: Condvar::new(),
-        done: Condvar::new(),
-        remaining: AtomicUsize::new(0),
         #[cfg(target_arch = "x86_64")]
         next_diff: AtomicUsize::new(0),
         #[cfg(target_arch = "x86_64")]
@@ -301,49 +276,6 @@ static POOL: LazyLock<FeedPool> = LazyLock::new(|| {
         #[cfg(target_arch = "x86_64")]
         diff_entries: UnsafeCell::new(Vec::with_capacity(4096)),
     }));
-    // Count only workers that actually spawned; failed spawns must not be awaited in `dispatch`.
-    let mut threads = 1usize;
-    for wid in 0..max_workers {
-        let tid = threads;
-        let spawned = std::thread::Builder::new()
-            .name(format!("pengvin-feed-{wid}"))
-            .spawn(move || {
-                let mut seen_gen = 0u64;
-                loop {
-                    let task = {
-                        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.generation == seen_gen || guard.task.is_none() {
-                            guard = shared.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        }
-                        seen_gen = guard.generation;
-                        guard.task.unwrap()
-                    };
-                    let active = match task {
-                        #[cfg(target_arch = "x86_64")]
-                        Task::Diff { threads, .. } => threads,
-                        Task::Patch { threads, .. } => threads,
-                    };
-                    if tid < active {
-                        // SAFETY: `task` stays alive until `remaining` reaches 0.
-                        unsafe { shared.run_slice(tid, task) };
-                        if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            let _guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            shared.done.notify_one();
-                        }
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) => threads += 1,
-            Err(error) => {
-                tracing::warn!(
-                    wid,
-                    %error,
-                    "feed worker thread failed to spawn; continuing with fewer workers"
-                );
-            }
-        }
-    }
     FeedPool {
         dispatch_lock: Mutex::new(()),
         threads,
@@ -353,38 +285,11 @@ static POOL: LazyLock<FeedPool> = LazyLock::new(|| {
 
 impl FeedPool {
     unsafe fn dispatch(&self, task: Task, active_threads: usize) {
-        let active_workers = active_threads - 1;
-        if active_workers == 0 {
-            // SAFETY: caller guarantees task pointers are valid.
-            unsafe { self.shared.run_slice(0, task) };
-            return;
-        }
-        self.shared.remaining.store(active_workers, Ordering::Release);
-        {
-            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.task = Some(task);
-            self.shared.wake.notify_all();
-        }
-        // Calling thread participates as slice 0.
-        // SAFETY: caller guarantees task pointers are valid.
-        unsafe { self.shared.run_slice(0, task) };
-        for _ in 0..512 {
-            if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        if self.shared.remaining.load(Ordering::Acquire) != 0 {
-            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while self.shared.remaining.load(Ordering::Acquire) != 0 {
-                guard = self.shared.done.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-            guard.task = None;
-        } else {
-            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.task = None;
-        }
+        let shared = self.shared;
+        work_pool::run(active_threads, move |tid| {
+            // SAFETY: caller guarantees task pointers stay valid across `dispatch`.
+            unsafe { shared.run_slice(tid, task) };
+        });
     }
 }
 
@@ -440,7 +345,6 @@ pub(super) unsafe fn run_diff_batch<R>(
         jobs: jobs.as_ptr() as usize,
         entries: entries_vec.as_mut_ptr() as usize,
         len: jobs.len(),
-        threads: active,
         direct_dst,
     };
     // SAFETY: `jobs` and `entries_vec` stay live across `dispatch`, and caller guarantees all `src`/`was` pointers.
@@ -533,13 +437,6 @@ mod tests {
     #[test]
     fn single_thread_pool_runs_patch_inline_without_workers() {
         let shared: &'static Shared = Box::leak(Box::new(Shared {
-            state: Mutex::new(JobState {
-                generation: 0,
-                task: None,
-            }),
-            wake: Condvar::new(),
-            done: Condvar::new(),
-            remaining: AtomicUsize::new(0),
             #[cfg(target_arch = "x86_64")]
             next_diff: AtomicUsize::new(0),
             #[cfg(target_arch = "x86_64")]

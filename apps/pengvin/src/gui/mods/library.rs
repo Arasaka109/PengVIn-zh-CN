@@ -48,6 +48,8 @@ pub(super) struct Entry {
     pub readme: Option<PathBuf>,
     /// The folder a package keeps its files in, `.pengvin/data/<id>`.
     pub data: Option<PathBuf>,
+    /// Its programs may use the network.
+    pub network: bool,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -164,6 +166,7 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
             kerosene: None,
             readme: None,
             data: None,
+            network: false,
         };
     };
     let inspection = regular(&path).and_then(|f| inspect(f, &path));
@@ -207,7 +210,8 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
     let last = last_load(records, file, has_disabled_suffix && !item.packaged, modified);
     let kerosene = super::kerosene::find(root, file, label, &meta);
     let data = item.packaged.then(|| mods::data_dir(root, &path)).flatten();
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data }
+    let network = item.network;
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network }
 }
 
 #[derive(Default)]

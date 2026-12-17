@@ -59,7 +59,7 @@ export global App {
     callback save-bindings();
     callback discard-bindings();
     in-out property <Page> page;
-    out property <int> main-tab: root.page == Page.home ? 0 : root.page == Page.benchmark || root.page == Page.details ? 1 : root.page == Page.experiments ? 2 : root.page == Page.mods ? 4 : 3;
+    out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
     out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy;
@@ -76,9 +76,14 @@ export global App {
     in-out property <string> success;
     changed message => { if root.message != "" { root.success = ""; } }
     in property <bool> ready;
+    in property <Mark> checks-mark;
     in property <string> headline;
     in property <string> caption;
     in property <[CheckItem]> checks;
+    in-out property <bool> checks-open;
+    in-out property <bool> setup-open;
+    callback open-checks();
+    callback open-setup();
     in property <string> last-title;
     in property <string> last-detail;
     in property <bool> last-bad;
@@ -223,6 +228,12 @@ export global App {
     in property <[string]> gpus;
     in property <int> gpu;
     callback select-gpu(int);
+    // Monitors for output display selection ("Automatic" first) and target console mode (0 = Series S, 1 = Series X).
+    in property <[string]> monitors: ["Automatic"];
+    in property <int> monitor;
+    in property <int> console-mode: 1;
+    callback select-monitor(int);
+    callback select-console(int);
     callback create-profile(string);
     callback play();
     callback benchmark();
@@ -302,7 +313,13 @@ component JobPill inherits Pressable {
     min-width: 120px; preferred-width: min(caption.preferred-width + Ink.space-8, 240px); max-width: 240px; horizontal-stretch: 0;
     feedback-radius: self.height / 2;
     accessible-role: button; accessible-label: root.status;
-    activate => { App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.previewing ? Page.dev : App.activity == Activity.updating ? Page.updates : App.activity == Activity.benchmarking ? Page.benchmark : Page.setup); }
+    activate => {
+        if App.activity == Activity.setting-up {
+            App.open-setup();
+        } else {
+            App.navigate(App.activity == Activity.playing ? (App.preparing ? Page.home : Page.logs) : App.activity == Activity.previewing ? Page.dev : App.activity == Activity.updating ? Page.updates : Page.benchmark);
+        }
+    }
     Rectangle {
         border-radius: parent.height / 2; background: Ink.control; clip: true;
         Rectangle { x: 0; width: parent.width * App.job-progress; background: Ink.accent.transparentize(78%); animate width { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; } }
@@ -324,45 +341,150 @@ component StopAction inherits Action {
     activate => { if App.force-available { App.force-stop(); } else { App.stop(); } }
 }
 
-// Which card Play runs the title on; shown beside Play only when there is more than one.
-component GpuPicker inherits Pressable {
-    height: Ink.hero-height;
-    min-width: 160px; preferred-width: min(name.preferred-width + Ink.space-8 + Ink.space-8, 260px); max-width: 260px; horizontal-stretch: 0;
-    feedback-radius: Ink.control-radius;
+// Quick pre-launch overrides: output display, GPU, and console mode (Series S / Series X).
+component QuickSettingsPicker inherits Pressable {
+    min-width: 184px;
+    horizontal-stretch: 1;
+    height: 48px;
+    property <int> popup-token: -1;
+    property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
+    feedback: false;
+    focus-ring: false;
     enabled: App.free;
-    accessible-role: combobox; accessible-label: "Graphics card " + App.gpus[App.gpu];
-    activate => { menu.show(); }
+    accessible-role: combobox; accessible-label: "Quick settings";
+    activate => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; menu.show(); Ink.popup-shown(); }
     Rectangle {
-        border-radius: Ink.control-radius; background: parent.hovered ? Ink.control-hover : Ink.control;
+        border-radius: Ink.control-radius + 2px;
+        background: parent.hovered || root.menu-open ? Ink.control-hover : Ink.control;
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 1px;
+        border-color: Ink.focus-visible && parent.has-focus ? Ink.focus : Ink.line.transparentize(15%);
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         HorizontalLayout {
-            padding-left: Ink.space-4; padding-right: Ink.space-3; spacing: Ink.space-2;
-            VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
-            name := Text { text: App.gpus[App.gpu]; color: App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; } }
+            alignment: center; padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
+            VerticalLayout { alignment: center; Glyph { name: "sliders"; colour: App.free ? Ink.muted : Ink.disabled; width: Ink.icon-size; height: Ink.icon-size; } }
+            Text { text: "Quick settings"; color: App.free ? Ink.text : Ink.disabled; font-size: Ink.body-size; font-weight: Ink.semibold; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: App.free ? Ink.muted : Ink.disabled; width: Ink.icon-size; height: Ink.icon-size; } }
         }
     }
     menu := PopupWindow {
         close-policy: PopupClosePolicy.close-on-click-outside;
-        x: 0; y: parent.height + Ink.space-2;
-        width: max(parent.width, 220px);
+        x: 0px; y: parent.height + Ink.space-2;
+        width: 316px;
         Rectangle {
+            property <bool> open;
+            init => { self.open = true; }
+            opacity: self.open ? 1 : 0;
+            transform-scale: self.open ? 1 : 0.96;
+            transform-origin: { x: Ink.space-6, y: 0px };
+            animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
             background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
             drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
             VerticalLayout {
-                padding: Ink.space-1 + 2px; spacing: 2px;
-                HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Graphics card"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
-                for g[i] in App.gpus: Pressable {
-                    height: 40px;
-                    accessible-role: AccessibleRole.list-item; accessible-label: g; accessible-item-selected: i == App.gpu;
-                    activate => { menu.close(); App.select-gpu(i); }
-                    Rectangle {
-                        border-radius: Ink.control-radius - 2px; background: i == App.gpu ? Ink.selected : transparent;
-                        HorizontalLayout {
-                            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
-                            Text { text: g; color: Ink.text; font-size: Ink.label-size; font-weight: i == App.gpu ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                            if i == App.gpu: VerticalLayout { alignment: center; Glyph { name: "check"; colour: Ink.accent; } }
+                padding: Ink.space-2; spacing: Ink.space-2;
+                // 1. Output display
+                VerticalLayout {
+                    spacing: Ink.space-1;
+                    HorizontalLayout { padding-left: Ink.space-2; padding-top: Ink.space-1;
+                        Text { text: "Output display"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                    }
+                    if App.monitors.length > 0: Rectangle {
+                        height: App.monitors.length * 36px - 2px;
+                        if App.monitor >= 0 && App.monitor < App.monitors.length: Rectangle {
+                            x: 0px; width: parent.width; height: 34px;
+                            y: App.monitor * 36px;
+                            border-radius: Ink.control-radius - 2px;
+                            background: Ink.accent;
+                            animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
                         }
+                        for m[i] in App.monitors: Pressable {
+                            x: 0px; width: parent.width; y: i * 36px; height: 34px; enabled: App.free;
+                            feedback: false; focus-ring: false;
+                            accessible-role: AccessibleRole.list-item; accessible-label: m; accessible-item-selected: i == App.monitor;
+                            activate => { App.select-monitor(i); }
+                            Rectangle {
+                                border-radius: Ink.control-radius - 2px;
+                                background: i != App.monitor && parent.hovered ? Ink.control : transparent;
+                                border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+                                border-color: Ink.focus;
+                                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+                                HorizontalLayout {
+                                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
+                                    VerticalLayout { alignment: center; Glyph { name: "monitor"; colour: i == App.monitor ? Ink.on-accent : Ink.muted; width: 14px; height: 14px; } }
+                                    Text { text: m; color: i == App.monitor ? Ink.on-accent : App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: i == App.monitor ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Glyph {
+                                            name: "check"; colour: Ink.on-accent; width: 14px; height: 14px;
+                                            opacity: i == App.monitor ? 1 : 0;
+                                            animate opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                // 2. GPU
+                VerticalLayout {
+                    spacing: Ink.space-1;
+                    HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
+                        Text { text: "GPU"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                    }
+                    if App.gpus.length == 0: HorizontalLayout {
+                        padding-left: Ink.space-3; height: 34px;
+                        Text { text: "System default"; color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
+                    }
+                    if App.gpus.length > 0: Rectangle {
+                        height: App.gpus.length * 36px - 2px;
+                        if App.gpu >= 0 && App.gpu < App.gpus.length: Rectangle {
+                            x: 0px; width: parent.width; height: 34px;
+                            y: App.gpu * 36px;
+                            border-radius: Ink.control-radius - 2px;
+                            background: Ink.accent;
+                            animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
+                        }
+                        for g[i] in App.gpus: Pressable {
+                            x: 0px; width: parent.width; y: i * 36px; height: 34px; enabled: App.free;
+                            feedback: false; focus-ring: false;
+                            accessible-role: AccessibleRole.list-item; accessible-label: g; accessible-item-selected: i == App.gpu;
+                            activate => { App.select-gpu(i); }
+                            Rectangle {
+                                border-radius: Ink.control-radius - 2px;
+                                background: i != App.gpu && parent.hovered ? Ink.control : transparent;
+                                border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+                                border-color: Ink.focus;
+                                animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+                                HorizontalLayout {
+                                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-2;
+                                    VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: i == App.gpu ? Ink.on-accent : Ink.muted; width: 14px; height: 14px; } }
+                                    Text { text: g; color: i == App.gpu ? Ink.on-accent : App.free ? Ink.text : Ink.disabled; font-size: Ink.label-size; font-weight: i == App.gpu ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Glyph {
+                                            name: "check"; colour: Ink.on-accent; width: 14px; height: 14px;
+                                            opacity: i == App.gpu ? 1 : 0;
+                                            animate opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                // 3. Console mode (Series S or Series X)
+                VerticalLayout {
+                    spacing: Ink.space-2; padding-bottom: 2px;
+                    HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
+                        Text { text: "Console mode"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                    }
+                    Segmented {
+                        label: "Console mode";
+                        model: ["Series S", "Series X"];
+                        current: App.console-mode;
+                        enabled: App.free;
+                        picked(index) => { App.select-console(index); }
                     }
                 }
             }
@@ -373,11 +495,18 @@ component GpuPicker inherits Pressable {
 component ProfileSwitcher inherits Pressable {
     height: Ink.pill-height;
     min-width: 120px; preferred-width: min(name.preferred-width + Ink.space-8 + Ink.space-5, 240px); max-width: 240px; horizontal-stretch: 0;
-    feedback-radius: Ink.control-radius;
+    property <int> popup-token: -1;
+    property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
+    feedback: false;
+    focus-ring: false;
     accessible-role: combobox; accessible-label: "Profile " + App.profile;
-    activate => { menu.show(); }
+    activate => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; menu.show(); Ink.popup-shown(); }
     Rectangle {
-        border-radius: Ink.control-radius; background: parent.hovered ? Ink.control-hover : Ink.control;
+        border-radius: 18px;
+        background: parent.hovered || root.menu-open ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        border-color: Ink.focus;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000040;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         HorizontalLayout {
             padding-left: Ink.space-3 + 2px; padding-right: Ink.space-3; spacing: Ink.space-2;
@@ -412,7 +541,7 @@ component ProfileSwitcher inherits Pressable {
                         for p[i] in App.profiles: Pressable {
                             height: 40px; enabled: App.free;
                             accessible-role: AccessibleRole.list-item; accessible-label: p.name; accessible-item-selected: p.active;
-                            activate => { menu.close(); App.select-profile(i); }
+                            activate => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.select-profile(i); }
                             Rectangle {
                                 border-radius: Ink.control-radius - 2px; background: p.active ? Ink.selected : transparent;
                                 HorizontalLayout {
@@ -429,7 +558,7 @@ component ProfileSwitcher inherits Pressable {
                 Pressable {
                     height: 40px;
                     accessible-role: button; accessible-label: "Manage profiles";
-                    activate => { menu.close(); App.navigate(Page.profiles); }
+                    activate => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.navigate(Page.profiles); }
                     HorizontalLayout {
                         padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "sliders"; colour: Ink.muted; width: 14px; height: 14px; } }
@@ -446,6 +575,7 @@ component ProfileSwitcher inherits Pressable {
 component Wordmark inherits Image {
     in property <length> size: Ink.display-size;
     height: self.size; width: self.size * 2166 / 577;
+    preferred-width: self.width; preferred-height: self.height;
     source: Ink.theme == Theme.light ? @image-url("../assets/pengvin-wordmark-ink.svg") : @image-url("../assets/brand/wordmark-pengvin.svg");
     image-fit: contain;
 }
@@ -468,38 +598,80 @@ component ShoulderHint inherits Rectangle {
     Text { y: 2px; height: parent.height - 2px; text: root.label; color: root.ink; font-size: 11px; font-weight: Ink.semibold; horizontal-alignment: center; vertical-alignment: center; }
 }
 
+component WordmarkTab inherits Pressable {
+    in property <bool> selected;
+    in property <length> size: Ink.section-size + 5px;
+    in property <length> pad-x: Ink.space-4;
+    out property <{x: length, w: length}> indicator: {x: mark.absolute-position.x, w: mark.width};
+    height: Ink.header-height;
+    min-width: mark.width + root.pad-x * 2;
+    preferred-width: self.min-width;
+    feedback: false; focus-ring: false;
+    accessible-role: tab; accessible-label: "PengVIn"; accessible-item-selected: root.selected;
+    mark := Wordmark {
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px + 1px;
+        size: root.size;
+        accessible-role: AccessibleRole.none;
+    }
+    if Ink.focus-visible && root.has-focus: Rectangle { border-radius: Ink.control-radius; border-width: 2px; border-color: Ink.focus; }
+}
+
+component HeaderDivider inherits Rectangle {
+    width: 1px; height: 18px;
+    background: Ink.line;
+}
+
 component Header inherits Rectangle {
     height: Ink.header-height; background: Ink.page;
     property <bool> showing-job: (App.page == Page.dev && App.activity == Activity.previewing)
         || (App.page == Page.updates && App.activity == Activity.updating)
+        || (App.setup-open && App.activity == Activity.setting-up)
         || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
+    property <length> pad: Ink.page-padding - Ink.space-1;
+    property <bool> tight: root.width < 1180px;
+    // Center PengVIn in the header while preventing the right wing from colliding with active job/profile pills on narrow windows.
+    property <length> ideal-home-x: (root.width - tab-home.preferred-width) / 2;
+    property <length> min-home-x: root.pad + left-wing.preferred-width;
+    property <length> max-home-x: max(root.min-home-x, root.width - root.pad - utils.preferred-width - Ink.space-4 - right-wing.preferred-width - tab-home.preferred-width);
+    property <length> home-x: clamp(root.ideal-home-x, root.min-home-x, root.max-home-x);
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
-    HorizontalLayout {
-        padding-left: Ink.page-padding - Ink.space-1; padding-right: Ink.page-padding - Ink.space-1; spacing: Ink.space-4;
-        HorizontalLayout {
-            spacing: Ink.space-3; alignment: start; horizontal-stretch: 0;
-            VerticalLayout { alignment: center; Wordmark { size: Ink.section-size + 3px; accessible-role: AccessibleRole.text; accessible-label: "PengVIn"; } }
+    left-wing := HorizontalLayout {
+        x: root.home-x - self.width; y: 0px; width: self.preferred-width; height: parent.height;
+        spacing: 0px;
+        if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
+            padding-right: Ink.space-2;
+            VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: App.main-tab > 0; } }
         }
-        Rectangle { width: Ink.space-3; }
-        HorizontalLayout {
-            spacing: 0px; horizontal-stretch: 0;
-            tab-home := Tab { label: "Play"; selected: App.page == Page.home; activate => { App.navigate(Page.home); } }
-            tab-benchmark := Tab { label: "Benchmarks"; selected: App.main-tab == 1; activate => { App.navigate(Page.benchmark); } }
-            tab-experiments := Tab { label: "Experiments"; dot: Lab.working; selected: App.main-tab == 2; activate => { App.navigate(Page.experiments); } }
-            tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; selected: App.main-tab == 3; activate => { App.navigate(Page.settings); } }
-            tab-mods := Tab { label: "Mods"; selected: App.main-tab == 4; activate => { App.navigate(Page.mods); } }
-            if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
-                padding-left: Ink.space-3; spacing: Ink.space-1;
-                VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: !tab-home.selected; } }
-                VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: !tab-mods.selected; } }
-            }
+        tab-experiments := Tab { label: "Experiments"; dot: Lab.working; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 0; activate => { App.navigate(Page.experiments); } }
+        tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 1; activate => { App.navigate(Page.settings); } }
+        VerticalLayout { alignment: center; padding-left: Ink.space-2; padding-right: Ink.space-1; HeaderDivider {} }
+    }
+    tab-home := WordmarkTab {
+        x: root.home-x; y: 0px; width: self.preferred-width;
+        pad-x: root.tight ? Ink.space-3 : Ink.space-4;
+        selected: App.main-tab == 2;
+        activate => { App.navigate(Page.home); }
+    }
+    right-wing := HorizontalLayout {
+        x: root.home-x + tab-home.width; y: 0px; width: self.preferred-width; height: parent.height;
+        spacing: 0px;
+        VerticalLayout { alignment: center; padding-left: Ink.space-1; padding-right: Ink.space-2; HeaderDivider {} }
+        tab-mods := Tab { label: "Mods"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 3; activate => { App.navigate(Page.mods); } }
+        tab-benchmark := Tab { label: "Benchmarks"; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 4; activate => { App.navigate(Page.benchmark); } }
+        if Ink.controller-active && Nav.controller-family != ControllerFamily.disconnected: HorizontalLayout {
+            padding-left: Ink.space-2;
+            VerticalLayout { alignment: center; ShoulderHint { label: Nav.right-shoulder; right: true; available: App.main-tab < 4; } }
         }
-        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+    }
+    utils := HorizontalLayout {
+        x: root.width - root.pad - self.width; y: 0px; width: self.preferred-width; height: parent.height;
+        spacing: Ink.space-3;
         if App.job != "" && !root.showing-job: VerticalLayout { alignment: center; JobPill {} }
         if App.page != Page.bindings: VerticalLayout { alignment: center; ProfileSwitcher {} }
     }
     // One accent underline that slides to the chosen tab.
-    property <{x: length, w: length}> indicator: tab-home.selected ? tab-home.indicator : tab-benchmark.selected ? tab-benchmark.indicator : tab-experiments.selected ? tab-experiments.indicator : tab-mods.selected ? tab-mods.indicator : tab-settings.indicator;
+    property <{x: length, w: length}> indicator: tab-home.selected ? tab-home.indicator : tab-mods.selected ? tab-mods.indicator : tab-settings.selected ? tab-settings.indicator : tab-experiments.selected ? tab-experiments.indicator : tab-benchmark.indicator;
     Rectangle {
         x: root.indicator.x - root.absolute-position.x; width: root.indicator.w;
         y: parent.height - 2px; height: 2px; border-radius: 1px; background: Ink.accent;
@@ -515,10 +687,13 @@ component StatusRow inherits Pressable {
     property <bool> open;
     enabled: root.opens;
     feedback: root.opens;
+    feedback-radius: Ink.control-radius;
     activate => { root.open = !root.open; }
     min-height: Ink.row-height;
     HorizontalLayout {
-        padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
+        padding-left: Ink.space-4; padding-right: Ink.space-4;
+        padding-top: Ink.space-3 + 2px; padding-bottom: Ink.space-3 + 2px;
+        spacing: Ink.space-3;
         VerticalLayout { alignment: start; padding-top: Ink.space-1;
             Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.accent : Ink.warn; } }
         VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
@@ -537,12 +712,12 @@ component StatusRow inherits Pressable {
             }
         }
         if root.opens: VerticalLayout { alignment: start; padding-top: Ink.space-1; Glyph { name: root.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
-        if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.edit-setting("input.key_binds"); } } }
-        if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.navigate(Page.settings); } } }
-        if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open Setup"; enabled: App.free; activate => { App.navigate(Page.setup); } } }
+        if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.edit-setting("input.key_binds"); } } }
+        if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: "Review"; enabled: App.free; activate => { App.checks-open = false; App.navigate(Page.settings); } } }
+        if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: "Open Setup"; enabled: App.free; activate => { App.open-setup(); } } }
         if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: "Choose folder…"; kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
     }
-    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+    if root.divider: Rectangle { x: Ink.space-4; width: parent.width - Ink.space-4 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
 // A table row of the Profiles card: a label column, a mono value and an optional action at the right.
@@ -612,24 +787,131 @@ component RailItem inherits Pressable {
     }
 }
 
-// One link of Home's bottom strip; a folder that is not there yet shows without a link.
-component QuickLink inherits Pressable {
+// A popup entry for a local folder, log action, or config file.
+component PlaceMenuRow inherits Pressable {
     in property <string> icon;
     in property <string> label;
     in property <string> path;
-    enabled: root.path != "";
-    feedback: false;
-    height: Ink.control-height;
-    preferred-width: row.preferred-width;
+    in property <bool> has-action: root.path != "";
+    in property <string> fallback: "Not created yet";
+    callback picked();
+    enabled: root.has-action;
+    height: 38px;
     accessible-role: button; accessible-label: root.label;
-    property <color> tone: !root.enabled ? Ink.disabled : root.hovered ? Ink.text : Ink.muted;
-    activate => { App.open(root.path); }
-    row := HorizontalLayout {
-        spacing: Ink.space-2;
-        VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.tone; } }
-        Text { text: root.label; color: root.tone; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; } }
+    activate => {
+        root.picked();
+        if root.path != "" { App.open(root.path); }
     }
-    if root.enabled: Tooltip { text: @markdown("\{root.path}"); }
+    Rectangle {
+        border-radius: Ink.control-radius - 2px;
+        background: root.hovered && root.enabled ? Ink.control : transparent;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        HorizontalLayout {
+            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+            VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.enabled ? Ink.muted : Ink.disabled; } }
+            Text { text: root.label; color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.label-size; vertical-alignment: center; horizontal-stretch: 1; }
+            if root.enabled: VerticalLayout { alignment: center; Glyph { name: "arrow-up-right"; colour: root.hovered ? Ink.text : Ink.muted; width: 14px; height: 14px; } }
+            if !root.enabled: Text { text: root.fallback; color: Ink.disabled; font-size: Ink.caption-size; vertical-alignment: center; }
+        }
+    }
+    if root.path != "": Tooltip { text: @markdown("\{root.path}"); }
+}
+
+// Bottom-right Home pill for local folders, latest run log, and config.toml; popup opens upward cleanly.
+component FoldersButton inherits Pressable {
+    width: self.preferred-width;
+    height: 40px;
+    preferred-width: label-row.preferred-width + 2px;
+    property <int> popup-token: -1;
+    property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
+    accessible-role: button; accessible-label: "Files and folders";
+    feedback: false;
+    focus-ring: false;
+    activate => { root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token; menu.show(); Ink.popup-shown(); }
+    Rectangle {
+        border-radius: 20px;
+        background: parent.hovered || root.menu-open ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        border-color: Ink.focus;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        label-row := HorizontalLayout {
+            padding-left: Ink.space-3 + 2px; padding-right: Ink.space-3 + 2px; spacing: Ink.space-2;
+            VerticalLayout { alignment: center; Glyph { name: "folder"; colour: Ink.muted; } }
+            Text { text: "Files"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Glyph { name: "chevron-down"; colour: Ink.muted; width: 14px; height: 14px; } }
+        }
+    }
+    Tooltip { text: @markdown("Files, folders, and latest run log"); }
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        x: parent.width - self.width; y: -self.height - Ink.space-2;
+        width: 276px;
+        height: menu-card.preferred-height;
+        menu-card := Rectangle {
+            property <bool> open;
+            init => { self.open = true; }
+            opacity: self.open ? 1 : 0;
+            transform-scale: self.open ? 1 : 0.96;
+            transform-origin: { x: self.width - Ink.space-6, y: self.height };
+            animate opacity, transform-scale { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
+            background: Ink.raised; border-radius: Ink.control-radius + 2px; border-width: 1px; border-color: Ink.line;
+            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+            VerticalLayout {
+                padding: Ink.space-1 + 2px; spacing: 2px;
+                HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Files and folders"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
+                for place in App.places: PlaceMenuRow {
+                    icon: place.icon;
+                    label: place.label == "Title" ? "Title folder" : place.label;
+                    path: place.path;
+                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); }
+                }
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                PlaceMenuRow {
+                    icon: "activity";
+                    label: "Latest run log";
+                    has-action: App.has-last;
+                    fallback: "No runs yet";
+                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); App.open-run-log(); }
+                }
+                PlaceMenuRow {
+                    icon: "file-code";
+                    label: "config.toml";
+                    path: App.config-exists ? App.config-path : "";
+                    fallback: "Uses defaults";
+                    picked => { if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); }
+                }
+            }
+        }
+    }
+}
+
+// Bottom-left Home requirements indicator: frosted glass icon only (check, warning, or cross); clicking opens ChecksModal.
+component ChecksStatusButton inherits Pressable {
+    width: 40px;
+    height: 40px;
+    feedback-radius: 20px;
+    accessible-role: button; accessible-label: "Requirements: " + App.headline;
+    focus-ring: false;
+    activate => { App.open-checks(); }
+    property <color> tone: App.checks-mark == Mark.problem ? Ink.accent : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
+    Rectangle {
+        border-radius: 20px;
+        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        border-color: Ink.focus;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
+        transform-scale: parent.pressed ? Motion.press-scale : 1;
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: App.checks-mark == Mark.ok ? "check" : App.checks-mark == Mark.problem ? "cross" : "warning";
+            colour: root.tone;
+        }
+    }
+    Tooltip { text: @markdown("Requirements · \{App.headline}"); }
 }
 
 // A part of Home in the opening: it fades up from a little below its place as t goes from 0 to 1.
@@ -660,28 +942,24 @@ component ShaderProgress inherits ShaderCard {
 
 component HomePage inherits Rectangle {
     // The opening's progress, each 0 to 1 and 1 once it is over: the sun with the penguin and palms, the horizon,
-    // and the text, the buttons, the card and the links.
+    // and the text, the buttons and the card.
     in property <float> sun: 1;
     in property <float> penguin: 1;
     in property <float> bands: 1;
     in property <float> words: 1;
     in property <float> actions: 1;
     in property <float> card: 1;
-    in property <float> links: 1;
-    VerticalLayout {
-        // One scene: the sun sits on the horizon at the bottom right, the horizon bands run across the page up to a
-        // thin curved gap around it, and the penguin and palms lie on top.
-        scene := Rectangle {
-            vertical-stretch: 1;
-            clip: true;
-            // The artwork's height in the scene; all of it shows, palms included, inside the right page padding.
-            // Its place is snapped to whole pixels.
-            property <length> art-height: round(min(self.height * 0.81, self.width * 0.56) / 1px) * 1px;
-            property <length> art-width: self.art-height * 1860 / 1274;
-            // It stands whole a little above the footer, so the penguin shows down to its feet and the last band at every
-            // size.
-            property <length> art-y: round((self.height - self.art-height - Ink.space-5) / 1px) * 1px;
-            property <length> art-x: round((self.width - self.art-width - Ink.space-5) / 1px) * 1px;
+    // The artwork's height in the scene; all of it shows, palms included, inside the right page padding.
+    // Its place is snapped to whole pixels.
+    scene := Rectangle {
+        width: parent.width; height: parent.height;
+        clip: true;
+        // Its size stays anchored inside the bottom-right padding so the penguin shows down to its feet at every size.
+        property <length> art-height: round(min(self.height * 0.81, self.width * 0.56) / 1px) * 1px;
+        property <length> art-width: self.art-height * 1860 / 1274;
+        property <length> art-y: round((self.height - self.art-height - Ink.space-5) / 1px) * 1px;
+        property <length> art-x: round((self.width - self.art-width - Ink.space-5) / 1px) * 1px;
+        property <length> band-top: self.art-y + (625.56 - 78) / 1274 * self.art-height;
             // The brand lockup in two layers on one viewBox, so they register exactly: the sun with the palms and its
             // bands, then the penguin on it. The sun rises into place first in the opening.
             Rectangle {
@@ -766,31 +1044,36 @@ component HomePage inherits Rectangle {
                 accessible-role: AccessibleRole.none;
             }
             VerticalLayout {
-                padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-8; padding-bottom: Ink.space-6;
-                alignment: start; spacing: 0px;
-                VerticalLayout {
-                    width: min(480px, parent.width - Ink.page-padding * 2); spacing: 0px;
-                    Rise { t: root.words;
+                x: Ink.page-padding;
+                y: max(Ink.space-4, round((scene.band-top - self.preferred-height - Ink.space-3) / 1px) * 1px);
+                width: min(480px, parent.width - Ink.page-padding * 2);
+                height: self.preferred-height;
+                spacing: 0px;
+                Rise { t: root.words;
+                    HorizontalLayout { alignment: start; Wordmark { accessible-role: AccessibleRole.none; } }
+                }
+                Rectangle { height: Ink.space-5; }
+                if App.preparing && App.activity == Activity.playing: ShaderProgress { controls: true; }
+                if !App.preparing || App.activity != Activity.playing: Rise { t: root.actions;
+                    HorizontalLayout {
+                        alignment: start;
                         VerticalLayout {
-                            // The V's point drops below the line, so the caption keeps a little more room.
-                            HorizontalLayout { alignment: start; padding-bottom: Ink.space-2; Wordmark { accessible-role: AccessibleRole.none; } }
-                            Text { text: App.caption; color: Ink.muted; font-size: Ink.body-size; overflow: elide; }
-                        }
-                    }
-                    Rectangle { height: Ink.space-6; }
-                    if App.preparing && App.activity == Activity.playing: ShaderProgress { controls: true; }
-                    if !App.preparing || App.activity != Activity.playing: Rise { t: root.actions;
-                        VerticalLayout {
+                            spacing: Ink.space-4;
                             HorizontalLayout {
-                                spacing: Ink.space-3; alignment: start;
-                                if App.activity != Activity.playing: PrimaryButton { label: "Play"; icon: "play"; enabled: App.ready && App.free; activate => { App.play(); } }
-                                if App.activity == Activity.playing: StopAction { verb: "Stop"; target-height: Ink.hero-height; }
-                                if App.activity != Activity.playing && App.gpus.length > 1: GpuPicker {}
-                                IconButton { icon: "sliders"; size: Ink.hero-height; accessible-label: "Settings"; activate => { App.navigate(Page.settings); } }
+                                spacing: Ink.space-3;
+                                if App.activity != Activity.playing: PrimaryButton {
+                                    min-width: 184px; horizontal-stretch: 1;
+                                    target-height: 48px; corner-radius: Ink.control-radius + 2px; subtle-edge: true; nudge: false;
+                                    font-size: 16px; icon-size: 18px; icon-gap: 7px; optical-offset: 4px;
+                                    label: "Play"; icon: "play"; enabled: App.ready && App.free; activate => { App.play(); }
+                                }
+                                if App.activity != Activity.playing: QuickSettingsPicker { }
+                                if App.activity == Activity.playing: StopAction { horizontal-stretch: 0; verb: "Stop"; target-height: 48px; }
+                                if App.activity == Activity.playing: Rectangle { min-width: 184px; horizontal-stretch: 1; }
                             }
-                            HorizontalLayout {
-                                padding-top: Ink.space-4; alignment: start;
-                                Rectangle {
+                                stats-card := Rectangle {
+                                    width: max(380px, stats-inner.preferred-width);
+                                    height: stats-inner.preferred-height;
                                     background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
                                     border-radius: Ink.control-radius + 2px;
                                     border-width: 1px;
@@ -798,124 +1081,139 @@ component HomePage inherits Rectangle {
                                     drop-shadow-blur: 24px;
                                     drop-shadow-offset-y: 8px;
                                     drop-shadow-color: #00000060;
-                                    HorizontalLayout {
-                                        padding-left: Ink.space-4; padding-right: Ink.space-4;
-                                        padding-top: Ink.space-3; padding-bottom: Ink.space-3;
-                                        spacing: Ink.space-4; alignment: start;
-                                        PlayStat { label: "Play time"; value: App.play-time; }
-                                        Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); }
-                                        PlayStat { label: "Last played"; value: App.last-played; }
-                                        Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); }
+                                    stats-inner := HorizontalLayout {
+                                        padding: 4px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px;
+                                            padding-top: 8px; padding-bottom: 8px;
+                                            horizontal-stretch: 0;
+                                            PlayStat { label: "Play time"; value: App.play-time; }
+                                        }
+                                        VerticalLayout { padding-top: 8px; padding-bottom: 8px; Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); } }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: Ink.control-radius - 1px;
+                                            background: last-area.has-hover && App.has-last ? Ink.hover-wash.transparentize(92%) : transparent;
+                                            animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+                                            HorizontalLayout {
+                                                padding-left: 10px; padding-right: 10px;
+                                                padding-top: 8px; padding-bottom: 8px;
+                                                spacing: Ink.space-2;
+                                                VerticalLayout {
+                                                    spacing: 2px; alignment: center;
+                                                    HorizontalLayout {
+                                                        spacing: 6px; alignment: start;
+                                                        Text { text: "Last played"; color: Ink.muted; font-size: Ink.caption-size; }
+                                                        if App.has-last && App.last-bad: VerticalLayout { alignment: center; Dot { colour: Ink.warn-text; width: 6px; height: 6px; border-radius: 3px; } }
+                                                    }
+                                                    Text { text: App.last-played; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                                                }
+                                            }
+                                            last-area := TouchArea {
+                                                mouse-cursor: App.has-last ? pointer : default;
+                                                clicked => { if App.has-last { App.open-run-log(); } }
+                                            }
+                                        }
+                                        VerticalLayout { padding-top: 8px; padding-bottom: 8px; Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); } }
                                         Rectangle {
                                             property <bool> any-unlocked: App.achievements-ratio > 0.0001;
                                             property <bool> all-unlocked: App.achievements-ratio >= 0.9999;
                                             property <color> badge-color: any-unlocked ? Ink.accent : Ink.disabled;
-                                            border-radius: 8px;
+                                            horizontal-stretch: 0;
+                                            border-radius: Ink.control-radius - 1px;
                                             background: ach-area.has-hover ? Ink.hover-wash.transparentize(92%) : transparent;
                                             animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-                                            HorizontalLayout {
-                                                padding-left: 6px; padding-right: 6px;
-                                                spacing: Ink.space-2; alignment: start;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Rectangle {
-                                                        width: 30px; height: 30px; border-radius: 15px;
-                                                        background: Ink.well.transparentize(15%);
-                                                        border-width: 1.5px;
-                                                        border-color: badge-color;
-                                                        Path {
-                                                            x: 7px; y: 7px; width: 16px; height: 16px;
-                                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
-                                                            commands: "M 3.6 2.5 L 12.4 2.5 L 11.4 8.0 L 8.0 10.2 L 4.6 8.0 Z";
-                                                            stroke: badge-color; stroke-width: 1.4px;
-                                                            fill: all-unlocked ? Ink.accent : transparent;
-                                                            stroke-line-cap: round; stroke-line-join: round;
-                                                        }
-                                                        Path {
-                                                            x: 7px; y: 7px; width: 16px; height: 16px;
-                                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
-                                                            commands: "M 3.8 4.0 H 1.8 L 2.3 7.2 H 4.5 M 12.2 4.0 H 14.2 L 13.7 7.2 H 11.5 M 8.0 10.2 V 13.6 M 4.8 13.6 H 11.2";
-                                                            stroke: badge-color; stroke-width: 1.4px; fill: transparent;
-                                                            stroke-line-cap: round; stroke-line-join: round;
-                                                        }
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px;
+                                            padding-top: 8px; padding-bottom: 8px;
+                                            spacing: Ink.space-2; alignment: start;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 30px; height: 30px; border-radius: 15px;
+                                                    background: Ink.well.transparentize(15%);
+                                                    border-width: 1.5px;
+                                                    border-color: badge-color;
+                                                    Path {
+                                                        x: 7px; y: 7px; width: 16px; height: 16px;
+                                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+                                                        commands: "M 3.6 2.5 L 12.4 2.5 L 11.4 8.0 L 8.0 10.2 L 4.6 8.0 Z";
+                                                        stroke: badge-color; stroke-width: 1.4px;
+                                                        fill: all-unlocked ? Ink.accent : transparent;
+                                                        stroke-line-cap: round; stroke-line-join: round;
+                                                    }
+                                                    Path {
+                                                        x: 7px; y: 7px; width: 16px; height: 16px;
+                                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+                                                        commands: "M 3.8 4.0 H 1.8 L 2.3 7.2 H 4.5 M 12.2 4.0 H 14.2 L 13.7 7.2 H 11.5 M 8.0 10.2 V 13.6 M 4.8 13.6 H 11.2";
+                                                        stroke: badge-color; stroke-width: 1.4px; fill: transparent;
+                                                        stroke-line-cap: round; stroke-line-join: round;
                                                     }
                                                 }
-                                                VerticalLayout {
-                                                    spacing: 2px; alignment: center;
-                                                    Text { text: Locale.t("Achievements"); color: Ink.muted; font-size: Ink.caption-size; }
-                                                    HorizontalLayout {
-                                                        spacing: Ink.space-2; alignment: start;
-                                                        Text { text: App.achievements-count; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
-                                                        VerticalLayout {
-                                                            alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px; alignment: center;
+                                                Text { text: Locale.t("Achievements"); color: Ink.muted; font-size: Ink.caption-size; }
+                                                HorizontalLayout {
+                                                    spacing: Ink.space-2; alignment: start;
+                                                    Text { text: App.achievements-count; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            width: 36px; height: 5px; border-radius: 2.5px;
+                                                            background: Ink.well;
+                                                            border-width: 1px; border-color: Ink.accent.transparentize(72%);
+                                                            drop-shadow-blur: 6px;
+                                                            drop-shadow-color: Ink.accent.transparentize(82%);
                                                             Rectangle {
-                                                                width: 48px; height: 5px; border-radius: 2.5px;
-                                                                background: Ink.well;
-                                                                border-width: 1px; border-color: Ink.accent.transparentize(72%);
-                                                                drop-shadow-blur: 6px;
-                                                                drop-shadow-color: Ink.accent.transparentize(82%);
-                                                                Rectangle {
-                                                                    x: 0px; y: 0px; height: parent.height; border-radius: 2.5px;
-                                                                    width: parent.width * clamp(App.achievements-ratio, 0, 1);
-                                                                    background: @linear-gradient(90deg, Ink.accent 0%, Ink.accent-hover 100%);
-                                                                }
+                                                                x: 0px; y: 0px; height: parent.height; border-radius: 2.5px;
+                                                                width: parent.width * clamp(App.achievements-ratio, 0, 1);
+                                                                background: @linear-gradient(90deg, Ink.accent 0%, Ink.accent-hover 100%);
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
-                                            ach-area := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { App.open-achievements(); }
-                                            }
+                                        }
+                                        ach-area := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { App.open-achievements(); }
                                         }
                                     }
                                 }
-                            }
-                            if App.has-last && App.activity != Activity.playing: VerticalLayout {
-                                padding-top: Ink.space-4; spacing: 2px;
-                                Text { text: App.last-title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
-                                HorizontalLayout {
-                                    spacing: Ink.space-1; alignment: start;
-                                    Text { text: App.last-detail + " ·"; color: App.last-bad ? Ink.warn-text : Ink.muted; font-size: Ink.label-size; vertical-alignment: center; overflow: elide; }
-                                    TextLink { label: "View log"; activate => { App.open-run-log(); } }
-                                }
-                            }
-                        }
-                    }
-                    Rectangle { height: Ink.space-6; }
-                    // What Play will use, and what keeps it from starting, with the fix where there is one.
-                    // Lets the scene show through a little; the horizon is faint under it, so its text stays legible.
-                    if App.activity != Activity.playing: Rise { t: root.card;
-                        VerticalLayout {
-                            if App.headline != "": Card {
-                                background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
-                                border-radius: Ink.control-radius + 2px;
-                                border-color: Ink.line.transparentize(15%);
-                                drop-shadow-blur: 24px;
-                                drop-shadow-offset-y: 8px;
-                                drop-shadow-color: #00000060;
-                                VerticalLayout {
-                                    padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
-                                    HorizontalLayout { padding-bottom: Ink.space-1; SectionTitle { text: App.headline; } }
-                                    for c[i] in App.checks: StatusRow { item: c; divider: i < App.checks.length - 1; }
+                                if App.has-last && last-area.has-hover: Rectangle {
+                                    x: 0px; y: stats-card.height + Ink.space-2;
+                                    width: stats-card.width;
+                                    height: last-card.preferred-height;
+                                    background: Ink.raised; border-radius: Ink.control-radius + 2px;
+                                    border-width: 1px; border-color: Ink.line;
+                                    drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: #00000060;
+                                    last-card := HorizontalLayout {
+                                        padding: Ink.space-3; padding-left: Ink.space-4; padding-right: Ink.space-4;
+                                        spacing: Ink.space-3;
+                                        VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                                            Text { text: App.last-title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
+                                            Text { text: App.last-detail; color: App.last-bad ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                                        }
+                                        VerticalLayout { alignment: center; Text { text: "Open log"; color: Ink.link; font-size: Ink.caption-size; font-weight: Ink.medium; } }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        Rise {
-            t: root.links;
-            height: Ink.row-height;
-            Rectangle { y: 0; height: 1px; background: Ink.line-soft; }
-            HorizontalLayout {
-                padding-left: Ink.page-padding; padding-right: Ink.page-padding; spacing: Ink.space-6; alignment: start;
-                for place in App.places: QuickLink { icon: place.icon; label: place.label == "Title" ? "Title folder" : place.label; path: place.path; }
-                QuickLink { icon: "file-code"; label: "config.toml"; path: App.config-exists ? App.config-path : ""; }
+            if App.headline != "" && App.activity != Activity.playing: ChecksStatusButton {
+                x: Ink.page-padding;
+                y: parent.height - self.height - Ink.space-5;
+                opacity: root.card;
             }
-        }
+            FoldersButton {
+                x: parent.width - self.width - Ink.page-padding;
+                y: parent.height - self.height - Ink.space-5;
+                opacity: root.card;
+            }
     }
 }
 
@@ -1159,7 +1457,7 @@ component SettingsPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
         PageHeader { title: "Settings";
-            Action { label: "Setup"; icon: "box"; activate => { App.navigate(Page.setup); } }
+            Action { label: "Setup"; icon: "box"; activate => { App.open-setup(); } }
             Action { label: "Updates"; icon: "download"; activate => { App.navigate(Page.updates); } }
             Action { label: "Previews"; icon: "code"; activate => { App.navigate(Page.dev); } }
             Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
@@ -1477,16 +1775,146 @@ component ToolPage inherits Rectangle {
     }
 }
 
-component SetupPage inherits Rectangle {
-    ToolPage {
-        title: "Setup";
-        log-name: App.output-name.starts-with("pengvin setup") ? "Installation log" : "";
-        VerticalLayout {
-            horizontal-stretch: 1; spacing: Ink.space-5;
+component ChecksModal inherits Rectangle {
+    background: #00000099;
+    TouchArea { clicked => { App.checks-open = false; } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                App.checks-open = false;
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 600px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, checks-body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        border-width: 1px;
+        border-color: Ink.line;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        TouchArea {}
+        checks-body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: space-between;
+                HorizontalLayout {
+                    spacing: Ink.space-3; alignment: start;
+                    property <color> tone: App.checks-mark == Mark.problem ? Ink.accent : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
+                    VerticalLayout { alignment: center;
+                        Rectangle {
+                            width: 36px; height: 36px; border-radius: 18px;
+                            background: Ink.selected; border-width: 1px; border-color: tone.transparentize(35%);
+                            Icon {
+                                x: 9px; y: 9px;
+                                name: App.checks-mark == Mark.ok ? "check" : App.checks-mark == Mark.problem ? "cross" : "warning";
+                                colour: tone;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 2px; alignment: center;
+                        Text { text: "Requirements"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Text { text: App.headline != "" ? App.headline : "System and launch checks"; color: Ink.muted; font-size: Ink.caption-size; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    VerticalLayout { alignment: center; Action { label: "Setup"; icon: "box"; kind: ActionKind.quiet; activate => { App.open-setup(); } } }
+                    VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.checks-open = false; } } }
+                }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
             ScrollView {
-                content-width: self.visible-width; vertical-stretch: 1;
+                height: min(checks-list.preferred-height, 420px);
+                content-width: self.visible-width;
+                content-height: checks-list.preferred-height;
+                checks-list := VerticalLayout {
+                    alignment: start;
+                    Card {
+                        VerticalLayout {
+                            padding: Ink.space-2;
+                            for c[i] in App.checks: StatusRow { item: c; divider: i < App.checks.length - 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SetupModal inherits Rectangle {
+    property <bool> show-log;
+    property <bool> has-log: App.output-name.starts-with("pengvin setup") && App.output != "";
+    background: #00000099;
+    TouchArea { clicked => { App.setup-open = false; } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                App.setup-open = false;
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 720px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, 640px) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        border-width: 1px;
+        border-color: Ink.line;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        TouchArea {}
+        VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: space-between;
+                HorizontalLayout {
+                    spacing: Ink.space-3; alignment: start;
+                    VerticalLayout { alignment: center;
+                        Rectangle {
+                            width: 36px; height: 36px; border-radius: 18px;
+                            background: Ink.selected; border-width: 1px; border-color: Ink.line;
+                            Glyph { x: 10px; y: 10px; name: "box"; colour: Ink.accent; }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 2px; alignment: center;
+                        Text { text: "Setup"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Text { text: "Driver, upscalers, and runtime components"; color: Ink.muted; font-size: Ink.caption-size; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    if root.has-log: VerticalLayout { alignment: center;
+                        TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+                    }
+                    if App.activity == Activity.setting-up: VerticalLayout { alignment: center; StopAction {} }
+                    VerticalLayout { alignment: center;
+                        IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.setup-open = false; } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            ScrollView {
+                content-width: self.visible-width;
+                vertical-stretch: root.show-log && root.has-log ? 0 : 1;
+                max-height: root.show-log && root.has-log ? 220px : 1000px;
                 VerticalLayout { alignment: start;
-                    Card { VerticalLayout {
+                    if App.steps.length > 0: Card { VerticalLayout {
                         padding-left: Ink.space-5; padding-right: Ink.space-5;
                         for step[i] in App.steps: VerticalLayout {
                             if i > 0: Rectangle { height: 1px; background: Ink.line-soft; }
@@ -1499,7 +1927,7 @@ component SetupPage inherits Rectangle {
                     } }
                 }
             }
-            if App.activity == Activity.setting-up: HorizontalLayout { alignment: start; StopAction {} }
+            if root.show-log && root.has-log: LogPane { vertical-stretch: 1; min-height: 220px; name: "Installation log"; text: App.output; source: App.output-source; }
         }
     }
 }
@@ -2454,17 +2882,17 @@ component AchievementsModal inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: App.page == Page.mods ? "PengVIn Launcher · Mods" : "PengVIn Launcher";
+    title: "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;
     background: Ink.page;
     default-font-family: "Inter";
     // The opening, started by Rust once the first frame shows. On Home it plays in place: the sun with the penguin
-    // and palms rises into place, the horizon draws out leftward from it, then the top bar, text, buttons and links
-    // fade up one after another, and the card last, once the horizon is drawn. On any other page the launcher just
-    // fades in. A click or a key ends it at once, and the click still reaches what it lands on; it never plays
-    // again and nothing moves afterwards.
+    // and palms rises into place, the horizon draws out leftward from it, then the top bar, text and buttons fade up
+    // one after another, and the card last, once the horizon is drawn. On any other page the launcher just fades in. A
+    // click or a key ends it at once, and the click still reaches what it lands on; it never plays again and nothing
+    // moves afterwards.
     public function play-intro() { root.intro-started = true; intro-keys.focus(); }
     public function skip-intro() { root.intro-done = true; }
     out property <bool> intro-over: root.intro-done || (root.intro-home ? root.card-run >= 1 : root.shell-run >= 1);
@@ -2486,9 +2914,7 @@ export component AppWindow inherits Window {
     property <float> actions-run: root.intro-started ? 1 : 0;
     animate actions-run { delay: Motion.intro-ui-at + Motion.intro-stagger * 2; duration: Motion.intro-ui; easing: Motion.ease-intro; enabled: Ink.motion; }
     property <float> card-run: root.intro-started ? 1 : 0;
-    animate card-run { delay: Motion.intro-ui-at + Motion.intro-stagger * 4; duration: Motion.intro-ui; easing: Motion.ease-intro; enabled: Ink.motion; }
-    property <float> links-run: root.intro-started ? 1 : 0;
-    animate links-run { delay: Motion.intro-ui-at + Motion.intro-stagger * 3; duration: Motion.intro-ui; easing: Motion.ease-intro; enabled: Ink.motion; }
+    animate card-run { delay: Motion.intro-ui-at + Motion.intro-stagger * 3; duration: Motion.intro-ui; easing: Motion.ease-intro; enabled: Ink.motion; }
     property <float> shell-run: root.intro-started ? 1 : 0;
     animate shell-run { duration: Motion.shell-in; easing: Motion.ease-out; enabled: Ink.motion; }
     // Each part's progress, 1 once the opening is over. On another page only the shell's fade counts.
@@ -2507,7 +2933,7 @@ export component AppWindow inherits Window {
             opacity: root.shell;
             if App.page == Page.home: PageIn { HomePage {
                 sun: Motion.intro-from + (1 - Motion.intro-from) * root.part(root.sun-run); penguin: root.part(root.penguin-run); bands: root.part(root.bands-run); words: root.part(root.words-run);
-                actions: root.part(root.actions-run); card: root.part(root.card-run); links: root.part(root.links-run);
+                actions: root.part(root.actions-run); card: root.part(root.card-run);
             } }
             if App.page == Page.mods: PageIn { ModsPage {
                 ready: App.ready; free: App.free && !App.switching-profile; playing: App.activity == Activity.playing;
@@ -2520,7 +2946,6 @@ export component AppWindow inherits Window {
             if App.page == Page.settings: PageIn { SettingsPage {} }
             if App.page == Page.logs: PageIn { LogsPage {} }
             if App.page == Page.captures: PageIn { CapturesPage {} }
-            if App.page == Page.setup: PageIn { SetupPage {} }
             if App.page == Page.updates: PageIn { UpdatesPage {} }
             if App.page == Page.experiments || Lab.ready || Dashboard.available: PageIn {
                 visible: App.page == Page.experiments;
@@ -2568,6 +2993,12 @@ export component AppWindow inherits Window {
         }
     }
     if App.achievements-open: AchievementsModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.checks-open: ChecksModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.setup-open: SetupModal {
         width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

@@ -356,6 +356,8 @@ pub struct ModFile {
     pub manifest_version: String,
     pub manifest_description: String,
     pub problem: String,
+    /// Its programs may use the network: its `mod.toml` asks, and it has a library to start them.
+    pub network: bool,
 }
 
 /// All mod libraries found under a mods folder, plus any folder-level discovery notice.
@@ -425,6 +427,7 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
             manifest_version: discovered.version.clone(),
             manifest_description: discovered.description.clone(),
             problem,
+            network: discovered.network && discovered.library.is_some(),
         });
     }
 
@@ -471,6 +474,7 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
             manifest_version: String::new(),
             manifest_description: String::new(),
             problem: String::new(),
+            network: false,
         });
     }
 

@@ -90,8 +90,14 @@ impl library::Entry {
             Some((at, None)) => (format!("Loaded {}", view::ago(at)), String::new()),
             Some((at, Some(why))) => (format!("Failed to load {}", view::ago(at)), why),
         };
+        let caption = if self.problem.is_empty() && !self.meta.author.is_empty() {
+            self.meta.author.clone()
+        } else {
+            self.label.to_owned()
+        };
         ModEntry {
             title: s(if self.meta.name.is_empty() { stem } else { self.meta.name }),
+            caption: s(caption),
             label: s(self.label),
             byline: s(byline),
             description: s(self.meta.description),
@@ -105,6 +111,7 @@ impl library::Entry {
             readme: s(self.readme.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default()),
             settings: self.kerosene.map(kerosene::Settings::row).unwrap_or_default(),
             folder: s(self.data.map(|data| data.display().to_string()).unwrap_or_default()),
+            network: self.network,
             ..ModEntry::default()
         }
     }

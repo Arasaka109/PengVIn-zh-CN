@@ -17,7 +17,7 @@
     <!-- VI from wordmark-pengvin.svg -->
     <g transform="translate(-253 -13) scale(.208)" fill="white" stroke="#111" stroke-width="42" stroke-linejoin="round" paint-order="stroke">
       <polygon points="1772.65 1017.7 1961.36 518.69 1867 518.69 1772.65 796.35 1681.21 518.69 1583.72 518.69 1772.65 1017.7"/>
-      <path d="M1961.36,631.64s16.21-11.67,48.64-68.09c32.42-56.42,69.38-120.62,69.38-120.62v459.67h-86.89l.64-202.87h-31.77V631.64Z"/>
+      <path d="M1992.49,578.63L2079.38,442.93v459.67h-86.89Z"/>
     </g>
   </g>
 </svg>

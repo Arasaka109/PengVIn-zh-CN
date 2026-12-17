@@ -15,3 +15,4 @@ pub mod thread;
 pub mod title;
 pub mod wait;
 pub mod watchpoint;
+pub mod work_pool;

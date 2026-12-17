@@ -258,9 +258,20 @@ fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
 fn choose_monitor<'a>(
     monitors: &'a [(Monitor, String)],
     wanted: Option<&str>,
+    pointer: Option<(i16, i16)>,
 ) -> Option<&'a (Monitor, String)> {
     wanted
         .and_then(|w| monitors.iter().find(|(_, name)| name == w))
+        .or_else(|| {
+            let (px, py) = pointer?;
+            let (px, py) = (i32::from(px), i32::from(py));
+            monitors.iter().find(|(m, _)| {
+                px >= m.x
+                    && px < m.x + m.width
+                    && py >= m.y
+                    && py < m.y + m.height
+            })
+        })
         .or_else(|| monitors.iter().find(|(m, _)| m.primary))
         .or(monitors.first())
 }
@@ -1046,7 +1057,17 @@ impl Display {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let chosen = choose_monitor(&monitors, wanted.as_deref());
+        let pointer = if wanted.is_none() {
+            // SAFETY: `self.connection` and `self.root` are live X11 handles.
+            unsafe {
+                let cookie = (self.xcb.query_pointer)(self.connection, self.root);
+                self.reply(cookie, self.xcb.query_pointer_reply)
+            }
+            .map(|r| (r.root_x, r.root_y))
+        } else {
+            None
+        };
+        let chosen = choose_monitor(&monitors, wanted.as_deref(), pointer);
         let missed = wanted
             .as_deref()
             .filter(|w| !monitors.iter().any(|(_, name)| name == w));
@@ -1873,6 +1894,34 @@ mod tests {
         assert_eq!(size_of::<TranslateCoordinatesReply>(), 16);
         assert_eq!(std::mem::offset_of!(QueryExtensionReply, present), 8);
         assert_eq!(size_of::<RandrQueryVersionReply>(), 16);
+    }
+
+    #[test]
+    fn choose_monitor_prefers_wanted_then_pointer_then_primary() {
+        let mon = |x, y, width, height, primary| Monitor {
+            name: 0,
+            primary,
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitors = vec![
+            (mon(0, 0, 1920, 1080, true), "DP-1".to_owned()),
+            (mon(1920, 0, 3440, 1440, false), "HDMI-A-1".to_owned()),
+        ];
+
+        // Pointer inside monitor 2 beats primary monitor 1 when wanted is unset.
+        let picked = choose_monitor(&monitors, None, Some((2500, 500)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("HDMI-A-1"));
+
+        // Explicit display.monitor beats pointer position on another monitor.
+        let picked = choose_monitor(&monitors, Some("DP-1"), Some((2500, 500)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
+
+        // Pointer in a gap or off all monitors falls back to primary.
+        let picked = choose_monitor(&monitors, None, Some((200, 1200)));
+        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
     }
 
 }

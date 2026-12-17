@@ -120,6 +120,7 @@ impl Paths {
 
 pengvin_core::section! {
     pub struct Title / TitleLayer {
+        #[help = "The Xbox the title runs as: its memory, and its graphics when no preset is chosen. Series S suits GPUs short on VRAM."]
         pub console: Console = Console::SeriesX,
         #[title = "Skip videos"]
         pub skip_bink: SkipBink = SkipBink::Intro,

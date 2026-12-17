@@ -410,11 +410,15 @@ pub fn dismiss_popup(ui: &AppWindow) -> bool {
     true
 }
 
-pub fn popup_open(ui: &AppWindow) -> bool {
-    WindowInner::from_pub(ui.window())
+pub fn window_has_popup(window: &slint::Window) -> bool {
+    WindowInner::from_pub(window)
         .active_popups()
         .iter()
         .any(|popup| !matches!(popup.window_kind, WindowKind::ToolTip))
+}
+
+pub fn popup_open(ui: &AppWindow) -> bool {
+    window_has_popup(ui.window())
 }
 
 pub fn dispatch(ui: &AppWindow, action: Action) {
@@ -443,11 +447,11 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
             let app = ui.global::<App>();
             let tab = app.get_main_tab() + if action == Action::NextTab { 1 } else { -1 };
             let pages = [
-                Page::Home,
-                Page::Benchmark,
                 Page::Experiments,
                 Page::Settings,
+                Page::Home,
                 Page::Mods,
+                Page::Benchmark,
             ];
             if let Some(page) = usize::try_from(tab).ok().and_then(|tab| pages.get(tab)) {
                 app.invoke_navigate(*page);

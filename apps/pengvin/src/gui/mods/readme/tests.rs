@@ -88,6 +88,7 @@ fn a_readme_is_found_by_the_hosts_folder_rule_then_beside_the_library() {
             manifest_version: String::new(),
             manifest_description: String::new(),
             problem: String::new(),
+            network: false,
         };
         assert_eq!(
             find(root.path(), &item),

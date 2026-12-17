@@ -147,13 +147,9 @@ impl Movie {
     }
 }
 
-fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
-    if movie.is_null() {
-        return false;
-    }
-    let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+/// Whether `movie` is skipped, decided once, on the first call that asks.
+fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie) -> bool {
+    *movies.get_or_insert_with(HashMap::new).entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -173,7 +169,15 @@ fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
             "Bink movie"
         );
         skip
-    });
+    })
+}
+
+fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
+    if movie.is_null() {
+        return false;
+    }
+    let mut movies = movies();
+    let skip = decide(&mut movies, movie);
     if skip {
         // SAFETY: the open movie is valid as above. The wrappers serialize
         // frame updates under the movies lock and bypass the decoder.
@@ -187,6 +191,13 @@ extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usiz
         movies.remove(&(movie as usize));
     }
     forward(CLOSE, movie, a, b, c)
+}
+
+/// Whether an open movie will be skipped, decided now if no call has asked yet.
+fn will_skip(movie: *mut Movie) -> bool {
+    MODE.load(Ordering::Relaxed) != SkipBink::Off as u8
+        && !movie.is_null()
+        && decide(&mut movies(), movie)
 }
 
 fn skips(movie: *mut Movie) -> bool {

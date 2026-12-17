@@ -1,4 +1,5 @@
 //! The DLL writes decoded planes with the CPU (`clwb`, `+0x532f140`) and no graphics call tells of it, so each decoded frame's planes are told rewritten (#45).
+//! A skipped movie decodes nothing, yet the title draws it once before it sees the movie ended: its planes are made black first.
 
 use std::collections::HashMap;
 use pengvin_probe::Mutex;
@@ -81,7 +82,29 @@ extern "win64" fn register(movie: *mut Movie, buffers: usize, b: usize, c: usize
         return result;
     }
     playing().get_or_insert_with(HashMap::new).insert(movie as usize, buffers);
+    if super::will_skip(movie) {
+        for set in black(buffers) {
+            refresh(buffers, set);
+        }
+    }
     result
+}
+
+/// Each plane's byte for a black picture: Y, cR, cB, A (opaque), H.
+const BLACK: [u8; PLANES] = [0, 128, 128, 255, 0];
+
+/// Writes every set's planes as a black picture; returns the sets written.
+fn black(buffers: usize) -> std::ops::Range<u32> {
+    let sets = 0..word(buffers).min(MOST_SETS);
+    for set in sets.clone() {
+        for (plane, value) in planes(buffers, set).zip(BLACK) {
+            if plane.buffer != 0 {
+                // SAFETY: the title registered these planes with the DLL, which writes them with the CPU.
+                unsafe { std::ptr::write_bytes(plane.buffer as *mut u8, value, plane.bytes as usize) };
+            }
+        }
+    }
+    sets
 }
 
 fn refresh(buffers: usize, set: u32) {
@@ -121,4 +144,70 @@ extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usiz
         m.remove(&(movie as usize));
     }
     forward(CLOSE, movie, a, b, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A title's frame buffers: `sets` sets declared, three laid out, each plane with a guard byte after it.
+    struct Buffers {
+        header: Vec<u8>,
+        planes: Vec<Vec<u8>>,
+    }
+
+    const PITCH: u32 = 8;
+    const HEIGHTS: [u32; 2] = [4, 2];
+    const GUARD: u8 = 0x5a;
+
+    fn buffers(sets: u32) -> Buffers {
+        let mut header = vec![0u8; SETS_AT + MOST_SETS as usize * SET];
+        header[0..4].copy_from_slice(&sets.to_le_bytes());
+        header[8..12].copy_from_slice(&HEIGHTS[0].to_le_bytes());
+        header[0x10..0x14].copy_from_slice(&HEIGHTS[1].to_le_bytes());
+        let mut planes = Vec::new();
+        for set in 0..MOST_SETS as usize {
+            for p in 0..PLANES {
+                let height = if p == 1 || p == 2 {
+                    HEIGHTS[1]
+                } else {
+                    HEIGHTS[0]
+                };
+                let mut plane = vec![GUARD; (PITCH * height) as usize + 1];
+                let at = SETS_AT + set * SET + p * PLANE;
+                header[at..at + 8].copy_from_slice(&(plane.as_mut_ptr() as u64).to_le_bytes());
+                header[at + 0xc..at + 0x10].copy_from_slice(&PITCH.to_le_bytes());
+                planes.push(plane);
+            }
+        }
+        Buffers { header, planes }
+    }
+
+    #[test]
+    fn a_skipped_movie_s_declared_sets_are_black_to_their_last_row_and_no_further() {
+        for sets in [0, 1, 2, 3, 4] {
+            let mut b = buffers(sets);
+            let written = black(b.header.as_mut_ptr() as usize);
+            let declared = sets.min(MOST_SETS);
+            assert_eq!(written, 0..declared, "{sets} sets declared");
+            for (i, plane) in b.planes.iter().enumerate() {
+                let (set, p) = (i / PLANES, i % PLANES);
+                let (body, guard) = plane.split_at(plane.len() - 1);
+                let want = if (set as u32) < declared {
+                    [0, 128, 128, 255, 0][p]
+                } else {
+                    GUARD
+                };
+                assert!(
+                    body.iter().all(|&v| v == want),
+                    "{sets} sets declared: set {set} plane {p} holds {body:?}"
+                );
+                assert_eq!(
+                    guard,
+                    [GUARD],
+                    "{sets} sets declared: set {set} plane {p} written past its end"
+                );
+            }
+        }
+    }
 }

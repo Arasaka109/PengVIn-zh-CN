@@ -592,6 +592,16 @@ fn card(bus: &Bus) -> CheckItem {
     }
 }
 
+pub fn checks_mark(checks: &[CheckItem], ready: bool) -> Mark {
+    if !ready || checks.iter().any(|check| check.mark == Mark::Problem) {
+        Mark::Problem
+    } else if checks.iter().any(|check| check.mark == Mark::Note) {
+        Mark::Note
+    } else {
+        Mark::Ok
+    }
+}
+
 pub fn headline(snapshot: &Snapshot) -> &'static str {
     let Ok(loaded) = &snapshot.loaded else {
         return "Configuration error";

@@ -979,10 +979,17 @@ impl WindowState {
         self.output_mut(id).name = Some(name);
     }
 
-    /// The output the title is sized for: the one `display.monitor` names, else the first. Fullscreen asks for
-    /// it too, so the window lands on the monitor its size and aspect were measured on, not where the pointer is.
+    fn entered_output(&self) -> Option<&Output> {
+        let id = self.entered?;
+        self.outputs.iter().find(|o| o.id == id)
+    }
+
+    /// The output the title is sized for: the one `display.monitor` names, else the output the
+    /// surface has entered (for Automatic / compositor-placed fullscreen), else the first output.
     fn screen_output(&self) -> Option<&Output> {
-        self.named_output().or(self.outputs.first())
+        self.named_output()
+            .or_else(|| self.entered_output())
+            .or(self.outputs.first())
     }
 
     fn named_output(&self) -> Option<&Output> {
@@ -1131,7 +1138,7 @@ impl WindowState {
             (Some(wanted), None, Some(o)) => {
                 format!("{wanted} is not one of them: the first, {}", self.describe_output(o.id))
             }
-            (None, _, Some(o)) => format!("the first, {} (display.monitor not set)", self.describe_output(o.id)),
+            (None, _, _) => "compositor chooses output (display.monitor not set)".into(),
         };
         (all, chosen)
     }
@@ -1407,9 +1414,13 @@ impl Inner {
 
     fn fullscreen_output(&self) -> *mut WlProxy {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .screen_output()
-            .map_or(ptr::null_mut(), |o| o.id as *mut WlProxy)
+        if state.wanted_output.is_none() {
+            ptr::null_mut()
+        } else {
+            state
+                .screen_output()
+                .map_or(ptr::null_mut(), |o| o.id as *mut WlProxy)
+        }
     }
 
     fn store_client_size(&self, w: u32, h: u32) {

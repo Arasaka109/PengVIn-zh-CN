@@ -51,6 +51,7 @@ impl Offer {
             title: s(self.spec.name),
             label: s("Built in"),
             byline: s(self.spec.author),
+            caption: s(self.spec.author),
             description: s(self.spec.description),
             problem: s(self.refused.unwrap_or_else(|| SWITCH_ON_TO_BUILD.to_owned())),
             enabled: false,

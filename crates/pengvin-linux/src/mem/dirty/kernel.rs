@@ -1,8 +1,9 @@
 
+use std::cell::UnsafeCell;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use crate::mem::PAGE;
 
@@ -202,10 +203,22 @@ fn scan(
     flags: u64,
     mask: u64,
     max_pages: usize,
+    each: impl FnMut(usize, usize),
+) -> io::Result<usize> {
+    let mut regions = [PageRegion::default(); 256];
+    scan_with(at, end, flags, mask, max_pages, &mut regions, each)
+}
+
+fn scan_with(
+    at: usize,
+    end: usize,
+    flags: u64,
+    mask: u64,
+    max_pages: usize,
+    regions: &mut [PageRegion],
     mut each: impl FnMut(usize, usize),
 ) -> io::Result<usize> {
     let pagemap = fds()?.pagemap.as_raw_fd();
-    let mut regions = [PageRegion::default(); 256];
     let (mut from, mut left) = (at, max_pages);
     while from < end {
         let mut arg = PmScanArg {
@@ -282,13 +295,175 @@ pub(super) fn fast_drain_supported() -> bool {
     })
 }
 
+const MIN_PARALLEL_SCAN: usize = 16 << 20;
+const MIN_CHUNK_BYTES: usize = 8 << 20;
+const MAX_CHUNK_BYTES: usize = 32 << 20;
+const PMD_ALIGN: usize = 2 << 20;
+const WORKER_REGION_BUF: usize = 2048;
+
+struct ScanWorkerOut {
+    pages: Vec<usize>,
+    regions: Vec<PageRegion>,
+}
+
+impl ScanWorkerOut {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            regions: vec![PageRegion::default(); WORKER_REGION_BUF],
+        }
+    }
+}
+
+struct ScanCell(UnsafeCell<ScanWorkerOut>);
+
+// SAFETY: Worker `tid` exclusively mutates `outs[tid]` while `work_pool::run` is active; the
+// caller reads `outs[..active]` only after `work_pool::run` returns while holding `lock`.
+unsafe impl Sync for ScanCell {}
+
+#[derive(Clone, Copy, Default)]
+struct ScanChunkEntry {
+    off: u32,
+    len: u32,
+    worker: u8,
+    err: i32,
+}
+
+struct ScanScratch {
+    lock: Mutex<()>,
+    next_chunk: AtomicUsize,
+    outs: Box<[ScanCell]>,
+    chunks: UnsafeCell<Vec<(usize, usize)>>,
+    entries: UnsafeCell<Vec<ScanChunkEntry>>,
+}
+
+// SAFETY: `chunks` and `entries` are resized/filled only by the caller under `lock` before
+// `work_pool::run`; workers read `chunks` immutably and write pairwise-disjoint `entries[idx]`
+// via `next_chunk.fetch_add`; caller reads `entries` after `work_pool::run` returns.
+unsafe impl Sync for ScanScratch {}
+
+static SCAN_SCRATCH: LazyLock<ScanScratch> = LazyLock::new(|| {
+    let threads = crate::work_pool::threads();
+    let outs: Box<[ScanCell]> = (0..threads)
+        .map(|_| ScanCell(UnsafeCell::new(ScanWorkerOut::new())))
+        .collect();
+    ScanScratch {
+        lock: Mutex::new(()),
+        next_chunk: AtomicUsize::new(0),
+        outs,
+        chunks: UnsafeCell::new(Vec::with_capacity(64)),
+        entries: UnsafeCell::new(Vec::with_capacity(64)),
+    }
+});
+
+fn split_pmd_chunks(at: usize, end: usize, threads: usize, chunks: &mut Vec<(usize, usize)>) {
+    chunks.clear();
+    let total_bytes = end.saturating_sub(at);
+    let target = (total_bytes / (threads.max(1) * 2)).clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+    let target = (target + PMD_ALIGN - 1) & !(PMD_ALIGN - 1);
+    let mut cur = at;
+    while cur < end {
+        let rem = end - cur;
+        let next = if rem <= target + PMD_ALIGN {
+            end
+        } else {
+            let raw = cur + target;
+            let aligned = (raw + PMD_ALIGN - 1) & !(PMD_ALIGN - 1);
+            aligned.clamp(cur + PAGE, end)
+        };
+        chunks.push((cur, next));
+        cur = next;
+    }
+}
+
+fn drain_parallel(at: usize, end: usize, threads: usize, pages: &mut Vec<usize>) -> io::Result<usize> {
+    let scratch = &*SCAN_SCRATCH;
+    let _guard = scratch.lock.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `lock` serializes all access to `chunks` and `entries`.
+    let chunks = unsafe { &mut *scratch.chunks.get() };
+    // SAFETY: `lock` serializes all access to `chunks` and `entries`.
+    let entries = unsafe { &mut *scratch.entries.get() };
+    split_pmd_chunks(at, end, threads, chunks);
+    entries.resize(chunks.len(), ScanChunkEntry::default());
+    let active = threads.min(chunks.len()).max(1);
+    scratch.next_chunk.store(0, Ordering::Relaxed);
+    let chunks_slice: &[(usize, usize)] = chunks;
+    let entries_addr = entries.as_mut_ptr() as usize;
+    let flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+
+    crate::work_pool::run(active, |tid| {
+        // SAFETY: `tid < active <= outs.len()`, exclusive to this thread during `work_pool::run`.
+        let out = unsafe { &mut *scratch.outs[tid].0.get() };
+        out.pages.clear();
+        let entries_ptr = entries_addr as *mut ScanChunkEntry;
+        loop {
+            let idx = scratch.next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= chunks_slice.len() {
+                break;
+            }
+            let (lo, hi) = chunks_slice[idx];
+            let off = out.pages.len() as u32;
+            let err = match scan_with(
+                lo,
+                hi,
+                flags,
+                IS_WRITTEN,
+                usize::MAX,
+                &mut out.regions,
+                |start, stop| {
+                    out.pages.extend((start..stop).step_by(PAGE));
+                },
+            ) {
+                Ok(_) => 0,
+                Err(e) => e.raw_os_error().unwrap_or(libc::EIO),
+            };
+            let len = (out.pages.len() as u32).saturating_sub(off);
+            // SAFETY: `idx` is uniquely claimed via `next_chunk.fetch_add`.
+            unsafe {
+                entries_ptr.add(idx).write(ScanChunkEntry {
+                    off,
+                    len,
+                    worker: tid as u8,
+                    err,
+                });
+            }
+        }
+    });
+
+    for entry in entries.iter() {
+        if entry.err != 0 {
+            return Err(io::Error::from_raw_os_error(entry.err));
+        }
+    }
+    for entry in entries.iter() {
+        if entry.len == 0 {
+            continue;
+        }
+        // SAFETY: `work_pool::run` completed and synchronized all worker writes; `lock` is held.
+        let out = unsafe { &*scratch.outs[entry.worker as usize].0.get() };
+        let start = entry.off as usize;
+        pages.extend_from_slice(&out.pages[start..start + entry.len as usize]);
+    }
+    Ok(end)
+}
+
 // The kernel has a fast path for IS_WRITTEN alone. Reject a lost registration
 // instead of silently omitting writes from a replacement mapping.
 pub(super) fn drain(at: usize, end: usize, pages: &mut Vec<usize>) -> io::Result<usize> {
+    let _draining = pengvin_probe::span!("dirty: kernel::drain");
+    let threads = crate::work_pool::threads();
+    if end.saturating_sub(at) >= MIN_PARALLEL_SCAN && threads > 1 {
+        return drain_parallel(at, end, threads, pages);
+    }
     let flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
     scan(at, end, flags, IS_WRITTEN, usize::MAX, |start, stop| {
         pages.extend((start..stop).step_by(PAGE));
     })
+}
+
+#[cfg(test)]
+pub(super) fn drain_parallel_for_test(at: usize, end: usize, pages: &mut Vec<usize>) -> io::Result<usize> {
+    drain_parallel(at, end, crate::work_pool::threads().max(1), pages)
 }
 
 const WATCHED_AND_WRITTEN: u64 = IS_WRITTEN | IS_WPALLOWED;
