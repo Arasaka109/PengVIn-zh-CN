@@ -391,14 +391,17 @@ fn panel_margin(layout_scale: f32) -> u32 {
     (24.0 * layout_scale).round() as u32
 }
 
+/// A panel has few colours, and an HDR10 encode costs six `powf`: each colour is encoded once and then looked up,
+/// until another colour takes its place in the table.
 fn encode_pixels(dst: &mut [u32], src: &[[u8; 3]], encode: impl Fn([u8; 3]) -> u32) {
-    // Most neighbours share a colour, and an HDR10 encode is not free.
-    let mut last = ([0u8; 3], encode([0; 3]));
-    for (texel, &pixel) in dst.iter_mut().zip(src) {
-        if pixel != last.0 {
-            last = (pixel, encode(pixel));
+    let mut known = [(u32::MAX, 0); 1024]; // no colour has the top byte set
+    for (texel, &[r, g, b]) in dst.iter_mut().zip(src) {
+        let colour = u32::from_le_bytes([r, g, b, 0]);
+        let entry = &mut known[(colour.wrapping_mul(0x9e37_79b1) >> 22) as usize];
+        if entry.0 != colour {
+            *entry = (colour, encode([r, g, b]));
         }
-        *texel = last.1;
+        *texel = entry.1;
     }
 }
 
@@ -1198,6 +1201,18 @@ fn record_copies(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, image:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_that_share_a_table_entry_keep_their_own_texels() {
+        let colours: Vec<[u8; 3]> = (0..4096u32).map(|c| [c as u8, (c >> 8) as u8, 0]).collect();
+        let shown: Vec<[u8; 3]> = colours.iter().chain(&colours).copied().collect();
+        let encode = |[r, g, b]: [u8; 3]| u32::from_be_bytes([255, r, g, b]);
+        let mut texels = vec![0; shown.len()];
+        encode_pixels(&mut texels, &shown, encode);
+        for (texel, colour) in texels.into_iter().zip(shown) {
+            assert_eq!(texel, encode(colour), "{colour:?}");
+        }
+    }
 
     #[test]
     fn runs_one_under_the_other_are_copied_as_one_block() {

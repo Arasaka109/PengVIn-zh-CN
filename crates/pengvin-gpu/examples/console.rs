@@ -568,7 +568,7 @@ impl Draws<'_> {
                             let register = n(1) + k;
                             let (words, step): (Vec<u32>, usize) = match range[0].as_str() {
                                 "srv" => match register.checked_sub(FIRST_TEXTURE as usize).and_then(|t| self.scene.views.get(t)) {
-                                    Some(&view) => (self.host.title_tsharp(self.runner.context().descriptors().sampled_image_tsharp(view, SAMPLED)).to_vec(), 32),
+                                    Some(&view) => (self.runner.context().descriptors().sampled_image_tsharp(view, SAMPLED).to_vec(), 32),
                                     None => return Err(format!("no texture at t{register}")),
                                 },
                                 "sampler" => match self.scene.samplers.get(register) {
@@ -948,7 +948,7 @@ fn main() {
             let input = mip_input.as_ref().filter(|_| mips).and_then(|(image, (sampler, sharp))| match (kind.as_str(), register) {
                 ("SRV", 2) => {
                     let view = image.default_view;
-                    let sharp = host.title_tsharp(ctx.descriptors().sampled_image_tsharp(view, SAMPLED));
+                    let sharp = ctx.descriptors().sampled_image_tsharp(view, SAMPLED);
                     Some((18, Held::Image(view), sharp.to_vec()))
                 }
                 ("SAMPLER", 0) => Some((48, Held::Sampler(*sampler), sharp.to_vec())),
@@ -998,7 +998,7 @@ fn main() {
                         break;
                     };
                     let table = TABLES + 256 * at as u64;
-                    let words = host.title_tsharp(ctx.descriptors().storage_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL));
+                    let words = ctx.descriptors().storage_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL);
                     let pc = ctx.descriptors().storage_image_tsharp(image.view, VK_IMAGE_LAYOUT_GENERAL);
                     let base = |t: [u32; 8]| (u64::from(t[0]) << 8) | (u64::from(t[1] & 0xff) << 40);
                     println!(

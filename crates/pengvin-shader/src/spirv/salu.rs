@@ -122,10 +122,16 @@ impl<'a> LoweringCtx<'a> {
         match name {
             "s_mov_b32" => {
                 let v = self.read_op_u32(&src[0]);
+                if let Operand::Scalar { code, .. } = src[0] {
+                    self.move_card_words(inst.offset, dst_code, code);
+                }
                 self.write_sgpr(dst_code, v);
             }
             "s_mov_b64" => {
                 let v = self.read_op_u64(&src[0]);
+                if let Operand::Scalar { code, .. } = src[0] {
+                    self.move_card_words(inst.offset, dst_code, code);
+                }
                 self.write_sgpr64(dst_code, v);
             }
             "s_movk_i32" => {
@@ -1315,8 +1321,9 @@ impl<'a> LoweringCtx<'a> {
         if name.starts_with("s_buffer_") {
             if name.starts_with("s_buffer_load_dword")
                 && let Some(&slot) = self.table_cbv.buffer_loads.get(&inst.offset)
-                && let Some(words) = self.load_table_cbv_words(slot, (offset as u32) & !3, dwords)
+                && let Some(mut words) = self.load_table_cbv_words(slot, (offset as u32) & !3, dwords)
             {
+                self.loaded_tsharps(inst.offset, dst_code, &mut words);
                 for (k, res) in words.into_iter().enumerate() {
                     self.write_sgpr(dst_code.saturating_add(k as u8), res);
                 }
@@ -1388,6 +1395,7 @@ impl<'a> LoweringCtx<'a> {
             }
 
             let mut card = Vec::new();
+            let texture = self.tsharps.loads.contains_key(&inst.offset);
             if self.native_buffers() {
                 let w0 = self.read_sgpr(rsrc_code);
                 let w1 = self.read_sgpr(rsrc_code.saturating_add(1));
@@ -1438,13 +1446,13 @@ impl<'a> LoweringCtx<'a> {
                         Some(soff) => (soff, at),
                         None => (self.b.const_u32(at), 0),
                     };
-                    let n = if n == 4 && !self.coherent && self.scalar_triples.contains(&(inst.offset, first)) {
+                    let n = if n == 4 && !texture && !self.coherent && self.scalar_triples.contains(&(inst.offset, first)) {
                         3
                     } else {
                         n
                     };
                     let loaded = self.native_load(flags, desc, [zero, off, zero], base, n);
-                    if self.opts.card_check.is_some() {
+                    if texture || self.opts.card_check.is_some() {
                         card.extend(loaded);
                         continue;
                     }
@@ -1453,6 +1461,12 @@ impl<'a> LoweringCtx<'a> {
                     }
                 }
                 if self.opts.card_check.is_none() {
+                    if texture {
+                        self.loaded_tsharps(inst.offset, dst_code, &mut card);
+                        for (k, value) in card.into_iter().enumerate() {
+                            self.write_sgpr(dst_code.saturating_add(k as u8), value);
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -1486,7 +1500,7 @@ impl<'a> LoweringCtx<'a> {
             };
 
             let zero = self.b.const_u32(0);
-            let full: Vec<u32> = if self.reads_cannot_fault() {
+            let mut full: Vec<u32> = if self.reads_cannot_fault() {
                 self.arena_scalar_words(base_va, total, limit, dwords)
             } else if self.code_space {
                 let (first_off, first) = offset_at(self, 0);
@@ -1552,9 +1566,6 @@ impl<'a> LoweringCtx<'a> {
                     part_vals
                 }
             };
-            for (k, &res) in full.iter().enumerate() {
-                self.write_sgpr(dst_code.saturating_add(k as u8), res);
-            }
             if let Some(ring) = self.opts.card_check
                 && !card.is_empty()
             {
@@ -1566,10 +1577,12 @@ impl<'a> LoweringCtx<'a> {
                 let fields = [inst.offset as u32, zero, total_off_32, super::CARD_CHECK_SCALAR_LOAD];
                 self.card_check_differ(ring, &card, &full, elected, fields, [w0, w1, num_records, w3]);
                 if self.opts.card_check_takes {
-                    for (k, &value) in card.iter().enumerate() {
-                        self.write_sgpr(dst_code.saturating_add(k as u8), value);
-                    }
+                    full = card;
                 }
+            }
+            self.loaded_tsharps(inst.offset, dst_code, &mut full);
+            for (k, value) in full.into_iter().enumerate() {
+                self.write_sgpr(dst_code.saturating_add(k as u8), value);
             }
             return Ok(());
         }
@@ -1601,7 +1614,8 @@ impl<'a> LoweringCtx<'a> {
             let vals: Vec<u32> = (0..dwords).map(|k| self.read_sgpr(dst_code.saturating_add(k))).collect();
             self.store_words(addr_base, &vals);
         } else {
-            let words = self.load_words(addr_base, usize::from(dwords), true);
+            let mut words = self.load_words(addr_base, usize::from(dwords), true);
+            self.loaded_tsharps(inst.offset, dst_code, &mut words);
             for (k, val) in words.iter().copied().enumerate() {
                 let reg = dst_code.saturating_add(k as u8);
                 self.write_sgpr(reg, val);

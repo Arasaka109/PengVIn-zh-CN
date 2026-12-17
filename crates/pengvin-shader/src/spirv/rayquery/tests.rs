@@ -635,48 +635,6 @@ fn structures_compute_options() -> ShaderOptions {
     }
 }
 
-#[test]
-fn lifted_tlas_words_follow_the_descriptor_to_the_user_sgprs() {
-    use crate::gfx10::samplers::resolve;
-    use crate::spirv::{lifted_tlas_words, tlas_title_va};
-    let code = build_synthetic_bvh64_shader(false, false);
-    let words = lifted_tlas_words(&code, &structures_compute_options()).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    let [d0, d1] = words[0].clone().expect("the descriptor is in user SGPRs s[2:3]");
-    let start = |r: u8| match r {
-        2 => Some(0x1234_56ff),
-        3 => Some(0xabcd_0012),
-        _ => None,
-    };
-    let [w0, w1] = resolve(&[d0, d1], start, |_| None).unwrap();
-    assert_eq!(tlas_title_va(w0, w1), 0x0012_1234_5600);
-    let native = ShaderOptions { target: Target::default(), ..structures_compute_options() };
-    assert!(lifted_tlas_words(&code, &native).unwrap().is_empty());
-}
-
-#[test]
-fn lifted_tlas_words_follow_the_descriptor_through_a_table_load() {
-    use crate::gfx10::samplers::resolve;
-    use crate::spirv::{lifted_tlas_words, tlas_title_va};
-    let mut code: Vec<u8> = [0x3Du32 << 26 | 2 << 18 | 2 << 6, 0x7D << 25 | 0x40].iter().flat_map(|w| w.to_le_bytes()).collect();
-    code.extend(build_synthetic_bvh64_shader(false, false));
-    let words = lifted_tlas_words(&code, &structures_compute_options()).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    let [d0, d1] = words[0].clone().expect("the descriptor is loaded from s[0:1] + 0x40");
-    let start = |r: u8| match r {
-        0 => Some(0x0000_8000),
-        1 => Some(0x0000_0001),
-        _ => None,
-    };
-    let read = |at: u64| match at {
-        0x1_0000_8040 => Some(0x0bad_f000),
-        0x1_0000_8044 => Some(0x0010_0042),
-        _ => None,
-    };
-    let [w0, w1] = resolve(&[d0, d1], start, read).unwrap();
-    assert_eq!(tlas_title_va(w0, w1), 0x0042_0bad_f000);
-}
-
 fn bvh32_base_after_shifts(two_tlases: bool) -> (SsaProg, Value, Value, usize, usize) {
     let mut a = Gfx10Asm::new();
     let mut to_join = None;
@@ -715,16 +673,6 @@ fn bvh32_base_after_shifts(two_tlases: bool) -> (SsaProg, Value, Value, usize, u
     (ir, lo, hi, block, first)
 }
 
-#[test]
-fn a_bvh32_descriptor_merged_from_two_shifts_is_not_resolved() {
-    let (ir, lo, hi, block, first) = bvh32_base_after_shifts(false);
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert_eq!(info.desc_at, Some((first, 2)));
-    let (ir, lo, hi, block, _) = bvh32_base_after_shifts(true);
-    let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
-    assert_eq!(info.desc_at, None);
-}
-
 /// The third walk of CS_RTDistantLODLightShadow: the descriptor's second word is a constant made in the loop,
 /// and the title has reused the register of the shift's high word before the loop.
 #[test]
@@ -760,79 +708,6 @@ fn a_bvh32_constant_second_word_does_not_read_the_shifts_high_register() {
     let (ir, lo, hi, block, _) = bvh32_base_after_shifts(false);
     let (info, _) = detect::trace_tlas_source_bvh32(&ir, lo, hi, lo, block, &HashSet::from([block])).unwrap();
     assert!(info.base_hi_val.is_some());
-}
-
-fn root_param(root: crate::native::RootType, user_data: u8, sgprs: u32) -> crate::native::RootParam {
-    crate::native::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: user_data + 1 }
-}
-
-fn view_in_a_table_at(offset: u32) -> Vec<u8> {
-    let mut a = Gfx10Asm::new();
-    a.sop1(0x03, 1, iconst(0), None);
-    a.push(0x3D << 26 | 2 << 18 | 2 << 6);
-    a.push(0x7D << 25 | offset);
-    let mut code = a.bytes();
-    code.extend(build_synthetic_bvh64_shader(false, false));
-    code
-}
-
-#[test]
-fn a_view_in_a_table_traces_to_its_place() {
-    use crate::native::RootType;
-    use crate::spirv::{TlasView, Untraced, lifted_tlas_views};
-    let opts = structures_compute_options();
-    let table = [root_param(RootType::Table, 0, 1)];
-    let views = lifted_tlas_views(&view_in_a_table_at(0x40), &opts, &table).unwrap();
-    assert_eq!(views, [Ok(TlasView::Table { root_parameter: 1, dword: 0x10 })]);
-    let views = lifted_tlas_views(&view_in_a_table_at(0x44), &opts, &table).unwrap();
-    assert_eq!(views, [Err(Untraced::Misplaced { offset: 0x44 })]);
-    let descriptor = [root_param(RootType::Descriptor, 0, 2)];
-    let views = lifted_tlas_views(&view_in_a_table_at(0x40), &opts, &descriptor).unwrap();
-    assert_eq!(views, [Err(Untraced::Root { sgpr: 0, root: Some(RootType::Descriptor) })]);
-}
-
-#[test]
-fn a_view_at_a_run_time_heap_index_traces_to_the_heap() {
-    use crate::native::RootType;
-    use crate::spirv::{IndexSource, TlasView, lifted_tlas_views, lifted_tlas_words};
-    let program = |per_lane: bool| {
-        let mut a = Gfx10Asm::new();
-        if per_lane {
-            a.vop1(0x02, 8, vreg(0), None); // v_readfirstlane_b32 s8, v0
-        }
-        a.sop2(0x1E, 9, 8, iconst(5), None); // s_lshl_b32 s9, s8, 5
-        a.sop1(0x03, 7, iconst(0), None); // s_mov_b32 s7, 0
-        a.push(0x3D << 26 | 2 << 18 | 2 << 6 | 3); // s_load_dwordx4 s[2:5], s[6:7], s9
-        a.push(9 << 25);
-        a.sop2(0x0E, 3, 3, 0xFF, Some(0xFFFF)); // s_and_b32 s3, s3, 0xffff
-        let mut code = a.bytes();
-        code.extend(build_synthetic_bvh64_shader(false, false));
-        code
-    };
-    let opts = structures_compute_options();
-    let code = program(true);
-    let words = lifted_tlas_words(&code, &opts).unwrap();
-    assert_eq!(words.len(), 1, "one lifted query");
-    assert!(words[0].is_err(), "{:?}", words[0]);
-    let layout = [root_param(RootType::ResourceHeap, 6, 1), root_param(RootType::Constants, 8, 1)];
-    assert_eq!(
-        lifted_tlas_views(&code, &opts, &layout).unwrap(),
-        [Ok(TlasView::Heap { root_parameter: 7, index: IndexSource::PerLane })]
-    );
-    assert_eq!(
-        lifted_tlas_views(&program(false), &opts, &layout).unwrap(),
-        [Ok(TlasView::Heap { root_parameter: 7, index: IndexSource::RootConstant { root_parameter: 9, dword: 0 } })]
-    );
-}
-
-#[test]
-fn a_view_in_user_sgprs_is_untraced() {
-    use crate::native::RootType;
-    use crate::spirv::{Untraced, lifted_tlas_views};
-    let code = build_synthetic_bvh64_shader(false, false);
-    let layout = [root_param(RootType::Descriptor, 2, 2)];
-    let views = lifted_tlas_views(&code, &structures_compute_options(), &layout).unwrap();
-    assert_eq!(views, [Err(Untraced::NoViewLoad)]);
 }
 
 #[test]
@@ -2767,8 +2642,6 @@ fn execflow_tracks_ray_query_sgpr_writes_and_merge_snapshot_reads() {
             base_lo: InputSrc::Const(0),
             base_hi: InputSrc::Const(0),
         },
-        tlas_desc: None,
-        tlas_view: None,
         origin_srcs: [InputSrc::Const(0); 3],
         dir_srcs: [InputSrc::Const(0); 3],
         tmax_src: InputSrc::Const(0),

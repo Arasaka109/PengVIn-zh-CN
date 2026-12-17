@@ -30,9 +30,7 @@ const USAGE: &str = "shader ID|PSO_DIR|CODE_FILE|census|wholewave|barriers|parti
                 mask      MASK_EXPORT_ENABLE or COVERAGE_TO_MASK_ENABLE
               depth and stencil writes are the pipeline header's DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and
               DB_STENCILREFMASK read by AMD's public layouts, which no run of ours has proven
-  tsharp      every instruction that reads a word of a T# other than as an image instruction's resource (a
-              scalar bit extract of its size or levels, say), by word, bits and the console's field there,
-              followed along branches, s_mov copies and lane spills: those bits are the T# the title holds
+  tsharp      how the dump's programs get their image descriptors, and any way the translation does not follow
   --pipelines with depth: one line a pipeline instead, with its pixel program, class and writes
   rayquery    every BVH intersect instruction (the console's lowering of an inline RayQuery) by program:
               the smallest loop around it, the node pointer and ray registers, the LDS stack pushes
@@ -440,76 +438,6 @@ fn rayquery(dump: &Path) {
     println!("getter offsets\twalks\tprograms");
     for (form, (walks, ids)) in getter_forms {
         println!("{form}\t{walks}\t{}", ids.len());
-    }
-}
-
-fn tsharp(dump: &Path) {
-    use std::collections::BTreeMap;
-    const FIELDS: [&[(&str, u32, u32)]; 8] = [
-        &[("BASE_ADDRESS", 0, 31)],
-        &[("BASE_ADDRESS_HI", 0, 7), ("MIN_LOD", 8, 19), ("FORMAT", 20, 28), ("WIDTH_LO", 30, 31)],
-        &[("WIDTH_HI", 0, 11), ("HEIGHT", 14, 27), ("RESOURCE_LEVEL", 31, 31)],
-        &[("DST_SEL", 0, 11), ("BASE_LEVEL", 12, 15), ("LAST_LEVEL", 16, 19), ("SW_MODE", 20, 24), ("BC_SWIZZLE", 25, 27), ("TYPE", 28, 31)],
-        &[("DEPTH", 0, 12), ("PITCH_MSB", 13, 13), ("BASE_ARRAY", 16, 28)],
-        &[("ARRAY_PITCH", 0, 3), ("MAX_MIP", 4, 7), ("MIN_LOD_WARN", 8, 19), ("PERF_MOD", 20, 22), ("CORNER_SAMPLES", 23, 23), ("LOD_HDW_CNT_EN", 25, 25), ("PRT_DEFAULT", 26, 26), ("BIG_PAGE", 31, 31)],
-        &[("COUNTER_BANK_ID", 0, 7), ("LLC_NOALLOC", 8, 9), ("ITERATE_256", 10, 10), ("BLOCK_SIZES", 15, 18), ("META_FLAGS", 19, 23), ("META_DATA_ADDRESS_LO", 24, 31)],
-        &[("META_DATA_ADDRESS_HI", 0, 31)],
-    ];
-    let bits = |text: &str| -> (u32, u32) {
-        let last = text.rsplit([' ', ',']).next().unwrap_or("");
-        let last = last.strip_prefix("lit(").and_then(|l| l.strip_suffix(')')).unwrap_or(last);
-        let value = last.strip_prefix("0x").map_or_else(|| last.parse::<u32>().ok(), |h| u32::from_str_radix(h, 16).ok());
-        let name = text.split(' ').next().unwrap_or("");
-        match (name, value) {
-            ("s_bfe_u32" | "s_bfe_i32", Some(v)) if (v >> 16 & 0x7f) > 0 => {
-                let (at, n) = (v & 31, v >> 16 & 0x7f);
-                (at, (at + n - 1).min(31))
-            }
-            ("s_and_b32", Some(v)) if v != 0 => (v.trailing_zeros(), 31 - v.leading_zeros()),
-            ("s_lshr_b32", Some(v)) if v < 32 => (v, 31),
-            _ => (0, 31),
-        }
-    };
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dump).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    let mut seen = BTreeSet::new();
-    let mut programs: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    let mut forms: BTreeMap<(u8, String), (u64, BTreeSet<u32>, String)> = BTreeMap::new();
-    for dir in &dirs {
-        for stage in stages(dir) {
-            let id = program_id(&stage.code);
-            if !seen.insert(id) {
-                continue;
-            }
-            let Ok(reads) = pengvin_shader::spirv::tsharp_reads(&stage.code, stage.options.wave64) else {
-                continue;
-            };
-            let row = programs.entry(stage.label).or_default();
-            row.0 += 1;
-            row.1 += u64::from(!reads.is_empty());
-            for (load, at, word, text) in reads {
-                let (lo, hi) = bits(&text);
-                let named: Vec<&str> = FIELDS[word as usize].iter().filter(|&&(_, a, b)| a <= hi && lo <= b).map(|&(n, ..)| n).collect();
-                let name = text.split(' ').next().unwrap_or("").to_owned();
-                let key = (word, format!("{name} [{hi}:{lo}] {}", named.join("+")));
-                let entry = forms.entry(key).or_insert_with(|| (0, BTreeSet::new(), String::new()));
-                entry.0 += 1;
-                entry.1.insert(id);
-                if entry.2.is_empty() {
-                    entry.2 = format!("{id:08x} {} of {}: T# loaded at {load:#x}, {text} at {at:#x}", stage.label, stage.pso);
-                }
-            }
-        }
-    }
-    println!("stage\tprograms\tthat read a T# word other than as an image instruction's resource");
-    for (label, (all, some)) in &programs {
-        println!("{label}\t{all}\t{some}");
-    }
-    println!("reads\tprograms\tword\treader [bits] console fields\tfirst");
-    let mut rows: Vec<_> = forms.into_iter().collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1.1.len()));
-    for ((word, form), (count, ids, first)) in rows {
-        println!("{count}\t{}\t{word}\t{form}\t{first}", ids.len());
     }
 }
 
@@ -1371,4 +1299,34 @@ fn main() {
             }
         }
     }
+}
+
+/// How the dump's programs get their image descriptors, and what the translation of a T# does not follow.
+fn tsharp(dump: &Path) {
+    let mut seen = BTreeSet::new();
+    let (mut images, mut direct) = (0u64, 0u64);
+    for entry in std::fs::read_dir(dump).unwrap_or_else(|e| fail(&format!("{}: {e}", dump.display()))) {
+        let dir = entry.unwrap_or_else(|e| fail(&e.to_string())).path();
+        if !dir.is_dir() {
+            continue;
+        }
+        for stage in stages(&dir) {
+            let id = program_id(&stage.code);
+            let wave64 = stage.options.wave64;
+            if !seen.insert((id, wave64)) {
+                continue;
+            }
+            let (all, kept, missed) = pengvin_shader::spirv::tsharp::census(&stage.code, wave64)
+                .unwrap_or_else(|e| fail(&format!("{id:08x} {} of {}: {e}", stage.label, stage.pso)));
+            images += all as u64;
+            direct += kept as u64;
+            for what in missed {
+                println!("{id:08x} {} of {}: {what}", stage.label, stage.pso);
+            }
+        }
+    }
+    if seen.is_empty() {
+        fail("no programs found");
+    }
+    println!("{} programs, {images} image instructions, {direct} take the card's words as loaded", seen.len());
 }

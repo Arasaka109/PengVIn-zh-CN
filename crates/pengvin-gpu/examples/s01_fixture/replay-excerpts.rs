@@ -34,8 +34,7 @@ fn textures(
         }
         let image = runner.texture(desc, &bytes)?;
         let t = ctx.sampled_image_tsharp(image.default_view, SAMPLED);
-        *slot = HostGfx::Gfx12.title_tsharp(t);
-        assert_eq!(HostGfx::Gfx12.host_tsharp(*slot), t);
+        *slot = t;
         assert_ne!(t, [0; 8]);
         textures.push(image);
     }

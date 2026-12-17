@@ -63,7 +63,7 @@ pub fn start() -> Result<(), String> {
         }
         crate::d3d12x::descriptors::DescriptorBackend::Native(native) => {
             let views =
-                HandleViews::native_after_lists(NativeViews::new(ctx, native, native.host_gfx()));
+                HandleViews::native_after_lists(NativeViews::new(ctx, native));
             let hosts = HostTextures::after_submissions(ctx);
             let front = Front::new(hosts, views, range_shape).making_by(maker());
             front.keep(kept_cap(), false, card_room);

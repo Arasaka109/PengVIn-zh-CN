@@ -4,8 +4,6 @@ pub(crate) mod indexed;
 pub(crate) mod native;
 pub(crate) mod slot;
 
-use pengvin_shader::HostGfx;
-
 use crate::d3d12x::backend::{
     NativeImageHandle, SamplerDesc, VkCommandBuffer, VkFormat, VkImageView, VkPipelineLayout,
     VkSampler,
@@ -122,13 +120,9 @@ pub(crate) enum DescriptorBackend {
 }
 
 impl DescriptorBackend {
-    pub(crate) fn new(
-        ctx: &'static VkContext,
-        mode: Descriptors,
-        host_gfx: HostGfx,
-    ) -> Result<Self, VkError> {
+    pub(crate) fn new(ctx: &'static VkContext, mode: Descriptors) -> Result<Self, VkError> {
         match mode {
-            Descriptors::Native => Ok(Self::Native(native::NativeDescriptors::new(ctx, host_gfx))),
+            Descriptors::Native => Ok(Self::Native(native::NativeDescriptors::new(ctx))),
             Descriptors::Indexed => indexed::IndexedDescriptors::new(ctx).map(|i| {
                 crate::d3d12x::slot_map::heaps_hold_indexed_handles();
                 Self::Indexed(Box::new(i))

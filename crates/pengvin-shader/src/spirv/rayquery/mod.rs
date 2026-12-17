@@ -165,22 +165,6 @@ pub(crate) enum AttrKind {
     TriVertex(u8),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ViewLoad {
-    pub at: usize,
-    pub base: u8,
-    pub soffset: Option<u8>,
-    pub imm: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndexFrom {
-    Start(u8),
-    Lane,
-    Word { descriptor: Result<ViewLoad, u8>, offset: Option<i32> },
-    Other(&'static str),
-}
-
 #[derive(Debug, Clone)]
 struct Query {
     stack: usize,
@@ -188,8 +172,6 @@ struct Query {
     exit: usize,
     loop_blocks: HashSet<usize>,
     tlas: TlasVaSrc,
-    tlas_desc: Option<(usize, u8)>,
-    tlas_view: Option<(ViewLoad, Vec<IndexFrom>)>,
     origin_srcs: [InputSrc; 3],
     dir_srcs: [InputSrc; 3],
     tmax_src: InputSrc,
@@ -240,14 +222,6 @@ impl Plan {
             }
         }
         out
-    }
-
-    pub(crate) fn tlas_descriptors(&self) -> Vec<Option<(usize, u8)>> {
-        self.query_list.iter().map(|q| q.tlas_desc).collect()
-    }
-
-    pub(crate) fn tlas_views(&self) -> Vec<Option<(ViewLoad, Vec<IndexFrom>)>> {
-        self.query_list.iter().map(|q| q.tlas_view.clone()).collect()
     }
 
     pub(crate) fn has_any_callback(&self) -> bool {
@@ -1126,8 +1100,6 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
             exit: cand.exit,
             loop_blocks: cand.loop_blocks,
             tlas,
-            tlas_desc: cand.tlas_info.desc_at,
-            tlas_view: cand.tlas_info.view,
             origin_srcs,
             dir_srcs,
             tmax_src,

@@ -962,7 +962,7 @@ mod tests {
             let u32_ty = b.ty_u32();
             let u64_ty = b.ty_u64();
             let vec2_u32 = b.ty_vec(u32_ty, 2);
-            let mul_struct = b.ty_struct(vec![u32_ty, u32_ty], super::super::builder::StructKind::Plain);
+            let mul_struct = b.ty_carry_result();
             let v_a = b.local_var(u32_ty);
             let v_b = b.local_var(u32_ty);
             let out_ptr_ty = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, u64_ty);

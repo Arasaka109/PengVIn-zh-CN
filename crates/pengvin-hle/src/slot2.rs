@@ -15,7 +15,8 @@
 //!
 //! The same vtable serves the sub-heap the title carves for ray-tracing structures
 //! (`gfx_pool2_subheap`): its arena hands out offsets in memory that is already backed (the carve,
-//! one allocation of the heap's) and commits nothing.
+//! one allocation of the heap's). What finds no room there is the heap's own allocation instead:
+//! the title drops the structure otherwise, and our structures are larger than the console's.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -25,9 +26,6 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// The span the card backs at once.
 pub const CHUNK: u64 = 64 << 20;
-
-/// Sub-heap failures logged one by one, the first ones.
-const SUB_FAILURES_TOLD: u64 = 20;
 
 /// Fields of the title's `sysMemPool2Allocator` (constructor `0x145b1a7d0`, 0xa0 bytes).
 const BASE: usize = 0x20;
@@ -123,9 +121,11 @@ pub struct Stats {
     pub releases: u64,
     pub refused: u64,
     /// Allocations that returned no memory: from the heap's own arena, and from a sub-heap's
-    /// (the ray-tracing carve's flat arena, whose callers skip the structure when it is full).
+    /// (whose callers skip the structure).
     pub failed_root: u64,
     pub failed_sub: u64,
+    /// Sub-heap allocations the heap itself took.
+    pub spilled: u64,
     pub live: u64,
     pub cpu_only_allocations: u64,
     pub subheaps: u64,
@@ -285,6 +285,7 @@ pub struct Heap<B> {
     /// builds it at boot, before any sub-heap; a carve can start at the same address).
     root: Option<usize>,
     arenas: HashMap<usize, Arena>,
+    spill_owners: HashMap<u64, usize>,
     stats: Stats,
 }
 
@@ -296,6 +297,7 @@ impl<B: Backing> Heap<B> {
             bytes: 0,
             root: None,
             arenas: HashMap::new(),
+            spill_owners: HashMap::new(),
             stats: Stats::default(),
         }
     }
@@ -352,10 +354,8 @@ impl<B: Backing> Heap<B> {
                     live = a.live.len(),
                     "slot 2: a sub-heap is built again in place"
                 );
-                if let Some(gone) = self.arenas.remove(&guest).filter(|a| a.carve != 0) {
-                    self.stats.subheap_peak = self.stats.subheap_peak.max(gone.peak);
-                }
-                self.stats.subheaps_dropped += 1;
+                // SAFETY: the caller's.
+                unsafe { self.drop_subheap(guest) };
             }
         }
         if !self.arenas.contains_key(&guest) {
@@ -731,29 +731,39 @@ impl<B: Backing> Heap<B> {
             self.small(guest, size, align, cpu_only, high)
         };
         let a = &self.arenas[&guest];
+        if va == 0
+            && a.carve != 0
+            && !high
+            && let Some(heap) = self.root
+        {
+            // SAFETY: the heap's allocator outlives its sub-heaps.
+            let va = unsafe { self.alloc(heap, size, align, cpu_only, false) };
+            if va == 0 {
+                self.stats.failed_sub += 1;
+            } else {
+                self.stats.spilled += 1;
+                self.spill_owners.insert(va, guest);
+            }
+            return va;
+        }
         if va == 0 {
             if root {
                 self.stats.failed_root += 1;
             } else {
                 self.stats.failed_sub += 1;
-                if self.stats.failed_sub <= SUB_FAILURES_TOLD {
-                    tracing::info!(
-                        size = format_args!("{size:#x}"),
-                        align = format_args!("{align:#x}"),
-                        high,
-                        capacity_mb = a.capacity >> 20,
-                        used_mb = (a.low + a.high) >> 20,
-                        largest_free = format_args!("{:#x}", max_len(&a.flat)),
-                        extents = a.flat.len(),
-                        n = self.stats.failed_sub,
-                        "slot 2: a sub-heap had no room (the title's callers skip the structure, as with its own allocator)"
-                    );
-                }
             }
         }
         // SAFETY: the caller's.
         unsafe { a.sync() };
         va
+    }
+
+    fn allocation_arena(&self, guest: usize, va: u64) -> usize {
+        if self.spill_owners.get(&va) == Some(&guest) {
+            self.root.expect("only the root can back a spill")
+        } else {
+            guest
+        }
     }
 
     /// Slot 2, `Free` (`0x1453ea000`): unknown addresses and high-end ones are ignored, as the
@@ -762,6 +772,7 @@ impl<B: Backing> Heap<B> {
     /// # Safety
     /// As [`Heap::alloc_low`].
     pub unsafe fn free(&mut self, guest: usize, va: u64) {
+        let guest = self.allocation_arena(guest, va);
         let Heap {
             backing,
             stats,
@@ -800,6 +811,7 @@ impl<B: Backing> Heap<B> {
         unsafe { a.sync() };
         let root = a.root;
         if root {
+            self.spill_owners.remove(&va);
             // A sub-heap on what was just freed goes with it.
             let gone: Vec<usize> = arenas
                 .iter()
@@ -807,18 +819,37 @@ impl<B: Backing> Heap<B> {
                 .map(|(&g, _)| g)
                 .collect();
             for g in gone {
-                if let Some(gone) = arenas.remove(&g).filter(|a| a.carve != 0) {
-                    stats.subheap_peak = stats.subheap_peak.max(gone.peak);
-                }
-                stats.subheaps_dropped += 1;
+                // SAFETY: the caller's.
+                unsafe { self.drop_subheap(g) };
             }
+        }
+    }
+
+    /// Forgets the sub-heap of the allocator at `guest`, and frees what the heap took for it.
+    ///
+    /// # Safety
+    /// As [`Heap::alloc_low`], for the heap's allocator.
+    unsafe fn drop_subheap(&mut self, guest: usize) {
+        let Some(gone) = self.arenas.remove(&guest).filter(|a| a.carve != 0) else {
+            return;
+        };
+        self.stats.subheaps_dropped += 1;
+        self.stats.subheap_peak = self.stats.subheap_peak.max(gone.peak);
+        let spills: Vec<_> = self
+            .spill_owners
+            .iter()
+            .filter_map(|(&va, &owner)| (owner == guest).then_some(va))
+            .collect();
+        for va in spills {
+            // SAFETY: the caller's.
+            unsafe { self.free(guest, va) };
         }
     }
 
     /// Slot 9, `GetSize` (`0x145092470`): 0 for unknown and high-end addresses.
     pub fn get_size(&self, guest: usize, va: u64) -> u64 {
         self.arenas
-            .get(&guest)
+            .get(&self.allocation_arena(guest, va))
             .and_then(|a| a.live.get(&va))
             .filter(|l| !l.permanent)
             .map_or(0, |l| l.bytes)
@@ -1052,6 +1083,7 @@ pub fn tell_every_5s() {
                     refused = s.refused,
                     failed_root = s.failed_root,
                     failed_sub = s.failed_sub,
+                    spilled = s.spilled,
                     cpu_only_allocations = s.cpu_only_allocations,
                     subheaps = s.subheaps,
                     subheaps_dropped = s.subheaps_dropped,

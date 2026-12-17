@@ -599,3 +599,24 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 `src/joystick/linux/SDL_sysjoystick.c`.
 
 Copyright (C) Valve Corporation
+
+## Spotify Radio
+
+`mods/spotify-radio/` contains the native Linux Spotify Radio adapter and backend
+from LARP-SpotifyRadio source commit `21629736fa5b02dc9c4e001efc9fedbe14d8e981`
+(GPL-3.0-or-later; its license is
+`mods/spotify-radio/LICENSE`). Alex Guale Muñoz created the original Spotify Radio
+project: <https://github.com/alexguale0508/LARP-SpotifyRadio>. Its Spotify artwork
+is retained from that project. The mod is not affiliated with Spotify.
+
+The shared spatial processing and personal-radio headers are used by the original
+project as well. Personal-radio selection, portable power and volume are adapted
+from SardineCat's LARP-SpotifyRadio v1.2.0-alpha.18, commit
+`c94d4b6fcbe603bfa12edc2f04ced49cbbb7c095`; the attribution remains in `shared/PersonalRadio.h`.
+
+`vendor/pengvin-mod/src/` preserves the four legacy SDK files from PengVIn commit
+`4ed43c452ed2ca686fdfc320ee54261291de18fc` (branch `feat/mod-hle-gpu-wiring`),
+GPL-3.0-or-later. Verify them with `sha256sum -c SHA256SUMS` in that directory's
+parent. Only its Cargo package name was changed to `spotify-radio-legacy-sdk`
+to distinguish it from the current workspace SDK; source checksums and license
+are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility layer.

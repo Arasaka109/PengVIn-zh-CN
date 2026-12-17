@@ -1,5 +1,3 @@
-use pengvin_shader::HostGfx;
-
 use super::{ImageSlotWords, to_vk_sampler_desc};
 use crate::d3d12x::backend::{
     self, NativeImageHandle, SamplerDesc, VK_IMAGE_LAYOUT_GENERAL,
@@ -23,16 +21,11 @@ const SSHARP_MIP_FILTER: u32 = 3 << 26;
 
 pub(crate) struct NativeDescriptors {
     ctx: &'static VkContext,
-    host_gfx: HostGfx,
 }
 
 impl NativeDescriptors {
-    pub(crate) fn new(ctx: &'static VkContext, host_gfx: HostGfx) -> Self {
-        Self { ctx, host_gfx }
-    }
-
-    pub(crate) fn host_gfx(&self) -> HostGfx {
-        self.host_gfx
+    pub(crate) fn new(ctx: &'static VkContext) -> Self {
+        Self { ctx }
     }
 
     pub(crate) fn set_layouts(&self) -> &[VkDescriptorSetLayout] {
@@ -65,10 +58,7 @@ impl NativeDescriptors {
         key: ImageViewKey,
     ) -> Option<ImageSlotWords> {
         let view = textures::zero_view(res, key)?;
-        let words = self.sampled_image_tsharp(view)?;
-        Some(ImageSlotWords {
-            slot: self.host_gfx.title_tsharp(words),
-        })
+        self.sampled_image_tsharp(view).map(|slot| ImageSlotWords { slot })
     }
 
     pub(crate) fn sampled_image_slot(
@@ -78,10 +68,7 @@ impl NativeDescriptors {
         _vk_format: VkFormat,
         _samples: u32,
     ) -> Option<ImageSlotWords> {
-        let words = self.sampled_image_tsharp(view)?;
-        Some(ImageSlotWords {
-            slot: self.host_gfx.title_tsharp(words),
-        })
+        self.sampled_image_tsharp(view).map(|slot| ImageSlotWords { slot })
     }
 
     pub(crate) fn storage_image_slot(
@@ -92,10 +79,7 @@ impl NativeDescriptors {
         _vk_format: VkFormat,
         _samples: u32,
     ) -> Option<ImageSlotWords> {
-        let words = self.storage_image_tsharp(view)?;
-        Some(ImageSlotWords {
-            slot: self.host_gfx.title_tsharp(words),
-        })
+        self.storage_image_tsharp(view).map(|slot| ImageSlotWords { slot })
     }
 
     pub(crate) fn sampler_slot(

@@ -7,10 +7,6 @@
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_quad : require
 
-#ifdef PENGVIN_GFX12
-#extension GL_GOOGLE_include_directive : require
-#include "texture_gfx12.glsl"
-#endif
 
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
@@ -69,9 +65,6 @@ TSharpPair loadTSharp(uint base, uint off) {
 }
 
 TSharp toTSharp(TSharpPair p) {
-#ifdef PENGVIN_GFX12
-    p.lo = textureFieldsGfx12(p.lo);
-#endif
     return makeTSharp(p.lo.x, p.lo.y, p.lo.z, p.lo.w, p.hi.x, p.hi.y, p.hi.z, p.hi.w);
 }
 

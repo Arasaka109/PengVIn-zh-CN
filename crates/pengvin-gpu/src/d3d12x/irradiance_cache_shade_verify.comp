@@ -111,17 +111,10 @@ uvec4 table_vsharp(uint slot, uint byte_off) {
     return DescMem(uint64_t(root.p[slot] & ~3u) + uint64_t(byte_off)).q[0];
 }
 
-#ifdef PENGVIN_GFX12
-#include "texture_gfx12.glsl"
-#endif
-
 TSharp table_tsharp(uint slot, uint byte_off) {
     DescMem m = DescMem(uint64_t(root.p[slot] & ~3u) + uint64_t(byte_off));
     uvec4 a = m.q[0];
     uvec4 b = m.q[1];
-#ifdef PENGVIN_GFX12
-    a = textureFieldsGfx12(a);
-#endif
     return makeTSharp(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
@@ -129,9 +122,6 @@ TSharp bindless_tsharp(uint idx) {
     DescMem m = DescMem(uint64_t(root.p[6] & ~3u) + uint64_t(idx << 5));
     uvec4 a = m.q[0];
     uvec4 b = m.q[1];
-#ifdef PENGVIN_GFX12
-    a = textureFieldsGfx12(a);
-#endif
     return makeTSharp(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 

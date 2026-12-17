@@ -34,7 +34,6 @@ pub enum TypeKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StructKind {
-    Plain,
     PushConstants,
     IndexedGlobals,
     PhysBufBlock(u32),
@@ -46,13 +45,10 @@ pub enum StructKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ConstKey {
     Bool(bool),
-    U8(u8),
     U16(u16),
-    I16(i16),
     U32(u32),
     I32(i32),
     U64(u64),
-    I64(i64),
     F16(u16),
     F32(u32),
     F64(u64),
@@ -230,10 +226,6 @@ impl SpirvBuilder {
         self.dominator_cse = true;
     }
 
-    pub fn is_vulkan_memory_model(&self) -> bool {
-        self.vulkan_memory_model
-    }
-
     pub fn import_ext(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.ext_import_map.get(name) {
             return id;
@@ -372,15 +364,6 @@ impl SpirvBuilder {
         id
     }
 
-    pub fn acceleration_structure_at(&mut self, address_u64: u32) -> u32 {
-        let ty = self.ty_acceleration_structure();
-        self.emit_res(
-            OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
-            ty,
-            &[address_u64],
-        )
-    }
-
     pub fn ty_int(&mut self, width: u32, signed: bool) -> u32 {
         match width {
             8 => self.add_capability(CAP_INT8),
@@ -405,14 +388,8 @@ impl SpirvBuilder {
     pub fn ty_u8(&mut self) -> u32 {
         self.ty_int(8, false)
     }
-    pub fn ty_i8(&mut self) -> u32 {
-        self.ty_int(8, true)
-    }
     pub fn ty_u16(&mut self) -> u32 {
         self.ty_int(16, false)
-    }
-    pub fn ty_i16(&mut self) -> u32 {
-        self.ty_int(16, true)
     }
     pub fn ty_u32(&mut self) -> u32 {
         self.ty_int(32, false)
@@ -422,9 +399,6 @@ impl SpirvBuilder {
     }
     pub fn ty_u64(&mut self) -> u32 {
         self.ty_int(64, false)
-    }
-    pub fn ty_i64(&mut self) -> u32 {
-        self.ty_int(64, true)
     }
 
     pub fn ty_float(&mut self, width: u32) -> u32 {
@@ -500,10 +474,6 @@ impl SpirvBuilder {
         let i = self.ty_i32();
         self.ty_vec(i, 4)
     }
-    pub fn ty_f16vec2(&mut self) -> u32 {
-        let h = self.ty_f16();
-        self.ty_vec(h, 2)
-    }
 
     pub fn ty_array(&mut self, elem_ty: u32, len: u32) -> u32 {
         let len_c = self.const_u32(len);
@@ -517,23 +487,6 @@ impl SpirvBuilder {
             OP_TYPE_ARRAY,
             &[id, elem_ty, len_c],
         );
-        self.types.insert(key, id);
-        id
-    }
-
-    pub fn ty_array_strided(&mut self, elem_ty: u32, len: u32, stride: u32) -> u32 {
-        let len_c = self.const_u32(len);
-        let key = TypeKey::Array(elem_ty, len_c);
-        if let Some(&id) = self.types.get(&key) {
-            return id;
-        }
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
-            &[id, elem_ty, len_c],
-        );
-        self.decorate(id, DEC_ARRAY_STRIDE, &[stride]);
         self.types.insert(key, id);
         id
     }
@@ -873,23 +826,6 @@ impl SpirvBuilder {
         id
     }
 
-    pub fn const_u8(&mut self, v: u8) -> u32 {
-        let key = ConstKey::U8(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_u8();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, u32::from(v)],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
     pub fn const_u16(&mut self, v: u16) -> u32 {
         let key = ConstKey::U16(v);
         if let Some(&id) = self.consts.get(&key) {
@@ -901,23 +837,6 @@ impl SpirvBuilder {
             &mut self.types_consts_globals,
             OP_CONSTANT,
             &[ty, id, u32::from(v)],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_i16(&mut self, v: i16) -> u32 {
-        let key = ConstKey::I16(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_i16();
-        let id = self.alloc_id();
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, (v as i32) as u32],
         );
         self.consts.insert(key, id);
         self.invariant.insert(id);
@@ -997,24 +916,6 @@ impl SpirvBuilder {
             &mut self.types_consts_globals,
             OP_CONSTANT,
             &[ty, id, v as u32, (v >> 32) as u32],
-        );
-        self.consts.insert(key, id);
-        self.invariant.insert(id);
-        id
-    }
-
-    pub fn const_i64(&mut self, v: i64) -> u32 {
-        let key = ConstKey::I64(v);
-        if let Some(&id) = self.consts.get(&key) {
-            return id;
-        }
-        let ty = self.ty_i64();
-        let id = self.alloc_id();
-        let bits = v as u64;
-        emit_to(
-            &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[ty, id, bits as u32, (bits >> 32) as u32],
         );
         self.consts.insert(key, id);
         self.invariant.insert(id);

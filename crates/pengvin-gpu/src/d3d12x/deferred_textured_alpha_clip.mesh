@@ -67,9 +67,6 @@ TSharpPair loadTSharp(uint slot, uint offset) {
 }
 
 TSharp toTSharp(TSharpPair p) {
-#ifdef PENGVIN_GFX12
-    p.lo = textureFieldsGfx12(p.lo);
-#endif
     return makeTSharp(p.lo.x, p.lo.y, p.lo.z, p.lo.w, p.hi.x, p.hi.y, p.hi.z, p.hi.w);
 }
 
@@ -337,7 +334,12 @@ void main() {
     uint tX = uint(fFma(uintBitsToFloat(0x437f0000u), tintU, 0.5));
     uint wLo = bitfieldExtract(t_tint.lo.y, 30, 2) + 1u;
     uint wHi = t_tint.lo.z & 0x3fffu;
-    uint width = ((wHi << 2u) + wLo) >> bitfieldExtract(t_tint.lo.w, 12, 4);
+#ifdef PENGVIN_GFX12
+    uint tintLevel = baseLevelGfx12(t_tint.lo);
+#else
+    uint tintLevel = bitfieldExtract(t_tint.lo.w, 12, 4);
+#endif
+    uint width = ((wHi << 2u) + wLo) >> tintLevel;
     width = (t_tint.lo.y == 0u) ? 0u : width;
     uint rem = width & 7u;
     uint rows = width >> (8u - rem);

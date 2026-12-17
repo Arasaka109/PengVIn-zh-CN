@@ -97,7 +97,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
         // Without a source, each says why and none can be switched on.
         app.mods.borrow_mut().source = Some(Err("No source here.".into()));
         app.fill_mods_now();
-        for key in ["/cheat-menu", "/villain-wear", "/kerosene"] {
+        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/kerosene"] {
             let offer = row(key).unwrap_or_else(|| panic!("{case}: no {key} row"));
             assert!(offer.offered && !offer.switchable && offer.problem == "No source here.", "{case}: {offer:?}");
         }
@@ -179,7 +179,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 
     let offered = rows(Ok(None));
     let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/kerosene"]);
+    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/kerosene"]);
     assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first")), "{offered:?}");
 
     let another_build = "PengVIn's source checkout holds another build. Update PengVIn, then try again.";
@@ -190,7 +190,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
     std::fs::create_dir_all(root.join("villain-wear")).unwrap();
     std::fs::write(root.join("Kerosene.so.disabled"), b"").unwrap();
     let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
-    assert_eq!(files, ["/cheat-menu"]);
+    assert_eq!(files, ["/cheat-menu", "/spotify-radio"]);
 }
 
 #[test]
@@ -369,4 +369,77 @@ fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     std::fs::write(data.join("villain-wear-styles.tsv"), "ok\n").unwrap();
     app.fill_mods_now();
     assert_eq!(row(&wear_file).styles, pengvin_gui::StylePack::Other);
+}
+
+#[test]
+fn embedded_names_survive_package_fallbacks_but_explicit_names_take_precedence() {
+    use super::kerosene::tests::library;
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = library("Spotify Radio", "Dot");
+    for (folder, manifest, expected) in [
+        ("", None, "Spotify Radio"),
+        ("spotify-radio", None, "Spotify Radio"),
+        ("spotify-radio", Some("library = 'spotify-radio.so'\n"), "Spotify Radio"),
+        ("spotify-radio", Some("name = 'My Radio'\nlibrary = 'spotify-radio.so'\n"), "My Radio"),
+        ("spotify-radio", Some("name = 'spotify-radio'\nlibrary = 'spotify-radio.so'\n"), "spotify-radio"),
+    ] {
+        let root = tempfile::tempdir_in(tmp.path()).unwrap();
+        let package = root.path().join(folder);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("spotify-radio.so"), &bytes).unwrap();
+        if let Some(manifest) = manifest {
+            std::fs::write(package.join("mod.toml"), manifest).unwrap();
+        }
+        let mut entries = super::library::list(root.path()).unwrap().entries;
+        assert_eq!(entries.len(), 1);
+        let row = entries.remove(0).row();
+        assert_eq!(row.title.as_str(), expected);
+        assert!(row.problem.is_empty() && row.switchable && !row.enabled);
+    }
+}
+
+
+#[test]
+fn spotify_uses_the_shared_offer_and_switches_the_selected_package_with_its_controls() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use pengvin_gui::slint::Model;
+    use pengvin_loader::mods::switched_on;
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    let root = home.path().join("selected");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&config, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(config.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&config), None));
+    app.mods.borrow_mut().source = Some(Err("No source here.".into()));
+    app.fill_mods_now();
+    let row = |file: &str| app.mods_ui().get_items().iter().find(|row| row.file == file).unwrap();
+    let offer = row("/spotify-radio");
+    assert!(offer.offered && !offer.enabled && !offer.switchable);
+    app.mods_ui().set_chosen(offer);
+    app.show_readme(true);
+    assert!(app.mods_ui().get_readme().row_count() > 0);
+    app.toggle_mod("/spotify-radio", true);
+    assert!(!app.mods_ui().get_build_busy());
+
+    let package = root.join("spotify-radio");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("mod.toml"), include_str!("../../../../../mods/spotify-radio/mod.toml")).unwrap();
+    std::fs::write(package.join("spotify-radio.so"), super::kerosene::tests::library("Spotify Radio", "Dot")).unwrap();
+    app.fill_mods_now();
+    assert!(app.mods_ui().get_items().iter().all(|row| row.file != "/spotify-radio"));
+    let installed = row("spotify-radio/spotify-radio.so");
+    assert!(!installed.offered && !installed.enabled && installed.switchable);
+    assert_eq!(installed.folder.as_str(), root.join(".pengvin/data/spotify-radio").to_str().unwrap());
+    assert!(installed.byline.starts_with("Dot"));
+    app.mods_ui().set_chosen(installed);
+    app.show_readme(true);
+    assert!(app.mods_ui().get_readme().row_count() > 0);
+    let spec = crate::mod_builds::spec("spotify-radio").unwrap();
+    app.mod_built(spec, &root, Ok(()));
+    assert!(switched_on(&root, "spotify-radio"));
+    app.toggle_mod("spotify-radio/spotify-radio.so", false);
+    assert!(!switched_on(&root, "spotify-radio"));
 }

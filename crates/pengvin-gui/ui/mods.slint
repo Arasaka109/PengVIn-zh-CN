@@ -181,7 +181,7 @@ component Library inherits Card {
 
 component Hero inherits Rectangle {
     // Lower over a README, to leave it the room.
-    min-height: 112px; max-height: Mods.chosen.readme != "" ? 132px : 242px; vertical-stretch: 1;
+    min-height: 112px; max-height: Mods.chosen.readme != "" || Mods.readme.length > 0 ? 132px : 242px; vertical-stretch: 1;
     border-radius: Ink.card-radius; clip: true;
     background: @linear-gradient(112deg, #1e1125 0%, #391433 50%, #792143 100%);
     Image {

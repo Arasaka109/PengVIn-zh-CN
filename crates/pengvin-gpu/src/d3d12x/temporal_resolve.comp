@@ -199,9 +199,6 @@ vec4 row(uvec4 d, uint off) {
     return uintBitsToFloat(rawRow(0x80009u, d, 0, off, 0, 0));
 }
 
-// The table puts the low four bits of each mip in word 3 [12:19].
-// Restore the GFX12 fields. Word 1 [25:29] holds the displaced three
-// bits of word 3 followed by the high bits of the base and last mip.
 TSharp imageView(uint slot, uint off) {
 #ifdef REBASED
     uvec4 h = table(slot, off).data[0];
@@ -210,13 +207,6 @@ TSharp imageView(uint slot, uint off) {
 #else
     Table t = table(slot, off);
     uvec4 a = t.data[0], b = t.data[1];
-#ifndef PENGVIN_GFX11
-    uint y = a.y;
-    uint base = bitfieldExtract(a.w, 12, 4) + (bitfieldExtract(y, 28, 1) << 4);
-    uint last = bitfieldExtract(a.w, 16, 4) + (bitfieldExtract(y, 29, 1) << 4);
-    a.y = (y & 0xc1ffffffu) | (base << 25);
-    a.w = (a.w & 0xfff00fffu) | ((bitfieldExtract(y, 25, 3) + (last << 3)) << 12);
-#endif
     return makeImage(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 #endif
 }

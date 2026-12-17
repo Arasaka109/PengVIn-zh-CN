@@ -118,20 +118,15 @@ impl<'a> LoweringCtx<'a> {
         for (i, &w) in t_words.iter().take(8).enumerate() {
             t8[i] = w;
         }
-        let fields = match (self.comparison_image, rsrc) {
-            (Some((r, words)), Operand::Scalar { code, dwords: 8 })
-                if code == r && !r128 && name == "image_sample_c_lz" => Some(words),
-            _ => self.loop_images.and_then(|pair| {
-                pair.into_iter().find(|&(at, _)| at == inst.offset).map(|(_, words)| words)
-            }),
-        };
-        let host8 = match fields {
-            Some([w1, w3]) => {
-                t8[1] = w1;
-                t8[3] = w3;
+        let host8 = match rsrc {
+            Operand::Scalar { code, .. } if self.tsharps.direct.contains(&inst.offset) => {
+                for word in super::tsharp::MOVED {
+                    t8[usize::from(word)] = self.kept_word(code + word);
+                }
                 t8
             }
-            None => self.title_tsharp_to_host(t8),
+            _ if self.tsharps.native.contains(&inst.offset) => t8,
+            _ => self.title_tsharp_to_host(t8),
         };
 
         let (s_words, samp_is_vgpr) = match sampler {
@@ -728,53 +723,76 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
-    pub(super) fn invariant_images(&mut self, body: &super::cfg::Region) -> Option<[(usize, [u32; 2]); 2]> {
-        if self.opts.stage != super::ShaderStage::Compute
-            || !self.pack_tsharp_late
-            || self.opts.target.descriptors != super::Descriptors::Raw
-            || self.opts.strip_custom_ext_for_validation
-            || self.opts.card_check.is_some()
-            || self.opts.card_range.is_some()
-        {
-            return None;
+    fn kept_word_var(&mut self, code: u8) -> u32 {
+        let at = usize::from(code & 0x7f);
+        if let Some(var) = self.card_words[at] {
+            return var;
         }
-        let (id, "s_cbranch_scc1" | "s_cbranch_scc0", _) = super::wave64::extract_single_block_loop(body)? else {
-            return None;
-        };
-        let mut pair = [(0, 0u8); 2];
-        let mut count = 0;
-        let mut writes = [false; 128];
-        for inst in &self.cfg.blocks[id].insts {
-            let name = inst.name()?;
-            let fields = inst.fields(false);
-            super::cfg::collect_sgpr_rw(&fields, name, &mut [false; 128], &mut writes);
-            match name {
-                "image_store" => {
-                    let crate::gfx10::Fields::Image {
-                        rsrc: Operand::Scalar { code: code @ 0..=96, dwords: 8 }, r128: false, tfe: false, lwe: false, ..
-                    } = fields else {
-                        return None;
-                    };
-                    *pair.get_mut(count)? = (inst.offset, code);
-                    count += 1;
-                }
-                "v_mov_b32" | "v_add_nc_u32" | "v_cmpx_eq_i32" | "v_cmp_ge_i32" | "v_cndmask_b32"
-                | "s_waitcnt" | "s_andn2_wrexec_b32" | "s_cbranch_scc1" | "s_cbranch_scc0" => {}
-                _ => return None,
-            }
-        }
-        if count != 2 || pair.iter().any(|&(_, s)| writes[s as usize..s as usize + 8].contains(&true)) {
-            return None;
-        }
-        Some(pair.map(|(at, s)| (at, self.image_fields(s))))
+        let ty = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let var = self.b.local_var_init(ty, zero);
+        self.card_words[at] = Some(var);
+        var
     }
 
-    pub(super) fn image_fields(&mut self, s: u8) -> [u32; 2] {
-        let mut words = [self.b.const_u32(0); 8];
-        words[1] = self.read_sgpr(s + 1);
-        words[3] = self.read_sgpr(s + 3);
-        let host = self.title_tsharp_to_host(words);
-        [host[1], host[3]]
+    pub(super) fn kept_word(&mut self, code: u8) -> u32 {
+        let ty = self.b.ty_u32();
+        let var = self.kept_word_var(code);
+        self.b.load(ty, var)
+    }
+
+    /// The words of a scalar load as the console would have loaded them. A slot holds its T# in the card's layout, so
+    /// a load of one keeps the card's moved words beside registers that get the console's. The load may as well be of
+    /// a V#, which has one layout and stays as it is.
+    pub(super) fn loaded_tsharps(&mut self, offset: usize, dst: u8, words: &mut [u32]) {
+        let Some(starts) = self.tsharps.loads.get(&offset).cloned() else {
+            return;
+        };
+        for start in starts {
+            let first = usize::from(start);
+            let card = [words[first + 1], words[first + 3]];
+            for (word, value) in super::tsharp::MOVED.into_iter().zip(card) {
+                let var = self.kept_word_var(dst + start + word);
+                self.b.store(var, value);
+            }
+            let console = self.console_fields(card);
+            words[first + 1] = console[0];
+            words[first + 3] = console[1];
+        }
+    }
+
+    /// A scalar move of `dwords` registers takes the card's words along.
+    pub(super) fn move_card_words(&mut self, offset: usize, dst: u8, src: u8) {
+        let Some(moved) = self.tsharps.moves.get(&offset).cloned() else { return };
+        let values: smallvec::SmallVec<[u32; 2]> = moved.iter().map(|&to| self.kept_word(src + (to - dst))).collect();
+        for (to, value) in moved.into_iter().zip(values) {
+            let var = self.kept_word_var(to);
+            self.b.store(var, value);
+        }
+    }
+
+    /// Words 1 and 3 of a T# from the card's layout to the console's, as `HostGfx::title_tsharp`.
+    fn console_fields(&mut self, [w1, w3]: [u32; 2]) -> [u32; 2] {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let mut part = |word: u32, mask: u32, shift: i32| {
+            let mask = self.b.const_u32(mask);
+            let bits = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[word, mask]);
+            let by = self.b.const_u32(shift.unsigned_abs());
+            match shift {
+                0 => bits,
+                1.. => self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[bits, by]),
+                _ => self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, by]),
+            }
+        };
+        // Card: base level at word 1 [25:29], last level at word 3 [15:19], three displaced bits at word 3 [12:14].
+        let one = [part(w1, !(31 << 25), 0), part(w3, 7 << 12, 13), part(w1, 1 << 29, -1), part(w3, 1 << 19, 10)];
+        let three = [part(w3, !(0xff << 12), 0), part(w1, 15 << 25, -13), part(w3, 15 << 15, 1)];
+        let mut all = |parts: &[u32]| parts[1..].iter().fold(parts[0], |a, &b| self.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]));
+        let (one, three) = (all(&one), all(&three));
+        let zero = self.b.const_u32(0);
+        let texture = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[w3, zero]);
+        [self.b.select(u32_ty, texture, one, w1), self.b.select(u32_ty, texture, three, w3)]
     }
 
     fn title_tsharp_to_host(&mut self, t: [u32; 8]) -> [u32; 8] {
@@ -805,18 +823,13 @@ impl<'a> LoweringCtx<'a> {
         // GFX10 -> GFX12 T# bit shuffle:
         //   w1[25..29] <- t[3][12..15] | (t[1][28] << 4)
         //   w3[12..19] <- t[1][25..27] | (t[3][16..19] << 3) | (t[1][29] << 7)
-        let early_w1 = if self.pack_tsharp_late {
-            None
-        } else {
-            let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
-            let base_lo = mask(self, t[3], 0x0000_F000);
-            let base_lo = shl(self, base_lo, 13);
-            let base_hi = mask(self, t[1], 0x1000_0000);
-            let base_hi = shl(self, base_hi, 1);
-            let w1 = or(self, w1_keep, base_lo);
-            let w1 = add(self, w1, base_hi);
-            Some(w1)
-        };
+        let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
+        let base_lo = mask(self, t[3], 0x0000_F000);
+        let base_lo = shl(self, base_lo, 13);
+        let base_hi = mask(self, t[1], 0x1000_0000);
+        let base_hi = shl(self, base_hi, 1);
+        let w1 = or(self, w1_keep, base_lo);
+        let w1 = add(self, w1, base_hi);
         let w3_keep = mask(self, t[3], 0xFFF0_0FFF);
         let moved_lo = field(self, t[1], 25, 3);
         let last_lo = field(self, t[3], 16, 4);
@@ -825,15 +838,6 @@ impl<'a> LoweringCtx<'a> {
         let last = add(self, last_hi, last_lo);
         let last = shl(self, last, 3);
         let packed = add(self, last, moved_lo);
-        let w1 = early_w1.unwrap_or_else(|| {
-            let base_hi = field(self, t[1], 28, 1);
-            let base_lo = field(self, t[3], 12, 4);
-            let base_hi = shl(self, base_hi, 4);
-            let base = add(self, base_hi, base_lo);
-            let packed_base = shl(self, base, 25);
-            let w1_keep = mask(self, t[1], 0xC1FF_FFFF);
-            or(self, w1_keep, packed_base)
-        });
         let placed = shl(self, packed, 12);
         let w3 = or(self, w3_keep, placed);
 

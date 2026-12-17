@@ -573,23 +573,10 @@ uvec4 loadDesc(uint base, uint off) {
     return DescMem(uint64_t(base & ~3u) + uint64_t(off)).q[0];
 }
 
-#ifdef PENGVIN_GFX12
-void restoreMips(inout uvec4 lo) {
-    uint y = lo.y;
-    uint base = bitfieldExtract(lo.w, 12, 4) + (bitfieldExtract(y, 28, 1) << 4);
-    uint last = bitfieldExtract(lo.w, 16, 4) + (bitfieldExtract(y, 29, 1) << 4);
-    lo.y = (y & 0xc1ffffffu) | (base << 25);
-    lo.w = (lo.w & 0xfff00fffu) | ((bitfieldExtract(y, 25, 3) + (last << 3)) << 12);
-}
-
-#endif
 TSharp loadTSharp(uint base, uint off) {
     DescMem p = DescMem(uint64_t(base & ~3u) + uint64_t(off));
     uvec4 a = p.q[0];
     uvec4 b = p.q[1];
-#ifdef PENGVIN_GFX12
-    restoreMips(a);
-#endif
     return makeTSharp(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 

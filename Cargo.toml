@@ -5,6 +5,7 @@ members = [
     "apps/*",
     "mods/cheat-menu",
     "mods/kerosene",
+    "mods/spotify-radio",
     "mods/sdk",
     "mods/villain-wear",
     "mods/villain-wear/cac-menu/*",

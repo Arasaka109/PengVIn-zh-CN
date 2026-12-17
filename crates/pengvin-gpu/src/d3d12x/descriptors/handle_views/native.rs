@@ -10,7 +10,6 @@ use pengvin_probe::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 
 use pengvin_linux::title::{self, Bits};
-use pengvin_shader::HostGfx;
 
 use super::HandleView;
 use super::seam::{BatchEndState, Card, Gone, HandleViews};
@@ -81,7 +80,6 @@ pub(crate) struct PendingEnd {
 pub(crate) struct NativeViews {
     ctx: &'static VkContext,
     native: &'static NativeDescriptors,
-    host_gfx: HostGfx,
     placeholders: Mutex<Placeholders>,
     shows: Mutex<FastMap<u64, Show>>,
     pins: Mutex<FastMap<u64, Vec<Pin>>>,
@@ -96,15 +94,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NativeViews {
-    pub(crate) fn new(
-        ctx: &'static VkContext,
-        native: &'static NativeDescriptors,
-        host_gfx: HostGfx,
-    ) -> Self {
+    pub(crate) fn new(ctx: &'static VkContext, native: &'static NativeDescriptors) -> Self {
         Self {
             ctx,
             native,
-            host_gfx,
             placeholders: Mutex::new(Placeholders::default()),
             shows: Mutex::new(FastMap::default()),
             pins: Mutex::new(FastMap::default()),
@@ -141,7 +134,7 @@ impl NativeViews {
     }
 
     fn prepare(&self, view: VkImageView) -> PreparedView {
-        let words = self.native.sampled_image_tsharp(view).map(|host| self.host_gfx.title_tsharp(host));
+        let words = self.native.sampled_image_tsharp(view);
         PreparedView { view, words }
     }
 

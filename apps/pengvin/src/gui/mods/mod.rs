@@ -5,6 +5,7 @@ mod kerosene;
 mod library;
 mod offer;
 mod readme;
+mod spotify;
 #[cfg(test)]
 mod tests;
 mod villain_wear;
@@ -283,7 +284,9 @@ impl App {
     fn show_readme(&self, offscreen: bool) {
         let ui = self.mods_ui();
         let chosen = ui.get_chosen();
-        if let Some((md, pictures)) = villain_wear::readme(chosen.file.as_str()) {
+        let inline = villain_wear::readme(chosen.file.as_str())
+            .or_else(|| spotify::has_help(chosen.file.as_str()).then_some((spotify::README, &[][..])));
+        if let Some((md, pictures)) = inline {
             let key = s(format!("inline:{}", chosen.file));
             let id = {
                 let mut shelf = self.mods.borrow_mut();

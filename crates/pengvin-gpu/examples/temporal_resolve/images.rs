@@ -175,12 +175,7 @@ impl Input {
             assert_eq!(host[3] >> 12 & 15, m);
             assert_eq!(host[3] >> 16 & 15, m);
         }
-        self.ctx
-            .host()
-            .shader_target()
-            .unwrap()
-            .gfx
-            .title_tsharp(host)
+        host
     }
 }
 
@@ -313,7 +308,7 @@ pub fn outputs(r: &Runner, c: Case, d: &mut [u32], guard: bool) -> Vec<Out> {
             .written(desc, &vec![fill; ww as usize * hh as usize * bytes])
             .unwrap();
         let host = ctx.storage_image_tsharp(img.default_view, VK_IMAGE_LAYOUT_GENERAL);
-        let desc = ctx.host().shader_target().unwrap().gfx.title_tsharp(host);
+        let desc = host;
         d[loc..][..8].copy_from_slice(&desc);
         images.push(Out {
             img,

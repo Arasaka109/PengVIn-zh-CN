@@ -12,8 +12,6 @@ pub(super) struct TlasInfo {
     pub base_hi_val: Option<Value>,
     pub tlas_lo_vals: HashSet<Value>,
     pub tlas_shr8_lo_vals: HashSet<Value>,
-    pub desc_at: Option<(usize, u8)>,
-    pub view: Option<(ViewLoad, Vec<IndexFrom>)>,
 }
 
 pub(super) struct SurvivingMeta {
@@ -683,7 +681,6 @@ pub(super) fn trace_tlas_source_bvh32(
     let mut cur = rsrc_lo;
     let mut visited = HashSet::new();
     let mut shr_site = None;
-    let mut merged = false;
     for _ in 0..32 {
         if !visited.insert(cur) {
             break;
@@ -697,15 +694,13 @@ pub(super) fn trace_tlas_source_bvh32(
                 break;
             }
             let blk = &ir.blocks[pb];
-            let mut forward = blk
+            let forward = blk
                 .preds
                 .iter()
                 .zip(&blk.phis[pi].args)
-                .filter(|&(&pr, &a)| ir.rpo[pr] < ir.rpo[pb] && a.0 != u32::MAX)
+                .find(|&(&pr, &a)| ir.rpo[pr] < ir.rpo[pb] && a.0 != u32::MAX)
                 .map(|(_, &a)| a);
-            if let Some(arg) = forward.next() {
-                let source = ir.strip_mov(arg);
-                merged |= forward.any(|a| ir.strip_mov(a) != source);
+            if let Some(arg) = forward {
                 cur = arg;
                 continue;
             }
@@ -761,10 +756,7 @@ pub(super) fn trace_tlas_source_bvh32(
         Some(_) => Some(rsrc_hi),
         None => base_hi_live.or(shr_hi),
     };
-    let mut tlas_info = trace_tlas_from_shr(ir, shr_site, final_lo, final_hi)?;
-    if merged {
-        tlas_info.desc_at = None;
-    }
+    let tlas_info = trace_tlas_from_shr(ir, shr_site, final_lo, final_hi)?;
 
     let mut tlas_root_load = None;
     if let Some(entry_node) = ir.header_phi_entry_val(s_node_phi, outer_blocks) {
@@ -1011,126 +1003,12 @@ pub(super) fn trace_tlas_from_shr(
         }
     }
 
-    let desc_at = match src[0] {
-        Operand::Scalar { code, dwords } if dwords >= 2 && code != NULL => Some((shr_inst.offset, code)),
-        _ => None,
-    };
     Ok(TlasInfo {
         base_lo_val,
         base_hi_val,
-        desc_at,
-        view: view_load(ir, shr_inst, &src[0]),
         tlas_lo_vals,
         tlas_shr8_lo_vals,
     })
-}
-
-fn view_load(ir: &SsaProg, shr: &SsaInst, desc: &Operand) -> Option<(ViewLoad, Vec<IndexFrom>)> {
-    let d0 = ir.strip_mov(read_op_word(shr, desc, 0)?);
-    let mut d1 = ir.strip_mov(read_op_word(shr, desc, 1)?);
-    if let Some(mask) = ir.def_inst.get(&d1).map(|&site| ir.inst(site))
-        && let Fields::Sop { src, .. } = &mask.fields
-        && src.len() == 2
-    {
-        let kept = match mask.name() {
-            "s_and_b32" if const_u32(&src[1]) == Some(0xffff) => read_op(mask, &src[0]),
-            "s_and_b32" if const_u32(&src[0]) == Some(0xffff) => read_op(mask, &src[1]),
-            "s_pack_ll_b32_b16" if const_u32(&src[1]) == Some(0) => read_op(mask, &src[0]),
-            _ => None,
-        };
-        if let Some(v) = kept {
-            d1 = ir.strip_mov(v);
-        }
-    }
-    let load = ir.inst(*ir.def_inst.get(&d0)?);
-    let (view, to) = load_place(load)?;
-    if load.write(Reg::S(to)) != Some(d0) || load.write(Reg::S(to + 1)) != Some(d1) {
-        return None;
-    }
-    let address = [Some(view.base), Some(view.base + 1), view.soffset];
-    let terms = run_time_terms(ir, address.into_iter().flatten().filter_map(|r| load.read(Reg::S(r))).collect());
-    Some((view, terms))
-}
-
-fn load_place(load: &SsaInst) -> Option<(ViewLoad, u8)> {
-    let Fields::Smem {
-        data: Some(Operand::Scalar { code: to, .. }),
-        base: Operand::Scalar { code: base, .. },
-        offset,
-        soffset: Operand::Scalar { code: soffset, .. },
-        ..
-    } = load.fields
-    else {
-        return None;
-    };
-    matches!(load.name(), "s_load_dwordx2" | "s_load_dwordx4" | "s_load_dwordx8").then_some((
-        ViewLoad { at: load.offset, base, soffset: (soffset != NULL).then_some(soffset), imm: offset },
-        to,
-    ))
-}
-
-fn run_time_terms(ir: &SsaProg, mut work: Vec<Value>) -> Vec<IndexFrom> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    while let Some(v) = work.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
-        if seen.len() > 512 {
-            out.push(IndexFrom::Other("too long"));
-            break;
-        }
-        if let Some(&(b, p)) = ir.def_phi.get(&v) {
-            work.extend(ir.blocks[b].phis[p].args.iter().copied());
-            continue;
-        }
-        let leaf = match ir.def_inst.get(&v).map(|&site| ir.inst(site)) {
-            None => match ir.val_reg(v) {
-                Reg::S(r) => IndexFrom::Start(r),
-                _ => IndexFrom::Lane,
-            },
-            Some(inst) if inst.name().starts_with("v_") => IndexFrom::Lane,
-            Some(inst) if inst.name().starts_with("s_load_dword") || inst.name().starts_with("s_buffer_load_dword") => {
-                loaded_word(ir, inst)
-            }
-            Some(inst) if matches!(inst.fields, Fields::Sop { .. }) => {
-                work.extend(inst.reads.iter().filter(|&&(r, _)| r != Reg::Scc).map(|&(_, r)| r));
-                continue;
-            }
-            Some(inst) => IndexFrom::Other(inst.name()),
-        };
-        if !out.contains(&leaf) {
-            out.push(leaf);
-        }
-    }
-    out
-}
-
-fn loaded_word(ir: &SsaProg, load: &SsaInst) -> IndexFrom {
-    let Fields::Smem { base: Operand::Scalar { code: base, .. }, offset, soffset: Operand::Scalar { code: soffset, .. }, .. } =
-        load.fields
-    else {
-        return IndexFrom::Other(load.name());
-    };
-    let offset = if soffset == NULL {
-        Some(offset)
-    } else {
-        load.read(Reg::S(soffset)).and_then(|v| ir.const_val(ir.strip_mov(v))).map(|k| offset.wrapping_add(k as i32))
-    };
-    let Some(d0) = load.read(Reg::S(base)).map(|v| ir.strip_mov(v)) else {
-        return IndexFrom::Other(load.name());
-    };
-    let descriptor = match ir.def_inst.get(&d0).map(|&site| ir.inst(site)) {
-        Some(from) => match load_place(from) {
-            Some((place, to)) if from.write(Reg::S(to)) == Some(d0) => Ok(place),
-            _ => return IndexFrom::Other("a descriptor not loaded whole"),
-        },
-        None => match ir.val_reg(d0) {
-            Reg::S(r) if !ir.def_phi.contains_key(&d0) => Err(r),
-            _ => return IndexFrom::Other("a descriptor set on two paths"),
-        },
-    };
-    IndexFrom::Word { descriptor, offset }
 }
 
 pub(super) fn find_bvh32_active_mask_and_preloop(

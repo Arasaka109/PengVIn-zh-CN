@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -364,6 +365,18 @@ pub struct Inventory {
     pub problem: Option<String>,
 }
 
+fn explicit_manifest_name(dir: &Path) -> Option<String> {
+    let mut file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("mod.toml")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
+    toml::from_str::<Manifest>(&raw).ok()?.name.filter(|name| !name.trim().is_empty())
+}
+
 /// Scans `root` for the launcher's Mods page: packaged native mods (`<id>/mod.toml`), loose `.so`
 /// libraries (controlled via `.pengvin/state.toml`), and disabled loose `.so.disabled` files.
 /// Never loads any library.
@@ -401,8 +414,10 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
             mod_id: Some(discovered.id.clone()),
             enabled: discovered.enabled,
             packaged,
+            // Discovery uses the folder ID when a name is absent. Only an explicit
+            // manifest name may override the library's embedded display name.
             manifest_name: if packaged {
-                discovered.name.clone()
+                explicit_manifest_name(&discovered.dir).unwrap_or_default()
             } else {
                 String::new()
             },

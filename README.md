@@ -19,7 +19,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, Rustup, a C compiler and glslang. g++ is optional: with it, the install adds Kerosene.
+- Git, Rustup, a C compiler and glslang. g++ is optional: with it, the install adds Kerosene. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
 - [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
 
 ## Install
@@ -47,6 +47,18 @@ The Mods page shows a mod's README, with the PNG and JPEG pictures beside it:
 
 The install adds [Kerosene](mods/kerosene/README.md), a trainer menu that
 F4 opens, switched off. Turn it on in the launcher's Mods page.
+
+Enable **Spotify Radio** on the Mods page to build it and play Spotify desktop
+through the title's radio. It starts disabled; updates keep your choice and reuse
+unchanged builds. The launcher installs `spotify-radio.so` with its package manifest
+in the selected mods folder and shows missing build dependencies there.
+Fedora needs `gcc-c++ pkgconf-pkg-config dbus-devel pipewire-devel libcurl-devel openssl-devel`;
+Debian/Ubuntu needs `g++ pkg-config libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev`;
+Arch needs `gcc pkgconf dbus libpipewire curl openssl`.
+To build it locally, run `cargo build --release -p spotify-radio`; the launcher
+renames Cargo's `libspotify_radio.so` to `spotify-radio.so` when installing it.
+Backend checks: `cmake -S mods/spotify-radio/tests/backend -B /tmp/spotify-radio-tests`,
+then build that directory and run CTest.
 
 ## Credits
 

@@ -290,13 +290,14 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) nvidia_shapes: bool,
     written_track: Vec<WrittenRegs>,
     pub(crate) sbuffer_vsharp_cache: HashMap<[u32; 3], CachedSBufferVSharp>,
-    pub(super) pack_tsharp_late: bool,
     pub(super) inline_gather_format: bool,
     pub(super) loop_format: Option<([usize; 2], u8, super::mem::TypedVSharp)>,
-    pub(super) comparison_image: Option<(u8, [u32; 2])>,
-    pub(super) loop_images: Option<[(usize, [u32; 2]); 2]>,
     pub(super) loop_xor: Option<(usize, u8)>,
     pub(super) tsharp_cache: HashMap<[u32; 3], [u32; 2]>,
+    pub(super) tsharps: super::tsharp::Tsharps,
+    /// The card's word beside the console's, for a register that holds a moved word of a loaded T#, or a word of a
+    /// loaded buffer descriptor.
+    pub(super) card_words: [Option<u32>; 128],
 
     subgroup_local_id_var: Option<u32>,
     workgroup_id_var: Option<u32>,
@@ -896,6 +897,14 @@ pub(crate) fn lower_program<'a>(
     let first_user_sgpr: u8 = if opts.stage == ShaderStage::Mesh && opts.ngg_es_verts != 0 { 8 } else { 0 };
     let table_cbv = super::table_cbv::analyze(cfg, opts, first_user_sgpr);
     let table_cbv_slots = Vec::with_capacity(table_cbv.slot_count);
+    let tsharps = if opts.target.gfx == super::HostGfx::Gfx12
+        && opts.target.descriptors == super::Descriptors::Raw
+        && harness.is_none()
+    {
+        super::tsharp::find(cfg, opts.wave64)
+    } else {
+        super::tsharp::Tsharps::default()
+    };
 
     let mut ctx = LoweringCtx {
         b,
@@ -923,16 +932,10 @@ pub(crate) fn lower_program<'a>(
         written_track: Vec::new(),
         sbuffer_vsharp_cache: HashMap::new(),
         tsharp_cache: HashMap::new(),
+        tsharps,
+        card_words: [None; 128],
         loop_format: None,
-        comparison_image: None,
-        loop_images: None,
         loop_xor: None,
-        pack_tsharp_late: native_gfx12
-            && match opts.stage {
-                ShaderStage::Pixel => opts.wave64,
-                ShaderStage::Compute => multi_mimg_compute,
-                _ => false,
-            },
         inline_gather_format: native_amd && multi_mimg_compute,
         subgroup_local_id_var: None,
         workgroup_id_var: None,
@@ -1839,48 +1842,6 @@ impl<'a> LoweringCtx<'a> {
         self.harness.is_none()
             && !self.cfg.uses_dynamic_vgprs
             && self.opts.probe.is_none()
-    }
-
-    fn comparison_resource(&self, region: &Region) -> Option<u8> {
-        if !self.pack_tsharp_late
-            || self.opts.stage != ShaderStage::Compute
-            || self.quads
-            || self.opts.target.descriptors != super::Descriptors::Raw
-            || self.cfg.uses_dynamic_vgprs
-        {
-            return None;
-        }
-        let Region::Seq(items) = region else { return None };
-        let Region::Block(last) = items.last()? else { return None };
-        let resource = |i: &Instruction| {
-            if i.name() != Some("image_sample_c_lz") {
-                return None;
-            }
-            match i.fields(false) {
-                Fields::Image {
-                    rsrc: Operand::Scalar { code: r @ 0..=96, dwords: 8 },
-                    r128: false,
-                    ..
-                } => Some(r),
-                _ => None,
-            }
-        };
-        let r = self.cfg.blocks[*last].insts.iter().find_map(resource)?;
-        let mut blocks = Vec::new();
-        collect_region_blocks(region, &mut blocks);
-        let mut writes = [false; 128];
-        let mut repeated = false;
-        for block in blocks {
-            for i in &self.cfg.blocks[block].insts {
-                let name = i.name()?;
-                if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
-                    return None;
-                }
-                repeated |= block != *last && resource(i) == Some(r);
-                super::cfg::collect_sgpr_rw(&i.fields(false), name, &mut [false; 128], &mut writes);
-            }
-        }
-        (repeated && !writes[usize::from(r + 1)] && !writes[usize::from(r + 3)]).then_some(r)
     }
 
     fn invariant_format(&mut self, body: &Region) -> Option<([usize; 2], u8, super::mem::TypedVSharp)> {
@@ -4914,22 +4875,13 @@ impl<'a> LoweringCtx<'a> {
                 }
                 let _tally = super::op_tally::structure(cond_op, "if");
                 let cond = self.eval_branch_cond(cond_op);
-                let outer = self.comparison_image;
-                if outer.is_none()
-                    && then_empty
-                    && let Some(r) = else_body.as_deref().and_then(|body| self.comparison_resource(body))
-                {
-                    self.comparison_image = Some((r, self.image_fields(r)));
-                }
-                let result = self.lower_if_arms(
+                self.lower_if_arms(
                     cond,
                     then_empty,
                     else_empty,
                     |ctx| ctx.lower_region(then_body),
                     |ctx| ctx.lower_region(else_body.as_deref().expect("checked non-empty")),
-                );
-                self.comparison_image = outer;
-                result
+                )
             }
         }
     }
@@ -5010,8 +4962,6 @@ impl<'a> LoweringCtx<'a> {
         self.loop_format = self.invariant_format(body);
         let outer_xor = self.loop_xor;
         self.loop_xor = self.loop_xor_test(body);
-        let outer = self.loop_images;
-        self.loop_images = self.invariant_images(body);
         let header = self.b.alloc_id();
         let entry = self.b.alloc_id();
         let cont = self.b.alloc_id();
@@ -5031,7 +4981,6 @@ impl<'a> LoweringCtx<'a> {
         self.loops.push((merge, cont, false));
         self.clobber_dead_loop_vgprs(body);
         let body_res = lower_body(self);
-        self.loop_images = outer;
         self.loop_xor = outer_xor;
         self.loop_format = outer_format;
         let ended = body_res?;

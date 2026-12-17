@@ -131,18 +131,42 @@ fn the_last_short_chunk_is_backed_only_as_far_as_the_heap_goes() {
 }
 
 #[test]
-fn a_full_sub_heap_fails_as_the_sub_heaps_and_a_full_heap_as_its_own() {
+fn what_a_full_sub_heap_has_no_room_for_is_the_heaps_until_freed() {
     let (mut h, g) = heap(SERIES_X);
     let carve = low(&mut h, &g, 2 * MIB, 0x100);
     let sub = Guest::new(carve, 2 * MIB);
-    assert_ne!(low(&mut h, &sub, 2 * MIB, 0x100), 0);
-    assert_eq!(low(&mut h, &sub, 0x100, 0x100), 0, "the carve is full");
-    assert_eq!(low(&mut h, &sub, 4 * MIB, 0x100), 0, "larger than the carve");
+    let inside = low(&mut h, &sub, 2 * MIB, 0x100);
+    assert_eq!(inside, carve);
+    let spilled = low(&mut h, &sub, 4 * MIB, 0x100);
+    assert!((carve + 2 * MIB..HEAP + CHUNK).contains(&spilled));
+    assert_eq!(h.get_size(sub.at(), spilled), 4 * MIB);
     let s = h.stats();
-    assert_eq!((s.failed_root, s.failed_sub), (0, 2));
-    assert_eq!(low(&mut h, &g, SERIES_X, 0x100), 0, "larger than the heap's room");
+    assert_eq!((s.failed_root, s.failed_sub, s.spilled, s.live), (0, 0, 1, 3));
+    assert_eq!(sub.field(ALLOCATED), 2 * MIB, "only what lies on the carve");
+
+    // SAFETY: the guest objects are live.
+    unsafe { h.free(sub.at(), spilled) };
+    assert_eq!((h.get_size(sub.at(), spilled), h.stats().live), (0, 2));
+    // SAFETY: as above; the carve's own address is no spilled allocation of the sub-heap's.
+    unsafe { h.free(sub.at(), inside) };
+    // SAFETY: as above.
+    unsafe { h.free(sub.at(), inside) };
+    assert_eq!(h.get_size(g.at(), carve), 2 * MIB);
+
+    assert_eq!(low(&mut h, &sub, SERIES_X, 0x100), 0, "larger than the heap's room too");
+    assert_eq!(h.stats().failed_sub, 1);
+}
+
+#[test]
+fn a_sub_heap_gone_with_its_carve_gives_back_what_the_heap_took_for_it() {
+    let (mut h, g) = heap(SERIES_X);
+    let carve = low(&mut h, &g, 2 * MIB, 0x100);
+    let sub = Guest::new(carve, 2 * MIB);
+    assert_ne!(low(&mut h, &sub, 4 * MIB, 0x100), 0);
+    // SAFETY: the guest object is live.
+    unsafe { h.free(g.at(), carve) };
     let s = h.stats();
-    assert_eq!((s.failed_root, s.failed_sub), (1, 2));
+    assert_eq!((s.live, s.gpu_bytes, s.subheaps_dropped), (0, 0, 1));
 }
 
 #[test]

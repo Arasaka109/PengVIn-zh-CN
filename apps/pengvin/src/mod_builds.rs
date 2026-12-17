@@ -1,5 +1,5 @@
-//! The mods PengVIn builds from its source once a player wants them: Cheat Menu, Villain Wear and
-//! Kerosene. [`SPECS`] is all PengVIn knows about them: where their source is, what their build
+//! The mods PengVIn builds from its source once a player wants them: Cheat Menu, Villain Wear,
+//! Spotify Radio and Kerosene. [`SPECS`] is all PengVIn knows about them: where their source is, what their build
 //! depends on, and how each sits in a mods folder. Once built, they are mods like any other.
 //!
 //! Switching one on in the launcher builds it into the mods folder the Mods page lists, and an
@@ -7,6 +7,8 @@
 //! each build under `<data home>/mod-builds/<id>/<key>/`, where the key names the source the build
 //! came from (the trees of the mod's folder and of what it is built with), so a build carries over
 //! to every later release that leaves that source alone.
+mod spotify;
+
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -35,20 +37,27 @@ pub struct Spec {
     pub description: &'static str,
     /// Cargo's name for it.
     package: &'static str,
-    /// The library cargo writes.
+    /// The library in the installed package and kept-build store.
     pub library: &'static str,
+    /// The artifact Cargo writes, before installation normalizes its filename.
+    artifact: &'static str,
     /// Its source folder in the checkout.
     folder: &'static str,
     /// The other files and folders of the checkout its build depends on.
     depends: &'static [&'static str],
     /// Its build compiles C++ too.
     cxx: bool,
+    /// Optional prerequisites for compiling this mod; a kept build does not need them.
+    build_check: Option<fn() -> Option<String>>,
+    /// Recognizes a package created before this mod used the shared ownership marker.
+    /// Called only for an existing directory, with the package folder as its argument.
+    legacy_package: Option<fn(&Path) -> bool>,
     pub form: Form,
 }
 
 pub const KEROSENE: &str = "kerosene";
 
-pub static SPECS: [Spec; 3] = [
+pub static SPECS: [Spec; 4] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
@@ -56,9 +65,12 @@ pub static SPECS: [Spec; 3] = [
         description: "F11, or Down and Y on a controller, opens player, vehicle, teleport, weather and world options in the title.",
         package: "cheat-menu",
         library: "libcheat_menu.so",
+        artifact: "libcheat_menu.so",
         folder: "mods/cheat-menu",
         depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: false,
+        build_check: None,
+        legacy_package: None,
         form: Form::Package { extras: &["mod.toml"] },
     },
     Spec {
@@ -68,10 +80,28 @@ pub static SPECS: [Spec; 3] = [
         description: "Change outfits, hair, face and body, or switch characters.",
         package: "villain-wear",
         library: "libvillain_wear.so",
+        artifact: "libvillain_wear.so",
         folder: "mods/villain-wear",
         depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: false,
+        build_check: None,
+        legacy_package: None,
         form: Form::Package { extras: &["mod.toml", "release-render.txt"] },
+    },
+    Spec {
+        id: "spotify-radio",
+        name: "Spotify Radio",
+        author: "Dot",
+        description: "Play Spotify through the title's radio.",
+        package: "spotify-radio",
+        library: "spotify-radio.so",
+        artifact: "libspotify_radio.so",
+        folder: "mods/spotify-radio",
+        depends: &["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
+        cxx: true,
+        build_check: Some(spotify::build_problem),
+        legacy_package: Some(spotify::legacy_package),
+        form: Form::Package { extras: &["mod.toml"] },
     },
     Spec {
         id: KEROSENE,
@@ -80,9 +110,12 @@ pub static SPECS: [Spec; 3] = [
         description: "A trainer and sandbox menu that F4 opens.",
         package: "kerosene",
         library: "libkerosene.so",
+        artifact: "libkerosene.so",
         folder: "mods/kerosene",
         depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
         cxx: true,
+        build_check: None,
+        legacy_package: None,
         form: Form::Kerosene,
     },
 ];
@@ -121,12 +154,16 @@ impl Spec {
     }
 
     /// Whether its package folder in `mods`, if there is one, is PengVIn's build, so PengVIn may
-    /// replace or remove it. One without [`MARK`] is someone else's, such as a player's own
-    /// build of the mod, and is left as it is.
+    /// replace or remove it. An unmarked package is left alone unless the spec recognizes it
+    /// as an older package of its own.
     fn ours(&self, mods: &Path) -> bool {
         let folder = mods.join(self.id);
         match self.form {
-            Form::Package { .. } => folder.symlink_metadata().is_err() || folder.join(MARK).is_file(),
+            Form::Package { .. } => match folder.symlink_metadata() {
+                Err(why) => why.kind() == io::ErrorKind::NotFound,
+                Ok(meta) => meta.is_dir() && (folder.join(MARK).is_file()
+                    || self.legacy_package.is_some_and(|owns| owns(&folder))),
+            },
             Form::Kerosene => true,
         }
     }
@@ -238,6 +275,15 @@ impl Source {
     pub fn refuses(&self, spec: &Spec, mods: &Path) -> Option<String> {
         let installed = crate::install::installed().is_some().then(paths::mods);
         self.refuses_beside(spec, mods, installed.as_deref())
+            .or_else(|| {
+                let check = spec.build_check?;
+                if let Some(store) = &self.store
+                    && self.key(spec).ok().and_then(|key| kept(store, spec, &key)).is_some()
+                {
+                    return None;
+                }
+                check()
+            })
     }
 
     /// [`Self::refuses`], with `installed` the mods folder an installed PengVIn loads, if there is
@@ -265,6 +311,10 @@ impl Source {
     fn cargo(&self, spec: &Spec, log: Option<&Path>) -> Result<PathBuf> {
         ensure!(self.has(spec), "{} is not in this build's source", spec.name);
         let path = search_path();
+        if let Some(why) = spec.build_check.and_then(|check| check()) {
+            if let Some(log) = log { fs::write(log, &why)?; }
+            bail!("{why}");
+        }
         if spec.cxx {
             let cxx = std::env::var("CXX").ok();
             let cxx = cxx.as_deref().and_then(|cxx| cxx.split_whitespace().next()).unwrap_or("c++");
@@ -297,7 +347,7 @@ impl Source {
                 None => bail!("{} did not build: {why}", spec.name),
             }
         }
-        let library = self.out().join(spec.library);
+        let library = self.out().join(spec.artifact);
         ensure!(library.is_file(), "cargo built no {}", library.display());
         Ok(library)
     }
@@ -398,10 +448,10 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let name = to.file_name().and_then(|name| name.to_str()).unwrap_or("file");
-    let partial = to.with_file_name(format!(".{name}.partial"));
-    fs::copy(from, &partial).with_context(|| from.display().to_string())?;
-    fs::rename(&partial, to).with_context(|| to.display().to_string())?;
+    let folder = to.parent().context("the destination's folder")?;
+    let mut partial = tempfile::NamedTempFile::new_in(folder)?;
+    io::copy(&mut File::open(from)?, partial.as_file_mut())?;
+    partial.persist(to).with_context(|| to.display().to_string())?;
     Ok(())
 }
 
@@ -429,7 +479,7 @@ pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
             if let Some(kept) = kept(store, spec, &key) {
                 return Ok(Some(Built::kept(spec, kept)));
             }
-            if let Some(library) = adopt.map(|folder| folder.join(spec.library)).filter(|library| library.is_file()) {
+            if let Some(library) = adopt.map(|folder| folder.join(spec.artifact)).filter(|library| library.is_file()) {
                 return source.keep(store, spec, &key, &library).map(Some);
             }
             if !wanted.iter().any(|&(_, on)| on) {
@@ -437,7 +487,9 @@ pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
                 return Ok(None);
             }
             println!("==> Building {}, which is switched on", spec.name);
-            let library = source.cargo(spec, None)?;
+            let logs = paths::cache_home().join("mod-builds");
+            fs::create_dir_all(&logs)?;
+            let library = source.cargo(spec, Some(&logs.join(format!("{}.log", spec.id))))?;
             source.keep(store, spec, &key, &library).map(Some)
         })();
         let built = match built {
@@ -537,6 +589,8 @@ mod tests {
     use super::*;
     use pengvin_loader::mods::save_enabled_override;
 
+    const SPOTIFY: &str = "spotify-radio";
+
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
@@ -587,7 +641,7 @@ mod tests {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&self.source.root)
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .status()
                 .unwrap();
@@ -721,6 +775,88 @@ mod tests {
     }
 
     #[test]
+    fn spotify_migrates_and_reuses_builds_with_the_public_filename_and_preserved_switches() {
+        let checkout = Checkout::new(&[SPOTIFY]);
+        let radio = spec(SPOTIFY).unwrap();
+        write(&checkout.source.folder(radio).join("mod.toml"), include_str!("../../../mods/spotify-radio/mod.toml"));
+        checkout.commit();
+        checkout.install(None);
+        assert!(!radio.present(&checkout.mods));
+        assert!(!radio.present(&checkout.other));
+        assert!(checkout.kept(SPOTIFY).is_empty());
+
+        // A switch left by the old built-in migrates into the chosen folder, initially absent.
+        save_enabled_override(&checkout.other, SPOTIFY, true).unwrap();
+        let adopt = checkout.home.path().join("old-target");
+        write(&adopt.join("libspotify_radio.so"), "current build");
+        checkout.install(Some(&adopt));
+        let package = checkout.other.join(SPOTIFY);
+        assert_eq!(read(&package.join("spotify-radio.so")).as_deref(), Some("current build"));
+        assert!(!package.join("libspotify_radio.so").exists());
+        assert_eq!(radio.listed(), "spotify-radio/spotify-radio.so");
+        assert!(radio.switched_on(&checkout.other));
+        assert!(!radio.present(&checkout.mods), "a fresh disabled folder still offers the mod");
+        assert!(pengvin_loader::mods::discover_packages(&checkout.other).all.iter().any(|m| m.id == SPOTIFY && m.enabled && m.library.is_some()));
+
+        // Upgrade our earlier generated package in another folder, retaining its disabled choice.
+        let old_package = checkout.mods.join(SPOTIFY);
+        write(&old_package.join("mod.toml"), "name = 'Spotify Radio'\nauthor = 'Dot'\nlibrary = 'spotify-radio.so'\nenabled = false\n");
+        write(&old_package.join("spotify-radio.so"), "previous build");
+        write(&checkout.mods.join(".pengvin/data/spotify-radio/settings.ini"), "keep");
+        save_enabled_override(&checkout.mods, SPOTIFY, false).unwrap();
+        fs::remove_file(package.join("spotify-radio.so")).unwrap();
+        checkout.install(None);
+        for root in [&checkout.mods, &checkout.other] {
+            assert_eq!(read(&root.join(SPOTIFY).join("spotify-radio.so")).as_deref(), Some("current build"));
+            assert!(root.join(SPOTIFY).join(MARK).is_file());
+        }
+        assert!(!radio.switched_on(&checkout.mods));
+        assert!(radio.switched_on(&checkout.other));
+        assert!(checkout.source.refuses_beside(radio, &checkout.other, None).is_none());
+
+        save_enabled_override(&checkout.other, SPOTIFY, false).unwrap();
+        checkout.change(SPOTIFY);
+        checkout.install(None);
+        assert!(!radio.present(&checkout.mods));
+        assert!(!radio.present(&checkout.other));
+        assert_eq!(read(&checkout.mods.join(".pengvin/data/spotify-radio/settings.ini")).as_deref(), Some("keep"));
+        assert!(!radio.switched_on(&checkout.mods) && !radio.switched_on(&checkout.other));
+
+        // A player-supplied manifest still overrides Spotify's offered build.
+        write(&old_package.join("mod.toml"), "name = 'Personal Radio'\nlibrary = 'custom.so'\n");
+        write(&old_package.join("custom.so"), "player's build");
+        save_enabled_override(&checkout.mods, SPOTIFY, true).unwrap();
+        checkout.install(Some(&adopt));
+        radio.remove(&checkout.mods).unwrap();
+        assert_eq!(read(&old_package.join("custom.so")).as_deref(), Some("player's build"));
+        assert!(!old_package.join(MARK).exists());
+    }
+
+    #[test]
+    fn spotify_placement_does_not_follow_a_package_symlink_or_a_leftover_partial_file() {
+        let checkout = Checkout::new(&[SPOTIFY]);
+        let radio = spec(SPOTIFY).unwrap();
+        let outside = checkout.home.path().join("outside");
+        write(&outside.join("spotify-radio.so"), "player's file");
+        write(&outside.join(MARK), "");
+        fs::create_dir_all(&checkout.mods).unwrap();
+        let dest = checkout.mods.join(SPOTIFY);
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        let built = Built { library: checkout.home.path().join("build.so"), extras: checkout.source.folder(radio) };
+        write(&built.library, "new build");
+        assert!(checkout.source.place(radio, &built, &checkout.mods).is_err());
+        radio.remove(&checkout.mods).unwrap();
+        assert_eq!(read(&outside.join("spotify-radio.so")).as_deref(), Some("player's file"));
+        fs::remove_file(&dest).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        write(&dest.join(MARK), "");
+        std::os::unix::fs::symlink(outside.join("spotify-radio.so"), dest.join(".spotify-radio.so.partial")).unwrap();
+        checkout.source.place(radio, &built, &checkout.mods).unwrap();
+        assert_eq!(read(&dest.join("spotify-radio.so")).as_deref(), Some("new build"));
+        assert_eq!(read(&outside.join("spotify-radio.so")).as_deref(), Some("player's file"));
+    }
+
+    #[test]
     fn a_switched_off_kerosene_built_from_other_source_leaves_the_mods_folder_and_its_data_stays() {
         let checkout = Checkout::new(&[KEROSENE]);
         write(&checkout.mods.join("Kerosene.so.disabled"), "old library");
@@ -743,6 +879,60 @@ mod tests {
 
         assert!(checkout.mods.join("Kerosene.so.disabled").exists());
         assert!(checkout.mods.join("villain-wear/libvillain_wear.so").exists());
+    }
+
+    #[test]
+    fn spec_build_checks_report_failures_but_do_not_block_a_kept_build() {
+        let checkout = Checkout::new(&["cheat-menu"]);
+        let checked = Spec {
+            id: "external-mod",
+            build_check: Some(|| Some("missing test dependency".to_owned())),
+            form: Form::Package { extras: &[] },
+            ..SPECS[0]
+        };
+        let unchecked = Spec {
+            build_check: None,
+            form: Form::Package { extras: &[] },
+            ..checked
+        };
+        assert!(checkout.source.refuses(&unchecked, &checkout.other).is_none());
+        let refused = checkout.source.refuses(&checked, &checkout.other).unwrap();
+        let log = checkout.home.path().join("build.log");
+        let error = checkout.source.cargo(&checked, Some(&log)).unwrap_err();
+        assert_eq!(error.to_string(), refused);
+        assert_eq!(read(&log).as_deref(), Some(refused.as_str()));
+
+        let library = checkout.home.path().join("built.so");
+        write(&library, "kept build");
+        let key = checkout.source.key(&checked).unwrap();
+        let kept = checkout.source.keep(&checkout.store, &checked, &key, &library).unwrap();
+        assert!(checkout.source.refuses(&checked, &checkout.other).is_none());
+        assert_eq!(checkout.source.build(&checked, Some(&log)).unwrap().library, kept.library);
+    }
+
+    #[test]
+    fn spec_legacy_checks_allow_only_recognized_package_directories_to_be_replaced() {
+        let checkout = Checkout::new(&["cheat-menu"]);
+        let legacy = Spec {
+            id: "external-mod",
+            legacy_package: Some(|folder| folder.join("legacy-signature").is_file()),
+            form: Form::Package { extras: &[] },
+            ..SPECS[0]
+        };
+        let folder = checkout.mods.join(legacy.id);
+        write(&folder.join(legacy.library), "old library");
+        let built = Built { library: checkout.home.path().join("built.so"), extras: checkout.source.folder(&legacy) };
+        write(&built.library, "new library");
+        assert!(checkout.source.place(&legacy, &built, &checkout.mods).is_err());
+        assert_eq!(read(&folder.join(legacy.library)).as_deref(), Some("old library"));
+
+        write(&folder.join("legacy-signature"), "recognized");
+        fs::create_dir_all(&checkout.other).unwrap();
+        std::os::unix::fs::symlink(&folder, checkout.other.join(legacy.id)).unwrap();
+        assert!(checkout.source.place(&legacy, &built, &checkout.other).is_err());
+        checkout.source.place(&legacy, &built, &checkout.mods).unwrap();
+        assert_eq!(read(&folder.join(legacy.library)).as_deref(), Some("new library"));
+        assert!(folder.join(MARK).is_file());
     }
 
     #[test]

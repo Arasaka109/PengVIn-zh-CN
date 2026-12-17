@@ -1433,7 +1433,6 @@ fn main() {
         let tsharp = ctx
             .descriptors()
             .sampled_image_tsharp(img.default_view, SAMPLED);
-        let tsharp = target.gfx.title_tsharp(tsharp);
         for (w_i, &w) in tsharp.iter().enumerate() {
             write_u32(TSHARP_HEAP, (k as usize) * 32 + w_i * 4, w);
         }
@@ -1448,7 +1447,6 @@ fn main() {
             .descriptors()
             .sampled_image_tsharp(img.default_view, SAMPLED);
         let idx = (t_arr_base + k) as usize;
-        let tsharp = target.gfx.title_tsharp(tsharp);
         for (w_i, &w) in tsharp.iter().enumerate() {
             write_u32(TSHARP_HEAP, idx * 32 + w_i * 4, w);
         }

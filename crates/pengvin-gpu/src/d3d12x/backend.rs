@@ -1724,7 +1724,6 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     let descriptors = match crate::d3d12x::descriptors::DescriptorBackend::new(
         ctx,
         host.descriptors(),
-        host_gfx,
     ) {
         Ok(descriptors) => descriptors,
         Err(err) => {

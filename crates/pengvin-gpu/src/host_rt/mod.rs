@@ -37,7 +37,7 @@ use kernels::{
 use pool::{
     AsSlabPool, BlasEntry, BlasHistory, CompactedSizeRing, CompactedSizeSlot,
     DeviceRing, OwnedAs, PinnedResources, QueryPoolRing, RemapTableBuf, RemapTablePool,
-    Retirement, TlasTable, create_as_in_block, create_as_in_place, create_as_in_pool, make_scratch_ring,
+    Retirement, Tlas, create_as_in_block, create_as_in_place, create_as_in_pool, make_scratch_ring,
     make_staging_ring,
 };
 pub use gone::{Freed, Gone, Held, Hider, Holds, Order, When};
@@ -158,8 +158,7 @@ pub struct HostRtStatsSnapshot {
     pub blocks_refused: u64,
     pub blocks_retired: u64,
     pub block_notes_lost: u64,
-    pub live_tlas_slots: usize,
-    pub peak_tlas_slots: usize,
+    pub live_tlases: usize,
     pub live_as_bytes: u64,
     pub compact_src_live_bytes: u64,
     pub slab_count: usize,
@@ -551,8 +550,8 @@ fn skips_refit(rays: bool, wants_update: bool, source_va: u64, dest_va: u64, upd
 }
 
 /// An update keeps the source's instance count, so only a source built with the same `ray_tracing()` (or not yet seen) can be updated.
-fn tlas_updates_from(built: &HashMap<u64, bool>, src_key: u64, rays: bool) -> bool {
-    built.get(&src_key).is_none_or(|&was| was == rays)
+fn tlas_updates_from(built: Option<bool>, rays: bool) -> bool {
+    built.is_none_or(|was| was == rays)
 }
 
 /// How much of the pooled structures one TLAS build moves between the card and system memory.
@@ -630,9 +629,8 @@ pub struct HostRtEngine {
     in_place_blases: BTreeMap<u64, u64>,
     /// Structures whose host BDA differs from their title VA, in order: a build in place asks which start inside it.
     redirects: BTreeMap<u64, u64>,
-    tlas_table: TlasTable,
-    /// Each TLAS address's `ray_tracing()` when it was last built.
-    tlas_rays: HashMap<u64, bool>,
+    /// By title address.
+    tlases: BTreeMap<u64, Tlas>,
     prebuild: Arc<PrebuildContext>,
     compact_sources: HashMap<usize, Weak<OwnedAs>>,
     retirement: Retirement,
@@ -665,7 +663,6 @@ impl HostRtEngine {
             return Err("VK_KHR_acceleration_structure not enabled on VkContext".into());
         }
         let pipelines = HostRtPipelines::new(ctx)?;
-        let tlas_table = TlasTable::new(ctx)?;
         let scratch_align = u64::from(
             ctx.acceleration_structure_props
                 .minAccelerationStructureScratchOffsetAlignment,
@@ -690,8 +687,7 @@ impl HostRtEngine {
             blases: BTreeMap::new(),
             in_place_blases: BTreeMap::new(),
             redirects: BTreeMap::new(),
-            tlas_table,
-            tlas_rays: HashMap::new(),
+            tlases: BTreeMap::new(),
             prebuild: Arc::new(PrebuildContext { ctx, scratch_align, position_fetch, budgets, calls: Count::default() }),
             compact_sources: HashMap::new(),
             retirement: Retirement::new(),
@@ -716,13 +712,7 @@ impl HostRtEngine {
     }
 
     pub fn lookup_tlas(&self, console_va: u64) -> Option<Arc<OwnedAs>> {
-        self.tlas_table
-            .find(console_va)
-            .and_then(|(_, slot)| slot.as_obj.as_ref().map(Arc::clone))
-    }
-
-    pub fn tlas_table_bda(&self) -> u64 {
-        self.tlas_table.buf.alloc.device_address
+        self.tlases.get(&console_va).map(|t| Arc::clone(&t.as_obj))
     }
 
     pub fn stats(&self) -> HostRtStatsSnapshot {
@@ -735,7 +725,7 @@ impl HostRtEngine {
             }
         }
         let live_as_bytes =
-            self.blases.values().map(|e| e.as_obj.size).sum::<u64>() + self.tlas_table.live_bytes();
+            self.blases.values().map(|e| e.as_obj.size).sum::<u64>() + self.tlases.values().map(|t| t.as_obj.size).sum::<u64>();
         let compact_src_live_bytes = self
             .compact_sources
             .values()
@@ -785,8 +775,7 @@ impl HostRtEngine {
             blocks_refused: self.stats.blocks_refused.get(),
             blocks_retired: self.stats.blocks_retired.get(),
             block_notes_lost: blocks::notes_lost(),
-            live_tlas_slots: self.tlas_table.live_slots(),
-            peak_tlas_slots: self.tlas_table.peak_slots(),
+            live_tlases: self.tlases.len(),
             live_as_bytes,
             compact_src_live_bytes,
             slab_count,
@@ -1138,12 +1127,7 @@ impl HostRtEngine {
             ended.push(*va);
         }
         take_range(&mut self.redirects, start, len);
-        let removed_tlas = self.tlas_table.remove_in_range(start, len);
-        if removed_tlas != 0 {
-            let freed = start..start.saturating_add(len);
-            self.tlas_rays.retain(|va, _| !freed.contains(va));
-        }
-        gone.len() + removed_tlas
+        gone.len() + take_range(&mut self.tlases, start, len).len()
     }
 
     fn maybe_log_stats(&mut self) {
@@ -1478,8 +1462,7 @@ impl HostRtEngine {
                     Ok(_) => recorded += 1,
                     Err(_) => {
                         self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                        self.tlas_table.remove_in_range(build.dest_va, 1);
-                        self.tlas_rays.remove(&build.dest_va);
+                        self.tlases.remove(&build.dest_va);
                     }
                 }
                 continue;
@@ -1601,7 +1584,7 @@ impl HostRtEngine {
             D3D12_COPY_MODE_COMPACT => VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
             _ => return Err(format!("unsupported copy mode {mode}")),
         };
-        let sub = self.next_sub();
+        self.next_sub();
         let mut pinned = PinnedResources::default();
 
         if let Some((src_as, src_flags, src_compacted, src_history)) = self
@@ -1692,11 +1675,10 @@ impl HostRtEngine {
             return Ok((dst_as, pinned));
         }
 
-        if let Some((_, slot)) = self.tlas_table.find(src_va)
-            && let Some(src_as) = slot.as_obj.as_ref().map(Arc::clone)
-        {
-            let src_flags = slot.vk_flags;
-            let src_compacted = slot.compacted_slot.clone();
+        if let Some(src) = self.tlases.get(&src_va) {
+            let src_as = Arc::clone(&src.as_obj);
+            let src_flags = src.vk_flags;
+            let src_compacted = src.compacted_slot.clone();
             let can_compact = vk_mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
                 && (src_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR) != 0;
             let eff_mode = if can_compact {
@@ -1723,9 +1705,7 @@ impl HostRtEngine {
                     return Err(msg);
                 }
             };
-            let src_rays = self.tlas_rays.get(&src_va).copied()
-                .ok_or_else(|| format!("missing build state for TLAS {src_va:#x}"))?;
-            self.tlas_table.reserve(self.ctx, dest_va)?;
+            let rays = src.rays;
             let dst_as = self.create_as_for_va(
                 dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
@@ -1741,8 +1721,7 @@ impl HostRtEngine {
             };
             steps::reach_copy(placed(&src_as), placed(&dst_as));
             unsafe { cmd_copy(cmd, &info) };
-            let dst_flags = src_flags;
-            let dst_compacted = if can_compact { None } else { src_compacted };
+            let compacted_slot = if can_compact { None } else { src_compacted };
             barrier2(
                 self.ctx,
                 cmd,
@@ -1751,19 +1730,13 @@ impl HostRtEngine {
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
             );
-            self.tlas_table.publish(
-                self.ctx,
-                cmd,
-                dest_va,
-                Arc::clone(&dst_as),
-                dst_flags,
-                dst_compacted,
-                sub,
-                &mut pinned,
-                &mut self.retirement,
-            )?;
-            self.tlas_rays.insert(dest_va, src_rays);
-            // `publish` emits only the table barrier; reader ordering for the copied TLAS stays on the title's barriers.
+            self.tlases.insert(dest_va, Tlas {
+                as_obj: Arc::clone(&dst_as),
+                vk_flags: src_flags,
+                compacted_slot,
+                rays,
+            });
+            // Readers of the copied TLAS are ordered by the title's barriers.
             self.stats.copies.add(1);
             if vk_mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR {
                 self.stats
@@ -2452,11 +2425,9 @@ impl HostRtEngine {
 
     fn live_in_place_tlases(&self) -> Vec<(u64, u64)> {
         let mut ranges = Vec::new();
-        for slot in self.tlas_table.slots() {
-            if let Some(obj) = &slot.as_obj
-                && obj.is_in_place()
-            {
-                ranges.push((slot.console_va, obj.size));
+        for (&va, tlas) in &self.tlases {
+            if tlas.as_obj.is_in_place() {
+                ranges.push((va, tlas.as_obj.size));
             }
         }
         ranges
@@ -2788,8 +2759,8 @@ impl HostRtEngine {
         } else {
             build.dest_va
         };
-        let src_slot = self.tlas_table.find(src_key).map(|(_, slot)| slot);
-        let source = src_slot.and_then(|s| s.as_obj.as_deref().map(|a| (a, s.vk_flags)));
+        let src_slot = self.tlases.get(&src_key);
+        let source = src_slot.map(|s| (&*s.as_obj, s.vk_flags));
         let can_update = self.can_refit(
             build,
             src_key,
@@ -2798,10 +2769,10 @@ impl HostRtEngine {
             |old| matches!(old, UpdateLayout::Tlas(n) if *n == num_inst),
         )?
             // A source built before the last switch has the other instance count: built in full instead.
-            && tlas_updates_from(&self.tlas_rays, src_key, rays);
+            && tlas_updates_from(src_slot.map(|s| s.rays), rays);
         let scratch = if wants_update && !can_update { 0 } else { build.scratch_va };
         let refit = src_slot.filter(|_| can_update);
-        let src_tlas_opt = refit.and_then(|s| s.as_obj.clone());
+        let src_tlas_opt = refit.map(|s| Arc::clone(&s.as_obj));
         let src_compacted_slot = refit.and_then(|s| s.compacted_slot.clone());
         let mode = if can_update {
             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
@@ -2926,7 +2897,6 @@ impl HostRtEngine {
         } else {
             None
         };
-        self.tlas_table.reserve(self.ctx, build.dest_va)?;
         if tlas.is_in_place() && wants_update {
             let live_tlases = self.live_in_place_tlases();
             let overlap_res = check_in_place_overlaps_indexed(
@@ -3033,26 +3003,14 @@ impl HostRtEngine {
         }
         .or(src_compacted_slot);
 
-        let published = self.tlas_table.publish(
-            self.ctx,
-            cmd,
-            build.dest_va,
-            Arc::clone(&tlas),
-            vk_flags,
-            compacted_slot,
-            sub,
-            pinned,
-            &mut self.retirement,
-        );
-        // `publish` emits only the table barrier; reader ordering for the built TLAS stays on the title's barriers.
+        // Readers of the built TLAS are ordered by the title's barriers.
+        self.tlases.insert(build.dest_va, Tlas { as_obj: Arc::clone(&tlas), vk_flags, compacted_slot, rays });
         self.stats.tlas_builds.add(1);
         pinned.push_as(Arc::clone(&tlas));
         // The table holds the structures it resolves until the pass ran, so a freed slab is not reused under it.
         if let Some((_, _, table, turn)) = instance_pass {
             self.remap.lock().tlas(cmd, turn, build.dest_va, table);
         }
-        published?;
-        self.tlas_rays.insert(build.dest_va, rays);
         Ok(tlas)
     }
 }
@@ -3112,8 +3070,7 @@ fn log_stats(s: &HostRtStatsSnapshot) {
         blocks_refused = s.blocks_refused,
         blocks_retired = s.blocks_retired,
         block_notes_lost = s.block_notes_lost,
-        live_tlas = s.live_tlas_slots,
-        peak_tlas = s.peak_tlas_slots,
+        live_tlas = s.live_tlases,
         slabs = s.slab_count,
         slab_mib = s.slab_bytes >> 20,
         scratch_made = s.scratch.made,
@@ -3632,17 +3589,15 @@ pub(crate) fn report_fault(at: u64, len: u64) {
             check(kind, buf.device_address, buf.size);
         }
     }
-    let table = &engine.tlas_table.buf.alloc;
-    check("TLAS table", table.device_address, table.size);
-    for obj in engine.tlas_table.slots().iter().filter_map(|slot| slot.as_obj.as_ref()) {
-        check("TLAS", obj.bda, obj.size);
+    for tlas in engine.tlases.values() {
+        check("TLAS", tlas.as_obj.bda, tlas.as_obj.size);
     }
     for entry in engine.blases.values() {
         check("BLAS", entry.as_obj.bda, entry.as_obj.size);
     }
     if !found {
         tracing::error!(address = format_args!("{at:#x}"),
-            "device fault: no overlap with current ray tracing structures, TLAS table or retained ring buffers");
+            "device fault: no overlap with current ray tracing structures or retained ring buffers");
     }
 }
 
@@ -3690,7 +3645,6 @@ fn runtime() -> Option<&'static Runtime> {
                         device = %ctx.device_name,
                         scratch_align = engine.scratch_align,
                         in_place = engine.in_place_mode,
-                        tlas_table_va = format_args!("{:#x}", engine.tlas_table_bda()),
                         "host_rt: host BLAS/TLAS builder active"
                     );
                     let _ = SUBMITS.set(Arc::clone(&engine.remap));
@@ -4150,7 +4104,7 @@ mod tests {
         ];
         for (src, rays, want) in cases {
             // Act + Assert
-            assert_eq!(tlas_updates_from(&built, src, rays), want, "source {src:#x} rays {rays}");
+            assert_eq!(tlas_updates_from(built.get(&src).copied(), rays), want, "source {src:#x} rays {rays}");
         }
     }
 

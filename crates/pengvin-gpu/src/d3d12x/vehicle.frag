@@ -72,16 +72,7 @@ uvec4 loadU4(uint base, uint off) {
 
 TSharpPair loadTSharp(uint base, uint off) {
     Vectors v = Vectors(uint64_t(base & ~3u) + off);
-#ifdef PENGVIN_GFX12
-    uvec4 lo = v.q[0];
-    uint w1 = lo.y, w3 = lo.w;
-    lo.y = (w1 & 0xc1ffffffu) | ((w3 & 0x0000f000u) << 13u) | ((w1 & 0x10000000u) << 1u);
-    lo.w = (w3 & 0xfff00fffu) | ((w1 & 0x0e000000u) >> 13u) |
-           ((w3 & 0x000f0000u) >> 1u) | ((w1 & 0x20000000u) >> 10u);
-    return TSharpPair(lo, v.q[1]);
-#else
     return TSharpPair(v.q[0], v.q[1]);
-#endif
 }
 
 uvec4 fixVSharp(uint w0, uint w1, uint w2, uint w3) {
