@@ -1061,6 +1061,23 @@ pub struct Stopped {
     pub diagnostic: bool,
 }
 
+impl Stopped {
+    pub fn at(exp: &Experiment, stage: Stage, step: usize) -> Self {
+        let ordered = stage == Stage::Benchmarking
+            || (stage == Stage::PreparingShaders && (!exp.settings.warm() || exp.settings.probe()));
+        Self {
+            stage,
+            step,
+            variant: if ordered { exp.plan.order[step - 1] } else { step - 1 },
+            end: None,
+            diagnosis: None,
+            reason: None,
+            exit_code: None,
+            diagnostic: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Execution {
@@ -1173,6 +1190,21 @@ impl Execution {
 
     pub fn output_mismatch(&self, exp: &Experiment) -> Option<([u32; 2], [u32; 2])> {
         (0..self.measurements.len()).find_map(|i| self.pass_mismatch(exp, i))
+    }
+
+    pub fn gpu_failed(&self) -> bool {
+        use crate::evidence::{Diagnosis, End};
+        use pengvin_core::measurement::benchmark::Reason;
+        let fault = |diagnosis: &Diagnosis| {
+            diagnosis.reasons.iter().any(|reason| {
+                matches!(reason, Reason::DeviceLost | Reason::CardFault)
+            })
+        };
+        self.stopped.as_ref().is_some_and(|stop| {
+            stop.end == Some(End::DeviceLost) || stop.diagnosis.as_ref().is_some_and(fault)
+        }) || self.traces.iter().any(|trace| {
+            trace.end == End::DeviceLost || fault(&trace.diagnosis)
+        })
     }
 
     pub fn failure_message(&self) -> Option<&str> {

@@ -3,7 +3,7 @@ pub use crate::model::{FrameProgress, Mode, Pace, Progress, RouteProgress, Stage
 use crate::{
     Services,
     executor::{Checkpoint, Executor, Source, Work},
-    model::{Capabilities, Execution, Hardware, Lease, Offer, Outcome, Record},
+    model::{Capabilities, Execution, Failure, Hardware, Lease, Offer, Outcome, Record, Stopped},
     sandbox, source, storage,
     wire::{Client, Request, Response},
 };
@@ -130,12 +130,65 @@ impl History {
         storage::folder(&path)?;
         let db = Connection::open(path.join("runs.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS running(host TEXT PRIMARY KEY, id TEXT NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, host TEXT NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL, pending INTEGER NOT NULL, completed INTEGER);
             CREATE INDEX IF NOT EXISTS completed_experiments ON records(host, pending, completed);
             CREATE INDEX IF NOT EXISTS recent_records ON records(at DESC);
             CREATE TABLE IF NOT EXISTS summaries(id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,view TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,at INTEGER NOT NULL);")?;
         Ok(Self { db })
+    }
+    fn claim(&self, host: &str) -> Result<Option<std::fs::File>> {
+        let Some(lock) = storage::lock(&storage::root().join(format!("{host}.run.lock")))? else {
+            return Ok(None);
+        };
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO records SELECT id,host,at,data,1,NULL FROM running WHERE host=?1",
+            [host],
+        )?;
+        tx.execute("DELETE FROM running WHERE host=?1", [host])?;
+        tx.commit()?;
+        Ok(Some(lock))
+    }
+    fn mark(
+        &mut self,
+        host: &str,
+        lease: &Lease,
+        hardware: &Hardware,
+        stage: Stage,
+        step: usize,
+    ) -> Result<()> {
+        let mut stopped = Stopped::at(&lease.offer.experiment, stage, step);
+        stopped.reason = Some("PengVIn closed before the run finished".into());
+        let record = Record {
+            lease: lease.clone(),
+            hardware: hardware.clone(),
+            at: storage::now(),
+            execution: Execution {
+                outcome: Outcome::Failed,
+                failure: Some(Failure::Interrupted),
+                stopped: Some(stopped),
+                build_log: None,
+                preparations: Vec::new(),
+                traces: Vec::new(),
+                measurements: Vec::new(),
+            },
+        };
+        self.db.execute(
+            "INSERT OR REPLACE INTO running VALUES(?1,?2,?3,?4)",
+            params![
+                host,
+                lease.id,
+                record.at as i64,
+                zstd::bulk::compress(&serde_json::to_vec(&record)?, 1)?
+            ],
+        )?;
+        Ok(())
+    }
+    fn clear(&self, host: &str, lease: &str) -> Result<()> {
+        self.db.execute("DELETE FROM running WHERE host=?1 AND id=?2", params![host, lease])?;
+        Ok(())
     }
     fn add(&self, host: &str, r: &Record) -> Result<()> {
         self.db.execute(
@@ -251,6 +304,7 @@ struct Report {
     tasks: Option<Tasks>,
 }
 struct Active {
+    _owner: std::fs::File,
     offer: Offer,
     started: Instant,
     id: i64,
@@ -259,6 +313,7 @@ struct Active {
     task: tokio::task::JoinHandle<Result<(Lease, Execution, Checkpoint)>>,
 }
 fn start(
+    owner: std::fs::File,
     client: Client,
     mut worker: Executor,
     profile: Option<String>,
@@ -273,6 +328,7 @@ fn start(
     let saved = offer.clone();
     let mode = offer.experiment.settings.mode();
     let hardware = caps.hardware.clone();
+    let device = hardware.clone();
     let task = tokio::spawn(async move {
         let current = (worker.services.profile)(profile.as_deref())?;
         ensure!(
@@ -288,6 +344,8 @@ fn start(
             &caps.hardware,
             &worker,
         )?);
+        let mut history = History::open()?;
+        let host = client.id();
         let lease = client.reserve(offer.id, caps, &mut rx).await?;
         if lease.offer.experiment.authorize(lease.offer.id).is_err()
             || lease.offer.id != offer.id
@@ -354,6 +412,12 @@ fn start(
         let execution = {
             let run = worker.execute(&input, rx, |stage, pass, total, tasks| {
                 let elapsed = started.elapsed().as_secs();
+                if (stage, pass) != (previous.stage, previous.pass)
+                    && matches!(stage, Stage::PreparingShaders | Stage::Benchmarking)
+                    && let Err(error) = history.mark(&host, &lease, &device, stage, pass)
+                {
+                    eprintln!("Could not save experiment progress: {error}");
+                }
                 let same = stage == previous.stage
                     && pass == previous.pass
                     && !matches!(
@@ -439,6 +503,7 @@ fn start(
         ))
     });
     Active {
+        _owner: owner,
         offer: saved,
         started,
         id,
@@ -819,6 +884,7 @@ impl Session {
             }
         };
         let client = self.participate().await?;
+        let owner = self.history.claim(&client.id())?.context("An experiment is already running.")?;
         let mut available = self.ready.take().context("Experiments unavailable.")?;
         available.worker.toolchain = compiler;
         self.invalidate();
@@ -837,6 +903,7 @@ impl Session {
             },
         });
         self.active = Some(start(
+            owner,
             client,
             available.worker,
             self.profile.clone(),
@@ -883,6 +950,9 @@ impl Session {
             self.consecutive_failures = 0;
         }
         let cancelled = execution.outcome == Outcome::Cancelled;
+        if cancelled {
+            self.history.clear(&self.host.to_string(), &lease.id)?;
+        }
         if cancelled && let Some(client) = self.participant.clone() {
             let id = lease.id.clone();
             let release = tokio::spawn(async move {
@@ -904,10 +974,19 @@ impl Session {
                 at: storage::now(),
             };
             self.history.add(&self.host.to_string(), &record)?;
+            self.history.clear(&self.host.to_string(), &record.lease.id)?;
             if retain || record.execution.outcome == Outcome::Completed {
                 checkpoint.clear();
             }
             self.history.emit(&self.emit)?;
+            if self.automatic.is_some() && record.execution.gpu_failed() {
+                self.automatic = None;
+                (self.emit)(Event::Automatic(None))?;
+                (self.emit)(Event::Error {
+                    message: "Automatic runs stopped after a GPU failure.".into(),
+                })?;
+                return self.idle();
+            }
             if self.automatic.is_some() && self.consecutive_failures >= crate::model::SESSION_FAILURE_LIMIT {
                 self.automatic = None;
                 (self.emit)(Event::Automatic(None))?;
@@ -1137,6 +1216,7 @@ async fn run(
     emit: Emit,
 ) -> Result<()> {
     let history = History::open()?;
+    history.claim(&host.to_string())?;
     history.emit(&emit)?;
     let (reports, mut progress_events) = mpsc::unbounded_channel();
     let mut session = Session {

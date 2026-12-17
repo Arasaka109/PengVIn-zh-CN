@@ -625,14 +625,7 @@ impl Executor {
         if result.outcome != Outcome::Completed
             && let Some((stage, step)) = last
         {
-            let ordered = stage == Stage::Benchmarking
-                || (stage == Stage::PreparingShaders
-                    && (!exp.settings.warm() || exp.settings.probe()));
-            let variant = if ordered {
-                exp.plan.order[step - 1]
-            } else {
-                step - 1
-            };
+            let mut stopped = model::Stopped::at(exp, stage, step);
             let per_pass = if exp.settings.collect.contains(&Collector::Allocations) {
                 2
             } else {
@@ -642,17 +635,13 @@ impl Executor {
                 .traces
                 .get((step - 1) * per_pass..)
                 .and_then(|traces| traces.last())
-                .filter(|t| stage == Stage::Benchmarking && t.variant == variant);
-            result.stopped = Some(model::Stopped {
-                stage,
-                step,
-                variant,
-                end: trace.map(|t| t.end),
-                diagnosis: trace.map(|t| t.diagnosis.clone()),
-                reason: trace.and_then(Trace::failure_reason).or(issue),
-                exit_code: trace.and_then(|t| t.exit_code).or(exit_code),
-                diagnostic: trace.is_some_and(|t| t.diagnostic),
-            });
+                .filter(|t| stage == Stage::Benchmarking && t.variant == stopped.variant);
+            stopped.end = trace.map(|t| t.end);
+            stopped.diagnosis = trace.map(|t| t.diagnosis.clone());
+            stopped.reason = trace.and_then(Trace::failure_reason).or(issue);
+            stopped.exit_code = trace.and_then(|t| t.exit_code).or(exit_code);
+            stopped.diagnostic = trace.is_some_and(|t| t.diagnostic);
+            result.stopped = Some(stopped);
         }
         result
     }
@@ -771,6 +760,7 @@ impl Executor {
             for (pass, &variant) in order.iter().enumerate().skip(resume) {
                 result.failure = Some(Failure::Shaders);
                 let run = runner(variant);
+                progress(Stage::PreparingShaders, pass + 1, order.len(), None);
                 let started = Instant::now();
                 let mut prep = Preparation {
                     variant,
@@ -785,7 +775,6 @@ impl Executor {
                 };
                 let mut incomplete = None;
                 for index in indices {
-                    progress(Stage::PreparingShaders, pass + 1, order.len(), None);
                     let work = run.folder()?;
                     let start = Instant::now();
                     let mut sample = Probe {
