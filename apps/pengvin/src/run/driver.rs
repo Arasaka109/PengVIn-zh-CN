@@ -11,9 +11,18 @@ const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 
 pub use pengvin_core::gpu::{Gpu, gpus};
+pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
+    gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
+}
+
 pub(crate) fn rdna4(gpu: &Gpu) -> bool {
     gpu.device_id()
         .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
+}
+
+pub(crate) fn rdna3(gpu: &Gpu) -> bool {
+    gpu.device_id()
+        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
 }
 
 pub(crate) fn nvidia_version_text() -> Option<String> {

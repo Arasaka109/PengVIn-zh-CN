@@ -1119,6 +1119,29 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES
     VkStructureType = 1_000_203_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: VkStructureType = 1_000_201_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: VkStructureType = 1_000_506_000;
+pub const VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: VkStructureType = 1_000_506_001;
+pub const VK_COMPONENT_TYPE_SINT8_KHR: u32 = 3;
+pub const VK_COMPONENT_TYPE_SINT32_KHR: u32 = 5;
+pub const VK_SCOPE_SUBGROUP_KHR: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkCooperativeMatrixPropertiesKHR {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub MSize: u32,
+    pub NSize: u32,
+    pub KSize: u32,
+    pub AType: u32,
+    pub BType: u32,
+    pub CType: u32,
+    pub ResultType: u32,
+    pub saturatingAccumulation: VkBool32,
+    pub scope: u32,
+}
+
+const _: () = assert!(size_of::<VkCooperativeMatrixPropertiesKHR>() == 56);
+
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE: VkStructureType =
     1_000_673_000;
 
@@ -1877,6 +1900,7 @@ pub struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
 const _: () = assert!(size_of::<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>() == 24);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkPipelineShaderStageCreateInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -1888,6 +1912,7 @@ pub struct VkPipelineShaderStageCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VkComputePipelineCreateInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -2510,6 +2535,11 @@ pub type PFN_vkEnumeratePhysicalDevices =
     unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
 pub type PFN_vkGetPhysicalDeviceProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+pub type PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    *mut u32,
+    *mut VkCooperativeMatrixPropertiesKHR,
+) -> VkResult;
 pub type PFN_vkGetPhysicalDeviceProperties2 =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
 pub type PFN_vkGetPhysicalDeviceFeatures2 =

@@ -1,6 +1,6 @@
-//! The mods PengVIn builds from its source once a player wants them: Cheat Menu, Villain Wear,
-//! Spotify Radio and Kerosene. [`SPECS`] is all PengVIn knows about them: where their source is, what their build
-//! depends on, and how each sits in a mods folder. Once built, they are mods like any other.
+//! The mods PengVIn builds from its source once a player wants them. [`SPECS`] is all PengVIn
+//! knows about them: where their source is, what their build depends on, and how each sits in a
+//! mods folder. Once built, they are mods like any other.
 //!
 //! Switching one on in the launcher builds it into the mods folder the Mods page lists, and an
 //! update builds again only the ones switched on whose source changed. An installed PengVIn keeps
@@ -57,7 +57,7 @@ pub struct Spec {
 
 pub const KEROSENE: &str = "kerosene";
 
-pub static SPECS: [Spec; 4] = [
+pub static SPECS: [Spec; 6] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
@@ -104,6 +104,36 @@ pub static SPECS: [Spec; 4] = [
         form: Form::Package { extras: &["mod.toml"] },
     },
     Spec {
+        id: "wasted-extender",
+        name: "Wasted Extender",
+        author: "Wasted Extender contributors",
+        description: "Holds the title's Wasted death camera/ragdoll, keeps a smoothed rubber-band orbit camera locked to the ragdoll through the title's camera transitions, hides the WASTED title throughout, ramps slow motion from 0.3× to 0.5× and holds it for the 30 s hold, and skips silently with A/Space.",
+        package: "wasted-extender",
+        library: "libwasted_extender.so",
+        artifact: "libwasted_extender.so",
+        folder: "mods/wasted-extender",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
+        cxx: false,
+        build_check: None,
+        legacy_package: None,
+        form: Form::Package { extras: &["mod.toml"] },
+    },
+    Spec {
+        id: "radio-volume",
+        name: "Radio volume",
+        author: "PengVIn",
+        description: "G, or Y on a controller, in the radio wheel sets the volume of the car radio and the headphones.",
+        package: "radio-volume",
+        library: "libradio_volume.so",
+        artifact: "libradio_volume.so",
+        folder: "mods/radio-volume",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
+        cxx: false,
+        build_check: None,
+        legacy_package: None,
+        form: Form::Package { extras: &["mod.toml"] },
+    },
+    Spec {
         id: KEROSENE,
         name: "Kerosene",
         author: "ACDevkit",
@@ -131,9 +161,18 @@ impl Spec {
     /// Whether it is in the mods folder `mods`, switched on or off.
     pub fn present(&self, mods: &Path) -> bool {
         match self.form {
-            Form::Package { .. } => mods.join(self.id).symlink_metadata().is_ok(),
+            Form::Package { .. } => mods.join(self.id).symlink_metadata().is_ok() || self.loose(mods),
             Form::Kerosene => crate::install::kerosene::present(mods),
         }
+    }
+
+    /// Whether its library is loose in `mods`, switched on or off, as a player who built it
+    /// themselves leaves it. The loader takes that for another mod, so it would load beside
+    /// the package.
+    fn loose(&self, mods: &Path) -> bool {
+        [self.library, self.artifact].iter().any(|name| {
+            [mods.join(name), mods.join(format!("{name}.disabled"))].iter().any(|file| file.symlink_metadata().is_ok())
+        })
     }
 
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
@@ -153,14 +192,14 @@ impl Spec {
         }
     }
 
-    /// Whether its package folder in `mods`, if there is one, is PengVIn's build, so PengVIn may
-    /// replace or remove it. An unmarked package is left alone unless the spec recognizes it
-    /// as an older package of its own.
+    /// Whether its package folder in `mods` is PengVIn's build, so PengVIn may replace or remove
+    /// it. An unmarked package is left alone unless the spec recognizes it as an older package
+    /// of its own. Without a package, PengVIn may add one unless the mod is there loose.
     fn ours(&self, mods: &Path) -> bool {
         let folder = mods.join(self.id);
         match self.form {
             Form::Package { .. } => match folder.symlink_metadata() {
-                Err(why) => why.kind() == io::ErrorKind::NotFound,
+                Err(why) => why.kind() == io::ErrorKind::NotFound && !self.loose(mods),
                 Ok(meta) => meta.is_dir() && (folder.join(MARK).is_file()
                     || self.legacy_package.is_some_and(|owns| owns(&folder))),
             },
@@ -410,7 +449,7 @@ impl Source {
             return crate::install::kerosene::install(&built.library, data, mods).map(drop);
         };
         let dest = mods.join(spec.id);
-        ensure!(spec.ours(mods), "{} is someone else's {}, so it is left as it is", dest.display(), spec.name);
+        ensure!(spec.ours(mods), "{} has someone else's {}, so it is left as it is", mods.display(), spec.name);
         fs::create_dir_all(&dest).with_context(|| dest.display().to_string())?;
         let mark = dest.join(MARK);
         fs::write(&mark, "").with_context(|| mark.display().to_string())?;
@@ -641,7 +680,8 @@ mod tests {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&self.source.root)
-                .args(["-c", "commit.gpgsign=false"])
+                // Git commits only with an author, which a machine may not have set.
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
                 .args(args)
                 .status()
                 .unwrap();
@@ -739,6 +779,33 @@ mod tests {
         fs::remove_file(tmp.path().join("villain-wear/notes.txt")).unwrap();
         spec.remove(tmp.path()).unwrap();
         assert!(!tmp.path().join("villain-wear").exists());
+    }
+
+    #[test]
+    fn a_mod_a_player_put_there_loose_gets_no_package_beside_it() {
+        let radio = spec(SPOTIFY).unwrap();
+        for name in ["spotify-radio.so", "spotify-radio.so.disabled", "libspotify_radio.so", "libspotify_radio.so.disabled"] {
+            let checkout = Checkout::new(&[SPOTIFY]);
+            let adopt = checkout.home.path().join("old-target");
+            write(&adopt.join("libspotify_radio.so"), "PengVIn's build");
+            write(&checkout.mods.join(name), "their build");
+            save_enabled_override(&checkout.mods, SPOTIFY, true).unwrap();
+            save_enabled_override(&checkout.other, SPOTIFY, true).unwrap();
+            assert!(radio.present(&checkout.mods), "{name}: offered beside it");
+
+            checkout.install(Some(&adopt));
+
+            assert_eq!(read(&checkout.mods.join(name)).as_deref(), Some("their build"), "{name}");
+            assert!(!checkout.mods.join(SPOTIFY).exists(), "{name}: both would load");
+            let package = checkout.other.join(SPOTIFY).join("spotify-radio.so");
+            assert_eq!(read(&package).as_deref(), Some("PengVIn's build"), "{name}: the other folder");
+
+            // Put beside PengVIn's package later: the package is still PengVIn's to update.
+            write(&checkout.other.join(name), "their build");
+            fs::remove_file(&package).unwrap();
+            checkout.install(None);
+            assert_eq!(read(&package).as_deref(), Some("PengVIn's build"), "{name}: not updated");
+        }
     }
 
     #[test]

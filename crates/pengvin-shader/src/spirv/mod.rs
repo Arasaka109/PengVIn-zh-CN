@@ -11,6 +11,7 @@ mod exact;
 mod execflow;
 mod float_mode;
 mod fp_clean;
+pub mod fsr4;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 mod gvn;
@@ -146,6 +147,13 @@ pub const QUAD_HIDDEN: u32 = 63;
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
 pub const MESH_ROW_COUNT: u32 = 7;
 pub const MESH_GROUPS: u32 = 65535;
+pub const MATERIAL_DRAW_COUNT: u32 = 6;
+pub const MATERIAL_WORDS: std::ops::Range<usize> = 8..17;
+
+pub const fn material_row(index: u32) -> std::ops::Range<usize> {
+    let offset = (MATERIAL_WORDS.end - MATERIAL_WORDS.start) * index as usize;
+    MATERIAL_WORDS.start + offset..MATERIAL_WORDS.end + offset
+}
 
 pub const fn mesh_row(index: u32) -> std::ops::Range<usize> {
     let offset = 8 * index as usize;
@@ -153,8 +161,11 @@ pub const fn mesh_row(index: u32) -> std::ops::Range<usize> {
 }
 
 pub const MESH_ROW_PREFIX: std::ops::Range<usize> = mesh_row(1).end..mesh_row(1).end + 2;
+pub const MATERIAL_PREFIX: std::ops::Range<usize> = QUAD_HIDDEN as usize - 1..QUAD_HIDDEN as usize + 1;
 
 const _: () = {
+    assert!(material_row(MATERIAL_DRAW_COUNT - 1).end <= MATERIAL_PREFIX.start);
+    assert!(MATERIAL_DRAW_COUNT > 0 && MATERIAL_DRAW_COUNT <= MESH_ROW_COUNT);
     assert!(mesh_row(1).start >= 17);
     assert!(MESH_ROW_PREFIX.end <= mesh_row(2).start);
     assert!(mesh_row(MESH_ROW_COUNT - 1).end <= QUAD_HIDDEN as usize);
@@ -355,6 +366,7 @@ pub struct ShaderOptions {
     pub mesh_topology: MeshTopology,
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
+    pub mesh_draws: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
     pub dispatch_threads: bool,
@@ -369,6 +381,7 @@ pub struct ShaderOptions {
     /// Every buffer access translated in full on a GFX12 host too, none on the card's own buffer
     /// instructions (`native_buffers`): the reference the card tests hold those instructions to.
     pub full_buffers: bool,
+    pub gfx1151_buffers: bool,
     pub card_missed: Option<u64>,
     pub card_range: Option<(u32, u32)>,
     pub card_check: Option<u64>,
@@ -418,6 +431,7 @@ impl std::hash::Hash for ShaderOptions {
             mesh_topology,
             mesh_statistics,
             mesh_rows,
+            mesh_draws,
             ngg_es_verts,
             payload_bytes,
             dispatch_threads,
@@ -428,6 +442,7 @@ impl std::hash::Hash for ShaderOptions {
             probe,
             card_formats,
             full_buffers,
+            gfx1151_buffers,
             card_missed,
             card_range,
             card_check,
@@ -513,6 +528,9 @@ impl std::hash::Hash for ShaderOptions {
         if *mesh_rows {
             state.write(b"pengvin-mesh-grid-v2");
         }
+        if *mesh_draws {
+            state.write(b"pengvin-mesh-materials-v1");
+        }
         if *mesh_statistics {
             state.write(b"pengvin-mesh-statistics-v1");
         }
@@ -531,6 +549,9 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(probe, state);
         std::hash::Hash::hash(card_formats, state);
         std::hash::Hash::hash(full_buffers, state);
+        if *gfx1151_buffers {
+            state.write(b"pengvin-gfx1151-vsharp-v1");
+        }
         std::hash::Hash::hash(gfx11_native_buffers, state);
         std::hash::Hash::hash(gfx11_mix_flushes_denormals, state);
         std::hash::Hash::hash(card_missed, state);
@@ -568,6 +589,9 @@ impl std::hash::Hash for ShaderOptions {
         if let Some(v) = variants {
             state.write(b"pengvin-variants-v1");
             std::hash::Hash::hash(v, state);
+        }
+        if self.native_rdna3() {
+            state.write(b"pengvin-rdna3-render-v1");
         }
     }
 }
@@ -608,6 +632,7 @@ impl Default for ShaderOptions {
             mesh_topology: MeshTopology::Triangles,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_draws: false,
             ngg_es_verts: 0,
             payload_bytes: 0,
             dispatch_threads: false,
@@ -618,6 +643,7 @@ impl Default for ShaderOptions {
             probe: None,
             card_formats: [0; 2],
             full_buffers: false,
+            gfx1151_buffers: false,
             card_missed: None,
             card_range: None,
             card_check: None,
@@ -633,6 +659,45 @@ impl Default for ShaderOptions {
 }
 
 impl ShaderOptions {
+    fn native_rdna3(&self) -> bool {
+        self.target.gfx == HostGfx::Gfx11
+            && self.target.gfx11_native_buffers
+            && self.target.native_lanes()
+            && self.target.fast_shaders
+            && !self.target.nvidia_shapes
+            && matches!(self.stage, ShaderStage::Mesh | ShaderStage::Pixel | ShaderStage::Compute)
+            && self.harness.is_none()
+            && self.probe.is_none()
+            && self.card_check.is_none()
+            && self.card_range.is_none()
+            && mem::native_buffers_allowed(self)
+    }
+
+    fn share_wave_headers(&self) -> bool {
+        self.stage == ShaderStage::Compute
+            && self.native_rdna3()
+            && !self.dispatch_threads
+            && self.variants.is_none()
+            && whole_waves(self).is_none()
+    }
+
+    fn hardware_pixel_quads(&self) -> bool {
+        self.stage == ShaderStage::Pixel && self.native_rdna3() && !self.target.quad_mask_word
+    }
+
+    fn opaque_gbuffer(&self) -> bool {
+        self.hardware_pixel_quads()
+            && self.db_shader_control == 0x10
+            && matches!(self.ps_col_format, 0x44444 | 0x444444)
+            && self.ps_z_format == 0
+            && !self.ps_per_sample
+            && !self.ps_dual_source
+    }
+
+    fn compact_buffer_ops(&self) -> bool {
+        self.target.gfx != HostGfx::Gfx11 || self.stage == ShaderStage::Mesh && self.native_rdna3()
+    }
+
     pub fn from_native(prog: &NativeProgram) -> Self {
         let mut opts = Self {
             stage: ShaderStage::from(prog.stage),
@@ -799,8 +864,37 @@ pub(crate) fn every_lane_on_host(options: &ShaderOptions) -> bool {
         }
 }
 
+fn grid_reads_only(cfg: &cfg::Cfg, wave64: bool) -> bool {
+    cfg.blocks.iter().flat_map(|b| &b.insts).all(|i| {
+        i.name().is_some_and(|n| !n.contains("store") && !n.contains("atomic"))
+            && !matches!(i.fields(wave64), crate::gfx10::Fields::Ds { gds: true, .. })
+    })
+}
+
+pub fn mesh_grid_pixel_supported(code: &[u8], opts: &ShaderOptions) -> bool {
+    use crate::gfx10::{Dpp, Fields};
+    if opts.stage != ShaderStage::Pixel || !opts.native_rdna3()
+        || opts.user_sgpr_base != 0 || usize::from(opts.user_sgpr_count) > MATERIAL_WORDS.end
+    {
+        return false;
+    }
+    let Ok((cfg, _)) = lifted(code, opts) else { return false };
+    grid_reads_only(&cfg, opts.wave64) && cfg.blocks.iter().flat_map(|b| &b.insts).all(|i| {
+        if i.name().is_none_or(|n| n.contains("lane") || n.starts_with("v_mbcnt") || n.contains("bvh")) {
+            return false;
+        }
+        match i.fields(opts.wave64) {
+            Fields::Ds { .. } | Fields::Buffer { .. } => false,
+            Fields::Valu(v) => matches!(v.dpp,
+                None | Some(Dpp::Row { ctrl: 0..=255, row_mask: 15, bank_mask: 15, .. })),
+            _ => true,
+        }
+    })
+}
+
 pub fn mesh_grid_supported(code: &[u8], opts: &ShaderOptions) -> bool {
-    if opts.stage != ShaderStage::Mesh || !opts.wave64 || opts.target.gfx != HostGfx::Gfx12
+    let rdna3 = opts.native_rdna3();
+    if opts.stage != ShaderStage::Mesh || !opts.wave64 || !(rdna3 || matches!(opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12))
         || !opts.target.native_lanes() || opts.target.uniform_mesh_outputs || opts.target.nvidia_shapes
         || opts.mesh_statistics || opts.harness.is_some() || opts.probe.is_some()
         || opts.ngg_es_verts == 0 || opts.payload_bytes != 0 || opts.user_sgpr_base != 0
@@ -809,14 +903,12 @@ pub fn mesh_grid_supported(code: &[u8], opts: &ShaderOptions) -> bool {
         return false;
     }
     let Ok((cfg, _)) = lifted(code, opts) else { return false };
-    if cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-            || matches!(i.fields(true), crate::gfx10::Fields::Ds { gds: true, .. })
-    }) {
+    if !grid_reads_only(&cfg, opts.wave64) {
         return false;
     }
     let cfg::CfgPlan::Structured(cfg::Region::Seq(seq)) = cfg.plan() else { return false };
-    matches!(task::mesh_plan(&cfg, &seq, opts).and_then(|p| p.counts), Some(exact::Counts::Exact(_)))
+    task::mesh_plan(&cfg, &seq, opts)
+        .is_some_and(|plan| rdna3 || matches!(plan.counts, Some(exact::Counts::Exact(_))))
 }
 
 pub fn translate_gfx10_to_spirv(

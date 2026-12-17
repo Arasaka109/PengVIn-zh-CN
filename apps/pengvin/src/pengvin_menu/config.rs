@@ -449,10 +449,12 @@ pub(super) fn inherited_settings() -> &'static crate::settings::Settings {
 }
 
 fn inherited_from(written: Option<&crate::settings::Written>) -> crate::settings::Settings {
-    written
+    let top = written
         .filter(|written| written.profile.is_some())
-        .and_then(|written| crate::settings::resolve(Some(&written.file), None, &[]).ok())
-        .map_or_else(crate::settings::Settings::default, |top| top.settings)
+        .and_then(|written| crate::settings::resolve(Some(&written.file), None, &[]).ok());
+    let (mut settings, origins) = top.map(|r| (r.settings, r.origins)).unwrap_or_default();
+    settings.apply_gpu_defaults(&origins, crate::settings::selected_gpu());
+    settings
 }
 
 pub fn window_mode() -> i32 {
@@ -1043,9 +1045,45 @@ pub fn set_haptics_strength(v: f32) {
     }
 }
 
+pub fn light_bar_color() -> i32 {
+    pengvin_loader::pad_effects::light_bar_color() as i32
+}
+
+pub fn set_light_bar_color(row: i32) {
+    if let Some(&value) = pengvin_loader::pad_effects::LightBarColor::ALL.get(row as usize) {
+        pengvin_loader::pad_effects::set_light_bar_color(value);
+        queue(shared::LIGHT_BAR_COLOR, Some(value));
+    }
+}
+
+fn reset_light_bar_color() {
+    pengvin_loader::pad_effects::set_light_bar_color(inherited_settings().input.light_bar_color);
+    queue::<pengvin_loader::pad_effects::LightBarColor>(shared::LIGHT_BAR_COLOR, None);
+}
+
+pub fn light_bar_level() -> i32 {
+    pengvin_loader::pad_effects::light_bar_level() as i32
+}
+
+pub fn set_light_bar_level(row: i32) {
+    if let Some(&value) = pengvin_loader::pad_effects::LightBarLevel::ALL.get(row as usize) {
+        pengvin_loader::pad_effects::set_light_bar_level(value);
+        queue(shared::LIGHT_BAR_LEVEL, Some(value));
+    }
+}
+
+fn reset_light_bar_level() {
+    pengvin_loader::pad_effects::set_light_bar_level(inherited_settings().input.light_bar_level);
+    queue::<pengvin_loader::pad_effects::LightBarLevel>(shared::LIGHT_BAR_LEVEL, None);
+}
+
 pub fn light_bar_brightness() -> f32 { pengvin_loader::pad_effects::light_bar_brightness().get() }
+fn slider_brightness(v: f32) -> Result<pengvin_loader::pad_effects::LightBarBrightness, String> {
+    pengvin_loader::pad_effects::LightBarBrightness::new((v * 20.0).round() / 20.0)
+}
+
 pub fn set_light_bar_brightness(v: f32) {
-    if let Ok(level) = pengvin_loader::pad_effects::LightBarBrightness::new((v * 20.0).round() / 20.0) {
+    if let Ok(level) = slider_brightness(v) {
         pengvin_loader::pad_effects::set_light_bar_brightness(level);
         queue(shared::LIGHT_BAR_BRIGHTNESS, Some(level));
     }

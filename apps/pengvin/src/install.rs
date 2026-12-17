@@ -182,6 +182,42 @@ fn quoted(path: &Path) -> Result<String, Failure> {
     Ok(format!("\"{escaped}\""))
 }
 
+/// The distrobox this process runs in. The menu entries start PengVIn in it again, so that updates
+/// and setup keep the box's compilers and libraries, which the host may not have.
+struct Distrobox {
+    enter: String,
+    name: String,
+}
+
+impl Distrobox {
+    fn current() -> Option<Self> {
+        let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
+        // A rootful box is entered through sudo, which a menu entry cannot answer.
+        let containerenv = std::fs::read_to_string("/run/.containerenv").unwrap_or_default();
+        if containerenv.lines().any(|line| line == "rootless=0") {
+            return None;
+        }
+        let enter = std::env::var("DISTROBOX_PATH")
+            .ok()
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or_else(|| "distrobox".to_owned());
+        Some(Self { enter, name })
+    }
+}
+
+/// The start of an entry's `Exec` line: the executable, entered through the distrobox when there is one.
+fn launch(exe: &Path, distrobox: Option<&Distrobox>) -> Result<String, Failure> {
+    let exe = quoted(exe)?;
+    Ok(match distrobox {
+        Some(distrobox) => format!(
+            "{} enter -n {} -- {exe}",
+            quoted(Path::new(&distrobox.enter))?,
+            quoted(Path::new(&distrobox.name))?
+        ),
+        None => exe,
+    })
+}
+
 fn shortcut(exe: &Path) -> Result<(), Failure> {
     let home = desktop_home();
     for (path, bytes) in ICONS {
@@ -195,7 +231,7 @@ fn shortcut(exe: &Path) -> Result<(), Failure> {
     if let Some(folder) = entry.parent() {
         std::fs::create_dir_all(folder).at(folder.display())?;
     }
-    let exe = quoted(exe)?;
+    let exe = launch(exe, Distrobox::current().as_ref())?;
     // Let desktops resolve the running title without adding a second menu item.
     let title = format!(
         "[Desktop Entry]\nType=Application\nName=PengVIn Title\nExec={exe} run\nIcon=pengvin-title\nNoDisplay=true\nStartupWMClass=pengvin-title\nTerminal=false\n"
@@ -367,6 +403,26 @@ mod tests {
         ];
         for (name, record, expected) in cases {
             assert_eq!(recorded_channel(&record, short(full)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn menu_entries_made_in_a_distrobox_enter_it_again() {
+        let exe = Path::new("/home/me/.local/share/PengVIn/current/pengvin");
+        let distrobox = Distrobox {
+            enter: "/usr/bin/distrobox".to_owned(),
+            name: "fedora".to_owned(),
+        };
+        let cases = [
+            ("host", None, r#""/home/me/.local/share/PengVIn/current/pengvin""#),
+            (
+                "distrobox",
+                Some(&distrobox),
+                r#""/usr/bin/distrobox" enter -n "fedora" -- "/home/me/.local/share/PengVIn/current/pengvin""#,
+            ),
+        ];
+        for (name, distrobox, expected) in cases {
+            assert_eq!(launch(exe, distrobox).unwrap(), expected, "{name}");
         }
     }
 }

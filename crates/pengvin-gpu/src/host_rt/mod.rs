@@ -1372,7 +1372,10 @@ impl HostRtEngine {
         let sub = self.next_sub();
         let mut remapped = false;
         let res = if build.is_tlas {
-            self.record_tlas(cmd, build, sub, &mut pinned, &mut remapped).map(Some)
+            let mut pending = Vec::new();
+            let result = self.record_tlas(cmd, build, sub, &mut pinned, &mut remapped, &mut pending);
+            self.flush_tlases(cmd, &mut pending);
+            result.map(Some)
         } else {
             let mut prepared = Vec::with_capacity(1);
             let mut decode = DecodeBatch::default();
@@ -1450,6 +1453,7 @@ impl HostRtEngine {
         let mut recorded = 0usize;
         let mut remapped = false;
         let runs = partition_blas_batches(builds);
+        let mut pending = Vec::new();
 
         for run in runs {
             if run.len() == 1 && builds[run.start].is_tlas {
@@ -1457,7 +1461,7 @@ impl HostRtEngine {
                 if build.dest_va == 0 {
                     continue;
                 }
-                let res = self.record_tlas(cmd, build, sub, pinned, &mut remapped);
+                let res = self.record_tlas(cmd, build, sub, pinned, &mut remapped, &mut pending);
                 match res {
                     Ok(_) => recorded += 1,
                     Err(_) => {
@@ -1468,6 +1472,7 @@ impl HostRtEngine {
                 continue;
             }
 
+            self.flush_tlases(cmd, &mut pending);
             let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(run.len());
             let mut batch_scratch = 0u64;
             let mut decode = DecodeBatch::default();
@@ -1531,6 +1536,7 @@ impl HostRtEngine {
             }
         }
 
+        self.flush_tlases(cmd, &mut pending);
         if remapped {
             self.barrier_remap_stats_to_host(cmd);
         }
@@ -2003,6 +2009,15 @@ impl HostRtEngine {
             return Ok(None);
         }
 
+        let vk_flags = if build.is_rehydrate && self.ctx.host().gfx11_0()
+            && !wants_update && !updatable && build.postbuild.is_empty()
+            && prim_counts.iter().map(|&n| u64::from(n)).sum::<u64>() > 4
+        {
+            (vk_flags & !VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
+                | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+        } else {
+            vk_flags
+        };
         let src_key = if build.source_va != 0 {
             build.source_va
         } else {
@@ -2736,13 +2751,14 @@ impl HostRtEngine {
         sub: u64,
         pinned: &mut PinnedResources,
         remapped: &mut bool,
+        pending: &mut Vec<PreparedTlas>,
     ) -> Result<Arc<OwnedAs>, String> {
         let get_sizes = self
             .ctx
             .dev
             .get_acceleration_structure_build_sizes_khr
             .ok_or("missing vkGetAccelerationStructureBuildSizesKHR")?;
-        let cmd_build = self
+        self
             .ctx
             .dev
             .cmd_build_acceleration_structures_khr
@@ -2752,6 +2768,11 @@ impl HostRtEngine {
         // `display.ray_tracing` off: an empty TLAS, so every ray the title casts misses.
         let rays = ray_tracing();
         let num_inst = if rays { build.num_descs } else { 0 };
+        // An update can read the previous result. A pool move changes the BLASes the remap sees.
+        let single = wants_update || !build.postbuild.is_empty() || self.settled_rays != Some(rays);
+        if single {
+            self.flush_tlases(cmd, pending);
+        }
         self.move_pooled(cmd, rays, pinned);
 
         let src_key = if build.source_va != 0 {
@@ -2913,6 +2934,15 @@ impl HostRtEngine {
             steps::reach(build, placed(&tlas), src_tlas_opt.as_deref().map(placed), (scratch_va, scratch_size));
         }
 
+        let memory = TlasMemory {
+            dest: tlas.bda..tlas.bda.saturating_add(tlas.size),
+            scratch: scratch_va..scratch_va.saturating_add(scratch_size),
+            instances: build.instance_descs_va..build.instance_descs_va.saturating_add(u64::from(num_inst) * 64),
+        };
+        if pending.len() >= MAX_BLAS_BATCH || pending.iter().any(|p| p.memory.conflicts(&memory)) {
+            self.flush_tlases(cmd, pending);
+        }
+
         // Nothing below can fail but the publication, which `reserve` made sure of.
         let instances_gpu_va = if let Some((pipe, dst_va, table, _)) = &instance_pass {
             pinned.push_buf(Arc::clone(&table.buf));
@@ -2930,15 +2960,6 @@ impl HostRtEngine {
             self.pipelines
                 .dispatch_pipeline(cmd, *pipe, &args, num_inst.div_ceil(64));
             *remapped = true;
-            barrier2(
-                self.ctx,
-                cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT
-                    | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-            );
             *dst_va
         } else {
             0
@@ -2957,7 +2978,7 @@ impl HostRtEngine {
                 .map_or(VK_NULL_HANDLE, |s| s.handle),
             dstAccelerationStructure: tlas.handle,
             geometryCount: 1,
-            pGeometries: &tlas_geom,
+            pGeometries: std::ptr::null(),
             ppGeometries: std::ptr::null(),
             scratchData: VkDeviceOrHostAddressKHR {
                 deviceAddress: scratch_va,
@@ -2972,21 +2993,10 @@ impl HostRtEngine {
             firstVertex: 0,
             transformOffset: 0,
         };
-        let range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &range;
-        unsafe { cmd_build(cmd, 1, &bgi, &range_ptr) };
-        if pengvin_probe::ON {
-            crate::vk::probe::ray_build(cmd, true, 1, u32::from(can_update), 0, u64::from(num_inst), scratch_size);
+        pending.push(PreparedTlas { memory, geom: tlas_geom, info: bgi, range, remap: instance_pass.is_some() });
+        if single {
+            self.flush_tlases(cmd, pending);
         }
-
-        barrier2(
-            self.ctx,
-            cmd,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
-                | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-        );
 
         let compacted_slot = if !build.postbuild.is_empty() {
             let item = PostbuildItem {
@@ -3012,6 +3022,50 @@ impl HostRtEngine {
             self.remap.lock().tlas(cmd, turn, build.dest_va, table);
         }
         Ok(tlas)
+    }
+
+    /// The remap dispatches write separate staging slices. Make them visible together and
+    /// let the driver schedule independent builds from this title call in one command.
+    fn flush_tlases(&self, cmd: VkCommandBuffer, pending: &mut Vec<PreparedTlas>) {
+        if pending.is_empty() {
+            return;
+        }
+        if pending.iter().any(|p| p.remap) {
+            barrier2(
+                self.ctx,
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT
+                    | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+            );
+        }
+        // Only take pointers once the backing vector has stopped growing.
+        let mut infos = Vec::with_capacity(pending.len());
+        let mut ranges = Vec::with_capacity(pending.len());
+        for p in pending.iter() {
+            infos.push(VkAccelerationStructureBuildGeometryInfoKHR { pGeometries: &p.geom, ..p.info });
+            ranges.push(&p.range as *const _);
+        }
+        let cmd_build = self.ctx.dev.cmd_build_acceleration_structures_khr.expect("checked before preparing TLAS");
+        unsafe { cmd_build(cmd, infos.len() as u32, infos.as_ptr(), ranges.as_ptr()) };
+        if pengvin_probe::ON {
+            let updates = pending.iter().filter(|p| p.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR).count();
+            let primitives = pending.iter().map(|p| u64::from(p.range.primitiveCount)).sum();
+            let scratch = pending.iter().map(|p| p.memory.scratch.end - p.memory.scratch.start).sum();
+            crate::vk::probe::ray_build(cmd, true, pending.len() as u32, updates as u32, 0, primitives, scratch);
+        }
+        pending.clear();
+        barrier2(
+            self.ctx,
+            cmd,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+        );
     }
 }
 
@@ -3205,6 +3259,31 @@ struct DecodeBatch {
     short_indices: Vec<DecodeMeshletIbArgs>,
     indices: Vec<DecodeMeshletIbArgs>,
     dispatched: bool,
+}
+
+struct PreparedTlas {
+    geom: VkAccelerationStructureGeometryKHR,
+    info: VkAccelerationStructureBuildGeometryInfoKHR,
+    range: VkAccelerationStructureBuildRangeInfoKHR,
+    memory: TlasMemory,
+    remap: bool,
+}
+
+struct TlasMemory {
+    dest: Range<u64>,
+    scratch: Range<u64>,
+    instances: Range<u64>,
+}
+
+impl TlasMemory {
+    fn conflicts(&self, next: &Self) -> bool {
+        let overlaps = |a: &Range<u64>, b: &Range<u64>| {
+            a.start.max(b.start) < a.end.min(b.end)
+        };
+        [&self.dest, &self.scratch].iter().any(|a| {
+            overlaps(a, &next.dest) || overlaps(a, &next.scratch) || overlaps(a, &next.instances)
+        }) || overlaps(&self.instances, &next.dest) || overlaps(&self.instances, &next.scratch)
+    }
 }
 
 struct PreparedBlas<'a> {
@@ -3820,6 +3899,21 @@ mod tests {
         assert_eq!(info_512.result_data_max_size, 1024);
         assert_eq!(info_512.scratch_data_size, 1024);
         assert_eq!(info_512.update_scratch_data_size, 512);
+    }
+
+    #[test]
+    fn only_independent_tlas_builds_can_share_a_command() {
+        let first = TlasMemory { dest: 100..200, scratch: 300..400, instances: 500..600 };
+        let mut next = TlasMemory { dest: 200..300, scratch: 400..500, instances: 500..600 };
+        assert!(!first.conflicts(&next), "adjacent writes and shared read-only instances");
+        for start in [199, 399, 599] {
+            next.dest = start..start + 64;
+            assert!(first.conflicts(&next) && next.conflicts(&first));
+            next.dest = 200..300;
+            next.scratch = start..start + 64;
+            assert!(first.conflicts(&next) && next.conflicts(&first));
+            next.scratch = 400..500;
+        }
     }
 
     #[test]

@@ -221,6 +221,10 @@ fn in_wheel() -> bool {
     pengvin_loader::keyboard_events::IN_WHEEL.load(Relaxed)
 }
 
+fn aiming_cue() -> bool {
+    pengvin_loader::keyboard_events::CUE_AIM_ACTIVE.load(Relaxed)
+}
+
 fn in_minigame() -> bool {
     pengvin_loader::keyboard_events::IN_MINIGAME.load(Relaxed)
 }
@@ -267,7 +271,7 @@ fn route_motion(minigame: &mut Option<(f32, f32)>, dx: f32, dy: f32) {
             || pengvin_loader::keyboard_events::IN_FREE_MOVE.load(Relaxed))
     {
         pengvin_loader::turn::feed(
-            dx,
+            if aiming_cue() { 0.0 } else { dx },
             dy,
             sensitivity(),
             crate::settings::settings().mouse_aim_sensitivity.get(),
@@ -363,6 +367,17 @@ fn unblocked(blocked: &mut u8, held: u8) -> u8 {
 
 fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
     if pengvin_loader::turn::owns_mouse() && !pengvin_loader::keyboard_events::IN_MENU.load(Relaxed) && !in_wheel() {
+        if aiming_cue() {
+            // Only horizontal motion belongs to the cue. Vertical motion still goes to look.
+            motion.pending[1] = 0.0;
+            motion.velocity[1] = 0.0;
+            let [x, _] = motion.sample_frame(Instant::now(), sensitivity());
+            let mut pad = base;
+            if x.abs() > pad.right_x.abs() {
+                pad.right_x = x;
+            }
+            return pad;
+        }
         let _ = motion.take_counts();
         motion.last_stick = [0.0; 2];
         motion.velocity = [0.0; 2];

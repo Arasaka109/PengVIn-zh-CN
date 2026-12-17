@@ -1,0 +1,2229 @@
+//! Community Mod Browser backend: fetches `catalog.json` from the `mods` branch (Radicle for
+//! public installs, GitHub for developers), resolves dependency graphs, installs SHA-256-verified
+//! third-party prebuilt releases (`.tar.gz`, `.zip`, or raw `.so` from public community hosts) or
+//! builds native Linux `.so` mods from source, stages them into the active mods folder, and tracks
+//! per-mod installed state.
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail, ensure};
+use object::read::{ReadCache, elf::ElfFile64};
+use object::{Architecture, Object, ObjectKind, ObjectSymbol, SymbolKind};
+use pengvin_core::paths;
+use serde::{Deserialize, Serialize};
+
+pub const GITHUB_REPOSITORY: &str = "lobomfz/PengVIn";
+const GITHUB_CLONE_URL: &str = "https://github.com/lobomfz/PengVIn.git";
+pub const RADICLE_RID: &str = "z2K8fticzSEZb5PF9YDFk2GHY3V3b";
+const RADICLE_DELEGATE: &str = "z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih";
+const RADICLE_SEED: &str = "https://seed.radicle.garden";
+pub const MODS_BRANCH: &str = "mods";
+const CATALOG_FILE: &str = "catalog.json";
+const RECORD_FILE: &str = ".pengvin-browser.json";
+/// Ownership marker written by `crate::mod_builds` for PengVIn's built-in mods.
+const BUILTIN_MARK: &str = ".pengvin-build";
+const BUILD_PROFILE: &str = "quick";
+const MAX_ARCHIVE_BYTES: u64 = 256 << 20;
+
+/// Where the browser fetches the catalog and source-built mods from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Radicle,
+    GitHub,
+}
+
+impl SourceKind {
+    /// Picks GitHub for developers (when Developer settings are on, or running an uninstalled
+    /// local build with `gh` auth) and Radicle for public installs.
+    pub fn pick(dev_mode: bool) -> Self {
+        Self::pick_for(dev_mode, crate::install::runs_installed(), github_token().is_some())
+    }
+
+    pub fn pick_for(dev_mode: bool, runs_installed: bool, has_gh_token: bool) -> Self {
+        if dev_mode || (!runs_installed && has_gh_token) {
+            Self::GitHub
+        } else {
+            Self::Radicle
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Radicle => "Radicle",
+            Self::GitHub => "GitHub (dev)",
+        }
+    }
+}
+
+/// How an installation should acquire each mod in the resolved plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    /// Use a SHA-256-verified third-party prebuilt release when available, falling back to
+    /// building from source for mods without a prebuilt package.
+    PrebuiltPreferred,
+    /// Compile locally from the `mods` branch source when available (falls back to prebuilt for
+    /// third-party prebuilt-only dependencies).
+    SourceOnly,
+}
+
+/// Recorded installation method in `.pengvin-browser.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMethod {
+    #[default]
+    Source,
+    Prebuilt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrebuiltFormat {
+    TarGz,
+    Zip,
+    RawSo,
+}
+
+/// Optional third-party prebuilt Linux x86-64 release metadata in `catalog.json`.
+///
+/// Always downloaded over public unauthenticated HTTPS (never sends PengVIn dev credentials to
+/// third-party hosts) and verified against `sha256` before extraction or installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrebuiltRelease {
+    /// Direct public HTTPS URL to a `.tar.gz`, `.tgz`, `.zip`, or raw `.so` release hosted by the
+    /// mod author (e.g. third-party GitHub Releases, Codeberg, GitLab, or a community mirror).
+    #[serde(default)]
+    pub url: String,
+    /// Optional public third-party GitHub repository (`owner/repo`), release `tag`, and `asset`
+    /// filename. Resolves to `https://github.com/<repo>/releases/download/<tag>/<asset>`.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub asset: String,
+    /// Required 64-character SHA-256 hex digest verifying the downloaded file.
+    pub sha256: String,
+    /// Optional download size in bytes for UI display.
+    #[serde(default)]
+    pub size: u64,
+}
+
+impl PrebuiltRelease {
+    /// Resolves the public HTTPS download URL for this third-party prebuilt release.
+    pub fn download_url(&self) -> Result<String> {
+        if !self.url.is_empty() {
+            return Ok(self.url.clone());
+        }
+        ensure!(
+            !self.repo.is_empty() && !self.tag.is_empty() && !self.asset.is_empty(),
+            "prebuilt release has neither url nor repo/tag/asset"
+        );
+        Ok(format!(
+            "https://github.com/{}/releases/download/{}/{}",
+            self.repo, self.tag, self.asset
+        ))
+    }
+
+    /// Short human-readable host/publisher label shown in the UI (e.g. `github.com/Author/Mod`).
+    pub fn source_label(&self) -> String {
+        if !self.repo.is_empty() {
+            return format!("github.com/{}", self.repo);
+        }
+        let rest = self.url.strip_prefix("https://").unwrap_or(&self.url);
+        let mut parts = rest.split('/');
+        let host = parts.next().unwrap_or_default();
+        if host.eq_ignore_ascii_case("github.com")
+            && let (Some(owner), Some(repo)) = (parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+        {
+            return format!("github.com/{owner}/{repo}");
+        }
+        host.to_owned()
+    }
+
+    pub fn format_size(&self) -> String {
+        if self.size == 0 {
+            return String::new();
+        }
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = 1024.0 * 1024.0;
+        let bytes = self.size as f64;
+        if bytes >= MIB {
+            format!("{:.1} MB", bytes / MIB)
+        } else if bytes >= KIB {
+            format!("{:.0} KB", bytes / KIB)
+        } else {
+            format!("{} B", self.size)
+        }
+    }
+
+    fn format(&self) -> Result<PrebuiltFormat> {
+        let name = if !self.asset.is_empty() {
+            self.asset.as_str()
+        } else {
+            self.url.split('?').next().unwrap_or(&self.url)
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            Ok(PrebuiltFormat::TarGz)
+        } else if lower.ends_with(".zip") {
+            Ok(PrebuiltFormat::Zip)
+        } else if lower.ends_with(".so") {
+            Ok(PrebuiltFormat::RawSo)
+        } else {
+            bail!("unsupported prebuilt package format {name:?} (expected .tar.gz, .tgz, .zip, or .so)");
+        }
+    }
+}
+
+/// Top-level `catalog.json` manifest published on the `mods` branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    #[serde(default, alias = "schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub mods: Vec<CatalogMod>,
+}
+
+impl Catalog {
+    pub fn parse(json: &str) -> Result<Self> {
+        let catalog: Self = serde_json::from_str(json).context("invalid catalog.json")?;
+        ensure!(
+            catalog.schema_version >= 1,
+            "unsupported catalog schema version {}",
+            catalog.schema_version
+        );
+        let mut seen = HashSet::new();
+        for item in &catalog.mods {
+            ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
+            ensure!(is_safe_segment(&item.library), "invalid library name {:?} for {}", item.library, item.id);
+            ensure!(seen.insert(item.id.as_str()), "duplicate mod id {:?}", item.id);
+            ensure!(
+                !item.path.is_empty() || item.prebuilt.is_some(),
+                "mod {} must provide either a source path or a prebuilt release",
+                item.id
+            );
+            if !item.path.is_empty() {
+                ensure!(is_safe_relative(&item.path), "invalid mod path {:?} for {}", item.path, item.id);
+            }
+            for dep in &item.requires {
+                ensure!(is_safe_segment(dep), "invalid dependency id {:?} in {}", dep, item.id);
+            }
+            if let Some(prebuilt) = &item.prebuilt {
+                validate_prebuilt(&item.id, prebuilt)?;
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&CatalogMod> {
+        self.mods.iter().find(|item| item.id == id)
+    }
+
+    /// Populates each source-backed mod's `source_tree` from a map of `<path> -> <git tree OID>`.
+    pub fn apply_source_trees(&mut self, trees: &HashMap<String, String>) {
+        for item in &mut self.mods {
+            if !item.path.is_empty()
+                && let Some(oid) = trees.get(&item.path)
+            {
+                item.source_tree = oid.clone();
+            }
+        }
+    }
+
+    /// Sorted list of distinct categories prefixed with `"All"`.
+    pub fn categories(&self) -> Vec<String> {
+        let mut cats: Vec<String> = self
+            .mods
+            .iter()
+            .map(|m| m.category.trim())
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect();
+        cats.sort();
+        cats.dedup();
+        let mut result = Vec::with_capacity(cats.len() + 1);
+        result.push("All".to_owned());
+        result.extend(cats);
+        result
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogMod {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    pub library: String,
+    /// Relative folder inside the `mods` branch for source builds. May be omitted for third-party
+    /// community mods that only distribute a verified prebuilt release.
+    #[serde(default)]
+    pub path: String,
+    /// Per-mod git tree OID for `path` on the `mods` branch (populated when fetching the catalog).
+    #[serde(default)]
+    pub source_tree: String,
+    #[serde(default)]
+    pub workspace: bool,
+    #[serde(default)]
+    pub cxx: bool,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_hotkeys")]
+    pub hotkeys: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default)]
+    pub prebuilt: Option<PrebuiltRelease>,
+}
+
+impl CatalogMod {
+    pub fn has_source(&self) -> bool {
+        !self.path.is_empty()
+    }
+}
+
+fn deserialize_hotkeys<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Hotkeys {
+        Text(String),
+        List(Vec<String>),
+    }
+    match Option::<Hotkeys>::deserialize(deserializer)? {
+        None => Ok(String::new()),
+        Some(Hotkeys::Text(s)) => Ok(s),
+        Some(Hotkeys::List(list)) => Ok(list.join("  ·  ")),
+    }
+}
+
+/// A fetched catalog along with its source and commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub source: SourceKind,
+    pub commit: String,
+    pub catalog: Catalog,
+}
+
+/// Written into `<mods_root>/<id>/.pengvin-browser.json` so the browser can detect updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledRecord {
+    pub id: String,
+    pub version: String,
+    pub commit: String,
+    /// Per-mod git tree OID at install time (for source-built mods).
+    #[serde(default)]
+    pub source_tree: String,
+    pub source: SourceKind,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub method: InstallMethod,
+    #[serde(default)]
+    pub prebuilt_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModStatus {
+    NotInstalled,
+    Installed { version: String, managed: bool },
+    UpdateAvailable { installed_version: String, latest_version: String },
+}
+
+impl ModStatus {
+    pub fn is_installed(&self) -> bool {
+        !matches!(self, Self::NotInstalled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependentInfo {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPlan {
+    /// Mods that must be installed in order (missing/outdated dependencies first, target last).
+    pub build_order: Vec<CatalogMod>,
+    /// Dependencies that are not yet installed and will be added automatically.
+    pub missing_deps: Vec<CatalogMod>,
+    /// Every mod id (dependencies + target) that should be enabled once staging completes.
+    pub enable_ids: Vec<String>,
+}
+
+fn is_safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('.')
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
+        && !value.chars().any(char::is_control)
+}
+
+fn is_safe_relative(value: &str) -> bool {
+    !value.is_empty() && value.split('/').all(is_safe_segment)
+}
+
+fn is_safe_repo(value: &str) -> bool {
+    let mut parts = value.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(owner), Some(repo), None) if is_safe_segment(owner) && is_safe_segment(repo)
+    )
+}
+
+fn is_valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_prebuilt(id: &str, prebuilt: &PrebuiltRelease) -> Result<()> {
+    ensure!(
+        is_valid_sha256(&prebuilt.sha256),
+        "invalid prebuilt sha256 {:?} for {id}",
+        prebuilt.sha256
+    );
+    let has_url = !prebuilt.url.is_empty();
+    let has_repo = !prebuilt.repo.is_empty() || !prebuilt.tag.is_empty() || !prebuilt.asset.is_empty();
+    ensure!(has_url || has_repo, "prebuilt entry for {id} must specify url or repo/tag/asset");
+    if has_url {
+        ensure!(
+            prebuilt.url.starts_with("https://")
+                && !prebuilt.url.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "prebuilt url for {id} must be a valid https:// URL"
+        );
+    }
+    if has_repo {
+        ensure!(
+            is_safe_repo(&prebuilt.repo)
+                && is_safe_segment(&prebuilt.tag)
+                && is_safe_segment(&prebuilt.asset),
+            "invalid third-party release repo/tag/asset for {id}"
+        );
+    }
+    let _ = prebuilt.format()?;
+    Ok(())
+}
+
+pub fn read_record(mods_root: &Path, id: &str) -> Option<InstalledRecord> {
+    if !is_safe_segment(id) {
+        return None;
+    }
+    let text = fs::read_to_string(mods_root.join(id).join(RECORD_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Evaluates installed/update status of `item` in `mods_root`.
+///
+/// Source-built mods compare `version` and per-mod `source_tree` (so unrelated commits to other
+/// mods on the `mods` branch never trigger false update alerts). Prebuilt mods compare `version`
+/// and `prebuilt.sha256`.
+pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
+    let folder = mods_root.join(&item.id);
+    let lib_present = folder.join(&item.library).is_file() && folder.join("mod.toml").is_file();
+    if !lib_present {
+        return ModStatus::NotInstalled;
+    }
+    if let Some(record) = read_record(mods_root, &item.id) {
+        let version_changed = !item.version.is_empty() && record.version != item.version;
+        let prebuilt_changed = record.method == InstallMethod::Prebuilt
+            && item.prebuilt.as_ref().is_some_and(|p| {
+                !record.prebuilt_sha256.is_empty()
+                    && !record.prebuilt_sha256.eq_ignore_ascii_case(&p.sha256)
+            });
+        let source_tree_changed = record.method == InstallMethod::Source
+            && !item.source_tree.is_empty()
+            && !record.source_tree.is_empty()
+            && record.source_tree != item.source_tree;
+        if version_changed || source_tree_changed || prebuilt_changed {
+            return ModStatus::UpdateAvailable {
+                installed_version: record.version,
+                latest_version: item.version.clone(),
+            };
+        }
+        return ModStatus::Installed { version: record.version, managed: true };
+    }
+    ModStatus::Installed { version: item.version.clone(), managed: false }
+}
+
+/// Scans `mods_root` once to build a cached status map for every mod in `catalog`.
+pub fn scan_statuses(catalog: &Catalog, mods_root: &Path) -> HashMap<String, ModStatus> {
+    catalog
+        .mods
+        .iter()
+        .map(|item| (item.id.clone(), status_of(item, mods_root)))
+        .collect()
+}
+
+/// Resolves the topological install plan for `target_id` using a pre-scanned status map (zero disk
+/// I/O — safe to call on UI filtering/rendering).
+pub fn resolve_install_plan_cached(
+    catalog: &Catalog,
+    target_id: &str,
+    statuses: &HashMap<String, ModStatus>,
+) -> Result<InstallPlan> {
+    let by_id: HashMap<&str, &CatalogMod> = catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+    ensure!(by_id.contains_key(target_id), "Mod {target_id:?} is not in the catalog.");
+
+    let mut visiting = Vec::new();
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::new();
+
+    fn visit<'a>(
+        id: &'a str,
+        by_id: &HashMap<&'a str, &'a CatalogMod>,
+        visiting: &mut Vec<&'a str>,
+        visited: &mut HashSet<&'a str>,
+        ordered: &mut Vec<&'a CatalogMod>,
+    ) -> Result<()> {
+        if visited.contains(id) {
+            return Ok(());
+        }
+        if visiting.contains(&id) {
+            let mut chain: Vec<&str> = visiting.to_vec();
+            chain.push(id);
+            bail!("Circular mod dependency detected: {}", chain.join(" -> "));
+        }
+        let item = by_id
+            .get(id)
+            .copied()
+            .with_context(|| format!("Missing required dependency {id:?} in catalog."))?;
+        visiting.push(id);
+        for dep in &item.requires {
+            visit(dep.as_str(), by_id, visiting, visited, ordered)?;
+        }
+        visiting.pop();
+        visited.insert(id);
+        ordered.push(item);
+        Ok(())
+    }
+
+    visit(target_id, &by_id, &mut visiting, &mut visited, &mut ordered)?;
+
+    let mut build_order = Vec::new();
+    let mut missing_deps = Vec::new();
+    let mut enable_ids = Vec::with_capacity(ordered.len());
+
+    for item in ordered {
+        enable_ids.push(item.id.clone());
+        let is_target = item.id == target_id;
+        let status = statuses.get(&item.id).unwrap_or(&ModStatus::NotInstalled);
+        if is_target {
+            build_order.push(item.clone());
+        } else {
+            match status {
+                ModStatus::NotInstalled => {
+                    missing_deps.push(item.clone());
+                    build_order.push(item.clone());
+                }
+                ModStatus::UpdateAvailable { .. } => {
+                    build_order.push(item.clone());
+                }
+                ModStatus::Installed { .. } => {}
+            }
+        }
+    }
+
+    Ok(InstallPlan { build_order, missing_deps, enable_ids })
+}
+
+/// Resolves the topological install plan for `target_id` against `mods_root` (dependencies first).
+pub fn resolve_install_plan(
+    catalog: &Catalog,
+    target_id: &str,
+    mods_root: &Path,
+) -> Result<InstallPlan> {
+    let statuses = scan_statuses(catalog, mods_root);
+    resolve_install_plan_cached(catalog, target_id, &statuses)
+}
+
+/// Lists every catalog mod that requires `target_id` using a pre-scanned status map.
+pub fn dependents_of_cached(
+    catalog: &Catalog,
+    target_id: &str,
+    statuses: &HashMap<String, ModStatus>,
+) -> Vec<DependentInfo> {
+    catalog
+        .mods
+        .iter()
+        .filter(|item| item.requires.iter().any(|dep| dep == target_id))
+        .map(|item| DependentInfo {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            installed: statuses
+                .get(&item.id)
+                .is_some_and(ModStatus::is_installed),
+        })
+        .collect()
+}
+
+/// Lists every catalog mod that requires `target_id`, along with whether it is installed.
+#[cfg(test)]
+pub fn dependents_of(catalog: &Catalog, target_id: &str, mods_root: &Path) -> Vec<DependentInfo> {
+    let statuses = scan_statuses(catalog, mods_root);
+    dependents_of_cached(catalog, target_id, &statuses)
+}
+
+/// Fetches the live catalog from `source` (Radicle for public users, GitHub for developers).
+pub fn fetch_catalog(source: SourceKind) -> Result<CatalogSnapshot> {
+    match source {
+        SourceKind::GitHub => fetch_catalog_github(),
+        SourceKind::Radicle => fetch_catalog_radicle(),
+    }
+}
+
+fn github_token() -> Option<String> {
+    let output = Command::new("gh")
+        .args(["auth", "token"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !token.is_empty()).then_some(token)
+}
+
+fn curl_get(url: &str, accept: &str, bearer: Option<&str>) -> Result<(u16, String)> {
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-q",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--max-time",
+        "20",
+        "--write-out",
+        "\n%{http_code}",
+        "--header",
+        accept,
+        "--user-agent",
+        "PengVIn",
+        "--header",
+        "@-",
+        url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = curl.spawn().context("curl is required to fetch the mod catalog")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(token) = bearer {
+            let _ = writeln!(stdin, "Authorization: Bearer {token}");
+        }
+        if url.starts_with("https://api.github.com/") {
+            let _ = writeln!(stdin, "X-GitHub-Api-Version: 2022-11-28");
+        }
+    }
+    let output = child.wait_with_output().context("curl failed")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!("{}", if err.is_empty() { format!("curl {}", output.status) } else { err });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    let status: u16 = code.trim().parse().unwrap_or(0);
+    Ok((status, body.to_owned()))
+}
+
+/// Public unauthenticated HTTPS download for third-party prebuilt releases. Never sends dev tokens.
+fn curl_download_public(url: &str, dest: &Path) -> Result<()> {
+    ensure!(url.starts_with("https://"), "download URL must use HTTPS");
+    let output = Command::new("curl")
+        .args([
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            &MAX_ARCHIVE_BYTES.to_string(),
+            "--user-agent",
+            "PengVIn",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("curl is required to download prebuilt mods")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!(
+            "download failed: {}",
+            if err.is_empty() { format!("curl {}", output.status) } else { err }
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct GitHubRef {
+    object: GitHubRefObject,
+}
+
+#[derive(Deserialize)]
+struct GitHubRefObject {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubTree {
+    #[serde(default)]
+    tree: Vec<GitHubTreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct GitHubTreeEntry {
+    path: String,
+    sha: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn fetch_github_trees(commit: &str, token: Option<&str>) -> HashMap<String, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/git/trees/{commit}");
+    let Ok((200, body)) = curl_get(&url, "Accept: application/vnd.github+json", token) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<GitHubTree>(&body) else {
+        return HashMap::new();
+    };
+    parsed
+        .tree
+        .into_iter()
+        .filter(|e| e.kind == "tree")
+        .map(|e| (e.path, e.sha))
+        .collect()
+}
+
+fn fetch_catalog_github() -> Result<CatalogSnapshot> {
+    let token = github_token();
+    let ref_url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/git/ref/heads/{MODS_BRANCH}");
+    let (status, body) = curl_get(&ref_url, "Accept: application/vnd.github+json", token.as_deref())
+        .context("GitHub mod catalog")?;
+    let commit = match status {
+        200 => {
+            let parsed: GitHubRef = serde_json::from_str(&body)
+                .context("unexpected GitHub ref response")?;
+            parsed.object.sha
+        }
+        401 | 404 if token.is_none() => {
+            bail!("GitHub requires sign-in for {GITHUB_REPOSITORY}: run `gh auth login`.");
+        }
+        404 => bail!("Branch `{MODS_BRANCH}` was not found on GitHub ({GITHUB_REPOSITORY})."),
+        403 | 429 => bail!("GitHub rate limit reached: sign in with `gh auth login` or try again later."),
+        code => bail!("GitHub returned HTTP {code} for branch `{MODS_BRANCH}`."),
+    };
+
+    let raw_url = format!(
+        "https://api.github.com/repos/{GITHUB_REPOSITORY}/contents/{CATALOG_FILE}?ref={commit}"
+    );
+    let (status, body) = curl_get(&raw_url, "Accept: application/vnd.github.raw+json", token.as_deref())
+        .context("GitHub catalog.json")?;
+    match status {
+        200 => {}
+        404 => bail!("{CATALOG_FILE} was not found on GitHub branch `{MODS_BRANCH}`."),
+        code => bail!("GitHub returned HTTP {code} for {CATALOG_FILE}."),
+    }
+    let mut catalog = Catalog::parse(&body)?;
+    let trees = fetch_github_trees(&commit, token.as_deref());
+    catalog.apply_source_trees(&trees);
+    Ok(CatalogSnapshot { source: SourceKind::GitHub, commit, catalog })
+}
+
+#[derive(Deserialize)]
+struct RadicleRemote {
+    #[serde(default)]
+    heads: HashMap<String, String>,
+    #[serde(default)]
+    refs: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct RadicleTree {
+    #[serde(default)]
+    entries: Vec<RadicleTreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct RadicleTreeEntry {
+    path: String,
+    oid: String,
+    kind: String,
+}
+
+fn radicle_home() -> PathBuf {
+    std::env::var_os("RAD_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::home().join(".radicle"))
+}
+
+fn local_radicle_store() -> Option<PathBuf> {
+    let store = radicle_home().join("storage").join(RADICLE_RID);
+    store.is_dir().then_some(store)
+}
+
+fn parse_git_ls_tree(output: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let Some((meta, path)) = line.split_once('\t') else { continue };
+        let mut parts = meta.split_whitespace();
+        let (_mode, kind, oid) = (parts.next(), parts.next(), parts.next());
+        if kind == Some("tree")
+            && let Some(oid) = oid
+        {
+            map.insert(path.to_owned(), oid.to_owned());
+        }
+    }
+    map
+}
+
+fn fetch_radicle_seed_trees(commit: &str) -> HashMap<String, String> {
+    let url = format!("{RADICLE_SEED}/api/v1/repos/rad:{RADICLE_RID}/tree/{commit}/");
+    let Ok((200, body)) = curl_get(&url, "Accept: application/json", None) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<RadicleTree>(&body) else {
+        return HashMap::new();
+    };
+    parsed
+        .entries
+        .into_iter()
+        .filter(|e| e.kind == "tree")
+        .map(|e| (e.path, e.oid))
+        .collect()
+}
+
+fn fetch_catalog_radicle_local(store: &Path) -> Option<CatalogSnapshot> {
+    // Best-effort sync when `rad` is installed; ignore errors if offline or daemon is stopped.
+    let _ = Command::new("timeout")
+        .args(["-k", "2", "15", "rad", "sync", "--fetch", &format!("rad:{RADICLE_RID}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
+    let commit = git_output(store, &["rev-parse", "--verify", &delegate_ref])
+        .or_else(|_| git_output(store, &["rev-parse", "--verify", &format!("refs/heads/{MODS_BRANCH}")]))
+        .ok()?;
+    let commit = commit.trim().to_owned();
+    if commit.len() != 40 {
+        return None;
+    }
+    let body = git_output(store, &["show", &format!("{commit}:{CATALOG_FILE}")]).ok()?;
+    let mut catalog = Catalog::parse(&body).ok()?;
+    if let Ok(ls) = git_output(store, &["ls-tree", &commit]) {
+        catalog.apply_source_trees(&parse_git_ls_tree(&ls));
+    }
+    Some(CatalogSnapshot { source: SourceKind::Radicle, commit, catalog })
+}
+
+fn fetch_catalog_radicle() -> Result<CatalogSnapshot> {
+    if let Some(store) = local_radicle_store()
+        && let Some(snapshot) = fetch_catalog_radicle_local(&store)
+    {
+        return Ok(snapshot);
+    }
+
+    let remote_url = format!("{RADICLE_SEED}/api/v1/repos/rad:{RADICLE_RID}/remotes/{RADICLE_DELEGATE}");
+    let (status, body) = curl_get(&remote_url, "Accept: application/json", None)
+        .context("Radicle seed unreachable")?;
+    if status != 200 {
+        bail!("Radicle seed returned HTTP {status} for rad:{RADICLE_RID}.");
+    }
+    let remote: RadicleRemote = serde_json::from_str(&body)
+        .context("unexpected response from Radicle seed")?;
+    let commit = remote
+        .heads
+        .get(MODS_BRANCH)
+        .or_else(|| remote.refs.get(&format!("refs/heads/{MODS_BRANCH}")))
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Branch `{MODS_BRANCH}` is not yet published on Radicle (rad:{RADICLE_RID})."
+            )
+        })?;
+
+    let raw_url = format!("{RADICLE_SEED}/raw/rad:{RADICLE_RID}/{commit}/{CATALOG_FILE}");
+    let (status, body) = curl_get(&raw_url, "Accept: application/json", None)
+        .context("Radicle catalog.json")?;
+    match status {
+        200 => {}
+        404 => bail!("{CATALOG_FILE} was not found on Radicle branch `{MODS_BRANCH}`."),
+        code => bail!("Radicle seed returned HTTP {code} for {CATALOG_FILE}."),
+    }
+    let mut catalog = Catalog::parse(&body)?;
+    let trees = fetch_radicle_seed_trees(&commit);
+    catalog.apply_source_trees(&trees);
+    Ok(CatalogSnapshot { source: SourceKind::Radicle, commit, catalog })
+}
+
+fn browser_cache_dir() -> PathBuf {
+    paths::cache_home().join("mod-browser")
+}
+
+/// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`.
+fn sync_source(source: SourceKind, checkout: &Path, expected_commit: &str) -> Result<String> {
+    if !expected_commit.is_empty()
+        && checkout.join(".git").exists()
+        && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
+        && head.trim() == expected_commit
+    {
+        return Ok(expected_commit.to_owned());
+    }
+
+    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
+    if !checkout.join(".git").exists() {
+        git_run(checkout, &["init", "-q"], false)?;
+    }
+
+    match source {
+        SourceKind::GitHub => {
+            let use_gh = github_token().is_some();
+            git_run(
+                checkout,
+                &["fetch", "--depth", "1", GITHUB_CLONE_URL, &format!("refs/heads/{MODS_BRANCH}")],
+                use_gh,
+            )
+            .context("fetching mods branch from GitHub")?;
+        }
+        SourceKind::Radicle => {
+            let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
+            let local_ok = local_radicle_store().is_some_and(|store| {
+                let store_str = store.to_string_lossy().into_owned();
+                git_run(checkout, &["fetch", "--depth", "1", &store_str, &delegate_ref], false)
+                    .or_else(|_| {
+                        git_run(
+                            checkout,
+                            &["fetch", "--depth", "1", &store_str, &format!("refs/heads/{MODS_BRANCH}")],
+                            false,
+                        )
+                    })
+                    .is_ok()
+            });
+            if !local_ok {
+                let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
+                git_run(checkout, &["fetch", "--depth", "1", &seed_git, &delegate_ref], false)
+                    .or_else(|_| {
+                        git_run(
+                            checkout,
+                            &["fetch", "--depth", "1", &seed_git, &format!("refs/heads/{MODS_BRANCH}")],
+                            false,
+                        )
+                    })
+                    .context("fetching mods branch from Radicle")?;
+            }
+        }
+    }
+
+    git_run(checkout, &["checkout", "--force", "--detach", "FETCH_HEAD"], false)?;
+    let head = git_output(checkout, &["rev-parse", "HEAD"])?;
+    Ok(head.trim().to_owned())
+}
+
+fn resolve_source_tree(checkout: &Path, item: &CatalogMod) -> String {
+    if !item.path.is_empty()
+        && let Ok(tree) = git_output(checkout, &["rev-parse", &format!("HEAD:{}", item.path)])
+    {
+        return tree.trim().to_owned();
+    }
+    item.source_tree.clone()
+}
+
+fn search_path() -> OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let cargo_bin = paths::home().join(".cargo/bin");
+    if !dirs.contains(&cargo_bin) {
+        dirs.push(cargo_bin);
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn on_path(tool: &str, path: &OsString) -> bool {
+    if tool.contains('/') {
+        return Path::new(tool).is_file();
+    }
+    std::env::split_paths(path).any(|dir| dir.join(tool).is_file())
+}
+
+fn last_error(log: &Path) -> Option<String> {
+    let text = fs::read_to_string(log).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("error") || line.starts_with("Error"))
+        .or_else(|| text.lines().rev().map(str::trim).find(|line| !line.is_empty()))
+        .map(str::to_owned)
+}
+
+#[derive(Deserialize)]
+struct CargoMessage {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    target: Option<CargoTarget>,
+    #[serde(default)]
+    filenames: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    #[serde(default)]
+    crate_types: Vec<String>,
+}
+
+/// Extracts the `.so` output path from `cargo build --message-format=json-render-diagnostics`
+/// stdout so builds still locate the `cdylib` even if its Cargo output name differs from `library`.
+fn parse_cargo_cdylib_artifact(stdout: &str, expected_library: &str) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    for line in stdout.lines() {
+        let Ok(msg) = serde_json::from_str::<CargoMessage>(line) else { continue };
+        if msg.reason != "compiler-artifact" {
+            continue;
+        }
+        let is_cdylib = msg
+            .target
+            .as_ref()
+            .is_some_and(|t| t.crate_types.iter().any(|k| k == "cdylib"));
+        if !is_cdylib {
+            continue;
+        }
+        for file in msg.filenames {
+            let path = PathBuf::from(&file);
+            if path.file_name().and_then(|n| n.to_str()) == Some(expected_library) {
+                return Some(path);
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("so") {
+                fallback = Some(path);
+            }
+        }
+    }
+    fallback
+}
+
+fn build_mod_artifact(
+    checkout: &Path,
+    target_dir: &Path,
+    item: &CatalogMod,
+    log: &Path,
+) -> Result<PathBuf> {
+    ensure!(item.has_source(), "{} does not include source code in the mods branch", item.name);
+    let path = search_path();
+    ensure!(
+        on_path("cargo", &path),
+        "Building {} needs Rust: install Rustup (https://rustup.rs), then try again.",
+        item.name
+    );
+    if item.cxx {
+        let cxx = std::env::var("CXX").ok();
+        let cxx = cxx.as_deref().and_then(|v| v.split_whitespace().next()).unwrap_or("c++");
+        ensure!(
+            on_path(cxx, &path),
+            "{} needs a C++ compiler: install GCC's (g++), then try again.",
+            item.name
+        );
+    }
+
+    let manifest = if item.workspace {
+        checkout.join("Cargo.toml")
+    } else {
+        checkout.join(&item.path).join("Cargo.toml")
+    };
+    ensure!(manifest.is_file(), "{} source manifest missing at {}", item.name, manifest.display());
+    let has_lockfile = manifest
+        .parent()
+        .is_some_and(|dir| dir.join("Cargo.lock").is_file());
+
+    let log_file = File::create(log).with_context(|| log.display().to_string())?;
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(checkout)
+        .env("PATH", &path)
+        .args(["build", "--profile", BUILD_PROFILE, "--message-format=json-render-diagnostics"]);
+    if has_lockfile {
+        cargo.arg("--locked");
+    }
+    cargo
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(target_dir);
+    if item.workspace {
+        cargo.args(["-p", &item.id]);
+    }
+    cargo
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log_file);
+
+    let output = cargo.output().context("cargo")?;
+    if !output.status.success() {
+        let why = last_error(log).unwrap_or_else(|| format!("cargo {}", output.status));
+        bail!("{} did not build: {why}. Build log: {}", item.name, log.display());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let discovered = parse_cargo_cdylib_artifact(&stdout, &item.library);
+    let expected = target_dir.join(BUILD_PROFILE).join(&item.library);
+    let artifact = discovered
+        .filter(|p| p.is_file())
+        .or_else(|| expected.is_file().then_some(expected))
+        .ok_or_else(|| anyhow::anyhow!("cargo did not produce a .so library for {}", item.name))?;
+    Ok(artifact)
+}
+
+/// Ensures `mods_root/<id>` is not owned by `mod_builds` (`.pengvin-build`) and no loose `.so`
+/// file in `mods_root` would collide and load the same mod twice.
+fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
+    let dest = mods_root.join(&item.id);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "{} is a symlink and will not be overwritten by the Mod Browser.",
+            dest.display()
+        );
+        if dest.join(BUILTIN_MARK).is_file() {
+            bail!(
+                "{} is managed by PengVIn's built-in mods and cannot be overwritten by the Mod Browser.",
+                item.name
+            );
+        }
+    }
+    let disabled_lib = format!("{}.disabled", item.library);
+    for loose in [item.library.as_str(), disabled_lib.as_str()] {
+        let candidate = mods_root.join(loose);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            bail!(
+                "A loose mod file ({loose}) already exists in the mods folder. Remove it before installing {} from the browser.",
+                item.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `path` is a genuine Linux x86-64 ELF shared object exporting a PengVIn entry point.
+fn verify_elf_mod(path: &Path) -> Result<()> {
+    let file = File::open(path).with_context(|| path.display().to_string())?;
+    let info = file.metadata()?;
+    ensure!(info.is_file() && info.len() <= MAX_ARCHIVE_BYTES, "invalid mod library size");
+    let bytes = ReadCache::new(file);
+    let elf = ElfFile64::<object::LittleEndian, _>::parse(&bytes)
+        .context("prebuilt library is not a valid Linux x86-64 ELF shared object")?;
+    ensure!(
+        elf.architecture() == Architecture::X86_64 && elf.kind() == ObjectKind::Dynamic,
+        "prebuilt library must be a Linux x86-64 shared object"
+    );
+    let has_entry = elf
+        .dynamic_symbols()
+        .filter(|sym| sym.is_definition() && sym.is_global() && sym.kind() == SymbolKind::Text)
+        .filter_map(|sym| sym.name().ok())
+        .any(|name| {
+            matches!(
+                name,
+                "pengvin_mod_entry" | "pengvin_mod_v2" | "pengvin_mod_v1" | "villain_wear_addon_v1"
+            )
+        });
+    ensure!(has_entry, "prebuilt library does not export a PengVIn mod entry point");
+    Ok(())
+}
+
+fn ensure_no_symlinks_or_specials(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).with_context(|| path.display().to_string())?;
+        if meta.file_type().is_symlink() {
+            bail!("prebuilt archive contains disallowed symlink {}", path.display());
+        } else if meta.is_dir() {
+            ensure_no_symlinks_or_specials(&path)?;
+        } else if !meta.is_file() {
+            bail!("prebuilt archive contains disallowed file type {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn validate_entry_paths(listing: &str) -> Result<()> {
+    let mut count = 0usize;
+    for raw in listing.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        ensure!(!line.chars().any(char::is_control), "prebuilt archive contains invalid path");
+        let path = Path::new(line);
+        ensure!(!path.is_absolute(), "prebuilt archive contains absolute path {line:?}");
+        for comp in path.components() {
+            match comp {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!("prebuilt archive contains unsafe path {line:?}");
+                }
+                Component::CurDir | Component::Normal(_) => {}
+            }
+        }
+        count += 1;
+    }
+    ensure!(count > 0, "prebuilt archive is empty");
+    Ok(())
+}
+
+/// Validates `tar -tvzf` verbose listing BEFORE extraction: only regular files (`-`) and
+/// directories (`d`) are allowed — symlinks (`l`), hardlinks (`h`), and special files are rejected.
+fn validate_tar_verbose_listing(verbose: &str) -> Result<()> {
+    let mut count = 0usize;
+    for raw in verbose.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let kind = line.as_bytes()[0] as char;
+        match kind {
+            '-' | 'd' => {}
+            'l' => bail!("prebuilt archive contains disallowed symlink entry"),
+            'h' => bail!("prebuilt archive contains disallowed hardlink entry"),
+            other => bail!("prebuilt archive contains disallowed entry type '{other}'"),
+        }
+        count += 1;
+    }
+    ensure!(count > 0, "prebuilt archive is empty");
+    Ok(())
+}
+
+/// Validates `unzip -Z` listing BEFORE extraction: rejects Unix symlinks (`l...`) and special
+/// file types before `unzip` writes anything to disk.
+fn validate_zip_verbose_listing(verbose: &str) -> Result<()> {
+    for raw in verbose.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("Archive:")
+            || line.starts_with("Zip file size:")
+            || line.ends_with("uncompressed")
+            || line.contains("files, ")
+            || line.contains("file, ")
+        {
+            continue;
+        }
+        if let Some(mode) = line.split_whitespace().next()
+            && mode.len() == 10
+        {
+            match mode.as_bytes()[0] as char {
+                'l' => bail!("prebuilt .zip archive contains disallowed symlink entry"),
+                'c' | 'b' | 'p' | 's' => {
+                    bail!("prebuilt .zip archive contains disallowed special file entry")
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz(archive: &Path, extracted: &Path, name: &str) -> Result<()> {
+    let list = Command::new("tar")
+        .args(["-tzf"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .context("tar is required to inspect prebuilt mod archives")?;
+    if !list.status.success() {
+        let err = String::from_utf8_lossy(&list.stderr).trim().to_owned();
+        bail!("invalid prebuilt archive for {name}: {err}");
+    }
+    validate_entry_paths(&String::from_utf8_lossy(&list.stdout))?;
+
+    let verbose = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .context("tar is required to inspect prebuilt mod archive types")?;
+    if !verbose.status.success() {
+        let err = String::from_utf8_lossy(&verbose.stderr).trim().to_owned();
+        bail!("invalid prebuilt archive for {name}: {err}");
+    }
+    validate_tar_verbose_listing(&String::from_utf8_lossy(&verbose.stdout))?;
+
+    let out = Command::new("tar")
+        .args(["-xzf"])
+        .arg(archive)
+        .args(["--no-same-owner", "--no-same-permissions", "-C"])
+        .arg(extracted)
+        .stdin(Stdio::null())
+        .output()
+        .context("tar extraction")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("failed to extract {name} prebuilt archive: {err}");
+    }
+    Ok(())
+}
+
+fn extract_zip(archive: &Path, extracted: &Path, name: &str) -> Result<()> {
+    let list = Command::new("unzip")
+        .args(["-Z1"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .context("unzip is required to extract .zip prebuilt mods")?;
+    if !list.status.success() {
+        let err = String::from_utf8_lossy(&list.stderr).trim().to_owned();
+        bail!("invalid .zip archive for {name}: {err}");
+    }
+    validate_entry_paths(&String::from_utf8_lossy(&list.stdout))?;
+
+    let verbose = Command::new("unzip")
+        .args(["-Z"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .context("unzip is required to inspect .zip entry types")?;
+    if !verbose.status.success() {
+        let err = String::from_utf8_lossy(&verbose.stderr).trim().to_owned();
+        bail!("invalid .zip archive for {name}: {err}");
+    }
+    validate_zip_verbose_listing(&String::from_utf8_lossy(&verbose.stdout))?;
+
+    let out = Command::new("unzip")
+        .args(["-q", "-o"])
+        .arg(archive)
+        .args(["-d"])
+        .arg(extracted)
+        .stdin(Stdio::null())
+        .output()
+        .context("unzip extraction")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("failed to extract {name} .zip archive: {err}");
+    }
+    Ok(())
+}
+
+/// Generates a minimal `mod.toml` when a third-party release ships a raw `.so` without a manifest.
+fn synthesize_manifest(item: &CatalogMod) -> Result<String> {
+    let mut table = toml::map::Map::new();
+    table.insert("name".into(), toml::Value::String(item.name.clone()));
+    if !item.version.is_empty() {
+        table.insert("version".into(), toml::Value::String(item.version.clone()));
+    }
+    if !item.author.is_empty() {
+        table.insert("author".into(), toml::Value::String(item.author.clone()));
+    }
+    if !item.summary.is_empty() {
+        table.insert("description".into(), toml::Value::String(item.summary.clone()));
+    }
+    table.insert("library".into(), toml::Value::String(item.library.clone()));
+    table.insert("enabled".into(), toml::Value::Boolean(true));
+    if !item.requires.is_empty() {
+        table.insert(
+            "requires".into(),
+            toml::Value::Array(item.requires.iter().cloned().map(toml::Value::String).collect()),
+        );
+    }
+    toml::to_string_pretty(&toml::Value::Table(table)).context("serializing mod.toml")
+}
+
+/// Verifies SHA-256, extracts (`.tar.gz`/`.zip`) or wraps (raw `.so`), validates the ELF library,
+/// and atomically stages a third-party prebuilt release into `mods_root/<id>`.
+pub(crate) fn install_prebuilt_file(
+    downloaded: &Path,
+    item: &CatalogMod,
+    prebuilt: &PrebuiltRelease,
+    mods_root: &Path,
+    commit: &str,
+    source: SourceKind,
+) -> Result<()> {
+    ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
+    ensure!(is_safe_segment(&item.library), "invalid library {:?}", item.library);
+    validate_prebuilt(&item.id, prebuilt)?;
+    check_install_ownership(mods_root, item)?;
+    let format = prebuilt.format()?;
+
+    let actual_sha = crate::setup::tool::sha256_of(downloaded)
+        .with_context(|| format!("hashing {}", downloaded.display()))?;
+    ensure!(
+        actual_sha.eq_ignore_ascii_case(&prebuilt.sha256),
+        "SHA-256 mismatch for {} prebuilt release (expected {}, got {actual_sha})",
+        item.name,
+        prebuilt.sha256
+    );
+
+    fs::create_dir_all(mods_root).with_context(|| mods_root.display().to_string())?;
+    let staging = mods_root.join(format!(".{}.staging", item.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).with_context(|| staging.display().to_string())?;
+
+    let stage_result = (|| -> Result<()> {
+        match format {
+            PrebuiltFormat::RawSo => {
+                verify_elf_mod(downloaded)?;
+                fs::copy(downloaded, staging.join(&item.library))
+                    .with_context(|| downloaded.display().to_string())?;
+                fs::write(staging.join("mod.toml"), synthesize_manifest(item)?)?;
+            }
+            PrebuiltFormat::TarGz | PrebuiltFormat::Zip => {
+                let work = tempfile::tempdir_in(mods_root)
+                    .with_context(|| mods_root.display().to_string())?;
+                let extracted = work.path().join("extracted");
+                fs::create_dir(&extracted).context("creating extraction directory")?;
+                match format {
+                    PrebuiltFormat::TarGz => extract_tar_gz(downloaded, &extracted, &item.name)?,
+                    PrebuiltFormat::Zip => extract_zip(downloaded, &extracted, &item.name)?,
+                    PrebuiltFormat::RawSo => unreachable!(),
+                }
+                ensure_no_symlinks_or_specials(&extracted)?;
+
+                let pkg_root = find_extracted_root(&extracted, item)?;
+                verify_elf_mod(&pkg_root.join(&item.library))?;
+
+                for entry in fs::read_dir(&pkg_root).with_context(|| pkg_root.display().to_string())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else { continue };
+                    if name_str.starts_with('.') {
+                        continue;
+                    }
+                    copy_tree(&entry.path(), &staging.join(&name))?;
+                }
+                if !staging.join("mod.toml").is_file() {
+                    fs::write(staging.join("mod.toml"), synthesize_manifest(item)?)?;
+                }
+            }
+        }
+
+        let record = InstalledRecord {
+            id: item.id.clone(),
+            version: item.version.clone(),
+            commit: commit.to_owned(),
+            source_tree: String::new(),
+            source,
+            requires: item.requires.clone(),
+            method: InstallMethod::Prebuilt,
+            prebuilt_sha256: prebuilt.sha256.to_ascii_lowercase(),
+        };
+        fs::write(staging.join(RECORD_FILE), serde_json::to_string_pretty(&record)?)?;
+        Ok(())
+    })();
+
+    if let Err(error) = stage_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    swap_staged_dir(&staging, mods_root, &item.id)
+}
+
+fn find_extracted_root(extracted: &Path, item: &CatalogMod) -> Result<PathBuf> {
+    if extracted.join(&item.library).is_file() {
+        return Ok(extracted.to_path_buf());
+    }
+    let named = extracted.join(&item.id);
+    if named.join(&item.library).is_file() {
+        return Ok(named);
+    }
+    // Single top-level wrapper folder (common in GitHub Release zips/tarballs).
+    let mut dirs = fs::read_dir(extracted)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    if let (Some(only), None) = (dirs.next(), dirs.next())
+        && only.path().join(&item.library).is_file()
+    {
+        return Ok(only.path());
+    }
+    bail!(
+        "prebuilt archive for {} does not contain {}",
+        item.name,
+        item.library
+    )
+}
+
+/// Returns true for source/build entries that should NOT be copied into the runtime mod package.
+/// Preserves `README.md` so the Installed tab can render the mod's documentation.
+pub(crate) fn skip_runtime_entry(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("readme.md") {
+        return false;
+    }
+    name.starts_with('.')
+        || name.ends_with(".md")
+        || matches!(
+            name,
+            "src"
+                | "port"
+                | "upstream"
+                | "third_party"
+                | "target"
+                | "compat"
+                | "crates"
+                | "tests"
+                | "Cargo.toml"
+                | "Cargo.lock"
+                | "build.rs"
+                | "mod.toml"
+        )
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src).with_context(|| src.display().to_string())?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst).with_context(|| dst.display().to_string())?;
+        for entry in fs::read_dir(src).with_context(|| src.display().to_string())? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+        }
+        fs::copy(src, dst).with_context(|| format!("{} -> {}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+fn swap_staged_dir(staging: &Path, mods_root: &Path, id: &str) -> Result<()> {
+    let dest = mods_root.join(id);
+    let backup = mods_root.join(format!(".{id}.old"));
+    let _ = fs::remove_dir_all(&backup);
+    if fs::symlink_metadata(&dest).is_ok() {
+        fs::rename(&dest, &backup).with_context(|| dest.display().to_string())?;
+    }
+    if let Err(error) = fs::rename(staging, &dest) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &dest);
+        }
+        let _ = fs::remove_dir_all(staging);
+        return Err(error).with_context(|| dest.display().to_string());
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+/// Stages a compiled mod package (`mod.toml`, `.so`, runtime assets, `README.md`, and browser
+/// record) into `mods_root/<id>`.
+pub(crate) fn stage_package(
+    mod_source_dir: &Path,
+    library_path: &Path,
+    item: &CatalogMod,
+    mods_root: &Path,
+    commit: &str,
+    source_tree: &str,
+    source: SourceKind,
+) -> Result<()> {
+    ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
+    ensure!(is_safe_segment(&item.library), "invalid library {:?}", item.library);
+    check_install_ownership(mods_root, item)?;
+    let manifest_src = mod_source_dir.join("mod.toml");
+    ensure!(manifest_src.is_file(), "missing mod.toml in {}", mod_source_dir.display());
+    ensure!(library_path.is_file(), "missing built library {}", library_path.display());
+
+    fs::create_dir_all(mods_root).with_context(|| mods_root.display().to_string())?;
+    let staging = mods_root.join(format!(".{}.staging", item.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).with_context(|| staging.display().to_string())?;
+
+    let stage_result = (|| -> Result<()> {
+        fs::copy(&manifest_src, staging.join("mod.toml"))
+            .with_context(|| manifest_src.display().to_string())?;
+        fs::copy(library_path, staging.join(&item.library))
+            .with_context(|| library_path.display().to_string())?;
+        for entry in fs::read_dir(mod_source_dir).with_context(|| mod_source_dir.display().to_string())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if skip_runtime_entry(name_str) {
+                continue;
+            }
+            copy_tree(&entry.path(), &staging.join(&name))?;
+        }
+        let record = InstalledRecord {
+            id: item.id.clone(),
+            version: item.version.clone(),
+            commit: commit.to_owned(),
+            source_tree: source_tree.to_owned(),
+            source,
+            requires: item.requires.clone(),
+            method: InstallMethod::Source,
+            prebuilt_sha256: String::new(),
+        };
+        let record_json = serde_json::to_string_pretty(&record)?;
+        fs::write(staging.join(RECORD_FILE), record_json)?;
+        Ok(())
+    })();
+
+    if let Err(error) = stage_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    swap_staged_dir(&staging, mods_root, &item.id)
+}
+
+/// Acquires an exclusive advisory lock file for browser builds/installs.
+struct BuildLock(File);
+
+impl BuildLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        let path = dir.join(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| path.display().to_string())?;
+        // SAFETY: `file` is an open file descriptor owned by `BuildLock`; `flock` takes a valid fd
+        // and advisory lock flags with no pointer dereferences.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        ensure!(rc == 0, "could not lock {}: {}", path.display(), io::Error::last_os_error());
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is still open until after `Drop::drop` returns; unlocking an advisory
+        // flock on a valid owned fd is always safe.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn select_prebuilt(item: &CatalogMod, mode: InstallMode) -> Option<&PrebuiltRelease> {
+    match mode {
+        InstallMode::PrebuiltPreferred => item.prebuilt.as_ref(),
+        InstallMode::SourceOnly if item.has_source() => None,
+        // Prebuilt-only third-party dependency still installs from its verified release.
+        InstallMode::SourceOnly => item.prebuilt.as_ref(),
+    }
+}
+
+/// Installs `target_id` (plus missing/outdated dependencies) using third-party prebuilt releases
+/// when available and preferred, or building locally from the `mods` branch source.
+pub fn install_mod(
+    snapshot: &CatalogSnapshot,
+    target_id: &str,
+    mods_root: &Path,
+    mode: InstallMode,
+    mut on_progress: impl FnMut(String),
+) -> Result<Vec<String>> {
+    let plan = resolve_install_plan(&snapshot.catalog, target_id, mods_root)?;
+    for item in &plan.build_order {
+        check_install_ownership(mods_root, item)?;
+    }
+
+    let cache = browser_cache_dir();
+    let _lock = BuildLock::acquire(&cache)?;
+    let checkout = cache.join("source");
+    let target_dir = cache.join("target");
+
+    let needs_source = plan.build_order.iter().any(|item| select_prebuilt(item, mode).is_none());
+    let commit = if needs_source {
+        on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
+        sync_source(snapshot.source, &checkout, &snapshot.commit)?
+    } else {
+        snapshot.commit.clone()
+    };
+
+    let total = plan.build_order.len();
+    let mut installed_names = Vec::with_capacity(total);
+    for (idx, item) in plan.build_order.iter().enumerate() {
+        if let Some(prebuilt) = select_prebuilt(item, mode) {
+            let url = prebuilt.download_url()?;
+            on_progress(format!(
+                "Downloading {} from {} ({}/{})…",
+                item.name,
+                prebuilt.source_label(),
+                idx + 1,
+                total
+            ));
+            let dl_dir = tempfile::tempdir_in(&cache).with_context(|| cache.display().to_string())?;
+            let ext = match prebuilt.format()? {
+                PrebuiltFormat::TarGz => "tar.gz",
+                PrebuiltFormat::Zip => "zip",
+                PrebuiltFormat::RawSo => "so",
+            };
+            let downloaded = dl_dir.path().join(format!("{}.{ext}", item.id));
+            curl_download_public(&url, &downloaded)?;
+            on_progress(format!("Verifying & installing {} ({}/{})…", item.name, idx + 1, total));
+            install_prebuilt_file(&downloaded, item, prebuilt, mods_root, &commit, snapshot.source)?;
+        } else {
+            on_progress(format!("Building {} ({}/{})…", item.name, idx + 1, total));
+            let log = cache.join(format!("build-{}.log", item.id));
+            let artifact = build_mod_artifact(&checkout, &target_dir, item, &log)?;
+            let source_tree = resolve_source_tree(&checkout, item);
+            on_progress(format!("Installing {} ({}/{})…", item.name, idx + 1, total));
+            stage_package(
+                &checkout.join(&item.path),
+                &artifact,
+                item,
+                mods_root,
+                &commit,
+                &source_tree,
+                snapshot.source,
+            )?;
+        }
+        installed_names.push(item.name.clone());
+    }
+
+    for id in &plan.enable_ids {
+        pengvin_loader::mods::save_enabled_override(mods_root, id, true)
+            .with_context(|| format!("enabling {id}"))?;
+    }
+
+    Ok(installed_names)
+}
+
+/// Removes an installed mod package from `mods_root` while keeping its `.pengvin/data/<id>` saves.
+/// Refuses to follow symlinks or remove built-in mods owned by `mod_builds` (`.pengvin-build`).
+pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
+    ensure!(is_safe_segment(id), "invalid mod id {id:?}");
+    let folder = mods_root.join(id);
+    match fs::symlink_metadata(&folder) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing to remove symlink {}.",
+                folder.display()
+            );
+            ensure!(
+                !folder.join(BUILTIN_MARK).is_file(),
+                "{id} is managed by PengVIn's built-in mods and cannot be removed from the browser."
+            );
+            if meta.is_dir() {
+                fs::remove_dir_all(&folder).with_context(|| folder.display().to_string())?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| folder.display().to_string()),
+    }
+    let _ = pengvin_loader::mods::save_enabled_override(mods_root, id, false);
+    Ok(())
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("git")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!("git {} failed: {stderr}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_run(cwd: &Path, args: &[&str], use_gh_credential: bool) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
+    if use_gh_credential {
+        cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+    }
+    let output = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("git")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!("git {} failed: {stderr}", args.join(" "));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_catalog() -> Catalog {
+        let json = r#"{
+            "schema_version": 1,
+            "branch": "mods",
+            "mods": [
+                {
+                    "id": "vise",
+                    "name": "VISE",
+                    "version": "1.0.0",
+                    "author": "letilav0",
+                    "category": "Runtime",
+                    "summary": "Phone UI framework.",
+                    "description": "Provides phone apps.",
+                    "library": "libvise.so",
+                    "path": "vise",
+                    "source_tree": "1111111111111111111111111111111111111111",
+                    "workspace": true,
+                    "cxx": false,
+                    "requires": [],
+                    "hotkeys": "Phone",
+                    "notes": "",
+                    "upstream": "https://github.com/letilav0/VISE"
+                },
+                {
+                    "id": "palmshift",
+                    "name": "Palmshift",
+                    "version": "0.1.1",
+                    "author": "Piixell",
+                    "category": "Phone App",
+                    "summary": "Vehicle dealership phone app.",
+                    "description": "Order cars on the phone.",
+                    "library": "libpalmshift.so",
+                    "path": "palmshift",
+                    "source_tree": "2222222222222222222222222222222222222222",
+                    "workspace": false,
+                    "cxx": false,
+                    "requires": ["vise"],
+                    "hotkeys": "Phone -> Palmshift",
+                    "notes": "",
+                    "upstream": "https://github.com/Piixell/Palmshift",
+                    "prebuilt": {
+                        "repo": "Piixell/Palmshift",
+                        "tag": "v0.1.1",
+                        "asset": "palmshift-linux-x86_64.tar.gz",
+                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "size": 1572864
+                    }
+                },
+                {
+                    "id": "community-addon",
+                    "name": "Community Addon",
+                    "version": "0.2.0",
+                    "author": "CommunityDev",
+                    "category": "Phone App",
+                    "summary": "Third-party prebuilt-only mod.",
+                    "description": "Published directly by a community author.",
+                    "library": "libcommunity_addon.so",
+                    "requires": ["palmshift"],
+                    "upstream": "https://github.com/CommunityDev/community-addon",
+                    "prebuilt": {
+                        "url": "https://github.com/CommunityDev/community-addon/releases/download/v0.2.0/libcommunity_addon.so",
+                        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "size": 524288
+                    }
+                }
+            ]
+        }"#;
+        Catalog::parse(json).unwrap()
+    }
+
+    fn fake_install(root: &Path, item: &CatalogMod, source_tree: &str, version: &str) {
+        let dir = root.join(&item.id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mod.toml"), format!("name = '{}'\nlibrary = '{}'\n", item.name, item.library)).unwrap();
+        fs::write(dir.join(&item.library), b"elf").unwrap();
+        let rec = InstalledRecord {
+            id: item.id.clone(),
+            version: version.to_owned(),
+            commit: "old-branch-tip".into(),
+            source_tree: source_tree.to_owned(),
+            source: SourceKind::Radicle,
+            requires: item.requires.clone(),
+            method: InstallMethod::Source,
+            prebuilt_sha256: String::new(),
+        };
+        fs::write(dir.join(RECORD_FILE), serde_json::to_string(&rec).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn source_selection_uses_github_for_devs_and_radicle_for_public() {
+        assert_eq!(SourceKind::pick_for(false, true, false), SourceKind::Radicle);
+        assert_eq!(SourceKind::pick_for(false, true, true), SourceKind::Radicle);
+        assert_eq!(SourceKind::pick_for(true, true, false), SourceKind::GitHub);
+        assert_eq!(SourceKind::pick_for(false, false, true), SourceKind::GitHub);
+        assert_eq!(SourceKind::pick_for(false, false, false), SourceKind::Radicle);
+    }
+
+    #[test]
+    fn resolves_transitive_dependencies_in_topological_order() {
+        let catalog = sample_catalog();
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = resolve_install_plan(&catalog, "community-addon", tmp.path()).unwrap();
+        let build_ids: Vec<&str> = plan.build_order.iter().map(|m| m.id.as_str()).collect();
+        let missing_ids: Vec<&str> = plan.missing_deps.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(build_ids, ["vise", "palmshift", "community-addon"]);
+        assert_eq!(missing_ids, ["vise", "palmshift"]);
+        assert_eq!(plan.enable_ids, ["vise", "palmshift", "community-addon"]);
+
+        fake_install(
+            tmp.path(),
+            catalog.get("vise").unwrap(),
+            "1111111111111111111111111111111111111111",
+            "1.0.0",
+        );
+        let plan = resolve_install_plan(&catalog, "community-addon", tmp.path()).unwrap();
+        let build_ids: Vec<&str> = plan.build_order.iter().map(|m| m.id.as_str()).collect();
+        let missing_ids: Vec<&str> = plan.missing_deps.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(build_ids, ["palmshift", "community-addon"]);
+        assert_eq!(missing_ids, ["palmshift"]);
+        assert_eq!(plan.enable_ids, ["vise", "palmshift", "community-addon"]);
+    }
+
+    #[test]
+    fn detects_dependency_cycles_and_unknown_deps() {
+        let cyclic = r#"{
+            "schema_version": 1,
+            "mods": [
+                {"id": "a", "name": "A", "library": "liba.so", "path": "a", "requires": ["b"]},
+                {"id": "b", "name": "B", "library": "libb.so", "path": "b", "requires": ["a"]}
+            ]
+        }"#;
+        let catalog = Catalog::parse(cyclic).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let err = resolve_install_plan(&catalog, "a", tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("Circular"), "expected cycle error, got: {err}");
+
+        let missing = r#"{
+            "schema_version": 1,
+            "mods": [
+                {"id": "a", "name": "A", "library": "liba.so", "path": "a", "requires": ["ghost"]}
+            ]
+        }"#;
+        let catalog = Catalog::parse(missing).unwrap();
+        let err = resolve_install_plan(&catalog, "a", tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("ghost"), "expected missing dep error, got: {err}");
+    }
+
+    #[test]
+    fn per_mod_source_tree_avoids_false_updates_from_unrelated_commits() {
+        let catalog = sample_catalog();
+        let tmp = tempfile::tempdir().unwrap();
+        let vise = catalog.get("vise").unwrap();
+        let palmshift = catalog.get("palmshift").unwrap();
+
+        assert_eq!(status_of(vise, tmp.path()), ModStatus::NotInstalled);
+        // Same per-mod source_tree stays Installed even though record.commit ("old-branch-tip") differs.
+        fake_install(tmp.path(), vise, &vise.source_tree, "1.0.0");
+        assert_eq!(
+            status_of(vise, tmp.path()),
+            ModStatus::Installed { version: "1.0.0".into(), managed: true }
+        );
+
+        // Changing this mod's source_tree triggers UpdateAvailable.
+        let mut updated_vise = vise.clone();
+        updated_vise.source_tree = "9999999999999999999999999999999999999999".into();
+        assert_eq!(
+            status_of(&updated_vise, tmp.path()),
+            ModStatus::UpdateAvailable { installed_version: "1.0.0".into(), latest_version: "1.0.0".into() }
+        );
+
+        fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.1");
+        let deps = dependents_of(&catalog, "vise", tmp.path());
+        assert_eq!(deps, vec![DependentInfo { id: "palmshift".into(), name: "Palmshift".into(), installed: true }]);
+    }
+
+    #[test]
+    fn validates_third_party_prebuilt_metadata_and_prebuilt_only_entries() {
+        let bad_http = r#"{
+            "schema_version": 1,
+            "mods": [{
+                "id": "a", "name": "A", "library": "liba.so",
+                "prebuilt": {
+                    "url": "http://insecure.example/a.tar.gz",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            }]
+        }"#;
+        assert!(Catalog::parse(bad_http).is_err());
+
+        let neither_path_nor_prebuilt = r#"{
+            "schema_version": 1,
+            "mods": [{"id": "a", "name": "A", "library": "liba.so"}]
+        }"#;
+        assert!(Catalog::parse(neither_path_nor_prebuilt).is_err());
+
+        let catalog = sample_catalog();
+        let palmshift = catalog.get("palmshift").unwrap();
+        let prebuilt = palmshift.prebuilt.as_ref().unwrap();
+        assert!(palmshift.has_source());
+        assert_eq!(
+            prebuilt.download_url().unwrap(),
+            "https://github.com/Piixell/Palmshift/releases/download/v0.1.1/palmshift-linux-x86_64.tar.gz"
+        );
+        assert_eq!(prebuilt.source_label(), "github.com/Piixell/Palmshift");
+        assert_eq!(prebuilt.format_size(), "1.5 MB");
+
+        let addon = catalog.get("community-addon").unwrap();
+        assert!(!addon.has_source());
+        let addon_pre = addon.prebuilt.as_ref().unwrap();
+        assert_eq!(addon_pre.source_label(), "github.com/CommunityDev/community-addon");
+        assert_eq!(addon_pre.format_size(), "512 KB");
+    }
+
+    #[test]
+    fn installs_verified_prebuilt_tarball_and_raw_so_and_rejects_tampered_files() {
+        let catalog = sample_catalog();
+        let palmshift = catalog.get("palmshift").unwrap();
+        let addon = catalog.get("community-addon").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+
+        // 1. Third-party .tar.gz archive
+        let pkg_src = tmp.path().join("pkg").join("palmshift");
+        fs::create_dir_all(pkg_src.join("assets")).unwrap();
+        fs::write(pkg_src.join("mod.toml"), "name = 'Palmshift'\nlibrary = 'libpalmshift.so'\n").unwrap();
+        fs::write(
+            pkg_src.join("libpalmshift.so"),
+            crate::gui::kerosene_test_library("Palmshift", "Piixell"),
+        )
+        .unwrap();
+        fs::write(pkg_src.join("assets/cars.png"), b"png-data").unwrap();
+
+        let archive = tmp.path().join("palmshift-linux-x86_64.tar.gz");
+        let status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(tmp.path().join("pkg"))
+            .arg("palmshift")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let real_sha = crate::setup::tool::sha256_of(&archive).unwrap();
+        let good_prebuilt = PrebuiltRelease {
+            url: "https://github.com/Piixell/Palmshift/releases/download/v0.1.1/palmshift-linux-x86_64.tar.gz".into(),
+            repo: String::new(),
+            tag: String::new(),
+            asset: String::new(),
+            sha256: real_sha.clone(),
+            size: fs::metadata(&archive).unwrap().len(),
+        };
+
+        // Wrong SHA-256 must fail before extracting anything.
+        let mut wrong_prebuilt = good_prebuilt.clone();
+        wrong_prebuilt.sha256 = "0".repeat(64);
+        let err = install_prebuilt_file(&archive, palmshift, &wrong_prebuilt, &mods_root, "commit1", SourceKind::Radicle)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+        assert!(!mods_root.join("palmshift").exists());
+
+        // Matching SHA-256 + valid ELF installs cleanly and records InstallMethod::Prebuilt.
+        install_prebuilt_file(&archive, palmshift, &good_prebuilt, &mods_root, "commit1", SourceKind::Radicle).unwrap();
+        assert!(mods_root.join("palmshift/mod.toml").is_file());
+        assert!(mods_root.join("palmshift/libpalmshift.so").is_file());
+        assert!(mods_root.join("palmshift/assets/cars.png").is_file());
+        let record = read_record(&mods_root, "palmshift").unwrap();
+        assert_eq!(record.method, InstallMethod::Prebuilt);
+        assert_eq!(record.prebuilt_sha256, real_sha);
+
+        // Changing prebuilt SHA-256 triggers UpdateAvailable; same SHA-256 stays Installed.
+        let mut same_prebuilt_item = palmshift.clone();
+        same_prebuilt_item.prebuilt = Some(good_prebuilt.clone());
+        assert!(matches!(
+            status_of(&same_prebuilt_item, &mods_root),
+            ModStatus::Installed { .. }
+        ));
+        let mut updated_item = palmshift.clone();
+        updated_item.prebuilt = Some(PrebuiltRelease {
+            sha256: "f".repeat(64),
+            ..good_prebuilt.clone()
+        });
+        assert!(matches!(
+            status_of(&updated_item, &mods_root),
+            ModStatus::UpdateAvailable { .. }
+        ));
+
+        // 2. Third-party raw .so release (auto-synthesizes loader-compatible mod.toml)
+        let raw_so = tmp.path().join("libcommunity_addon.so");
+        fs::write(&raw_so, crate::gui::kerosene_test_library("Community Addon", "CommunityDev")).unwrap();
+        let raw_prebuilt = PrebuiltRelease {
+            url: "https://github.com/CommunityDev/community-addon/releases/download/v0.2.0/libcommunity_addon.so".into(),
+            repo: String::new(),
+            tag: String::new(),
+            asset: String::new(),
+            sha256: crate::setup::tool::sha256_of(&raw_so).unwrap(),
+            size: fs::metadata(&raw_so).unwrap().len(),
+        };
+        install_prebuilt_file(&raw_so, addon, &raw_prebuilt, &mods_root, "commit1", SourceKind::Radicle).unwrap();
+        assert!(mods_root.join("community-addon/libcommunity_addon.so").is_file());
+        let synthesized = fs::read_to_string(mods_root.join("community-addon/mod.toml")).unwrap();
+        assert!(synthesized.contains("libcommunity_addon.so"));
+        assert!(synthesized.contains("palmshift"));
+        let discovered = pengvin_loader::mods::discover_packages(&mods_root);
+        let ids: Vec<&str> = discovered.all.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"community-addon"), "loader must parse synthesized mod.toml: {ids:?}");
+
+        // 3. Non-ELF library in prebuilt archive is rejected.
+        fs::write(pkg_src.join("libpalmshift.so"), b"not-an-elf").unwrap();
+        let bad_archive = tmp.path().join("bad.tar.gz");
+        let status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&bad_archive)
+            .args(["-C"])
+            .arg(tmp.path().join("pkg"))
+            .arg("palmshift")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bad_prebuilt = PrebuiltRelease {
+            sha256: crate::setup::tool::sha256_of(&bad_archive).unwrap(),
+            ..good_prebuilt
+        };
+        let err = install_prebuilt_file(&bad_archive, palmshift, &bad_prebuilt, &mods_root, "commit1", SourceKind::Radicle)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ELF"), "expected ELF rejection, got: {err}");
+    }
+
+    #[test]
+    fn rejects_tar_symlinks_hardlinks_and_zip_symlinks_before_extraction() {
+        let tar_symlink = "drwxr-xr-x u/g 0 2026-01-01 00:00 mod/\nlrwxrwxrwx u/g 0 2026-01-01 00:00 mod/link -> /etc/passwd\n";
+        assert!(validate_tar_verbose_listing(tar_symlink).unwrap_err().to_string().contains("symlink"));
+
+        let tar_hardlink = "hrw-r--r-- u/g 0 2026-01-01 00:00 mod/hard link to /etc/passwd\n";
+        assert!(validate_tar_verbose_listing(tar_hardlink).unwrap_err().to_string().contains("hardlink"));
+
+        let tar_ok = "drwxr-xr-x u/g 0 2026-01-01 00:00 mod/\n-rw-r--r-- u/g 4 2026-01-01 00:00 mod/mod.toml\n";
+        assert!(validate_tar_verbose_listing(tar_ok).is_ok());
+
+        let zip_symlink = "Archive:  t.zip\nZip file size: 100 bytes, number of entries: 1\nlrwxrwxrwx  2.0 unx 11 b- stor 80-Jan-01 00:00 d/badlink\n1 file, 11 bytes uncompressed\n";
+        assert!(validate_zip_verbose_listing(zip_symlink).unwrap_err().to_string().contains("symlink"));
+    }
+
+    #[test]
+    fn refuses_builtin_ownership_conflicts_loose_so_conflicts_and_symlink_removal() {
+        let catalog = sample_catalog();
+        let vise = catalog.get("vise").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+        fs::create_dir_all(mods_root.join("vise")).unwrap();
+
+        // Built-in ownership marker `.pengvin-build` blocks install & remove.
+        fs::write(mods_root.join("vise").join(BUILTIN_MARK), "").unwrap();
+        assert!(check_install_ownership(&mods_root, vise).unwrap_err().to_string().contains("built-in"));
+        assert!(remove_mod(&mods_root, "vise").unwrap_err().to_string().contains("built-in"));
+        assert!(mods_root.join("vise").is_dir());
+
+        // Loose `.so` in mods_root blocks install to avoid duplicate loads.
+        fs::remove_dir_all(mods_root.join("vise")).unwrap();
+        fs::write(mods_root.join("libvise.so"), b"elf").unwrap();
+        assert!(check_install_ownership(&mods_root, vise).unwrap_err().to_string().contains("loose mod file"));
+        fs::remove_file(mods_root.join("libvise.so")).unwrap();
+
+        // Symlinked mod folder must never be followed or deleted by `remove_mod`.
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("important.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, mods_root.join("vise")).unwrap();
+        assert!(remove_mod(&mods_root, "vise").unwrap_err().to_string().contains("symlink"));
+        assert!(outside.join("important.txt").is_file());
+    }
+
+    #[test]
+    fn parses_cargo_cdylib_artifact_even_when_filename_differs() {
+        let stdout = concat!(
+            r#"{"reason":"compiler-artifact","target":{"crate_types":["lib"]},"filenames":["/t/libdep.rlib"]}"#, "\n",
+            r#"{"reason":"compiler-artifact","target":{"crate_types":["cdylib"]},"filenames":["/t/quick/libfoo_bar.so"]}"#, "\n",
+        );
+        assert_eq!(
+            parse_cargo_cdylib_artifact(stdout, "foo-bar.so"),
+            Some(PathBuf::from("/t/quick/libfoo_bar.so"))
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_catalog_paths() {
+        let bad = r#"{
+            "schema_version": 1,
+            "mods": [
+                {"id": "../evil", "name": "Evil", "library": "libevil.so", "path": "evil"}
+            ]
+        }"#;
+        assert!(Catalog::parse(bad).is_err());
+    }
+
+    #[test]
+    fn stages_runtime_assets_preserving_readme_skipping_source_and_removes_cleanly() {
+        let catalog = sample_catalog();
+        let vise = catalog.get("vise").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-mod");
+        let mods_root = tmp.path().join("mods");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(src.join("assets/icons")).unwrap();
+        fs::write(src.join("mod.toml"), "name = 'VISE'\nlibrary = 'libvise.so'\n").unwrap();
+        fs::write(src.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(src.join("src/lib.rs"), "// code\n").unwrap();
+        fs::write(src.join("README.md"), "# VISE\n").unwrap();
+        fs::write(src.join("CHANGELOG.md"), "# changes\n").unwrap();
+        fs::write(src.join("assets/icons/app.png"), b"png").unwrap();
+
+        let built_lib = tmp.path().join("libvise.so");
+        fs::write(&built_lib, b"elf-bytes").unwrap();
+
+        stage_package(&src, &built_lib, vise, &mods_root, "commit123", "tree123", SourceKind::GitHub).unwrap();
+        let installed = mods_root.join("vise");
+        assert!(installed.join("mod.toml").is_file());
+        assert!(installed.join("libvise.so").is_file());
+        assert!(installed.join("assets/icons/app.png").is_file());
+        assert!(installed.join("README.md").is_file(), "README.md must be preserved for the Mods page viewer");
+        assert!(installed.join(RECORD_FILE).is_file());
+        assert!(!installed.join("src").exists());
+        assert!(!installed.join("Cargo.toml").exists());
+        assert!(!installed.join("CHANGELOG.md").exists());
+
+        // User data survives removal.
+        let data_dir = mods_root.join(".pengvin/data/vise");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("save.json"), b"{}").unwrap();
+
+        remove_mod(&mods_root, "vise").unwrap();
+        assert!(!installed.exists());
+        assert!(data_dir.join("save.json").is_file());
+    }
+
+    #[test]
+    #[ignore = "requires network and GitHub auth"]
+    fn live_github_catalog_fetches_and_resolves_every_mod() {
+        let snapshot = fetch_catalog(SourceKind::GitHub).expect("fetch live GitHub mods catalog");
+        assert_eq!(snapshot.source, SourceKind::GitHub);
+        assert_eq!(snapshot.commit.len(), 40);
+        assert!(!snapshot.catalog.mods.is_empty());
+        assert!(
+            snapshot.catalog.mods.iter().any(|m| m.has_source() && !m.source_tree.is_empty()),
+            "source-backed mods should have per-mod source_tree hashes populated"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        for item in &snapshot.catalog.mods {
+            let plan = resolve_install_plan(&snapshot.catalog, &item.id, tmp.path())
+                .unwrap_or_else(|err| panic!("failed to resolve {}: {err}", item.id));
+            assert_eq!(plan.build_order.last().map(|m| m.id.as_str()), Some(item.id.as_str()));
+        }
+    }
+}

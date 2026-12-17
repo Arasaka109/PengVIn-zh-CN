@@ -718,6 +718,17 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     unsafe { pengvin_loader::console_preset::apply(base, size, graphics.preset.key()) };
     let sun = crate::shadows::Preset::from_graphics(graphics);
     let mut fields = graphics.fields();
+    if display.title_gi_off() {
+        use pengvin_loader::graphics_settings::{Graphics, Quality};
+        let own = graphics
+            .global_illumination_quality
+            .or(Graphics::preset_values(graphics.preset).global_illumination_quality)
+            .unwrap_or(Quality::Medium);
+        crate::pengvin_menu::engine::launch_without_gi(own as u32);
+        let off = Graphics { global_illumination_quality: Some(Quality::Low), ..Graphics::default() }.fields();
+        fields.retain(|field| off.iter().all(|low| low.name != field.name));
+        fields.extend(off);
+    }
     if let Some(sites) = sun_sites {
         if sun.needs_hooks() {
             // SAFETY: all retail sites were verified before starting title threads.

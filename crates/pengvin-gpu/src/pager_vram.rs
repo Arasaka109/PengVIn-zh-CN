@@ -43,6 +43,8 @@ pub const BLOCK: usize = 2 << 20;
 pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
+const REUSE_HEADROOM: u64 = 1 << 30;
+const REUSE_LIMIT: u64 = 2 << 30;
 /// Minimum evicted VRAM before `Pressure::Drain` evicts slabs (matches `slot_map`'s threshold).
 const EVICTED_DRAIN: u64 = SLAB as u64;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
@@ -64,6 +66,7 @@ struct Budget {
     recovering: Option<Instant>,
     above_floor: bool,
     ceiling: u64,
+    retain: u64,
 }
 
 impl Budget {
@@ -73,7 +76,9 @@ impl Budget {
         let recently_above = std::mem::take(&mut self.above_floor)
             && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200));
         self.ceiling = issued;
-        let (room, urgent, evicting) = heap.map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
+        self.retain = 0;
+        let gtt_tight = sample.gtt_deficit() != 0;
+        let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
             } else {
@@ -83,7 +88,7 @@ impl Budget {
             let floor = heap.headroom + GROWTH;
             self.above_floor = free >= floor;
             let urgent = free < floor
-                && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || sample.gtt_deficit() != 0);
+                && (free < heap.headroom || !recently_above || sample.evicted_vram != 0 || gtt_tight);
             // Evicted bytes can stay charged long after a slab is freed. Leave room to page
             // them back in, then stay Tight. Chasing the growth reserve evicts live chunks
             // that cannot move back to the card until the title releases them.
@@ -97,10 +102,20 @@ impl Budget {
             self.recovering = None;
             return;
         }
+        if gtt_tight
+            && sample.gtt_total <= 16 << 30
+            && sample.gtt_total.saturating_sub(sample.gtt_used) >= REUSE_HEADROOM
+            && sample.vram_total >= 11 << 30
+            && sample.evicted_vram == 0
+            && room >= REUSE_HEADROOM + GROWTH
+            && heap.is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
+        {
+            self.retain = issued.min(REUSE_LIMIT.saturating_sub(issued)) / GROWTH * GROWTH;
+        }
         let restart = !cold && self.pressure != Pressure::Open;
         if room < BLOCK as u64
             || sample.evicted_vram != 0
-            || sample.gtt_deficit() != 0
+            || gtt_tight
             || (restart && room / GROWTH <= 2)
         {
             self.pressure = Pressure::Tight;
@@ -344,10 +359,19 @@ impl Store {
         self.issued += bytes;
     }
 
+    fn retained_bytes(&self) -> u64 {
+        if self.budget.retain != 0 && self.budget.admits(self.issued) {
+            self.budget.retain
+        } else {
+            0
+        }
+    }
+
     fn take(&mut self, pressure: Pressure) -> Option<Grant> {
         if pressure == Pressure::Drain {
             return None;
         }
+        let skip_empty = pressure == Pressure::Tight && self.counts.slab_bytes > self.retained_bytes();
         let mut best = None;
         let mut free = self.free.iter().map(|&(slab, _)| slab).peekable();
         while let Some(slab) = free.next() {
@@ -356,7 +380,7 @@ impl Store {
                 n += 1;
             }
             let empty = n == self.slabs[slab as usize].blocks;
-            if empty && pressure == Pressure::Tight {
+            if empty && skip_empty {
                 continue;
             }
             let rank = (empty, n, slab);
@@ -760,8 +784,9 @@ pub fn keep_free(blocks: usize) -> u64 {
 /// gone; their memory and buffer are returned for the caller to free.
 fn take_free_slabs(s: &mut Store, keep: usize, most: usize) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
+    let retain = s.retained_bytes();
     for id in (0..s.slabs.len() as u32).rev() {
-        if out.len() == most || s.free.len() <= keep {
+        if out.len() == most || s.free.len() <= keep || s.counts.slab_bytes <= retain {
             break;
         }
         let blocks = s.slabs[id as usize].blocks;
@@ -1576,7 +1601,12 @@ mod tests {
     fn budget_pressure_drains_on_urgent_or_significant_tight_evictions_and_stays_tight_on_cold_or_small_evictions() {
         const MIB: u64 = 1 << 20;
         let now = Instant::now();
-        let heap = |free_mib: u64| Some(PagerHeap { free: free_mib * MIB, reserve: 2048 * MIB, headroom: 512 * MIB });
+        let heap = |free_mib: u64| Some(PagerHeap {
+            rdna: crate::vk::host::Rdna::Rdna2,
+            free: free_mib * MIB,
+            reserve: 2048 * MIB,
+            headroom: 512 * MIB,
+        });
         let sample = |evicted_mib: u64| BudgetSample {
             vram_used: 0,
             vram_total: 0,

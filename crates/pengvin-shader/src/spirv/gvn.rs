@@ -551,7 +551,7 @@ pub(super) fn eliminate_redundant_pure(
             OP_EXT_INST_IMPORT if a.len() > 1 && &a[1..] == glsl_str.as_slice() => {
                 glsl = Some(a[0]);
             }
-            OP_DECORATE if a.len() >= 2 => {
+            OP_DECORATE | OP_DECORATE_ID if a.len() >= 2 => {
                 let target = a[0];
                 if !allowed_value_decoration(a[1]) {
                     if let Some(p) = pinned.get_mut(target as usize) {
@@ -740,7 +740,7 @@ pub(super) fn eliminate_redundant_pure(
             inside_fn = true;
         }
         let drop_inst = match op {
-            OP_NAME | OP_DECORATE => {
+            OP_NAME | OP_DECORATE | OP_DECORATE_ID => {
                 let target = words[at + 1] as usize;
                 target < bound && replace[target] != 0
             }

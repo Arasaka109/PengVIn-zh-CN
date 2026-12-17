@@ -169,8 +169,16 @@ pub(crate) struct Targets {
 }
 
 impl Targets {
-    pub(super) fn shadow_map(&self) -> bool {
-        self.count == 0 && self.samples == 1 && self.depth == crate::vk::ffi::VK_FORMAT_D16_UNORM as u32
+    pub(super) fn compact_mesh_rows(&self) -> bool {
+        self.count == 0 || self.count == 6 && backend::get().is_some_and(|vk| vk.quad_mask_on_card().is_some())
+    }
+
+    pub(super) fn mesh_pass(&self, gfx: pengvin_shader::HostGfx) -> bool {
+        use crate::vk::ffi::{VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        self.samples == 1
+            && (self.count == 0 && self.depth == VK_FORMAT_D16_UNORM as u32
+                || matches!(self.count, 0 | 6) && self.depth == VK_FORMAT_D32_SFLOAT_S8_UINT as u32
+                    && gfx == pengvin_shader::HostGfx::Gfx11)
     }
 }
 
@@ -824,8 +832,26 @@ impl PipelineState {
         }
     }
 
-    pub(super) fn mesh_rows(&self) -> bool {
-        self.graphics_template().is_some_and(|g| matches!(&*g.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows))
+    pub(super) fn material_stages(&self) -> bool {
+        self.graphics_template().is_some_and(|t| t.programs.len() == 2
+            && t.programs.iter().any(|(stage, _, opts)| *stage == HwStage::Ms && opts.mesh_rows))
+    }
+
+    pub(super) fn batches_mesh(&self, targets: &Targets) -> bool {
+        let Some(template) = self.graphics_template() else { return false };
+        if targets.count == 0 {
+            return matches!(&*template.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows) && self.writes_depth();
+        }
+        if !self.material_stages() {
+            return false;
+        }
+        let state = &template.state;
+        let independent = u32_at(&state.blend, 4) != 0;
+        let opaque = (0..usize::from(targets.count)).all(|k| {
+            let at = 8 + 40 * if independent { k } else { 0 };
+            u32_at(&state.blend, at) == 0 && u32_at(&state.blend, at + 4) == 0
+        });
+        opaque && u32_at(&state.depth, 0) != 0
     }
 
     pub(crate) fn writes_depth(&self) -> bool {
@@ -2717,6 +2743,7 @@ fn staged_programs<'a>(
         .iter()
         .map(|(stage, code, opts)| {
             let mut opts = opts.clone();
+            opts.mesh_draws = targets.mesh_rows && targets.count == 6 && !targets.mesh_statistics;
             if *stage == HwStage::Ps {
                 opts.ps_output_kinds = kinds;
                 opts.ps_dual_source = state.dual_source(targets);
@@ -2725,7 +2752,7 @@ fn staged_programs<'a>(
                 }
             } else if *stage == HwStage::Ms {
                 opts.mesh_statistics = targets.mesh_statistics;
-                opts.mesh_rows &= targets.mesh_rows && !targets.mesh_statistics;
+                opts.mesh_rows &= targets.mesh_rows && !targets.mesh_statistics && targets.compact_mesh_rows();
             }
             (*stage, code.bytes(), opts)
         })
@@ -3208,26 +3235,53 @@ fn stage_kind(stage: HwStage) -> StageKind {
     }
 }
 
-fn graphics_user_layout(stages: &mut Stages) -> bool {
-    if super::SHADOW_BATCH.load(Ordering::Relaxed)
-        && let [(HwStage::Ms, code, ms)] = stages.as_mut_slice()
-    {
-        ms.mesh_rows = backend::get().is_some_and(|vk| {
-            vk.host_gfx == pengvin_shader::HostGfx::Gfx12
-                && vk.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
-                && vk.fns.cmd_draw_mesh_tasks_indirect2.is_some()
-                && vk.ctx.mesh_grid_limits
-                && pengvin_shader::spirv::mesh_grid_supported(code, &backend::shader_options(code, ms, false))
-        });
+fn mesh_batch_supported(stages: &Stages, shared: bool) -> bool {
+    use crate::vk::host::MenuFacts;
+    use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
+    if !super::SHADOW_BATCH.load(Ordering::Relaxed) {
+        return false;
     }
+    let Some(vk) = backend::get() else { return false };
+    let card = vk.ctx.host().card;
+    let supported = match vk.host_gfx {
+        Gfx10_3 => MenuFacts::discrete_rdna2(card.device),
+        Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
+        Gfx12 => true,
+    };
+    if !supported || vk.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
+        || vk.fns.cmd_draw_mesh_tasks_indirect2.is_none()
+        || !vk.ctx.mesh_grid_limits
+    {
+        return false;
+    }
+    let (code, ms, pixel) = match stages.as_slice() {
+        [(HwStage::Ms, code, ms)] => (code, ms, None),
+        [(HwStage::Ms, code, ms), (HwStage::Ps, frag, ps)]
+        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared && vk.host_gfx == Gfx11 && vk.ctx.mesh_multi_draw => {
+            (code, ms, Some((frag, ps)))
+        }
+        _ => return false,
+    };
+    pengvin_shader::spirv::mesh_grid_supported(code, &backend::shader_options(code, ms, false))
+        && pixel.is_none_or(|(frag, ps)| {
+            pengvin_shader::spirv::mesh_grid_pixel_supported(frag, &backend::shader_options(frag, ps, false))
+        })
+}
+
+fn graphics_user_layout(stages: &mut Stages) -> bool {
     let shared = match stages.as_slice() {
         [(HwStage::Ms, _, ms), (HwStage::Ps, _, ps)] | [(HwStage::Ps, _, ps), (HwStage::Ms, _, ms)] => {
             ms.user_sgprs == ps.user_sgprs && ms.user_sgprs < 32
         }
         _ => false,
     };
-    for (stage, _, opts) in stages {
+    for (stage, _, opts) in stages.iter_mut() {
         opts.user_sgpr_base = if *stage == HwStage::Ps && !shared { 32 } else { 0 };
+    }
+    if mesh_batch_supported(stages, shared)
+        && let Some((_, _, ms)) = stages.iter_mut().find(|(stage, _, _)| *stage == HwStage::Ms)
+    {
+        ms.mesh_rows = true;
     }
     shared
 }

@@ -1324,6 +1324,7 @@ struct MeshRows {
     vk: &'static backend::VkBackend,
     address: u64,
     grid: Option<commands::MeshGrid>,
+    quad_mask: u64,
     resolved: u8,
     serial: usize,
     count: u32,
@@ -2497,13 +2498,20 @@ impl CommandList {
     }
 
     fn flush_mesh_rows(&mut self) {
+        use pengvin_shader::spirv::{MATERIAL_PREFIX, MESH_ROW_PREFIX};
+        let mut max = 1;
         let Some(mut rows) = self.mesh_rows.take() else { return };
         let address = if let Some(grid) = rows.grid {
             let (address, ends) = self.finish_mesh_grid(grid, rows.count);
-            if pengvin_probe::ON {
+            if pengvin_probe::ON && self.targets.count == 0 {
                 SHADOW_DRAWS_SAVED.fetch_add(u64::from(rows.count - 1), std::sync::atomic::Ordering::Relaxed);
             }
-            rows.words[pengvin_shader::spirv::MESH_ROW_PREFIX].copy_from_slice(&ends);
+            if let Some(ends) = ends {
+                let prefix = if self.targets.count == 0 { MESH_ROW_PREFIX } else { MATERIAL_PREFIX };
+                rows.words[prefix].copy_from_slice(&ends);
+            } else {
+                max = rows.count;
+            }
             address
         } else {
             rows.address
@@ -2517,9 +2525,9 @@ impl CommandList {
         self.cmd_pushed_pso = 0;
         let call = DrawCall::Indirect {
             kind: indirect::ARG_DISPATCH_MESH,
-            range: VkStridedDeviceAddressRange { address, stride: 12, size: 12 },
+            range: VkStridedDeviceAddressRange { address, stride: 12, size: 12 * u64::from(max) },
             count: VkDeviceAddressRange { address: 0, size: 4 },
-            max: 1,
+            max,
         };
         deferred::emit(rows.vk, self.cmd, call, programs, None);
         if pengvin_probe::ON {
@@ -2528,12 +2536,14 @@ impl CommandList {
     }
 
     fn append_mesh_row(&mut self, pso: &pipeline::PipelineState, call: DrawCall) -> bool {
-        use pengvin_shader::spirv::{MESH_ROW_COUNT, MESH_ROW_WORDS, mesh_row};
+        use pengvin_shader::spirv::{MATERIAL_DRAW_COUNT, MATERIAL_WORDS, MESH_ROW_COUNT, MESH_ROW_WORDS, material_row, mesh_row};
         let DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 } = call else { return false };
         let Some(rows) = &self.mesh_rows else { return false };
-        if rows.serial != pso.serial || !self.rendering || self.graphics.resolved == UNRESOLVED
+        let deferred = self.targets.count == 6;
+        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        if rows.serial != pso.serial || rows.quad_mask != quad_mask
+            || !self.rendering || self.graphics.resolved == UNRESOLVED
             || self.dynamic_dirty & !self.deferred_dynamic(true) != 0
-            || (!self.pipeline_after_mask && self.sample_mask != sample_mask::ALL)
             || count.address != 0 || range.size != 12 || !self.mesh_rows_allowed()
             || rows.resolved != self.graphics.resolved
             || rows.grid.as_ref().is_some_and(|grid| !self.follows_mesh_grid(grid, rows.count, range.address))
@@ -2543,14 +2553,16 @@ impl CommandList {
         let mut words = [0; 32];
         self.fill_stage_file(&mut words, pso.users[0], true);
         let Some(rows) = &self.mesh_rows else { return false };
-        if words[..MESH_ROW_WORDS.start] != rows.words[..MESH_ROW_WORDS.start]
-            || words[MESH_ROW_WORDS.end..mesh_row(1).start] != rows.words[MESH_ROW_WORDS.end..mesh_row(1).start]
+        let varying = if deferred { MATERIAL_WORDS } else { MESH_ROW_WORDS };
+        if words[..varying.start] != rows.words[..varying.start]
+            || words[varying.end..mesh_row(1).start] != rows.words[varying.end..mesh_row(1).start]
         {
             return false;
         }
         if rows.count == 1 {
+            let masked = self.quad_hidden != 0 && rows.vk.quad_mask_on_card().is_none();
             let Some(grid) = self.reserve_mesh_grid(rows.address, range.address) else { return false };
-            if !self.resolve_graphics(pso, 0, false, true) {
+            if !self.resolve_graphics(pso, 0, masked, true) {
                 return false;
             }
             let rows = self.mesh_rows.as_mut().unwrap();
@@ -2560,9 +2572,14 @@ impl CommandList {
             self.sync_dynamic_state(vk, true);
         }
         let rows = self.mesh_rows.as_mut().unwrap();
-        rows.words[mesh_row(rows.count)].copy_from_slice(&words[MESH_ROW_WORDS]);
+        let (range, limit) = if deferred {
+            (material_row(rows.count), MATERIAL_DRAW_COUNT)
+        } else {
+            (mesh_row(rows.count), MESH_ROW_COUNT)
+        };
+        rows.words[range].copy_from_slice(&words[varying]);
         rows.count += 1;
-        if rows.count == MESH_ROW_COUNT {
+        if rows.count == limit {
             self.flush_mesh_rows();
         }
         true
@@ -2668,9 +2685,9 @@ impl CommandList {
         let masked = quad_on_card.is_none() && self.quad_hidden != 0;
         let packed = match call {
             DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 }
-                if count.address == 0 && range.size == 12 && quad_mask == sample_mask::ALL
-                    && self.targets.shadow_map()
-                    && pso.mesh_rows() && pso.writes_depth() && self.mesh_rows_allowed() => Some(range.address),
+                if count.address == 0 && range.size == 12 && (self.targets.count == 6 || quad_mask == sample_mask::ALL)
+                    && self.targets.mesh_pass(vk.host_gfx) && self.mesh_rows_allowed()
+                    && pso.batches_mesh(&self.targets) => Some(range.address),
             _ => None,
         };
         if !self.resolve_graphics(pso, topology_type, masked, false)
@@ -2711,10 +2728,12 @@ impl CommandList {
         if let Some(address) = packed {
             let mut words = [0; 64];
             self.fill_stage_file(&mut words[..32], pso.users[0], true);
+            words[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
             self.mesh_rows = Some(MeshRows {
                 vk,
                 address,
                 grid: None,
+                quad_mask,
                 resolved: self.graphics.resolved,
                 serial: pso.serial,
                 count: 1,
@@ -5201,7 +5220,10 @@ extern "win64" fn shading_rate_x(_: This, settings: *const u8) {
     }
 }
 extern "win64" fn sample_mask_x(this: This, mask: u64) {
-    let l = list(this);
+    let l = staging(this);
+    if l.mesh_rows.is_some() && l.targets.count != 6 {
+        l.flush_mesh_rows();
+    }
     l.sample_mask = mask;
     l.pipeline_after_mask = false;
     if mask != sample_mask::ALL

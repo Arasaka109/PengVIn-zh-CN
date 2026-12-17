@@ -82,29 +82,33 @@ extern "win64" fn register(movie: *mut Movie, buffers: usize, b: usize, c: usize
         return result;
     }
     playing().get_or_insert_with(HashMap::new).insert(movie as usize, buffers);
-    if super::will_skip(movie) {
-        for set in black(buffers) {
-            refresh(buffers, set);
-        }
+    if super::will_skip(movie)
+        && let Some(set) = black(buffers)
+    {
+        refresh(buffers, set);
     }
     result
 }
 
-/// Each plane's byte for a black picture: Y, cR, cB, A (opaque), H.
-const BLACK: [u8; PLANES] = [0, 128, 128, 255, 0];
+/// Each plane's byte for a black picture: Y, cR, cB, A, H. A = 0: a skipped movie with an alpha plane covers nothing.
+const BLACK: [u8; PLANES] = [0, 128, 128, 0, 0];
 
-/// Writes every set's planes as a black picture; returns the sets written.
-fn black(buffers: usize) -> std::ops::Range<u32> {
-    let sets = 0..word(buffers).min(MOST_SETS);
-    for set in sets.clone() {
-        for (plane, value) in planes(buffers, set).zip(BLACK) {
-            if plane.buffer != 0 {
-                // SAFETY: the title registered these planes with the DLL, which writes them with the CPU.
-                unsafe { std::ptr::write_bytes(plane.buffer as *mut u8, value, plane.bytes as usize) };
-            }
+/// The set the title draws (`+0x14`), if the frame buffers hold it.
+fn current(buffers: usize) -> Option<u32> {
+    let set = word(buffers + 0x14);
+    (set < word(buffers).min(MOST_SETS)).then_some(set)
+}
+
+/// Writes the set the title draws as a black picture: a skipped movie never decodes, so the title never moves on from it.
+fn black(buffers: usize) -> Option<u32> {
+    let set = current(buffers)?;
+    for (plane, value) in planes(buffers, set).zip(BLACK) {
+        if plane.buffer != 0 {
+            // SAFETY: the title registered these planes with the DLL, which writes them with the CPU.
+            unsafe { std::ptr::write_bytes(plane.buffer as *mut u8, value, plane.bytes as usize) };
         }
     }
-    sets
+    Some(set)
 }
 
 fn refresh(buffers: usize, set: u32) {
@@ -117,8 +121,7 @@ fn decoded(movie: *mut Movie) {
     let Some(buffers) = playing().as_ref().and_then(|m| m.get(&(movie as usize)).copied()) else {
         return;
     };
-    let set = word(buffers + 0x14);
-    if set < word(buffers).min(MOST_SETS) {
+    if let Some(set) = current(buffers) {
         refresh(buffers, set);
     }
 }
@@ -150,7 +153,8 @@ extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usiz
 mod tests {
     use super::*;
 
-    /// A title's frame buffers: `sets` sets declared, three laid out, each plane with a guard byte after it.
+    /// A title's frame buffers: `sets` sets declared, three laid out, the title on `current`. Each plane has a guard
+    /// byte after it; every set's H plane is absent, as in a movie without one.
     struct Buffers {
         header: Vec<u8>,
         planes: Vec<Vec<u8>>,
@@ -159,12 +163,14 @@ mod tests {
     const PITCH: u32 = 8;
     const HEIGHTS: [u32; 2] = [4, 2];
     const GUARD: u8 = 0x5a;
+    const H: usize = 4;
 
-    fn buffers(sets: u32) -> Buffers {
+    fn buffers(sets: u32, current: u32) -> Buffers {
         let mut header = vec![0u8; SETS_AT + MOST_SETS as usize * SET];
         header[0..4].copy_from_slice(&sets.to_le_bytes());
         header[8..12].copy_from_slice(&HEIGHTS[0].to_le_bytes());
         header[0x10..0x14].copy_from_slice(&HEIGHTS[1].to_le_bytes());
+        header[0x14..0x18].copy_from_slice(&current.to_le_bytes());
         let mut planes = Vec::new();
         for set in 0..MOST_SETS as usize {
             for p in 0..PLANES {
@@ -175,7 +181,8 @@ mod tests {
                 };
                 let mut plane = vec![GUARD; (PITCH * height) as usize + 1];
                 let at = SETS_AT + set * SET + p * PLANE;
-                header[at..at + 8].copy_from_slice(&(plane.as_mut_ptr() as u64).to_le_bytes());
+                let buffer = if p == H { 0 } else { plane.as_mut_ptr() as u64 };
+                header[at..at + 8].copy_from_slice(&buffer.to_le_bytes());
                 header[at + 0xc..at + 0x10].copy_from_slice(&PITCH.to_le_bytes());
                 planes.push(plane);
             }
@@ -183,31 +190,92 @@ mod tests {
         Buffers { header, planes }
     }
 
-    #[test]
-    fn a_skipped_movie_s_declared_sets_are_black_to_their_last_row_and_no_further() {
-        for sets in [0, 1, 2, 3, 4] {
-            let mut b = buffers(sets);
-            let written = black(b.header.as_mut_ptr() as usize);
-            let declared = sets.min(MOST_SETS);
-            assert_eq!(written, 0..declared, "{sets} sets declared");
-            for (i, plane) in b.planes.iter().enumerate() {
-                let (set, p) = (i / PLANES, i % PLANES);
-                let (body, guard) = plane.split_at(plane.len() - 1);
-                let want = if (set as u32) < declared {
-                    [0, 128, 128, 255, 0][p]
-                } else {
-                    GUARD
-                };
-                assert!(
-                    body.iter().all(|&v| v == want),
-                    "{sets} sets declared: set {set} plane {p} holds {body:?}"
-                );
-                assert_eq!(
-                    guard,
-                    [GUARD],
-                    "{sets} sets declared: set {set} plane {p} written past its end"
+    /// The set whose planes were written black, checking that none was written in part or past its end.
+    fn blackened(b: &Buffers) -> Option<usize> {
+        let mut black = None;
+        for (i, plane) in b.planes.iter().enumerate() {
+            let (set, p) = (i / PLANES, i % PLANES);
+            let (body, guard) = plane.split_at(plane.len() - 1);
+            assert_eq!(guard, [GUARD], "set {set} plane {p} written past its end");
+            if p == H || body.iter().all(|&v| v == GUARD) {
+                continue;
+            }
+            let want = [0, 128, 128, 0][p];
+            assert!(
+                body.iter().all(|&v| v == want),
+                "set {set} plane {p} holds {body:?}"
+            );
+            assert!(
+                black.is_none_or(|s| s == set),
+                "sets {black:?} and {set} both written"
+            );
+            black = Some(set);
+        }
+        if let Some(set) = black {
+            for p in 0..H {
+                assert_ne!(
+                    b.planes[set * PLANES + p][0],
+                    GUARD,
+                    "set {set} plane {p} left as it was"
                 );
             }
+        }
+        black
+    }
+
+    #[test]
+    fn a_skipped_movie_s_current_set_alone_is_made_black() {
+        let cases = [
+            ("the first set", 3, 0, Some(0)),
+            ("the last set", 3, 2, Some(2)),
+            ("a set past those declared", 2, 2, None),
+            ("a set past those laid out", 4, 3, None),
+        ];
+        for (name, sets, current, want) in cases {
+            let mut b = buffers(sets, current);
+            let written = black(b.header.as_mut_ptr() as usize);
+            assert_eq!(written, want.map(|s| s as u32), "{name}");
+            assert_eq!(blackened(&b), want, "{name}");
+        }
+    }
+
+    extern "win64" fn registered(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        1
+    }
+
+    fn movie(width: u32, height: u32, frames: u32) -> Movie {
+        Movie {
+            width,
+            height,
+            frames,
+            frame_num: 0,
+            last_frame_num: 0,
+            frame_rate: 0,
+            frame_rate_div: 0,
+            read_error: 0,
+            open_flags: 0,
+        }
+    }
+
+    // The only test that sets the module's statics: the original export and the skip mode.
+    #[test]
+    fn registering_a_skipped_movie_s_frame_buffers_makes_them_black() {
+        ORIGINALS[REGISTER].store(registered as Export as usize, Ordering::Release);
+        super::super::MODE.store(super::super::SkipBink::Intro as u8, Ordering::Relaxed);
+        // Held together: a skip is decided once for each movie's address.
+        let mut cases = [
+            ("the intro, skipped", movie(3840, 2160, 450), Some(1)),
+            ("another movie, played", movie(1920, 1080, 450), None),
+        ];
+        for (name, m, want) in &mut cases {
+            let (name, want) = (*name, *want);
+            let mut b = buffers(3, 1);
+            let result = register(m, b.header.as_mut_ptr() as usize, 0, 0);
+            assert_eq!(
+                result, 1,
+                "{name}: the title's call answered as the DLL did"
+            );
+            assert_eq!(blackened(&b), want, "{name}");
         }
     }
 }

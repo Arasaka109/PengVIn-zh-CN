@@ -41,9 +41,162 @@ pengvin_core::bounded!(
     slider 0.0 ..= 1.0 by 0.05
 );
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightBarColor {
+    #[default]
+    Title,
+    Blue,
+    Cyan,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Pink,
+    Purple,
+    White,
+}
+
+impl LightBarColor {
+    pub const ALL: [Self; 10] = [
+        Self::Title,
+        Self::Blue,
+        Self::Cyan,
+        Self::Green,
+        Self::Yellow,
+        Self::Orange,
+        Self::Red,
+        Self::Pink,
+        Self::Purple,
+        Self::White,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Blue => "Blue",
+            Self::Cyan => "Cyan",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Pink => "Pink",
+            Self::Purple => "Purple",
+            Self::White => "White",
+        }
+    }
+}
+
+impl pengvin_core::config::Setting for LightBarColor {
+    fn shape() -> pengvin_core::config::Shape {
+        pengvin_core::config::Shape::Choice {
+            options: Self::ALL
+                .iter()
+                .map(|v| pengvin_core::config::Choice::new(v, v.label()))
+                .collect(),
+            open: false,
+        }
+    }
+}
+
+pub fn light_bar_color() -> LightBarColor {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .light_bar_color
+}
+
+pub fn set_light_bar_color(value: LightBarColor) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.light_bar_color != value {
+        state.light_bar_color = value;
+        state.refresh_light_bar();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightBarLevel {
+    #[default]
+    Custom,
+    Off,
+    Quarter,
+    Half,
+    ThreeQuarters,
+    Full,
+}
+
+impl LightBarLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Custom,
+        Self::Off,
+        Self::Quarter,
+        Self::Half,
+        Self::ThreeQuarters,
+        Self::Full,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Off => "Off",
+            Self::Quarter => "25%",
+            Self::Half => "50%",
+            Self::ThreeQuarters => "75%",
+            Self::Full => "100%",
+        }
+    }
+}
+
+impl pengvin_core::config::Setting for LightBarLevel {
+    fn shape() -> pengvin_core::config::Shape {
+        pengvin_core::config::Shape::Choice {
+            options: Self::ALL
+                .iter()
+                .map(|v| pengvin_core::config::Choice::new(v, v.label()))
+                .collect(),
+            open: false,
+        }
+    }
+}
+
+pub fn light_bar_level() -> LightBarLevel {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .light_bar_level
+}
+
+pub fn set_light_bar_level(value: LightBarLevel) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.light_bar_level != value {
+        state.light_bar_level = value;
+        state.refresh_light_bar();
+    }
+}
+
+/// Pending menu choices must survive title output updates without changing the
+/// saved settings that the menu compares against when it closes.
+#[derive(Clone, Copy)]
+pub struct LightBarPreview {
+    pub color: LightBarColor,
+    pub level: LightBarLevel,
+    pub brightness: LightBarBrightness,
+}
+
+pub fn preview_light_bar(preview: Option<LightBarPreview>) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if preview.is_some() || state.preview.is_some() {
+        state.preview = preview;
+        state.refresh_light_bar();
+        tracing::info!(rgb = ?state.out.light_bar, preview = preview.is_some(), "pad effects: light bar output");
+    }
+}
+
 static STATE: Mutex<State> = Mutex::new(State {
     records: [None, None],
     dirty: false,
+    light_bar_color: LightBarColor::Title,
+    light_bar_level: LightBarLevel::Custom,
+    preview: None,
     raw_light_bar: None,
     out: Output {
         triggers: [None, None],
@@ -55,6 +208,9 @@ static STATE: Mutex<State> = Mutex::new(State {
 struct State {
     records: [Option<Trigger>; 2],
     dirty: bool,
+    light_bar_color: LightBarColor,
+    light_bar_level: LightBarLevel,
+    preview: Option<LightBarPreview>,
     raw_light_bar: Option<[u8; 3]>,
     out: Output,
 }
@@ -145,10 +301,43 @@ impl State {
         true
     }
 
+    fn refresh_light_bar(&mut self) {
+        self.apply_light_bar(light_bar_brightness().get());
+        if SHOW.load(Ordering::Relaxed) {
+            crate::sony_pad::show(self.out);
+        }
+    }
+
     fn apply_light_bar(&mut self, brightness: f32) {
-        self.out.light_bar = match self.raw_light_bar {
+        let (color, level, brightness) = match self.preview {
+            Some(p) => (p.color, p.level, p.brightness.get()),
+            None => (self.light_bar_color, self.light_bar_level, brightness),
+        };
+        let brightness = match level {
+            LightBarLevel::Custom => brightness,
+            LightBarLevel::Off => 0.0,
+            LightBarLevel::Quarter => 0.25,
+            LightBarLevel::Half => 0.5,
+            LightBarLevel::ThreeQuarters => 0.75,
+            LightBarLevel::Full => 1.0,
+        };
+        let rgb = match color {
+            LightBarColor::Title => self.raw_light_bar,
+            LightBarColor::Blue => Some([0, 0, 255]),
+            LightBarColor::Cyan => Some([0, 255, 255]),
+            LightBarColor::Green => Some([0, 255, 0]),
+            LightBarColor::Yellow => Some([255, 255, 0]),
+            LightBarColor::Orange => Some([255, 96, 0]),
+            LightBarColor::Red => Some([255, 0, 0]),
+            LightBarColor::Pink => Some([255, 0, 96]),
+            LightBarColor::Purple => Some([128, 0, 255]),
+            LightBarColor::White => Some([255, 255, 255]),
+        };
+        self.out.light_bar = match rgb {
             Some(rgb) => Some(scale_light_bar(rgb, brightness)),
-            None if brightness < 1.0 => Some(scale_light_bar(LIGHT_BAR_DEFAULT, brightness)),
+            None if brightness < 1.0 || self.out.light_bar.is_some() => {
+                Some(scale_light_bar(LIGHT_BAR_DEFAULT, brightness))
+            }
             None => None,
         };
         if brightness < 1.0 || self.out.player_indicator.is_some() {
@@ -268,13 +457,11 @@ pub fn set_light_bar_brightness(brightness: LightBarBrightness) {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let rgb = state.raw_light_bar.unwrap_or(LIGHT_BAR_DEFAULT);
-    state.out.light_bar = Some(scale_light_bar(rgb, level));
-    state.out.player_indicator = Some(player_indicator_for(level));
-    if SHOW.load(Ordering::Relaxed) {
-        crate::sony_pad::show(state.out);
-    }
-    tracing::info!(brightness = level, "pad effects: light bar brightness updated");
+    state.refresh_light_bar();
+    tracing::info!(
+        brightness = level,
+        "pad effects: light bar brightness updated"
+    );
 }
 
 extern "win64" fn hook(pad: usize, list: *const EffectList) {
@@ -330,7 +517,9 @@ pub unsafe fn install_asked(base: usize, size: usize) {
     if let Err(error) =
         // SAFETY: the slot's 8 bytes lie in the mapped image (checked against `size`), which has
         // yet to run per the caller, and nothing else holds a reference to them.
-        unsafe { pengvin_linux::mem::patch(at, target.len(), |slot| slot.copy_from_slice(&target)) }
+        unsafe {
+            pengvin_linux::mem::patch(at, target.len(), |slot| slot.copy_from_slice(&target))
+        }
     {
         tracing::warn!(%error, "pad effects: could not patch the title's effect slot");
         return;
@@ -358,6 +547,9 @@ mod tests {
         let mut state = State {
             records: [None, None],
             dirty: false,
+            light_bar_color: LightBarColor::Title,
+            light_bar_level: LightBarLevel::Custom,
+            preview: None,
             raw_light_bar: None,
             out: Output::default(),
         };
@@ -402,10 +594,46 @@ mod tests {
     }
 
     #[test]
+    fn light_bar_preview_survives_title_updates_and_keeps_the_saved_color() {
+        let mut state = State {
+            records: [None; 2],
+            dirty: false,
+            light_bar_color: LightBarColor::Title,
+            light_bar_level: LightBarLevel::Full,
+            preview: None,
+            raw_light_bar: None,
+            out: Output::default(),
+        };
+        let preview = LightBarPreview {
+            color: LightBarColor::Blue,
+            level: LightBarLevel::Custom,
+            brightness: LightBarBrightness::new(0.85).unwrap(),
+        };
+        state.preview = Some(preview);
+        state.refresh_light_bar();
+        assert_eq!(state.out.light_bar, Some([0, 0, 217]));
+        state.raw_light_bar = Some([12, 24, 36]);
+        state.apply_light_bar(1.0);
+        assert_eq!(state.out.light_bar, Some([0, 0, 217]));
+        state.preview = Some(LightBarPreview {
+            level: LightBarLevel::Off,
+            ..preview
+        });
+        state.refresh_light_bar();
+        assert_eq!(state.out.light_bar, Some([0; 3]));
+        state.preview = None;
+        state.refresh_light_bar();
+        assert_eq!(state.out.light_bar, Some([12, 24, 36]));
+    }
+
+    #[test]
     fn light_bar_dims_turns_off_and_restores_titles_color() {
         let mut state = State {
             records: [None, None],
             dirty: false,
+            light_bar_color: LightBarColor::Title,
+            light_bar_level: LightBarLevel::Custom,
+            preview: None,
             raw_light_bar: None,
             out: Output::default(),
         };
@@ -429,6 +657,23 @@ mod tests {
         state.apply_light_bar(0.0);
         assert_eq!(state.out.light_bar, Some([0, 0, 0]));
 
+        state.light_bar_color = LightBarColor::Purple;
+        state.light_bar_level = LightBarLevel::Half;
+        state.apply_light_bar(0.0);
+        assert_eq!(state.out.light_bar, Some([64, 0, 128]));
+        fields[8..11].copy_from_slice(&[40, 80, 120]);
+        apply(&mut state, 1, &fields);
+        state.apply_light_bar(0.8);
+        assert_eq!(state.out.light_bar, Some([64, 0, 128]));
+        state.light_bar_level = LightBarLevel::Off;
+        state.apply_light_bar(1.0);
+        assert_eq!(state.out.light_bar, Some([0; 3]));
+        state.light_bar_color = LightBarColor::Title;
+        state.light_bar_level = LightBarLevel::Custom;
+        state.apply_light_bar(0.5);
+        assert_eq!(state.out.light_bar, Some([20, 40, 60]));
+        fields[8..11].copy_from_slice(&[100, 200, 40]);
+        apply(&mut state, 1, &fields);
         state.apply_light_bar(1.0);
         assert_eq!(state.out.light_bar, Some([100, 200, 40]));
         assert_eq!(state.out.player_indicator, Some((0x04, 0)));

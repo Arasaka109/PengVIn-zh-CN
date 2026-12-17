@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
-unstable_base=fd79154f5e0d66a3c52ca7b4d4213b3aa2317769
+unstable_base=0d6d2b3297c3e7577b668da5550281569ba79e4c
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -52,17 +52,26 @@ require_build_tools() {
 }
 
 sync_release() {
-  rad node status --only nid >/dev/null 2>&1 || stop "Start Radicle with 'rad node start'."
   progress sync
+  # A node that was offline works through the network's backlog first, and answers nothing until it is done.
+  # A stopped node refuses at once.
+  local asked limit=120 give_up=$((SECONDS + 180)) peers=()
+  if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
+  until asked=$SECONDS; rad node status --only nid >/dev/null 2>&1; do
+    ((SECONDS - asked >= 5)) || stop "Start Radicle with 'rad node start'."
+    ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
+  done
   if [[ ! -d $store ]]; then
     [[ $sources == false ]] || return 0
     rad seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
   fi
-  local limit=120 duration=90s peers=()
-  if [[ $sources == true || ${1:-} == retry ]]; then limit=15; duration=10s; fi
   if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
-  timeout -k 3 "$limit" rad sync --fetch --replicas 1 "${peers[@]}" --timeout "$duration" --signed-refs-feature-level parent "rad:$rid" >&2 ||
-    stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
+  # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
+  # Every run looks up the seeds again, so one found since the last run gets its turn.
+  until timeout -k 3 "$limit" rad sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2; do
+    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
+    sleep 3
+  done
 }
 
 read_signed() {

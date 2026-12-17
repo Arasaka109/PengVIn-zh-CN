@@ -1840,7 +1840,7 @@ impl SwapchainPresenter {
             }
             None => CompositionTiming::Unavailable,
         };
-        self.ctx.graphics_queue().submit2(self.ctx, &[submit], fence)
+        self.ctx.graphics_queue().submit_marked(self.ctx, &[submit], fence, true)
             .inspect_err(|_| {
                 self.hud.invalidate_upload();
                 self.menu_overlay.invalidate_upload(slot);

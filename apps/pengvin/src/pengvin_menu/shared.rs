@@ -17,6 +17,8 @@ pub const ADAPTIVE_TRIGGERS: &str = "input.adaptive_triggers";
 pub const TRIGGER_STRENGTH: &str = "input.trigger_strength";
 pub const RUMBLE_STRENGTH: &str = "input.rumble_strength";
 pub const HAPTICS_STRENGTH: &str = "input.haptics_strength";
+pub const LIGHT_BAR_COLOR: &str = "input.light_bar_color";
+pub const LIGHT_BAR_LEVEL: &str = "input.light_bar_level";
 pub const LIGHT_BAR_BRIGHTNESS: &str = "input.light_bar_brightness";
 pub const CONTROLLER_SPEAKER: &str = "audio.controller_speaker";
 pub const FULLSCREEN: &str = "display.fullscreen";
@@ -91,6 +93,8 @@ pub const KEYS: &[&str] = &[
     TRIGGER_STRENGTH,
     RUMBLE_STRENGTH,
     HAPTICS_STRENGTH,
+    LIGHT_BAR_COLOR,
+    LIGHT_BAR_LEVEL,
     LIGHT_BAR_BRIGHTNESS,
     CONTROLLER_SPEAKER,
     FRAME_START,

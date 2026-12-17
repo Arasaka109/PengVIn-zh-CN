@@ -172,12 +172,22 @@ pub unsafe fn submit2(
     submits: &[VkSubmitInfo2],
     fence: VkFence,
 ) -> VkResult {
+    unsafe { submit_marked(ctx, queue, submits, fence, false) }
+}
+
+pub(super) unsafe fn submit_marked(
+    ctx: &VkContext,
+    queue: VkQueue,
+    submits: &[VkSubmitInfo2],
+    fence: VkFence,
+    composition: bool,
+) -> VkResult {
     match ACTIVE.load(Ordering::Acquire) {
         PREDICT if !submits.is_empty() => {
             if let Some(Some(p)) = PACER.get()
                 && std::ptr::eq(p.ctx, ctx)
             {
-                return unsafe { p.submit2(queue, submits, fence) };
+                return unsafe { p.submit2(queue, submits, fence, composition) };
             }
         }
         WAIT if submits.iter().any(|s| s.commandBufferInfoCount != 0)
@@ -317,6 +327,10 @@ struct Controller {
     prev_input_begin: u64,
     queuing_delay: i64,
     recalibrate_when: u64,
+    span: u64,
+    adjust: i64,
+    prior_end_ns: u64,
+    reserve_ns: u64,
 }
 
 impl Controller {
@@ -337,8 +351,37 @@ impl Controller {
         self.queuing_delay = -self.queuing_delay / 4 + (min_delay as i64) / 2;
     }
 
+    fn on_span(&mut self, span: u64, delay: u64, late: u64, smooth: bool) {
+        let previous = self.span.saturating_add_signed(self.adjust);
+        self.span = if self.span == 0 {
+            span
+        } else {
+            let observed = span.min(self.span + self.span / 8);
+            (self.span * 2 + observed) / 3
+        };
+        let target = (self.span / 3).clamp(3 * ONE_MS_NS, 7 * ONE_MS_NS);
+        let slack = (self.span / 5).min(5 * ONE_MS_NS);
+        let need = late.max(slack.saturating_sub(delay)).min(slack);
+        self.reserve_ns = need.max(self.reserve_ns * 3 / 4);
+        let credit = self.reserve_ns.saturating_sub(delay / 2);
+        let error = delay as i64 - target as i64;
+        let min = -(self.span as i64 / 3);
+        self.adjust = (error / 6 - credit as i64).clamp(min, 1_200_000);
+        if smooth && previous != 0 {
+            let margin = (self.span / 64 + error.unsigned_abs() / 16).clamp(125_000, 700_000);
+            let shorten = if late != 0 || delay < ONE_MS_NS { (self.span / 6).max(margin) } else { margin };
+            let extend = if delay > target + 2 * ONE_MS_NS { 1_200_000 } else { margin };
+            let demand = self.span.saturating_add_signed(self.adjust);
+            let next = demand.clamp(previous.saturating_sub(shorten), previous.saturating_add(extend));
+            self.adjust = (next as i64 - self.span as i64).clamp(min, 1_200_000);
+        }
+    }
+
     /// Compute the target inter-input delay in nanoseconds, honoring `interval_ns` (exact cap, 0 = uncapped).
     fn wait_time(&self, interval_ns: u64) -> u64 {
+        if self.span != 0 {
+            return self.span.saturating_add_signed(self.adjust).max(interval_ns);
+        }
         let slack = self.deviation.min(ONE_MS_NS) as i64;
         let delay = (self.avg_frame_time as i64 + self.queuing_delay - slack).max(0) as u64;
         delay.max(interval_ns)
@@ -360,6 +403,8 @@ impl Controller {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameRecord {
+    bookends: bool,
+    composition: Option<usize>,
     signal_value: u64,
     pairs: usize,
     incomplete: bool,
@@ -374,6 +419,7 @@ struct QuerySlot {
 }
 
 struct PacerState {
+    edges: bool,
     enabled: bool,
     frames: VecDeque<FrameRecord>,
     active_frame: Option<FrameRecord>,
@@ -527,6 +573,7 @@ impl GpuPacer {
             cmd_buffers,
             semaphore,
             state: Mutex::new(PacerState {
+                edges: false,
                 enabled: false,
                 frames: VecDeque::with_capacity(MAX_FRAMES),
                 active_frame: None,
@@ -566,6 +613,7 @@ impl GpuPacer {
         };
         st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.timestamp_period_ns));
         st.active_frame = Some(FrameRecord::default());
+        st.edges = self.ctx.host().gfx11_0() || self.ctx.radeon_8060s();
         st.enabled = true;
         ACTIVE.store(PREDICT, Ordering::Release);
         tracing::info!("GPU-Timed: pacing title frames from graphics timestamps");
@@ -607,6 +655,7 @@ impl GpuPacer {
         queue: VkQueue,
         submits: &[VkSubmitInfo2],
         fence: VkFence,
+        composition: bool,
     ) -> VkResult {
         let raw = || unsafe {
             (self.ctx.dev.queue_submit2)(queue, submits.len() as u32, submits.as_ptr(), fence)
@@ -623,6 +672,13 @@ impl GpuPacer {
             drop(st);
             return raw();
         };
+        if frame.pairs == 0 {
+            frame.bookends = st.edges;
+        }
+        if frame.bookends && frame.pairs != 0 && !composition && frame.composition.is_none() {
+            drop(st);
+            return raw();
+        }
         if frame.incomplete
             || frame.pairs + pairs > MAX_SUBMISSIONS / 2
             || st.queries.len() + pairs > MAX_SUBMISSIONS
@@ -634,6 +690,9 @@ impl GpuPacer {
             return raw();
         }
 
+        if frame.bookends && composition {
+            frame.composition = Some(frame.pairs + pairs - 1);
+        }
         let signal_value = st.semaphore_value + 1;
         let mut wrapped = SmallVec::<[VkSubmitInfo2; 4]>::from_slice(submits);
         let total = submits
@@ -774,6 +833,39 @@ impl GpuPacer {
                     *stamp = calibration.ticks_near(*stamp, now, bits);
                 }
             }
+            if frame.bookends {
+                let Some(last) = frame.composition.filter(|&i| i > 0 && i + 1 == frame.pairs) else {
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).edges = false;
+                    ctrl.span = 0;
+                    continue;
+                };
+                let ticks = stamps[2 * last + 1].saturating_sub(stamps[0]);
+                let span = (ticks as f64 * calibration.timestamp_period_ns) as u64;
+                if span == 0 || span > MAX_FRAME_TIME_NS {
+                    continue;
+                }
+                let lag = |i: usize| {
+                    calibration.device_to_host_ns(stamps[2 * i])
+                        .saturating_sub(slots[i].submit_ts as i64)
+                        .max(0) as u64
+                };
+                let head = lag(0).min(MAX_FRAME_TIME_NS);
+                let tail = lag(last).min(MAX_FRAME_TIME_NS);
+                let delay = head.min(tail);
+                let late = if ctrl.prior_end_ns == 0 {
+                    0
+                } else {
+                    slots[0].submit_ts.saturating_sub(ctrl.prior_end_ns).min(span)
+                };
+                ctrl.prior_end_ns = calibration.device_to_host_ns(stamps[2 * last + 1]).max(0) as u64;
+                ctrl.on_span(span, delay, late, self.ctx.host().gfx11_0());
+                crate::light::pacer(span, delay);
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.evaluated += 1;
+                stats.max_queuing_ns = stats.max_queuing_ns.max(delay);
+                continue;
+            }
+            ctrl.span = 0;
             submit_stats(&slots, stamps, calibration.timestamp_period_ns);
             if let Some((duration, delay)) = compute_frame_metrics(&slots, stamps, &calibration) {
                 crate::light::pacer(duration, delay);

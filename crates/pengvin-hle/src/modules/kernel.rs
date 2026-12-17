@@ -437,6 +437,9 @@ fn pin_worker_core(
 
     let cores = CORES
         .get_or_init(|| {
+            if let Some(groups) = pengvin_gpu::topology::plan().sim_groups {
+                return Some(std::array::from_fn(|i| groups[i / (WORKERS / 2)]));
+            }
             let mut cores = Vec::new();
             let mut covered = cpu::CpuSet::new();
             for cpu in cpu::host().0.cpus.iter().filter(|c| sim.contains(c.id)) {

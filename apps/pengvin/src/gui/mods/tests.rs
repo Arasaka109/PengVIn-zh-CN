@@ -133,7 +133,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
         // Without a source, each says why and none can be switched on.
         app.mods.borrow_mut().source = Some(Err("No source here.".into()));
         app.fill_mods_now();
-        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/kerosene"] {
+        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"] {
             let offer = row(key).unwrap_or_else(|| panic!("{case}: no {key} row"));
             assert!(offer.offered && !offer.switchable && offer.problem == "No source here.", "{case}: {offer:?}");
         }
@@ -215,7 +215,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 
     let offered = rows(Ok(None));
     let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/kerosene"]);
+    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"]);
     assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first")), "{offered:?}");
 
     let another_build = "PengVIn's source checkout holds another build. Update PengVIn, then try again.";
@@ -226,7 +226,12 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
     std::fs::create_dir_all(root.join("villain-wear")).unwrap();
     std::fs::write(root.join("Kerosene.so.disabled"), b"").unwrap();
     let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
-    assert_eq!(files, ["/cheat-menu", "/spotify-radio"]);
+    assert_eq!(files, ["/cheat-menu", "/spotify-radio", "/wasted-extender", "/radio-volume"]);
+
+    // One a player built and put there without a package: not offered beside it.
+    std::fs::write(root.join("libwasted_extender.so"), b"").unwrap();
+    let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
+    assert_eq!(files, ["/cheat-menu", "/spotify-radio", "/radio-volume"]);
 }
 
 #[test]
@@ -405,6 +410,119 @@ fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     std::fs::write(data.join("villain-wear-styles.tsv"), "ok\n").unwrap();
     app.fill_mods_now();
     assert_eq!(row(&wear_file).styles, pengvin_gui::StylePack::Other);
+}
+
+#[test]
+fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use crate::mod_browser::{Catalog, CatalogSnapshot, SourceKind};
+    use pengvin_gui::BrowserStatus;
+    use pengvin_gui::slint::Model;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(file.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    app.mods.borrow_mut().source = Some(Ok(()));
+    app.fill_mods_now();
+
+    let catalog = Catalog::parse(r#"{
+        "schema": 1,
+        "branch": "mods",
+        "updated": "2026-12-16",
+        "mods": [
+            {
+                "id": "vise",
+                "name": "VISE",
+                "version": "1.0.0",
+                "author": "letilav0",
+                "category": "Framework",
+                "summary": "Phone UI framework.",
+                "description": "Provides phone apps.",
+                "library": "libvise.so",
+                "path": "vise",
+                "workspace": true,
+                "requires": []
+            },
+            {
+                "id": "palmshift",
+                "name": "Palmshift",
+                "version": "0.1.1",
+                "author": "Piixell",
+                "category": "Phone App",
+                "summary": "Vehicle dealership phone app.",
+                "description": "Order cars on the phone.",
+                "library": "libpalmshift.so",
+                "path": "palmshift",
+                "workspace": false,
+                "requires": ["vise"],
+                "prebuilt": {
+                    "repo": "Piixell/Palmshift",
+                    "tag": "v0.1.1",
+                    "asset": "palmshift-linux-x86_64.tar.gz",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 1572864
+                }
+            }
+        ]
+    }"#).unwrap();
+
+    let snapshot = CatalogSnapshot {
+        source: SourceKind::Radicle,
+        commit: "1234567890abcdef1234567890abcdef12345678".into(),
+        catalog,
+    };
+
+    app.mods.borrow_mut().browser.loading_id = 1;
+    app.browser_loaded(1, Ok(snapshot));
+
+    let ui = app.mods_ui();
+    assert_eq!(ui.get_browser_source().as_str(), "Radicle");
+    assert_eq!(ui.get_browser_commit().as_str(), "123456789");
+    assert_eq!(ui.get_browser_items().row_count(), 2);
+
+    // Filter to Phone App category -> only Palmshift shows, marking VISE as missing dependency.
+    let phone_cat = app.mods.borrow().browser.categories.iter().position(|c| c == "Phone App").unwrap() as i32;
+    ui.set_browser_category(phone_cat);
+    app.show_browser(None);
+    assert_eq!(ui.get_browser_items().row_count(), 1);
+    let chosen = ui.get_browser_chosen();
+    assert_eq!(chosen.id.as_str(), "palmshift");
+    assert_eq!(chosen.status, BrowserStatus::Available);
+    assert_eq!(chosen.missing_deps_count, 1);
+    assert_eq!(chosen.requires_summary.as_str(), "VISE");
+    assert!(chosen.has_source);
+    assert!(chosen.has_prebuilt);
+    assert!(chosen.prebuilt_info.as_str().contains("github.com/Piixell/Palmshift"));
+    assert!(chosen.prebuilt_info.as_str().contains("1.5 MB"));
+    assert_eq!(ui.get_browser_deps().row_count(), 1);
+    let dep = ui.get_browser_deps().row_data(0).unwrap();
+    assert_eq!((dep.id.as_str(), dep.installed), ("vise", false));
+
+    // Clicking dependency VISE clears the restrictive category filter and selects VISE.
+    app.browser_select_id("vise");
+    assert_eq!(ui.get_browser_category(), 0);
+    assert_eq!(ui.get_browser_chosen().id.as_str(), "vise");
+    assert_eq!(ui.get_browser_required_by().row_count(), 1);
+    assert!(!ui.get_browser_has_installed_dependents());
+
+    // Simulate both mods installed and check reverse-dependent warning + removal.
+    package(&root, "vise", "VISE");
+    package(&root, "palmshift", "Palmshift");
+    app.refresh_browser_statuses();
+    app.show_browser(Some("vise".into()));
+    assert_eq!(ui.get_browser_chosen().status, BrowserStatus::Installed);
+    assert!(ui.get_browser_has_installed_dependents());
+
+    app.browser_remove("palmshift");
+    assert!(!root.join("palmshift").exists());
+    app.show_browser(Some("vise".into()));
+    assert!(!ui.get_browser_has_installed_dependents());
 }
 
 #[test]

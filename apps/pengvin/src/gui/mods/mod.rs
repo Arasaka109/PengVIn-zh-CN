@@ -1,6 +1,7 @@
 //! The Mods page: the libraries and plug-ins in the folder `title.mods` names, as the
 //! title's loader will see them, and the mods PengVIn builds itself while that folder lacks them.
 //! Files are inspected and renamed here, never loaded.
+mod browser;
 mod kerosene;
 mod library;
 mod offer;
@@ -33,6 +34,7 @@ pub(super) struct Shelf {
     source: Option<Result<(), String>>,
     reading: u64,
     reader: Reader,
+    browser: browser::BrowserState,
 }
 
 /// What a read of the page found, off the UI thread.
@@ -264,6 +266,10 @@ impl App {
             .chain(offers.into_iter().map(offer::Offer::row))
             .collect();
         self.show_mods(select);
+        if self.mods.borrow().browser.snapshot.is_some() {
+            self.refresh_browser_statuses();
+            self.show_browser(None);
+        }
     }
 
     /// Apply the search, the counts and the chosen row to what was last read.
@@ -517,10 +523,16 @@ impl App {
         let me = self.clone();
         ui.on_download_assets(move |row, include_fur| me.download_assets(&row, include_fur));
         self.wire_kerosene();
+        self.wire_browser();
         let me = self.clone();
         ui.on_launch(move |with_mods| {
             me.state.borrow_mut().without_mods = !with_mods;
             me.start(Activity::Playing);
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn kerosene_test_library(name: &str, author: &str) -> Vec<u8> {
+    kerosene::tests::library(name, author)
 }

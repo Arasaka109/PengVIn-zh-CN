@@ -736,6 +736,7 @@ type PfnCmdDraw = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32)
 type PfnCmdDrawIndexed = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32);
 type PfnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
 type PfnCmdDrawMeshTasksEXT = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+pub(super) type PfnCmdBufferScope = unsafe extern "system" fn(VkCommandBuffer, *const VkMemoryBarrier2) -> u32;
 type PfnCmdPipelineBarrier2 = unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo);
 type PfnCmdSetViewportWithCount =
     unsafe extern "system" fn(VkCommandBuffer, u32, *const VkViewport);
@@ -1103,6 +1104,7 @@ pub(crate) struct SpirvTranslateOptions {
     pub mesh_topology: u8,
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
+    pub mesh_draws: bool,
     pub ps_input_cntl: Vec<u32>,
     pub ps_input_splits: Vec<(u8, u8)>,
     pub vs_out_config: u32,
@@ -1145,6 +1147,7 @@ impl Default for SpirvTranslateOptions {
             mesh_topology: 2,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_draws: false,
             ps_input_cntl: Vec::new(),
             ps_input_splits: Vec::new(),
             vs_out_config: 0,
@@ -1234,6 +1237,7 @@ pub(crate) struct VkFns {
     pub cmd_dispatch: PfnCmdDispatch,
     pub cmd_draw_mesh_tasks_ext: Option<PfnCmdDrawMeshTasksEXT>,
     pub cmd_pipeline_barrier2: PfnCmdPipelineBarrier2,
+    pub cmd_buffer_scope: Option<PfnCmdBufferScope>,
     pub cmd_set_viewport_with_count: Option<PfnCmdSetViewportWithCount>,
     pub cmd_set_scissor_with_count: Option<PfnCmdSetScissorWithCount>,
     pub cmd_set_primitive_topology: Option<PfnCmdSetPrimitiveTopology>,
@@ -1425,6 +1429,7 @@ pub(crate) struct VkBackend {
     pub pipeline_layout: VkPipelineLayout,
     pub host_gfx: pengvin_shader::HostGfx,
     shader_target: pengvin_shader::Target,
+    gfx1151_buffers: bool,
     pub descriptors: crate::d3d12x::descriptors::DescriptorBackend,
     object_store: crate::d3d12x::object_store::ObjectStore,
     stage_set: crate::d3d12x::objects::StageSet,
@@ -1586,6 +1591,7 @@ fn load_backend_fns(
         cmd_draw_indexed: load!(required c"vkCmdDrawIndexed" => "Vulkan 1.0"),
         cmd_dispatch: load!(required c"vkCmdDispatch" => "Vulkan 1.0"),
         cmd_draw_mesh_tasks_ext: load!(c"vkCmdDrawMeshTasksEXT"),
+        cmd_buffer_scope: load!(c"vkCmdBufferScopePENGVIN"),
         cmd_pipeline_barrier2: load!(required c"vkCmdPipelineBarrier2", c"vkCmdPipelineBarrier2KHR" => "Vulkan 1.3 or VK_KHR_synchronization2"),
         cmd_set_viewport_with_count: load!(c"vkCmdSetViewportWithCount", c"vkCmdSetViewportWithCountEXT"),
         cmd_set_scissor_with_count: load!(c"vkCmdSetScissorWithCount", c"vkCmdSetScissorWithCountEXT"),
@@ -1762,6 +1768,10 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         return None;
     }
 
+    let gfx1151_buffers = ctx.radeon_8060s()
+        && shader_target.gfx == pengvin_shader::HostGfx::Gfx11
+        && shader_target.addresses == pengvin_shader::spirv::Addresses::Identity
+        && shader_target.descriptors == pengvin_shader::spirv::Descriptors::Raw;
     let gfx11_native_buffers = host.unified_memory() && crate::d3d12x::card_formats::gfx11_native_on(host.gfx11_0());
     tracing::info!(
         device = %ctx.device_name,
@@ -1775,6 +1785,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
         gfx11_native_buffers,
+        gfx1151_buffers,
         "d3d12x Vulkan 1.4 backend attached to single VkContext"
     );
 
@@ -1839,6 +1850,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         pipeline_layout,
         host_gfx,
         shader_target,
+        gfx1151_buffers,
         descriptors,
         object_store,
         stage_set: crate::d3d12x::objects::StageSet::graphics(
@@ -2329,6 +2341,7 @@ impl VkBackend {
         prologue_cmds: &[VkCommandBuffer],
         prologue_waits: &[(VkSemaphore, u64)],
         prologue_signals: &[(VkSemaphore, u64)],
+        ready: Option<(VkSemaphore, u64)>,
         cmds: &[VkCommandBuffer],
         waits: &[(VkSemaphore, u64)],
         signals: &[(VkSemaphore, u64)],
@@ -2336,7 +2349,7 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
         title: bool,
         mark: Option<crate::frame::PresentMark>,
-    ) -> Result<(), VkResult> {
+    ) -> Result<bool, VkResult> {
         if !super::queue::card_waits_running() {
             let (merged_cmds, merged_waits, merged_signals) = Self::merge_prologue_submission(
                 prologue_cmds,
@@ -2346,17 +2359,24 @@ impl VkBackend {
                 waits,
                 signals,
             );
+            if let Some(release) = ready {
+                let release = [release];
+                let copy = SubmitBatch::new(prologue_cmds, &merged_waits, &release, card_waits);
+                let main = SubmitBatch::new(cmds, &[], &merged_signals, &[]);
+                let timing = title.then(|| TitleBatch::new(true, &merged_signals, mark));
+                return self.send_batches_inner(lane, Some(&copy), &main, ordered_completion, timing, true).map(|_| true);
+            }
             let main = SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits);
             let timing = title.then(|| TitleBatch {
                 prefix_cmds: prologue_cmds.len(),
                 ..TitleBatch::new(false, &merged_signals, mark)
             });
-            return self.send_batches_inner(lane, None, &main, ordered_completion, timing, true);
+            return self.send_batches_inner(lane, None, &main, ordered_completion, timing, true).map(|_| false);
         }
         let prologue = SubmitBatch::new(prologue_cmds, prologue_waits, prologue_signals, card_waits);
         let main = SubmitBatch::new(cmds, waits, signals, card_waits);
         let timing = title.then(|| TitleBatch::new(true, signals, mark));
-        self.send_batches_inner(lane, Some(&prologue), &main, ordered_completion, timing, true)
+        self.send_batches_inner(lane, Some(&prologue), &main, ordered_completion, timing, true).map(|_| false)
     }
 
     fn queue_submit_batches(
@@ -3377,11 +3397,13 @@ pub(crate) fn shader_options(
         vs_out_config: opts.vs_out_config,
         mesh_statistics: opts.mesh_statistics,
         mesh_rows: opts.mesh_rows,
+        mesh_draws: opts.mesh_draws,
         mesh_topology: match opts.mesh_topology {
             0 => pengvin_shader::spirv::MeshTopology::Points,
             1 => pengvin_shader::spirv::MeshTopology::Lines,
             _ => pengvin_shader::spirv::MeshTopology::Triangles,
         },
+        gfx1151_buffers: !strip_custom_ext_for_validation && initialized().is_some_and(|vk| vk.gfx1151_buffers),
         card_formats: crate::d3d12x::card_formats::formats(),
         card_missed: crate::d3d12x::card_formats::missed(),
         table_cbvs: opts.table_cbvs.clone().into(),

@@ -259,6 +259,9 @@ struct UrgentPoolState {
 struct Clocks {
     lanes: Vec<LaneState>,
     prologue_sem: VkSemaphore,
+    readable: Option<VkSemaphore>,
+    readable_at: AtomicU64,
+    graphics_read: AtomicU64,
     prologue: Mutex<PrologueState>,
     urgent_pool: Mutex<UrgentPoolState>,
     queues: Mutex<[u32; LANES]>,
@@ -314,9 +317,17 @@ fn clocks() -> Option<&'static Clocks> {
                 .map(|_| vk.create_timeline_semaphore(0).map(|sem| LaneState::new(sem, 0)))
                 .collect::<Option<Vec<_>>>()?;
             let prologue_sem = vk.create_timeline_semaphore(0)?;
+            let readable = if vk.ctx.host().gfx11_0() {
+                vk.create_timeline_semaphore(0)
+            } else {
+                None
+            };
             Some(Clocks {
                 lanes,
                 prologue_sem,
+                readable,
+                readable_at: AtomicU64::new(0),
+                graphics_read: AtomicU64::new(0),
                 prologue: Mutex::new(PrologueState {
                     last: 0,
                     pools: [VK_NULL_HANDLE; LANES],
@@ -1926,6 +1937,7 @@ fn take_work<Z, I, R>(
 }
 
 struct RecordedPrologue {
+    descriptors_only: bool,
     cmd: VkCommandBuffer,
     inits: Vec<ImageInit>,
     used: crate::d3d12x::textures::RetileBatchHold,
@@ -1966,6 +1978,8 @@ fn record_prologue_body(
     } else {
         None
     };
+    let mut descriptors_only = inits.is_empty() && zeros.is_empty() && retiles.is_empty()
+        && compacts.is_empty() && vram.is_none() && streamed.is_none();
     let mut used = crate::d3d12x::textures::RetileBatchHold::with_capacity(retiles.len());
     if !retiles.is_empty() {
         memory_barrier(cmd);
@@ -1985,6 +1999,7 @@ fn record_prologue_body(
             commits = crate::d3d12x::bindless_split::record_prologue_commits_synced(vk, cmd);
             let late = crate::d3d12x::textures::take_promoted();
             if !late.is_empty() {
+                descriptors_only = false;
                 memory_barrier(cmd);
                 let mut last_pipeline = VK_NULL_HANDLE;
                 for r in late {
@@ -2003,6 +2018,7 @@ fn record_prologue_body(
     }
     vk.end_command_buffer(cmd);
     RecordedPrologue {
+        descriptors_only: descriptors_only && commits.is_some(),
         cmd,
         inits,
         used,
@@ -2918,24 +2934,32 @@ fn submit_inner(
                 lane_idle,
                 !super::queue::card_waits_running(),
             );
-            if can_inline {
-                if let Some(rec) = record_prologue_cmd(vk, &mut p, lane, done[lane], inits, zeros, pending, compacts, Tail::Prologue) {
-                    URGENT_QUEUE.sync_before_submit(wait_urgent_batch, rec.commits.is_some());
-                    inline_prologue = Some(Inline { rec, p });
+            let standalone = if !can_inline {
+                Some(if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) })
+            } else if title
+                && lane == GRAPHICS
+                && !lane_idle
+                && !must_graphics
+                && waits.is_empty()
+                && vk.ctx.host().gfx11_0()
+            {
+                let compute = work_lane(clocks, &done, lane);
+                (compute != GRAPHICS && done[compute] >= clocks.lanes[compute].claimed.load(Ordering::Acquire))
+                    .then_some(compute)
+            } else {
+                None
+            };
+            let target = standalone.unwrap_or(lane);
+            if let Some(rec) = record_prologue_cmd(vk, &mut p, target, done[target], inits, zeros, pending, compacts, Tail::Prologue) {
+                URGENT_QUEUE.sync_before_submit(wait_urgent_batch, rec.commits.is_some());
+                if standalone.is_some() {
+                    standalone_streamed = Some(submit_standalone_prologue(clocks, vk, &mut p, target, rec, None)?);
                 } else {
-                    drop(p);
-                    URGENT_QUEUE.wait_batch_submitted(wait_urgent_batch);
+                    inline_prologue = Some(Inline { rec, p });
                 }
             } else {
-                let target_lane = if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) };
-                if let Some(rec) = record_prologue_cmd(vk, &mut p, target_lane, done[target_lane], inits, zeros, pending, compacts, Tail::Prologue) {
-                    URGENT_QUEUE.sync_before_submit(wait_urgent_batch, rec.commits.is_some());
-                    let streamed = submit_standalone_prologue(clocks, vk, &mut p, target_lane, rec, None)?;
-                    standalone_streamed = Some(streamed);
-                } else {
-                    drop(p);
-                    URGENT_QUEUE.wait_batch_submitted(wait_urgent_batch);
-                }
+                drop(p);
+                URGENT_QUEUE.wait_batch_submitted(wait_urgent_batch);
             }
         }
     }
@@ -2961,13 +2985,26 @@ fn submit_inner(
     let mut all_waits = SmallVec::<[(VkSemaphore, u64); 4]>::from_slice(waits);
     let mirrored = crate::d3d12x::bindless_split::mirrored();
     let mut prologue_wait = 0;
+    let mut reading = 0;
     if (needs_prologue || mirrored) && inline_prologue.is_none() {
         let point = PROLOGUE_LAST.load(Ordering::Acquire);
         if point > clocks.lanes[lane].waited_prologue.load(Ordering::Relaxed)
             && prologue_pending(vk, clocks.prologue_sem, point)
         {
-            all_waits.push((clocks.prologue_sem, point));
-            prologue_wait = point;
+            if lane == GRAPHICS && mirrored && !present && staged.is_none()
+                && (title || submission_cmds.is_empty())
+                && clocks.readable_at.load(Ordering::Acquire) == point
+                && !super::queue::card_waits_running()
+                && let Some(sem) = clocks.readable
+            {
+                if clocks.graphics_read.load(Ordering::Relaxed) < point {
+                    reading = point;
+                    all_waits.push((sem, point));
+                }
+            } else {
+                all_waits.push((clocks.prologue_sem, point));
+                prologue_wait = point;
+            }
         }
     }
     if needs_prologue || mirrored {
@@ -3010,12 +3047,18 @@ fn submit_inner(
         }
         p_waits.extend(urgent_pending(clocks, vk));
         let p_signals = [(clocks.prologue_sem, point)];
+        let ready = clocks.readable.filter(|_| {
+            title && mirrored && rec.descriptors_only && lane != GRAPHICS && !vk.lane_is_dma(lane)
+                && !cmds.is_empty() && staged.is_none() && !super::queue::card_waits_running()
+                && all_waits.iter().any(|&(sem, at)| sem == clocks.lanes[GRAPHICS].sem && at != 0)
+        });
         crate::host_rt::submitting(lane, cmds, value);
-        sent_res = vk.queue_submit2_with_prologue(
+        let scheduled = vk.queue_submit2_with_prologue(
             lane,
             std::slice::from_ref(&rec.cmd),
             &p_waits,
             &p_signals,
+            ready.map(|sem| (sem, point)),
             submission_cmds,
             &all_waits,
             &all_signals,
@@ -3024,10 +3067,15 @@ fn submit_inner(
             title,
             mark,
         );
+        let released = matches!(scheduled, Ok(true));
+        sent_res = scheduled.map(|_| ());
         if sent_res.is_ok() {
             *lane_last = value;
             LAST[lane].store(value, Ordering::Release);
             p.last = point;
+            if released {
+                clocks.readable_at.store(point, Ordering::Release);
+            }
             PROLOGUE_LAST.store(point, Ordering::Release);
             p.spare.push((lane, rec.cmd, value));
             for c in &mut rec.compacts {
@@ -3051,6 +3099,9 @@ fn submit_inner(
         if sent_res.is_ok() {
             *lane_last = value;
             LAST[lane].store(value, Ordering::Release);
+            if reading != 0 && !submission_cmds.is_empty() {
+                clocks.graphics_read.store(reading, Ordering::Relaxed);
+            }
             if prologue_wait != 0 && !submission_cmds.is_empty() {
                 clocks.lanes[lane].waited_prologue.store(prologue_wait, Ordering::Relaxed);
             }

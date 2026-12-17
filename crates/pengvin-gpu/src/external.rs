@@ -51,7 +51,16 @@ pub struct Device {
     pub missing: Vec<&'static str>,
 }
 
+pub use pengvin_shader::spirv::fsr4;
 pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_fp8};
+
+pub fn fsr_matrix_supported() -> bool {
+    backend::get().is_some_and(|vk| {
+        vk.ctx.extensions.fsr_int8_matrix
+            && vk.ctx.compute_full_subgroups
+            && vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32)
+    })
+}
 
 pub fn device() -> Option<Device> {
     let vk = backend::get()?;

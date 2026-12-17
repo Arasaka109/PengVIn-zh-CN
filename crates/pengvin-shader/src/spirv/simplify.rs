@@ -72,7 +72,7 @@ fn simplify_once(words: &mut Vec<u32>, owners: Option<&mut Vec<super::op_tally::
         match op {
             OP_FUNCTION => inside = true,
             OP_FUNCTION_END => inside = false,
-            OP_DECORATE => replace[a[0] as usize] = 0,
+            OP_DECORATE | OP_DECORATE_ID => replace[a[0] as usize] = 0,
             _ if inside && inputs(op, a.len()).is_none() => {
                 for &word in a {
                     if let Some(slot) = replace.get_mut(word as usize) {

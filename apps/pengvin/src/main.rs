@@ -17,6 +17,8 @@ mod install;
 mod light;
 mod mips;
 #[cfg(feature = "launcher")]
+mod mod_browser;
+#[cfg(feature = "launcher")]
 mod mod_builds;
 mod mods_folder;
 mod openxbl;

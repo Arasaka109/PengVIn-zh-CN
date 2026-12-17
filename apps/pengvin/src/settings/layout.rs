@@ -158,6 +158,8 @@ rows! {
             "input.rumble_strength" Both Live,
             "input.haptics_strength" Both Live,
             "audio.controller_speaker" Both Live,
+            "input.light_bar_color" Both Live,
+            "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
             "input.background_gamepad" Both NextLaunch,
         ],

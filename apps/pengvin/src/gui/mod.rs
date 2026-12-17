@@ -7,6 +7,8 @@ mod dev;
 mod experiments;
 mod logs;
 mod mods;
+#[cfg(test)]
+pub(crate) use mods::kerosene_test_library;
 mod notices;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
@@ -590,6 +592,8 @@ impl App {
                 let display = &loaded.resolved.settings.display;
                 item.unavailable = match entry.key.as_str() {
                     "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
+                    "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
+                        != pengvin_loader::pad_effects::LightBarLevel::Custom,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
                         && display.frame_generation == crate::settings::FrameGeneration::Off,
@@ -2044,6 +2048,7 @@ impl App {
         app.on_toggle_diagnostics(move |on| {
             me.state.borrow_mut().diagnostics = on;
             me.fill_settings();
+            me.browser_source_changed();
         });
         let me = self.clone();
         app.on_open_capture(move |path| {
@@ -2774,6 +2779,31 @@ mod tests {
 
     fn choices(item: &SettingItem) -> Vec<String> {
         item.choices.iter().map(|label| label.to_string()).collect()
+    }
+
+    #[test]
+    fn light_bar_presets_preserve_custom_brightness() {
+        let (_surface, _folder, file, app) = settings_window(
+            "[input]\nlight_bar_brightness = 0.7\n",
+            None,
+            "Input",
+        );
+        let level = "input.light_bar_level";
+        let color = "input.light_bar_color";
+        let brightness = "input.light_bar_brightness";
+        let pick = |key: &str, label: &str| {
+            let index = choices(&item(&app, key)).iter().position(|v| v == label).unwrap();
+            app.choose(key, index);
+            refreshed(&app, &file);
+        };
+        pick(color, "Purple");
+        pick(level, "50%");
+        assert!(item(&app, brightness).unavailable);
+        assert_eq!(written(&file, None, color), Some("purple".into()));
+        assert_eq!(written(&file, None, level), Some("half".into()));
+        pick(level, "Custom");
+        assert!(!item(&app, brightness).unavailable);
+        assert_eq!(written(&file, None, brightness), Some(0.7.into()));
     }
 
     #[test]

@@ -21,9 +21,15 @@ fn read<T: Copy>(field: impl FnOnce(&Draft) -> Edit<T>) -> Edit<T> {
         .map_or(Edit::Keep, field)
 }
 
-fn edit(change: impl FnOnce(&mut Draft)) {
-    if let Some(draft) = DRAFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+fn edit(sid: u32, change: impl FnOnce(&mut Draft)) {
+    {
+        let mut draft = DRAFT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(draft) = draft.as_mut() else { return };
         change(draft);
+    }
+    // The preview reads all three rows, so release the draft lock first.
+    if matches!(sid, ids::SID_LIGHT_BAR_COLOR | ids::SID_LIGHT_BAR_LEVEL | ids::SID_LIGHT_BAR_BRIGHTNESS) {
+        preview_light_bar();
     }
 }
 
@@ -64,12 +70,12 @@ macro_rules! rows {
             }
 
             pub fn $set(value: $ty) {
-                edit(|draft| draft.$field = Edit::Set(value));
+                edit(ids::$id, |draft| draft.$field = Edit::Set(value));
             }
         )+
 
         pub fn reset_single(sid: u32) {
-            edit(|draft| {
+            edit(sid, |draft| {
                 match sid {
                     ids::SID_ASPECT_RATIO => super::reset_aspect_ratio(),
                     ids::SID_OUT_RES => super::reset_output_res(),
@@ -157,6 +163,8 @@ rows! {
     SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, super::inherited_settings().input.haptics_strength.get() => super::reset_haptics_strength();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, super::inherited_settings().input.mouse_sensitivity.get() => super::reset_sensitivity(0);
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, super::inherited_settings().input.mouse_aim_sensitivity.get() => super::reset_sensitivity(1);
+    SID_LIGHT_BAR_COLOR = 80: light_bar_color, set_light_bar_color, i32, super::inherited_settings().input.light_bar_color as i32 => super::reset_light_bar_color();
+    SID_LIGHT_BAR_LEVEL = 81: light_bar_level, set_light_bar_level, i32, super::inherited_settings().input.light_bar_level as i32 => super::reset_light_bar_level();
     SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, super::inherited_settings().input.light_bar_brightness.get() => super::reset_light_bar_brightness();
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, super::inherited_settings().audio.controller_speaker => super::reset_controller_speaker();
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, super::inherited_settings().dev.menu_verbose => super::reset_verbose_logging();
@@ -176,7 +184,7 @@ pub fn ray_traced(part: usize) -> bool {
 }
 
 pub fn set_ray_traced(part: usize, value: bool) {
-    edit(|d| d.ray_traced[part] = Edit::Set(value));
+    edit(ids::SID_RT_REFLECTIONS + part as u32, |d| d.ray_traced[part] = Edit::Set(value));
 }
 
 fn inherited_generation() -> i32 {
@@ -288,6 +296,22 @@ pub fn display_changed() -> bool {
         )
 }
 
+fn preview_light_bar() {
+    use pengvin_loader::pad_effects::{self, LightBarBrightness, LightBarColor, LightBarLevel, LightBarPreview};
+
+    let brightness = match read(|d| d.light_bar_brightness) {
+        Edit::Set(value) => super::slider_brightness(value),
+        _ => LightBarBrightness::new(light_bar_brightness()),
+    };
+    if let (Some(&color), Some(&level), Ok(brightness)) = (
+        LightBarColor::ALL.get(light_bar_color() as usize),
+        LightBarLevel::ALL.get(light_bar_level() as usize),
+        brightness,
+    ) {
+        pad_effects::preview_light_bar(Some(LightBarPreview { color, level, brightness }));
+    }
+}
+
 pub fn finish() {
     let Some(draft) = DRAFT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
@@ -297,6 +321,7 @@ pub fn finish() {
     let pacing = (super::frame_rate_interval(), super::vsync_enabled());
     let rays = (super::ray_tracing(), [0, 1, 2].map(super::ray_traced));
     draft.apply();
+    pengvin_loader::pad_effects::preview_light_bar(None);
     if rays != (super::ray_tracing(), [0, 1, 2].map(super::ray_traced)) {
         super::apply_ray_tracing();
     }

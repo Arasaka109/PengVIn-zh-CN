@@ -24,9 +24,7 @@ Set the folder path in any of three ways:
 
 When `title.mods` is unset, or nothing in it is enabled, the mod subsystem stays inactive with zero frame overhead.
 
-The installer builds only `pengvin`. Cheat Menu, Villain Wear and Kerosene are offered in the Launcher's **Mods** tab while the listed mods folder lacks them, and built into that folder when a player switches them on. Cheat Menu and Villain Wear become packages (`<mods>/cheat-menu/`, `<mods>/villain-wear/`); Kerosene becomes `Kerosene.so`. From then on they are switched and loaded like any other mod. They are built from the installer's checkout and target folder (`<data home>/PengVIn/build` and `target`), or from the checkout a development build runs from; a development build does not build into the mods folder an installed PengVIn uses. `apps/pengvin/src/mod_builds.rs` lists each one's source folder and what its build depends on.
-
-An installed PengVIn keeps each build under `<data home>/PengVIn/mod-builds/<id>/<key>/`, where the key names the source it was built from (the mod's folder and what it depends on at the checkout's HEAD, and the CPU). An update refreshes them in the default mods folder and the one the default profile's `title.mods` names: it reuses a kept build whose source did not change and builds again only the mods switched on. A mod switched off whose source changed leaves the folder, keeping its data and switch, and is offered again. A preview builds no mods. The build log of a switch-on is `<cache home>/PengVIn/mod-builds/<id>.log`.
+Some mods come with PengVIn's source. The **Mods** tab offers them, and switching one on builds it into your mods folder. Updates keep it current.
 
 ### 2. Folder Layout
 

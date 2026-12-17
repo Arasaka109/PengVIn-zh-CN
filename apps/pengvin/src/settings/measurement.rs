@@ -155,6 +155,9 @@ impl Settings {
         overrides.display.hud_config = Some(None);
         let mut origins = Origins::default();
         settings.apply(&overrides, "", &Source::File, &mut origins);
+        if v.defaults {
+            settings.apply_gpu_defaults(&origins, settings.driver.gpu);
+        }
         anyhow::ensure!(
             !matches!(settings.driver.vulkan, Vulkan::Manifest { .. }),
             "custom driver paths are not allowed"

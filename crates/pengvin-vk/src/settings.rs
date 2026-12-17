@@ -63,6 +63,24 @@ pub struct Card {
     pub device: u32,
 }
 
+impl Card {
+    pub fn for_defaults(wanted: Option<Card>) -> Option<&'static pengvin_core::gpu::Gpu> {
+        use pengvin_core::gpu::{Gpu, gpus};
+        static CARDS: std::sync::OnceLock<Vec<Gpu>> = std::sync::OnceLock::new();
+        let cards = CARDS.get_or_init(gpus);
+        if let Some(card) = wanted {
+            return cards.iter()
+                .filter(|gpu| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
+                .min_by_key(|gpu| gpu.memory);
+        }
+        if cards.iter().any(|gpu| gpu.vendor != 0x1002) {
+            return None;
+        }
+        let gpu = cards.iter().max_by_key(|gpu| (gpu.memory, gpu.boot))?;
+        (cards.len() == 1 || crate::vk::host::MenuFacts::discrete_rdna3(gpu.vendor, gpu.device_id()?)).then_some(gpu)
+    }
+}
+
 impl From<Card> for String {
     fn from(card: Card) -> Self {
         format!("{:04x}:{:04x}", card.vendor, card.device)

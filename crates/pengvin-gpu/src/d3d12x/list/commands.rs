@@ -433,6 +433,10 @@ impl CommandList {
         if !records[first].single_mesh(first_address) || !records[first + 1].single_mesh(address) {
             return None;
         }
+        if !self.targets.compact_mesh_rows() {
+            let out = self.alloc_list_upload(super::Writer::Gpu, 12 * pengvin_shader::spirv::MATERIAL_DRAW_COUNT as usize, 16);
+            return (out != 0).then_some(MeshGrid { first, pairs: 0, out });
+        }
         kernels::mesh_grids(false, false)?;
         let pairs = self.alloc_list_upload(super::Writer::Cpu, 16 * pengvin_shader::spirv::MESH_ROW_COUNT as usize, 16);
         if pairs == 0 {
@@ -449,11 +453,19 @@ impl CommandList {
             && batch.records[grid.first + count as usize].single_mesh(address)
     }
 
-    pub(super) fn finish_mesh_grid(&mut self, grid: MeshGrid, count: u32) -> (u64, [u32; 2]) {
+    pub(super) fn finish_mesh_grid(&mut self, grid: MeshGrid, count: u32) -> (u64, Option<[u32; 2]>) {
         let batch = self.batch.as_mut().expect("the grid is flushed before its batch");
         assert!((2..=pengvin_shader::spirv::MESH_ROW_COUNT).contains(&count));
         let end = grid.first + count as usize;
         let rows = &mut batch.records[grid.first..end];
+        if grid.pairs == 0 {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let mut args = row.mesh_args();
+                args.destination = to_gpu_va(grid.out + 12 * i as u64);
+                row.args.copy_from_slice(bytes_of(&args));
+            }
+            return (grid.out, None);
+        }
         for (i, row) in rows.iter().enumerate() {
             let args = row.mesh_args();
             unsafe { (grid.pairs as *mut [u64; 2]).add(i).write([args.source, args.count]) };
@@ -472,7 +484,7 @@ impl CommandList {
         batch.records.drain(grid.first + 1..end);
         batch.grids = true;
         let ends = to_gpu_va(grid.out + 16);
-        (grid.out, [ends as u32, (ends >> 32) as u32])
+        (grid.out, Some([ends as u32, (ends >> 32) as u32]))
     }
 
     pub(super) fn counting_statistics(&self) -> bool {
@@ -864,14 +876,24 @@ impl CommandList {
             return true;
         };
         let width = if matches!(first.kernel, Kernel::MeshRecords) { 16 } else { 1 };
-        let packed = run.len() > 1 && run.iter().all(|r| r.max <= width);
-        let bound = if grids {
-            kernels::mesh_grids(true, packed)
-        } else if packed {
-            kernels::packed_records(first.kernel)
+        let compact = run.iter().all(|r| r.max <= width);
+        let parallel = if grids && compact && vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3
+            && run.iter().any(|r| r.mesh_args().grid_rows != 0)
+        {
+            kernels::parallel_mesh_grids(vk)
         } else {
-            kernels::bound_tabled(first.kernel)
+            None
         };
+        let packed = parallel.is_some() || run.len() > 1 && compact;
+        let bound = parallel.or_else(|| {
+            if grids {
+                kernels::mesh_grids(true, packed)
+            } else if packed {
+                kernels::packed_records(first.kernel)
+            } else {
+                kernels::bound_tabled(first.kernel)
+            }
+        });
         let Some(kernel) = bound else {
             return false;
         };
@@ -887,7 +909,9 @@ impl CommandList {
             let at = to_gpu_va(table + (k * MAX_ROWS * row) as u64);
             let max = rows.iter().map(|r| r.max).max().unwrap_or(0);
             let n = rows.len() as u32;
-            let (x, y, shift) = if packed {
+            let (x, y, shift) = if parallel.is_some() {
+                (n.div_ceil(8), 1, 0)
+            } else if packed {
                 let (groups, shift) = kernels::packed_grid(n, max);
                 (groups, 1, shift)
             } else {

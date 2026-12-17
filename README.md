@@ -19,7 +19,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, Rustup, a C compiler and glslang. g++ is optional: with it, the install adds Kerosene. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
+- Git, Rustup, a C compiler and glslang. g++ is optional: Kerosene needs it. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
 - [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
 
 ## Install
@@ -45,8 +45,8 @@ The Mods page shows a mod's README, with the PNG and JPEG pictures beside it:
 `README.md` in a package's folder or in the mod's data folder
 (`.pengvin/data/<name>/`), or `<name>.md` beside the library.
 
-The install adds [Kerosene](mods/kerosene/README.md), a trainer menu that
-F4 opens, switched off. Turn it on in the launcher's Mods page.
+Switch on [Kerosene](mods/kerosene/README.md), a trainer menu that F4 opens,
+on the launcher's Mods page.
 
 Enable **Spotify Radio** on the Mods page to build it and play Spotify desktop
 through the title's radio. It starts disabled; updates keep your choice and reuse

@@ -620,3 +620,10 @@ GPL-3.0-or-later. Verify them with `sha256sum -c SHA256SUMS` in that directory's
 parent. Only its Cargo package name was changed to `spotify-radio-legacy-sdk`
 to distinguish it from the current workspace SDK; source checksums and license
 are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility layer.
+
+## VISE Bridge SDK
+
+`mods/vise-bridge/sdk/` vendors the public VISE ABI 1.7 C/C++ headers (`include/vise.h`,
+`include/vise.hpp`, `include/vise_game.hpp`, `include/vise_natives.hpp`, `include/vise_story.hpp`)
+and clean-room compatibility headers (`compat/shvi/*`, `compat/vicehook/*`, `compat/vise_compat.hpp`)
+from VISE (<https://github.com/letilav0/VISE>, MIT license).

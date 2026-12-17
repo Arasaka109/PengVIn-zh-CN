@@ -18,6 +18,7 @@ use crate::{HleModule, hle_export};
 pub mod apex;
 pub mod models;
 mod win;
+mod wmma;
 pub mod xess;
 
 pub const DLL: &str = "amd_fidelityfx_upscaler_vk.dll";
@@ -632,7 +633,7 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
         header: Header { kind: VK_BACKEND_SDK, next: &raw mut api_version.header },
         device: device.device,
         physical_device: device.physical_device,
-        get_device_proc_addr: gdpa_for_dll(&device),
+        get_device_proc_addr: wmma::proc_addr(&device, &name),
     });
     let mut upscale = Box::new(CreateUpscale {
         header: Header { kind: CREATE_UPSCALE, next: &raw mut backend.header },

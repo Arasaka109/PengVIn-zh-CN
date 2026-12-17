@@ -703,6 +703,11 @@ impl<'a> LoweringCtx<'a> {
                 let a = self.read_valu_f32(v, 0);
                 let b = self.read_valu_f32(v, 1);
                 let c = self.read_valu_f32(v, 2);
+                if self.opts.native_rdna3() && !self.flush_f32_inputs {
+                    let r = self.native_med3_f32(a, b, c);
+                    self.write_valu_dst_f32(v, r);
+                    return Ok(());
+                }
                 let lo = self.b.glsl(f32_ty, GLSL_N_MIN, &[a, b]);
                 let hi = self.b.glsl(f32_ty, GLSL_N_MAX, &[a, b]);
                 let t = self.b.glsl(f32_ty, GLSL_N_MIN, &[hi, c]);
@@ -3211,6 +3216,25 @@ impl<'a> LoweringCtx<'a> {
     /// more than |x| / 2. The bound is tight: 2^-103 - (2^-103 - 2^-127) is 2^-127.
     fn keeps_sums_normal(&self, x: u32) -> bool {
         self.b.const_f32_val(x).is_some_and(|k| k << 1 == 0 || (k >> 23) & 0xff >= 127 - 102)
+    }
+
+    fn native_med3_f32(&mut self, a: u32, b: u32, c: u32) -> u32 {
+        let ty = self.b.ty_f32();
+        for (x, y, z) in [(a, b, c), (b, c, a), (c, a, b)] {
+            if let Some(lo) = self.b.const_f32_val(y).map(f32::from_bits)
+                && let Some(hi) = self.b.const_f32_val(z).map(f32::from_bits)
+                && lo.is_finite() && !lo.is_subnormal()
+                && hi.is_finite() && !hi.is_subnormal()
+            {
+                let (lo, hi) = if lo.total_cmp(&hi).is_gt() { (z, y) } else { (y, z) };
+                return self.b.glsl(ty, GLSL_N_CLAMP, &[x, lo, hi]);
+            }
+        }
+        let ab = self.b.glsl(ty, GLSL_N_MAX, &[a, b]);
+        let bc = self.b.glsl(ty, GLSL_N_MAX, &[b, c]);
+        let ac = self.b.glsl(ty, GLSL_N_MAX, &[a, c]);
+        let pair = self.b.glsl(ty, GLSL_N_MIN, &[ab, bc]);
+        self.b.glsl(ty, GLSL_N_MIN, &[pair, ac])
     }
 
     fn write_sum_f32(&mut self, v: &Valu, [a, b]: [u32; 2], r: u32) {

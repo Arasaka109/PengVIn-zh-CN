@@ -111,6 +111,23 @@ pub const CHECKPOINT_EXIT_CODE: i32 = 75;
 const GUESSED_ROOTS: [u32; 3] = [0xc00, 0x0, 0x400];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Material {
+    Native(usize),
+    Files(usize),
+    Pair(usize),
+}
+
+impl Material {
+    fn plain(self) -> Job {
+        match self {
+            Self::Native(k) => Job::Graphics(k),
+            Self::Files(k) => Job::Files(k, 0),
+            Self::Pair(i) => Job::Pair(i, 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Job {
     Graphics(usize),
     Compute(usize, bool),
@@ -118,6 +135,7 @@ enum Job {
     Use(usize),
     /// The batched shadow draw of a journaled graphics use. Its plain draw keeps the journal key.
     Shadow(usize),
+    Material(Material, bool),
     ComputeGuess(usize, u8),
     Bvh(usize),
     /// A graphics entry with its stages from the archive's shader files ([`file_jobs`]), as drawn
@@ -132,6 +150,7 @@ enum Job {
 struct DrawnAs;
 
 impl DrawnAs {
+    const BATCHED: u8 = 4;
     /// Under a quad mask ([`Targets::masked`]).
     const MASKED: u8 = 1;
     /// Into its first colour target alone, blending the pixel stage's second output in
@@ -149,6 +168,9 @@ impl Job {
             Job::Compute(k, true) => (2, k),
             Job::Use(i) => (3, i),
             Job::Shadow(i) => (10, i),
+            Job::Material(Material::Native(k), mask) => (24 + u8::from(mask), k),
+            Job::Material(Material::Files(k), mask) => (26 + u8::from(mask), k),
+            Job::Material(Material::Pair(i), mask) => (28 + u8::from(mask), i),
             Job::ComputeGuess(k, g) => (4 + g, k),
             Job::Files(k, v) => (16 + v, k),
             Job::Pair(i, v) => (20 + v, i),
@@ -168,6 +190,9 @@ impl Job {
             2 => Some(Job::Compute(index, true)),
             3 => Some(Job::Use(index)),
             10 => Some(Job::Shadow(index)),
+            24 | 25 => Some(Job::Material(Material::Native(index), bytes[0] == 25)),
+            26 | 27 => Some(Job::Material(Material::Files(index), bytes[0] == 27)),
+            28 | 29 => Some(Job::Material(Material::Pair(index), bytes[0] == 29)),
             g @ 4..=6 => Some(Job::ComputeGuess(index, g - 4)),
             t @ 16..=19 => Some(Job::Files(index, t - 16)),
             t @ 20..=23 => Some(Job::Pair(index, t - 20)),
@@ -1124,7 +1149,7 @@ fn estimate_origin(
         return match job {
             Job::Graphics(k) => estimate_graphics(db, k),
             Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
-            Job::Use(_) | Job::Shadow(_) | Job::Bvh(_) | Job::Files(..) | Job::Pair(..) => JobComplexity {
+            Job::Use(_) | Job::Shadow(_) | Job::Material(..) | Job::Bvh(_) | Job::Files(..) | Job::Pair(..) => JobComplexity {
                 weight: JobWeight::Normal,
                 estimated_spirv_words: 0,
             },
@@ -1160,6 +1185,7 @@ fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
     match job {
         Job::Bvh(k) => estimate_cs(&bvh[&k].code, bvh[&k].wave64),
         // The shader files hold the same programs as the entry's code pieces.
+        Job::Material(source, _) => classify_job(programs, source.plain()),
         Job::Graphics(k) | Job::Files(k, _) => estimate_graphics(db, k),
         // As a stream naming the two files is estimated: by their bytes.
         Job::Pair(i, _) => {
@@ -1189,7 +1215,7 @@ const COMPUTE_WORK: u64 = 5;
 fn job_work(uses: &[Use], job: Job, estimated_words: usize) -> u64 {
     let compute = match job {
         Job::Bvh(_) | Job::Compute(..) | Job::Merged(..) | Job::ComputeGuess(..) => true,
-        Job::Graphics(_) | Job::Files(..) | Job::Pair(..) | Job::Shadow(_) => false,
+        Job::Graphics(_) | Job::Files(..) | Job::Pair(..) | Job::Shadow(_) | Job::Material(..) => false,
         // As [`prepare`] builds it: every kind but graphics as a compute pipeline.
         Job::Use(i) => uses.get(i).is_some_and(|u| u.kind != first_use::GRAPHICS),
     };
@@ -1257,6 +1283,7 @@ impl<T> PrecompileQueue<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum StageKey {
     Geom(usize, usize),
+    MaterialMesh(usize, usize),
     /// A vertex file built with an input layout of its own ([`Programs::laid`]): the file, and
     /// the layout by what it holds. Another object than the file's with its usual layout.
     Laid(usize, usize, u64),
@@ -1437,7 +1464,7 @@ fn origin_info(
             Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => {
                 compute_info(ctx.db, k, use_kind == first_use::COUNTED, ctx.buckets)
             }
-            Job::Use(_) | Job::Shadow(_) | Job::Bvh(_) | Job::Files(..) | Job::Pair(..) => return None,
+            Job::Use(_) | Job::Shadow(_) | Job::Material(..) | Job::Bvh(_) | Job::Files(..) | Job::Pair(..) => return None,
         });
     }
     let (kind, payload) = ctx.origins.get(id)?;
@@ -1482,6 +1509,15 @@ fn drawn_locks(mut meta: JobMeta, drawn: u8) -> JobMeta {
 fn job_schedule_info(ctx: &ScheduleCtx<'_>, job: Job) -> JobMeta {
     match job {
         Job::Graphics(k) => graphics_info(ctx.db, k, ctx.buckets, None),
+        Job::Material(source, masked) => {
+            let mut info = drawn_locks(job_schedule_info(ctx, source.plain()), DrawnAs::BATCHED | u8::from(masked));
+            for stage in info.stages.iter_mut().flatten() {
+                if let StageKey::Geom(at, bytes) = *stage {
+                    *stage = StageKey::MaterialMesh(at, bytes);
+                }
+            }
+            info
+        }
         Job::Files(k, drawn) => drawn_locks(files_info(ctx, k), drawn),
         Job::Pair(i, drawn) => drawn_locks(pair_info(ctx, i), drawn),
         Job::Compute(k, counted) | Job::Merged(k, counted) => compute_info(ctx.db, k, counted, ctx.buckets),
@@ -2791,8 +2827,28 @@ fn from_pair(programs: &Programs, i: usize, drawn: u8) -> Result<(PipelineState,
     drawn_as(pso, drawn)
 }
 
+fn material_targets(pso: &PipelineState, targets: Targets, masked: bool) -> Option<Targets> {
+    (targets.count == 6 && targets.samples == 1 && !targets.mesh_statistics && pso.material_stages()
+        && (!masked || pipeline::masked_differs()))
+        .then_some(Targets { mesh_rows: true, masked, ..targets })
+}
+
 fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
     match job {
+        Job::Material(source, masked) => {
+            let (pso, targets) = match source {
+                Material::Native(k) => {
+                    let g = programs.db.graphics(k).map_err(|_| Skip::Refused)?;
+                    let pso = pipeline::native_graphics_state(&g).ok_or(Skip::Refused)?;
+                    let targets = pipeline::declared(&pso).ok_or(Skip::UnknownTargets)?;
+                    (pso, targets)
+                }
+                Material::Files(k) => from_files(programs, k, 0)?,
+                Material::Pair(i) => from_pair(programs, i, 0)?,
+            };
+            let targets = material_targets(&pso, targets, masked).ok_or(Skip::Refused)?;
+            Ok(Ready::Variant(Box::new(pso), targets))
+        }
         Job::Files(k, drawn) => from_files(programs, k, drawn).map(|(pso, targets)| Ready::Variant(Box::new(pso), targets)),
         Job::Pair(i, drawn) => from_pair(programs, i, drawn).map(|(pso, targets)| Ready::Variant(Box::new(pso), targets)),
         Job::Graphics(k) => {
@@ -3430,6 +3486,7 @@ fn account<'c>(c: &'c Counts, carried: bool, built: &Built) -> &'c AtomicUsize {
 fn describe(uses: &[Use], origins: &HashMap<[u8; 32], (u8, Vec<u8>)>, job: Job) -> String {
     match job {
         Job::Graphics(k) => format!("graphics pipeline {k} of shaders.rpf"),
+        Job::Material(source, masked) => format!("batched material{}: {}", drawn_text(u8::from(masked)), describe(uses, origins, source.plain())),
         Job::Files(k, drawn) => format!("graphics pipeline {k} of shaders.rpf, stages from the archive's shader files{}", drawn_text(drawn)),
         Job::Pair(i, drawn) => format!("shader file pass {i}, of the archive's effects, a pair the title's binaries embed, or one of those again with another input layout the title makes{}", drawn_text(drawn)),
         Job::ComputeGuess(k, g) => format!(
@@ -3517,6 +3574,7 @@ fn plan_jobs(
         Job::Bvh(k) => (4, k),
         // Never a source's job: these are planned after, in their own order ([`by_drawing`]).
         Job::Files(k, _) | Job::Pair(k, _) => (5, k),
+        Job::Material(Material::Native(k) | Material::Files(k) | Material::Pair(k), _) => (6, k),
     });
     for job in rest {
         push(job, &mut jobs);
@@ -3540,27 +3598,39 @@ fn adding<I, K: Copy + Eq + std::hash::Hash>(made: &mut HashSet<K>, candidates: 
 /// The title resolves an ordinary shadow draw before it can batch it. The journal only
 /// holds that ordinary use. Plan one more job per distinct batched mesh stage, without
 /// replacing the journal entry or making its key depend on this host's batching support.
-fn shadow_jobs(programs: &Programs) -> Vec<Job> {
+fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Vec<Job> {
     if !super::SHADOW_BATCH.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let gfx = super::backend::shader_target().gfx;
     let candidates = programs.uses.iter().enumerate().filter_map(|(i, u)| {
-        if u.kind != first_use::GRAPHICS || !u.targets.shadow_map() || u.targets.masked {
+        if u.kind != first_use::GRAPHICS || !u.targets.mesh_pass(gfx) || u.targets.mesh_statistics
+            || u.targets.masked && u.targets.count == 0
+        {
             return None;
         }
         let pso = replay(programs, u.origin.as_ref()?, 0).ok()?;
-        if !pso.mesh_rows() || !pso.writes_depth() {
+        if !pso.batches_mesh(&u.targets) {
             return None;
         }
         let targets = Targets { mesh_rows: true, ..u.targets };
         Some((Job::Shadow(i), pipeline::stage_keys(&pso, &targets)))
     });
-    adding(&mut HashSet::new(), candidates)
+    adding(made, candidates)
 }
 
 /// A stage object as [`pipeline::stage_keys`] names it.
 type ObjectKey = (u32, bool, [u8; 32]);
 type Drawings = Vec<Option<Vec<ObjectKey>>>;
+type MaterialJobs = Vec<(Job, Vec<ObjectKey>)>;
+
+fn material_jobs(jobs: &mut MaterialJobs, source: Material, pso: &PipelineState, targets: Targets) {
+    for masked in [false, true] {
+        let Some(t) = material_targets(pso, targets, masked) else { break };
+        jobs.push((Job::Material(source, masked), pipeline::stage_keys(pso, &t)));
+    }
+}
+
 type FileJobs = (Vec<Job>, usize, HashSet<ObjectKey>, BuiltPasses);
 /// Passes some entry's file job builds, each with the drawing ([`DrawnAs`] bits) it builds it in.
 type BuiltPasses = HashSet<(super::shipped::Pass, u8)>;
@@ -3572,7 +3642,7 @@ type BuiltPasses = HashSet<(super::shipped::Pass, u8)>;
 /// jobs nor an earlier such job make (its state does not change a stage object). Returns the jobs,
 /// how many entries have a shader file for every stage, the stage objects all of those make, and
 /// the (vertex-like file, pixel file) of each entry built that way with the drawings it builds in.
-fn file_jobs(programs: &Programs) -> Result<FileJobs, String> {
+fn file_jobs(programs: &Programs, mut made: HashSet<ObjectKey>) -> Result<FileJobs, String> {
     let mut entries: Vec<usize> = programs
         .by_source
         .values()
@@ -3582,42 +3652,57 @@ fn file_jobs(programs: &Programs) -> Result<FileJobs, String> {
         })
         .collect();
     entries.sort_unstable();
-    let own = |k: usize| {
+    let own = |k: usize, materials: &mut MaterialJobs| {
         let g = programs.db.graphics(k).ok().filter(|g| !g.other_stages)?;
         let e = pipeline::native_graphics_state(&g)?;
-        pipeline::declared(&e).map(|t| pipeline::stage_keys(&e, &t))
+        let targets = pipeline::declared(&e)?;
+        material_jobs(materials, Material::Native(k), &e, targets);
+        Some(pipeline::stage_keys(&e, &targets))
     };
-    let files = |k: usize, drawn: u8| from_files(programs, k, drawn).ok().map(|(pso, t)| pipeline::stage_keys(&pso, &t));
+    let files = |k: usize, drawn: u8, materials: &mut MaterialJobs| {
+        let (pso, targets) = from_files(programs, k, drawn).ok()?;
+        if drawn == 0 {
+            material_jobs(materials, Material::Files(k), &pso, targets);
+        }
+        Some(pipeline::stage_keys(&pso, &targets))
+    };
     let per = entries.len().div_ceil(compiler::host_threads()).max(1);
-    let looked: Vec<(usize, Vec<ObjectKey>, Drawings)> = std::thread::scope(|scope| {
+    let mut looked: Vec<(usize, Vec<ObjectKey>, Drawings, MaterialJobs)> = std::thread::scope(|scope| {
         let parts: Vec<_> = entries
             .chunks(per)
             .map(|chunk| {
                 scope.spawn(move || {
-                    chunk.iter().map(|&k| (k, own(k).unwrap_or_default(), (0..DrawnAs::ALL).map(|d| files(k, d)).collect())).collect::<Vec<_>>()
+                    chunk.iter().map(|&k| {
+                        let mut materials = Vec::new();
+                        let native = own(k, &mut materials).unwrap_or_default();
+                        let drawings = (0..DrawnAs::ALL).map(|d| files(k, d, &mut materials)).collect();
+                        (k, native, drawings, materials)
+                    }).collect::<Vec<_>>()
                 })
             })
             .collect();
         super::shipped::collect_chunks(parts)
     })?;
-    let mut made: HashSet<ObjectKey> = looked.iter().flat_map(|(_, own, _)| own.iter().copied()).collect();
+    made.extend(looked.iter().flat_map(|(_, own, _, _)| own.iter().copied()));
     for u in programs.uses.iter().filter(|u| u.kind == first_use::GRAPHICS) {
         if let Some(pso) = u.origin.and_then(|o| replay(programs, &o, 0).ok()) {
             made.extend(pipeline::stage_keys(&pso, &u.targets));
         }
     }
-    let with_files = looked.iter().filter(|(_, _, f)| f[0].is_some()).count();
+    let materials = adding(&mut made, looked.iter_mut().flat_map(|(_, _, _, jobs)| jobs.drain(..)));
+    let with_files = looked.iter().filter(|(_, _, f, _)| f[0].is_some()).count();
     let built = looked
         .iter()
-        .filter_map(|(k, _, drawings)| {
+        .filter_map(|(k, _, drawings, _)| {
             let g = programs.db.graphics(*k).ok()?;
             let source = |stage: Option<(_, &[u8])>| stage.and_then(|(_, meta)| super::shipped::source_hash(meta));
             Some(built_in((source(g.primitive.or(g.vertex))?, source(g.pixel)), drawings))
         })
         .flatten()
         .collect();
-    let kept = adding(&mut made, by_drawing(looked.into_iter().map(|(k, _, f)| (k, f))));
-    Ok((kept.into_iter().map(|(k, drawn)| Job::Files(k, drawn)).collect(), with_files, made, built))
+    let kept = adding(&mut made, by_drawing(looked.into_iter().map(|(k, _, f, _)| (k, f))));
+    let jobs = kept.into_iter().map(|(k, drawn)| Job::Files(k, drawn)).chain(materials).collect();
+    Ok((jobs, with_files, made, built))
 }
 
 /// `pass` in each drawing that builds it ([`DrawnAs`] order; None where it builds nothing).
@@ -3660,26 +3745,39 @@ fn pair_jobs(
 ) -> Result<Vec<Job>, String> {
     let planned = passes_to_plan(&programs.pairs, programs.own_pairs(), built);
     let per = planned.len().div_ceil(compiler::host_threads()).max(1);
-    let keys = |i: usize, drawn: u8| from_pair(programs, i, drawn).ok().map(|(pso, t)| pipeline::stage_keys(&pso, &t));
-    let looked: Vec<(usize, Drawings)> = std::thread::scope(|scope| {
+    let keys = |i: usize, drawn: u8, materials: &mut MaterialJobs| {
+        let (pso, targets) = from_pair(programs, i, drawn).ok()?;
+        if drawn == 0 {
+            material_jobs(materials, Material::Pair(i), &pso, targets);
+        }
+        Some(pipeline::stage_keys(&pso, &targets))
+    };
+    let mut looked: Vec<(usize, Drawings, MaterialJobs)> = std::thread::scope(|scope| {
         let parts: Vec<_> = planned
             .chunks(per)
             .map(|chunk| {
                 scope.spawn(move || {
-                    let drawn = |i: usize, wanted: &[u8]| (0..DrawnAs::ALL).map(|d| wanted.contains(&d).then(|| keys(i, d)).flatten()).collect();
-                    chunk.iter().map(|(i, wanted)| (*i, drawn(*i, wanted))).collect::<Vec<_>>()
+                    chunk.iter().map(|(i, wanted)| {
+                        let mut materials = Vec::new();
+                        let drawn = (0..DrawnAs::ALL).map(|d| {
+                            wanted.contains(&d).then(|| keys(*i, d, &mut materials)).flatten()
+                        }).collect();
+                        (*i, drawn, materials)
+                    }).collect::<Vec<_>>()
                 })
             })
             .collect();
         super::shipped::collect_chunks(parts)
     })?;
-    Ok(adding(made, by_drawing(looked)).into_iter().map(|(i, drawn)| Job::Pair(i, drawn)).collect())
+    let materials = adding(made, looked.iter_mut().flat_map(|(_, _, jobs)| jobs.drain(..)));
+    let drawings = by_drawing(looked.into_iter().map(|(i, drawn, _)| (i, drawn)));
+    Ok(adding(made, drawings).into_iter().map(|(i, drawn)| Job::Pair(i, drawn)).chain(materials).collect())
 }
 
 /// Reads the title's shader files into `programs` and plans the jobs that build from them:
 /// [`file_jobs`] and [`pair_jobs`]. `programs` keeps only the files those jobs name: the rest
 /// would stay in memory for the whole run.
-fn plan_from_files(programs: &mut Programs, game: &Path, mut note: impl FnMut(&str)) -> Result<Vec<Job>, String> {
+fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<ObjectKey>, mut note: impl FnMut(&str)) -> Result<Vec<Job>, String> {
     let started = Instant::now();
     let planning = started;
     let threads = compiler::host_threads();
@@ -3745,14 +3843,14 @@ fn plan_from_files(programs: &mut Programs, game: &Path, mut note: impl FnMut(&s
             "{left} vertex files keep the input layout of the archive's pipelines: the title's UI table reads an input of theirs from another place"
         ));
     }
-    let (mut jobs, with_files, mut made, built) = file_jobs(programs)?;
+    let (mut jobs, with_files, mut made, built) = file_jobs(programs, batched)?;
     note(&format!(
         "shader files: {} read, {} of them an entry's or a pass's ({:.1} s), {recovered} vertex files with an input layout from the archive's pipelines, {from_table} with the one the title's UI table gives, {} in all; {} graphics entries also built with their stages from them, of {with_files} with a file for every stage ({:.1} s)",
         read.read,
         programs.files.len(),
         files_read.as_secs_f64(),
         programs.layouts.len(),
-        jobs.len(),
+        jobs.iter().filter(|job| matches!(job, Job::Files(..))).count(),
         started.elapsed().as_secs_f64()
     ));
     let started = Instant::now();
@@ -3760,10 +3858,14 @@ fn plan_from_files(programs: &mut Programs, game: &Path, mut note: impl FnMut(&s
     note(&format!(
         "shader file passes and embedded pairs: {}; {} built, each making a stage object nothing else makes ({:.1} s)",
         programs.own_pairs(),
-        more.len(),
+        more.iter().filter(|job| matches!(job, Job::Pair(..))).count(),
         started.elapsed().as_secs_f64()
     ));
     jobs.extend(more);
+    let materials = jobs.iter().filter(|job| matches!(job, Job::Material(..))).count();
+    if materials > 0 {
+        note(&format!("{materials} additional batched material builds after deduplication"));
+    }
     let entry = |k: usize| programs.db.graphics(k).map(|g| super::shipped::entry_files(&g).collect()).unwrap_or_default();
     let used = files_of(&jobs, entry, &programs.pairs);
     let held = programs.files.len();
@@ -3788,8 +3890,8 @@ fn files_of(jobs: &[Job], entry: impl Fn(usize) -> Vec<[u8; 16]>, pairs: &[super
     let mut used = HashSet::new();
     for job in jobs {
         match *job {
-            Job::Files(k, _) => used.extend(entry(k)),
-            Job::Pair(i, _) => used.extend(pairs.get(i).into_iter().flat_map(|(v, p)| std::iter::once(*v).chain(*p))),
+            Job::Files(k, _) | Job::Material(Material::Files(k), _) => used.extend(entry(k)),
+            Job::Pair(i, _) | Job::Material(Material::Pair(i), _) => used.extend(pairs.get(i).into_iter().flat_map(|(v, p)| std::iter::once(*v).chain(*p))),
             _ => {}
         }
     }
@@ -4326,15 +4428,16 @@ pub fn run(
             grouping.elapsed().as_secs_f64()
         ));
     }
-    let shadows = shadow_jobs(&programs);
+    let mut batched = HashSet::new();
+    let shadows = shadow_jobs(&programs, &mut batched);
     if !shadows.is_empty() {
-        note(&format!("{} distinct batched shadow mesh stages from the first uses", shadows.len()));
+        note(&format!("{} distinct batched draws from the first uses", shadows.len()));
         jobs.extend(shadows);
     }
     // The jobs before these are main's and build whatever becomes of these: a failure to plan them
     // leaves them out, says so, and leaves the run without its completion stamp.
     if !first_uses_only {
-        match planned_or_left_out(guard.unplanned, || plan_from_files(&mut programs, game, &mut note)) {
+        match planned_or_left_out(guard.unplanned, || plan_from_files(&mut programs, game, batched, &mut note)) {
             Ok(more) => jobs.extend(more),
             Err(why) => {
                 leave_out_file_jobs(&mut programs);
@@ -4950,6 +5053,7 @@ fn stable_job_id(uses: &[Use], job: Job) -> String {
     match job {
         Job::Bvh(k) => format!("bvh:{}:counted={}", BVH[k].0, BVH[k].1),
         Job::Graphics(k) => format!("shipped:graphics:{k}"),
+        Job::Material(source, masked) => format!("{}:material:masked={masked}", stable_job_id(uses, source.plain())),
         Job::Files(k, 0) => format!("files:{k}"),
         Job::Files(k, drawn) => format!("files:{k}:drawn={drawn}"),
         Job::Pair(i, 0) => format!("pair:{i}"),
@@ -5032,7 +5136,7 @@ pub fn translation_requests_named(
     let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
     if !first_uses_only {
         // As the precompile does: without the file jobs where planning them fails, and saying so.
-        match planned_or_left_out(false, || plan_from_files(&mut programs, game, |_| {})) {
+        match planned_or_left_out(false, || plan_from_files(&mut programs, game, HashSet::new(), |_| {})) {
             Ok(more) => jobs.extend(more),
             Err(why) => {
                 leave_out_file_jobs(&mut programs);

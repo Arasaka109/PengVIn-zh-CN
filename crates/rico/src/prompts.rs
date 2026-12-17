@@ -263,6 +263,17 @@ fn remember_cap_key(cap: u32, vk: u32) {
     }
 }
 
+// The combined wheel is made directly from the whole right-stick Y axis. Unlike a
+// bound key, it never enters CAP_KEYS. Keep the axis recoverable on a live device switch.
+fn scroll_pad_picture(cap: u32) -> Option<i32> {
+    let token = KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)?;
+    if *token == "<WHEELUD>" {
+        title_icon(0x3013, 0, 0)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn controller_picture_for_cap(cap: u32) -> Option<i32> {
     if !crate::keyboard_events::pad_first() {
         return None;
@@ -799,6 +810,11 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
         if let Some(style) = crate::keyboard_events::wheel_style_prompt_key(vk) {
             return cap_token_for_vk(style).map_or(-1, key_cap_number);
         }
+        let vk = if crate::keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed) {
+            action::asking().and_then(|(id, _)| crate::keyboard_events::map_option_key(id)).unwrap_or(vk)
+        } else {
+            vk
+        };
         let cap =
             cap_token_for_vk(crate::keyboard_events::prompt_key(vk)).map_or(-1, key_cap_number);
         if let Ok(cap) = u32::try_from(cap) {
@@ -1546,6 +1562,16 @@ mod tests {
         assert!(numpad_on_right_stick(0x3012, 0x64));
         assert!(!numpad_on_right_stick(0x3013, 0x21), "PgUp (the radio's track) stays");
         assert!(!numpad_on_right_stick(0x3011, 0x65), "a left-stick prompt keeps its key");
+    }
+
+    #[test]
+    fn only_the_combined_scroll_cap_recovers_the_right_stick_axis() {
+        let cap =
+            |name: &str| KEY_CAP_BASE + KEY_CAPS.iter().position(|t| *t == name).unwrap() as u32;
+        assert_eq!(scroll_pad_picture(cap("<WHEELUD>")), Some(27));
+        for key in ["<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
+            assert_eq!(scroll_pad_picture(cap(key)), None);
+        }
     }
 
     #[test]

@@ -87,6 +87,19 @@ pub(crate) fn mesh_grids(tabled: bool, packed: bool) -> Option<&'static Arc<Boun
     GRID[at].get_or_init(|| internal(backend::get()?, &mesh_variant(tabled, packed, true), "mesh grid records")).as_ref()
 }
 
+pub(crate) fn parallel_mesh_grids(vk: &backend::VkBackend) -> Option<&'static Arc<Bound>> {
+    const _: () = {
+        assert!(pengvin_shader::spirv::MESH_ROW_COUNT == 7 && RECORD_ROW == 48);
+        assert!(stat::WIDE == 2 && stat::REFUSED == 3 && stat::ODD_AT == 14 && stat::ODD == 16);
+    };
+    const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_grid.raw.spv"));
+    static GRID: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
+    GRID.get_or_init(|| {
+        let code: Vec<_> = SPV.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+        internal(vk, &code, "parallel mesh grid records")
+    }).as_ref()
+}
+
 fn internal(vk: &backend::VkBackend, code: &[u32], what: &str) -> Option<Arc<Bound>> {
     let bound = objects::internal_compute(vk, code)
         .inspect_err(|why| tracing::error!(%why, "internal compute stage object creation failed"))

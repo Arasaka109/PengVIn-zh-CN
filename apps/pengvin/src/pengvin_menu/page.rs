@@ -253,6 +253,10 @@ const H_OPT_ADAPTIVE_TRIGGERS: u32 = 0x5056_0461;
 const H_DESC_ADAPTIVE_TRIGGERS: u32 = 0x5056_0462;
 const H_OPT_CONTROLLER_SPEAKER: u32 = 0x5056_0463;
 const H_DESC_CONTROLLER_SPEAKER: u32 = 0x5056_0464;
+const H_OPT_LIGHT_BAR_COLOR: u32 = 0x5056_0480;
+const H_DESC_LIGHT_BAR_COLOR: u32 = 0x5056_0481;
+const H_OPT_LIGHT_BAR_LEVEL: u32 = 0x5056_0482;
+const H_DESC_LIGHT_BAR_LEVEL: u32 = 0x5056_0483;
 const H_OPT_LIGHT_BAR: u32 = 0x5056_0465;
 const H_DESC_LIGHT_BAR: u32 = 0x5056_0466;
 const H_OPT_MOUSE_SENS: u32 = 0x5056_0467;
@@ -460,6 +464,10 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_MOUSE_SENS, b"Camera turn speed. Applies on the next launch.\0"),
     (H_OPT_AIM_SENS, b"Aim Sensitivity\0"),
     (H_DESC_AIM_SENS, b"Turn speed while aiming. Applies on the next launch.\0"),
+    (H_OPT_LIGHT_BAR_COLOR, b"Light Bar Color\0"),
+    (H_DESC_LIGHT_BAR_COLOR, b"Follow the title or choose a fixed light bar color.\0"),
+    (H_OPT_LIGHT_BAR_LEVEL, b"Light Bar Level\0"),
+    (H_DESC_LIGHT_BAR_LEVEL, b"Custom uses the Light Bar Brightness slider.\0"),
     (H_OPT_LIGHT_BAR, b"Light Bar Brightness\0"),
     (H_DESC_LIGHT_BAR, b"Dims or turns off the DualSense and DualShock 4 light bar and player LEDs.\0"),
     (H_OPT_TRIGGER_STRENGTH, b"Trigger Strength\0"),
@@ -1130,6 +1138,15 @@ fn fov_row(cam: gameplay_fov::Cam) -> (u32, u32) {
     (sid, degrees.max(0) as u32)
 }
 
+fn light_bar_label(sid: u32, idx: usize) -> Option<&'static str> {
+    use pengvin_loader::pad_effects::{LightBarColor, LightBarLevel};
+    match sid {
+        SID_LIGHT_BAR_COLOR => LightBarColor::ALL.get(idx).map(|v| v.label()),
+        SID_LIGHT_BAR_LEVEL => LightBarLevel::ALL.get(idx).map(|v| v.label()),
+        _ => None,
+    }
+}
+
 fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
     let idx = num_1based.checked_sub(1)?;
     if is_mod_config_sid(sid) {
@@ -1151,6 +1168,7 @@ fn lookup_stepper_label(sid: u32, num_1based: usize) -> Option<&'static [u8]> {
         return gameplay_fov::stepper_label(idx);
     }
     let slice: &[&[u8]] = match sid {
+        SID_LIGHT_BAR_COLOR | SID_LIGHT_BAR_LEVEL => return light_bar_label(sid, idx).map(intern),
         SID_WIN_MODE => &LBL_WIN_MODE,
         SID_ASPECT_RATIO => &LBL_ASPECT_RATIO,
         SID_UPS_QUAL => quality_labels(),
@@ -1706,6 +1724,8 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
                 }
                 None => item.value,
             },
+            SID_LIGHT_BAR_COLOR => draft::light_bar_color(),
+            SID_LIGHT_BAR_LEVEL => draft::light_bar_level(),
             SID_WIN_MODE => draft::window_mode(),
             SID_ASPECT_RATIO => config::aspect_ratio(),
             SID_MINIMAP_ZOOM => draft::minimap_zoom(),
@@ -1889,6 +1909,19 @@ unsafe extern "win64" fn on_changed_int(obs_at_60: usize) {
                 }
                 let label = row.labels.get(row.selected).map_or("", String::as_str);
                 super::log(&format!("[PengVIn] Setting changed: {} = {label}", row.title));
+            }
+        }
+        sid @ SID_LIGHT_BAR_COLOR => {
+            draft::set_light_bar_color(v);
+            if let Some(label) = light_bar_label(sid, v as usize) {
+                super::log(&format!("[PengVIn] Setting changed: Light Bar Color = {label}"));
+            }
+        }
+        sid @ SID_LIGHT_BAR_LEVEL => {
+            draft::set_light_bar_level(v);
+            sync_dependent_rows_in_place();
+            if let Some(label) = light_bar_label(sid, v as usize) {
+                super::log(&format!("[PengVIn] Setting changed: Light Bar Level = {label}"));
             }
         }
         SID_WIN_MODE => {
@@ -2382,6 +2415,10 @@ fn sharpness_open(backend: i32) -> bool {
     backend == UpscalerBackend::Fsr4 as i32 || backend == UpscalerBackend::Fsr3 as i32
 }
 
+fn light_bar_slider_disabled() -> bool {
+    draft::light_bar_level() != pengvin_loader::pad_effects::LightBarLevel::Custom as i32
+}
+
 fn sync_dependent_rows_in_place() {
     let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
         .lock()
@@ -2476,6 +2513,11 @@ fn sync_dependent_rows_in_place() {
                     let (disabled, reason) = rt_part_lock();
                     item.hdr.state = u8::from(disabled);
                     item.hdr.disabled_hash = reason;
+                    push_item_in_place(ptr, kind);
+                }
+                (SID_LIGHT_BAR_BRIGHTNESS, ItemKind::Float) => {
+                    let item = &mut *(ptr as *mut PengFloatItem);
+                    item.hdr.state = u8::from(light_bar_slider_disabled());
                     push_item_in_place(ptr, kind);
                 }
                 (SID_MBLUR_SCALE, ItemKind::Float) => {
@@ -3427,7 +3469,9 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, controller, new_float_item(H_OPT_RUMBLE_STRENGTH, H_DESC_RUMBLE_STRENGTH, SID_RUMBLE_STRENGTH, draft::rumble_strength(), 0.0, 1.0, 0.05, false, 0));
                 push_item_to_section(base, controller, new_float_item(H_OPT_HAPTICS_STRENGTH, H_DESC_HAPTICS_STRENGTH, SID_HAPTICS_STRENGTH, draft::haptics_strength(), 0.0, 1.5, 0.05, false, 0));
                 push_item_to_section(base, controller, new_bool_item(H_OPT_CONTROLLER_SPEAKER, H_DESC_CONTROLLER_SPEAKER, SID_CONTROLLER_SPEAKER, draft::controller_speaker(), false, 0));
-                push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, false, 0));
+                push_item_to_section(base, controller, new_int_item(H_OPT_LIGHT_BAR_COLOR, H_DESC_LIGHT_BAR_COLOR, SID_LIGHT_BAR_COLOR, draft::light_bar_color(), 0, pengvin_loader::pad_effects::LightBarColor::ALL.len() as i32 - 1, 1, false, 0));
+                push_item_to_section(base, controller, new_int_item(H_OPT_LIGHT_BAR_LEVEL, H_DESC_LIGHT_BAR_LEVEL, SID_LIGHT_BAR_LEVEL, draft::light_bar_level(), 0, pengvin_loader::pad_effects::LightBarLevel::ALL.len() as i32 - 1, 1, false, 0));
+                push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, light_bar_slider_disabled(), 0));
                 push_listed(base, controller, "input.background_gamepad");
             }
             TAB_MODS_ID => {
@@ -3640,6 +3684,20 @@ mod tests {
 
     const FIRST: SettingsAcceptTarget =
         SettingsAcceptTarget { page: 1, tab: TAB_ADVANCED_ID, row: 0, action: ACT_LOG_DIAG };
+
+    #[test]
+    fn light_bar_selections_use_the_label_of_their_own_row() {
+        for (sid, index, expected) in [
+            (SID_LIGHT_BAR_COLOR, 0, Some("Title")),
+            (SID_LIGHT_BAR_LEVEL, 0, Some("Custom")),
+            (SID_LIGHT_BAR_COLOR, 8, Some("Purple")),
+            (SID_LIGHT_BAR_LEVEL, 4, Some("75%")),
+            (SID_LIGHT_BAR_LEVEL, 6, None),
+            (SID_LIGHT_BAR_COLOR, 10, None),
+        ] {
+            assert_eq!(light_bar_label(sid, index), expected, "row {sid}, index {index}");
+        }
+    }
 
     #[test]
     fn the_graphics_tab_lists_the_preset_and_leaves_placed_rows_to_their_sections() {

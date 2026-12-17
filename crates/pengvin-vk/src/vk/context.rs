@@ -7,10 +7,39 @@ use pengvin_probe::{Mutex, MutexGuard};
 use super::VkError;
 use super::descriptors::DescriptorExtractor;
 use super::arena::{self, Arena};
-use super::host::{ArenaFacts, ProviderChoice, QueueFacts, Refusal};
+use super::host::{ArenaFacts, MenuFacts, ProviderChoice, QueueFacts, Refusal};
 use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
+
+fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysicalDevice) -> bool {
+    let Some(query) = (unsafe {
+        lib.load_instance_fn::<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+            instance, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
+        )
+    }) else {
+        return false;
+    };
+    let mut count = 0;
+    if unsafe { query(physical, &mut count, std::ptr::null_mut()) } != VK_SUCCESS || count == 0 {
+        return false;
+    }
+    let property = VkCooperativeMatrixPropertiesKHR {
+        sType: VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+        ..Default::default()
+    };
+    let mut supported = vec![property; count as usize];
+    if unsafe { query(physical, &mut count, supported.as_mut_ptr()) } != VK_SUCCESS {
+        return false;
+    }
+    supported.iter().take(count as usize).any(|p| {
+        [p.MSize, p.NSize, p.KSize] == [16; 3]
+            && [p.AType, p.BType] == [VK_COMPONENT_TYPE_SINT8_KHR; 2]
+            && [p.CType, p.ResultType] == [VK_COMPONENT_TYPE_SINT32_KHR; 2]
+            && p.saturatingAccumulation == VK_FALSE
+            && p.scope == VK_SCOPE_SUBGROUP_KHR
+    })
+}
 
 fn missing_feature(
     vk13: &VkPhysicalDeviceVulkan13Features,
@@ -43,6 +72,8 @@ fn missing_draw_feature(
     .find_map(|(name, supported)| (supported == 0).then_some(name))
 }
 
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR: VkStructureType = 1_000_235_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR: VkStructureType = 1_000_434_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: VkStructureType = 1_000_102_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT: VkStructureType = 1_000_482_001;
 
@@ -94,6 +125,7 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
+    pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
     pub dlss_basic: bool,
     pub dlss_matrix: bool,
@@ -129,9 +161,19 @@ impl VkQueueHandle {
         submits: &[VkSubmitInfo2],
         fence: VkFence,
     ) -> Result<(), VkError> {
+        self.submit_marked(ctx, submits, fence, false)
+    }
+
+    pub(super) fn submit_marked(
+        &self,
+        ctx: &VkContext,
+        submits: &[VkSubmitInfo2],
+        fence: VkFence,
+        composition: bool,
+    ) -> Result<(), VkError> {
         let q = self.lock();
         let res = if ctx.is_graphics_queue(self.family, self.index) && super::anti_lag::pacer_active() {
-            unsafe { super::frame_pacer::submit2(ctx, *q, submits, fence) }
+            unsafe { super::frame_pacer::submit_marked(ctx, *q, submits, fence, composition) }
         } else {
             unsafe { (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence) }
         };
@@ -287,6 +329,7 @@ pub struct VkContext {
     pub max_compute_lds: u32,
     pub max_mesh_lds: u32,
     pub mesh_grid_limits: bool,
+    pub mesh_multi_draw: bool,
     pub max_task_lds: u32,
     pub descriptor_buffer_props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
     pub descriptor_indexing: DescriptorIndexing,
@@ -601,6 +644,16 @@ impl VkContext {
             enabled: 0,
             second: 0,
         };
+        let mut q_quad = VkPhysicalDeviceOneFeature {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+            pNext: std::ptr::null_mut(),
+            enabled: 0,
+            second: 0,
+        };
+        let mut q_reconverge = VkPhysicalDeviceOneFeature {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+            ..q_quad
+        };
         let mut q_addr_cmds = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR,
             pNext: std::ptr::null_mut(),
@@ -760,9 +813,13 @@ impl VkContext {
         if dlss && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product") {
             chain!(q_dot2);
         }
-        let fp8_exts = crate::upscaler::fp8_wanted() && avail_dev_exts.contains("VK_EXT_shader_float8")
-            && avail_dev_exts.contains("VK_KHR_cooperative_matrix");
-        let coop_ext = fp8_exts || (dlss && avail_dev_exts.contains("VK_KHR_cooperative_matrix"));
+        let has_matrix = avail_dev_exts.contains("VK_KHR_cooperative_matrix");
+        let fp8_exts = has_matrix && crate::upscaler::fp8_wanted() && avail_dev_exts.contains("VK_EXT_shader_float8");
+        let fsr_matrix = has_matrix && driver_props.driverID == VK_DRIVER_ID_MESA_RADV
+            && props.driverVersion == vk_make_api_version(0, 26, 3, 1)
+            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID)
+            && fsr_int8_matrix(&lib, instance, physical_device);
+        let coop_ext = fsr_matrix || fp8_exts || (dlss && has_matrix);
         if coop_ext { chain!(q_coop); }
         if fp8_exts { chain!(q_float8); }
         if want_as {
@@ -830,6 +887,14 @@ impl VkContext {
         }
         if avail_dev_exts.contains("VK_KHR_maintenance5") {
             chain!(q_maint5);
+        }
+        if driver_props.driverID == VK_DRIVER_ID_MESA_RADV
+            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID)
+            && avail_dev_exts.contains("VK_KHR_shader_quad_control")
+            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence")
+        {
+            chain!(q_quad);
+            chain!(q_reconverge);
         }
         if avail_dev_exts.contains("VK_EXT_mesh_shader") {
             chain!(q_mesh);
@@ -1144,6 +1209,16 @@ impl VkContext {
         chain_en!(en_shader_obj);
         enabled_dev_exts.push(c"VK_EXT_depth_clip_enable".as_ptr());
         chain_en!(en_depth_clip);
+        let mesh_multi_draw = en_features.multiDrawIndirect != 0
+            && en_vk11.shaderDrawParameters != 0
+            && q_quad.enabled != 0
+            && q_reconverge.enabled != 0;
+        if mesh_multi_draw {
+            enabled_dev_exts.push(c"VK_KHR_shader_quad_control".as_ptr());
+            enabled_dev_exts.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
+            chain_en!(q_quad);
+            chain_en!(q_reconverge);
+        }
         if avail_dev_exts.contains("VK_EXT_mesh_shader") && q_mesh.meshShader != 0 {
             enabled_dev_exts.push(c"VK_EXT_mesh_shader".as_ptr());
             exts.mesh_shader = true;
@@ -1252,7 +1327,9 @@ impl VkContext {
         if matrix {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             chain_en!(en_coop);
-            exts.dlss_matrix = exts.dlss_basic && en_vk12.vulkanMemoryModel != 0
+            exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkanMemoryModel != 0
+                && en_vk12.shaderInt8 != 0 && en_vk13.shaderIntegerDotProduct != 0;
+            exts.dlss_matrix = (fp8_exts || dlss) && exts.dlss_basic && en_vk12.vulkanMemoryModel != 0
                 && en_vk12.storageBuffer8BitAccess != 0 && (!fp8 || en_vk12.shaderInt8 != 0);
         }
         if fp8 {
@@ -1643,6 +1720,7 @@ impl VkContext {
             },
             max_compute_lds,
             max_mesh_lds: mesh_shader_props.maxMeshSharedMemorySize,
+            mesh_multi_draw,
             mesh_grid_limits: mesh_shader_props.maxMeshWorkGroupCount[0] >= pengvin_shader::spirv::MESH_GROUPS
                 && mesh_shader_props.maxMeshWorkGroupCount[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
                 && mesh_shader_props.maxMeshWorkGroupTotalCount >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
@@ -2320,6 +2398,17 @@ impl VkContext {
         protection: u32,
     ) -> Result<(), VkError> {
         self.um_tag(memory, VkUmTagRADV { offset: 0, size: 0, pAddress: address, aliasSize: size, protection, unmap: 1, ppData: std::ptr::null_mut() })
+    }
+
+    pub fn radeon_8060s(&self) -> bool {
+        let host = self.host();
+        self.driver_id == VK_DRIVER_ID_MESA_RADV
+            && self.um_caps.features.is_some_and(|f| f.gfx_version == 0x0b05)
+            && host.card.vendor == 0x1002 && host.card.device == 0x1586
+            && host.amdgpu_info.is_some_and(|info| {
+                info.device_id == host.card.device && info.family == 0x96 && (0xc0..0xd0).contains(&info.external_rev)
+            })
+            && self.device_name.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("8060S"))
     }
 
     pub fn host(&self) -> &super::host::Host {

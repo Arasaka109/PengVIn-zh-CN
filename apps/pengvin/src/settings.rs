@@ -496,6 +496,17 @@ impl Display {
         self.upscaler.fidelityfx(self.upscaler_quality)
     }
 
+    /// Whether the launch starts with the title's global illumination off: ray tracing not loaded or off, or
+    /// Custom without ray-traced lighting. The pause menu's `title_gi_off` is the same rule on the live choice.
+    pub fn title_gi_off(&self) -> bool {
+        !self.load_ray_tracing
+            || match self.ray_tracing {
+                RayTracing::Off => true,
+                RayTracing::Custom => !self.ray_traced_lighting,
+                RayTracing::On => false,
+            }
+    }
+
     /// How the performance HUD looks: its opacity, background opacity, size and corner.
     pub fn perf_hud_look(&self) -> pengvin_gpu::hud::Look {
         pengvin_gpu::hud::Look {
@@ -570,6 +581,12 @@ pengvin_core::section! {
         #[title = "USB haptics strength"]
         #[help = "How strongly a wired DualSense's haptics play."]
         pub haptics_strength: pengvin_loader::haptics::HapticsStrength = pengvin_loader::haptics::HapticsStrength::default(),
+        #[title = "Light bar color"]
+        #[help = "Follow the title or choose a fixed light bar color."]
+        pub light_bar_color: pengvin_loader::pad_effects::LightBarColor = pengvin_loader::pad_effects::LightBarColor::default(),
+        #[title = "Light bar level"]
+        #[help = "Custom uses the Light Bar Brightness slider."]
+        pub light_bar_level: pengvin_loader::pad_effects::LightBarLevel = pengvin_loader::pad_effects::LightBarLevel::default(),
         #[title = "Light bar brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
         pub light_bar_brightness: pengvin_loader::pad_effects::LightBarBrightness = pengvin_loader::pad_effects::LightBarBrightness::default(),
@@ -1640,6 +1657,7 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
     if matches!(origins.of("graphics.preset"), Source::Default) {
         settings.graphics.preset = console_preset(settings.title.console);
     }
+    settings.apply_gpu_defaults(&origins, settings.driver.gpu);
     // "monitor" is the monitor's size, which an unset output already is.
     if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
         settings.display.output = None;
@@ -1663,11 +1681,14 @@ fn resolve_at(path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags:
 /// [`crate::graphics_ui::Row::inherited`], not this.
 pub fn fallback(resolved: &Resolved) -> Result<Vec<Entry>, Failure> {
     if resolved.profile.is_some() {
-        return Ok(resolve(Some(&resolved.file), None, &[])?.entries());
+        let mut top = resolve(Some(&resolved.file), None, &[])?;
+        top.settings.apply_gpu_defaults(&top.origins, resolved.settings.driver.gpu);
+        return Ok(top.entries());
     }
     let mut settings = Settings::default();
     let origins = Origins::default();
     settings.graphics.preset = console_preset(settings.title.console);
+    settings.apply_gpu_defaults(&origins, resolved.settings.driver.gpu);
     if settings.display.output == Some(pengvin_loader::resolution::Output::Monitor) {
         settings.display.output = None;
     }
@@ -1682,6 +1703,37 @@ pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Pr
     if console == Console::SeriesS { Preset::SeriesS } else { Preset::SeriesX }
 }
 
+impl Settings {
+    pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
+        use crate::run::driver::AMD;
+        use pengvin_gpu::vk::host::MenuFacts;
+        let selected = Card::for_defaults(card);
+        let card = card.or_else(|| {
+            let gpu = selected?;
+            Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
+        });
+        if matches!(origins.of("display.frame_start"), Source::Default) {
+            let gpu_timed = card.is_some_and(|card| {
+                card.vendor == AMD && matches!(card.device, 0x73ef | 0x73ff)
+                    || MenuFacts::discrete_rdna3(card.vendor, card.device)
+                    || card.vendor == AMD && card.device == 0x1586 && selected.is_some_and(|gpu| {
+                        matches!(gpu.revision.as_str(), "0xc1" | "0xc3" | "0xc6" | "0xd1")
+                    })
+            });
+            self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
+        }
+        if matches!(origins.of("experiments.kept_mb"), Source::Default) {
+            self.experiments.kept_mb = if card == Some(Card { vendor: AMD, device: 0x744c })
+                && selected.is_some_and(|gpu| gpu.memory >= 19 << 30)
+            {
+                pengvin_gpu::settings::KeptMb::new(512).unwrap()
+            } else {
+                pengvin_gpu::settings::KeptMb::default()
+            };
+        }
+    }
+}
+
 static INSTALLED: Installed<Settings> = Installed::new();
 static DECIDED: Installed<Decided> = Installed::new();
 
@@ -1691,6 +1743,10 @@ pub fn decided() -> &'static Decided {
 
 pub fn get() -> &'static Settings {
     INSTALLED.get()
+}
+
+pub(crate) fn selected_gpu() -> Option<Card> {
+    INSTALLED.try_get().and_then(|settings| settings.driver.gpu)
 }
 
 fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<Fly>) {
@@ -1912,6 +1968,8 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_loader::pad_effects::set_trigger_strength(s.input.trigger_strength);
     pengvin_hle::modules::set_rumble_strength(s.input.rumble_strength);
     pengvin_loader::haptics::set_haptics_strength(s.input.haptics_strength);
+    pengvin_loader::pad_effects::set_light_bar_color(s.input.light_bar_color);
+    pengvin_loader::pad_effects::set_light_bar_level(s.input.light_bar_level);
     pengvin_loader::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
     pengvin_loader::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
@@ -1932,6 +1990,28 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
 mod tests {
     use super::*;
     use pengvin_loader::graphics_settings::Preset;
+
+    #[test]
+    fn the_launch_starts_without_global_illumination_where_ray_traced_lighting_is_off() {
+        let display = |load, ray_tracing, lighting| super::Display {
+            load_ray_tracing: load,
+            ray_tracing,
+            ray_traced_lighting: lighting,
+            ..super::Display::default()
+        };
+        use super::RayTracing::{Custom, Off, On};
+        for (load, mode, lighting, off) in [
+            (true, On, true, false),
+            (true, On, false, false),
+            (true, Off, true, true),
+            (true, Custom, true, false),
+            (true, Custom, false, true),
+            (false, On, true, true),
+        ] {
+            assert_eq!(display(load, mode, lighting).title_gi_off(), off, "{load} {mode:?} {lighting}");
+        }
+    }
+
 
     #[test]
     fn display_keys_that_need_another_conflict_without_it() {

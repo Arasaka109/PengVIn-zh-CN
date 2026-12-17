@@ -255,15 +255,19 @@ fn typing_screen(walking: bool, script_triggers: bool, pad_in_use: bool) -> bool
 }
 
 /// Right-stick actions seen in recorded listen rounds; others are logged only ([`log_unseen_right_stick`]), a screen that reads the stick for itself gets its own rule once a run names it.
-const RIGHT_STICK_SEEN: [u32; 46] = [
+const RIGHT_STICK_SEEN: [u32; 47] = [
     0x00c2_7653, 0x08f8_bc6d, 0x3909_48dc, 0x3d23_549a, 0x4685_aa33, 0x5a0d_179f, 0x6bc9_04fc,
     0x8ca2_e22a, 0x91b0_43f1, 0xa1eb_1353, 0xa987_235f, 0xb6f3_e4fe, 0xbd20_44f6, 0xc3f3_5f77,
     0xf6ff_a20a, 0x16d7_3e1d, 0x1aaa_e62a, 0x23ae_34a2, 0x2b98_1f4f, 0x4530_2126, 0x4825_60ee,
     0x4aa1_560e, 0x60c6_5eb4, 0x642d_e054, 0x7a90_93de, 0x8457_4ae8, 0x8ed9_2e16, 0xaaa3_b5de,
     0xba60_039f, 0xbba2_a415, 0xc065_1d40, 0xcf0b_92e6, 0xd085_019c, 0xd204_7988, 0xd234_fbfa,
     0xdebd_7ef6, 0xe456_28f2, 0xeb41_30df, 0xefcf_e6b7, 0xf1f9_cd26, 0xa6b7_69e9, 0x27a5_ebc0,
-    0x7043_ca3e, 0x2ceb_131b, 0x69cf_4b1f, 0x7e8d_b55c,
+    0x7043_ca3e, 0x2ceb_131b, 0x69cf_4b1f, 0x7e8d_b55c, CUE_AIM,
 ];
+
+/// The pool cue reads the horizontal stick while INPUT_LOOK_LR is still active.
+const CUE_AIM: u32 = 0xeafa_d9ba;
+pub static CUE_AIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const LOOK_LR: u32 = joaat("INPUT_LOOK_LR");
 
@@ -1067,25 +1071,14 @@ fn prune_deep_held() {
     if base == 0 {
         return;
     }
-    let mut stale = Vec::new();
-    {
-        let mut held = DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner());
-        held.retain_mut(|press| {
-            let real = real_key(press.key);
-            if matches!(real, 0x81 | 0x82) || key_down_in_title(base, real) {
-                press.missed = false;
-                return true;
-            }
-            if !press.missed {
-                press.missed = true;
-                return true;
-            }
-            if press.own {
-                stale.push(press.key);
-            }
-            false
-        });
-    }
+    let stale = prune_presses(
+        &mut DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner()),
+        |key| {
+            let real = real_key(key);
+            matches!(real, 0x81 | 0x82) || key_down_in_title(base, real)
+        },
+        |_| CHECK_PICKUP_HOLDS.store(true, Ordering::Relaxed),
+    );
     if stale.is_empty() {
         return;
     }
@@ -1184,6 +1177,7 @@ fn watch_menus(base: usize) {
         if cfg!(feature = "diagnostics") {
             log_unseen_right_stick(base, &unseen_right_stick(&bound), bound.contains(&LOOK_LR));
         }
+        CUE_AIM_ACTIVE.store(bound.contains(&CUE_AIM), Ordering::Relaxed);
         let rotate = !menu && !wheel && !crate::turn::in_alt_view() && rotate_screen(rotate_prompt_up(), bound.contains(&LOOK_LR));
         IN_HOTWIRE.store(hotwire, Ordering::Relaxed);
         let triggers = typing_screen(
@@ -2419,9 +2413,26 @@ fn camera_step_poll(object: usize, handler: Handler) {
     *step = (next < 3).then_some((at, next));
 }
 
+// The menu watch has no TEB. The next pad poll or key event on a title
+// thread must retire lost holds before accepting a new press of the same key.
+static CHECK_PICKUP_HOLDS: AtomicBool = AtomicBool::new(false);
+
+fn check_pickup_holds(deep: &[DeepPress], object: usize, handler: Handler) {
+    if CHECK_PICKUP_HOLDS.swap(false, Ordering::Relaxed) {
+        let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        release_lost_pickups(deep, &mut held, |source, kind, value| {
+            send_pad_event_now(object, handler, source, kind, value);
+        });
+    }
+}
+
 /// Each poll of the stand-in pad (the title's thread): a camera change's inputs go up when its tap is over.
 pub fn camera_key_poll() {
-    if let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) {
+    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((object, handler)) = target {
+        if CHECK_PICKUP_HOLDS.load(Ordering::Relaxed) {
+            check_pickup_holds(&DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner()), object, handler);
+        }
         map_via_pause_poll(object, handler);
         camera_step_poll(object, handler);
         let mut tap = VIEW_CAMERA_TAP.lock().unwrap_or_else(|p| p.into_inner());
@@ -2676,6 +2687,33 @@ struct DeepPress {
     key: u32,
     own: bool,
     missed: bool,
+}
+
+/// Only keys sent as their own input need deep source releases. A redirected
+/// key may instead own a pickup hold, including after its prompt disappears.
+fn prune_presses(
+    deep: &mut Vec<DeepPress>,
+    down: impl Fn(u32) -> bool,
+    mut release_redirected: impl FnMut(u32),
+) -> Vec<u32> {
+    let mut stale = Vec::new();
+    deep.retain_mut(|press| {
+        if down(press.key) {
+            press.missed = false;
+            return true;
+        }
+        if !press.missed {
+            press.missed = true;
+            return true;
+        }
+        if press.own {
+            stale.push(press.key);
+        } else {
+            release_redirected(press.key);
+        }
+        false
+    });
+    stale
 }
 
 static DEEP_HELD: pengvin_probe::Mutex<Vec<DeepPress>> = pengvin_probe::Mutex::new(Vec::new());
@@ -3047,6 +3085,28 @@ fn first_live(keys: &[u32], live: impl Fn(u32) -> bool) -> Option<u32> {
     keys.iter().copied().find(|&vk| live(vk)).or_else(|| keys.first().copied())
 }
 
+// The map reads its own option actions even when the title builds the icon
+// from the corresponding game menu action (Invite Partner at an activity).
+const MAP_OPTIONS: [(u32, u32); 2] = [
+    (joaat("INPUT_GAME_MENU_OPTION"), joaat("INPUT_MAP_MENU_OPTION")),
+    (joaat("INPUT_GAME_MENU_EXTRA_OPTION"), joaat("INPUT_MAP_MENU_EXTRA_OPTION")),
+];
+
+pub(crate) fn map_option_key(asked: u32) -> Option<u32> {
+    let &(_, id) = MAP_OPTIONS.iter().find(|&&(menu, _)| menu == asked)?;
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 || !IN_MAP.load(Ordering::Relaxed) || !cond_active(base, id) || cond_active(base, asked) {
+        return None;
+    }
+    own_key(id)
+}
+
+fn drives_map_option(key: u32) -> bool {
+    let base = IMAGE.load(Ordering::Relaxed);
+    base != 0 && IN_MAP.load(Ordering::Relaxed)
+        && MAP_OPTIONS.iter().any(|&(_, id)| key_drives(key, id) && cond_active(base, id))
+}
+
 /// The key a prompt shows for a key's code the title asked: the key itself while it does its
 /// action now; a conditional one that is blocked shows the live key of the action it is for.
 pub fn prompt_key(vk: u32) -> u32 {
@@ -3216,9 +3276,16 @@ struct KeyPrompt {
 /// the interaction prompts); the header's path held across runs, the entries move.
 const PROMPT_TABLE: usize = 0x7bc_5dd8;
 
-/// The prompts on screen now, as the title has them: (the number shown, the action, usable). None
-/// when the table does not read as one (not made yet, another build).
-fn screen_prompts() -> Option<Vec<(u32, u32, bool)>> {
+struct DrawnPrompt {
+    picture: u32,
+    action: u32,
+    live: bool,
+    usable: bool,
+}
+
+/// A pressed row stays drawn (+0x4c) as it fades, after +0x10 has changed to -1.
+/// The label still belongs to that row, but it must no longer take input.
+fn drawn_prompts() -> Option<impl Iterator<Item = DrawnPrompt>> {
     let base = IMAGE.load(Ordering::Relaxed);
     if base == 0 {
         return None;
@@ -3236,11 +3303,21 @@ fn screen_prompts() -> Option<Vec<(u32, u32, bool)>> {
     }
     Some(
         (0..capacity)
-            .map(|i| entries + i * size)
-            .filter(|&e| read32(e + 0x4c) == 1 && read32(e + 0x10) != u32::MAX)
-            .map(|e| (read32(e), read32(e + 0x8), read32(e + 0x38) & 0x2 != 0))
-            .collect(),
+            .map(move |i| entries + i * size)
+            .filter(|&e| read32(e + 0x4c) == 1)
+            .map(|e| DrawnPrompt {
+                picture: read32(e),
+                action: read32(e + 0x8),
+                live: read32(e + 0x10) != u32::MAX,
+                usable: read32(e + 0x38) & 0x2 != 0,
+            }),
     )
+}
+
+/// The prompts on screen now, as the title has them: (the number shown, the action, usable). None
+/// when the table does not read as one (not made yet, another build).
+fn screen_prompts() -> Option<Vec<(u32, u32, bool)>> {
+    Some(drawn_prompts()?.filter(|p| p.live).map(|p| (p.picture, p.action, p.usable)).collect())
 }
 
 /// The pad's right stick click: the sight while aiming, a menu's RS.
@@ -3361,7 +3438,9 @@ fn sight_key(me: &Relay, key: u32, kind: u32) -> bool {
         return false;
     }
     let sight = crate::turn::aiming_now() && prompt_showing(key).is_none();
-    let menu = !sight && !usable_prompt_showing(key) && prompt_for_any(&[MENU_RS_ACTIONS.as_slice(), &MENU_BACK_ACTIONS].concat());
+    // Map options can appear inside a marker card, outside the prompt table.
+    let menu = !sight && !usable_prompt_showing(key) && !drives_map_option(key)
+        && prompt_for_any(&[MENU_RS_ACTIONS.as_slice(), &MENU_BACK_ACTIONS].concat());
     if sight && !pad_ready("sight") {
         return false;
     }
@@ -3468,6 +3547,13 @@ fn key_drives(vk: u32, id: u32) -> bool {
         .find(|(a, _)| *a == id)
         .map(|(_, keys)| keys.clone())
         .unwrap_or_default();
+    // Inline bindings only populate DEEP. A file's conditional stand-ins
+    // must still go through key_live even when the condition is false.
+    if id == PICKUP && keys.is_empty() && DEEP.get().is_some_and(|binds| {
+        binds.iter().any(|(key, actions)| *key == vk && actions.contains(&id))
+    }) {
+        return true;
+    }
     let conds = DEEP_CONDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let base = IMAGE.load(Ordering::Relaxed);
     drives_now(&keys, vk, |k| key_live(base, &conds, k))
@@ -3498,6 +3584,100 @@ fn key_busy_beyond(base: usize, vk: u32, skip: &[u32]) -> bool {
             && keys.iter().any(|&k| real_key(k) == vk && key_live(base, &conds, k))
             && cond_active(base, *id)
     })
+}
+
+const PICKUP: u32 = joaat("INPUT_PICKUP");
+const PICKUP_MARK: u32 = 0x0800_0000;
+
+/// Pickup and reload share a keyboard source but have different buttons. Keep the
+/// title's pickup button first for the prompt maker, including after a device switch.
+/// RICO still resolves the picture to the configured key through key_of_action.
+fn binding_front(id: u32, codes: &[u32], pad_first: bool, primary: Option<u32>) -> Option<usize> {
+    if id == PICKUP && codes.iter().any(|&code| is_deep_key_code(code))
+        && let Some(lb) = codes.iter().position(|&code| code == 0x3008)
+    {
+        return (lb != 0).then_some(lb);
+    }
+    preferred_front_index(codes, pad_first, primary)
+}
+
+/// The range and ground pickups can both use the generic interaction ID.
+/// Only its LB picture while the title marks pickup exclusive identifies it.
+/// Activity alone is insufficient: pickup stays active away from an item.
+fn is_pickup(picture: u32, id: u32, exclusive: impl Fn() -> bool) -> bool {
+    const GENERIC_INTERACTION: u32 = 0x76a2_73f9;
+    id == PICKUP || (id == GENERIC_INTERACTION
+        && crate::prompts::pad_source_of_picture(picture as i32) == Some((0x3008, 0, 0))
+        && exclusive())
+}
+
+fn pickup_offered(shown: &[(u32, u32, bool)], exclusive: impl Fn() -> bool) -> bool {
+    shown.iter().any(|&(n, id, usable)| usable && is_pickup(n, id, &exclusive))
+}
+
+fn pickup_picture(shown: impl Iterator<Item = DrawnPrompt>, picture: u32, exclusive: impl Fn() -> bool) -> bool {
+    // Prefer a live row to a fading one. Among equally usable rows, keep a
+    // pickup regardless of the order in which the title filled the table.
+    shown
+        .filter(|p| p.picture == picture)
+        .map(|p| (p.live, p.usable, is_pickup(p.picture, p.action, &exclusive)))
+        .max()
+        .is_some_and(|(_, _, pickup)| pickup)
+}
+
+pub(crate) fn pickup_picture_key(picture: u32) -> Option<u32> {
+    if IN_MENU.load(Ordering::Relaxed) || IN_WHEEL.load(Ordering::Relaxed)
+        || IN_VEHICLE.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let base = IMAGE.load(Ordering::Relaxed);
+    let offered = pickup_picture(drawn_prompts()?, picture, || {
+        let action = find_action(base, PICKUP, &mut 0);
+        action_active(action) && exclusive::now(base, action)
+    });
+    offered.then(|| own_key(PICKUP)).flatten()
+}
+
+fn release_lost_pickups(deep: &[DeepPress], held: &mut Vec<HeldKey>, mut send: impl FnMut(u32, u32, f32)) {
+    while let Some(marked) = held.iter().map(|h| h.key).find(|&marked| {
+        marked & PICKUP_MARK != 0 && !deep.iter().any(|p| p.key == (marked & !PICKUP_MARK))
+    }) {
+        apply_release(held, marked, &mut send);
+    }
+}
+
+fn release_pickup(held: &mut Vec<HeldKey>, key: u32, send: impl FnMut(u32, u32, f32)) -> bool {
+    let marked = PICKUP_MARK | key;
+    if !held.iter().any(|h| h.key == marked) {
+        return false;
+    }
+    apply_release(held, marked, send);
+    true
+}
+
+fn pickup_key(me: &Relay, key: u32, kind: u32) -> bool {
+    let marked = PICKUP_MARK | key;
+    let send = |source, kind, value| send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    if kind == 11 {
+        // The prompt can disappear before the physical key comes up.
+        return release_pickup(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), key, send);
+    }
+    if kind != 7 || IN_MENU.load(Ordering::Relaxed) || IN_WHEEL.load(Ordering::Relaxed)
+        || IN_VEHICLE.load(Ordering::Relaxed) || !key_drives(key, PICKUP)
+    {
+        return false;
+    }
+    let base = IMAGE.load(Ordering::Relaxed);
+    let Some(shown) = screen_prompts() else { return false };
+    let action = find_action(base, PICKUP, &mut 0);
+    if !action_active(action) || !pickup_offered(&shown, || exclusive::now(base, action))
+        || first_pad_source(action) != Some(0x3008) || !pad_ready("pickup")
+    {
+        return false;
+    }
+    apply_press_many(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), marked, &[(0x3008, false, 1.0)], send);
+    true
 }
 
 /// The pad button a key holds for a prompt that shows it: the prompt's action's button, also when
@@ -3981,6 +4161,11 @@ fn bound_key(key: u32, kind: u32) -> bool {
     match kind {
         7 => conds.iter().any(|c| cond_blocked(base, c.0, &c.2).is_empty()),
         11 => {
+            // Pickup consumes the press before a conditional key registers
+            // its stand-in. Its own hold still needs the physical release.
+            if HELD.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|h| h.key == (PICKUP_MARK | key)) {
+                return true;
+            }
             let held = DEEP_COND_HELD.lock().unwrap_or_else(|p| p.into_inner());
             conds.iter().any(|c| held.contains(&c.1))
         }
@@ -4148,11 +4333,17 @@ unsafe fn translate(me: &Relay, e: &Event) {
         };
         let codes = {
             let mut held = DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner());
+            if CHECK_PICKUP_HOLDS.load(Ordering::Relaxed) {
+                check_pickup_holds(&held, me.object as usize, me.handler);
+            }
             let was = held.iter().position(|p| p.key == key);
             if kind == 7 && was.is_some() {
                 return;
             }
-            let taken = button_key(me, key, kind) || sight_key(me, key, kind) || menu_rs_key(me, key, kind);
+            let taken = pickup_key(me, key, kind)
+                || button_key(me, key, kind)
+                || sight_key(me, key, kind)
+                || menu_rs_key(me, key, kind);
             let own = if kind == 7 {
                 held.push(DeepPress { key, own: !taken, missed: false });
                 !taken
@@ -5044,7 +5235,7 @@ unsafe fn order_action_bindings(action: usize, pad_first: bool, primary_key: Opt
             read32(read(desc + 8))
         };
         let codes: Vec<u32> = (0..n).map(|k| first_code(read(list + 8 * k))).collect();
-        let Some(k) = preferred_front_index(&codes, pad_first, primary_key) else {
+        let Some(k) = binding_front(read32(action + 0x128), &codes, pad_first, primary_key) else {
             return false;
         };
         let a = read(list);
@@ -5807,6 +5998,99 @@ mod tests {
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0)));
         assert!(slow.may_move(0x57, &[0x3011], &[0x3000], at(0) + BOUNCE));
         assert!(slow.may_move(0x57, &[0x3000], &[0x3011], at(0) + BOUNCE * 2), "a slow change is not a bounce");
+    }
+
+    #[test]
+    fn a_lost_pickup_release_lifts_lb_once_without_releasing_reload() {
+        let key = 0x52;
+        let mut deep = vec![
+            DeepPress { key, own: false, missed: false },
+            DeepPress { key: 0x45, own: true, missed: false },
+            DeepPress { key: 0x51, own: false, missed: false },
+        ];
+        let mut held = Vec::new();
+        let mut sent = Vec::new();
+        // A direct button owner on the same physical key must be left alone.
+        apply_press(&mut held, 0x1000_0000 | key, 0x3006, false, 1.0, |_, _, _| {});
+        apply_press(&mut held, PICKUP_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
+        let mut poll = |down| {
+            let mut check = false;
+            let stale = prune_presses(&mut deep, |_| down, |_| check = true);
+            if check {
+                release_lost_pickups(&deep, &mut held, |s, kind, v| sent.push((s, kind, v)));
+            }
+            stale
+        };
+        assert!(poll(false).is_empty());
+        assert!(poll(true).is_empty());
+        assert!(poll(false).is_empty());
+        assert_eq!(poll(false), [0x45]);
+        assert!(poll(false).is_empty());
+        assert!(deep.is_empty());
+        assert_eq!(sent, [(0x3008, 11, 0.0)]);
+        assert!(button_down(&held, 0x3006));
+        assert!(!release_pickup(&mut held, key, |_, _, _| panic!("duplicate release")));
+
+        deep.push(DeepPress { key, own: false, missed: false });
+        apply_press(&mut held, PICKUP_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
+        release_lost_pickups(&deep, &mut held, |_, _, _| panic!("released a fresh press"));
+        assert!(button_down(&held, 0x3008));
+    }
+
+    #[test]
+    fn only_the_pickup_picture_overrides_the_shared_button_label() {
+        let ground = || DrawnPrompt { picture: 34, action: 0x76a2_73f9, live: true, usable: true };
+        let fading = || DrawnPrompt { live: false, ..ground() };
+        let equip = || DrawnPrompt { action: joaat("INPUT_QUICK_EQUIP_ITEM"), ..ground() };
+        let explicit = DrawnPrompt { action: PICKUP, usable: false, ..ground() };
+        let cases = [
+            ("ground", vec![ground()], 34, true, true),
+            ("other interaction", vec![ground()], 34, false, false),
+            ("other picture", vec![ground()], 30, true, false),
+            ("pressed", vec![fading()], 34, true, true),
+            ("new LB first", vec![equip(), fading()], 34, true, false),
+            ("new LB last", vec![fading(), equip()], 34, true, false),
+            ("pickup first", vec![ground(), equip()], 34, true, true),
+            ("pickup last", vec![equip(), ground()], 34, true, true),
+            ("grey pickup", vec![explicit], 34, false, true),
+            ("gone", vec![], 34, true, false),
+        ];
+        for (name, rows, picture, exclusive, want) in cases {
+            assert_eq!(pickup_picture(rows.into_iter(), picture, || exclusive), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn generic_pickup_needs_a_usable_lb_and_exclusive_pickup() {
+        let generic = 0x76a2_73f9;
+        let reload = joaat("INPUT_RELOAD");
+        let equip = joaat("INPUT_QUICK_EQUIP_ITEM");
+        let cases = [
+            ("range", vec![(34, generic, true)], true, true),
+            ("no exclusive", vec![(34, generic, true)], false, false),
+            ("grey", vec![(34, generic, false)], true, false),
+            ("other picture", vec![(30, generic, true)], true, false),
+            ("quick equip", vec![(34, equip, true)], true, false),
+            ("gone", vec![], true, false),
+            ("reload", vec![(139, reload, true), (139, PICKUP, false)], true, false),
+            ("explicit", vec![(139, reload, true), (34, PICKUP, true)], false, true),
+        ];
+        for (name, shown, exclusive, want) in cases {
+            assert_eq!(pickup_offered(&shown, || exclusive), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn pickup_and_reload_share_a_key_but_only_pickup_keeps_its_button() {
+        let r = 0x52 << 16 | DEEP_LOW;
+        let reload = joaat("INPUT_RELOAD");
+        for pad in [false, true] {
+            assert_eq!(binding_front(PICKUP, &[r, 0x3008], pad, Some(r)), Some(1));
+            assert_eq!(binding_front(PICKUP, &[r, 0x3007, 0x3008], pad, Some(r)), Some(2));
+            assert_eq!(binding_front(PICKUP, &[0x3008, r], pad, Some(r)), None);
+            assert_eq!(binding_front(reload, &[0x3007, r], pad, Some(r)), (!pad).then_some(1));
+        }
+        assert_eq!(binding_front(PICKUP, &[0x3007, r], false, Some(r)), Some(1));
     }
 
     #[test]

@@ -239,7 +239,7 @@ INPUT_INTERACT_LOCKON_TRACK_ANIMAL = U
 # The binoculars' STUDY (its prompt shows V). Aiming a gun, V is the pad's R3 alone (sight_key),
 # so a scope's lock-on study on RB is not V's there.
 INPUT_INTERACT_LOCKON_STUDY_BINOCULARS = V
-INPUT_SPECIAL_ABILITY = CapsLock unless 0x65678015, MiddleClick
+INPUT_SPECIAL_ABILITY = CapsLock unless INPUT_MAP_MENU_OPTION, MiddleClick
 INPUT_SPECIAL_ABILITY_ACTION = CapsLock, MiddleClick
 INPUT_SPECIAL_ABILITY_EXIT = CapsLock, MiddleClick
 INPUT_TOGGLE_HOLSTER = Tab
@@ -510,8 +510,6 @@ INPUT_SCRIPT_RT = LeftClick
 0x0d1cac3e = LeftClick
 # R2 at a ZOOM prompt (a view from a docked boat), shown as left click:
 0x07ce1e61 = LeftClick
-# Square at a docked boat's UNDOCK, shown as Caps (focus waits while it is active):
-0x65678015 = CapsLock
 
 # --- Planes (GTA style) ------------------------------------------------------------------
 # Throttle W / S and roll A / D are the native keys' lines. Yaw Z / C (in a plane Z is the rudder,

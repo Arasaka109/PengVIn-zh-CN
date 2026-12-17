@@ -300,18 +300,34 @@ impl CardBuffers {
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         };
         let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        let staging = match vk.ctx.create_shared_buffer(
-            STAGING_BYTES,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        ) {
-            Ok(s) if !s.mapped.is_null() => s,
-            Ok(s) => {
-                vk.ctx.destroy_buffer_alloc(s);
-                return Err("the staging ring is not mapped".into());
+        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let local = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        let mapped = || {
+            if !vk.ctx.host().gfx11_0() {
+                return None;
             }
-            Err(e) => return Err(format!("the staging ring: {e:?}")),
+            let kind = vk.ctx.find_memory_type(u32::MAX, local, 0)?;
+            if !vk.ctx.device_local_fits(kind, STAGING_BYTES) {
+                return None;
+            }
+            let allocated = vk.ctx.create_shared_buffer_in(STAGING_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, local, false, 1u32 << kind).ok()?;
+            if allocated.mapped.is_null() {
+                vk.ctx.destroy_buffer_alloc(allocated);
+                return None;
+            }
+            Some(allocated)
+        };
+        let staging = match mapped() {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = vk.ctx.create_shared_buffer(STAGING_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false)
+                    .map_err(|e| format!("the staging ring: {e:?}"))?;
+                if buffer.mapped.is_null() {
+                    vk.ctx.destroy_buffer_alloc(buffer);
+                    return Err("the staging ring is not mapped".into());
+                }
+                buffer
+            }
         };
         let ring = Mutex::new(Ring::new(STAGING_BYTES));
         if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool) {

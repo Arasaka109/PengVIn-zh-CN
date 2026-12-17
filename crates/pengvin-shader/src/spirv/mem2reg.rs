@@ -204,7 +204,7 @@ pub(super) fn promote_function_vars(
             OP_TYPE_POINTER if a.len() >= 3 => {
                 ptr_pointee.insert(a[0], a[2]);
             }
-            OP_DECORATE if !a.is_empty() => {
+            OP_DECORATE | OP_DECORATE_ID if !a.is_empty() => {
                 if let Some(d) = decorated.get_mut(a[0] as usize) {
                     *d = true;
                 }
@@ -748,7 +748,7 @@ pub(super) fn promote_function_vars(
         if op == OP_FUNCTION {
             inside_fn = true;
         }
-        let drop_meta = matches!(op, OP_NAME | OP_DECORATE)
+        let drop_meta = matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID)
             && len >= 2
             && (words[at + 1] as usize) < dropped_ids.len()
             && dropped_ids[words[at + 1] as usize];

@@ -1106,11 +1106,15 @@ impl State {
             }
 
             let mut pad = PadState::default();
+            let radio = in_wheel && pengvin_loader::keyboard_events::radio_wheel_open();
+            // A burst can outlast the wheel. Its remaining steps belong to this opening only.
+            if !radio {
+                self.radio_tabs = Default::default();
+            }
             if in_wheel {
                 self.menu_stepper.clear();
                 // The radio menu: the mouse moves nothing (as a stick it scrolled the stations and
                 // flipped the tabs while off centre); Q / E step the stations (R turns the radio off), the scroll wheel the tabs.
-                let radio = pengvin_loader::keyboard_events::radio_wheel_open();
                 let (wx, wy) = if radio {
                     self.wheel_stick.clear();
                     (0.0, 0.0)
@@ -1135,8 +1139,6 @@ impl State {
                             pengvin_loader::keyboard_events::claim_pad_device();
                         }
                     }
-                } else {
-                    self.radio_tabs = (0, 0.0, 0, 0);
                 }
             } else if in_menu {
                 self.wheel_stick.clear();
@@ -1226,6 +1228,7 @@ impl State {
             pengvin_loader::keyboard_events::camera_key_poll();
             with_held_axes(pad, pengvin_loader::keyboard_events::held_axes())
         } else {
+            self.radio_tabs = Default::default();
             self.phone_wheel = (0, 0);
             self.steer.smooth(mouse::read(&pad_keys), now)
         };

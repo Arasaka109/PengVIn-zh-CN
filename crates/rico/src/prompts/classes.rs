@@ -113,6 +113,15 @@ fn live_shown(number: i32) -> i32 {
             return typing;
         }
     }
+    // Opening the control scheme changes this picture without changing devices.
+    // Resolve it before the per-device cache so the wheel never sticks on the diagram.
+    if let Ok(cap) = u32::try_from(number)
+        && let Some(axis) = super::scroll_pad_picture(cap)
+    {
+        return super::controller_picture(axis)
+            .or_else(|| super::control_scheme_picture(axis))
+            .unwrap_or(number);
+    }
     let pad = if !crate::keyboard_events::pad_first() {
         0u8
     } else if crate::keyboard_events::playstation() {
@@ -122,6 +131,15 @@ fn live_shown(number: i32) -> i32 {
     } else {
         1
     };
+    // The cache is keyed by picture and device, not by action. Never reuse
+    // quick equip's Tab for pickup, or cache the pickup key for the next LB.
+    if pad == 0 && super::title_icon(0x3008, 0, 0) == Some(number)
+        && super::control_scheme_picture(number).is_none()
+        && let Some(key) = crate::keyboard_events::pickup_picture_key(number as u32)
+        && let Some(cap) = super::key_cap_for_vk(key)
+    {
+        return cap;
+    }
     let now = std::time::Instant::now();
     {
         let kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());

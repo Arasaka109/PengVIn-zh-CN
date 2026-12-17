@@ -1436,6 +1436,10 @@ impl<'a> LoweringCtx<'a> {
                 if self.coherent {
                     flags |= RAW_DESC_FLAG_COHERENT;
                 }
+                let share_offset = dwords >= 8
+                    && !self.coherent
+                    && self.opts.native_rdna3()
+                    && matches!(self.opts.stage, super::ShaderStage::Mesh | super::ShaderStage::Pixel);
                 for first in (0..usize::from(dwords)).step_by(4) {
                     let n = (usize::from(dwords) - first).min(4);
                     // The console's scalar loads are 1, 2, 4, 8 or 16 dwords; three in one load is GFX12-only,
@@ -1444,6 +1448,7 @@ impl<'a> LoweringCtx<'a> {
                     let at = base_off + 4 * first as u32;
                     let (off, base) = match dynamic_soff {
                         Some(soff) => (soff, at),
+                        None if share_offset => (self.b.const_u32(base_off), 4 * first as u32),
                         None => (self.b.const_u32(at), 0),
                     };
                     let n = if n == 4 && !texture && !self.coherent && self.scalar_triples.contains(&(inst.offset, first)) {

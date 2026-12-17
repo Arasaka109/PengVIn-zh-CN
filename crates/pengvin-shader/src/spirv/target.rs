@@ -441,6 +441,7 @@ mod tests {
             mesh_topology: MeshTopology::Lines,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_draws: false,
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
@@ -458,6 +459,7 @@ mod tests {
             })),
             card_formats: [271, 277],
             full_buffers: true,
+            gfx1151_buffers: false,
             card_missed: Some(281),
             card_range: Some((283, 293)),
             card_check: Some(307),
@@ -514,14 +516,18 @@ mod tests {
     }
 
     #[test]
-    fn native_targets_key_every_program_as_before() {
+    fn only_rdna3_programs_using_the_new_path_change_their_native_keys() {
         for program in [ShaderOptions::default(), every_field_set()] {
             let mut keys = HashSet::new();
             for target in native_targets() {
                 assert!(target.native());
                 let options = ShaderOptions { target, ..program.clone() };
                 let key = bytes(&options);
-                assert_eq!(key, bytes(&legacy(&options)), "{target:?}");
+                let mut expected = bytes(&legacy(&options));
+                if target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers && !program.full_buffers {
+                    expected.extend_from_slice(b"pengvin-rdna3-render-v1");
+                }
+                assert_eq!(key, expected, "{target:?}");
                 keys.insert(key);
             }
             assert_eq!(keys.len(), 3 * 256);

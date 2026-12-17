@@ -85,8 +85,11 @@
 //!
 //! First person has no fade where a camera comes up while the view is in it: the phone taken out,
 //! for one ([`camera_fade`], which the toggle's query tells where first person begins). The
+//! phone put away eases the view back as it eased in ([`phone_blend`]). The
 //! switches into and out of it fade as the title has them. At pool, an automatic
-//! switch lets the title line up a shot along the cue ([`pool`]).
+//! switch lets the title line up a shot along the cue ([`pool`]). Where a context of the title's
+//! gives the eye no offset (dancing at a radio), it keeps the one it has on foot ([`eye`]),
+//! and the body dances as in third person, not the title's first-person variant ([`body`]).
 //!
 //! The log says what the hook saw: each step it asks, with the View action pressed; a View press
 //! that asks nothing, once per View and context seen, the first few, with the context's flags;
@@ -108,7 +111,10 @@ use pengvin_probe::Mutex;
 use crate::detour::DetourError;
 use crate::frame_rate::Patched;
 
+mod body;
 mod camera_fade;
+mod eye;
+mod phone_blend;
 mod pool;
 
 /// The view context's update (image offset), and its bytes from there to the end of the hooked
@@ -794,6 +800,30 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
             "aiming at pool keeps the first-person camera",
         )?;
     }
+    // SAFETY: the caller's promise.
+    let eye = unsafe { eye::apply(base, size) };
+    report(
+        "the eye in front of the head where a context gives it no offset (dancing at a radio)",
+        eye::SITE,
+        eye,
+        "dancing at a radio puts the eye inside the neck",
+    )?;
+    // SAFETY: the caller's promise.
+    let body = unsafe { body::apply(base, size) };
+    report(
+        "the body dances at a radio as in third person, not a first-person variant",
+        body::SITE,
+        body,
+        "dancing at a radio leaves the body standing still in first person",
+    )?;
+    // SAFETY: the caller's promise.
+    let eased = unsafe { phone_blend::apply(base, size) };
+    report(
+        "the phone put away eases the view back as it eased in",
+        phone_blend::SITE,
+        eased,
+        "the phone put away widens the view in one frame",
+    )?;
     // SAFETY: the caller's promise.
     let kept = unsafe { keep_camera(base, size) };
     if !report(

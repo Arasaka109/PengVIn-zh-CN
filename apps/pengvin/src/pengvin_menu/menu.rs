@@ -38,6 +38,8 @@ const SETTINGS_PAGE_ID: u64 = 0xea876174_2e95ba1e;
 const LANDING_PAGE_ID: u64 = 0x44b19b07_9837fb2e;
 const PAUSE_GRID_ID: u64 = 0x10e9604e_770f1a11;
 const SETTINGS_ITEM_ID: u64 = 0xb662fc4e_770f1a11;
+/// The title's Store row, hidden: PengVIn runs the title offline.
+const STORE_ITEM_ID: u64 = 0x557529ee_770f1a11;
 
 const ACCEPT_COMP_HASH: u32 = 0xc427433c;
 const SETTINGS_EVENT_HASH: u32 = 0x0fd0408d;
@@ -98,6 +100,17 @@ static PENGVIN_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static PENGVIN_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_ITEM_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_TEXT_NODE: AtomicUsize = AtomicUsize::new(0);
+static STORE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Forgets the Store row of a Pause page that went away, or before a new one is searched.
+fn forget_store_row() {
+    STORE_ITEM_NODE.store(0, Ordering::Release);
+    STORE_TEXT_NODE.store(0, Ordering::Release);
+    STORE_HIDDEN.store(false, Ordering::Relaxed);
+}
+
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static RES_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
 static PRESET_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -137,6 +150,22 @@ pub fn sidebar_label_override(node: usize) -> Option<(&'static [u8], bool)> {
         ));
     }
     None
+}
+
+/// Hides the Store row when the title draws its label. The title shows its rows again after the page attaches,
+/// so hiding it there does not last. The grid lays out and moves focus over visible rows only.
+pub fn note_store_text(node: usize) {
+    if node == 0 || node != STORE_TEXT_NODE.load(Ordering::Acquire) {
+        return;
+    }
+    let row = STORE_ITEM_NODE.load(Ordering::Acquire);
+    if read64(row + 0x80) != Some(STORE_ITEM_ID as usize) {
+        return;
+    }
+    set_node_visible(row, false);
+    if !STORE_HIDDEN.swap(true, Ordering::Relaxed) {
+        super::log(&format!("menu: open #{} hid the Store row {row:#x}", pause_opens()));
+    }
 }
 
 static SETTINGS_TEXT_NODES_SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -388,9 +417,17 @@ fn inject_pengvin_entry(page: usize) {
         let Some(item) = read64(ch_arr + i * 8) else { continue };
         let vt = read64(item).and_then(rva_if_image).unwrap_or(0);
         let id = read64(item + 0x80).unwrap_or(0) as u64;
-        if vt == VT_FWUI_LIST_ITEM_RVA && id == SETTINGS_ITEM_ID {
+        if vt != VT_FWUI_LIST_ITEM_RVA {
+            continue;
+        }
+        if id == STORE_ITEM_ID {
+            let mut visited = 0usize;
+            let text = find_node_dfs(item, VT_FWUI_TEXT_RVA, 0, 8, &mut visited).unwrap_or(0);
+            STORE_ITEM_NODE.store(item, Ordering::Release);
+            STORE_TEXT_NODE.store(text, Ordering::Release);
+        }
+        if id == SETTINGS_ITEM_ID {
             settings_found = Some((i, item));
-            break;
         }
     }
     let Some((settings_idx, settings_item)) = settings_found else {
@@ -681,6 +718,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
             seen.clear();
         }
         PAUSE_PAGE_NODE.store(page, Ordering::Release);
+        forget_store_row();
         let _ = super::gpu_caps::get();
         super::config::reconcile_with_gpu_caps();
         super::theme::on_pause_attached();
@@ -692,6 +730,9 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 unsafe extern "win64" fn hk_page_on_detach(page: usize) {
     if read64(page + 0x80) == Some(SETTINGS_PAGE_ID as usize) {
         rico::prompts::set_control_scheme_page(false);
+    }
+    if read64(page + 0x80) == Some(PAUSE_PAGE_ID as usize) {
+        forget_store_row();
     }
     let is_landing = read64(page + 0x80) == Some(LANDING_PAGE_ID as usize);
     if is_landing {
@@ -735,6 +776,7 @@ unsafe extern "win64" fn hk_grid_dtor(grid: usize, flags: u32) -> usize {
         PENGVIN_TEXT_NODE.store(0, Ordering::Release);
         EXIT_ITEM_NODE.store(0, Ordering::Release);
         EXIT_TEXT_NODE.store(0, Ordering::Release);
+        forget_store_row();
         super::icon::set_icon_nodes(0, 0);
         super::icon::set_exit_icon_nodes(0, 0);
     }

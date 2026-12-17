@@ -13,7 +13,7 @@ impl<'a> LoweringCtx<'a> {
         sample: impl FnOnce(&mut Self) -> u32,
     ) -> u32 {
         let divergent = self.cfg.modifies_exec && !self.exec_all;
-        if !wanted || !divergent || !self.quads || self.harness.is_some() {
+        if !wanted || !divergent || !self.quads || self.entry_quads || self.harness.is_some() {
             return sample(self);
         }
         let u32_ty = self.b.ty_u32();

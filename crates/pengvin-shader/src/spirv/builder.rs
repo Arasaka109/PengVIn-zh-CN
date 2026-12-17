@@ -276,6 +276,15 @@ impl SpirvBuilder {
         emit_to(&mut self.annotations, OP_DECORATE, &ops);
     }
 
+    pub fn workgroup_uniform_u32(&mut self, value: u32) -> u32 {
+        let ty = self.ty_u32();
+        let scope = self.const_u32(SCOPE_WORKGROUP);
+        let id = self.alloc_id();
+        self.emit(OP_COPY_OBJECT, &[ty, id, value]);
+        emit_to(&mut self.annotations, OP_DECORATE_ID, &[id, DEC_UNIFORM_ID, scope]);
+        id
+    }
+
     pub fn member_decorate(&mut self, struct_ty: u32, member: u32, dec: u32, operands: &[u32]) {
         let mut ops = Vec::with_capacity(3 + operands.len());
         ops.push(struct_ty);

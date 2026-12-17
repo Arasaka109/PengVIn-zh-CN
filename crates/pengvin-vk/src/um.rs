@@ -2391,6 +2391,7 @@ pub fn gpu_only_keep_cpu_intact(at: usize) -> Option<bool> {
 }
 
 pub struct PagerHeap {
+    pub rdna: crate::vk::host::Rdna,
     pub free: u64,
     pub reserve: u64,
     pub headroom: u64,
@@ -2406,6 +2407,7 @@ pub fn pager_heap() -> Option<PagerHeap> {
     }
     let headroom = um.ctx.heap_headroom(heap);
     Some(PagerHeap {
+        rdna: um.ctx.host().menu.rdna,
         free: budget.min(size).saturating_sub(used),
         reserve: crate::d3d12x::accounts::vram_reserve_bytes(size).max(headroom),
         headroom,

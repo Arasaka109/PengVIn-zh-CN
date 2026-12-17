@@ -315,6 +315,7 @@ pub(crate) struct LoweringCtx<'a> {
     scratch_dwords: u32,
 
     pub(crate) ps_plan: super::psin::PsPlan,
+    opaque_exports: bool,
     ps_color_outputs: BTreeMap<(u8, u8), u32>,
     ps_depth_out: Option<u32>,
     ps_stencil_out: Option<u32>,
@@ -326,6 +327,7 @@ pub(crate) struct LoweringCtx<'a> {
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
+    mesh_draw_out: Option<(u32, u32)>,
     mesh_param_outputs: BTreeMap<u8, u32>,
     mesh_outputs_set: bool,
     subgroup_id_var: Option<u32>,
@@ -365,6 +367,7 @@ pub(crate) struct LoweringCtx<'a> {
     scc_live_out: Vec<bool>,
     unmasked_vgprs: Option<[u64; 4]>,
     pub(crate) exec_all: bool,
+    pub(super) entry_quads: bool,
     pub(crate) exec_nonempty: bool,
     pub(crate) in_region: bool,
     region_ballots: HashMap<u32, (u32, u8, bool)>,
@@ -796,13 +799,13 @@ pub(crate) fn lower_program<'a>(
     }
 
     let plain_build = harness.is_none() && opts.probe.is_none();
-    let native_amd = matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
-        && opts.target.native_lanes()
+    let native_lanes = opts.target.native_lanes()
         && !wave_halves
         && plain_build
         && !rq.is_active()
         && opts.card_check.is_none()
         && opts.card_range.is_none();
+    let native_amd = native_lanes && opts.target.gfx != super::HostGfx::Gfx11;
     let native_gfx12 = native_amd && opts.target.gfx == super::HostGfx::Gfx12;
     let plain_wave32 = !opts.wave64 && quad_derivatives.is_none();
     let multi_mimg_compute = opts.stage == ShaderStage::Compute
@@ -955,6 +958,7 @@ pub(crate) fn lower_program<'a>(
         scratch_var: None,
         scratch_dwords,
         ps_plan: super::psin::PsPlan::default(),
+        opaque_exports: false,
         ps_color_outputs: BTreeMap::new(),
         ps_depth_out: None,
         ps_stencil_out: None,
@@ -966,6 +970,7 @@ pub(crate) fn lower_program<'a>(
         mesh_pos_out: None,
         mesh_prim_indices_out: None,
         mesh_cull_prim_out: None,
+        mesh_draw_out: None,
         mesh_param_outputs: BTreeMap::new(),
         mesh_outputs_set: false,
         subgroup_id_var: None,
@@ -1017,7 +1022,9 @@ pub(crate) fn lower_program<'a>(
         cur_elide_salu_bool: false,
         cur_cache_salu_bool: false,
         active_subgroup_mask: None,
-        native_lane_predicates: native_amd
+        native_lane_predicates: native_lanes
+            && (opts.target.gfx != super::HostGfx::Gfx11
+                || opts.stage == ShaderStage::Pixel && opts.native_rdna3())
             && match opts.stage {
                 ShaderStage::Pixel => true,
                 ShaderStage::Mesh => opts.wave64 && super::every_lane_on_host(opts),
@@ -1060,6 +1067,7 @@ pub(crate) fn lower_program<'a>(
         log2_fn: None,
         quads: opts.stage == ShaderStage::Pixel || quad_derivatives.is_some(),
         exec_all: false,
+        entry_quads: false,
         exec_nonempty: false,
         fmt_table_var: None,
         norm_inv_var: None,
@@ -1080,7 +1088,7 @@ pub(crate) fn lower_program<'a>(
         table_cbv,
         table_cbv_slots,
         buffer_modes: if opts.stage == ShaderStage::Mesh
-            && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+            && opts.compact_buffer_ops()
             && opts.wave64
             && opts.target.native_lanes()
             && !opts.target.nvidia_shapes
@@ -1192,16 +1200,26 @@ pub(crate) fn lower_program<'a>(
         }
         _ => None,
     };
-    if opts.mesh_rows && (!matches!(mesh.as_ref().and_then(|p| p.counts), Some(Counts::Exact(_)))
+    let exact_mesh = matches!(mesh.as_ref().and_then(|p| p.counts), Some(Counts::Exact(_)));
+    if opts.mesh_draws && (!opts.native_rdna3() || opts.mesh_statistics
+        || opts.mesh_rows && opts.target.quad_mask_word
+        || opts.stage != ShaderStage::Pixel && (opts.stage != ShaderStage::Mesh || mesh.is_none()))
+    {
+        return Err(SpirvError::Lowering("unsupported mesh multi-draw".into()));
+    }
+    if opts.mesh_rows && (mesh.is_none() || (!opts.native_rdna3() && !(exact_mesh && opts.target.gfx == super::HostGfx::Gfx12))
         || opts.target.uniform_mesh_outputs || opts.mesh_statistics || ctx.harness.is_some())
     {
-        return Err(SpirvError::Lowering("mesh grid needs exact output counts".into()));
+        return Err(SpirvError::Lowering("unsupported mesh grid".into()));
     }
+    let pixel_draw = (opts.mesh_draws && opts.stage == ShaderStage::Pixel
+        && cfg.live_in_sgprs[super::MATERIAL_WORDS].iter().any(|&read| read))
+        .then(|| ctx.begin_pixel_draw());
     if ctx.harness.is_some() {
         ctx.harness_init();
     } else {
-        ctx.init_stage_inputs()?;
-        if ctx.ngg() && !matches!(mesh.as_ref().and_then(|p| p.counts), Some(Counts::Exact(_))) {
+        ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
+        if ctx.ngg() && !exact_mesh {
             ctx.init_ngg_outputs();
         }
         if super::task::fed_mesh(opts) {
@@ -1218,6 +1236,9 @@ pub(crate) fn lower_program<'a>(
             ctx.rq,
             ctx.native_readfirstlane(),
         );
+        ctx.opaque_exports = native_lanes
+            && opts.opaque_gbuffer()
+            && super::execflow::preserves_pixel_coverage(cfg, &ctx.exec_in, opts.wave64);
     }
     let has_omod = !ctx.flush_f32_inputs
         && cfg.blocks.iter().any(|b| {
@@ -1337,6 +1358,10 @@ pub(crate) fn lower_program<'a>(
         }
     }
 
+    if let Some((_, end)) = pixel_draw {
+        ctx.b.label(end);
+        ctx.b.ret();
+    }
     let uses_raw_desc = ctx.uses_raw_desc;
     let uses_bvh64 = ctx.uses_bvh64;
     let uses_demote = ctx.uses_demote;
@@ -3863,7 +3888,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.access_chain(ptr_ty, sc, &[clamped])
     }
 
-    fn init_stage_inputs(&mut self) -> Result<(), SpirvError> {
+    fn init_stage_inputs(&mut self, exact_mesh: bool, pixel_row: Option<u32>) -> Result<(), SpirvError> {
         self.init_exec();
         let pc_var = self.b.push_constants_var();
         self.b.add_interface_var(pc_var);
@@ -3872,8 +3897,15 @@ impl<'a> LoweringCtx<'a> {
         let ptr_pc_u32 = self.b.ty_ptr(SC_PUSH_CONSTANT, u32_ty);
         let c0 = self.b.const_u32(0);
 
-        let mesh_row = self.opts.mesh_rows.then(|| self.begin_mesh_grid(pc_var, ptr_pc_u32));
+        let mesh_row = if self.opts.mesh_rows {
+            Some(self.begin_mesh_grid(pc_var, ptr_pc_u32, exact_mesh))
+        } else if self.opts.mesh_draws && self.opts.stage == ShaderStage::Mesh {
+            Some(self.mesh_draw_row())
+        } else {
+            pixel_row
+        };
 
+        let varying = if self.opts.mesh_draws { super::MATERIAL_WORDS } else { super::MESH_ROW_WORDS };
         let mut sys_sgprs: [Option<u8>; 4] = [None; 4];
         if matches!(self.opts.stage, ShaderStage::Compute | ShaderStage::Amplification) {
             let rsrc2 = self.opts.compute_rsrc2;
@@ -3917,8 +3949,8 @@ impl<'a> LoweringCtx<'a> {
             };
             let val = match dword {
                 Some(d) => {
-                    let idx_c = if let Some(row) = mesh_row && super::MESH_ROW_WORDS.contains(&(d as usize)) {
-                        let field = self.b.const_u32(d - super::MESH_ROW_WORDS.start as u32);
+                    let idx_c = if let Some(row) = mesh_row && varying.contains(&(d as usize)) {
+                        let field = self.b.const_u32(d - varying.start as u32);
                         self.b.emit_res(OP_I_ADD, u32_ty, &[field, row])
                     } else {
                         self.b.const_u32(d)
@@ -4076,12 +4108,103 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
-    fn begin_mesh_grid(&mut self, pc: u32, ptr: u32) -> u32 {
-        use super::{MESH_ROW_COUNT, MESH_ROW_PREFIX, mesh_row};
+    fn begin_pixel_draw(&mut self) -> (u32, u32) {
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM);
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
+        self.b.add_capability(CAP_QUAD_CONTROL_KHR);
+        self.b.add_extension("SPV_KHR_maximal_reconvergence");
+        self.b.add_extension("SPV_KHR_quad_control");
+        self.b.add_execution_mode(EXEC_MODE_MAXIMALLY_RECONVERGES_KHR, &[]);
+        self.b.add_execution_mode(EXEC_MODE_QUAD_DERIVATIVES_KHR, &[]);
+        self.b.add_execution_mode(EXEC_MODE_REQUIRE_FULL_QUADS_KHR, &[]);
+        let ty = self.b.ty_u32();
+        let boolean = self.b.ty_bool();
+        let ptr = self.b.ty_ptr(SC_INPUT, ty);
+        let input = self.b.global_var(ptr, SC_INPUT);
+        self.b.add_interface_var(input);
+        self.b.add_capability(CAP_MESH_SHADING_EXT);
+        self.b.add_extension("SPV_EXT_mesh_shader");
+        self.b.decorate(input, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+        self.b.decorate(input, DEC_PER_PRIMITIVE_EXT, &[]);
+        self.b.decorate(input, DEC_FLAT, &[]);
+        let material = self.b.load(ty, input);
+        let zero = self.b.const_u32(0);
+        let one = self.b.const_u32(1);
+        let limit = self.b.const_u32(super::MATERIAL_DRAW_COUNT);
+        let before = self.b.current_label();
+        let header = self.b.alloc_id();
+        let check = self.b.alloc_id();
+        let body = self.b.alloc_id();
+        let step = self.b.alloc_id();
+        let end = self.b.alloc_id();
+        let next = self.b.alloc_id();
+        self.b.branch(header);
+        self.b.label(header);
+        let attempt = self.b.phi(ty, &[(zero, before), (next, step)]);
+        let valid = self.b.emit_res(OP_U_LESS_THAN, boolean, &[attempt, limit]);
+        self.b.loop_merge(end, step);
+        self.b.branch_cond(valid, check, end);
+        self.b.label(check);
+        let scope = self.b.const_u32(SCOPE_SUBGROUP);
+        let row = self.b.emit_res(OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, ty, &[scope, material]);
+        let selected = self.b.emit_res(OP_I_EQUAL, boolean, &[material, row]);
+        self.b.selection_merge_lanes(body);
+        self.b.branch_cond(selected, body, step);
+        self.b.label(step);
+        self.b.emit(OP_I_ADD, &[ty, next, attempt, one]);
+        self.b.branch(header);
+        self.b.label(body);
+        (row, end)
+    }
+
+    fn mesh_draw_row(&mut self) -> u32 {
+        let ty = self.b.ty_u32();
+        let ptr = self.b.ty_ptr(SC_INPUT, ty);
+        let input = self.b.global_var(ptr, SC_INPUT);
+        self.b.add_interface_var(input);
+        self.b.add_capability(CAP_DRAW_PARAMETERS);
+        self.b.decorate(input, DEC_BUILTIN, &[BUILTIN_DRAW_INDEX]);
+        let draw = self.b.load(ty, input);
+        let start = self.b.const_u32(super::MATERIAL_WORDS.start as u32);
+        let stride = self.b.const_u32(super::MATERIAL_WORDS.len() as u32);
+        let offset = self.b.emit_res(OP_I_MUL, ty, &[draw, stride]);
+        let row = self.b.emit_res(OP_I_ADD, ty, &[start, offset]);
+        self.material_output(row);
+        row
+    }
+
+    fn material_output(&mut self, row: u32) {
+        let ty = self.b.ty_u32();
+        let indices = self.b.ty_array(ty, self.opts.mesh_max_primitives.clamp(1, 256));
+        let ptr = self.b.ty_ptr(SC_OUTPUT, indices);
+        let output = self.b.global_var(ptr, SC_OUTPUT);
+        self.b.decorate(output, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+        self.b.decorate(output, DEC_PER_PRIMITIVE_EXT, &[]);
+        self.b.add_interface_var(output);
+        self.mesh_draw_out = Some((output, row));
+    }
+
+    fn store_mesh_draw(&mut self, primitive: u32) {
+        let Some((output, row)) = self.mesh_draw_out else { return };
+        let ty = self.b.ty_u32();
+        let ptr = self.b.ty_ptr(SC_OUTPUT, ty);
+        let at = self.b.access_chain(ptr, output, &[primitive]);
+        self.b.store(at, row);
+    }
+
+    fn begin_mesh_grid(&mut self, pc: u32, ptr: u32, exact: bool) -> u32 {
+        use super::{MATERIAL_DRAW_COUNT, MATERIAL_PREFIX, MESH_ROW_COUNT, MESH_ROW_PREFIX, material_row, mesh_row};
+        let material = self.opts.mesh_draws;
+        let (prefix, count) = if material {
+            (MATERIAL_PREFIX, MATERIAL_DRAW_COUNT)
+        } else {
+            (MESH_ROW_PREFIX, MESH_ROW_COUNT)
+        };
+        let row_start = |i| if material { material_row(i).start as u32 } else { mesh_row(i).start as u32 };
         let ty = self.b.ty_u32();
         let boolean = self.b.ty_bool();
         let zero = self.b.const_u32(0);
-        let [lo, hi] = [MESH_ROW_PREFIX.start, MESH_ROW_PREFIX.start + 1].map(|word| {
+        let [lo, hi] = [prefix.start, prefix.start + 1].map(|word| {
             let at = self.b.const_u32(word as u32);
             let p = self.b.access_chain(ptr, pc, &[zero, at]);
             self.b.load(ty, p)
@@ -4092,25 +4215,37 @@ impl<'a> LoweringCtx<'a> {
             self.b.load_aligned(vec, p, 16)
         });
         let linear = self.linear_group();
-        let total = self.b.composite_extract(ty, blocks[1], MESH_ROW_COUNT - 5);
+        let last = count - 1;
+        let total = self.b.composite_extract(ty, blocks[last as usize / 4], last % 4);
         let live = self.b.emit_res(OP_U_LESS_THAN, boolean, &[linear, total]);
         let start = self.b.current_label();
         let body = self.b.alloc_id();
         let join = self.b.alloc_id();
-        self.b.selection_merge(join);
-        self.b.branch_cond(live, body, join);
+        if exact {
+            self.b.selection_merge(join);
+            self.b.branch_cond(live, body, join);
+        } else {
+            self.set_ngg_limits(Some(live));
+            self.b.selection_merge(body);
+            self.b.branch_cond(live, body, join);
+            self.b.label(join);
+            self.b.ret();
+        }
         self.b.label(body);
         let mut base = zero;
-        let mut row = self.b.const_u32(mesh_row(0).start as u32);
-        for j in 0..MESH_ROW_COUNT - 1 {
+        let mut row = self.b.const_u32(row_start(0));
+        for j in 0..last {
             let end = self.b.composite_extract(ty, blocks[j as usize / 4], j % 4);
             let past = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, boolean, &[linear, end]);
-            let at = self.b.const_u32(mesh_row(j + 1).start as u32);
+            let at = self.b.const_u32(row_start(j + 1));
             row = self.b.select(ty, past, at, row);
             base = self.b.select(ty, past, end, base);
         }
         let group = self.b.emit_res(OP_I_SUB, ty, &[linear, base]);
         self.mesh_grid = Some(MeshGrid { group, start, join });
+        if material {
+            self.material_output(row);
+        }
         row
     }
 
@@ -4410,11 +4545,20 @@ impl<'a> LoweringCtx<'a> {
             self.b.branch(grid.join);
             self.b.label(grid.join);
             self.invalidate_cache();
+            if let Some((output, row)) = self.mesh_draw_out {
+                let row = self.b.phi(ty, &[(zero, grid.start), (row, last)]);
+                self.mesh_draw_out = Some((output, row));
+            }
             counts.map(|v| self.b.phi(ty, &[(zero, grid.start), (v, last)]))
         } else {
             counts
         };
-        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &counts);
+        let sizes = if self.opts.native_rdna3() && self.wave64 && self.scalar_cache_only && !self.coherent {
+            counts.map(|n| self.b.workgroup_uniform_u32(n))
+        } else {
+            counts
+        };
+        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &sizes);
         self.mesh_outputs_set = true;
         counts
     }
@@ -4438,6 +4582,7 @@ impl<'a> LoweringCtx<'a> {
         let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
         let flag = self.b.access_chain(bool_ptr, cull, &[lane]);
         self.b.store(flag, no);
+        self.store_mesh_draw(lane);
     }
 
     fn share_ngg_counts(&mut self, regs: [u8; 2]) {
@@ -4496,6 +4641,21 @@ impl<'a> LoweringCtx<'a> {
             self.task.meshlet = self.meshlet_header(rest);
             self.task.triangle = self.triangle_load(rest);
         }
+        if self.opts.native_rdna3() && self.native_buffers() && self.wave64
+            && !self.w64.active() && !self.wave_halves && !self.quads && !self.coherent
+            && self.scalar_cache_only && self.resource_barrier_memory == 0 && !self.rq.is_active()
+        {
+            self.task.pending_ids = rest.iter().find_map(|item| {
+                let Region::If { header, cond_op: "s_cbranch_execz", then_body, else_body: Some(_), .. } = item else {
+                    return None;
+                };
+                if !self.region_is_empty(then_body) {
+                    return None;
+                }
+                let start = header + 1;
+                Some((start, self.index_plan(start)?))
+            });
+        }
         for item in rest {
             if self.lower_region(item)? {
                 return Ok(true);
@@ -4503,6 +4663,8 @@ impl<'a> LoweringCtx<'a> {
         }
         self.task.meshlet = None;
         self.task.triangle = None;
+        self.task.ids = Default::default();
+        self.task.pending_ids = None;
 
         let bool_ty = self.b.ty_bool();
         let counts = match plan.counts {
@@ -4563,14 +4725,26 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
+    fn set_ngg_limits(&mut self, live: Option<u32>) {
+        let limits = [self.opts.mesh_max_vertices, self.opts.mesh_max_primitives].map(|max| {
+            let limit = self.b.const_u32(max.clamp(1, 256));
+            let Some(live) = live else { return limit };
+            let ty = self.b.ty_u32();
+            let zero = self.b.const_u32(0);
+            self.b.select(ty, live, limit, zero)
+        });
+        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &limits);
+        self.mesh_outputs_set = true;
+    }
+
     fn init_ngg_outputs(&mut self) {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
-        let max_v = self.b.const_u32(self.opts.mesh_max_vertices.clamp(1, 256));
         let prims = self.opts.mesh_max_primitives.clamp(1, 256);
         let max_p = self.b.const_u32(prims);
-        self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &[max_v, max_p]);
-        self.mesh_outputs_set = true;
+        if !self.mesh_outputs_set {
+            self.set_ngg_limits(None);
+        }
         self.mesh_vertex_block();
         let (indices, cull) = self.mesh_prim_vars();
         let lane = self.load_local_invocation_index();
@@ -4732,7 +4906,7 @@ impl<'a> LoweringCtx<'a> {
                 let enabled = self.opts.stage == ShaderStage::Mesh
                     && self.wave64
                     && self.cfg.modifies_exec
-                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+                    && self.opts.compact_buffer_ops()
                     && self.opts.target.native_lanes()
                     && self.harness.is_none()
                     && self.opts.probe.is_none()
@@ -4828,7 +5002,7 @@ impl<'a> LoweringCtx<'a> {
                     self.task.triangle = Some(source);
                 }
                 if matches!(self.opts.stage, ShaderStage::Mesh | ShaderStage::Compute)
-                    && matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+                    && self.opts.compact_buffer_ops()
                     && self.opts.target.native_lanes()
                     && self.harness.is_none() && self.opts.probe.is_none()
                     && !self.w64.active() && !self.rq.is_active() && !self.nvidia_shapes
@@ -6141,6 +6315,98 @@ impl<'a> LoweringCtx<'a> {
         out
     }
 
+    fn read_wave_headers(
+        &mut self,
+        insts: &[Instruction],
+        i: usize,
+        reductions: &HashMap<usize, super::reduce::Act>,
+    ) -> Result<Option<usize>, SpirvError> {
+        if insts[i].name() != Some("buffer_load_format_x") {
+            return Ok(None);
+        }
+        let load = |inst: &Instruction| {
+            if inst.name()? != "buffer_load_format_x"
+                || !self.plain_scalar_load(inst.offset)
+                || self.rq.attr_loads.contains_key(&(0, inst.offset))
+            {
+                return None;
+            }
+            let Fields::Buffer {
+                data: Some(Operand::Vector { reg: dst, dwords: 1 }),
+                addr: Operand::Vector { reg: index, dwords: 1 },
+                rsrc: Operand::Scalar { code, dwords: 4 },
+                soffset: Operand::Const(128),
+                offset: 0, offen: false, idxen: true, format: None, lds: false, tfe: false, cache,
+            } = inst.fields(self.wave64) else { return None };
+            if code > 102 || cache.glc || cache.slc || cache.dlc || self.is_shared_vgpr(index) || self.is_shared_vgpr(dst) {
+                return None;
+            }
+            Some((index, dst, code + 3))
+        };
+        let Some((index, dst, flags)) = load(&insts[i]) else { return Ok(None) };
+        let Some(source) = insts[..i].iter().rposition(|inst| inst.name() != Some("s_waitcnt")) else {
+            return Ok(None);
+        };
+        let mov = &insts[source];
+        if mov.encoding != Encoding::Vop1 || mov.name() != Some("v_mov_b32")
+            || !matches!(mov.fields(self.wave64), Fields::Valu(v)
+                if v.dst == Some(Operand::Vector { reg: index, dwords: 1 })
+                && v.sdwa.is_none() && v.dpp.is_none()
+                && matches!(v.src.as_slice(), [Operand::Scalar { code: 0..=105, .. } | Operand::Const(128..=208)]))
+        {
+            return Ok(None);
+        }
+        let next = i + 1 + usize::from(insts.get(i + 1).and_then(Instruction::name) == Some("s_waitcnt"));
+        let chained = insts.get(next).and_then(load).filter(|&(addr, out, _)| addr == dst && out != dst);
+        let end = if chained.is_some() { next + 1 } else { i + 1 };
+        if (source..end).any(|k| reductions.contains_key(&k)) {
+            return Ok(None);
+        }
+        self.close_fused_group();
+        self.flush_pending_rfl();
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM);
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
+        let word = self.b.ty_u32();
+        let boolean = self.b.ty_bool();
+        let scope = self.b.const_u32(SCOPE_SUBGROUP);
+        let zero = self.b.const_u32(0);
+        let tid_bit = self.b.const_u32(1 << 23);
+        let mut modes = self.read_sgpr(flags);
+        if let Some((_, _, second)) = chained {
+            let other = self.read_sgpr(second);
+            modes = self.b.emit_res(OP_BITWISE_OR, word, &[modes, other]);
+        }
+        let tid = self.b.emit_res(OP_BITWISE_AND, word, &[modes, tid_bit]);
+        let per_lane = self.b.emit_res(OP_I_NOT_EQUAL, boolean, &[tid, zero]);
+        let first = self.b.emit_res(OP_GROUP_NON_UNIFORM_ELECT, boolean, &[scope]);
+        let fetch = self.b.emit_res(OP_LOGICAL_OR, boolean, &[per_lane, first]);
+        let start = self.b.current_label();
+        let body = self.b.alloc_id();
+        let merge = self.b.alloc_id();
+        self.b.selection_merge_lanes(merge);
+        self.b.branch_cond(fetch, body, merge);
+        self.b.label(body);
+        self.exec_all = true;
+        for inst in &insts[i..end] {
+            self.lower_inst(inst)?;
+        }
+        self.exec_all = false;
+        let mut results = [Some(dst), chained.map(|(_, out, _)| out)].map(|reg| reg.map(|r| (r, self.read_vgpr(r))));
+        let done = self.b.current_label();
+        self.b.branch(merge);
+        self.b.label(merge);
+        self.invalidate_cache();
+        for (_, value) in results.iter_mut().flatten() {
+            *value = self.b.phi(word, &[(*value, done), (zero, start)]);
+        }
+        for (reg, mine) in results.into_iter().flatten() {
+            let shared = self.b.emit_res(OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, word, &[scope, mine]);
+            let value = self.b.select(word, per_lane, mine, shared);
+            self.write_vgpr_raw(reg, value);
+        }
+        Ok(Some(end))
+    }
+
     pub(crate) fn lower_block_body(&mut self, blk: &BasicBlock) -> Result<(), SpirvError> {
         let _tally = super::op_tally::op(super::op_tally::OUTSIDE);
         self.last_block = Some(blk.id);
@@ -6148,6 +6414,9 @@ impl<'a> LoweringCtx<'a> {
             let _tally = super::op_tally::structure(super::op_tally::OUTSIDE, "ray query");
             self.emit_ray_query(qidx)?;
             return Ok(());
+        }
+        if let Some((_, plan)) = self.task.pending_ids.take_if(|(start, _)| *start == blk.id) {
+            self.task.ids = self.load_mesh_ids(plan);
         }
         self.emit_rq_merge_snapshot(blk.id);
         let prev_rq_block = self.rq_cur_block.replace(blk.id);
@@ -6192,6 +6461,11 @@ impl<'a> LoweringCtx<'a> {
                 && self.harness.is_none() && self.opts.stage == ShaderStage::Compute => Some(p),
             _ => None,
         };
+        let headers = blk.id == 0 && self.opts.share_wave_headers()
+            && !self.wave_halves && !self.w64.active() && !self.in_region && self.lane_gate.is_none()
+            && !self.rq.is_active() && !self.coherent
+            && !self.software_only && !self.cfg.uses_dynamic_vgprs
+            && self.resource_barrier_memory & MEM_SEM_UNIFORM_MEMORY == 0;
         self.reductions.clear();
         let mut i = 0;
         while i < insts.len() {
@@ -6199,6 +6473,17 @@ impl<'a> LoweringCtx<'a> {
             let all = state
                 .as_ref()
                 .is_some_and(|s| s.exec == super::execflow::ALL);
+            if headers && (!self.cfg.modifies_exec || all)
+                && let Some(end) = self.read_wave_headers(insts, i, &reductions)?
+            {
+                if let Some(s) = state.as_mut() {
+                    for inst in &insts[i..end] {
+                        s.step(inst, self.wave64, pixel);
+                    }
+                }
+                i = end;
+                continue;
+            }
             if self.cfg.modifies_exec
                 && !all
                 && let Some(plan) = super::execflow::plan_region(
@@ -6276,6 +6561,11 @@ impl<'a> LoweringCtx<'a> {
                 continue;
             }
             self.exec_all = all;
+            self.entry_quads = insts[i].encoding == Encoding::Mimg
+                && self.native_lane_predicates
+                && self.opts.hardware_pixel_quads()
+                && !self.uses_demote
+                && state.as_ref().is_some_and(|s| s.exec == super::execflow::LIVE);
             self.unmasked_vgprs = if all {
                 None
             } else {
@@ -6297,6 +6587,7 @@ impl<'a> LoweringCtx<'a> {
             self.cur_cache_salu_bool = false;
             self.fused_grouping = false;
             self.exec_all = false;
+            self.entry_quads = false;
             self.unmasked_vgprs = None;
             r?;
             if let Some(probe) = each_probe.filter(|p| p.after as usize == insts[i].offset) {
@@ -6844,7 +7135,8 @@ impl<'a> LoweringCtx<'a> {
                 },
             ) => {
                 if let Some(Operand::Scalar { code, dwords }) = data
-                    && let Some(words) = self.task.meshlet.as_ref().and_then(|m| m.words(inst.offset))
+                    && let Some(words) = self.task.ids.words(inst.offset)
+                        .or_else(|| self.task.meshlet.as_ref().and_then(|m| m.words(inst.offset)))
                 {
                     for (k, value) in words.into_iter().take(usize::from(*dwords)).enumerate() {
                         self.write_sgpr(*code + k as u8, value);
@@ -6914,9 +7206,9 @@ impl<'a> LoweringCtx<'a> {
                     ..
                 },
             ) => {
-                if let Some(source) = self.task.triangle
-                    && source.site == inst.offset
-                    && let (Some(value), Some(Operand::Vector { reg, .. })) = (source.value, *data)
+                let index = self.task.ids.transform.filter(|(site, _)| *site == inst.offset).map(|(_, value)| value)
+                    .or_else(|| self.task.triangle.filter(|t| t.site == inst.offset).and_then(|t| t.value));
+                if let (Some(value), Some(Operand::Vector { reg, .. })) = (index, *data)
                 {
                     self.write_vgpr(reg, value);
                     return Ok(());
@@ -7301,6 +7593,7 @@ impl<'a> LoweringCtx<'a> {
         if self.opts.stage == ShaderStage::Pixel
             && done
             && self.cfg.modifies_exec
+            && !self.opaque_exports
             // KILL_ENABLE alone cannot prove coverage: a partial EXEC suppresses the color store.
             && (!self.exec_all || self.opts.db_shader_control == 0 || self.opts.db_shader_control & KILL_ENABLE != 0)
         {
@@ -7348,7 +7641,11 @@ impl<'a> LoweringCtx<'a> {
                     self.ps_color_outputs.insert((slot, index), v);
                     v
                 };
-                self.emit_guarded(|ctx| ctx.b.store(var, val));
+                if self.opaque_exports {
+                    self.b.store(var, val);
+                } else {
+                    self.emit_guarded(|ctx| ctx.b.store(var, val));
+                }
             }
             (ShaderStage::Pixel, 8) => {
                 let f32_ty = self.b.ty_f32();
@@ -7584,6 +7881,7 @@ impl<'a> LoweringCtx<'a> {
                     self.emit_guarded(|ctx| {
                         ctx.b.store(at, value);
                         ctx.b.store(cull_at, is_culled);
+                        ctx.store_mesh_draw(idx);
                     });
                 }
             }

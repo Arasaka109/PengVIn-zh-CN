@@ -93,7 +93,7 @@ pub(super) fn drop_dead_code(
     let mut out_owners = owners.as_ref().map(|o| Vec::with_capacity(o.len()));
     out.extend_from_slice(&words[..5]);
     for (k, &(at, op, len)) in insts.iter().enumerate() {
-        let names_removed = matches!(op, OP_NAME | OP_DECORATE) && removed.contains(&words[at + 1]);
+        let names_removed = matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID) && removed.contains(&words[at + 1]);
         if !dead[k] && !names_removed {
             out.extend_from_slice(&words[at..at + len]);
             if let (Some(dst), Some(src)) = (out_owners.as_mut(), owners.as_ref()) {

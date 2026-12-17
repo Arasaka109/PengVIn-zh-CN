@@ -721,12 +721,311 @@ pub(crate) fn counts(
         return Some(Counts::Exact(triangle));
     }
     if vs.body.len() != 1
-        || !matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        || !opts.compact_buffer_ops()
         || opts.target.uniform_mesh_outputs
     {
         return None;
     }
     shared_counts(cfg, *start, &transfer, mask, counts)
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct MeshIds {
+    material: Option<(usize, u32)>,
+    descriptor: Option<(usize, [u32; 4])>,
+    pub transform: Option<(usize, u32)>,
+}
+
+impl MeshIds {
+    pub fn words(&self, site: usize) -> Option<[u32; 4]> {
+        if let Some((at, value)) = self.material
+            && at == site
+        {
+            return Some([value, 0, 0, 0]);
+        }
+        self.descriptor.filter(|(at, _)| *at == site).map(|(_, words)| words)
+    }
+}
+
+#[derive(Debug)]
+struct TransformId {
+    site: usize,
+    descriptor: usize,
+    table: u8,
+    offset: i32,
+    index: u8,
+    shift: usize,
+}
+
+fn transform_id(group: &[Instruction]) -> Option<TransformId> {
+    use Operand::Literal;
+    let [before @ .., extract, clamp, mask, scale, mode, clear, load] = group else {
+        return None;
+    };
+    let Fields::Buffer {
+        data: Some(dst),
+        addr,
+        rsrc,
+        soffset: ZERO,
+        offset: 0,
+        offen: true,
+        idxen: false,
+        format: None,
+        lds: false,
+        tfe: false,
+        cache,
+    } = load.fields(true)
+    else {
+        return None;
+    };
+    if cache != Default::default() || dst != addr || load.name()? != "buffer_load_dword" {
+        return None;
+    }
+    let before = match before {
+        [rest @ .., wait] if wait.name()? == "s_waitcnt" => rest,
+        rest => rest,
+    };
+    let (shift, prefix) = before.split_last()?;
+    let Operand::Vector { reg: index, dwords: 1 } = addr else {
+        return None;
+    };
+    if vector(shift, "v_lshlrev_b32", &[Operand::Const(130), addr])? != addr {
+        return None;
+    }
+    let descriptor = scalar(rsrc, 4)?;
+    let [w1, w2, w3] = [1, 2, 3].map(|n| sg((descriptor + n) as u8));
+    let stride = result(extract, "s_bfe_u32", &[w1, Literal(0xe0010)])?;
+    let overlaps = |op| scalar(op, 1).is_none_or(|n| (descriptor..descriptor + 4).contains(&n));
+    if overlaps(stride)
+        || result(clamp, "s_max_u32", &[stride, ONE])? != stride
+        || result(scale, "s_mul_i32", &[w2, stride])? != w2
+    {
+        return None;
+    }
+    let mut masks = [Literal(0xcfffffff), Literal(0x30000000), Literal(0xc000ffff)];
+    let mut desc_prefix = prefix;
+    if let [earlier @ .., lo, hi, top] = prefix
+        && lo.name()? == "s_brev_b32"
+    {
+        masks = [
+            result(lo, "s_brev_b32", &[Operand::Const(205)])?,
+            result(hi, "s_brev_b32", &[Operand::Const(140)])?,
+            result(top, "s_mov_b32", &[masks[2]])?,
+        ];
+        for (i, &op) in masks.iter().enumerate() {
+            if overlaps(op) || op == stride || masks[..i].contains(&op) {
+                return None;
+            }
+        }
+        desc_prefix = earlier;
+    }
+    if result(mask, "s_and_b32", &[w3, masks[0]])? != w3
+        || result(mode, "s_or_b32", &[w3, masks[1]])? != w3
+        || result(clear, "s_and_b32", &[w1, masks[2]])? != w1
+    {
+        return None;
+    }
+    for i in desc_prefix.iter().rev() {
+        let fields = i.fields(true);
+        if !writes(i, i.name()?, &fields, ONE)?[descriptor..descriptor + 4].contains(&true) {
+            continue;
+        }
+        let Fields::Smem {
+            data: Some(d),
+            base: Operand::Scalar {
+                code: table @ 0..=104,
+                dwords: 2,
+            },
+            offset,
+            soffset,
+            cache,
+        } = fields
+        else {
+            return None;
+        };
+        if d != rsrc
+            || soffset != sg(crate::gfx10::NULL)
+            || i.name()? != "s_load_dwordx4"
+            || cache != Default::default()
+        {
+            return None;
+        }
+        return Some(TransformId {
+            site: load.offset,
+            descriptor: i.offset,
+            table,
+            offset,
+            index,
+            shift: shift.offset,
+        });
+    }
+    None
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct IndexPlan {
+    transform: Option<TransformId>,
+    material: Option<(usize, u8)>,
+}
+
+impl super::lower::LoweringCtx<'_> {
+    pub(super) fn index_plan(&self, start: usize) -> Option<IndexPlan> {
+        let cfg = self.cfg;
+        let Terminator::Branch {
+            cond_op: "s_cbranch_execz",
+            taken: end,
+            not_taken,
+            ..
+        } = cfg.blocks[start - 1].term
+        else {
+            return None;
+        };
+        if not_taken != start || end <= start {
+            return None;
+        }
+        for from in 0..cfg.blocks.len() {
+            if cfg
+                .successors(from)
+                .into_iter()
+                .any(|to| (start..end).contains(&to) && (to <= from || from < start - 1))
+            {
+                return None;
+            }
+        }
+        let mut masks = vec![None; end + 1];
+        let mut entry = self.exec_in.get(start)?.clone();
+        entry.exec = super::execflow::ENTRY;
+        masks[start] = Some(entry);
+        let mut plan = IndexPlan::default();
+        let mut furthest = start;
+        let mut prefix: Vec<&Instruction> = Vec::new();
+        let mut changed = [false; 128];
+        let plain = |site| self.plain_scalar_load(site) && !self.tsharps.loads.contains_key(&site);
+        'blocks: for id in start..end {
+            let Some(mut state) = masks[id].take() else { break };
+            let block = &cfg.blocks[id];
+            for (pos, i) in block.insts.iter().enumerate() {
+                let name = i.name()?;
+                let fields = i.fields(true);
+                match &fields {
+                    Fields::Sop { .. } | Fields::Valu(_) => (),
+                    Fields::Sopp { .. } if matches!(name, "s_waitcnt" | "s_clause" | "s_nop") => (),
+                    Fields::Smem { cache, .. } | Fields::Buffer { cache, .. } | Fields::Image { cache, .. }
+                        if *cache == Default::default()
+                            && (name.contains("_load") || name == "image_sample_lz") =>
+                    {
+                        ()
+                    }
+                    _ => break 'blocks,
+                }
+                let Some(w) = writes(i, name, &fields, ONE) else {
+                    break 'blocks;
+                };
+                if furthest <= id && prefix.len() >= 32 {
+                    if plan.material.is_none()
+                        && name == "s_buffer_load_dword"
+                        && plain(i.offset)
+                        && let Fields::Smem {
+                            data: Some(dst),
+                            base,
+                            offset: 0x14,
+                            soffset,
+                            ..
+                        } = fields
+                        && soffset == sg(crate::gfx10::NULL)
+                        && let Some(r) = scalar(base, 4)
+                        && !changed[r..r + 4].contains(&true)
+                        && block.insts[pos + 1..]
+                            .iter()
+                            .take(8)
+                            .any(|j| result(j, "s_mul_i32", &[dst, Operand::Const(176)]).is_some())
+                    {
+                        plan.material = Some((i.offset, r as u8));
+                    }
+                    if plan.transform.is_none()
+                        && name == "buffer_load_dword"
+                        && state.exec == super::execflow::ENTRY
+                        && let Some(t) = transform_id(&block.insts[..=pos])
+                        && plain(t.site)
+                        && plain(t.descriptor)
+                    {
+                        let r = usize::from(t.table);
+                        let mut index = [false; 256];
+                        index[usize::from(t.index)] = true;
+                        if !changed[r..r + 2].contains(&true)
+                            && prefix
+                                .iter()
+                                .filter(|j| j.offset != t.shift)
+                                .all(|j| !inst_writes_any_vgpr(j, true, &index))
+                        {
+                            plan.transform = Some(t);
+                        }
+                    }
+                    if plan.material.is_some() && plan.transform.is_some() {
+                        break 'blocks;
+                    }
+                }
+                for (seen, wrote) in changed.iter_mut().zip(w) {
+                    *seen |= wrote;
+                }
+                state.step(i, true, false);
+                prefix.push(i);
+            }
+            if !matches!(block.term, Terminator::Branch { .. } | Terminator::Jump(_)) {
+                break;
+            }
+            for to in cfg.successors(id) {
+                if to <= id || to >= end {
+                    break 'blocks;
+                }
+                furthest = furthest.max(to);
+                if let Some(at) = &mut masks[to] {
+                    at.meet(&state);
+                } else {
+                    masks[to] = Some(state.clone());
+                }
+            }
+        }
+        (plan.material.is_some() || plan.transform.is_some()).then_some(plan)
+    }
+
+    pub(super) fn load_mesh_ids(&mut self, plan: IndexPlan) -> MeshIds {
+        use super::ops::*;
+        let mut ids = MeshIds::default();
+        let zero = self.b.const_u32(0);
+        let descriptor = plan.transform.as_ref().map(|t| {
+            let base = [sg(t.table), sg(t.table + 1)];
+            let words = self.read_vertex_descriptor(base, t.offset);
+            ids.descriptor = Some((t.descriptor, words));
+            words
+        });
+        if let Some((site, r)) = plan.material {
+            let [w0, w1, w2] = [r, r + 1, r + 2].map(|i| self.read_sgpr(i));
+            let desc = self.native_scalar_vsharp(w0, w1, w2);
+            let off = self.b.const_u32(0x14);
+            let word = self.native_load(
+                RAW_DESC_DIM_BUFFER | RAW_DESC_FLAG_SCALAR,
+                desc,
+                [zero, off, zero],
+                0,
+                1,
+            )[0];
+            ids.material = Some((site, word));
+        }
+        if let Some(t) = plan.transform
+            && let Some(words) = descriptor
+        {
+            let ty = self.b.ty_u32();
+            let two = self.b.const_u32(2);
+            let index = self.read_vgpr(t.index);
+            let active = self.exec_active();
+            let value = self.read_index_word(t.site, words, active, |ctx| {
+                ctx.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[index, two])
+            });
+            ids.transform = Some((t.site, value));
+        }
+        ids
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -818,7 +1117,7 @@ fn survives_vertices(cfg: &Cfg, start: usize, end: usize, inputs: [u8; 7]) -> Op
 impl super::lower::LoweringCtx<'_> {
     pub(super) fn triangle_load(&self, rest: &[Region]) -> Option<TriangleLoad> {
         use Operand::Literal;
-        if !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        if !self.opts.compact_buffer_ops()
             || !self.native_buffers()
             || self.opts.card_check.is_some()
             || self.opts.probe.is_some()
@@ -956,24 +1255,38 @@ impl super::lower::LoweringCtx<'_> {
         use super::ops::*;
         let ty = self.b.ty_u32();
         let pred = self.b.ty_bool();
-        let zero = self.b.const_u32(0);
-        let one = self.b.const_u32(1);
         let two = self.b.const_u32(2);
         let count = self.read_sgpr(source.count);
         let lane = self.read_vgpr(0);
         let first = self.read_sgpr(source.first);
         let base = self.read_sgpr(source.base);
-        let [w0, w1, w2, w3] = [0, 1, 2, 3].map(|n| self.read_sgpr(source.descriptor + n));
+        let descriptor = [0, 1, 2, 3].map(|n| self.read_sgpr(source.descriptor + n));
         let active = self.b.emit_res(OP_U_GREATER_THAN, pred, &[count, lane]);
+        self.read_index_word(source.site, descriptor, active, |ctx| {
+            let idx = ctx.b.emit_res(OP_I_ADD, ty, &[first, lane]);
+            let bytes = ctx.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[idx, two]);
+            ctx.b.emit_res(OP_I_ADD, ty, &[base, bytes])
+        })
+    }
+
+    fn read_index_word(
+        &mut self,
+        site: usize,
+        [w0, w1, w2, w3]: [u32; 4],
+        active: u32,
+        address: impl FnOnce(&mut Self) -> u32,
+    ) -> u32 {
+        use super::ops::*;
+        let ty = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let one = self.b.const_u32(1);
         let skip = self.b.current_label();
         let read = self.b.alloc_id();
         let join = self.b.alloc_id();
         self.b.selection_merge_lanes(join);
         self.b.branch_cond(active, read, join);
         self.b.label(read);
-        let idx = self.b.emit_res(OP_I_ADD, ty, &[first, lane]);
-        let bytes = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, ty, &[idx, two]);
-        let at = self.b.emit_res(OP_I_ADD, ty, &[base, bytes]);
+        let at = address(self);
         let shift = self.b.const_u32(16);
         let low14 = self.b.const_u32(0x3fff);
         let high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[w1, shift]);
@@ -986,7 +1299,7 @@ impl super::lower::LoweringCtx<'_> {
         let mode = self.b.emit_res(OP_BITWISE_OR, ty, &[w3, oob]);
         let known = self
             .buffer_modes
-            .get(&source.site)
+            .get(&site)
             .copied()
             .unwrap_or_default();
         let desc = self.native_raw_vsharp([w0, upper, extent, mode], !known.ignores_index(), known);
@@ -1137,9 +1450,22 @@ impl Meshlet {
 }
 
 impl super::lower::LoweringCtx<'_> {
+    fn read_vertex_descriptor(&mut self, base: [Operand; 2], delta: i32) -> [u32; 4] {
+        use super::ops::*;
+        let [lo, hi] = base.map(|s| self.read_op_u32(&s));
+        let ty = self.b.ty_u64();
+        let pointer = self.pack_u64(lo, hi);
+        let align = self.b.const_u64(!3);
+        let base = self.b.emit_res(OP_BITWISE_AND, ty, &[pointer, align]);
+        let offset = self.b.const_u64(i64::from(delta & !3) as u64);
+        let address = self.b.emit_res(OP_I_ADD, ty, &[base, offset]);
+        let words = self.load_words(address, 4, true);
+        std::array::from_fn(|i| words[i])
+    }
+
     pub(crate) fn meshlet_header(&mut self, rest: &[Region]) -> Option<Meshlet> {
         use super::ops::*;
-        if !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        if !self.opts.compact_buffer_ops()
             || !self.native_buffers()
             || self.opts.card_check.is_some()
         {
@@ -1204,15 +1530,7 @@ impl super::lower::LoweringCtx<'_> {
         {
             return None;
         }
-        let [lo, hi] = both.base.map(|s| self.read_op_u32(&s));
-        let ty = self.b.ty_u64();
-        let pointer = self.pack_u64(lo, hi);
-        let align = self.b.const_u64(!3);
-        let base = self.b.emit_res(OP_BITWISE_AND, ty, &[pointer, align]);
-        let offset = self.b.const_u64(i64::from(both.offset & !3) as u64);
-        let address = self.b.emit_res(OP_I_ADD, ty, &[base, offset]);
-        let words = self.load_words(address, 4, true);
-        let descriptor = std::array::from_fn(|i| words[i]);
+        let descriptor = self.read_vertex_descriptor(both.base, both.offset);
         let [w0, w1, records, _] = descriptor;
         let desc = self.native_scalar_vsharp(w0, w1, records);
         let zero = self.b.const_u32(0);

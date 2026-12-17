@@ -5,10 +5,12 @@ members = [
     "apps/*",
     "mods/cheat-menu",
     "mods/kerosene",
+    "mods/radio-volume",
     "mods/spotify-radio",
     "mods/sdk",
     "mods/villain-wear",
     "mods/villain-wear/cac-menu/*",
+    "mods/vise-bridge",
     "mods/wasted-extender",
 ]
 # Fixtures are standalone crates built on demand by integration tests;

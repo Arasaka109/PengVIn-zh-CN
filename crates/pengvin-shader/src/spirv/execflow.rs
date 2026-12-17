@@ -5,6 +5,7 @@ use super::cfg::{Cfg, Terminator, collect_sgpr_rw};
 pub(crate) const UNKNOWN: u8 = 0;
 pub(crate) const LIVE: u8 = 1;
 pub(crate) const ALL: u8 = 2;
+pub(super) const ENTRY: u8 = 3;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ExecState {
@@ -25,7 +26,7 @@ impl ExecState {
         self.single_masks & Self::EXEC != 0
     }
 
-    fn meet(&mut self, other: &Self) -> bool {
+    pub(super) fn meet(&mut self, other: &Self) -> bool {
         let mut changed = self.nonempty_masks & !other.nonempty_masks != 0;
         self.nonempty_masks &= other.nonempty_masks;
         changed |= self.single_masks & !other.single_masks != 0;
@@ -316,6 +317,40 @@ enum Class {
 fn implicit_lod(name: &str) -> bool {
     let rest = name.strip_prefix("image_sample").or_else(|| name.strip_prefix("image_gather4"));
     name == "image_get_lod" || rest.is_some_and(|rest| !rest.split('_').any(|t| matches!(t, "l" | "lz" | "d" | "cd")))
+}
+
+pub(super) fn preserves_pixel_coverage(cfg: &Cfg, entry: &[ExecState], wave64: bool) -> bool {
+    if !super::grid_reads_only(cfg, wave64) {
+        return false;
+    }
+    cfg.blocks.iter().all(|block| {
+        if matches!(block.term, Terminator::Call { .. } | Terminator::IndirectJump { .. })
+            || block.insts.iter().any(|i| {
+                i.name().is_none_or(|n| n.starts_with("s_movrel") || n.starts_with("s_set_gpr_idx"))
+            })
+        {
+            return false;
+        }
+        let end = matches!(block.term, Terminator::End);
+        if !block.insts.iter().any(|i| i.encoding == crate::gfx10::Encoding::Exp) {
+            return !end;
+        }
+        let mut state = entry[block.id].clone();
+        let mut finished = false;
+        for inst in &block.insts {
+            if finished {
+                return false;
+            }
+            if let Fields::Exp { target, done, .. } = inst.fields(wave64) {
+                if target > 7 || !matches!(state.exec, LIVE | ALL) {
+                    return false;
+                }
+                finished = done;
+            }
+            state.step(inst, wave64, true);
+        }
+        finished == end
+    })
 }
 
 fn reads_the_quad(fields: &Fields, name: &str) -> bool {

@@ -835,7 +835,9 @@ pub(crate) fn record_resource_barriers(
                 sa = VK_ACCESS_2_NONE;
                 da &= !THROUGH_L2_ACCESS;
             }
-            if transition {
+            if gathered.buffer_scope.is_some() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
+                gathered.merge((ss, sa, ds, da));
+            } else if transition {
                 gathered.texture(b.transition.resource, (ss, sa, ds, da));
             } else {
                 gathered.global((ss, sa, ds, da));
@@ -857,6 +859,7 @@ pub(crate) const GLOBAL_BARRIER_BYTES: usize = 16;
 pub(crate) const TEXTURE_BARRIER_BYTES: usize = 64;
 pub(crate) const BUFFER_BARRIER_BYTES: usize = 40;
 
+const BUFFER_BARRIER_RESOURCE: usize = 16;
 const TEXTURE_BARRIER_LAYOUT_BEFORE: usize = 16;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 const LAYOUT_COPY_DEST: u32 = 8;
@@ -965,6 +968,10 @@ fn texture_from_native(made: &crate::resource::Made, found: Option<(backend::Nat
     })
 }
 
+fn title_buffer(res: This) -> bool {
+    crate::resource::made(res).is_some_and(|made| made.desc.dimension == 1 && made.desc.width != 0)
+}
+
 fn texture(res: This) -> Option<Texture> {
     let made = crate::resource::made(res)?;
     if made.desc.dimension < 2 {
@@ -1022,13 +1029,19 @@ struct Gather<'a> {
     snap: DirtyStages,
     unlooked: bool,
     mem: Option<Masks>,
+    buffer_scope: Option<backend::PfnCmdBufferScope>,
     img_ss: VkPipelineStageFlags2,
     images: &'a mut Vec<VkImageMemoryBarrier2>,
     textures: &'a mut Vec<(usize, Option<Texture>, Option<usize>)>,
 }
 
 impl Gather<'_> {
-    fn global(&mut self, (ss, sa, ds, da): Masks) {
+    fn global(&mut self, masks: Masks) {
+        self.buffer_scope = None;
+        self.merge(masks);
+    }
+
+    fn merge(&mut self, (ss, sa, ds, da): Masks) {
         let mem = self.mem.get_or_insert(NO_MASKS);
         mem.0 |= ss;
         mem.1 |= sa;
@@ -1037,6 +1050,7 @@ impl Gather<'_> {
     }
 
     fn texture(&mut self, res: This, masks: Masks) {
+        self.buffer_scope = None;
         if self.cmd == 0 || res.is_null() || (self.unlooked && image_blind(masks)) {
             self.global(masks);
             return;
@@ -1068,6 +1082,7 @@ impl Gather<'_> {
     }
 
     fn image(&mut self, (bs, ba, bd, bda): Masks, image: u64, range: VkImageSubresourceRange, into: Option<usize>) -> Option<usize> {
+        self.buffer_scope = None;
         let (ss, sa, ds, da) = self.snap.prune_image(bs, ba, bd, bda)?;
         self.img_ss |= ss;
         if let Some(at) = into
@@ -1096,6 +1111,13 @@ impl Gather<'_> {
             return;
         }
         if let Some(m) = &mem {
+            if let Some(scope) = self.buffer_scope
+                && self.images.is_empty()
+                && unsafe { scope(self.cmd, m) } != 0
+            {
+                dirty.update_after_image_emit(m.src_stage_mask);
+                return;
+            }
             dirty.update_after_emit(m.src_stage_mask, m.src_access_mask);
         }
         if self.img_ss != VK_PIPELINE_STAGE_2_NONE {
@@ -1114,6 +1136,9 @@ fn gather(cmd: VkCommandBuffer, dirty: &mut DirtyStages, fill: impl FnOnce(&mut 
             snap: *dirty,
             unlooked: backend::texture_sweep_policy().is_none(),
             mem: None,
+            buffer_scope: backend::initialized()
+                .filter(|vk| cmd != 0 && vk.ctx.host().gfx11_0())
+                .and_then(|vk| vk.fns.cmd_buffer_scope),
             img_ss: VK_PIPELINE_STAGE_2_NONE,
             images: &mut scratch.images,
             textures: &mut scratch.textures,
@@ -1170,7 +1195,13 @@ impl Discard {
     }
 }
 
-fn discard_target(entry: *const u8) -> Option<Discard> {
+fn effective_discard_mode() -> DiscardZero {
+    let discard = &crate::settings::settings().discard;
+    let host_gfx = backend::get().map_or(pengvin_shader::HostGfx::Gfx10_3, |vk| vk.host_gfx);
+    super::discard_zero::effective_mode(discard.zero, host_gfx, &discard.poison)
+}
+
+fn discard_target(entry: *const u8, discard_mode: DiscardZero) -> Option<Discard> {
     let res = unsafe { entry.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
     let made = crate::resource::made(res)?;
     if made.desc.dimension < 2 {
@@ -1198,7 +1229,7 @@ fn discard_target(entry: *const u8) -> Option<Discard> {
     let (base_mip_level, level_count, base_array_layer, layer_count) =
         barrier_subresources(words, mips, layers)?;
     let layout_after = unsafe { entry.add(TEXTURE_BARRIER_LAYOUT_AFTER).cast::<u32>().read_unaligned() };
-    let (act, row) = super::discard_zero::act(&image, layout_after);
+    let (act, row) = super::discard_zero::act(&image, layout_after, discard_mode);
     Some(Discard {
         image: handle.image,
         range: VkImageSubresourceRange {
@@ -1217,7 +1248,7 @@ fn discard_target(entry: *const u8) -> Option<Discard> {
 }
 
 /// The discards the call zeroes (or poisons), and under `dev.discard_tally` those `need` leaves alone too.
-fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind) -> (Vec<Discard>, Vec<Discard>) {
+fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind, discard_mode: DiscardZero) -> (Vec<Discard>, Vec<Discard>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     for g in groups {
@@ -1231,7 +1262,7 @@ fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind) -> (Vec<Discard>, Ve
                 continue;
             }
             if queue != QueueKind::Transfer
-                && let Some(d) = discard_target(entry)
+                && let Some(d) = discard_target(entry, discard_mode)
             {
                 if d.act != super::discard_zero::Act::Skip {
                     out.push(d);
@@ -1298,7 +1329,8 @@ pub(crate) fn record_barrier_groups(
     if !groups.iter().any(|g| g.count != 0 && !g.ptr.is_null()) {
         return;
     }
-    let (discards, skipped) = if cmd != 0 { discards(groups, queue) } else { (Vec::new(), Vec::new()) };
+    let discard_mode = effective_discard_mode();
+    let (discards, skipped) = if cmd != 0 { discards(groups, queue, discard_mode) } else { (Vec::new(), Vec::new()) };
     if discards.is_empty() && !skipped.is_empty() {
         tally(&[], &skipped, &[], (0, 0));
     }
@@ -1359,6 +1391,10 @@ pub(crate) fn record_barrier_groups(
                     if g.ty == 1 {
                         let res = unsafe { entry_ptr.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
                         gathered.texture(res, (bs, ba, ds, da));
+                    } else if g.ty == 2 && gathered.buffer_scope.is_some()
+                        && title_buffer(unsafe { entry_ptr.add(BUFFER_BARRIER_RESOURCE).cast::<This>().read_unaligned() })
+                    {
+                        gathered.merge((bs, ba, ds, da));
                     } else {
                         gathered.global((bs, ba, ds, da));
                     }
@@ -1396,8 +1432,7 @@ pub(crate) fn record_barrier_groups(
             return;
         }
     }
-    let mode = crate::settings::settings().discard.zero;
-    if discards.is_empty() || mode == DiscardZero::Each {
+    if discards.is_empty() || discard_mode == DiscardZero::Each {
         full_barrier(cmd);
         dirty.clear_all();
         if !discards.is_empty() {

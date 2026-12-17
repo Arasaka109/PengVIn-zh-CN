@@ -1108,7 +1108,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn compact_indexed_buffers(&self) -> bool {
-        matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+        self.opts.compact_buffer_ops()
             && matches!(self.opts.stage, ShaderStage::Compute | ShaderStage::Mesh)
     }
 
@@ -1747,7 +1747,7 @@ impl<'a> LoweringCtx<'a> {
         format_key: (Option<u8>, usize),
         raw_records: u32,
     ) -> Option<MeshIndexWindow> {
-        if !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+        if !self.opts.compact_buffer_ops()
             || !self.opts.target.native_lanes()
             || (self.wave64 && self.opts.stage != ShaderStage::Mesh)
             || self.harness.is_some()
@@ -1854,7 +1854,7 @@ impl<'a> LoweringCtx<'a> {
         let [unindexed, enabled] = self.indexed_constraints(v, stride, at, typed);
         let records = v[2];
         let bool_ty = self.b.ty_bool();
-        if !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12) {
+        if !self.opts.compact_buffer_ops() {
             let ty = self.b.ty_u32();
             let zero = self.b.const_u32(0);
             let record = self.b.select(ty, unindexed, zero, index);
@@ -1964,7 +1964,7 @@ impl<'a> LoweringCtx<'a> {
         use super::cfg::{Region, Terminator};
         use crate::gfx10::Fields;
         if self.opts.stage != ShaderStage::Mesh
-            || !matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+            || !self.opts.compact_buffer_ops()
             || !self.wave64
             || !self.opts.target.native_lanes()
             || !self.native_buffers()
@@ -2253,7 +2253,7 @@ impl<'a> LoweringCtx<'a> {
         let host_w3 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w3, keep3]);
         let set3 = self.b.const_u32(self.raw_oob_level());
         let host_w3 = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, set3]);
-        let mut raw_w3 = if matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12) {
+        let mut raw_w3 = if self.opts.compact_buffer_ops() {
             // keep3 and the OOB setting both leave the host FORMAT bits clear (7 on GFX10.3, 6 on GFX12).
             let shifted = if selector_table {
                 let five = self.b.const_u32(5);
@@ -5197,7 +5197,7 @@ impl LoweringCtx<'_> {
 /// the software path (`buffer_bounds`) adds none.
 pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
     (matches!(opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
-        || (opts.target.gfx == HostGfx::Gfx11 && opts.target.gfx11_native_buffers))
+        || (opts.target.gfx == HostGfx::Gfx11 && (opts.target.gfx11_native_buffers || opts.gfx1151_buffers)))
         && !opts.full_buffers
         && !opts.strip_custom_ext_for_validation
         // The title's addresses are the card's.

@@ -66,6 +66,7 @@ extern "win64" fn hk_apply_text(node: usize, disp: usize, mut text: usize, dirty
         }
         text = label.as_ptr() as usize;
     } else {
+        super::menu::note_store_text(node);
         if super::menu::pause_is_open()
             && text > 0x10000
             && sys::peek(text, 9).as_deref() == Some(b"Settings\0".as_slice())

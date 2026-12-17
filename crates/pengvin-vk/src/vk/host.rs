@@ -827,6 +827,14 @@ impl MenuFacts {
         device >= 0x2680
     }
 
+    pub fn discrete_rdna2(device: u32) -> bool {
+        (0x73A0..=0x743F).contains(&device)
+    }
+
+    pub fn discrete_rdna3(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && matches!(device, 0x744c | 0x747e | 0x7480 | 0x7483)
+    }
+
     fn rdna(device: u32) -> Rdna {
         if (0x7550..=0x75FF).contains(&device) {
             return Rdna::Rdna4;
@@ -834,7 +842,7 @@ impl MenuFacts {
         if (0x7440..=0x74FF).contains(&device) || matches!(device, 0x15BF | 0x1900 | 0x150E | 0x1586 | 0x1114) {
             return Rdna::Rdna3;
         }
-        if (0x73A0..=0x743F).contains(&device) || matches!(device, 0x1681 | 0x164E) {
+        if Self::discrete_rdna2(device) || matches!(device, 0x1681 | 0x164E) {
             return Rdna::Rdna2;
         }
         Rdna::None

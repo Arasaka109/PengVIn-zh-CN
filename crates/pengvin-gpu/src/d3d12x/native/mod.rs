@@ -247,6 +247,7 @@ fn select_shader(
     if code.is_empty()
         || opts.entry_point != "main"
         || opts.dispatch_threads
+        || opts.mesh_draws
         || opts.variants.is_some()
         || opts.harness.is_some()
         || opts.probe.is_some()

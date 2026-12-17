@@ -175,6 +175,8 @@ pub(crate) fn analyze(cfg: &Cfg, code: &[u8], opts: &ShaderOptions) -> Result<Pl
 
 #[derive(Debug, Default)]
 pub(crate) struct Vars {
+    pub ids: super::exact::MeshIds,
+    pub pending_ids: Option<(usize, super::exact::IndexPlan)>,
     pub meshlet: Option<super::exact::Meshlet>,
     pub triangle: Option<super::exact::TriangleLoad>,
     payload: Option<u32>,
@@ -188,6 +190,8 @@ pub(crate) struct Vars {
 impl Vars {
     pub fn new(opts: &ShaderOptions) -> Self {
         Self {
+            ids: Default::default(),
+            pending_ids: None,
             meshlet: None,
             triangle: None,
             payload: None,

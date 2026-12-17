@@ -47,6 +47,8 @@ static BOOT_GAMMA: AtomicU32 = AtomicU32::new(15);
 static BOOT_TAA: AtomicU32 = AtomicU32::new(2);
 /// The title's own `OFF_GI` at boot, which ray-traced lighting back on restores.
 static BOOT_GI: AtomicU32 = AtomicU32::new(0);
+/// The title's own `OFF_GI` where the launch wrote off over it at load (`launch_without_gi`); `u32::MAX` for none.
+static OWN_GI: AtomicU32 = AtomicU32::new(u32::MAX);
 /// An output size confirmed in the menu for the title to change to (`w << 32 | h`; 0 for none).
 static OUTPUT_ASK: AtomicU64 = AtomicU64::new(0);
 /// `PENDING_APPLY`'s bit for `OUTPUT_ASK`, beside `config`'s fields.
@@ -67,6 +69,13 @@ pub fn sync_gpu_pacing() {
     if config::picked_vsync() {
         pengvin_gpu::vk::swapchain::set_live_vsync(Some(config::vsync_enabled()));
     }
+}
+
+/// The launch starts with the title's global illumination off, written over the preset at load, so the title
+/// builds its render targets for it once. A change after boot makes it build them all again while the first set
+/// still holds its memory. `own` is the title's value, for ray-traced lighting back on to restore.
+pub fn launch_without_gi(own: u32) {
+    OWN_GI.store(own, Ordering::Relaxed);
 }
 
 pub fn mark_engine_dirty(fields: u32) {
@@ -109,14 +118,20 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
                 BOOT_FRAME_RATE.store(fps, Ordering::Relaxed);
                 BOOT_SYNC_INTERVAL.store(sync, Ordering::Relaxed);
                 BOOT_SMALL_OBJECTS.store((cur.add(OFF_SMALL_OBJECTS) as *const u32).read_unaligned(), Ordering::Relaxed);
-                BOOT_GI.store((cur.add(OFF_GI) as *const u32).read_unaligned(), Ordering::Relaxed);
+                let gi = (cur.add(OFF_GI) as *const u32).read_unaligned();
+                let own_gi = match OWN_GI.load(Ordering::Relaxed) {
+                    u32::MAX => gi,
+                    own => own,
+                };
+                BOOT_GI.store(own_gi, Ordering::Relaxed);
                 BOOT_GAMMA.store(gam, Ordering::Relaxed);
                 BOOT_TAA.store(taa, Ordering::Relaxed);
                 config::title_picture(gam, taa);
                 if config::small_objects_scale() != 1.0 {
                     mark_engine_dirty(config::SMALL_OBJECTS);
                 }
-                if config::title_gi_off() {
+                // Already off where the launch wrote it at load: nothing to change.
+                if config::title_gi_off() && gi != 0 {
                     mark_engine_dirty(config::GI);
                 }
                 super::log(&format!(

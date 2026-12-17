@@ -1,5 +1,5 @@
 use pengvin_core::config::Entry;
-use pengvin_gpu::settings::KeptMb;
+use pengvin_gpu::settings::{DiscardPoison, DiscardZero, KeptMb};
 use serde::{Deserialize, Serialize};
 
 use super::{Family, Settings};
@@ -7,7 +7,7 @@ use crate::run::driver::{AMD, Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
-        #[help = "Draws up to seven compatible shadows at once. Auto: on with an RDNA 4 card on patched RADV."]
+        #[help = "Groups compatible shadows on discrete RDNA 2, 3 and 4 cards and opaque materials on RX 7000 with patched RADV."]
         pub shadow_batch: Switch = Switch::Auto,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
@@ -67,6 +67,8 @@ impl Decision {
 pub struct Decided {
     pub shadow_batch: Decision,
     pub slot2_demand: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_zero: Option<DiscardZero>,
 }
 
 pub struct Launch<'a> {
@@ -94,6 +96,7 @@ impl Decided {
         Self {
             shadow_batch: decide(asked.shadow_batch, shadow_batch),
             slot2_demand: decide(asked.slot2_demand, |_| Decision::later("decided as the title starts, from the card's video memory")),
+            discard_zero: launch.and_then(effective_discard_zero),
         }
     }
 
@@ -116,6 +119,10 @@ impl Decided {
         for entry in &mut entries {
             if let Some((_, decision)) = each.iter().find(|(key, decision)| *key == entry.key && decision.on.is_some()) {
                 entry.value = Some(decision.shown().into());
+            } else if entry.key == "dev.discard_zero"
+                && let Some(mode) = self.discard_zero
+            {
+                entry.value = Some(pengvin_core::config::name(&mode).into());
             }
         }
         entries
@@ -134,14 +141,36 @@ fn shadow_batch(launch: &Launch<'_>) -> Decision {
     } else if overridden {
         Decision::off("driver.env names another Vulkan driver")
     } else if !batches_shadows(launch.gpus) {
-        Decision::off("no RDNA 4 card")
+        Decision::off("no compatible Radeon card")
     } else {
-        Decision::on("an RDNA 4 card on patched RADV")
+        Decision::on("a compatible Radeon card on patched RADV")
     }
 }
 
 fn batches_shadows(gpus: &[Gpu]) -> bool {
-    gpus.iter().any(|gpu| gpu.vendor == AMD && crate::run::driver::rdna4(gpu))
+    use pengvin_gpu::vk::host::MenuFacts;
+    gpus.iter().any(|gpu| {
+        crate::run::driver::discrete_rdna2(gpu)
+            || gpu.device_id().is_some_and(|id| MenuFacts::discrete_rdna3(gpu.vendor, id))
+            || crate::run::driver::rdna4(gpu)
+    })
+}
+
+fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
+    if launch.driver.family != Family::Radv
+        || launch.settings.dev.discard_zero != DiscardZero::Need
+        || launch.settings.dev.discard_poison != DiscardPoison::None
+    {
+        return None;
+    }
+    let primary_amd = launch
+        .gpus
+        .iter()
+        .filter(|gpu| gpu.vendor == AMD)
+        .max_by_key(|gpu| (gpu.memory, gpu.boot));
+    primary_amd
+        .is_some_and(crate::run::driver::rdna3)
+        .then_some(DiscardZero::Fill)
 }
 
 pub fn slot2_demand(decided: &Decision, local_mib: Option<u64>, integrated: bool, retail_hooks: bool) -> (bool, &str) {
@@ -185,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_batching_starts_on_with_an_rdna4_card_whatever_sits_beside_it() {
+    fn shadow_batching_starts_on_with_a_supported_card_whatever_sits_beside_it() {
         let rx_9070_xt = || card(AMD, "0x7550");
         let radeon_610m = || card(AMD, "0x13c0");
         let rx_7900_xtx = || card(AMD, "0x744c");
@@ -193,7 +222,7 @@ mod tests {
             ("RDNA 4 alone", vec![rx_9070_xt()], true),
             ("RDNA 4 beside a Ryzen's integrated graphics", vec![radeon_610m(), rx_9070_xt()], true),
             ("integrated graphics alone", vec![radeon_610m()], false),
-            ("RDNA 3 alone", vec![rx_7900_xtx()], false),
+            ("RDNA 3 alone", vec![rx_7900_xtx()], true),
             ("no GPU found", vec![], false),
         ];
         for (case, gpus, want) in cases {
@@ -216,5 +245,50 @@ mod tests {
         assert!(!slot2_demand(&auto, Some(24 * 1024), false, true).0);
         assert!(slot2_demand(&auto, Some(24 * 1024), true, true).0);
         assert!(slot2_demand(&auto, None, false, true).0);
+    }
+
+    #[test]
+    fn effective_discard_zero_detects_rdna3_fallback_and_rewrites_ran_entries() {
+        let gpu = |vendor, device: &str, memory_gib: u64, boot: bool| Gpu {
+            sysfs: PathBuf::new(),
+            vendor,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot,
+            memory: memory_gib * 1024 * 1024 * 1024,
+        };
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let nvidia = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
+        let rx_7900_xt = || gpu(AMD, "0x744c", 20, true);
+        let rdna2_igpu = || gpu(AMD, "0x164e", 1, false);
+        let rdna3_igpu = || gpu(AMD, "0x15bf", 1, false);
+        let rx_9070_xt = || gpu(AMD, "0x7550", 16, true);
+        let rtx_4090 = || gpu(0x10de, "0x2684", 24, true);
+
+        let base = Settings::default();
+        let cases = [
+            ("RDNA 3 alone on RADV", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
+            ("RDNA 3 dGPU + RDNA 2 iGPU", &radv, vec![rdna2_igpu(), rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
+            ("RDNA 4 dGPU + RDNA 3 iGPU", &radv, vec![rdna3_igpu(), rx_9070_xt()], DiscardZero::Need, DiscardPoison::None, None),
+            ("NVIDIA dGPU + RDNA 3 iGPU", &nvidia, vec![rdna3_igpu(), rtx_4090()], DiscardZero::Need, DiscardPoison::None, None),
+            ("explicit fill", &radv, vec![rx_7900_xt()], DiscardZero::Fill, DiscardPoison::None, None),
+            ("explicit each", &radv, vec![rx_7900_xt()], DiscardZero::Each, DiscardPoison::None, None),
+            ("need with poison", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::Skipped, None),
+        ];
+
+        for (case, driver, gpus, zero, poison, want) in cases {
+            let mut settings = base.clone();
+            settings.dev.discard_zero = zero;
+            settings.dev.discard_poison = poison;
+            let decided = Decided::at_launch(&Launch { settings: &settings, driver, gpus: &gpus });
+            assert_eq!(decided.discard_zero, want, "{case}");
+
+            let mut entries = Vec::new();
+            pengvin_core::config::Section::entries(&settings, "", &pengvin_core::config::Origins::default(), &mut entries);
+            let ran = decided.ran(entries);
+            let reported = ran.into_iter().find(|e| e.key == "dev.discard_zero").and_then(|e| e.value);
+            let expected = pengvin_core::config::name(&want.unwrap_or(zero));
+            assert_eq!(reported, Some(expected.into()), "{case}: ran value");
+        }
     }
 }
