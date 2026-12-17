@@ -7906,6 +7906,13 @@ impl<'a> LoweringCtx<'a> {
     /// With `maxPreferredMeshWorkGroupInvocations == 32`, multi-subgroup Mesh/Task workgroups run their subgroups serially between
     /// workgroup barriers: spin-waiting between warps deadlocks and non-uniform `OpControlBarrier(Workgroup)` is miscompiled.
     pub(crate) fn lower_coop_state_machine(&mut self) -> Result<(), SpirvError> {
+        self.cooperative_machine(None)
+    }
+
+    pub(super) fn cooperative_machine(
+        &mut self,
+        mut trace: Option<&mut super::family::Trace>,
+    ) -> Result<(), SpirvError> {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7983,6 +7990,10 @@ impl<'a> LoweringCtx<'a> {
         let loop_body = self.b.alloc_id();
         let loop_cont = self.b.alloc_id();
         let loop_merge = self.b.alloc_id();
+        if let Some(t) = trace.as_deref_mut() {
+            t.pc = pc_var;
+            t.offset = self.b.boundary();
+        }
         self.b.branch(loop_hdr);
 
         self.b.label(loop_hdr);
@@ -8038,11 +8049,27 @@ impl<'a> LoweringCtx<'a> {
         let cur_pc = self.b.load(u32_ty, pc_var);
         let switch_merge = self.b.alloc_id();
         let default_lbl = self.b.alloc_id();
+        if let Some(t) = trace.as_deref_mut() {
+            t.mesh = Some(super::family::MeshTrace {
+                head: self.b.boundary(),
+                stream: 0,
+                tail: 0,
+                current: cur_pc,
+                state: state_var,
+                yielded: yield_var,
+                resume: inner_cont,
+                merge: switch_merge,
+                yes: c_true,
+                wait: c1,
+                done: c2,
+                end: end_pc,
+            });
+        }
         self.b.selection_merge(switch_merge);
 
         let prefix = self.b.take_body();
         let n_blocks = self.cfg.blocks.len();
-        let structured = self.cfg.structure().ok();
+        let structured = if trace.is_some() { None } else { self.cfg.structure().ok() };
         self.w64.coop = Some(CoopState {
             pc_var,
             state_var,
@@ -8053,7 +8080,9 @@ impl<'a> LoweringCtx<'a> {
             tmp_vars,
         });
 
-        if let Some(root_region) = structured {
+        if let Some(t) = trace.as_deref_mut() {
+            self.capture_mesh_cases(t)?;
+        } else if let Some(root_region) = structured {
             let block_yields = compute_block_yields(
                 self.cfg,
                 &self.w64.plan,
@@ -8140,10 +8169,16 @@ impl<'a> LoweringCtx<'a> {
             }
         }
 
-        let coop = self.w64.coop.take().expect("coop active");
+        let coop = self.w64.coop.take().ok_or_else(super::family::incompatible)?;
+        if trace.is_some() && coop.cases.len() > (u16::MAX as usize - 3) / 2 {
+            return Err(super::family::incompatible());
+        }
         let cases_body = self.b.take_body();
         self.b.put_body(prefix);
         self.b.switch(cur_pc, default_lbl, &coop.cases);
+        if let Some(t) = trace.as_deref_mut() {
+            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.stream = self.b.boundary();
+        }
         self.b.append_body(&cases_body);
 
         self.b.label(default_lbl);
@@ -8155,6 +8190,9 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(switch_merge);
         self.b.branch(inner_cont);
 
+        if let Some(t) = trace {
+            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.tail = self.b.boundary();
+        }
         self.b.label(inner_cont);
         self.b.branch(inner_hdr);
 

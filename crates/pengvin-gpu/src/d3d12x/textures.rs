@@ -3384,6 +3384,15 @@ pub(crate) fn twin_for_plane(va: u64, image: VkImage, stencil: bool) -> Option<N
     entry.twin.as_ref().map(|(handle, _)| *handle).inspect(|_| entry.note_twin_uav(false))
 }
 
+pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
+    if id == 0 {
+        return None;
+    }
+    let store = read_store();
+    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key)?.vk_image.as_ref())
+        .find(|native| super::slot_map::image_id(native.image) == id).cloned()
+}
+
 pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64)> {
     let store = read_store();
     let e = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;

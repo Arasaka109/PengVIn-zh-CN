@@ -1279,6 +1279,17 @@ impl<'a> LoweringCtx<'a> {
         vals
     }
 
+    fn draw_word(&mut self, index: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let pc = self.b.push_constants_var();
+        self.b.add_interface_var(pc);
+        let ptr_ty = self.b.ty_ptr(SC_PUSH_CONSTANT, u32_ty);
+        let zero = self.b.const_u32(0);
+        let at = self.b.const_u32(index);
+        let ptr = self.b.access_chain(ptr_ty, pc, &[zero, at]);
+        self.b.load(u32_ty, ptr)
+    }
+
     pub(crate) fn lower_smem(
         &mut self,
         inst: &Instruction,
@@ -1477,7 +1488,18 @@ impl<'a> LoweringCtx<'a> {
             }
 
             let soff = self.read_op_u32(&soffset);
-            let imm_off = self.b.const_u32(offset as u32);
+            let dynamic = self.opts.mesh_offset.and_then(|o| o.delta(inst.offset, offset));
+            let imm_off = if let Some(delta) = dynamic {
+                let first = self.draw_word(super::MESH_OFFSET);
+                if delta == 0 {
+                    first
+                } else {
+                    let add = self.b.const_u32(delta);
+                    self.b.emit_res(OP_I_ADD, u32_ty, &[first, add])
+                }
+            } else {
+                self.b.const_u32(offset as u32)
+            };
             let total_off_32 = self.b.emit_res(OP_I_ADD, u32_ty, &[soff, imm_off]);
             let w0 = self.read_sgpr(rsrc_code);
             let w1 = self.read_sgpr(rsrc_code.saturating_add(1));
@@ -1487,7 +1509,11 @@ impl<'a> LoweringCtx<'a> {
             let base_va = self.pack_u64(vsharp.base_lo, vsharp.hi16);
             let soff_dwords = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, aligned]);
             let soff64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff_dwords]);
-            let imm = self.b.const_u64(u64::from(offset as u32 & !3));
+            let imm = if dynamic.is_some() {
+                self.b.emit_res(OP_U_CONVERT, u64_ty, &[imm_off])
+            } else {
+                self.b.const_u64(u64::from(offset as u32 & !3))
+            };
             let total = self.b.emit_res(OP_I_ADD, u64_ty, &[soff64, imm]);
             let bytes = self.b.emit_res(OP_U_CONVERT, u64_ty, &[num_records]);
             let strided_bytes = self.pack_u64(vsharp.scaled_lo, vsharp.scaled_hi);
@@ -1606,9 +1632,20 @@ impl<'a> LoweringCtx<'a> {
             (base_va, soff, offset)
         };
         let soff64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff]);
-        let imm64 = match self.selected_addend {
-            Some((site, value)) if site == inst.offset => self.b.emit_res(OP_U_CONVERT, u64_ty, &[value]),
-            _ => self.b.const_u64(i64::from(offset) as u64),
+        let imm64 = if let Some((site, value)) = self.selected_addend
+            && site == inst.offset
+        {
+            self.b.emit_res(OP_U_CONVERT, u64_ty, &[value])
+        } else if let Some(shift) = self.opts.pixel_offsets.and_then(|o| o.shift(inst, offset)) {
+            let word = self.draw_word(super::PIXEL_OFFSETS);
+            let start = self.b.const_u32(shift);
+            let width = self.b.const_u32(4);
+            let slot = self.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[word, start, width]);
+            let five = self.b.const_u32(5);
+            let bytes = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[slot, five]);
+            self.b.emit_res(OP_U_CONVERT, u64_ty, &[bytes])
+        } else {
+            self.b.const_u64(i64::from(offset) as u64)
         };
         let addr0 = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, soff64]);
         let addr_base = self.b.emit_res(OP_I_ADD, u64_ty, &[addr0, imm64]);

@@ -479,6 +479,8 @@ mod tests {
             rq_null_tlas_counter: None,
             rq_part_off: None,
             variants: None,
+            pixel_offsets: None,
+            mesh_offset: None,
             pixel_reads: HashedPixelReads(None),
         }
     }

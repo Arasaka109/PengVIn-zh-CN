@@ -1929,6 +1929,7 @@ impl App {
                 Component::Mesa => Step::Mesa,
                 Component::Fsr4 => Step::Fsr4,
                 Component::FsrMfg => Step::FsrMfg,
+                Component::RayRegeneration => Step::RayRegeneration,
                 Component::Dlss => Step::Dlss,
                 Component::Dlssg => Step::Dlssg,
                 Component::Xess => Step::Xess,

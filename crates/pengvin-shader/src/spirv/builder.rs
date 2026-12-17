@@ -1486,15 +1486,24 @@ impl SpirvBuilder {
         state.fn_id
     }
 
+    pub(super) fn boundary(&mut self) -> usize {
+        self.in_block.clear();
+        self.body.words.len()
+    }
+
+    pub(super) fn unoptimized(self, entry_label: u32) -> Vec<u32> {
+        self.finish_with(entry_label, None, false)
+    }
+
     pub fn finish(self, entry_label: u32) -> Vec<u32> {
-        self.finish_with(entry_label, None)
+        self.finish_with(entry_label, None, true)
     }
 
     pub fn finish_called(self, entry_label: u32, before: Body, after: Body) -> Vec<u32> {
-        self.finish_with(entry_label, Some((before, after)))
+        self.finish_with(entry_label, Some((before, after)), true)
     }
 
-    fn finish_with(mut self, entry_label: u32, wrapper: Option<(Body, Body)>) -> Vec<u32> {
+    fn finish_with(mut self, entry_label: u32, wrapper: Option<(Body, Body)>, optimize: bool) -> Vec<u32> {
         let void_ty = self.ty_void();
         let fn_ty = self.ty_func(void_ty, vec![]);
 
@@ -1581,6 +1590,9 @@ impl SpirvBuilder {
         emit_to(&mut out, OP_FUNCTION_END, &[]);
 
         out.words[3] = self.value_types.len() as u32;
+        if !optimize {
+            return out.words;
+        }
         #[cfg(feature = "op-tally")]
         let mut owners = (!out.owners.is_empty()).then_some(&mut out.owners);
         #[cfg(not(feature = "op-tally"))]

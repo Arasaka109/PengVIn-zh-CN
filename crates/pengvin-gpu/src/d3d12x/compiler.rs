@@ -14,6 +14,9 @@ struct Queues {
     later: VecDeque<Job>,
     scans: VecDeque<Job>,
     scanning: usize,
+    specializations: VecDeque<Job>,
+    specializing: usize,
+    specialization_limit: usize,
     running: usize,
 }
 
@@ -24,6 +27,7 @@ impl Queues {
             && self.first.is_empty()
             && self.later.is_empty()
             && self.scans.is_empty()
+            && self.specializations.is_empty()
     }
 
     fn take(&mut self) -> Option<(Job, Lane)> {
@@ -36,12 +40,16 @@ impl Queues {
         if let Some(job) = self.later.pop_front() {
             return Some((job, Lane::Later));
         }
-        if self.scanning >= SCAN_WORKERS {
+        if self.scanning < SCAN_WORKERS && let Some(job) = self.scans.pop_front() {
+            self.scanning += 1;
+            return Some((job, Lane::Scan));
+        }
+        if self.specializing >= self.specialization_limit {
             return None;
         }
-        let job = self.scans.pop_front()?;
-        self.scanning += 1;
-        Some((job, Lane::Scan))
+        let job = self.specializations.pop_front()?;
+        self.specializing += 1;
+        Some((job, Lane::Specialize))
     }
 }
 
@@ -179,7 +187,7 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.later.len() + q.scans.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.later.len() + q.scans.len() + q.specializations.len()];
     }
     w
 }
@@ -1024,8 +1032,10 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
     log_window();
     let mut q = lock(pool);
     q.running -= 1;
-    if matches!(lane, Lane::Scan) {
-        q.scanning -= 1;
+    match lane {
+        Lane::Scan => q.scanning -= 1,
+        Lane::Specialize => q.specializing -= 1,
+        _ => {}
     }
     if q.idle() {
         pool.idle.notify_all();
@@ -1048,6 +1058,10 @@ pub(crate) fn submit_later(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Later);
 }
 
+pub(super) fn specialize(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Specialize);
+}
+
 pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
     if super::bound::can_spread() {
         push(Box::new(job), Lane::Scan);
@@ -1065,6 +1079,7 @@ enum Lane {
     First,
     Later,
     Scan,
+    Specialize,
 }
 
 fn push(job: Job, lane: Lane) {
@@ -1089,6 +1104,15 @@ fn push(job: Job, lane: Lane) {
             Lane::Urgent => q.urgent.push_back(job),
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
+            Lane::Specialize => {
+                if q.specialization_limit == 0 {
+                    q.specialization_limit = workers().saturating_sub(1).clamp(1, 2);
+                }
+                q.specializations.push_back(job);
+                if q.specializing + q.specializations.len() > q.specialization_limit {
+                    return;
+                }
+            }
             Lane::Scan => {
                 q.scans.push_back(job);
                 if q.scanning + q.scans.len() > SCAN_WORKERS {

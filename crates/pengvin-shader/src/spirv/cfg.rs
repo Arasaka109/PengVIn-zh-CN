@@ -2324,12 +2324,8 @@ impl Cfg {
                 let mut w = [false; 128];
                 let (sr, sw) = collect_liveness_rw(inst, &fields, name, wave64, &mut r, &mut w);
                 for c in 0..128 {
-                    if r[c] && !d[c] {
-                        u[c] = true;
-                    }
-                    if w[c] {
-                        d[c] = true;
-                    }
+                    u[c] |= r[c] & !d[c];
+                    d[c] |= w[c];
                 }
                 if sr && !sd {
                     su = true;
@@ -2475,12 +2471,8 @@ impl Cfg {
                 let mut w = [false; 256];
                 collect_vgpr_liveness_rw(inst, &fields, name, exec_all, &mut r, &mut w);
                 for v in 0..256 {
-                    if r[v] && !d[v] {
-                        u[v] = true;
-                    }
-                    if w[v] {
-                        d[v] = true;
-                    }
+                    u[v] |= r[v] & !d[v];
+                    d[v] |= w[v];
                 }
                 if let Some(s) = st.as_mut() {
                     s.step(inst, wave64, pixel);
@@ -2576,8 +2568,8 @@ impl Cfg {
                 }
             }
             let mut live_v = vgpr_live_out.get(b).copied().unwrap_or([true; 256]);
-            let mut obs_gen = [0u64; 4];
-            let mut obs_kill = [0u64; 4];
+            let mut obs_gen = [false; 256];
+            let mut obs_kill = [false; 256];
             for k in (0..insts.len()).rev() {
                 let inst = &insts[k];
                 let name = inst.name().unwrap_or("");
@@ -2592,13 +2584,9 @@ impl Cfg {
                     || name.contains("saveexec")
                     || name.contains("wrexec");
                 if exec_written && !super::execflow::is_strict_exec_shrink(&fields, name) {
-                    for (v, &lv) in live_v.iter().enumerate() {
-                        if lv {
-                            let w = v >> 6;
-                            let bit = 1u64 << (v & 63);
-                            obs_gen[w] |= bit;
-                            obs_kill[w] &= !bit;
-                        }
+                    for v in 0..256 {
+                        obs_gen[v] |= live_v[v];
+                        obs_kill[v] &= !live_v[v];
                     }
                 }
 
@@ -2607,27 +2595,12 @@ impl Cfg {
                 collect_vgpr_liveness_rw(inst, &fields, name, true, &mut vr, &mut vk);
                 let cross = super::execflow::is_cross_lane_vgpr_read(inst, &fields, name, pixel);
 
-                if exec_all_at[k] {
-                    for v in 0..256 {
-                        if vk[v] {
-                            live_v[v] = false;
-                            let w = v >> 6;
-                            let bit = 1u64 << (v & 63);
-                            obs_gen[w] &= !bit;
-                            obs_kill[w] |= bit;
-                        }
-                    }
-                }
                 for v in 0..256 {
-                    if vr[v] {
-                        live_v[v] = true;
-                        if cross {
-                            let w = v >> 6;
-                            let bit = 1u64 << (v & 63);
-                            obs_gen[w] |= bit;
-                            obs_kill[w] &= !bit;
-                        }
-                    }
+                    let kill = exec_all_at[k] & vk[v];
+                    let observe = cross & vr[v];
+                    live_v[v] = (live_v[v] & !kill) | vr[v];
+                    obs_gen[v] = (obs_gen[v] & !kill) | observe;
+                    obs_kill[v] = (obs_kill[v] | kill) & !observe;
                 }
             }
             if rq.is_active() {
@@ -2635,17 +2608,15 @@ impl Cfg {
                 let mut v_use = [false; 256];
                 let mut scc_ignored = false;
                 rq.collect_block_reads(b, wave64, &mut s_ignored, &mut v_use, &mut scc_ignored);
-                for (v, &used) in v_use.iter().enumerate() {
-                    if used {
-                        let w = v >> 6;
-                        let bit = 1u64 << (v & 63);
-                        obs_gen[w] |= bit;
-                        obs_kill[w] &= !bit;
-                    }
+                for v in 0..256 {
+                    obs_gen[v] |= v_use[v];
+                    obs_kill[v] &= !v_use[v];
                 }
             }
-            blk_gen[b] = obs_gen;
-            blk_kill[b] = obs_kill;
+            for v in 0..256 {
+                blk_gen[b][v >> 6] |= u64::from(obs_gen[v]) << (v & 63);
+                blk_kill[b][v >> 6] |= u64::from(obs_kill[v]) << (v & 63);
+            }
         }
 
         let call_ret_blocks: Vec<usize> = self

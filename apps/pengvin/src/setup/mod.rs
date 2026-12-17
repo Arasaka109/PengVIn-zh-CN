@@ -1,6 +1,7 @@
 pub mod mesa;
 mod mfg;
 mod nvidia;
+mod rr;
 mod sdk;
 pub mod tool;
 
@@ -22,6 +23,7 @@ pub enum Step {
     Mesa,
     Fsr4,
     FsrMfg,
+    RayRegeneration,
     Dlss,
     Dlssg,
     Xess,
@@ -30,13 +32,14 @@ pub enum Step {
 }
 
 impl Step {
-    const ALL: [Self; 8] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
+    pub const ALL: [Self; 9] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::RayRegeneration, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Mesa => "mesa",
             Self::Fsr4 => "fsr4",
             Self::FsrMfg => "fsr-mfg",
+            Self::RayRegeneration => "ray-regeneration",
             Self::Dlss => "dlss",
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
@@ -50,6 +53,7 @@ impl Step {
             Self::Mesa => "Patched RADV",
             Self::Fsr4 => "AMD FSR",
             Self::FsrMfg => "FSR Multi-Frame Generation",
+            Self::RayRegeneration => "AMD Ray Regeneration",
             Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
@@ -68,6 +72,7 @@ impl Step {
                     || (display.fidelityfx().preset().is_some()
                         && (upscaler != Upscaler::Xess || settings.live_upscaling()))
             }
+            Self::RayRegeneration => settings.amd_ray_regeneration(),
             Self::FsrMfg => display.frame_generation == FrameGeneration::Fsr && display.frame_generation_frames.get() >= 3,
             Self::Dlss => upscaler == Upscaler::Dlss,
             Self::Xefg => display.frame_generation == FrameGeneration::Xefg,
@@ -90,6 +95,7 @@ impl Step {
         match self {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
+            Self::RayRegeneration => rr::installed(&settings.paths.ray_regeneration()),
             Self::FsrMfg => mfg::installed(&settings.paths.fsr4()),
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
@@ -184,6 +190,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
                     settings.paths.apex_package().display()
                 ),
+                Step::RayRegeneration => format!("would fetch AMD Ray Regeneration and build its Vulkan bridge in {}", settings.paths.ray_regeneration().display()),
                 Step::FsrMfg => format!("would build the multi-frame generation shim in {}", settings.paths.fsr4().display()),
                 Step::Dlss => format!(
                     "would build d4r and prepare {} in {}",
@@ -225,6 +232,7 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
         match step {
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
+            Step::RayRegeneration => rr::build(&settings.paths.ray_regeneration(), reporter)?,
             Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
@@ -254,7 +262,7 @@ pub struct Status {
     pub place: PathBuf,
 }
 
-pub fn status(settings: &Settings, driver: &Driver) -> [Status; 8] {
+pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()] {
     let mesa = mesa::Mesa::of(settings);
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
@@ -281,6 +289,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; 8] {
         },
         graphics(Step::Fsr4, settings.paths.fsr4()),
         graphics(Step::FsrMfg, settings.paths.fsr4()),
+        graphics(Step::RayRegeneration, settings.paths.ray_regeneration()),
         graphics(Step::Dlss, settings.paths.dlss()),
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),

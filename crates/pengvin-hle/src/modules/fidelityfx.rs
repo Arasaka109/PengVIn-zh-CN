@@ -17,6 +17,7 @@ use crate::{HleModule, hle_export};
 
 pub mod apex;
 pub mod models;
+pub mod rr;
 mod win;
 mod wmma;
 pub mod xess;

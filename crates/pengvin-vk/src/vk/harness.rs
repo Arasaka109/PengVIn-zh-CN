@@ -8,11 +8,19 @@ use super::ffi::*;
 use super::VkError;
 
 pub fn compute_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
+    to_host(ctx, cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+}
+
+fn copy_to_host(ctx: &VkContext, cmd: VkCommandBuffer) {
+    to_host(ctx, cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+}
+
+fn to_host(ctx: &VkContext, cmd: VkCommandBuffer, stage: VkFlags64, access: VkFlags64) {
     let read = VkMemoryBarrier2 {
         sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         pNext: std::ptr::null(),
-        srcStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        srcAccessMask: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        srcStageMask: stage,
+        srcAccessMask: access,
         dstStageMask: VK_PIPELINE_STAGE_2_HOST_BIT,
         dstAccessMask: VK_ACCESS_2_HOST_READ_BIT,
     };
@@ -1044,6 +1052,7 @@ impl Runner {
                 pRegions: &region,
             };
             unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
+            copy_to_host(ctx, cmd);
             Ok(())
         });
         let out = copied.map(|()| unsafe { std::slice::from_raw_parts(back.mapped, bytes as usize) }.to_vec());
@@ -1640,6 +1649,7 @@ impl Runner {
                 };
                 unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &copy) };
             }
+            copy_to_host(ctx, cmd);
             Ok(())
         });
         fetches.into_iter().for_each(|(native, _)| self.destroy_native(native));

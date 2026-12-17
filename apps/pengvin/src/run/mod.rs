@@ -388,7 +388,7 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     let opened = if wanted.evidence {
         Session::measurement(asked)
     } else {
-        Session::open(asked, command, Some(reporter))
+        Session::open(asked, command, session::Setup::Gameplay(reporter))
     };
     let session = match opened {
         Ok(session) => session,
@@ -745,7 +745,7 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         Ok(asked) => asked,
         Err(failure) => return refused(&reporter, &[failure]),
     };
-    let session = match Session::open(&asked, "pengvin shaders", None) {
+    let session = match Session::open(&asked, "pengvin shaders", session::Setup::Skip) {
         Ok(session) => session,
         Err(failures) => return refused(&reporter, &failures),
     };

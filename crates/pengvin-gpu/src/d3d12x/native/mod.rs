@@ -39,7 +39,7 @@ struct Shader {
     lds_dwords: u32,
     uses_raw_desc: bool,
     uses_demote: bool,
-    paired: bool,
+    explicit: bool,
     variants: &'static [Variant],
 }
 
@@ -195,7 +195,7 @@ macro_rules! shaders {
         lds_dwords: $lds_dwords:expr,
         uses_raw_desc: $uses_raw_desc:expr,
         $(uses_demote: $uses_demote:expr,)?
-        $(paired: $paired:expr,)?
+        $(explicit: $explicit:expr,)?
     })*) => {
         $(mod $selector;)*
         static SHADERS: &[Shader] = &[
@@ -209,7 +209,7 @@ macro_rules! shaders {
                 lds_dwords: $lds_dwords,
                 uses_raw_desc: $uses_raw_desc,
                 uses_demote: false $(|| $uses_demote)?,
-                paired: false $(|| $paired)?,
+                explicit: false $(|| $explicit)?,
             },)*
         ];
     };
@@ -284,12 +284,18 @@ fn select_in(shaders: &'static [Shader], code: &[u8], opts: &ShaderOptions) -> O
     let architecture = Architecture::of(&opts.target)?;
     shaders
         .iter()
-        .filter(|shader| !shader.paired)
+        .filter(|shader| !shader.explicit)
         .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
 pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
+}
+
+pub(super) fn lighting_outputs(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
+    let architecture = Architecture::of(&opts.target)?;
+    SHADERS.iter().filter(|shader| shader.explicit && shader.stage == ShaderStage::Compute)
+        .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
 pub(super) fn could_match_pair(

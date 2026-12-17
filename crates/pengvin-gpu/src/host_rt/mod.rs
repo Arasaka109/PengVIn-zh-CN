@@ -535,7 +535,7 @@ pub fn ray_tracing_loaded() -> bool {
     crate::settings::settings().load_ray_tracing
 }
 
-fn ray_tracing() -> bool {
+pub(crate) fn ray_tracing() -> bool {
     if !ray_tracing_loaded() {
         return false;
     }

@@ -12,6 +12,8 @@ use smallvec::SmallVec;
 use crate::vk::ffi::VkPhysicalDeviceSubgroupSizeControlProperties;
 use crate::vk::ffi::VkShaderEXT;
 
+mod families;
+
 static COMPILE_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 struct SharedCompileGate {
@@ -1114,6 +1116,8 @@ pub(crate) struct SpirvTranslateOptions {
     pub ps_dual_source: bool,
     pub table_cbvs: Vec<pengvin_shader::UsedResource>,
     pub variants: Option<pengvin_shader::Variants>,
+    pub pixel_offsets: Option<pengvin_shader::spirv::PixelOffsets>,
+    pub mesh_offset: Option<pengvin_shader::spirv::MeshOffset>,
     pub pixel_reads: Option<[u64; 4]>,
     pub(super) native_override: Option<super::native::Module>,
     pub(super) generic_compute: bool,
@@ -1156,6 +1160,8 @@ impl Default for SpirvTranslateOptions {
             ps_dual_source: false,
             table_cbvs: Vec::new(),
             variants: None,
+            pixel_offsets: None,
+            mesh_offset: None,
             pixel_reads: None,
             native_override: None,
             generic_compute: false,
@@ -1432,6 +1438,7 @@ pub(crate) struct VkBackend {
     gfx1151_buffers: bool,
     pub descriptors: crate::d3d12x::descriptors::DescriptorBackend,
     object_store: crate::d3d12x::object_store::ObjectStore,
+    families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
     retiler: OnceLock<Option<crate::vk::GpuRetiler>>,
     presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
@@ -1793,15 +1800,18 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     // SAFETY: `ctx.physical_device` is a live physical device from `ctx.instance`.
     unsafe { (ctx.inst.get_physical_device_properties)(ctx.physical_device, &mut props) };
 
+    let identity = crate::d3d12x::object_store::ObjectStoreIdentity::of(
+        (props.vendorID, props.deviceID),
+        ctx.shader_binary_uuid,
+        ctx.shader_binary_version,
+        &object_layout(&descriptors.layout_description()),
+    );
     let object_store = crate::d3d12x::object_store::ObjectStore::open(
         crate::d3d12x::object_store::resolve_object_store_dir(),
-        crate::d3d12x::object_store::ObjectStoreIdentity::of(
-            (props.vendorID, props.deviceID),
-            ctx.shader_binary_uuid,
-            ctx.shader_binary_version,
-            &object_layout(&descriptors.layout_description()),
-        ),
+        identity,
     );
+    let shader_families = (shader_target.nvidia_shapes && props.vendorID == 0x10de)
+        .then(|| Box::new(families::Families::new(&object_store, identity, props.driverVersion)));
     super::pipeline::load_outputs(object_store.root());
     tracing::info!(
         dir = %object_store.root().display(),
@@ -1853,6 +1863,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         gfx1151_buffers,
         descriptors,
         object_store,
+        families: shader_families,
         stage_set: crate::d3d12x::objects::StageSet::graphics(
             ctx.tessellation_shader,
             ctx.geometry_shader,
@@ -1881,6 +1892,13 @@ pub(crate) fn initialized() -> Option<&'static VkBackend> {
 }
 
 impl VkBackend {
+    pub(crate) fn pixel_derivatives(&self) -> Option<pengvin_shader::spirv::family::PixelDerivatives> {
+        pengvin_shader::spirv::family::PixelDerivatives::new(
+            &shader_target(),
+            self.ctx.extensions.fragment_quad_derivatives,
+        )
+    }
+
     pub(crate) fn object_store_root(&self) -> &std::path::Path {
         self.object_store.root()
     }
@@ -3410,6 +3428,8 @@ pub(crate) fn shader_options(
         rq_null_tlas_counter,
         rq_part_off,
         variants: opts.variants.clone(),
+        pixel_offsets: opts.pixel_offsets,
+        mesh_offset: opts.mesh_offset,
         pixel_reads: pengvin_shader::spirv::HashedPixelReads(opts.pixel_reads),
         ..pengvin_shader::ShaderOptions::default()
     }

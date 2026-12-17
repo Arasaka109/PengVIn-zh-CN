@@ -40,7 +40,7 @@ pub struct Loaded {
     pub driver: Driver,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
-    pub components: [Status; 8],
+    pub components: [Status; Step::ALL.len()],
     pub last: Option<Last>,
 }
 
@@ -67,8 +67,12 @@ impl Snapshot {
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::of(&gpus);
             let graphics = graphics_ui::rows(&resolved)?;
+            let mut entries = entries(&resolved, &connectors);
+            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
+                entries.retain(|entry| entry.key != "display.ray_regeneration");
+            }
             Ok(Loaded {
-                entries: entries(&resolved, &connectors),
+                entries,
                 resettable: resettable(&resolved, &graphics)?,
                 graphics,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
@@ -188,6 +192,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
+        "display.ray_regeneration" => display.can_regenerate(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
@@ -880,6 +885,7 @@ pub fn component(step: Step) -> Component {
         Step::Mesa => Component::Mesa,
         Step::Fsr4 => Component::Fsr4,
         Step::FsrMfg => Component::FsrMfg,
+        Step::RayRegeneration => Component::RayRegeneration,
         Step::Dlss => Component::Dlss,
         Step::Dlssg => Component::Dlssg,
         Step::Xess => Component::Xess,

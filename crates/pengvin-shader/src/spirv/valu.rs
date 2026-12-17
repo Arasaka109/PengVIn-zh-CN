@@ -256,11 +256,15 @@ impl<'a> LoweringCtx<'a> {
                             let none = self.b.const_u32(0);
                             self.b.emit(OP_CONTROL_BARRIER, &[scope, scope, none]);
                         }
-                        self.b.emit_res(
-                            OP_GROUP_NON_UNIFORM_BROADCAST,
-                            u32_ty,
-                            &[scope, src0, lane],
-                        )
+                        if self.pixel_capture {
+                            self.safe_subgroup_shuffle(src0, lane)
+                        } else {
+                            self.b.emit_res(
+                                OP_GROUP_NON_UNIFORM_BROADCAST,
+                                u32_ty,
+                                &[scope, src0, lane],
+                            )
+                        }
                     }
                 };
                 if let Some(Operand::Scalar { code, .. }) = v.dst {

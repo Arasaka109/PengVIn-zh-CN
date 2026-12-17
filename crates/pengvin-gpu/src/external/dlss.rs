@@ -137,7 +137,7 @@ fn lib() -> Result<&'static Lib, String> {
         .map_err(Clone::clone)
 }
 
-fn symbols(path: &Path) -> Result<impl Fn(&CStr) -> Result<*mut c_void, String> + '_, String> {
+pub(super) fn symbols(path: &Path) -> Result<impl Fn(&CStr) -> Result<*mut c_void, String> + '_, String> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|why| format!("{}: {why}", path.display()))?;
     // SAFETY: dlopen of a path; the handle is kept for the process's life.

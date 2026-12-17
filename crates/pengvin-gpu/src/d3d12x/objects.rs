@@ -406,6 +406,21 @@ impl StageInput {
     }
 }
 
+pub(super) fn family_stage(
+    maker: &dyn Maker,
+    input: &StageInput,
+    load: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<(Arc<StageObject>, Made)> {
+    let registry = Registry::global();
+    registry.get_or_make(input.key(), input.stage, |_| {
+        let binary = load().ok_or("missing shader family binary")?;
+        let shader = pengvin_core::measurement::instruments::timed("shader.binary_ns", || {
+            maker.create(&input.desc(ShaderCode::Binary(&binary)))
+        })?;
+        Ok((registry.compiled(shader, None), Made::Binary))
+    }).ok()
+}
+
 pub(crate) fn stage(
     maker: &dyn Maker,
     input: &StageInput,
@@ -567,12 +582,25 @@ impl BoundId {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComputeVariant([u32; 3]);
+
+impl ComputeVariant {
+    pub(super) fn has_table(self) -> bool {
+        self.0[1..] != [0, 0]
+    }
+
+    pub(super) fn words(&self) -> &[u32] {
+        if self.has_table() { &self.0 } else { &self.0[..1] }
+    }
+}
+
 pub(crate) struct Bound {
     bits: [u32; GRAPHICS_STAGES.len()],
     shaders: [VkShaderEXT; GRAPHICS_STAGES.len()],
     len: usize,
     id: BoundId,
-    variant: Option<u32>,
+    variant: Option<ComputeVariant>,
     pub(super) native_compute: bool,
     pub(super) timed_pixel: Option<u32>,
     programs: [u32; 4],
@@ -589,12 +617,12 @@ impl Bound {
     }
 
     /// A merged compute object run as program `variant` ([`pengvin_shader::spirv::VARIANT`]).
-    pub(crate) fn merged(object: Arc<StageObject>, variant: u32) -> Result<Self, String> {
-        Ok(Self { variant: Some(variant), ..Self::compute(object)? })
+    pub(crate) fn merged(object: Arc<StageObject>, variant: u32, table: u64) -> Result<Self, String> {
+        let words = ComputeVariant([variant, table as u32, (table >> 32) as u32]);
+        Ok(Self { variant: Some(words), ..Self::compute(object)? })
     }
 
-    /// The program of a merged object this bind runs, pushed with each dispatch.
-    pub(crate) fn variant(&self) -> Option<u32> {
+    pub(crate) fn variant(&self) -> Option<ComputeVariant> {
         self.variant
     }
 

@@ -13,6 +13,7 @@ pub mod capture;
 mod e5b9;
 pub mod dlss;
 pub mod replay;
+pub mod rr;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).

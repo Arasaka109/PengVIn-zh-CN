@@ -4,6 +4,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+pub(super) mod family;
+
 const FILE_MAGIC: &[u8; 8] = b"PVSHOBJ\0";
 const FORMAT_VERSION: u32 = 1;
 const CHECKSUM_LEN: usize = 16;
@@ -679,7 +681,7 @@ fn entry_header(payload: &[u8]) -> [u8; HEADER_LEN] {
     header
 }
 
-fn check_entry(raw: &[u8]) -> Result<(), &'static str> {
+fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {
     if raw.len() < HEADER_LEN {
         return Err("truncated header");
     }
@@ -697,10 +699,11 @@ fn check_entry(raw: &[u8]) -> Result<(), &'static str> {
     if stated != payload.len() as u64 {
         return Err("payload length mismatch");
     }
-    if blake3::hash(payload).as_bytes()[..CHECKSUM_LEN] != raw[20..HEADER_LEN] {
+    let digest = blake3::hash(payload);
+    if digest.as_bytes()[..CHECKSUM_LEN] != raw[20..HEADER_LEN] {
         return Err("checksum mismatch");
     }
-    Ok(())
+    Ok(digest)
 }
 
 fn hold_directory(path: &Path) -> std::io::Result<File> {

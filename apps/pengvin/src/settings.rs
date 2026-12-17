@@ -113,6 +113,10 @@ impl Paths {
         self.deps.join("dlssg")
     }
 
+    pub fn ray_regeneration(&self) -> PathBuf {
+        self.deps.join("rr")
+    }
+
     pub fn fsr4(&self) -> PathBuf {
         self.deps.join("fsr4")
     }
@@ -246,6 +250,9 @@ pengvin_core::section! {
         #[title = "DLSS preset"]
         #[help = "M/L: sharpest, slowest. K: balanced. J: less ghosting, more flicker. E/F: fastest, softest."]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
+        #[title = "AMD Ray Regeneration"]
+        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 9000 cards."]
+        pub ray_regeneration: bool = false,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -483,6 +490,15 @@ impl AntiAliasing {
 }
 
 impl Display {
+    pub fn can_regenerate(&self) -> bool {
+        let enabled = match self.ray_tracing {
+            RayTracing::On => true,
+            RayTracing::Custom => self.ray_traced_reflections || self.ray_traced_lighting || self.ray_traced_shadows,
+            RayTracing::Off => false,
+        };
+        self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+    }
+
     pub fn conflicts(&self) -> Vec<&'static str> {
         let mut found = Vec::new();
         if !matches!(self.frame_generation, FrameGeneration::Off | FrameGeneration::Fsr) && self.fidelityfx().preset().is_none() {
@@ -1771,7 +1787,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         fsr4: s.display.fidelityfx(),
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
-        frame_generation: amd_fg || ngx_fg
+        frame_generation: amd_fg || ngx_fg || s.amd_ray_regeneration()
             || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
@@ -1810,6 +1826,14 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
 }
 
 impl Settings {
+    pub fn amd_ray_regeneration(&self) -> bool {
+        if !self.display.ray_regeneration || !self.display.can_regenerate() {
+            return false;
+        }
+        let gpus = crate::run::driver::gpus();
+        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(&gpus)
+    }
+
     pub fn dlss_files(&self) -> dlss::Files {
         dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction)
     }

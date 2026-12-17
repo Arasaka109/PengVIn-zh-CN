@@ -28,7 +28,7 @@ use crate::d3d12x::backend::{
 };
 use crate::d3d12x::barriers::{self, D3d12BarrierGroup, D3d12ResourceBarrier};
 use crate::d3d12x::marks::{self, InternalSite};
-use crate::d3d12x::objects::BoundId;
+use crate::d3d12x::objects::{BoundId, ComputeVariant};
 use crate::d3d12x::pipeline::Binding;
 use crate::d3d12x::queue::{Gate, Hold};
 use crate::d3d12x::{RootLayout, RootLocation, bound, crumbs, draw_state, heap, indirect, kernels, pipeline, sample_mask, textures, views};
@@ -455,7 +455,7 @@ fn track_materials(rtvs: &[Option<BoundAttachment>], dsv: Option<BoundAttachment
     let [Some(a), Some(b), Some(c), Some(m)] = [base, normal, specular, motion].map(|t| t.native) else { return };
     if a.format == base.format && b.format == normal.format && c.format == specular.format {
         crate::external::dlss::guides::observe(
-            [z.image, depth.twin.map_or(0, |t| t.image)], m.image, [(base.va, a), (normal.va, b), (specular.va, c)],
+            [z.image, depth.twin.map_or(0, |t| t.image)], (motion.va, m.image), [(base.va, a), (normal.va, b), (specular.va, c)],
         );
     }
 }
@@ -1015,8 +1015,6 @@ struct BindPoint {
     pso: usize,
     serial: usize,
     bound: Option<BoundId>,
-    /// The program of a merged object the last dispatch ran ([`super::objects::Bound::variant`]).
-    variant: Option<u32>,
     resolved: u8,
     has_vertex: bool,
     mesh_user: Option<pipeline::StageUser>,
@@ -1037,7 +1035,6 @@ impl Default for BindPoint {
             pso: 0,
             serial: 0,
             bound: None,
-            variant: None,
             resolved: UNRESOLVED,
             has_vertex: false,
             mesh_user: None,
@@ -1233,6 +1230,8 @@ pub(crate) struct CommandList {
 
     graphics: BindPoint,
     compute: BindPoint,
+    graphics_variant: pipeline::GraphicsVariant,
+    compute_variant: Option<ComputeVariant>,
     graphics_layout: Option<Arc<RootLayout>>,
     compute_layout: Option<Arc<RootLayout>>,
     graphics_user: [u32; USER_DATA],
@@ -1566,6 +1565,8 @@ impl CommandList {
     fn reset_api_state(&mut self) {
         self.graphics = BindPoint::default();
         self.compute = BindPoint::default();
+        self.graphics_variant = pipeline::GraphicsVariant::default();
+        self.compute_variant = None;
         self.graphics_layout = None;
         self.compute_layout = None;
         self.graphics_user = [0; USER_DATA];
@@ -2009,7 +2010,7 @@ impl CommandList {
             if dirty & DYN_DRAW != 0
                 && let Some(draw) = self.graphics_resolved.held(self.graphics.resolved).and_then(|held| held.draw.as_ref())
             {
-                draw.apply(self.cmd, &mut a.draw);
+                draw.state.apply(self.cmd, &mut a.draw);
             }
         }
     }
@@ -2318,7 +2319,8 @@ impl CommandList {
                 }
                 low_filled = true;
             }
-            self.fill_stage_file(&mut pc[at..at + 32], user, true);
+            let len = if self.graphics_variant.is_empty() { 32 } else { usize::from(user.sgprs).clamp(3, 32) };
+            self.fill_stage_file(&mut pc[at..at + len], user, true);
         }
         if has_amp {
             let va = self.spill_table(true);
@@ -2329,7 +2331,13 @@ impl CommandList {
                 pc[at + 1] = (table >> 32) as u32;
             }
         }
+        let offsets = pso.draw_offsets();
+        if offsets != [0; 2] {
+            let at = pengvin_shader::spirv::PIXEL_OFFSETS as usize;
+            pc[at..at + offsets.len()].copy_from_slice(&offsets);
+        }
         pc[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
+        self.graphics_variant.write(pc);
     }
 
     fn push(
@@ -2338,16 +2346,20 @@ impl CommandList {
         graphics: bool,
         pso: &pipeline::PipelineState,
         threads: Option<[u32; 3]>,
-        variant: Option<u32>,
+        variant: Option<ComputeVariant>,
     ) {
         let point = if graphics { &self.graphics } else { &self.compute };
+        const AT: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize;
+        const VARIANT: usize = pengvin_shader::spirv::VARIANT as usize;
+        const _: () = assert!(AT + 3 == VARIANT && VARIANT + 1 == 36);
+        let words = variant.as_ref().map_or(&[][..], ComputeVariant::words);
         let mesh_only = point.mesh_user.is_some();
-        let bytes = if mesh_only && vk.quad_mask_on_card().is_some() {
+        let bytes = if mesh_only && self.graphics_variant.is_empty() && vk.quad_mask_on_card().is_some() {
             128
         } else if graphics {
             256
         } else if variant.is_some() {
-            4 * (pengvin_shader::spirv::VARIANT + 1)
+            4 * (VARIANT + words.len()) as u32
         } else if threads.is_some() {
             4 * (pengvin_shader::spirv::DISPATCH_THREADS + 3)
         } else {
@@ -2369,16 +2381,12 @@ impl CommandList {
         if let Some(user) = single {
             if threads.is_some() || variant.is_some() {
                 // The counted dispatch's threads, then a merged program's variant past them.
-                const AT: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize;
-                const VARIANT: usize = pengvin_shader::spirv::VARIANT as usize;
-                let mut pc = [0u32; VARIANT + 1];
+                let mut pc = [0u32; VARIANT + 3];
                 self.fill_stage_file(&mut pc[..32], user, false);
                 if let Some(threads) = threads {
                     pc[AT..AT + 3].copy_from_slice(&threads);
                 }
-                if let Some(variant) = variant {
-                    pc[VARIANT] = variant;
-                }
+                pc[VARIANT..VARIANT + words.len()].copy_from_slice(words);
                 self.push_changed(vk, &pc, bytes);
             } else {
                 let mut pc = [0u32; 32];
@@ -2388,8 +2396,8 @@ impl CommandList {
         } else {
             let mut pc = [0u32; 64];
             self.graphics_words_into(&mut pc, pso);
-            if let Some(variant) = variant {
-                pc[pengvin_shader::spirv::VARIANT as usize] = variant;
+            if variant.is_some() {
+                pc[VARIANT..VARIANT + words.len()].copy_from_slice(words);
             }
             self.push_changed(vk, &pc, 256);
         }
@@ -2484,6 +2492,11 @@ impl CommandList {
         let programs = marks::enabled().then(|| held.bound.programs());
         if same && self.graphics.bound.is_some() {
             return programs;
+        }
+        let variant = held.draw.as_ref().map(|draw| draw.variant).unwrap_or_default();
+        if self.graphics_variant != variant {
+            self.graphics_variant = variant;
+            self.cmd_pushed_pso = 0;
         }
         let id = held.bound.id();
         if let Some(first) = id.bind_start(self.graphics.bound.as_ref()) {
@@ -2851,6 +2864,35 @@ impl CommandList {
         true
     }
 
+    fn lighting(&mut self, pso: &pipeline::PipelineState, part: crate::host_rt::parts::Part, call: DrawCall) -> bool {
+        use crate::external::rr;
+        let Some(vk) = backend::get() else { return false };
+        let Some(held) = pso.lighting_bound() else { return false };
+        self.end_rendering();
+        self.title_work_outside();
+        let cmd = self.cmd;
+        let global = self.compute_user[4];
+        let pass = self.compute_user[5];
+        let replaced = rr::record(cmd, global, pass, part, |lighting| {
+            self.compute_clobbered();
+            held.bound.bind(vk, cmd);
+            vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+            self.push(vk, false, pso, None, None);
+            if let Some(descriptors) = lighting {
+                unsafe {
+                    (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL,
+                        8 * 4, size_of_val(descriptors) as u32, descriptors.as_ptr().cast());
+                }
+            }
+            let programs = marks::enabled().then(|| held.bound.programs());
+            let root = programs.map(|_| compute_push_words_from(&self.cmd_pushed, None));
+            deferred::emit(vk, cmd, call, programs, root.as_ref());
+            self.kept.push(held);
+        });
+        if replaced { self.compute_clobbered(); }
+        replaced
+    }
+
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
         self.dispatches_recorded += u64::from(call.dispatches());
         if self.cmd == 0 {
@@ -2866,7 +2908,16 @@ impl CommandList {
         if bound::sampling(self.dispatches_recorded, pso.serial) {
             self.bound_work(bound::Stage::Compute, pso, false);
         }
-        let resolved = self.resolve_compute(pso, threads.is_some());
+        let empty = matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0))
+            || matches!(call, DrawCall::DispatchIndirect { count: 0, .. });
+        if !empty && threads.is_none()
+            && let Some(part) = crate::external::rr::lighting_part(pso.compute_id())
+            && self.lighting(pso, part, call)
+        {
+            return;
+        }
+        let resolved = !(empty && pso.unopened_compute_family(threads.is_some()))
+            && self.resolve_compute(pso, threads.is_some());
         self.end_rendering();
         if !resolved {
             return;
@@ -2880,6 +2931,14 @@ impl CommandList {
         let decompress_header = held.bound.programs()[0] == 0xd890_eade;
         let programs = marks::enabled().then(|| held.bound.programs());
         let c2_program = held.bound.programs()[0];
+        if c2_program == crate::external::rr::REFLECTIONS
+            && crate::external::rr::record(self.cmd, self.compute_user[4], self.compute_user[5], crate::host_rt::parts::Part::Reflections, |_| {})
+        {
+            self.compute.bound = None;
+            self.cmd_pushed_bytes = 0;
+            self.cmd_pushed_pso = 0;
+            self.dirty_stages.mark_all();
+        }
         if !same || self.compute.bound.is_none() {
             let id = held.bound.id();
             let changed = self.compute.bound != Some(id);
@@ -2891,14 +2950,17 @@ impl CommandList {
                 self.compute.bound = Some(id);
             }
             let variant = held.bound.variant();
-            if changed || variant != self.compute.variant {
+            if changed || variant != self.compute_variant {
                 self.binds.bound(id.word(), false, self.draws_recorded, held.bound.programs());
-                self.compute.variant = variant;
+                if variant != self.compute_variant {
+                    self.cmd_pushed_pso = 0;
+                }
+                self.compute_variant = variant;
             }
         }
         let timed = (super::dispatch_time::active() && call.dispatches() == 1)
             .then(|| super::dispatch_time::binding(&held.bound));
-        self.push(vk, false, pso, threads, self.compute.variant);
+        self.push(vk, false, pso, threads, self.compute_variant);
         if super::c2::resolve(c2_program) {
             // Keep the command-list shadow of the shared graphics push range coherent.
             let words = super::c2::words(c2_program, self.cmd_pushed[4]);
@@ -3541,6 +3603,8 @@ impl CommandList {
             targets: pipeline::Targets::default(),
             graphics: BindPoint::default(),
             compute: BindPoint::default(),
+            graphics_variant: pipeline::GraphicsVariant::default(),
+            compute_variant: None,
             graphics_layout: None,
             compute_layout: None,
             graphics_user: [0; USER_DATA],

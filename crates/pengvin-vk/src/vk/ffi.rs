@@ -922,6 +922,27 @@ pub struct VkPhysicalDeviceDescriptorBufferPropertiesEXT {
 
 const _: () = assert!(size_of::<VkPhysicalDeviceDescriptorBufferPropertiesEXT>() == 256);
 
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: VkStructureType = 1_000_094_000;
+pub const VK_SUBGROUP_FEATURE_BASIC_BIT: VkFlags = 0x01;
+pub const VK_SUBGROUP_FEATURE_VOTE_BIT: VkFlags = 0x02;
+pub const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: VkFlags = 0x04;
+pub const VK_SUBGROUP_FEATURE_BALLOT_BIT: VkFlags = 0x08;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: VkFlags = 0x10;
+pub const VK_SUBGROUP_FEATURE_QUAD_BIT: VkFlags = 0x80;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPhysicalDeviceSubgroupProperties {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub subgroupSize: u32,
+    pub supportedStages: VkFlags,
+    pub supportedOperations: VkFlags,
+    pub quadOperationsInAllStages: VkBool32,
+}
+
+const _: () = assert!(size_of::<VkPhysicalDeviceSubgroupProperties>() == 32);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VkPhysicalDeviceSubgroupSizeControlProperties {
@@ -1117,6 +1138,10 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_E
     1_000_320_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR:
     VkStructureType = 1_000_203_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR: VkStructureType =
+    1_000_235_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR:
+    VkStructureType = 1_000_434_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: VkStructureType = 1_000_201_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: VkStructureType = 1_000_506_000;
 pub const VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: VkStructureType = 1_000_506_001;

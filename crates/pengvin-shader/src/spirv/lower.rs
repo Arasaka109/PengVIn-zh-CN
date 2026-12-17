@@ -1,4 +1,7 @@
 
+mod waterfall;
+mod family;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand};
@@ -378,6 +381,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) cur_lane_bool_mode: LaneBoolMode,
     pub(crate) cur_elide_salu_bool: bool,
     pub(crate) cur_cache_salu_bool: bool,
+    pub(crate) pixel_capture: bool,
+    family_ballot: bool,
     pub(crate) active_subgroup_mask: Option<(u32, u32)>,
     pub(super) native_lane_predicates: bool,
     region_coop_vars: Vec<(u32, u32)>,
@@ -683,6 +688,7 @@ pub(crate) fn lower_program<'a>(
     rq: &'a super::rayquery::Plan,
     flat: Option<u32>,
     wave_halves: bool,
+    trace: Option<&mut super::family::Trace>,
 ) -> Result<CompiledShader, SpirvError> {
     let code = &plan.code;
     let vgpr_count = cfg.max_vgpr.max(opts.vgprs).clamp(1, 256);
@@ -1021,6 +1027,8 @@ pub(crate) fn lower_program<'a>(
         cur_lane_bool_mode: LaneBoolMode::FullBallot,
         cur_elide_salu_bool: false,
         cur_cache_salu_bool: false,
+        pixel_capture: trace.as_ref().is_some_and(|t| t.pixel.is_some() && t.derivatives.is_some()),
+        family_ballot: trace.is_some() && opts.stage == super::ShaderStage::Compute,
         active_subgroup_mask: None,
         native_lane_predicates: native_lanes
             && (opts.target.gfx != super::HostGfx::Gfx11
@@ -1182,7 +1190,7 @@ pub(crate) fn lower_program<'a>(
         && opts.stage == ShaderStage::Compute
         && !ctx.w64.active()
         && !ctx.rq.is_active();
-    let plan = (!ctx.w64.plan.coop_barrier).then(|| {
+    let plan = (trace.is_none() && !ctx.w64.plan.coop_barrier).then(|| {
         if (native_lanes && opts.stage == ShaderStage::Compute)
             || nvidia_compute_returns
             || s36_pixel_direct_returns
@@ -1207,7 +1215,7 @@ pub(crate) fn lower_program<'a>(
     {
         return Err(SpirvError::Lowering("unsupported mesh multi-draw".into()));
     }
-    if opts.mesh_rows && (mesh.is_none() || (!opts.native_rdna3() && !(exact_mesh && opts.target.gfx == super::HostGfx::Gfx12))
+    if opts.mesh_rows && (mesh.as_ref().is_none_or(|plan| !opts.supports_mesh_grid(plan))
         || opts.target.uniform_mesh_outputs || opts.mesh_statistics || ctx.harness.is_some())
     {
         return Err(SpirvError::Lowering("unsupported mesh grid".into()));
@@ -1309,7 +1317,10 @@ pub(crate) fn lower_program<'a>(
         ctx.init_mesh_outputs_uniform();
     }
 
-    if let Some(plan) = plan {
+    let capturing = trace.is_some();
+    if let Some(trace) = trace {
+        ctx.capture_family_member(trace)?;
+    } else if let Some(plan) = plan {
         match plan {
             CfgPlan::SingleBlock => {
                 ctx.lower_block_body(&cfg.blocks[0])?;
@@ -1382,6 +1393,8 @@ pub(crate) fn lower_program<'a>(
         ctx.b.set_hoisting(true);
         ctx.b.put_body(body);
         ctx.b.finish_called(entry_label, before, after)
+    } else if capturing {
+        ctx.b.unoptimized(entry_label)
     } else {
         ctx.b.finish(entry_label)
     };
@@ -2612,7 +2625,11 @@ impl<'a> LoweringCtx<'a> {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
         let eff = if mask_exec && self.cfg.modifies_exec {
             let act = self.exec_active();
-            self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred_bool, act])
+            if self.family_ballot {
+                self.b.select(bool_ty, act, pred_bool, act)
+            } else {
+                self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred_bool, act])
+            }
         } else {
             pred_bool
         };
@@ -4936,7 +4953,12 @@ impl<'a> LoweringCtx<'a> {
                 }
                 Ok(false)
             }
-            Region::Loop(body) => self.lower_loop_with(body, |ctx| ctx.lower_region(body)),
+            Region::Loop(body) => {
+                if let Some(plan) = self.buffer_waterfall(body) {
+                    return self.lower_buffer_waterfall(plan);
+                }
+                self.lower_loop_with(body, |ctx| ctx.lower_region(body))
+            }
             Region::Break => {
                 let top = self
                     .loops

@@ -15,7 +15,7 @@ const FRONT_FACE_ALL_BITS: u32 = 1 << 24;
 const PULL: u8 = 3;
 const FLAT_KEY: u8 = 7;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AttrMode {
     Interpolated(u8),
     Halves(u8),
@@ -90,7 +90,24 @@ impl PsPlan {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct PixelIo {
+    inputs: [Option<AttrMode>; 64],
+    builtins: u16,
+    outputs: u16,
+}
+
+pub fn pixel_io(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4], PixelIo)> {
+    let mut io = PixelIo { inputs: [None; 64], builtins: 0, outputs: 0 };
+    let (mask, _) = analyze(code, opts, Some(&mut io))?;
+    Some((mask, io))
+}
+
 pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4], bool)> {
+    analyze(code, opts, None)
+}
+
+fn analyze(code: &[u8], opts: &super::ShaderOptions, mut io: Option<&mut PixelIo>) -> Option<([u64; 4], bool)> {
     let cfg = Cfg::build(code, opts.wave64, opts.vgprs).ok()?;
     let rounds = (opts.target.fragment_barycentric
         && cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == Some("v_interp_p2_f16")))
@@ -109,7 +126,21 @@ pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4
     let cntl = opts.ps_input_cntl.as_slice();
     let mut mask = [0u64; 4];
     let mut interpolated_only = true;
+    if let Some(io) = io.as_deref_mut() {
+        io.builtins = u16::from(plan.needed_sets);
+        for (index, first) in plan.first.iter().enumerate().skip(8) {
+            if first.is_some_and(|v| cfg.read_vgprs[usize::from(v)]) {
+                io.builtins |= 1 << index;
+            }
+        }
+    }
     for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(io) = io.as_deref_mut()
+            && inst.encoding == crate::gfx10::Encoding::Exp
+            && let Fields::Exp { target: target @ 0..=15, .. } = inst.fields(opts.wave64)
+        {
+            io.outputs |= 1 << target;
+        }
         let name = inst.name().unwrap_or("");
         if inst.encoding != crate::gfx10::Encoding::Vintrp && !name.starts_with("v_interp_") {
             continue;
@@ -133,6 +164,12 @@ pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4
             Read::Halves { set, primary } => plan.half_locations(cntl, index, set, primary)?[usize::from(high)],
         };
         mask[usize::from(chan & 3)] |= 1u64.checked_shl(location)?;
+        if let Some(io) = io.as_deref_mut() {
+            io.inputs[location as usize] = Some(match read {
+                Read::Attr(mode) | Read::Split { mode, .. } => mode,
+                Read::Halves { set, .. } => AttrMode::Halves(set),
+            });
+        }
     }
     Some((mask, interpolated_only))
 }

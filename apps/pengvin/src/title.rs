@@ -419,6 +419,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let display = &settings.display;
     pengvin_hle::modules::fidelityfx::models::choose(display.fsr4_model);
     pengvin_hle::modules::fidelityfx::set_sharpness(display.fsr_sharpness);
+    let rr_dir = (execute && settings.amd_ray_regeneration()).then(|| settings.paths.ray_regeneration());
+    let require_rr = execute && display.ray_regeneration && settings.dev.script.benchmark_flight.is_some();
+    if require_rr && rr_dir.is_none() {
+        anyhow::bail!("AMD Ray Regeneration unavailable for this benchmark");
+    }
+    if rr_dir.is_some() {
+        pengvin_gpu::external::want_fp8();
+    }
     let xess = execute && display.upscaler == pengvin_loader::resolution::Upscaler::Xess;
     let shared = execute && settings.live_upscaling()
         && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
@@ -1110,6 +1118,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
                     }
                     pengvin_loader::module_attached(*dll_base);
                     println!("attached       {name}");
+                }
+                if let Some(rr_dir) = rr_dir {
+                    if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
+                        if require_rr {
+                            anyhow::bail!("AMD Ray Regeneration unavailable: {why}");
+                        }
+                        tracing::warn!(%why, "AMD Ray Regeneration unavailable");
+                    }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {
                     println!("upscaler: {what}");

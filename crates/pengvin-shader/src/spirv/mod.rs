@@ -21,6 +21,7 @@ mod image;
 mod image_indexed;
 pub mod indexed_abi;
 mod lower;
+pub mod family;
 mod mem;
 pub mod merged;
 use mem::CARD_CHECK_SCALAR_LOAD;
@@ -32,6 +33,7 @@ pub mod op_tally;
 pub(crate) mod ops;
 mod pcrel;
 mod psin;
+pub use psin::{PixelIo, pixel_io};
 mod rayquery;
 pub use rayquery::{RayRegs, RayWalk, rayquery_walks};
 mod ray_nodes;
@@ -144,6 +146,100 @@ impl HostGfx {
 pub const DISPATCH_THREADS: u32 = 32;
 
 pub const QUAD_HIDDEN: u32 = 63;
+pub const PIXEL_OFFSETS: u32 = 32;
+pub const MESH_OFFSET: u32 = PIXEL_OFFSETS + 1;
+
+#[derive(Clone, Copy, Debug, Hash)]
+pub struct MeshOffset {
+    first: usize,
+    next: usize,
+    pub bytes: u32,
+}
+
+impl MeshOffset {
+    pub fn for_program(code: &[u8]) -> Option<Self> {
+        let mut first = (0, 0);
+        let mut next = (0, 0);
+        for (i, pair) in code.as_chunks::<4>().0.windows(2).enumerate().rev() {
+            let op = u32::from_le_bytes(pair[0]) >> 18;
+            let load = u32::from_le_bytes(pair[1]);
+            if !matches!(op, 0x3d08 | 0x3d09) || load & !0x1fc != 0xfa00_0000 {
+                continue;
+            }
+            let bytes = load & 0x1fc;
+            if !(80..320).contains(&bytes) {
+                continue;
+            }
+            if bytes == 280 && first.1 != 0 {
+                return Some(Self {
+                    first: first.0,
+                    next: if next.1 == first.1 + 4 { next.0 } else { usize::MAX },
+                    bytes: first.1,
+                });
+            }
+            next = first;
+            first = (i * 4, bytes);
+        }
+        None
+    }
+
+    fn delta(self, site: usize, offset: i32) -> Option<u32> {
+        let delta = if site == self.first { 0 } else if site == self.next { 4 } else { return None };
+        (offset as u32 == self.bytes + delta).then_some(delta)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+pub struct PixelOffsets {
+    base: u32,
+    pub word: u32,
+}
+
+impl PixelOffsets {
+    fn load(first: u32, second: u32) -> Option<(u32, u32)> {
+        let index = second >> 5 & 15;
+        (matches!(first >> 18, 0x3d02 | 0x3d03) && second & !0x1e0 == 0xfa00_0000 && index != 0)
+            .then_some((first & 63, index))
+    }
+
+    pub fn for_program(code: &[u8]) -> Option<Self> {
+        if code.len() < 4096 {
+            return None;
+        }
+        let mut loads = code
+            .as_chunks::<4>()
+            .0
+            .windows(2)
+            .filter_map(|pair| Self::load(u32::from_le_bytes(pair[0]), u32::from_le_bytes(pair[1])));
+        let (base, first) = loads.next()?;
+        let mut offsets = Self { base, word: first };
+        let mut shift = 4;
+        for (source, index) in loads {
+            if source == base && offsets.slot(index).is_none() {
+                offsets.word |= index << shift;
+                shift += 4;
+                if shift == 32 {
+                    break;
+                }
+            }
+        }
+        Some(offsets)
+    }
+
+    fn slot(self, index: u32) -> Option<u32> {
+        (0..8).find(|i| (self.word >> (4 * i)) & 15 == index)
+    }
+
+    fn shift(self, inst: &crate::gfx10::Instruction, offset: i32) -> Option<u32> {
+        let &[first, second] = inst.words.as_slice() else { return None };
+        let (base, index) = Self::load(first, second)?;
+        if base != self.base || offset as u32 != index << 5 {
+            return None;
+        }
+        self.slot(index).map(|i| 4 * i)
+    }
+}
+
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
 pub const MESH_ROW_COUNT: u32 = 7;
 pub const MESH_GROUPS: u32 = 65535;
@@ -395,6 +491,8 @@ pub struct ShaderOptions {
     pub rq_part_off: Option<(u64, u32)>,
     /// Set when the code is several compute programs merged into one.
     pub variants: Option<Variants>,
+    pub pixel_offsets: Option<PixelOffsets>,
+    pub mesh_offset: Option<MeshOffset>,
     pub pixel_reads: HashedPixelReads,
 }
 
@@ -453,10 +551,20 @@ impl std::hash::Hash for ShaderOptions {
             rq_null_tlas_counter,
             rq_part_off,
             variants,
+            pixel_offsets,
+            mesh_offset,
             pixel_reads,
             separate_sun_depth,
             long_sun_depth,
         } = self;
+        if let Some(offsets) = pixel_offsets {
+            state.write(b"pengvin-pixel-offsets-v1");
+            std::hash::Hash::hash(offsets, state);
+        }
+        if let Some(offset) = mesh_offset {
+            state.write(b"pengvin-mesh-offset-v1");
+            std::hash::Hash::hash(offset, state);
+        }
         if *long_sun_depth {
             state.write(b"sun-c3-handoff-v5");
         }
@@ -653,6 +761,8 @@ impl Default for ShaderOptions {
             rq_null_tlas_counter: None,
             rq_part_off: None,
             variants: None,
+            pixel_offsets: None,
+            mesh_offset: None,
             pixel_reads: HashedPixelReads::default(),
         }
     }
@@ -671,6 +781,13 @@ impl ShaderOptions {
             && self.card_check.is_none()
             && self.card_range.is_none()
             && mem::native_buffers_allowed(self)
+    }
+
+    fn supports_mesh_grid(&self, plan: &task::MeshPlan<'_>) -> bool {
+        match self.target.gfx {
+            HostGfx::Gfx10_3 | HostGfx::Gfx12 => matches!(plan.counts, Some(exact::Counts::Exact(_))),
+            HostGfx::Gfx11 => self.native_rdna3(),
+        }
     }
 
     fn share_wave_headers(&self) -> bool {
@@ -893,8 +1010,7 @@ pub fn mesh_grid_pixel_supported(code: &[u8], opts: &ShaderOptions) -> bool {
 }
 
 pub fn mesh_grid_supported(code: &[u8], opts: &ShaderOptions) -> bool {
-    let rdna3 = opts.native_rdna3();
-    if opts.stage != ShaderStage::Mesh || !opts.wave64 || !(rdna3 || matches!(opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12))
+    if opts.stage != ShaderStage::Mesh || !opts.wave64
         || !opts.target.native_lanes() || opts.target.uniform_mesh_outputs || opts.target.nvidia_shapes
         || opts.mesh_statistics || opts.harness.is_some() || opts.probe.is_some()
         || opts.ngg_es_verts == 0 || opts.payload_bytes != 0 || opts.user_sgpr_base != 0
@@ -907,13 +1023,20 @@ pub fn mesh_grid_supported(code: &[u8], opts: &ShaderOptions) -> bool {
         return false;
     }
     let cfg::CfgPlan::Structured(cfg::Region::Seq(seq)) = cfg.plan() else { return false };
-    task::mesh_plan(&cfg, &seq, opts)
-        .is_some_and(|plan| rdna3 || matches!(plan.counts, Some(exact::Counts::Exact(_))))
+    task::mesh_plan(&cfg, &seq, opts).is_some_and(|plan| opts.supports_mesh_grid(&plan))
 }
 
 pub fn translate_gfx10_to_spirv(
     code: &[u8],
     options: &ShaderOptions,
+) -> Result<CompiledShader, SpirvError> {
+    translate(code, options, None)
+}
+
+fn translate(
+    code: &[u8],
+    options: &ShaderOptions,
+    trace: Option<&mut family::Trace>,
 ) -> Result<CompiledShader, SpirvError> {
     if let Some(seam) = options.target.unported() {
         return Err(SpirvError::Lowering(format!("the target asks for {seam}, which is not ported yet")));
@@ -934,7 +1057,7 @@ pub fn translate_gfx10_to_spirv(
     } else {
         options
     };
-    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave_halves)
+    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave_halves, trace)
 }
 
 fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {

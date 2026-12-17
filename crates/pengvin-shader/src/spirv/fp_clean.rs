@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand, Valu};
 
@@ -1163,16 +1164,16 @@ pub(crate) fn analyze(
     if need_fwd {
         let mut fwd_in: Vec<Option<FwdState>> = vec![None; n];
         let mut fwd_out: Vec<Option<FwdState>> = vec![None; n];
-        let mut q: VecDeque<usize> = VecDeque::with_capacity(n);
+        let mut q = BinaryHeap::with_capacity(n);
         let mut in_q = vec![false; n];
         for b in 0..n {
             if force_empty_entry[b] || preds[b].is_empty() {
                 fwd_in[b] = Some(FwdState::default());
-                q.push_back(b);
+                q.push(Reverse(b));
                 in_q[b] = true;
             }
         }
-        while let Some(b) = q.pop_front() {
+        while let Some(Reverse(b)) = q.pop() {
             in_q[b] = false;
             let mut st = fwd_in[b].unwrap_or_default();
             for (i, inst) in cfg.blocks[b].insts.iter().enumerate() {
@@ -1206,7 +1207,7 @@ pub(crate) fn analyze(
                     Some(cur) => cur.intersect_with(st),
                 };
                 if changed && !in_q[t] {
-                    q.push_back(t);
+                    q.push(Reverse(t));
                     in_q[t] = true;
                 }
             }
@@ -1254,7 +1255,7 @@ pub(crate) fn analyze(
                 }
             }
         }
-        let mut bq: VecDeque<usize> = VecDeque::with_capacity(n);
+        let mut bq = BinaryHeap::with_capacity(n);
         let mut in_bq = vec![false; n];
         for b in (0..n).rev() {
             if succs[b].is_empty() {
@@ -1263,13 +1264,13 @@ pub(crate) fn analyze(
                     _ => BwdState::NONE,
                 };
                 bwd_out[b] = Some(init);
-                bq.push_back(b);
+                bq.push(b);
                 in_bq[b] = true;
             } else if !can_reach_end[b] {
                 // Exitless loop / closed component: seed conservative NONE so any store or
                 // observation inside the loop propagates back to predecessors.
                 bwd_out[b] = Some(BwdState::NONE);
-                bq.push_back(b);
+                bq.push(b);
                 in_bq[b] = true;
             }
         }
@@ -1283,7 +1284,7 @@ pub(crate) fn analyze(
                 }
             }
         };
-        while let Some(b) = bq.pop_front() {
+        while let Some(b) = bq.pop() {
             in_bq[b] = false;
             let mut st = bwd_out[b].unwrap_or(BwdState::NONE);
             clear_rq(b, &mut st);
@@ -1307,7 +1308,7 @@ pub(crate) fn analyze(
                     Some(cur) => cur.intersect_with(st),
                 };
                 if changed && !in_bq[p] {
-                    bq.push_back(p);
+                    bq.push(p);
                     in_bq[p] = true;
                 }
             }

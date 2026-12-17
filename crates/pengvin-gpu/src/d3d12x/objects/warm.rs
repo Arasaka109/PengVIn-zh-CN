@@ -91,6 +91,10 @@ impl Noted {
 /// `Some` from the start of the title's process: nothing is listed in any other.
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
+pub(crate) fn listing() -> bool {
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// A title's ask got `object`: its input is listed again, and the warm-up's hold on the object, if
 /// it made it, goes to the title.
 pub(crate) fn asked(input: &StageInput, object: &Arc<StageObject>) {
@@ -295,6 +299,7 @@ pub fn start(warm: bool) {
                 tracing::warn!(%why, "shader objects: no thread to make the listed ones with");
             }
         }
+        vk.warm_families(warm);
         loop {
             write_noted(&path, &NOTED);
             std::thread::sleep(std::time::Duration::from_secs(2));

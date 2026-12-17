@@ -113,6 +113,7 @@ pub struct VkExtensions {
     pub buffer_marker: bool,
     pub unified_image_layouts: bool,
     pub fragment_shader_barycentric: bool,
+    pub fragment_quad_derivatives: bool,
     pub shader_stencil_export: bool,
     pub compute_derivative_groups: [bool; 2],
     pub image_view_min_lod: bool,
@@ -590,7 +591,16 @@ impl VkContext {
             unsafe { std::mem::zeroed() };
         subgroup_size_props.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
-        subgroup_size_props.pNext = props_next;
+        let nvidia = props.vendorID == 0x10de;
+        let mut subgroup = VkPhysicalDeviceSubgroupProperties {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+            pNext: props_next,
+            subgroupSize: 0,
+            supportedStages: 0,
+            supportedOperations: 0,
+            quadOperationsInAllStages: VK_FALSE,
+        };
+        subgroup_size_props.pNext = if nvidia { (&raw mut subgroup).cast() } else { props_next };
         let mut props2 = VkPhysicalDeviceProperties2 {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             pNext: (&raw mut subgroup_size_props).cast(),
@@ -727,6 +737,14 @@ impl VkContext {
             enabled: 0,
             second: 0,
         };
+        let mut q_quad = VkPhysicalDeviceOneFeature {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+            ..q_bary
+        };
+        let mut q_reconverge = VkPhysicalDeviceOneFeature {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+            ..q_bary
+        };
         let mut q_derivatives = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
             pNext: std::ptr::null_mut(),
@@ -801,6 +819,25 @@ impl VkContext {
         }
         if avail_dev_exts.contains("VK_KHR_fragment_shader_barycentric") {
             chain!(q_bary);
+        }
+        let pixel_ops = VK_SUBGROUP_FEATURE_BASIC_BIT
+            | VK_SUBGROUP_FEATURE_VOTE_BIT
+            | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+            | VK_SUBGROUP_FEATURE_BALLOT_BIT
+            | VK_SUBGROUP_FEATURE_SHUFFLE_BIT
+            | VK_SUBGROUP_FEATURE_QUAD_BIT;
+        let pixel_packets = nvidia
+            && driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && subgroup.subgroupSize == 32
+            && subgroup_size_props.minSubgroupSize == 32
+            && subgroup_size_props.maxSubgroupSize == 32
+            && subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT != 0
+            && subgroup.supportedOperations & pixel_ops == pixel_ops
+            && avail_dev_exts.contains("VK_KHR_shader_quad_control")
+            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence");
+        if pixel_packets {
+            chain!(q_quad);
+            chain!(q_reconverge);
         }
         if avail_dev_exts.contains("VK_KHR_compute_shader_derivatives") {
             chain!(q_derivatives);
@@ -1135,6 +1172,12 @@ impl VkContext {
         let mut en_bary = q_bary;
         en_bary.pNext = std::ptr::null_mut();
         en_bary.second = VK_FALSE;
+        let mut en_quad = q_quad;
+        en_quad.pNext = std::ptr::null_mut();
+        en_quad.second = VK_FALSE;
+        let mut en_reconverge = q_reconverge;
+        en_reconverge.pNext = std::ptr::null_mut();
+        en_reconverge.second = VK_FALSE;
         let mut en_derivatives = q_derivatives;
         en_derivatives.pNext = std::ptr::null_mut();
         let mut en_coop = q_coop;
@@ -1292,6 +1335,18 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_fragment_shader_barycentric".as_ptr());
             exts.fragment_shader_barycentric = true;
             chain_en!(en_bary);
+        }
+        if pixel_packets
+            && q_quad.enabled != 0
+            && q_reconverge.enabled != 0
+            && en_vk12.vulkanMemoryModel != 0
+            && en_vk12.subgroupBroadcastDynamicId != 0
+        {
+            enabled_dev_exts.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
+            enabled_dev_exts.push(c"VK_KHR_shader_quad_control".as_ptr());
+            chain_en!(en_reconverge);
+            chain_en!(en_quad);
+            exts.fragment_quad_derivatives = true;
         }
         if avail_dev_exts.contains("VK_EXT_shader_stencil_export") {
             enabled_dev_exts.push(c"VK_EXT_shader_stencil_export".as_ptr());

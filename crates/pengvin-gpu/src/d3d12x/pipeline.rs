@@ -26,6 +26,11 @@ use crate::object::{
 };
 use crate::resource::PAGEABLE_IIDS;
 
+mod family;
+mod pixel;
+pub(crate) use family::{build_family, family_candidate, family_key, family_objects, keep_mesh_family, keep_pixel_family};
+pub(crate) use pixel::{PixelLayout, mesh_layout_key, pixel_layout_key};
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -70,14 +75,24 @@ impl std::hash::Hasher for Blake3Feed<'_> {
     }
 }
 
+fn graphics_body(code: &[u8]) -> Option<&[u8]> {
+    let (tags, body) = code.split_at_checked(24)?;
+    if !tags.chunks_exact(12).all(|tag| u32_at(tag, 0) >> 16 == 0xd580 && u32_at(tag, 4) >> 18 == 0xff) {
+        return None;
+    }
+    let reads_pc = body.as_chunks::<4>().0.iter().any(|word| {
+        let w = u32::from_le_bytes(*word);
+        w >> 23 == 0x176 || matches!(w & 0xff80_ff00, 0xbe80_1f00 | 0xbe80_2000 | 0xbe80_2100)
+    });
+    (!reads_pc).then_some(body)
+}
+
 fn shader_hash(code: &[u8], opts: &SpirvTranslateOptions) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let options = backend::shader_options(code, opts, false);
     std::hash::Hash::hash(&options, &mut Blake3Feed(&mut hasher));
-    let fixed = if let Some(module) = opts
-        .native_override
-        .or_else(|| super::native::select(code, &options))
-    {
+    let selected = opts.native_override.or_else(|| super::native::select(code, &options));
+    let fixed = if let Some(module) = selected {
         hasher.update(module.hash().as_bytes());
         None
     } else {
@@ -85,7 +100,20 @@ fn shader_hash(code: &[u8], opts: &SpirvTranslateOptions) -> [u8; 32] {
     };
     let code = fixed.as_deref().unwrap_or(code);
     hasher.update(&(code.len() as u64).to_le_bytes());
-    hasher.update(code);
+    if options.target.nvidia_shapes
+        && matches!(opts.stage, HwStage::Ms | HwStage::Ps | HwStage::Vs)
+        && selected.is_none()
+        && fixed.is_none()
+        && !options.long_sun_depth
+        && !options.separate_sun_depth
+        && options.rq_part_off.is_none()
+        && let Some(body) = graphics_body(code)
+    {
+        hasher.update(b"graphics-body");
+        hasher.update(body);
+    } else {
+        hasher.update(code);
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -728,6 +756,7 @@ struct ComputeTemplate {
     program: Arc<CompactCompute>,
     plain: ObjectCell,
     counted: ObjectCell,
+    lighting: ObjectCell,
 }
 
 impl ComputeTemplate {
@@ -737,6 +766,7 @@ impl ComputeTemplate {
             tables: Arc::default(),
             plain: ObjectCell::empty(),
             counted: ObjectCell::empty(),
+            lighting: ObjectCell::empty(),
         }
     }
 
@@ -746,6 +776,7 @@ impl ComputeTemplate {
 }
 
 struct GraphicsTemplate {
+    draw_offsets: [u32; 2],
     tables: Arc<super::crumbs::Tables>,
     programs: GraphicsPrograms,
     state: FixedStateRef,
@@ -764,9 +795,39 @@ impl Variant {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GraphicsVariant {
+    pixel: Option<pixel::Material>,
+    mesh: Option<pengvin_shader::spirv::family::MeshPush>,
+}
+
+impl GraphicsVariant {
+    pub(super) fn is_empty(self) -> bool {
+        self.pixel.is_none() && self.mesh.is_none()
+    }
+
+    pub(super) fn write(self, pc: &mut [u32; 64]) {
+        if let Some((layout, ordinal, table)) = self.pixel {
+            let (lo, hi) = layout.address();
+            pc[layout.ordinal() as usize] = ordinal;
+            pc[lo as usize] = table as u32;
+            pc[hi as usize] = (table >> 32) as u32;
+        }
+        if let Some(mesh) = self.mesh {
+            mesh.apply(pc);
+        }
+    }
+}
+
+pub(super) struct DrawBinding {
+    pub(super) state: super::draw_state::DrawState,
+    pub(super) variant: GraphicsVariant,
+}
+
 pub(super) struct Binding {
     pub(super) bound: Bound,
-    pub(super) draw: Option<Box<super::draw_state::DrawState>>,
+    pub(super) draw: Option<Box<DrawBinding>>,
+    specialized: OnceLock<Arc<Binding>>,
 }
 
 enum PipelineKind {
@@ -785,12 +846,13 @@ impl ObjectCell {
         Self { bound: OnceLock::new(), noted: AtomicBool::new(false) }
     }
 
-    fn get_or_make(&self, make: impl FnOnce() -> Option<Binding>) -> Option<Arc<Binding>> {
+    fn get_or_make(&self, make: impl FnOnce() -> Option<Arc<Binding>>) -> Option<Arc<Binding>> {
         self.bound
             .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(Arc::new)
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten()
             })
-            .clone()
+            .as_ref()
+            .map(|binding| Arc::clone(binding.specialized.get().unwrap_or(binding)))
     }
 }
 
@@ -875,6 +937,10 @@ impl PipelineState {
         self.graphics_template().is_none_or(|g| u32_at(&g.state.depth, 0) != 0 || u32_at(&g.state.depth, 12) != 0)
     }
 
+    pub(super) fn draw_offsets(&self) -> [u32; 2] {
+        self.graphics_template().map_or([0; 2], |g| g.draw_offsets)
+    }
+
     pub(super) fn graphics_programs(&self) -> Option<&GraphicsPrograms> {
         self.graphics_template().map(|g| &g.programs)
     }
@@ -888,10 +954,52 @@ impl PipelineState {
         }
     }
 
+    pub(super) fn unopened_compute_family(&self, counted: bool) -> bool {
+        let Some(c) = self.compute_template() else { return false };
+        if counted || c.cell(counted).bound.get().is_some() {
+            return false;
+        }
+        backend::initialized().is_some_and(|vk| {
+            vk.compute_family_member(|| {
+                compute_input(vk, &c.program.patched_code(), &compact_compute_options(&c.program, counted))
+            }).is_some()
+        })
+    }
+
     pub(super) fn compute_bound(&self, counted: bool) -> Option<Arc<Binding>> {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
-        c.cell(counted).get_or_make(|| Some(Binding { bound: use_compute(&c.program, counted)?, draw: None }))
+        c.cell(counted).get_or_make(|| {
+            let binding = Binding::new(use_compute(&c.program, counted)?, None);
+            if binding.bound.variant().is_some_and(objects::ComputeVariant::has_table) {
+                binding.specialize_compute(Arc::clone(&c.program));
+            }
+            Some(binding)
+        })
+    }
+
+    pub(super) fn compute_id(&self) -> u32 {
+        self.compute_template().map_or(0, |c| c.program.code.program_id())
+    }
+
+    pub(super) fn lighting_bound(&self) -> Option<Arc<Binding>> {
+        let c = self.compute_template()?;
+        c.lighting.get_or_make(|| {
+            let vk = backend::get()?;
+            let mut opts = compact_compute_options(&c.program, false);
+            let mut code = c.program.patched_code();
+            let id = c.program.code.program_id();
+            if id == crate::external::rr::DISTANT_SHADOWS {
+                crate::external::rr::trace_only(code.to_mut())?;
+            } else {
+                let options = backend::shader_options(&code, &opts, false);
+                opts.native_override = Some(super::native::lighting_outputs(&code, &options)?);
+            }
+            let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
+            let stage = try_compute(&maker, &code, &opts, &mut |_| {}).ok()?;
+            let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
+            Some(Binding::new(bound, None))
+        })
     }
 
     fn first_compute(&self, c: &ComputeTemplate, counted: bool) {
@@ -939,10 +1047,14 @@ impl PipelineState {
                     );
                 });
             }
-            let bound = use_graphics(&t.programs, targets, &staged, &keys, key)?;
+            let (bound, variant) = use_graphics(&t.programs, targets, &staged, &keys, key)?;
             let desc = t.state.to_vk_desc(targets, written_slots(&t.programs));
-            let draw = Box::new(super::draw_state::DrawState::of(&desc));
-            Some(Binding { bound, draw: Some(draw) })
+            let draw = DrawBinding { state: super::draw_state::DrawState::of(&desc), variant };
+            let binding = Binding::new(bound, Some(draw));
+            if !variant.is_empty() {
+                binding.specialize_graphics(t, *targets, key);
+            }
+            Some(binding)
         })
     }
 }
@@ -1002,6 +1114,7 @@ impl PipelineState {
             object: Object::new(&PIPELINE_FUNCTIONS),
             serial: next_pipeline(),
             kind: PipelineKind::Graphics(GraphicsTemplate {
+                draw_offsets: template.draw_offsets,
                 programs: Arc::clone(&template.programs),
                 tables: Arc::clone(&template.tables),
                 state,
@@ -2065,25 +2178,52 @@ fn try_compute(
 
 /// The merged object a precompile made for this program, when one was recorded and its binary
 /// is still taken: never translated here, the program's own object stands in otherwise.
-fn use_merged(vk: &backend::VkBackend, input: &StageInput, program: u32, counted: bool) -> Option<Bound> {
-    let (merged, variant) = vk.stored_merged(&input.key())?;
+fn use_merged(
+    vk: &backend::VkBackend,
+    input: &StageInput,
+    program: u32,
+    counted: bool,
+    allow_family: impl FnOnce() -> bool,
+) -> Option<Bound> {
     let original = input.translation;
     let started = std::time::Instant::now();
-    let input = StageInput { translation: merged, ..*input };
-    let bound = objects::stage(vk, &input, &|key| vk.stored_object(key), &|_| None, &|| {
-        Arc::new(Err("a merged program is not translated at its first use".to_string()))
-    })
-    .and_then(|(object, made)| {
-        let bound = Bound::merged(Arc::clone(&object), variant)?;
+    let family = if counted { None } else { vk.compute_family_member(|| *input).filter(|_| allow_family()) };
+    let stored = |stage: &StageInput| {
+        objects::stage(vk, stage, &|key| vk.stored_object(key), &|_| None, &|| {
+            Arc::new(Err("a stored compute program is not translated at its first use".to_string()))
+        })
+    };
+    let note = |object, made, kind| {
         let stage = MadeStage { object, made, took: started.elapsed(), program };
-        used_in_title(&[stage], &format!("{program:08x}"), "merged compute", || compute_key_from_hash(&original, counted));
-        Ok(bound)
-    });
-    match &bound {
-        Ok(_) => tracing::info!(program = format_args!("{program:08x}"), variant, "a compute program bound as a variant of its merged object"),
-        Err(why) => tracing::warn!(program = format_args!("{program:08x}"), %why, "a merged program's object did not bind: its own is made"),
+        used_in_title(&[stage], &format!("{program:08x}"), kind, || compute_key_from_hash(&original, counted));
+    };
+    if family.is_some_and(|f| {
+        f.standalone || objects::Registry::global().has_stage(&input.key()) || vk.object_is_stored(&input.key())
+    })
+        && let Ok((object, made)) = stored(input)
+        && let Ok(bound) = Bound::compute(Arc::clone(&object))
+    {
+        note(object, made, "compute");
+        return Some(bound);
     }
-    bound.ok()
+    if let Some((merged, variant)) = family.map_or_else(|| vk.stored_merged(&input.key()), |f| f.merged) {
+        let bound = stored(&StageInput { translation: merged, ..*input }).and_then(|(object, made)| {
+            let bound = Bound::merged(Arc::clone(&object), variant, 0)?;
+            note(object, made, "merged compute");
+            Ok(bound)
+        });
+        match bound {
+            Ok(bound) => {
+                tracing::info!(program = format_args!("{program:08x}"), variant, "a compute program bound as a variant of its merged object");
+                return Some(bound);
+            }
+            Err(why) => tracing::warn!(program = format_args!("{program:08x}"), %why, "a merged program's object did not bind"),
+        }
+    }
+    let (object, made, variant, address) = vk.use_compute_family(family?)?;
+    let bound = Bound::merged(Arc::clone(&object), variant, address).ok()?;
+    note(object, made, "compute family");
+    Some(bound)
 }
 
 fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
@@ -2095,7 +2235,9 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
             super::native::select(&code, &backend::shader_options(&code, &opts, false));
     }
     if backend::shader_target().nvidia_shapes
-        && let Some(bound) = use_merged(vk, &compute_input(vk, &code, &opts), cs.code.program_id(), counted)
+        && let Some(bound) = use_merged(vk, &compute_input(vk, &code, &opts), cs.code.program_id(), counted, || {
+            family::eligible(&code, &backend::shader_options(&code, &opts, false))
+        })
     {
         return Some(bound.of_programs([cs.code.program_id(), 0, 0, 0]));
     }
@@ -2762,7 +2904,13 @@ fn staged_programs<'a>(
     (staged, keys)
 }
 
-type OutputCell = Arc<OnceLock<Option<[u64; 4]>>>;
+#[derive(Default)]
+struct OutputMasks {
+    channels: OnceLock<Option<[u64; 4]>>,
+    pixel: OnceLock<Option<Box<pengvin_shader::spirv::PixelIo>>>,
+}
+
+type OutputCell = Arc<OutputMasks>;
 static OUTPUTS: std::sync::LazyLock<Mutex<HashMap<[u8; 32], OutputCell>>> = std::sync::LazyLock::new(Default::default);
 static OUTPUT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static NEW_OUTPUTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -2782,7 +2930,10 @@ pub(super) fn load_outputs(dir: &std::path::Path) {
         }
         let key: [u8; 32] = row[..32].try_into().unwrap();
         let mask = std::array::from_fn(|i| u64::from_le_bytes(row[32 + 8 * i..40 + 8 * i].try_into().unwrap()));
-        outputs.entry(key).or_insert_with(|| Arc::new(OnceLock::from(Some(mask))));
+        outputs.entry(key).or_insert_with(|| Arc::new(OutputMasks {
+            channels: OnceLock::from(Some(mask)),
+            pixel: OnceLock::new(),
+        }));
     }
     if writable {
         let _ = OUTPUT_DIR.set(dir.to_owned());
@@ -2799,15 +2950,33 @@ pub(super) fn flush_outputs() {
     }
 }
 
-fn outputs_of(
-    key: [u8; 32],
-    code: &[u8],
-    opts: &SpirvTranslateOptions,
-    find: fn(&[u8], &pengvin_shader::ShaderOptions) -> Option<[u64; 4]>,
-) -> Option<[u64; 4]> {
-    let cell = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone();
-    *cell.get_or_init(|| {
-        let mask = find(code, &backend::shader_options(code, opts, false))?;
+fn output_masks(key: [u8; 32]) -> OutputCell {
+    OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
+}
+
+pub(super) fn pixel_io(input: StageInput, code: &[u8], opts: &pengvin_shader::ShaderOptions) -> Option<pengvin_shader::spirv::PixelIo> {
+    output_masks(input.translation).pixel
+        .get_or_init(|| pengvin_shader::spirv::pixel_io(code, opts).map(|(_, io)| Box::new(io)))
+        .as_deref().copied()
+}
+
+pub(super) fn mesh_outputs(input: StageInput, opts: &pengvin_shader::ShaderOptions) -> Option<[u64; 4]> {
+    opts.pixel_reads.0.or_else(|| output_masks(input.translation).channels.get().copied().flatten())
+}
+
+fn outputs_of(key: [u8; 32], code: &[u8], opts: &SpirvTranslateOptions) -> Option<[u64; 4]> {
+    let cell = output_masks(key);
+    *cell.channels.get_or_init(|| {
+        let options = backend::shader_options(code, opts, false);
+        let mask = match opts.stage {
+            HwStage::Ps if options.target.nvidia_shapes => {
+                let io = pengvin_shader::spirv::pixel_io(code, &options);
+                let _ = cell.pixel.set(io.map(|(_, info)| Box::new(info)));
+                io?.0
+            }
+            HwStage::Ps => pengvin_shader::spirv::pixel_reads(code, &options)?,
+            _ => pengvin_shader::spirv::written_outputs(code, &options)?,
+        };
         if OUTPUT_DIR.get().is_some() && super::object_store::ObjectStore::keeps() {
             let mut row = [0u8; MASK_RECORD];
             row[..32].copy_from_slice(&key);
@@ -2834,13 +3003,13 @@ fn leave_unread_outputs<C: AsRef<[u8]>>(staged: &mut [(HwStage, C, SpirvTranslat
     let reads = match pixel {
         Some(i) => {
             let (_, code, opts) = &staged[i];
-            outputs_of(keys[i], code.as_ref(), opts, pengvin_shader::spirv::pixel_reads)
+            outputs_of(keys[i], code.as_ref(), opts)
         }
         None => Some([0; 4]),
     };
     let (_, code, opts) = &mut staged[producer];
     if let Some(reads) = reads
-        && let Some(writes) = outputs_of(keys[producer], code.as_ref(), opts, pengvin_shader::spirv::written_outputs)
+        && let Some(writes) = outputs_of(keys[producer], code.as_ref(), opts)
     {
         let masks = if opts.stage == HwStage::Ms && !opts.mesh_statistics && backend::shader_target().native_lanes() {
             reads
@@ -2997,9 +3166,22 @@ fn make_graphics(
     staged: &Staged<'_>,
     keys: &[[u8; 32]],
     key: impl FnOnce() -> [u8; 32],
-) -> Result<Vec<MadeStage>, Refusal> {
+) -> Result<(Vec<MadeStage>, GraphicsVariant), Refusal> {
     // A draw needs every stage: nothing after a refused one is made.
-    graphics_stages(vk, programs, targets, staged, keys, key, |plan, make| plan.iter().map(make).collect()).and_then(|stages| stages)
+    graphics_stages(vk, programs, targets, staged, keys, key, |plan, make| {
+        let mut variant = GraphicsVariant::default();
+        let mut stages = Vec::with_capacity(plan.len());
+        for planned in plan {
+            if vk.graphics_families_active(planned.input.stage)
+                && let Some(stage) = pixel::draw(vk, programs, staged, planned, &mut variant)
+            {
+                stages.push(stage);
+            } else {
+                stages.push(make(planned)?);
+            }
+        }
+        Ok((stages, variant))
+    })?
 }
 
 /// A precompile's build of the stages of `plan`: every stage `make` makes is handed to `keep`
@@ -3007,13 +3189,14 @@ fn make_graphics(
 /// pipeline with that stage is made of, and the precompile plans one job per stage object
 /// (`precompile::adding`): the job planned for another of this pipeline's stages counts on this
 /// one's being stored. Failed, with the first refusal, where a stage was refused.
-fn precompiled<P, T>(
-    plan: &[P],
+fn precompiled<'a, P: 'a, T>(
+    plan: impl IntoIterator<Item = &'a P>,
     mut make: impl FnMut(&P) -> Result<T, Refusal>,
     keep: impl FnOnce(&[T]) -> (Built, Option<Refusal>),
 ) -> (Built, Option<Refusal>) {
     let mut refused = None;
-    let mut made = Vec::with_capacity(plan.len());
+    let plan = plan.into_iter();
+    let mut made = Vec::with_capacity(plan.size_hint().1.unwrap_or_default());
     for planned in plan {
         match make(planned) {
             Ok(stage) => made.push(stage),
@@ -3142,9 +3325,9 @@ fn use_graphics(
     staged: &Staged<'_>,
     keys: &[[u8; 32]],
     key: [u8; 32],
-) -> Option<Bound> {
+) -> Option<(Bound, GraphicsVariant)> {
     let vk = backend::get()?;
-    let stages = make_graphics(vk, programs, targets, staged, keys, || key).ok()?;
+    let (stages, variant) = make_graphics(vk, programs, targets, staged, keys, || key).ok()?;
     let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
     used_in_title(&stages, &ids.join("/"), "graphics", || key);
     Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
@@ -3159,7 +3342,8 @@ fn use_graphics(
                     opts.native_override.is_some() || super::native::select(code, &backend::shader_options(code, opts, false)).is_some()
                 });
             }
-            bound.of_programs(std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id())))
+            let ids = std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()));
+            (bound.of_programs(ids), variant)
         })
 }
 
@@ -3174,7 +3358,10 @@ fn precompile_graphics(
     };
     let (staged, keys) = staged_programs(programs, state, targets);
     graphics_stages(vk, programs, targets, &staged, &keys, || staged_key(&staged, &keys, state, targets), |plan, make| {
-        precompiled(plan, make, |stages| stored(vk, name, stages))
+        let remaining = plan.iter().filter(|p| {
+            !vk.graphics_families_active(p.input.stage) || !pixel::prepared(vk, &staged, p)
+        });
+        precompiled(remaining, make, |stages| stored(vk, name, stages))
     })
     .unwrap_or_else(|refusal| (Built::Failed, Some(refusal)))
 }
@@ -3295,7 +3482,20 @@ fn build_graphics_pso(
     let shared = graphics_user_layout(&mut programs);
     let mut is_mesh = false;
     let mut wave32 = false;
-    for (stage, _code, opts) in &mut programs {
+    let mut draw_offsets = [0; 2];
+    let parameterize = shared && {
+        let target = backend::shader_target();
+        target.nvidia_shapes && target.quad_mask_word
+    };
+    for (stage, code, opts) in &mut programs {
+        if parameterize && *stage == HwStage::Ps {
+            opts.pixel_offsets = pengvin_shader::spirv::PixelOffsets::for_program(code);
+            draw_offsets[0] = opts.pixel_offsets.map_or(0, |offsets| offsets.word);
+        }
+        if parameterize && *stage == HwStage::Ms {
+            opts.mesh_offset = pengvin_shader::spirv::MeshOffset::for_program(code);
+            draw_offsets[1] = opts.mesh_offset.map_or(0, |offset| offset.bytes);
+        }
         opts.vertex_buffer_extents = *stage == HwStage::Vs && opts.user_sgprs >= 2;
         if *stage == HwStage::Ms {
             is_mesh = true;
@@ -3329,6 +3529,7 @@ fn build_graphics_pso(
         object: Object::new(&PIPELINE_FUNCTIONS),
         serial: next_pipeline(),
         kind: PipelineKind::Graphics(GraphicsTemplate {
+            draw_offsets,
             tables: Arc::default(),
             programs,
             state,

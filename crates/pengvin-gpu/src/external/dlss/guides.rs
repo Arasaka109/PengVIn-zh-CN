@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static USERS: AtomicUsize = AtomicUsize::new(0);
 static MATERIAL: Mutex<Option<Material>> = Mutex::new(None);
 
-pub(super) struct Tracking;
+pub(crate) struct Tracking;
 
 #[derive(Default)]
 pub(super) struct Borrowed {
     views: [[OnceLock<Arc<NativeImage>>; 2]; 3],
 }
 
-pub(super) fn track() -> Tracking {
+pub(crate) fn track() -> Tracking {
     USERS.fetch_add(1, Ordering::Relaxed);
     Tracking
 }
@@ -33,15 +33,18 @@ pub(crate) fn enabled() -> bool {
 }
 
 struct Material {
+    frame: u64,
     sequence: u64,
     depth: [u64; 2],
-    motion: u64,
+    motion: (u64, u64),
     targets: [(u64, NativeImageHandle); 3],
 }
 
-pub(crate) fn observe(depth: [u64; 2], motion: u64, targets: [(u64, NativeImageHandle); 3]) {
+pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, NativeImageHandle); 3]) {
+    let frame = crate::frame::current();
     let sequence = crate::external::upscaler_dispatches();
     *MATERIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Material {
+        frame,
         sequence,
         depth,
         motion,
@@ -103,7 +106,7 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
     if material.sequence != crate::external::upscaler_dispatches()
         || !material.depth.contains(&u.depth.image)
         || u.depth.image == 0
-        || material.motion != u.motion.image
+        || material.motion.1 != u.motion.image
         || u.motion.image == 0
         || !(frame.fov > 0.0
             && frame.fov < std::f32::consts::PI
@@ -177,4 +180,30 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
             _held: held,
         },
     })
+}
+
+pub(crate) fn lighting_materials(
+    frame: u64,
+    depth: Option<u64>,
+    motion: Option<u64>,
+    size: [u32; 2],
+) -> Option<[Arc<NativeImage>; 4]> {
+    let ([(ba, b), (na, n), (sa, s)], (ma, motion)) = {
+        let material = MATERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let m = material.as_ref()?;
+        if frame.wrapping_sub(m.frame) > 1
+            || crate::external::upscaler_dispatches().wrapping_sub(m.sequence) > 1
+            || depth.is_some_and(|d| !m.depth.contains(&d))
+            || motion.is_some_and(|v| v != m.motion.1)
+        {
+            return None;
+        }
+        (m.targets, m.motion)
+    };
+    Some([
+        sampled(ba, b.image, b.format as i32, size)?,
+        sampled(na, n.image, n.format as i32, size)?,
+        sampled(sa, s.image, s.format as i32, size)?,
+        sampled(ma, motion, crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT, size)?,
+    ])
 }

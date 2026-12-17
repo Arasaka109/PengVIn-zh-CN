@@ -465,6 +465,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.vsync"
         | "display.refresh_slots"
         | "display.frame_generation_guard"
+        | "display.ray_regeneration"
         | "display.vignette"
         | "display.heat_haze"
         | "display.depth_of_field"

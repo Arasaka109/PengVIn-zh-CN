@@ -405,8 +405,10 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     uvec4 previous = floatBitsToUint(red(0x80, center, nearestClamp));
     result.farDepth = -max(max(abs(z.x), abs(z.y)), max(abs(z.z), abs(z.w)));
 
+#ifndef NEURAL_DIFFUSE
     // Start the diffuse reads before computing their weights.
     LightTaps diffuse = gatherLight(0x120, center);
+#endif
     uvec4 camera = constants(pass, 0x360);
     precise vec3 projected = fma(row(camera, 0x1a0).xyw, vec3(position.x), row(camera, 0x1d0).xyw);
     projected = fma(row(camera, 0x1b0).xyw, vec3(position.y), projected);
@@ -509,9 +511,11 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
 
     // Diffuse, caustic and auxiliary history all use the same exposure.
     result.previousExposure = scalar(constants(scene, 0x4c0), 0);
+#ifndef NEURAL_DIFFUSE
     vec3 old = previousLight(diffuse, result.weights, false);
     precise vec3 exposed = old * result.previousExposure;
     light = diffuseBlend(light, exposed, result.blend);
+#endif
     return result;
 }
 
@@ -610,6 +614,38 @@ void halfRes(ivec2 pixel, vec2 oldUV, vec2 oldPixel, float blend) {
     put(0x340, pixel, vec4(uintBitsToFloat(bits)));
 }
 
+#ifdef NEURAL_DIFFUSE
+vec3 signalAt(uint i, ivec2 p) {
+    TSharp view = makeImage(root.word[i], root.word[i+1], root.word[i+2], root.word[i+3],
+                            root.word[i+4], root.word[i+5], root.word[i+6], root.word[i+7]);
+    return read2D(1u, view, ivec4(p, 0, 0), 0).rgb;
+}
+
+vec3 reconstruct(ivec2 pixel, ivec2 limit, vec3 light, float d, vec3 normal) {
+    vec2 f = vec2(pixel & 3) * 0.25;
+    vec3 color = vec3(0);
+    float mass = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 offset = ivec2(i & 1, i >> 1);
+        vec2 w = mix(1.0 - f, f, vec2(offset));
+        if (w.x * w.y == 0.0) continue;
+        ivec2 p = min((pixel >> 2) + offset, limit >> 2);
+        ivec2 q = p * 4;
+        float z = texel(scene, 0xac0, q).x;
+        if (abs(d - z) > 0.02 * d) continue;
+        float agreement = smoothstep(0.95, 1.0, dot(normal, surfaceNormal(q)));
+        if (agreement == 0.0) continue;
+        vec3 clean = signalAt(8, p);
+        if (!all(greaterThanEqual(clean, vec3(0))) || any(isinf(clean))) continue;
+        vec3 delta = signalAt(16, p) - light;
+        float weight = w.x * w.y * agreement / (1.0 + dot(delta, delta) / (dot(light, light) + 0.01));
+        color += clean * weight;
+        mass += weight;
+    }
+    return color + light * max(0.0, 1.0 - mass);
+}
+#endif
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     uvec4 settings = constants(pass, 0x380);
@@ -649,7 +685,11 @@ void main() {
         Filter h = history(settings, uv, oldUV, oldPixel, center, limit, position,
                            normal, depth, surface, stencil, attributes, light);
 
+#ifdef NEURAL_DIFFUSE
+        vec3 diffuse = reconstruct(pixel, ivec2(limit), incident, deviceDepth, normal);
+#else
         precise vec3 diffuse = light * scale.y;
+#endif
         writeLight(pixel, diffuse, compressed, 0x2c0, 0x2e0);
         put(0x200, pixel, vec4((mask & 4u) != 0 ? -depth : depth));
         put(0x240, pixel, vec4(encodeNormal(normal), 0, 0));
@@ -658,7 +698,9 @@ void main() {
         put(0x220, pixel, vec4(uintBitsToFloat(metadata)));
 
         indirectLight(pixel, oldUV, center, position, h, scale, settings, mask);
+#ifndef NO_HALF_RES
         halfRes(pixel, oldUV, oldPixel, h.blend);
+#endif
     } else {
         // The empty path writes only these four outputs. Preserve metadata,
         // both caustic images and the half-resolution image.

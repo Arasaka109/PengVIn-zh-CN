@@ -46,6 +46,10 @@ pub struct Driver {
 }
 
 impl Driver {
+    pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
+        self.family == Family::Radv && gpus.iter().any(rdna4)
+    }
+
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,

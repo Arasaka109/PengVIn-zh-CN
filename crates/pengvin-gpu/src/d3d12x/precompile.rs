@@ -17,6 +17,8 @@ use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
 use super::shipped::Shipped;
 use crate::vk::host::PrecompileBuckets;
 
+mod graphics;
+
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
 pub(super) const COMPLETE: &str = "precompile-complete.stamp";
@@ -342,16 +344,17 @@ enum Ready {
     Compute(Box<NativeProgram>, bool),
     /// Near-identical compute programs built as one ([`near_identical_groups`]).
     Merged(Vec<NativeProgram>, bool),
+    Family(Vec<NativeProgram>),
 }
 
 impl Ready {
     fn is_compute(&self) -> bool {
-        matches!(self, Ready::Compute(..) | Ready::Merged(..))
+        matches!(self, Ready::Compute(..) | Ready::Merged(..) | Ready::Family(_))
     }
 
     fn members(&self) -> Vec<&NativeProgram> {
         match self {
-            Ready::Merged(members, _) => members.iter().collect(),
+            Ready::Merged(members, _) | Ready::Family(members) => members.iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -362,6 +365,7 @@ impl Ready {
             Ready::Variant(pso, targets) => pso.variant_key(targets),
             Ready::Compute(cs, counted) => Some(pipeline::compute_key(cs, *counted)),
             Ready::Merged(_, counted) => Some(pipeline::merged_compute_key(&self.members(), *counted)),
+            Ready::Family(_) => Some(pipeline::family_key(&self.members())),
         }
     }
 
@@ -371,6 +375,7 @@ impl Ready {
             Ready::Variant(pso, targets) => pso.build_variant(targets),
             Ready::Compute(cs, counted) => pipeline::build_shipped_compute(cs, *counted),
             Ready::Merged(_, counted) => pipeline::build_merged_compute(&self.members(), *counted),
+            Ready::Family(_) => pipeline::build_family(&self.members()),
         }
     }
 
@@ -380,6 +385,7 @@ impl Ready {
             Ready::Variant(pso, targets) => pso.variant_objects(targets, vk, visit),
             Ready::Compute(cs, counted) => pipeline::compute_objects(vk, cs, *counted, visit),
             Ready::Merged(_, counted) => pipeline::merged_compute_objects(vk, &self.members(), *counted, visit),
+            Ready::Family(_) => pipeline::family_objects(vk, &self.members(), visit),
         }
     }
 }
@@ -390,7 +396,7 @@ type Sizes = HashMap<[u8; 32], Option<StageSize>>;
 /// A stored binary the driver refuses still compiles, gated by its own words. With `sizes`, a
 /// missing stage's words are the sizing pass's and nothing is translated, and a stage whose
 /// SPIR-V key is already in the object store compiles nothing (delta binary load only).
-fn compiled_words(prepared: &Result<Ready, Skip>, sizes: Option<&Sizes>) -> Option<usize> {
+fn compiled_words(programs: &Programs, job: Job, prepared: &Result<Ready, Skip>, sizes: Option<&Sizes>) -> Option<usize> {
     let (Ok(ready), Some(vk)) = (prepared, super::backend::get()) else {
         return None;
     };
@@ -403,11 +409,13 @@ fn compiled_words(prepared: &Result<Ready, Skip>, sizes: Option<&Sizes>) -> Opti
                 .and_then(|s| s.spirv_key)
                 .is_some_and(|sk| vk.object_is_stored_by_spirv(&sk))
     };
-    largest_missing(
-        &mut |visit| ready.objects(vk, visit),
+    let mut fallback = None;
+    let planned = largest_missing(
+        &mut |visit| fallback = programs.graphics_families.objects(job, ready, vk, visit),
         &stored,
         sizes.is_some().then_some(&sized as &dyn Fn(&[u8; 32]) -> Option<usize>),
-    )
+    );
+    planned.max(fallback)
 }
 
 /// A stage the pass did not size is a bug: translating it here would charge it unseen.
@@ -2030,6 +2038,8 @@ struct Programs {
     laid: Vec<Vec<pengvin_shader::linkage::InputElement>>,
     /// The scheduled leader maps to the programs in variant order, which can start elsewhere.
     merged: ComputeGroups,
+    families: HashSet<usize>,
+    graphics_families: graphics::Groups,
 }
 
 impl Programs {
@@ -2868,7 +2878,12 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
         Job::Merged(k, counted) => {
             let group = programs.merged.get(&(k, counted)).ok_or(Skip::Refused)?;
             let members: Option<Vec<_>> = group.iter().map(|&m| shipped_compute(programs, m)).collect();
-            members.map(|members| Ready::Merged(members, counted)).ok_or(Skip::Refused)
+            let members = members.ok_or(Skip::Refused)?;
+            if !counted && programs.families.contains(&k) {
+                Ok(Ready::Family(members))
+            } else {
+                Ok(Ready::Merged(members, counted))
+            }
         }
         Job::ComputeGuess(k, g) => {
             let e = programs.db.compute(k).ok().ok_or(Skip::Refused)?;
@@ -2900,6 +2915,29 @@ fn shipped_compute(programs: &Programs, k: usize) -> Option<NativeProgram> {
     let e = programs.db.compute(k).ok()?;
     let flags = programs.roots.get(&e.source()).copied().flatten();
     pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags).ok()
+}
+
+fn group_resolves(programs: &mut Programs, jobs: &[Job], first: usize) {
+    let covered = merged_members(&programs.merged);
+    let mut buckets = HashMap::<_, Vec<usize>>::new();
+    for &job in &jobs[first..] {
+        let Job::Compute(k, false) = job else { continue };
+        if covered.contains_key(&job) {
+            continue;
+        }
+        let Some(cs) = shipped_compute(programs, k) else { continue };
+        if let Some(key) = pipeline::family_candidate(&cs) {
+            buckets.entry(key).or_default().push(k);
+        }
+    }
+    for members in buckets.into_values().filter(|g| g.len() >= 8) {
+        let width = members.len().div_ceil(members.len().div_ceil(32));
+        for group in members.chunks(width) {
+            let leader = group[0];
+            programs.families.insert(leader);
+            programs.merged.insert((leader, false), group.to_vec());
+        }
+    }
 }
 
 /// Groups the wave32 compute jobs whose programs share their options and differ in few enough
@@ -3111,6 +3149,7 @@ fn exact_spirv_shape(programs: &Programs, job: Job) -> Option<pengvin_shader::Sp
         Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
         Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
         Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
+        Ready::Family(_) => return None,
     }
     (total.words > 0).then_some(total)
 }
@@ -3202,7 +3241,7 @@ impl ItemBuild for JobBuild<'_> {
     }
 
     fn compiled_words(&mut self, prepared: &Self::Prepared, sized: bool) -> Option<usize> {
-        compiled_words(prepared, sized.then_some(&self.guard.shared.sizes))
+        compiled_words(&self.guard.shared.programs, self.guard.job, prepared, sized.then_some(&self.guard.shared.sizes))
     }
 
     fn build(self, prepared: Self::Prepared, heavy: bool) -> bool {
@@ -3212,6 +3251,7 @@ impl ItemBuild for JobBuild<'_> {
     }
 
     fn given_back(mut self) {
+        self.guard.shared.programs.graphics_families.delayed(self.guard.job);
         self.guard.finished = true;
     }
 }
@@ -3382,7 +3422,10 @@ fn build_prepared(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
                 let started = Instant::now();
-                let ((built, refusal), inside) = super::backend::time_job(|| ready.build());
+                let ((built, refusal), inside) = super::backend::time_job(|| {
+                    shared.programs.graphics_families.ensure(&shared.programs, job);
+                    ready.build()
+                });
                 let took = started.elapsed();
                 if built == Built::Failed {
                     let whose = match refusal.as_ref().map(|r| &r.why) {
@@ -3932,18 +3975,18 @@ struct PrecompileSizes<'a> {
 }
 
 impl SizeSource for PrecompileSizes<'_> {
-    type Ready = Ready;
+    type Ready = (Job, Ready);
 
-    fn prepare(&self, job: Job) -> Option<([u8; 32], BuildKind, Ready)> {
+    fn prepare(&self, job: Job) -> Option<([u8; 32], BuildKind, Self::Ready)> {
         let ready = prepare(self.programs, job).ok()?;
         let key = ready.key()?;
         let skipped = self.guard.poisoned.contains(&key) || self.guard.refused.iter().any(|r| r.key == key);
         let kind = if ready.is_compute() { BuildKind::Compute } else { BuildKind::Graphics };
-        (!skipped).then_some((key, kind, ready))
+        (!skipped).then_some((key, kind, (job, ready)))
     }
 
-    fn objects(&self, ready: &Ready, visit: &mut pipeline::EachObject<'_>) {
-        ready.objects(self.vk, visit);
+    fn objects(&self, ready: &Self::Ready, visit: &mut pipeline::EachObject<'_>) {
+        let _ = self.programs.graphics_families.objects(ready.0, &ready.1, self.vk, visit);
     }
 
     fn stored(&self, key: &[u8; 32]) -> bool {
@@ -4392,7 +4435,7 @@ pub fn run(
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
-    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
     let grouping = Instant::now();
     let planned = if first_uses_only { ordered_by_first_use } else { jobs.len() };
     let restored = if eligible {
@@ -4401,7 +4444,7 @@ pub fn run(
             planned,
             |k, counted| Some(pipeline::compute_stage_input(vk, &shipped_compute(&programs, k)?, counted)),
             |key| vk.stored_merged(key),
-            |key| vk.object_is_stored(key),
+            |key| vk.object_is_stored(key) || (include_suffix && vk.planned_compute_family(key)),
             |members, counted| {
                 let shaders = members.iter()
                     .map(|&k| shipped_compute(&programs, k).filter(|cs| !cs.wave64))
@@ -4416,6 +4459,9 @@ pub fn run(
         None
     };
     programs.merged = restored.unwrap_or_else(|| near_identical_groups(&programs, &jobs[..planned]));
+    if !first_uses_only && vk.keeps_objects() && super::backend::shader_target().nvidia_shapes {
+        group_resolves(&mut programs, &jobs[..planned], ordered_by_first_use);
+    }
     let (priority, in_group) = merge_jobs(&mut jobs, &programs.merged, ordered_by_first_use, planned);
     report.ordered_by_first_use = priority;
     let merged_away = planned - jobs.len();
@@ -4445,6 +4491,9 @@ pub fn run(
                 report.unplanned = Some(why);
             }
         }
+    }
+    if !first_uses_only && vk.keeps_objects() && super::backend::shader_target().nvidia_shapes && sizes_up_front(heavy_permits, policy.precompile_buckets) {
+        programs.graphics_families = graphics::Groups::plan(&programs, vk, &jobs, priority);
     }
     let total = jobs.len();
     let classified: Vec<(u8, Job, JobComplexity)> = jobs
@@ -4725,6 +4774,21 @@ pub fn run(
     let _finalize = span_us("prep.finalize_us");
     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
     let descriptors = retained.then_some(vk.ctx.host().descriptors());
+    if !first_uses_only && retained && completes(&report)
+        && let Err(why) = vk.keep_compute_family_manifest(&stamp)
+    {
+        note(&format!("compute family manifest: {why}; families will be loaded on demand"));
+    }
+    if !first_uses_only && retained && completes(&report)
+        && let Err(why) = vk.keep_pixel_family_manifest(&stamp)
+    {
+        note(&format!("pixel family manifest: {why}; families will be loaded on demand"));
+    }
+    if !first_uses_only && retained && completes(&report)
+        && let Err(why) = vk.keep_mesh_family_manifest(&stamp)
+    {
+        note(&format!("mesh family manifest: {why}; families will be loaded on demand"));
+    }
     if !first_uses_only && completes(&report) && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
         note(&format!("{COMPLETE}: {why}; the next run compiles everything again"));
     }
@@ -4865,7 +4929,7 @@ impl std::str::FromStr for Alone {
 /// `spirv` keeps the merged module, translated again once the build's memory is noted.
 fn alone_merged(db: Shipped, which: &Alone, spirv: Option<&Path>, mut note: impl FnMut(&str)) -> Result<(), String> {
     let roots = first_use::roots();
-    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
     let indices: Vec<usize> = std::iter::once(which.index).chain(which.merged_with.iter().copied()).collect();
     let members: Vec<NativeProgram> = indices
         .iter()
@@ -5133,7 +5197,7 @@ pub fn translation_requests_named(
     }
     let bvh = if translation_target().nvidia_shapes { bvh_programs(&read_bvh(game)) } else { BTreeMap::new() };
     let (mut jobs, _, _) = plan_jobs(&uses, &by_source, &origins, &bvh, first_uses_only);
-    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
     if !first_uses_only {
         // As the precompile does: without the file jobs where planning them fails, and saying so.
         match planned_or_left_out(false, || plan_from_files(&mut programs, game, HashSet::new(), |_| {})) {
@@ -5168,6 +5232,7 @@ pub fn translation_requests_named(
             Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
             Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
             Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
+            Ready::Family(_) => continue,
         }
     }
     Ok(jobs.len())
@@ -5185,7 +5250,7 @@ pub fn translation_requests_asked(
 ) -> Result<Vec<(String, &'static str)>, String> {
     let db = Shipped::open(game)?;
     let roots = first_use::roots();
-    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let programs = Programs { db, roots, bvh: BTreeMap::new(), by_source: HashMap::new(), uses: Vec::new(), origins: HashMap::new(), merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
     let jobs = graphics.iter().map(|&k| Job::Graphics(k)).chain(compute.iter().map(|&k| Job::Compute(k, false)));
     let mut unprepared = Vec::new();
     for job in jobs {
@@ -5223,6 +5288,7 @@ pub fn translation_requests_asked(
             Ready::Variant(pso, targets) => pso.variant_translations(targets, &mut stage),
             Ready::Compute(cs, counted) => pipeline::compute_translation(cs, *counted, &mut stage),
             Ready::Merged(_, counted) => pipeline::merged_compute_translation(&ready.members(), *counted, &mut stage),
+            Ready::Family(_) => continue,
         }
     }
     Ok(unprepared)
@@ -5495,6 +5561,7 @@ pub fn merges(game: &Path, target: &str, mut note: impl FnMut(&str)) -> Result<V
         uses: Vec::new(),
         origins: HashMap::new(),
         merged: HashMap::new(),
+        families: HashSet::new(), graphics_families: graphics::Groups::default(),
         files: HashMap::new(),
         layouts: HashMap::new(),
         pairs: Vec::new(),

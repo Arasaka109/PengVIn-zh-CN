@@ -9,7 +9,7 @@ use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::settings::Settings;
 
-const FSR: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX";
+pub(super) const FSR: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX";
 const CURL: [tool::Need; 1] = [tool::tool("curl", "curl", "curl", "curl")];
 
 #[derive(Clone, Copy)]
@@ -18,6 +18,8 @@ struct Piece {
     folder: &'static str,
     sha256: &'static str,
 }
+
+pub(super) const FSR_LICENSE: &str = "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb";
 
 const AMD: [Piece; 3] = [
     Piece {
@@ -33,7 +35,7 @@ const AMD: [Piece; 3] = [
     Piece {
         name: "license.md",
         folder: "docs",
-        sha256: "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
+        sha256: FSR_LICENSE,
     },
 ];
 

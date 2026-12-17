@@ -40,6 +40,12 @@ impl Asked {
     }
 }
 
+pub enum Setup<'a> {
+    Skip,
+    Gameplay(&'a Reporter),
+    Benchmark(&'a Reporter),
+}
+
 pub struct Session {
     pub resolved: Resolved,
     pub plan: Plan,
@@ -49,7 +55,7 @@ pub struct Session {
 
 impl Session {
     pub fn measurement(asked: &Asked) -> Result<Self, Vec<Failure>> {
-        let session = Self::open(asked, "pengvin measure", None)?;
+        let session = Self::open(asked, "pengvin measure", Setup::Skip)?;
         for note in &session.plan.notes {
             if let Note::Graphics(step, _) = note {
                 return Err(vec![Failure::Config(step.missing(&session.plan.settings))]);
@@ -58,7 +64,7 @@ impl Session {
         Ok(session)
     }
 
-    pub fn open(asked: &Asked, command: &str, reporter: Option<&Reporter>) -> Result<Self, Vec<Failure>> {
+    pub fn open(asked: &Asked, command: &str, setup: Setup<'_>) -> Result<Self, Vec<Failure>> {
         let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
         let mut plan = Plan::new(&resolved)?;
         let lock = take_run_lock(
@@ -86,15 +92,29 @@ impl Session {
             plan.notes.push(Note::Settings(note));
         }
         let watch = child::watch();
-        if let Some(reporter) = reporter {
-            let pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
+        if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
+            use crate::setup::{Step, install};
+
+            let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
                 Note::Graphics(step, _) => Some(*step),
                 _ => None,
             }).collect();
-            if !pending.is_empty() {
-                crate::setup::install(&resolved, &pending, command, reporter).map_err(|failure| vec![failure])?;
-                plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
+            let optional = matches!(setup, Setup::Gameplay(_)) && pending.contains(&Step::RayRegeneration);
+            if optional {
+                pending.retain(|step| *step != Step::RayRegeneration);
             }
+            if !pending.is_empty() {
+                install(&resolved, &pending, command, reporter).map_err(|failure| vec![failure])?;
+            }
+            if optional && let Err(failure) = install(&resolved, &[Step::RayRegeneration], command, reporter) {
+                if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) {
+                    return Err(vec![failure]);
+                }
+                tracing::warn!(reason = failure.message(), "AMD Ray Regeneration setup failed");
+                reporter.note("AMD Ray Regeneration is unavailable, so the title will use its original reflection filter.");
+                plan.settings.display.ray_regeneration = false;
+            }
+            plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
         }
         let paths = &plan.settings.paths;
         for dir in [

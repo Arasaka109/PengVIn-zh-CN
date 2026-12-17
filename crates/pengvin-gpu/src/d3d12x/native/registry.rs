@@ -168,6 +168,24 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    lighting_outputs("temporal_resolve.comp", ["-DNEURAL_DIFFUSE"]) {
+        stage: Compute(Raw, F32),
+        matches: lighting_outputs::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        explicit: true,
+    }
+
+    lighting_outputs_no_half("temporal_resolve.comp", ["-DNEURAL_DIFFUSE", "-DNO_HALF_RES"]) {
+        stage: Compute(Raw, F32),
+        matches: lighting_outputs_no_half::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        explicit: true,
+    }
+
     temporal_resolve_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11"]) {
         stage: Compute(Raw, F32),
         matches: temporal_resolve_gfx11::matches,
@@ -266,7 +284,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
-        paired: true,
+        explicit: true,
     }
 
     deferred_textured_alpha_clip_pixel("deferred_textured_alpha_clip.frag", []) {
@@ -276,7 +294,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         uses_demote: true,
-        paired: true,
+        explicit: true,
     }
 
     deferred_textured_alpha_clip_mesh_gfx12("deferred_textured_alpha_clip.mesh", ["-DPENGVIN_GFX12"]) {
@@ -285,7 +303,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
-        paired: true,
+        explicit: true,
     }
 
     deferred_textured_alpha_clip_pixel_gfx12("deferred_textured_alpha_clip.frag", ["-DPENGVIN_GFX12"]) {
@@ -295,7 +313,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         uses_demote: true,
-        paired: true,
+        explicit: true,
     }
 
     deferred_textured_terrain_normal_tint_mesh("deferred_textured_terrain_normal_tint.mesh", []) {

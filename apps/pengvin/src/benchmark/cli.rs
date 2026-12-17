@@ -19,7 +19,7 @@ use crate::run::failure::{At, Failure};
 use crate::run::precompile::{self, Passed};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
-    Certificate, ResultsPresentation, RouteSelection, Session, export_directory, valid_run_id,
+    Certificate, ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
 };
 use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 
@@ -292,7 +292,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let opened = if cli.task.is_some() {
         Session::measurement(&asked)
     } else {
-        Session::open(&asked, "pengvin benchmark", Some(reporter))
+        Session::open(&asked, "pengvin benchmark", Setup::Benchmark(reporter))
     };
     let session = match opened {
         Ok(session) => session,

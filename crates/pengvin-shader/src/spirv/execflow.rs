@@ -1825,6 +1825,7 @@ pub(crate) fn vgpr_live_in(
             reg_to_slot[usize::from(code)] = Some(idx);
         }
     }
+    let saved_registers = exec_regs.iter().fold(0u128, |mask, &reg| mask | 1u128 << reg);
     let k_saved = exec_regs.len();
 
     let stays_in_live = !pixel
@@ -2066,12 +2067,16 @@ pub(crate) fn vgpr_live_in(
             if !handled_exec && step.widens {
                 wid.union_with(cur);
             }
-            for slot in 0..k_saved {
-                if handled_slot == Some(slot) {
-                    continue;
-                }
-                let r = usize::from(exec_regs[slot]);
-                if (0..lanes).any(|k| step.written >> (r + k) & 1 != 0) {
+            let mut overwritten = step.written;
+            if wave64 {
+                overwritten |= overwritten >> 1;
+            }
+            overwritten &= saved_registers;
+            while overwritten != 0 {
+                let reg = overwritten.trailing_zeros() as usize;
+                overwritten &= overwritten - 1;
+                let slot = reg_to_slot[reg].unwrap();
+                if Some(slot) != handled_slot {
                     wid.union_with(cur_saved[slot]);
                     cur_saved[slot] = VgprSet::default();
                 }
@@ -2079,7 +2084,7 @@ pub(crate) fn vgpr_live_in(
 
             let (kill_widen, kill_cross) = inst_kills[bi][ii];
             let kills = apply_vgpr_effect(&step.effect, &mut cur, &mut wid, &mut crs, kill_widen, kill_cross);
-            if kill_widen {
+            if kill_widen && kills != VgprSet::default() {
                 for saved in &mut cur_saved {
                     for i in 0..4 {
                         saved.0[i] &= !kills.0[i];
