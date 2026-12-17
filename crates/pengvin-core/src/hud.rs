@@ -107,11 +107,15 @@ fn change(next: impl FnOnce(Level) -> Level) -> (Level, bool) {
     (at, flight.is_none())
 }
 
-pub fn start_flight(now: fn() -> u64) {
+pub fn start_flight(now: fn() -> u64, initial: Level) {
     let mut flight = FLIGHT.lock().unwrap_or_else(|error| error.into_inner());
     let previous = level();
-    LEVEL.store(Level::Ultra as u8, Ordering::Relaxed);
-    *flight = Some(Flight { previous, now, changes: vec![(now(), Level::Ultra)] });
+    LEVEL.store(initial as u8, Ordering::Relaxed);
+    *flight = Some(Flight {
+        previous,
+        now,
+        changes: vec![(now(), initial)],
+    });
 }
 
 pub fn flight_changes() -> Vec<(u64, Level)> {
@@ -220,7 +224,7 @@ mod tests {
         }
         assert_eq!(*KEPT.lock().unwrap(), steps, "each press outside a flight is kept once");
         assert!(set(Level::Full), "a level set outside a flight is the player's");
-        start_flight(|| 42);
+        start_flight(|| 42, Level::Ultra);
         assert_eq!(level(), Level::Ultra);
         poll(&[F3], Some(keep));
         poll(&[], Some(keep));

@@ -566,7 +566,9 @@ impl Switches {
                 let stops = file.read().and_then(|text| parse_tour(&text));
                 (stops.map_err(|e| format!("{file}: {e}"))?, "tour")
             }
-            Route::Downtown | Route::Flight(_) | Route::Scene(_) => return Ok(None),
+            Route::RushHour | Route::Downtown | Route::Flight(_) | Route::Scene(_) => {
+                return Ok(None);
+            }
             Route::Fly(never) => match *never {},
         };
         Ok(Some(Switches {

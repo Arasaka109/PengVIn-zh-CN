@@ -71,6 +71,7 @@ impl Trace {
             Scenario::Aiming => Scene::Aim,
             Scenario::Downtown | Scenario::ShaderReplay => Scene::Downtown,
             Scenario::Streaming => Scene::Flight,
+            Scenario::RushHour => Scene::RushHour,
             _ => return None,
         };
         let Some((start, end)) = self.start_us.zip(self.end_us).filter(|(a, b)| b > a) else {
@@ -84,6 +85,60 @@ impl Trace {
             })
         {
             return Some("The gameplay camera was not verified".into());
+        }
+        if kind == Scene::RushHour {
+            use pengvin_core::measurement::rush_hour::{DURATION, GETAWAY, SCENES};
+            let seconds = DURATION as usize;
+            if self.markers_us.as_slice() != [start, end]
+                || (end - start).abs_diff(seconds as u64 * 1_000_000) > 500_000
+                || self.views.len() != seconds
+                || reference.views.len() != seconds
+            {
+                return Some("The gameplay route is incomplete".into());
+            }
+            let engagement = |trace: &Trace| trace.views.last().and_then(|v| v.police_engaged);
+            if engagement(self) != engagement(reference) {
+                return Some("Police engagement differed between passes".into());
+            }
+            let stretches = SCENES.into_iter().skip(1).chain([("Highway", GETAWAY)]);
+            let ends = stretches
+                .clone()
+                .skip(1)
+                .map(|(_, s)| s as usize)
+                .chain([seconds]);
+            for ((name, from), to) in stretches.zip(ends) {
+                let traffic = |trace: &Trace| {
+                    trace.views[from as usize..to]
+                        .iter()
+                        .filter_map(|v| v.nearby_vehicles)
+                        .sum::<u32>()
+                };
+                let a = traffic(self);
+                let b = traffic(reference);
+                if a.min(b) == 0 || a.abs_diff(b) * 10 > a.max(b) * 3 {
+                    return Some(format!("Traffic differed during {name}"));
+                }
+            }
+            for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
+                let expected = start.saturating_add(second as u64 * 1_000_000);
+                let dot: f32 = view
+                    .forward
+                    .iter()
+                    .zip(other.forward)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                if view.at_us.abs_diff(expected) > 500_000
+                    || distance(view.player, other.player) > 8.
+                    || distance(view.camera, other.camera) > 10.
+                    || dot < 35f32.to_radians().cos()
+                    || view
+                        .target
+                        .zip(other.target)
+                        .is_none_or(|(a, b)| distance(a, b) > 6.)
+                {
+                    return Some(format!("Gameplay differed between passes at {second} s"));
+                }
+            }
         }
         if matches!(kind, Scene::Capture | Scene::Visit) {
             let points = if kind == Scene::Capture {

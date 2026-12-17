@@ -9,6 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub mod downtown;
 pub(crate) mod flight;
 pub(crate) mod hold;
+pub(crate) mod rush_hour;
+pub use rush_hour::driver_pad;
 pub mod scene;
 pub(crate) mod tour;
 
@@ -24,6 +26,7 @@ pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
 #[serde(rename_all = "snake_case")]
 pub enum Route<F> {
     Here,
+    RushHour,
     Downtown,
     Teleport(Spot),
     Tour(Text<Tours>),
@@ -42,6 +45,7 @@ impl<F> Route<F> {
     pub fn split(self) -> Result<Route<std::convert::Infallible>, F> {
         Ok(match self {
             Self::Here => Route::Here,
+            Self::RushHour => Route::RushHour,
             Self::Downtown => Route::Downtown,
             Self::Teleport(spot) => Route::Teleport(spot),
             Self::Tour(text) => Route::Tour(text),
@@ -186,7 +190,16 @@ fn observe(n: &crate::script_hook::Natives<'_>, scene: Scene, target: Option<[f3
     let [camera, _, _, forward] = crate::script_hook::rendered_camera(n)
         .ok_or("The camera position was unavailable")?;
     let player = n.coords(n.player());
-    let view = View { at_us: 0, scene, player, camera, forward, target };
+    let view = View {
+        at_us: 0,
+        scene,
+        player,
+        camera,
+        forward,
+        target,
+        nearby_vehicles: None,
+        police_engaged: None,
+    };
     if !view.valid() {
         return Err("The camera left the requested scene".into());
     }

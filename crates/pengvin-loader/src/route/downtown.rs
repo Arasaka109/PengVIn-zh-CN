@@ -151,7 +151,7 @@ fn call(n: &Natives<'_>, native: Native, args: &[u64]) -> Step<[u64; 16]> {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Entity([u64; 2]);
+pub(crate) struct Entity(pub(super) [u64; 2]);
 
 impl Entity {
     fn valid(self) -> bool {

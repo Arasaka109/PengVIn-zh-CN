@@ -28,7 +28,7 @@ use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
     Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, Component, FrameBand, Ink, LogItem, Page, RunFact,
-    RunStat, SettingItem, StepState, Theme,
+    RunScene, RunStat, SettingItem, StepState, Theme,
 };
 
 use crate::graphics_ui;
@@ -861,7 +861,8 @@ impl App {
         let path = benchmark::export_path(&benchmark::folder(), run_id);
         let meta = std::fs::metadata(&path).and_then(|data| data.modified()).map(benchmark::when).unwrap_or_default();
         app.set_benchmark_detail_meta(s(meta));
-        let report = match details::read(&path) {
+        app.set_benchmark_detail_scenes(view::model(Vec::new()));
+        let mut report = match details::read(&path) {
             Ok(report) => report,
             Err(error) => {
                 app.set_benchmark_detail_verdict(s(""));
@@ -889,24 +890,42 @@ impl App {
             value: s(frame_value(value)),
         };
         let measurements = report.measurements;
+        let rush = report.rush_hour.as_ref();
+        let median = rush.and_then(|r| r.total.median_fps);
         app.set_benchmark_detail_fps(view::model(vec![
-            fps(
-                "Average FPS",
-                measurements.mean_fps,
-                measurements.mean_fps.is_some(),
-            ),
+            fps("Median FPS", median, true),
+            fps("Average FPS", measurements.mean_fps, median.is_none()),
             fps("1% low FPS", measurements.low_1_percent_fps, false),
-            fps("Fastest 1% FPS", measurements.fastest_1_percent_fps, false),
+            fps("Fastest 1% FPS", measurements.fastest_1_percent_fps.filter(|_| rush.is_none()), false),
             fps("0.1% low FPS", measurements.low_0_1_percent_fps, false),
             fps("Min FPS", measurements.min_fps, false),
         ].into_iter().filter(|stat| stat.value != details::NOT_RECORDED).collect()));
-        app.set_benchmark_detail_frames(view::model(vec![
+        let mut times = vec![
             frame("P5 frame time", measurements.p5_frame_ms),
             frame("P50 frame time", measurements.p50_frame_ms),
             frame("P95 frame time", measurements.p95_frame_ms),
             frame("P99 frame time", measurements.p99_frame_ms),
             frame("Max frame time", measurements.max_frame_ms),
-        ].into_iter().filter(|fact| fact.value != details::NOT_RECORDED).collect()));
+        ];
+        if let Some(rush) = rush {
+            let scene = |item: &pengvin_core::measurement::rush_hour::Slice| RunScene {
+                name: s(&item.name),
+                time: s(format!("{}–{}", item.start_s, item.end_s)),
+                median: s(fps_value(item.median_fps)),
+                low: s(fps_value(item.low_1_percent_fps)),
+                peak: s(frame_value(item.worst_frame_ms)),
+                stalls: s(item.over_50_ms.to_string()),
+            };
+            app.set_benchmark_detail_scenes(view::model(rush.scenes.iter().map(scene).collect()));
+            times.push(frame("Sim to present", rush.total.sim_to_present_p50_ms));
+            for (key, count) in [("Over 50 ms", rush.total.over_50_ms), ("Over 100 ms", rush.total.over_100_ms)] {
+                times.push(RunFact { label: s(key), value: s(count.to_string()) });
+            }
+            if let Some(bytes) = rush.peak_vram_bytes {
+                report.system.push(details::Fact { label: "Peak VRAM", value: format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64) });
+            }
+        }
+        app.set_benchmark_detail_frames(view::model(times.into_iter().filter(|fact| fact.value != details::NOT_RECORDED).collect()));
         app.set_benchmark_detail_bands(view::model(
             report
                 .graph

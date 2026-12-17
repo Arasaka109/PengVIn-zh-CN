@@ -3,13 +3,13 @@ import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card,
 import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus } from "mods.slint";
 export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus }
 import { ScrollView, ListView } from "std-widgets.slint";
-import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, FrameBand } from "details.slint";
+import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
 import { ExperimentsPage } from "experiments.slint";
 import { Lab, Dashboard } from "experiment-model.slint";
 export { Lab, StudyShot, StudyFrame, StudyPass, Comparison, ExperimentGraph, ExperimentMetric, FrameStatus, ActivityRow, RunOffer, RunResult, StudioMachine, RunStatus, RunSteps, Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, AdminRun, AdminExperiment, Destination, IndexRow } from "experiment-model.slint";
 import { ShaderCard } from "shaders.slint";
-export { Ink, Theme, Locale, RunStat, RunFact, FrameBand }
+export { Ink, Theme, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
 export { ShaderWindow } from "shaders.slint";
 
@@ -186,6 +186,7 @@ export global App {
     in property <string> benchmark-detail-note;
     in property <string> benchmark-detail-error;
     in property <[RunStat]> benchmark-detail-fps;
+    in property <[RunScene]> benchmark-detail-scenes;
     in property <[RunFact]> benchmark-detail-frames;
     in property <[FrameBand]> benchmark-detail-bands;
     in property <string> benchmark-detail-graph-note;
@@ -2398,7 +2399,7 @@ component BenchmarkPage inherits Rectangle {
                         TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
                     }
                     Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
-                    if !App.benchmarking: Action { label: "Run benchmark"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready && App.benchmark-blocker == ""; activate => { App.benchmark(); } }
+                    if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready && App.benchmark-blocker == ""; activate => { App.benchmark(); } }
                     if App.benchmarking: StopAction {}
                 }
                 if App.benchmark-runs.length == 0: VerticalLayout { vertical-stretch: 1; alignment: center;
@@ -2963,6 +2964,7 @@ export component AppWindow inherits Window {
                 note: App.benchmark-detail-note;
                 error: App.benchmark-detail-error;
                 fps: App.benchmark-detail-fps;
+                scenes: App.benchmark-detail-scenes;
                 frames: App.benchmark-detail-frames;
                 bands: App.benchmark-detail-bands;
                 graph-note: App.benchmark-detail-graph-note;

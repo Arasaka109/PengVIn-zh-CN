@@ -1,4 +1,4 @@
-use crate::model::{Collector, Effective, Settings, hex};
+use crate::model::{Collector, Effective, Scenario, Settings, hex};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pengvin_core::measurement::benchmark::{Reason, Segment, Verdict};
@@ -602,6 +602,9 @@ impl<'a> Capture<'a> {
             Event::RouteMarker { at_us } if self.data.markers_us.len() < 256 => {
                 self.data.start_us.get_or_insert(at_us);
                 self.data.markers_us.push(at_us);
+                if self.s.scenario == Scenario::RushHour && self.data.markers_us.len() == 2 {
+                    self.data.end_us = Some(at_us);
+                }
             }
             Event::Dwell { entering, at_us } => {
                 let visits = &mut self.data.visits;
@@ -803,6 +806,12 @@ impl<'a> Capture<'a> {
         Ok(())
     }
     fn batch(&mut self, b: &Batch) {
+        let finish = (self.s.scenario == Scenario::RushHour)
+            .then(|| self.data.markers_us.get(1).copied())
+            .flatten();
+        if finish.is_some_and(|end| b.at_us >= end && b.frames.iter().all(|f| f.at_us >= end)) {
+            return;
+        }
         if !self.s.native() || self.data.start_us.is_some_and(|start| b.at_us >= start) {
             self.data.lost = self.data.lost.saturating_add(b.dropped);
         }
@@ -892,7 +901,9 @@ impl<'a> Capture<'a> {
         }
         for f in &b.frames {
             let t = f.at_us;
-            if self.data.start_us.is_none_or(|start| t < start) {
+            if self.data.start_us.is_none_or(|start| t < start)
+                || finish.is_some_and(|end| t >= end)
+            {
                 continue;
             }
             let size = |[w, h]: [u32; 2]| (w > 0 && h > 0).then_some([w, h]);
@@ -910,7 +921,7 @@ impl<'a> Capture<'a> {
                     _ => (),
                 }
             }
-            self.data.end_us = Some(t);
+            self.data.end_us = finish.or(Some(t));
             self.frame(t, f.interval_ns);
             if let Some(a) = &f.timing {
                 self.work(t, a.urgent_compiles.into(), a.urgent_links.into());

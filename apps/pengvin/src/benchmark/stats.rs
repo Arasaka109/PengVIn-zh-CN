@@ -144,6 +144,7 @@ impl Frame {
         FrameSample {
             at_ns: self.at_ns.0,
             frame_ns: self.interval_ns,
+            sim_to_present_ns: timing.sim_to_present_ns,
             cpu_busy_ns: timing.cpu_busy_ns,
             gpu_busy_ns: timing.gpu_busy_ns,
             segment,
@@ -189,12 +190,15 @@ pub(crate) struct Frame {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Diagnosis {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub segments: Vec<SegmentSummary>,
     pub reported_lost_events: Option<u64>,
 }
 
 pub(crate) fn diagnose(evidence: &Evidence) -> Diagnosis {
     Diagnosis {
+        rush_hour: rush_hour(evidence),
         segments: per_segment(evidence),
         reported_lost_events: evidence
             .events
@@ -205,6 +209,31 @@ pub(crate) fn diagnose(evidence: &Evidence) -> Diagnosis {
                 _ => None,
             }),
     }
+}
+
+pub(crate) fn rush_hour(
+    evidence: &Evidence,
+) -> Option<pengvin_core::measurement::rush_hour::Breakdown> {
+    if evidence.route_hash.as_ref()?.0
+        != pengvin_loader::script_hook::builtin_benchmark_route_hash()
+    {
+        return None;
+    }
+    let window = segment_window(evidence, Segment::Measured)?;
+    let segment = bench_stats::Segment::Measured;
+    let samples = frames(evidence, Segment::Measured, window)
+        .map(|(frame, timing)| frame.sample(timing, segment))
+        .collect::<Vec<_>>();
+    let measured = bench_stats::SegmentWindow {
+        segment,
+        start_ns: window.0.0,
+        end_ns: window.1.0,
+    };
+    Some(pengvin_core::measurement::rush_hour::breakdown(
+        &samples,
+        measured,
+        peaks(evidence, window).1,
+    ))
 }
 
 pub(crate) fn per_segment(evidence: &Evidence) -> Vec<SegmentSummary> {

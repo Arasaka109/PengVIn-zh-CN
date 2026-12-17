@@ -2872,6 +2872,7 @@ mod x11_host {
             });
             self.held_exit(&connected);
             let touring = pengvin_loader::tour_pad();
+            let driver = pengvin_loader::route::driver_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
             let wake_player = pengvin_loader::route::downtown::movement_nudge();
             self.results_pad = if focused {
@@ -2886,7 +2887,11 @@ mod x11_host {
                 [None; PADS],
                 &mut self.pad_slots,
                 &connected,
-                scripts(self.benchmark_accept) || touring.is_some() || downtown_nudge || wake_player,
+                scripts(self.benchmark_accept)
+                    || touring.is_some()
+                    || driver.is_some()
+                    || downtown_nudge
+                    || wake_player,
             );
             let results = pengvin_gpu::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
@@ -2935,7 +2940,9 @@ mod x11_host {
                 touring,
                 downtown_nudge,
             );
-            if wake_player && !results && !dismissing_pause {
+            if let Some(input) = driver.filter(|_| !results && !dismissing_pause) {
+                pads[0] = Some(input);
+            } else if wake_player && !results && !dismissing_pause {
                 if let Some(pad) = &mut pads[0] {
                     pad.left_y = 1.0;
                 }

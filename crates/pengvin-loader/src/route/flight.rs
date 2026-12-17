@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use crate::script_hook::{Native, Natives};
-use super::stamp;
+use super::{rush_hour, stamp};
+use pengvin_core::measurement::rush_hour::{WARMUP, DURATION, COOLDOWN};
 use super::tour::{World, cells, vector};
 use crate::settings::{SessionView, settings};
 
@@ -681,6 +682,7 @@ enum Phase {
         ready_at: Option<Instant>,
     },
     Fly(Flying),
+    Drive(Box<rush_hour::Run>),
     Results,
     ExitRequested,
     RestoreRequested,
@@ -815,6 +817,7 @@ impl BenchmarkOrigin {
 
 #[derive(Debug)]
 pub struct BenchmarkResults {
+    pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub run_id: String,
     pub origin: BenchmarkOrigin,
     pub samples: Vec<pengvin_core::bench_stats::FrameSample>,
@@ -981,13 +984,14 @@ pub fn benchmark_route_hash(bytes: &[u8]) -> String {
     hash.finalize().to_hex().to_string()
 }
 
+#[cfg(test)]
 pub(crate) const BENCHMARK_ROUTE: &str = include_str!("../../../../config/flight-stress.txt");
 
 pub fn builtin_benchmark_route_hash() -> String {
-    benchmark_route_hash(BENCHMARK_ROUTE.as_bytes())
+    rush_hour::hash()
 }
 
-pub const BENCHMARK_CLOCK: (u32, u32) = (12, 0);
+pub const BENCHMARK_CLOCK: (u32, u32) = (17, 45);
 pub const BENCHMARK_WEATHER: &str = "sunny";
 pub const BENCHMARK_MAX_WANTED_LEVEL: i32 = 0;
 pub const BENCHMARK_INVINCIBLE: bool = true;
@@ -1097,9 +1101,25 @@ pub fn benchmark_availability() -> BenchmarkAvailability {
     }
 }
 
+enum Course {
+    RushHour,
+    Camera { file: String, areas: Vec<Area> },
+}
+
+impl Course {
+    fn start(&self) -> ([f32; 3], f32) {
+        match self {
+            Self::RushHour => (rush_hour::START, std::f32::consts::FRAC_PI_2),
+            Self::Camera { areas, .. } => {
+                let (to, pose) = benchmark_start(&areas[0]).expect("a certified warmup start");
+                (to, pose.heading.to_radians())
+            }
+        }
+    }
+}
+
 struct BenchmarkRoute {
-    file: String,
-    areas: Vec<Area>,
+    course: Course,
     hash: String,
     window: Measurement,
     session_id: String,
@@ -1122,33 +1142,38 @@ fn benchmark_route(session: SessionView, launch: bool) -> Result<BenchmarkRoute,
     if session.session_id.trim().is_empty() {
         return Err("the benchmark session has no ID".into());
     }
-    let (file, source) = if launch && !session.route_path.as_os_str().is_empty() {
+    let (course, hash, window) = if launch && !session.route_path.as_os_str().is_empty() {
         let file = session.route_path.display().to_string();
         let source = std::fs::read_to_string(&session.route_path)
             .map_err(|why| format!("reading benchmark route {file}: {why}"))?;
-        (file, std::borrow::Cow::Owned(source))
+        let hash = benchmark_route_hash(source.as_bytes());
+        let areas = parse_route(&source)?;
+        let [area] = areas.as_slice() else {
+            return Err("a benchmark needs one continuous route".into());
+        };
+        if benchmark_start(area).is_none() {
+            return Err("the benchmark player spawn must start beneath the warmup camera".into());
+        }
+        let window = measurement(&area.route)?;
+        if !window.has_markers
+            || window.start <= 0.0
+            || hold(&area.route) != 0.0
+            || Duration::try_from_secs_f32(length(&area.route)).is_err()
+        {
+            return Err("a benchmark needs a moving warmup and both measurement markers".into());
+        }
+        (Course::Camera { file, areas }, hash, window)
     } else {
         (
-            "embedded benchmark route".into(),
-            std::borrow::Cow::Borrowed(BENCHMARK_ROUTE),
+            Course::RushHour,
+            builtin_benchmark_route_hash(),
+            Measurement {
+                start: f64::from(WARMUP),
+                end: f64::from(WARMUP + DURATION),
+                has_markers: true,
+            },
         )
     };
-    let hash = benchmark_route_hash(source.as_bytes());
-    let areas = parse_route(&source)?;
-    let [area] = areas.as_slice() else {
-        return Err("a benchmark needs one continuous route".into());
-    };
-    if benchmark_start(area).is_none() {
-        return Err("the benchmark player spawn must start beneath the warmup camera".into());
-    }
-    let window = measurement(&area.route)?;
-    if !window.has_markers
-        || window.start <= 0.0
-        || hold(&area.route) != 0.0
-        || Duration::try_from_secs_f32(length(&area.route)).is_err()
-    {
-        return Err("a benchmark needs a moving warmup and both measurement markers".into());
-    }
     let id_prefix = format!("{}-", session.session_id);
     let last_run = session
         .runs
@@ -1157,8 +1182,7 @@ fn benchmark_route(session: SessionView, launch: bool) -> Result<BenchmarkRoute,
         .max()
         .unwrap_or(0);
     Ok(BenchmarkRoute {
-        file,
-        areas,
+        course,
         hash,
         window,
         session_id: session.session_id,
@@ -1458,8 +1482,7 @@ impl BenchmarkExit {
 }
 
 pub(crate) struct Flight {
-    file: String,
-    areas: Vec<Area>,
+    course: Course,
     phase: Phase,
     benchmark: Option<Benchmark>,
     return_to: Option<PlayerPosition>,
@@ -1633,6 +1656,19 @@ static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
 
 pub(crate) fn asked() -> Option<Flight> {
     let script = settings().script.as_ref()?;
+    if script.route == crate::route::Route::RushHour {
+        return Some(Flight {
+            course: Course::RushHour,
+            phase: Phase::BenchmarkStart {
+                since: Instant::now(),
+                ready_since: None,
+            },
+            benchmark: None,
+            return_to: None,
+            origin: BenchmarkOrigin::CommandLine,
+            launch: false,
+        });
+    }
     let crate::route::Route::Flight(text) = &script.route else {
         return None;
     };
@@ -1657,8 +1693,7 @@ pub(crate) fn asked() -> Option<Flight> {
     let file = text.to_string();
     match text.read().and_then(|t| parse_route(&t)) {
         Ok(areas) => Some(Flight {
-            file,
-            areas,
+            course: Course::Camera { file, areas },
             phase: Phase::Wait {
                 since: None,
                 ticks: 0,
@@ -1692,25 +1727,16 @@ pub(crate) fn abort_setup() {
 
 pub(crate) fn start(flight: Flight) {
     crate::script_hook::process_ms();
-    let areas: Vec<String> = flight
-        .areas
-        .iter()
-        .map(|a| {
-            format!(
-                "{} ({} waypoints, held {} s, then {} s)",
-                a.name.as_deref().unwrap_or("the route"),
-                a.route.len(),
-                hold(&a.route),
-                length(&a.route) - hold(&a.route)
-            )
-        })
-        .collect();
-    tracing::info!(
-        "camera flight: {} from {}, {} s in all",
-        areas.join(", "),
-        flight.file,
-        total(&flight.areas)
-    );
+    match &flight.course {
+        Course::RushHour => tracing::info!("Rush hour: {DURATION} s of gameplay"),
+        Course::Camera { file, areas } => {
+            tracing::info!(
+                "camera flight: {} areas from {file}, {} s in all",
+                areas.len(),
+                total(areas)
+            );
+        }
+    }
     let mut slot = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     if let Phase::BenchmarkStart { since, .. } = flight.phase
         && flight.launch
@@ -1959,21 +1985,24 @@ pub(crate) fn tick(
     ped_exists: bool,
     n: &Natives<'_>,
     tick_world: bool,
-) -> (bool, Option<BenchmarkExit>) {
+) -> (bool, bool, Option<BenchmarkExit>) {
     let Ok(mut flight) = FLIGHT.try_lock() else {
-        return (true, None);
+        return (true, false, None);
     };
     if let Some(flight) = flight.as_mut()
         && !matches!(flight.phase, Phase::Done)
     {
-        (
-            true,
-            tick_world
-                .then(|| flight.tick(frame, ped_exists, n))
-                .flatten(),
-        )
+        let exit = tick_world
+            .then(|| flight.tick(frame, ped_exists, n))
+            .flatten();
+        let looking = if let Phase::Drive(run) = &mut flight.phase {
+            ped_exists && run.needs_script(n)
+        } else {
+            false
+        };
+        (true, looking, exit)
     } else {
-        (false, None)
+        (false, false, None)
     }
 }
 
@@ -1993,8 +2022,7 @@ impl Flight {
     fn benchmark(route: BenchmarkRoute, hooks: BenchmarkFlightHooks, origin: BenchmarkOrigin) -> Self {
         let benchmark = Benchmark::new(&route, hooks);
         Flight {
-            file: route.file,
-            areas: route.areas,
+            course: route.course,
             phase: Phase::BenchmarkStart {
                 since: Instant::now(),
                 ready_since: None,
@@ -2028,6 +2056,9 @@ impl Flight {
     }
 
     fn abort(&mut self) -> Option<BenchmarkExit> {
+        if self.benchmark.is_none() && matches!(self.course, Course::RushHour) {
+            super::lost("Rush hour could not reach the starting point");
+        }
         if let Some(b) = &self.benchmark {
             b.emit(b.hooks.now(), BenchmarkFlightEvent::RouteAborted);
         }
@@ -2041,8 +2072,9 @@ impl Flight {
         match &mut self.phase {
             Phase::Done | Phase::Results | Phase::ExitRequested => {}
             Phase::BenchmarkStart { since, ready_since } => {
-                let benchmark = self.benchmark.as_mut().expect("a benchmark start");
-                benchmark.start_run(self.origin, self.launch);
+                if let Some(benchmark) = &mut self.benchmark {
+                    benchmark.start_run(self.origin, self.launch);
+                }
                 let focused = pengvin_win32::window::focused();
                 let gameplay = focused && benchmark_gameplay_ready(ped_exists, n);
                 let ready = !in_menu && gameplay;
@@ -2050,8 +2082,10 @@ impl Flight {
                     stop_benchmark_menu_accept();
                 }
                 if ready_for_warmup(ready_since, self.origin, ready, Instant::now()) {
-                    benchmark.set_curtain(true, "prepare_warmup", None);
-                    if self.return_to.is_none() {
+                    if let Some(benchmark) = &self.benchmark {
+                        benchmark.set_curtain(true, "prepare_warmup", None);
+                    }
+                    if self.benchmark.is_some() && self.return_to.is_none() {
                         let state = PlayerPosition::capture(n);
                         if !state
                             .at
@@ -2080,10 +2114,12 @@ impl Flight {
                     tracing::error!(
                         "benchmark startup: timed out waiting for gameplay or a new frontend state"
                     );
-                    benchmark.record(
-                        benchmark.hooks.now(),
-                        BenchmarkSessionEvent::StartupTimedOut,
-                    );
+                    if let Some(benchmark) = &self.benchmark {
+                        benchmark.record(
+                            benchmark.hooks.now(),
+                            BenchmarkSessionEvent::StartupTimedOut,
+                        );
+                    }
                     return self.abort();
                 }
             }
@@ -2110,7 +2146,8 @@ impl Flight {
                 if up.elapsed() < AFTER || *ticks < AFTER_TICKS {
                     return None;
                 }
-                let to = self.areas[0]
+                let Course::Camera { areas, .. } = &self.course else { unreachable!() };
+                let to = areas[0]
                     .player
                     .expect("the first area has a player place");
                 tracing::info!(
@@ -2130,7 +2167,8 @@ impl Flight {
                 loading_since,
             } => {
                 let expired = loading_since.is_some_and(|since| since.elapsed() >= boot_limit());
-                if self.benchmark.is_some() && (in_menu || !ped_exists || expired) {
+                let loading = self.benchmark.is_some() || matches!(self.course, Course::RushHour);
+                if loading && (in_menu || !ped_exists || expired) {
                     if expired {
                         tracing::error!("benchmark warmup collision streaming timed out during teleport retry");
                     }
@@ -2140,7 +2178,7 @@ impl Flight {
                     return self.abort();
                 }
                 let waited = tp.waited + 1;
-                match tp.step(n, self.benchmark.is_some()) {
+                match tp.step(n, loading) {
                     Arrival::Under => {}
                     Arrival::Not(p) => {
                         tracing::error!(
@@ -2176,6 +2214,8 @@ impl Flight {
                                 teleport_update_acknowledged = acknowledged,
                                 "benchmark player arrived at the warmup start"
                             );
+                        }
+                        if loading {
                             n.request_collision(tp.to);
                             self.phase = Phase::Load {
                                 since: loading_since.unwrap_or_else(Instant::now),
@@ -2193,7 +2233,7 @@ impl Flight {
                 intro_since,
                 ready_at,
             } => {
-                let to = self.areas[0].player.expect("a certified warmup start");
+                let to = self.course.start().0;
                 if ready_at.is_some_and(|at| at.elapsed() >= boot_limit()) {
                     tracing::error!(
                         "benchmark startup: the title's intro did not settle"
@@ -2247,6 +2287,13 @@ impl Flight {
                         );
                         *intro_since = intro_from;
                         if !settled {
+                            return None;
+                        }
+                        if matches!(self.course, Course::RushHour) {
+                            if let Some(state) = &mut self.return_to {
+                                state.conditions_applied = true;
+                            }
+                            self.phase = Phase::Drive(Box::new(rush_hour::Run::prepare(n)));
                             return None;
                         }
                         let benchmark = self.benchmark.as_ref().expect("benchmark streaming phase");
@@ -2357,7 +2404,70 @@ impl Flight {
                     self.finish_restore(false);
                 }
             }
+            Phase::Drive(run) => {
+                let step = run.tick(n, ped_exists && !in_menu);
+                match step {
+                    Ok(rush_hour::Step::Loading) => {}
+                    Ok(rush_hour::Step::Settling) => {
+                        if let Some(b) = &self.benchmark {
+                            b.set_curtain(false, "warmup_ready", None);
+                        }
+                    }
+                    Ok(rush_hour::Step::Started) => {
+                        if let Some(b) = &self.benchmark {
+                            b.emit(
+                                b.hooks.now(),
+                                BenchmarkFlightEvent::SegmentStarted {
+                                    segment: BenchmarkSegment::Warmup,
+                                },
+                            );
+                        }
+                    }
+                    Ok(rush_hour::Step::Playing(time)) => {
+                        if let Some(b) = &mut self.benchmark {
+                            b.advance(time, b.hooks.now(), false, pengvin_win32::window::focused());
+                        }
+                        if time >= WARMUP + DURATION + COOLDOWN {
+                            run.release(n);
+                            if let Some(b) = &self.benchmark {
+                                let BenchmarkPhase::Cooldown {
+                                    measured_start_ns,
+                                    start_ns,
+                                } = b.phase
+                                else {
+                                    return self.abort();
+                                };
+                                let now = b.hooks.now();
+                                b.emit(
+                                    now,
+                                    BenchmarkFlightEvent::SegmentEnded {
+                                        segment: BenchmarkSegment::Cooldown,
+                                    },
+                                );
+                                b.record(now, BenchmarkSessionEvent::FlightFinished);
+                                return self.finish(BenchmarkEnd::Finished {
+                                    start_ns: measured_start_ns,
+                                    end_ns: start_ns,
+                                });
+                            }
+                            self.phase = Phase::Done;
+                            super::ended(super::End::Done);
+                        }
+                    }
+                    Err(why) => {
+                        run.release(n);
+                        tracing::error!(%why, "Rush hour interrupted");
+                        if self.benchmark.is_none() {
+                            super::lost(why);
+                        }
+                        return self.abort();
+                    }
+                }
+            }
             Phase::Fly(f) => {
+                let Course::Camera { areas, .. } = &self.course else {
+                    unreachable!()
+                };
                 let loading = self.benchmark.is_some() && benchmark_curtain_active();
                 let mut t = if loading {
                     0.0
@@ -2408,22 +2518,22 @@ impl Flight {
                         t = at;
                     }
                 }
-                while let Some(at) = mark(&self.areas, f.marks)
+                while let Some(at) = mark(areas, f.marks)
                     && t >= at
                 {
                     let (k, starts) = (f.marks / 2, f.marks % 2 == 0);
-                    if starts || self.areas[k].name.is_some() {
+                    if starts || areas[k].name.is_some() {
                         super::stretch_end();
                     }
                     if f.marks == 0 {
                         tracing::info!("camera flight: start, {}", stamp(frame));
                     }
-                    if self.areas[k].name.is_some() {
+                    if areas[k].name.is_some() {
                         let at = n.coords(f.player);
                         if starts && f.moving.as_ref().is_some_and(|m| m.0 == k) {
                             tracing::warn!(
                                 "camera flight: {}: the player is not at its place at the start (at x={:.1} y={:.1}), {}",
-                                label(&self.areas, k),
+                                label(areas, k),
                                 at[0],
                                 at[1],
                                 stamp(frame)
@@ -2431,7 +2541,7 @@ impl Flight {
                         }
                         tracing::info!(
                             "camera flight: {}: {}, the player at x={:.1} y={:.1} z={:.1}, {}",
-                            label(&self.areas, k),
+                            label(areas, k),
                             if starts { "start" } else { "done" },
                             at[0],
                             at[1],
@@ -2441,17 +2551,17 @@ impl Flight {
                     }
                     f.marks += 1;
                 }
-                let k = area_at(&self.areas, t).0;
+                let k = area_at(areas, t).0;
                 if k != f.area {
                     f.area = k;
-                    if let Some(to) = self.areas[k].player {
+                    if let Some(to) = areas[k].player {
                         if let Some((j, _)) = f.moving.take() {
                             if n.teleport_active() {
                                 n.stop_teleport();
                             }
                             tracing::warn!(
                                 "camera flight: {}: the player's teleport was not done at the cut, {}",
-                                label(&self.areas, j),
+                                label(areas, j),
                                 stamp(frame)
                             );
                         }
@@ -2459,7 +2569,7 @@ impl Flight {
                         f.moving = Some((k, Teleport::start(n, to)));
                         tracing::info!(
                             "camera flight: {}: the player sent to x={} y={} z={}, {}",
-                            label(&self.areas, k),
+                            label(areas, k),
                             to[0],
                             to[1],
                             to[2],
@@ -2476,7 +2586,7 @@ impl Flight {
                             f.moving = None;
                             tracing::info!(
                                 "camera flight: {}: the player arrived after {waited} ticks at x={:.1} y={:.1} z={:.1}, {}",
-                                label(&self.areas, k),
+                                label(areas, k),
                                 p[0],
                                 p[1],
                                 p[2],
@@ -2488,7 +2598,7 @@ impl Flight {
                             f.moving = None;
                             tracing::warn!(
                                 "camera flight: {}: the player is not at its place after {waited} ticks (at x={:.1} y={:.1}), {}",
-                                label(&self.areas, k),
+                                label(areas, k),
                                 p[0],
                                 p[1],
                                 stamp(frame)
@@ -2496,7 +2606,7 @@ impl Flight {
                         }
                     }
                 }
-                if t >= total(&self.areas) {
+                if t >= total(areas) {
                     if let Some(b) = &mut self.benchmark
                         && let BenchmarkPhase::Cooldown {
                             measured_start_ns,
@@ -2504,7 +2614,7 @@ impl Flight {
                         } = b.phase
                     {
                         if !b.landed {
-                            let route = &self.areas[0].route;
+                            let route = &areas[0].route;
                             let last = stationary_pose(
                                 route.last().expect("a parsed route has waypoints"),
                             );
@@ -2529,7 +2639,7 @@ impl Flight {
                         });
                     }
                     end(f, n, &title, true);
-                    if self.areas.last().is_some_and(|a| a.name.is_none()) {
+                    if areas.last().is_some_and(|a| a.name.is_none()) {
                         super::stretch_end();
                     }
                     tracing::info!(
@@ -2541,9 +2651,9 @@ impl Flight {
                     crate::route::ended(crate::route::End::Done);
                     return self.finish(BenchmarkEnd::Interrupted);
                 }
-                let p = flight_pose(&self.areas, t);
+                let p = flight_pose(areas, t);
                 if self.benchmark.is_none() && super::VIEW.get().is_some()
-                    && super::advance((t * 1000.0 / total(&self.areas)) as u32)
+                    && super::advance((t * 1000.0 / total(areas)) as u32)
                     && let Err(reason) = super::observe(n, super::Scene::Flight, Some(p.at))
                 {
                     super::lost(reason);
@@ -2585,19 +2695,9 @@ impl Flight {
     }
 
     fn teleport_to_start(&mut self, frame: u32, n: &Natives<'_>, loading_since: Option<Instant>) {
-        let (to, warmup) = benchmark_start(&self.areas[0]).expect("a certified warmup start");
-        let heading = warmup.heading.to_radians();
-        let benchmark = self.benchmark.as_ref().expect("a benchmark teleport");
-        tracing::info!(
-            event = "benchmark_teleport_requested",
-            run_id = %benchmark.run_id,
-            at_ns = benchmark.hooks.now(),
-            frame,
-            destination_xyz = ?to,
-            warmup_camera_xyz = ?warmup.at,
-            heading_rad = heading,
-            "benchmark requested teleport to the warmup start"
-        );
+        let (to, heading) = self.course.start();
+        tracing::info!(event = "benchmark_teleport_requested", frame, destination_xyz = ?to,
+            heading_rad = heading, "benchmark requested teleport to the warmup start");
         self.phase = Phase::Teleport {
             trip: Teleport::with_heading(n, to, heading),
             loading_since,
@@ -2642,6 +2742,9 @@ impl Flight {
     }
 
     fn begin(&mut self, frame: u32, n: &Natives<'_>, title: &Title) -> Result<Flying, String> {
+        let Course::Camera { areas, .. } = &self.course else {
+            unreachable!()
+        };
         let director = title.director();
         if director < 0x10000 {
             return Err(format!("no script camera director ({director:#x})"));
@@ -2654,7 +2757,7 @@ impl Flight {
             ));
         }
         let focus_was = title.streaming_focus();
-        let p = flight_pose(&self.areas, 0.0);
+        let p = flight_pose(areas, 0.0);
         camera_call(n, Native::SetCamFov, camera, &[u64::from(FOV.to_bits())], 0);
         place(n, camera, &p);
         camera_call(n, Native::SetCamActive, camera, &[1], 0);
@@ -2685,10 +2788,10 @@ impl Flight {
         n.freeze(player, true);
         tracing::info!(
             "camera flight: camera {camera} at {} (create flag {allowed}, focus mode was {focus_was}), the player frozen; {}",
-            self.areas[0]
+            areas[0]
                 .name
                 .as_deref()
-                .unwrap_or(&self.areas[0].route[0].name),
+                .unwrap_or(&areas[0].route[0].name),
             stamp(frame)
         );
         let now = Instant::now();
@@ -2979,7 +3082,7 @@ mod tests {
         };
         assert_eq!(
             benchmark_route(session(), false).unwrap().hash,
-            "656e5d596be3663ccb21958b04e32f1d4350074b1ef8200520ea11482b53d480"
+            builtin_benchmark_route_hash()
         );
         assert_eq!(
             benchmark_route(session(), true).unwrap().hash,
@@ -3090,8 +3193,10 @@ mod tests {
 
     fn benchmark_flight() -> Flight {
         Flight {
-            file: String::new(),
-            areas: Vec::new(),
+            course: Course::Camera {
+                file: String::new(),
+                areas: Vec::new(),
+            },
             phase: Phase::Wait {
                 since: None,
                 ticks: 0,
@@ -3238,8 +3343,10 @@ mod tests {
     #[test]
     fn run_again_starts_a_fresh_flight_and_back_restores_the_original_position() {
         let route = || BenchmarkRoute {
-            file: "fixture.txt".into(),
-            areas: Vec::new(),
+            course: Course::Camera {
+                file: "fixture.txt".into(),
+                areas: Vec::new(),
+            },
             hash: "fixture".into(),
             window: Measurement {
                 start: 1.0,

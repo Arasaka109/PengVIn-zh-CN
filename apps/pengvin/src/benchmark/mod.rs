@@ -217,6 +217,7 @@ impl From<pengvin_gpu::frame::PresentSample> for Event {
                     hold_ns: sample.hold_ns,
                 }),
                 timing: PresentTiming {
+                    sim_to_present_ns: sample.timing.sim_to_present_ns,
                     cpu_busy_ns: sample.timing.cpu_busy_ns,
                     gpu_busy_ns: sample.timing.gpu_busy_ns,
                     gpu_span_ns: sample.timing.gpu_span_ns,

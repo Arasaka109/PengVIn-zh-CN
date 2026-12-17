@@ -26,6 +26,10 @@ pub fn count_draws(draws: u64) {
     }
 }
 
+pub fn set_benchmark_uncapped(active: bool) {
+    crate::pacing::policy().set_benchmark_uncapped(active);
+}
+
 pub fn set_live_interval_ms(ms: Option<f64>) {
     let ns = match ms {
         None => u64::MAX,
@@ -110,6 +114,7 @@ impl PresentOutcome {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentTiming {
+    pub sim_to_present_ns: Option<u64>,
     pub cpu_busy_ns: Option<u64>,
     pub gpu_busy_ns: Option<u64>,
     pub gpu_span_ns: Option<u64>,
@@ -498,7 +503,7 @@ impl PresentAttempt {
         result: VkResult,
         composition: CompositionTiming,
         common_clock: bool,
-        hud: HudPresent,
+        hud: PresentMetrics,
     ) {
         self.finish(
             Some(PresentOutcome::from_wsi(result)),
@@ -509,7 +514,12 @@ impl PresentAttempt {
     }
 
     pub(crate) fn unobserved(mut self) {
-        self.finish(None, CompositionTiming::Unavailable, false, HudPresent::default());
+        self.finish(
+            None,
+            CompositionTiming::Unavailable,
+            false,
+            PresentMetrics::default(),
+        );
     }
 
     fn finish(
@@ -517,7 +527,7 @@ impl PresentAttempt {
         outcome: Option<PresentOutcome>,
         composition: CompositionTiming,
         common_clock: bool,
-        hud: HudPresent,
+        hud: PresentMetrics,
     ) {
         let at_ns = monotonic_ns();
         let draws = drawn();
@@ -580,7 +590,7 @@ impl Drop for PresentAttempt {
                 Some(PresentOutcome::NoSurface),
                 CompositionTiming::Unavailable,
                 false,
-                HudPresent::default(),
+                PresentMetrics::default(),
             );
         }
     }
@@ -602,7 +612,8 @@ pub(crate) enum CompositionTiming {
 }
 
 #[derive(Default)]
-pub(crate) struct HudPresent {
+pub(crate) struct PresentMetrics {
+    pub sim_to_present_ns: Option<u64>,
     pub cpu_ns: Option<u64>,
     pub no_plane: bool,
 }
@@ -1144,7 +1155,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
         composition: CompositionTiming,
         title: TitleTiming,
         complete_window: bool,
-        hud: HudPresent,
+        hud: PresentMetrics,
         deferred: Option<DeferredTitle>,
     ) {
         self.in_flight -= 1;
@@ -1176,6 +1187,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             hold_ns,
             timing: PresentTiming {
                 cpu_busy_ns,
+                sim_to_present_ns: hud.sim_to_present_ns,
                 hud_cpu_present_ns: hud.cpu_ns,
                 hud_gpu_compose_ns: hud.no_plane.then_some(0),
                 ..PresentTiming::default()
@@ -1405,7 +1417,7 @@ mod tests {
                 CompositionTiming::Unavailable,
                 TitleTiming::default(),
                 false,
-                HudPresent::default(),
+                PresentMetrics::default(),
                 None,
             );
         };
@@ -1451,7 +1463,7 @@ mod tests {
             CompositionTiming::Unavailable,
             TitleTiming::default(),
             false,
-            HudPresent::default(),
+            PresentMetrics::default(),
             None,
         );
         let unobserved = sampler.drain(1_060, false);
@@ -1613,7 +1625,12 @@ mod tests {
         assert_eq!(current_present_attempt_id(), None);
         let attempt = queued.begin(0).unwrap();
         assert_eq!(current_present_attempt_id(), Some(1));
-        attempt.wsi(VK_ERROR_OUT_OF_DATE_KHR, CompositionTiming::Unavailable, false, HudPresent::default());
+        attempt.wsi(
+            VK_ERROR_OUT_OF_DATE_KHR,
+            CompositionTiming::Unavailable,
+            false,
+            PresentMetrics::default(),
+        );
         assert_eq!(current_present_attempt_id(), Some(1));
         no_surface(test_call());
         assert_eq!(current_present_attempt_id(), Some(2));
@@ -1725,7 +1742,7 @@ mod tests {
             CompositionTiming::Unavailable,
             title,
             true,
-            HudPresent::default(),
+            PresentMetrics::default(),
             None,
         );
         for _ in 0..QUERY_PRESENT_LIMIT - 1 {

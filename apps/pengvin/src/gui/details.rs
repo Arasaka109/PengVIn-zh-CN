@@ -62,6 +62,7 @@ impl Default for Graph {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunDetails {
+    pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub verdict: String,
     pub qualifies: bool,
     pub reasons: Vec<String>,
@@ -86,11 +87,12 @@ pub fn parse(export: &Value) -> RunDetails {
     let (verdict, qualifies, reasons) = verdict(export["verdict"].as_object());
     let route_check = !qualifies && export["verdict"]["reasons"].as_array().is_some_and(|why| why.len() == 1 && why[0] == "uncertified");
     let (verdict, reasons) = if route_check {
-        ("Route check".into(), vec!["This flight can verify the route for the next run.".into()])
+        ("Route check".into(), vec!["This run can verify the route for the next benchmark.".into()])
     } else { (verdict, reasons) };
     let (measurements, graph) = measurements_and_graph(export);
     let diagnostic = measurements.intervals.is_some() && !qualifies;
     RunDetails {
+        rush_hour: export.pointer("/diagnosis/rush_hour").and_then(|v| serde_json::from_value(v.clone()).ok()),
         verdict,
         qualifies,
         reasons,

@@ -13,7 +13,7 @@ mod quality;
 mod radv;
 mod sandbox;
 mod save;
-pub use save::{confirm_profile, profile_confirmed};
+pub use save::{Save as BenchmarkSave, confirm_profile, profile_confirmed};
 pub mod session;
 mod signing;
 mod source;
@@ -501,6 +501,7 @@ impl Spec {
         let mut builds = Vec::new();
         let mut inputs = Vec::new();
         let mut reference = None;
+        let mut route = None;
         let mut patch_ids = Vec::new();
         let mut build_radv = self.build_radv;
         for v in variants {
@@ -532,6 +533,24 @@ impl Spec {
                 }
                 None => tree,
             };
+            if self.settings.scenario == model::Scenario::RushHour {
+                let mut route_hash = blake3::Hasher::new();
+                for path in [
+                    "crates/pengvin-loader/src/route/rush_hour.rs",
+                    "crates/pengvin-loader/src/route/rush_hour/pursuit.rs",
+                    "crates/pengvin-loader/src/route/rush_hour/gear.rs",
+                    "crates/pengvin-core/src/measurement/rush_hour.rs",
+                ] {
+                    let bytes = sources.file(&tree, path)
+                        .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
+                    route_hash.update(blake3::hash(&bytes).as_bytes());
+                }
+                let digest = route_hash.finalize().to_hex().to_string();
+                ensure!(
+                    route.get_or_insert_with(|| digest.clone()) == &digest,
+                    "Rush hour differs between setups"
+                );
+            }
             let base = reference.get_or_insert_with(|| tree.clone());
             let changed = sources.changed(base, &tree)?;
             build_radv |= changed.iter().any(|p| p == "patches/mesa.patch");
@@ -619,7 +638,11 @@ impl Spec {
         let minimum = if settings.native() {
             ensure!(inputs.iter().all(|i| i["view_checks"] == true && i["instruments"] == true),
                 "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
-            model::VERIFIED
+            if settings.scenario == model::Scenario::RushHour {
+                model::RUSH_HOUR
+            } else {
+                model::VERIFIED
+            }
         } else if gameplay { save::PROTOCOL } else { 1 };
         let min_protocol = self.min_protocol.unwrap_or(minimum);
         ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");

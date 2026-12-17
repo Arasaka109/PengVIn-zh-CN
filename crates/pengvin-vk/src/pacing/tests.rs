@@ -243,7 +243,13 @@ fn another_present_s_done_leaves_the_present_being_made_its_plan_and_its_place_i
     for (case, queued, unsettled) in cases {
         let (policy, _) = policy_at(1_000 * MS);
         let making = Making::new();
-        let plan = Plan { target: Target { scanout: 7, not_before: 5 } };
+        let plan = Plan {
+            target: Target {
+                scanout: 7,
+                not_before: 5,
+            },
+            ..Plan::default()
+        };
         policy.authorize(0);
         making.start(5, Some(plan));
         if queued {

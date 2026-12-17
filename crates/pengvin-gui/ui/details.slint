@@ -3,6 +3,7 @@ import { Ink, Action, ActionKind, Card, MonoText, Pill, PillVariant, PageTitle, 
 import { ScrollView } from "std-widgets.slint";
 
 export struct RunStat { label: string, value: string, hero: bool }
+export struct RunScene { name: string, time: string, median: string, low: string, peak: string, stalls: string }
 export struct RunFact { label: string, value: string }
 export struct FrameBand { x: float, mean: float, low: float, high: float, peak: float }
 
@@ -111,6 +112,27 @@ export component FactsCard inherits Card {
     }
 }
 
+component SceneRow inherits HorizontalLayout {
+    in property <RunScene> scene;
+    in property <bool> heading;
+    spacing: Ink.space-3;
+    height: Ink.control-height;
+    Caption { text: root.scene.name; color: root.heading ? Ink.muted : Ink.text; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+    for cell in [root.scene.time, root.scene.median, root.scene.low, root.scene.peak, root.scene.stalls]: Caption {
+        text: cell; color: root.heading ? Ink.muted : Ink.text; horizontal-alignment: right; vertical-alignment: center; width: 106px; wrap: no-wrap; overflow: elide;
+    }
+}
+
+component SceneTable inherits VerticalLayout {
+    in property <string> label;
+    in property <[RunScene]> scenes;
+    SceneRow { heading: true; scene: { name: root.label, time: "Time (s)", median: "Median FPS", low: "1% low FPS", peak: "Worst frame", stalls: "Over 50 ms" }; }
+    for scene in root.scenes: VerticalLayout {
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SceneRow { scene: scene; }
+    }
+}
+
 export component BenchmarkDetailsPage inherits Rectangle {
     in property <string> id;
     in property <string> meta;
@@ -120,6 +142,7 @@ export component BenchmarkDetailsPage inherits Rectangle {
     in property <string> note;
     in property <string> error;
     in property <[RunStat]> fps;
+    in property <[RunScene]> scenes;
     in property <[RunFact]> frames;
     in property <[FrameBand]> bands;
     in property <string> graph-note;
@@ -147,7 +170,7 @@ export component BenchmarkDetailsPage inherits Rectangle {
                         spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
                         HorizontalLayout {
                             spacing: Ink.space-3; alignment: start;
-                            PageTitle { text: "Benchmark run"; }
+                            PageTitle { text: root.scenes.length > 0 ? "Rush hour" : "Benchmark run"; }
                             if root.id != "" && root.error == "": VerticalLayout { alignment: center; Pill { label: root.verdict; variant: root.valid ? PillVariant.ok : PillVariant.warn; } }
                         }
                     }
@@ -184,9 +207,13 @@ export component BenchmarkDetailsPage inherits Rectangle {
                     if root.bands.length > 0: FrametimeGraph { horizontal-stretch: 2; bands: root.bands; note: root.graph-note; max-label: root.graph-max; peak-label: root.peak-label; }
                     if root.frames.length > 0: FactsCard { horizontal-stretch: 1; min-width: 260px; title: "Frame times"; facts: root.frames; }
                 }
+                if root.scenes.length > 0: Card { VerticalLayout {
+                    padding: Ink.space-5; spacing: Ink.space-4;
+                    SceneTable { label: "Scene"; scenes: root.scenes; }
+                } }
                 if root.system.length > 0 || root.settings.length > 0: HorizontalLayout { spacing: Ink.space-5;
-                    if root.system.length > 0: FactsCard { title: "System"; facts: root.system; horizontal-stretch: 1; }
-                    if root.settings.length > 0: FactsCard { title: "Settings"; facts: root.settings; horizontal-stretch: 1; }
+                    if root.system.length > 0: FactsCard { title: "System"; facts: root.system; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
+                    if root.settings.length > 0: FactsCard { title: "Settings"; facts: root.settings; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
                 }
             }
         }

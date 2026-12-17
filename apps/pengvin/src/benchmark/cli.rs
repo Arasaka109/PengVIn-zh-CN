@@ -88,7 +88,7 @@ enum Command {
         #[arg(long, requires = "route")]
         geometry: Option<PathBuf>,
     },
-    /// Install a certificate using the saved evidence for a completed embedded flight.
+    #[command(about = "Certify Rush hour using a completed run.")]
     Certify { run_id: String },
     /// Export the report for a specific completed attempt.
     Export {
@@ -205,16 +205,13 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
 }
 
 fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result<(bool, Vec<u8>)> {
-    let report = match route {
-        Some(route) => flight_check::check_route(route, geometry)?,
-        None => flight_check::check_builtin_route()?,
-    };
-    let passes = if route.is_some() {
-        report.passes()
+    let (passes, mut bytes) = if let Some(route) = route {
+        let report = flight_check::check_route(route, geometry)?;
+        (report.passes(), serde_json::to_vec(&report)?)
     } else {
-        report.motion_passes()
+        let report = flight_check::check_builtin_route()?;
+        (report.passes(), serde_json::to_vec(&report)?)
     };
-    let mut bytes = serde_json::to_vec(&report)?;
     bytes.push(b'\n');
     Ok((passes, bytes))
 }
@@ -245,6 +242,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     if manual.is_none() {
         if cli.task.is_none() {
             refuse_ineligible(&asked)?;
+            layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
         }
         layer.title.mods = Some(None);
     }
@@ -384,6 +382,9 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
             let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
+            let _saves = (manual.is_none() && cli.task.is_none())
+                .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
+                .transpose()?;
             title.handoff.allocations = diagnostics;
             title.handoff.measurement = host.stream_samples;
             host.wire(&mut title);
@@ -474,11 +475,12 @@ fn record_path(logs: &Path, run_id: &str) -> Result<PathBuf, Failure> {
 
 fn export_run(cli: &Cli, run_id: &str, destination: &Path) -> Result<ExitCode, Failure> {
     if valid_run_id(run_id) {
-        export_path(
+        export::copy_saved(
             &export_directory().join(format!("{run_id}.json")),
             run_id,
             destination,
-        )?;
+        )
+        .map_err(tool_failure)?;
     } else {
         let resolved = cli.config.asked(None, None)?.resolve()?;
         export_record(&resolved.settings.paths.logs, run_id, destination)?;

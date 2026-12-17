@@ -262,6 +262,16 @@ impl Certificate {
             return Err(invalid("export schema or run ID does not match"));
         }
         let route_hash = RouteHash(builtin_benchmark_route_hash());
+        let offline = pengvin_loader::flight_check::check_builtin_route()
+            .map_err(|e| invalid(&e.to_string()))?;
+        if !offline.passes()
+            || serde_json::to_vec(&offline).map_err(cli::tool_failure)?
+                != OFFLINE_ROUTE_REPORT.trim_ascii()
+        {
+            return Err(invalid(
+                "the gameplay route does not match its offline report",
+            ));
+        }
         validity::check_live_flight(&report.evidence, &route_hash, build)
             .map_err(|why| invalid(&why))?;
         if automatic {
@@ -756,7 +766,7 @@ impl Session {
             (RouteSelection::BuiltIn(installed), Some(build)) if !installed.is_some_and(|cert| cert.title_build_id == build) => {
                 previous = Certificate::previous(build, reporter);
                 if previous.is_none() {
-                    reporter.note("The first clean flight verifies the route for subsequent runs.");
+                    reporter.note("The first clean run verifies the route for future benchmarks.");
                 }
                 RouteSelection::BuiltIn(previous.as_ref())
             }
@@ -1532,7 +1542,7 @@ mod tests {
             document,
             json!({
                 "schema_version": 2,
-                "route_hash": "656e5d596be3663ccb21958b04e32f1d4350074b1ef8200520ea11482b53d480",
+                "route_hash": builtin_benchmark_route_hash(),
                 "title_build_id": BUILD,
                 "offline_report_digest": blake3::hash(OFFLINE_ROUTE_REPORT).to_hex().as_str(),
                 "live_flight": {
@@ -1555,7 +1565,7 @@ mod tests {
             serde_json::from_slice(&fs::read(next_export).unwrap()).unwrap();
         assert_eq!(
             exported["evidence"]["launch_snapshot"]["conditions"],
-            json!({"clock": "12:00:00", "weather": "sunny", "max_wanted_level": 0, "invincible": true})
+            json!({"clock": "17:45:00", "weather": "sunny", "max_wanted_level": 0, "invincible": true})
         );
 
         let mut stale = document;

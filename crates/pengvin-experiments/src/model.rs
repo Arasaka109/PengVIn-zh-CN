@@ -8,7 +8,8 @@ pub const VERIFIED: u16 = 3;
 pub const DIAGNOSIS: u16 = 4;
 pub const BUILD_DETAILS: u16 = 5;
 pub const SHADER_DETAILS: u16 = 6;
-pub const PROTOCOL: u16 = SHADER_DETAILS;
+pub const RUSH_HOUR: u16 = 7;
+pub const PROTOCOL: u16 = RUSH_HOUR;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
@@ -299,6 +300,7 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Scenario {
     #[default]
+    RushHour,
     Citysweep,
     Downtown,
     Spin,
@@ -422,7 +424,8 @@ impl Settings {
         (self.scenario == Scenario::ShaderReplay && self.timed())
             || matches!(
                 self.scenario,
-                Scenario::Downtown
+                Scenario::RushHour
+                    | Scenario::Downtown
                     | Scenario::Spin
                     | Scenario::Streaming
                     | Scenario::Aiming
@@ -500,6 +503,10 @@ impl Experiment {
         );
         let s = &self.settings;
         s.validate_study()?;
+        ensure!(
+            s.scenario != Scenario::RushHour || self.min_protocol >= RUSH_HOUR,
+            "Rush hour requires protocol {RUSH_HOUR}"
+        );
         let seeded = s.launches_title() && self.min_protocol >= crate::save::PROTOCOL;
         ensure!(
             self.save.as_deref() == seeded.then_some(crate::save::ID),

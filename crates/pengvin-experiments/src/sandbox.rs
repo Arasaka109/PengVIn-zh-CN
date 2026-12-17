@@ -606,6 +606,7 @@ pub fn benchmark(
                 Phase::Native(_, scenario, diagnostics, gpu, shaders) => {
                     use crate::model::Scenario::*;
                     let route = match scenario {
+                        RushHour => Route::RushHour,
                         Downtown | ShaderReplay => Route::Downtown,
                         Stability => Route::Stability,
                         Spin => Route::Spin,

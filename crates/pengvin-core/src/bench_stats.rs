@@ -103,6 +103,7 @@ pub fn frame_intervals<T>(
 pub struct FrameSample {
     pub at_ns: u64,
     pub frame_ns: u64,
+    pub sim_to_present_ns: Option<u64>,
     pub cpu_busy_ns: Option<u64>,
     pub gpu_busy_ns: Option<u64>,
     pub segment: Segment,
@@ -358,6 +359,7 @@ mod tests {
         let frames = samples.map(|(ms, segment)| FrameSample {
             at_ns: ms * 1_000_000,
             frame_ns: ms * 1_000_000,
+            sim_to_present_ns: None,
             cpu_busy_ns: None,
             gpu_busy_ns: None,
             segment,

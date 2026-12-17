@@ -75,14 +75,16 @@ const EVENT_KEYS: [&str; 16] = [
     "timestamps_ns",
     "generated_count",
 ];
-const TIMING_KEYS: [&str; 10] = [
+const TIMING_KEYS: [&str; 11] = [
+    "sim_to_present_ns",
     "cpu_busy_ns", "gpu_busy_ns", "gpu_span_ns", "gfx_busy_ns", "composition_gpu_span_ns",
     "gpu_status", "title_queries_lost", "composition_query_lost",
     "hud_cpu_present_ns", "hud_gpu_compose_ns",
 ];
 const HUD_TIMING_KEYS: [&str; 3] = ["cpu_present_ns", "cpu_sampler_ns", "gpu_compose_ns"];
 const HUD_DURATION_KEYS: [&str; 3] = ["total", "p50", "p99"];
-const TIMING_SUMMARY_KEYS: [&str; 10] = [
+const TIMING_SUMMARY_KEYS: [&str; 11] = [
+    "sim_to_present_ns",
     "cpu_busy_ns", "gpu_busy_ns", "gpu_span_ns", "gfx_busy_ns", "composition_gpu_span_ns",
     "gpu_incomplete_windows", "gpu_missing_queries", "gpu_no_common_domain",
     "title_queries_lost", "composition_queries_lost",
@@ -97,7 +99,25 @@ const CHECK_KEYS: [&str; 6] = [
     "peak_gtt",
     "display_changed",
 ];
-const DIAGNOSIS_KEYS: [&str; 2] = ["segments", "reported_lost_events"];
+const DIAGNOSIS_KEYS: [&str; 3] = ["segments", "reported_lost_events", "rush_hour"];
+const SLICE_KEYS: [&str; 16] = [
+    "name",
+    "start_s",
+    "end_s",
+    "intervals",
+    "median_fps",
+    "mean_fps",
+    "low_1_percent_fps",
+    "over_50_ms",
+    "over_100_ms",
+    "worst_frame_ms",
+    "worst_at_s",
+    "sim_to_present_p50_ms",
+    "cpu_busy_mean_ms",
+    "gpu_busy_mean_ms",
+    "urgent_compiles",
+    "urgent_links",
+];
 const SEGMENT_KEYS: [&str; 8] = [
     "segment",
     "statistics",
@@ -129,6 +149,36 @@ pub(crate) fn write(report: &Report, destination: &Path) -> Result<(), Error> {
     let value = shareable(report)?;
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(Error::Json)?;
     bytes.push(b'\n');
+    persist(&bytes, destination)
+}
+
+pub(crate) fn copy_saved(source: &Path, run_id: &str, destination: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    validated_export(&bytes, run_id)?;
+    if same_file(source, destination) {
+        return Err("that is the run's own export file; choose another name".into());
+    }
+    persist(&bytes, destination).map_err(|error| format!("{}: {error}", destination.display()))
+}
+
+fn same_file(source: &Path, destination: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if let (Ok(source), Ok(destination)) = (
+        std::fs::canonicalize(source),
+        std::fs::canonicalize(destination),
+    ) && source == destination
+    {
+        return true;
+    }
+    let (Ok(source), Ok(destination)) = (std::fs::metadata(source), std::fs::metadata(destination))
+    else {
+        return false;
+    };
+    source.dev() == destination.dev() && source.ino() == destination.ino()
+}
+
+fn persist(bytes: &[u8], destination: &Path) -> Result<(), Error> {
     pengvin_core::policy::ensure_outside_repo(destination)
         .map_err(|error| Error::InvalidEvidence(error.to_string()))?;
     let directory = destination
@@ -136,7 +186,7 @@ pub(crate) fn write(report: &Report, destination: &Path) -> Result<(), Error> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(Error::Io)?;
-    temporary.write_all(&bytes).map_err(Error::Io)?;
+    temporary.write_all(bytes).map_err(Error::Io)?;
     temporary.as_file().sync_all().map_err(Error::Io)?;
     // The export is meant to be shared: readable like the old direct write, not owner-only.
     use std::os::unix::fs::PermissionsExt;
@@ -348,7 +398,7 @@ fn segment_timing(evidence: &Evidence, segment: Segment) -> Value {
     let Some((start, end)) = stats::segment_window(evidence, segment) else {
         return Value::Null;
     };
-    let [mut cpu, mut busy, mut span, mut gfx, mut composition] =
+    let [mut latency, mut cpu, mut busy, mut span, mut gfx, mut composition] =
         std::array::from_fn(|_| Durations::default());
     let mut gpu_incomplete_windows = 0;
     let mut gpu_missing_queries = 0;
@@ -365,6 +415,7 @@ fn segment_timing(evidence: &Evidence, segment: Segment) -> Value {
             && start <= event.at_ns
             && event.at_ns < end
         {
+            latency.record(timing.sim_to_present_ns);
             cpu.record(timing.cpu_busy_ns);
             busy.record(timing.gpu_busy_ns);
             span.record(timing.gpu_span_ns);
@@ -381,6 +432,7 @@ fn segment_timing(evidence: &Evidence, segment: Segment) -> Value {
         }
     }
     serde_json::json!({
+        "sim_to_present_ns": latency.json(),
         "cpu_busy_ns": cpu.json(),
         "gpu_busy_ns": busy.json(),
         "gpu_span_ns": span.json(),
@@ -446,6 +498,24 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
     }
     let diagnosis = object(member(report, "diagnosis")?, "diagnosis")?;
     allowed(diagnosis, &DIAGNOSIS_KEYS, "diagnosis")?;
+    if let Some(rush) = diagnosis.get("rush_hour") {
+        let rush = object(rush, "rush hour")?;
+        allowed(
+            rush,
+            &["peak_vram_bytes", "total", "scenes", "first_pass"],
+            "rush hour",
+        )?;
+        let scenes = member(rush, "scenes")?
+            .as_array()
+            .ok_or_else(|| invalid("missing scenes".into()))?;
+        for slice in scenes
+            .iter()
+            .chain([member(rush, "total")?])
+            .chain(rush.get("first_pass"))
+        {
+            allowed(object(slice, "scene")?, &SLICE_KEYS, "scene")?;
+        }
+    }
     let segments = member(diagnosis, "segments")?
         .as_array()
         .ok_or_else(|| invalid("diagnosis segments are not a list".into()))?;
@@ -455,7 +525,7 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
         check_statistics(segment)?;
         allow_optional(segment, "timing", &TIMING_SUMMARY_KEYS)?;
         if let Some(timing) = segment.get("timing").and_then(Value::as_object) {
-            for metric in &TIMING_SUMMARY_KEYS[..5] {
+            for metric in &TIMING_SUMMARY_KEYS[..6] {
                 allow_optional(timing, metric, &DURATION_KEYS)?;
             }
         }

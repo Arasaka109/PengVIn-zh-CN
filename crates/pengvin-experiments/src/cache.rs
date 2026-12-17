@@ -377,6 +377,9 @@ impl Times {
         let default = match study.scenario {
             Scenario::Downtown | Scenario::ShaderReplay => 430,
             Scenario::Stability => 1300,
+            Scenario::RushHour => {
+                100 + u64::from(pengvin_core::measurement::rush_hour::RUN_SECONDS)
+            }
             Scenario::Spin => 160,
             Scenario::Streaming => 400,
             Scenario::Tour | Scenario::Visual => {
@@ -413,6 +416,12 @@ impl Experiment {
 impl model::Settings {
     pub fn route_key(&self, diagnostic: bool) -> String {
         let mut key = format!("route:{:?}:{}:{diagnostic}", self.scenario, self.version);
+        if self.scenario == Scenario::RushHour {
+            key.push_str(&format!(
+                ":{}",
+                pengvin_core::measurement::rush_hour::RUN_SECONDS
+            ));
+        }
         if !self.points.is_empty() || !self.shots.is_empty() {
             let plan = serde_json::to_vec(&(&self.points, &self.shots)).unwrap_or_default();
             key.push_str(&model::digest(&plan));

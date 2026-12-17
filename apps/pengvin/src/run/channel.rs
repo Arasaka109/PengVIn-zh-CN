@@ -264,6 +264,8 @@ struct Producer {
     focus_losses: Vec<FocusLoss>,
     measured: bool,
     upscaling: Option<(pengvin_gpu::upscaler::Dispatch, u64)>,
+    rush_hour: bool,
+    peak_vram: Option<u64>,
     next_memory: Instant,
     sampling: bool,
     /// Whether frame generation served the title when sampling stopped: it may resume after.
@@ -483,6 +485,8 @@ impl Producer {
             focus_losses: Vec::new(),
             measured: false,
             upscaling: None,
+            rush_hour: false,
+            peak_vram: None,
             next_memory: Instant::now(),
             no_present_progress: false,
             unsent: Vec::new(),
@@ -639,6 +643,7 @@ impl BenchmarkSink {
                     .filter(|run| run.id == id && run.measured)
                     && let Some(writing) = self.try_writing()
                 {
+                    run.peak_vram = run.peak_vram.max(sample.process_vram);
                     run.next_memory = Instant::now() + Duration::from_secs(1);
                     let message = Message::BenchmarkMemory {
                         event: Event {
@@ -683,10 +688,22 @@ fn start_run(start: &BenchmarkStart<'_>) {
         return;
     }
     NEXT_SEQ.store(1, Ordering::Relaxed);
-    pengvin_core::hud::start_flight(benchmark_hud_now);
     let sampling = start_present_sampling(run_id, epoch, sink.origin_ns, next_seq);
     let mut run = Producer::new(run_id, origin, sampling);
     let hash = state.next_route.take();
+    run.rush_hour = hash
+        .as_ref()
+        .is_some_and(|hash| hash.0 == pengvin_loader::script_hook::builtin_benchmark_route_hash());
+    use pengvin_core::hud::Level;
+    pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
+    pengvin_core::hud::start_flight(
+        benchmark_hud_now,
+        if run.rush_hour {
+            Level::Mini
+        } else {
+            Level::Ultra
+        },
+    );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
         hash,
@@ -919,6 +936,7 @@ fn frozen_results(
             bench_stats::frame_intervals(presents, window).map(|(interval, sample)| FrameSample {
                 at_ns: interval.at_ns,
                 frame_ns: interval.frame_ns,
+                sim_to_present_ns: sample.timing.sim_to_present_ns,
                 cpu_busy_ns: sample.timing.cpu_busy_ns,
                 gpu_busy_ns: sample.timing.gpu_busy_ns,
                 segment: window.segment,
@@ -929,6 +947,7 @@ fn frozen_results(
         );
     }
     BenchmarkResults {
+        rush_hour: None,
         run_id: run_id.into(),
         origin,
         samples,
@@ -988,6 +1007,7 @@ fn finish_run(run_id: &str) {
     let mut run = state.run.take().expect("matching benchmark run");
     let (samples, generated) = finish_sampling(&mut run, pengvin_gpu::frame_generation_running, stop_present_sampling);
     let hud_changes = pengvin_core::hud::flight_changes();
+    pengvin_gpu::frame::set_benchmark_uncapped(false);
     pengvin_core::hud::finish_flight();
     let job = FinishJob { run, silent, samples, hud_changes, generated };
     // A silent run ends the title right after, so it flushes before that; the card waits for nobody.
@@ -1069,6 +1089,7 @@ fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushPr
             .unwrap_or(BenchmarkExportAck::Failed),
     };
     let empty = || BenchmarkResults {
+        rush_hour: None,
         run_id: run_id.into(),
         origin,
         samples: Vec::new(),
@@ -1193,7 +1214,25 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
             }
         }
     }
-    let results = frozen_results(&run_id, run.origin, &mut run.presents, &run.boundaries, hud_changes);
+    let mut results = frozen_results(
+        &run_id,
+        run.origin,
+        &mut run.presents,
+        &run.boundaries,
+        hud_changes,
+    );
+    if run.rush_hour
+        && let Some(&measured) = results
+            .windows
+            .iter()
+            .find(|w| w.segment == bench_stats::Segment::Measured)
+    {
+        results.rush_hour = Some(pengvin_core::measurement::rush_hour::breakdown(
+            &results.samples,
+            measured,
+            run.peak_vram,
+        ));
+    }
     tracing::info!(
         event = "benchmark_stats_frozen",
         run_id = %run_id,
@@ -1567,6 +1606,7 @@ mod tests {
         // Act: the flush panics inside its own card.
         flush_shown(finish_job("run-no-card"), card, |job, _| {
             (card.show)(BenchmarkResults {
+                rush_hour: None,
                 run_id: job.run.id,
                 origin: BenchmarkOrigin::InGame,
                 samples: Vec::new(),
@@ -1795,6 +1835,7 @@ mod tests {
     #[test]
     fn a_silent_run_never_opens_the_results_screen() {
         let results = || pengvin_loader::script_hook::BenchmarkResults {
+            rush_hour: None,
             run_id: "fixture-1".into(),
             origin: BenchmarkOrigin::CommandLine,
             samples: Vec::new(),

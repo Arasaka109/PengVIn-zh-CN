@@ -39,6 +39,7 @@ fn action_label(action: ResultsAction) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultsVerdict {
     Pending,
+    RouteCheck,
     Yes,
     No,
 }
@@ -110,6 +111,7 @@ pub struct ResultsSettings {
 /// Frozen report data with sanitized session and run metadata.
 #[derive(Debug)]
 pub struct Results {
+    pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub origin: BenchmarkOrigin,
     pub samples: Vec<FrameSample>,
     pub windows: Vec<SegmentWindow>,
@@ -430,6 +432,7 @@ pub(super) fn paint(
 
     let verdict = match export.verdict {
         ResultsVerdict::Pending => "Validating...",
+        ResultsVerdict::RouteCheck => "Route check",
         ResultsVerdict::Yes => "Valid run",
         ResultsVerdict::No => "Invalid run",
     };
@@ -441,7 +444,12 @@ pub(super) fn paint(
     let verdict_ink = if diagnostic { WARN } else { OK };
 
     c.rect(0, 0, w, px(3), ACCENT);
-    let title_width = c.heading(left, px(48), "Benchmark results", TEXT, Align::Left);
+    let title = if data.rush_hour.is_some() {
+        "Rush hour"
+    } else {
+        "Benchmark results"
+    };
+    let title_width = c.heading(left, px(48), title, TEXT, Align::Left);
     let badge_x = left + title_width + px(16);
     let badge_width = c.text_width(Font::Label, &verdict, 0) + px(16);
     c.rect(badge_x, px(28), badge_width, px(24), verdict_ink.alpha(32));
@@ -505,16 +513,33 @@ pub(super) fn paint(
 
     if let (Some(stats), Some(detail)) = (&report.measured, &report.detail) {
         let summary = &stats.summary;
-        let values = [
+        let values = if let Some(rush) = &data.rush_hour {
+            [
+                ("MEDIAN FPS", rush.total.median_fps),
+                ("AVERAGE FPS", Some(summary.mean_fps)),
+                ("1% LOW FPS", summary.low_1_percent_fps),
+                ("FRAMES OVER 50 MS", Some(rush.total.over_50_ms as f64)),
+                ("FRAMES OVER 100 MS", Some(rush.total.over_100_ms as f64)),
+            ]
+        } else { [
             ("AVERAGE FPS", Some(summary.mean_fps)),
             ("1% LOW FPS", summary.low_1_percent_fps),
             ("0.1% LOW FPS", summary.low_0_1_percent_fps),
             ("MIN FPS", Some(summary.min_fps())),
             ("FASTEST 1% FPS", Some(summary.fastest_1_percent_fps)),
-        ];
+        ] };
         for (index, (label, value)) in values.into_iter().enumerate() {
             let x = left + (right - left) * index as i32 / 5;
-            let number = value.map_or_else(|| "–".into(), |value| format!("{value:.1}"));
+            let number = value.map_or_else(
+                || "–".into(),
+                |value| {
+                    if data.rush_hour.is_some() && index >= 3 {
+                        format!("{value:.0}")
+                    } else {
+                        format!("{value:.1}")
+                    }
+                },
+            );
             let font = if index == 0 {
                 Font::Display
             } else {
@@ -533,6 +558,10 @@ pub(super) fn paint(
             let number_width = c.text(x, stats_y + px(64), font, &number, ink, Align::Left, 0);
             if let Some(previous) = data.previous.as_ref().filter(|_| !diagnostic) {
                 let delta = match index {
+                    0 if data.rush_hour.is_some() => {
+                        Some(1000. / summary.median_frame_ms - 1000. / previous.median_frame_ms)
+                    }
+                    _ if data.rush_hour.is_some() => None,
                     0 => Some(summary.mean_fps - previous.mean_fps),
                     3 => Some(summary.min_fps() - previous.min_fps()),
                     4 => Some(summary.fastest_1_percent_fps - previous.fastest_1_percent_fps),
@@ -551,16 +580,31 @@ pub(super) fn paint(
                 }
             }
         }
-        let cards = [
+        let cards = if let Some(rush) = &data.rush_hour {
+            [
+                ("P99 FRAME TIME", summary.p99_frame_ms),
+                ("MAX FRAME TIME", Some(summary.max_frame_ms)),
+                ("SIM TO PRESENT", rush.total.sim_to_present_p50_ms),
+                (
+                    "PEAK VRAM",
+                    rush.peak_vram_bytes.map(|n| n as f64 / 1073741824.),
+                ),
+            ]
+        } else { [
             ("P50 FRAME TIME", Some(summary.median_frame_ms)),
             ("P95 FRAME TIME", detail.p95_frame_ms),
             ("P99 FRAME TIME", summary.p99_frame_ms),
             ("MAX FRAME TIME", Some(summary.max_frame_ms)),
-        ];
+        ] };
         let card_width = (right - detail_x - px(24)) / 4;
         for (index, (label, value)) in cards.into_iter().enumerate() {
             let x = detail_x + index as i32 * (card_width + px(8));
-            let number = value.map_or_else(|| "–".into(), |value| format!("{value:.1} ms"));
+            let unit = if data.rush_hour.is_some() && index == 3 {
+                "GiB"
+            } else {
+                "ms"
+            };
+            let number = value.map_or_else(|| "–".into(), |value| format!("{value:.1} {unit}"));
             c.rect(x, body_top, card_width, px(56), RAISED);
             c.text(
                 x + px(8),
@@ -588,49 +632,86 @@ pub(super) fn paint(
             summary,
             [detail_x, body_top + px(72), right, facts_y - px(16)],
         );
-        c.text(
-            detail_x,
-            facts_y + px(12),
-            Font::Value,
-            "Hitches and run",
-            TEXT,
-            Align::Left,
-            0,
-        );
-        c.text(
-            detail_x,
-            facts_y + px(32),
-            Font::Label,
-            "Hitch: frame time > max(2× median, median + 8 ms)",
-            MUTED,
-            Align::Left,
-            0,
-        );
-        let facts_middle = detail_x + (right - detail_x) / 2;
-        let worst = detail
-            .worst_hitch_ms
-            .map_or_else(|| "–".into(), |ms| format!("{ms:.1} ms"));
-        let run = run_time_s(&data.windows).map_or_else(|| "–".into(), |s| format!("{s:.1} s"));
-        rows(
-            &mut c,
-            [detail_x, detail_x + px(112), facts_middle - px(8)],
-            facts_y + px(56),
-            px(24),
-            [
-                ("Hitches", stats.hitches.len().to_string()),
-                ("Worst hitch", worst),
-            ],
-        );
-        rows(
-            &mut c,
-            [facts_middle, facts_middle + px(112), right],
-            facts_y + px(56),
-            px(24),
-            [
-                ("Frame intervals", summary.interval_count.to_string()),
-                ("Run time", run),
-            ],
-        );
+        if let Some(rush) = &data.rush_hour {
+            c.text(
+                detail_x,
+                facts_y + px(12),
+                Font::Value,
+                "Driving vs. combat",
+                TEXT,
+                Align::Left,
+                0,
+            );
+            let [_, driving, _, combat, _] = &rush.scenes;
+            for (i, slice) in [(0, driving), (1, combat)] {
+                let y = facts_y + px(58 + i * 24);
+                c.text(detail_x, y, Font::Label, &slice.name, MUTED, Align::Left, 0);
+                for (column, title, value) in [
+                    (1, "MEDIAN FPS", slice.median_fps),
+                    (2, "1% LOW FPS", slice.low_1_percent_fps),
+                    (3, "WORST MS", slice.worst_frame_ms),
+                ] {
+                    let x = detail_x + (right - detail_x) * column / 3;
+                    if i == 0 {
+                        c.text(
+                            x,
+                            facts_y + px(32),
+                            Font::Label,
+                            title,
+                            MUTED,
+                            Align::Right,
+                            0,
+                        );
+                    }
+                    let text = value.map_or_else(|| "–".to_owned(), |v| format!("{v:.1}"));
+                    c.text(x, y, Font::Value, &text, TEXT, Align::Right, 0);
+                }
+            }
+        } else {
+            c.text(
+                detail_x,
+                facts_y + px(12),
+                Font::Value,
+                "Hitches and run",
+                TEXT,
+                Align::Left,
+                0,
+            );
+            c.text(
+                detail_x,
+                facts_y + px(32),
+                Font::Label,
+                "Hitch: frame time > max(2× median, median + 8 ms)",
+                MUTED,
+                Align::Left,
+                0,
+            );
+            let facts_middle = detail_x + (right - detail_x) / 2;
+            let worst = detail
+                .worst_hitch_ms
+                .map_or_else(|| "–".into(), |ms| format!("{ms:.1} ms"));
+            let run = run_time_s(&data.windows).map_or_else(|| "–".into(), |s| format!("{s:.1} s"));
+            rows(
+                &mut c,
+                [detail_x, detail_x + px(112), facts_middle - px(8)],
+                facts_y + px(56),
+                px(24),
+                [
+                    ("Hitches", stats.hitches.len().to_string()),
+                    ("Worst hitch", worst),
+                ],
+            );
+            rows(
+                &mut c,
+                [facts_middle, facts_middle + px(112), right],
+                facts_y + px(56),
+                px(24),
+                [
+                    ("Frame intervals", summary.interval_count.to_string()),
+                    ("Run time", run),
+                ],
+            );
+        }
 
         draw_timelines(
             &mut c,
@@ -656,12 +737,44 @@ pub(super) fn paint(
         .detail
         .as_ref()
         .map_or([None; 3], |detail| detail.segment_fps);
-    draw_segments(
-        &mut c,
-        &data.windows,
-        &segment_fps,
-        [left, route_y, graph_right, px(72)],
-    );
+    if let Some(rush) = &data.rush_hour {
+        let x = left + px(48);
+        for (i, scene) in rush.scenes.iter().enumerate() {
+            let start = x + (graph_right - x) * scene.start_s as i32 / rush.total.end_s as i32;
+            let end = x + (graph_right - x) * scene.end_s as i32 / rush.total.end_s as i32;
+            let ink = if i % 2 == 0 { ACCENT } else { TEXT };
+            c.rect(start, route_y + px(4), end - start - px(2), px(3), ink);
+            let text = c.fit_text(Font::Label, &scene.name, end - start - px(4));
+            c.text(
+                start,
+                route_y + px(26),
+                Font::Label,
+                &text,
+                ink,
+                Align::Left,
+                0,
+            );
+            let fps = scene
+                .median_fps
+                .map_or_else(|| "–".into(), |v| format!("{v:.1} fps"));
+            c.text(
+                start,
+                route_y + px(46),
+                Font::Label,
+                &fps,
+                MUTED,
+                Align::Left,
+                0,
+            );
+        }
+    } else {
+        draw_segments(
+            &mut c,
+            &data.windows,
+            &segment_fps,
+            [left, route_y, graph_right, px(72)],
+        );
+    }
 
     let extent_label = |extent: [u32; 2]| format!("{} × {}", extent[0], extent[1]);
     let system = [
@@ -693,9 +806,13 @@ pub(super) fn paint(
     ] {
         if facts.iter().any(|(_, value)| value.is_some()) {
             c.text(x, info_y + px(12), Font::Value, name, TEXT, Align::Left, 0);
+            let column = facts.iter()
+                .filter(|(label, value)| label.len() > 10 && value.is_some())
+                .map(|(label, _)| c.text_width(Font::Label, label, 0) + px(12))
+                .fold(px(80), i32::max);
             rows(
                 &mut c,
-                [x, x + px(80), end],
+                [x, x + column, end],
                 info_y + px(32),
                 px(20),
                 facts
@@ -754,6 +871,7 @@ fn rows<'a>(
 #[derive(Clone, Copy)]
 enum Metric {
     Fps,
+    FrameTime,
     Cpu,
     Gpu,
 }
@@ -761,6 +879,7 @@ enum Metric {
 impl Metric {
     fn value(self, frame: &FrameSample) -> Option<f64> {
         match self {
+            Self::FrameTime => Some(frame.frame_ns as f64 * 1e-6),
             Self::Fps => (frame.frame_ns != 0).then(|| 1e9 / frame.frame_ns as f64),
             Self::Cpu => frame.cpu_busy_ns.map(|ns| ns as f64 * 1e-6),
             Self::Gpu => frame.gpu_busy_ns.map(|ns| ns as f64 * 1e-6),
@@ -953,7 +1072,15 @@ fn draw_timelines(
 ) {
     let scale = f64::from(c.atlas.scale_milli) / 1000.0;
     let px = |value: i32| (f64::from(value) * scale).round() as i32;
-    let Some(timeline) = Timeline::new(&data.windows, x + px(48), right) else {
+    let measured = data
+        .windows
+        .iter()
+        .find(|window| window.segment == Segment::Measured);
+    let windows = match (&data.rush_hour, measured) {
+        (Some(_), Some(window)) => std::slice::from_ref(window),
+        _ => data.windows.as_slice(),
+    };
+    let Some(timeline) = Timeline::new(windows, x + px(48), right) else {
         return;
     };
     let plot_height = (bottom - y - px(120)) / 2;
@@ -964,12 +1091,17 @@ fn draw_timelines(
         .samples
         .iter()
         .filter(|frame| {
-            data.windows
+            windows
                 .iter()
                 .any(|window| window.segment == frame.segment && window.contains(frame.at_ns))
         })
         .collect();
-    let fps = plot_columns(&frames, Metric::Fps, |at| timeline.at_x(at));
+    let (title, metric) = if data.rush_hour.is_some() {
+        ("Frame time (ms)", Metric::FrameTime)
+    } else {
+        ("Frame rate (FPS)", Metric::Fps)
+    };
+    let primary = plot_columns(&frames, metric, |at| timeline.at_x(at));
     let cpu = plot_columns(&frames, Metric::Cpu, |at| timeline.at_x(at));
     let gpu = plot_columns(&frames, Metric::Gpu, |at| timeline.at_x(at));
     let busy_y = y + px(48) + plot_height;
@@ -977,7 +1109,7 @@ fn draw_timelines(
     let busy_top = busy_y + px(48);
     let note = format!("p5–p95 band · {SMOOTHING_MS} ms trailing mean");
     for (title, baseline) in [
-        ("Frame rate (FPS)", y + px(12)),
+        (title, y + px(12)),
         ("CPU and GPU busy (ms)", busy_y + px(12)),
     ] {
         let title = if diagnostic {
@@ -1016,7 +1148,7 @@ fn draw_timelines(
     );
 
     for (top, series) in [
-        (fps_top, &[(fps.as_slice(), ACCENT)][..]),
+        (fps_top, &[(primary.as_slice(), ACCENT)][..]),
         (
             busy_top,
             &[(cpu.as_slice(), TEXT), (gpu.as_slice(), ACCENT)][..],
@@ -1025,11 +1157,17 @@ fn draw_timelines(
         draw_plot(
             c,
             timeline,
-            &data.windows,
+            windows,
             hitches,
             series,
             [top, top + plot_height],
         );
+        if let Some(rush) = &data.rush_hour {
+            for scene in &rush.scenes[1..] {
+                let x = timeline.at_x(timeline.start_ns + scene.start_s as u64 * 1_000_000_000);
+                c.rect(x, top, px(1).max(1), plot_height, TEXT.alpha(92));
+            }
+        }
     }
     let last_y = busy_top + plot_height + px(16);
     for (at_x, label) in timeline.time_ticks() {
@@ -1409,6 +1547,7 @@ mod tests {
             samples.push(FrameSample {
                 at_ns: at,
                 frame_ns,
+                sim_to_present_ns: None,
                 cpu_busy_ns: Some(5_600_000 + (index * 1177 % 2137) * 1000),
                 gpu_busy_ns: Some(10_100_000 + (index * 7919 % 1733) * 1000),
                 segment: Segment::Warmup,
@@ -1447,6 +1586,7 @@ mod tests {
             samples.push(FrameSample {
                 at_ns: at,
                 frame_ns,
+                sim_to_present_ns: None,
                 cpu_busy_ns: Some(frame_ns * 32 / 100 + (index as u64 * 7_919 % 2_000_000)),
                 gpu_busy_ns: Some(frame_ns * 55 / 100 + (index as u64 * 1_177 % 1_500_000)),
                 segment: Segment::Measured,
@@ -1462,6 +1602,7 @@ mod tests {
             samples.push(FrameSample {
                 at_ns: at,
                 frame_ns,
+                sim_to_present_ns: None,
                 cpu_busy_ns: Some(6_100_000 + (index * 1177 % 2137) * 1000),
                 gpu_busy_ns: Some(11_300_000 + (index * 7919 % 1733) * 1000),
                 segment: Segment::Cooldown,
@@ -1477,6 +1618,7 @@ mod tests {
                 .map(|sample| sample.frame_ns + 650_000),
         );
         Results {
+            rush_hour: None,
             origin: BenchmarkOrigin::CommandLine,
             samples,
             windows: vec![
@@ -1620,6 +1762,7 @@ mod tests {
         let sample = |at_ns, frame_ns| FrameSample {
             at_ns,
             frame_ns,
+            sim_to_present_ns: None,
             cpu_busy_ns: Some(10_000_000),
             gpu_busy_ns: None,
             segment: Segment::Measured,
@@ -1687,6 +1830,7 @@ mod tests {
             .map(|(index, busy_ms)| FrameSample {
                 at_ns: (index as u64 + 1) * 300_000_000,
                 frame_ns: 300_000_000,
+                sim_to_present_ns: None,
                 cpu_busy_ns: busy_ms.map(|ms| ms * 1_000_000),
                 gpu_busy_ns: None,
                 segment: Segment::Measured,
@@ -1713,6 +1857,7 @@ mod tests {
             .map(|index| FrameSample {
                 at_ns: (index as u64 + 1) * 1_000_000,
                 frame_ns: 1_000_000,
+                sim_to_present_ns: None,
                 cpu_busy_ns: Some(if index == 15 { 14_000_000 } else { 3_000_000 + index as u64 * 100_000 }),
                 gpu_busy_ns: None,
                 segment: Segment::Measured,

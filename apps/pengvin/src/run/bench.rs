@@ -16,6 +16,8 @@ const UNFINISHED: u8 = 15;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Bench {
+    #[value(help = "City traffic, a shootout and a high-speed highway escape.")]
+    RushHour,
     /// The seven stops of the tour, the camera turned once around at each: about 2 minutes.
     Tour,
     /// The tour, taking the pistol at each stop, then aiming and firing through the turn.
@@ -47,6 +49,7 @@ impl Bench {
                 weapon_wheel: Some(Some(Wheel::At(0.0, 1.0))),
                 ..tour(Tours::Tour)
             },
+            Self::RushHour => route(Route::RushHour),
             Self::Downtown => route(Route::Downtown),
             Self::Spin | Self::Stability => ScriptLayer {
                 spin: Some(if self == Self::Stability { 1_200_000 } else { SPIN_MS }),
@@ -59,6 +62,9 @@ impl Bench {
     pub fn flag(self) -> Flag {
         let mut layer = SettingsLayer::default();
         layer.audio.mute = Some(true);
+        if self == Self::RushHour {
+            layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
+        }
         layer.display.hud = Some(false);
         layer.run.precompile = Some(Precompile::All);
         layer.dev.keys.menu = Some(Some(

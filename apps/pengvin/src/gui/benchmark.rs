@@ -1,8 +1,6 @@
 //! The benchmark tab: the exports the checkout wrote, the export the details page reads, and the one a
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -81,51 +79,7 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
         .and_then(|stem| stem.to_str())
         .filter(|stem| run_id_shaped(stem))
         .ok_or_else(|| "not a benchmark run export".to_owned())?;
-    let bytes = std::fs::read(source).map_err(|error| format!("{}: {error}", source.display()))?;
-    crate::benchmark::export::validated_export(&bytes, run_id)?;
-    if same_file(source, destination) {
-        return Err("that is the run's own export file; choose another name".into());
-    }
-    let directory = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    temporary
-        .write_all(&bytes)
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    // A shared export is readable like the one the checkout wrote, not owner-only like a temp file.
-    temporary
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o644))
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
-    temporary
-        .persist(destination)
-        .map(|_| ())
-        .map_err(|error| format!("{}: {}", destination.display(), error.error))
-}
-
-/// Whether `source` and `destination` are the same file, including the inode a hard link shares.
-fn same_file(source: &Path, destination: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    if let (Ok(source), Ok(destination)) = (
-        std::fs::canonicalize(source),
-        std::fs::canonicalize(destination),
-    ) && source == destination
-    {
-        return true;
-    }
-    let (Ok(source), Ok(destination)) = (std::fs::metadata(source), std::fs::metadata(destination))
-    else {
-        return false;
-    };
-    source.dev() == destination.dev() && source.ino() == destination.ino()
+    crate::benchmark::export::copy_saved(source, run_id, destination)
 }
 
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.

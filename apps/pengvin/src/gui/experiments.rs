@@ -2644,6 +2644,7 @@ fn admin_experiment(
     }
     if !device && !compilation {
         let route = match scenario {
+            "rush_hour" => "Rush hour".into(),
             "citysweep" => "City sweep".into(),
             _ => capitalized(&settings["scenario"]),
         };

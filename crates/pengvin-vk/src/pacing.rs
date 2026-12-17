@@ -134,6 +134,7 @@ pub(crate) struct StatisticsEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub(crate) target: Target,
+    pub(crate) sim_to_present_ns: Option<u64>,
 }
 
 struct State {
@@ -141,6 +142,7 @@ struct State {
     period_us: u32,
     /// The interval PengVIn's settings ask for in its place.
     asked: Option<u64>,
+    benchmark_uncapped: bool,
     origin_phase: u64,
     sim_phase: u64,
     /// When the present before was authorised.
@@ -165,6 +167,7 @@ impl State {
         State {
             period_us: 0,
             asked: None,
+            benchmark_uncapped: false,
             origin_phase: 0,
             sim_phase: 0,
             last_present: 0,
@@ -181,6 +184,9 @@ impl State {
     }
 
     fn interval(&self) -> u64 {
+        if self.benchmark_uncapped {
+            return 0;
+        }
         self.asked.unwrap_or_else(|| interval_for(self.period_us))
     }
 
@@ -308,6 +314,10 @@ impl Policy {
 
     pub(crate) fn set_frame_interval(&self, period_us: u32) {
         self.state().period_us = period_us;
+    }
+
+    pub(crate) fn set_benchmark_uncapped(&self, active: bool) {
+        self.state().benchmark_uncapped = active;
     }
 
     pub(crate) fn set_asked(&self, asked: Option<u64>) {
@@ -496,7 +506,12 @@ impl Policy {
         let at = arrived.max(deadline);
         st.last_present = at;
         st.unshown += 1;
-        Plan { target: st.schedule.plan(at, requested) }
+        Plan {
+            target: st.schedule.plan(at, requested),
+            sim_to_present_ns: (sim_wake != 0)
+                .then(|| arrived.checked_sub(sim_wake))
+                .flatten(),
+        }
     }
 
     /// The present authorised as `plan` went to the swapchain as `id`: its feedback is matched to its target.

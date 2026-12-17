@@ -61,6 +61,10 @@ impl Save {
             .store(blobs)
     }
 
+    pub fn local() -> Option<Self> {
+        Self::cached().or_else(|| Self::read(&storage::root().join("benchmark-save")).ok())
+    }
+
     pub fn cached() -> Option<Self> {
         Self::read(&storage::cache().join("saves").join(ID)).ok()
     }

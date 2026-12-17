@@ -4,6 +4,7 @@ pub const VERSION: u32 = 1;
 
 pub mod benchmark;
 pub mod instruments;
+pub mod rush_hour;
 pub mod scene;
 pub mod view;
 pub use instruments::{Instruments, Readings, metric, parameter};
@@ -40,6 +41,7 @@ pub enum Task {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
+    RushHour,
     Downtown,
     Stability,
     Spin,
@@ -280,6 +282,8 @@ pub struct PresentWork {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresentTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_to_present_ns: Option<u64>,
     pub cpu_busy_ns: Option<u64>,
     pub gpu_busy_ns: Option<u64>,
     pub gpu_span_ns: Option<u64>,

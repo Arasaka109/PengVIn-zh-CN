@@ -95,7 +95,7 @@ fn hud_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
     let (verdict, reasons) = match verdict {
         Verdict::Yes => (ResultsVerdict::Yes, Vec::new()),
         Verdict::No { reasons } if reasons.as_slice() == [crate::benchmark::Reason::Uncertified] => {
-            return (ResultsVerdict::No, vec!["Route check only. Run again for a score.".into()]);
+            return (ResultsVerdict::RouteCheck, vec!["Run again for a score.".into()]);
         }
         Verdict::No { reasons } => (ResultsVerdict::No, reasons),
     };
@@ -142,6 +142,7 @@ fn show_benchmark_results(results: BenchmarkResults) {
     let graphics = MenuGraphics::current();
     let handle = pengvin_gpu::hud::show_benchmark_results(
         Results {
+            rush_hour: results.rush_hour,
             origin: results.origin,
             samples: results.samples,
             windows: results.windows,
@@ -337,7 +338,7 @@ fn finish_play() {
 fn route_run() -> bool {
     matches!(
         pengvin_loader::settings::settings().script.as_ref().map(|s| &s.route),
-        Some(pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
+        Some(pengvin_loader::route::Route::RushHour | pengvin_loader::route::Route::Downtown | pengvin_loader::route::Route::Flight(_))
     )
 }
 
@@ -1473,6 +1474,7 @@ mod tests {
         // The payload carries the history: the global flight is already over when the card is built.
         pengvin_core::hud::finish_flight();
         let mut results = BenchmarkResults {
+            rush_hour: None,
             run_id: "fixture".into(),
             origin: pengvin_loader::script_hook::BenchmarkOrigin::InGame,
             samples: Vec::new(),

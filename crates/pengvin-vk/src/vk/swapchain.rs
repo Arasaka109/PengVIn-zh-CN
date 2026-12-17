@@ -1,6 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
-use crate::frame::{CompositionClock, CompositionQuery, CompositionTiming, HudPresent, PresentAttempt};
+use crate::frame::{
+    CompositionClock, CompositionQuery, CompositionTiming, PresentAttempt, PresentMetrics,
+};
 use crate::pacing::Target;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -1661,7 +1663,10 @@ impl SwapchainPresenter {
             Some(over)
         });
         let mut curtain = false;
-        let mut hud = HudPresent::default();
+        let mut hud = PresentMetrics {
+            sim_to_present_ns: plan.and_then(|p| p.sim_to_present_ns),
+            ..PresentMetrics::default()
+        };
         let mut hud_query = false;
         let mut shown_hud = crate::hud::HeldPanels::default();
         let mut recorded = None;

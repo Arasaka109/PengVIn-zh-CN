@@ -240,6 +240,39 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
     }
 }
 
+pub(crate) fn benchmark_profile(
+    plan: &Plan,
+    child: &mut TitleHandoff,
+) -> Result<tempfile::TempDir, Failure> {
+    let temp = tempfile::Builder::new()
+        .prefix("pengvin-benchmark-")
+        .tempdir()
+        .at("benchmark saves")?;
+    let game = plan.game.path();
+    let shared = pengvin_experiments::BenchmarkSave::local();
+    let local;
+    let story = match &shared {
+        Some(story) => story.blobs(),
+        None => {
+            local = pengvin_hle::modules::benchmark_autosave(game, &plan.settings.paths.saves)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Failure::Config(
+                            "Rush hour needs a story autosave or the benchmark save.".into(),
+                        )
+                    } else {
+                        Failure::Config(format!("Could not read the story autosave: {e}"))
+                    }
+                })?;
+            (local.0.as_slice(), local.1.as_slice())
+        }
+    };
+    pengvin_hle::modules::install_experiment_profile(game, temp.path(), Some(story))
+        .at("benchmark profile")?;
+    child.settings.paths.saves = pengvin_core::paths::Place::new(temp.path());
+    Ok(temp)
+}
+
 #[derive(Default)]
 struct Wanted<'a> {
     evidence: bool,
@@ -266,6 +299,7 @@ pub(crate) fn measure(
     use pengvin_core::measurement::Route;
     let (bench, scene) = match route {
         Route::Tour | Route::Visual => (None, Some(scene::measurement()?)),
+        Route::RushHour => (Some(Bench::RushHour), None),
         Route::Downtown => (Some(Bench::Downtown), None),
         Route::Stability => (Some(Bench::Stability), None),
         Route::Spin => (Some(Bench::Spin), None),
@@ -432,6 +466,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     record::clear_gpu_dumps(&plan.gpus);
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
+    let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
+        .then(|| benchmark_profile(plan, &mut spec.handoff))
+        .transpose()?;
     spec.handoff.allocations = wanted.allocations;
     spec.handoff.study_gpu = wanted.study_gpu;
     spec.handoff.measurement = wanted.evidence;

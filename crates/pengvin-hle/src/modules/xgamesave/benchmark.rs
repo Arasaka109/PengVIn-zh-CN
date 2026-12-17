@@ -66,15 +66,50 @@ fn record(name: &str, label: &str, kind: u32, payload: &[u8]) -> (Vec<u8>, [u8; 
     (data, header)
 }
 
+fn profile_root(game: &Path, saves: &Path) -> std::path::PathBuf {
+    let title = crate::runtime::Title::from_dir(game).id;
+    saves
+        .join(format!("{title:08X}/saves/{:016X}", xuser::XUID))
+        .join("00000000-0000-0000-0000-00007952987a")
+}
+
+pub fn benchmark_autosave(game: &Path, saves: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let dir = container_dir(&profile_root(game, saves), "SARC0000");
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(id) = entry.file_name().to_str().and_then(super::version_number)
+        {
+            versions.push((id, entry.path()));
+        }
+    }
+    versions.sort_unstable_by_key(|(number, _)| std::cmp::Reverse(*number));
+    for (_, dir) in versions {
+        let Some((name, _, blobs)) = super::load(&dir)? else {
+            continue;
+        };
+        if name != "SARC0000" {
+            continue;
+        }
+        let read = |name: &str| -> io::Result<Vec<u8>> {
+            let index = blobs
+                .iter()
+                .position(|key| key == name)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            fs::read(dir.join(index.to_string()))
+        };
+        return Ok((read("Save Game Data")?, read("Save Game Header")?));
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 pub fn install_experiment_profile(
     game: &Path,
     saves: &Path,
     story: Option<(&[u8], &[u8])>,
 ) -> io::Result<()> {
-    let title = crate::runtime::Title::from_dir(game).id;
-    let root = saves
-        .join(format!("{title:08X}/saves/{:016X}", xuser::XUID))
-        .join("00000000-0000-0000-0000-00007952987a");
+    let root = profile_root(game, saves);
     let write = |name: &str, data: &[u8], header: &[u8]| -> io::Result<()> {
         let container = container_dir(&root, name);
         fs::create_dir_all(&container)?;

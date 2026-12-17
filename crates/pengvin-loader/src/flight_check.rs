@@ -108,9 +108,7 @@ pub fn check_route(route: &Path, geometry: Option<&Path>) -> Result<RouteReport,
     check_source(&source, geometry)
 }
 
-pub fn check_builtin_route() -> Result<RouteReport, Error> {
-    check_source(crate::route::flight::BENCHMARK_ROUTE, None)
-}
+pub use crate::route::rush_hour::{GameplayReport, check as check_builtin_route};
 
 fn check_source(source: &str, geometry: Option<&Path>) -> Result<RouteReport, Error> {
     let areas = parse_route(source).map_err(Error::InvalidRoute)?;

@@ -91,6 +91,13 @@ pub(crate) enum Native {
     SetEntityAngularVelocity,
     SetEntityCompletelyDisableCollision,
     IsPedJumping,
+    IsVaulting,
+    Impact,
+    DriverOfVehicle,
+    SetEntityCoordsNoOffsetDeferred,
+    PreserveClip,
+    ClearPedTasks,
+    ReleaseEntity,
     SetTimecycleModifier,
     SetTimecycleModifierStrength,
     GetTimecycleModifierIndex,
@@ -125,9 +132,55 @@ pub(crate) enum Native {
     SetRandomVehicleDensityThisFrame,
     SetParkedVehicleDensityThisFrame,
     ClearArea,
+    MinMove,
+    ResetMinMove,
+    ResetMove,
+    Junction,
+    Green,
+    ResetJunction,
+    IsRunning,
+    IsSprinting,
+    SetMoveBlend,
+    LockState,
+    VehicleNeedsKeys,
+    VehicleNeverUnlocks,
+    EngineRunning,
+    Rain,
+    GetEntityVelocity,
+    NearbyVehicles,
+    DoesEntityExist,
     ProbeRay,
     ProbeSweep,
     ProbeResult,
+    GiveWeapon,
+    SelectWeapon,
+    CurrentWeapon,
+    CarryingWeapon,
+    WeaponAmmoType,
+    SetAmmo,
+    AmmoCount,
+    IsReloading,
+    IsCop,
+    ReportSpotted,
+    OnFire,
+    NearbyPeds,
+    IsDead,
+    InCombat,
+    WantedIncident,
+    DispatchPolice,
+    OwnsWeapon,
+    CurrentWeaponId,
+    ClipAmmo,
+    SetClipAmmo,
+    RemoveWeapon,
+    ExplosionNearby,
+    LastVehicle,
+    PopulationType,
+    PassengerCapacity,
+    SeatOccupant,
+    IsPlayer,
+    DispatchAlways,
+    DispatchDelay,
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
@@ -463,7 +516,63 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 10] = [
     ),
     (Native::ClearArea, "CLEAR_AREA", 0x1588_2A4E_C477_D569, 0x3E8_2F40),
 ];
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 53] = [
+    (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
+    (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
+    (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
+    (Native::PopulationType, "GET_ENTITY_POPULATION_TYPE", 0x4928_47A4_521D_779D, 0x3C0_A5A0),
+    (Native::PassengerCapacity, "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", 0xEA19_D1F9_563A_A0E3, 0x4A8_4370),
+    (Native::SeatOccupant, "GET_PED_IN_VEHICLE_SEAT", 0x8F49_AC99_44BF_22DD, 0x4A8_5110),
+    (Native::IsPlayer, "IS_PED_A_PLAYER", 0x7393_4974_EDAC_B3CB, 0x4BC_FB50),
+    (Native::ExplosionNearby, "IS_EXPLOSION_IN_SPHERE", 0x27D3_446F_29D2_27B9, 0x3C0_E9D0),
+    (Native::WantedIncident, "_GET_WANTED_INCIDENT_FOR_PED", 0xC608_3B9E_AAA4_6238, 0x3E8_8160),
+    (Native::DispatchPolice, "SET_DISPATCH_COPS_FOR_PLAYER", 0x7042_B9CC_AD69_C9EC, 0x3E9_0440),
+    (Native::OwnsWeapon, "HAS_PED_GOT_WEAPON", 0x770B_D743_7213_4FD0, 0x4A8_81D0),
+    (Native::CurrentWeaponId, "_GET_CURRENT_PED_WEAPON_GUID", 0xC498_B5E2_4B6D_E1D7, 0x4A8_28E0),
+    (Native::ClipAmmo, "GET_AMMO_IN_CLIP_BY_INVENTORY_UID", 0x767F_0AE9_9870_FF7A, 0x4A8_1CC0),
+    (Native::SetClipAmmo, "SET_AMMO_IN_CLIP", 0x29A3_4B68_232D_56CB, 0x4A8_E1C0),
+    (Native::RemoveWeapon, "_REMOVE_WEAPON_FROM_PED_BY_GUID", 0x6E7E_EB7A_AE3C_48EA, 0x4A8_D3D0),
+    (Native::GiveWeapon, "_GIVE_WEAPON_TO_PED_WITH_OPTIONS", 0xF6B9_0B9A_3B4F_8493, 0x4A8_7F20),
+    (Native::SelectWeapon, "SET_CURRENT_PED_WEAPON", 0xAB68_83F3_5209_6D4D, 0x4A8_ECA0),
+    (Native::CurrentWeapon, "GET_CURRENT_PED_WEAPON", 0x465F_E2AB_C578_1BB4, 0x4A8_2950),
+    (Native::CarryingWeapon, "IS_PED_CARRYING_WEAPON", 0x2BD7_4AAD_0D65_E791, 0x4A8_92B0),
+    (Native::WeaponAmmoType, "GET_PED_AMMO_TYPE_FROM_WEAPON", 0xCD94_608B_8015_2C74, 0x4A8_4FB0),
+    (Native::SetAmmo, "SET_PED_AMMO_BY_TYPE", 0xEE18_9281_A02E_1E0F, 0x4A9_0910),
+    (Native::AmmoCount, "GET_PED_AMMO_BY_TYPE", 0xAA86_B93E_C62D_DFCE, 0x4A8_4F50),
+    (Native::IsReloading, "IS_PED_RELOADING", 0x739B_A6AE_DB4E_FF39, 0x4BD_1550),
+    (Native::IsCop, "_IS_PED_A_COP", 0xCC53_2654_BF7A_E433, 0x3E8_C080),
+    (Native::ReportSpotted, "REPORT_POLICE_SPOTTED_PLAYER", 0x0596_3394_3433_08C0, 0x3E8_F3C0),
+    (Native::OnFire, "IS_ENTITY_ON_FIRE", 0x31DA_83C1_E428_3C8E, 0x3C0_E2C0),
+    (Native::NearbyPeds, "GET_PED_NEARBY_PEDS", 0x8173_B594_DC07_0A03, 0x4BC_B640),
+    (Native::IsDead, "IS_ENTITY_DEAD", 0x18AF_B445_82A4_E077, 0x3C0_DDB0),
+    (Native::InCombat, "IS_PED_IN_COMBAT", 0x9959_D871_B7A6_0E03, 0x3CD_46A0),
+    (Native::MinMove, "SET_PED_MIN_MOVE_BLEND_RATIO", 0x966C_42A6_58E1_B4E8, 0x4BD_A030),
+    (Native::ResetMinMove, "_CLEAR_PED_MIN_MOVE_BLEND_RATIO", 0xE15F_C0E5_0D63_2A34, 0x4BC_8200),
+    (Native::ResetMove, "_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO", 0xE0B3_2438_927A_18FF, 0x44B_D390),
+    (Native::Junction, "_GET_JUNCTION_ID_CLOSEST_TO_COORDS", 0x59B3_347D_71B7_FBF2, 0x445_E220),
+    (Native::Green, "_ENABLE_EXCLUSIVE_JUNCTION_ENTRANCE_PRIORITY", 0xC8F7_12EF_9443_56CC, 0x445_D440),
+    (Native::ResetJunction, "_CLEAR_JUNCTION_OVERRIDE", 0xC49E_C99C_F953_A24B, 0x445_CE90),
+    (Native::IsRunning, "IS_PED_RUNNING", 0xE890_D75D_3AD7_9003, 0x44C_1430),
+    (Native::IsSprinting, "IS_PED_SPRINTING", 0xD3F0_3E97_A81B_A832, 0x44C_14B0),
+    (Native::PreserveClip, "_SET_PED_INFINITE_AMMO_CLIP", 0x4943_58BE_0455_E1F9, 0x4A9_0C30),
+    (Native::ClearPedTasks, "CLEAR_PED_TASKS_IMMEDIATELY", 0x834C_DF67_555C_B075, 0x44B_D5C0),
+    (Native::ReleaseEntity, "SET_ENTITY_AS_NO_LONGER_NEEDED", 0xE9D4_698B_B68E_2D07, 0x3C1_3010),
+    (Native::Impact, "_GET_COLLISION_INTENSITY", 0x9DDC_7D7B_92A7_E980, 0x3C0_8FF0),
+    (Native::SetEntityCoordsNoOffsetDeferred, "_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED", 0x8A3B_B2FC_B350_7760, 0x3CD_7220),
+    (Native::DriverOfVehicle, "GET_DRIVER_OF_VEHICLE", 0x9C81_75D8_D69C_4A3E, 0x4A8_2E70),
+    (Native::IsVaulting, "IS_PED_VAULTING", 0x0A8C_F4A1_EE83_8F2E, 0x4BD_1CD0),
+    (Native::SetMoveBlend, "SET_PED_DESIRED_MOVE_BLEND_RATIO", 0x8E96_ED3A_E167_D537, 0x44C_3900),
+    (Native::LockState, "SET_VEHICLE_DOORS_LOCKED", 0xF8A2_AA26_6908_7595, 0x4A9_2FE0),
+    (Native::VehicleNeedsKeys, "_SET_VEHICLE_NEEDS_KEYS", 0xE0EF_4FFB_6A7C_23C7, 0x4A9_3EA0),
+    (Native::VehicleNeverUnlocks, "_SET_VEHICLE_NEVER_UNLOCKS", 0xEF71_85CF_3B34_C7C6, 0x4A9_3F00),
+    (Native::EngineRunning, "GET_IS_VEHICLE_ENGINE_RUNNING", 0xD336_13CF_E552_CF8A, 0x4A8_39C0),
+    (Native::Rain, "SET_RAIN", 0xD97C_F029_E6C2_03FA, 0x3E9_13F0),
+    (Native::GetEntityVelocity, "GET_ENTITY_VELOCITY", 0x2730_6B56_B7FA_2D4E, 0x3C0_AAB0),
+    (Native::NearbyVehicles, "GET_PED_NEARBY_VEHICLES", 0x05DE_F27D_3007_9634, 0x4BC_B6A0),
+    (Native::DoesEntityExist, "DOES_ENTITY_EXIST", 0xD1F0_E988_2BD4_2914, 0x3C0_7510),
+];
 const TOTAL_NATIVES: usize = NATIVES.len()
+    + DRIVING_NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
@@ -483,6 +592,7 @@ fn native_name(index: usize) -> &'static str {
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
         .chain(&WORLD_NATIVES)
+        .chain(&DRIVING_NATIVES)
         .chain(&CANDIDATES)
         .nth(index)
         .map_or("?", |e| e.1)
@@ -1340,7 +1450,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let running = |t: usize| t != 0 && ((t + THREAD_CALLS) as *const u32).read() != 0;
         let eligible = if thread == 0 || ((block + TLS_VM_READY) as *const u8).read() == 0 {
             false
-        } else if hook.downtown || hook.presence || hook.asi {
+        } else if hook.downtown || hook.presence || hook.asi || hook.flight {
             // Do not enter from recursive interpreter calls.
             was == thread && ((thread + THREAD_CALLS) as *const u32).read() == 1
         } else {
@@ -1386,7 +1496,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 }
                 return None;
             }
-        } else if !hook.presence && !hook.asi {
+        } else if !hook.presence && !hook.asi && !hook.flight {
             current.write(thread);
             id.write(thread_id);
         }
@@ -1417,7 +1527,8 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let mod_spawn_active = poll_mod_vehicle_spawn(ped != 0, &natives);
         let keep_unlatched = observer_wants_more || mod_spawn_active;
         let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
-        if !keep_unlatched && mod_done {
+        let flight = hook.flight && crate::route::flight::requested();
+        if !flight && !keep_unlatched && mod_done {
             hook.stub.last_frame().store(frame, Ordering::Relaxed);
         }
         if tick_world && !hook.downtown && crate::route::tour::wants_chain() {
@@ -1438,7 +1549,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 hook.stub.hold();
             }
         } else {
-            if hook.flight && crate::route::flight::requested() {
+            if flight {
                 if tick_world {
                     crate::route::flight::service_benchmark_results();
                     if let Some(landing) = LANDING_GAMEPLAY.get()
@@ -1449,7 +1560,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                         (landing.observe)(crate::route::flight::benchmark_gameplay_ready(ped != 0, &natives));
                     }
                 }
-                let (active, exit) =
+                let (active, looking, exit) =
                     crate::route::flight::tick(frame, ped != 0, &natives, tick_world);
                 if tick_world
                     && ped != 0
@@ -1459,8 +1570,10 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 {
                     probe.tick(frame, &natives);
                 }
-                if active {
+                if !looking && (active || (!keep_unlatched && mod_done)) {
                     hook.stub.last_frame().store(frame, Ordering::Relaxed);
+                }
+                if active {
                     return exit;
                 }
                 if hook.holdable && tick_world && !crate::mods::ticking() {
@@ -1767,7 +1880,7 @@ unsafe fn install(
         bail!("the mapped header's timestamp is {mapped}, not {TIMESTAMP}");
     }
     let size = info.size_of_image as usize;
-    let (site, expected): (usize, &[u8]) = if downtown || presence || asi {
+    let (site, expected): (usize, &[u8]) = if downtown || presence || asi || flight {
         (SCRIPT_INTERPRET, &SCRIPT_INTERPRET_HEAD)
     } else {
         (SCRIPT_CALL, &SCRIPT_CALL_HEAD)
@@ -1801,13 +1914,14 @@ unsafe fn install(
         )
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
         .chain(LOADING_NATIVES.iter().filter(|_| flight || downtown || checking_view))
-        .chain(STARTUP_NATIVES.iter().filter(|_| downtown || checking_view))
-        .chain(CAMERA_NATIVES.iter().filter(|_| camera || checking_view))
+        .chain(STARTUP_NATIVES.iter().filter(|_| downtown || flight || checking_view))
+        .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
+        .chain(DRIVING_NATIVES.iter().filter(|_| flight))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         (presence && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
-            || (flight && matches!(native.0, Native::GetWeather))
+            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed))
     });
     let active = active.chain(extra_menu);
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
@@ -1852,7 +1966,7 @@ unsafe fn install(
         }
         Some(std::sync::Mutex::new(probe))
     });
-    if downtown || asi {
+    if downtown || asi || flight {
         for (rva, expected) in [
             (
                 crate::route::downtown::PIN,

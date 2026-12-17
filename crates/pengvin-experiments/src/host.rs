@@ -1264,6 +1264,7 @@ impl Host {
 fn minimum_seconds(exp: &Experiment) -> i64 {
     use model::Scenario::*;
     let per = match exp.settings.scenario {
+        RushHour => i64::from(pengvin_core::measurement::rush_hour::RUN_SECONDS),
         Downtown => 320,
         ShaderReplay if exp.settings.timed() => 320,
         Spin => 60,
