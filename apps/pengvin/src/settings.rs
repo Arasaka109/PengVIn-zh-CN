@@ -29,6 +29,7 @@ use crate::run::failure::Failure;
 pub(crate) mod experiments;
 pub(crate) mod layout;
 pub(crate) mod retired;
+pub(crate) mod transfer;
 
 pub use experiments::{Decided, Experiments, Launch, Switch, slot2_demand};
 

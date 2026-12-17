@@ -3188,7 +3188,8 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         }
     }
 
-    const PAGES: u64 = 160;
+    const DIRECT_PAGES: u64 = 512;
+    const PAGES: u64 = DIRECT_PAGES + 8;
     let mut ram = Ram::one(PAGES, 5);
     // Add an aliased card view for the last 8 pages so both exclusive and aliased paths run.
     let alias_at = T + (PAGES + 16) * P;
@@ -3233,8 +3234,6 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
     );
 
-    // Mutate across all 160 pages (partial writes, full zeroing, unchanged pages, aliased pages)
-    // to exercise parallel worker-direct diff + in-place shadow updates.
     for p in 0..PAGES {
         if p % 5 == 0 {
             continue;
@@ -3270,9 +3269,10 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
     );
 
-    // A send_direct failure after in-place shadow writes must invalidate those shadows so the retry
-    // still sends every mutated page to the card.
-    for p in 0..96 {
+    // Write across the page 0/1 boundary so the staged region merges across pages, and dirty
+    // 512 pages so workers take the direct in-place shadow path.
+    title.borrow_mut().ram.write(1, P - 4, &[0xAB; 8]);
+    for p in 0..DIRECT_PAGES {
         let off = p * P;
         title.borrow_mut().ram.write(1, off + 256, &[0xDD; 24]);
         marks.wrote(T + off, P);
@@ -3283,6 +3283,7 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         Err(-2),
         "failed send_direct must propagate error"
     );
+    assert!(!feed.inner().pages.owed.0.is_empty());
     card.borrow_mut().refuse = None;
     feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
     assert_eq!(
@@ -3292,7 +3293,7 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
     );
 
     // Same invariant when send_direct returns SendResult::Wait (ring full).
-    for p in 0..96 {
+    for p in 0..DIRECT_PAGES {
         let off = p * P;
         title.borrow_mut().ram.write(1, off + 512, &[0xEE; 24]);
         marks.wrote(T + off, P);
@@ -3303,10 +3304,11 @@ fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
         feed.flush(&|| (Vec::new(), None), &lanes, &held),
         Ok(Flushed::Wait(CLOCK, 1))
     ));
+    assert!(!feed.inner().pages.owed.0.is_empty());
+    card.borrow_mut().write(T + 64, &[0x99; 4]);
+    title.borrow_mut().ram.write(1, 512, &[0xAA; 4]);
     feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
-    assert_eq!(
-        card.borrow().bytes(T, PAGES * P),
-        title.borrow().ram.bytes(1, 0, PAGES * P),
-        "retry after SendResult::Wait must resend pages whose shadows were updated in place"
-    );
+    let mut expected = title.borrow().ram.bytes(1, 0, PAGES * P);
+    expected[64..68].fill(0x99);
+    assert_eq!(card.borrow().bytes(T, PAGES * P), expected);
 }

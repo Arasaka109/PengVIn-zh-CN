@@ -178,7 +178,7 @@ fn resettable(resolved: &Resolved, graphics: &[graphics_ui::Row]) -> Result<BTre
 }
 
 /// A setting's group from the layout; a diagnostic one keeps its section's.
-fn group(entry: &Entry) -> &'static str {
+pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
@@ -400,7 +400,7 @@ fn readable_word(word: &str, home: &Path) -> String {
     format!("{}/…/{}{tail}", parts[0], parts[parts.len() - 2..].join("/"))
 }
 
-fn plain(value: &toml::Value) -> String {
+pub(super) fn plain(value: &toml::Value) -> String {
     match value {
         toml::Value::String(text) => text.clone(),
         other => other.to_string(),

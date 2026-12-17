@@ -671,9 +671,25 @@ fn write_to_title_ram(va: u64, layout: ConsoleLinearLayout, src: &[u8]) -> bool 
     let Ok(pinned) = pengvin_linux::mem::pin(va as usize, total, pengvin_linux::mem::Access::ReadWrite) else {
         return false;
     };
+    let tight = layout.copy_bytes == layout.buffer_bytes;
+    // Compare before opening so an identical readback does not dirty watched pages for the feed.
+    // The title's own write watch must still observe same-value stores.
+    if tight
+        && pengvin_linux::mem::reservation(va as usize).is_some_and(|held| {
+            (va as usize)
+                .checked_add(total)
+                .is_some_and(|end| end <= held.range.end)
+                && !pengvin_win32::watch::title_watches_shell(held.shell)
+        })
+    {
+        // SAFETY: the pin covers the readable destination until the comparison is complete.
+        let current = unsafe { std::slice::from_raw_parts(va as *const u8, total) };
+        if current == &src[..total] {
+            return true;
+        }
+    }
     // Opening padded rows could mark pages that contain only padding as dirty.
-    let opened = (layout.copy_bytes == layout.buffer_bytes)
-        .then(|| pengvin_linux::mem::dirty::open(va as usize, total));
+    let opened = tight.then(|| pengvin_linux::mem::dirty::open(va as usize, total));
     // SAFETY: the pin holds `[va, va + total)` mapped read-write until it drops, and
     // `copy_linear_rows` writes only the exact console-linear pixel rows within `total` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, total) };
@@ -1338,6 +1354,54 @@ mod tests {
 
         assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x2)).is_none());
         assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x0)).is_none());
+    }
+
+    #[test]
+    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
+    fn repeated_readback_only_dirties_identical_bytes_for_the_titles_own_watch() {
+        use pengvin_linux::mem::{PAGE, dirty};
+        use pengvin_win32::winmem as mem;
+
+        let layout = crate::resource::console_linear_layout(&linear_desc(256, 4, 41, 5)).unwrap();
+        for (kind, watch) in [
+            (0, Some(dirty::Faults::Afforded)),
+            (0, Some(dirty::Faults::Every)),
+            (mem::MEM_WRITE_WATCH, None),
+        ] {
+            // SAFETY: ask for a new read-write page at an address chosen by the allocator.
+            let ptr = unsafe {
+                mem::VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | kind,
+                    mem::PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null());
+            let at = ptr as usize;
+            if let Some(faults) = watch {
+                dirty::watch(at, faults).unwrap();
+            }
+            let written = || dirty::written(at, PAGE, true, 1).unwrap().pages;
+            // SAFETY: this test owns the full page until VirtualFree.
+            let last_byte = || unsafe { *ptr.cast::<u8>().add(PAGE - 1) };
+            written();
+            let mut pixels = vec![0; PAGE];
+            pixels[PAGE - 1] = 7;
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(written(), [at]);
+            assert_eq!(last_byte(), 7);
+
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(written().is_empty(), kind == 0, "kind = {kind:#x} watch = {watch:?}");
+
+            pixels[PAGE - 1] = 8;
+            assert!(write_to_title_ram(at as u64, layout, &pixels));
+            assert_eq!(last_byte(), 8);
+            assert_eq!(written(), [at]);
+            // SAFETY: no users remain.
+            unsafe { mem::VirtualFree(ptr, 0, mem::MEM_RELEASE) };
+        }
     }
 
     #[test]

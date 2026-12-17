@@ -54,7 +54,7 @@ export struct ModEntry {
     readme: string,
     // Its programs may use the network.
     network: bool,
-    // Under its title in the list: its author, or else what kind of mod it is or its problem.
+    // Under its title in the list: its author, or what kind of mod it is when it has none or has a problem.
     caption: string,
 }
 
@@ -349,9 +349,9 @@ component Detail inherits Card {
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 32px;
             SectionTitle { text: Mods.chosen.offered ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide;
-                horizontal-stretch: Mods.chosen.offered ? 1 : 0; }
-            // The list shows the author, so the kind of mod it is shows here.
-            if !Mods.chosen.offered: Caption { text: Mods.chosen.label; vertical-alignment: center; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
+                horizontal-stretch: Mods.chosen.offered || Mods.chosen.byline == "" ? 1 : 0; }
+            // The list shows the author, so the kind of mod it is shows here, unless the banner shows it for want of a byline.
+            if !Mods.chosen.offered && Mods.chosen.byline != "": Caption { text: Mods.chosen.label; vertical-alignment: center; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
             if Mods.chosen.kerosene && root.kerosene.file: VerticalLayout { alignment: center;
                 TextLink { label: "Open settings.ini"; activate => { Mods.open-settings(Mods.chosen.file); } }
             }

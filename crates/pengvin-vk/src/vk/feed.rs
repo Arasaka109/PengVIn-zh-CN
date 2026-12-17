@@ -351,10 +351,10 @@ struct Pages {
     claimed: Ranges,
     initialized: Ranges,
     announced: Ranges,
-    /// Landed bytes the card has not been sent, at each address with a copy of them. They move
-    /// with the copy and are forgotten with it, so they name the piece's bytes whatever a bind
-    /// does. An address with no copy is sent whole or takes a copy, and what it owes, by a
-    /// `Joined`.
+    /// Landed bytes, or staged spans from in-place shadow updates whose send failed, that the
+    /// card has not been sent, at each address with a copy of them. They move with the copy and
+    /// are forgotten with it, so they name the piece's bytes whatever a bind does. An address
+    /// with no copy is sent whole or takes a copy, and what it owes, by a `Joined`.
     owed: Ranges,
     whole: WholePages,
     carry: Marked,
@@ -2990,12 +2990,20 @@ impl Pages {
         true
     }
 
-    /// Drops shadows that were updated in-place during staging when a batch is not submitted
-    /// (error or ring wait), so the retry on the next flush resends those pages instead of
-    /// comparing equal against uncommitted shadow bytes.
-    fn discard_in_place(&mut self, batch: &mut Batch) {
-        for page in batch.in_place_pages.drain(..) {
-            self.shadows.remove(page);
+    /// Keeps in-place shadow snapshots after an unsent batch and marks only the staged spans as
+    /// owed, so the retry picks up newer CPU writes without overwriting card writes in the gaps.
+    fn retry_in_place(&mut self, batch: &Batch) {
+        let mut regions = batch.regions.iter().peekable();
+        for &page in &batch.in_place_pages {
+            while regions.next_if(|r| r.at + r.len <= page).is_some() {}
+            while let Some(r) = regions.peek().filter(|r| r.at < page + PAGE) {
+                let end = r.at + r.len;
+                self.owed.insert(page.max(r.at), (page + PAGE).min(end));
+                if end > page + PAGE {
+                    break;
+                }
+                regions.next();
+            }
         }
     }
 
@@ -3447,7 +3455,7 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             match staged {
                 Ok(after) => next = after,
                 Err(result) => {
-                    pages.discard_in_place(&mut scratch.batch);
+                    pages.retry_in_place(&scratch.batch);
                     pages.unsent(&planned.work[first..]);
                     return Err(result);
                 }
@@ -3469,7 +3477,7 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                 match lanes() {
                     Ok(points) => behind = Some(points),
                     Err(result) => {
-                        pages.discard_in_place(batch);
+                        pages.retry_in_place(batch);
                         pages.unsent(&planned.work[first..]);
                         return Err(result);
                     }
@@ -3504,12 +3512,12 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             match sent {
                 Ok(SendResult::Ok) => {}
                 Ok(SendResult::Wait(sem, val)) => {
-                    pages.discard_in_place(batch);
+                    pages.retry_in_place(batch);
                     pages.unsent(&planned.work[first..]);
                     return Ok(Flushed::Wait(sem, val));
                 }
                 Err(result) => {
-                    pages.discard_in_place(batch);
+                    pages.retry_in_place(batch);
                     pages.unsent(&planned.work[first..]);
                     return Err(result);
                 }

@@ -10,6 +10,7 @@ mod mods;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod notices;
+mod transfer;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
 mod updates;
@@ -157,6 +158,7 @@ struct App {
     bindings: RefCell<Option<bindings::Editor>>,
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     mods: RefCell<mods::Shelf>,
+    transfer: RefCell<Option<transfer::Dialog>>,
 }
 
 thread_local! {
@@ -1406,13 +1408,20 @@ impl App {
     }
 
     fn flush_quick(&self, refresh_after: bool) {
+        if let Err(failure) = self.write_quick(refresh_after) {
+            self.app().set_message(s(failure.message()));
+        }
+    }
+
+    /// Writes the quick settings waiting, unless the launcher is busy: then they keep waiting.
+    fn write_quick(&self, refresh_after: bool) -> Result<(), Failure> {
         let (file, profile, pending) = {
             let mut state = self.state.borrow_mut();
             if state.pending_quick.is_empty() {
-                return;
+                return Ok(());
             }
             let Some(snapshot) = state.snapshot.as_ref().filter(|s| state.activity == Activity::Idle && s.profile == state.profile) else {
-                return;
+                return Ok(());
             };
             let (file, profile) = (snapshot.file(), snapshot.profile.clone());
             state.quick_write_token += 1;
@@ -1420,14 +1429,13 @@ impl App {
             (file, profile, pending)
         };
         let changes: Vec<(&str, Option<&toml::Value>)> = pending.iter().map(|(key, value)| (*key, value.as_ref())).collect();
-        if let Err(failure) = settings::write_all(&file, profile.as_deref(), &changes) {
-            return self.app().set_message(s(failure.message()));
-        }
+        settings::write_all(&file, profile.as_deref(), &changes)?;
         self.app().set_message(s(""));
         if refresh_after {
             self.refresh_experiments();
             self.refresh();
         }
+        Ok(())
     }
 
     fn write(&self, key: &str, value: Option<&toml::Value>) {
@@ -1468,6 +1476,20 @@ impl App {
         };
         let changes: Vec<(&str, Option<&toml::Value>)> = fill.iter().map(|(key, value)| (*key, Some(value))).collect();
         self.wrote(settings::write_all(&file, profile.as_deref(), &changes));
+    }
+
+    /// The open profile as config.toml holds it now, with the quick settings picked a moment ago, the ones a busy
+    /// launcher has not written yet too.
+    fn profile_now(&self) -> Result<settings::Resolved, Failure> {
+        self.write_quick(true)?;
+        let state = self.state.borrow();
+        // A pick back to the default has no flag. Only the monitor has one, and no file carries the monitor.
+        let waiting = state
+            .pending_quick
+            .iter()
+            .filter_map(|(key, value)| value.as_ref().map(|value| settings::Flag::set(&format!("{key}={value}"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        settings::resolve(state.config.as_deref(), state.profile.as_deref(), &waiting)
     }
 
     fn cancel_confirm(&self) {
@@ -1808,6 +1830,7 @@ impl App {
             });
         });
         self.wire_bindings();
+        self.wire_transfer();
         self.wire_mods();
         let app = self.app();
         let me = self.clone();
@@ -2040,6 +2063,14 @@ impl App {
         app.on_clear(move |key| me.write(&key, None));
         let me = self.clone();
         app.on_reset_group(move || me.reset_group());
+        let me = self.clone();
+        app.on_export_settings(move || me.open_export());
+        let me = self.clone();
+        app.on_import_settings(move || {
+            if let Some(file) = pengvin_gui::pick_file("Import settings") {
+                me.open_import(&file);
+            }
+        });
         let me = self.clone();
         app.on_accept_confirm(move || me.accept_confirm());
         let me = self.clone();
@@ -2284,6 +2315,10 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.app().set_page(Page::Settings);
+    pengvin_gui::navigation::activate(&app.ui, "Import and export")?;
+    let path = folder.join("settings-transfer.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
     app.app().set_setup_open(true);
     let setup_path = folder.join("setup.png");
     surface.save(&setup_path)?;
@@ -2386,6 +2421,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     let (dev, dev_refused) = dev::Dev::load();
     let app = Rc::new(App {
         bindings: RefCell::default(),
+        transfer: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
         ui,
@@ -2745,6 +2781,127 @@ mod tests {
         assert_eq!(read("display.frame_generation").as_str(), Some("fsr"));
         pick("display.upscaler", "off");
         assert_eq!(read("display.frame_generation").as_str(), Some("off"));
+    }
+
+    #[test]
+    fn an_export_picks_by_group_or_one_setting_and_offers_nothing_of_this_computer() {
+        let config = "game = '/g'\n[audio]\nmute = true\n[display]\nhdr = true\nvsync = true\nmonitor = 'DP-1'\n[driver]\nvulkan = 'radv'\n";
+        let (_surface, _folder, _file, app) = settings_window(config, None, "Display");
+        app.app().invoke_export_settings();
+        let items = |app: &App| app.app().get_transfer_items().iter().collect::<Vec<_>>();
+        let heading = |app: &App, group: &str| items(app).into_iter().find(|item| item.heading && item.group == group).unwrap();
+        let all = app.app().get_transfer_picked();
+
+        app.app().invoke_transfer_toggle(heading(&app, "Display"), false);
+        let without_display = app.app().get_transfer_picked();
+        app.app().invoke_transfer_expand("Display".into());
+        let display: Vec<_> = items(&app).into_iter().filter(|item| !item.heading && item.group == "Display").collect();
+        app.app().invoke_transfer_toggle(display.iter().find(|item| item.key == "display.hdr").unwrap().clone(), true);
+
+        let keys: Vec<_> = display.iter().map(|item| item.key.to_string()).collect();
+        assert!(keys.contains(&"display.hdr".to_owned()) && keys.contains(&"display.vsync".to_owned()), "{keys:?}");
+        assert!(!keys.contains(&"display.monitor".to_owned()));
+        assert!(!items(&app).iter().any(|item| item.key == "game" || item.key.starts_with("driver.")));
+        assert_eq!(without_display, all - 2);
+        assert!(heading(&app, "Display").some);
+        assert_eq!(app.app().get_transfer_picked(), all - 1);
+    }
+
+    #[test]
+    fn an_export_holds_a_quick_setting_a_run_keeps_from_being_written() {
+        let (_surface, _folder, file, app) = settings_window("[audio]\nmute = true\n", None, "Display");
+        app.state.borrow_mut().pending_quick.push(("title.console", Some("series-s".into())));
+        app.state.borrow_mut().activity = Activity::Playing;
+
+        let exported = settings::transfer::exported(&app.profile_now().unwrap());
+
+        let value = |key: &str| exported.iter().find(|(name, _)| name == key).and_then(|(_, value)| value.as_str());
+        assert_eq!(value("title.console"), Some("series-s"));
+        assert_eq!(value("graphics.preset"), Some("series_s"), "the preset follows the console");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[audio]\nmute = true\n");
+        assert_eq!(app.state.borrow().pending_quick.len(), 1, "it is still to be written");
+    }
+
+    #[test]
+    fn an_export_stops_at_a_quick_setting_that_could_not_be_written() {
+        let (_surface, _folder, file, app) = settings_window("", None, "Display");
+        app.state.borrow_mut().pending_quick.push(("title.console", Some("series-s".into())));
+        std::fs::write(&file, "title = 1\n").unwrap();
+
+        app.app().invoke_export_settings();
+
+        assert!(!app.app().get_transfer_open());
+        assert!(!app.app().get_message().is_empty());
+    }
+
+    #[test]
+    fn an_import_refused_during_a_run_keeps_its_picks() {
+        let config = "[display]\nvsync = true\n";
+        let (_surface, folder, file, app) = settings_window(config, None, "Display");
+        let given = folder.path().join("given.toml");
+        std::fs::write(&given, "settings = 'pengvin'\n[display]\nfullscreen = true\nhdr = true\n").unwrap();
+        app.open_import(&given);
+        app.app().invoke_transfer_expand("Display".into());
+        let hdr = app.app().get_transfer_items().iter().find(|item| item.key == "display.hdr").unwrap();
+        app.app().invoke_transfer_toggle(hdr, false);
+
+        app.state.borrow_mut().activity = Activity::Playing;
+        app.app().invoke_transfer_apply();
+        assert!(app.app().get_transfer_open());
+        assert!(!app.app().get_transfer_note().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+
+        app.state.borrow_mut().activity = Activity::Idle;
+        app.app().invoke_transfer_apply();
+        assert!(!app.app().get_transfer_open());
+        assert_eq!(written(&file, None, "display.fullscreen"), Some(true.into()));
+        assert_eq!(written(&file, None, "display.hdr"), None);
+    }
+
+    #[test]
+    fn an_import_of_a_preset_takes_the_presets_values_over_the_profiles_own() {
+        let config = "[graphics]\npreset = 'ps5_pro'\nlod_scale = 1.35\n[audio]\nmute = true\n";
+        let (_surface, folder, file, app) = settings_window(config, None, "Graphics");
+        let given = folder.path().join("given.toml");
+        std::fs::write(&given, "settings = 'pengvin'\n[graphics]\npreset = 'ps5'\n").unwrap();
+
+        app.open_import(&given);
+        app.app().invoke_transfer_apply();
+
+        assert_eq!(written(&file, None, "graphics.preset"), Some("ps5".into()));
+        assert_eq!(written(&file, None, "graphics.lod_scale"), None, "the file's preset decides it");
+        assert_eq!(written(&file, None, "audio.mute"), Some(true.into()), "a reset outside graphics still starts off");
+    }
+
+    #[test]
+    fn an_import_writes_what_the_file_sets_and_with_all_picked_the_file_exactly() {
+        let config = "[display]\nvsync = true\n[profile.a.display]\nhdr = true\n";
+        let (_surface, folder, file, app) = settings_window(config, Some("a"), "Display");
+        let given = folder.path().join("given.toml");
+        std::fs::write(&given, "settings = 'pengvin'\n[display]\nfullscreen = true\n").unwrap();
+
+        app.open_import(&given);
+        assert!(app.app().get_transfer_open());
+        app.app().invoke_transfer_cancel();
+        app.app().invoke_transfer_apply();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config, "a cancelled import writes nothing");
+
+        // As offered: only what the file sets.
+        app.open_import(&given);
+        app.app().invoke_transfer_apply();
+        assert_eq!(written(&file, Some("a"), "display.fullscreen"), Some(true.into()));
+        assert_eq!(written(&file, Some("a"), "display.hdr"), Some(true.into()));
+        assert_eq!(written(&file, Some("a"), "display.vsync"), None);
+
+        // All picked: the settings the file leaves at default go back to it.
+        std::fs::write(&given, "settings = 'pengvin'\n[display]\nfullscreen = false\n").unwrap();
+        app.open_import(&given);
+        app.app().invoke_transfer_all(true);
+        app.app().invoke_transfer_apply();
+        assert_eq!(written(&file, Some("a"), "display.fullscreen"), Some(false.into()));
+        assert_eq!(written(&file, Some("a"), "display.hdr"), None);
+        assert_eq!(written(&file, Some("a"), "display.vsync"), Some(false.into()), "the default, over the base file's value");
+        assert_eq!(written(&file, None, "display.vsync"), Some(true.into()));
     }
 
     #[test]

@@ -38,6 +38,9 @@ export struct CheckItem { title: string, detail: string, mark: Mark, action: Che
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
 export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
+// A row of the export and import picker: a group's heading (`some` when only part of it is on), or one setting of an
+// open group.
+export struct TransferItem { group: string, key: string, title: string, detail: string, heading: bool, on: bool, some: bool, open: bool }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
 export struct BenchmarkRunItem { id: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
@@ -264,6 +267,22 @@ export global App {
     callback clear(string);
     in property <bool> group-reset;
     callback reset-group();
+    // The open profile's settings to a file, or a file's into the open profile: each opens the picker.
+    callback export-settings();
+    callback import-settings();
+    // What an export holds or an import changes, picked by group or one setting at a time.
+    in property <bool> transfer-open;
+    in property <bool> transfer-import;
+    in property <string> transfer-title;
+    in property <string> transfer-source;
+    in property <string> transfer-note;
+    in property <[TransferItem]> transfer-items;
+    in property <int> transfer-picked;
+    callback transfer-toggle(TransferItem, bool);
+    callback transfer-expand(string);
+    callback transfer-all(bool);
+    callback transfer-apply();
+    callback transfer-cancel();
     callback choose-path(string);
     callback select-group(string);
     callback toggle-diagnostics(bool);
@@ -1447,9 +1466,20 @@ component BindingsPage inherits Rectangle {
     }
 }
 
+// The Import and export section's one row.
+component TransferRow inherits Row {
+    HorizontalLayout {
+        alignment: end; spacing: Ink.space-2;
+        Action { label: "Import"; accessible-label: "Import settings"; enabled: App.free && App.config-error == ""; activate => { App.import-settings(); } }
+        Action { label: "Export"; accessible-label: "Export settings"; enabled: App.config-error == ""; activate => { App.export-settings(); } }
+    }
+}
+
 component SettingsPage inherits Rectangle {
-    // The launcher's own Appearance section, not a group of config.toml.
+    // The launcher's own sections, not groups of config.toml: Appearance, and Import and export.
     property <bool> appearance;
+    property <bool> transfer;
+    property <bool> own: root.appearance || root.transfer;
     property <bool> show-error;
     property <bool> resetting;
     property <string> group: App.group;
@@ -1473,24 +1503,25 @@ component SettingsPage inherits Rectangle {
                     HorizontalLayout { padding-bottom: Ink.space-1;
                         TextField {
                             text <=> App.settings-query; placeholder: "Search settings"; label: "Search settings"; search: true; horizontal-stretch: 1;
-                            edited(text) => { root.appearance = false; App.search-settings(text); }
+                            edited(text) => { root.appearance = false; root.transfer = false; App.search-settings(text); }
                         }
                     }
                     // The rows close up where the whole list would not fit at full height, as in a small window, so
                     // every group still shows above Diagnostics; past that the list scrolls.
                     rail := ScrollView {
                         vertical-stretch: 1;
-                        property <bool> compact: self.visible-height < (App.groups.length + 1) * (Ink.control-height + Ink.space-1) + Ink.space-2;
+                        property <bool> compact: self.visible-height < (App.groups.length + 2) * (Ink.control-height + Ink.space-1) + Ink.space-2;
                         VerticalLayout { alignment: start; spacing: Ink.space-1;
-                            RailItem { title: "Appearance"; icon: "contrast"; compact: rail.compact; selected: root.appearance; activate => { root.appearance = true; App.search-settings(""); } }
-                            if App.config-error != "": RailItem { title: "Configuration"; icon: "alert"; selected: !root.appearance; activate => { root.appearance = false; } }
+                            RailItem { title: "Appearance"; icon: "contrast"; compact: rail.compact; selected: root.appearance; activate => { root.transfer = false; root.appearance = true; App.search-settings(""); } }
+                            RailItem { title: "Import and export"; icon: "save"; compact: rail.compact; selected: root.transfer; activate => { root.appearance = false; root.transfer = true; App.search-settings(""); } }
+                            if App.config-error != "": RailItem { title: "Configuration"; icon: "alert"; selected: !root.own; activate => { root.appearance = false; root.transfer = false; } }
                             Rectangle { height: Ink.space-2; Rectangle { y: parent.height / 2; x: Ink.space-3; width: parent.width - Ink.space-3 * 2; height: 1px; background: Ink.line-soft; } }
                             for g in App.groups: RailItem {
-                                title: g; compact: rail.compact; selected: !root.appearance && !App.settings-searching && g == App.group;
+                                title: g; compact: rail.compact; selected: !root.own && !App.settings-searching && g == App.group;
                                 icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Display" ? "monitor"
                                     : g == "Input" ? "keyboard" : g == "Overlays" ? "activity" : g == "System" ? "cpu"
                                     : g == "Profiling" ? "activity" : g == "Dev" ? "code" : "box";
-                                activate => { root.appearance = false; App.select-group(g); }
+                                activate => { root.appearance = false; root.transfer = false; App.select-group(g); }
                             }
                         }
                     }
@@ -1527,7 +1558,11 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                 }
-                if !root.appearance && App.config-error != "": ScrollView {
+                if root.transfer: VerticalLayout {
+                    padding: Ink.card-padding; alignment: start; spacing: 0px;
+                    TransferRow { title: "Settings file"; help: "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."; divider: false; }
+                }
+                if !root.own && App.config-error != "": ScrollView {
                     content-width: self.visible-width;
                     VerticalLayout { alignment: start; padding: Ink.card-padding; spacing: Ink.space-4;
                         SectionTitle { text: App.repair-key != "" ? "Invalid setting" : "Couldn’t load settings"; }
@@ -1544,7 +1579,7 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                 }
-                if !root.appearance && App.config-error == "": scroll := ScrollView {
+                if !root.own && App.config-error == "": scroll := ScrollView {
                     content-width: self.visible-width;
                     VerticalLayout {
                         padding: Ink.card-padding; padding-top: Ink.card-padding - Ink.space-2; spacing: 0px; alignment: start;
@@ -2882,6 +2917,92 @@ component AchievementsModal inherits Rectangle {
     }
 }
 
+component PickRow inherits Pressable {
+    in property <TransferItem> item;
+    in property <bool> divider;
+    height: Ink.control-height + Ink.space-2;
+    feedback: root.item.heading;
+    enabled: root.item.heading;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.item.title;
+    activate => { App.transfer-expand(root.item.group); }
+    HorizontalLayout {
+        padding-left: root.item.heading ? Ink.space-2 : Ink.space-2 + Ink.icon-size + Ink.space-3; padding-right: Ink.space-2;
+        spacing: Ink.space-3;
+        if root.item.heading: VerticalLayout { alignment: center; Glyph { name: root.item.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text {
+                text: root.item.title; color: Ink.text; overflow: elide;
+                font-size: root.item.heading ? Ink.body-size : Ink.label-size;
+                font-weight: root.item.heading ? Ink.semibold : Ink.medium;
+            }
+            if root.item.detail != "": Text { text: root.item.detail; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
+        VerticalLayout { alignment: center;
+            Toggle { checked: root.item.on; label: root.item.title; toggled(v) => { App.transfer-toggle(root.item, v); } }
+        }
+    }
+    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+}
+
+component PickModal inherits Rectangle {
+    background: #000000aa;
+    TouchArea { clicked => { App.transfer-cancel(); } }
+    Rectangle {
+        width: min(parent.width - 96px, 640px);
+        height: min(parent.height - 96px, 680px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
+        border-radius: Ink.card-radius + 2px;
+        border-width: 1px;
+        border-color: Ink.line;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #000000c0;
+        TouchArea {}
+        VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout {
+                    spacing: Ink.space-1; horizontal-stretch: 1;
+                    Text { text: App.transfer-title; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    Caption { text: App.transfer-source; }
+                }
+                VerticalLayout { alignment: center; TextLink { label: "All"; activate => { App.transfer-all(true); } } }
+                VerticalLayout { alignment: center; TextLink { label: "None"; activate => { App.transfer-all(false); } } }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start; spacing: 0px;
+                    for item[i] in App.transfer-items: PickRow {
+                        item: item;
+                        divider: i < App.transfer-items.length - 1 && App.transfer-items[i + 1].heading;
+                    }
+                }
+            }
+            if App.transfer-note != "": Caption { text: App.transfer-note; }
+            HorizontalLayout {
+                spacing: Ink.space-2; alignment: end;
+                Action { label: "Cancel"; activate => { App.transfer-cancel(); } }
+                Action {
+                    kind: ActionKind.primary;
+                    label: App.transfer-import
+                        ? (App.transfer-picked == 1 ? "Import 1 setting" : "Import " + App.transfer-picked + " settings")
+                        : (App.transfer-picked == 1 ? "Export 1 setting…" : "Export " + App.transfer-picked + " settings…");
+                    // An export only reads the profile, so it runs during a run too.
+                    enabled: App.transfer-picked > 0 && (!App.transfer-import || App.free);
+                    activate => { App.transfer-apply(); }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
@@ -3001,6 +3122,9 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
     }
     if App.setup-open: SetupModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.transfer-open: PickModal {
         width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no
