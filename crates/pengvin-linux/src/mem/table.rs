@@ -945,6 +945,12 @@ impl Table {
         Some((base..held.end, watch))
     }
 
+    pub(crate) fn watched_with_shell(&self, at: usize) -> Option<(Range<usize>, Faults, u64)> {
+        let (&base, held) = self.reservations.range(..=at).next_back()?;
+        let watch = held.watch.filter(|_| at < held.end)?;
+        Some((base..held.end, watch, held.shell))
+    }
+
     pub(super) fn set_watch(
         &mut self,
         base: usize,

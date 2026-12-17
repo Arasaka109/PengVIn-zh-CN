@@ -27,7 +27,7 @@ use crate::vk::{NativeImage, VkBufferAlloc, VkContext};
 const VK_PIPELINE_STAGE_2_HOST_BIT: u64 = 0x0000_4000;
 const VK_ACCESS_2_HOST_READ_BIT: u64 = 0x0000_2000;
 
-const POOL_MAX_BUFFERS: usize = 32;
+const POOL_MAX_BUFFERS: usize = 128;
 const POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -96,14 +96,15 @@ impl StagingPool {
         Some(buf)
     }
 
-    fn recycle(&mut self, buf: VkBufferAlloc, ctx: Option<&VkContext>) {
+    fn recycle(&mut self, buf: VkBufferAlloc) -> Option<VkBufferAlloc> {
         if self.buffers.len() < POOL_MAX_BUFFERS
             && self.total_bytes.saturating_add(buf.size) <= POOL_MAX_BYTES
         {
             self.total_bytes += buf.size;
             self.buffers.push(buf);
-        } else if let Some(ctx) = ctx {
-            ctx.destroy_buffer_alloc(buf);
+            None
+        } else {
+            Some(buf)
         }
     }
 }
@@ -132,6 +133,7 @@ static RECORDED: LazyLock<Mutex<HashMap<VkCommandBuffer, Vec<Arc<PendingCopy>>>>
 static IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static IN_FLIGHT: LazyLock<Mutex<VecDeque<InFlightCopy>>> = LazyLock::new(Mutex::default);
 static DRAIN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
+static VALUES_DRAIN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
 static STAGING_POOL: LazyLock<Mutex<StagingPool>> = LazyLock::new(Mutex::default);
 
@@ -365,10 +367,13 @@ fn acquire_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAlloc> {
 }
 
 fn recycle_staging(buf: VkBufferAlloc, ctx: Option<&VkContext>) {
-    STAGING_POOL
+    let evicted = STAGING_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .recycle(buf, ctx);
+        .recycle(buf);
+    if let (Some(buf), Some(ctx)) = (evicted, ctx) {
+        ctx.destroy_buffer_alloc(buf);
+    }
 }
 
 pub(crate) fn record_copies_marked_for_cmd(
@@ -546,12 +551,28 @@ fn record_barrier(
     unsafe { (vk.fns.cmd_pipeline_barrier2)(cmd, &dep) };
 }
 
-pub(crate) fn discard_cmds(cmds: &[VkCommandBuffer]) {
-    discard_values(cmds);
-    if cmds.is_empty() || RECORDED_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+pub(crate) struct DiscardedReadbacks {
+    copies: Vec<Arc<PendingCopy>>,
+    values: Vec<Arc<PendingValues>>,
+}
+
+impl Drop for DiscardedReadbacks {
+    fn drop(&mut self) {
+        for values in self.values.drain(..) {
+            if !values.submitted.load(Ordering::Relaxed) {
+                tally(&VALUE_SPANS_DISCARDED, values.spans.len() as u64);
+            }
+            drop(values);
+        }
+        self.copies.clear();
     }
-    let taken: Vec<Arc<PendingCopy>> = {
+}
+
+pub(crate) fn take_discarded_cmds(cmds: &[VkCommandBuffer]) -> DiscardedReadbacks {
+    let values = take_recorded_values(cmds);
+    let copies = if cmds.is_empty() || RECORDED_COUNT.load(Ordering::Acquire) == 0 {
+        Vec::new()
+    } else {
         let mut recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
         let out = cmds
             .iter()
@@ -561,7 +582,11 @@ pub(crate) fn discard_cmds(cmds: &[VkCommandBuffer]) {
         RECORDED_COUNT.store(recorded.len(), Ordering::Release);
         out
     };
-    drop(taken);
+    DiscardedReadbacks { copies, values }
+}
+
+pub(crate) fn discard_cmds(cmds: &[VkCommandBuffer]) {
+    drop(take_discarded_cmds(cmds));
 }
 
 pub(crate) fn recorded_on(cmds: &[VkCommandBuffer]) -> bool {
@@ -666,7 +691,10 @@ pub(crate) fn drain_completed() {
     let Some(vk) = backend::get() else {
         return;
     };
-    drain_values_with(|sem, target| vk.semaphore_value(sem) >= target, store_in_title_ram);
+    drain_values_with(
+        |sem, target| vk.semaphore_value(sem) >= target,
+        store_batch_in_title_ram,
+    );
     if IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -723,7 +751,7 @@ fn drain_with(
 
     let completed_len = completed.len();
     let mut drained = 0usize;
-    for (item, _image) in completed {
+    for (item, _image) in &completed {
         if let Some(staging) = item.staging.as_ref()
             && !staging.mapped.is_null()
             && staging.size >= item.layout.copy_bytes
@@ -740,12 +768,12 @@ fn drain_with(
             }
         }
         item.in_flight.fetch_sub(1, Ordering::AcqRel);
-        drop(item);
-        drop(_image);
     }
     if completed_len > 0 {
         IN_FLIGHT_COUNT.fetch_sub(completed_len, Ordering::Release);
     }
+    drop(_serial);
+    drop(completed);
     drained
 }
 
@@ -871,7 +899,13 @@ fn acquire_values_staging(ctx: &VkContext, min_bytes: u64) -> Option<VkBufferAll
 }
 
 fn recycle_values_staging(buf: VkBufferAlloc, ctx: Option<&VkContext>) {
-    VALUES_POOL.lock().unwrap_or_else(|e| e.into_inner()).recycle(buf, ctx);
+    let evicted = VALUES_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .recycle(buf);
+    if let (Some(buf), Some(ctx)) = (evicted, ctx) {
+        ctx.destroy_buffer_alloc(buf);
+    }
 }
 
 pub(crate) fn record_values_for_cmd(vk: &VkBackend, cmd: VkCommandBuffer, ranges: &[(u64, u64)]) -> usize {
@@ -948,19 +982,6 @@ fn take_recorded_values(cmds: &[VkCommandBuffer]) -> Vec<Arc<PendingValues>> {
     taken
 }
 
-fn discard_values(cmds: &[VkCommandBuffer]) {
-    let taken = take_recorded_values(cmds);
-    if taken.is_empty() {
-        return;
-    }
-    for values in taken {
-        if !values.submitted.load(Ordering::Relaxed) {
-            tally(&VALUE_SPANS_DISCARDED, values.spans.len() as u64);
-        }
-        drop(values);
-    }
-}
-
 fn values_recorded_on(cmds: &[VkCommandBuffer]) -> bool {
     if cmds.is_empty() || VALUES_RECORDED_COUNT.load(Ordering::Acquire) == 0 {
         return false;
@@ -1018,18 +1039,29 @@ pub(crate) fn values_in_flight() -> bool {
     VALUES_IN_FLIGHT_COUNT.load(Ordering::SeqCst) != 0
 }
 
-fn store_in_title_ram(va: u64, src: &[u8]) -> bool {
+fn store_batch_in_title_ram(batch: &[(u64, &[u8])]) -> Vec<bool> {
     let Some(provider) = backend::get().and_then(|vk| vk.ctx.title_provider().ok()) else {
-        return false;
+        return vec![false; batch.len()];
     };
-    match provider.card_wrote(va, src) {
-        Ok(stored) => stored == src.len() as u64,
-        Err(result) => {
-            static SEEN: std::sync::Once = std::sync::Once::new();
-            SEEN.call_once(|| tracing::warn!(result, va = format_args!("{va:#x}"), "a value the card wrote could not be stored in title RAM (#1592 D16)"));
-            false
-        }
-    }
+    provider
+        .card_wrote_batch(batch)
+        .into_iter()
+        .zip(batch)
+        .map(|(res, &(va, src))| match res {
+            Ok(wrote) => wrote == src.len() as u64,
+            Err(result) => {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| {
+                    tracing::warn!(
+                        result,
+                        va = format_args!("{va:#x}"),
+                        "a value the card wrote could not be stored in title RAM (#1592 D16)"
+                    );
+                });
+                false
+            }
+        })
+        .collect()
 }
 
 /// Stores every in-flight value batch whose point is reached, in submission order: a batch with a
@@ -1037,12 +1069,12 @@ fn store_in_title_ram(va: u64, src: &[u8]) -> bool {
 /// lands over a newer one.
 fn drain_values_with(
     mut reached: impl FnMut(VkSemaphore, u64) -> bool,
-    mut store: impl FnMut(u64, &[u8]) -> bool,
+    mut store_batch: impl FnMut(&[(u64, &[u8])]) -> Vec<bool>,
 ) -> usize {
     if VALUES_IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    let _serial = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = VALUES_DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ready: Vec<Arc<PendingValues>> = {
         let mut in_flight = VALUES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let mut blocked: Vec<(u64, u64)> = Vec::new();
@@ -1063,31 +1095,50 @@ fn drain_values_with(
         ready
     };
     let ready_len = ready.len();
-    let mut stored = 0;
-    for values in ready {
+    let mut batch: Vec<(u64, &[u8])> = Vec::new();
+    for values in &ready {
         if let Some(staging) = values.staging.as_ref()
             && !staging.mapped.is_null()
         {
             for span in &values.spans {
-                // SAFETY: the point is reached past a COPY->HOST barrier, and `staging` is mapped
-                // and holds every span (`value_spans` sized it).
+                // SAFETY: `ready` stays alive across the batch call, the point is reached past a
+                // COPY->HOST barrier, and `staging` is mapped and holds every span (`value_spans`
+                // sized it).
                 let src = unsafe {
                     std::slice::from_raw_parts(staging.mapped.add(span.offset as usize), span.len as usize)
                 };
-                if store(span.va, src) {
-                    tally(&VALUE_SPANS_STORED, 1);
-                    stored += 1;
-                } else {
-                    tally(&VALUE_SPANS_UNSTORED, 1);
-                }
+                batch.push((span.va, src));
             }
         }
+    }
+    let mut stored = 0usize;
+    if !batch.is_empty() {
+        let outcomes = store_batch(&batch);
+        debug_assert_eq!(outcomes.len(), batch.len());
+        let mut unstored = 0u64;
+        for ok in outcomes {
+            if ok {
+                stored += 1;
+            } else {
+                unstored += 1;
+            }
+        }
+        if stored > 0 {
+            tally(&VALUE_SPANS_STORED, stored as u64);
+        }
+        if unstored > 0 {
+            tally(&VALUE_SPANS_UNSTORED, unstored);
+        }
+    }
+    drop(batch);
+    for values in &ready {
         values.in_flight.fetch_sub(1, Ordering::AcqRel);
-        drop(values);
     }
     if ready_len > 0 {
         VALUES_IN_FLIGHT_COUNT.fetch_sub(ready_len, Ordering::Release);
     }
+    drop(_serial);
+    drop(ready);
     stored
 }
 
@@ -1220,9 +1271,11 @@ pub(crate) fn drain_for_test(
     );
     let stored = drain_values_with(
         |s, p| s == sem && p <= point,
-        |va, src| {
-            vals.push((va, src.to_vec()));
-            true
+        |spans| {
+            for &(va, src) in spans {
+                vals.push((va, src.to_vec()));
+            }
+            vec![true; spans.len()]
         },
     );
     assert_eq!(drained, copies.len());
@@ -1529,9 +1582,11 @@ mod tests {
         let mut stores = Vec::new();
         let stored = drain_values_with(
             |sem, point| (sem, point) == (0x51, 2) || sem == 0x52,
-            |va, src| {
-                stores.push((va, src.to_vec()));
-                true
+            |spans| {
+                for &(va, src) in spans {
+                    stores.push((va, src.to_vec()));
+                }
+                vec![true; spans.len()]
             },
         );
         assert_eq!(stored, 1);
@@ -1539,9 +1594,11 @@ mod tests {
         stores.clear();
         let stored = drain_values_with(
             |sem, _| sem == 0x51,
-            |va, src| {
-                stores.push((va, src.to_vec()));
-                true
+            |spans| {
+                for &(va, src) in spans {
+                    stores.push((va, src.to_vec()));
+                }
+                vec![true; spans.len()]
             },
         );
         assert_eq!(stored, 2);
@@ -1640,5 +1697,80 @@ mod tests {
             assert_eq!(pooled(), (1, 1));
             purge_pooled_for_test(copy_id, val_id);
         }
+    }
+
+    #[test]
+    fn staging_pool_returns_overflow_buffer_for_out_of_lock_destroy() {
+        let mut pool = StagingPool::default();
+        let make = |id: u64, size: u64| VkBufferAlloc {
+            buffer: id,
+            memory: id,
+            size,
+            mapped: std::ptr::null_mut(),
+            device_address: 0,
+        };
+        for i in 0..POOL_MAX_BUFFERS {
+            assert!(pool.recycle(make(i as u64 + 1, 4096)).is_none());
+        }
+        let overflow = pool.recycle(make(999, 4096)).expect("pool full by count must return evicted buffer");
+        assert_eq!(overflow.buffer, 999);
+        assert_eq!(pool.buffers.len(), POOL_MAX_BUFFERS);
+        assert_eq!(pool.total_bytes, POOL_MAX_BUFFERS as u64 * 4096);
+
+        let mut byte_pool = StagingPool::default();
+        let huge = byte_pool.recycle(make(1000, POOL_MAX_BYTES + 1)).expect("buffer exceeding byte cap must be returned");
+        assert_eq!(huge.buffer, 1000);
+        assert_eq!(byte_pool.total_bytes, 0);
+    }
+
+    #[test]
+    fn drain_values_isolates_failing_span_and_tallies_each_span() {
+        let mut buf = [1u8, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        let staging = VkBufferAlloc {
+            buffer: 0x5353_0001,
+            memory: 0,
+            size: buf.len() as u64,
+            mapped: buf.as_mut_ptr(),
+            device_address: 0,
+        };
+        let batch = Arc::new(PendingValues {
+            spans: vec![
+                ValueSpan { va: 0x5353_0000, offset: 0, len: 4 },
+                ValueSpan { va: 0x5353_0100, offset: 4, len: 4 },
+                ValueSpan { va: 0x5353_0200, offset: 8, len: 4 },
+            ],
+            staging: Some(staging),
+            submitted: AtomicBool::new(true),
+            in_flight: AtomicUsize::new(1),
+        });
+        {
+            let mut in_flight = VALUES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.push_back(InFlightValues { sem: 0x53, point: 1, values: batch });
+            VALUES_IN_FLIGHT_COUNT.fetch_add(1, Ordering::Release);
+        }
+        let stored_before = VALUE_SPANS_STORED.load(Ordering::Relaxed);
+        let unstored_before = VALUE_SPANS_UNSTORED.load(Ordering::Relaxed);
+        let mut seen = Vec::new();
+        let stored = drain_values_with(
+            |sem, _| sem == 0x53,
+            |spans| {
+                spans
+                    .iter()
+                    .map(|&(va, src)| {
+                        seen.push((va, src.to_vec()));
+                        va != 0x5353_0100
+                    })
+                    .collect()
+            },
+        );
+        assert_eq!(stored, 2);
+        assert_eq!(seen.len(), 3);
+        if cfg!(feature = "diagnostics") {
+            assert_eq!(VALUE_SPANS_STORED.load(Ordering::Relaxed) - stored_before, 2);
+            assert_eq!(VALUE_SPANS_UNSTORED.load(Ordering::Relaxed) - unstored_before, 1);
+        }
+        let mut pool = VALUES_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.buffers.retain(|b| b.buffer != 0x5353_0001);
+        pool.total_bytes = pool.buffers.iter().map(|b| b.size).sum();
     }
 }

@@ -180,20 +180,139 @@ fn pages(at: usize, len: usize) -> Result<Range<usize>, Refusal> {
     Ok(at - at % PAGE..end)
 }
 
-pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written, Refusal> {
-    let range = pages(at, len)?;
-    let (held, faults) = transact(|table| table.watched(range.start)).ok_or(Refusal::NotWatched)?;
-    if range.end > held.end {
-        return Err(Refusal::NotWatched);
+#[derive(Debug)]
+pub enum DrainItem {
+    Ok { pages: Vec<usize>, every: bool },
+    Fallback,
+}
+
+/// Drains multiple `(at, end)` page ranges in a single `mem::table` transaction when every
+/// reservation covering a range is accepted and uses `Faults::Every`. Ranges not covered by
+/// accepted `Faults::Every` reservations return [`DrainItem::Fallback`] so the caller can fall
+/// back to [`written`].
+pub fn drain_many(
+    requests: &[(usize, usize)],
+    accept: impl Fn(usize, u64) -> bool,
+) -> Vec<DrainItem> {
+    if requests.is_empty() {
+        return Vec::new();
     }
+    transact(|table| {
+        let mut out = Vec::with_capacity(requests.len());
+        let mut blind = 0usize;
+        for &(at, end) in requests {
+            if end <= at || !at.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
+                out.push(DrainItem::Fallback);
+                continue;
+            }
+            // Pass 1 (read-only): verify every reservation covering `[at, end)` is accepted and
+            // uses `Faults::Every` before resetting any dirty bits.
+            let mut valid = true;
+            let mut cur = at;
+            while cur < end {
+                let Some((held, faults, shell)) = table.watched_with_shell(cur) else {
+                    valid = false;
+                    break;
+                };
+                if faults != Faults::Every || !accept(held.start, shell) {
+                    valid = false;
+                    break;
+                }
+                cur = held.end.min(end);
+            }
+            if !valid {
+                out.push(DrainItem::Fallback);
+                continue;
+            }
+            // Pass 2: drain all committed `Faults::Every` rows in `[at, end)`.
+            let mut pages = Vec::new();
+            let mut cur = at;
+            while cur < end {
+                let (held, _, _) = table
+                    .watched_with_shell(cur)
+                    .expect("verified in pass 1");
+                let stop = held.end.min(end);
+                for row in table.rows_over(cur..stop) {
+                    if row.state == State::Committed {
+                        faults::listed(
+                            row.range.start,
+                            row.range.end,
+                            true,
+                            true,
+                            usize::MAX,
+                            &mut pages,
+                            &mut blind,
+                        );
+                    }
+                }
+                cur = stop;
+            }
+            out.push(DrainItem::Ok { pages, every: true });
+        }
+        out
+    })
+}
+
+pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written, Refusal> {
+    collect(at, len, reset, max, false, false).map(|(found, _)| found)
+}
+
+/// Drain written pages and report whether lock-free dirty marks cover the watch.
+pub fn drain(at: usize, len: usize) -> Result<(Written, bool), Refusal> {
+    let fast_drain = kernel::fast_drain_supported();
+    collect(at, len, true, usize::MAX, true, fast_drain)
+}
+
+fn collect(
+    at: usize,
+    len: usize,
+    reset: bool,
+    max: usize,
+    drain: bool,
+    fast_drain: bool,
+) -> Result<(Written, bool), Refusal> {
+    let range = pages(at, len)?;
     let mut found = Written {
         stopped: range.start,
         ..Written::default()
     };
+    let fast = transact(|table| {
+        let Some((held, faults)) = table.watched(range.start) else {
+            return Err(Refusal::NotWatched);
+        };
+        if range.end > held.end {
+            return Err(Refusal::NotWatched);
+        }
+        if faults != Faults::Every {
+            return Ok(Some((held, faults)));
+        }
+        let mut from = range.start;
+        for row in table.rows_over(range.start..range.end) {
+            if found.pages.len() >= max {
+                break;
+            }
+            if row.state == State::Committed {
+                let (pages, blind) = (&mut found.pages, &mut found.blind);
+                faults::listed(row.range.start, row.range.end, reset, true, max, pages, blind);
+            }
+            from = row.range.end;
+        }
+        found.stopped = if found.pages.len() >= max {
+            found.pages.last().map_or(from, |&last| last + PAGE)
+        } else {
+            range.end
+        };
+        Ok(None)
+    })?;
+    let Some((held, faults)) = fast else {
+        return Ok((found, true));
+    };
     let mut from = range.start;
     while from < range.end && found.pages.len() < max {
         from = transact(|table| {
-            if faults == Faults::Every && table.watched(from) != Some((held.clone(), faults)) {
+            if (drain || faults == Faults::Every)
+                && table.watched(from) != Some((held.clone(), faults))
+            {
                 return Err(Refusal::NotWatched);
             }
             let Some(row) = table.rows_over(from..range.end).next() else {
@@ -224,7 +343,22 @@ pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written
                     Ok(stop)
                 }
                 (State::Committed, Method::Kernel) => {
+                    let fast = drain && faults == Faults::Afforded && fast_drain;
+                    if fast {
+                        let before = found.pages.len();
+                        if let Ok(end) = kernel::drain(from, stop, &mut found.pages) {
+                            return Ok(end);
+                        }
+                        // A partial scan may already have reset a prefix. Report this
+                        // row once and restore any registrations lost to a remap.
+                        found.pages.truncate(before);
+                        found.pages.extend((from..stop).step_by(PAGE));
+                        found.blind += found.pages.len() - before;
+                    }
                     let Ok(unwatched) = kernel::unwatched(from, stop - from) else {
+                        if fast {
+                            return Ok(stop);
+                        }
                         let unseen = [(from, stop)];
                         return kernel_listed(from, stop, reset, max, &unseen, &mut found);
                     };
@@ -234,6 +368,9 @@ pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written
                             table.watched_by(part, Method::Faults, &held);
                             moved = true;
                         }
+                    }
+                    if fast {
+                        return Ok(stop);
                     }
                     if moved {
                         return Ok(from);
@@ -249,7 +386,7 @@ pub fn written(at: usize, len: usize, reset: bool, max: usize) -> Result<Written
     {
         found.stopped = last + PAGE;
     }
-    Ok(found)
+    Ok((found, faults == Faults::Every))
 }
 
 fn kernel_listed(

@@ -174,6 +174,13 @@ impl Provider {
         }
     }
 
+    pub fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
+        match self {
+            Self::Driver(_) => vec![Ok(0); spans.len()],
+            Self::Arena(memory) => memory.card_wrote_batch(spans),
+        }
+    }
+
     pub fn announce(&self, at: u64, end: u64) {
         if let Self::Arena(memory) = self {
             memory.announce(at, end);
@@ -383,6 +390,7 @@ struct Shown {
     stores: HashMap<Store, u64>,
     window: Option<PoolWindow>,
     pools: HashMap<u64, Pool>,
+    last_pool: Cell<Option<(u64, u64, u64)>>,
 }
 
 // Pool offsets only grow, even after free. Beyond this prefix reads fall back to pread.
@@ -598,6 +606,95 @@ impl feed::Title for Shown {
             }
         })
         .map(|()| true)
+    }
+
+    fn changed_page_ptr(&self, pool: u64, offset: u64) -> Result<feed::PagePtr, VkResult> {
+        let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
+            && id == pool
+        {
+            (start, bytes)
+        } else {
+            let Some(made) = self.pools.get(&pool) else {
+                return Ok(feed::PagePtr::Missing);
+            };
+            self.last_pool.set(Some((pool, made.start, made.bytes)));
+            (made.start, made.bytes)
+        };
+        if offset
+            .checked_add(PAGE)
+            .is_none_or(|end| end > pool_bytes)
+        {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        let start = pool_start + offset;
+        let Some(window) = &self.window else {
+            return Ok(feed::PagePtr::Fallback);
+        };
+        if !aligned(start) || start >= window.mapped || !window.backed(start) {
+            return Ok(feed::PagePtr::Fallback);
+        }
+        Ok(feed::PagePtr::Direct(
+            (window.base + start as usize) as *const u8,
+        ))
+    }
+
+    fn changed_page_run(
+        &self,
+        pool: u64,
+        offset: u64,
+        max_pages: usize,
+    ) -> Result<feed::PageRun, VkResult> {
+        let (pool_start, pool_bytes) = if let Some((id, start, bytes)) = self.last_pool.get()
+            && id == pool
+        {
+            (start, bytes)
+        } else {
+            let Some(made) = self.pools.get(&pool) else {
+                return Ok(feed::PageRun::Missing);
+            };
+            self.last_pool.set(Some((pool, made.start, made.bytes)));
+            (made.start, made.bytes)
+        };
+        if offset
+            .checked_add(PAGE)
+            .is_none_or(|end| end > pool_bytes)
+        {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        let start = pool_start + offset;
+        let Some(window) = &self.window else {
+            return Ok(feed::PageRun::Fallback);
+        };
+        if !aligned(start) || start >= window.mapped || !window.backed(start) {
+            return Ok(feed::PageRun::Fallback);
+        }
+        let pool_avail = ((pool_bytes - offset) / PAGE) as usize;
+        let win_avail = ((window.mapped - start) / PAGE) as usize;
+        let cap = max_pages.min(pool_avail).min(win_avail).max(1);
+        let mut pages = 1usize;
+        while pages < cap {
+            let page_idx = (start / PAGE) + pages as u64;
+            let word_idx = (page_idx / 64) as usize;
+            let bit_idx = (page_idx % 64) as u32;
+            let bits = window.backed[word_idx].get();
+            if bit_idx == 0 && bits == u64::MAX {
+                pages = (pages + 64).min(cap);
+                continue;
+            }
+            let shifted = bits >> bit_idx;
+            if shifted == 0 {
+                break;
+            }
+            let ones = shifted.trailing_ones() as usize;
+            pages = (pages + ones).min(cap);
+            if bit_idx as usize + ones < 64 {
+                break;
+            }
+        }
+        Ok(feed::PageRun::Direct {
+            ptr: (window.base + start as usize) as *const u8,
+            pages,
+        })
     }
 
     fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
@@ -866,6 +963,7 @@ impl Ram {
             window.forget(made);
         }
         told.pools.remove(&pool);
+        told.last_pool.set(None);
         let stores = told.stores.len();
         told.stores.retain(|_, named| *named != pool);
         if told.stores.len() != stores {
@@ -923,6 +1021,17 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
         let result = self.feed.card_wrote(at, bytes, &held);
         self.arena.invalidate_feed();
         result
+    }
+
+    fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
+        let held = |then: &mut dyn FnMut(&dyn feed::Title)| {
+            then(&*self.shown.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let results = self.feed.card_wrote_batch(spans, &held);
+        if results.iter().any(|r| !matches!(r, Ok(0))) {
+            self.arena.invalidate_feed();
+        }
+        results
     }
 
     fn announce(&self, at: u64, end: u64) {

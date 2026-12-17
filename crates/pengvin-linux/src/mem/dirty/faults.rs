@@ -80,7 +80,7 @@ impl OpenSlot {
 }
 
 struct OpenRanges {
-    slots: [(usize, usize); OPEN_SLOTS],
+    slots: [std::mem::MaybeUninit<(usize, usize)>; OPEN_SLOTS],
     len: usize,
     overflow: bool,
 }
@@ -88,7 +88,7 @@ struct OpenRanges {
 impl OpenRanges {
     fn snapshot(at: usize, end: usize) -> Self {
         let mut snapshot = Self {
-            slots: [(0, 0); OPEN_SLOTS],
+            slots: [const { std::mem::MaybeUninit::uninit() }; OPEN_SLOTS],
             len: 0,
             overflow: false,
         };
@@ -101,7 +101,7 @@ impl OpenRanges {
                     && at < stop
                     && start < end
                 {
-                    snapshot.slots[snapshot.len] = (start, stop);
+                    snapshot.slots[snapshot.len].write((start, stop));
                     snapshot.len += 1;
                 }
             }
@@ -111,10 +111,17 @@ impl OpenRanges {
     }
 
     fn contains(&self, page: usize) -> bool {
-        self.overflow
-            || self.slots[..self.len]
-                .iter()
-                .any(|&(at, end)| at <= page && page < end)
+        if self.overflow {
+            return true;
+        }
+        for slot in &self.slots[..self.len] {
+            // SAFETY: indices `0..self.len` were initialized in `snapshot`.
+            let (at, end) = unsafe { slot.assume_init() };
+            if at <= page && page < end {
+                return true;
+            }
+        }
+        false
     }
 }
 

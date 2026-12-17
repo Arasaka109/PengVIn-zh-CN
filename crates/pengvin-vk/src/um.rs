@@ -459,6 +459,15 @@ pub fn forget_asked(range: std::ops::Range<usize>) {
     }
 }
 
+pub(crate) fn asked_write_back(range: &std::ops::Range<usize>) -> bool {
+    ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .get(&range.start)
+        .is_some_and(|ask| ask.len == range.len() && !ask.combined && !ask.heap)
+}
+
 pub(crate) fn asked_combined() -> Vec<(u64, u64)> {
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).combined()
 }

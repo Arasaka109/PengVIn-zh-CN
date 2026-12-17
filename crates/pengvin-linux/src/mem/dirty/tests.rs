@@ -9,6 +9,31 @@ use crate::mem::{self, Owner, Place, Released};
 
 const N: usize = 16;
 
+#[test]
+fn fast_drain_requires_a_kernel_with_the_non_present_page_fix() {
+    for (release, supported) in [
+        ("6.7.0", false),
+        ("6.8.9", false),
+        ("6.8.9-1-arch", false),
+        ("6.9.0-rc1", false),
+        ("6.8", false),
+        ("7.0", false),
+        ("", false),
+        ("linux", false),
+        ("6.8.10", true),
+        ("6.8.10-1-arch", true),
+        ("6.9.0", true),
+        ("6.12.1-zen1-1-zen", true),
+        ("7.3.8", true),
+    ] {
+        assert_eq!(
+            kernel::fast_drain_release(release),
+            supported,
+            "{release:?}"
+        );
+    }
+}
+
 struct Pages(usize);
 
 impl Pages {
@@ -983,6 +1008,48 @@ fn a_kernel_walk_that_fails_gives_back_what_it_reset_and_says_why() {
         (0..N).collect::<Vec<_>>(),
         "pages the failed walk reset were lost"
     );
+}
+
+#[test]
+#[ignore = "kernel: needs userfaultfd asynchronous write protection"]
+fn a_drain_rearms_a_replacement_mapping_and_clears_its_writes() {
+    let _serial = serial();
+    let pages = Pages::watched(Faults::Afforded);
+    check_remap(&pages, drain, kernel::fast_drain_supported());
+    let fallback = |at, len| collect(at, len, true, usize::MAX, true, false);
+    check_remap(&pages, fallback, false);
+}
+
+fn check_remap(
+    pages: &Pages,
+    drain: impl Fn(usize, usize) -> Result<(Written, bool), Refusal>,
+    fast: bool,
+) {
+    reset(pages.0, N * PAGE).unwrap();
+    pages.write(&[1], 2);
+    map_over(
+        pages.at(5),
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+    );
+    pages.write(&[5], 3);
+    let (listed, every) = drain(pages.at(1), 6 * PAGE).unwrap();
+    assert!(!every);
+    if fast {
+        assert_eq!(
+            listed.pages,
+            (1..7).map(|p| pages.at(p)).collect::<Vec<_>>()
+        );
+        assert_eq!(listed.blind, 6);
+        assert_eq!(drain(pages.0, N * PAGE).unwrap().0.pages, [pages.at(5)]);
+    } else {
+        assert_eq!(listed.pages, [pages.at(1), pages.at(5)]);
+        assert_eq!(listed.blind, 0);
+    }
+    assert!(drain(pages.0, N * PAGE).unwrap().0.pages.is_empty());
+    pages.write(&[5], 4);
+    assert_eq!(drain(pages.0, N * PAGE).unwrap().0.pages, [pages.at(5)]);
 }
 
 fn word_at(base: usize, page: usize, k: usize) -> &'static AtomicU64 {

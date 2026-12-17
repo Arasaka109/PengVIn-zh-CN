@@ -44,6 +44,34 @@ impl Ring {
         }
     }
 
+    /// Returns `(at, len)` for the largest contiguous free slice up to `want` (at least `min_len`).
+    pub fn room_up_to(&self, want: u64, min_len: u64) -> Option<(u64, u64)> {
+        let want = want.min(self.size);
+        if want < min_len {
+            return None;
+        }
+        let Some(&(_, oldest, _)) = self.used.front() else {
+            return Some((0, want));
+        };
+        if oldest < self.head {
+            let tail = self.size - self.head;
+            if tail >= want {
+                Some((self.head, want))
+            } else if oldest >= want {
+                Some((0, want))
+            } else if tail >= oldest && tail >= min_len {
+                Some((self.head, tail))
+            } else if oldest >= min_len {
+                Some((0, oldest))
+            } else {
+                None
+            }
+        } else {
+            let avail = oldest - self.head;
+            (avail >= min_len).then_some((self.head, avail.min(want)))
+        }
+    }
+
     pub fn taken(&mut self, value: u64, at: u64, len: u64) {
         self.head = at + len;
         self.used.push_back((value, at, at + len));
@@ -85,10 +113,12 @@ pub struct VkCopies {
     staging: VkBuffer,
     memory: VkDeviceMemory,
     mapped: *mut u8,
+    host_cached: bool,
     ring: Ring,
     pool: VkCommandPool,
     running: VecDeque<(u64, VkCommandBuffer)>,
     spare: Vec<VkCommandBuffer>,
+    copies_buf: Vec<VkBufferCopy>,
     destroy_buffer: PFN_vkDestroyBuffer,
     free_memory: PFN_vkFreeMemory,
     destroy_semaphore: PFN_vkDestroySemaphore,
@@ -106,23 +136,35 @@ pub struct VkCopies {
 // SAFETY: the mapped staging memory is written only under the feed's lock.
 unsafe impl Send for VkCopies {}
 
-fn buffer_copies(origin: u64, at: u64, regions: &[Region]) -> Result<Vec<VkBufferCopy>, VkResult> {
-    regions
-        .iter()
-        .map(|region| {
-            Ok(VkBufferCopy {
-                srcOffset: at + region.from,
-                dstOffset: region
-                    .at
-                    .checked_sub(origin)
-                    .ok_or(VK_ERROR_INITIALIZATION_FAILED)?,
-                size: region.len,
-            })
-        })
-        .collect()
+fn fill_buffer_copies(
+    origin: u64,
+    at: u64,
+    regions: &[Region],
+    out: &mut Vec<VkBufferCopy>,
+) -> Result<(), VkResult> {
+    out.clear();
+    out.reserve(regions.len());
+    for region in regions {
+        out.push(VkBufferCopy {
+            srcOffset: at + region.from,
+            dstOffset: region
+                .at
+                .checked_sub(origin)
+                .ok_or(VK_ERROR_INITIALIZATION_FAILED)?,
+            size: region.len,
+        });
+    }
+    Ok(())
 }
 
-fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Option<u32> {
+#[cfg(test)]
+fn buffer_copies(origin: u64, at: u64, regions: &[Region]) -> Result<Vec<VkBufferCopy>, VkResult> {
+    let mut out = Vec::with_capacity(regions.len());
+    fill_buffer_copies(origin, at, regions, &mut out)?;
+    Ok(out)
+}
+
+fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Option<(u32, bool)> {
     let want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     let types = &memory.memoryTypes[..(memory.memoryTypeCount as usize).min(32)];
     (0..types.len() as u32)
@@ -130,7 +172,16 @@ fn staging_type(memory: &VkPhysicalDeviceMemoryProperties, allowed: u32) -> Opti
             allowed & (1 << kind) != 0 && types[kind as usize].propertyFlags & want == want
         })
         .min_by_key(|&kind| {
-            types[kind as usize].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
+            let flags = types[kind as usize].propertyFlags;
+            (
+                flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0,
+                flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT == 0,
+            )
+        })
+        .map(|kind| {
+            let cached =
+                types[kind as usize].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0;
+            (kind, cached)
         })
 }
 
@@ -170,10 +221,12 @@ impl VkCopies {
             staging: VK_NULL_HANDLE,
             memory: VK_NULL_HANDLE,
             mapped: std::ptr::null_mut(),
+            host_cached: false,
             ring: Ring::new(STAGING),
             pool: VK_NULL_HANDLE,
             running: VecDeque::new(),
             spare: Vec::new(),
+            copies_buf: Vec::new(),
             destroy_buffer: dev.destroy_buffer,
             free_memory: dev.free_memory,
             destroy_semaphore: dev.destroy_semaphore,
@@ -208,13 +261,14 @@ impl VkCopies {
         }
         let mut needs = VkMemoryRequirements::default();
         unsafe { (dev.get_buffer_memory_requirements)(device, copies.staging, &mut needs) };
-        let Some(kind) = staging_type(memory, needs.memoryTypeBits) else {
+        let Some((kind, host_cached)) = staging_type(memory, needs.memoryTypeBits) else {
             return give_up(
                 copies,
                 "a host-coherent memory type",
                 VK_ERROR_FEATURE_NOT_PRESENT,
             );
         };
+        copies.host_cached = host_cached;
         let info = VkMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             pNext: std::ptr::null(),
@@ -315,7 +369,7 @@ impl VkCopies {
     }
 
     fn record(
-        &self,
+        &mut self,
         cmd: VkCommandBuffer,
         at: u64,
         regions: &[Region],
@@ -339,14 +393,14 @@ impl VkCopies {
             unsafe { (self.cmd_fill_buffer)(cmd, self.arena, dst, len, 0) };
         }
         if !regions.is_empty() {
-            let regions = buffer_copies(self.origin, at, regions)?;
+            fill_buffer_copies(self.origin, at, regions, &mut self.copies_buf)?;
             unsafe {
                 (self.cmd_copy_buffer)(
                     cmd,
                     self.staging,
                     self.arena,
-                    regions.len() as u32,
-                    regions.as_ptr(),
+                    self.copies_buf.len() as u32,
+                    self.copies_buf.as_ptr(),
                 )
             };
         }
@@ -373,10 +427,17 @@ impl VkCopies {
             stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             deviceIndex: 0,
         };
-        let waits: Vec<VkSemaphoreSubmitInfo> = waits
-            .iter()
-            .map(|&(semaphore, value)| point(semaphore, value))
-            .collect();
+        let mut stack_waits = [point(VK_NULL_HANDLE, 0); 8];
+        let mut heap_waits = Vec::new();
+        let waits_slice: &[VkSemaphoreSubmitInfo] = if waits.len() <= stack_waits.len() {
+            for (dst, &(semaphore, value)) in stack_waits.iter_mut().zip(waits) {
+                *dst = point(semaphore, value);
+            }
+            &stack_waits[..waits.len()]
+        } else {
+            heap_waits.extend(waits.iter().map(|&(semaphore, value)| point(semaphore, value)));
+            &heap_waits
+        };
         let signal = point(self.clock, signal);
         let cmd = VkCommandBufferSubmitInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -388,8 +449,8 @@ impl VkCopies {
             sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             pNext: std::ptr::null(),
             flags: 0,
-            waitSemaphoreInfoCount: waits.len() as u32,
-            pWaitSemaphoreInfos: waits.as_ptr(),
+            waitSemaphoreInfoCount: waits_slice.len() as u32,
+            pWaitSemaphoreInfos: waits_slice.as_ptr(),
             commandBufferInfoCount: 1,
             pCommandBufferInfos: &cmd,
             signalSemaphoreInfoCount: 1,
@@ -440,6 +501,54 @@ impl Copies for VkCopies {
         BUDGET
     }
 
+    fn reserve_direct(
+        &mut self,
+        want: usize,
+        min_len: usize,
+    ) -> Result<Option<(u64, *mut u8, usize)>, VkResult> {
+        if !self.host_cached || self.clock == VK_NULL_HANDLE || self.mapped.is_null() {
+            return Ok(None);
+        }
+        let reached = self.reached()?;
+        self.settle(reached);
+        let Some((at, avail)) = self.ring.room_up_to(want as u64, min_len as u64) else {
+            return Ok(None);
+        };
+        // SAFETY: `[at, at + avail)` lies within the mapped staging ring and is not read by any in-flight copy.
+        Ok(Some((at, unsafe { self.mapped.add(at as usize) }, avail as usize)))
+    }
+
+    fn send_direct(
+        &mut self,
+        at: u64,
+        len: u64,
+        regions: &[Region],
+        zeros: &[(u64, u64)],
+        waits: &[(VkSemaphore, u64)],
+        signal: u64,
+    ) -> Result<SendResult, VkResult> {
+        if self.clock == VK_NULL_HANDLE {
+            return Err(VK_ERROR_DEVICE_LOST);
+        }
+        let cmd = self.command()?;
+        let sent = self
+            .record(cmd, at, regions, zeros)
+            .and_then(|()| self.submit(cmd, waits, signal));
+        match sent {
+            Ok(()) => {
+                if len != 0 {
+                    self.ring.taken(signal, at, len);
+                }
+                self.running.push_back((signal, cmd));
+                Ok(SendResult::Ok)
+            }
+            Err(result) => {
+                self.spare.push(cmd);
+                Err(result)
+            }
+        }
+    }
+
     fn send(
         &mut self,
         staged: &[u8],
@@ -463,12 +572,8 @@ impl Copies for VkCopies {
             };
             // SAFETY: `[at, at + len)` is inside the mapped ring and read by no copy the card runs.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staged.as_ptr(),
-                    self.mapped.add(at as usize),
-                    staged.len(),
-                )
-            };
+                super::parallel::parallel_copy(staged, self.mapped.add(at as usize));
+            }
             at
         };
         let cmd = self.command()?;
@@ -514,5 +619,36 @@ mod tests {
             buffer_copies(0x40_0000, 0, &[region(0, 0x3f_f000, 0x1000)]).err(),
             Some(VK_ERROR_INITIALIZATION_FAILED)
         );
+    }
+
+    #[test]
+    fn ring_room_up_to_wraps_and_respects_min_len() {
+        let mut ring = Ring::new(1024);
+        assert_eq!(ring.room_up_to(512, 128), Some((0, 512)));
+        ring.taken(1, 0, 768);
+        assert_eq!(ring.room_up_to(512, 128), Some((768, 256)));
+        assert_eq!(ring.room_up_to(512, 300), None);
+        ring.taken(2, 768, 200);
+        ring.settle(1);
+        assert_eq!(ring.room_up_to(512, 128), Some((0, 512)));
+        ring.taken(3, 0, 512);
+        assert_eq!(ring.room_up_to(400, 128), Some((512, 256)));
+        assert_eq!(ring.room_up_to(400, 300), None);
+    }
+
+    #[test]
+    fn staging_type_prefers_non_device_local_and_host_cached() {
+        // SAFETY: `VkPhysicalDeviceMemoryProperties` is a plain C POD struct of integers/arrays.
+        let mut props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+        props.memoryTypeCount = 4;
+        let vis_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        props.memoryTypes[0].propertyFlags = vis_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        props.memoryTypes[1].propertyFlags = vis_coh;
+        props.memoryTypes[2].propertyFlags = vis_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        props.memoryTypes[3].propertyFlags =
+            vis_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        assert_eq!(staging_type(&props, 0b1111), Some((2, true)));
+        assert_eq!(staging_type(&props, 0b0011), Some((1, false)));
+        assert_eq!(staging_type(&props, 0b1001), Some((3, true)));
     }
 }

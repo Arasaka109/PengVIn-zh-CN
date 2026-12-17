@@ -1,7 +1,61 @@
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry, hash_map::Entry as HashEntry};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::{PAGE, Segment};
+
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+pub(super) type HolderBlockCache = Option<((u64, u64), [u32; BLOCK_PAGES])>;
+pub(super) type MadeBlockCache = Option<((u64, u64), [u32; BLOCK_PAGES])>;
+pub(super) type BlockMetaRefCache<'a> = Option<((u64, u64), Option<&'a BlockMeta>)>;
+
+pub(super) struct BlockMeta {
+    made: [u32; BLOCK_PAGES],
+    holders: [u32; BLOCK_PAGES],
+}
+
+impl Default for BlockMeta {
+    fn default() -> Self {
+        Self {
+            made: [NONE; BLOCK_PAGES],
+            holders: [0; BLOCK_PAGES],
+        }
+    }
+}
+
+impl BlockMeta {
+    fn is_empty(&self) -> bool {
+        self.holders.iter().all(|&c| c == 0) && self.made.iter().all(|&slot| slot == NONE)
+    }
+}
 
 const BLOCK: u64 = 1 << 16;
 const BLOCK_PAGES: usize = (BLOCK / PAGE) as usize;
@@ -127,7 +181,7 @@ impl Sent {
 #[derive(Default)]
 pub(super) struct Shadows {
     sent: Sent,
-    made: HashMap<(u64, u64), [u32; BLOCK_PAGES]>,
+    blocks: FxHashMap<(u64, u64), BlockMeta>,
     chunks: Vec<Option<Box<[u8]>>>,
     spare: Option<usize>,
     live: Vec<u32>,
@@ -136,11 +190,95 @@ pub(super) struct Shadows {
     copies: usize,
     zeros: usize,
     /// The pool page each address holds a copy of, and the addresses by pool page.
-    shows: BTreeMap<u64, (u64, u64)>,
+    shows: FxHashMap<u64, (u64, u64)>,
     holders: BTreeSet<(u64, u64, u64)>,
+    /// Number of `(pool, offset)` pages in `pool` currently held by >= 2 addresses.
+    aliased_in_pool: FxHashMap<u64, u32>,
 }
 
+pub(super) struct ShadowCursor<'a> {
+    shadows: &'a Shadows,
+    leaf_key: u64,
+    leaf: Option<&'a Leaf>,
+}
+
+impl<'a> ShadowCursor<'a> {
+    pub fn new(shadows: &'a Shadows) -> Self {
+        Self {
+            shadows,
+            leaf_key: u64::MAX,
+            leaf: None,
+        }
+    }
+
+    #[inline]
+    pub fn slot(&mut self, page: u64) -> Option<u32> {
+        if !page.is_multiple_of(PAGE) {
+            return self.shadows.sent.unaligned.get(&page).copied();
+        }
+        let key = page / LEAF_BYTES;
+        let leaf = if key == self.leaf_key {
+            self.leaf?
+        } else {
+            self.leaf_key = key;
+            self.leaf = self.shadows.sent.leaves.get(&key);
+            self.leaf?
+        };
+        let i = page % LEAF_BYTES / PAGE;
+        (leaf.present & (1 << i) != 0).then(|| leaf.slots[i as usize])
+    }
+
+    #[inline]
+    pub fn get(&mut self, page: u64) -> Option<(u32, &'a [u8])> {
+        let slot = self.slot(page)?;
+        Some((slot, self.shadows.bytes(slot)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn zero_avx2(bytes: &[u8]) -> bool {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256};
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 128 {
+        // SAFETY: `rem >= 128` ensures `[ptr, ptr + 128)` lies inside `bytes`.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.cast()),
+                _mm256_loadu_si256(ptr.add(32).cast()),
+                _mm256_loadu_si256(ptr.add(64).cast()),
+                _mm256_loadu_si256(ptr.add(96).cast()),
+            )
+        };
+        let any = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        if _mm256_testz_si256(any, any) == 0 {
+            return false;
+        }
+        // SAFETY: advancing by 128 <= rem stays within `bytes`.
+        ptr = unsafe { ptr.add(128) };
+        rem -= 128;
+    }
+    if rem == 0 {
+        return true;
+    }
+    // SAFETY: `[ptr, ptr + rem)` is the remaining tail of `bytes`.
+    let tail = unsafe { std::slice::from_raw_parts(ptr, rem) };
+    let (words, rest) = tail.as_chunks::<8>();
+    words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
+}
+
+#[inline]
 pub(super) fn zero(bytes: &[u8]) -> bool {
+    if bytes.first().is_some_and(|&b| b != 0) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { zero_avx2(bytes) };
+    }
     let (words, rest) = bytes.as_chunks::<8>();
     words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
 }
@@ -150,6 +288,10 @@ fn place(pool: u64, offset: u64) -> ((u64, u64), usize) {
 }
 
 impl Shadows {
+    pub fn cursor(&self) -> ShadowCursor<'_> {
+        ShadowCursor::new(self)
+    }
+
     pub fn contains(&self, page: u64) -> bool {
         self.slot(page).is_some()
     }
@@ -158,7 +300,7 @@ impl Shadows {
         self.slot(page).map(|slot| self.bytes(slot))
     }
 
-    fn bytes(&self, slot: u32) -> &[u8] {
+    pub(super) fn bytes(&self, slot: u32) -> &[u8] {
         if slot == ZERO {
             return &ZEROS;
         }
@@ -177,11 +319,96 @@ impl Shadows {
         &mut chunk[at..at + PAGE as usize]
     }
 
-    fn show(&mut self, page: u64, (pool, offset): (u64, u64)) {
-        if let Some((pool, offset)) = self.shows.insert(page, (pool, offset)) {
-            self.holders.remove(&(pool, offset, page));
+    fn inc_holder(&mut self, pool: u64, offset: u64) {
+        let (block, k) = place(pool, offset);
+        let count = &mut self.blocks.entry(block).or_default().holders[k];
+        *count += 1;
+        if *count == 2 {
+            *self.aliased_in_pool.entry(pool).or_default() += 1;
         }
-        self.holders.insert((pool, offset, page));
+    }
+
+    fn dec_holder(&mut self, pool: u64, offset: u64) {
+        let (block, k) = place(pool, offset);
+        if let Some(meta) = self.blocks.get_mut(&block) {
+            let prev = meta.holders[k];
+            meta.holders[k] -= 1;
+            if prev == 2
+                && let Some(n) = self.aliased_in_pool.get_mut(&pool)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    self.aliased_in_pool.remove(&pool);
+                }
+            }
+            if meta.is_empty() {
+                self.blocks.remove(&block);
+            }
+        }
+    }
+
+    /// True if any page of `pool` is currently held by two or more card addresses.
+    #[inline]
+    pub fn pool_has_aliases(&self, pool: u64) -> bool {
+        self.aliased_in_pool.contains_key(&pool)
+    }
+
+    /// True if any address other than `page` currently holds a shadow of `(pool, offset)`.
+    #[inline]
+    pub fn has_other_holders_cached(
+        &self,
+        page: u64,
+        (pool, offset): (u64, u64),
+        slot_hint: Option<u32>,
+        block_cache: &mut HolderBlockCache,
+    ) -> bool {
+        let (block, k) = place(pool, offset);
+        let holders = match *block_cache {
+            Some((cached_key, holders)) if cached_key == block => holders,
+            _ => {
+                let holders = self
+                    .blocks
+                    .get(&block)
+                    .map_or([0; BLOCK_PAGES], |meta| meta.holders);
+                *block_cache = Some((block, holders));
+                holders
+            }
+        };
+        let count = holders[k];
+        if count == 0 {
+            return false;
+        }
+        if count > 1 {
+            return true;
+        }
+        if let Some(slot) = slot_hint
+            && slot != ZERO
+        {
+            let held = self.slots[slot as usize];
+            if (held.pool, held.offset) == (pool, offset) {
+                return false;
+            }
+        }
+        self.shows.get(&page) != Some(&(pool, offset))
+    }
+
+    fn show(&mut self, page: u64, shows: (u64, u64)) {
+        match self.shows.entry(page) {
+            HashEntry::Occupied(mut entry) => {
+                let prev = *entry.get();
+                if prev == shows {
+                    return;
+                }
+                *entry.get_mut() = shows;
+                self.holders.remove(&(prev.0, prev.1, page));
+                self.dec_holder(prev.0, prev.1);
+            }
+            HashEntry::Vacant(entry) => {
+                entry.insert(shows);
+            }
+        }
+        self.holders.insert((shows.0, shows.1, page));
+        self.inc_holder(shows.0, shows.1);
     }
 
     pub fn shows(&self, page: u64) -> Option<(u64, u64)> {
@@ -216,7 +443,14 @@ impl Shadows {
         held.holders == 1 && (held.pool, held.offset) == shows
     }
 
-    pub fn patch(&mut self, page: u64, shows: (u64, u64), segments: &[Segment], staged: &[u8]) {
+    pub fn patch_known(
+        &mut self,
+        page: u64,
+        shows: (u64, u64),
+        slot_hint: Option<u32>,
+        segments: &[Segment],
+        staged: &[u8],
+    ) {
         if let &[(0, PAGE, from)] = segments {
             self.insert(page, shows, &staged[from..from + PAGE as usize]);
             return;
@@ -227,11 +461,11 @@ impl Shadows {
                 bytes[start as usize..end as usize].copy_from_slice(&staged[from..from + len]);
             }
         };
-        let was = self.slot(page);
+        let was = slot_hint.or_else(|| self.slot(page));
         let (block, k) = place(shows.0, shows.1);
         if let Some(slot) = was
             && self.exclusive(slot, shows)
-            && self.made.get(&block).is_some_and(|made| made[k] == slot)
+            && self.blocks.get(&block).is_some_and(|meta| meta.made[k] == slot)
         {
             apply(self.bytes_mut(slot));
             if zero(self.bytes(slot)) {
@@ -250,6 +484,123 @@ impl Shadows {
         self.insert(page, shows, &bytes);
     }
 
+    /// Returns `Some(slot)` if this shadow update is guaranteed to be an exclusive in-place
+    /// non-zero write to `slot`'s 4 KiB page (so it cannot trigger `insert_zero` or structural
+    /// table changes, and is disjoint from every other exclusive slot).
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path pre-check passes the page's shadow hint, segments, staging slice, and block cache"
+    )]
+    pub fn can_parallel_patch(
+        &self,
+        page: u64,
+        shows: (u64, u64),
+        slot_hint: Option<u32>,
+        segments: &[Segment],
+        staged: &[u8],
+        known_nonzero: bool,
+        made_cache: &mut MadeBlockCache,
+    ) -> Option<u32> {
+        let slot = slot_hint.or_else(|| self.slot(page))?;
+        if !self.exclusive(slot, shows) {
+            return None;
+        }
+        let (block, k) = place(shows.0, shows.1);
+        let made = match *made_cache {
+            Some((cached, made)) if cached == block => made[k],
+            _ => {
+                let made_arr = self
+                    .blocks
+                    .get(&block)
+                    .map_or([NONE; BLOCK_PAGES], |meta| meta.made);
+                *made_cache = Some((block, made_arr));
+                made_arr[k]
+            }
+        };
+        if made != slot {
+            return None;
+        }
+        if known_nonzero {
+            return Some(slot);
+        }
+        let any_nonzero = segments
+            .iter()
+            .any(|&(start, end, from)| !zero(&staged[from..from + (end - start) as usize]));
+        any_nonzero.then_some(slot)
+    }
+
+    /// Single zero-copy `BlockMeta` lookup returning `(has_other_holders, is_exclusive_made)`.
+    #[inline]
+    pub fn page_fast_info<'a>(
+        &'a self,
+        page: u64,
+        shows: (u64, u64),
+        slot: u32,
+        pool_aliased: bool,
+        check_in_place: bool,
+        meta_cache: &mut BlockMetaRefCache<'a>,
+    ) -> (bool, bool) {
+        let exclusive = check_in_place && self.exclusive(slot, shows);
+        if !pool_aliased && !exclusive {
+            return (false, false);
+        }
+        let (block, k) = place(shows.0, shows.1);
+        let meta = match *meta_cache {
+            Some((cached, meta)) if cached == block => meta,
+            _ => {
+                let meta = self.blocks.get(&block);
+                *meta_cache = Some((block, meta));
+                meta
+            }
+        };
+        let has_alias = if !pool_aliased {
+            false
+        } else {
+            let count = meta.map_or(0, |m| m.holders[k]);
+            if count == 0 {
+                false
+            } else if count > 1 {
+                true
+            } else if slot != ZERO && (self.slots[slot as usize].pool, self.slots[slot as usize].offset) == shows {
+                false
+            } else {
+                self.shows.get(&page) != Some(&shows)
+            }
+        };
+        let in_place = !has_alias && exclusive && meta.is_some_and(|m| m.made[k] == slot);
+        (has_alias, in_place)
+    }
+
+    /// Fills `out` with mutable base pointers for each chunk in one borrow so callers can form
+    /// pairwise-disjoint mutable pointers to distinct exclusive slots across chunks.
+    pub fn fill_chunk_ptrs_mut(&mut self, out: &mut Vec<usize>) {
+        out.clear();
+        out.reserve(self.chunks.len());
+        for chunk in &mut self.chunks {
+            out.push(
+                chunk
+                    .as_deref_mut()
+                    .map_or(0usize, |b| b.as_mut_ptr() as usize),
+            );
+        }
+    }
+
+    #[inline]
+    pub fn slot_ptr_from_chunks(chunk_ptrs: &[usize], slot: u32) -> usize {
+        if slot == ZERO {
+            return ZEROS.as_ptr() as usize;
+        }
+        let base = chunk_ptrs[slot as usize / CHUNK];
+        debug_assert_ne!(base, 0);
+        base + (slot as usize % CHUNK) * PAGE as usize
+    }
+
+    #[inline]
+    pub fn slot_ptr_mut(&mut self, slot: u32) -> *mut u8 {
+        self.bytes_mut(slot).as_mut_ptr()
+    }
+
     pub fn insert(&mut self, page: u64, (pool, offset): (u64, u64), bytes: &[u8]) {
         if zero(bytes) {
             self.insert_zero(page, (pool, offset));
@@ -257,7 +608,7 @@ impl Shadows {
         }
         self.show(page, (pool, offset));
         let (block, k) = place(pool, offset);
-        let made = self.made.get(&block).map_or(NONE, |made| made[k]);
+        let made = self.blocks.get(&block).map_or(NONE, |meta| meta.made[k]);
         let was = self.slot(page);
         let slot = if made != NONE
             && self.slots[made as usize].offset == offset
@@ -267,11 +618,11 @@ impl Shadows {
             made
         } else if let Some(was) = was.filter(|&slot| self.exclusive(slot, (pool, offset))) {
             self.bytes_mut(was).copy_from_slice(bytes);
-            self.made.entry(block).or_insert([NONE; BLOCK_PAGES])[k] = was;
+            self.blocks.entry(block).or_default().made[k] = was;
             return;
         } else {
             let slot = self.take(pool, offset, bytes);
-            self.made.entry(block).or_insert([NONE; BLOCK_PAGES])[k] = slot;
+            self.blocks.entry(block).or_default().made[k] = slot;
             slot
         };
         if let Some(was) = self.sent.insert(page, slot) {
@@ -285,6 +636,7 @@ impl Shadows {
         }
         if let Some((pool, offset)) = self.shows.remove(&page) {
             self.holders.remove(&(pool, offset, page));
+            self.dec_holder(pool, offset);
         }
     }
 
@@ -362,12 +714,12 @@ impl Shadows {
         }
         let (block, k) = place(held.pool, held.offset);
         self.copies -= 1;
-        if let Some(made) = self.made.get_mut(&block) {
-            if made[k] == slot {
-                made[k] = NONE;
+        if let Some(meta) = self.blocks.get_mut(&block) {
+            if meta.made[k] == slot {
+                meta.made[k] = NONE;
             }
-            if made.iter().all(|&copy| copy == NONE) {
-                self.made.remove(&block);
+            if meta.is_empty() {
+                self.blocks.remove(&block);
             }
         }
         let chunk = slot as usize / CHUNK;
@@ -482,7 +834,7 @@ mod tests {
             shadows.insert(B + k * PAGE, (1, BLOCK + k * PAGE), &copy(k));
         }
         assert_eq!((shadows.len(), shadows.held()), (32, 16 * PAGE));
-        assert_eq!(shadows.made.len(), 1);
+        assert_eq!(shadows.blocks.len(), 1);
     }
 
     #[test]
@@ -540,9 +892,9 @@ mod tests {
             shadows.insert(A, (k + 1, 0), &copy(k));
         }
         assert_eq!((shadows.len(), shadows.held()), (1, PAGE));
-        assert_eq!(shadows.made.len(), 1);
+        assert_eq!(shadows.blocks.len(), 1);
         shadows.remove(A);
-        assert!(shadows.made.is_empty());
+        assert!(shadows.blocks.is_empty());
         assert!(shadows.sent.leaves.is_empty());
     }
 
@@ -618,13 +970,17 @@ mod tests {
         );
         assert_eq!(shadows.get(A), Some(&page(0)[..]));
         assert!(
-            shadows.made.is_empty(),
+            shadows
+                .blocks
+                .values()
+                .all(|b| b.made.iter().all(|&slot| slot == NONE)),
             "no place is kept for a copy let go"
         );
         shadows.insert(A, (1, 0), &page(0));
         assert_eq!(shadows.zeros(), PAGE, "sent zeros again: still one page");
         shadows.remove(A);
         assert_eq!((shadows.len(), shadows.held(), shadows.zeros()), (0, 0, 0));
+        assert!(shadows.blocks.is_empty());
         shadows.remove(A);
         assert_eq!(shadows.zeros(), 0);
     }

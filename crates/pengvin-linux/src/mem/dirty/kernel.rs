@@ -16,6 +16,7 @@ const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1;
 const IS_WPALLOWED: u64 = 1;
 const IS_WRITTEN: u64 = 1 << 1;
 const PM_SCAN_WP_MATCHING: u64 = 1;
+const PM_SCAN_CHECK_WPASYNC: u64 = 1 << 1;
 
 #[repr(C)]
 struct UffdioApi {
@@ -248,6 +249,46 @@ fn scan(
         from = walked;
     }
     Ok(end)
+}
+
+// Before 6.8.10 (and in early 6.9 release candidates), the IS_WRITTEN-only scan could skip
+// written, non-present pages (upstream 2c7ad9a590d1 / stable 754a1b3e6590).
+pub(super) fn fast_drain_release(release: &str) -> bool {
+    let end = release
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(release.len());
+    let (version, rest) = release.split_at(end);
+    let mut parts = version.split('.');
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    match (number(), number(), number()) {
+        (Some(6), Some(9), Some(0)) if rest.starts_with("-rc") => false,
+        (Some(major), Some(minor), Some(patch)) => (major, minor, patch) >= (6, 8, 10),
+        _ => false,
+    }
+}
+
+pub(super) fn fast_drain_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut name = std::mem::MaybeUninit::uninit();
+        // SAFETY: uname fills the utsname on success, including a nul-terminated release.
+        let release = unsafe {
+            if libc::uname(name.as_mut_ptr()) != 0 {
+                return false;
+            }
+            std::ffi::CStr::from_ptr((*name.as_ptr()).release.as_ptr())
+        };
+        release.to_str().is_ok_and(fast_drain_release)
+    })
+}
+
+// The kernel has a fast path for IS_WRITTEN alone. Reject a lost registration
+// instead of silently omitting writes from a replacement mapping.
+pub(super) fn drain(at: usize, end: usize, pages: &mut Vec<usize>) -> io::Result<usize> {
+    let flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+    scan(at, end, flags, IS_WRITTEN, usize::MAX, |start, stop| {
+        pages.extend((start..stop).step_by(PAGE));
+    })
 }
 
 const WATCHED_AND_WRITTEN: u64 = IS_WRITTEN | IS_WPALLOWED;

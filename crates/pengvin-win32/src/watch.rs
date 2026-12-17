@@ -35,6 +35,11 @@ pub fn title_watches(at: usize) -> bool {
     mem::reservation(at).is_some_and(|held| held.shell & NOTE_WATCHED != 0)
 }
 
+#[inline]
+pub fn title_watches_shell(shell: u64) -> bool {
+    shell & NOTE_WATCHED != 0
+}
+
 fn pages_of(at: usize, len: usize) -> Option<(usize, usize)> {
     let end = at.checked_add(len)?.checked_next_multiple_of(PAGE)?;
     (len > 0).then_some((at - at % PAGE, end))

@@ -13,16 +13,17 @@ use std::time::{Duration, Instant};
 use super::ffi::*;
 
 mod card;
+mod parallel;
 mod shadows;
 pub(crate) mod watch;
 
 pub use card::{On, VkCopies};
-use shadows::Shadows;
+use shadows::{FxHashMap, HolderBlockCache, Shadows};
 pub use watch::Dirty;
 
 pub const PAGE: u64 = pengvin_linux::mem::PAGE as u64;
 
-const MAX_REGIONS: usize = 4096;
+const MAX_REGIONS: usize = 65536;
 
 const MAX_PAGE_RUNS: usize = 16;
 
@@ -88,6 +89,18 @@ pub enum Change {
     Announced { at: u64, end: u64 },
 }
 
+pub enum PagePtr {
+    Direct(*const u8),
+    Fallback,
+    Missing,
+}
+
+pub enum PageRun {
+    Direct { ptr: *const u8, pages: usize },
+    Fallback,
+    Missing,
+}
+
 pub trait Title {
     fn cpu_generation(&self) -> Option<(u64, u64)> {
         None
@@ -100,6 +113,21 @@ pub trait Title {
     }
     fn card(&self, at: u64, end: u64) -> Vec<View>;
     fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult>;
+    fn changed_page_ptr(&self, _pool: u64, _offset: u64) -> Result<PagePtr, VkResult> {
+        Ok(PagePtr::Fallback)
+    }
+    fn changed_page_run(
+        &self,
+        pool: u64,
+        offset: u64,
+        _max_pages: usize,
+    ) -> Result<PageRun, VkResult> {
+        Ok(match self.changed_page_ptr(pool, offset)? {
+            PagePtr::Direct(ptr) => PageRun::Direct { ptr, pages: 1 },
+            PagePtr::Fallback => PageRun::Fallback,
+            PagePtr::Missing => PageRun::Missing,
+        })
+    }
     fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
         self.read(pool, offset, out)
     }
@@ -157,6 +185,16 @@ impl WatchRun {
 
 pub trait Watch {
     fn written(&mut self, run: &mut WatchRun) -> Written;
+
+    fn written_batch(
+        &mut self,
+        runs: &mut [WatchRun],
+        emit: &mut dyn FnMut(usize, Written),
+    ) {
+        for (idx, run) in runs.iter_mut().enumerate() {
+            emit(idx, self.written(run));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +218,29 @@ pub enum Flushed {
 
 pub trait Copies {
     fn budget(&self) -> usize;
+
+    /// Reserves a host-cached staging slice of up to `want` bytes (at least `min_len`) directly
+    /// inside the copy ring so `Pages::stage` can write into it once without `Batch::staged`.
+    fn reserve_direct(
+        &mut self,
+        _want: usize,
+        _min_len: usize,
+    ) -> Result<Option<(u64, *mut u8, usize)>, VkResult> {
+        Ok(None)
+    }
+
+    /// Submits a batch whose bytes were already staged into `[at, at + len)` via `reserve_direct`.
+    fn send_direct(
+        &mut self,
+        _at: u64,
+        _len: u64,
+        _regions: &[Region],
+        _zeros: &[(u64, u64)],
+        _waits: &[(VkSemaphore, u64)],
+        _signal: u64,
+    ) -> Result<SendResult, VkResult> {
+        Err(VK_ERROR_INITIALIZATION_FAILED)
+    }
 
     fn send(
         &mut self,
@@ -300,7 +361,8 @@ struct Pages {
     cpu_generation: Option<(u64, u64)>,
     views: Vec<View>,
     card_views: Option<(u64, Vec<View>)>,
-    asks: Vec<(WatchRun, Range<usize>)>,
+    watch_runs: Vec<WatchRun>,
+    watch_ranges: Vec<Range<usize>>,
     counts: Counts,
     interval_unwatched_preads: u64,
     interval_unwatched_lookups: u64,
@@ -513,15 +575,22 @@ struct Shadow {
     page: u64,
     shows: (u64, u64),
     segments: Range<usize>,
+    slot: Option<u32>,
+    nonzero: bool,
 }
 
 #[derive(Default)]
 struct Batch {
     staged: Vec<u8>,
+    direct_ptr: usize,
+    direct_cap: usize,
+    direct_len: usize,
     regions: Vec<Region>,
     zeros: Vec<(u64, u64)>,
     zero_bytes: u64,
     shadows: Vec<Shadow>,
+    maybe_zero_slots: Vec<(u64, (u64, u64), u32)>,
+    in_place_pages: Vec<u64>,
     segments: Vec<Segment>,
     zero_shadows: Vec<View>,
     initialized: Vec<u64>,
@@ -538,12 +607,37 @@ struct Batch {
 /// A page to send, how, and the pool bytes it showed when planned.
 type Work = (u64, Kind, Option<(u64, u64)>);
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct ParMeta {
+    view: View,
+    page: u64,
+    kind: Kind,
+    shadow_slot: u32,
+    direct_eligible: bool,
+    in_place: bool,
+}
+
 #[derive(Default)]
 struct Scratch {
     batch: Batch,
     stage: StageScratch,
     read_buf: Vec<u8>,
     now: Vec<u8>,
+    work_raw: Vec<(u64, Kind)>,
+    work_extra: Vec<(u64, Kind)>,
+    #[cfg(target_arch = "x86_64")]
+    par_jobs: Vec<parallel::DiffJob>,
+    #[cfg(target_arch = "x86_64")]
+    par_meta: Vec<ParMeta>,
+    #[cfg(target_arch = "x86_64")]
+    chunk_ptrs: Vec<usize>,
+    #[cfg(target_arch = "x86_64")]
+    stage_copies: Vec<(usize, usize, usize)>,
+    #[cfg(target_arch = "x86_64")]
+    stage_copy_jobs: Vec<parallel::PatchJob>,
+    patch_exclusive: Vec<(u32, Range<usize>)>,
+    patch_jobs: Vec<parallel::PatchJob>,
 }
 
 #[derive(Default)]
@@ -572,9 +666,10 @@ struct StageScratch {
     /// End of the current contiguous `Kind::Whole` run in `work`, cached across batches of one
     /// flush so multi-batch uploads do not re-scan remaining work.
     whole_run_end: u64,
-    staged: HashMap<(u64, u64), Range<usize>>,
-    staged_zeros: HashMap<u64, Ranges>,
-    staged_nonzeros: HashMap<u64, Ranges>,
+    staged: FxHashMap<(u64, u64), Range<usize>>,
+    staged_zeros: FxHashMap<u64, Ranges>,
+    staged_nonzeros: FxHashMap<u64, Ranges>,
+    other_ranges: FxHashMap<u64, Ranges>,
 }
 
 struct StagePage<'a> {
@@ -584,6 +679,7 @@ struct StagePage<'a> {
     kind: Kind,
     unwatched: bool,
     piece: Option<(u64, u64)>,
+    shadow_slot: Option<u32>,
     runs: &'a [(u64, u64)],
 }
 
@@ -593,6 +689,7 @@ struct StageOut<'a> {
     scratch: &'a mut StageScratch,
     saw_unwatched: &'a mut bool,
     read_unwatched_counted: &'a mut bool,
+    holder_block_cache: &'a mut HolderBlockCache,
 }
 
 impl StageScratch {
@@ -602,6 +699,9 @@ impl StageScratch {
             ranges.0.clear();
         }
         for ranges in self.staged_nonzeros.values_mut() {
+            ranges.0.clear();
+        }
+        for ranges in self.other_ranges.values_mut() {
             ranges.0.clear();
         }
     }
@@ -637,14 +737,38 @@ impl StageScratch {
 impl Batch {
     fn clear(&mut self) {
         let Self {
-            staged, regions, zeros, zero_bytes, shadows, segments, zero_shadows,
-            initialized, dropped, whole, compared, unwatched_preads, unwatched_lookups, unread, landed, alias_patches,
+            staged,
+            direct_ptr,
+            direct_cap,
+            direct_len,
+            regions,
+            zeros,
+            zero_bytes,
+            shadows,
+            maybe_zero_slots,
+            in_place_pages,
+            segments,
+            zero_shadows,
+            initialized,
+            dropped,
+            whole,
+            compared,
+            unwatched_preads,
+            unwatched_lookups,
+            unread,
+            landed,
+            alias_patches,
         } = self;
         staged.clear();
+        *direct_ptr = 0;
+        *direct_cap = 0;
+        *direct_len = 0;
         regions.clear();
         zeros.clear();
         *zero_bytes = 0;
         shadows.clear();
+        maybe_zero_slots.clear();
+        in_place_pages.clear();
         segments.clear();
         landed.clear();
         alias_patches.clear();
@@ -717,10 +841,44 @@ impl Batch {
         }
     }
 
+    #[inline]
+    fn set_direct(&mut self, ptr: *mut u8, cap: usize) {
+        self.direct_ptr = ptr as usize;
+        self.direct_cap = cap;
+        self.direct_len = 0;
+    }
+
+    #[inline]
+    fn staged_len(&self) -> usize {
+        if self.direct_ptr != 0 {
+            self.direct_len
+        } else {
+            self.staged.len()
+        }
+    }
+
     fn push(&mut self, bytes: &[u8], at: u64) {
-        let from = self.staged.len() as u64;
-        let len = bytes.len() as u64;
-        self.staged.extend_from_slice(bytes);
+        let from = self.staged_len() as u64;
+        let len = bytes.len();
+        if self.direct_ptr != 0 {
+            debug_assert!(self.direct_len + len <= self.direct_cap);
+            // SAFETY: `[direct_len..direct_len + len)` fits in the reserved direct staging slice.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (self.direct_ptr as *mut u8).add(self.direct_len),
+                    len,
+                );
+            }
+            self.direct_len += len;
+        } else {
+            self.staged.extend_from_slice(bytes);
+        }
+        self.push_region(from, at, len as u64);
+    }
+
+    #[inline]
+    fn push_region(&mut self, from: u64, at: u64, len: u64) {
         match self.regions.last_mut() {
             Some(last) if last.from + last.len == from && last.at + last.len == at => {
                 last.len += len
@@ -830,6 +988,136 @@ unsafe fn changed_page_avx2(
             changed &= u32::MAX.unbounded_shl(last);
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_and_snapshot_page_avx2<const IN_PLACE: bool>(
+    src: *const u8,
+    was: *mut u8,
+    out: &mut [u8],
+    max_runs: Option<usize>,
+    runs: &mut Vec<(u64, u64)>,
+) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_or_si256, _mm256_setzero_si256, _mm256_storeu_si256, _mm256_testz_si256,
+        _mm256_xor_si256,
+    };
+
+    #[inline(always)]
+    unsafe fn sample32(ptr: *const u8) -> __m256i {
+        let val: __m256i;
+        // SAFETY: `ptr` is readable for 32 bytes; inline asm avoids LLVM data-race assumptions
+        // and `vmovdqu` has zero penalty on 32-byte aligned pool pages while staying safe on
+        // unaligned test buffers.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu {val}, ymmword ptr [{ptr}]",
+                ptr = in(reg) ptr,
+                val = lateout(ymm_reg) val,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        val
+    }
+    debug_assert_eq!(out.len(), PAGE as usize);
+    runs.clear();
+    let was_ptr = was.cast_const();
+    let out_ptr = out.as_mut_ptr();
+    let zero = _mm256_setzero_si256();
+    let mut changed_nonzero = zero;
+    let mut collapsed = false;
+    let mut written_blocks = 0u32;
+    for i in 0..32usize {
+        let base = i * 128;
+        // SAFETY: `base + 128 <= PAGE`, `src` is 32-byte aligned and readable for `PAGE` bytes.
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                sample32(src.add(base)),
+                sample32(src.add(base + 32)),
+                sample32(src.add(base + 64)),
+                sample32(src.add(base + 96)),
+            )
+        };
+        let (w0, w1, w2, w3) = unsafe {
+            (
+                _mm256_loadu_si256(was_ptr.add(base).cast()),
+                _mm256_loadu_si256(was_ptr.add(base + 32).cast()),
+                _mm256_loadu_si256(was_ptr.add(base + 64).cast()),
+                _mm256_loadu_si256(was_ptr.add(base + 96).cast()),
+            )
+        };
+        let d0 = _mm256_xor_si256(s0, w0);
+        let d1 = _mm256_xor_si256(s1, w1);
+        let d2 = _mm256_xor_si256(s2, w2);
+        let d3 = _mm256_xor_si256(s3, w3);
+        let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if _mm256_testz_si256(any, any) != 0 {
+            continue;
+        }
+        changed_nonzero = _mm256_or_si256(
+            changed_nonzero,
+            _mm256_or_si256(_mm256_or_si256(s0, s1), _mm256_or_si256(s2, s3)),
+        );
+        // SAFETY: `base + 128 <= out.len()`. When `IN_PLACE`, `was` is an exclusively owned,
+        // pairwise-disjoint shadow page of `PAGE` bytes whose cache lines are already L1-hot.
+        unsafe {
+            _mm256_storeu_si256(out_ptr.add(base).cast(), s0);
+            _mm256_storeu_si256(out_ptr.add(base + 32).cast(), s1);
+            _mm256_storeu_si256(out_ptr.add(base + 64).cast(), s2);
+            _mm256_storeu_si256(out_ptr.add(base + 96).cast(), s3);
+            if IN_PLACE {
+                _mm256_storeu_si256(was.add(base).cast(), s0);
+                _mm256_storeu_si256(was.add(base + 32).cast(), s1);
+                _mm256_storeu_si256(was.add(base + 64).cast(), s2);
+                _mm256_storeu_si256(was.add(base + 96).cast(), s3);
+            }
+        }
+        written_blocks |= 1u32 << i;
+
+        let equal = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d0, zero))) as u32)
+            | ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d1, zero))) as u32) << 8)
+            | ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d2, zero))) as u32) << 16)
+            | ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(d3, zero))) as u32) << 24);
+        let mut changed = !equal;
+        let base_u64 = base as u64;
+        while changed != 0 {
+            if collapsed {
+                runs[0].1 = base_u64 + u64::from(32 - changed.leading_zeros()) * 4;
+                break;
+            }
+            let first = changed.trailing_zeros();
+            let last = first + (changed >> first).trailing_ones();
+            let start = base_u64 + u64::from(first) * 4;
+            let end = base_u64 + u64::from(last) * 4;
+            if let Some(prev) = runs.last_mut()
+                && prev.1 == start
+            {
+                prev.1 = end;
+            } else if max_runs == Some(runs.len()) {
+                runs.truncate(1);
+                runs[0].1 = end;
+                collapsed = true;
+            } else {
+                runs.push((start, end));
+            }
+            changed &= u32::MAX.unbounded_shl(last);
+        }
+    }
+    if collapsed {
+        let first_block = (runs[0].0 / 128) as usize;
+        let last_block = ((runs[0].1 - 1) / 128) as usize;
+        for b in first_block..=last_block {
+            if written_blocks & (1u32 << b) == 0 {
+                let base = b * 128;
+                // SAFETY: unchanged block in `[0..PAGE)` was not modified even when `IN_PLACE`.
+                let src_block = unsafe { std::slice::from_raw_parts(was_ptr.add(base), 128) };
+                out[base..base + 128].copy_from_slice(src_block);
+            }
+        }
+    }
+    _mm256_testz_si256(changed_nonzero, changed_nonzero) == 0
 }
 
 /// The pool offsets the CPU wrote since the last flush, by pool, each with whether it was found
@@ -1123,63 +1411,93 @@ impl Pages {
 
     fn written(&mut self, title: &dyn Title, watch: &mut dyn Watch) -> (Marked, bool, u64) {
         let mut found = std::mem::take(&mut self.carry);
+        let mut sorted = found.is_empty();
+        let mut prev_key: Option<(u64, u64)> = None;
         let mut saw_unwatched = found.iter().any(|&(_, _, unwatched)| unwatched);
         let mut unwatched_ranges = 0u64;
         let generation = title.cpu_generation();
         if generation.is_none() || generation != self.cpu_generation {
             self.views = self.watch_views(title.cpu());
-            self.asks.clear();
+            let mut asks: Vec<(WatchRun, Range<usize>)> = Vec::new();
             let mut next = 0;
             for (at, end) in runs(&self.views) {
                 let first = next;
                 while next < self.views.len() && self.views[next].at < end {
                     next += 1;
                 }
-                self.asks.push((WatchRun::new(at, end), first..next));
+                asks.push((WatchRun::new(at, end), first..next));
+            }
+            let views = &self.views;
+            asks.sort_unstable_by_key(|(run, range)| {
+                let first = &views[range.start];
+                (first.pool, first.offset(run.at))
+            });
+            self.watch_runs.clear();
+            self.watch_ranges.clear();
+            self.watch_runs.reserve(asks.len());
+            self.watch_ranges.reserve(asks.len());
+            for (run, range) in asks {
+                self.watch_runs.push(run);
+                self.watch_ranges.push(range);
             }
             self.cpu_generation = generation;
         }
         if pengvin_probe::ON && !self.views.is_empty() {
             self.interval_watch_flushes += 1;
         }
-        for (run, range) in &mut self.asks {
-            let started = pengvin_probe::ON.then(Instant::now);
-            let listed = watch.written(run);
-            if let Some(started) = started {
-                self.interval_watch += started.elapsed();
-                self.interval_watch_asks += 1;
-            }
-            let views = &self.views[range.clone()];
-            let mut mark = |view: &View, page: u64, unwatched: bool| {
-                found.push((view.pool, view.offset(page), unwatched));
-            };
-            match listed {
-                Written::All => {
-                    saw_unwatched = true;
-                    unwatched_ranges += 1;
-                    for view in views {
-                        pages(view.at, view.end).for_each(|page| mark(view, page, true));
+        let started = pengvin_probe::ON.then(Instant::now);
+        let ask_count = self.watch_runs.len() as u64;
+        let all_views = &self.views;
+        let watch_ranges = &self.watch_ranges;
+        {
+            let _reading = pengvin_probe::span!("feed: watched pages are read");
+            watch.written_batch(&mut self.watch_runs, &mut |idx, listed| {
+                let views = &all_views[watch_ranges[idx].clone()];
+                let mut mark = |view: &View, page: u64, unwatched: bool| {
+                    let key = (view.pool, view.offset(page));
+                    if sorted {
+                        if prev_key.is_some_and(|prev| prev >= key) {
+                            sorted = false;
+                        } else {
+                            prev_key = Some(key);
+                        }
                     }
-                }
-                Written::Pages(listed) => {
-                    let mut views = views.iter().peekable();
-                    for page in listed {
-                        while views.next_if(|view| view.end <= page).is_some() {}
-                        if let Some(view) = views.peek().filter(|view| view.at <= page) {
-                            mark(view, page, false);
+                    found.push((key.0, key.1, unwatched));
+                };
+                match listed {
+                    Written::All => {
+                        saw_unwatched = true;
+                        unwatched_ranges += 1;
+                        for view in views {
+                            pages(view.at, view.end).for_each(|page| mark(view, page, true));
+                        }
+                    }
+                    Written::Pages(listed) => {
+                        let mut views = views.iter().peekable();
+                        for page in listed {
+                            while views.next_if(|view| view.end <= page).is_some() {}
+                            if let Some(view) = views.peek().filter(|view| view.at <= page) {
+                                mark(view, page, false);
+                            }
                         }
                     }
                 }
-            }
+            });
         }
-        found.sort_unstable_by_key(|&(pool, offset, _)| (pool, offset));
-        found.dedup_by(|a, b| {
-            let same = (a.0, a.1) == (b.0, b.1);
-            if same {
-                b.2 |= a.2;
-            }
-            same
-        });
+        if let Some(started) = started {
+            self.interval_watch += started.elapsed();
+            self.interval_watch_asks += ask_count;
+        }
+        if !sorted {
+            found.sort_by_key(|&(pool, offset, _)| (pool, offset));
+            found.dedup_by(|a, b| {
+                let same = (a.0, a.1) == (b.0, b.1);
+                if same {
+                    b.2 |= a.2;
+                }
+                same
+            });
+        }
         (found, saw_unwatched, unwatched_ranges)
     }
 
@@ -1256,14 +1574,32 @@ impl Pages {
     /// A page joining a piece is read before the CPU's writes are scanned, and the changes run
     /// after: a write lands in the scan, which leaves the page whole, or after the read, where
     /// the next scan finds it different from what was taken as sent.
+    #[cfg(test)]
     fn work(&mut self, changes: &[Change], title: &dyn Title, watch: &mut dyn Watch) -> Planned {
+        let mut planned = Planned::default();
+        let mut work_raw = Vec::new();
+        let mut work_extra = Vec::new();
+        self.work_into(changes, title, watch, &mut planned, &mut work_raw, &mut work_extra);
+        planned
+    }
+
+    fn work_into(
+        &mut self,
+        changes: &[Change],
+        title: &dyn Title,
+        watch: &mut dyn Watch,
+        planned: &mut Planned,
+        work_raw: &mut Vec<(u64, Kind)>,
+        work_extra: &mut Vec<(u64, Kind)>,
+    ) {
         let baselines = self.baselines(changes, title);
         let (mut written, saw_unwatched, unwatched_ranges) = self.written(title, watch);
         self.changes(changes, title, &written, &baselines);
-        let mut work = Vec::with_capacity(self.whole.len);
-        work.extend(self.whole.over(0, u64::MAX).map(|page| (page, Kind::Whole)));
+        work_raw.clear();
+        work_extra.clear();
+        work_extra.extend(self.whole.over(0, u64::MAX).map(|page| (page, Kind::Whole)));
         for &(at, end) in &self.claimed.0 {
-            work.extend(self.shadows.over(at, end).map(|page| (page, Kind::Handoff)));
+            work_extra.extend(self.shadows.over(at, end).map(|page| (page, Kind::Handoff)));
         }
         let card_generation = title.card_generation();
         let card_views = self
@@ -1274,13 +1610,22 @@ impl Pages {
         let sparse = written.len() < card_views.len();
         let mut lower = (0, 0);
         let mut upper = (0, 0);
+        let has_whole = !self.whole.is_empty();
+        let has_claimed = !self.claimed.0.is_empty();
+        let has_owed = !self.owed.0.is_empty();
+        let mut work_sorted = true;
+        let mut prev_work_page: Option<u64> = None;
+        let mut shadow_cursor = self.shadows.cursor();
+        let mut claimed_idx = 0usize;
         for view in &card_views {
             let from = view.offset(view.at);
             // A copy of other bytes than the address shows is forgotten by a change not yet read.
-            for (at, end) in self.owed.over(view.at, view.end) {
-                for page in pages(at, end) {
-                    if self.shadows.shows(page) == Some((view.pool, view.offset(page))) {
-                        work.push((page, Kind::Announced));
+            if has_owed {
+                for (at, end) in self.owed.over(view.at, view.end) {
+                    for page in pages(at, end) {
+                        if self.shadows.shows(page) == Some((view.pool, view.offset(page))) {
+                            work_extra.push((page, Kind::Announced));
+                        }
                     }
                 }
             }
@@ -1299,24 +1644,56 @@ impl Pages {
                 upper = written.get(first).map_or((u64::MAX, u64::MAX), key);
                 continue;
             }
+            if has_claimed {
+                while claimed_idx < self.claimed.0.len()
+                    && self.claimed.0[claimed_idx].1 <= view.at
+                {
+                    claimed_idx += 1;
+                }
+            }
+            let view_has_claimed = has_claimed
+                && claimed_idx < self.claimed.0.len()
+                && self.claimed.0[claimed_idx].0 < view.end;
+            let view_has_whole = has_whole && self.whole.over(view.at, view.end).next().is_some();
+            let mut local_claimed = claimed_idx;
             for &(pool, offset, unwatched) in &written[first..] {
                 if pool != view.pool || offset >= end {
                     break;
                 }
                 let page = offset.wrapping_sub(view.delta);
-                if self.shadows.contains(page)
-                    && !self.whole.contains(page)
-                    && !self.claimed.contains(page)
-                {
-                    work.push((
-                        page,
-                        Kind::Changed {
-                            pool,
-                            offset,
-                            unwatched,
-                        },
-                    ));
+                if shadow_cursor.slot(page).is_none() {
+                    continue;
                 }
+                if view_has_whole && self.whole.contains(page) {
+                    continue;
+                }
+                if view_has_claimed {
+                    while local_claimed < self.claimed.0.len()
+                        && self.claimed.0[local_claimed].1 <= page
+                    {
+                        local_claimed += 1;
+                    }
+                    if local_claimed < self.claimed.0.len()
+                        && self.claimed.0[local_claimed].0 <= page
+                    {
+                        continue;
+                    }
+                }
+                if work_sorted {
+                    if prev_work_page.is_some_and(|prev| prev >= page) {
+                        work_sorted = false;
+                    } else {
+                        prev_work_page = Some(page);
+                    }
+                }
+                work_raw.push((
+                    page,
+                    Kind::Changed {
+                        pool,
+                        offset,
+                        unwatched,
+                    },
+                ));
             }
         }
         written.clear();
@@ -1324,28 +1701,78 @@ impl Pages {
         if !self.announced.0.is_empty() {
             self.announced = Ranges(overlap(&self.announced.0, &runs(&card_views)));
             for (at, end) in page_runs(&self.announced.0) {
-                work.extend(pages(at, end).map(|page| (page, Kind::Announced)));
+                work_extra.extend(pages(at, end).map(|page| (page, Kind::Announced)));
             }
         }
-        work.sort_unstable_by_key(|&(page, kind)| (page, matches!(kind, Kind::Announced)));
-        work.dedup_by_key(|&mut (page, _)| page);
+        planned.work.clear();
         let mut views = card_views.iter().peekable();
-        let work = work
-            .into_iter()
-            .map(|(page, kind)| {
+        if work_extra.is_empty() {
+            if !work_sorted {
+                work_raw.sort_by_key(|&(page, kind)| (page, matches!(kind, Kind::Announced)));
+                work_raw.dedup_by_key(|&mut (page, _)| page);
+            }
+            planned.work.reserve(work_raw.len());
+            for &(page, kind) in work_raw.iter() {
                 while views.next_if(|view| view.end <= page).is_some() {}
                 let view = views.peek().filter(|view| view.at <= page);
-                (page, kind, view.map(|view| (view.pool, view.offset(page))))
-            })
-            .collect();
-        Planned {
-            card: card_views,
-            card_generation,
-            work,
-            saw_unwatched,
-            unwatched_ranges,
-            unwatched_lookups,
+                planned
+                    .work
+                    .push((page, kind, view.map(|view| (view.pool, view.offset(page)))));
+            }
+        } else if work_sorted {
+            work_extra.sort_unstable_by_key(|&(page, kind)| (page, matches!(kind, Kind::Announced)));
+            work_extra.dedup_by_key(|&mut (page, _)| page);
+            planned.work.reserve(work_raw.len() + work_extra.len());
+            let mut push_planned = |page: u64, kind: Kind| {
+                while views.next_if(|view| view.end <= page).is_some() {}
+                let view = views.peek().filter(|view| view.at <= page);
+                planned
+                    .work
+                    .push((page, kind, view.map(|view| (view.pool, view.offset(page)))));
+            };
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < work_raw.len() && j < work_extra.len() {
+                let (pa, ka) = work_raw[i];
+                let (pb, kb) = work_extra[j];
+                if pa < pb {
+                    push_planned(pa, ka);
+                    i += 1;
+                } else if pb < pa {
+                    push_planned(pb, kb);
+                    j += 1;
+                } else {
+                    // Prefer non-Announced on tie, matching `(page, matches!(kind, Kind::Announced))`.
+                    let chosen = if matches!(ka, Kind::Announced) { kb } else { ka };
+                    push_planned(pa, chosen);
+                    i += 1;
+                    j += 1;
+                }
+            }
+            for &(page, kind) in &work_raw[i..] {
+                push_planned(page, kind);
+            }
+            for &(page, kind) in &work_extra[j..] {
+                push_planned(page, kind);
+            }
+        } else {
+            work_raw.extend_from_slice(work_extra);
+            work_raw.sort_by_key(|&(page, kind)| (page, matches!(kind, Kind::Announced)));
+            work_raw.dedup_by_key(|&mut (page, _)| page);
+            planned.work.reserve(work_raw.len());
+            for &(page, kind) in work_raw.iter() {
+                while views.next_if(|view| view.end <= page).is_some() {}
+                let view = views.peek().filter(|view| view.at <= page);
+                planned
+                    .work
+                    .push((page, kind, view.map(|view| (view.pool, view.offset(page)))));
+            }
         }
+        planned.card = card_views;
+        planned.card_generation = card_generation;
+        planned.saw_unwatched = saw_unwatched;
+        planned.unwatched_ranges = unwatched_ranges;
+        planned.unwatched_lookups = unwatched_lookups;
     }
 
     fn named(&self, page: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -1409,7 +1836,23 @@ impl Pages {
         budget: usize,
         buffers: &mut Scratch,
     ) -> Result<usize, VkResult> {
-        let Scratch { batch, stage: scratch, read_buf, now: page_copy } = buffers;
+        let Scratch {
+            batch,
+            stage: scratch,
+            read_buf,
+            now: page_copy,
+            #[cfg(target_arch = "x86_64")]
+            par_jobs,
+            #[cfg(target_arch = "x86_64")]
+            par_meta,
+            #[cfg(target_arch = "x86_64")]
+            chunk_ptrs,
+            #[cfg(target_arch = "x86_64")]
+            stage_copies,
+            #[cfg(target_arch = "x86_64")]
+            stage_copy_jobs,
+            ..
+        } = buffers;
         let Some(&(first_page, _, _)) = planned.work.get(next) else {
             return Ok(next);
         };
@@ -1433,6 +1876,73 @@ impl Pages {
         let mut sparse_end = 0u64;
         let mut sparse_is_hole = false;
         let mut piece_run = None;
+        let mut holder_block_cache = None;
+        let mut shadow_cursor = self.shadows.cursor();
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "x86_64")]
+        let mut par_skip_until = 0usize;
+        let no_named = self.announced.0.is_empty() && self.owed.0.is_empty();
+        let mut has_other_ranges = false;
+        let mut scan_piece_run: Option<(u64, u64, u64)> = None;
+        for &(p, k, _) in &work[next..] {
+            if !matches!(k, Kind::Changed { unwatched: false, .. }) {
+                if scan_piece_run.is_none_or(|(end, _, _)| p >= end) {
+                    scan_piece_run = title.piece_run(p);
+                }
+                if let Some((_, mem, delta)) = scan_piece_run {
+                    let off = p.wrapping_add(delta);
+                    scratch
+                        .other_ranges
+                        .entry(mem)
+                        .or_default()
+                        .insert(off, off.saturating_add(PAGE));
+                    has_other_ranges = true;
+                }
+            }
+        }
+        for (&mem, ranges) in &scratch.staged_zeros {
+            if !ranges.0.is_empty() {
+                let entry = scratch.other_ranges.entry(mem).or_default();
+                for &(lo, hi) in &ranges.0 {
+                    entry.insert(lo, hi);
+                }
+                has_other_ranges = true;
+            }
+        }
+        for &(mem, off) in scratch.staged.keys() {
+            scratch
+                .other_ranges
+                .entry(mem)
+                .or_default()
+                .insert(off, off.saturating_add(PAGE));
+            has_other_ranges = true;
+        }
+        for &(at, end) in self.announced.0.iter().chain(self.owed.0.iter()) {
+            let mut cur = at;
+            while cur < end {
+                if let Some((run_end, mem, delta)) = title.piece_run(cur) {
+                    let stop = run_end.min(end).max(cur.saturating_add(PAGE));
+                    let lo = cur.wrapping_add(delta);
+                    scratch
+                        .other_ranges
+                        .entry(mem)
+                        .or_default()
+                        .insert(lo, lo.saturating_add(stop - cur));
+                    has_other_ranges = true;
+                    cur = stop;
+                } else {
+                    cur = cur.saturating_add(PAGE);
+                }
+            }
+        }
+        let all_changed = !has_other_ranges;
+        #[cfg(target_arch = "x86_64")]
+        let mut last_pool_alias: Option<(u64, bool)> = None;
+        #[cfg(target_arch = "x86_64")]
+        let mut par_piece_run: Option<(u64, u64, u64)> = None;
+        #[cfg(target_arch = "x86_64")]
+        let mut page_run: Option<(u64, u64, u64, usize)> = None;
         while let Some(&(page, kind, planned)) = work.get(next) {
             let unwatched = matches!(
                 kind,
@@ -1451,7 +1961,14 @@ impl Pages {
             // A bind since the plan gave the address other bytes: the plan's reason to send does
             // not hold for them, and the bind's changes say what they need.
             if planned != Some((view.pool, view.offset(page))) {
-                self.keep_mark(kind);
+                if let Kind::Changed {
+                    pool,
+                    offset,
+                    unwatched,
+                } = kind
+                {
+                    self.carry.push((pool, offset, unwatched));
+                }
                 next += 1;
                 continue;
             }
@@ -1588,6 +2105,7 @@ impl Pages {
                         scratch,
                         saw_unwatched: &mut saw_unwatched,
                         read_unwatched_counted: &mut no_read_counted,
+                        holder_block_cache: &mut holder_block_cache,
                     };
                     if !self.stage_one(
                         StagePage {
@@ -1597,6 +2115,7 @@ impl Pages {
                             kind,
                             unwatched,
                             piece,
+                            shadow_slot: None,
                             runs: &[(0, PAGE)],
                         },
                         page_copy,
@@ -1615,13 +2134,497 @@ impl Pages {
             let piece = piece_run.map(|(_, mem, delta)| (mem, page.wrapping_add(delta)));
 
             if !kind.batched() {
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2
+                    && next >= par_skip_until
+                    && matches!(kind, Kind::Changed { unwatched: false, .. })
+                    && work.len().saturating_sub(next) >= 32
+                {
+                    const PAR_MIN_PAGES: usize = 32;
+                    const PAR_CHUNK: usize = 4096;
+                    const MIN_DIRECT_CHUNK: usize = 512;
+                    let room_bytes = budget.saturating_sub(batch.staged_len());
+                    let room_regions = MAX_REGIONS.saturating_sub(batch.region_count());
+                    let max_direct =
+                        (room_bytes / PAGE as usize).min(room_regions / MAX_PAGE_RUNS);
+                    let can_direct_write =
+                        batch.direct_ptr != 0 && max_direct >= MIN_DIRECT_CHUNK;
+                    let mut all_direct_eligible = can_direct_write;
+                    let mut chunk_limit = if all_direct_eligible {
+                        PAR_CHUNK.min(max_direct)
+                    } else {
+                        PAR_CHUNK
+                    };
+                    let mut meta_cache: shadows::BlockMetaRefCache<'_> = None;
+                    let mut announced_idx = if no_named {
+                        0
+                    } else {
+                        self.announced.0.partition_point(|&(_, end)| end <= page)
+                    };
+                    let mut owed_idx = if no_named {
+                        0
+                    } else {
+                        self.owed.0.partition_point(|&(_, end)| end <= page)
+                    };
+                    par_jobs.clear();
+                    par_meta.clear();
+                    let mut scan_views = views.clone();
+                    let mut scan = next;
+                    while par_jobs.len() < chunk_limit
+                        && let Some(&(p, k, pl)) = work.get(scan)
+                    {
+                        if !matches!(k, Kind::Changed { unwatched: false, .. }) {
+                            break;
+                        }
+                        while scan_views.next_if(|v| v.end <= p).is_some() {}
+                        let Some(&v) = scan_views.peek().filter(|v| v.at <= p) else {
+                            break;
+                        };
+                        let shows = (v.pool, v.offset(p));
+                        if pl != Some(shows) {
+                            break;
+                        }
+                        let has_named = if no_named {
+                            false
+                        } else {
+                            while announced_idx < self.announced.0.len()
+                                && self.announced.0[announced_idx].1 <= p
+                            {
+                                announced_idx += 1;
+                            }
+                            while owed_idx < self.owed.0.len() && self.owed.0[owed_idx].1 <= p {
+                                owed_idx += 1;
+                            }
+                            (announced_idx < self.announced.0.len()
+                                && self.announced.0[announced_idx].0 < p + PAGE)
+                                || (owed_idx < self.owed.0.len()
+                                    && self.owed.0[owed_idx].0 < p + PAGE)
+                        };
+                        if has_named {
+                            break;
+                        }
+                        let src = if let Some((rp, rstart, rend, rptr)) = page_run
+                            && rp == v.pool
+                            && shows.1 >= rstart
+                            && shows.1 < rend
+                        {
+                            rptr + (shows.1 - rstart) as usize
+                        } else {
+                            let max_run = ((v.end - p) / PAGE) as usize;
+                            match title.changed_page_run(v.pool, shows.1, max_run)? {
+                                PageRun::Direct { ptr, pages } => {
+                                    let p_usize = ptr as usize;
+                                    page_run = Some((
+                                        v.pool,
+                                        shows.1,
+                                        shows.1 + (pages as u64) * PAGE,
+                                        p_usize,
+                                    ));
+                                    p_usize
+                                }
+                                PageRun::Fallback | PageRun::Missing => {
+                                    page_run = None;
+                                    break;
+                                }
+                            }
+                        };
+                        let slot = shadow_cursor
+                            .slot(p)
+                            .expect("a compared page has a shadow");
+                        let pool_aliased = match last_pool_alias {
+                            Some((pool, aliased)) if pool == shows.0 => aliased,
+                            _ => {
+                                let aliased = self.shadows.pool_has_aliases(shows.0);
+                                last_pool_alias = Some((shows.0, aliased));
+                                aliased
+                            }
+                        };
+                        let (has_alias, in_place_slot) = self.shadows.page_fast_info(
+                            p,
+                            shows,
+                            slot,
+                            pool_aliased,
+                            all_direct_eligible,
+                            &mut meta_cache,
+                        );
+                        let direct_eligible = if has_alias {
+                            false
+                        } else if all_changed {
+                            true
+                        } else {
+                            if par_piece_run.is_none_or(|(end, _, _)| p >= end) {
+                                par_piece_run = title.piece_run(p);
+                            }
+                            par_piece_run.is_none_or(|(_, mem, delta)| {
+                                scratch
+                                    .other_ranges
+                                    .get(&mem)
+                                    .is_none_or(|ranges| !ranges.contains(p.wrapping_add(delta)))
+                            })
+                        };
+                        if all_direct_eligible && !direct_eligible {
+                            if par_jobs.len() >= PAR_MIN_PAGES {
+                                break;
+                            }
+                            all_direct_eligible = false;
+                            chunk_limit = PAR_CHUNK;
+                            for (j, m) in par_jobs.iter_mut().zip(par_meta.iter_mut()) {
+                                j.in_place = false;
+                                m.in_place = false;
+                            }
+                        }
+                        let in_place = all_direct_eligible && direct_eligible && in_place_slot;
+                        par_jobs.push(parallel::DiffJob {
+                            src,
+                            was: 0,
+                            in_place,
+                        });
+                        par_meta.push(ParMeta {
+                            view: v,
+                            page: p,
+                            kind: k,
+                            shadow_slot: slot,
+                            direct_eligible,
+                            in_place,
+                        });
+                        scan += 1;
+                    }
+                    if par_jobs.len() >= PAR_MIN_PAGES {
+                        let _ = meta_cache;
+                        let _ = shadow_cursor;
+                        if all_direct_eligible {
+                            self.shadows.fill_chunk_ptrs_mut(chunk_ptrs);
+                            for (job, meta) in par_jobs.iter_mut().zip(par_meta.iter()) {
+                                job.was =
+                                    Shadows::slot_ptr_from_chunks(chunk_ptrs, meta.shadow_slot);
+                            }
+                            // SAFETY: AVX2 verified; `src` stays valid under `Shown`; `was` comes
+                            // from one borrow of `self.shadows.chunks` with pairwise-disjoint
+                            // exclusive slots for `in_place` jobs; `par_jobs.len() <= max_direct`
+                            // guarantees worker writes into `batch.direct_ptr` stay inside `direct_cap`.
+                            unsafe {
+                                parallel::run_diff_batch(
+                                    par_jobs,
+                                    Some((batch.direct_ptr, batch.direct_len)),
+                                    |entries, outs, _pool, final_len| {
+                                        debug_assert!(final_len <= batch.direct_cap);
+                                        batch.direct_len = final_len;
+                                        batch.compared += entries.len() as u64;
+                                        for (meta_idx, entry) in entries.iter().enumerate() {
+                                            if entry.runs_len == 0 {
+                                                continue;
+                                            }
+                                            let meta = &par_meta[meta_idx];
+                                            let out_chunk = outs[entry.worker()];
+                                            let r_lo = entry.runs_off as usize;
+                                            let r_hi = r_lo + entry.runs_len as usize;
+                                            let runs_slice = &out_chunk.runs[r_lo..r_hi];
+                                            let mut off = entry.bytes_off as usize;
+                                            if meta.in_place {
+                                                batch.in_place_pages.push(meta.page);
+                                                for &(s, e) in runs_slice {
+                                                    let len = (e - s) as usize;
+                                                    batch.push_region(
+                                                        off as u64,
+                                                        meta.page + u64::from(s),
+                                                        len as u64,
+                                                    );
+                                                    off += len;
+                                                }
+                                                if !entry.nonzero() {
+                                                    let shows =
+                                                        (meta.view.pool, meta.view.offset(meta.page));
+                                                    batch.maybe_zero_slots.push((
+                                                        meta.page,
+                                                        shows,
+                                                        meta.shadow_slot,
+                                                    ));
+                                                }
+                                            } else {
+                                                let first = batch.segments.len();
+                                                for &(s, e) in runs_slice {
+                                                    let len = (e - s) as usize;
+                                                    let su = u64::from(s);
+                                                    let eu = u64::from(e);
+                                                    batch.segments.push((su, eu, off));
+                                                    batch.push_region(
+                                                        off as u64,
+                                                        meta.page + su,
+                                                        len as u64,
+                                                    );
+                                                    off += len;
+                                                }
+                                                let shows =
+                                                    (meta.view.pool, meta.view.offset(meta.page));
+                                                batch.shadows.push(Shadow {
+                                                    page: meta.page,
+                                                    shows,
+                                                    segments: first..batch.segments.len(),
+                                                    slot: Some(meta.shadow_slot),
+                                                    nonzero: entry.nonzero(),
+                                                });
+                                            }
+                                        }
+                                        next += entries.len();
+                                    },
+                                );
+                            }
+                            shadow_cursor = self.shadows.cursor();
+                            views = scan_views;
+                            piece_run = None;
+                            continue;
+                        }
+                        for (job, meta) in par_jobs.iter_mut().zip(par_meta.iter()) {
+                            job.was = self.shadows.bytes(meta.shadow_slot).as_ptr() as usize;
+                        }
+                        let mut budget_full = false;
+                        // SAFETY: AVX2 verified; `src` pointers stay valid under `Shown` lock and
+                        // `was` pointers stay valid & immutable in `&self.shadows` across dispatch.
+                        unsafe {
+                            parallel::run_diff_batch(par_jobs, None, |entries, outs, pool, _| {
+                                stage_copies.clear();
+                                let mut pending_len = batch.staged_len();
+                                let mut pending_bytes = 0usize;
+                                let flush_staged = |batch: &mut Batch,
+                                                    pending_len: &mut usize,
+                                                    pending_bytes: &mut usize,
+                                                    copies: &mut Vec<(usize, usize, usize)>,
+                                                    copy_jobs: &mut Vec<parallel::PatchJob>| {
+                                    if copies.is_empty() {
+                                        return;
+                                    }
+                                    let target_len = *pending_len;
+                                    let added = *pending_bytes;
+                                    let dst_base = if batch.direct_ptr != 0 {
+                                        debug_assert_eq!(target_len, batch.direct_len + added);
+                                        debug_assert!(target_len <= batch.direct_cap);
+                                        batch.direct_ptr
+                                    } else {
+                                        debug_assert_eq!(target_len, batch.staged.len() + added);
+                                        batch.staged.reserve(added);
+                                        batch.staged.as_mut_ptr() as usize
+                                    };
+                                    if added >= (512 << 10) && copies.len() >= 12 {
+                                        copy_jobs.clear();
+                                        copy_jobs.reserve(copies.len());
+                                        for &(dst_off, src_ptr, len) in copies.iter() {
+                                            copy_jobs.push(parallel::PatchJob {
+                                                dst: dst_base + dst_off,
+                                                src: src_ptr,
+                                                len,
+                                            });
+                                        }
+                                        // SAFETY: `copies` write pairwise-disjoint slices covering
+                                        // `[cur_len..target_len)` inside reserved staging memory
+                                        // from live immutable `outs` buffers.
+                                        pool.run_patch(copy_jobs);
+                                    } else {
+                                        // SAFETY: same disjoint coverage of `[cur_len..target_len)`.
+                                        for &(dst_off, src_ptr, len) in copies.iter() {
+                                            std::ptr::copy_nonoverlapping(
+                                                src_ptr as *const u8,
+                                                (dst_base + dst_off) as *mut u8,
+                                                len,
+                                            );
+                                        }
+                                    }
+                                    if batch.direct_ptr != 0 {
+                                        batch.direct_len = target_len;
+                                    } else {
+                                        batch.staged.set_len(target_len);
+                                    }
+                                    copies.clear();
+                                    *pending_bytes = 0;
+                                };
+                                for (meta_idx, entry) in entries.iter().enumerate() {
+                                    let meta = &par_meta[meta_idx];
+                                    let shows = (meta.view.pool, meta.view.offset(meta.page));
+                                    let direct_eligible = meta.direct_eligible;
+                                    if entry.runs_len == 0 {
+                                        if direct_eligible {
+                                            batch.compared += 1;
+                                            next += 1;
+                                            continue;
+                                        }
+                                        let meta_piece = title.piece_of(meta.page);
+                                        let touched_before = meta_piece.is_some_and(|p| {
+                                            (!scratch.staged.is_empty()
+                                                && scratch.staged.contains_key(&p))
+                                                || (!scratch.staged_zeros.is_empty()
+                                                    && scratch.has_zero_page(p.0, p.1))
+                                        });
+                                        if !touched_before {
+                                            batch.compared += 1;
+                                            next += 1;
+                                            continue;
+                                        }
+                                    }
+                                    let out_chunk = outs[entry.worker()];
+                                    let r_lo = entry.runs_off as usize;
+                                    let r_hi = r_lo + entry.runs_len as usize;
+                                    let runs_slice = &out_chunk.runs[r_lo..r_hi];
+                                    if direct_eligible && !runs_slice.is_empty() {
+                                        let bytes: usize = runs_slice
+                                            .iter()
+                                            .map(|&(s, e)| (e - s) as usize)
+                                            .sum();
+                                        if (batch.has_card_work() || pending_bytes > 0)
+                                            && (pending_len + bytes > budget
+                                                || batch.region_count() + runs_slice.len()
+                                                    > MAX_REGIONS)
+                                        {
+                                            budget_full = true;
+                                            break;
+                                        }
+                                        batch.compared += 1;
+                                        // SAFETY: `entry.bytes_off..entry.bytes_off + bytes` is in-bounds of `out_chunk.bytes`.
+                                        let src_ptr =
+                                            out_chunk.bytes.as_ptr().add(entry.bytes_off as usize)
+                                                as usize;
+                                        match stage_copies.last_mut() {
+                                            Some(last)
+                                                if last.0 + last.2 == pending_len
+                                                    && last.1 + last.2 == src_ptr =>
+                                            {
+                                                last.2 += bytes;
+                                            }
+                                            _ => stage_copies.push((pending_len, src_ptr, bytes)),
+                                        }
+                                        let first = batch.segments.len();
+                                        for &(s, e) in runs_slice {
+                                            let len = (e - s) as usize;
+                                            let su = u64::from(s);
+                                            let eu = u64::from(e);
+                                            batch.segments.push((su, eu, pending_len));
+                                            batch.push_region(
+                                                pending_len as u64,
+                                                meta.page + su,
+                                                len as u64,
+                                            );
+                                            pending_len += len;
+                                        }
+                                        pending_bytes += bytes;
+                                        let segments = first..batch.segments.len();
+                                        batch.shadows.push(Shadow {
+                                            page: meta.page,
+                                            shows,
+                                            segments,
+                                            slot: Some(meta.shadow_slot),
+                                            nonzero: entry.nonzero(),
+                                        });
+                                        next += 1;
+                                        continue;
+                                    }
+                                    flush_staged(
+                                        batch,
+                                        &mut pending_len,
+                                        &mut pending_bytes,
+                                        stage_copies,
+                                        stage_copy_jobs,
+                                    );
+                                    diff.0.clear();
+                                    let mut b_off = entry.bytes_off as usize;
+                                    for &(s, e) in runs_slice {
+                                        let (su, eu) = (s as usize, e as usize);
+                                        let len = eu - su;
+                                        page_copy[su..eu]
+                                            .copy_from_slice(&out_chunk.bytes[b_off..b_off + len]);
+                                        b_off += len;
+                                        diff.0.push((u64::from(s), u64::from(e)));
+                                    }
+                                    let mut out = StageOut {
+                                        budget,
+                                        batch,
+                                        scratch,
+                                        saw_unwatched: &mut saw_unwatched,
+                                        read_unwatched_counted: &mut read_unwatched_counted,
+                                        holder_block_cache: &mut holder_block_cache,
+                                    };
+                                    if !self.stage_one(
+                                        StagePage {
+                                            title,
+                                            view: &meta.view,
+                                            page: meta.page,
+                                            kind: meta.kind,
+                                            unwatched: false,
+                                            piece: title.piece_of(meta.page),
+                                            shadow_slot: Some(meta.shadow_slot),
+                                            runs: &diff.0,
+                                        },
+                                        page_copy,
+                                        &mut out,
+                                    ) {
+                                        budget_full = true;
+                                        break;
+                                    }
+                                    pending_len = batch.staged_len();
+                                    next += 1;
+                                }
+                                flush_staged(
+                                    batch,
+                                    &mut pending_len,
+                                    &mut pending_bytes,
+                                    stage_copies,
+                                    stage_copy_jobs,
+                                );
+                            });
+                        }
+                        if budget_full {
+                            break;
+                        }
+                        shadow_cursor = self.shadows.cursor();
+                        views = scan_views;
+                        piece_run = None;
+                        continue;
+                    }
+                    par_skip_until = scan.max(next + 1);
+                }
+
                 let announced;
+                let mut shadow_slot = None;
                 let runs = if matches!(kind, Kind::Announced) {
                     announced = self.read_announced(title, &view, page, page_copy)?;
                     announced.as_ref().map(|runs| runs.0.as_slice())
                 } else {
-                    title.read_changed(view.pool, view.offset(page), page_copy)?
-                        .then(|| self.diff_page(page, kind, page_copy, &mut diff))
+                    #[cfg(target_arch = "x86_64")]
+                    let fused = if has_avx2
+                        && matches!(kind, Kind::Changed { .. })
+                        && (no_named
+                            || (self.announced.over(page, page + PAGE).next().is_none()
+                                && self.owed.over(page, page + PAGE).next().is_none()))
+                    {
+                        match title.changed_page_ptr(view.pool, view.offset(page))? {
+                            PagePtr::Direct(src) => {
+                                let (slot, was) = shadow_cursor
+                                    .get(page)
+                                    .expect("a compared page has a shadow");
+                                shadow_slot = Some(slot);
+                                // SAFETY: AVX2 verified; `src` is 32-byte aligned and valid under `Shown`.
+                                unsafe {
+                                    diff_and_snapshot_page_avx2::<false>(
+                                        src,
+                                        was.as_ptr() as *mut u8,
+                                        page_copy,
+                                        Some(MAX_PAGE_RUNS),
+                                        &mut diff.0,
+                                    );
+                                }
+                                Some(Some(diff.0.as_slice()))
+                            }
+                            PagePtr::Missing => Some(None),
+                            PagePtr::Fallback => None,
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let fused: Option<Option<&[(u64, u64)]>> = None;
+                    match fused {
+                        Some(res) => res,
+                        None => title
+                            .read_changed(view.pool, view.offset(page), page_copy)?
+                            .then(|| self.diff_page(page, kind, page_copy, &mut diff)),
+                    }
                 };
                 let Some(runs) = runs else {
                     batch.unread += 1;
@@ -1635,6 +2638,7 @@ impl Pages {
                     scratch,
                     saw_unwatched: &mut saw_unwatched,
                     read_unwatched_counted: &mut read_unwatched_counted,
+                    holder_block_cache: &mut holder_block_cache,
                 };
                 if !self.stage_one(
                     StagePage {
@@ -1644,6 +2648,7 @@ impl Pages {
                         kind,
                         unwatched,
                         piece,
+                        shadow_slot,
                         runs,
                     },
                     page_copy,
@@ -1811,6 +2816,7 @@ impl Pages {
                 scratch,
                 saw_unwatched: &mut saw_unwatched,
                 read_unwatched_counted: &mut read_unwatched_counted,
+                holder_block_cache: &mut holder_block_cache,
             };
             if !self.stage_one(
                 StagePage {
@@ -1820,6 +2826,7 @@ impl Pages {
                     kind,
                     unwatched,
                     piece,
+                    shadow_slot: None,
                     runs,
                 },
                 now_slice,
@@ -1835,7 +2842,12 @@ impl Pages {
         Ok(next)
     }
 
-    fn stage_one(&self, input: StagePage<'_>, now: &[u8], out: &mut StageOut<'_>) -> bool {
+    fn stage_one(
+        &self,
+        input: StagePage<'_>,
+        now: &[u8],
+        out: &mut StageOut<'_>,
+    ) -> bool {
         let StagePage {
             title,
             view,
@@ -1843,10 +2855,13 @@ impl Pages {
             kind,
             unwatched,
             piece,
+            shadow_slot,
             runs,
         } = input;
         let keep_shadow = || !matches!(kind, Kind::Announced) || self.shadows.contains(page);
-        if piece.is_some_and(|(mem, off)| out.scratch.has_zero_page(mem, off)) {
+        if !out.scratch.staged_zeros.is_empty()
+            && piece.is_some_and(|(mem, off)| out.scratch.has_zero_page(mem, off))
+        {
             if unwatched {
                 *out.saw_unwatched = true;
                 if !*out.read_unwatched_counted {
@@ -1868,9 +2883,13 @@ impl Pages {
             }
             return true;
         }
-        let before = piece.and_then(|p| out.scratch.staged.get(&p));
+        let mut piece_entry = piece.map(|p| out.scratch.staged.entry(p));
+        let before = match &piece_entry {
+            Some(std::collections::hash_map::Entry::Occupied(entry)) => Some(entry.get().clone()),
+            _ => None,
+        };
         let remaining;
-        let send = match before {
+        let send = match &before {
             Some(before) => {
                 let mut prev: Vec<_> = out.batch.segments[before.clone()]
                     .iter()
@@ -1894,7 +2913,7 @@ impl Pages {
             }
         }
         if out.batch.has_card_work()
-            && (out.batch.staged.len() + bytes > out.budget
+            && (out.batch.staged_len() + bytes > out.budget
                 || out.batch.region_count() + send.len() > MAX_REGIONS)
         {
             return false;
@@ -1905,39 +2924,54 @@ impl Pages {
             Kind::Announced => {}
         }
         let segments = if send.is_empty() {
-            before.cloned().unwrap_or(0..0)
+            before.unwrap_or(0..0)
         } else {
             let first = out.batch.segments.len();
             if let Some(before) = before {
-                out.batch.segments.extend_from_within(before.clone());
+                out.batch.segments.extend_from_within(before);
             }
             for &(start, end) in send {
-                out.batch.segments.push((start, end, out.batch.staged.len()));
+                out.batch.segments.push((start, end, out.batch.staged_len()));
                 out.batch.push(&now[start as usize..end as usize], page + start);
             }
             let segments = first..out.batch.segments.len();
-            if let Some((mem, off)) = piece {
+            if let Some(entry) = piece_entry.take() {
+                let (mem, off) = *entry.key();
+                match entry {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        occ.insert(segments.clone());
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(segments.clone());
+                    }
+                }
                 // A later sparse fill can alias any copy. Its page stays in whole until sent().
                 if !self.whole.is_empty() {
                     out.scratch.record_nonzero(mem, off);
                 }
-                out.scratch.staged.insert((mem, off), segments.clone());
             }
             segments
         };
         if !send.is_empty() && let Some(piece) = piece {
             let shows = (view.pool, view.offset(page));
-            for (_, alias) in self.shadows.holders(shows.0, shows.1, shows.1 + PAGE) {
-                if alias != page && title.piece_of(alias) == Some(piece) {
-                    out.batch.alias_patches.push(Shadow {
-                        page: alias,
-                        shows,
-                        segments: segments.end - send.len()..segments.end,
-                    });
+            if self
+                .shadows
+                .has_other_holders_cached(page, shows, shadow_slot, out.holder_block_cache)
+            {
+                for (_, alias) in self.shadows.holders(shows.0, shows.1, shows.1 + PAGE) {
+                    if alias != page && title.piece_of(alias) == Some(piece) {
+                        out.batch.alias_patches.push(Shadow {
+                            page: alias,
+                            shows,
+                            segments: segments.end - send.len()..segments.end,
+                            slot: None,
+                            nonzero: false,
+                        });
+                    }
                 }
             }
         }
-        if self.owed.over(page, page + PAGE).next().is_some() {
+        if !self.owed.0.is_empty() && self.owed.over(page, page + PAGE).next().is_some() {
             out.batch.landed.push(page);
         }
         if matches!(kind, Kind::Handoff)
@@ -1949,19 +2983,42 @@ impl Pages {
                 page,
                 shows: (view.pool, view.offset(page)),
                 segments,
+                slot: shadow_slot,
+                nonzero: false,
             });
         }
         true
     }
 
-    fn sent(&mut self, batch: &mut Batch) {
+    /// Drops shadows that were updated in-place during staging when a batch is not submitted
+    /// (error or ring wait), so the retry on the next flush resends those pages instead of
+    /// comparing equal against uncommitted shadow bytes.
+    fn discard_in_place(&mut self, batch: &mut Batch) {
+        for page in batch.in_place_pages.drain(..) {
+            self.shadows.remove(page);
+        }
+    }
+
+    fn sent(
+        &mut self,
+        batch: &mut Batch,
+        patch_exclusive: &mut Vec<(u32, Range<usize>)>,
+        patch_jobs: &mut Vec<parallel::PatchJob>,
+    ) {
         for page in batch.landed.drain(..) {
             self.owed.remove(page, page + PAGE);
         }
         self.counts.whole += batch.whole;
         self.counts.unread += batch.unread;
         self.counts.compared += batch.compared;
-        self.counts.bytes += batch.staged.len() as u64;
+        let staged: &[u8] = if batch.direct_ptr != 0 {
+            // SAFETY: `direct_ptr` was reserved from `Copies::reserve_direct` for `direct_cap >= direct_len`
+            // and remains valid and unmodified until the submitted copy completes.
+            unsafe { std::slice::from_raw_parts(batch.direct_ptr as *const u8, batch.direct_len) }
+        } else {
+            &batch.staged
+        };
+        self.counts.bytes += staged.len() as u64;
         self.counts.unwatched_preads += batch.unwatched_preads;
         self.interval_unwatched_preads += batch.unwatched_preads;
         self.counts.unwatched_lookups += batch.unwatched_lookups;
@@ -1993,23 +3050,80 @@ impl Pages {
                 self.shadows.insert_zero(page, (view.pool, view.offset(page)));
             }
         }
-        for shadow in batch.shadows.drain(..) {
-            if had_whole {
-                self.whole.remove(shadow.page);
+        for (page, shows, slot) in batch.maybe_zero_slots.drain(..) {
+            if shadows::zero(self.shadows.bytes(slot)) {
+                self.shadows.insert_zero(page, shows);
             }
-            self.shadows.patch(
-                shadow.page,
-                shadow.shows,
-                &batch.segments[shadow.segments],
-                &batch.staged,
-            );
+        }
+        const PAR_MIN_PATCHES: usize = 32;
+        if batch.shadows.len() >= PAR_MIN_PATCHES {
+            patch_exclusive.clear();
+            patch_jobs.clear();
+            let mut made_cache: shadows::MadeBlockCache = None;
+            for shadow in batch.shadows.drain(..) {
+                if had_whole {
+                    self.whole.remove(shadow.page);
+                }
+                let segs = &batch.segments[shadow.segments.clone()];
+                if let Some(slot) = self.shadows.can_parallel_patch(
+                    shadow.page,
+                    shadow.shows,
+                    shadow.slot,
+                    segs,
+                    staged,
+                    shadow.nonzero,
+                    &mut made_cache,
+                ) {
+                    patch_exclusive.push((slot, shadow.segments));
+                } else {
+                    self.shadows.patch_known(
+                        shadow.page,
+                        shadow.shows,
+                        shadow.slot,
+                        segs,
+                        staged,
+                    );
+                    made_cache = None;
+                }
+            }
+            if !patch_exclusive.is_empty() {
+                let staged_base = staged.as_ptr() as usize;
+                for &(slot, ref segs) in patch_exclusive.iter() {
+                    let dst_base = self.shadows.slot_ptr_mut(slot) as usize;
+                    for &(start, end, from) in &batch.segments[segs.clone()] {
+                        patch_jobs.push(parallel::PatchJob {
+                            dst: dst_base + start as usize,
+                            src: staged_base + from,
+                            len: (end - start) as usize,
+                        });
+                    }
+                }
+                // SAFETY: Every slot in `patch_exclusive` is owned exclusively (`holders == 1`) by
+                // a distinct deduplicated page in `batch.shadows`, so all `dst` ranges are
+                // pairwise disjoint, and `staged` is immutable and non-overlapping.
+                unsafe { parallel::run_patch_batch(patch_jobs) };
+            }
+        } else {
+            for shadow in batch.shadows.drain(..) {
+                if had_whole {
+                    self.whole.remove(shadow.page);
+                }
+                self.shadows.patch_known(
+                    shadow.page,
+                    shadow.shows,
+                    shadow.slot,
+                    &batch.segments[shadow.segments],
+                    staged,
+                );
+            }
         }
         for patch in batch.alias_patches.drain(..) {
             if self.shadows.shows(patch.page) != Some(patch.shows) {
                 continue;
             }
             let runs = &batch.segments[patch.segments];
-            self.shadows.patch(patch.page, patch.shows, runs, &batch.staged);
+            self.shadows
+                .patch_known(patch.page, patch.shows, patch.slot, runs, staged);
             for &(start, end, _) in runs {
                 self.owed.remove(patch.page + start, patch.page + end);
             }
@@ -2082,6 +3196,7 @@ struct Inner<C, W> {
     watch: W,
     pages: Pages,
     scratch: Scratch,
+    planned: Planned,
     value: u64,
     said: Option<Instant>,
 }
@@ -2121,6 +3236,7 @@ impl<C: Copies, W: Watch> Feed<C, W> {
                     now: vec![0; PAGE as usize],
                     ..Scratch::default()
                 },
+                planned: Planned::default(),
                 value: 0,
                 said: None,
             }),
@@ -2166,6 +3282,51 @@ impl<C: Copies, W: Watch> Feed<C, W> {
         result.map(|()| stored)
     }
 
+    /// Batched [`Self::card_wrote`]: acquires `Feed::inner` and `held` in bounded chunks,
+    /// returning per-span outcomes and continuing past individual span errors so one failure
+    /// never drops later spans.
+    pub fn card_wrote_batch(
+        &self,
+        spans: &[(u64, &[u8])],
+        held: Held<'_>,
+    ) -> Vec<Result<u64, VkResult>> {
+        const CARD_WROTE_BATCH_CAP: usize = 32;
+        let mut results = Vec::with_capacity(spans.len());
+        if spans.is_empty() {
+            return results;
+        }
+        for chunk in spans.chunks(CARD_WROTE_BATCH_CAP) {
+            let mut inner = self.inner();
+            let pages = &mut inner.pages;
+            held(&mut |title| {
+                for &(at, bytes) in chunk {
+                    let end = at.saturating_add(bytes.len() as u64);
+                    let mut span_stored = 0u64;
+                    let mut span_result = Ok(());
+                    for view in title.card(at, end) {
+                        let (from, to) = (view.at.max(at), view.end.min(end));
+                        if from >= to {
+                            continue;
+                        }
+                        let src = &bytes[(from - at) as usize..(to - at) as usize];
+                        match title.write_pool(view.pool, view.offset(from), src) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                span_result = Err(error);
+                                break;
+                            }
+                        }
+                        span_stored += to - from;
+                        pages.card_wrote(title, view, from, src);
+                    }
+                    results.push(span_result.map(|()| span_stored));
+                }
+            });
+        }
+        results
+    }
+
     pub fn wrote_pool(&self, pool: u64, offset: u64, len: u64) {
         let mut landed = self.landed.lock().unwrap_or_else(|e| e.into_inner());
         landed.push((pool, offset, offset.saturating_add(len)));
@@ -2207,6 +3368,7 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             watch,
             pages,
             scratch,
+            planned,
             value,
             said,
         } = &mut *inner;
@@ -2230,12 +3392,20 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             }
             true
         });
-        let mut planned = Planned::default();
         let mut sub_unwatched_preads = 0u64;
         let mut sub_unwatched_lookups = 0u64;
         {
             let _working = pengvin_probe::span!("feed: the pages owed are worked out");
-            held(&mut |title| planned = pages.work(&changes, title, watch));
+            held(&mut |title| {
+                pages.work_into(
+                    &changes,
+                    title,
+                    watch,
+                    planned,
+                    &mut scratch.work_raw,
+                    &mut scratch.work_extra,
+                )
+            });
         }
         let budget = copies.budget();
         let mut behind: Option<Vec<(VkSemaphore, u64)>> = None;
@@ -2249,33 +3419,57 @@ impl<C: Copies, W: Watch> Feed<C, W> {
         while next < planned.work.len() {
             let first = next;
             scratch.batch.clear();
+            let rem_bytes = planned
+                .work
+                .len()
+                .saturating_sub(first)
+                .saturating_mul(PAGE as usize);
+            let want = budget.min(rem_bytes).max(PAGE as usize);
+            let (direct_at, batch_budget) = match copies.reserve_direct(want, PAGE as usize) {
+                Ok(Some((at, ptr, avail))) => {
+                    scratch.batch.set_direct(ptr, avail);
+                    (Some(at), avail)
+                }
+                Ok(None) => (None, budget),
+                Err(result) => {
+                    pages.unsent(&planned.work[first..]);
+                    return Err(result);
+                }
+            };
             let mut staged = Ok(first);
             let asked = pengvin_probe::now();
             {
                 let _staging = pengvin_probe::span!("feed: a batch of pages is staged");
                 held(&mut |title| {
-                    staged = pages.stage(title, &mut planned, first, budget, scratch)
+                    staged = pages.stage(title, planned, first, batch_budget, scratch)
                 });
             }
             match staged {
                 Ok(after) => next = after,
                 Err(result) => {
+                    pages.discard_in_place(&mut scratch.batch);
                     pages.unsent(&planned.work[first..]);
                     return Err(result);
                 }
             }
-            let batch = &mut scratch.batch;
+            let Scratch {
+                batch,
+                patch_exclusive,
+                patch_jobs,
+                ..
+            } = scratch;
             if !batch.has_card_work() {
                 sub_unwatched_preads += batch.unwatched_preads;
                 sub_unwatched_lookups += batch.unwatched_lookups;
                 let _keeping = pengvin_probe::span!("feed: a batch's pages are kept as sent");
-                pages.sent(batch);
+                pages.sent(batch, patch_exclusive, patch_jobs);
                 continue;
             }
             if behind.is_none() {
                 match lanes() {
                     Ok(points) => behind = Some(points),
                     Err(result) => {
+                        pages.discard_in_place(batch);
                         pages.unsent(&planned.work[first..]);
                         return Err(result);
                     }
@@ -2286,17 +3480,36 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             if *value != 0 {
                 waits.push((self.clock, *value));
             }
+            let staged_len = batch.staged_len() as u64;
             let sent = {
                 let _sending = pengvin_probe::span!("feed: a batch of pages is sent");
-                copies.send(&batch.staged, &batch.regions, &batch.zeros, &waits, *value + 1)
+                match direct_at {
+                    Some(at) => copies.send_direct(
+                        at,
+                        staged_len,
+                        &batch.regions,
+                        &batch.zeros,
+                        &waits,
+                        *value + 1,
+                    ),
+                    None => copies.send(
+                        &batch.staged,
+                        &batch.regions,
+                        &batch.zeros,
+                        &waits,
+                        *value + 1,
+                    ),
+                }
             };
             match sent {
                 Ok(SendResult::Ok) => {}
                 Ok(SendResult::Wait(sem, val)) => {
+                    pages.discard_in_place(batch);
                     pages.unsent(&planned.work[first..]);
                     return Ok(Flushed::Wait(sem, val));
                 }
                 Err(result) => {
+                    pages.discard_in_place(batch);
                     pages.unsent(&planned.work[first..]);
                     return Err(result);
                 }
@@ -2305,11 +3518,11 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             self.last.store(*value, Ordering::Release);
             pages.counts.copies += 1;
             sent_any = true;
-            if !batch.staged.is_empty() {
+            if staged_len != 0 {
                 pengvin_probe::emit!(Move {
                     cause: pengvin_probe::facts::Cause::Upload,
                     what: *value,
-                    bytes: batch.staged.len() as u64,
+                    bytes: staged_len,
                     from: pengvin_probe::facts::Place::Ram,
                     to: pengvin_probe::facts::Place::Vram,
                     asked,
@@ -2319,7 +3532,7 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             sub_unwatched_preads += batch.unwatched_preads;
             sub_unwatched_lookups += batch.unwatched_lookups;
             let _keeping = pengvin_probe::span!("feed: a batch's pages are kept as sent");
-            pages.sent(batch);
+            pages.sent(batch, patch_exclusive, patch_jobs);
         }
         pages.announced = Ranges::default();
         if planned.saw_unwatched {
@@ -2340,7 +3553,9 @@ impl<C: Copies, W: Watch> Feed<C, W> {
             });
             pages.say(sub_unwatched_preads, sub_unwatched_lookups, shown);
         }
-        pages.card_views = planned.card_generation.map(|generation| (generation, planned.card));
+        pages.card_views = planned
+            .card_generation
+            .map(|generation| (generation, std::mem::take(&mut planned.card)));
         Ok(Flushed::Ready(self.wait()))
     }
 

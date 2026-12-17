@@ -343,6 +343,19 @@ impl Setup {
         stored
     }
 
+    fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
+        let stored = {
+            let held = |then: &mut dyn FnMut(&dyn Title)| then(&*self.ram.borrow());
+            self.feed.card_wrote_batch(spans, &held)
+        };
+        let mut ram = self.ram.borrow_mut();
+        let writes = std::mem::take(&mut *ram.stored.borrow_mut());
+        for (pool, offset, bytes) in writes {
+            ram.write(pool, offset, &bytes);
+        }
+        stored
+    }
+
     fn sent(&self) -> Vec<Sent> {
         std::mem::take(&mut self.card.borrow_mut().sent)
     }
@@ -579,6 +592,90 @@ fn a_value_the_card_wrote_is_stored_in_ram_and_never_sent_back_over_a_newer_one(
     assert_eq!(setup.ram.borrow().card_scans.get(), 1);
     assert_eq!(setup.on_card(T + 8, 4), [0x22; 4], "the card's newer value stays");
     assert_eq!(setup.card_wrote(T + 2 * P, &[0x44; 4]), Ok(0), "no pool page under it");
+}
+
+#[test]
+fn card_wrote_batch_stores_multiple_spans_and_updates_shadows() {
+    let setup = Setup::new(Ram::one(1, 3));
+    setup.flush(&[Change::Given(T, P)]).unwrap();
+    setup.sent();
+    setup.card.borrow_mut().write(T + 8, &[0x11; 4]);
+    setup.card.borrow_mut().write(T + 32, &[0x22; 4]);
+    let spans: &[(u64, &[u8])] = &[
+        (T + 8, &[0x11; 4]),
+        (T + 32, &[0x22; 4]),
+        (T + 2 * P, &[0x44; 4]),
+    ];
+    assert_eq!(setup.card_wrote_batch(spans), vec![Ok(4), Ok(4), Ok(0)]);
+    assert_eq!(setup.in_ram(T + 8, 4), [0x11; 4]);
+    assert_eq!(setup.in_ram(T + 32, 4), [0x22; 4]);
+    setup.marks.wrote(T + 8, 4);
+    setup.marks.wrote(T + 32, 4);
+    setup.cpu_writes(T + 1000, &[0x33; 4]);
+    setup.flush(&[]).unwrap();
+    assert_eq!(setup.sent()[0].regions, [(T + 1000, 4)]);
+}
+
+#[test]
+fn card_wrote_batch_continues_past_failing_span() {
+    struct FailAt<'a> {
+        ram: &'a Ram,
+        fail_offset: u64,
+    }
+    impl Title for FailAt<'_> {
+        fn cpu(&self) -> Vec<View> {
+            self.ram.cpu()
+        }
+        fn card(&self, at: u64, end: u64) -> Vec<View> {
+            self.ram.card(at, end)
+        }
+        fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
+            self.ram.read(pool, offset, out)
+        }
+        fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
+            if offset == self.fail_offset {
+                return Err(-2);
+            }
+            self.ram.write_pool(pool, offset, bytes)
+        }
+    }
+
+    let setup = Setup::new(Ram::one(1, 3));
+    setup.flush(&[Change::Given(T, P)]).unwrap();
+    setup.sent();
+
+    let before = setup.in_ram(T + 16, 4);
+    let spans: &[(u64, &[u8])] = &[
+        (T + 8, &[0x11; 4]),
+        (T + 16, &[0xFF; 4]),
+        (T + 32, &[0x22; 4]),
+    ];
+    let results = {
+        let ram = setup.ram.borrow();
+        let wrapper = FailAt {
+            ram: &ram,
+            fail_offset: 16,
+        };
+        let held = |then: &mut dyn FnMut(&dyn Title)| then(&wrapper);
+        setup.feed.card_wrote_batch(spans, &held)
+    };
+    assert_eq!(results, vec![Ok(4), Err(-2), Ok(4)]);
+    let writes = std::mem::take(&mut *setup.ram.borrow().stored.borrow_mut());
+    for (pool, offset, bytes) in writes {
+        setup.ram.borrow_mut().write(pool, offset, &bytes);
+    }
+    assert_eq!(setup.in_ram(T + 8, 4), [0x11; 4]);
+    assert_eq!(setup.in_ram(T + 16, 4), before, "failing span must not be written");
+    assert_eq!(setup.in_ram(T + 32, 4), [0x22; 4], "later span after error must still store");
+    setup.marks.wrote(T + 8, 4);
+    setup.marks.wrote(T + 32, 4);
+    setup.cpu_writes(T + 1000, &[0x33; 4]);
+    setup.flush(&[]).unwrap();
+    assert_eq!(
+        setup.sent()[0].regions,
+        [(T + 1000, 4)],
+        "shadows for both stored spans must stay in sync with RAM"
+    );
 }
 
 #[test]
@@ -2975,5 +3072,241 @@ fn batched_unwatched_read_counts_one_pread_per_title_read() {
         setup.feed.counts().2.unwatched_preads,
         1,
         "a single 4-page contiguous batched title.read counts as 1 unwatched pread"
+    );
+}
+
+#[test]
+fn parallel_direct_staging_matches_ram_across_multi_page_writes_and_aliases() {
+    struct DirectRam {
+        ram: Ram,
+        direct: bool,
+    }
+
+    impl Title for DirectRam {
+        fn card_generation(&self) -> Option<u64> {
+            self.ram.card_generation()
+        }
+        fn cpu_generation(&self) -> Option<(u64, u64)> {
+            self.ram.cpu_generation()
+        }
+        fn cpu(&self) -> Vec<View> {
+            self.ram.cpu()
+        }
+        fn card(&self, at: u64, end: u64) -> Vec<View> {
+            self.ram.card(at, end)
+        }
+        fn changed_page_ptr(&self, pool: u64, offset: u64) -> Result<PagePtr, VkResult> {
+            if !self.direct {
+                return Ok(PagePtr::Fallback);
+            }
+            let Some(buf) = self.ram.pools.get(&pool) else {
+                return Ok(PagePtr::Missing);
+            };
+            if offset + P > buf.len() as u64 {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            // SAFETY: pool Vec is backed by a live buffer for the duration of the flush.
+            Ok(PagePtr::Direct(unsafe { buf.as_ptr().add(offset as usize) }))
+        }
+        fn changed_page_run(
+            &self,
+            pool: u64,
+            offset: u64,
+            max_pages: usize,
+        ) -> Result<PageRun, VkResult> {
+            if !self.direct {
+                return Ok(PageRun::Fallback);
+            }
+            let Some(buf) = self.ram.pools.get(&pool) else {
+                return Ok(PageRun::Missing);
+            };
+            if offset + P > buf.len() as u64 {
+                return Err(VK_ERROR_MEMORY_MAP_FAILED);
+            }
+            let avail = ((buf.len() as u64 - offset) / P) as usize;
+            let pages = avail.min(max_pages).max(1);
+            // SAFETY: pool Vec holds at least `pages * P` bytes from `offset`.
+            Ok(PageRun::Direct {
+                ptr: unsafe { buf.as_ptr().add(offset as usize) },
+                pages,
+            })
+        }
+        fn read_changed(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
+            self.ram.read_changed(pool, offset, out)
+        }
+        fn read(&self, pool: u64, offset: u64, out: &mut [u8]) -> Result<bool, VkResult> {
+            self.ram.read(pool, offset, out)
+        }
+        fn write_pool(&self, pool: u64, offset: u64, bytes: &[u8]) -> Result<bool, VkResult> {
+            self.ram.write_pool(pool, offset, bytes)
+        }
+    }
+
+    struct DirectCard {
+        card: Rc<RefCell<Card>>,
+        ring: Vec<u8>,
+        direct_sends: Rc<Cell<usize>>,
+    }
+
+    impl Copies for DirectCard {
+        fn budget(&self) -> usize {
+            self.ring.len()
+        }
+        fn reserve_direct(
+            &mut self,
+            want: usize,
+            min_len: usize,
+        ) -> Result<Option<(u64, *mut u8, usize)>, VkResult> {
+            let cap = want.min(self.ring.len());
+            if cap < min_len {
+                return Ok(None);
+            }
+            Ok(Some((0, self.ring.as_mut_ptr(), cap)))
+        }
+        fn send_direct(
+            &mut self,
+            at: u64,
+            len: u64,
+            regions: &[Region],
+            zeros: &[(u64, u64)],
+            waits: &[(VkSemaphore, u64)],
+            signal: u64,
+        ) -> Result<SendResult, VkResult> {
+            self.direct_sends.set(self.direct_sends.get() + 1);
+            let slice = &self.ring[at as usize..(at + len) as usize];
+            Stub(self.card.clone()).send(slice, regions, zeros, waits, signal)
+        }
+        fn send(
+            &mut self,
+            staged: &[u8],
+            regions: &[Region],
+            zeros: &[(u64, u64)],
+            waits: &[(VkSemaphore, u64)],
+            signal: u64,
+        ) -> Result<SendResult, VkResult> {
+            Stub(self.card.clone()).send(staged, regions, zeros, waits, signal)
+        }
+    }
+
+    const PAGES: u64 = 160;
+    let mut ram = Ram::one(PAGES, 5);
+    // Add an aliased card view for the last 8 pages so both exclusive and aliased paths run.
+    let alias_at = T + (PAGES + 16) * P;
+    ram.card.push(shown(alias_at, 8 * P, 1, (PAGES - 8) * P));
+    let title = RefCell::new(DirectRam { ram, direct: true });
+    let card = Rc::new(RefCell::new(Card {
+        budget: (PAGES as usize + 16) * P as usize,
+        ..Card::default()
+    }));
+    let direct_sends = Rc::new(Cell::new(0));
+    let marks = Marks::default();
+    let feed = Feed::new(
+        DirectCard {
+            card: card.clone(),
+            ring: vec![0u8; (PAGES as usize + 16) * P as usize],
+            direct_sends: direct_sends.clone(),
+        },
+        marks.clone(),
+        CLOCK,
+    );
+    let lanes = || Ok(Vec::new());
+    let held = |then: &mut dyn FnMut(&dyn Title)| then(&*title.borrow());
+
+    // Initial full upload.
+    feed.flush(
+        &|| {
+            (
+                vec![
+                    Change::Given(T, PAGES * P),
+                    Change::Given(alias_at, 8 * P),
+                ],
+                Some(BIND),
+            )
+        },
+        &lanes,
+        &held,
+    )
+    .unwrap();
+    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
+    assert_eq!(
+        card.borrow().bytes(alias_at, 8 * P),
+        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
+    );
+
+    // Mutate across all 160 pages (partial writes, full zeroing, unchanged pages, aliased pages)
+    // to exercise parallel worker-direct diff + in-place shadow updates.
+    for p in 0..PAGES {
+        if p % 5 == 0 {
+            continue;
+        }
+        let off = p * P;
+        if p % 7 == 0 {
+            title.borrow_mut().ram.write(1, off, &[0u8; P as usize]);
+        } else {
+            let pat = [(p as u8).wrapping_mul(13) ^ 0x5A; 16];
+            title.borrow_mut().ram.write(1, off + 64, &pat);
+            title.borrow_mut().ram.write(1, off + 2048, &pat);
+        }
+        marks.wrote(T + off, P);
+    }
+    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
+    assert!(direct_sends.get() > 0, "parallel direct-ring staging path should have run");
+    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
+    assert_eq!(
+        card.borrow().bytes(alias_at, 8 * P),
+        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
+    );
+
+    // Second round of mutations confirms in-place shadow updates stayed exact.
+    for p in (0..PAGES).step_by(3) {
+        let off = p * P;
+        title.borrow_mut().ram.write(1, off + 128, &[0xCC; 32]);
+        marks.wrote(T + off, P);
+    }
+    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
+    assert_eq!(card.borrow().bytes(T, PAGES * P), title.borrow().ram.bytes(1, 0, PAGES * P));
+    assert_eq!(
+        card.borrow().bytes(alias_at, 8 * P),
+        title.borrow().ram.bytes(1, (PAGES - 8) * P, 8 * P)
+    );
+
+    // A send_direct failure after in-place shadow writes must invalidate those shadows so the retry
+    // still sends every mutated page to the card.
+    for p in 0..96 {
+        let off = p * P;
+        title.borrow_mut().ram.write(1, off + 256, &[0xDD; 24]);
+        marks.wrote(T + off, P);
+    }
+    card.borrow_mut().refuse = Some(-2);
+    assert_eq!(
+        feed.flush(&|| (Vec::new(), None), &lanes, &held),
+        Err(-2),
+        "failed send_direct must propagate error"
+    );
+    card.borrow_mut().refuse = None;
+    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
+    assert_eq!(
+        card.borrow().bytes(T, PAGES * P),
+        title.borrow().ram.bytes(1, 0, PAGES * P),
+        "retry after send_direct failure must resend pages whose shadows were updated in place"
+    );
+
+    // Same invariant when send_direct returns SendResult::Wait (ring full).
+    for p in 0..96 {
+        let off = p * P;
+        title.borrow_mut().ram.write(1, off + 512, &[0xEE; 24]);
+        marks.wrote(T + off, P);
+    }
+    let next_signal = feed.wait().map_or(1, |(_, v)| v + 1);
+    card.borrow_mut().interrupt = Some((next_signal, Ok(SendResult::Wait(CLOCK, 1))));
+    assert!(matches!(
+        feed.flush(&|| (Vec::new(), None), &lanes, &held),
+        Ok(Flushed::Wait(CLOCK, 1))
+    ));
+    feed.flush(&|| (Vec::new(), None), &lanes, &held).unwrap();
+    assert_eq!(
+        card.borrow().bytes(T, PAGES * P),
+        title.borrow().ram.bytes(1, 0, PAGES * P),
+        "retry after SendResult::Wait must resend pages whose shadows were updated in place"
     );
 }

@@ -859,7 +859,7 @@ fn forget_locked(cmds: &[VkCommandBuffer], sent: bool, cleanup: pengvin_probe::M
     if cmds.is_empty() {
         return;
     }
-    super::readback::discard_cmds(cmds);
+    let discarded_readbacks = super::readback::take_discarded_cmds(cmds);
     if AFTER_LEN.load(Ordering::Acquire) != 0 {
         let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
         if !after.is_empty() {
@@ -906,6 +906,7 @@ fn forget_locked(cmds: &[VkCommandBuffer], sent: bool, cleanup: pengvin_probe::M
         freed
     };
     drop(cleanup);
+    drop(discarded_readbacks);
     drop(ended);
     release(freed);
 }

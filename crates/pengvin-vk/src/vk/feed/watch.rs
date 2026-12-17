@@ -18,15 +18,27 @@ enum Seen {
 #[derive(Debug)]
 pub struct Dirty {
     faults: Faults,
+    async_write_back: bool,
     watched: BTreeSet<usize>,
+    batch_indices: Vec<usize>,
+    batch_requests: Vec<(usize, usize)>,
 }
 
 impl Dirty {
     pub fn new(faults: Faults) -> Dirty {
         Dirty {
             faults,
+            async_write_back: false,
             watched: BTreeSet::new(),
+            batch_indices: Vec::new(),
+            batch_requests: Vec::new(),
         }
+    }
+
+    pub(crate) fn arena(async_write_back: bool) -> Dirty {
+        let mut watch = Self::new(Faults::Every);
+        watch.async_write_back = async_write_back;
+        watch
     }
 
     fn seen(&mut self, base: usize, title_watches: bool, watch: impl FnOnce() -> bool) -> Seen {
@@ -67,6 +79,14 @@ impl Drop for Dirty {
     }
 }
 
+fn write_back_store(held: &pengvin_linux::mem::Reservation) -> bool {
+    use pengvin_linux::mem::{self, Owner};
+    held.owner == Owner::Title
+        && crate::um::asked_write_back(&held.range)
+        && mem::query(held.range.start)
+            .is_some_and(|info| info.run == held.range && info.source.shown())
+}
+
 impl Watch for Dirty {
     fn written(&mut self, run: &mut WatchRun) -> Written {
         let (mut from, end) = (run.at as usize, run.end as usize);
@@ -79,19 +99,39 @@ impl Watch for Dirty {
         }
         run.listed = None;
         let mut pages = Vec::new();
+        let mut all_every = true;
         while from < end {
             let Some(held) = pengvin_linux::mem::reservation(from) else {
                 return Written::All;
             };
             let (base, stop) = (held.range.start, held.range.end.min(end));
-            let title = pengvin_win32::watch::title_watches(base);
+            let title = pengvin_win32::watch::title_watches_shell(held.shell);
             let faults = self.faults;
-            let seen = self.seen(base, title, || dirty::watch(base, faults).is_ok());
+            let async_write_back = self.async_write_back;
+            let seen = self.seen(base, title, || {
+                let mode = if async_write_back && write_back_store(&held) {
+                    Faults::Afforded
+                } else {
+                    faults
+                };
+                match dirty::watch(base, mode) {
+                    Ok(()) => true,
+                    // A split or remap keeps the reservation's existing userfaultfd mode.
+                    Err(Refusal::Watched(existing)) if existing != Faults::NotAfforded => {
+                        dirty::watch(base, existing).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            });
             if seen != Seen::Listed {
                 return Written::All;
             }
-            match dirty::written(from, stop - from, true, usize::MAX) {
-                Ok(found) => {
+            match dirty::drain(from, stop - from) {
+                Ok((found, every)) => {
+                    all_every &= every;
+                    if found.blind != 0 {
+                        pengvin_probe::total!("feed: pages reported blind", found.blind);
+                    }
                     pages.extend(found.pages.into_iter().map(|page| page as u64));
                 }
                 Err(why) => {
@@ -103,10 +143,59 @@ impl Watch for Dirty {
             }
             from = stop;
         }
-        if self.faults == Faults::Every && watches == dirty::watches() {
+        if all_every && watches == dirty::watches() {
             run.listed = Some(watches);
         }
         Written::Pages(pages)
+    }
+
+    fn written_batch(
+        &mut self,
+        runs: &mut [WatchRun],
+        emit: &mut dyn FnMut(usize, Written),
+    ) {
+        let watches = dirty::watches();
+        self.batch_indices.clear();
+        self.batch_requests.clear();
+        for (idx, run) in runs.iter_mut().enumerate() {
+            let (from, end) = (run.at as usize, run.end as usize);
+            if run.listed == Some(watches)
+                && !dirty::maybe_written(from, end - from)
+                && watches == dirty::watches()
+            {
+                continue;
+            }
+            run.listed = None;
+            self.batch_indices.push(idx);
+            self.batch_requests.push((from, end));
+        }
+        if self.batch_requests.is_empty() {
+            return;
+        }
+        let drained = dirty::drain_many(&self.batch_requests, |base, shell| {
+            !pengvin_win32::watch::title_watches_shell(shell) && self.watched.contains(&base)
+        });
+        let indices = std::mem::take(&mut self.batch_indices);
+        for (&run_idx, item) in indices.iter().zip(drained) {
+            match item {
+                dirty::DrainItem::Ok { pages, every } => {
+                    if every && watches == dirty::watches() {
+                        runs[run_idx].listed = Some(watches);
+                    }
+                    if !pages.is_empty() {
+                        emit(
+                            run_idx,
+                            Written::Pages(pages.into_iter().map(|page| page as u64).collect()),
+                        );
+                    }
+                }
+                dirty::DrainItem::Fallback => {
+                    let listed = self.written(&mut runs[run_idx]);
+                    emit(run_idx, listed);
+                }
+            }
+        }
+        self.batch_indices = indices;
     }
 }
 
@@ -272,6 +361,95 @@ mod tests {
         mem::release(second).unwrap();
         assert_eq!(dirty.written(&mut run), Written::All);
         assert!(run.listed.is_none());
+        mem::release(at).unwrap();
+    }
+
+    #[test]
+    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
+    fn only_enabled_write_back_stores_use_async_watches_in_a_mixed_run() {
+        let _serial = serial_watch_tests();
+        check_mixed_run(false, Faults::Every);
+        check_mixed_run(true, Faults::Afforded);
+    }
+
+    fn check_mixed_run(async_write_back: bool, store_mode: Faults) {
+        use pengvin_linux::mem::{self, Access, Owner, Place};
+
+        let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
+        let store = mem::ram(PAGE, false).unwrap();
+        let second = at + PAGE;
+        mem::transact(|table| table.split(at..second)).unwrap();
+        mem::map(at, PAGE, store, 0, Access::ReadWrite).unwrap();
+        mem::commit(second, PAGE, Access::ReadWrite).unwrap();
+        crate::um::asked(at, PAGE, false, false);
+        let mut run = WatchRun::new(at as u64, (second + PAGE) as u64);
+        let mut dirty = Dirty::arena(async_write_back);
+        assert_eq!(
+            dirty.written(&mut run),
+            Written::Pages(vec![at as u64, second as u64])
+        );
+        let modes = mem::transact(|table| [at, second].map(|page| table.watched(page).unwrap().1));
+        assert_eq!(modes, [store_mode, Faults::Every]);
+        assert_eq!(dirty.written(&mut run), Written::Pages(Vec::new()));
+        write(at, &[7]);
+        assert_eq!(dirty.written(&mut run), Written::Pages(vec![at as u64]));
+        crate::um::forget_asked(at..second);
+        mem::unmap(at, PAGE).unwrap();
+        mem::close(store).unwrap();
+        mem::release(second).unwrap();
+        mem::release(at).unwrap();
+    }
+
+    #[test]
+    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
+    fn splitting_a_watched_reservation_reuses_its_inherited_mode() {
+        use pengvin_linux::mem::{self, Access, Owner, Place};
+
+        let _serial = serial_watch_tests();
+        // Afforded parent split into a tail that no longer matches write_back_store.
+        let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
+        let store = mem::ram(2 * PAGE, false).unwrap();
+        let second = at + PAGE;
+        mem::map(at, 2 * PAGE, store, 0, Access::ReadWrite).unwrap();
+        crate::um::asked(at, 2 * PAGE, false, false);
+        let mut dirty = Dirty::arena(true);
+        let mut full = WatchRun::new(at as u64, (second + PAGE) as u64);
+        assert_eq!(
+            dirty.written(&mut full),
+            Written::Pages(vec![at as u64, second as u64])
+        );
+        mem::transact(|table| table.split(at..second)).unwrap();
+        let mut tail = WatchRun::new(second as u64, (second + PAGE) as u64);
+        assert_eq!(dirty.written(&mut tail), Written::Pages(Vec::new()));
+        write(second, &[5]);
+        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
+        crate::um::forget_asked(at..second + PAGE);
+        mem::unmap(at, PAGE).unwrap();
+        mem::unmap(second, PAGE).unwrap();
+        mem::close(store).unwrap();
+        mem::release(second).unwrap();
+        mem::release(at).unwrap();
+
+        // Every parent split into a tail that now matches write_back_store.
+        let at = mem::reserve(Place::Anywhere, 2 * PAGE, 2 * PAGE, Owner::Title).unwrap();
+        let second = at + PAGE;
+        mem::commit(at, PAGE, Access::ReadWrite).unwrap();
+        let mut dirty = Dirty::arena(true);
+        let mut first = WatchRun::new(at as u64, second as u64);
+        assert_eq!(dirty.written(&mut first), Written::Pages(vec![at as u64]));
+        mem::transact(|table| table.split(at..second)).unwrap();
+        let tail_store = mem::ram(PAGE, false).unwrap();
+        mem::map(second, PAGE, tail_store, 0, Access::ReadWrite).unwrap();
+        crate::um::asked(second, PAGE, false, false);
+        let mut tail = WatchRun::new(second as u64, (second + PAGE) as u64);
+        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
+        assert_eq!(dirty.written(&mut tail), Written::Pages(Vec::new()));
+        write(second, &[9]);
+        assert_eq!(dirty.written(&mut tail), Written::Pages(vec![second as u64]));
+        crate::um::forget_asked(second..second + PAGE);
+        mem::unmap(second, PAGE).unwrap();
+        mem::close(tail_store).unwrap();
+        mem::release(second).unwrap();
         mem::release(at).unwrap();
     }
 

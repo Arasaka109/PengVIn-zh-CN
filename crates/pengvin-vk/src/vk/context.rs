@@ -11,7 +11,6 @@ use super::host::{ArenaFacts, ProviderChoice, QueueFacts, Refusal};
 use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
-use pengvin_linux::mem::dirty::Faults;
 
 fn missing_feature(
     vk13: &VkPhysicalDeviceVulkan13Features,
@@ -1566,10 +1565,9 @@ impl VkContext {
                 };
                 match VkCopies::new(on) {
                     Ok((copies, clock)) => {
-                        Ok(ArenaMemory::new(
-                            arena,
-                            Feed::new(copies, Dirty::new(Faults::Every), clock),
-                        ))
+                        let watch =
+                            Dirty::arena(driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+                        Ok(ArenaMemory::new(arena, Feed::new(copies, watch, clock)))
                     }
                     Err(missing) => {
                         unsafe { arena.destroy() };
