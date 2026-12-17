@@ -805,6 +805,10 @@ impl Session {
         result
     }
     async fn begin(&mut self, offer: Offer) -> Result<()> {
+        ensure!(
+            !offer.experiment.settings.launches_title() || crate::profile_confirmed(),
+            "Confirm the title’s terms before starting a run."
+        );
         let compiler = match self.check_setup().await {
             Ok(id) => id,
             Err(error) => {

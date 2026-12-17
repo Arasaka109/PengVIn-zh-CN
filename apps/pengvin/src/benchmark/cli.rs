@@ -1597,7 +1597,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         .game
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("The title is not installed."))?;
-    pengvin_experiments::Profile {
+    anyhow::ensure!(
+        game.is_dir() && settings.paths.deps.is_absolute(),
+        "The title is not installed."
+    );
+    Ok(pengvin_experiments::Profile {
+        install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
         nvidia: driver.family == crate::settings::Family::Nvidia,
         game: game.to_path_buf(),
@@ -1606,17 +1611,10 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         keep_free: settings.run.keep_free.mib(),
         compile_keep_free: settings.run.compile_keep_free.mib(),
         swap_max: settings.run.swap_max.mib(),
-        saves: settings.paths.saves.to_path_buf(),
-        preference_error: None,
         certificate: pengvin_core::paths::data_home().join("benchmark-route.json"),
         config,
         check_graphics: crate::settings::Settings::check_graphics,
-        snapshot: Vec::new(),
-    }
-    .prepare(pengvin_hle::modules::experiment_preferences(
-        &settings.paths.saves,
-        pengvin_hle::runtime::Title::from_dir(game).id,
-    ))
+    })
 }
 #[cfg(feature = "launcher")]
 fn experiment_report(

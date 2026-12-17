@@ -18,6 +18,7 @@ export struct AdminRun {
 }
 export struct StudyPass { graph-index: int, setup: string, role: string, initial: bool, reading: string, tail: string, duration: string, compiled: string, cached: string, failed: string, ram: string, reused: bool }
 export struct RunOffer {
+    launches-title: bool,
     key: string, title: string, purpose: string, blocked: string, estimate: string, facts: [RunFact], search: string,
 }
 export struct StudioMachine {
@@ -67,6 +68,8 @@ export global ExperimentViews {
 export global Lab {
     in property <bool> intro;
     callback browse();
+    in property <bool> profile-confirmed;
+    callback confirm-profile() -> bool;
     in property <[RunOffer]> experiments;
     in property <[RunResult]> history;
     in property <string> gpu;

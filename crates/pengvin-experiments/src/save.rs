@@ -7,7 +7,22 @@ pub const ID: &str = "38720bf1d882b115bc4b7c511fb15327c0b893bde5abe998feb5da7d60
 pub const BYTES: usize = 288598;
 const MANIFEST: usize = 62;
 const HEADER: usize = 296;
-const SLOT: &str = "SARC0000~f3a9b4e1a0576c96/v1";
+const CONFIRMED: &str = "profile-confirmed-v1";
+
+pub fn profile_confirmed() -> bool {
+    storage::root().join(CONFIRMED).is_file()
+}
+
+pub fn confirm_profile() -> Result<()> {
+    let root = storage::root();
+    storage::folder(&root)?;
+    if let Err(error) = fs::File::create_new(root.join(CONFIRMED))
+        && !profile_confirmed()
+    {
+        return Err(error).context("Could not save the confirmation");
+    }
+    Ok(())
+}
 
 pub struct Save(Vec<u8>);
 
@@ -56,18 +71,8 @@ impl Save {
         Ok(save)
     }
 
-    pub fn attach(self, profile: &mut crate::Profile) -> Result<()> {
-        let root = profile
-            .snapshot
-            .first()
-            .and_then(|(path, _)| path.ancestors().nth(3))
-            .context("Missing title profile")?;
-        let dir = root.join(SLOT);
-        let (manifest, rest) = self.0.split_at(MANIFEST);
-        let (header, data) = rest.split_at(HEADER);
-        for (name, bytes) in [("0", data), ("1", header), ("manifest", manifest)] {
-            profile.snapshot.push((dir.join(name), bytes.to_vec()));
-        }
-        Ok(())
+    pub fn blobs(&self) -> (&[u8], &[u8]) {
+        let (header, data) = self.0[MANIFEST..].split_at(HEADER);
+        (data, header)
     }
 }

@@ -25,7 +25,7 @@ zstd = { version = "0.13", default-features = false }
 ash = {version="0.38", default-features=false, features=["loaded","std"]}
 base64 = "0.22"
 png = "0.18"
-rustix = { version = "1.1", features = ["fs", "net"] }
+rustix = { version = "1.1", features = ["net"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 

@@ -13,6 +13,7 @@ mod quality;
 mod radv;
 mod sandbox;
 mod save;
+pub use save::{confirm_profile, profile_confirmed};
 pub mod session;
 mod signing;
 mod source;
@@ -240,6 +241,8 @@ struct Options {
     no_fg: bool,
     #[arg(long)]
     local: bool,
+    #[arg(long, requires = "local", help = "Confirm you have read the title’s privacy policy and accepted its terms of service")]
+    confirm_title_terms: bool,
     #[arg(long, requires = "local")]
     profile: Option<String>,
 }
@@ -877,6 +880,10 @@ async fn create(
         let blobs = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, blobs.path())?;
         require_runtime(&inputs)?;
+        if exp.settings.launches_title() && !save::profile_confirmed() {
+            ensure!(op.confirm_title_terms, "If you have read the title’s privacy policy and accepted its terms of service, run again with --confirm-title-terms.");
+            save::confirm_profile()?;
+        }
         if exp.save.is_some() {
             save::Save::stage(blobs.path())?;
         }

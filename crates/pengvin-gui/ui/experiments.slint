@@ -48,7 +48,7 @@ component AutomaticRuns inherits Action {
                 BodyText { text: "Experiments run one at a time and pause while you play."; }
                 Caption { text: "Some runs share scene screenshots or memory use by category."; }
                 Action { label: "Start automatic runs"; kind: ActionKind.primary; icon: "play"; enabled: root.enabled;
-                    activate => { root.allow(["7200", "14400", "28800", "unlimited"][setup.duration]); menu.close(); } }
+                    activate => { menu.close(); root.allow(["7200", "14400", "28800", "unlimited"][setup.duration]); } }
             }
         }
     }
@@ -123,7 +123,7 @@ component Catalog inherits VerticalLayout {
     in property <string> error;
     callback refresh();
     callback preview(RunOffer);
-    callback run(string);
+    callback run(RunOffer);
     property <string> query;
     property <string> selected;
     property <[RunOffer]> offers: root.query == "" ? root.entries : ExperimentViews.filter-offers(root.entries, root.query);
@@ -144,7 +144,7 @@ component Catalog inherits VerticalLayout {
                     for item in root.offers: OfferRow { entry: item; selected: root.current.key == item.key;
                         enabled: root.can-run; starting: root.starting; automatic: root.automatic;
                         select => { root.selected = item.key; }
-                        run => { root.run(item.key); } }
+                        run => { root.run(item); } }
                 }
             }
             if root.offers.length == 0: Empty { vertical-stretch: 1; title: "No matching experiments"; }
@@ -327,6 +327,37 @@ export component ExperimentsPage inherits Rectangle {
     property <bool> can-browse: root.free && !Lab.cache-busy && Lab.ready && !Lab.working && !Lab.starting && !Lab.checking;
     property <bool> can-run: root.can-browse && Lab.blocker == "";
     property <bool> show-receipt: root.available && root.show-index && !Lab.working && Lab.receipt != "" && Lab.history.length > 0 && Lab.history[0].record == Lab.receipt;
+    property <string> pending-kind;
+    property <string> pending-value;
+    function start(kind: string, value: string, launches-title: bool) {
+        if !launches-title || Lab.profile-confirmed {
+            Lab.command(kind, value);
+        } else {
+            root.pending-kind = kind;
+            root.pending-value = value;
+            confirmation.show();
+        }
+    }
+    confirmation := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        width: min(440px, root.width - 2 * Ink.page-padding);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        Panel {
+            VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
+                SectionTitle { text: "Before your first run"; }
+                BodyText { text: "Have you read the title’s privacy policy and accepted its terms of service?"; }
+                HorizontalLayout { alignment: end; spacing: Ink.space-3;
+                    Action { label: "Cancel"; activate => { confirmation.close(); } }
+                    Action { label: "Yes, start"; kind: ActionKind.primary; enabled: root.can-run && root.active;
+                        activate => {
+                            confirmation.close();
+                            if Lab.confirm-profile() { Lab.command(root.pending-kind, root.pending-value); }
+                        }
+                    }
+                }
+            }
+        }
+    }
     changed cancel => { if root.active { ExperimentNav.back(); } }
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-5; padding-bottom: Ink.space-5;
@@ -340,7 +371,7 @@ export component ExperimentsPage inherits Rectangle {
             if root.available && root.show-index && !Lab.working: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 0; alignment: end;
                 if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: "Checking availability…"; vertical-alignment: center; }
                 if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: "Check availability"; enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }
-                if Lab.ready: AutomaticRuns { panel-width: root.settings-width + Ink.space-3; enabled: root.can-run; allow(seconds) => { Lab.command("automatic", seconds); } }
+                if Lab.ready: AutomaticRuns { panel-width: root.settings-width + Ink.space-3; enabled: root.can-run; allow(seconds) => { root.start("automatic", seconds, true); } }
             }
             if root.available && root.show-index && Lab.ready && Lab.experiments.length > 0 && !Lab.session.running && Lab.error == "" && (Lab.working || !root.free): Caption {
                 text: Lab.session.status != "" ? Lab.session.status : !root.free ? "This PC is busy" : "Waiting for the next run";
@@ -362,7 +393,7 @@ export component ExperimentsPage inherits Rectangle {
                 entries: Lab.experiments; free: root.free; ready: Lab.ready; gpu: Lab.gpu; starting: Lab.starting; checking: Lab.checking;
                 can-run: root.can-run; can-preview: root.can-browse; status: Lab.session.status; unavailable-reason: Lab.unavailable-reason; automatic: Lab.session.automatic;
                 error: Lab.ready && Lab.blocker != "" ? Lab.blocker : root.show-receipt && Lab.error == Lab.history[0].note ? "" : Lab.error;
-                run(key) => { Lab.command("run", key); } preview(offer) => { ExperimentNav.preview(offer); } refresh => { Lab.command("refresh", ""); } }
+                run(offer) => { root.start("run", offer.key, offer.launches-title); } preview(offer) => { ExperimentNav.preview(offer); } refresh => { Lab.command("refresh", ""); } }
             History { visible: root.history && root.show-index; width: parent.width; height: parent.height; entries: Lab.history; query: root.history-query;
                 open(row) => { ExperimentNav.open-result(row); } browse => { ExperimentNav.switch-tab(0); } }
             if Dashboard.available: Studio { visible: root.admin; active: root.admin && root.active; width: parent.width; height: parent.height; }

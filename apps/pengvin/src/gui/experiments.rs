@@ -493,6 +493,7 @@ fn offer(
         ));
     }
     RunOffer {
+        launches_title: settings.launches_title(),
         search: searchable(
             &key,
             &experiment.title,
@@ -1610,6 +1611,16 @@ impl App {
     pub(super) fn wire_experiments(self: &Rc<Self>) {
         self.wire_experiment_navigation();
         let ui = self.lab();
+        let me = self.clone();
+        ui.set_profile_confirmed(pengvin_experiments::profile_confirmed());
+        ui.on_confirm_profile(move || {
+            if let Err(error) = pengvin_experiments::confirm_profile() {
+                me.lab().set_error(s(error.to_string()));
+                return false;
+            }
+            me.lab().set_profile_confirmed(true);
+            true
+        });
         let me = self.clone();
         ui.on_browse(move || {
             let ui = me.lab();

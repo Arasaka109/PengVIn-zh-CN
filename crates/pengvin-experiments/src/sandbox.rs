@@ -11,8 +11,11 @@ use std::{
 };
 use tokio::process::Command;
 
+type InstallProfile = fn(&Path, &Path, Option<(&[u8], &[u8])>) -> std::io::Result<()>;
+
 #[derive(Clone)]
 pub struct Profile {
+    pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
     pub nvidia: bool,
     pub game: PathBuf,
@@ -21,46 +24,12 @@ pub struct Profile {
     pub keep_free: u64,
     pub compile_keep_free: u64,
     pub swap_max: u64,
-    pub saves: PathBuf,
-    pub preference_error: Option<String>,
-    pub snapshot: Vec<(PathBuf, Vec<u8>)>,
     pub certificate: PathBuf,
     pub check_graphics: fn(&str, &Path) -> Result<()>,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
 impl Profile {
-    pub fn prepare(mut self, files: std::io::Result<Vec<PathBuf>>) -> Result<Self> {
-        ensure!(self.game.is_dir() && self.deps.is_absolute(), "the title is not installed");
-        if let Err(error) = self.read_preferences(files) {
-            self.snapshot.clear();
-            self.preference_error = Some(error.to_string());
-        }
-        Ok(self)
-    }
-    fn read_preferences(&mut self, files: std::io::Result<Vec<PathBuf>>) -> Result<()> {
-        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
-        use std::io::Read;
-        let files = files.context("Could not read the title's profile.")?;
-        if files.is_empty() {
-            return Ok(());
-        }
-        let root = fs::File::open(&self.saves).context("Could not open the saves folder.")?;
-        let mut remaining = 32 << 20;
-        for relative in files {
-            ensure!(relative.components().all(|c| matches!(c, std::path::Component::Normal(_))), "The profile contains an invalid file name.");
-            let file = fs::File::from(openat2(&root, &relative, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS).context("Could not open a profile file inside the saves folder.")?);
-            let metadata = file.metadata()?;
-            ensure!(metadata.is_file(), "A profile entry is not a regular file.");
-            ensure!(metadata.len() <= remaining, "The title's profile exceeds 32 MiB.");
-            let mut bytes = Vec::new();
-            file.take(metadata.len()+1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == metadata.len(), "The profile changed while it was being read.");
-            remaining -= metadata.len();
-            self.snapshot.push((relative, bytes));
-        }
-        Ok(())
-    }
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
         let study = &experiment.settings;
         if let Some(plan) = &study.radv {
@@ -71,32 +40,9 @@ impl Profile {
                 "This experiment needs the local Mesa checkout and build tools."
             );
         }
-        if study.launches_title() && let Some(message) = &self.preference_error {
-            anyhow::bail!("{message}");
-        }
-        ensure!(
-            !study.launches_title() || !self.snapshot.is_empty(),
-            "Finish initial setup in the title with this profile before running the experiment."
-        );
         for index in 0..experiment.plan.variants.len() {
             let config = self.benchmark_config(experiment, &experiment.config(index))?;
             (self.check_graphics)(&config, &self.deps)?;
-        }
-        Ok(())
-    }
-    pub fn preferences_hash(&self) -> String {
-        let mut hash = blake3::Hasher::new();
-        for (_, bytes) in &self.snapshot {
-            hash.update(b"sandbox-v6");
-            hash.update(bytes);
-        }
-        hash.finalize().to_hex().to_string()
-    }
-    fn install_preferences(&self, data: &Path) -> Result<()> {
-        for (relative, bytes) in &self.snapshot {
-            let dest = data.join("saves").join(relative);
-            storage::folder(dest.parent().unwrap())?;
-            fs::write(dest, bytes)?;
         }
         Ok(())
     }
@@ -618,9 +564,6 @@ pub fn benchmark(
     bind(&mut cmd, "--bind", work.join("out"), "/out");
     let data = work.join("data");
     storage::folder(&data)?;
-    if launch {
-        profile.install_preferences(&data)?;
-    }
     bind(
         &mut cmd,
         "--bind",

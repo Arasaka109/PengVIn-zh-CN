@@ -107,7 +107,7 @@ impl Checkpoint {
             experiment
                 .settings
                 .launches_title()
-                .then(|| profile.preferences_hash()),
+                .then_some("isolated-profile-v1"),
             game,
             stamp,
             route,
@@ -698,8 +698,7 @@ impl Executor {
         if resume == exp.plan.sequence().len() {
             return Ok(());
         }
-        let mut profile = self.profile.clone();
-        if let Some(payload) = &exp.save {
+        let story = if let Some(payload) = &exp.save {
             result.failure = Some(Failure::Source);
             progress(Stage::Downloading, 1, snapshots.len(), None);
             let save = match crate::save::Save::cached() {
@@ -712,9 +711,10 @@ impl Executor {
                         .context(SourceIssue("Could not verify or store the benchmark save"))?
                 }
             };
-            save.attach(&mut profile)
-                .context(SourceIssue("Could not load the benchmark save"))?;
-        }
+            Some(save)
+        } else {
+            None
+        };
         let view = tempfile::tempdir_in(root)?;
         let view = view.path();
         result.failure = Some(Failure::Build);
@@ -754,7 +754,7 @@ impl Executor {
             .collect::<Result<Vec<_>>>()?;
         let runner = |v: usize| Runner {
             view,
-            profile: &profile,
+            profile: &self.profile,
             config: &configs[v],
             exp,
             variant: v,
@@ -977,6 +977,12 @@ impl Executor {
                 let mut route = None;
                 let mut route_start = None;
                 let folder = run.folder()?;
+                (self.profile.install_profile)(
+                    &self.profile.game,
+                    &folder.path().join("data/saves"),
+                    story.as_ref().map(crate::save::Save::blobs),
+                )
+                .context("Could not prepare the isolated benchmark profile")?;
                 let started = Instant::now();
                 let mut startup_ms = 0;
                 let mut capture = Capture::new(study, variant, budget, diag);
