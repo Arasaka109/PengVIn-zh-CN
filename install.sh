@@ -58,27 +58,45 @@ sync_release() {
     [[ $sources == false ]] || return 0
     rad seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
   fi
-  local limit=120 duration=90s
-  if [[ $sources == true ]]; then limit=15; duration=10s; fi
-  timeout -k 3 "$limit" rad sync --fetch --replicas 1 --timeout "$duration" --signed-refs-feature-level parent "rad:$rid" >&2 ||
+  local limit=120 duration=90s peers=()
+  if [[ $sources == true || ${1:-} == retry ]]; then limit=15; duration=10s; fi
+  if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
+  timeout -k 3 "$limit" rad sync --fetch --replicas 1 "${peers[@]}" --timeout "$duration" --signed-refs-feature-level parent "rad:$rid" >&2 ||
     stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
+}
+
+read_signed() {
+  signed=$(rad inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
+    [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
 }
 
 revision() {
   local commit base=$stable_base
   if [[ $1 == unstable ]]; then base=$unstable_base; fi
   commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
-    [[ $commit =~ ^[a-f0-9]{40}$ ]] || stop "The $1 branch is unavailable on Radicle." 20
-  git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null ||
-    stop "Your Radicle copy of $1 is out of date. Check for updates again." 20
+    [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
+  git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
   echo "$commit"
 }
 
 check_revision() {
-  release=$(revision "$branch") || return
-  if previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null); then
-    git -C "$store" merge-base --is-ancestor "$previous" "$release" || stop "The release would roll back or replace your $branch history." 30
-  fi
+  local attempt
+  previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null) || previous=
+  for attempt in first retry; do
+    if [[ $attempt == retry ]]; then
+      [[ $sources == false && $synced == true ]] || break
+      sync_release retry
+      read_signed
+    fi
+    release=$(revision "$branch") || continue
+    if [[ -z $previous ]] || git -C "$store" merge-base --is-ancestor "$previous" "$release" 2>/dev/null; then
+      return 0
+    fi
+    git -C "$src" merge-base --is-ancestor "$release" "$previous" 2>/dev/null ||
+      stop "This release does not follow your last verified update." 30
+  done
+  [[ -n $release ]] || stop "No recent release could be verified." 20
+  stop "Only an older version is available." 20
 }
 
 repository() {
@@ -114,7 +132,7 @@ fetch_source() {
   fi
   if [[ $branch == main ]]; then channel=unstable; fi
   if ! other=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$channel"); then
-    other=$(revision "$channel")
+    other=$(revision "$channel") || stop "No recent release could be verified for $channel." 20
     git -C "$store" merge-base --is-ancestor "$head" "$other" || stop "The installed build is not in the $channel history." 30
     git -C "$src" update-ref "refs/pengvin/$channel" "$head" || stop "Cannot save the $channel revision." 30
     other=$head
@@ -219,7 +237,7 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false store signed previous
+  local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
   esac
@@ -254,10 +272,10 @@ main() {
   [[ $mode != install ]] || step "Looking for the latest signed release"
   if [[ $refresh == true || $mode == --update && -z $restore || $mode == install && ! -d $store ]]; then
     sync_release
+    synced=true
   fi
   [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
-  signed=$(rad inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
-    [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
+  read_signed
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"
     for branch in main unstable; do
