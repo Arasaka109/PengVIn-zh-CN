@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus } from "mods.slint";
-export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus }
+import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
@@ -272,6 +272,7 @@ export global App {
     // The open profile's settings to a file, or a file's into the open profile: each opens the picker.
     callback export-settings();
     callback import-settings();
+    callback import-saves();
     // What an export holds or an import changes, picked by group or one setting at a time.
     in property <bool> transfer-open;
     in property <bool> transfer-import;
@@ -1532,7 +1533,7 @@ component SettingsPage inherits Rectangle {
         spacing: Ink.space-5;
         PageHeader { title: "Settings";
             Action { label: "Setup"; icon: "box"; activate => { App.open-setup(); } }
-            Action { label: "Updates"; icon: "download"; activate => { App.navigate(Page.updates); } }
+            Action { label: "Updates and rollback"; icon: "download"; activate => { App.navigate(Page.updates); } }
             Action { label: "Previews"; icon: "code"; activate => { App.navigate(Page.dev); } }
             Action { label: "Diagnostics"; icon: "activity"; activate => { App.navigate(Page.logs); } }
         }
@@ -1603,7 +1604,12 @@ component SettingsPage inherits Rectangle {
                 }
                 if root.transfer: VerticalLayout {
                     padding: Ink.card-padding; alignment: start; spacing: 0px;
-                    TransferRow { title: "Settings file"; help: "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."; divider: false; }
+                    TransferRow { title: "Settings file"; help: "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."; }
+                    Row { title: "Saves"; help: "Continue your progress from another build."; divider: false;
+                        HorizontalLayout { alignment: end;
+                            Action { label: "Import"; accessible-label: "Import saves"; enabled: App.free && App.config-error == ""; activate => { App.import-saves(); } }
+                        }
+                    }
                 }
                 if !root.own && App.config-error != "": ScrollView {
                     content-width: self.visible-width;
@@ -2092,13 +2098,15 @@ component PreviousBuilds inherits Card {
     in-out property <int> selected: -1;
     VerticalLayout {
         padding: Ink.space-5; spacing: Ink.space-3;
-        SectionTitle { text: "Previous builds"; }
+        SectionTitle { text: "Roll back to an earlier build"; }
         ListView { vertical-stretch: 1;
-            for build[i] in App.previous-builds: Pressable {
-                height: Ink.row-height; enabled: App.free;
-                accessible-role: list-item; accessible-item-selected: root.selected == i; accessible-label: build.date + " " + build.subject + " " + build.short;
-                activate => { root.selected = root.selected == i ? -1 : i; }
-                Rectangle { background: root.selected == i ? Ink.accent.transparentize(90%) : transparent; border-radius: Ink.control-radius; }
+            // The row's button is its one keyboard and controller stop; a click anywhere on the row picks it too.
+            for build[i] in App.previous-builds: Rectangle {
+                height: Ink.row-height;
+                accessible-role: list-item; accessible-item-selected: root.selected == i; accessible-label: "Roll back to " + build.date + " " + build.subject + " " + build.short;
+                background: root.selected == i ? Ink.accent.transparentize(90%) : transparent; border-radius: Ink.control-radius;
+                TouchArea { enabled: App.free; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                    clicked => { root.selected = root.selected == i ? -1 : i; } }
                 HorizontalLayout {
                     padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-4;
                     VerticalLayout { width: Ink.icon-size; alignment: center;
@@ -2107,6 +2115,14 @@ component PreviousBuilds inherits Card {
                     Caption { text: build.date; width: 96px; vertical-alignment: center; }
                     Text { text: build.subject; color: Ink.text; font-size: Ink.body-size; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                     MonoText { text: build.short; color: Ink.muted; vertical-alignment: center; }
+                    // One button in both states. While both labels fit the 132 px floor (as in English), nothing in the
+                    // row moves when it is picked; a longer translation widens the button instead of being cut.
+                    VerticalLayout { alignment: center; min-width: 132px;
+                        Action { enabled: App.free;
+                            label: root.selected == i ? "Selected" : "Roll back"; icon: root.selected == i ? "check" : "undo";
+                            kind: root.selected == i ? ActionKind.primary : ActionKind.secondary;
+                            activate => { root.selected = root.selected == i ? -1 : i; } }
+                    }
                 }
             }
         }
@@ -2216,13 +2232,13 @@ component UpdatesPage inherits Rectangle {
     property <bool> restoring: root.history && root.selected >= 0 && root.selected < App.previous-builds.length;
     changed history => { if !root.history { root.selected = -1; } }
     property <bool> current: App.up-to-date && !App.restart-offered;
-    property <string> title: root.restoring ? "Restore build " + App.previous-builds[root.selected].short + "?"
+    property <string> title: root.restoring ? "Roll back to build " + App.previous-builds[root.selected].short + "?"
         : root.busy ? (App.stopping ? "Cancelling update" : App.job)
         : App.update-message != "" ? App.update-message : App.restart-offered ? "Restart to use the installed build"
         : !App.has-install ? "PengVIn is not installed" : App.update-offer != "" ? "Update available"
         : root.failed ? "Couldn’t check for updates" : App.checking ? "Checking for updates"
         : root.current ? "PengVIn is up to date" : "PengVIn";
-    property <string> detail: root.restoring ? "Older builds may not support channel switching."
+    property <string> detail: root.restoring ? App.previous-builds[root.selected].date + " · " + App.previous-builds[root.selected].subject + ". Older builds may not support channel switching."
         : root.busy ? App.update-progress.detail : root.failed ? root.error : !App.has-install ? App.running : "";
     property <int> step: App.update-progress.stage == UpdateStage.sync ? 0 : App.update-progress.stage == UpdateStage.verify ? 1
         : App.update-progress.stage == UpdateStage.build ? 2 : 3;
@@ -2269,7 +2285,7 @@ component UpdatesPage inherits Rectangle {
                             Action { label: "Cancel"; activate => { root.selected = -1; }
                                 init => { if Ink.controller-active { self.focus(); } }
                             }
-                            Action { label: "Restore and restart"; icon: "undo"; kind: ActionKind.primary; enabled: App.free;
+                            Action { label: "Roll back and restart"; icon: "undo"; kind: ActionKind.primary; enabled: App.free;
                                 activate => { App.restore-build(root.selected); }
                             }
                         }
@@ -2327,8 +2343,8 @@ component UpdatesPage inherits Rectangle {
         if root.history && App.previous-builds.length > 0: PreviousBuilds { vertical-stretch: 1; selected <=> root.selected; }
         if root.history && App.previous-builds.length == 0 && !root.failed: HorizontalLayout {
             alignment: start;
-            if root.current || App.update-offer != "": Caption { text: "No previous builds available"; }
-            if !root.current && App.update-offer == "": Action { label: "Show previous builds"; icon: "undo"; enabled: App.free; activate => { App.check-updates(); } }
+            if root.current || App.update-offer != "": Caption { text: "No earlier builds to roll back to"; }
+            if !root.current && App.update-offer == "": Action { label: "Roll back to an earlier build"; icon: "undo"; enabled: App.free; activate => { App.check-updates(); } }
         }
         if !root.show-log && (!root.history || App.previous-builds.length == 0): Rectangle { vertical-stretch: 1; }
     }

@@ -50,6 +50,7 @@ pub mod crash;
 pub mod flight_check;
 mod geometry_probe;
 pub mod presence;
+mod vehicle_seat;
 pub use route::tour::{TourPad, tour_pad, tour_stick};
 pub mod pool_sizes;
 pub mod transient_pages;

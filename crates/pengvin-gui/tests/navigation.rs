@@ -5,8 +5,8 @@ use pengvin_gui::navigation::dispatch;
 use pengvin_gui::slint::platform::{Key, PointerEventButton, WindowEvent};
 use pengvin_gui::slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
-    App, AppWindow, BindingRow, BlockKind, ControllerFamily, Ink, ModEntry, Mods, Nav, Offscreen,
-    Page, PreviousBuild, ReadmeBlock,
+    App, AppWindow, BindingRow, BlockKind, ControllerFamily, Ink, Locale, ModEntry, Mods, Nav,
+    Offscreen, Page, PreviousBuild, ReadmeBlock,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -278,6 +278,191 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
 
     assert_eq!(after_selecting, []);
     assert_eq!(*restored.borrow(), [8]);
+}
+
+/// The shown rows of the earlier-builds list, each as `(focus stops, widths of its buttons)`.
+fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::{AccessibleRole, FocusScope};
+    use i_slint_core::window::WindowInner;
+
+    fn inside(item: &ItemRc, stops: &mut usize, buttons: &mut Vec<f32>) {
+        if item
+            .downcast::<FocusScope>()
+            .is_some_and(|scope| scope.as_pin_ref().enabled())
+        {
+            *stops += 1;
+        }
+        if item.accessible_role() == AccessibleRole::Button {
+            buttons.push(item.geometry().size.width);
+        }
+        let mut child = item.first_child();
+        while let Some(c) = child {
+            inside(&c, stops, buttons);
+            child = c.next_sibling();
+        }
+    }
+    fn rows(item: &ItemRc, out: &mut Vec<(usize, Vec<f32>)>) {
+        if item.accessible_role() == AccessibleRole::ListItem && item.geometry().size.height > 0.0 {
+            let (mut stops, mut buttons) = (0, Vec::new());
+            inside(item, &mut stops, &mut buttons);
+            out.push((stops, buttons));
+            return;
+        }
+        let mut child = item.first_child();
+        while let Some(c) = child {
+            rows(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    let mut out = Vec::new();
+    let root = ItemRc::new(WindowInner::from_pub(ui.window()).component(), 0);
+    rows(&root, &mut out);
+    out
+}
+
+fn previous_builds(rows: usize) -> (Offscreen, AppWindow) {
+    let (surface, ui) = launcher(Page::Updates);
+    let app = ui.global::<App>();
+    app.set_has_install(true);
+    let builds = vec![PreviousBuild::default(); rows];
+    app.set_previous_builds(ModelRc::new(VecModel::from(builds)));
+    surface.frame();
+    (surface, ui)
+}
+
+/// Every shown button in the window as `(label, centre x, centre y, width)`.
+fn buttons(ui: &AppWindow) -> Vec<(String, f32, f32, f32)> {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::AccessibleRole;
+    use i_slint_core::window::WindowInner;
+
+    fn walk(item: &ItemRc, out: &mut Vec<(String, f32, f32, f32)>) {
+        let size = item.geometry().size;
+        if item.accessible_role() == AccessibleRole::Button && size.width > 0.0 {
+            let origin = item.map_to_window(item.geometry().origin);
+            let label = item.accessible_string_property(AccessibleStringProperty::Label);
+            out.push((
+                label.unwrap_or_default().to_string(),
+                origin.x + size.width / 2.0,
+                origin.y + size.height / 2.0,
+                size.width,
+            ));
+        }
+        let mut child = item.first_child();
+        while let Some(c) = child {
+            walk(&c, out);
+            child = c.next_sibling();
+        }
+    }
+    let mut out = Vec::new();
+    let root = ItemRc::new(WindowInner::from_pub(ui.window()).component(), 0);
+    walk(&root, &mut out);
+    out
+}
+
+fn focused_label(ui: &AppWindow) -> String {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    use i_slint_core::window::WindowInner;
+
+    let focused = WindowInner::from_pub(ui.window())
+        .focus_item
+        .borrow()
+        .upgrade();
+    focused
+        .and_then(|item| item.accessible_string_property(AccessibleStringProperty::Label))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn click(surface: &Offscreen, ui: &AppWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    surface.frame();
+}
+
+#[test]
+fn each_previous_build_row_is_a_single_focus_stop() {
+    let (_surface, ui) = previous_builds(3);
+
+    let stops: Vec<_> = previous_build_rows(&ui)
+        .into_iter()
+        .map(|(stops, _)| stops)
+        .collect();
+
+    assert_eq!(stops, [1, 1, 1]);
+}
+
+#[test]
+fn a_click_on_a_previous_build_row_or_its_button_picks_it_once() {
+    let (surface, ui) = previous_builds(1);
+    // The row's button and the confirmation's button, as (label, width) where shown.
+    let shown = |ui: &AppWindow| {
+        let all = buttons(ui);
+        let row = all
+            .iter()
+            .find(|b| b.0 == "Roll back" || b.0 == "Selected")
+            .map(|b| (b.0.clone(), b.3));
+        let confirmations = all
+            .iter()
+            .filter(|b| b.0 == "Roll back and restart")
+            .count();
+        (row, confirmations)
+    };
+    let (_, _, row_y, width) = buttons(&ui)
+        .into_iter()
+        .find(|b| b.0 == "Roll back")
+        .expect("the row's button");
+
+    // A click on the row's text, away from its button.
+    click(&surface, &ui, 400.0, row_y);
+    assert_eq!(
+        shown(&ui),
+        (Some(("Selected".into(), width)), 1),
+        "row click"
+    );
+    click(&surface, &ui, 400.0, row_y);
+    assert_eq!(
+        shown(&ui),
+        (Some(("Roll back".into(), width)), 0),
+        "second row click"
+    );
+
+    // A click on the button itself, which also takes the focus.
+    let (_, x, y, _) = buttons(&ui)
+        .into_iter()
+        .find(|b| b.0 == "Roll back")
+        .expect("the row's button");
+    click(&surface, &ui, x, y);
+    assert_eq!(
+        shown(&ui),
+        (Some(("Selected".into(), width)), 1),
+        "button click"
+    );
+    assert_eq!(focused_label(&ui), "Selected");
+}
+
+#[test]
+fn a_previous_build_button_widens_for_a_longer_translated_label() {
+    let (surface, ui) = previous_builds(1);
+    let english = previous_build_rows(&ui)[0].1.clone();
+    let locale = ui.global::<Locale>();
+    locale.on_lookup(|_, source| format!("{source} in a much longer translation").into());
+    locale.set_language("xx".into());
+    surface.frame();
+
+    let translated = previous_build_rows(&ui)[0].1.clone();
+
+    assert_eq!((english.len(), translated.len()), (1, 1));
+    assert!(translated[0] > english[0], "{english:?} -> {translated:?}");
 }
 
 #[test]

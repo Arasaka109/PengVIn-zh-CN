@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
-unstable_base=5c49898ae9863a8698fef2474295a63886c7e65e
+unstable_base=c11d64c9bc41e4454dd8d265240344456e85d2d8
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -87,6 +87,21 @@ box_tools() {
   sudo -n pacman -Syu --needed --noconfirm "${lacking[@]}" >&2 || stop "Could not install the build tools."
 }
 
+find_radicle() {
+  local folder folders
+  rad=$(command -v rad) || stop "Install Radicle to get PengVIn updates."
+  IFS=: read -ra folders <<<"$PATH"
+  for folder in "${folders[@]}"; do
+    if [[ $folder == /* && -x $folder/rad && -x $folder/git-remote-rad ]]; then
+      rad=$folder/rad
+      break
+    fi
+  done
+  rad_shown=rad
+  [[ $rad -ef $1 ]] || rad_shown=$rad
+  [[ $rad_shown != "$HOME"/* ]] || rad_shown="~${rad_shown#"$HOME"}"
+}
+
 require_build_tools() {
   if ! command -v cc >/dev/null; then
     local id
@@ -121,25 +136,25 @@ sync_release() {
   # A stopped node refuses at once.
   local asked limit=120 give_up=$((SECONDS + 180)) peers=()
   if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
-  until asked=$SECONDS; rad node status --only nid >/dev/null 2>&1; do
-    ((SECONDS - asked >= 5)) || stop "Start Radicle with 'rad node start'."
+  until asked=$SECONDS; "$rad" node status --only nid >/dev/null 2>&1; do
+    ((SECONDS - asked >= 5)) || stop "Start Radicle with '$rad_shown node start'."
     ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
   done
   if [[ ! -d $store ]]; then
     [[ $sources == false ]] || return 0
-    rad seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
+    "$rad" seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
   fi
   if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout -k 3 "$limit" rad sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2; do
-    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with 'rad node status'." 20
+  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2; do
+    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
     sleep 3
   done
 }
 
 read_signed() {
-  signed=$(rad inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
+  signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
     [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
 }
 
@@ -238,6 +253,9 @@ build_release() {
     rm -rf "$build"
     git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
   fi
+  if [[ -n $restore ]]; then
+    git -C "$src" checkout -q --detach "$release" || stop "Cannot check out the signed source." 30
+  fi
   require_build_tools
   save_revision
   progress build
@@ -311,6 +329,7 @@ main() {
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
   local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
+  local rad rad_shown typed
   local args=("$@")
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -329,6 +348,7 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
+  typed=$(command -v rad) || typed=
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
   if [[ $mode != --check ]] && own_box; then
     box_tools
@@ -336,8 +356,8 @@ main() {
   for tool in git timeout flock awk; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
-  command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
-  store=$(rad self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with 'rad auth'."
+  find_radicle "$typed"
+  store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
   if [[ $mode != --check ]] && box_needed; then
     enter_box "${args[@]}"
   fi

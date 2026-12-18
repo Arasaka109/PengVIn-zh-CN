@@ -468,7 +468,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         return Ok(ExitCode::from(130));
     }
 
-    record::clear_gpu_dumps(&plan.gpus);
+    let dump_path = logs.join(format!("{run}.gpu.dump"));
+    let mut dumps = record::GpuDumps::default();
+    dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
     let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
@@ -550,6 +552,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         },
     );
     drop(counting);
+    if title_pid.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        dumps.collect(&plan.gpus, &dump_path, false, |message| reporter.note(message));
+    }
     history.into_inner().unwrap_or_else(|e| e.into_inner()).finish(reporter);
     if let Some(benchmark) = benchmark {
         benchmark.finish(&result);
@@ -565,7 +570,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     });
 
     let ended = clock::now();
-    let dump = record::gpu_dump(&plan.gpus, &logs.join(format!("{run}.gpu.dump")));
+    let dump = dumps.saved.first().map(PathBuf::as_path);
     let title_pid = match title_pid.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         pid => Some(pid),
@@ -573,7 +578,7 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")));
     let kernel_report = record::scan_kernel(kernel.as_deref(), title_pid, &plan.gpus);
     let lost = ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. }));
-    let outcome = record::outcome(exit, child::stopped(), lost, &kernel_report, dump.as_deref());
+    let outcome = record::outcome(exit, child::stopped(), lost, &kernel_report, dump);
     let profiled = recording.finish(exit.code(), outcome, reporter);
     let lost_why: Vec<&str> = ran
         .said
@@ -613,6 +618,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         "kernel_log": kernel,
         "xids": xids,
         "gpu_dump": dump,
+        "gpu_dumps": dumps.saved,
+        "previous_gpu_dumps": dumps.preserved,
+        "gpu_dump_errors": dumps.errors,
         "profiling": profiled,
         "bench": benched,
         "scene": scened,

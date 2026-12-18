@@ -492,6 +492,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     let mut last_whose: Option<&'static str> = None;
     let mut last_outfits_ver = u32::MAX;
     let mut last_heights = 0u64;
+    let mut toggle_bound = None;
     let toggle_label = crate::hotkeys::format_toggle_studio_binding()
         .unwrap_or_else(|| "F5 / RB+DPadLeft".to_owned());
     log(&format!("overlay: UI thread running ({toggle_label} opens the studio; rebindable in Settings -> PengVIn -> Mods)"));
@@ -602,6 +603,12 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         }
         if presenter.is_open() {
             presenter.app_mut().set_pad_style(if hooks::pad_is_playstation() { cac_ui::app::PadStyle::PlayStation } else { cac_ui::app::PadStyle::Xbox });
+            let bound = crate::hotkeys::toggle_studio_binding();
+            if bound != toggle_bound {
+                toggle_bound = bound;
+                let (key, pad) = bound.map(crate::hotkeys::toggle_studio_hint).unwrap_or_default();
+                presenter.app_mut().set_toggle_binding(key, pad);
+            }
             presenter.app_mut().set_addon(crate::addon_host::is_loaded());
             // Random character's pool: people of the lead's own body, again when the lead or the people list changes
             {

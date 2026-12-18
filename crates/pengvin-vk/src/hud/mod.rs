@@ -73,11 +73,17 @@ impl Look {
 struct Appearance {
     look: Look,
     upscaler: &'static str,
+    /// `display.ray_tracing` as the run has it now, "On", "Off" or "Custom", and Custom's traced parts.
+    ray_tracing: (&'static str, &'static str),
+    /// The build's short revision.
+    build: &'static str,
 }
 
 static APPEARANCE: Mutex<Appearance> = Mutex::new(Appearance {
     look: Look { alpha: None, background: 1.0, scale: 1.0, corner: Corner::TopLeft },
     upscaler: "-",
+    ray_tracing: ("", ""),
+    build: "",
 });
 
 fn appearance() -> Appearance {
@@ -88,9 +94,15 @@ pub(crate) fn enabled(level: Level) -> bool {
     level != Level::Off && appearance().opacity(level) != 0
 }
 
-/// The look and the upscaler the run starts with.
-pub fn configure(look: Look, upscaler: &'static str) {
-    *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()) = Appearance { look: look.bounded(), upscaler };
+/// The look, the upscaler and the ray tracing choice the run starts with, and the build it is.
+pub fn configure(look: Look, upscaler: &'static str, ray_tracing: (&'static str, &'static str), build: &'static str) {
+    *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()) =
+        Appearance { look: look.bounded(), upscaler, ray_tracing, build };
+}
+
+/// The ray tracing choice after a live switch, and Custom's traced parts.
+pub fn set_ray_tracing(choice: (&'static str, &'static str)) {
+    APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()).ray_tracing = choice;
 }
 
 /// A new look, from the next panel the HUD paints on (a few times a second).
@@ -1331,7 +1343,7 @@ mod tests {
     }
 
     fn appearance(alpha: Option<f32>, scale: f32, corner: Corner) -> Appearance {
-        Appearance { look: Look { alpha, background: 1.0, scale, corner }.bounded(), upscaler: "-" }
+        Appearance { look: Look { alpha, background: 1.0, scale, corner }.bounded(), upscaler: "-", ray_tracing: ("", ""), build: "" }
     }
 
     #[test]

@@ -154,6 +154,30 @@ impl App {
         loaded.entries.iter().chain(loaded.graphics.iter().map(|row| &row.entry)).cloned().collect()
     }
 
+    pub(super) fn import_saves(&self) {
+        if self.state.borrow().activity != Activity::Idle {
+            return;
+        }
+        let resolved = match self.profile_now() {
+            Ok(resolved) => resolved,
+            Err(failure) => return self.app().set_message(s(failure.message())),
+        };
+        let Some(game) = resolved.settings.game.clone() else {
+            return self.app().set_message(s("Choose the title folder first."));
+        };
+        let Some(from) = pengvin_gui::pick_folder("Import saves") else { return };
+        let saves = resolved.settings.paths.saves.to_path_buf();
+        let stamp = crate::run::clock::compact(crate::run::clock::now());
+        match pengvin_hle::modules::import_saves(&game, &saves, &from, &stamp) {
+            Ok(done) => match view::imported_saves(&done) {
+                Ok(text) => self.success(text),
+                Err(text) => self.app().set_message(s(text)),
+            },
+            Err(error) => self.app().set_message(s(format!("Couldn’t import saves: {error}"))),
+        }
+        self.refresh();
+    }
+
     pub(super) fn open_export(&self) {
         let resolved = match self.profile_now() {
             Ok(resolved) => resolved,

@@ -169,14 +169,17 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
             network: false,
         };
     };
-    let inspection = regular(&path).and_then(|f| inspect(f, &path));
-    let (label, mut meta, mut problem) = match inspection {
-        Ok((label, meta)) => (label, meta, item.problem),
-        Err(error) => (
-            "Check file",
-            Metadata::default(),
-            if item.problem.is_empty() { error.to_string() } else { item.problem },
-        ),
+    let (label, mut meta, mut problem) = if item.windows {
+        ("Windows mod", Metadata::default(), "Made for Windows and will not load.".to_owned())
+    } else {
+        match regular(&path).and_then(|f| inspect(f, &path)) {
+            Ok((label, meta)) => (label, meta, item.problem),
+            Err(error) => (
+                "Check file",
+                Metadata::default(),
+                if item.problem.is_empty() { error.to_string() } else { item.problem },
+            ),
+        }
     };
     if !item.manifest_name.is_empty() {
         meta.name = item.manifest_name;
@@ -243,19 +246,49 @@ pub(super) fn toggle(root: &Path, relative: &str, enable: bool) -> Result<PathBu
               item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
         .context("The mod list changed, so refresh it.")?;
     let mod_id = item.mod_id.as_deref().context("Rename this file in the file manager.")?;
-    if enable {
-        inspect(regular(&item.path)?, &item.path)?;
-    }
-    if item.packaged {
-        mods::save_enabled_override(root, mod_id, enable)?;
-        return Ok(item.path);
-    }
-    let target = other_name(&item.path, !enable)?;
+    let kerosene = enable && super::kerosene::carries_kerosene(&inspect(regular(&item.path)?, &item.path)?.1);
+    let target = if item.packaged {
+        item.path.clone()
+    } else {
+        other_name(&item.path, !enable)?
+    };
     if target != item.path {
         renameat_with(CWD, &item.path, CWD, &target, RenameFlags::NOREPLACE)?;
     }
     mods::save_enabled_override(root, mod_id, enable)?;
+    if kerosene {
+        switch_off_kerosene_but(root, &target)?;
+    }
     Ok(target)
+}
+
+fn kerosene_on(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(mods::inventory(root)?.files.into_iter()
+        .filter(|item| item.enabled && regular(&item.path)
+            .and_then(|file| inspect(file, &item.path))
+            .is_ok_and(|(_, meta)| super::kerosene::carries_kerosene(&meta)))
+        .map(|item| item.path)
+        .collect())
+}
+
+fn switch_off_kerosene_but(root: &Path, kept: &Path) -> Result<Vec<PathBuf>> {
+    let mut off = Vec::new();
+    for path in kerosene_on(root)? {
+        if path != kept && let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) {
+            toggle(root, relative, false)?;
+            off.push(path);
+        }
+    }
+    Ok(off)
+}
+
+pub(crate) fn keep_one_kerosene(root: &Path) -> Result<Vec<PathBuf>> {
+    let on = kerosene_on(root)?;
+    let launchers = root.join(crate::install::kerosene::LIBRARY);
+    match on.as_slice() {
+        [] | [_] => Ok(Vec::new()),
+        [first, ..] => switch_off_kerosene_but(root, if on.contains(&launchers) { &launchers } else { first }),
+    }
 }
 
 pub(super) fn import(root: &Path, source: &Path) -> Result<PathBuf> {

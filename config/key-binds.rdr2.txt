@@ -138,9 +138,12 @@ INPUT_FOCUS_CAM_HOLD = V
 # something can be inspected. Its prompt showed V (R3's first action with a key is focus mode's)
 # and V did nothing: of the actions an R3 press held, it is the one the title used (RICO_LISTEN
 # watch with a controller, 2026-12-09; #1731).
-# Not while aiming: there R3 is the sight, and inspect at the same time swung the camera to the
+# While aiming a weapon R3 is the sight, and inspect at the same time swung the camera to the
 # thing nearby (the view jumped up as the sight came on; a player's video, 2026-12-14).
 0x465e9946 = V unless RICO_AIMING
+# Unarmed focus also holds aim. Let V follow a visible Inspect prompt there, using the same
+# greet and emote wheel actions that distinguish unarmed focus from aiming a weapon.
+0x465e9946 = V if RICO_AIMING + INPUT_EMOTE_GREET + INPUT_OPEN_EMOTE_WHEEL + shown 0x465e9946
 # Inspect's zoom: the pad's right trigger there (0x779197fd, held with RT at an inspect and used,
 # controller watch 2026-12-09). Its prompt showed "?": no key of the binds file drove it.
 INPUT_ITEM_INSPECT_ZOOM = LeftClick
@@ -281,7 +284,10 @@ INPUT_VEH_NEXT_RADIO = X, Period
 INPUT_VEH_RADIO_WHEEL = X
 # Aiming from a car seat. Named here so right click drives these actions alone: through its pad
 # button (L1) INPUT_VEH_CAR_AIM would also press the weapon wheel's action, which opens the wheel when held.
-INPUT_VEH_CAR_AIM = RightClick
+# The title keeps both on in every seat; the car's aim (the weapon picker) is the driver's, so a passenger's
+# right click is the passenger's aim alone. (The passenger's line stays unconditional: a key with only
+# conditional lines no longer sends its own input, and the title's own aim on foot is on it.)
+INPUT_VEH_CAR_AIM = RightClick unless RICO_PASSENGER
 INPUT_VEH_PASSENGER_AIM = RightClick
 INPUT_VEH_PREV_RADIO = Comma
 # The radio wheel's track: the pad's right stick up / down there, the stick's two halves (unnamed:
@@ -307,12 +313,14 @@ INPUT_SHOP_CHANGE_CURRENCY = Shift
 INPUT_PHONE = B^
 # The house radio's wheel (its prompt shows at the house radio).
 INPUT_PLAYER_MENU = V
-INPUT_OPEN_WHEEL_MENU = Tab
-# The weapon wheel's own actions on LB while it is open (unnamed): keep it open while Tab is held.
+# On foot, hold 1 / 2 / 3 / 4 to start on the top / upper right / upper left / lower left
+# slot. Once the wheel is open, 1 and 2 still change the hat style.
+INPUT_OPEN_WHEEL_MENU = Tab, 1, 2, 3, 4
+# The weapon wheel's own actions on LB while it is open (unnamed): keep it open while the key is held.
 # 0xb8cf12de is also the station left of the car's radio wheel and of the house radio (Q there): not
 # Tab's while the radio wheel is open or a prompt shows it.
-0xc294bf44 = Tab
-0x16b3b441 = Tab
+0xc294bf44 = Tab, 1, 2, 3, 4
+0x16b3b441 = Tab, 1, 2, 3, 4
 0xb8cf12de = Q!, Tab unless RICO_RADIO_WHEEL_OPEN + shown 0xb8cf12de
 INPUT_QUICK_EQUIP_ITEM = Tab
 INPUT_SELECT_NEXT_WHEEL = R!
@@ -474,7 +482,7 @@ INPUT_GAME_MENU_OPTION = F
 # whichever action came first, and did not always fire), in vehicles too; melee grapple, the
 # minigames' right-hand action, and accepting with the game's cursor.
 INPUT_ATTACK = LeftClick
-INPUT_VEH_ATTACK = LeftClick
+INPUT_VEH_ATTACK = LeftClick unless RICO_PASSENGER
 INPUT_VEH_CAR_ATTACK = LeftClick
 INPUT_VEH_BOAT_ATTACK = LeftClick
 INPUT_VEH_PASSENGER_ATTACK = LeftClick
@@ -521,10 +529,13 @@ INPUT_SCRIPT_RT = LeftClick
 # and Ctrl's on PITCH_DOWN_ONLY never held it, its record being the stick's negative half
 # (2026-12-11 00:34 to 00:40).
 # A flight-sim preset (W / S pitch, Shift / Ctrl throttle) is kept in the notes for a keybind menu.
-INPUT_VEH_PLANE_YAW_LEFT = Z
-INPUT_VEH_FLY_YAW_LEFT = Z
-INPUT_VEH_PLANE_YAW_RIGHT = C
-INPUT_VEH_FLY_YAW_RIGHT = C
+# Yaw: Z / C hold the yaw's own pad button while the yaw is on ("@"), and do nothing else there: the
+# title reads the yaw from that button (a key's own yaw input turned a helicopter ~10° in 4 s, the
+# button ~150°), and Z's HUD view stays off in the air.
+INPUT_VEH_PLANE_YAW_LEFT = Z@
+INPUT_VEH_FLY_YAW_LEFT = Z@
+INPUT_VEH_PLANE_YAW_RIGHT = C@
+INPUT_VEH_FLY_YAW_RIGHT = C@
 INPUT_VEH_PLANE_PITCH_UP_ONLY = Shift
 INPUT_VEH_FLY_PITCH_UP_ONLY = Shift
 INPUT_VEH_PLANE_PITCH_DOWN_ONLY = Ctrl

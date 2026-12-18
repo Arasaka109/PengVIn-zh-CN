@@ -102,6 +102,36 @@ pub fn set_timer_slack(ns: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn set_fair_slice(tid: u32, slice_ns: u64) -> io::Result<()> {
+    let size = size_of::<libc::sched_attr>() as u32;
+    let mut attr = libc::sched_attr {
+        size,
+        sched_policy: 0,
+        sched_flags: 0,
+        sched_nice: 0,
+        sched_priority: 0,
+        sched_runtime: 0,
+        sched_deadline: 0,
+        sched_period: 0,
+    };
+    if unsafe { libc::syscall(libc::SYS_sched_getattr, tid, &mut attr, size, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !matches!(attr.sched_policy as i32, libc::SCHED_OTHER | libc::SCHED_BATCH)
+        || attr.sched_runtime == slice_ns
+    {
+        return Ok(());
+    }
+    attr.size = size;
+    attr.sched_flags &= libc::SCHED_FLAG_RESET_ON_FORK as u64;
+    attr.sched_runtime = slice_ns;
+    if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Names the calling thread; the kernel keeps 15 bytes and refuses a longer name.
 pub fn set_thread_name(name: &CStr) -> io::Result<()> {
     // SAFETY: our own pthread, and a NUL-terminated name the kernel only reads.
@@ -198,18 +228,28 @@ extern "C" fn atexit_flush() {
     flush_before_exit();
 }
 
-/// Registers a callback that drains buffered logs before [`exit_now`], [`abort_now`], `exec`,
-/// and any `std::process::exit` / C `exit()` (via `libc::atexit`).
-pub fn register_exit_flush(f: fn()) {
-    EXIT_FLUSH.store(f as usize, Ordering::Release);
+fn install_atexit() {
     if !ATEXIT_INSTALLED.swap(true, Ordering::AcqRel) {
         // SAFETY: `atexit_flush` is a plain `extern "C" fn()` with `'static` lifetime.
         unsafe { libc::atexit(atexit_flush) };
     }
 }
 
-/// Runs the registered pre-exit flush callback, if any.
+/// Ensures [`flush_before_exit`] runs on `std::process::exit` / C `exit()`.
+pub(crate) fn ensure_exit_flush() {
+    install_atexit();
+}
+
+/// Registers a callback that drains buffered logs before [`exit_now`], [`abort_now`], `exec`,
+/// and any `std::process::exit` / C `exit()` (via `libc::atexit`).
+pub fn register_exit_flush(f: fn()) {
+    EXIT_FLUSH.store(f as usize, Ordering::Release);
+    install_atexit();
+}
+
+/// Stops any active hidraw rumble and runs the registered pre-exit flush callback, if any.
 pub fn flush_before_exit() {
+    crate::input::pad::stop_active_hid_rumble();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].

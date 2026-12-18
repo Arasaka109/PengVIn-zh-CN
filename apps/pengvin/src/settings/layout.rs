@@ -174,6 +174,24 @@ rows! {
             "input.light_bar_brightness" Both Live,
             "input.background_gamepad" Both NextLaunch,
         ],
+        "Controller buttons": [
+            "input.buttons.a" Both Live,
+            "input.buttons.b" Both Live,
+            "input.buttons.x" Both Live,
+            "input.buttons.y" Both Live,
+            "input.buttons.lb" Both Live,
+            "input.buttons.rb" Both Live,
+            "input.buttons.lt" Both Live,
+            "input.buttons.rt" Both Live,
+            "input.buttons.ls" Both Live,
+            "input.buttons.rs" Both Live,
+            "input.buttons.view" Both Live,
+            "input.buttons.menu" Both Live,
+            "input.buttons.up" Both Live,
+            "input.buttons.down" Both Live,
+            "input.buttons.left" Both Live,
+            "input.buttons.right" Both Live,
+        ],
     }
     "Overlays" {
         "Performance overlay": [

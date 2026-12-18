@@ -1421,6 +1421,7 @@ impl SwapchainPresenter {
         if planes.is_empty() {
             return Ok(false);
         }
+        pengvin_win32::steam_overlay::answer_recording();
         let hdr10 = output == Output::Hdr10;
         if output != self.output {
             self.output = output;

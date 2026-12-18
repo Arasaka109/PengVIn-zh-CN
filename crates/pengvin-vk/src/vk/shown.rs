@@ -558,10 +558,16 @@ fn start() {
                     }
                 };
                 let (step, out) = wait(&q);
+                let tells = match step {
+                    PresentStep::Late => Some(false),
+                    PresentStep::Shown => Some(true),
+                    PresentStep::Unconfirmed if NEXT.load(Ordering::Relaxed) == q.id => Some(true),
+                    _ => None,
+                };
                 if let Some(at) = out {
                     crate::pacing::policy().scanned_out(q.id, clock_ns(at, crate::frame::monotonic_ns));
                 }
-                crate::pacing::policy().settled();
+                crate::pacing::policy().settled_on_screen(tells);
                 pengvin_probe::emit!(Present {
                     id: q.id,
                     frame: 0,

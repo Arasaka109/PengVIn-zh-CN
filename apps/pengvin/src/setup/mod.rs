@@ -8,7 +8,7 @@ pub mod tool;
 use pengvin_loader::resolution::Upscaler;
 use sdk::Sdk;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::run::Reporter;
@@ -144,6 +144,60 @@ pub struct Args {
     /// Show what each step would do, and change nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Save what the steps download into DIR, every step when none is given, to set them up on a computer without
+    /// internet.
+    #[arg(long, value_name = "DIR")]
+    save: Option<PathBuf>,
+}
+
+fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'static str> {
+    match step {
+        Step::Mesa => Err("built from the Mesa Git repository"),
+        Step::Dlss => Err("its installer downloads the NVIDIA driver"),
+        Step::FsrMfg => Ok(Vec::new()),
+        Step::Fsr4 => Ok(Sdk::fsr4(settings).downloads()),
+        Step::Xess => Ok(Sdk::xess(settings).downloads()),
+        Step::Xefg => Ok(Sdk::xefg(settings).downloads()),
+        Step::RayRegeneration => Ok(rr::downloads()),
+        Step::ApexNr => Ok(vec![sdk::apex_download()]),
+        Step::Dlssg => Ok(nvidia::dlssg_downloads().into()),
+    }
+}
+
+fn save(settings: &Settings, steps: &[Step], dir: &Path, dry_run: bool, reporter: &Reporter) -> Result<(), Failure> {
+    let steps = if steps.is_empty() { &Step::ALL[..] } else { steps };
+    sdk::look_in(settings);
+    for step in expanded(settings, steps) {
+        let files = match downloads(settings, step) {
+            Ok(files) => files,
+            Err(why) => {
+                println!("{:<16} needs the internet: {why}", step.name());
+                continue;
+            }
+        };
+        let folder = dir.join(step.name());
+        for file in files {
+            let to = folder.join(&file.name);
+            if dry_run {
+                println!("{:<16} {} from {}", step.name(), to.display(), file.url);
+                continue;
+            }
+            if sdk::verified(&to, file.sha256) {
+                continue;
+            }
+            std::fs::create_dir_all(&folder).at(folder.display())?;
+            reporter.installing(&format!("Saving {}…", file.name));
+            sdk::fetch(&file.url, file.sha256, &to, reporter)?;
+        }
+    }
+    if !dry_run {
+        println!(
+            "On the computer without internet, copy {} into {}.",
+            dir.display(),
+            sdk::saved(settings).display()
+        );
+    }
+    Ok(())
 }
 
 fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
@@ -164,6 +218,9 @@ fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
 fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
     let resolved = args.layers.asked(Vec::new())?.resolve()?;
     let settings = &resolved.settings;
+    if let Some(dir) = &args.save {
+        return save(settings, &args.steps, dir, args.dry_run, reporter);
+    }
     let driver = Driver::preferred(settings, &driver::gpus());
     let steps = if args.steps.is_empty() {
         used(settings, &driver)
@@ -225,6 +282,7 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
         started: clock::iso(clock::now()),
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
+    sdk::look_in(settings);
     for step in expanded(settings, steps) {
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));

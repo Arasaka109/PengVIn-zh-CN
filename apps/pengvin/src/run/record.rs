@@ -283,7 +283,7 @@ fn parse_xid(line: &str) -> Option<Xid> {
 
 const AMD: u32 = 0x1002;
 
-fn tee(path: &Path, text: &str) {
+fn tee(path: &Path, text: &str) -> bool {
     let child = Command::new("sudo")
         .args(["-n", "tee"])
         .arg(path)
@@ -295,8 +295,9 @@ fn tee(path: &Path, text: &str) {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        let _ = child.wait();
+        return child.wait().is_ok_and(|status| status.success());
     }
+    false
 }
 
 pub struct Awake {
@@ -330,28 +331,86 @@ pub fn keep_gpus_awake(gpus: &[Gpu]) -> Awake {
     Awake { woken }
 }
 
-fn gpu_dumps(gpus: &[Gpu]) -> Vec<PathBuf> {
-    gpus.iter()
-        .map(|gpu| gpu.sysfs.join("devcoredump/data"))
-        .filter(|dump| dump.exists())
-        .collect()
-}
-
-pub fn clear_gpu_dumps(gpus: &[Gpu]) {
-    for dump in gpu_dumps(gpus) {
-        tee(&dump, "1");
+fn save_dump(source: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let bytes = match std::fs::read(source) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            sudo(&["cat", &source.to_string_lossy()]).ok_or(error)?
+        }
+        result => result?,
+    };
+    if bytes.is_empty() {
+        return Err(Error::new(ErrorKind::UnexpectedEof, "empty GPU dump"));
     }
+    let mut file = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(to)?;
+    Ok(())
 }
 
-pub fn gpu_dump(gpus: &[Gpu], to: &Path) -> Option<PathBuf> {
-    for dump in gpu_dumps(gpus) {
-        if let Some(bytes) = sudo(&["cat", &dump.to_string_lossy()])
-            && std::fs::write(to, bytes).is_ok()
-        {
-            return Some(to.to_path_buf());
+#[derive(Default)]
+pub struct GpuDumps {
+    previous: Vec<PathBuf>,
+    pub preserved: Vec<PathBuf>,
+    pub saved: Vec<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+impl GpuDumps {
+    // The PCI link points at a particular devcdN. Never attribute a surviving
+    // dump to this run or clear an earlier dump before preserving its contents.
+    pub fn collect(&mut self, gpus: &[Gpu], to: &Path, before: bool, note: impl Fn(&str)) {
+        for (index, gpu) in gpus.iter().enumerate() {
+            let source = gpu.sysfs.join("devcoredump/data");
+            let path = match source.canonicalize() {
+                Ok(path) => path,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    self.failed(&source, e, &note);
+                    continue;
+                }
+            };
+            if before {
+                self.previous.push(path.clone());
+            } else if self.previous.contains(&path) {
+                continue;
+            }
+            let target = if before {
+                to.with_extension(format!("previous-{index}.dump"))
+            } else if self.saved.is_empty() {
+                to.to_owned()
+            } else {
+                to.with_extension(format!("{index}.dump"))
+            };
+            // Keep the PCI path used by existing noninteractive read permissions.
+            if let Err(e) = save_dump(&source, &target) {
+                self.failed(&source, e, &note);
+                if before {
+                    note("An earlier GPU dump remains pending and may prevent a new dump.");
+                }
+                continue;
+            }
+            note(&format!("GPU dump saved to {}.", target.display()));
+            if before {
+                self.preserved.push(target);
+                // Only release this devcd instance, even if the PCI link has changed.
+                if path.exists() && std::fs::write(&path, "1").is_err() && !tee(&path, "1") && path.exists() {
+                    let message = format!("An earlier dump at {} may prevent a new GPU dump.", path.display());
+                    note(&message);
+                    self.errors.push(message);
+                }
+            } else {
+                self.saved.push(target);
+            }
         }
     }
-    None
+
+    fn failed(&mut self, path: &Path, error: std::io::Error, note: &impl Fn(&str)) {
+        let message = format!("Could not save the GPU dump from {}: {error}", path.display());
+        note(&message);
+        self.errors.push(message);
+    }
 }
 
 pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
@@ -433,6 +492,43 @@ pub fn link(target: &Path, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surviving_dump_is_not_evidence_against_the_next_run() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gpu = |sysfs| Gpu { sysfs, vendor: AMD, device: String::new(), revision: String::new(), boot: true, memory: 0 };
+        let other = root.join("second");
+        std::fs::create_dir_all(other.join("devcoredump")).unwrap();
+        let pending = other.join("devcoredump/data");
+        std::fs::write(&pending, b"prior").unwrap();
+        let gpus = [gpu(root.to_owned()), gpu(other)];
+        let link = root.join("devcoredump");
+        let to = root.join("run.gpu.dump");
+        let mut dumps = GpuDumps::default();
+        for (name, bytes) in [("devcd0", &b""[..]), ("devcd1", b"raw\0data")] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("data"), bytes).unwrap();
+        }
+        symlink("devcd0", &link).unwrap();
+        dumps.collect(&gpus, &to, true, |_| {});
+        assert_eq!(dumps.errors.len(), 1);
+        assert_eq!(std::fs::read(&dumps.preserved[0]).unwrap(), b"prior");
+        assert_eq!(std::fs::read(&pending).unwrap(), b"1");
+        std::fs::write(root.join("devcd0/data"), b"old").unwrap();
+        dumps.collect(&gpus, &to, false, |_| {});
+        assert!(dumps.saved.is_empty());
+        std::fs::remove_file(&link).unwrap();
+        symlink("devcd1", &link).unwrap();
+        dumps.collect(&gpus, &to, false, |_| {});
+        assert_eq!(dumps.saved.as_slice(), std::slice::from_ref(&to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"raw\0data");
+        assert_eq!(to.metadata().unwrap().permissions().mode() & 0o077, 0);
+        std::fs::write(root.join("devcd1/data"), b"later").unwrap();
+        assert!(save_dump(&root.join("devcd1/data"), &to).is_err());
+        assert_eq!(std::fs::read(to).unwrap(), b"raw\0data");
+    }
 
     #[test]
     fn parses_real_xid_109_31_79_and_119_as_device_lost() {

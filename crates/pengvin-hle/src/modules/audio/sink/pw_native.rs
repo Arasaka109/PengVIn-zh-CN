@@ -131,6 +131,7 @@ impl Pacer {
 }
 
 fn notify_loop(sinks: Arc<Mutex<Vec<Arc<SharedState>>>>, stop: Arc<AtomicBool>) {
+    pengvin_linux::thread::prefer_latency();
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
@@ -326,6 +327,7 @@ struct State {
     scratch: Vec<f32>,
     mix: Vec<f32>,
     callbacks: u64,
+    latency_asked: bool,
 }
 
 struct StreamGuard {
@@ -386,6 +388,10 @@ unsafe extern "C" fn on_state(_data: *mut c_void, old: c_int, state: c_int, erro
 unsafe extern "C" fn on_process(data: *mut c_void) {
     // SAFETY: `data` is the `State` boxed in `open_stream`, alive until the stream is destroyed.
     let st = unsafe { &mut *(data as *mut State) };
+    if !st.latency_asked {
+        st.latency_asked = true;
+        pengvin_linux::thread::prefer_latency();
+    }
     let Some(f) = FUNCS.get().copied() else {
         return;
     };
@@ -663,10 +669,11 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     INIT.call_once(|| unsafe { init(std::ptr::null_mut(), std::ptr::null_mut()) });
 
     let channels = spec.channels as usize;
+    let cycle_frames = spec.period_frames.next_power_of_two();
     let loop_name = CString::new("pengvin-audio").map_err(|e| e.to_string())?;
     let props_str = CString::new(format!(
         "media.type=Audio media.category=Playback media.role=Game node.name=pengvin-audio node.latency={}/{}",
-        spec.period_frames, spec.sample_rate
+        cycle_frames, spec.sample_rate
     ))
     .map_err(|e| e.to_string())?;
     let stream_name = CString::new("pengvin audio").map_err(|e| e.to_string())?;
@@ -680,11 +687,12 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         sinks: Arc::clone(&sinks),
         stream: std::ptr::null_mut(),
         channels,
-        quantum: spec.period_frames as usize,
+        quantum: cycle_frames as usize,
         use_requested,
         scratch: vec![0.0; SCRATCH_FRAMES * channels],
         mix: vec![0.0; SCRATCH_FRAMES * channels],
         callbacks: 0,
+        latency_asked: false,
     }));
     FAILED.store(false, Ordering::Relaxed);
     *STREAM_STATE.0.lock().unwrap_or_else(|e| e.into_inner()) = 0;

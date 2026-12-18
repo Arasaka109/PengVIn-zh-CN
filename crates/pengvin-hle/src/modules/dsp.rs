@@ -75,6 +75,7 @@ fn dsp_worker() -> Option<&'static Arc<DspWorker>> {
                 .name("pengvin-dsp".into())
                 .spawn(move || {
                     pengvin_gpu::topology::pin_background_worker();
+                    pengvin_linux::thread::prefer_latency();
                     loop {
                         let job = {
                             let mut q = w.queue.lock().unwrap_or_else(|e| e.into_inner());

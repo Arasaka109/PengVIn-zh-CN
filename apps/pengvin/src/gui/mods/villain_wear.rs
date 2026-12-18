@@ -32,17 +32,15 @@ Press **F5**, or hold **RB** and press **D-pad Left**. Pressing Left first keeps
 Set `anim_wheel_mode = standalone` in `villain-wear-render.txt`. Hold **6**, or hold **LB** and press **D-pad Up**.
 
 ### Optional styles
-Both packs include hair adjustments for hats. You can hide the Fur tab in Studio settings without removing the models.
+The pack includes hair adjustments for hats, fur models and item cards. You can hide the Fur tab in Studio settings without removing the models.
 
 ![Villain Wear illustration](villain-wear-preview.jpg)
 
 *Illustration, not a screenshot.*
 ";
 
-const ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/8ad7e20cc5cf0d09965f1f1988c7c24c4cad2e3b";
-const ARCHIVE_SHA256: &str = "fd418838fa4717dc93915175398b8d9e57e11d90f78507c7dec883e9cb8cd4d2";
-const HAIR_ONLY_ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/28d993c904c8234f6fde4f93315d665062313305";
-const HAIR_ONLY_ARCHIVE_SHA256: &str = "116f151fd58f83b77ed3c49946b516942a886e6abdd1a1814f1d54a8139bdccc";
+const ARCHIVE_URL: &str = "https://codeload.github.com/Villain-GH/villain-wear-assets/tar.gz/ffc5928ed04be65e7d65bece7888a8e89fe95381";
+const ARCHIVE_SHA256: &str = "c0e31cd3042edceeef1eedf9ba3b7fc09e973eeabcce9cb968463087ccfad2f1";
 const MESHPATCH_DIR: &str = "villain-wear-meshpatch";
 const MESHPATCH_INDEX: &str = "index.tsv";
 const STYLES_FILE: &str = "villain-wear-styles.tsv";
@@ -70,19 +68,29 @@ fn installed(folder: &Path) -> StylePack {
     if !index.metadata().is_ok_and(|meta| meta.len() <= 4 * 1024 * 1024) {
         return StylePack::Other;
     }
-    match crate::setup::tool::sha256_of(&index).as_deref() {
-        Ok("8593ffddfd28a6550ec72521af7e44ba96bcaa0759be012936278d400efed28a") => StylePack::Full,
-        Ok("256273f2da931e68b4ad7baae6ed8965ab1ed1814fe0b576b507658edcd91ccb") => StylePack::Hair,
+    let Ok(mesh) = crate::setup::tool::sha256_of(&index) else { return StylePack::Other };
+    let cards = folder.join(CARDS_DIR).join(MESHPATCH_INDEX);
+    let cards = cards
+        .metadata()
+        .is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+        .then(|| crate::setup::tool::sha256_of(&cards).ok())
+        .flatten();
+    pack(&mesh, cards.as_deref())
+}
+
+/// Which pack a meshpatch index and a card index (by their SHA-256) came from.
+fn pack(mesh: &str, cards: Option<&str>) -> StylePack {
+    const MESH: &str = "8593ffddfd28a6550ec72521af7e44ba96bcaa0759be012936278d400efed28a";
+    const MESH_WITHOUT_FUR: &str = "256273f2da931e68b4ad7baae6ed8965ab1ed1814fe0b576b507658edcd91ccb";
+    const CARDS: &str = "1322ee43b9ff6de0a8a072f661916943614113a152a8656b4dcb8e76aaed26c0";
+    match (mesh, cards) {
+        (MESH, Some(CARDS)) => StylePack::Current,
+        (MESH | MESH_WITHOUT_FUR, _) => StylePack::Outdated,
         _ => StylePack::Other,
     }
 }
 
-pub(super) fn download_and_install(dest: &Path, include_fur: bool) -> Result<()> {
-    let (url, expected_sha) = if include_fur {
-        (ARCHIVE_URL, ARCHIVE_SHA256)
-    } else {
-        (HAIR_ONLY_ARCHIVE_URL, HAIR_ONLY_ARCHIVE_SHA256)
-    };
+pub(super) fn download_and_install(dest: &Path) -> Result<()> {
     fs::create_dir_all(dest).with_context(|| format!("create {}", dest.display()))?;
     let staging =
         tempfile::tempdir_in(dest).with_context(|| format!("staging in {}", dest.display()))?;
@@ -102,7 +110,7 @@ pub(super) fn download_and_install(dest: &Path, include_fur: bool) -> Result<()>
             "-o",
         ])
         .arg(&archive)
-        .arg(url)
+        .arg(ARCHIVE_URL)
         .output()
         .context("running curl to download villain-wear-assets")?;
     if !out.status.success() {
@@ -114,7 +122,7 @@ pub(super) fn download_and_install(dest: &Path, include_fur: bool) -> Result<()>
         bail!("download failed: {msg}");
     }
     ensure!(
-        crate::setup::tool::sha256_of(&archive)? == expected_sha,
+        crate::setup::tool::sha256_of(&archive)? == ARCHIVE_SHA256,
         "The downloaded asset pack did not match this release."
     );
     install_from_archive(&archive, dest)
@@ -337,6 +345,23 @@ mod tests {
             fs::read_to_string(dest.path().join("villain-wear.cfg")).unwrap(),
             "body_shape = on\n"
         );
+    }
+
+    #[test]
+    fn only_the_current_pack_with_its_cards_is_current() {
+        const MESH: &str = "8593ffddfd28a6550ec72521af7e44ba96bcaa0759be012936278d400efed28a";
+        const MESH_WITHOUT_FUR: &str = "256273f2da931e68b4ad7baae6ed8965ab1ed1814fe0b576b507658edcd91ccb";
+        const CARDS: &str = "1322ee43b9ff6de0a8a072f661916943614113a152a8656b4dcb8e76aaed26c0";
+        const OLD_CARDS: &str = "774f10860a45863bc76b6c9cbf75271034b9d58eb1f0f9b5804ba38b52eef267";
+        for (mesh, cards, want) in [
+            (MESH, Some(CARDS), StylePack::Current),
+            (MESH, Some(OLD_CARDS), StylePack::Outdated),
+            (MESH, None, StylePack::Outdated),
+            (MESH_WITHOUT_FUR, Some(CARDS), StylePack::Outdated),
+            ("0", Some(CARDS), StylePack::Other),
+        ] {
+            assert_eq!(pack(mesh, cards), want, "{mesh} {cards:?}");
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
+const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{Gpu, gpus};
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
@@ -196,6 +197,11 @@ fn library_of(manifest: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+pub fn cpu_page_tables() -> Option<i32> {
+    let mode: i32 = std::fs::read_to_string(VM_UPDATE_MODE).ok()?.trim().parse().ok()?;
+    (mode > 0 && mode & 1 == 1).then_some(mode)
 }
 
 pub fn mangohud_layer() -> bool {

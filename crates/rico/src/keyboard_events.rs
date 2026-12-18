@@ -224,6 +224,7 @@ pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) static LURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static IN_MINIGAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The hotwiring minigame's left stick X action (unnamed; on only while it is on screen, run
@@ -503,7 +504,19 @@ fn key_for_action(base: usize, id: u32, code: u32, negative: Option<bool>) -> Op
     }
     let in_menu = IN_MENU.load(Ordering::Relaxed);
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
-    for (vk, play, menu) in map.iter() {
+    native_prompt_key(&map, in_menu, id, code, negative, negations(), |actions| resolve_active_sources(base, actions))
+}
+
+fn native_prompt_key(
+    map: &[KeyEntry],
+    in_menu: bool,
+    id: u32,
+    code: u32,
+    negative: Option<bool>,
+    negated: &[(u32, u32)],
+    resolve: impl Fn(&[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)>,
+) -> Option<u32> {
+    for (vk, play, menu) in map {
         let actions: Vec<u32> = if in_menu {
             menu.iter().chain(play.iter()).copied().collect()
         } else {
@@ -512,9 +525,11 @@ fn key_for_action(base: usize, id: u32, code: u32, negative: Option<bool>) -> Op
         if !actions.contains(&id) {
             continue;
         }
-        let Some((first, sources)) = resolve_active_sources(base, &actions) else {
+        let Some((first, sources)) = resolve(&actions) else {
             continue;
         };
+        // A directional picture asks for the half this key sends, including its native line's minus.
+        let sources = signed(*vk, first, sources, negated);
         let Some(&(source, _, value)) = sources.first() else {
             continue;
         };
@@ -656,6 +671,7 @@ fn free_move_stick(key: u32) -> Option<(u32, f32)> {
     })
 }
 
+pub static IN_SHOP_PREVIEW: AtomicBool = AtomicBool::new(false);
 pub static IN_FREE_MOVE: AtomicBool = AtomicBool::new(false);
 
 fn free_move_menu(base: usize) -> bool {
@@ -718,6 +734,47 @@ pub fn wheel_cursor_ready() -> bool {
 
 fn wheel_key_opens() -> bool {
     !prompt_shown_for(0xb8cf_12de)
+}
+
+// The opening key owns the hold until release. Only seed the pointer once, so the
+// mouse can change slots without fighting the held key.
+pub fn wheel_start_slot() -> Option<usize> {
+    let hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+    let (key, _, _) = (*hold)?;
+    if weapon_wheel_open() { bound_slot(key) } else { None }
+}
+
+fn bound_slot(key: u32) -> Option<usize> {
+    if !(0x31..=0x34).contains(&key) {
+        return None;
+    }
+    let (_, ids) = DEEP.get()?.iter().find(|(k, _)| *k == key)?;
+    digit_slot(key, ids)
+}
+
+fn digit_slot(key: u32, ids: &[u32]) -> Option<usize> {
+    // The two LB actions keep the wheel open after the initial press. Leave
+    // custom keys with unrelated actions on their normal route.
+    let wheel = [OPEN_WHEEL_ACTION, 0xc294_bf44, 0x16b3_b441];
+    if ids.len() != wheel.len() || !wheel.iter().all(|id| ids.contains(id)) {
+        return None;
+    }
+    match key {
+        0x31 => Some(2),
+        0x32 => Some(1),
+        0x33 => Some(3),
+        0x34 => Some(5),
+        _ => None,
+    }
+}
+
+// Another open key (normally Tab) can outlast the digit. Transfer ownership
+// without starting a new wheel or moving the pointer back to its centre.
+fn remaining_opener(held: &[DeepPress], binds: &[(u32, Vec<u32>)]) -> Option<u32> {
+    held.iter().find_map(|press| {
+        (press.own && binds.iter().any(|(k, ids)| *k == press.key && ids.contains(&OPEN_WHEEL_ACTION)))
+            .then_some(press.key)
+    })
 }
 
 fn weapon_wheel_open() -> bool {
@@ -1063,6 +1120,33 @@ fn key_down_in_title(base: usize, vk: u32) -> bool {
     }
 }
 
+fn prune_presses(
+    held: &mut Vec<DeepPress>,
+    down: impl Fn(u32) -> bool,
+    mut release: impl FnMut(u32),
+) -> Vec<u32> {
+    let mut stale = Vec::new();
+    held.retain_mut(|press| {
+        if down(press.key) {
+            press.missed = false;
+            return true;
+        }
+        if !press.missed {
+            press.missed = true;
+            return true;
+        }
+        if press.own {
+            stale.push(press.key);
+        } else {
+            // Only a direct press has a hold under this mark. Release it before
+            // a new press of the same key can take its place.
+            release(DIRECT_MARK | press.key);
+        }
+        false
+    });
+    stale
+}
+
 /// Deep keys the code thinks are held but that are up in the title's own keyboard state in two
 /// checks running (a release lost, e.g. in a menu's change of screen): released now. Without this the key's next
 /// press was taken for a repeat and dropped, so Q / E switched the map's tabs once, then never.
@@ -1077,10 +1161,20 @@ fn prune_deep_held() {
             let real = real_key(key);
             matches!(real, 0x81 | 0x82) || key_down_in_title(base, real)
         },
-        |_| CHECK_PICKUP_HOLDS.store(true, Ordering::Relaxed),
+        |mark| {
+            apply_release(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), mark, send_pad_event);
+            CHECK_PICKUP_HOLDS.store(true, Ordering::Relaxed);
+        },
     );
     if stale.is_empty() {
         return;
+    }
+    {
+        let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+        if hold.is_some_and(|(k, _, _)| stale.contains(&k) && bound_slot(k).is_some()) {
+            *hold = None;
+            set_in_wheel(false);
+        }
     }
     if RELAY_TARGET
         .lock()
@@ -1094,6 +1188,15 @@ fn prune_deep_held() {
         }
     }
     tracing::info!(target: "keyboard_events", keys = ?stale.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "deep bind: keys held but physically up, released (a release was lost)");
+}
+
+// The fishing axes are active even before casting. Only the live Lure Fish
+// prompt asks for a circle while the grip and camera look are still active.
+fn lure_stick(bound: &[u32], mut prompts: impl Iterator<Item = DrawnPrompt>) -> bool {
+    const LURE_FISH: u32 = 0x2d1c_8549;
+    bound.contains(&joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_X"))
+        && bound.contains(&joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y"))
+        && prompts.any(|p| p.live && p.usable && p.action == LURE_FISH && p.picture == 29)
 }
 
 fn watch_menus(base: usize) {
@@ -1132,6 +1235,7 @@ fn watch_menus(base: usize) {
         prune_deep_held();
         let play = find_action(base, PLAY_ACTION, &mut play_ptr);
         if play == 0 {
+            LURING.store(false, Ordering::Relaxed);
             continue;
         }
         let tabs = action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
@@ -1162,6 +1266,8 @@ fn watch_menus(base: usize) {
         let free_move = menu && free_move_menu(base);
         IN_FREE_MOVE.store(free_move, Ordering::Relaxed);
         let map = menu && !free_move && (action_active(map_move) || action_active(map_acc));
+        let preview = menu && !map && !free_move && !wheel && screen::shop_preview(base);
+        IN_SHOP_PREVIEW.store(preview, Ordering::Relaxed);
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
         let hotwire = !menu && action_active(find_action(base, HOTWIRE_ACTION, &mut hotwire_ptr));
         let bound: Vec<u32> = if menu || wheel || crate::turn::in_alt_view() {
@@ -1178,6 +1284,8 @@ fn watch_menus(base: usize) {
             log_unseen_right_stick(base, &unseen_right_stick(&bound), bound.contains(&LOOK_LR));
         }
         CUE_AIM_ACTIVE.store(bound.contains(&CUE_AIM), Ordering::Relaxed);
+        let prompts = std::iter::once_with(drawn_prompts).flatten().flatten();
+        LURING.store(lure_stick(&bound, prompts), Ordering::Relaxed);
         let rotate = !menu && !wheel && !crate::turn::in_alt_view() && rotate_screen(rotate_prompt_up(), bound.contains(&LOOK_LR));
         IN_HOTWIRE.store(hotwire, Ordering::Relaxed);
         let triggers = typing_screen(
@@ -1483,7 +1591,7 @@ fn press_again(base: usize, veh: bool) {
         let Some((id, sources)) = resolve_active_sources(base, play) else {
             continue;
         };
-        let sources = signed(key, id, sources);
+        let sources = signed(key, id, sources, negations());
         if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL)
             || (is_radio(id) && veh)
         {
@@ -1920,7 +2028,7 @@ fn retranslate_held(base: usize, in_menu: bool) {
         };
         // As the press sent it: an axis the native keys negate for this key ("-ACTION") pushed the
         // other way. Unsigned, A held on the excavator's turn was re-sent pushing right.
-        let new_sources = signed(key, id, new_sources);
+        let new_sources = signed(key, id, new_sources, negations());
         let old_sources: Vec<(u32, bool, f32)> = held
             .iter()
             .filter(|h| h.key == key)
@@ -2088,10 +2196,14 @@ fn negated_axes(text: &str) -> Vec<(u32, u32)> {
 
 static NEGATED: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
 
+fn negations() -> &'static [(u32, u32)] {
+    NEGATED.get().map_or(&[], Vec::as_slice)
+}
+
 /// `sources` of action `id` as key `vk` sends them: an axis the native keys negate for that key
 /// pushed the other way.
-fn signed(vk: u32, id: u32, mut sources: Vec<(u32, bool, f32)>) -> Vec<(u32, bool, f32)> {
-    if NEGATED.get().is_some_and(|n| n.contains(&(vk, id))) {
+fn signed(vk: u32, id: u32, mut sources: Vec<(u32, bool, f32)>, negated: &[(u32, u32)]) -> Vec<(u32, bool, f32)> {
+    if negated.contains(&(vk, id)) {
         for s in sources.iter_mut().filter(|s| s.1) {
             s.2 = -s.2;
         }
@@ -2128,6 +2240,50 @@ fn pick_active<T: Copy>(found: &[(T, u32)], scripted: bool) -> Option<T> {
         return Some(stick.0);
     }
     Some(first.0)
+}
+
+/// Where the player sits, as the loader reads it from the title: [`SEAT_NONE`] on foot (or not
+/// read), [`SEAT_DRIVER`], [`SEAT_PASSENGER`].
+static SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SEAT_NONE);
+/// The vehicle the player is in is a helicopter or a plane.
+static AIRCRAFT: AtomicBool = AtomicBool::new(false);
+const SEAT_NONE: u8 = 0;
+const SEAT_DRIVER: u8 = 1;
+const SEAT_PASSENGER: u8 = 2;
+
+/// The player's seat and vehicle, from the loader's read of the title each few frames. The title
+/// keeps the driver's and a passenger's actions on in every seat, and every vehicle's actions in
+/// every vehicle, so the actions alone cannot say either.
+pub fn set_vehicle(in_vehicle: bool, driver: bool, aircraft: bool) {
+    let seat = seat_of(in_vehicle, driver);
+    let was = SEAT.swap(seat, Ordering::Relaxed);
+    let was_aircraft = AIRCRAFT.swap(in_vehicle && aircraft, Ordering::Relaxed);
+    if was != seat || was_aircraft != (in_vehicle && aircraft) {
+        tracing::info!(target: "keyboard_events", seat, aircraft = in_vehicle && aircraft, "player's seat");
+    }
+}
+
+fn in_aircraft() -> bool {
+    AIRCRAFT.load(Ordering::Relaxed)
+}
+
+fn seat_of(in_vehicle: bool, driver: bool) -> u8 {
+    match (in_vehicle, driver) {
+        (false, _) => SEAT_NONE,
+        (true, true) => SEAT_DRIVER,
+        (true, false) => SEAT_PASSENGER,
+    }
+}
+
+/// The seat conditions ([`DRIVER_ID`], [`PASSENGER_ID`], [`AIRCRAFT_ID`]) for a seat and vehicle;
+/// None for any other condition.
+fn seat_condition(id: u32, seat: u8, aircraft: bool) -> Option<bool> {
+    match id {
+        DRIVER_ID => Some(seat == SEAT_DRIVER),
+        PASSENGER_ID => Some(seat == SEAT_PASSENGER),
+        AIRCRAFT_ID => Some(seat != SEAT_NONE && aircraft),
+        _ => None,
+    }
 }
 
 fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
@@ -2689,33 +2845,6 @@ struct DeepPress {
     missed: bool,
 }
 
-/// Only keys sent as their own input need deep source releases. A redirected
-/// key may instead own a pickup hold, including after its prompt disappears.
-fn prune_presses(
-    deep: &mut Vec<DeepPress>,
-    down: impl Fn(u32) -> bool,
-    mut release_redirected: impl FnMut(u32),
-) -> Vec<u32> {
-    let mut stale = Vec::new();
-    deep.retain_mut(|press| {
-        if down(press.key) {
-            press.missed = false;
-            return true;
-        }
-        if !press.missed {
-            press.missed = true;
-            return true;
-        }
-        if press.own {
-            stale.push(press.key);
-        } else {
-            release_redirected(press.key);
-        }
-        false
-    });
-    stale
-}
-
 static DEEP_HELD: pengvin_probe::Mutex<Vec<DeepPress>> = pengvin_probe::Mutex::new(Vec::new());
 static DEEP_CODES: pengvin_probe::Mutex<Vec<(u32, u32)>> = pengvin_probe::Mutex::new(Vec::new());
 
@@ -2845,7 +2974,7 @@ pub fn bindings(text: &str) -> Result<Vec<Binding<'_>>, String> {
         for part in keys.split(',').map(str::trim).filter(|part| !part.is_empty()) {
             let key = if single {
                 keys.trim()
-            } else if let Some(key) = part.strip_suffix('!').or_else(|| part.strip_suffix('^')) {
+            } else if let Some(key) = part.strip_suffix('!').or_else(|| part.strip_suffix('^')).or_else(|| part.strip_suffix('@')) {
                 key.trim()
             } else {
                 conditions(part).map_or(part, |(name, _)| name)
@@ -2866,6 +2995,7 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
     let mut by_action: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut homes: Vec<(u32, u32)> = Vec::new();
     let mut button_keys: Vec<(u32, u32)> = Vec::new();
+    let mut direct_keys: Vec<(u32, u32)> = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let Some((action, keys)) = line.split_once('=') else {
@@ -2901,6 +3031,9 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
             // "B^": the key presses the action's own pad button while the action is on (instead of
             // its own input), so the title's tap and hold on that button apply: a tap of B is the
             // phone, a hold wAInk, as the pad's d-pad up.
+            // "Z@": while the action is on, the key holds the action's own pad button from the press
+            // and sends nothing else (the title reads some actions only from the button: a key's
+            // own yaw input turned a helicopter ~10° in 4 s, the pad's button ~150°).
             let key = match key.strip_suffix('^') {
                 Some(k) => {
                     if let Some(real) = key_code(k.trim()) {
@@ -2908,7 +3041,15 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
                     }
                     k.trim()
                 }
-                None => key,
+                None => match key.strip_suffix('@') {
+                    Some(k) => {
+                        if let Some(real) = key_code(k.trim()) {
+                            direct_keys.push((real, id));
+                        }
+                        k.trim()
+                    }
+                    None => key,
+                },
             };
             let (key, unless) = if let Some(k) = key.strip_suffix('!') {
                 (k.trim(), Some([0u64; 4]))
@@ -2959,6 +3100,7 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
     }
     *BY_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = by_action;
     *BUTTON_KEYS.lock().unwrap_or_else(|p| p.into_inner()) = button_keys;
+    *DIRECT_KEYS.lock().unwrap_or_else(|p| p.into_inner()) = direct_keys;
     // A home key is a key the binds file names (it drives the actions through the key's own
     // source) or a native key (they go on the end of its line).
     {
@@ -3196,11 +3338,11 @@ pub(crate) fn wheel_style_prompt_key(vk: u32) -> Option<u32> {
 const WHEEL_STYLE_UP: u32 = 0xcb73_efb9;
 const WHEEL_STYLE_DOWN: u32 = 0x5726_0f88;
 
-const STAND_INS: usize = 32;
+const STAND_INS: usize = 36;
 
 /// Key codes past the first 24 stand-ins: reserved or unassigned ones no keyboard sends, none in
 /// the gamepad range 0xc3..=0xda.
-const MORE_STAND_INS: [u32; 8] = [0x0a, 0x0b, 0x0e, 0x0f, 0x5e, 0xb8, 0xb9, 0xe8];
+const MORE_STAND_INS: [u32; 12] = [0x0a, 0x0b, 0x0e, 0x0f, 0x5e, 0xb8, 0xb9, 0xe8, 0x07, 0xc1, 0xc2, 0xe0];
 
 /// The stand-in key code for the `n`th conditional or own-input binding: 0x88..=0x8f, then
 /// 0x97..=0x9f, then 0x3a..=0x40, then [`MORE_STAND_INS`] (key codes no keyboard sends).
@@ -3792,6 +3934,68 @@ fn button_for(base: usize, key: u32) -> Option<u32> {
     })
 }
 
+/// The binds' `Key@` lines: (key, action). See [`direct_key`].
+static DIRECT_KEYS: pengvin_probe::Mutex<Vec<(u32, u32)>> = pengvin_probe::Mutex::new(Vec::new());
+/// Marks a `Key@` key's entry in [`HELD`], apart from its own sources and a `Key^` button. That
+/// entry is the only record of the press [`direct_key`] took, so whatever lets [`HELD`] go (a menu,
+/// lost focus: [`release_all_held`]) also ends the `Key@` hold, and the next press presses again.
+const DIRECT_MARK: u32 = 0x1000_0000;
+
+/// The pad button a press of `key` holds for its `Key@` lines: the button of the first such action
+/// that is on, in a helicopter or a plane (out of menus): every vehicle's actions are on in every
+/// vehicle, and in a car Z is the HUD view and C the look behind.
+fn direct_button(base: usize, key: u32) -> Option<u32> {
+    if base == 0 || IN_MENU.load(Ordering::Relaxed) || !in_aircraft() {
+        return None;
+    }
+    let ids: Vec<u32> = DIRECT_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|&&(vk, _)| vk == key)
+        .map(|&(_, id)| id)
+        .collect();
+    ids.into_iter().find_map(|id| {
+        let action = find_action(base, id, &mut 0);
+        if !action_active(action) {
+            return None;
+        }
+        first_pad_source(action).filter(|s| (0x3000..=0x300d).contains(s))
+    })
+}
+
+/// A press or release of a key with `Key@` lines: while such an action is on, the press holds that
+/// action's pad button until the key is let go, and the key's own input is not sent (in an aircraft
+/// Z is the rudder alone, not the HUD view as well). Whether the event was taken.
+fn direct_key(me: &Relay, key: u32, kind: u32) -> bool {
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    let mark = DIRECT_MARK | key;
+    let down = HELD.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|h| h.key == mark);
+    match kind {
+        11 => {
+            if !down {
+                return false;
+            }
+            apply_release(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), mark, send);
+            true
+        }
+        7 => {
+            if down {
+                return true;
+            }
+            let Some(button) = direct_button(IMAGE.load(Ordering::Relaxed), key).filter(|_| pad_ready("Key@")) else {
+                return false;
+            };
+            tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), button = format_args!("{button:#x}"), "key pressed: a Key@ key, its action's pad button");
+            apply_press_many(&mut HELD.lock().unwrap_or_else(|p| p.into_inner()), mark, &[(button, false, 1.0)], send);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A press or release of a key with `Key^` lines while such an action is on: the title tells a
 /// tap of a pad button from a hold (the pad's d-pad up: a tap the phone, a hold wAInk), but the
 /// key's own input does the action at the press. So the press waits: let go within
@@ -4181,6 +4385,11 @@ const WHEEL_OPEN_ID: u32 = joaat("RICO_WEAPON_WHEEL_OPEN");
 const RADIO_WHEEL_OPEN_ID: u32 = joaat("RICO_RADIO_WHEEL_OPEN");
 /// On while the aim is held (RICO's own condition, "Key unless RICO_AIMING").
 const AIMING_ID: u32 = joaat("RICO_AIMING");
+/// The player's seat and vehicle ([`set_vehicle`]): "RightClick unless RICO_PASSENGER" keeps the
+/// driver's aim off a passenger's right click.
+const DRIVER_ID: u32 = joaat("RICO_DRIVER");
+const PASSENGER_ID: u32 = joaat("RICO_PASSENGER");
+const AIRCRAFT_ID: u32 = joaat("RICO_AIRCRAFT");
 
 /// Movement and lock-on stay active at an object with menu controls. Walking also
 /// keeps the menu actions active, but shares their d-pad buttons with play actions.
@@ -4215,6 +4424,9 @@ fn cond_active(base: usize, id: u32) -> bool {
     }
     if id == RADIO_WHEEL_OPEN_ID {
         return radio_wheel_open();
+    }
+    if let Some(on) = seat_condition(id, SEAT.load(Ordering::Relaxed), in_aircraft()) {
+        return on;
     }
     if id == AIMING_ID {
         return crate::turn::aiming_now();
@@ -4331,6 +4543,14 @@ unsafe fn translate(me: &Relay, e: &Event) {
             11 => (11, 0.0),
             _ => return,
         };
+        // The digits have a second job inside the wheel. Decide before opening
+        // it, and release only the route chosen on the original key-down.
+        let slot_key = bound_slot(key).is_some();
+        let may_open = !slot_key || (kind == 7
+            && !IN_WHEEL.load(Ordering::Relaxed) && !IN_MENU.load(Ordering::Relaxed)
+            && !IN_VEHICLE.load(Ordering::Relaxed) && !IN_MINIGAME.load(Ordering::Relaxed)
+            && !SCRIPTED_SCREEN.load(Ordering::Relaxed) && !phone_up()
+            && cond_active(IMAGE.load(Ordering::Relaxed), PLAY_ACTION) && wheel_key_opens());
         let codes = {
             let mut held = DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner());
             if CHECK_PICKUP_HOLDS.load(Ordering::Relaxed) {
@@ -4340,13 +4560,14 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if kind == 7 && was.is_some() {
                 return;
             }
-            let taken = pickup_key(me, key, kind)
+            let taken = direct_key(me, key, kind)
+                || pickup_key(me, key, kind)
                 || button_key(me, key, kind)
                 || sight_key(me, key, kind)
                 || menu_rs_key(me, key, kind);
             let own = if kind == 7 {
-                held.push(DeepPress { key, own: !taken, missed: false });
-                !taken
+                held.push(DeepPress { key, own: !taken && may_open, missed: false });
+                !taken && may_open
             } else {
                 was.is_some_and(|i| held.swap_remove(i).own)
             };
@@ -4369,19 +4590,37 @@ unsafe fn translate(me: &Relay, e: &Event) {
             })
         });
         if let Some(wheel_action) = wheel_action
+            && (!slot_key || !codes.is_empty())
             && !(kind == 7 && (IN_MENU.load(Ordering::Relaxed) || !wheel_key_opens()))
         {
             // (Not a press in a menu: Tab there is the map's legend, not the wheel.)
+            let next = if slot_key && kind == 11 {
+                let held = DEEP_HELD.lock().unwrap_or_else(|p| p.into_inner());
+                DEEP.get().and_then(|binds| remaining_opener(&held, binds))
+            } else {
+                None
+            };
             let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
             if kind == 7 {
+                // Releasing Tab during a digit hold must not re-centre the pointer.
+                if wheel_action == OPEN_WHEEL_ACTION && hold.is_some_and(|(k, _, _)| bound_slot(k).is_some()) {
+                    return;
+                }
                 *hold = Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
                 set_in_wheel(true);
                 WEAPON_WHEEL.store(wheel_action == OPEN_WHEEL_ACTION, Ordering::Relaxed);
                 WHEEL_OPENED.store(true, Ordering::Relaxed);
-            } else if hold.is_some_and(|(k, _, _)| k == key) {
-                *hold = None;
-                set_in_wheel(false);
+            } else if let Some((owner, _, _)) = hold.as_mut() && *owner == key {
+                if let Some(next) = next {
+                    *owner = next;
+                } else {
+                    *hold = None;
+                    set_in_wheel(false);
+                }
             }
+        }
+        if slot_key && !codes.is_empty() {
+            return;
         }
         let conds: Vec<(u32, u32, [u64; 4])> = DEEP_CONDS
             .lock()
@@ -4545,7 +4784,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if let Some((id, sources)) = resolve_active_sources(base, &actions) {
-                let sources = signed(key, id, sources);
+                let sources = signed(key, id, sources, negations());
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) && wheel_key_opens() {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
@@ -5479,6 +5718,32 @@ pub fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_lost_direct_up_releases_only_its_button_after_two_consecutive_misses() {
+        let key = 0x5a;
+        let mut deep = vec![
+            DeepPress { key, own: false, missed: false },
+            DeepPress { key: 0x45, own: true, missed: false },
+        ];
+        let mut held = Vec::new();
+        apply_press(&mut held, DIRECT_MARK | key, 0x300d, false, 1.0, |_, _, _| {});
+        apply_press(&mut held, BUTTON_MARK | key, 0x300a, false, 1.0, |_, _, _| {});
+        let mut sent = Vec::new();
+        for (poll, down) in [false, true, false, false].into_iter().enumerate() {
+            let stale = prune_presses(&mut deep, |_| down, |mark| {
+                apply_release(&mut held, mark, |s, k, v| sent.push((s, k, v)));
+            });
+            if poll == 3 {
+                assert_eq!(stale, [0x45]);
+            } else {
+                assert!(stale.is_empty() && sent.is_empty());
+            }
+        }
+        assert!(deep.is_empty());
+        assert_eq!(sent, [(0x300d, 11, 0.0)]);
+        assert!(button_down(&held, 0x300a));
+    }
+
+    #[test]
     fn cancelling_a_key_releases_only_the_sources_it_pressed_and_leaves_no_poll_work() {
         let at = std::time::Instant::now();
         let key = 0x42;
@@ -5525,6 +5790,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_lure_prompt_with_both_fishing_axes_takes_the_mouse() {
+        let cast = [0x4fd4_e558, 0x95f2_f193, 0xa987_235f, 0xd204_7988];
+        let lure = || DrawnPrompt { picture: 29, action: 0x2d1c_8549, live: true, usable: true };
+        for (name, axes, row, expected) in [
+            ("luring", &cast[..], Some(lure()), true),
+            ("before casting", &cast, None, false),
+            ("fading", &cast, Some(DrawnPrompt { live: false, ..lure() }), false),
+            ("disabled", &cast, Some(DrawnPrompt { usable: false, ..lure() }), false),
+            ("other action", &cast, Some(DrawnPrompt { action: 0x76a2_73f9, ..lure() }), false),
+            ("other picture", &cast, Some(DrawnPrompt { picture: 28, ..lure() }), false),
+            ("look only", &cast[2..], Some(lure()), false),
+            ("missing x", &cast[1..], Some(lure()), false),
+            ("missing y", &cast[..1], Some(lure()), false),
+        ] {
+            assert_eq!(lure_stick(axes, row.into_iter()), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn a_key_tap_in_a_vehicle_pulses_its_dpad_button() {
         assert_eq!(tap_dpad(true, 0x3000), Some(0x3000), "B in a car: the pad's d-pad up, the title's phone there");
         assert_eq!(tap_dpad(false, 0x3000), None, "on foot: B's own input");
@@ -5532,6 +5816,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_seat_conditions_follow_the_seat_and_vehicle_read() {
+        for (in_vehicle, driver, aircraft, expect) in [
+            (true, true, false, [true, false, false]),
+            (true, false, true, [false, true, true]),
+            // On foot: no seat, and no aircraft whatever the last vehicle was.
+            (false, true, true, [false, false, false]),
+        ] {
+            let seat = seat_of(in_vehicle, driver);
+            let got = [DRIVER_ID, PASSENGER_ID, AIRCRAFT_ID].map(|id| seat_condition(id, seat, aircraft));
+            assert_eq!(got, expect.map(Some), "in_vehicle={in_vehicle} driver={driver} aircraft={aircraft}");
+        }
+        assert_eq!(seat_condition(AIMING_ID, SEAT_DRIVER, false), None, "not a seat condition");
+    }
 
     #[test]
     fn an_asked_camera_change_is_taken_once_and_dropped_when_it_waited_too_long() {
@@ -5546,6 +5845,29 @@ mod tests {
         assert!(view_step_in_time(1000, 1000 + VIEW_STEP_WAIT_MS), "at the wait: still in time");
         assert!(!view_step_in_time(1000, 1001 + VIEW_STEP_WAIT_MS), "past the wait: dropped");
         assert!(!view_step_in_time(0, 1), "none asked");
+    }
+
+    #[test]
+    fn a_digit_release_leaves_the_pointer_with_another_held_opener_only() {
+        let binds = [(0x09, vec![OPEN_WHEEL_ACTION]), (0x32, vec![OPEN_WHEEL_ACTION]), (0x52, vec![WEAPON_WHEEL_TAB])];
+        let mut held = vec![DeepPress { key: 0x32, own: false, missed: false },
+                            DeepPress { key: 0x52, own: true, missed: false }];
+        assert_eq!(remaining_opener(&held, &binds), None);
+        held.push(DeepPress { key: 0x09, own: true, missed: false });
+        assert_eq!(remaining_opener(&held, &binds), Some(0x09));
+    }
+
+    #[test]
+    fn only_dedicated_number_keys_seed_weapon_slots() {
+        let actions = [0x16b3_b441, OPEN_WHEEL_ACTION, 0xc294_bf44];
+        for (key, slot) in [(0x31, 2), (0x32, 1), (0x33, 3), (0x34, 5)] {
+            assert_eq!(digit_slot(key, &actions), Some(slot));
+            assert_eq!(digit_slot(key, &actions[1..]), None);
+            assert_eq!(digit_slot(key, &[OPEN_WHEEL_ACTION, 0xc294_bf44, PLAY_ACTION]), None);
+        }
+        for key in [0x09, 0x35, 0x61] {
+            assert_eq!(digit_slot(key, &actions), None);
+        }
     }
 
     #[test]
@@ -5824,11 +6146,25 @@ mod tests {
         let map = parse_native_keys(text);
         assert_eq!(map[0].1, vec![joaat("INPUT_MOVE_UP_ONLY"), joaat("INPUT_MOVE_UD")]);
         assert_eq!(map[0].2, vec![0x1234]);
-        assert_eq!(negated_axes(text), vec![(0x57, joaat("INPUT_MOVE_UD")), (0x57, 0x1234)]);
-        let _ = NEGATED.set(negated_axes(text));
+        let negated = negated_axes(text);
+        assert_eq!(negated, vec![(0x57, joaat("INPUT_MOVE_UD")), (0x57, 0x1234)]);
         let stick = vec![(0x3011, true, 1.0), (0x3006, false, 1.0)];
-        assert_eq!(signed(0x57, joaat("INPUT_MOVE_UD"), stick.clone()), vec![(0x3011, true, -1.0), (0x3006, false, 1.0)]);
-        assert_eq!(signed(0x53, joaat("INPUT_MOVE_UD"), stick.clone()), stick);
+        assert_eq!(signed(0x57, joaat("INPUT_MOVE_UD"), stick.clone(), &negated), vec![(0x3011, true, -1.0), (0x3006, false, 1.0)]);
+        assert_eq!(signed(0x53, joaat("INPUT_MOVE_UD"), stick.clone(), &negated), stick);
+    }
+
+    #[test]
+    fn a_directional_prompt_picks_the_key_that_sends_that_half_of_the_axis() {
+        let text = include_str!("../../../config/native-keys.default.txt");
+        let map = parse_native_keys(text);
+        let negated = negated_axes(text);
+        let id = joaat("INPUT_SCRIPT_LEFT_AXIS_Y");
+        for (raw, negative, want) in [(1.0, true, 0x57), (1.0, false, 0x53), (-1.0, true, 0x53), (-1.0, false, 0x57)] {
+            let key = native_prompt_key(&map, false, id, 0x3011, Some(negative), &negated, |_| {
+                Some((id, vec![(0x3011, true, raw)]))
+            });
+            assert_eq!(key, Some(want), "raw={raw}, negative={negative}");
+        }
     }
 
     #[test]
@@ -5882,13 +6218,17 @@ mod tests {
 
     #[test]
     fn a_caret_key_waits_on_its_actions_button_and_still_binds_the_key_for_its_prompt() {
-        let text = "INPUT_PHONE = B^\nINPUT_SWITCH_FIRING_MODE = B\n";
-        assert!(bindings(text).is_ok(), "the binds check takes a caret key");
+        let text = "INPUT_PHONE = B^\nINPUT_SWITCH_FIRING_MODE = B\nINPUT_VEH_FLY_YAW_LEFT = Z@\n";
+        assert!(bindings(text).is_ok(), "the binds check takes a caret key and an at key");
         parse_key_binds_file(text);
         let phone = joaat("INPUT_PHONE");
+        let yaw = joaat("INPUT_VEH_FLY_YAW_LEFT");
         assert_eq!(*BUTTON_KEYS.lock().unwrap(), vec![(0x42, phone)], "only the caret line waits on the button");
+        assert_eq!(*DIRECT_KEYS.lock().unwrap(), vec![(0x5a, yaw)], "only the at line holds the button at once");
         let keys = BY_ACTION.lock().unwrap().iter().find(|(id, _)| *id == phone).map(|(_, k)| k.clone());
         assert_eq!(keys, Some(vec![0x42]), "the key stays the action's own, so its prompt shows it");
+        let keys = BY_ACTION.lock().unwrap().iter().find(|(id, _)| *id == yaw).map(|(_, k)| k.clone());
+        assert_eq!(keys, Some(vec![0x5a]), "so does the at key");
     }
 
     #[test]
@@ -6011,7 +6351,7 @@ mod tests {
         let mut held = Vec::new();
         let mut sent = Vec::new();
         // A direct button owner on the same physical key must be left alone.
-        apply_press(&mut held, 0x1000_0000 | key, 0x3006, false, 1.0, |_, _, _| {});
+        apply_press(&mut held, DIRECT_MARK | key, 0x3006, false, 1.0, |_, _, _| {});
         apply_press(&mut held, PICKUP_MARK | key, 0x3008, false, 1.0, |_, _, _| {});
         let mut poll = |down| {
             let mut check = false;

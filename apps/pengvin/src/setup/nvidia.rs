@@ -6,7 +6,7 @@ use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 
-use super::sdk::{fetch, verified};
+use super::sdk::{Download, fetch, verified};
 use super::tool::{self, tool};
 use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
@@ -723,6 +723,26 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     publish(&stage, dir)
 }
 
+pub fn dlssg_downloads() -> [Download; 3] {
+    [
+        Download {
+            name: "LICENSE.txt".to_owned(),
+            url: format!("{SDK}/LICENSE.txt"),
+            sha256: "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
+        },
+        Download {
+            name: FG.to_owned(),
+            url: format!("{SDK}/lib/Linux_x86_64/rel/{FG}.310.9.16"),
+            sha256: FG_HASH,
+        },
+        Download {
+            name: "dlssg-amd.tar.gz".to_owned(),
+            url: NVXRT.to_owned(),
+            sha256: "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
+        },
+    ]
+}
+
 pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     if dlssg_ready(dir) {
         reporter.note("DLSS Frame Generation is up to date.");
@@ -746,25 +766,15 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     let layer = stage.join("nvxrt");
     fs::create_dir_all(&layer).at(layer.display())?;
     reporter.installing("Downloading DLSS-G…");
+    let [license, library, source] = dlssg_downloads();
     fetch(
-        &format!("{SDK}/LICENSE.txt"),
-        "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
+        &license.url,
+        license.sha256,
         &stage.join("LICENSE.txt"),
         reporter,
     )?;
-    fetch(
-        &format!("{SDK}/lib/Linux_x86_64/rel/{FG}.310.9.16"),
-        FG_HASH,
-        &stage.join(FG),
-        reporter,
-    )?;
-    let src = unpack(
-        &work,
-        NVXRT,
-        "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
-        "source",
-        reporter,
-    )?;
+    fetch(&library.url, library.sha256, &stage.join(FG), reporter)?;
+    let src = unpack(&work, &source.url, source.sha256, "source", reporter)?;
     if !mma.scalar.is_empty() {
         let patch = work.join("scalar-mma.patch");
         fs::write(&patch, SCALAR_MMA).at(patch.display())?;

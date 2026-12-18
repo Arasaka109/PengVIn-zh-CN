@@ -132,7 +132,10 @@ pub fn set_haptics_strength(strength: HapticsStrength) {
     HAPTICS_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
 }
 
-fn haptics_gain() -> f32 {
+fn haptics_gain(benchmark: bool) -> f32 {
+    if benchmark {
+        return 0.0;
+    }
     10f32.powf(GAIN_DB / 20.0) * haptics_strength().get()
 }
 
@@ -323,7 +326,8 @@ fn play_on(card: u32, player: &mut Player<'_>) -> std::io::Result<()> {
     let mut buffer = [[0.0; 4]; FRAME];
     let mut next_scan = Instant::now() + Duration::from_secs(1);
     loop {
-        let gain = haptics_gain();
+        // Drain both streams as usual so the pad never plays buffered benchmark effects later.
+        let gain = haptics_gain(crate::route::flight::benchmark_controls_player());
         let written = player.play(&mut buffer, |out| {
             let want = out.len();
             let h = drain(lock().as_mut(), &mut haptic[..want]);
@@ -409,15 +413,18 @@ mod tests {
     fn haptics_strength_scales_linear_gain_and_clamps() {
         let prev = haptics_strength();
         set_haptics_strength(HapticsStrength::new(0.0).unwrap());
-        assert_eq!(haptics_gain(), 0.0);
+        assert_eq!(haptics_gain(false), 0.0);
 
         let mut out = [[0.0f32; 4]; 1];
-        interleave(&[[0.5, -0.5]], &[], haptics_gain(), &mut out);
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(false), &mut out);
         assert_eq!(out[0], [0.0, 0.0, 0.0, 0.0]);
 
         set_haptics_strength(HapticsStrength::new(1.5).unwrap());
-        interleave(&[[0.5, -0.5]], &[], haptics_gain(), &mut out);
+        interleave(&[[0.5, -0.5]], &[], haptics_gain(false), &mut out);
         assert_eq!(out[0], [0.0, 0.0, 1.0, -1.0]);
+
+        interleave(&[[0.5, -0.5]], &[[0.25, -0.25]], haptics_gain(true), &mut out);
+        assert_eq!(out[0], [0.25, -0.25, 0.0, 0.0]);
 
         set_haptics_strength(prev);
     }

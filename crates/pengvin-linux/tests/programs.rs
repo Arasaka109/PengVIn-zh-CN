@@ -13,9 +13,43 @@ fn read(mut file: std::fs::File) -> String {
     text
 }
 
+/// Whether this host lets an unprivileged process cut its network the way the helper does for every
+/// program without the network. Tried in a forked child so this process keeps its own; it is still
+/// single-threaded here, so the fork is sound.
+fn can_cut_network() -> bool {
+    // SAFETY: fork in a single-threaded process; the child cuts its network and exits.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let code = match pengvin_linux::net::isolate_loopback_only() {
+            Ok(_) => 0,
+            Err(why) if why.contains("Operation not permitted") || why.contains("Permission denied") => 1,
+            Err(why) => {
+                eprintln!("programs: isolate_loopback_only failed: {why}");
+                2
+            }
+        };
+        // SAFETY: ends the child without running this process's exit handlers twice.
+        unsafe { libc::_exit(code) };
+    }
+    assert!(child > 0, "fork: {}", std::io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just forked.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "the probe child died: {status:#x}");
+    match libc::WEXITSTATUS(status) {
+        0 => true,
+        1 => false,
+        _ => panic!("cutting the network failed for another reason (above)"),
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some(HELPER) {
         pengvin_linux::programs::serve(std::env::args().nth(2).as_deref() == Some(OFFLINE));
+    }
+    if !can_cut_network() {
+        eprintln!("programs: unprivileged user namespaces restricted on this host; skipping");
+        return;
     }
     let exe = std::env::current_exe().expect("this program");
     let helper = Helper::start(&exe, &[HELPER]).expect("start the helper");

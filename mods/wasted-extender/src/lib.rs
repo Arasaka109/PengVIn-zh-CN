@@ -56,8 +56,15 @@ const H_GET_GAME_TIMER: u64 = 0xDEFC_528D_B7C4_73AB;
 const H_GET_PLAYER_DEATH_TYPE: u64 = 0x16DB_948F_0876_43BE;
 const H_SET_TIME_SCALE: u64 = 0xAF7A_B7A9_697D_509F;
 
-// Follow camera (third-person script camera, offset preserved from the death camera).
-const H_GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+// Follow camera: a third-person script camera that orbits the ragdoll's pelvis
+// in world space. The camera is NOT attached with relative offsets; its
+// position and aim are recomputed from the live skeleton bone every tick.
+const H_GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9; // fallback if bone query fails
+// The title's skeleton is named, not GTA V-indexed: GET_PED_BONE_COORDS and
+// POINT_CAM_AT_PED_BONE take the joaat32 of a lowercase SKEL_* name
+// ("skel_pelvis" = 0x8133DE19, verified live in the title).
+const H_GET_PED_BONE_COORDS: u64 = 0xBF17_94B1_E83F_8039;
+const H_POINT_CAM_AT_PED_BONE: u64 = 0x631C_84D8_5C0A_271F;
 const H_GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
 const H_GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
 const H_GET_GAMEPLAY_CAM_FOV: u64 = 0x3113_91AF_0956_91A5;
@@ -85,6 +92,19 @@ const CAM_RENDER_SCRIPT_CAMS_RVA: usize = 0x03CD_5EE0;
 const CAM_SET_CAM_ACTIVE_WITH_INTERP_RVA: usize = 0x03CD_6440;
 const CAM_STOP_RENDERING_CATCH_UP_RVA: usize = 0x03CD_9430;
 
+/// Title skeleton names (joaat32 of the lowercase name) used for both the
+/// world-space camera position and the aim. Pelvis first, then spine root and
+/// spine 3; entity coordinates are only a fallback if no bone resolves.
+const BONE_SKEL_PELVIS: u32 = 0x8133_DE19; // joaat("skel_pelvis")
+const BONE_SKEL_SPINE_ROOT: u32 = 0x9E0F_B7AF; // joaat("skel_spine_root")
+const BONE_SKEL_SPINE3: u32 = 0x2B3F_A955; // joaat("skel_spine3")
+/// A resolved bone must sit within this distance of the ped's entity position;
+/// a hash that maps to another skeleton (or nowhere) must not steer the camera.
+const CAM_BONE_NEAR_MAX: f32 = 3.0;
+/// Upward aim offset used only by the entity-coordinate fallback; bone aiming
+/// uses `POINT_CAM_AT_PED_BONE` with a zero offset.
+const CAM_FALLBACK_AIM_Z: f32 = 0.7;
+
 // Manual orbit while the follow camera is active. The orbit is a slow spring
 // (rubber band): input pulls the view away gently and releasing eases it back
 // to the default framing with the ragdoll centered.
@@ -98,12 +118,16 @@ const CAM_INPUT_K: f32 = 5.0;
 const CAM_INPUT_C: f32 = 5.0;
 const CAM_RELEASE_K: f32 = 55.0;
 const CAM_RELEASE_C: f32 = 12.0;
-// Horizontal follow smoothing, seconds.
+// Bone follow is intentionally 1:1: every tick reads the live bone's world
+// position and writes SET_CAM_COORD + POINT_CAM_AT_PED_BONE directly. There is
+// no positional or target interpolation/damping on the bone path, so high-speed
+// momentum cannot outrun the camera. Only the manual-orbit input spring below
+// is damped for feel.
+//
+// The entity-coordinate fallback keeps the old downward-only vertical guard:
+// the title re-seats a dead ped upward a few seconds after death, and the
+// fallback anchor must not snap up with it.
 const CAM_FOLLOW_TAU: f32 = 0.14;
-// Vertical follow is lazy and only descends: the title re-seats the dead ped
-// upward a few seconds in, and the camera must not jump up with it. The aim
-// stays on the live ragdoll, so the ragdoll remains centered while the camera
-// holds its ground; if the ragdoll falls, the camera eases down after it.
 const CAM_FOLLOW_Z_TAU: f32 = 0.55;
 const CAM_FOLLOW_Z_MAX_SPEED: f32 = 1.0; // m/s
 const CAM_DEADZONE: f32 = 0.18;
@@ -339,6 +363,34 @@ fn unpack_vec(r: [u64; 2]) -> [f32; 3] {
     ]
 }
 
+/// True for a finite world position that is not the all-zero "bone not found"
+/// result some natives return for an invalid ped/bone pair.
+fn valid_world_position(v: [f32; 3]) -> bool {
+    v[0].is_finite()
+        && v[1].is_finite()
+        && v[2].is_finite()
+        && (v[0].abs() > 0.001 || v[1].abs() > 0.001 || v[2].abs() > 0.001)
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// A bone resolved through the title's named skeleton lookup.
+#[derive(Clone, Copy)]
+struct CamBone {
+    hash: u32,
+    label: &'static str,
+}
+
+/// The camera's follow target for the current tick: a live skeleton bone when
+/// one resolves, otherwise raw entity coordinates for the guarded fallback.
+struct CameraAnchor {
+    pos: [f32; 3],
+    bone: Option<CamBone>,
+    entity: Option<[f32; 3]>,
+}
+
 unsafe fn n_call<const N: usize>(host: &Host, hash: u64, args: &[u64]) -> Option<[u64; N]> {
     // SAFETY: caller is on the script tick thread and passes native-correct cells.
     unsafe { host.natives().call::<N>(hash, args) }
@@ -388,7 +440,8 @@ struct WastedExtender {
     alive: AtomicBool,
     dead_since: AtomicU64,
 
-    // Camera follow (script camera attached by offset to the ragdoll).
+    // Camera follow (script camera in a world-space orbit around the ragdoll's
+    // live pelvis/spine-root bone; never attached with relative offsets).
     cam_handle: AtomicU32,
     cam_active: AtomicBool,
     cam_fail_logged: AtomicBool,
@@ -401,9 +454,11 @@ struct WastedExtender {
     cam_user_pitch_bits: AtomicU64,
     cam_yaw_vel_bits: AtomicU64,
     cam_pitch_vel_bits: AtomicU64,
+    // Entity-coordinate fallback anchor (only used when no skeleton bone resolves).
     cam_anchor_x_bits: AtomicU64,
     cam_anchor_y_bits: AtomicU64,
     cam_anchor_z_bits: AtomicU64,
+    cam_bone_fallback_logged: AtomicBool,
     cam_pad_x_bits: AtomicU64,
     cam_pad_y_bits: AtomicU64,
     cam_pad_slot: AtomicU32,
@@ -419,6 +474,7 @@ struct WastedExtender {
     cam_prev_final_x_bits: AtomicU64,
     cam_prev_final_y_bits: AtomicU64,
     cam_prev_final_z_bits: AtomicU64,
+    // Previous camera anchor (live bone position) for jump diagnostics.
     cam_prev_ped_x_bits: AtomicU64,
     cam_prev_ped_y_bits: AtomicU64,
     cam_prev_ped_z_bits: AtomicU64,
@@ -507,7 +563,104 @@ impl WastedExtender {
                 .call::<2>(H_GET_ENTITY_COORDS, &[ped[0], ped[1], 1])
         }?;
         let v = unpack_vec(r);
-        (v[0].is_finite() && v[1].is_finite() && v[2].is_finite()).then_some(v)
+        valid_world_position(v).then_some(v)
+    }
+
+    /// World-space position of a named title skeleton bone via
+    /// GET_PED_BONE_COORDS(ped, joaat("skel_*"), <<0,0,0>>).
+    fn ped_bone_coords(&self, ped: [u64; 2], name_hash: u32) -> Option<[f32; 3]> {
+        let zero = pack_vec([0.0, 0.0, 0.0]);
+        // SAFETY: called from the script tick thread; cells match
+        // GET_PED_BONE_COORDS(Entity, int, Vector3) -> Vector3.
+        let r = unsafe {
+            self.host.natives().call::<2>(
+                H_GET_PED_BONE_COORDS,
+                &[ped[0], ped[1], u64::from(name_hash), zero[0], zero[1]],
+            )
+        }?;
+        let v = unpack_vec(r);
+        valid_world_position(v).then_some(v)
+    }
+
+    /// Camera anchor for the current tick: resolve a title skeleton bone by its
+    /// actual SKEL_* name hash (pelvis, then spine root, then spine 3) and verify
+    /// it sits near the ped. Entity coordinates are used only if every bone fails,
+    /// and that fallback is logged rather than silent.
+    fn camera_anchor(&self, ped: [u64; 2]) -> Option<CameraAnchor> {
+        let entity = self.entity_coords(ped);
+        for (name_hash, label) in [
+            (BONE_SKEL_PELVIS, "skel_pelvis"),
+            (BONE_SKEL_SPINE_ROOT, "skel_spine_root"),
+            (BONE_SKEL_SPINE3, "skel_spine3"),
+        ] {
+            let Some(pos) = self.ped_bone_coords(ped, name_hash) else {
+                continue;
+            };
+            let near = entity.is_none_or(|e| dist2(pos, e) < CAM_BONE_NEAR_MAX * CAM_BONE_NEAR_MAX);
+            if near {
+                return Some(CameraAnchor {
+                    pos,
+                    bone: Some(CamBone {
+                        hash: name_hash,
+                        label,
+                    }),
+                    entity,
+                });
+            }
+        }
+        let entity = entity?;
+        if !self.cam_bone_fallback_logged.swap(true, Ordering::AcqRel) {
+            self.log(
+                "camera: title skeleton bone lookup failed (skel_pelvis/skel_spine_root/skel_spine3); falling back to guarded entity follow",
+            );
+        }
+        Some(CameraAnchor {
+            pos: entity,
+            bone: None,
+            entity: Some(entity),
+        })
+    }
+
+    fn store_fallback_anchor(&self, pos: [f32; 3]) {
+        self.cam_anchor_x_bits
+            .store(u64::from(pos[0].to_bits()), Ordering::Release);
+        self.cam_anchor_y_bits
+            .store(u64::from(pos[1].to_bits()), Ordering::Release);
+        self.cam_anchor_z_bits
+            .store(u64::from(pos[2].to_bits()), Ordering::Release);
+    }
+
+    /// Aim at the live bone via POINT_CAM_AT_PED_BONE; the guarded entity
+    /// fallback aims at its anchor instead.
+    fn aim_camera(&self, cam: u32, ped: [u64; 2], bone: Option<CamBone>, anchor: [f32; 3]) {
+        // SAFETY: called from the script tick thread with our live camera handle;
+        // cells match POINT_CAM_AT_PED_BONE(i32, h, i32, Vector3, BOOL) -> void.
+        unsafe {
+            let n = self.host.natives();
+            match bone {
+                Some(bone) => {
+                    n.call_void(
+                        H_POINT_CAM_AT_PED_BONE,
+                        &[
+                            u64::from(cam),
+                            ped[0],
+                            ped[1],
+                            u64::from(bone.hash),
+                            0,
+                            0,
+                            1,
+                        ],
+                    );
+                }
+                None => {
+                    let target = pack_vec([anchor[0], anchor[1], anchor[2] + CAM_FALLBACK_AIM_Z]);
+                    n.call_void(
+                        H_POINT_CAM_AT_COORD,
+                        &[u64::from(cam), target[0], target[1]],
+                    );
+                }
+            }
+        }
     }
 
     fn gameplay_cam_coord(&self) -> Option<[f32; 3]> {
@@ -581,12 +734,22 @@ impl WastedExtender {
             return;
         }
         let Some(ped) = self.player_ped() else { return };
-        let Some(ped_pos) = self.entity_coords(ped) else {
+        // Resolve the title's skeleton by name hash; entity coordinates are the
+        // logged, guarded fallback when no bone answers.
+        let Some(anchor) = self.camera_anchor(ped) else {
             return;
         };
+        let follow_pos = anchor.pos;
+        let bone = anchor.bone;
         let mut offset = self
             .gameplay_cam_coord()
-            .map(|c| [c[0] - ped_pos[0], c[1] - ped_pos[1], c[2] - ped_pos[2]])
+            .map(|c| {
+                [
+                    c[0] - follow_pos[0],
+                    c[1] - follow_pos[1],
+                    c[2] - follow_pos[2],
+                ]
+            })
             .unwrap_or([f32::NAN; 3]);
         let horiz = (offset[0] * offset[0] + offset[1] * offset[1]).sqrt();
         if !horiz.is_finite() || !(1.0..=12.0).contains(&horiz) {
@@ -640,12 +803,7 @@ impl WastedExtender {
             .store(u64::from(0.0f32.to_bits()), Ordering::Release);
         self.cam_pitch_vel_bits
             .store(u64::from(0.0f32.to_bits()), Ordering::Release);
-        self.cam_anchor_x_bits
-            .store(u64::from(ped_pos[0].to_bits()), Ordering::Release);
-        self.cam_anchor_y_bits
-            .store(u64::from(ped_pos[1].to_bits()), Ordering::Release);
-        self.cam_anchor_z_bits
-            .store(u64::from(ped_pos[2].to_bits()), Ordering::Release);
+        self.store_fallback_anchor(follow_pos);
         self.cam_pad_x_bits.store(0, Ordering::Release);
         self.cam_pad_y_bits.store(0, Ordering::Release);
         self.cam_pad_slot.store(u32::MAX, Ordering::Release);
@@ -662,34 +820,42 @@ impl WastedExtender {
         self.cam_prev_final_z_bits
             .store(u64::from(f32::NAN.to_bits()), Ordering::Release);
         self.cam_prev_ped_x_bits
-            .store(u64::from(ped_pos[0].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[0].to_bits()), Ordering::Release);
         self.cam_prev_ped_y_bits
-            .store(u64::from(ped_pos[1].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[1].to_bits()), Ordering::Release);
         self.cam_prev_ped_z_bits
-            .store(u64::from(ped_pos[2].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[2].to_bits()), Ordering::Release);
+        // Camera position is the follow anchor plus a world-space orbit offset;
+        // the aim is the live bone itself. No relative attach, so a spinning
+        // ragdoll cannot whip the camera around.
         let off = orbit_offset(radius, base_yaw, base_pitch);
         let pos = pack_vec([
-            ped_pos[0] + off[0],
-            ped_pos[1] + off[1],
-            ped_pos[2] + off[2],
+            follow_pos[0] + off[0],
+            follow_pos[1] + off[1],
+            follow_pos[2] + off[2],
         ]);
-        let target = pack_vec([ped_pos[0], ped_pos[1], ped_pos[2] + 0.7]);
         // SAFETY: all calls run on the script tick thread; cam is a fresh script camera handle.
         unsafe {
             let n = self.host.natives();
             n.call_void(H_SET_CAM_FOV, &[u64::from(cam), u64::from(fov.to_bits())]);
             n.call_void(H_SET_CAM_COORD, &[u64::from(cam), pos[0], pos[1], 1]);
-            n.call_void(
-                H_POINT_CAM_AT_COORD,
-                &[u64::from(cam), target[0], target[1]],
-            );
+        }
+        self.aim_camera(cam, ped, bone, follow_pos);
+        // SAFETY: same tick thread; activate and render the camera we just posed.
+        unsafe {
+            let n = self.host.natives();
             n.call_void(H_SET_CAM_ACTIVE, &[u64::from(cam), 1]);
             n.call_void(H_RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
         }
         self.cam_active.store(true, Ordering::Release);
+        let follow_desc = match bone {
+            Some(bone) => format!("{} ({:#010x})", bone.label, bone.hash),
+            None => "entity fallback (guarded)".to_owned(),
+        };
         self.log(&format!(
-            "camera: following player (cam={cam}, radius={radius:.2}, yaw={:.0} deg, pitch={:.0} deg, fov={fov:.0}); right stick/mouse/arrows orbit, auto-recenter",
-            base_yaw.to_degrees(), base_pitch.to_degrees()
+            "camera: following {follow_desc} (cam={cam}, radius={radius:.2}, yaw={:.0} deg, pitch={:.0} deg, fov={fov:.0}); world-space offset, direct per-tick bone tracking, right stick/mouse/arrows orbit, auto-recenter",
+            base_yaw.to_degrees(),
+            base_pitch.to_degrees()
         ));
     }
 
@@ -702,7 +868,9 @@ impl WastedExtender {
             return;
         }
         let Some(ped) = self.player_ped() else { return };
-        let Some(ped_pos) = self.entity_coords(ped) else {
+        // Resolve the live skeleton bone every tick. On the bone path this is
+        // the only follow position used below: no smoothing, no lag, no cache.
+        let Some(anchor) = self.camera_anchor(ped) else {
             return;
         };
         let now = now_ms();
@@ -713,30 +881,30 @@ impl WastedExtender {
             ((now - last) as f32 / 1000.0).clamp(0.0, 0.1)
         };
 
-        // Smooth the follow anchor so sudden ragdoll/entity position updates do
-        // not snap or jitter the view.
-        let mut ax = f32::from_bits(self.cam_anchor_x_bits.load(Ordering::Acquire) as u32);
-        let mut ay = f32::from_bits(self.cam_anchor_y_bits.load(Ordering::Acquire) as u32);
-        let mut az = f32::from_bits(self.cam_anchor_z_bits.load(Ordering::Acquire) as u32);
-        if dt > 0.0 {
-            // Horizontal follow glides with the ragdoll. Vertical follow only
-            // descends: an upward re-seat of the dead ped must not lift the
-            // camera (the live look target keeps the ragdoll centered).
-            let k = 1.0 - (-dt / CAM_FOLLOW_TAU).exp();
-            ax += (ped_pos[0] - ax) * k;
-            ay += (ped_pos[1] - ay) * k;
-            let kz = 1.0 - (-dt / CAM_FOLLOW_Z_TAU).exp();
-            let max_dz = CAM_FOLLOW_Z_MAX_SPEED * dt;
-            az += ((ped_pos[2] - az) * kz).clamp(-max_dz, 0.0);
-            self.cam_anchor_x_bits
-                .store(u64::from(ax.to_bits()), Ordering::Release);
-            self.cam_anchor_y_bits
-                .store(u64::from(ay.to_bits()), Ordering::Release);
-            self.cam_anchor_z_bits
-                .store(u64::from(az.to_bits()), Ordering::Release);
-        }
+        // Bone path: 1:1 with the live skeleton position. Entity fallback:
+        // keep the old horizontal follow and downward-only vertical guard so an
+        // upward re-seat of the dead ped cannot snap the fallback camera up.
+        let follow_pos = if anchor.bone.is_some() {
+            self.store_fallback_anchor(anchor.pos);
+            anchor.pos
+        } else {
+            let mut ax = f32::from_bits(self.cam_anchor_x_bits.load(Ordering::Acquire) as u32);
+            let mut ay = f32::from_bits(self.cam_anchor_y_bits.load(Ordering::Acquire) as u32);
+            let mut az = f32::from_bits(self.cam_anchor_z_bits.load(Ordering::Acquire) as u32);
+            if dt > 0.0 {
+                let k = 1.0 - (-dt / CAM_FOLLOW_TAU).exp();
+                ax += (anchor.pos[0] - ax) * k;
+                ay += (anchor.pos[1] - ay) * k;
+                let kz = 1.0 - (-dt / CAM_FOLLOW_Z_TAU).exp();
+                let max_dz = CAM_FOLLOW_Z_MAX_SPEED * dt;
+                az += ((anchor.pos[2] - az) * kz).clamp(-max_dz, 0.0);
+                self.store_fallback_anchor([ax, ay, az]);
+            }
+            [ax, ay, az]
+        };
 
-        // Camera orbit state (angles + spring velocity).
+        // Manual orbit state (angles + spring velocity). `dt` only drives this
+        // input spring; the follow position and target track the bone 1:1.
         let mut user_yaw = f32::from_bits(self.cam_user_yaw_bits.load(Ordering::Acquire) as u32);
         let mut user_pitch =
             f32::from_bits(self.cam_user_pitch_bits.load(Ordering::Acquire) as u32);
@@ -827,12 +995,16 @@ impl WastedExtender {
         let radius = f32::from_bits(self.cam_radius_bits.load(Ordering::Acquire) as u32);
         let total_pitch = (base_pitch + user_pitch).clamp(0.05, 1.15);
         let off = orbit_offset(radius, base_yaw + user_yaw, total_pitch);
-        let cam_pos = pack_vec([ax + off[0], ay + off[1], az + off[2]]);
-        // Aim at the smoothed follow anchor, not the raw entity coordinate: the
-        // title re-seats the dead ped upward a few seconds in, and aiming at the
-        // live coordinate would snap the view while the camera stays put. Any
-        // real ragdoll motion (and horizontal movement) still moves the anchor.
-        let target = pack_vec([ax, ay, az + 0.7]);
+        let cam_world = [
+            follow_pos[0] + off[0],
+            follow_pos[1] + off[1],
+            follow_pos[2] + off[2],
+        ];
+        let cam_pos = pack_vec(cam_world);
+        // Position and target are rewritten from the live bone every frame. The
+        // camera is never attached to the ragdoll, so spins cannot whip it; and
+        // there is no interpolation/damping on the bone follow path, so high-speed
+        // momentum cannot outrun it.
         // SAFETY: called from the script tick thread with our live camera handle.
         unsafe {
             let n = self.host.natives();
@@ -840,12 +1012,13 @@ impl WastedExtender {
                 H_SET_CAM_COORD,
                 &[u64::from(cam), cam_pos[0], cam_pos[1], 1],
             );
-            n.call_void(
-                H_POINT_CAM_AT_COORD,
-                &[u64::from(cam), target[0], target[1]],
-            );
-            // Keep the script camera active and rendering every tick; the death
-            // flow also changes cameras and can otherwise take the frame back.
+        }
+        // Aim directly at the bone (or the guarded fallback anchor) every tick.
+        self.aim_camera(cam, ped, anchor.bone, follow_pos);
+        // SAFETY: same tick thread; keep the script camera active and rendering
+        // even when the death flow changes cameras or starts an interp.
+        unsafe {
+            let n = self.host.natives();
             n.call_void(H_SET_CAM_ACTIVE, &[u64::from(cam), 1]);
             n.call_void(H_RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
         }
@@ -868,16 +1041,20 @@ impl WastedExtender {
             | (u32::from(gameplay_rendering) << 2)
             | (u32::from(interpolating) << 3);
         let prev_state = self.cam_prev_state.load(Ordering::Acquire);
+        let follow_desc = match anchor.bone {
+            Some(bone) => format!("{} ({:#010x})", bone.label, bone.hash),
+            None => "entity fallback".to_owned(),
+        };
         if prev_state != 0 && state != prev_state {
             self.log(&format!(
-                "camera watch #{tick}: render state {:05b} -> {:05b} (bits: active,rendering,gameplay_rendering,interp) ped=({:.1},{:.1},{:.1}) cam=({:.1},{:.1},{:.1}) final={final_coord:?}",
+                "camera watch #{tick}: render state {:05b} -> {:05b} (bits: active,rendering,gameplay_rendering,interp) follow={follow_desc} entity={:?} cam=({:.1},{:.1},{:.1}) final={final_coord:?}",
                 prev_state & 0x0F, state & 0x0F,
-                ped_pos[0], ped_pos[1], ped_pos[2],
-                ax + off[0], ay + off[1], az + off[2],
+                anchor.entity,
+                cam_world[0], cam_world[1], cam_world[2],
             ));
         }
         self.cam_prev_state.store(state, Ordering::Release);
-        let want = [ax + off[0], ay + off[1], az + off[2]];
+        let want = cam_world;
         if let Some(fc) = final_coord {
             let dev =
                 ((fc[0] - want[0]).powi(2) + (fc[1] - want[1]).powi(2) + (fc[2] - want[2]).powi(2))
@@ -914,30 +1091,29 @@ impl WastedExtender {
             let ppx = f32::from_bits(self.cam_prev_ped_x_bits.load(Ordering::Acquire) as u32);
             let ppy = f32::from_bits(self.cam_prev_ped_y_bits.load(Ordering::Acquire) as u32);
             let ppz = f32::from_bits(self.cam_prev_ped_z_bits.load(Ordering::Acquire) as u32);
-            let pjump = ((ped_pos[0] - ppx).powi(2)
-                + (ped_pos[1] - ppy).powi(2)
-                + (ped_pos[2] - ppz).powi(2))
+            let pjump = ((follow_pos[0] - ppx).powi(2)
+                + (follow_pos[1] - ppy).powi(2)
+                + (follow_pos[2] - ppz).powi(2))
             .sqrt();
             if pjump > 0.5 {
                 self.log(&format!(
-                    "camera watch #{tick}: ped moved {pjump:.2} m in one update: ({ppx:.1},{ppy:.1},{ppz:.1}) -> ({:.1},{:.1},{:.1})",
-                    ped_pos[0], ped_pos[1], ped_pos[2]
+                    "camera watch #{tick}: camera anchor moved {pjump:.2} m in one update: ({ppx:.1},{ppy:.1},{ppz:.1}) -> ({:.1},{:.1},{:.1}) follow={follow_desc}",
+                    follow_pos[0], follow_pos[1], follow_pos[2]
                 ));
             }
         }
         self.cam_prev_ped_x_bits
-            .store(u64::from(ped_pos[0].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[0].to_bits()), Ordering::Release);
         self.cam_prev_ped_y_bits
-            .store(u64::from(ped_pos[1].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[1].to_bits()), Ordering::Release);
         self.cam_prev_ped_z_bits
-            .store(u64::from(ped_pos[2].to_bits()), Ordering::Release);
+            .store(u64::from(follow_pos[2].to_bits()), Ordering::Release);
         if tick.is_multiple_of(30) && tick <= 900 {
             self.log(&format!(
-                "camera diag #{tick}: active={active} rendering={rendering} gameplay_rendering={gameplay_rendering} interp={interpolating} in=({ix:.2},{iy:.2}) orbit=({:.0},{:.0}) deg vel=({:.2},{:.2}) ped=({:.1},{:.1},{:.1}) anchor=({:.1},{:.1},{:.1}) cam=({:.1},{:.1},{:.1}) final={final_coord:?}",
+                "camera diag #{tick}: active={active} rendering={rendering} gameplay_rendering={gameplay_rendering} interp={interpolating} in=({ix:.2},{iy:.2}) orbit=({:.0},{:.0}) deg vel=({:.2},{:.2}) follow={follow_desc} follow_pos=({:.1},{:.1},{:.1}) entity={:?} cam=({:.1},{:.1},{:.1}) final={final_coord:?}",
                 user_yaw.to_degrees(), user_pitch.to_degrees(), yaw_vel, pitch_vel,
-                ped_pos[0], ped_pos[1], ped_pos[2],
-                ax, ay, az,
-                ax + off[0], ay + off[1], az + off[2],
+                follow_pos[0], follow_pos[1], follow_pos[2], anchor.entity,
+                cam_world[0], cam_world[1], cam_world[2],
             ));
         }
     }
@@ -1570,6 +1746,7 @@ impl NativeMod for WastedExtender {
             cam_anchor_x_bits: AtomicU64::new(0),
             cam_anchor_y_bits: AtomicU64::new(0),
             cam_anchor_z_bits: AtomicU64::new(0),
+            cam_bone_fallback_logged: AtomicBool::new(false),
             cam_pad_x_bits: AtomicU64::new(0),
             cam_pad_y_bits: AtomicU64::new(0),
             cam_pad_slot: AtomicU32::new(u32::MAX),
@@ -1947,6 +2124,8 @@ impl NativeMod for WastedExtender {
                 self.ui_wait_logged.store(false, Ordering::Release);
                 self.ui_late_logged.store(false, Ordering::Release);
                 self.cam_fail_logged.store(false, Ordering::Release);
+                self.cam_bone_fallback_logged
+                    .store(false, Ordering::Release);
                 self.cam_next_try_at.store(0, Ordering::Release);
                 self.cam_tries.store(0, Ordering::Release);
                 self.set_mode(MODE_GRACE);

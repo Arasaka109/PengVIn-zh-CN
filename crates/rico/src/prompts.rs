@@ -263,14 +263,13 @@ fn remember_cap_key(cap: u32, vk: u32) {
     }
 }
 
-// The combined wheel is made directly from the whole right-stick Y axis. Unlike a
-// bound key, it never enters CAP_KEYS. Keep the axis recoverable on a live device switch.
-fn scroll_pad_picture(cap: u32) -> Option<i32> {
-    let token = KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)?;
-    if *token == "<WHEELUD>" {
-        title_icon(0x3013, 0, 0)
-    } else {
-        None
+// Whole-axis caps have no single key in CAP_KEYS. Recover the original
+// stick picture on a device switch or the controller diagram.
+fn axis_pad_picture(cap: u32) -> Option<i32> {
+    match *KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)? {
+        "<WHEELUD>" => title_icon(0x3013, 0, 0),
+        "<LIFT>" => title_icon(0x3011, 0, 0),
+        _ => None,
     }
 }
 
@@ -290,7 +289,34 @@ pub(crate) fn controller_picture_for_cap(cap: u32) -> Option<i32> {
     let source = action::cap_action(cap)
         .and_then(crate::keyboard_events::first_pad_source)
         .or_else(|| crate::keyboard_events::pad_source_of_key(vk))?;
-    title_icon(source, 0, 0).and_then(controller_picture)
+    title_icon(source, 0, 0).and_then(pressed_art)
+}
+
+fn pressed_art(number: i32) -> Option<i32> {
+    match pressed_picture(number) {
+        Some(cap) if u32::try_from(cap).is_ok_and(is_key_cap) => Some(cap),
+        picture => controller_picture(picture.unwrap_or(number)),
+    }
+}
+
+pub(crate) fn pressed_picture(number: i32) -> Option<i32> {
+    use crate::pad::layout::{self, Button};
+    if !crate::keyboard_events::pad_first() {
+        return None;
+    }
+    let asked = u32::try_from(number).ok()?;
+    let to = ICONS.iter().find_map(|&(n, controls)| match controls {
+        [control] if n == asked => Button::of_control(*control),
+        _ => None,
+    })?;
+    match layout::pressed_by(to) {
+        Some(from) if from == to => None,
+        Some(from) => {
+            let control = from.control()?;
+            ICONS.iter().find(|(_, controls)| *controls == [control]).map(|&(n, _)| n as i32)
+        }
+        None => Some(unbound_cap()).filter(|&cap| cap >= 0),
+    }
 }
 
 pub(crate) fn is_key_cap(number: u32) -> bool {
@@ -365,7 +391,7 @@ fn vehicle_stick_token(code: u32, negative: Option<bool>, keys: (Option<u32>, Op
     let token = |vk: u32| cap_token_for_vk(vk).map(str::to_string);
     match (negative, keys) {
         (Some(true), (Some(vk), _)) | (Some(false), (_, Some(vk))) => token(vk),
-        // The key pushing the axis positive first: on the stick's Y that is back, the forks' raise.
+        // The generic pair lists the positive half first.
         (None, (Some(neg), Some(pos))) => Some(format!("{}/{}", token(pos)?, token(neg)?)),
         _ => None,
     }
@@ -577,6 +603,7 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "<WHEELUD>",
     // A vehicle's left-stick axis on two keys (the forklift's forks, a plane's pitch).
     "Shift/Ctrl",
+    "<LIFT>",
 ];
 
 fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
@@ -737,8 +764,9 @@ pub(crate) fn key_cap_number(token: &str) -> i32 {
 
 /// direction as the title picks it (tables 0x14619d170 / 0x14619d150, Series 1.0.2.1).
 pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
-    let number = icon_number_inner(code, a, b);
-    note_asked_action(code, a, b, number);
+    let asked = action::asking();
+    let number = icon_number_inner(code, a, b, asked.map(|(id, _)| id));
+    note_asked_action(code, a, b, number, asked);
     if cfg!(feature = "diagnostics") {
         log_prompt_picture(code, a, b, number);
     }
@@ -747,8 +775,7 @@ pub(crate) fn icon_number_for(code: u32, a: u8, b: u8) -> i32 {
 
 /// The action a picture is asked for ([`action::asking`]): logged, and kept for a key cap made
 /// with the keyboard in use, so the cap shows that action's button on a controller.
-fn note_asked_action(code: u32, a: u8, b: u8, number: i32) {
-    let asked = action::asking();
+fn note_asked_action(code: u32, a: u8, b: u8, number: i32, asked: Option<(u32, usize)>) {
     if cfg!(feature = "diagnostics") {
         action::log_asked(code, a, b, number, asked);
     }
@@ -788,9 +815,31 @@ fn log_prompt_picture(code: u32, a: u8, b: u8, number: i32) {
     );
 }
 
-fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
+// Choose while the maker still names the action. Picture 18 alone
+// also appears on unrelated axes, including aircraft pitch.
+fn lift_prompt(code: u32, a: u8, b: u8, action: Option<u32>) -> bool {
+    code == 0x3011 && (a | b) & 1 == 0 && action == Some(0x8a81_c00c)
+}
+
+// The excavator arm and forklift forks rise on negative Y. Only draw
+// these named keys when the active bindings drive the matching halves.
+fn lift_keys(keys: (Option<u32>, Option<u32>)) -> bool {
+    let (negative, positive) = keys;
+    negative.and_then(cap_token_for_vk) == Some("Ctrl")
+        && positive.and_then(cap_token_for_vk) == Some("Shift")
+}
+
+fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     if !ART_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return icon_number_for_code(code);
+    }
+    if lift_prompt(code, a, b, action)
+        && lift_keys(crate::keyboard_events::vehicle_stick_keys(code))
+    {
+        let cap = key_cap_number("<LIFT>");
+        if cap >= 0 {
+            return cap;
+        }
     }
     // The right stick's up / down as a whole (the title's own picture 27, the mouse moved up / down)
     // scrolls lists: the radio menu's tabs (asked as it opens), the phone's messages. Its cap is the
@@ -811,7 +860,7 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
             return cap_token_for_vk(style).map_or(-1, key_cap_number);
         }
         let vk = if crate::keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed) {
-            action::asking().and_then(|(id, _)| crate::keyboard_events::map_option_key(id)).unwrap_or(vk)
+            action.and_then(crate::keyboard_events::map_option_key).unwrap_or(vk)
         } else {
             vk
         };
@@ -827,7 +876,7 @@ fn icon_number_inner(code: u32, a: u8, b: u8) -> i32 {
     {
         return picture;
     }
-    if let Some(picture) = title_icon(code, a, b).and_then(controller_picture) {
+    if let Some(picture) = title_icon(code, a, b).and_then(pressed_art) {
         return picture;
     }
     if let Some(cap) = live_key_cap(code, a, b) {
@@ -1536,8 +1585,26 @@ mod tests {
 
     #[test]
     fn a_vehicle_left_stick_prompt_shows_the_keys_holding_its_axis() {
+        let lift = Some(0x8a81_c00c);
+        assert!(lift_prompt(0x3011, 0, 0, lift));
+        assert!(lift_prompt(0x3011, 2, 0, lift));
+        for (code, a, b, action) in [
+            (0x3011, 1, 0, lift),
+            (0x3011, 0, 1, lift),
+            (0x3011, 1, 1, lift),
+            (0x3010, 0, 0, lift),
+            (0x3013, 0, 0, lift),
+            (0x3011, 0, 0, None),
+            (0x3011, 0, 0, Some(0x76a2_73f9)),
+        ] {
+            assert!(!lift_prompt(code, a, b, action), "{code:x} {a} {b} {action:?}");
+        }
         // The forklift: Ctrl pushes the stick's Y negative, Shift positive.
         let keys = (Some(0xa2), Some(0xa0));
+        assert!(lift_keys(keys));
+        assert!(!lift_keys((keys.1, keys.0)), "swapped bindings");
+        assert!(!lift_keys((None, keys.1)), "unbound raise");
+        assert!(!lift_keys((keys.0, Some(0x46))), "lower rebound to F");
         assert_eq!(vehicle_stick_token(0x3011, None, keys).as_deref(), Some("Shift/Ctrl"));
         assert_eq!(vehicle_stick_token(0x3011, Some(false), keys).as_deref(), Some("Shift"));
         assert_eq!(vehicle_stick_token(0x3011, Some(true), keys).as_deref(), Some("Ctrl"));
@@ -1565,12 +1632,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_combined_scroll_cap_recovers_the_right_stick_axis() {
+    fn combined_caps_recover_their_own_stick_axis() {
         let cap =
             |name: &str| KEY_CAP_BASE + KEY_CAPS.iter().position(|t| *t == name).unwrap() as u32;
-        assert_eq!(scroll_pad_picture(cap("<WHEELUD>")), Some(27));
-        for key in ["<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
-            assert_eq!(scroll_pad_picture(cap(key)), None);
+        assert_eq!(axis_pad_picture(cap("<WHEELUD>")), Some(27));
+        assert_eq!(axis_pad_picture(cap("<LIFT>")), Some(18));
+        for key in ["Shift/Ctrl", "<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
+            assert_eq!(axis_pad_picture(cap(key)), None);
         }
     }
 

@@ -9,7 +9,7 @@ export struct KeroseneSettings {
     first: int, second: int,
 }
 
-export enum StylePack { unavailable, missing, hair, full, other, external }
+export enum StylePack { unavailable, missing, outdated, current, other, external }
 
 export enum BrowserStatus { available, installed, update }
 
@@ -38,6 +38,18 @@ export struct BrowserMod {
     has-prebuilt: bool,
     prebuilt-info: string,
     status: BrowserStatus,
+    // The added source that lists it; empty for PengVIn's own catalog.
+    origin: string,
+}
+
+// A catalog or mod source: PengVIn's own catalog, or a GitHub/Radicle link the user added.
+export struct BrowserSource {
+    key: string,
+    label: string,
+    detail: string,
+    problem: string,
+    link: string,
+    builtin: bool,
 }
 
 export struct ModEntry {
@@ -105,7 +117,7 @@ export global Mods {
     callback toggle(string, bool);
     callback choose-folder();
     callback browse(string);
-    callback download-assets(string, bool);
+    callback download-assets(string);
     callback drop-folder();
     callback launch(bool);
     // Kerosene's pad buttons, and its settings for the row with this file.
@@ -137,6 +149,14 @@ export global Mods {
     callback browser-install(string);
     callback browser-install-source(string);
     callback browser-remove(string);
+    // Sources: extra catalogs or single mods added by GitHub or Radicle link.
+    in-out property <bool> browser-sources-open;
+    in property <[BrowserSource]> browser-sources;
+    in-out property <string> browser-source-input;
+    in property <string> browser-source-problem;
+    in property <int> browser-added-count;
+    callback browser-add-source(string);
+    callback browser-remove-source(string);
 }
 
 component Rule inherits Rectangle { height: 1px; background: Ink.line; }
@@ -388,31 +408,21 @@ component Detail inherits Card {
                         VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
                         Caption {
                             text: Mods.assets-busy ? "Downloading optional assets..."
-                                : Mods.chosen.styles == StylePack.hair ? "Hair installed"
-                                : Mods.chosen.styles == StylePack.full ? "Hair and fur installed"
-                                : Mods.chosen.styles == StylePack.other ? "Styles installed"
+                                : Mods.chosen.styles == StylePack.outdated ? "Older styles installed"
+                                : Mods.chosen.styles == StylePack.current ? "Styles installed"
+                                : Mods.chosen.styles == StylePack.other ? "Other styles installed"
                                 : Mods.chosen.styles == StylePack.external ? "Styles from another folder"
                                 : "Download styles";
                             vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide;
                         }
                         VerticalLayout { alignment: center;
                             TextLink {
-                                label: Mods.chosen.styles == StylePack.hair ? "Reinstall hair"
-                                    : Mods.chosen.styles == StylePack.full ? "Remove fur models"
-                                    : Mods.chosen.styles == StylePack.external ? "Install hair only"
-                                    : Mods.chosen.styles == StylePack.other ? "Replace with hair only" : "Hair only";
+                                label: Mods.chosen.styles == StylePack.outdated ? "Update"
+                                    : Mods.chosen.styles == StylePack.current ? "Reinstall"
+                                    : Mods.chosen.styles == StylePack.external ? "Install here"
+                                    : Mods.chosen.styles == StylePack.other ? "Replace" : "Download";
                                 enabled: root.editable && !Mods.assets-busy;
-                                activate => { Mods.download-assets(Mods.chosen.file, false); }
-                            }
-                        }
-                        VerticalLayout { alignment: center;
-                            TextLink {
-                                label: Mods.chosen.styles == StylePack.full ? "Reinstall all"
-                                    : Mods.chosen.styles == StylePack.hair ? "Add fur models"
-                                    : Mods.chosen.styles == StylePack.external ? "Install full pack"
-                                    : Mods.chosen.styles == StylePack.other ? "Replace with full pack" : "Hair and fur";
-                                enabled: root.editable && !Mods.assets-busy;
-                                activate => { Mods.download-assets(Mods.chosen.file, true); }
+                                activate => { Mods.download-assets(Mods.chosen.file); }
                             }
                         }
                     }
@@ -491,7 +501,7 @@ component BrowserRow inherits Rectangle {
         choose := Pressable {
             accessible-role: button; accessible-label: root.entry.name;
             feedback: false;
-            activate => { Mods.browser-chosen = root.entry; Mods.browser-chose(); }
+            activate => { Mods.browser-sources-open = false; Mods.browser-chosen = root.entry; Mods.browser-chose(); }
         }
         HorizontalLayout {
             padding-left: 14px; padding-right: 14px; spacing: Ink.space-3;
@@ -512,7 +522,11 @@ component BrowserRow inherits Rectangle {
                     if root.entry.status == BrowserStatus.installed: VerticalLayout { alignment: center; Pill { label: "Installed"; variant: PillVariant.ok; } }
                     if root.entry.status == BrowserStatus.update: VerticalLayout { alignment: center; Pill { label: "Update"; variant: PillVariant.warn; } }
                 }
-                Caption { text: root.entry.category + "  ·  " + root.entry.byline; wrap: no-wrap; overflow: elide; }
+                Caption {
+                    text: (root.entry.origin != "" ? root.entry.origin : root.entry.category)
+                        + (root.entry.byline != "" ? "  ·  " + root.entry.byline : "");
+                    wrap: no-wrap; overflow: elide;
+                }
                 if root.entry.requires-summary != "": Caption {
                     text: "Requires: " + root.entry.requires-summary;
                     color: root.entry.missing-deps-count > 0 ? Ink.warn-text : Ink.muted;
@@ -533,7 +547,7 @@ component BrowserLibrary inherits Card {
                 Pill { label: Mods.browser-source; variant: PillVariant.accent; }
             }
             IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: "Refresh catalog";
-                enabled: !Mods.browser-loading && !Mods.build-busy; activate => { Mods.browser-refresh(); } }
+                enabled: !Mods.build-busy; activate => { Mods.browser-refresh(); } }
         }
         TextField {
             search: true;
@@ -560,9 +574,10 @@ component BrowserLibrary inherits Card {
         VerticalLayout { vertical-stretch: 0; padding: Ink.space-2; spacing: 6px;
             Rule {}
             Caption {
-                text: Mods.browser-commit != ""
+                text: (Mods.browser-commit != ""
                     ? "Branch mods · " + Mods.browser-commit
-                    : "Branch mods (" + Mods.browser-source + ")";
+                    : "Branch mods (" + Mods.browser-source + ")")
+                    + (Mods.browser-added-count > 0 ? "  ·  +" + Mods.browser-added-count + (Mods.browser-added-count == 1 ? " source" : " sources") : "");
                 wrap: no-wrap; overflow: elide;
             }
         }
@@ -600,6 +615,8 @@ component BrowserDetail inherits Card {
     in property <bool> editable;
     property <BrowserMod> item: Mods.browser-chosen;
     property <bool> can-act: root.editable && !Mods.build-busy && Mods.folder != "";
+    // An install waits for the sources being fetched, so it starts once they are in.
+    property <bool> can-install: root.can-act && !Mods.browser-loading;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 44px;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
@@ -620,19 +637,19 @@ component BrowserDetail inherits Card {
                 label: root.item.missing-deps-count > 0
                     ? "Install (+" + root.item.missing-deps-count + (root.item.missing-deps-count == 1 ? " dep)" : " deps)")
                     : "Install";
-                icon: "download"; kind: ActionKind.primary; enabled: root.can-act;
+                icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.id); }
             }
             if root.item.status == BrowserStatus.update: Action {
-                label: "Update"; icon: "download"; kind: ActionKind.primary; enabled: root.can-act;
+                label: "Update"; icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.id); }
             }
             if root.item.status == BrowserStatus.installed: Action {
-                label: "Reinstall"; icon: "refresh"; enabled: root.can-act;
+                label: "Reinstall"; icon: "refresh"; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.id); }
             }
             if root.item.has-prebuilt && root.item.has-source: Action {
-                label: "Build from source"; icon: "code"; enabled: root.can-act;
+                label: "Build from source"; icon: "code"; enabled: root.can-install;
                 activate => { Mods.browser-install-source(root.item.id); }
             }
             if root.item.status != BrowserStatus.available: Action {
@@ -655,6 +672,16 @@ component BrowserDetail inherits Card {
                 if Mods.folder == "": BodyText {
                     text: "Choose a mods folder first to install community mods.";
                     color: Ink.warn-text;
+                }
+                if root.item.origin != "": Rectangle {
+                    background: Ink.well; border-radius: Ink.control-radius; border-width: 1px; border-color: Ink.line-soft;
+                    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-2;
+                        VerticalLayout { alignment: center; Glyph { name: "globe"; colour: Ink.warn; } }
+                        BodyText {
+                            text: "From " + root.item.origin + ", a source you added. PengVIn has not reviewed it.";
+                            vertical-alignment: center; horizontal-stretch: 1;
+                        }
+                    }
                 }
                 if root.item.summary != "": BodyText { text: root.item.summary; font-weight: Ink.semibold; }
                 if root.item.description != "": BodyText { text: root.item.description; color: Ink.muted; }
@@ -746,6 +773,82 @@ component BrowserDetail inherits Card {
     }
 }
 
+component SourceRow inherits Rectangle {
+    in property <BrowserSource> entry;
+    in property <bool> editable;
+    min-height: 64px;
+    border-radius: Ink.control-radius;
+    background: Ink.well; border-width: 1px; border-color: Ink.line-soft;
+    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-3;
+        VerticalLayout { alignment: center;
+            Glyph { name: root.entry.builtin ? "layers" : "globe"; colour: root.entry.problem != "" ? Ink.warn : Ink.accent; }
+        }
+        VerticalLayout { alignment: center; spacing: 3px; horizontal-stretch: 1;
+            Text { text: root.entry.label; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
+            if root.entry.detail != "": Caption { text: root.entry.detail; wrap: no-wrap; overflow: elide; }
+            if root.entry.problem != "": Caption { text: root.entry.problem; color: Ink.warn-text; }
+        }
+        if root.entry.link != "": VerticalLayout { alignment: center;
+            IconButton { quiet: true; size: 32px; icon: "external"; colour: Ink.muted; accessible-label: "Open " + root.entry.label;
+                activate => { Mods.open-link(root.entry.link); } }
+        }
+        if !root.entry.builtin: VerticalLayout { alignment: center;
+            IconButton { quiet: true; size: 32px; icon: "x"; colour: Ink.muted; accessible-label: "Remove " + root.entry.label;
+                enabled: root.editable && !Mods.build-busy;
+                activate => { Mods.browser-remove-source(root.entry.key); } }
+        }
+    }
+}
+
+component SourcesPanel inherits Card {
+    in property <bool> editable;
+    property <bool> can-add: root.editable && !Mods.build-busy && Mods.browser-source-input != "";
+    VerticalLayout { padding: 24px; spacing: 14px;
+        HorizontalLayout { spacing: Ink.space-3;
+            VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
+                SectionTitle { text: "Sources"; }
+                Caption { text: "Add another catalog, or a single mod, by its GitHub or Radicle link."; }
+            }
+            VerticalLayout { alignment: center;
+                Action { label: "Done"; activate => { Mods.browser-sources-open = false; } }
+            }
+        }
+        HorizontalLayout { spacing: Ink.space-3;
+            TextField {
+                horizontal-stretch: 1;
+                label: "Source link";
+                placeholder: "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…";
+                mono: true;
+                error: Mods.browser-source-problem != "";
+                text <=> Mods.browser-source-input;
+                accepted(value) => { if root.can-add { Mods.browser-add-source(value); } }
+            }
+            VerticalLayout { alignment: end;
+                Action { label: "Add"; icon: "plus"; kind: ActionKind.primary; enabled: root.can-add;
+                    activate => { Mods.browser-add-source(Mods.browser-source-input); } }
+            }
+        }
+        if Mods.browser-source-problem != "": Caption { text: Mods.browser-source-problem; color: Ink.warn-text; }
+        Caption {
+            text: "Link a repository, or a folder in one, that holds a catalog.json or a mod.toml.";
+        }
+        Rule {}
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout { alignment: start; spacing: Ink.space-2; padding-right: Ink.space-4;
+                for source in Mods.browser-sources: SourceRow { entry: source; editable: root.editable; }
+                if Mods.browser-loading: Caption { text: "Fetching sources…"; }
+            }
+        }
+        Rule {}
+        Caption {
+            text: "Added sources are not reviewed by PengVIn. Their mods are built and run on your computer, so only add sources you trust.";
+            color: Ink.warn-text;
+        }
+    }
+}
+
 export component ModsPage inherits Rectangle {
     in property <bool> ready;
     in property <bool> playing;
@@ -779,7 +882,12 @@ export component ModsPage inherits Rectangle {
             if root.listed: Action { label: "Open folder"; icon: "folder"; activate => { Mods.browse(""); } }
             if !Mods.browsing && root.listed: Action { label: "Add mod"; icon: "plus"; enabled: root.editable; activate => { Mods.install(); } }
             if !Mods.browsing && !root.listed: Action { label: "Choose folder"; icon: "folder"; enabled: root.editable; activate => { Mods.choose-folder(); } }
-            if Mods.browsing: Action { label: "Refresh"; icon: "refresh"; enabled: !Mods.browser-loading && !Mods.build-busy; activate => { Mods.browser-refresh(); } }
+            if Mods.browsing: Action {
+                label: Mods.browser-added-count > 0 ? "Sources (" + Mods.browser-added-count + ")" : "Sources";
+                icon: "globe";
+                activate => { Mods.browser-sources-open = !Mods.browser-sources-open; }
+            }
+            if Mods.browsing: Action { label: "Refresh"; icon: "refresh"; enabled: !Mods.build-busy; activate => { Mods.browser-refresh(); } }
         }
         if !Mods.browsing: HorizontalLayout { vertical-stretch: 1; spacing: 20px;
             Library { width: min(404px, max(312px, root.width * 0.28)); editable: root.editable; logs => { root.logs(); } }
@@ -800,11 +908,12 @@ export component ModsPage inherits Rectangle {
         }
         if Mods.browsing: HorizontalLayout { vertical-stretch: 1; spacing: 20px;
             BrowserLibrary { width: min(404px, max(312px, root.width * 0.28)); editable: root.editable; }
-            if Mods.browser-items.length > 0: VerticalLayout { spacing: 14px; horizontal-stretch: 1;
+            if Mods.browser-sources-open: SourcesPanel { horizontal-stretch: 1; editable: root.editable; }
+            if !Mods.browser-sources-open && Mods.browser-items.length > 0: VerticalLayout { spacing: 14px; horizontal-stretch: 1;
                 BrowserHero {}
                 BrowserDetail { vertical-stretch: 1; editable: root.editable; }
             }
-            if Mods.browser-items.length == 0: Card { horizontal-stretch: 1;
+            if !Mods.browser-sources-open && Mods.browser-items.length == 0: Card { horizontal-stretch: 1;
                 VerticalLayout { alignment: center; spacing: 14px; padding: 32px;
                     PageTitle {
                         text: Mods.browser-loading ? "Loading mod catalog…"
@@ -823,6 +932,10 @@ export component ModsPage inherits Rectangle {
                         if !Mods.browser-loading && Mods.browser-error != "": Action {
                             label: "Retry"; icon: "refresh"; kind: ActionKind.primary;
                             activate => { Mods.browser-refresh(); }
+                        }
+                        if !Mods.browser-loading && Mods.browser-error != "": Action {
+                            label: "Add a source"; icon: "globe";
+                            activate => { Mods.browser-sources-open = true; }
                         }
                         if !Mods.browser-loading && Mods.browser-error == "": Action {
                             label: "Clear filters";

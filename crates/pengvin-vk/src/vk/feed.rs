@@ -1016,7 +1016,11 @@ unsafe fn diff_and_snapshot_page_avx2<const IN_PLACE: bool>(
         _mm256_xor_si256,
     };
 
-    #[inline(always)]
+    // A nested fn does not inherit the outer `target_feature`, and `ymm_reg` needs AVX enabled
+    // here; `inline(always)` cannot be combined with `target_feature`, but the only caller is
+    // the AVX2 function above, so plain `inline` still inlines it.
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn sample32(ptr: *const u8) -> __m256i {
         let val: __m256i;
         // SAFETY: `ptr` is readable for 32 bytes; inline asm avoids LLVM data-race assumptions

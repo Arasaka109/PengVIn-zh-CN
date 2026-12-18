@@ -407,11 +407,70 @@ pub fn update(
         ));
     }
     // A switch of channel onto the build already installed is no new build.
-    Ok(if previous.is_some_and(|previous| previous.commit == current.commit && previous.exe == current.exe) {
-        Updated::Already(current.commit)
-    } else {
-        Updated::To(current.commit)
-    })
+    if previous.is_some_and(|previous| previous.commit == current.commit && previous.exe == current.exe) {
+        return Ok(Updated::Already(current.commit));
+    }
+    fit_config(reporter, &current.exe);
+    Ok(Updated::To(current.commit))
+}
+
+fn fit_config(reporter: &Reporter, exe: &Path) {
+    let config = paths::config_file();
+    match crate::settings::aside::fit(&config, |text| refusal(exe, text)) {
+        Ok(keys) if keys.is_empty() => {}
+        Ok(keys) => reporter.note(&format!(
+            "update: kept in {} for a build that has them: {}",
+            crate::settings::aside::file(&config).display(),
+            keys.join(", ")
+        )),
+        Err(failure) => reporter.note(&format!("update: config.toml stays as it was: {failure}")),
+    }
+}
+
+fn refusal(exe: &Path, text: &str) -> Result<Option<usize>, String> {
+    let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let file = folder.path().join("config.toml");
+    std::fs::write(&file, text).map_err(|error| error.to_string())?;
+    let profiles = toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|table| table.get("profile")?.as_table().map(|profiles| profiles.keys().cloned().collect::<Vec<_>>()))
+        .unwrap_or_default();
+    let mut profile = "pengvin-probe".to_owned();
+    while profiles.contains(&profile) {
+        profile.push('_');
+    }
+    let output = Command::new("timeout")
+        .args(["-k", "2", "20"])
+        .arg(exe)
+        .args(["census", "--config"])
+        .arg(&file)
+        .args(["--profile", &profile])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("timeout: {error}"))?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    if said.contains(&format!("no profile {profile}:")) {
+        return Ok(None);
+    }
+    let place = said.split_once("TOML parse error at line ").and_then(|(_, rest)| {
+        let (line, rest) = rest.split_once(", column ")?;
+        let column: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        Some((line.parse().ok()?, column.parse().ok()?))
+    });
+    place
+        .and_then(|(line, column)| offset(text, line, column))
+        .map(Some)
+        .ok_or_else(|| format!("{} {}", exe.display(), said.lines().last().unwrap_or("said nothing").trim()))
+}
+
+fn offset(text: &str, line: usize, column: usize) -> Option<usize> {
+    let start = match line.checked_sub(2) {
+        None => 0,
+        Some(before) => text.match_indices('\n').nth(before)?.0 + 1,
+    };
+    let mut chars = text.get(start..)?.char_indices().map(|(at, _)| start + at);
+    chars.nth(column.checked_sub(1)?)
 }
 
 #[cfg(test)]

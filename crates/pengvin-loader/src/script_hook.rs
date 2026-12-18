@@ -181,6 +181,8 @@ pub(crate) enum Native {
     IsPlayer,
     DispatchAlways,
     DispatchDelay,
+    IsThisModelAHeli,
+    IsThisModelAPlane,
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
@@ -571,6 +573,12 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 53] = [
     (Native::NearbyVehicles, "GET_PED_NEARBY_VEHICLES", 0x05DE_F27D_3007_9634, 0x4BC_B6A0),
     (Native::DoesEntityExist, "DOES_ENTITY_EXIST", 0xD1F0_E988_2BD4_2914, 0x3C0_7510),
 ];
+// The player tick uses this whole group whenever keyboard and mouse are enabled.
+const RICO_NATIVES: [(Native, &str, u64, usize); 2] = [
+    (Native::IsThisModelAHeli, "IS_THIS_MODEL_A_HELI", 0x6241_EB3F_464A_92E9, 0x4A8_98A0),
+    (Native::IsThisModelAPlane, "IS_THIS_MODEL_A_PLANE", 0x5350_7852_9427_C5E3, 0x4A8_9960),
+];
+
 const TOTAL_NATIVES: usize = NATIVES.len()
     + DRIVING_NATIVES.len()
     + DOWNTOWN_NATIVES.len()
@@ -580,7 +588,8 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
     + WORLD_NATIVES.len()
-    + CANDIDATES.len();
+    + CANDIDATES.len()
+    + RICO_NATIVES.len();
 
 fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
     NATIVES
@@ -594,6 +603,7 @@ fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
         .chain(&WORLD_NATIVES)
         .chain(&DRIVING_NATIVES)
         .chain(&CANDIDATES)
+        .chain(&RICO_NATIVES)
         .map(|&(native, name, _, _)| (native, name))
 }
 
@@ -1530,7 +1540,13 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             });
         }
         let mod_spawn_active = poll_mod_vehicle_spawn(ped != 0, &natives);
-        let keep_unlatched = observer_wants_more || mod_spawn_active;
+        // The first script of the frame may have no current script id. Leave the frame open
+        // for a later script while a player read is due, without repeating the world tick.
+        let seat_due = hook.presence && crate::vehicle_seat::due(frame);
+        let presence_due = hook.presence && crate::presence::due(frame, ped != 0);
+        let player_due = seat_due || presence_due;
+        let player_ready = player_due && script_is_found(hook.base + THIS_SCRIPT);
+        let keep_unlatched = observer_wants_more || mod_spawn_active || (player_due && !player_ready);
         let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
         let flight = hook.flight && crate::route::flight::requested();
         if !flight && !keep_unlatched && mod_done {
@@ -1589,9 +1605,11 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
                 crate::route::tour::tick(frame, ped != 0, &natives);
                 crate::route::scene::tick(frame, ped != 0, &natives);
             }
-            // Another script of this frame gets its turn otherwise.
-            if hook.presence && tick_world && script_is_found(hook.base + THIS_SCRIPT) {
-                crate::presence::tick(frame, ped != 0, &natives);
+            if player_ready && presence_due {
+                crate::presence::tick(frame, &natives);
+            }
+            if player_ready && seat_due {
+                crate::vehicle_seat::tick(frame, ped != 0, &natives);
             }
         }
     }
@@ -1604,7 +1622,7 @@ pub use crate::route::flight::{
     BenchmarkResults, BenchmarkResultsAction, BenchmarkResultsHooks, BenchmarkRunOutcome,
     BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart, activate as arm_benchmark,
     benchmark_availability,
-    benchmark_curtain_active, benchmark_holds_story_saves, benchmark_menu_accept, benchmark_preparation_error, benchmark_results_key, benchmark_route_hash,
+    benchmark_curtain_active, benchmark_controls_player, benchmark_menu_accept, benchmark_preparation_error, benchmark_results_key, benchmark_route_hash,
     benchmark_title_build_id, builtin_benchmark_route_hash, install_benchmark_flight_hooks,
     install_benchmark_present_id_reader, install_benchmark_results_hooks,
     install_benchmark_session_hooks, poll_benchmark_results_keys, request_benchmark,
@@ -1700,7 +1718,10 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
         }
         None => None,
     };
-    let presence_natives = presence_for_hook.is_some();
+    // The Discord status reads the player through these natives when mission or location is on, and
+    // keyboard and mouse the player's seat (`vehicle_seat.rs`).
+    let seat = !downtown && flight.is_none() && crate::rico_enabled();
+    let presence_natives = presence_for_hook.is_some() || seat;
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
     // With nothing else ticking, the hook goes in held: the stub never calls in until a run is asked for.
@@ -1910,6 +1931,7 @@ unsafe fn install(
     // SAFETY: the image is mapped from its base to the end of `.text`.
     let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, text_range.end) };
     let checking_view = crate::route::checking_view();
+    let player = presence && crate::rico_enabled();
     let active = NATIVES
         .iter()
         .chain(
@@ -1921,14 +1943,15 @@ unsafe fn install(
         .chain(LOADING_NATIVES.iter().filter(|_| flight || downtown || checking_view))
         .chain(STARTUP_NATIVES.iter().filter(|_| downtown || flight || checking_view))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
-        .chain(DRIVING_NATIVES.iter().filter(|_| flight))
+        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         (presence && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
             || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed))
     });
-    let active = active.chain(extra_menu);
+    let active = active.chain(extra_menu)
+        .chain(RICO_NATIVES.iter().take(if player { RICO_NATIVES.len() } else { 0 }));
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -2084,6 +2107,7 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
+        .chain(&RICO_NATIVES)
         .map(|&(_, name, hash, rva)| (name, hash, rva))
         .chain([
             ("GET_PLAYER_INDEX", 0x26A8_372B_B81C_7A4F, 0x450_1320),

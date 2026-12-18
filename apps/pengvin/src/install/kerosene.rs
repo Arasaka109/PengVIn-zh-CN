@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
 
-const LIBRARY: &str = "Kerosene.so";
+pub const LIBRARY: &str = "Kerosene.so";
 pub const SWITCHED_OFF: &str = "Kerosene.so.disabled";
 
 /// Whether Kerosene is in `mods` and switched on.

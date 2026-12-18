@@ -1847,6 +1847,13 @@ pub fn pager_landed(at: u64, len: u64) {
     writeback(at, len);
 }
 
+/// Invalidate earlier scans without forcing unchanged bytes over the card's copy.
+pub fn rescan_cpu_writes() {
+    if let Some(arena) = initialized().and_then(|um| um.door.arena()) {
+        arena.invalidate_feed();
+    }
+}
+
 /// Send the written range even if it matches the feed's CPU shadow.
 pub fn writeback(at: u64, len: u64) {
     if let Some(um) = initialized() {

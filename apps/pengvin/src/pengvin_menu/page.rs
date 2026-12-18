@@ -130,7 +130,7 @@ const H_GFX_DESC: u32 = 0x505a_0000;
 // and store their row index in the low byte of the description hash.
 const STEPPER_ROWS: usize = KEYS.len() + graphics::LISTED.len();
 const _: () = assert!(STEPPER_ROWS <= 0x100);
-const GFX_MAX_CHOICES: u32 = 16;
+const GFX_MAX_CHOICES: u32 = 32;
 
 // Dynamic strings, setting IDs, and actions for native mods in Settings -> PengVIn -> Mods.
 const H_MOD_TEXT_BASE: u32 = 0x505c_0000;
@@ -156,6 +156,7 @@ const H_SEC_RUNTIME: u32 = 0x5056_010b;
 const H_SEC_BENCHMARK: u32 = 0x5056_010c;
 const H_SEC_PERF_HUD: u32 = 0x5056_010e;
 const H_SEC_CONTROLLER: u32 = 0x5056_010d;
+const H_SEC_CONTROLLER_BUTTONS: u32 = 0x5056_0117;
 const H_SEC_MODS_EMPTY: u32 = 0x5056_0116;
 const H_SEC_GAME: u32 = 0x5056_0104;
 const H_SEC_SHADERS: u32 = 0x5056_0107;
@@ -378,6 +379,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DIS_PERF_HUD_NO_PANEL, b"Mini has no background.\0"),
     (H_DIS_PINNED, b"Set by a launch option.\0"),
     (H_SEC_CONTROLLER, b"CONTROLLER\0"),
+    (H_SEC_CONTROLLER_BUTTONS, b"CONTROLLER BUTTONS\0"),
     (H_SEC_MODS_EMPTY, b"MODS\0"),
     (H_OPT_MODS_EMPTY, b"No mod settings or hotkeys registered.\0"),
     (H_DESC_MODS_EMPTY, b"Mods can register settings and hotkeys when the title starts.\0"),
@@ -3454,6 +3456,10 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, controller, new_int_item(H_OPT_LIGHT_BAR_LEVEL, H_DESC_LIGHT_BAR_LEVEL, SID_LIGHT_BAR_LEVEL, draft::light_bar_level(), 0, pengvin_loader::pad_effects::LightBarLevel::ALL.len() as i32 - 1, 1, false, 0));
                 push_item_to_section(base, controller, new_float_item(H_OPT_LIGHT_BAR, H_DESC_LIGHT_BAR, SID_LIGHT_BAR_BRIGHTNESS, draft::light_bar_brightness(), 0.0, 1.0, 0.05, light_bar_slider_disabled(), 0));
                 push_listed(base, controller, "input.background_gamepad");
+                let buttons = get_sec(items, &SectionKey { hash: H_SEC_CONTROLLER_BUTTONS, sort_order: 70 });
+                for key in graphics::LISTED.iter().filter(|key| key.starts_with("input.buttons.")) {
+                    push_listed(base, buttons, key);
+                }
             }
             TAB_MODS_ID => {
                 if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {

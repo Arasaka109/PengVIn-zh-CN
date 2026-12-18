@@ -212,10 +212,21 @@ fn look(state: &mut Capture, now: Instant) -> Option<u8> {
     }
     wheel_arrow(state, &pointer, now);
     let (dx, dy) = motion(state, &pointer);
+    let suppressed = pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed();
+    let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed)
+        && pengvin_loader::keyboard_events::IN_MENU.load(Relaxed)
+        && !pengvin_loader::keyboard_events::IN_MAP.load(Relaxed)
+        && !in_wheel() && !state.wheel_free && !suppressed && !super::menu_mouse_step();
+    if preview != state.motion.preview.is_some() {
+        state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
+    }
+    if let Some(view) = &mut state.motion.preview {
+        view.move_by(dx, dy, super::sensitivity());
+    }
     if (dx, dy) != (0, 0) && !state.wheel_free {
-        if !(pengvin_loader::mods::is_active() && pengvin_loader::mods::mouse_suppressed()) {
+        if !suppressed {
             let (dx, dy) = (dx as f32, dy as f32);
-            state.motion.add(dx, dy, now, true);
+            state.motion.add(if preview { 0.0 } else { dx }, dy, now, true);
             if in_wheel() && pengvin_loader::rico_enabled() {
                 let (_, half_w, half_h) = wheel_units(pointer.width as f32, pointer.height as f32);
                 let per = 1.0 / WHEEL_COUNTS_PER_HEIGHT;
@@ -326,7 +337,10 @@ pub(in crate::modules::gameinput) fn read_native() -> NativeMouse {
         buttons,
         wheel: std::mem::take(&mut state.wheel),
         raw: std::mem::take(&mut state.raw_delta),
-        stick: state.motion.last_stick,
+        stick: [
+            state.motion.preview.as_ref().map_or(state.motion.last_stick[0], super::Preview::stick),
+            state.motion.last_stick[1],
+        ],
     }
 }
 
@@ -344,9 +358,21 @@ pub(in crate::modules::gameinput) fn sample_for_frame(base: PadState) -> PadStat
 pub(in crate::modules::gameinput) fn wheel_pointer_stick(entering: bool) -> (f32, f32) {
     let mut state = lock(&CAPTURE);
     if entering {
-        state.wheel_ptr = (0.0, 0.0);
+        state.wheel_ptr = pengvin_loader::keyboard_events::wheel_start_slot()
+            .and_then(|k| super::WHEEL_SLOTS.get(k))
+            .map(|(x, y)| (x + super::WHEEL_MIDDLE.0, y + super::WHEEL_MIDDLE.1))
+            .unwrap_or_default();
     }
     wheel_slot_stick(state.wheel_ptr)
+}
+
+// A physical claim ends the held sweep. Mouse motion alone does not
+// change the binding order, so pad_first cannot tell us when to resume.
+pub(in crate::modules::gameinput) fn release_preview(stand_in: &mut PadState) {
+    if let Some(view) = &mut lock(&CAPTURE).motion.preview {
+        *view = super::Preview::default();
+        stand_in.right_x = 0.0;
+    }
 }
 
 pub(in crate::modules::gameinput) fn minigame_stick() -> (f32, f32) {

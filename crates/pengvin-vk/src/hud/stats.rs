@@ -43,8 +43,7 @@ impl Sampler {
         if level == Level::Ultra {
             stats.allocated = usage::by_use();
             stats.cpu = self.cpu.read();
-            let appearance = super::appearance();
-            stats.upscaler_configured = appearance.upscaler;
+            stats.upscaler_configured = super::appearance().upscaler;
             let upscale = crate::upscaler::upscaler_dispatches();
             stats.upscaler_active = self
                 .last_upscale
@@ -60,15 +59,10 @@ impl Sampler {
         } else {
             *self = Self::default();
         }
-        stats.upscaler = crate::upscaler::runs().map(|runs| {
-            let (render, upscaled) = crate::d3d12x::discard_zero::sizes();
-            Upscaler {
-                name: runs.name,
-                note: runs.note,
-                render: if upscaled.0 > 0 { render } else { (0, 0) },
-                output: upscaled,
-            }
-        });
+        let appearance = super::appearance();
+        stats.ray_tracing = appearance.ray_tracing;
+        stats.build = appearance.build;
+        stats.upscaler = upscaling(crate::upscaler::runs(), crate::d3d12x::discard_zero::sizes());
         stats.frame_generation = crate::upscaler::frame_generation().map(|runs| (runs.name, runs.note));
         stats.ram_used = accounts::process_rss().total.unwrap_or(0);
         if level == Level::Full {
@@ -114,5 +108,40 @@ impl Sampler {
             }
         }
         stats
+    }
+}
+
+/// The upscaler line and its sizes. A library's upscaler names itself; without one, the sizes the title's own
+/// upscaler published name it: "Native" where it renders at the output size, "TAAU" below it. Nothing is known
+/// before the first upscaling.
+fn upscaling(runs: Option<crate::upscaler::Runs>, (render, output): ((u32, u32), (u32, u32))) -> Option<Upscaler> {
+    let render = if output.0 > 0 { render } else { (0, 0) };
+    match runs {
+        Some(runs) => Some(Upscaler { name: runs.name, note: runs.note, render, output }),
+        None if render.0 > 0 => {
+            let note = if render == output { "Native" } else { "TAAU" };
+            Some(Upscaler { name: "Built-in".into(), note: note.into(), render, output })
+        }
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upscaling;
+    use crate::upscaler::Runs;
+
+    #[test]
+    fn the_titles_own_upscaler_is_named_from_its_sizes_and_a_librarys_names_itself() {
+        let fsr = || Some(Runs { name: "FSR 4.1.2".into(), note: "Quality".into() });
+        let line = |runs, sizes| upscaling(runs, sizes).map(|u| (u.name, u.note, u.render, u.output));
+        let (qhd, uhd) = ((2560, 1440), (3840, 2160));
+        assert_eq!(line(fsr(), (qhd, uhd)), Some(("FSR 4.1.2".into(), "Quality".into(), qhd, uhd)));
+        // Before its first dispatch a library is named without sizes.
+        assert_eq!(line(fsr(), ((0, 0), (0, 0))), Some(("FSR 4.1.2".into(), "Quality".into(), (0, 0), (0, 0))));
+        assert_eq!(line(None, (qhd, uhd)), Some(("Built-in".into(), "TAAU".into(), qhd, uhd)));
+        assert_eq!(line(None, (qhd, qhd)), Some(("Built-in".into(), "Native".into(), qhd, qhd)));
+        assert_eq!(line(None, ((0, 0), (0, 0))), None);
+        assert_eq!(line(None, (qhd, (0, 0))), None);
     }
 }

@@ -41,7 +41,7 @@ pub use config::ConfigKind;
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
-    DiscoveredMod, HookCollision, Inventory, ModFile, ModStatus, PackagePlan, data_dir,
+    DiscoveredMod, HookCollision, Inventory, ModFile, ModStatus, PackagePlan, abi_refusal, data_dir,
     discover as discover_packages, has_legacy_enabled_entries, inventory, migrate_legacy_state,
     save_enabled_override, switched_on,
 };

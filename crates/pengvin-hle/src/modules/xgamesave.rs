@@ -2,6 +2,7 @@
 //! A container's folder is its name made safe plus a hash of the exact name, and its manifest holds the exact names, so no name reaches a file name.
 
 pub(super) mod benchmark;
+pub(super) mod import;
 
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
@@ -995,7 +996,7 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
-    if story_save(&update.name) && pengvin_loader::script_hook::benchmark_holds_story_saves() {
+    if story_save(&update.name) && pengvin_loader::script_hook::benchmark_controls_player() {
         tracing::info!(
             container = %update.name,
             "game save: a story save made while the benchmark has the player is not written"

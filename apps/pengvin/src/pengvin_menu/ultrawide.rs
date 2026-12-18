@@ -639,7 +639,7 @@ unsafe extern "win64" fn hk_fsr_get_render_size(
         apply_selection();
         let scale = LIVE_SCALE.load(Ordering::Acquire);
         if scale != 0 && output_w > 0 && output_h > 0 {
-            let size = resolution::render_size((output_w, output_h), f32::from_bits(scale));
+            let size = resolution::fidelityfx_render_size((output_w, output_h), f32::from_bits(scale));
             unsafe { (*out_w, *out_h) = size };
         }
         let (mut rw, mut rh) = unsafe { (*out_w, *out_h) };

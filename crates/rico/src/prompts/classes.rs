@@ -28,6 +28,11 @@ fn is_trigger(number: i32, caps: [i32; 2]) -> bool {
 }
 
 fn shown_as(number: i32) -> i32 {
+    if let Some(picture) = super::pressed_picture(number) {
+        return super::controller_picture(picture)
+            .or_else(|| super::control_scheme_picture(picture))
+            .unwrap_or(picture);
+    }
     if let Some(picture) = super::controller_picture(number) {
         return picture;
     }
@@ -114,9 +119,9 @@ fn live_shown(number: i32) -> i32 {
         }
     }
     // Opening the control scheme changes this picture without changing devices.
-    // Resolve it before the per-device cache so the wheel never sticks on the diagram.
+    // Resolve it before the per-device cache so a key never sticks on the diagram.
     if let Ok(cap) = u32::try_from(number)
-        && let Some(axis) = super::scroll_pad_picture(cap)
+        && let Some(axis) = super::axis_pad_picture(cap)
     {
         return super::controller_picture(axis)
             .or_else(|| super::control_scheme_picture(axis))

@@ -1,4 +1,5 @@
-//! State is polled (`EVIOCGKEY`, `EVIOCGABS`), so a press shorter than one poll is missed, as with XInput.
+//! State is polled (`EVIOCGKEY`, `EVIOCGABS`; from the pad's events while a rumble upload holds the pad), so a
+//! press shorter than one poll is missed, as with XInput.
 //! Face buttons depend on the bound driver: xpad and xone report X as `BTN_X`, hid-playstation reports Square as `BTN_WEST`.
 //! The drivers that name them by position are listed, as are Nintendo's uinput pads and Sony's pads on any driver;
 //! every other pad is read as xpad reports it.
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::input::pad::{
-    self, ABS_BYTES, AbsInfo, Found, KEY_BYTES, Kind, Pad as LinuxPad,
+    self, ABS_BYTES, AbsInfo, Found, Kind, Pad as LinuxPad,
 };
 use crate::input::steam;
 
@@ -411,7 +412,7 @@ struct Pad {
 
 impl Pad {
     fn open(found: Found, id: u64) -> Result<Pad, NotSeated> {
-        let pad = LinuxPad::open_input(found).map_err(NotSeated::unreadable)?;
+        let mut pad = LinuxPad::open_input(found).map_err(NotSeated::unreadable)?;
         let events = pad.event_bits().map_err(NotSeated::unreadable)?;
         if !bit(&events, EV_KEY) || !bit(&events, EV_ABS) {
             return Err(NotSeated::Unreadable);
@@ -420,7 +421,8 @@ impl Pad {
         let layout = layout(&keys, &pad.found.driver, pad.found.vendor, pad.found.product, pad.found.version)
             .ok_or(NotSeated::Unreadable)?;
         let abs = pad.abs_bits().map_err(NotSeated::unreadable)?;
-        let read_abs = |code: u16| bit(&abs, code).then(|| pad.read_abs(code).ok()).flatten();
+        pad.refresh().map_err(NotSeated::unreadable)?;
+        let read_abs = |code: u16| bit(&abs, code).then(|| pad.abs(code)).flatten();
         let sony_driver = Sony::of(pad.found.vendor, pad.found.product).is_some();
         // PlayStation prompts for Sony's pads and for the pads SDL's controller list labels as PlayStation ones
         // (third-party PS3 / PS4 / PS5 pads, and PS4-style pads on the Xbox 360 protocol).
@@ -432,9 +434,17 @@ impl Pad {
         // buttons are HID button numbers and no names: a pad a driver names keeps the layout above.
         let database = pad.found.driver == "hid-generic" && !sony_driver;
         let guid = sdl_map::guid(pad.found.bus, pad.found.vendor, pad.found.product, pad.found.version);
-        let sdl_entry = sdl_map::lookup(guid, database).map(|(mapping, source)| {
+        let sdl_entry = sdl_map::lookup(guid, database).and_then(|(mapping, source)| {
             let numbering = sdl_map::numbering(|c| bit(&keys, c), read_abs);
-            (mapping, source, numbering)
+            if source == sdl_map::Source::Database && !sdl_map::axes_consistent(mapping, &numbering, read_abs) {
+                tracing::info!(
+                    path = %pad.found.event.display(),
+                    name = %mapping.name,
+                    "ignoring SDL database mapping whose paired stick/trigger axes disagree with device ranges"
+                );
+                return None;
+            }
+            Some((mapping, source, numbering))
         });
         // Steam Controller 2015's right trackpad (ABS_RX/ABS_RY) holds its last touch point and is ignored in
         // `state()` while untouched, so it does not count as a resting stick here.
@@ -491,6 +501,17 @@ impl Pad {
                 "evdev: neither the pad's touchpad node nor its hidraw node can be read, so only Create opens the map"
             );
         }
+        if let Some(node) = pad
+            .found
+            .hidraw
+            .as_ref()
+            .filter(|_| pad.found.kind.has_hid_rumble() && !pad.can_rumble())
+        {
+            tracing::warn!(
+                node = %node.display(),
+                "evdev: the pad's hidraw node cannot be written, so rumble is unavailable"
+            );
+        }
         Ok(Pad {
             id,
             pad,
@@ -514,8 +535,7 @@ impl Pad {
     /// The pad's state now; `None` once the device is gone (`ENODEV`). Any other failure keeps the last state, so the title sees no disconnect.
     fn state(&mut self) -> Option<ControllerState> {
         self.create_pressed = false;
-        let mut keys = [0u8; KEY_BYTES];
-        if let Err(err) = self.pad.read_keys(&mut keys) {
+        if let Err(err) = self.pad.refresh() {
             let gone = err.raw_os_error() == Some(libc::ENODEV);
             if !gone && self.read_failure != Some(err.kind()) {
                 tracing::warn!(path = %self.path().display(), %err, "evdev pad could not be read");
@@ -524,6 +544,7 @@ impl Pad {
             return (!gone).then_some(self.last);
         }
         self.read_failure = None;
+        let keys = *self.pad.keys();
         let steam = self.pad.found.driver == "hid-steam";
         let right_pad_up = steam
             && self.pad.found.kind == Kind::SteamController2015
@@ -536,7 +557,7 @@ impl Pad {
             {
                 return None;
             }
-            self.pad.read_abs(code).ok()
+            self.pad.abs(code)
         };
         let snapshot = Snapshot {
             keys: &keys,
@@ -817,6 +838,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::input::pad::KEY_BYTES;
 
     fn keys(codes: &[u16]) -> [u8; KEY_BYTES] {
         let mut k = [0u8; KEY_BYTES];

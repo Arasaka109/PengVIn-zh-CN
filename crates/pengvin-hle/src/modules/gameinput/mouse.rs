@@ -8,7 +8,7 @@ use super::{
 };
 
 mod native;
-pub(super) use native::{minigame_stick, read, read_native, sample_for_frame, wheel_pointer_stick};
+pub(super) use native::{minigame_stick, read, read_native, release_preview, sample_for_frame, wheel_pointer_stick};
 
 /// Only once the runtime has started RICO on the title: the title subscribes nothing to its keyboard, so without RICO's relay no key reaches it.
 pub(super) fn native_input() -> bool {
@@ -32,6 +32,7 @@ fn right_button_down() -> bool {
 
 #[derive(Default)]
 struct Motion {
+    preview: Option<Preview>,
     pending: [f32; 2],
     velocity: [f32; 2],
     last_stick: [f32; 2],
@@ -166,6 +167,66 @@ impl MenuStepper {
     }
 }
 
+/// A shop preview springs back to the front on a neutral stick. Hold the
+/// deflection between mouse events. Reversing passes through centre before
+/// turning the other way, independent of how far the previous sweep went.
+#[derive(Default)]
+struct Preview {
+    travel: f32,
+    reverse: f32,
+    vertical: f32,
+}
+
+impl Preview {
+    const CENTRE: f32 = MenuStepper::STEP_X as f32;
+    const SIDE: f32 = 4.0 * Self::CENTRE;
+
+    fn move_by(&mut self, dx: i32, dy: i32, sensitivity: f32) {
+        // A held horizontal stick prevents the title from recentring pitch
+        // in the tattoo preview. Give a vertical sweep the whole stick.
+        if dy.unsigned_abs() > dx.unsigned_abs() {
+            self.vertical += dy as f32 * sensitivity;
+            if self.vertical.abs() >= Self::CENTRE {
+                *self = Self::default();
+            }
+            return;
+        }
+        if dx != 0 {
+            self.vertical = 0.0;
+        }
+        self.step(dx, sensitivity);
+    }
+
+    fn step(&mut self, dx: i32, sensitivity: f32) {
+        if dx == 0 {
+            return;
+        }
+        // Measure the net retreat from the end of the sweep. A few counts of
+        // jitter in either direction neither recenter nor restart the gesture.
+        let delta = dx as f32 * sensitivity;
+        let advance = self.reverse + delta;
+        if self.travel * advance < 0.0 {
+            self.reverse = advance;
+            if advance.abs() < 12.0 {
+                return;
+            }
+            self.travel = 0.0;
+        }
+        self.reverse = 0.0;
+        self.travel = (self.travel + advance).clamp(-Self::SIDE, Self::SIDE);
+    }
+
+    fn stick(&self) -> f32 {
+        // The title ignores small GameInput deflections. Start above its
+        // dead zone and limit the speed so a sweep settles at the side.
+        let distance = self.travel.abs() - Self::CENTRE;
+        if distance <= 0.0 {
+            return 0.0;
+        }
+        self.travel.signum() * (0.28 + 0.10 * distance / (Self::SIDE - Self::CENTRE))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WheelStick {
     x: f32,
@@ -254,8 +315,16 @@ fn wheel_slot_stick(pointer: (f32, f32)) -> (f32, f32) {
 }
 
 fn wheel_units(width: f32, height: f32) -> (f32, f32, f32) {
+    wheel_layout(width, height, pengvin_loader::ultrawide::live_output_aspect())
+}
+
+fn wheel_layout(width: f32, height: f32, aspect: Option<f32>) -> (f32, f32, f32) {
     let (width, height) = (width.max(1.0), height.max(1.0));
-    let unit = height.min(width * 9.0 / 16.0);
+    // The compositor fits the picture inside the window. The wheel then fits
+    // inside a centred 16:9 area of that picture. The pointer spans the window.
+    let aspect = aspect.unwrap_or(width / height);
+    let picture_h = height.min(width / aspect);
+    let unit = picture_h.min(picture_h * aspect * 9.0 / 16.0);
     (unit, width / unit / 2.0, height / unit / 2.0)
 }
 
@@ -365,6 +434,18 @@ fn unblocked(blocked: &mut u8, held: u8) -> u8 {
     held & !*blocked
 }
 
+/// Both the input poll and the frame sample must offer the same axes. Explicit
+/// menu stepping keeps the mouse outside the map, including in a preview.
+pub(super) fn menu_stick(map: bool, preview: bool, step: bool, [x, y]: [f32; 2]) -> Option<PadState> {
+    if map {
+        Some(PadState { left_x: x, left_y: y, ..Default::default() })
+    } else if preview && !step {
+        Some(PadState { right_x: x, right_y: y, ..Default::default() })
+    } else {
+        None
+    }
+}
+
 fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
     if pengvin_loader::turn::owns_mouse() && !pengvin_loader::keyboard_events::IN_MENU.load(Relaxed) && !in_wheel() {
         if aiming_cue() {
@@ -393,15 +474,10 @@ fn frame_pad(motion: &mut Motion, base: PadState) -> PadState {
             return pad;
         }
         if in_menu {
-            if in_map {
-                if right_x.abs() > pad.left_x.abs() {
-                    pad.left_x = right_x;
-                }
-                if right_y.abs() > pad.left_y.abs() {
-                    pad.left_y = right_y;
-                }
-            }
-            return pad;
+            let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Relaxed);
+            let x = motion.preview.as_ref().map_or(right_x, Preview::stick);
+            return menu_stick(in_map, preview, menu_mouse_step(), [x, right_y])
+                .map_or(base, |stick| merged(base, stick));
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.
         if right_x.abs() > pad.right_x.abs() {
@@ -427,6 +503,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_sweeps_hold_at_rest_and_reverse_through_centre() {
+        for sign in [-1, 1] {
+            let mut preview = Preview::default();
+            preview.move_by(sign * 160, 4, 1.0);
+            let side = preview.stick();
+            assert!((0.28..0.38).contains(&(side * sign as f32)));
+            for _ in 0..20 {
+                for dx in [0, -1, 1] {
+                    preview.step(sign * dx, 1.0);
+                    assert_eq!(preview.stick(), side);
+                }
+            }
+            for _ in 0..12 {
+                preview.step(-sign * 2, 1.0);
+                preview.step(sign, 1.0);
+            }
+            assert_eq!(preview.stick(), 0.0);
+            preview.step(-sign * 400, 1.0);
+            let other = preview.stick();
+            assert!(side * other < 0.0 && other.abs() > side.abs());
+            preview.step(sign * 400, 1.0);
+            assert_eq!(preview.stick(), -other);
+            for _ in 0..20 {
+                preview.step(-sign * 5, 2.0);
+            }
+            assert!(preview.stick() * other > 0.0);
+            preview.move_by(0, sign * 3, 1.0);
+            assert_ne!(preview.stick(), 0.0);
+            for _ in 0..4 {
+                preview.move_by(1, sign * 16, 1.0);
+            }
+            assert_eq!(preview.stick(), 0.0);
+            preview.step(-sign * 400, 1.0);
+            preview.step(sign * 40, 1.0);
+            assert_eq!(preview.stick(), 0.0);
+        }
+    }
+
+    #[test]
+    fn shop_preview_rotates_without_panning_or_overwriting_the_pad() {
+        let base = PadState { right_x: -0.9, left_y: 0.4, ..Default::default() };
+        for x in [-0.7, 0.7] {
+            let motion = [x, -0.3];
+            let rotate = menu_stick(false, true, false, motion).unwrap();
+            assert_eq!([rotate.right_x, rotate.right_y], motion);
+            let pad = merged(base, rotate);
+            assert_eq!([pad.left_x, pad.left_y, pad.right_x, pad.right_y], [0.0, 0.4, -0.9, -0.3]);
+            let pan = menu_stick(true, true, true, motion).unwrap();
+            assert_eq!([pan.left_x, pan.left_y, pan.right_x, pan.right_y], [x, -0.3, 0.0, 0.0]);
+            assert!(menu_stick(false, true, true, motion).is_none());
+            assert!(menu_stick(false, false, false, motion).is_none());
+        }
+        assert_eq!(merged(base, menu_stick(false, true, false, [0.0; 2]).unwrap()).right_x, -0.9);
+    }
+
+    #[test]
     fn the_wheel_pointer_picks_the_slot_it_points_at_in_gaps_and_past_the_wheel() {
         let cases = [
             ("middle", (0.0, 0.0), None),
@@ -443,6 +575,22 @@ mod tests {
         ];
         for (name, pointer, want) in cases {
             assert_eq!(slot_at(pointer), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn top_card_hint_stays_centred_in_the_displayed_picture() {
+        // Card centre measured at y=217 in the 960x720 picture, y=171 at 1280x720.
+        for (w, h, aspect, y) in [
+            (2560., 1440., Some(4. / 3.), 434.),
+            (960., 720., Some(4. / 3.), 217.),
+            (1280., 720., None, 171.),
+            (1280., 960., Some(16. / 9.), 291.),
+            (1920., 1080., Some(2560. / 1080.), 327.),
+        ] {
+            let (unit, _, half_h) = wheel_layout(w, h, aspect);
+            let hint = (half_h + WHEEL_MIDDLE.1 + WHEEL_SLOTS[2].1) * unit;
+            assert!((hint - y).abs() < 5., "{w}x{h} {aspect:?}: {hint}");
         }
     }
 }

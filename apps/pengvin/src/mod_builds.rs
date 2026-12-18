@@ -585,7 +585,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 
 /// PATH with rustup's folder in front, as install.sh has it: a launcher started from the
 /// application menu often has a PATH without it.
-fn search_path() -> OsString {
+pub(crate) fn search_path() -> OsString {
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())

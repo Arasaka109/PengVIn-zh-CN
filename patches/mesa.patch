@@ -3960,6 +3960,14 @@ index 6abb751..6a9a689 100644
  /* VK_EXT_descriptor_buffer */
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer, uint32_t bufferCount,
+@@ -17689,6 +18382,7 @@ radv_bind_compute_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader_
+    ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 128);
+ 
+    radv_emit_compute_shader(pdev, cs, shader, true);
++   radv_gfx12_emit_buffered_regs(device, cs);
+ 
+    /* Update push constants/indirect descriptors state. */
+    struct radv_descriptor_state *descriptors_state =
 diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
 index 5d2ebc6..8609e3e 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.h

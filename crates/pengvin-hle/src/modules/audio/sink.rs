@@ -1389,6 +1389,7 @@ impl AudioSink {
             "pengvin audio sink",
             0,
             move || {
+                pengvin_linux::thread::prefer_latency();
                 let mut backoff = initial_backoff;
                 let mut next_reopen: Option<Instant> = None;
                 let mut backend = match backend {

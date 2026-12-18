@@ -21,10 +21,20 @@ fn describe(found: &Found) {
     match found.kind {
         pad::Kind::SteamController2015 => println!("  kind:    Steam Controller (2015)"),
         pad::Kind::SteamController2026 => println!("  kind:    Steam Controller (2026)"),
+        pad::Kind::Ultimate2 => println!("  kind:    8BitDo Ultimate 2"),
         kind => println!("  kind:    {kind:?}"),
     }
     println!("  bus:     {}", bus_name(found.bus));
-    println!("  rumble:  {}", if found.rumble { "yes" } else { "no" });
+    println!(
+        "  rumble:  {}",
+        if found.rumble {
+            "yes"
+        } else if found.has_hid_rumble() {
+            "yes (hidraw)"
+        } else {
+            "no"
+        }
+    );
     if found.keyboard_joystick {
         println!("  left out: the joystick of a device that is also a keyboard, not a pad");
     }
@@ -34,6 +44,9 @@ fn describe(found: &Found) {
             found.kind,
             pad::Kind::SteamController2015 | pad::Kind::SteamController2026
         ) => {}
+        None if found.kind == pad::Kind::Ultimate2 => {
+            println!("  hidraw:  none (no hidraw rumble)");
+        }
         None => println!("  hidraw:  none (no output reports: triggers and light bar)"),
     }
     if let Some(problem) = pad::access_problem(found) {

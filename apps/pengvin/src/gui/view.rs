@@ -9,7 +9,7 @@ use pengvin_gui::{
     StepState,
 };
 
-use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL, MFG_DLL};
+use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_loader::frame_rate::Interval;
 use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
 
@@ -188,7 +188,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
-    let mfg = fsr_gen && fsr_path.join(MFG_DLL).is_file();
+    let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
@@ -196,8 +196,8 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
-        "display.fsr_paced" => fsr_gen && (!mfg || display.frame_generation_frames.get() == 2),
-        "display.mfg_lean" | "display.mfg_decisive" => mfg && display.frame_generation_frames.get() >= 3,
+        "display.fsr_paced" => fsr_gen && !mfg,
+        "display.mfg_lean" | "display.mfg_decisive" => mfg,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
         }
@@ -326,15 +326,13 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
             "display.frame_generation_frames" => {
                 entry.title = "Multiplier".into();
                 let labels = ["2×","3×","4×","5×","6×"];
-                // FSR: 2x alone, or up to 5x with the multi-frame generation shim (4 generated frames a dispatch).
-                let amd_only = fsr_gen && !mfg;
-                let count = if amd_only { 1 } else if fsr_gen { 4 } else { labels.len() };
+                let count = if fsr_gen { 4 } else { labels.len() };
                 if fsr_gen {
                     entry.value = Some(i64::from(display.frame_generation_frames.get()).min(count as i64 + 1).into());
                 }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
                     .map(|(i,label)| Choice::new(&(i+2),*label)).collect() };
-                entry.help = if amd_only { "FSR adds one frame per rendered frame." }
+                entry.help = if mfg && !Step::FsrMfg.installed(&resolved.settings) { "FSR Multi-Frame Generation installs before launch." }
                     else if fsr_gen { "Includes the rendered frame. The screen shows at most its refresh rate." }
                     else { "Includes the rendered frame. Limited by the driver and swapchain." };
             }
@@ -367,6 +365,18 @@ pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<SharedString> {
     model(items.into_iter().map(s).collect())
+}
+
+pub fn imported_saves(done: &pengvin_hle::modules::ImportedSaves) -> Result<String, String> {
+    let saves = |n: usize| if n == 1 { "1 save".to_owned() } else { format!("{n} saves") };
+    let backup = done.kept.as_deref().map(|kept| format!(" Backup: {}", short(kept))).unwrap_or_default();
+    match (done.imported, done.unchanged, done.failed) {
+        (0, 0, 0) => Err("No saves in that folder.".to_owned()),
+        (0, _, 0) => Ok("These saves are already here.".to_owned()),
+        (0, _, failed) => Err(format!("Couldn’t import {}.", saves(failed))),
+        (imported, _, 0) => Ok(format!("Imported {}.{backup}", saves(imported))),
+        (imported, _, failed) => Err(format!("Imported {}. Couldn’t import {failed}.{backup}", saves(imported))),
+    }
 }
 
 pub fn short(path: &Path) -> String {
@@ -540,6 +550,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
             Note::Settings(message) => ("Settings", message.as_str(), CheckAction::None),
+            Note::PageTables(_) => (
+                "amdgpu.vm_update_mode",
+                "Makes the title stutter. Remove it from the kernel command line.",
+                CheckAction::None,
+            ),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
         };

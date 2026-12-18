@@ -10,12 +10,17 @@ use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use object::read::{ReadCache, elf::ElfFile64};
 use object::{Architecture, Object, ObjectKind, ObjectSymbol, SymbolKind};
 use pengvin_core::paths;
 use serde::{Deserialize, Serialize};
+
+pub mod sources;
+
+use sources::SourceLink;
 
 pub const GITHUB_REPOSITORY: &str = "lobomfz/PengVIn";
 const GITHUB_CLONE_URL: &str = "https://github.com/lobomfz/PengVIn.git";
@@ -295,6 +300,13 @@ pub struct CatalogMod {
     pub upstream: String,
     #[serde(default)]
     pub prebuilt: Option<PrebuiltRelease>,
+    /// Index into `CatalogSnapshot::origins` of the source that lists this mod (0 = built-in).
+    #[serde(skip)]
+    pub origin: usize,
+    /// [`SourceLink::key`] of the added source that lists it; empty for the built-in catalog.
+    /// Matches [`InstalledRecord::origin`] when this mod was installed from the same source.
+    #[serde(skip)]
+    pub origin_key: String,
 }
 
 impl CatalogMod {
@@ -320,12 +332,96 @@ where
     }
 }
 
-/// A fetched catalog along with its source and commit SHA.
+/// One source listed in a snapshot: the built-in catalog (index 0) or a source the user added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// `None` for the built-in catalog.
+    pub link: Option<SourceLink>,
+    pub label: String,
+    pub commit: String,
+    /// The added source's checkout folder holding its `catalog.json` or `mod.toml`.
+    pub root: Option<PathBuf>,
+    pub single_mod: bool,
+    /// How many of its mods are listed (duplicates of earlier sources are left out).
+    pub listed: usize,
+    /// Why it could not be read, or which of its mods were left out.
+    pub problem: String,
+}
+
+/// A fetched catalog along with its source and commit SHA, merged with the user's added sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSnapshot {
     pub source: SourceKind,
     pub commit: String,
     pub catalog: Catalog,
+    /// Index 0 is the built-in catalog; the rest are added sources in the order they were added.
+    pub origins: Vec<Origin>,
+}
+
+impl CatalogSnapshot {
+    /// A snapshot holding only the built-in catalog.
+    pub fn builtin(source: SourceKind, commit: String, catalog: Catalog) -> Self {
+        let listed = catalog.mods.len();
+        Self {
+            source,
+            commit: commit.clone(),
+            catalog,
+            origins: vec![Origin {
+                link: None,
+                label: builtin_label(source),
+                commit,
+                root: None,
+                single_mod: false,
+                listed,
+                problem: String::new(),
+            }],
+        }
+    }
+
+    pub fn origin_of(&self, item: &CatalogMod) -> Option<&Origin> {
+        self.origins.get(item.origin)
+    }
+
+    /// Appends an added source's mods, leaving out ids an earlier source already lists.
+    pub fn merge(&mut self, mut origin: Origin, catalog: Catalog) {
+        let index = self.origins.len();
+        let key = origin.link.as_ref().map(SourceLink::key).unwrap_or_default();
+        let mut skipped = Vec::new();
+        for mut item in catalog.mods {
+            if self.catalog.get(&item.id).is_some() {
+                skipped.push(item.id);
+                continue;
+            }
+            item.origin = index;
+            item.origin_key.clone_from(&key);
+            self.catalog.mods.push(item);
+            origin.listed += 1;
+        }
+        if !skipped.is_empty() {
+            origin.problem = format!("Already listed elsewhere, left out: {}.", skipped.join(", "));
+        }
+        self.origins.push(origin);
+    }
+
+    /// Records an added source that could not be read.
+    pub fn add_failed(&mut self, link: SourceLink, problem: String) {
+        self.origins.push(Origin {
+            label: link.label(),
+            link: Some(link),
+            commit: String::new(),
+            root: None,
+            single_mod: false,
+            listed: 0,
+            problem,
+        });
+    }
+}
+
+fn builtin_label(source: SourceKind) -> String {
+    match source {
+        SourceKind::GitHub => format!("PengVIn catalog · github.com/{GITHUB_REPOSITORY}"),
+        SourceKind::Radicle => format!("PengVIn catalog · rad:{RADICLE_RID}"),
+    }
 }
 
 /// Written into `<mods_root>/<id>/.pengvin-browser.json` so the browser can detect updates.
@@ -344,6 +440,9 @@ pub struct InstalledRecord {
     pub method: InstallMethod,
     #[serde(default)]
     pub prebuilt_sha256: String,
+    /// The added source it came from ([`SourceLink::key`]); empty for the built-in catalog.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,7 +540,8 @@ pub fn read_record(mods_root: &Path, id: &str) -> Option<InstalledRecord> {
 ///
 /// Source-built mods compare `version` and per-mod `source_tree` (so unrelated commits to other
 /// mods on the `mods` branch never trigger false update alerts). Prebuilt mods compare `version`
-/// and `prebuilt.sha256`.
+/// and `prebuilt.sha256`. A mod installed from a different source than the one listing `item`
+/// is reported as installed but not managed, so no update replaces it with the other source's.
 pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
     let folder = mods_root.join(&item.id);
     let lib_present = folder.join(&item.library).is_file() && folder.join("mod.toml").is_file();
@@ -449,6 +549,9 @@ pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
         return ModStatus::NotInstalled;
     }
     if let Some(record) = read_record(mods_root, &item.id) {
+        if record.origin != item.origin_key {
+            return ModStatus::Installed { version: record.version, managed: false };
+        }
         let version_changed = !item.version.is_empty() && record.version != item.version;
         let prebuilt_changed = record.method == InstallMethod::Prebuilt
             && item.prebuilt.as_ref().is_some_and(|p| {
@@ -594,6 +697,98 @@ pub fn fetch_catalog(source: SourceKind) -> Result<CatalogSnapshot> {
         SourceKind::GitHub => fetch_catalog_github(),
         SourceKind::Radicle => fetch_catalog_radicle(),
     }
+}
+
+/// Fetches the added sources in `links` into their checkouts under `cache`, one result per link.
+///
+/// They are fetched under the build lock, so an install never builds from a checkout being fetched;
+/// checkouts of sources not in `links` are deleted under it when `prune` is set, which callers do
+/// only when every line of the sources file was read. With nothing to fetch or delete, the lock
+/// (and a running build) is not waited on. Setting `cancel` stops the fetches, so a newer load does
+/// not wait on the lock behind a seed that never answers.
+fn fetch_added(
+    cache: &Path,
+    links: &[SourceLink],
+    prune: bool,
+    cancel: &AtomicBool,
+) -> Vec<Result<sources::FetchedSource>> {
+    if links.is_empty() && !(prune && sources::has_stale_checkouts(cache, links)) {
+        return Vec::new();
+    }
+    let failed = |why: String| links.iter().map(|_| Err(anyhow::anyhow!("{why}"))).collect();
+    let _lock = match BuildLock::acquire(cache) {
+        Ok(lock) => lock,
+        Err(why) => return failed(format!("{why:#}")),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return failed("stopped".to_owned());
+    }
+    if prune {
+        sources::prune_checkouts(cache, links);
+    }
+    let token = links
+        .iter()
+        .any(|link| link.kind() == SourceKind::GitHub)
+        .then(github_token)
+        .flatten()
+        .is_some();
+    std::thread::scope(|inner| {
+        let jobs: Vec<_> = links
+            .iter()
+            .map(|link| inner.spawn(move || sources::fetch(cache, link, token, cancel)))
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap_or_else(|_| Err(anyhow::anyhow!("fetch panicked"))))
+            .collect()
+    })
+}
+
+/// Fetches the built-in catalog from `source` and every added source in `links`, merged into one
+/// snapshot. A source that cannot be read is recorded with its problem instead of failing the rest.
+/// See [`fetch_added`] for `prune` and `cancel`.
+pub fn fetch_all(source: SourceKind, links: &[SourceLink], prune: bool, cancel: &AtomicBool) -> CatalogSnapshot {
+    let cache = browser_cache_dir();
+    std::thread::scope(|scope| {
+        let builtin = scope.spawn(|| fetch_catalog(source));
+        let added = scope.spawn(|| fetch_added(&cache, links, prune, cancel));
+
+        let mut snapshot = match builtin.join() {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(why)) => {
+                let mut empty = CatalogSnapshot::builtin(
+                    source,
+                    String::new(),
+                    Catalog { schema_version: 1, ..Catalog::default() },
+                );
+                empty.origins[0].problem = format!("{why:#}");
+                empty
+            }
+            Err(_) => {
+                let mut empty = CatalogSnapshot::builtin(source, String::new(), Catalog::default());
+                empty.origins[0].problem = "catalog fetch panicked".into();
+                empty
+            }
+        };
+        let fetched = added.join().unwrap_or_default();
+        for (link, result) in links.iter().zip(fetched) {
+            match result {
+                Ok(found) => snapshot.merge(
+                    Origin {
+                        label: link.label(),
+                        link: Some(link.clone()),
+                        commit: found.commit,
+                        root: Some(found.root),
+                        single_mod: found.contents == sources::Contents::SingleMod,
+                        listed: 0,
+                        problem: String::new(),
+                    },
+                    found.catalog,
+                ),
+                Err(why) => snapshot.add_failed(link.clone(), format!("{why:#}")),
+            }
+        }
+        snapshot
+    })
 }
 
 fn github_token() -> Option<String> {
@@ -759,7 +954,7 @@ fn fetch_catalog_github() -> Result<CatalogSnapshot> {
     let mut catalog = Catalog::parse(&body)?;
     let trees = fetch_github_trees(&commit, token.as_deref());
     catalog.apply_source_trees(&trees);
-    Ok(CatalogSnapshot { source: SourceKind::GitHub, commit, catalog })
+    Ok(CatalogSnapshot::builtin(SourceKind::GitHub, commit, catalog))
 }
 
 #[derive(Deserialize)]
@@ -788,6 +983,17 @@ fn radicle_home() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| paths::home().join(".radicle"))
+}
+
+fn radicle_cli() -> PathBuf {
+    let mut folders = vec![radicle_home().join("bin")];
+    folders.extend(std::env::split_paths(&crate::mod_builds::search_path()));
+    let holds = |folder: &PathBuf, program: &str| folder.is_absolute() && folder.join(program).is_file();
+    folders
+        .iter()
+        .find(|folder| holds(folder, "rad") && holds(folder, "git-remote-rad"))
+        .or_else(|| folders.iter().find(|folder| holds(folder, "rad")))
+        .map_or_else(|| PathBuf::from("rad"), |folder| folder.join("rad"))
 }
 
 fn local_radicle_store() -> Option<PathBuf> {
@@ -829,7 +1035,9 @@ fn fetch_radicle_seed_trees(commit: &str) -> HashMap<String, String> {
 fn fetch_catalog_radicle_local(store: &Path) -> Option<CatalogSnapshot> {
     // Best-effort sync when `rad` is installed; ignore errors if offline or daemon is stopped.
     let _ = Command::new("timeout")
-        .args(["-k", "2", "15", "rad", "sync", "--fetch", &format!("rad:{RADICLE_RID}")])
+        .args(["-k", "2", "15"])
+        .arg(radicle_cli())
+        .args(["sync", "--fetch", &format!("rad:{RADICLE_RID}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -848,7 +1056,7 @@ fn fetch_catalog_radicle_local(store: &Path) -> Option<CatalogSnapshot> {
     if let Ok(ls) = git_output(store, &["ls-tree", &commit]) {
         catalog.apply_source_trees(&parse_git_ls_tree(&ls));
     }
-    Some(CatalogSnapshot { source: SourceKind::Radicle, commit, catalog })
+    Some(CatalogSnapshot::builtin(SourceKind::Radicle, commit, catalog))
 }
 
 fn fetch_catalog_radicle() -> Result<CatalogSnapshot> {
@@ -888,7 +1096,7 @@ fn fetch_catalog_radicle() -> Result<CatalogSnapshot> {
     let mut catalog = Catalog::parse(&body)?;
     let trees = fetch_radicle_seed_trees(&commit);
     catalog.apply_source_trees(&trees);
-    Ok(CatalogSnapshot { source: SourceKind::Radicle, commit, catalog })
+    Ok(CatalogSnapshot::builtin(SourceKind::Radicle, commit, catalog))
 }
 
 fn browser_cache_dir() -> PathBuf {
@@ -954,11 +1162,11 @@ fn sync_source(source: SourceKind, checkout: &Path, expected_commit: &str) -> Re
     Ok(head.trim().to_owned())
 }
 
-fn resolve_source_tree(checkout: &Path, item: &CatalogMod) -> String {
+fn resolve_source_tree(root: &Path, item: &CatalogMod) -> String {
     if !item.path.is_empty()
-        && let Ok(tree) = git_output(checkout, &["rev-parse", &format!("HEAD:{}", item.path)])
+        && let Some(tree) = sources::tree_oid(root, &item.path)
     {
-        return tree.trim().to_owned();
+        return tree;
     }
     item.source_tree.clone()
 }
@@ -1036,10 +1244,13 @@ fn parse_cargo_cdylib_artifact(stdout: &str, expected_library: &str) -> Option<P
     fallback
 }
 
+/// `quick` is defined by the `mods` branch workspace; other repositories only have the standard
+/// profiles, so mods from added sources build with `release`.
 fn build_mod_artifact(
     checkout: &Path,
     target_dir: &Path,
     item: &CatalogMod,
+    profile: &str,
     log: &Path,
 ) -> Result<PathBuf> {
     ensure!(item.has_source(), "{} does not include source code in the mods branch", item.name);
@@ -1074,7 +1285,7 @@ fn build_mod_artifact(
     cargo
         .current_dir(checkout)
         .env("PATH", &path)
-        .args(["build", "--profile", BUILD_PROFILE, "--message-format=json-render-diagnostics"]);
+        .args(["build", "--profile", profile, "--message-format=json-render-diagnostics"]);
     if has_lockfile {
         cargo.arg("--locked");
     }
@@ -1099,7 +1310,7 @@ fn build_mod_artifact(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let discovered = parse_cargo_cdylib_artifact(&stdout, &item.library);
-    let expected = target_dir.join(BUILD_PROFILE).join(&item.library);
+    let expected = target_dir.join(profile).join(&item.library);
     let artifact = discovered
         .filter(|p| p.is_file())
         .or_else(|| expected.is_file().then_some(expected))
@@ -1107,8 +1318,9 @@ fn build_mod_artifact(
     Ok(artifact)
 }
 
-/// Ensures `mods_root/<id>` is not owned by `mod_builds` (`.pengvin-build`) and no loose `.so`
-/// file in `mods_root` would collide and load the same mod twice.
+/// Ensures `mods_root/<id>` is not owned by `mod_builds` (`.pengvin-build`), was not installed
+/// from a different source than the one listing `item`, and no loose `.so` file in `mods_root`
+/// would collide and load the same mod twice.
 fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
     let dest = mods_root.join(&item.id);
     if let Ok(meta) = fs::symlink_metadata(&dest) {
@@ -1121,6 +1333,19 @@ fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
             bail!(
                 "{} is managed by PengVIn's built-in mods and cannot be overwritten by the Mod Browser.",
                 item.name
+            );
+        }
+        if let Some(record) = read_record(mods_root, &item.id)
+            && record.origin != item.origin_key
+        {
+            let from = |key: &str| {
+                if key.is_empty() { "PengVIn's catalog".to_owned() } else { key.to_owned() }
+            };
+            bail!(
+                "{} is installed from {}, not {}. Remove it first to install this one.",
+                item.name,
+                from(&record.origin),
+                from(&item.origin_key)
             );
         }
     }
@@ -1365,8 +1590,7 @@ pub(crate) fn install_prebuilt_file(
     item: &CatalogMod,
     prebuilt: &PrebuiltRelease,
     mods_root: &Path,
-    commit: &str,
-    source: SourceKind,
+    from: Provenance<'_>,
 ) -> Result<()> {
     ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
     ensure!(is_safe_segment(&item.library), "invalid library {:?}", item.library);
@@ -1429,12 +1653,13 @@ pub(crate) fn install_prebuilt_file(
         let record = InstalledRecord {
             id: item.id.clone(),
             version: item.version.clone(),
-            commit: commit.to_owned(),
+            commit: from.commit.to_owned(),
             source_tree: String::new(),
-            source,
+            source: from.source,
             requires: item.requires.clone(),
             method: InstallMethod::Prebuilt,
             prebuilt_sha256: prebuilt.sha256.to_ascii_lowercase(),
+            origin: from.origin.to_owned(),
         };
         fs::write(staging.join(RECORD_FILE), serde_json::to_string_pretty(&record)?)?;
         Ok(())
@@ -1539,9 +1764,8 @@ pub(crate) fn stage_package(
     library_path: &Path,
     item: &CatalogMod,
     mods_root: &Path,
-    commit: &str,
     source_tree: &str,
-    source: SourceKind,
+    from: Provenance<'_>,
 ) -> Result<()> {
     ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
     ensure!(is_safe_segment(&item.library), "invalid library {:?}", item.library);
@@ -1556,28 +1780,33 @@ pub(crate) fn stage_package(
     fs::create_dir_all(&staging).with_context(|| staging.display().to_string())?;
 
     let stage_result = (|| -> Result<()> {
-        fs::copy(&manifest_src, staging.join("mod.toml"))
-            .with_context(|| manifest_src.display().to_string())?;
-        fs::copy(library_path, staging.join(&item.library))
-            .with_context(|| library_path.display().to_string())?;
+        // Runtime assets first; the library just built and the manifest go in last, so a file of
+        // the same name committed beside the source never replaces them.
+        let disabled_lib = format!("{}.disabled", item.library);
         for entry in fs::read_dir(mod_source_dir).with_context(|| mod_source_dir.display().to_string())? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
-            if skip_runtime_entry(name_str) {
+            if skip_runtime_entry(name_str) || name_str == item.library || name_str == disabled_lib {
                 continue;
             }
             copy_tree(&entry.path(), &staging.join(&name))?;
         }
+        fs::copy(&manifest_src, staging.join("mod.toml"))
+            .with_context(|| manifest_src.display().to_string())?;
+        let staged_lib = staging.join(&item.library);
+        fs::copy(library_path, &staged_lib).with_context(|| library_path.display().to_string())?;
+        verify_elf_mod(&staged_lib).with_context(|| format!("{} did not build a PengVIn mod", item.name))?;
         let record = InstalledRecord {
             id: item.id.clone(),
             version: item.version.clone(),
-            commit: commit.to_owned(),
+            commit: from.commit.to_owned(),
             source_tree: source_tree.to_owned(),
-            source,
+            source: from.source,
             requires: item.requires.clone(),
             method: InstallMethod::Source,
             prebuilt_sha256: String::new(),
+            origin: from.origin.to_owned(),
         };
         let record_json = serde_json::to_string_pretty(&record)?;
         fs::write(staging.join(RECORD_FILE), record_json)?;
@@ -1590,6 +1819,22 @@ pub(crate) fn stage_package(
     }
 
     swap_staged_dir(&staging, mods_root, &item.id)
+}
+
+/// Where an installed mod came from, as written to its `.pengvin-browser.json`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Provenance<'a> {
+    pub commit: &'a str,
+    pub source: SourceKind,
+    /// Canonical link of the added source; empty for the built-in catalog.
+    pub origin: &'a str,
+}
+
+impl Provenance<'static> {
+    #[cfg(test)]
+    fn builtin(commit: &'static str, source: SourceKind) -> Self {
+        Self { commit, source, origin: "" }
+    }
 }
 
 /// Acquires an exclusive advisory lock file for browser builds/installs.
@@ -1651,17 +1896,50 @@ pub fn install_mod(
     let checkout = cache.join("source");
     let target_dir = cache.join("target");
 
-    let needs_source = plan.build_order.iter().any(|item| select_prebuilt(item, mode).is_none());
-    let commit = if needs_source {
-        on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
-        sync_source(snapshot.source, &checkout, &snapshot.commit)?
-    } else {
-        snapshot.commit.clone()
-    };
+    // Each source a planned mod builds from is synced once, to its own checkout: (checkout, folder
+    // its catalog paths are relative to, commit).
+    let mut synced: HashMap<usize, (PathBuf, PathBuf, String)> = HashMap::new();
+    let mut token: Option<bool> = None;
+    for item in &plan.build_order {
+        if select_prebuilt(item, mode).is_some() || synced.contains_key(&item.origin) {
+            continue;
+        }
+        let origin = snapshot
+            .origin_of(item)
+            .with_context(|| format!("{} has no source", item.name))?;
+        let synced_root = match &origin.link {
+            None => {
+                on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
+                let commit = sync_source(snapshot.source, &checkout, &snapshot.commit)?;
+                (checkout.clone(), checkout.clone(), commit)
+            }
+            Some(link) => {
+                on_progress(format!("Syncing {}…", link.label()));
+                let repo = sources::checkout_dir(&cache, link);
+                let up_to_date = repo.join(".git").exists()
+                    && git_output(&repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == origin.commit);
+                let commit = if up_to_date {
+                    origin.commit.clone()
+                } else {
+                    let token = *token.get_or_insert_with(|| github_token().is_some());
+                    sources::sync(&repo, link, token, &AtomicBool::new(false))?
+                };
+                let root = origin.root.clone().unwrap_or_else(|| repo.clone());
+                (repo, root, commit)
+            }
+        };
+        synced.insert(item.origin, synced_root);
+    }
 
     let total = plan.build_order.len();
     let mut installed_names = Vec::with_capacity(total);
     for (idx, item) in plan.build_order.iter().enumerate() {
+        let origin = snapshot.origin_of(item);
+        let origin_key = item.origin_key.clone();
+        let origin_kind = origin
+            .and_then(|o| o.link.as_ref())
+            .map_or(snapshot.source, SourceLink::kind);
+        let origin_commit = origin.map_or(snapshot.commit.as_str(), |o| o.commit.as_str());
         if let Some(prebuilt) = select_prebuilt(item, mode) {
             let url = prebuilt.download_url()?;
             on_progress(format!(
@@ -1680,22 +1958,26 @@ pub fn install_mod(
             let downloaded = dl_dir.path().join(format!("{}.{ext}", item.id));
             curl_download_public(&url, &downloaded)?;
             on_progress(format!("Verifying & installing {} ({}/{})…", item.name, idx + 1, total));
-            install_prebuilt_file(&downloaded, item, prebuilt, mods_root, &commit, snapshot.source)?;
+            let from = Provenance { commit: origin_commit, source: origin_kind, origin: &origin_key };
+            install_prebuilt_file(&downloaded, item, prebuilt, mods_root, from)?;
         } else {
+            let (repo, root, commit) = synced
+                .get(&item.origin)
+                .with_context(|| format!("{} was not synced", item.name))?;
+            // Nothing the build reads or the package copies may lead out of the checkout.
+            let mod_dir = root.join(&item.path);
+            sources::contained(repo, &mod_dir)?;
+            sources::contained(repo, &mod_dir.join("mod.toml"))?;
+            let cargo_dir = if item.workspace { root.as_path() } else { mod_dir.as_path() };
+            sources::contained(repo, &cargo_dir.join("Cargo.toml"))?;
             on_progress(format!("Building {} ({}/{})…", item.name, idx + 1, total));
             let log = cache.join(format!("build-{}.log", item.id));
-            let artifact = build_mod_artifact(&checkout, &target_dir, item, &log)?;
-            let source_tree = resolve_source_tree(&checkout, item);
+            let profile = if origin_key.is_empty() { BUILD_PROFILE } else { "release" };
+            let artifact = build_mod_artifact(root, &target_dir, item, profile, &log)?;
+            let source_tree = resolve_source_tree(root, item);
             on_progress(format!("Installing {} ({}/{})…", item.name, idx + 1, total));
-            stage_package(
-                &checkout.join(&item.path),
-                &artifact,
-                item,
-                mods_root,
-                &commit,
-                &source_tree,
-                snapshot.source,
-            )?;
+            let from = Provenance { commit, source: origin_kind, origin: &origin_key };
+            stage_package(&mod_dir, &artifact, item, mods_root, &source_tree, from)?;
         }
         installed_names.push(item.name.clone());
     }
@@ -1855,6 +2137,7 @@ mod tests {
             requires: item.requires.clone(),
             method: InstallMethod::Source,
             prebuilt_sha256: String::new(),
+            origin: String::new(),
         };
         fs::write(dir.join(RECORD_FILE), serde_json::to_string(&rec).unwrap()).unwrap();
     }
@@ -1866,6 +2149,22 @@ mod tests {
         assert_eq!(SourceKind::pick_for(true, true, false), SourceKind::GitHub);
         assert_eq!(SourceKind::pick_for(false, false, true), SourceKind::GitHub);
         assert_eq!(SourceKind::pick_for(false, false, false), SourceKind::Radicle);
+    }
+
+    #[test]
+    fn added_checkouts_are_deleted_only_when_pruning() {
+        let cache = tempfile::tempdir().unwrap();
+        let link = SourceLink::parse("https://github.com/me/stuff").unwrap();
+        let checkout = sources::checkout_dir(cache.path(), &link);
+        fs::create_dir_all(&checkout).unwrap();
+        let never = AtomicBool::new(false);
+
+        assert!(fetch_added(cache.path(), &[], false, &never).is_empty());
+        assert!(checkout.is_dir(), "a sources file not read in full deletes nothing");
+
+        // Once the last source is removed from a file that reads, its checkout goes.
+        assert!(fetch_added(cache.path(), &[], true, &never).is_empty());
+        assert!(!checkout.exists());
     }
 
     #[test]
@@ -2027,14 +2326,14 @@ mod tests {
         // Wrong SHA-256 must fail before extracting anything.
         let mut wrong_prebuilt = good_prebuilt.clone();
         wrong_prebuilt.sha256 = "0".repeat(64);
-        let err = install_prebuilt_file(&archive, palmshift, &wrong_prebuilt, &mods_root, "commit1", SourceKind::Radicle)
+        let err = install_prebuilt_file(&archive, palmshift, &wrong_prebuilt, &mods_root, Provenance::builtin("commit1", SourceKind::Radicle))
             .unwrap_err()
             .to_string();
         assert!(err.contains("SHA-256 mismatch"), "got: {err}");
         assert!(!mods_root.join("palmshift").exists());
 
         // Matching SHA-256 + valid ELF installs cleanly and records InstallMethod::Prebuilt.
-        install_prebuilt_file(&archive, palmshift, &good_prebuilt, &mods_root, "commit1", SourceKind::Radicle).unwrap();
+        install_prebuilt_file(&archive, palmshift, &good_prebuilt, &mods_root, Provenance::builtin("commit1", SourceKind::Radicle)).unwrap();
         assert!(mods_root.join("palmshift/mod.toml").is_file());
         assert!(mods_root.join("palmshift/libpalmshift.so").is_file());
         assert!(mods_root.join("palmshift/assets/cars.png").is_file());
@@ -2070,7 +2369,7 @@ mod tests {
             sha256: crate::setup::tool::sha256_of(&raw_so).unwrap(),
             size: fs::metadata(&raw_so).unwrap().len(),
         };
-        install_prebuilt_file(&raw_so, addon, &raw_prebuilt, &mods_root, "commit1", SourceKind::Radicle).unwrap();
+        install_prebuilt_file(&raw_so, addon, &raw_prebuilt, &mods_root, Provenance::builtin("commit1", SourceKind::Radicle)).unwrap();
         assert!(mods_root.join("community-addon/libcommunity_addon.so").is_file());
         let synthesized = fs::read_to_string(mods_root.join("community-addon/mod.toml")).unwrap();
         assert!(synthesized.contains("libcommunity_addon.so"));
@@ -2095,7 +2394,7 @@ mod tests {
             sha256: crate::setup::tool::sha256_of(&bad_archive).unwrap(),
             ..good_prebuilt
         };
-        let err = install_prebuilt_file(&bad_archive, palmshift, &bad_prebuilt, &mods_root, "commit1", SourceKind::Radicle)
+        let err = install_prebuilt_file(&bad_archive, palmshift, &bad_prebuilt, &mods_root, Provenance::builtin("commit1", SourceKind::Radicle))
             .unwrap_err()
             .to_string();
         assert!(err.contains("ELF"), "expected ELF rejection, got: {err}");
@@ -2184,13 +2483,16 @@ mod tests {
         fs::write(src.join("CHANGELOG.md"), "# changes\n").unwrap();
         fs::write(src.join("assets/icons/app.png"), b"png").unwrap();
 
+        // A library committed beside the source must not replace the one just built.
+        fs::write(src.join("libvise.so"), b"committed").unwrap();
         let built_lib = tmp.path().join("libvise.so");
-        fs::write(&built_lib, b"elf-bytes").unwrap();
+        let built = crate::gui::kerosene_test_library("VISE", "Piixell");
+        fs::write(&built_lib, &built).unwrap();
 
-        stage_package(&src, &built_lib, vise, &mods_root, "commit123", "tree123", SourceKind::GitHub).unwrap();
+        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("commit123", SourceKind::GitHub)).unwrap();
         let installed = mods_root.join("vise");
         assert!(installed.join("mod.toml").is_file());
-        assert!(installed.join("libvise.so").is_file());
+        assert_eq!(fs::read(installed.join("libvise.so")).unwrap(), built);
         assert!(installed.join("assets/icons/app.png").is_file());
         assert!(installed.join("README.md").is_file(), "README.md must be preserved for the Mods page viewer");
         assert!(installed.join(RECORD_FILE).is_file());

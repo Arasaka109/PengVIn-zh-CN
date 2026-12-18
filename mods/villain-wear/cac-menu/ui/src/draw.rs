@@ -80,14 +80,20 @@ impl App {
         let open = self.strip_for.is_some() && self.area().is_some();
         let keep = if in_strip { "Keep" } else if on_variations || mouse_on_variations { "Variations" } else { "Keep" };
         let back = if in_strip || open { "Close" } else { "Revert" };
-        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Hold click", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs"), ("F3", "Close")];
+        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Hold click", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs")];
+        if let Some(key) = &self.toggle_key {
+            kb.push((key, "Close"));
+        }
         let b = |x: PadButton| pad_label(self.pad_style, x);
-        let close = format!("{}+Down", b(PadButton::Lb));
+        let close = self.toggle_pad.iter().map(|&x| b(x)).collect::<Vec<_>>().join("+");
         let tabs = format!("{} {}", b(PadButton::Lb), b(PadButton::Rb));
         let undo = format!("{} {}", b(PadButton::X), b(PadButton::Y));
         let hold_a = format!("Hold {}", b(PadButton::A));
         let hold_menu = format!("Hold {}", b(PadButton::Menu));
-        let mut pad: Vec<(&str, &str)> = vec![(b(PadButton::A), keep), (&hold_a, "Combine"), (b(PadButton::B), back), (&undo, "Undo / Redo"), (&hold_menu, "Wear"), (&tabs, "Tabs"), (b(PadButton::View), "Categories"), (&close, "Close")];
+        let mut pad: Vec<(&str, &str)> = vec![(b(PadButton::A), keep), (&hold_a, "Combine"), (b(PadButton::B), back), (&undo, "Undo / Redo"), (&hold_menu, "Wear"), (&tabs, "Tabs"), (b(PadButton::View), "Categories")];
+        if !close.is_empty() {
+            pad.push((&close, "Close"));
+        }
         // the Wear hint goes first when a row would run past the shell's left edge (small window, large scale)
         for row in [&mut kb, &mut pad] {
             if Self::hint_row_w(g, row) > right - left {

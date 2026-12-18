@@ -5,12 +5,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 
+use cac_ui::app::PadButton;
 use pengvin_mod::Host;
 use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::input::{
-    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_DPAD_LEFT, PAD_DPAD_UP, PAD_LEFT_SHOULDER,
-    PAD_RIGHT_SHOULDER, VK_6, VK_C, VK_CONTROL, VK_F5, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
-    VK_MULTIPLY, VK_OEM_5, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_V,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_A, PAD_B, PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT,
+    PAD_DPAD_UP, PAD_LEFT_SHOULDER, PAD_LEFT_THUMB, PAD_MENU, PAD_RIGHT_SHOULDER, PAD_RIGHT_THUMB,
+    PAD_VIEW, PAD_X, PAD_Y, VK_6, VK_C, VK_CONTROL, VK_F5, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_MENU, VK_MULTIPLY, VK_OEM_5, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_V,
 };
 
 pub const ID_TOGGLE_STUDIO: &str = "toggle_studio";
@@ -215,6 +217,46 @@ pub fn format_toggle_studio_binding() -> Option<String> {
         return None;
     }
     crate::host()?.actions_ext().format_binding(id)
+}
+
+const PAD_HINT_ORDER: [(u32, PadButton); 14] = [
+    (PAD_MENU, PadButton::Menu),
+    (PAD_VIEW, PadButton::View),
+    (PAD_LEFT_THUMB, PadButton::Ls),
+    (PAD_RIGHT_THUMB, PadButton::Rs),
+    (PAD_LEFT_SHOULDER, PadButton::Lb),
+    (PAD_RIGHT_SHOULDER, PadButton::Rb),
+    (PAD_A, PadButton::A),
+    (PAD_B, PadButton::B),
+    (PAD_X, PadButton::X),
+    (PAD_Y, PadButton::Y),
+    (PAD_DPAD_UP, PadButton::Up),
+    (PAD_DPAD_DOWN, PadButton::Down),
+    (PAD_DPAD_LEFT, PadButton::Left),
+    (PAD_DPAD_RIGHT, PadButton::Right),
+];
+
+pub fn toggle_studio_binding() -> Option<(KeyChord, PadChord)> {
+    let id = TOGGLE_STUDIO_ID.load(Acquire);
+    if id == 0 {
+        return None;
+    }
+    crate::host()?.actions_ext().get_binding(id)
+}
+
+pub fn toggle_studio_hint((key, pad): (KeyChord, PadChord)) -> (Option<String>, Vec<PadButton>) {
+    let key_label = format_toggle_studio_binding()
+        .filter(|_| key.is_bound())
+        .map(|label| match label.split_once(" / ") {
+            Some((key_only, _)) if pad.is_bound() => key_only.to_owned(),
+            _ => label,
+        });
+    let buttons = PAD_HINT_ORDER
+        .iter()
+        .filter(|(bit, _)| pad.buttons & bit != 0)
+        .map(|&(_, button)| button)
+        .collect();
+    (key_label, buttons)
 }
 
 /// Live held check for a keyboard chord using the host's live held-key state.

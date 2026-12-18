@@ -63,6 +63,9 @@ fn main() {
         archive.display().to_string(),
         "-Wl,--no-whole-archive".to_owned(),
         "-lstdc++".to_owned(),
+        // Kerosene's float maths (sincosf, atan2f, fmodf, roundf) is libm's; nothing else on the
+        // link line is guaranteed to bring libm in after the archive.
+        "-lm".to_owned(),
         // Every symbol resolves inside the library or against libc, libm, libgcc_s and libstdc++.
         "-Wl,-z,defs".to_owned(),
     ] {

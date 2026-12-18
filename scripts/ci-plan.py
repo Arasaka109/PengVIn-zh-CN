@@ -9,7 +9,7 @@ tell. Scheduled runs on main always test everything, so a dependency this misses
 Usage: ci-plan.py CHANGED_FILES_LIST
 Prints `key=value` lines for $GITHUB_OUTPUT:
   shader     true when the translator job runs (pengvin-shader)
-  gpu        true when the lavapipe job runs (pengvin-gpu)
+  gpu        true when the lavapipe job runs (pengvin-gpu, pengvin-vk)
   workspace  cargo arguments selecting the workspace job's packages; empty skips the job
 """
 
@@ -22,7 +22,7 @@ IGNORED_PREFIXES = ("docs/",)
 IGNORED_SUFFIXES = (".md",)
 
 # Packages with jobs of their own.
-OWN_JOBS = ("pengvin-shader", "pengvin-gpu")
+OWN_JOBS = ("pengvin-shader", "pengvin-gpu", "pengvin-vk")
 
 # Files a package compiles in from outside its own folder and its dependencies' folders
 # (include_bytes!, include_str!, #[path]). Files outside every package already test everything.
@@ -100,7 +100,7 @@ def main():
         return
 
     print(f"shader={str('pengvin-shader' in tested).lower()}")
-    print(f"gpu={str('pengvin-gpu' in tested).lower()}")
+    print(f"gpu={str(bool(tested & {'pengvin-gpu', 'pengvin-vk'})).lower()}")
     rest = sorted(tested - set(OWN_JOBS))
     print("workspace=" + " ".join(f"-p {name}" for name in rest))
     print(f"Testing: {', '.join(sorted(tested)) or 'nothing'}", file=sys.stderr)

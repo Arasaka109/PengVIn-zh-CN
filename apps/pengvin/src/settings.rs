@@ -21,11 +21,13 @@ use pengvin_loader::graphics_settings::Graphics;
 use pengvin_loader::resolution::{Fsr4, Fsr4Preset, Output, RenderScale, Upscaler};
 use pengvin_loader::route::{Aim, Clock, Route, SPIN_TURN_MS, SpinStick, Wheel};
 use pengvin_win32::settings::{Monitor, WindowSystem};
+use rico::pad::layout::Button;
 use rico::settings::{KeyBinds, Rico, Style};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::run::failure::Failure;
 
+pub(crate) mod aside;
 pub(crate) mod experiments;
 pub(crate) mod layout;
 pub(crate) mod retired;
@@ -516,6 +518,12 @@ impl Display {
         self.upscaler.fidelityfx(self.upscaler_quality)
     }
 
+    /// Ray tracing as the performance HUD names it: off for the whole run where it is not loaded.
+    pub fn ray_tracing_shown(&self) -> (&'static str, &'static str) {
+        let mode = if self.load_ray_tracing { self.ray_tracing } else { RayTracing::Off };
+        mode.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+    }
+
     /// Whether the launch starts with the title's global illumination off: ray tracing not loaded or off, or
     /// Custom without ray-traced lighting. The pause menu's `title_gi_off` is the same rule on the live choice.
     pub fn title_gi_off(&self) -> bool {
@@ -613,6 +621,82 @@ pengvin_core::section! {
         #[title = "Background controller input"]
         #[help = "Keep the controller active when you switch to another window."]
         pub background_gamepad: bool = false,
+    }
+    sections {
+        pub buttons: Buttons,
+    }
+}
+
+pengvin_core::section! {
+    pub struct Buttons / ButtonsLayer {
+        #[title = "A"]
+        pub a: Button = Button::A,
+        #[title = "B"]
+        pub b: Button = Button::B,
+        #[title = "X"]
+        pub x: Button = Button::X,
+        #[title = "Y"]
+        pub y: Button = Button::Y,
+        #[title = "LB"]
+        pub lb: Button = Button::Lb,
+        #[title = "RB"]
+        pub rb: Button = Button::Rb,
+        #[title = "LT"]
+        pub lt: Button = Button::Lt,
+        #[title = "RT"]
+        pub rt: Button = Button::Rt,
+        #[title = "LS"]
+        pub ls: Button = Button::Ls,
+        #[title = "RS"]
+        pub rs: Button = Button::Rs,
+        #[title = "View"]
+        pub view: Button = Button::View,
+        #[title = "Menu"]
+        pub menu: Button = Button::Menu,
+        #[title = "D-pad up"]
+        pub up: Button = Button::Up,
+        #[title = "D-pad down"]
+        pub down: Button = Button::Down,
+        #[title = "D-pad left"]
+        pub left: Button = Button::Left,
+        #[title = "D-pad right"]
+        pub right: Button = Button::Right,
+    }
+}
+
+impl Buttons {
+    pub fn pairs(&self) -> [(Button, Button); 16] {
+        [
+            (Button::A, self.a),
+            (Button::B, self.b),
+            (Button::X, self.x),
+            (Button::Y, self.y),
+            (Button::Lb, self.lb),
+            (Button::Rb, self.rb),
+            (Button::Lt, self.lt),
+            (Button::Rt, self.rt),
+            (Button::Ls, self.ls),
+            (Button::Rs, self.rs),
+            (Button::View, self.view),
+            (Button::Menu, self.menu),
+            (Button::Up, self.up),
+            (Button::Down, self.down),
+            (Button::Left, self.left),
+            (Button::Right, self.right),
+        ]
+    }
+}
+
+pub fn button_pair(key: &str, value: Option<&toml::Value>) -> Option<(Button, Button)> {
+    let from = pengvin_core::config::text::<Button>(key.strip_prefix("input.buttons.")?).ok()?;
+    let to = value?.clone().try_into::<Button>().ok()?;
+    Some((from, to))
+}
+
+pub fn button_line(title: &str, to: Button, label: &str) -> String {
+    match to {
+        Button::Nothing => format!("{title} does nothing."),
+        _ => format!("{title} works as {label}."),
     }
 }
 
@@ -831,6 +915,30 @@ pub enum RayTracing {
     On,
     Off,
     Custom,
+}
+
+impl RayTracing {
+    /// As the performance HUD shows it: the choice, and under Custom the parts that are traced
+    /// (`on` is reflections, lighting, shadows).
+    pub fn shown(self, on: [bool; 3]) -> (&'static str, &'static str) {
+        match self {
+            Self::On => ("On", ""),
+            Self::Off => ("Off", ""),
+            Self::Custom => (
+                "Custom",
+                match on {
+                    [true, true, true] => "Refl \u{b7} Light \u{b7} Shadow",
+                    [true, true, false] => "Refl \u{b7} Light",
+                    [true, false, true] => "Refl \u{b7} Shadow",
+                    [false, true, true] => "Light \u{b7} Shadow",
+                    [true, false, false] => "Refl",
+                    [false, true, false] => "Light",
+                    [false, false, true] => "Shadow",
+                    [false, false, false] => "None",
+                },
+            ),
+        }
+    }
 }
 
 /// Also reads the earlier switch, `true` or `false`, as On or Off: configs written before Custom keep working.
@@ -1578,6 +1686,17 @@ fn apply_legacy_mod_table(table: &toml::Table, out: &mut LegacyModPrefs) {
     }
 }
 
+pub fn saves_folder(picked: &Path) -> Option<PathBuf> {
+    let title = |dir: &Path| {
+        dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            && (dir.join("saves").is_dir() || dir.join("storage").is_dir())
+    };
+    if std::fs::read_dir(picked).into_iter().flatten().flatten().any(|entry| title(&entry.path())) {
+        return None;
+    }
+    picked.ancestors().take(5).find(|dir| title(dir)).and_then(Path::parent).map(Path::to_owned)
+}
+
 /// Where a profile made with its own saves keeps them, apart from every other profile's.
 pub fn profile_saves(name: &str) -> PathBuf {
     paths::data_home().join("profiles").join(name).join("saves")
@@ -2036,6 +2155,9 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_loader::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
     pengvin_loader::pad_effects::set_trigger_strength(s.input.trigger_strength);
     pengvin_hle::modules::set_rumble_strength(s.input.rumble_strength);
+    for (from, to) in s.input.buttons.pairs() {
+        rico::pad::layout::set(from, to);
+    }
     pengvin_loader::haptics::set_haptics_strength(s.input.haptics_strength);
     pengvin_loader::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_loader::pad_effects::set_light_bar_level(s.input.light_bar_level);
@@ -2048,6 +2170,8 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
+        s.display.ray_tracing_shown(),
+        crate::revision::SHORT,
     );
     pengvin_gpu::switch_frame_generation(s.display.frame_generation == FrameGeneration::Fsr);
     pengvin_gpu::vk::framegen::mfg::tune(s.display.mfg_lean.0, s.display.mfg_decisive.0);

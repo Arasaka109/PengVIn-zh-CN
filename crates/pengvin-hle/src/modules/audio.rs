@@ -601,6 +601,7 @@ fn wake_decoder() {
                 0,
                 || {
                     pengvin_gpu::topology::pin_background_worker();
+                    pengvin_linux::thread::prefer_latency();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

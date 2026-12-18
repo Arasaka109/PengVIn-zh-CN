@@ -472,14 +472,14 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
         ]
     }"#).unwrap();
 
-    let snapshot = CatalogSnapshot {
-        source: SourceKind::Radicle,
-        commit: "1234567890abcdef1234567890abcdef12345678".into(),
+    let snapshot = CatalogSnapshot::builtin(
+        SourceKind::Radicle,
+        "1234567890abcdef1234567890abcdef12345678".into(),
         catalog,
-    };
+    );
 
     app.mods.borrow_mut().browser.loading_id = 1;
-    app.browser_loaded(1, Ok(snapshot));
+    app.browser_loaded(1, snapshot, String::new());
 
     let ui = app.mods_ui();
     assert_eq!(ui.get_browser_source().as_str(), "Radicle");
@@ -523,6 +523,153 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     assert!(!root.join("palmshift").exists());
     app.show_browser(Some("vise".into()));
     assert!(!ui.get_browser_has_installed_dependents());
+}
+
+#[test]
+fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use crate::mod_browser::sources::SourceLink;
+    use crate::mod_browser::{Catalog, CatalogSnapshot, Origin, SourceKind};
+    use pengvin_gui::slint::Model;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(file.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    app.mods.borrow_mut().source = Some(Ok(()));
+    app.mods.borrow_mut().browser.sources_file = Some(home.path().join("mod-sources.toml"));
+    app.fill_mods_now();
+
+    let builtin = Catalog::parse(
+        r#"{"schema": 1, "mods": [{"id": "vise", "name": "VISE", "library": "libvise.so", "path": "vise"}]}"#,
+    )
+    .unwrap();
+    let added = Catalog::parse(
+        r#"{"schema": 1, "mods": [
+            {"id": "vise", "name": "Fake VISE", "library": "libvise.so", "path": "vise"},
+            {"id": "cool-app", "name": "Cool App", "library": "libcool.so", "path": "cool", "requires": ["vise"]}
+        ]}"#,
+    )
+    .unwrap();
+    let link = SourceLink::parse("https://github.com/me/stuff").unwrap();
+    let broken = SourceLink::parse("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
+    let mut snapshot = CatalogSnapshot::builtin(SourceKind::Radicle, "a".repeat(40), builtin);
+    snapshot.merge(
+        Origin {
+            label: link.label(),
+            link: Some(link.clone()),
+            commit: "b".repeat(40),
+            root: None,
+            single_mod: false,
+            listed: 0,
+            problem: String::new(),
+        },
+        added,
+    );
+    snapshot.add_failed(broken, "could not fetch".into());
+
+    app.mods.borrow_mut().browser.loading_id = 1;
+    app.browser_loaded(1, snapshot.clone(), String::new());
+    let ui = app.mods_ui();
+
+    // The built-in VISE wins over the added source's copy; the added mod is labelled with its source.
+    assert_eq!(ui.get_browser_items().row_count(), 2);
+    app.browser_select_id("cool-app");
+    assert_eq!(ui.get_browser_chosen().origin.as_str(), "github.com/me/stuff");
+    assert_eq!(ui.get_browser_deps().row_count(), 1, "cross-source dependency on the built-in VISE");
+    app.browser_select_id("vise");
+    assert_eq!(ui.get_browser_chosen().name.as_str(), "VISE");
+    assert_eq!(ui.get_browser_chosen().origin.as_str(), "");
+
+    assert_eq!(ui.get_browser_added_count(), 2);
+    let rows = ui.get_browser_sources();
+    assert_eq!(rows.row_count(), 3);
+    let builtin_row = rows.row_data(0).unwrap();
+    assert!(builtin_row.builtin);
+    let added_row = rows.row_data(1).unwrap();
+    assert_eq!(added_row.key.as_str(), "https://github.com/me/stuff");
+    assert_eq!(added_row.detail.as_str(), "Catalog · 1 mod · bbbbbbbbb");
+    assert!(added_row.problem.contains("vise"), "duplicate id is reported: {}", added_row.problem);
+    assert_eq!(rows.row_data(2).unwrap().problem.as_str(), "could not fetch");
+    assert_eq!(ui.get_browser_error().as_str(), "", "mods are listed, so no catalog error");
+
+    // A bad link is refused without saving anything.
+    app.browser_add_source("https://gitlab.com/a/b");
+    assert!(ui.get_browser_source_problem().contains("GitHub and Radicle"));
+    assert!(!home.path().join("mod-sources.toml").exists());
+
+    // A load leaves that problem as it is. A sources file that cannot be read is reported until a
+    // load reads it again.
+    let load = |id: u64, file_problem: &str| {
+        app.mods.borrow_mut().browser.loading_id = id;
+        app.browser_loaded(id, snapshot.clone(), file_problem.to_owned());
+        ui.get_browser_source_problem().to_string()
+    };
+    assert!(load(2, "").contains("GitHub and Radicle"));
+    assert_eq!(load(3, "mod-sources.toml could not be read"), "mod-sources.toml could not be read");
+    assert_eq!(load(4, "mod-sources.toml could not be read"), "mod-sources.toml could not be read");
+    assert_eq!(load(5, ""), "", "the file reads again");
+}
+
+#[test]
+fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is_read() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use crate::mod_browser::{Catalog, CatalogSnapshot, InstallMode, SourceKind};
+    use pengvin_gui::slint::Model;
+    use std::sync::atomic::Ordering;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(file.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    app.mods.borrow_mut().source = Some(Ok(()));
+    let sources = home.path().join("mod-sources.toml");
+    app.mods.borrow_mut().browser.sources_file = Some(sources.clone());
+    app.fill_mods_now();
+    let ui = app.mods_ui();
+
+    // A line saved by a PengVIn that still took private seeds no longer parses.
+    std::fs::write(
+        &sources,
+        "sources = ['https://github.com/a/b', 'https://192.168.1.2/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git']\n",
+    )
+    .unwrap();
+    let first = app.browser_start_load(SourceKind::GitHub);
+    assert_eq!(first.links.len(), 1);
+    assert!(!first.prune, "the left-out line's checkout is kept");
+    assert!(first.file_problem.contains("192.168.1.2"), "{}", first.file_problem);
+    // The source's row is there to remove before the load ends.
+    let rows = ui.get_browser_sources();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(1).unwrap().key.as_str(), "https://github.com/a/b");
+    assert_eq!(ui.get_browser_added_count(), 1);
+
+    std::fs::write(&sources, "sources = [\n").unwrap();
+    let broken = app.browser_start_load(SourceKind::GitHub);
+    assert!(first.cancel.load(Ordering::Relaxed), "the replaced load stops its fetches");
+    assert!(!broken.cancel.load(Ordering::Relaxed));
+    assert!(broken.links.is_empty() && !broken.prune && !broken.file_problem.is_empty());
+
+    std::fs::write(&sources, "sources = ['https://github.com/a/b']\n").unwrap();
+    let whole = app.browser_start_load(SourceKind::GitHub);
+    assert!(whole.prune && whole.file_problem.is_empty());
+
+    // No install starts while sources are fetched: it would wait behind them on the build lock.
+    assert!(ui.get_browser_loading());
+    app.mods.borrow_mut().browser.snapshot =
+        Some(CatalogSnapshot::builtin(SourceKind::GitHub, String::new(), Catalog::default()));
+    app.browser_install("not-listed", InstallMode::PrebuiltPreferred);
+    assert!(!ui.get_build_busy());
 }
 
 #[test]

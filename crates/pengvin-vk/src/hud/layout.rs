@@ -47,6 +47,10 @@ pub(crate) struct Stats {
     pub framegen_active: Option<bool>,
     /// The frame generation AMD's DLL runs: "FSR 4.0.1" and its method, "ML".
     pub frame_generation: Option<(String, String)>,
+    /// `display.ray_tracing` as it is now, "On", "Off" or "Custom", and Custom's traced parts.
+    pub ray_tracing: (&'static str, &'static str),
+    /// The build's short revision.
+    pub build: &'static str,
 }
 
 /// The upscaler the title's upscaling runs on, and the sizes of its last upscaling (zero before the first).
@@ -383,7 +387,16 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
                 c.text(right, base, Font::Label, note, DISABLED, Align::Right, 0);
                 y += row;
             };
-            line(&mut c, "Output", &size(stats.output), if stats.hdr { "HDR" } else { "SDR" });
+            let range = if stats.hdr { "HDR" } else { "SDR" };
+            // The title's output is `display.output`; the picture on the screen is larger where the window
+            // or the monitor scales it, and then both are shown.
+            match stats.upscaler.as_ref().map(|upscaler| upscaler.output).filter(|&output| output.0 > 0 && output != stats.output) {
+                Some(output) => {
+                    line(&mut c, "Output", &size(output), range);
+                    line(&mut c, "Display", &size(stats.output), "scaled");
+                }
+                None => line(&mut c, "Output", &size(stats.output), range),
+            }
             if let Some(upscaler) = &stats.upscaler {
                 if upscaler.render.0 > 0 && upscaler.output.1 > 0 {
                     let percent = format!("{:.0}%", f64::from(upscaler.render.1) * 100.0 / f64::from(upscaler.output.1));
@@ -393,6 +406,12 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
             }
             if let Some((name, method)) = &stats.frame_generation {
                 line(&mut c, "Frame gen", name, method);
+            }
+            if !stats.ray_tracing.0.is_empty() {
+                line(&mut c, "Ray tracing", stats.ray_tracing.0, stats.ray_tracing.1);
+            }
+            if !stats.build.is_empty() {
+                line(&mut c, "Build", stats.build, "");
             }
         }
         if stats.vram_used > 0 || stats.ram_used > 0 || level == Level::Ultra {
@@ -769,6 +788,8 @@ mod tests {
             framegen_configured: true,
             framegen_active: Some(true),
             frame_generation: Some(("FSR 4.0.1".into(), "ML".into())),
+            ray_tracing: ("Custom", "Refl \u{b7} Shadow"),
+            build: "4d35ecd0",
             ..Stats::default()
         }
     }

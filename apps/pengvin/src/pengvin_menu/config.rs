@@ -1310,6 +1310,7 @@ fn reset_small_objects() {
 fn apply_ray_tracing() {
     let mode = ray_tracing_mode();
     pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Off);
+    pengvin_gpu::hud::set_ray_tracing(mode.shown([0, 1, 2].map(ray_traced)));
     pengvin_gpu::host_rt::parts::set_parts_off(crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)));
     super::engine::mark_engine_dirty(GI);
 }

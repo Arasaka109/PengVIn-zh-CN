@@ -22,6 +22,7 @@ pub mod settings;
 pub mod stdio;
 pub mod steam_focus;
 pub mod steam_input;
+pub mod steam_overlay;
 pub mod stubs;
 pub mod sync;
 pub mod thread;

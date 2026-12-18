@@ -1,14 +1,17 @@
 //! Community Mod Browser UI controller for the Mods page.
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pengvin_gui::slint::{ModelRc, VecModel};
-use pengvin_gui::{BrowserDep, BrowserMod, BrowserStatus};
+use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus};
 
 use super::super::{App, post, s, view};
 use crate::mod_browser::{
-    self, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, SourceKind, dependents_of_cached,
-    resolve_install_plan_cached, scan_statuses,
+    self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
+    dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
 };
 
 #[derive(Default)]
@@ -20,6 +23,50 @@ pub(super) struct BrowserState {
     pub statuses: HashMap<String, ModStatus>,
     pub loading_id: u64,
     pub last_source: Option<SourceKind>,
+    /// Where the added sources are kept; `None` means `mod-sources.toml` in the config folder.
+    pub sources_file: Option<PathBuf>,
+    /// Set to stop the running load's fetches once a newer load replaces it.
+    pub cancel_load: Arc<AtomicBool>,
+    /// Why the sources file could not be read, as last shown; cleared once it reads again.
+    pub file_problem: String,
+}
+
+/// What a load's thread works from.
+pub(super) struct BrowserLoad {
+    pub id: u64,
+    pub links: Vec<sources::SourceLink>,
+    /// Whether checkouts of sources not in `links` may be deleted: only when the whole sources
+    /// file was read.
+    pub prune: bool,
+    pub file_problem: String,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl BrowserState {
+    fn sources_file(&self) -> PathBuf {
+        self.sources_file.clone().unwrap_or_else(sources::sources_file)
+    }
+}
+
+fn to_browser_source(origin: &Origin) -> BrowserSource {
+    let detail = if !origin.commit.is_empty() {
+        let what = if origin.single_mod {
+            "Single mod".to_owned()
+        } else {
+            format!("Catalog · {} {}", origin.listed, if origin.listed == 1 { "mod" } else { "mods" })
+        };
+        format!("{what} · {}", short_commit(&origin.commit))
+    } else {
+        String::new()
+    };
+    BrowserSource {
+        key: s(origin.link.as_ref().map(sources::SourceLink::canonical).unwrap_or_default()),
+        label: s(&origin.label),
+        detail: s(detail),
+        problem: s(&origin.problem),
+        link: s(origin.link.as_ref().map(sources::SourceLink::web_url).unwrap_or_default()),
+        builtin: origin.link.is_none(),
+    }
 }
 
 fn short_commit(commit: &str) -> &str {
@@ -122,6 +169,11 @@ fn to_browser_mod(
             None => String::new(),
         }),
         status,
+        origin: s(snapshot
+            .origin_of(item)
+            .filter(|origin| origin.link.is_some())
+            .map(|origin| origin.label.as_str())
+            .unwrap_or_default()),
     }
 }
 
@@ -168,55 +220,132 @@ impl App {
         }
     }
 
+    /// Reloads the catalog and the added sources. Allowed while a load runs: this one replaces it.
     pub(super) fn browser_refresh(&self) {
         let source = self.browser_source();
+        let load = self.browser_start_load(source);
+        std::thread::spawn(move || {
+            let snapshot = mod_browser::fetch_all(source, &load.links, load.prune, &load.cancel);
+            post(move |app| app.browser_loaded(load.id, snapshot, load.file_problem));
+        });
+    }
+
+    /// Starts a load from `source`: stops the load it replaces, reads the sources file, and lists
+    /// its sources at once, so one whose seed hangs can be removed before the load ends.
+    pub(super) fn browser_start_load(&self, source: SourceKind) -> BrowserLoad {
         let ui = self.mods_ui();
         ui.set_browser_source(s(source.label()));
         ui.set_browser_loading(true);
         ui.set_browser_error(s(""));
-        let id = {
+        let (id, file, cancel) = {
             let mut shelf = self.mods.borrow_mut();
             shelf.browser.loading_id += 1;
             shelf.browser.last_source = Some(source);
-            shelf.browser.loading_id
+            // The load this one replaces stops its fetches, so it lets go of the build lock.
+            shelf.browser.cancel_load.store(true, Ordering::Relaxed);
+            shelf.browser.cancel_load = Arc::new(AtomicBool::new(false));
+            (shelf.browser.loading_id, shelf.browser.sources_file(), shelf.browser.cancel_load.clone())
         };
-        std::thread::spawn(move || {
-            let result = mod_browser::fetch_catalog(source).map_err(|why| format!("{why:#}"));
-            post(move |app| app.browser_loaded(id, result));
-        });
+        // A sources file that does not parse is reported, not overwritten or treated as empty. No
+        // checkout is deleted unless every line was read.
+        let (links, prune, file_problem) = match sources::load_from(&file) {
+            Ok(loaded) if loaded.left_out.is_empty() => (loaded.links, true, String::new()),
+            Ok(loaded) => (loaded.links, false, loaded.left_out.join(" ")),
+            Err(why) => (Vec::new(), false, format!("{why:#}")),
+        };
+        let mut listed = CatalogSnapshot::builtin(source, String::new(), Catalog::default());
+        for link in &links {
+            listed.add_failed(link.clone(), String::new());
+        }
+        let rows: Vec<BrowserSource> = listed.origins.iter().map(to_browser_source).collect();
+        ui.set_browser_added_count(i32::try_from(links.len()).unwrap_or(i32::MAX));
+        ui.set_browser_sources(ModelRc::new(VecModel::from(rows)));
+        BrowserLoad { id, links, prune, file_problem, cancel }
     }
 
-    pub(super) fn browser_loaded(&self, id: u64, result: Result<CatalogSnapshot, String>) {
+    /// Saves a GitHub or Radicle link as an added source, then reloads the catalog with it. Allowed
+    /// while a load runs: the reload replaces it.
+    pub(super) fn browser_add_source(&self, input: &str) {
+        let ui = self.mods_ui();
+        if ui.get_build_busy() {
+            return;
+        }
+        let file = self.mods.borrow().browser.sources_file();
+        match sources::add_to(&file, input) {
+            Ok(_) => {
+                ui.set_browser_source_problem(s(""));
+                ui.set_browser_source_input(s(""));
+                self.browser_refresh();
+            }
+            Err(why) => ui.set_browser_source_problem(s(format!("{why:#}"))),
+        }
+    }
+
+    /// Removes an added source and reloads. Allowed while a load runs (its row is listed as the load
+    /// starts), so a source whose seed hangs can be removed without editing the file.
+    pub(super) fn browser_remove_source(&self, key: &str) {
+        let ui = self.mods_ui();
+        if ui.get_build_busy() {
+            return;
+        }
+        let file = self.mods.borrow().browser.sources_file();
+        match sources::remove_from(&file, key) {
+            Ok(()) => {
+                ui.set_browser_source_problem(s(""));
+                self.browser_refresh();
+            }
+            Err(why) => ui.set_browser_source_problem(s(format!("{why:#}"))),
+        }
+    }
+
+    /// Shows the snapshot of load `id`, unless a newer load replaced it. `file_problem` says why the
+    /// sources file could not be read, or is empty when it was.
+    pub(super) fn browser_loaded(&self, id: u64, snapshot: CatalogSnapshot, file_problem: String) {
         if self.mods.borrow().browser.loading_id != id {
             return;
         }
         let ui = self.mods_ui();
         ui.set_browser_loading(false);
-        match result {
-            Ok(snapshot) => {
-                let categories = snapshot.catalog.categories();
-                ui.set_browser_source(s(snapshot.source.label()));
-                ui.set_browser_commit(s(short_commit(&snapshot.commit)));
-                ui.set_browser_error(s(""));
-                ui.set_browser_categories(view::strings(categories.iter().map(String::as_str)));
-                ui.set_browser_category(0);
-                {
-                    let mut shelf = self.mods.borrow_mut();
-                    shelf.browser.categories = categories;
-                    shelf.browser.snapshot = Some(snapshot);
-                }
-                self.refresh_browser_statuses();
-                self.show_browser(None);
+        {
+            // The file's problem is shown until it reads again; a problem from adding or removing a
+            // source is left as it is.
+            let mut shelf = self.mods.borrow_mut();
+            if !file_problem.is_empty() {
+                ui.set_browser_source_problem(s(&file_problem));
+            } else if !shelf.browser.file_problem.is_empty()
+                && ui.get_browser_source_problem().as_str() == shelf.browser.file_problem
+            {
+                ui.set_browser_source_problem(s(""));
             }
-            Err(why) => {
-                ui.set_browser_error(s(why));
-                ui.set_browser_items(ModelRc::default());
-                ui.set_browser_chosen(BrowserMod::default());
-                ui.set_browser_deps(ModelRc::default());
-                ui.set_browser_required_by(ModelRc::default());
-                ui.set_browser_has_installed_dependents(false);
-            }
+            shelf.browser.file_problem = file_problem;
         }
+        let categories = snapshot.catalog.categories();
+        ui.set_browser_source(s(snapshot.source.label()));
+        ui.set_browser_commit(s(short_commit(&snapshot.commit)));
+        let rows: Vec<BrowserSource> = snapshot.origins.iter().map(to_browser_source).collect();
+        ui.set_browser_added_count(i32::try_from(rows.len().saturating_sub(1)).unwrap_or(i32::MAX));
+        ui.set_browser_sources(ModelRc::new(VecModel::from(rows)));
+        // With nothing listed, say why: the built-in catalog's problem, else the first source's.
+        let problem = if snapshot.catalog.mods.is_empty() {
+            snapshot
+                .origins
+                .iter()
+                .map(|origin| origin.problem.as_str())
+                .find(|problem| !problem.is_empty())
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        ui.set_browser_error(s(problem));
+        ui.set_browser_categories(view::strings(categories.iter().map(String::as_str)));
+        ui.set_browser_category(0);
+        {
+            let mut shelf = self.mods.borrow_mut();
+            shelf.browser.categories = categories;
+            shelf.browser.snapshot = Some(snapshot);
+        }
+        self.refresh_browser_statuses();
+        self.show_browser(None);
     }
 
     /// Filters and renders the browser list purely from the cached catalog and status map.
@@ -325,7 +454,9 @@ impl App {
     }
 
     pub(super) fn browser_install(&self, id: &str, mode: InstallMode) {
-        if !self.app().get_free() || self.mods_ui().get_build_busy() {
+        // While sources are fetched, an install would wait on the build lock behind them.
+        let ui = self.mods_ui();
+        if !self.app().get_free() || ui.get_build_busy() || ui.get_browser_loading() {
             return;
         }
         let (snapshot, root) = {
@@ -336,7 +467,6 @@ impl App {
             return;
         };
         let target_id = id.to_owned();
-        let ui = self.mods_ui();
         ui.set_build_busy(true);
         ui.set_browser_status(s("Preparing installation…"));
         self.app().set_message(s(""));
@@ -406,5 +536,9 @@ impl App {
         ui.on_browser_install_source(move |id| me.browser_install(&id, InstallMode::SourceOnly));
         let me = self.clone();
         ui.on_browser_remove(move |id| me.browser_remove(&id));
+        let me = self.clone();
+        ui.on_browser_add_source(move |input| me.browser_add_source(&input));
+        let me = self.clone();
+        ui.on_browser_remove_source(move |key| me.browser_remove_source(&key));
     }
 }

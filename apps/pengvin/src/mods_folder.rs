@@ -1,8 +1,11 @@
 //! The mods folder `title.mods` names, as a start sees it: whether it loads anything, and its
 //! one-time migration from before the native loader.
+use std::io::ErrorKind;
 use std::path::Path;
 
 use pengvin_loader::mods::{discover_packages, has_legacy_enabled_entries, migrate_legacy_state};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 
 /// The mods folder `title.mods` names, while a mod in it would load. `None` turns every mod off.
 pub fn loaded_root(mods: Option<&Path>) -> Option<&Path> {
@@ -18,6 +21,8 @@ const MAX_MIGRATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const VW_MIGRATED_MARKER: &str = ".migrated";
 
 /// One-time migration from pre-native-loader `main`:
+/// 0. Moves each mod's data from `<mods>/.data/<id>/` into `<mods>/.pengvin/data/<id>/`, leaving
+///    behind what the new folder already has.
 /// 1. Copies user-written Villain Wear files (saved looks, settings, eye colours, `vicky-swap.ini`,
 ///    material overrides, character exports) once from a custom `title.villain_wear_dir` and/or
 ///    `<saves>/villain-wear/` into `<mods>/.pengvin/data/villain-wear/` without overwriting
@@ -25,6 +30,8 @@ const VW_MIGRATED_MARKER: &str = ".migrated";
 /// 2. When `<mods>/.pengvin/state.toml` does not exist yet and legacy signals are present,
 ///    seeds it once with every library/package `main` would have loaded switched on plus
 ///    `villain-wear` / `cheat-menu` from the retired settings.
+/// 3. With more than one Kerosene switched on, keeps the launcher's `Kerosene.so`, or else the first,
+///    and switches the others off, like a `plugins/kerosene.so` built by hand before the launcher did.
 pub fn migrate_legacy_setup(
     mods_root: &Path,
     default_mods: &Path,
@@ -36,6 +43,8 @@ pub fn migrate_legacy_setup(
     if !can_seed_root {
         return;
     }
+
+    move_old_data(mods_root);
 
     let legacy_saves_vw = saves_dir.join("villain-wear");
     let has_legacy_saves = game_configured && legacy_saves_vw.is_dir();
@@ -56,6 +65,27 @@ pub fn migrate_legacy_setup(
         }
     }
 
+    seed_state(mods_root, has_legacy_saves, game_configured, prefs);
+
+    #[cfg(feature = "launcher")]
+    if mods_root.is_dir() {
+        match crate::gui::keep_one_kerosene(mods_root) {
+            Ok(off) => {
+                for path in off {
+                    tracing::info!(path = %path.display(), "mods: switched off a second Kerosene");
+                }
+            }
+            Err(why) => tracing::warn!(root = %mods_root.display(), "mods: failed switching off a second Kerosene: {why:#}"),
+        }
+    }
+}
+
+fn seed_state(
+    mods_root: &Path,
+    has_legacy_saves: bool,
+    game_configured: bool,
+    prefs: &crate::settings::LegacyModPrefs,
+) {
     // 2. Seed `.pengvin/state.toml` once if upgrading from main.
     if mods_root.join(".pengvin/state.toml").symlink_metadata().is_ok() {
         return;
@@ -74,6 +104,44 @@ pub fn migrate_legacy_setup(
     if let Err(why) = migrate_legacy_state(mods_root, &[("villain-wear", vw_on), ("cheat-menu", cm_on)]) {
         tracing::warn!(root = %mods_root.display(), %why, "mods: failed migrating legacy state.toml");
     }
+}
+
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+fn move_old_data(mods_root: &Path) {
+    let old = mods_root.join(".data");
+    if !is_folder(&old) {
+        return;
+    }
+    let new = mods_root.join(".pengvin/data");
+    if std::fs::create_dir_all(&new).is_err() || !is_folder(&mods_root.join(".pengvin")) || !is_folder(&new) {
+        return;
+    }
+    for entry in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b".") && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            move_missing(&entry.path(), &new.join(name));
+        }
+    }
+    let _ = std::fs::remove_dir(&old);
+}
+
+fn move_missing(from: &Path, to: &Path) {
+    let moved = match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Err(Errno::INVAL) if to.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) => {
+            std::fs::rename(from, to).is_ok()
+        }
+        result => result.is_ok(),
+    };
+    if moved || !is_folder(from) || !is_folder(to) {
+        return;
+    }
+    for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        move_missing(&entry.path(), &to.join(entry.file_name()));
+    }
+    let _ = std::fs::remove_dir(from);
 }
 
 fn is_migratable_vw_file(name: &str) -> bool {

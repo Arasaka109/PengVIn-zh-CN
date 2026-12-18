@@ -104,6 +104,12 @@ pub enum PadButton {
     View,
     /// Start (Xbox Menu, PlayStation Options).
     Menu,
+    Ls,
+    Rs,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 /// The printed name of a controller button for the pad in use.
@@ -129,6 +135,14 @@ pub fn pad_label(style: PadStyle, b: PadButton) -> &'static str {
         (PadStyle::PlayStation, PadButton::Rt) => "R2",
         (PadStyle::PlayStation, PadButton::View) => "Create",
         (PadStyle::PlayStation, PadButton::Menu) => "Options",
+        (PadStyle::Xbox, PadButton::Ls) => "LS",
+        (PadStyle::Xbox, PadButton::Rs) => "RS",
+        (PadStyle::PlayStation, PadButton::Ls) => "L3",
+        (PadStyle::PlayStation, PadButton::Rs) => "R3",
+        (_, PadButton::Up) => "Up",
+        (_, PadButton::Down) => "Down",
+        (_, PadButton::Left) => "Left",
+        (_, PadButton::Right) => "Right",
     }
 }
 
@@ -465,6 +479,8 @@ pub struct App {
     /// R3 on a selected colour wheel: the sticks turn the camera instead of the wheel.
     pub(crate) wheel_cam: bool,
     pub(crate) pad_style: PadStyle,
+    pub(crate) toggle_key: Option<String>,
+    pub(crate) toggle_pad: Vec<PadButton>,
     pub(crate) hit: Hit,
     pub(crate) strip_for: Option<usize>,
     variant_sel: HashMap<usize, usize>,
@@ -911,6 +927,8 @@ impl App {
             device: Device::Mouse,
             wheel_cam: false,
             pad_style: PadStyle::Xbox,
+            toggle_key: None,
+            toggle_pad: Vec::new(),
             hit: Hit::None,
             strip_for: None,
             variant_sel: HashMap::new(),
@@ -1290,6 +1308,11 @@ impl App {
 
     pub fn set_pad_style(&mut self, style: PadStyle) {
         self.pad_style = style;
+    }
+
+    pub fn set_toggle_binding(&mut self, key: Option<String>, pad: Vec<PadButton>) {
+        self.toggle_key = key;
+        self.toggle_pad = pad;
     }
 
     pub fn set_body(&mut self, body: Gender) {

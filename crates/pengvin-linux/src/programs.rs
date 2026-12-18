@@ -272,7 +272,7 @@ fn start(
     Ok((child, reads))
 }
 
-fn socket_pair() -> io::Result<[OwnedFd; 2]> {
+pub fn socket_pair() -> io::Result<[OwnedFd; 2]> {
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for the two descriptors.
     let made = unsafe {
@@ -301,7 +301,7 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn send(socket: RawFd, bytes: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+pub fn send(socket: RawFd, bytes: &[u8], fd: Option<RawFd>) -> io::Result<()> {
     send_fds(socket, bytes, fd.as_slice())
 }
 
@@ -338,7 +338,7 @@ fn send_fds(socket: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
 
 /// Receives one message into `bytes`, with at most `most` descriptors attached, closed on exec.
 /// The bytes received and the descriptors; 0 bytes when the other end closed.
-fn receive(socket: RawFd, bytes: &mut [u8], most: usize) -> io::Result<(usize, Vec<OwnedFd>)> {
+pub fn receive(socket: RawFd, bytes: &mut [u8], most: usize) -> io::Result<(usize, Vec<OwnedFd>)> {
     let room = cmsg_space(most);
     let mut control = vec![0u8; room];
     let mut iov = libc::iovec {

@@ -62,6 +62,7 @@ pub fn active() -> bool {
 
 pub fn owns_mouse() -> bool {
     active() && BASE.load(Ordering::Relaxed) != 0
+        && !crate::keyboard_events::LURING.load(Ordering::Relaxed)
 }
 
 /// `sens` is the run's mouse sensitivity (`input.mouse_sensitivity`): it scales the counts the camera turns by,
@@ -679,13 +680,24 @@ static ALT_FEED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 static ALT_FED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const ALT_FEED_COUNTS: f64 = 40.0;
 
-pub fn alt_view_stick() -> Option<(f32, f32)> {
+pub fn alt_view_stick(flick: &mut Flick, enabled: bool) -> Option<(f32, f32)> {
     let (dx, dy) = std::mem::take(&mut *ALT_FEED.lock().unwrap_or_else(|e| e.into_inner()));
-    let alt = in_alt_view();
-    if !alt && title_steers() {
-        // At rest the stick is left to the else branch (the arrows' d-pad, the device given back).
-        return lock_on_flick(dx, dy).filter(|&(x, y)| x != 0.0 || y != 0.0);
+    view_stick(flick, enabled, dx, dy)
+}
+
+fn view_stick(flick: &mut Flick, enabled: bool, dx: f64, dy: f64) -> Option<(f32, f32)> {
+    let alt = enabled && in_alt_view();
+    if enabled && !alt {
+        // Weapon aim can briefly take the camera during the same held lock-on.
+        if !title_steers() {
+            return None;
+        }
+        let t = crate::mouse_tune::current();
+        let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
+        return lock_on_flick(flick, dx, dy, std::time::Instant::now(), hold, f64::from(t.lockon_flick_counts));
     }
+    // Another view owns the stick. Neither a partial motion nor a held push belongs to the next target.
+    *flick = Flick::default();
     if !alt || (dx == 0.0 && dy == 0.0) {
         return None;
     }
@@ -695,43 +707,52 @@ pub fn alt_view_stick() -> Option<(f32, f32)> {
     Some(((x / r) as f32, (y / r) as f32))
 }
 
-struct Flick {
+#[derive(Default)]
+pub struct Flick {
     sum: (f64, f64),
     last_motion: Option<std::time::Instant>,
     push: Option<((f32, f32), std::time::Instant)>,
 }
-static FLICK: Mutex<Flick> = Mutex::new(Flick {
-    sum: (0.0, 0.0),
-    last_motion: None,
-    push: None,
-});
 
-fn lock_on_flick(dx: f64, dy: f64) -> Option<(f32, f32)> {
-    let t = crate::mouse_tune::current();
-    let hold = std::time::Duration::from_secs_f32(t.lockon_flick_ms.max(16.0) / 1000.0);
-    let now = std::time::Instant::now();
-    let mut f = FLICK.lock().unwrap_or_else(|e| e.into_inner());
+fn lock_on_flick(
+    f: &mut Flick,
+    dx: f64,
+    dy: f64,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+    threshold: f64,
+) -> Option<(f32, f32)> {
     if let Some((dir, at)) = f.push {
         let since = now.duration_since(at);
         if since < hold {
+            // Extend the push in proportion to travel along its direction. Even a fast
+            // sweep must release within one hold interval of the last movement.
+            let along = dx * f64::from(dir.0) - dy * f64::from(dir.1);
+            if along > 0.0 {
+                let extra = hold.mul_f64((along / threshold).min(1.0));
+                f.push = Some((dir, at + extra.min(since)));
+            }
             return Some(dir);
         }
         if since < 2 * hold {
-            return Some((0.0, 0.0));
+            return None;
         }
         f.push = None;
+    }
+    // The first poll after a gap can already carry motion.
+    if f.last_motion.is_some_and(|at| now.duration_since(at) >= hold) {
+        f.sum = (0.0, 0.0);
+        f.last_motion = None;
     }
     if dx != 0.0 || dy != 0.0 {
         f.sum.0 += dx;
         f.sum.1 += dy;
         f.last_motion = Some(now);
-    } else if f.last_motion.is_some_and(|at| now.duration_since(at) >= hold) {
-        f.sum = (0.0, 0.0);
     }
     let (sx, sy) = f.sum;
     let dist = sx.hypot(sy);
-    if dist < f64::from(t.lockon_flick_counts) {
-        return Some((0.0, 0.0));
+    if dist < threshold {
+        return None;
     }
     let dir = ((sx / dist) as f32, (-sy / dist) as f32);
     f.push = Some((dir, now));
@@ -885,6 +906,63 @@ fn count_set(site: usize, ours: bool, skipped: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_continuous_sweep_keeps_pushing_until_the_mouse_stops() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for (dx, dy, dir) in [(20.0, 0.0, (1.0, 0.0)), (0.0, 20.0, (0.0, -1.0)), (-20.0, 0.0, (-1.0, 0.0))] {
+            let mut f = Flick::default();
+            for ms in (0..=1200).step_by(10) {
+                let moving = ms < 1000 && ms % 50 == 0;
+                let (x, y) = if moving { (dx, dy) } else { (0.0, 0.0) };
+                let now = start + Duration::from_millis(ms);
+                let stick = lock_on_flick(&mut f, x, y, now, Duration::from_millis(120), 50.0);
+                if !(100..1070).contains(&ms) {
+                    assert_eq!(stick, None, "at {ms} ms");
+                } else if ms < 1000 {
+                    assert_eq!(stick, Some(dir), "at {ms} ms");
+                }
+            }
+        }
+
+        // A fast sweep cannot hold past one interval after the last movement along it.
+        for (dx, dy, extended) in [(1.0, 0.0, false), (0.0, 50.0, false), (-60.0, 0.0, false), (200.0, 0.0, true)] {
+            let mut f = Flick::default();
+            let mut step = |ms, x, y| {
+                lock_on_flick(&mut f, x, y, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
+            };
+            let right = Some((1.0, 0.0));
+            assert_eq!(step(0, 50.0, 0.0), right);
+            assert_eq!(step(110, dx, dy), right);
+            assert_eq!(step(130, 0.0, 0.0), if extended { right } else { None });
+            assert_eq!(step(230, 0.0, 0.0), None);
+        }
+    }
+
+    #[test]
+    fn a_flick_needs_fresh_motion_and_leaves_the_stick_free_during_rest() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut flick = Flick::default();
+        let step = |f: &mut Flick, ms, dx| {
+            lock_on_flick(f, dx, 0.0, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
+        };
+        let right = Some((1.0, 0.0));
+        for (ms, dx, want) in [
+            (0, 40.0, None),
+            (120, 10.0, None), // No idle poll between motions.
+            (121, 40.0, right),
+            (240, -50.0, right),
+            (241, -50.0, None),
+            (361, -50.0, Some((-1.0, 0.0))),
+        ] {
+            assert_eq!(step(&mut flick, ms, dx), want, "at {ms} ms");
+        }
+        assert_eq!(view_stick(&mut flick, false, 50.0, 0.0), None);
+        assert_eq!(step(&mut flick, 362, 0.0), None, "no push on re-entry");
+        assert_eq!(step(&mut flick, 363, 50.0), right, "no old rest period either");
+    }
 
     #[test]
     fn look_snapshot_replays_the_same_bits_to_the_same_player_only() {

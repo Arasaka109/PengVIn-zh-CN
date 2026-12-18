@@ -28,7 +28,7 @@ PengVIn builds [Kerosene](https://github.com/ACDevkit/Kerosene) 0.12.0-alpha
   `Kerosene.so` and sets `title.mods` to that folder. Until then nothing loads,
   and the title runs as without mods: no script hook, no changed GLIBC tunables.
 - **Settings.** With Kerosene chosen, the Mods page sets its language and the
-  key and pad pair that open its menu, in `.data/Kerosene/settings.ini`. It
+  key and pad pair that open its menu, in `.pengvin/data/Kerosene/settings.ini`. It
   offers what Kerosene's own picker takes, and only while the title is closed,
   since Kerosene rewrites the file when it saves. An edit rewrites only that
   setting's lines and keeps every other byte. Kerosene reads the file at start.
@@ -48,7 +48,7 @@ PengVIn builds [Kerosene](https://github.com/ACDevkit/Kerosene) 0.12.0-alpha
 
 The library exports `pengvin_mod_v2` alone and needs only libc, libm,
 libgcc_s and libstdc++. It refuses a session older than 2.5 or a title build
-other than 1.0.2.1. Its data folder is `<title.mods>/.data/Kerosene/`.
+other than 1.0.2.1. Its data folder is `<title.mods>/.pengvin/data/Kerosene/`.
 
 Compared with Kerosene on Windows: fibers have 1 MiB stacks; drawing is capped
 at 4096 commands per frame and 1024 bytes per text; the mouse and window size

@@ -792,6 +792,7 @@ struct State {
     steer: Steer,
     menu_stepper: mouse::MenuStepper,
     wheel_stick: mouse::WheelStick,
+    flick: pengvin_loader::turn::Flick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     wheel_hold: (u8, u64),
     /// With the phone up, the d-pad button the wheel holds (UP / DOWN) and until when.
@@ -842,6 +843,7 @@ impl Hub {
                 steer: Steer::default(),
                 menu_stepper: mouse::MenuStepper::default(),
                 wheel_stick: mouse::WheelStick::default(),
+                flick: Default::default(),
                 wheel_hold: (0, 0),
                 phone_wheel: (0, 0),
                 zoom_hold: (0, 0),
@@ -1018,7 +1020,7 @@ impl State {
         // Marked scripted keys reach the keyboard only: the stand-in pad never sees them.
         let pad_keys: Vec<KeyState> =
             keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
-        let stand_in = if mouse::native_input() {
+        let mut stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let mut nm = mouse::read_native();
             if pengvin_loader::mods::is_active() {
@@ -1057,7 +1059,7 @@ impl State {
             }
 
             let minigame = pengvin_loader::keyboard_events::IN_MINIGAME.load(Ordering::Relaxed);
-            let alt = if in_menu || in_wheel || minigame { None } else { pengvin_loader::turn::alt_view_stick() };
+            let alt = pengvin_loader::turn::alt_view_stick(&mut self.flick, !in_menu && !in_wheel && !minigame);
             let phone = !in_map && !in_menu && !in_wheel && !minigame && alt.is_none()
                 && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
                 && (nm.wheel != 0 || self.phone_wheel.0 != 0 || self.wheel_hold.0 != 0)
@@ -1142,10 +1144,11 @@ impl State {
                 }
             } else if in_menu {
                 self.wheel_stick.clear();
-                if in_map {
+                let step = mouse::menu_mouse_step();
+                let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed);
+                if let Some(stick) = mouse::menu_stick(in_map, preview, step, nm.stick) {
                     self.menu_stepper.clear();
-                    pad.left_x = nm.stick[0];
-                    pad.left_y = nm.stick[1];
+                    pad = stick;
                     if pengvin_loader::rico_enabled()
                         && (nm.stick[0] != 0.0 || nm.stick[1] != 0.0)
                     {
@@ -1153,7 +1156,7 @@ impl State {
                     }
                     pad.left_trigger = zoom.0;
                     pad.right_trigger = zoom.1;
-                } else if mouse::menu_mouse_step() {
+                } else if step {
                     pad.buttons |= self.menu_stepper.step(now, nm.raw);
                 } else {
                     self.menu_stepper.clear();
@@ -1252,6 +1255,9 @@ impl State {
                 }
             }
             if let Some(kind) = claimed {
+                if pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed) {
+                    mouse::release_preview(&mut stand_in);
+                }
                 pengvin_loader::keyboard_events::pad_used(kind);
             }
         }
@@ -2786,24 +2792,24 @@ fn scripted(benchmark_accept: bool) -> Vec<(u8, bool)> {
 }
 
 /// The title sees one merged pad even when RICO is using the keyboard.
-/// Remember physical IDs so switching devices stops only motors we started.
+/// Remember physical IDs so a benchmark or device switch stops only motors we started.
 #[derive(Default)]
 struct Rumble {
     running: [Option<u64>; PADS],
 }
 
 impl Rumble {
-    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), pad_first: bool) -> bool {
+    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), enabled: bool) -> bool {
         let start = levels != (0, 0);
-        if start && !pad_first {
+        if start && !enabled {
             return false;
         }
         self.running[slot] = start.then_some(id);
         true
     }
 
-    fn poll(&mut self, pad_first: bool, mut stop: impl FnMut(u64)) {
-        if !pad_first {
+    fn poll(&mut self, enabled: bool, mut stop: impl FnMut(u64)) {
+        if !enabled {
             for id in self.running.iter_mut().filter_map(Option::take) {
                 stop(id);
             }
@@ -2836,6 +2842,11 @@ mod x11_host {
         injected_keys: Vec<u8>,
     }
 
+    fn rumble_enabled() -> bool {
+        pengvin_loader::keyboard_events::pad_first()
+            && !pengvin_loader::script_hook::benchmark_controls_player()
+    }
+
     const MARK_KEY: u8 = 0x7B;
 
     impl Host {
@@ -2865,13 +2876,14 @@ mod x11_host {
         fn pads(&mut self) -> [Option<PadState>; PADS] {
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
-            let connected: Vec<_> = self.pads.connected(pad_active).into_iter()
-                .map(|(id, state)| (id, title_pad(state))).collect();
+            let host = self.pads.connected(pad_active);
             // A sustained effect may have no further requests after the switch.
-            self.rumble.poll(pengvin_loader::keyboard_events::pad_first(), |id| {
+            self.rumble.poll(rumble_enabled(), |id| {
                 self.pads.rumble(id, 0, 0);
             });
-            self.held_exit(&connected);
+            self.held_exit(&host.iter().map(|&(id, state)| (id, title_pad(state))).collect::<Vec<_>>());
+            let connected: Vec<_> = host.into_iter()
+                .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
             let touring = pengvin_loader::tour_pad();
             let driver = pengvin_loader::route::driver_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
@@ -3066,7 +3078,7 @@ mod x11_host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if let Some(id) = self.pad_slots.get(slot).copied().flatten()
-                && self.rumble.request(slot, id, (low, high), pengvin_loader::keyboard_events::pad_first())
+                && self.rumble.request(slot, id, (low, high), rumble_enabled())
             {
                 self.pads.rumble(id, low, high);
             }
@@ -3889,19 +3901,6 @@ mod tests {
         hub.poll();
         let p = pad(hub);
         assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
-        let device: *const Device = &hub.devices[FALLBACK];
-        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
-
-        set_rumble_strength(crate::settings::RumbleStrength::new(0.5).unwrap());
-        set_rumble(device, &[1.0, 0.5, 0.0, 0.0]);
-        set_rumble_strength(crate::settings::RumbleStrength::new(0.0).unwrap());
-        set_rumble(device, &[1.0, 1.0, 0.0, 0.0]);
-        set_rumble_strength(crate::settings::RumbleStrength::default());
-        assert_eq!(
-            host.lock().unwrap().rumble,
-            [(2, u16::MAX, 0), (2, 32767, 16383), (2, 0, 0)]
-        );
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
         hub.poll();
@@ -4051,10 +4050,22 @@ mod tests {
 
         type Rumble = extern "win64" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
-        rumble(device, &[0.5, 1.0, 1.0, 1.0]);
+        // Keep every motor assertion here so another test cannot observe a temporary strength.
+        let cases = [
+            (1.0, [0.5, 1.0, 1.0, 1.0], (2, 32767, 65535)),
+            (0.5, [1.0, 0.5, 0.0, 0.0], (2, 32767, 16383)),
+            (0.0, [1.0, 1.0, 0.0, 0.0], (2, 0, 0)),
+        ];
+        for (strength, levels, _) in cases {
+            set_rumble_strength(crate::settings::RumbleStrength::new(strength).unwrap());
+            rumble(device, &levels);
+        }
+        set_rumble_strength(crate::settings::RumbleStrength::default());
+        assert_eq!(std::mem::take(&mut host.lock().unwrap().rumble), cases.map(|(_, _, want)| want));
+        rumble(device, &[1.0, 0.0, 0.0, 0.0]);
         rumble(&hub.devices[2], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0), (2, 0, 0)]);
     }
 
     #[test]

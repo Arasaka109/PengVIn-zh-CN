@@ -84,7 +84,7 @@ struct Manifest {
 
 /// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
 /// can: the major must match and the minor be at most the host's.
-fn abi_refusal(abi: &str) -> Option<String> {
+pub fn abi_refusal(abi: &str) -> Option<String> {
     let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -378,7 +378,7 @@ fn legacy_enabled_ids(root: &Path) -> Vec<String> {
 }
 
 /// One mod library discovered under a mods folder, for the launcher's Mods page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ModFile {
     pub path: PathBuf,
     pub mod_id: Option<String>,
@@ -391,6 +391,7 @@ pub struct ModFile {
     pub problem: String,
     /// Its programs may use the network: its `mod.toml` asks, and it has a library to start them.
     pub network: bool,
+    pub windows: bool,
 }
 
 /// All mod libraries found under a mods folder, plus any folder-level discovery notice.
@@ -418,8 +419,8 @@ fn manifest_table_name(table: &toml::Table) -> Option<String> {
 }
 
 /// Scans `root` for the launcher's Mods page: packaged native mods (`<id>/mod.toml`), loose `.so`
-/// libraries (controlled via `.pengvin/state.toml`), and disabled loose `.so.disabled` files.
-/// Never loads any library.
+/// libraries (controlled via `.pengvin/state.toml`), disabled loose `.so.disabled` files, and mods
+/// made for Windows (`.asi`/`.dll`, loose or in a folder), which never load. Never loads any library.
 pub fn inventory(root: &Path) -> Result<Inventory> {
     let entries = match fs::read_dir(root) {
         Ok(rd) => {
@@ -437,6 +438,7 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
     let plan = discover(root);
     let mut files = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let package_dirs: HashSet<&Path> = plan.all.iter().map(|d| d.dir.as_path()).collect();
 
     for discovered in &plan.all {
         let packaged = discovered.dir != root;
@@ -466,6 +468,7 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
             manifest_description: discovered.description.clone(),
             problem,
             network: discovered.network && discovered.library.is_some(),
+            windows: false,
         });
     }
 
@@ -480,11 +483,20 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if !kind.is_file() && !kind.is_symlink() {
-            continue;
-        }
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(file_name.as_os_str());
         if bytes.starts_with(b".") {
+            continue;
+        }
+        let windows = if kind.is_dir() {
+            !package_dirs.contains(path.as_path()) && holds_windows_library(&path, 1)
+        } else {
+            kind.is_file() && windows_library(&path)
+        };
+        if windows {
+            files.push(ModFile { path, windows: true, ..ModFile::default() });
+            continue;
+        }
+        if !kind.is_file() && !kind.is_symlink() {
             continue;
         }
         let is_disabled_so = bytes.ends_with(b".so.disabled");
@@ -513,12 +525,35 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
             manifest_description: String::new(),
             problem: String::new(),
             network: false,
+            windows: false,
         });
     }
 
     Ok(Inventory {
         files,
         problem: None,
+    })
+}
+
+fn windows_library(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("asi") || ext.eq_ignore_ascii_case("dll"))
+}
+
+fn holds_windows_library(dir: &Path, depth: usize) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            return false;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => windows_library(&entry.path()),
+            Ok(kind) if kind.is_dir() && depth > 0 => holds_windows_library(&entry.path(), depth - 1),
+            _ => false,
+        }
     })
 }
 

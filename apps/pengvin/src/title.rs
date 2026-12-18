@@ -294,6 +294,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         {
             pengvin_loader::mods::start_programs(folder);
         }
+        pengvin_win32::steam_overlay::keep_sockets_on_host();
         // Must run before any thread starts: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` needs a single thread.
         pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.

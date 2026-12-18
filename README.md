@@ -19,14 +19,31 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, Rustup, a C compiler and glslang. g++ is optional: Kerosene needs it. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
-- [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
+- Git, [Rustup](https://rustup.rs), a C compiler and glslang. g++ is optional: Kerosene needs it. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
+- Radicle, set up below.
 - On Bazzite, SteamOS and the Fedora Atomic desktops, only Radicle and [Distrobox](https://distrobox.it): the installer builds PengVIn in a box that has the rest.
 
 ## Install
 
+PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.xyz). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
+
+Install Radicle:
+
 ```sh
-rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
+curl -sSf https://radicle.xyz/install | sh
+```
+
+In a new terminal, create your Radicle identity and start its node:
+
+```sh
+rad auth
+rad node start
+```
+
+Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
+
+```sh
+PATH="$HOME/.radicle/bin:$PATH" rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
   ./PengVIn/install.sh
 ```
 

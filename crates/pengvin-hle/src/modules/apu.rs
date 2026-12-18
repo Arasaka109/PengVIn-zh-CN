@@ -356,6 +356,7 @@ impl Shared {
 }
 
 fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
+    pengvin_linux::thread::prefer_latency();
     let mut clips = Clips::new();
     let mut decoders: Vec<(Option<OpusDecoder>, History)> =
         (0..streams).map(|_| (None, History::default())).collect();

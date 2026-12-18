@@ -96,12 +96,18 @@ pub(super) struct Settings {
 
 /// A file named in the folder the page lists is Kerosene's build, by the API and metadata it carries.
 pub(super) fn is_kerosene(label: &str, meta: &Metadata) -> bool {
-    label == "PengVIn Native" && meta.name == NAME && meta.author == AUTHOR
+    label == "PengVIn Native" && carries_kerosene(meta)
 }
 
-/// The folder the host gives the library `file` (as listed, maybe switched off) in `root`.
+pub(super) fn carries_kerosene(meta: &Metadata) -> bool {
+    meta.name == NAME && meta.author == AUTHOR
+}
+
+/// Kerosene's folder for the library `file` (as listed, maybe switched off) in `root`: `Kerosene/`
+/// beside the folder the host gives that library, whatever the library's name.
 fn folder(root: &Path, file: &str) -> Option<PathBuf> {
-    mods::data_dir(root, &root.join(file.strip_suffix(".disabled").unwrap_or(file)))
+    let given = mods::data_dir(root, &root.join(file.strip_suffix(".disabled").unwrap_or(file)))?;
+    Some(given.parent()?.join(NAME))
 }
 
 /// Kerosene's settings, if `file` in `root` is Kerosene and its settings.ini can be read.

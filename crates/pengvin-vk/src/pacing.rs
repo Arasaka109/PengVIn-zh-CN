@@ -160,6 +160,7 @@ struct State {
     targets: VecDeque<(u64, u64)>,
     /// Presents authorised and not yet settled on the screen (shown, or known not to be).
     unshown: u64,
+    silent: bool,
 }
 
 impl State {
@@ -180,7 +181,12 @@ impl State {
             schedule: Schedule::default(),
             targets: VecDeque::new(),
             unshown: 0,
+            silent: false,
         }
+    }
+
+    fn waits_on_screen(&self) -> bool {
+        self.schedule.aim_enabled() && !self.silent
     }
 
     fn interval(&self) -> u64 {
@@ -433,8 +439,8 @@ impl Policy {
         let allowed = u64::from(frames - 1);
         let budget = if poll { 0 } else { deadline.map_or(u64::MAX, |d| d.saturating_sub(self.clock.now())) };
         let until = std::time::Instant::now() + std::time::Duration::from_nanos(budget.min(UNSHOWN_MOST_NS));
-        let display = if st.unshown > allowed && st.schedule.aim_enabled() { crate::light::start() } else { None };
-        while st.unshown > allowed && st.schedule.aim_enabled() {
+        let display = if st.unshown > allowed && st.waits_on_screen() { crate::light::start() } else { None };
+        while st.unshown > allowed && st.waits_on_screen() {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 if budget <= UNSHOWN_MOST_NS {
@@ -551,7 +557,14 @@ impl Policy {
 
     /// A present authorised was settled on the screen: shown, or known not to be.
     pub fn settled(&self) {
+        self.settled_on_screen(None);
+    }
+
+    pub(crate) fn settled_on_screen(&self, tells: Option<bool>) {
         let mut st = self.state();
+        if let Some(tells) = tells {
+            st.silent = !tells;
+        }
         st.unshown = st.unshown.saturating_sub(1);
         drop(st);
         self.presented.notify_all();

@@ -293,10 +293,8 @@ pub(crate) const FSR_SIZE: Site = Site {
 pub(crate) const EVEN: u8 = 0xfe;
 pub(crate) const WHOLE_TILES: u8 = 0xf0;
 
-/// Both upscalers use even dimensions and a multiple of 16 columns on wide outputs.
-/// At 1090 and 1106 rows, dark tiles appear on skin near clothing. Both heights
-/// leave one row in the last eight-row tile at half resolution. Trim that row
-/// and keep other partial tiles. Keep this in sync with `render_size_stub`.
+/// The title's own upscaler and Native AA use even dimensions and whole tile
+/// columns on wide outputs. Trim a lone row in the last half-resolution tile.
 pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     let first = if wide((width, height)) { WHOLE_TILES } else { EVEN };
     // The title's stub masks the low byte (`and al, mask`), so the higher bits of the size stay.
@@ -306,24 +304,30 @@ pub fn render_size((width, height): (u32, u32), scale: f32) -> (u32, u32) {
     (rounded(width, first), height)
 }
 
-/// The stub reads nothing relative to where it runs.
-pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
+/// Partial 16x16 tiles leave dark steps on skin at silhouettes and clothing.
+/// At 4K Balanced, trimming 2258x1270 to 2256x1270 still leaves steps along
+/// horizontal edges. Align both axes when upscaling. Keep Native AA unchanged.
+pub fn fidelityfx_render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
+    if scale >= 1.0 {
+        return render_size(output, scale);
+    }
+    let tiled = |length: u32| ((length as f32 * scale) as u32) & !15;
+    (tiled(output.0), tiled(output.1))
+}
+
+fn size_tail(site: &Site, width: u8, height: u8) -> Vec<u8> {
     let mut stub = Vec::with_capacity(site.bytes.len() + 10);
-    let mut width = Some(width);
     let mut i = 0;
     while i < site.bytes.len() {
         if site.bytes[i..].starts_with(&[0xc5, 0xfa, 0x2c]) {
             stub.extend(&site.bytes[i..i + 4]);
-            if let Some(mask) = width.take() {
-                stub.extend([0x24, mask]);
-            } else {
+            let is_height = site.bytes[i + 3] == 0xc0; // xmm0 holds height, xmm1 width
+            stub.extend([0x24, if is_height { height } else { width }]); // and al, mask
+            if is_height && height == EVEN {
                 // After rounding to even, only remainders 0 and 2 have bits 2 and 3 clear.
-                stub.extend([
-                    0x24, EVEN,        // and al, 0xfe
-                    0xa8, 0x0c,        // test al, 0x0c
-                    0x75, 0x02,        // jnz past the last mask
-                    0x24, WHOLE_TILES, // and al, 0xf0
-                ]);
+                stub.extend([0xa8, 0x0c]); // test al, 0x0c
+                stub.extend([0x75, 0x02]); // jnz past the last mask
+                stub.extend([0x24, WHOLE_TILES]); // and al, 0xf0
             }
             i += 4;
         } else {
@@ -331,6 +335,23 @@ pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
             i += 1;
         }
     }
+    stub
+}
+
+/// At entry xmm0 still holds the scale, xmm1 the scaled width and xmm2 the
+/// output height. Select the rounding here so live preset changes work too.
+pub(crate) fn render_size_stub(site: &Site, width: u8) -> Vec<u8> {
+    let original = size_tail(site, width, EVEN);
+    if site.at != FSR_SIZE.at {
+        return original;
+    }
+    let scaled = size_tail(site, WHOLE_TILES, WHOLE_TILES);
+    let mut stub = vec![0xc5, 0xfa, 0x2c, 0xc0]; // vcvttss2si eax, xmm0
+    stub.extend([0x85, 0xc0]); // test eax, eax (0 for every scale below 1)
+    let skip = i8::try_from(scaled.len()).expect("scaled size code fits a short jump");
+    stub.extend([0x75, skip as u8]); // jnz native
+    stub.extend(scaled);
+    stub.extend(original);
     stub
 }
 
@@ -358,16 +379,12 @@ pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u
         };
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &jump) };
-        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, width_mask = format_args!("{width:#x}"), ?done, "render size: rounded down");
+        tracing::info!(site = format_args!("{:#x}", site.at), what = site.what, ?done, "render size: rounded down");
         if done != Patched::Done {
             return false;
         }
     }
-    if width == WHOLE_TILES {
-        println!("render size: both upscalers' render width rounded down to a multiple of 16 (a wide output), the height to even");
-    } else {
-        println!("render size: both upscalers' render width and height rounded down to even");
-    }
+    println!("render size: scaled FidelityFX inputs rounded down to whole 16x16 tiles");
     true
 }
 
@@ -991,6 +1008,30 @@ mod tests {
             assert_eq!(sites.last().map(|(site, _)| site.at), Some(RENDERER.at), "the renderer is written last");
             let off = live_upscaler_code(None);
             assert_eq!(crate::ultrawide::changed_runs(&off[0].1, &sites.last().unwrap().1), vec![(1, 1)], "6 and 7 differ in the renderer only");
+        }
+    }
+
+    #[test]
+    fn fidelityfx_size_stub_matches_live_resizing_across_preset_changes() {
+        use pengvin_linux::mem::{Access, Mapping};
+
+        // Supply the saved registers and stack space consumed by FSR_SIZE's epilogue.
+        let mut code = vec![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
+        code.extend(render_size_stub(&FSR_SIZE, EVEN));
+        let mut page = Mapping::anonymous(code.len(), Access::ReadWrite).unwrap();
+        page.as_mut_slice().unwrap()[..code.len()].copy_from_slice(&code);
+        page.protect(0..code.len(), Access::ReadExecute).unwrap();
+        // SAFETY: SysV passes the outputs in rdi/rsi and the floats in xmm0..2,
+        // as at the patch site. The mapping stays executable through the calls.
+        let run: extern "C" fn(&mut u32, &mut u32, f32, f32, f32) =
+            unsafe { std::mem::transmute(page.addr()) };
+        for output in [FOUR_K, (1920, 1080), (2560, 1440)] {
+            for preset in Fsr4Preset::ALL {
+                let scale = preset.scale();
+                let (mut w, mut h) = (0, 0);
+                run(&mut w, &mut h, scale, output.0 as f32 * scale, output.1 as f32);
+                assert_eq!((w, h), fidelityfx_render_size(output, scale), "{output:?} {preset:?}");
+            }
         }
     }
 

@@ -127,7 +127,21 @@ const HUD_MEM: usize = 0x2000;
 pub const STOCK_POOL_PAGES: usize = 0x2c60;
 
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static LIVE_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The applied output can differ from both the saved preset and the window.
+pub fn live_output_aspect() -> Option<f32> {
+    let aspect = f32::from_bits(LIVE_ASPECT.load(std::sync::atomic::Ordering::Acquire));
+    (aspect > 0.0).then_some(aspect)
+}
+
 static LIVE_UI_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn publish_layout(rx: u32, ry: u32, uh: u32) {
+    use std::sync::atomic::Ordering::Release;
+    LIVE_ASPECT.store((rx as f32 / ry as f32).to_bits(), Release);
+    LIVE_UI_HEIGHT.store(uh, Release);
+}
 
 /// Live scaled UI height in layout pixels (e.g. `2160` at `hud_scale=1.0`, `1600` at `hud_scale=1.35`).
 pub fn live_ui_height() -> Option<f32> {
@@ -913,7 +927,7 @@ fn write_changed_bytes(base: usize, patches: &[Patch], rx: u32, ry: u32, uh: u32
             return false;
         }
     }
-    LIVE_UI_HEIGHT.store(uh, std::sync::atomic::Ordering::Release);
+    publish_layout(rx, ry, uh);
     tracing::info!("ultrawide: live size {rx}x{ry}: {} values rewritten", runs.len());
     true
 }
@@ -1169,7 +1183,7 @@ fn patch_for_size(
             return false;
         }
     }
-    LIVE_UI_HEIGHT.store(uh, std::sync::atomic::Ordering::Release);
+    publish_layout(rx, ry, uh);
     *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
         native_render,
         fsr_active,

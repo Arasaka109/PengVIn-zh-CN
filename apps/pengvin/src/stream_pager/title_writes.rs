@@ -274,10 +274,44 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    static RESCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static WRITEBACKS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn announce_writeback(at: u64, len: u64) {
+// The last of four adjacent calls flushes the title's 24 CPU-managed pools.
+// NVIDIA arena traces showed CPU writes and GPU reads here. Keep forced uploads on unverified paths.
+const POOL_CALL: [u8; 19] = [
+    0x48, 0x8B, 0x15, 0x07, 0x61, 0x13, 0x05, // mov rdx, [image + 0x77ae398]
+    0x48, 0x8B, 0x0D, 0xF8, 0x60, 0x13, 0x05, // mov rcx, [image + 0x77ae390]
+    0xE8, 0xD3, 0x33, 0x7D, 0x02, // call explicit_writeback
+];
+
+fn cpu_pool_writeback(regs: &SiteRegs) -> bool {
+    let Some(caller) = regs.image.checked_add(0x267_828A) else {
+        return false;
+    };
+    let Some(ret) = caller.checked_add(POOL_CALL.len()) else {
+        return false;
+    };
+    let Some(globals) = regs.image.checked_add(0x77A_E390) else {
+        return false;
+    };
+    read(regs.rsp) == Some(ret as u64)
+        && pengvin_linux::title::read(caller) == Some(POOL_CALL)
+        && pengvin_linux::title::read(globals) == Some([regs.rcx, regs.rdx])
+}
+
+const NVIDIA: u32 = 0x10DE;
+
+fn announce_writeback(regs: &SiteRegs, vendor: Option<u32>) {
+    if vendor == Some(NVIDIA) && cpu_pool_writeback(regs) {
+        pengvin_gpu::um::rescan_cpu_writes();
+        #[cfg(test)]
+        RESCANS.set(RESCANS.get() + 1);
+        return;
+    }
+    // Indirect argument resets can match the last CPU copy even after the GPU advanced the counts.
+    let (at, len) = (regs.rcx as u64, regs.rdx as u64);
     pengvin_gpu::um::writeback(at, len);
     #[cfg(test)]
     WRITEBACKS.with_borrow_mut(|ranges| ranges.push((at, len)));
@@ -309,10 +343,8 @@ extern "win64" fn seen(kind: usize, saved: *const Saved) {
     if let Outcome::Told(at, len) = outcome {
         #[cfg(test)]
         TOLD.with_borrow_mut(|told| told.push((at, len)));
-        // The title also flushes indirect argument buffers outside the pager. Their
-        // resets can match the last CPU copy even after the GPU advanced the counts.
         if span == Span::RcxCount {
-            announce_writeback(at as u64, len as u64);
+            announce_writeback(&regs, pengvin_gpu::device_vendor_id());
         }
         let unplaced = super::vram::written(at, len);
         if unplaced != 0 {
@@ -822,6 +854,47 @@ mod tests {
         seen(0, &saved);
 
         assert_eq!(WRITEBACKS.take(), [(0x7000_0000, 8)]);
+    }
+
+    #[test]
+    fn only_the_verified_pool_call_leaves_the_upload_to_cpu_diff_tracking() {
+        use pengvin_linux::mem::{Access, Mapping};
+
+        // Only the caller and globals pages of this sparse image are touched.
+        let mut image = Mapping::anonymous(0x77A_E3A0, Access::ReadWrite).unwrap();
+        let base = image.addr();
+        let bytes = image.as_mut_slice().unwrap();
+        bytes[0x267_828A..0x267_829D].copy_from_slice(&POOL_CALL);
+        bytes[0x77A_E390..0x77A_E398].copy_from_slice(&0x7000_0000usize.to_le_bytes());
+        bytes[0x77A_E398..0x77A_E3A0].copy_from_slice(&8usize.to_le_bytes());
+        let flush = |vendor, ret: usize, rcx, rdx| {
+            let regs = SiteRegs {
+                image: base,
+                rsp: &ret as *const _ as usize,
+                rcx,
+                rdx,
+                ..Default::default()
+            };
+            announce_writeback(&regs, Some(vendor));
+            WRITEBACKS.take()
+        };
+
+        let pool_return = base + 0x267_829D;
+        RESCANS.set(0);
+        assert!(flush(0x10DE, pool_return, 0x7000_0000, 8).is_empty());
+        assert_eq!(RESCANS.get(), 1);
+        for (vendor, ret, at, len) in [
+            (0x1002, pool_return, 0x7000_0000, 8),
+            (0x10DE, base + 0x267_828A, 0x7000_0000, 8),
+            (0x10DE, pool_return, 0x7000_0010, 8),
+            (0x10DE, pool_return, 0x7000_0000, 4),
+        ] {
+            let writes = flush(vendor, ret, at, len);
+            assert_eq!(writes, [(at as u64, len as u64)], "vendor {vendor:#x}, return {ret:#x}");
+        }
+        image.as_mut_slice().unwrap()[0x267_828A] ^= 1;
+        assert_eq!(flush(0x10DE, pool_return, 0x7000_0000, 8), [(0x7000_0000, 8)]);
+        assert_eq!(RESCANS.get(), 1);
     }
 
     #[test]

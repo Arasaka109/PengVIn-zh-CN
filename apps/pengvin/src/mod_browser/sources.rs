@@ -1,0 +1,1287 @@
+//! Extra Mod Browser sources the user adds by link: another catalog (a repo with a `catalog.json`)
+//! or a single mod (a repo, or a folder in one, with a `mod.toml` and its Cargo source), hosted on
+//! GitHub or Radicle. Their mods are listed beside the built-in catalog's and installed the same way.
+//!
+//! These repositories are not reviewed by PengVIn, so their checkouts are read defensively: git
+//! writes symlinks as plain files, every path read is checked to stay inside the checkout, and
+//! manifests are read with a size cap.
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use pengvin_core::paths;
+use pengvin_loader::mods::abi_refusal;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    CATALOG_FILE, Catalog, CatalogMod, GITHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
+    git_run, is_safe_relative, is_safe_segment,
+};
+
+pub const DEFAULT_RADICLE_SEED: &str = "seed.radicle.garden";
+const SOURCES_FILE: &str = "mod-sources.toml";
+const MANIFEST_FILE: &str = "mod.toml";
+const MAX_CATALOG_BYTES: u64 = 4 << 20;
+const MAX_MANIFEST_BYTES: u64 = 256 << 10;
+/// Longest a single fetch may take; a stalled transfer is cut off sooner by `http.lowSpeedTime`.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Settings for every git command run on an added source's checkout: no symlinks in the work
+/// tree, https only, and give up on a transfer that stays under 1 KB/s for 30 seconds.
+const GIT_GUARDS: [&str; 10] = [
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=30",
+];
+
+/// Where an added source's repository lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    GitHub { owner: String, repo: String },
+    Radicle { rid: String, seed: String },
+}
+
+/// A parsed GitHub or Radicle link: the repository, an optional branch/tag/commit, and an optional
+/// folder inside it that holds the `catalog.json` or `mod.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLink {
+    pub host: Host,
+    /// Branch, tag or commit; empty means the repository's default branch.
+    pub git_ref: String,
+    /// Folder inside the repository, `/`-separated; empty means its root.
+    pub subpath: String,
+}
+
+fn is_radicle_rid(value: &str) -> bool {
+    value.starts_with('z')
+        && (20..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
+fn is_safe_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && !value.contains("//")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// A GitHub owner or repository name: letters, digits, `.`, `_` and `-`.
+fn is_github_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !value.starts_with(['.', '-'])
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A seed host name (DNS labels of letters, digits and `-`) or a public IPv4 address, optionally
+/// with `:port`. This computer (`localhost`) and addresses that are not on the internet (loopback,
+/// private, link-local, shared, reserved) are refused. IPv6 literals never match the host syntax.
+fn is_valid_seed(value: &str) -> bool {
+    let (host, port) = match value.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (value, None),
+    };
+    let port_ok = port.is_none_or(|p| {
+        p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    port_ok && host_ok && is_public_host(host)
+}
+
+/// Whether `host` (already lowercase DNS labels) names a machine on the internet. A name whose last
+/// label is a number is an IPv4 address in one of the forms curl accepts (`127.1`, `2130706433`,
+/// `0x7f.0.0.1`), so it must be a plain dotted quad, and a public one.
+fn is_public_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last.strip_prefix("0x").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !numeric {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(is_public_ipv4)
+}
+
+/// `std`'s `Ipv4Addr::is_global` is not stable yet; this follows its list.
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0 // "this network", 0.0.0.0 included
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (a == 100 && (64..128).contains(&b)) // shared address space (CGNAT)
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || ip.is_documentation()
+        || (a == 198 && (18..20).contains(&b)) // benchmarking
+        || ip.is_multicast()
+        || a >= 240) // reserved, broadcast included
+}
+
+/// Drops a trailing `catalog.json` or `mod.toml` from a pasted file link, keeping its folder.
+fn folder_of(rest: &[&str]) -> String {
+    let mut parts = rest.to_vec();
+    if parts
+        .last()
+        .is_some_and(|last| *last == CATALOG_FILE || *last == MANIFEST_FILE)
+    {
+        parts.pop();
+    }
+    parts.join("/")
+}
+
+impl SourceLink {
+    /// Accepts GitHub links (`https://github.com/owner/repo`, optionally `/tree/<ref>/<folder>` or a
+    /// `/blob/<ref>/.../catalog.json` file link, `git@github.com:owner/repo.git`,
+    /// `raw.githubusercontent.com` file links) and Radicle links (`rad:z…`, `rad://z…`,
+    /// `https://app.radicle.xyz/nodes/<seed>/rad:z…/tree/<ref>/<folder>`, `https://<seed>/z….git`).
+    pub fn parse(input: &str) -> Result<Self> {
+        let raw = input.trim();
+        ensure!(!raw.is_empty(), "Paste a GitHub or Radicle link.");
+        ensure!(
+            !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Links cannot contain spaces."
+        );
+        let raw = raw.split(['?', '#']).next().unwrap_or(raw).trim_end_matches('/');
+
+        if let Some(rest) = raw.strip_prefix("rad:") {
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            let mut parts = rest.split('/');
+            let rid = parts.next().unwrap_or_default();
+            ensure!(is_radicle_rid(rid), "{rid:?} is not a Radicle repository ID.");
+            ensure!(parts.next().is_none(), "Use an app.radicle.xyz link to pick a branch or folder.");
+            return Self::build(Host::Radicle { rid: rid.to_owned(), seed: DEFAULT_RADICLE_SEED.to_owned() }, "", "");
+        }
+        if let Some((scheme, _)) = raw.split_once("://") {
+            ensure!(
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"),
+                "Only https:// links are supported."
+            );
+        }
+
+        let lower = raw.to_ascii_lowercase();
+        let without_scheme = if lower.starts_with("https://") {
+            &raw["https://".len()..]
+        } else if lower.starts_with("http://") {
+            &raw["http://".len()..]
+        } else {
+            raw
+        };
+        let without_scheme = without_scheme
+            .strip_prefix("git@github.com:")
+            .map(|rest| format!("github.com/{rest}"))
+            .unwrap_or_else(|| without_scheme.to_owned());
+        let segments: Vec<&str> = without_scheme.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((host, rest)) = segments.split_first() else {
+            bail!("Paste a GitHub or Radicle link.");
+        };
+        let host = host.to_ascii_lowercase();
+
+        match host.as_str() {
+            "github.com" | "www.github.com" => {
+                let (owner, repo, rest) = match rest {
+                    [owner, repo, rest @ ..] => (*owner, repo.strip_suffix(".git").unwrap_or(repo), rest),
+                    _ => bail!("A GitHub link needs an owner and a repository, like github.com/owner/repo."),
+                };
+                let (git_ref, subpath) = match rest {
+                    [] => (String::new(), String::new()),
+                    ["tree" | "blob", git_ref, folder @ ..] => ((*git_ref).to_owned(), folder_of(folder)),
+                    _ => bail!("Link to the repository, or to a folder in it with /tree/<branch>/<folder>."),
+                };
+                Self::build(Host::GitHub { owner: owner.to_owned(), repo: repo.to_owned() }, &git_ref, &subpath)
+            }
+            "raw.githubusercontent.com" => {
+                let (owner, repo, rest) = match rest {
+                    [owner, repo, rest @ ..] => (*owner, *repo, rest),
+                    _ => bail!("That raw.githubusercontent.com link is incomplete."),
+                };
+                let (git_ref, file) = match rest {
+                    ["refs", "heads" | "tags", git_ref, file @ ..] => (*git_ref, file),
+                    [git_ref, file @ ..] => (*git_ref, file),
+                    [] => bail!("That raw.githubusercontent.com link is incomplete."),
+                };
+                Self::build(
+                    Host::GitHub { owner: owner.to_owned(), repo: repo.to_owned() },
+                    git_ref,
+                    &folder_of(file),
+                )
+            }
+            "app.radicle.xyz" | "radicle.network" => {
+                let (seed, rest) = match rest {
+                    ["nodes", seed, rest @ ..] => (*seed, rest),
+                    _ => bail!("Use a Radicle link of the form app.radicle.xyz/nodes/<seed>/rad:z…"),
+                };
+                let (rid, rest) = match rest {
+                    [rid, rest @ ..] => (rid.strip_prefix("rad:").unwrap_or(rid), rest),
+                    [] => bail!("That Radicle link has no repository ID."),
+                };
+                let (git_ref, subpath) = match rest {
+                    [] => (String::new(), String::new()),
+                    ["tree", git_ref, folder @ ..] => ((*git_ref).to_owned(), folder_of(folder)),
+                    _ => bail!("Link to the repository, or to a folder in it with /tree/<branch>/<folder>."),
+                };
+                Self::build(Host::Radicle { rid: rid.to_owned(), seed: seed.to_owned() }, &git_ref, &subpath)
+            }
+            _ => match rest {
+                [rid] if is_radicle_rid(rid.strip_suffix(".git").unwrap_or(rid)) => Self::build(
+                    Host::Radicle { rid: rid.strip_suffix(".git").unwrap_or(rid).to_owned(), seed: host.clone() },
+                    "",
+                    "",
+                ),
+                _ => bail!("Only GitHub and Radicle links are supported."),
+            },
+        }
+    }
+
+    fn build(host: Host, git_ref: &str, subpath: &str) -> Result<Self> {
+        let host = match host {
+            Host::GitHub { owner, repo } => {
+                ensure!(
+                    is_github_name(&owner) && is_github_name(&repo),
+                    "{owner}/{repo} is not a valid GitHub repository."
+                );
+                Host::GitHub { owner, repo }
+            }
+            Host::Radicle { rid, seed } => {
+                ensure!(is_radicle_rid(&rid), "{rid:?} is not a Radicle repository ID.");
+                let seed = seed.to_ascii_lowercase();
+                ensure!(is_valid_seed(&seed), "{seed:?} is not a valid Radicle seed.");
+                Host::Radicle { rid, seed }
+            }
+        };
+        ensure!(git_ref.is_empty() || is_safe_ref(git_ref), "{git_ref:?} is not a valid branch, tag or commit.");
+        ensure!(subpath.is_empty() || is_safe_relative(subpath), "{subpath:?} is not a valid folder.");
+        Ok(Self { host, git_ref: git_ref.to_owned(), subpath: subpath.to_owned() })
+    }
+
+    /// The form stored in `mod-sources.toml`.
+    pub fn canonical(&self) -> String {
+        let tail = |base: String| match (self.git_ref.is_empty(), self.subpath.is_empty()) {
+            (true, true) => base,
+            (false, true) => format!("{base}/tree/{}", self.git_ref),
+            // A folder needs a ref in the URL; `HEAD` stands for the default branch.
+            (_, false) => format!(
+                "{base}/tree/{}/{}",
+                if self.git_ref.is_empty() { "HEAD" } else { &self.git_ref },
+                self.subpath
+            ),
+        };
+        match &self.host {
+            Host::GitHub { owner, repo } => tail(format!("https://github.com/{owner}/{repo}")),
+            Host::Radicle { rid, seed }
+                if seed == DEFAULT_RADICLE_SEED && self.git_ref.is_empty() && self.subpath.is_empty() =>
+            {
+                format!("rad:{rid}")
+            }
+            Host::Radicle { rid, seed } => tail(format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}")),
+        }
+    }
+
+    /// Tells sources apart: the canonical form, with GitHub's case-insensitive owner and repository
+    /// lowercased. Installed mods record it as the source they came from.
+    pub fn key(&self) -> String {
+        let mut normal = self.clone();
+        if let Host::GitHub { owner, repo } = &mut normal.host {
+            owner.make_ascii_lowercase();
+            repo.make_ascii_lowercase();
+        }
+        normal.canonical()
+    }
+
+    /// Short name shown in the launcher, e.g. `github.com/owner/repo/folder`.
+    pub fn label(&self) -> String {
+        let base = match &self.host {
+            Host::GitHub { owner, repo } => format!("github.com/{owner}/{repo}"),
+            Host::Radicle { rid, .. } => format!("rad:{}…{}", &rid[..6], &rid[rid.len() - 4..]),
+        };
+        let at = if self.git_ref.is_empty() { String::new() } else { format!("@{}", self.git_ref) };
+        if self.subpath.is_empty() { format!("{base}{at}") } else { format!("{base}{at}/{}", self.subpath) }
+    }
+
+    /// Page to open for the source in a browser.
+    pub fn web_url(&self) -> String {
+        match &self.host {
+            Host::GitHub { .. } => self.canonical(),
+            Host::Radicle { rid, seed } => {
+                let base = format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}");
+                if self.git_ref.is_empty() && self.subpath.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{base}/tree/{}/{}",
+                        if self.git_ref.is_empty() { "HEAD" } else { &self.git_ref },
+                        self.subpath
+                    )
+                    .trim_end_matches('/')
+                    .to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn kind(&self) -> SourceKind {
+        match self.host {
+            Host::GitHub { .. } => SourceKind::GitHub,
+            Host::Radicle { .. } => SourceKind::Radicle,
+        }
+    }
+
+    fn fetch_url(&self) -> String {
+        match &self.host {
+            Host::GitHub { owner, repo } => format!("https://github.com/{owner}/{repo}.git"),
+            Host::Radicle { rid, seed } => format!("https://{seed}/{rid}.git"),
+        }
+    }
+
+    /// Whether this is the built-in PengVIn repository, which the browser already lists.
+    pub fn is_builtin(&self) -> bool {
+        match &self.host {
+            Host::GitHub { owner, repo } => {
+                format!("{owner}/{repo}").eq_ignore_ascii_case(GITHUB_REPOSITORY)
+            }
+            Host::Radicle { rid, .. } => rid == RADICLE_RID,
+        }
+    }
+
+    /// Folder name of its checkout: a readable prefix plus a hash of [`Self::key`], so two sources
+    /// never share a folder.
+    fn cache_key(&self) -> String {
+        let key = self.key();
+        let readable: String = key
+            .trim_start_matches("https://")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' })
+            .take(48)
+            .collect();
+        let hash = crate::setup::tool::sha256(key.as_bytes());
+        format!("{}-{}", readable.trim_start_matches('.'), &hash[..16])
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SourcesFile {
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+pub fn sources_file() -> PathBuf {
+    paths::config_home().join(SOURCES_FILE)
+}
+
+/// The links as written in `file`; a missing file is an empty list, an unreadable one an error.
+fn read_raw(file: &Path) -> Result<Vec<String>> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| file.display().to_string()),
+    };
+    let parsed: SourcesFile =
+        toml::from_str(&text).with_context(|| format!("{} could not be read", file.display()))?;
+    Ok(parsed.sources)
+}
+
+/// The added sources read from `mod-sources.toml`.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// Each source once, PengVIn's own repo left out.
+    pub links: Vec<SourceLink>,
+    /// Lines that no longer parse (written by hand, or by a PengVIn that accepted them), each with
+    /// why. Their checkouts cannot be told apart, so none are deleted while there are any.
+    pub left_out: Vec<String>,
+}
+
+/// Reads the added sources, skipping duplicates and PengVIn's own repo, and setting aside lines
+/// that no longer parse.
+pub fn load_from(file: &Path) -> Result<Loaded> {
+    let mut seen = HashSet::new();
+    let mut loaded = Loaded::default();
+    for raw in read_raw(file)? {
+        match SourceLink::parse(&raw) {
+            Ok(link) if link.is_builtin() || !seen.insert(link.key()) => {}
+            Ok(link) => loaded.links.push(link),
+            Err(why) => loaded.left_out.push(format!("{raw} is left out: {why:#}")),
+        }
+    }
+    Ok(loaded)
+}
+
+fn save_to(file: &Path, sources: Vec<String>) -> Result<()> {
+    let text = format!(
+        "# Mod Browser sources added in the launcher: GitHub or Radicle links to a catalog or a mod.\n{}",
+        toml::to_string_pretty(&SourcesFile { sources }).context("serializing mod sources")?
+    );
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| parent.display().to_string())?;
+    tmp.write_all(text.as_bytes()).context("writing mod sources")?;
+    tmp.persist(file).map_err(|e| e.error).with_context(|| file.display().to_string())?;
+    Ok(())
+}
+
+/// Parses `input` and appends it to the added sources in `file`. Lines that no longer parse are
+/// kept as they are.
+pub fn add_to(file: &Path, input: &str) -> Result<SourceLink> {
+    let link = SourceLink::parse(input)?;
+    ensure!(!link.is_builtin(), "That is PengVIn's own catalog, which is already listed.");
+    let mut raw = read_raw(file)?;
+    let key = link.key();
+    ensure!(
+        !raw.iter().any(|line| SourceLink::parse(line).is_ok_and(|l| l.key() == key)),
+        "{} is already added.",
+        link.label()
+    );
+    raw.push(link.canonical());
+    save_to(file, raw)?;
+    Ok(link)
+}
+
+/// Removes the source `canonical` (any form of its link) from `file`. Its checkout is deleted on
+/// the next refresh.
+pub fn remove_from(file: &Path, canonical: &str) -> Result<()> {
+    let key = SourceLink::parse(canonical)?.key();
+    let mut raw = read_raw(file)?;
+    raw.retain(|line| !SourceLink::parse(line).is_ok_and(|l| l.key() == key));
+    save_to(file, raw)
+}
+
+/// What an added source turned out to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contents {
+    Catalog,
+    SingleMod,
+}
+
+/// An added source fetched into its own checkout.
+#[derive(Debug, Clone)]
+pub struct FetchedSource {
+    pub commit: String,
+    /// Folder of the checkout holding its `catalog.json` or `mod.toml`; catalog paths are relative
+    /// to it.
+    pub root: PathBuf,
+    pub contents: Contents,
+    pub catalog: Catalog,
+}
+
+fn checkouts_dir(cache: &Path) -> PathBuf {
+    cache.join("sources")
+}
+
+pub(super) fn checkout_dir(cache: &Path, link: &SourceLink) -> PathBuf {
+    checkouts_dir(cache).join(link.cache_key())
+}
+
+/// Deletes the checkouts of sources no longer in `links`. Callers hold the build lock.
+pub(super) fn prune_checkouts(cache: &Path, links: &[SourceLink]) {
+    let keep: HashSet<String> = links.iter().map(SourceLink::cache_key).collect();
+    let Ok(entries) = fs::read_dir(checkouts_dir(cache)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_none_or(|name| !keep.contains(name)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether `cache` holds checkouts that [`prune_checkouts`] would delete.
+pub(super) fn has_stale_checkouts(cache: &Path, links: &[SourceLink]) -> bool {
+    let keep: HashSet<String> = links.iter().map(SourceLink::cache_key).collect();
+    fs::read_dir(checkouts_dir(cache)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_str().is_none_or(|name| !keep.contains(name)))
+    })
+}
+
+/// Shallow-fetches `link` into its checkout under `cache` and reads what it holds. Setting `cancel`
+/// stops the fetch.
+pub(super) fn fetch(
+    cache: &Path,
+    link: &SourceLink,
+    github_token: bool,
+    cancel: &AtomicBool,
+) -> Result<FetchedSource> {
+    let checkout = checkout_dir(cache, link);
+    let commit = sync(&checkout, link, github_token, cancel)?;
+    read_checkout(&checkout, link, commit)
+}
+
+/// Fetches `link`'s ref into `checkout` and checks it out, returning the commit. `github_token`
+/// says whether `gh` has a token to authenticate GitHub fetches with; setting `cancel` stops the
+/// fetch.
+pub(super) fn sync(
+    checkout: &Path,
+    link: &SourceLink,
+    github_token: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
+    if !checkout.join(".git").exists() {
+        git_run(checkout, &["init", "-q"], false)?;
+    }
+    clear_interrupted_git(checkout);
+    let want = if link.git_ref.is_empty() { "HEAD" } else { link.git_ref.as_str() };
+    let use_gh = matches!(link.host, Host::GitHub { .. }) && github_token;
+    let url = link.fetch_url();
+    fetch_bounded(checkout, &fetch_args(link, &url, want), use_gh, cancel)
+        .with_context(|| format!("could not fetch {}", link.label()))?;
+    git_run(checkout, &guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
+    git_run(checkout, &guarded(&["clean", "-q", "-ffdx"]), false)?;
+    Ok(git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned())
+}
+
+/// `args` with [`GIT_GUARDS`] in front.
+fn guarded<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    GIT_GUARDS.iter().copied().chain(args.iter().copied()).collect()
+}
+
+/// The `git` arguments that shallow-fetch `want` from `url`. A Radicle seed's answer is never
+/// followed elsewhere, so a seed cannot send the fetch to this computer or its network. GitHub
+/// keeps git's default, which follows the redirect of a renamed repository.
+fn fetch_args<'a>(link: &SourceLink, url: &'a str, want: &'a str) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if matches!(link.host, Host::Radicle { .. }) {
+        args.extend(["-c", "http.followRedirects=false"]);
+    }
+    args.extend(["fetch", "--depth", "1", "--no-tags", "--", url, want]);
+    args
+}
+
+/// Removes what a git command that was killed leaves in `checkout`: lock files (`shallow.lock`,
+/// `index.lock`, …), which make every later fetch fail, and half-written packs. Callers hold the
+/// build lock, so no git command is running in it.
+fn clear_interrupted_git(checkout: &Path) {
+    let git = checkout.join(".git");
+    let leftovers: [(PathBuf, fn(&str) -> bool); 2] = [
+        (git.clone(), |name| name.ends_with(".lock")),
+        (git.join("objects").join("pack"), |name| name.starts_with("tmp_")),
+    ];
+    for (dir, is_leftover) in leftovers {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(is_leftover)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Stops `child` and every process it started (git runs `git-remote-https`, which holds the
+/// connection): first asking, so git removes its lock files, then by force.
+fn stop_group(child: &mut Child) {
+    let Ok(group) = i32::try_from(child.id()).map(|pid| -pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    // SAFETY: `kill` takes a process group id and a signal number, with no pointers. The group is
+    // the one `child` leads (spawned with `process_group(0)`), and `child` is not reaped before the
+    // final signal unless it exited, so the id names no unrelated group.
+    unsafe { libc::kill(group, libc::SIGTERM) };
+    let grace = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: as above; a group that is already gone only makes `kill` fail with ESRCH.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+/// Runs a git fetch with [`GIT_GUARDS`], stopping it after [`FETCH_TIMEOUT`] or once `cancel` is
+/// set.
+fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &AtomicBool) -> Result<()> {
+    let stderr = tempfile::tempfile().context("creating a temporary file")?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").args(GIT_GUARDS);
+    // Tests fetch only from this computer, never through a proxy set for the user's own fetches.
+    #[cfg(test)]
+    for var in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        cmd.env_remove(var);
+    }
+    if use_gh_credential {
+        cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+    }
+    let mut child = cmd
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr.try_clone().context("git")?)
+        .spawn()
+        .context("git")?;
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("git")? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            stop_group(&mut child);
+            bail!("stopped");
+        }
+        if Instant::now() >= deadline {
+            stop_group(&mut child);
+            bail!("timed out after {} minutes", FETCH_TIMEOUT.as_secs() / 60);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !status.success() {
+        let mut text = String::new();
+        let mut stderr = stderr;
+        let _ = io::Seek::rewind(&mut stderr);
+        let _ = stderr.take(64 << 10).read_to_string(&mut text);
+        bail!("{}", text.trim().lines().last().unwrap_or("git fetch failed"));
+    }
+    Ok(())
+}
+
+/// `path` resolved, provided it exists and stays inside `base` once symlinks are followed.
+pub(super) fn contained(base: &Path, path: &Path) -> Result<PathBuf> {
+    let base = base.canonicalize().with_context(|| base.display().to_string())?;
+    let real = path.canonicalize().with_context(|| path.display().to_string())?;
+    ensure!(real.starts_with(&base), "{} points outside its repository.", path.display());
+    Ok(real)
+}
+
+/// Whether anything (a file, folder or dangling symlink) is at `path`.
+fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Reads the text file `path` inside `base`, refusing one larger than `limit` bytes.
+fn read_contained(base: &Path, path: &Path, limit: u64) -> Result<String> {
+    let real = contained(base, path)?;
+    let file = File::open(&real).with_context(|| path.display().to_string())?;
+    let meta = file.metadata().with_context(|| path.display().to_string())?;
+    ensure!(meta.is_file(), "{} is not a file.", path.display());
+    ensure!(meta.len() <= limit, "{} is larger than {} KiB.", path.display(), limit >> 10);
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text).with_context(|| path.display().to_string())?;
+    Ok(text)
+}
+
+pub(super) fn read_checkout(checkout: &Path, link: &SourceLink, commit: String) -> Result<FetchedSource> {
+    let root = if link.subpath.is_empty() { checkout.to_path_buf() } else { checkout.join(&link.subpath) };
+    ensure!(present(&root), "{} has no folder {}.", link.label(), link.subpath);
+    let root_real = contained(checkout, &root)?;
+    ensure!(root_real.is_dir(), "{} has no folder {}.", link.label(), link.subpath);
+
+    let catalog_file = root.join(CATALOG_FILE);
+    let (contents, mut catalog) = if present(&catalog_file) {
+        let text = read_contained(checkout, &catalog_file, MAX_CATALOG_BYTES)?;
+        (Contents::Catalog, Catalog::parse(&text).with_context(|| link.label())?)
+    } else if present(&root.join(MANIFEST_FILE)) {
+        (Contents::SingleMod, single_mod_catalog(checkout, &root, link)?)
+    } else {
+        bail!("{} has no {CATALOG_FILE} or {MANIFEST_FILE}.", link.label());
+    };
+
+    for item in &mut catalog.mods {
+        // The tree is always read from the checkout, never taken from the catalog.
+        item.source_tree = if item.has_source() { tree_oid(&root, &item.path).unwrap_or_default() } else { String::new() };
+    }
+    Ok(FetchedSource { commit, root, contents, catalog })
+}
+
+/// The git tree OID of the folder `path` (relative to `root`) at `HEAD`, if it is a folder.
+pub(super) fn tree_oid(root: &Path, path: &str) -> Option<String> {
+    let spec = if path == "." { "HEAD:./".to_owned() } else { format!("HEAD:./{path}") };
+    let oid = git_output(root, &["rev-parse", "--verify", "-q", &spec]).ok()?;
+    let oid = oid.trim();
+    let tree = git_output(root, &["rev-parse", "--verify", "-q", &format!("{oid}^{{tree}}")]).ok()?;
+    (tree.trim() == oid).then(|| oid.to_owned())
+}
+
+/// A `mod.toml`, with the loader's rules: no unknown keys, and a `.so` library.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    description: String,
+    library: String,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    network: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    enabled: bool,
+    /// The mod interface it needs; a mod this PengVIn would refuse to load is not offered.
+    #[serde(default)]
+    abi: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CargoManifest {
+    #[serde(default)]
+    package: Option<CargoPackage>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: toml::Table,
+}
+
+#[derive(Deserialize, Default)]
+struct CargoPackage {
+    #[serde(default)]
+    name: String,
+}
+
+fn mod_id_from(name: &str) -> String {
+    let id: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    id.trim_matches('-').to_owned()
+}
+
+/// Lists the one mod at `root` (its `mod.toml` and Cargo source) as a catalog of one.
+fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result<Catalog> {
+    let text = read_contained(checkout, &root.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
+    let manifest: ModManifest = match toml::from_str(&text) {
+        Ok(manifest) => manifest,
+        Err(why) => {
+            // As in the loader: a mod.toml with keys this PengVIn does not know, whose `abi` says it
+            // is for a newer PengVIn, needs a newer PengVIn rather than being invalid.
+            let newer = toml::from_str::<toml::Table>(&text)
+                .ok()
+                .and_then(|table| table.get("abi")?.as_str().and_then(abi_refusal));
+            match newer {
+                Some(refusal) => bail!("{}: {refusal}.", link.label()),
+                None => return Err(why).with_context(|| format!("{} in {}", MANIFEST_FILE, link.label())),
+            }
+        }
+    };
+    if let Some(refusal) = manifest.abi.as_deref().and_then(abi_refusal) {
+        bail!("{}: {refusal}.", link.label());
+    }
+    let cargo_toml = root.join("Cargo.toml");
+    ensure!(
+        present(&cargo_toml),
+        "{} has a {MANIFEST_FILE} but no Cargo.toml to build it from.",
+        link.label()
+    );
+    let cargo: CargoManifest = toml::from_str(&read_contained(checkout, &cargo_toml, MAX_MANIFEST_BYTES)?)
+        .unwrap_or_default();
+    let name = manifest.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+
+    let folder_name = link.subpath.rsplit('/').next().filter(|s| !s.is_empty());
+    let repo_name = match &link.host {
+        Host::GitHub { repo, .. } => Some(repo.as_str()),
+        Host::Radicle { .. } => None,
+    };
+    let id = folder_name
+        .or(repo_name)
+        .map(mod_id_from)
+        .filter(|id| !id.is_empty())
+        .or_else(|| cargo.package.as_ref().map(|p| mod_id_from(&p.name)).filter(|id| !id.is_empty()))
+        .or_else(|| name.map(mod_id_from).filter(|id| !id.is_empty()))
+        .with_context(|| format!("could not name the mod in {}", link.label()))?;
+    ensure!(is_safe_segment(&id), "invalid mod id {id:?}");
+    ensure!(
+        is_safe_segment(&manifest.library) && manifest.library.ends_with(".so"),
+        "{MANIFEST_FILE} in {}: library must be a .so file name, not {:?}.",
+        link.label(),
+        manifest.library
+    );
+    for dep in &manifest.requires {
+        ensure!(is_safe_segment(dep), "invalid dependency id {dep:?}");
+    }
+
+    let cxx = ["cc", "cxx", "cxx-build", "cmake"]
+        .iter()
+        .any(|dep| cargo.build_dependencies.contains_key(*dep));
+    let item = CatalogMod {
+        name: name.map_or_else(|| id.clone(), str::to_owned),
+        id,
+        version: manifest.version,
+        author: manifest.author,
+        category: "Added".to_owned(),
+        summary: manifest.description,
+        library: manifest.library,
+        path: ".".to_owned(),
+        cxx,
+        requires: manifest.requires,
+        upstream: link.web_url(),
+        ..CatalogMod::default()
+    };
+    Ok(Catalog { schema_version: 1, mods: vec![item], ..Catalog::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gh(owner: &str, repo: &str) -> Host {
+        Host::GitHub { owner: owner.into(), repo: repo.into() }
+    }
+
+    #[test]
+    fn parses_github_links() {
+        for raw in [
+            "https://github.com/Leering/PandaMart",
+            "github.com/Leering/PandaMart/",
+            "https://github.com/Leering/PandaMart.git",
+            "git@github.com:Leering/PandaMart.git",
+            "https://www.github.com/Leering/PandaMart?tab=readme",
+            "HTTPS://github.com/Leering/PandaMart",
+        ] {
+            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(link.host, gh("Leering", "PandaMart"), "{raw}");
+            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), ("", ""), "{raw}");
+            assert_eq!(link.canonical(), "https://github.com/Leering/PandaMart");
+        }
+        // Only one `.git` is a suffix; the rest is the name.
+        assert_eq!(SourceLink::parse("github.com/a/b.git.git").unwrap().host, gh("a", "b.git"));
+
+        let folder = SourceLink::parse("https://github.com/a/mods/tree/dev/phone/app").unwrap();
+        assert_eq!((folder.git_ref.as_str(), folder.subpath.as_str()), ("dev", "phone/app"));
+        assert_eq!(folder.canonical(), "https://github.com/a/mods/tree/dev/phone/app");
+        assert_eq!(SourceLink::parse(&folder.canonical()).unwrap(), folder);
+
+        let file = SourceLink::parse("https://github.com/a/mods/blob/main/extra/catalog.json").unwrap();
+        assert_eq!((file.git_ref.as_str(), file.subpath.as_str()), ("main", "extra"));
+        let raw = SourceLink::parse("https://raw.githubusercontent.com/a/mods/main/catalog.json").unwrap();
+        assert_eq!((raw.git_ref.as_str(), raw.subpath.as_str()), ("main", ""));
+        let raw_refs = SourceLink::parse("https://raw.githubusercontent.com/a/mods/refs/heads/dev/x/mod.toml").unwrap();
+        assert_eq!((raw_refs.git_ref.as_str(), raw_refs.subpath.as_str()), ("dev", "x"));
+        let raw_tag = SourceLink::parse("https://raw.githubusercontent.com/a/mods/refs/tags/v1/catalog.json").unwrap();
+        assert_eq!((raw_tag.git_ref.as_str(), raw_tag.subpath.as_str()), ("v1", ""));
+
+        // A default-branch folder round-trips through the HEAD placeholder.
+        let head_folder = SourceLink { host: gh("a", "b"), git_ref: String::new(), subpath: "m".into() };
+        let back = SourceLink::parse(&head_folder.canonical()).unwrap();
+        assert_eq!((back.git_ref.as_str(), back.subpath.as_str()), ("HEAD", "m"));
+    }
+
+    #[test]
+    fn parses_radicle_links() {
+        let rid = "z3gqcJUoA1n9HaHKufZs5FCSGazv5";
+        let short = SourceLink::parse(&format!("rad:{rid}")).unwrap();
+        assert_eq!(short.host, Host::Radicle { rid: rid.into(), seed: DEFAULT_RADICLE_SEED.into() });
+        assert_eq!(short.canonical(), format!("rad:{rid}"));
+        assert_eq!(short.fetch_url(), format!("https://seed.radicle.garden/{rid}.git"));
+        assert_eq!(SourceLink::parse(&format!("rad://{rid}")).unwrap(), short);
+
+        let web = SourceLink::parse(&format!(
+            "https://app.radicle.xyz/nodes/Iris.Radicle.xyz/rad:{rid}/tree/main/mods/foo"
+        ))
+        .unwrap();
+        assert_eq!(web.host, Host::Radicle { rid: rid.into(), seed: "iris.radicle.xyz".into() });
+        assert_eq!((web.git_ref.as_str(), web.subpath.as_str()), ("main", "mods/foo"));
+        assert_eq!(SourceLink::parse(&web.canonical()).unwrap(), web);
+
+        let seed_git = SourceLink::parse(&format!("https://seed.example.org/{rid}.git")).unwrap();
+        assert_eq!(seed_git.host, Host::Radicle { rid: rid.into(), seed: "seed.example.org".into() });
+        let with_port = SourceLink::parse(&format!("https://seed.example.org:8443/{rid}.git")).unwrap();
+        assert_eq!(with_port.fetch_url(), format!("https://seed.example.org:8443/{rid}.git"));
+        // Public addresses, and names that only look numeric in part, are seeds like any other.
+        for seed in ["93.184.215.14", "172.32.0.1:8776", "8.8.8.8", "1e100.net", "seed-10.example.org"] {
+            let link = SourceLink::parse(&format!("https://{seed}/{rid}.git"));
+            assert!(link.is_ok(), "{seed}: {link:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_or_unsafe_links() {
+        let rid = "z3gqcJUoA1n9HaHKufZs5FCSGazv5";
+        for bad in [
+            "",
+            "https://gitlab.com/a/b",
+            "https://github.com/a",
+            "https://github.com/a/b/issues/3",
+            "https://github.com/a/b/tree/--upload-pack=x",
+            "https://github.com/a/b/tree/main/../../etc",
+            "https://github.com/../b",
+            "https://github.com/%6cobomfz/PengVIn",
+            "rad:notarid",
+            "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/extra",
+            "https://github.com/a/b c",
+            &format!("file:///{rid}"),
+            &format!("ssh://seed.example.org/{rid}"),
+            &format!("ext::sh/{rid}"),
+            &format!("https://a..b/{rid}"),
+            &format!("https://host:notaport/{rid}"),
+            &format!("https://host:0/{rid}"),
+            &format!("https://-host/{rid}"),
+        ] {
+            assert!(SourceLink::parse(bad).is_err(), "{bad:?} should be rejected");
+        }
+        // Seeds on this computer or a private network, in every form curl reads as an address.
+        for seed in [
+            "localhost",
+            "LOCALHOST:8080",
+            "seed.localhost",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.10:8776",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "[::1]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
+        ] {
+            for link in [
+                format!("https://{seed}/{rid}.git"),
+                format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}"),
+            ] {
+                assert!(SourceLink::parse(&link).is_err(), "{link:?} should be rejected");
+            }
+        }
+        assert!(SourceLink::parse("https://github.com/lobomfz/PengVIn").unwrap().is_builtin());
+        assert!(SourceLink::parse(&format!("rad:{RADICLE_RID}")).unwrap().is_builtin());
+    }
+
+    #[test]
+    fn distinct_sources_get_distinct_checkouts() {
+        let pairs = [
+            ("https://github.com/a/b_c", "https://github.com/a_b/c"),
+            ("https://github.com/a/m/tree/main/x_y", "https://github.com/a/m/tree/main/x/y"),
+        ];
+        for (one, two) in pairs {
+            let (one, two) = (SourceLink::parse(one).unwrap(), SourceLink::parse(two).unwrap());
+            assert_ne!(one.cache_key(), two.cache_key(), "{} vs {}", one.canonical(), two.canonical());
+        }
+        // GitHub names are case-insensitive: same source, same checkout.
+        let upper = SourceLink::parse("https://github.com/Leering/PandaMart").unwrap();
+        let lower = SourceLink::parse("https://github.com/leering/pandamart").unwrap();
+        assert_eq!(upper.cache_key(), lower.cache_key());
+        let long = SourceLink::parse(&format!("https://github.com/a/b/tree/main/{}", ["deep"; 60].join("/"))).unwrap();
+        assert!(long.cache_key().len() < 80, "{}", long.cache_key());
+    }
+
+    #[test]
+    fn adds_lists_and_removes_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mod-sources.toml");
+        assert!(load_from(&file).unwrap().links.is_empty());
+
+        let a = add_to(&file, "https://github.com/Leering/PandaMart").unwrap();
+        add_to(&file, "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
+        let dup = add_to(&file, "github.com/leering/pandamart.git").unwrap_err().to_string();
+        assert!(dup.contains("already added"), "{dup}");
+        let own = add_to(&file, "https://github.com/lobomfz/PengVIn").unwrap_err().to_string();
+        assert!(own.contains("already listed"), "{own}");
+
+        let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
+        assert_eq!(listed, ["https://github.com/Leering/PandaMart", "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
+
+        remove_from(&file, &a.canonical()).unwrap();
+        let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
+        assert_eq!(listed, ["rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
+    }
+
+    #[test]
+    fn a_broken_sources_file_is_reported_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mod-sources.toml");
+        let broken = "sources = [\"https://github.com/a/b\",\n";
+        fs::write(&file, broken).unwrap();
+        assert!(load_from(&file).is_err());
+        assert!(add_to(&file, "https://github.com/c/d").is_err());
+        assert!(remove_from(&file, "https://github.com/a/b").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+
+        // A line that no longer parses is set aside with why, and survives adding and removing
+        // others. Duplicates and PengVIn's own repo are not listed, and are not problems.
+        fs::write(
+            &file,
+            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://github.com/lobomfz/PengVIn']\n",
+        )
+        .unwrap();
+        let loaded = load_from(&file).unwrap();
+        let listed: Vec<String> = loaded.links.iter().map(SourceLink::canonical).collect();
+        assert_eq!(listed, ["https://github.com/a/b"]);
+        assert_eq!(loaded.left_out.len(), 1, "{:?}", loaded.left_out);
+        assert!(loaded.left_out[0].contains("gitlab.com/x/y"), "{:?}", loaded.left_out);
+        add_to(&file, "https://github.com/c/d").unwrap();
+        remove_from(&file, "https://github.com/A/B").unwrap();
+        assert_eq!(
+            read_raw(&file).unwrap(),
+            ["gitlab.com/x/y", "https://github.com/lobomfz/PengVIn", "https://github.com/c/d"]
+        );
+    }
+
+    #[test]
+    fn prunes_checkouts_of_removed_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = SourceLink::parse("https://github.com/a/kept").unwrap();
+        let gone = SourceLink::parse("https://github.com/a/gone").unwrap();
+        fs::create_dir_all(checkout_dir(tmp.path(), &kept)).unwrap();
+        fs::create_dir_all(checkout_dir(tmp.path(), &gone)).unwrap();
+        let links = [kept.clone()];
+        assert!(has_stale_checkouts(tmp.path(), &links));
+        prune_checkouts(tmp.path(), &links);
+        assert!(checkout_dir(tmp.path(), &kept).is_dir());
+        assert!(!checkout_dir(tmp.path(), &gone).exists());
+        assert!(!has_stale_checkouts(tmp.path(), &links));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn reads_single_mod_and_catalog_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("phone/cool-app")).unwrap();
+        fs::write(
+            repo.join("phone/cool-app/mod.toml"),
+            "name = 'Cool App'\nversion = '1.2'\nauthor = 'Me'\ndescription = 'Does things.'\nlibrary = 'libcool.so'\nrequires = ['vise']\nenabled = false\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("phone/cool-app/Cargo.toml"),
+            "[package]\nname = 'cool_app'\n[build-dependencies]\ncc = '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(CATALOG_FILE),
+            r#"{"schema_version": 1, "mods": [
+                {"id": "cool-app", "name": "Cool", "library": "libcool.so", "path": "phone/cool-app", "source_tree": "made-up"},
+                {"id": "not-a-folder", "name": "File", "library": "libf.so", "path": "phone/cool-app/mod.toml", "source_tree": "made-up"}
+            ]}"#,
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        let folder_tree = git_output(&repo, &["rev-parse", "HEAD:phone/cool-app"]).unwrap().trim().to_owned();
+
+        let single_link = SourceLink::parse("https://github.com/me/stuff/tree/main/phone/cool-app").unwrap();
+        let single = read_checkout(&repo, &single_link, "c1".into()).unwrap();
+        assert_eq!(single.contents, Contents::SingleMod);
+        let item = &single.catalog.mods[0];
+        assert_eq!(
+            (item.id.as_str(), item.name.as_str(), item.version.as_str(), item.path.as_str()),
+            ("cool-app", "Cool App", "1.2", ".")
+        );
+        assert_eq!(item.requires, ["vise"]);
+        assert!(item.cxx, "a cc build-dependency means a C++ compiler is needed");
+        assert_eq!(item.source_tree, folder_tree);
+        assert_eq!(single.root, repo.join("phone/cool-app"));
+
+        // The catalog's own source_tree is replaced by the checkout's, and cleared for a path that
+        // is not a folder.
+        let catalog_link = SourceLink::parse("https://github.com/me/stuff").unwrap();
+        let listed = read_checkout(&repo, &catalog_link, "c1".into()).unwrap();
+        assert_eq!(listed.contents, Contents::Catalog);
+        assert_eq!(listed.catalog.mods[0].source_tree, folder_tree);
+        assert_eq!(listed.catalog.mods[1].source_tree, "");
+
+        let empty_link = SourceLink::parse("https://github.com/me/stuff/tree/main/phone").unwrap();
+        let err = read_checkout(&repo, &empty_link, "c1".into()).unwrap_err().to_string();
+        assert!(err.contains("no catalog.json or mod.toml"), "{err}");
+    }
+
+    #[test]
+    fn mod_toml_follows_the_loader_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = SourceLink::parse("https://github.com/me/thing").unwrap();
+        let write = |manifest: &str| {
+            fs::write(tmp.path().join("mod.toml"), manifest).unwrap();
+            fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = 'thing'\n").unwrap();
+            single_mod_catalog(tmp.path(), tmp.path(), &link)
+        };
+        let blank_name = write("name = '  '\nlibrary = 'libthing.so'\nnetwork = true\n").unwrap();
+        assert_eq!(blank_name.mods[0].name, "thing");
+        assert!(write("library = 'libthing.so'\nsurprise = 1\n").is_err(), "unknown keys are refused");
+        assert!(write("library = 'thing.dll'\n").is_err(), "the library must be a .so");
+
+        // `abi` is offered only when this PengVIn would load the mod, and a refusal gives the
+        // loader's reason, also for a mod.toml with keys from a newer PengVIn.
+        let (major, minor) = (pengvin_loader::mods::api::ABI_VERSION, pengvin_loader::mods::api::ABI_MINOR);
+        let newer = format!("{major}.{}", minor + 1);
+        for (abi, extra, offered) in [
+            (format!("{major}.0"), "", true),
+            (format!("{major}.{minor}"), "", true),
+            (newer.clone(), "", false),
+            (newer.clone(), "future_field = 1\n", false),
+            (format!("{}.0", major + 1), "", false),
+            (format!("{major}"), "", false),
+        ] {
+            let listed = write(&format!("library = 'libthing.so'\nabi = '{abi}'\n{extra}"));
+            match (listed, offered) {
+                (Ok(catalog), true) => assert_eq!(catalog.mods.len(), 1, "abi {abi}"),
+                (Err(why), false) => {
+                    let reason = abi_refusal(&abi).expect("the loader refuses it too");
+                    assert!(format!("{why:#}").contains(&reason), "abi {abi} {extra}: {why:#}");
+                }
+                (listed, _) => panic!("abi {abi} {extra}: offered should be {offered}, got {:?}", listed.err()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_fetch_lets_go_of_a_seed_that_never_answers() {
+        use std::sync::{Arc, mpsc};
+        // A seed on this computer that takes the connection and never says a word. Links refuse
+        // such a seed, so the link is built by hand.
+        let seed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = seed.local_addr().unwrap().port();
+        let link = SourceLink {
+            host: Host::Radicle { rid: "z3gqcJUoA1n9HaHKufZs5FCSGazv5".into(), seed: format!("127.0.0.1:{port}") },
+            git_ref: String::new(),
+            subpath: String::new(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done, result) = mpsc::channel();
+        let stop = cancel.clone();
+        std::thread::spawn(move || done.send(fetch(&cache, &link, false, &stop).map(|_| ())));
+        let (connected, connection) = mpsc::channel();
+        std::thread::spawn(move || connected.send(seed.accept().map(|(stream, _)| stream)));
+        let mut held = connection
+            .recv_timeout(Duration::from_secs(30))
+            .expect("git connects to the seed")
+            .unwrap();
+
+        cancel.store(true, Ordering::Relaxed);
+        // Uncancelled, git would wait minutes on the silent seed.
+        let fetched = result.recv_timeout(Duration::from_secs(20)).expect("the fetch stops once cancelled");
+        assert!(fetched.is_err());
+        // The process holding the connection (git-remote-https, git's child) is gone too: the seed
+        // sees the connection close.
+        held.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let closed = held.read_to_end(&mut Vec::new());
+        assert!(closed.is_ok(), "the connection is still open: {closed:?}");
+    }
+
+    #[test]
+    fn only_radicle_fetches_refuse_redirects() {
+        let refuses = |link: &str| {
+            let args = fetch_args(&SourceLink::parse(link).unwrap(), "https://x/y.git", "HEAD");
+            let fetch = args.iter().position(|arg| *arg == "fetch").unwrap();
+            args[..fetch].windows(2).any(|pair| pair == ["-c", "http.followRedirects=false"])
+        };
+        assert!(refuses("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"));
+        assert!(refuses("https://seed.example.org/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git"));
+        // A renamed GitHub repository answers with a redirect.
+        assert!(!refuses("https://github.com/a/b"));
+    }
+
+    #[test]
+    fn a_fetch_stopped_midway_does_not_block_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("mod.toml"), "library = 'liba.so'\n").unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "one"]);
+        let url = format!("file://{}", src.display());
+        git(tmp.path(), &["clone", "-q", "--depth", "1", &url, "checkout"]);
+        fs::write(src.join("mod.toml"), "library = 'libb.so'\n").unwrap();
+        git(&src, &["commit", "-qam", "two"]);
+
+        // What a fetch killed while it received its pack leaves behind.
+        let checkout = tmp.path().join("checkout");
+        let tmp_pack = checkout.join(".git/objects/pack/tmp_pack_x");
+        fs::write(checkout.join(".git/shallow.lock"), "").unwrap();
+        fs::write(&tmp_pack, "").unwrap();
+        let fetch = || {
+            std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args(["-c", "protocol.file.allow=always", "fetch", "-q", "--depth", "1", &url, "HEAD"])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(!fetch(), "git refuses to fetch past the stale shallow.lock");
+
+        clear_interrupted_git(&checkout);
+        assert!(fetch(), "the next fetch goes through");
+        assert!(!tmp_pack.exists());
+    }
+
+    #[test]
+    fn refuses_symlinks_out_of_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(repo.join("mod")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("mod.toml"), "library = 'libx.so'\n").unwrap();
+        fs::write(outside.join("Cargo.toml"), "[package]\nname = 'x'\n").unwrap();
+        fs::write(outside.join("secret.json"), "{}").unwrap();
+
+        // A folder that leads outside.
+        std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
+        let link = SourceLink::parse("https://github.com/me/x/tree/main/escape").unwrap();
+        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
+        assert!(err.contains("outside"), "{err}");
+
+        // Manifests that lead outside.
+        std::os::unix::fs::symlink(outside.join("mod.toml"), repo.join("mod/mod.toml")).unwrap();
+        let link = SourceLink::parse("https://github.com/me/x/tree/main/mod").unwrap();
+        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
+        assert!(err.contains("outside"), "{err}");
+        std::os::unix::fs::symlink(outside.join("secret.json"), repo.join(CATALOG_FILE)).unwrap();
+        let link = SourceLink::parse("https://github.com/me/x").unwrap();
+        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
+        assert!(err.contains("outside"), "{err}");
+    }
+}

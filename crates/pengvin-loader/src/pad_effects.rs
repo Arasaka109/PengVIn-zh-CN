@@ -1,6 +1,7 @@
 use pengvin_linux::input::report::{LIGHT_BAR_DEFAULT, Output, Trigger};
 
 use pengvin_probe::Mutex;
+use rico::pad::layout::Button;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const SLOT: usize = 0x65f_1cf0;
@@ -283,6 +284,15 @@ fn player_indicator_for(brightness: f32) -> (u8, u8) {
 }
 
 impl State {
+    fn stop_vibration(&mut self) {
+        // Clear both the current report and the records used when settings change.
+        for effect in self.records.iter_mut().chain(&mut self.out.triggers) {
+            if matches!(effect, Some(Trigger::Vibration { .. } | Trigger::MultiVibration { .. })) {
+                *effect = Some(Trigger::Off);
+            }
+        }
+    }
+
     fn send(&mut self, adaptive: bool) -> bool {
         if !std::mem::take(&mut self.dirty) {
             return true;
@@ -295,9 +305,12 @@ impl State {
             return false;
         }
         let scale = trigger_strength().get();
-        self.out.triggers = self
-            .records
-            .map(|r| Some(scale_trigger(r.unwrap_or(Trigger::Off), scale)));
+        let effects = self.records.map(|r| Some(scale_trigger(r.unwrap_or(Trigger::Off), scale)));
+        self.out.triggers = [Button::Lt, Button::Rt].map(|physical| match rico::pad::layout::sends(physical) {
+            Button::Lt => effects[0],
+            Button::Rt => effects[1],
+            _ => Some(Trigger::Off),
+        });
         true
     }
 
@@ -400,6 +413,14 @@ fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
     }
 }
 
+pub(crate) fn stop_trigger_vibration() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.stop_vibration();
+    if SHOW.load(Ordering::Relaxed) {
+        crate::sony_pad::show(state.out);
+    }
+}
+
 /// Whether the title's trigger effects reach the pad.
 pub fn adaptive_triggers() -> bool {
     ADAPTIVE.load(Ordering::Relaxed)
@@ -440,6 +461,15 @@ pub fn set_trigger_strength(strength: TriggerStrength) {
         crate::sony_pad::show(state.out);
     }
     tracing::info!(strength = level, "pad effects: trigger strength updated");
+}
+
+pub fn follow_button_layout() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.dirty = true;
+    state.send(ADAPTIVE.load(Ordering::Relaxed));
+    if SHOW.load(Ordering::Relaxed) {
+        crate::sony_pad::show(state.out);
+    }
 }
 
 /// DualSense and DualShock 4 light bar brightness in `0.0..=1.0`.
@@ -487,6 +517,9 @@ extern "win64" fn hook(pad: usize, list: *const EffectList) {
                 let mut fields = [0u8; 24];
                 std::ptr::copy_nonoverlapping(effect.add(8), fields.as_mut_ptr(), 24);
                 apply(&mut state, kind, &fields);
+            }
+            if crate::route::flight::benchmark_controls_player() {
+                state.stop_vibration();
             }
             state.send(ADAPTIVE.load(Ordering::Relaxed));
             state.apply_light_bar(light_bar_brightness().get());
@@ -542,9 +575,8 @@ pub unsafe fn install_asked(base: usize, size: usize) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn switched_off_triggers_go_free_and_switching_on_restores_the_titles_latest_effect() {
-        let mut state = State {
+    fn empty_state() -> State {
+        State {
             records: [None, None],
             dirty: false,
             light_bar_color: LightBarColor::Title,
@@ -552,7 +584,35 @@ mod tests {
             preview: None,
             raw_light_bar: None,
             out: Output::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn benchmark_stops_both_trigger_vibrations_without_replaying_them() {
+        let mut state = empty_state();
+        let mut fields = [0u8; 24];
+        fields[0] = 2;
+        fields[8..11].copy_from_slice(&[2, 7, 8]);
+        apply(&mut state, 5, &fields);
+        fields[0] = 3;
+        apply(&mut state, 9, &fields);
+        state.send(true);
+        assert!(matches!(
+            state.out.triggers,
+            [Some(Trigger::Vibration { .. }), Some(Trigger::MultiVibration { .. })]
+        ));
+
+        state.stop_vibration();
+        assert_eq!(state.out.triggers, [Some(Trigger::Off); 2]);
+        // The next report must not replay the cached vibration on the other trigger.
+        apply(&mut state, 4, &fields);
+        state.send(true);
+        assert!(matches!(state.out.triggers, [Some(Trigger::Off), Some(Trigger::Weapon { .. })]));
+    }
+
+    #[test]
+    fn switched_off_triggers_go_free_and_switching_on_restores_the_titles_latest_effect() {
+        let mut state = empty_state();
         // The title's weapon effect (kind 4) on the right trigger (target 3): start 2, end 7, strength 8.
         let mut fields = [0u8; 24];
         fields[0] = 3;

@@ -12,6 +12,13 @@ use crate::settings::{Decided, Family, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 const SHADERS: &str = "shaders.rpf";
+const TITLE_DLLS: [&str; 5] = [
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "libHttpClient.GDK.dll",
+    "Bink2Scarlett.dll",
+];
 const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
 const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
@@ -39,6 +46,23 @@ impl GameDir {
             return Err(Failure::Game(format!("{game} has no {}", missing.join(" or "))));
         }
         Ok(Self(game.to_path_buf()))
+    }
+
+    fn runnable(self) -> Result<Self, Failure> {
+        let present: Vec<String> = std::fs::read_dir(&self.0)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let missing: Vec<&str> = TITLE_DLLS
+            .into_iter()
+            .filter(|dll| !present.contains(&dll.to_ascii_lowercase()))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Failure::Game(format!("{} has no {}", self.0.display(), missing.join(" or "))));
+        }
+        Ok(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -89,6 +113,7 @@ pub enum Note {
     Settings(String),
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
+    PageTables(String),
 }
 
 impl Note {
@@ -106,9 +131,21 @@ impl Note {
         ))
     }
 
+    pub fn page_tables(mode: i32) -> Self {
+        Self::PageTables(format!(
+            "amdgpu.vm_update_mode={mode}: the kernel waits for the card to finish its queued work before each change to \
+             the title's GPU memory, which happens many times a second, so the title stutters. Remove \
+             amdgpu.vm_update_mode from the kernel command line"
+        ))
+    }
+
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text) | Self::Graphics(_, text) | Self::Settings(text) | Self::Rebar(text) => text,
+            Self::Mesa(text)
+            | Self::Graphics(_, text)
+            | Self::Settings(text)
+            | Self::Rebar(text)
+            | Self::PageTables(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
         }
@@ -130,6 +167,10 @@ pub struct Plan {
     pub compile_memory_max_mib: u64,
     pub stamp: Stamp,
     pub notes: Vec<Note>,
+}
+
+fn vise_preloaded() -> bool {
+    !unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"vise_core_get_status".as_ptr()) }.is_null()
 }
 
 pub fn on_path(tool: &str) -> bool {
@@ -298,7 +339,10 @@ impl Plan {
         bus: Option<&Bus>,
     ) -> Result<(GameDir, Vec<Note>), Vec<Failure>> {
         let mut problems = Vec::new();
-        let game = GameDir::check(settings, file).map_err(|failure| problems.push(failure)).ok();
+        let game = GameDir::check(settings, file)
+            .and_then(GameDir::runnable)
+            .map_err(|failure| problems.push(failure))
+            .ok();
         if let Some(problem) = driver.problem(settings) {
             problems.push(Failure::Driver(problem));
         }
@@ -308,6 +352,9 @@ impl Plan {
             problems.push(Failure::Config(format!("input.key_binds: {why}")));
         }
         problems.extend(settings.display.conflicts().into_iter().map(|why| Failure::Config(why.to_owned())));
+        if vise_preloaded() {
+            problems.push(Failure::Config("VISE loads from the Mods page, not from LD_PRELOAD.".to_owned()));
+        }
         let Some(game) = game else {
             return Err(problems);
         };
@@ -335,6 +382,11 @@ impl Plan {
             && bus.rebar() == Some(false)
         {
             notes.push(Note::rebar(bus));
+        }
+        if driver.family == Family::Radv
+            && let Some(mode) = super::driver::cpu_page_tables()
+        {
+            notes.push(Note::page_tables(mode));
         }
         Ok((game, notes))
     }

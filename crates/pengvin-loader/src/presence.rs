@@ -242,12 +242,14 @@ fn details(mission: Option<&'static str>, location: Option<(Moving, Option<&str>
     Some(Line { details, state: None })
 }
 
-/// Called each script tick; reads the player's state every few seconds.
-pub(crate) fn tick(frame: u32, ped_exists: bool, n: &Natives<'_>) {
+pub(crate) fn due(frame: u32, ped_exists: bool) -> bool {
+    ped_exists && frame.wrapping_sub(LAST_READ.load(Ordering::Relaxed)) >= READ_EVERY
+        && SHOW.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Reads the player's state every few seconds.
+pub(crate) fn tick(frame: u32, n: &Natives<'_>) {
     let Some(show) = SHOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    if !ped_exists || frame.wrapping_sub(LAST_READ.load(Ordering::Relaxed)) < READ_EVERY {
-        return;
-    }
     LAST_READ.store(frame, Ordering::Relaxed);
     let mission = show.mission.then(|| mission(n.title_base())).flatten();
     let location = if mission.is_none() && show.location {

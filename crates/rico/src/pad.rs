@@ -1,4 +1,6 @@
 
+pub mod layout;
+
 pub const VK_BACK: u8 = 0x08;
 pub const VK_TAB: u8 = 0x09;
 pub const VK_RETURN: u8 = 0x0D;

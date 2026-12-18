@@ -975,8 +975,10 @@ pub(crate) fn rendered(settings: &Settings, output: (u32, u32), fidelityfx: Opti
             RenderScale::get,
         )
     };
-    let scale = fidelityfx.map_or_else(own, Fsr4Preset::scale);
-    let (width, height) = pengvin_loader::resolution::render_size(output, scale);
+    let (width, height) = match fidelityfx {
+        Some(preset) => pengvin_loader::resolution::fidelityfx_render_size(output, preset.scale()),
+        None => pengvin_loader::resolution::render_size(output, own()),
+    };
     ([width, height], upscaler_name(display, fidelityfx))
 }
 
@@ -1096,13 +1098,15 @@ mod tests {
     #[test]
     fn render_extent_follows_the_title_alignment() {
         let cases = [
-            (Fsr4Preset::NativeAA, (3840, 2160), [3840, 2160]),
-            (Fsr4Preset::Quality, (3840, 2160), [2560, 1440]),
-            (Fsr4Preset::Balanced, (1920, 1080), [1128, 634]),
-            (Fsr4Preset::Balanced, (3440, 1440), [2016, 846]),
+            (Fsr4Preset::NativeAA, (1920, 1080), [1920, 1080], [1920, 1080]),
+            (Fsr4Preset::Quality, (3840, 2160), [2560, 1440], [2560, 1440]),
+            (Fsr4Preset::Balanced, (3840, 2160), [2256, 1264], [2258, 1270]),
+            (Fsr4Preset::Balanced, (1920, 1080), [1120, 624], [1128, 634]),
+            (Fsr4Preset::Balanced, (3440, 1440), [2016, 832], [2016, 846]),
         ];
-        for (quality, (width, height), want) in cases {
-            for upscaler in [Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Title] {
+        for (quality, (width, height), external, own) in cases {
+            for upscaler in [Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::Title] {
+                let want = if upscaler == Upscaler::Title { own } else { external };
                 let mut settings = Settings::default();
                 settings.display.upscaler = upscaler;
                 settings.display.upscaler_quality = quality;

@@ -196,6 +196,29 @@ struct Amd {
     chain: (Box<CreateUpscale>, Box<VkBackend>, Box<UpscaleVersion>, Box<OverrideVersion>),
 }
 
+// SAFETY: the descriptions own their chain and contain only Vulkan handles
+// and function pointers. A provider is moved exclusively, never shared.
+unsafe impl Send for Amd {}
+
+// A command list can still be waiting for submission at context destruction.
+// Keep these providers past the session and run their DLL destructors on a
+// subsequent FidelityFX call, never on the queue retirement worker.
+static DETACHED: Mutex<Vec<Amd>> = Mutex::new(Vec::new());
+static HAS_DETACHED: AtomicBool = AtomicBool::new(false);
+
+fn collect_detached() {
+    if !HAS_DETACHED.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    let ready: Vec<_> = {
+        let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = pending.extract_if(.., |amd| Arc::strong_count(&amd.lifetime) == 1).collect();
+        HAS_DETACHED.store(!pending.is_empty(), AtomicOrdering::Release);
+        ready
+    };
+    drop(ready);
+}
+
 impl Drop for Amd {
     fn drop(&mut self) {
         if self.handle != 0 && let Some(host) = HOST.get() {
@@ -215,11 +238,8 @@ struct Context {
 }
 
 struct Session {
-    base: Amd,
-    other: Option<Amd>,
-    /// FSR 4 made again after the network was chosen anew in the menu (the title's own handle stays `base`).
-    remade: Option<Amd>,
-    /// Contexts replaced by `remade`, destroyed once no command buffer holds them.
+    amd: Amd,
+    /// Replaced providers stay alive until every command buffer using them is done.
     retired: Vec<Amd>,
     /// The network choice the FSR 4 in use was last checked against.
     checked: u32,
@@ -577,21 +597,26 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
     }
     title.header.next = null_mut();
     let (backend, quality, _) = selected();
+    collect_detached();
     let base = match make_amd(host, title, backend == Upscaler::Fsr3, dropped) {
         Ok(base) => base,
         Err(code) => return code,
     };
-    unsafe { context.write(base.handle as *mut c_void) };
     let capacity = if switching() { title.max_output } else { title.max_render };
     pengvin_gpu::vk::framegen::upscaler(capacity, base.chain.0.flags);
     let fsr = pengvin_gpu::upscaler::created(&base.name, base.model);
-    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(base.handle, Arc::new(Context {
+    let ctx = Arc::new(Context {
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, base, other: None, remade: None, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr,
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr,
         })),
-    }));
+    });
+    // The opaque title handle must outlive any particular AMD provider. A DLL
+    // handle can be reused as soon as a switch retires its old context.
+    let token = Arc::as_ptr(&ctx).cast_mut().cast();
+    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(token as usize, ctx);
+    unsafe { context.write(token) };
     OK
 }
 
@@ -708,11 +733,22 @@ extern "win64" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c
     let Some(session) = live.as_mut() else { return PARAMETER };
     // The DLL frees what the GPU may still be running.
     pengvin_gpu::external::finish_submitted();
-    // SAFETY: a context the DLL made.
-    let code = unsafe { (host.destroy)(context, null()) };
-    if code == OK {
-        session.base.handle = 0;
-        *live = None;
+    // Queue idle only covers submitted work. The active provider can be
+    // destroyed synchronously only if no recorded list still holds it.
+    if Arc::strong_count(&session.amd.lifetime) == 1 {
+        let mut active = session.amd.handle as *mut c_void;
+        let code = unsafe { (host.destroy)(&mut active, null()) };
+        if code != OK {
+            return code;
+        }
+        session.amd.handle = 0;
+    }
+    let session = live.take().unwrap();
+    unsafe { context.write(null_mut()) };
+    drop(live);
+    session.detach_amd();
+    collect_detached();
+    {
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
         if contexts.get(&handle).is_some_and(|c| Arc::ptr_eq(c, &ctx)) {
             contexts.remove(&handle);
@@ -721,7 +757,20 @@ extern "win64" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c
             pengvin_gpu::upscaler::destroyed();
         }
     }
-    code
+    OK
+}
+
+/// Queries and configuration may be global. Otherwise keep the selected
+/// provider alive and prevent a switch for the duration of the DLL call.
+unsafe fn provider_call(call: Call, context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if context.is_null() || unsafe { (*context).is_null() } {
+        return unsafe { call(context, desc) };
+    }
+    let Some(ctx) = context_of(context) else { return PARAMETER };
+    let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(session) = live.as_ref() else { return PARAMETER };
+    let mut active = session.amd.handle as *mut c_void;
+    unsafe { call(&mut active, desc) }
 }
 
 extern "win64" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -729,7 +778,7 @@ extern "win64" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> 
         return NO_PROVIDER;
     };
     // SAFETY: the title passes its context and descriptions.
-    let code = unsafe { (host.configure)(context, desc) };
+    let code = unsafe { provider_call(host.configure, context, desc) };
     if code != OK {
         // SAFETY: as above.
         let kind = unsafe { desc.as_ref() }.map_or(0, |h| h.kind);
@@ -774,14 +823,14 @@ extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 
     });
     let Some(at) = device_at else {
         // SAFETY: the title's context and description.
-        return unsafe { (host.query)(context, desc) };
+        return unsafe { provider_call(host.query, context, desc) };
     };
     // SAFETY: the device pointer inside the title's description, put back after the call.
     unsafe {
         let slot = desc.cast::<u8>().add(at).cast::<*mut c_void>();
         let title_device = slot.read_unaligned();
         slot.write_unaligned(device_context());
-        let code = (host.query)(context, desc);
+        let code = provider_call(host.query, context, desc);
         slot.write_unaligned(title_device);
         code
     }
@@ -814,32 +863,39 @@ fn sharpened(word: u32) -> u32 {
 }
 
 impl Session {
-    /// Makes FSR 4 again when the network was chosen anew since the context in use was made; true when it did.
+    fn replace_amd(&mut self, fresh: Amd) {
+        self.checked = fresh.generation;
+        self.retired.push(std::mem::replace(&mut self.amd, fresh));
+    }
+
+    fn detach_amd(self) {
+        let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(self.retired);
+        if self.amd.handle != 0 {
+            pending.push(self.amd);
+        }
+        HAS_DETACHED.store(!pending.is_empty(), AtomicOrdering::Release);
+    }
+
+    fn collect_amd(&mut self) {
+        self.retired.retain(|amd| Arc::strong_count(&amd.lifetime) != 1);
+    }
+
+    /// Recreate FSR 4 if the network changed while it was selected.
     fn remake(&mut self, host: &Host, ctx: &Context) -> bool {
         let current = models::generation();
         if self.checked == current {
             return false;
         }
         self.checked = current;
-        let in_use = self.remade.as_ref()
-            .or(self.other.as_ref().filter(|other| other.name.starts_with("4.")))
-            .unwrap_or(&self.base);
-        if in_use.generation == current {
-            return false;
-        }
         match make_amd(host, ctx.description, false, Vec::new()) {
             Ok(fresh) if fresh.name.starts_with("4.") => {
                 tracing::info!(model = fresh.model, "FidelityFX: FSR 4 made again with the network chosen in the menu");
-                // The FSR 4 it replaces may be in command buffers not yet run: it goes once they let it go.
-                self.retired.extend(self.remade.take());
-                if self.other.as_ref().is_some_and(|other| other.name.starts_with("4.")) {
-                    self.retired.extend(self.other.take());
-                }
-                self.remade = Some(fresh);
+                self.replace_amd(fresh);
                 true
             }
             Ok(fresh) => {
-                tracing::warn!(version = fresh.name, "FidelityFX: the chosen network does not run on this device; FSR 4 keeps its network");
+                tracing::warn!(version = fresh.name, "FidelityFX: the chosen network does not run on this device; keeping the previous provider");
                 false
             }
             Err(code) => {
@@ -877,12 +933,12 @@ impl Session {
                 Err(why) => tracing::error!(%why, "DLSS unavailable, using FidelityFX"),
             }
         }
-        if matches!(backend, Upscaler::Fsr3 | Upscaler::Fsr4) && self.other.is_none()
-            && self.base.name.starts_with("3.") != (backend == Upscaler::Fsr3)
+        if matches!(backend, Upscaler::Fsr3 | Upscaler::Fsr4)
+            && self.amd.name.starts_with("3.") != (backend == Upscaler::Fsr3)
         {
             match make_amd(host, ctx.description, backend == Upscaler::Fsr3, Vec::new()) {
-                Ok(other) => self.other = Some(other),
-                Err(code) => tracing::error!(code, "FidelityFX: using the original provider"),
+                Ok(other) => self.replace_amd(other),
+                Err(code) => tracing::error!(code, "FidelityFX: keeping the previous provider"),
             }
         }
     }
@@ -912,7 +968,8 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let backend = if quality == ctx.quality { requested } else { session.last.unwrap_or(requested) };
     let changed = session.last != Some(backend) || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models);
     session.retiring.retain(|ctx| Arc::strong_count(&ctx.lifetime) != 1);
-    session.retired.retain(|amd| Arc::strong_count(&amd.lifetime) != 1);
+    collect_detached();
+    session.collect_amd();
     if changed {
         if session.last.is_some() {
             title.settings[4] |= 1;
@@ -933,11 +990,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     if remade {
         title.settings[4] |= 1;
     }
-    let amd = session.remade.as_ref().filter(|_| backend == Upscaler::Fsr4).or(session.other.as_ref().filter(|other| match backend {
-        Upscaler::Fsr3 => other.name.starts_with("3."),
-        Upscaler::Fsr4 => other.name.starts_with("4."),
-        _ => false,
-    })).unwrap_or(&session.base);
+    let amd = &session.amd;
     if changed || remade || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
         session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality));
     }
@@ -1138,5 +1191,90 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ffxDispatch),
             hle_export!(ffxQuery),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn description() -> CreateUpscale {
+        CreateUpscale {
+            header: Header { kind: CREATE_UPSCALE, next: null_mut() },
+            flags: 0, max_render: [1280, 720], max_output: [1920, 1080], message: None,
+        }
+    }
+
+    fn provider(generation: u32) -> Amd {
+        let header = Header { kind: 0, next: null_mut() };
+        Amd {
+            handle: 0, name: "4.1".into(), model: "fp8", generation, lifetime: Arc::new(()),
+            chain: (
+                Box::new(description()),
+                Box::new(VkBackend { header, device: 0, physical_device: 0, get_device_proc_addr: 0 }),
+                Box::new(UpscaleVersion { header, version: 0 }),
+                Box::new(OverrideVersion { header, id: 0 }),
+            ),
+        }
+    }
+
+    fn session() -> Session {
+        Session {
+            amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
+            retiring: Vec::new(), last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
+        }
+    }
+
+    #[test]
+    fn old_providers_are_collected_as_their_command_buffers_complete() {
+        let mut s = session();
+        let in_flight = Arc::clone(&s.amd.lifetime);
+        s.replace_amd(provider(1));
+        s.replace_amd(provider(2));
+        s.collect_amd();
+        assert_eq!(s.checked, 2);
+        assert_eq!(s.retired.len(), 1);
+        assert_eq!(s.retired[0].generation, 0);
+        drop(in_flight);
+        s.collect_amd();
+        assert!(s.retired.is_empty());
+    }
+
+    #[test]
+    fn destroy_keeps_a_retired_provider_until_its_recorded_list_is_released() {
+        let mut s = session();
+        let list = Arc::clone(&s.amd.lifetime);
+        let witness = Arc::downgrade(&list);
+        s.replace_amd(provider(1));
+        s.detach_amd();
+        collect_detached();
+        drop(list);
+        assert!(witness.upgrade().is_some());
+        collect_detached();
+        assert!(witness.upgrade().is_none());
+    }
+
+    #[test]
+    fn queries_follow_the_active_provider_without_changing_the_title_handle() {
+        unsafe extern "win64" fn query(context: *mut *mut c_void, _: *mut Header) -> u32 {
+            if context.is_null() { return OK; }
+            unsafe { *context as usize as u32 }
+        }
+        let ctx = Arc::new(Context {
+            description: description(), quality: Fsr4Preset::Quality, live: Mutex::new(Some(session())),
+        });
+        let mut token: *mut c_void = Arc::as_ptr(&ctx).cast_mut().cast();
+        let key = token as usize;
+        CONTEXTS.lock().unwrap().insert(key, Arc::clone(&ctx));
+        for handle in [42, 73] {
+            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = handle;
+            let code = unsafe { provider_call(query, &mut token, null_mut()) };
+            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = 0;
+            assert_eq!(code, handle as u32);
+            assert_eq!(token as usize, key);
+        }
+        CONTEXTS.lock().unwrap().remove(&key);
+        assert_eq!(unsafe { provider_call(query, &mut token, null_mut()) }, PARAMETER);
+        assert_eq!(unsafe { provider_call(query, null_mut(), null_mut()) }, OK);
     }
 }

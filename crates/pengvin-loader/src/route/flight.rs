@@ -1497,28 +1497,29 @@ struct PlayerPosition {
     clock: Option<(u32, u32)>,
     weather: Option<std::num::NonZeroU32>,
     conditions_applied: bool,
-    _story_saves: StorySaveHold,
+    _control: BenchmarkControl,
 }
 
-static STORY_SAVE_HOLDS: AtomicU32 = AtomicU32::new(0);
+static BENCHMARK_CONTROL_COUNT: AtomicU32 = AtomicU32::new(0);
 
-struct StorySaveHold;
+struct BenchmarkControl;
 
-impl StorySaveHold {
+impl BenchmarkControl {
     fn take() -> Self {
-        STORY_SAVE_HOLDS.fetch_add(1, Ordering::AcqRel);
+        BENCHMARK_CONTROL_COUNT.fetch_add(1, Ordering::AcqRel);
         Self
     }
 }
 
-impl Drop for StorySaveHold {
+impl Drop for BenchmarkControl {
     fn drop(&mut self) {
-        STORY_SAVE_HOLDS.fetch_sub(1, Ordering::AcqRel);
+        BENCHMARK_CONTROL_COUNT.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-pub fn benchmark_holds_story_saves() -> bool {
-    STORY_SAVE_HOLDS.load(Ordering::Acquire) != 0
+/// From capturing the player through retries and the return to normal play.
+pub fn benchmark_controls_player() -> bool {
+    BENCHMARK_CONTROL_COUNT.load(Ordering::Acquire) != 0
 }
 
 impl PlayerPosition {
@@ -1540,7 +1541,7 @@ impl PlayerPosition {
                 n.call(Native::GetWeather, &mut cells(&[]), 0, 1).0[0] as u32,
             ),
             conditions_applied: false,
-            _story_saves: StorySaveHold::take(),
+            _control: BenchmarkControl::take(),
         }
     }
 
@@ -2081,6 +2082,7 @@ impl Flight {
                     }
                     if self.benchmark.is_some() && self.return_to.is_none() {
                         let state = PlayerPosition::capture(n);
+                        crate::pad_effects::stop_trigger_vibration();
                         if !state
                             .at
                             .into_iter()
@@ -3167,7 +3169,7 @@ mod tests {
             clock: None,
             weather: None,
             conditions_applied: false,
-            _story_saves: StorySaveHold::take(),
+            _control: BenchmarkControl::take(),
         };
         let mut calls = Vec::new();
         saved.restore_transform(|native, args| calls.push((native, args.to_vec())));
@@ -3366,7 +3368,7 @@ mod tests {
                 clock: Some((8, 15)),
                 weather: std::num::NonZeroU32::new(1),
                 conditions_applied: true,
-                _story_saves: StorySaveHold::take(),
+                _control: BenchmarkControl::take(),
             });
             let first_id = flight.finish(BenchmarkEnd::Interrupted).unwrap().run_id;
             let mut slot = Some(flight);

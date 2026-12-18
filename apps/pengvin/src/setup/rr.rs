@@ -1,4 +1,4 @@
-use super::sdk::{self, FSR};
+use super::sdk::{self, Download, FSR};
 use super::tool::{self, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
@@ -84,6 +84,47 @@ const HEADERS: &[(&str, &str)] = &[
 
 const STAMP: &str = "ray-regeneration.source";
 
+fn header(&(path, digest): &(&str, &'static str)) -> Download {
+    Download {
+        name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+        url: format!("{FSR}/{path}"),
+        sha256: digest,
+    }
+}
+
+fn library() -> Download {
+    Download {
+        name: DLL.to_owned(),
+        url: format!("{FSR}/signedbin/{DLL}"),
+        sha256: SHA,
+    }
+}
+
+fn license() -> Download {
+    Download {
+        name: "license.md".to_owned(),
+        url: format!("{FSR}/docs/license.md"),
+        sha256: sdk::FSR_LICENSE,
+    }
+}
+
+fn archive(&(repo, revision, hash, target): &(&str, &str, &'static str, &str)) -> Download {
+    Download {
+        name: format!("{}.tar.gz", target.rsplit('/').next().unwrap_or(target)),
+        url: format!("https://codeload.github.com/{repo}/tar.gz/{revision}"),
+        sha256: hash,
+    }
+}
+
+pub fn downloads() -> Vec<Download> {
+    HEADERS
+        .iter()
+        .map(header)
+        .chain([library(), license()])
+        .chain(ARCHIVES.iter().map(archive))
+        .collect()
+}
+
 fn source() -> String {
     let parts: Vec<_> = SOURCES
         .iter()
@@ -110,29 +151,27 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     let temp = tempfile::tempdir_in(dir).at(dir.display())?;
     let work = temp.path();
     reporter.installing("Downloading AMD Ray Regeneration…");
-    for (path, digest) in HEADERS {
-        let file = work.join(path);
-        fs::create_dir_all(file.parent().unwrap()).at(path)?;
-        sdk::fetch(&format!("{FSR}/{path}"), digest, &file, reporter)?;
+    for entry in HEADERS {
+        let file = work.join(entry.0);
+        fs::create_dir_all(file.parent().unwrap()).at(entry.0)?;
+        let source = header(entry);
+        sdk::fetch(&source.url, source.sha256, &file, reporter)?;
     }
-    sdk::fetch(
-        &format!("{FSR}/signedbin/{DLL}"),
-        SHA,
-        &work.join(DLL),
-        reporter,
-    )?;
-    sdk::fetch(
-        &format!("{FSR}/docs/license.md"),
-        sdk::FSR_LICENSE,
-        &work.join("license.md"),
-        reporter,
-    )?;
+    for (source, name) in [(library(), DLL), (license(), "license.md")] {
+        sdk::fetch(&source.url, source.sha256, &work.join(name), reporter)?;
+    }
     let run =
         |cmd: &mut Command| tool::shows(cmd.current_dir(work), reporter).map_err(Failure::Build);
-    for (repo, revision, hash, target) in ARCHIVES {
-        let url = format!("https://codeload.github.com/{repo}/tar.gz/{revision}");
+    for entry in ARCHIVES {
+        let target = entry.3;
+        let source = archive(entry);
         fs::create_dir_all(work.join(target)).at(target)?;
-        sdk::fetch(&url, hash, &work.join("source.tar.gz"), reporter)?;
+        sdk::fetch(
+            &source.url,
+            source.sha256,
+            &work.join("source.tar.gz"),
+            reporter,
+        )?;
         run(Command::new("tar").args([
             "xzf",
             "source.tar.gz",

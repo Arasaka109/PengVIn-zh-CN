@@ -220,6 +220,9 @@ fn isolates_its_network() -> bool {
 
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
+    if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
+        pengvin_win32::steam_overlay::serve();
+    }
     if helper.is_some_and(|command| command == pengvin_linux::programs::HELPER) {
         let offline = std::env::args_os().nth(2);
         let offline = offline.is_some_and(|o| o == pengvin_linux::programs::OFFLINE);
@@ -325,6 +328,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Install(args) => {
             let done = install::install(&args).map(|installed| {
                 println!("installed commit {} as {}", installed.commit, install::current().join("pengvin").display());
+                let config = pengvin_core::paths::config_file();
+                match settings::aside::bring_back(&config) {
+                    Ok(keys) if keys.len() == 1 => println!("setting {} back from {}", keys[0], settings::aside::file(&config).display()),
+                    Ok(keys) if !keys.is_empty() => println!("{} settings back from {}", keys.len(), settings::aside::file(&config).display()),
+                    Ok(_) => {}
+                    Err(failure) => eprintln!("pengvin: {failure}"),
+                }
             });
             return Ok(installed(done));
         }

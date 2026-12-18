@@ -66,7 +66,7 @@ fn record(name: &str, label: &str, kind: u32, payload: &[u8]) -> (Vec<u8>, [u8; 
     (data, header)
 }
 
-fn profile_root(game: &Path, saves: &Path) -> std::path::PathBuf {
+pub(super) fn profile_root(game: &Path, saves: &Path) -> std::path::PathBuf {
     let title = crate::runtime::Title::from_dir(game).id;
     saves
         .join(format!("{title:08X}/saves/{:016X}", xuser::XUID))

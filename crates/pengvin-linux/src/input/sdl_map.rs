@@ -262,6 +262,44 @@ pub(super) fn stick_axes<'a>(
     })
 }
 
+/// Whether `mapping`'s full-axis stick pairs (`leftx`/`lefty`, `rightx`/`righty`) and trigger pair
+/// (`lefttrigger`/`righttrigger`) each bind two evdev axes with the same declared `(minimum, maximum)` range.
+///
+/// Virtual HID pads that spoof a physical pad's `(bus, vendor, product, version)` GUID with a different HID
+/// report descriptor (such as Sunshine's `libvirtualhid` Xbox One pad `045e:0b20`, which exposes `0..1023`
+/// triggers on `ABS_Z`/`ABS_RZ` and `0..65535` right stick on `ABS_RX`/`ABS_RY`, unlike the Bluetooth pad's
+/// `Z`/`Rz` right stick + `Gas`/`Brake` triggers) collide with the physical pad's `gamecontrollerdb.txt` line
+/// and end up pairing a trigger axis with a stick axis.
+pub(super) fn axes_consistent(
+    mapping: &Mapping,
+    numbering: &Numbering,
+    abs: impl Fn(u16) -> Option<AbsInfo>,
+) -> bool {
+    let range_of = |wanted: Output| -> Option<(i32, i32)> {
+        let index = mapping.binds.iter().find_map(|&(output, input)| match input {
+            Input::Axis { index, half: Half::Full, .. } if output == wanted => Some(index),
+            _ => None,
+        })?;
+        let code = *numbering.axes.get(index)?;
+        let info = abs(code)?;
+        Some((info.minimum, info.maximum))
+    };
+    let same = |a: Output, b: Output| match (range_of(a), range_of(b)) {
+        (Some(ra), Some(rb)) => ra == rb,
+        _ => true,
+    };
+    same(
+        Output::Axis { stick: Stick::LeftX, half: Half::Full },
+        Output::Axis { stick: Stick::LeftY, half: Half::Full },
+    ) && same(
+        Output::Axis { stick: Stick::RightX, half: Half::Full },
+        Output::Axis { stick: Stick::RightY, half: Half::Full },
+    ) && same(
+        Output::Trigger { right: false },
+        Output::Trigger { right: true },
+    )
+}
+
 /// The pad's state through `mapping`: `held` reads a key code, `axis` an absolute axis from -1 to 1.
 pub(super) fn apply(
     mapping: &Mapping,
@@ -496,5 +534,28 @@ mod tests {
     fn the_shipped_database_parses_and_has_the_xbox_one_s_on_bluetooth() {
         assert!(BUILT_IN.len() > 500);
         assert!(find(&BUILT_IN, guid(0x0005, 0x045E, 0x02E0, 0x0903)).is_some());
+    }
+
+    #[test]
+    fn database_mapping_is_rejected_when_paired_stick_or_trigger_ranges_disagree() {
+        let mapping = find(&BUILT_IN, guid(0x0005, 0x045E, 0x0B20, 0x0513))
+            .expect("Xbox One BT 045e:0b20 v0513 is in gamecontrollerdb.txt");
+        let range = |max: i32| AbsInfo { minimum: 0, maximum: max, ..Default::default() };
+        // Real Bluetooth Xbox One pad on hid-generic: X/Y/Z/Rz sticks (0..65535), Gas/Brake triggers (0..1023).
+        let real_bt = |code: u16| match code {
+            0x00 | 0x01 | 0x02 | 0x05 => Some(range(65535)),
+            0x09 | 0x0a => Some(range(1023)),
+            _ => None,
+        };
+        let real_num = numbering(|_| false, real_bt);
+        assert!(axes_consistent(mapping, &real_num, real_bt));
+        // Sunshine (libvirtualhid) virtual Xbox One pad: same GUID, but X/Y/Rx/Ry sticks (0..65535) and Z/Rz triggers (0..1023).
+        let sunshine = |code: u16| match code {
+            0x00 | 0x01 | 0x03 | 0x04 => Some(range(65535)),
+            0x02 | 0x05 => Some(range(1023)),
+            _ => None,
+        };
+        let sunshine_num = numbering(|_| false, sunshine);
+        assert!(!axes_consistent(mapping, &sunshine_num, sunshine));
     }
 }

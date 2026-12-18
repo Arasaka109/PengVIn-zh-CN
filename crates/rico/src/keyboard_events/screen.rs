@@ -37,6 +37,21 @@ fn source_active(base: usize, codes: [u32; 2]) -> Vec<u32> {
     ids
 }
 
+// The right menu axes and look also coexist while taking a seat and on the way to
+// the map. The shop directions on the other stick arrive with the rotate prompt.
+fn preview_sticks(left: &[u32], right: &[u32]) -> bool {
+    [joaat("INPUT_SHOP_MENU_STICK_LEFT"), joaat("INPUT_SHOP_MENU_STICK_RIGHT")]
+        .iter().all(|id| left.contains(id))
+        && right.len() == 4
+        && [joaat("INPUT_GAME_MENU_RIGHT_AXIS_X"), joaat("INPUT_GAME_MENU_RIGHT_AXIS_Y"), LOOK[0], LOOK[1]]
+            .iter().all(|id| right.contains(id))
+}
+
+pub(super) fn shop_preview(base: usize) -> bool {
+    let right = source_active(base, [0x3012, 0x3013]);
+    right.len() == 4 && preview_sticks(&source_active(base, [0x3010, 0x3011]), &right)
+}
+
 /// The rule on trial (#2675): the mouse drives the right stick when the camera's look is off it
 /// and another of its actions is on. `active` is the right stick's active actions, sorted.
 fn mouse_on_right_stick(active: &[u32]) -> bool {
@@ -494,6 +509,17 @@ mod tests {
         for (what, active, labels, want) in cases {
             assert_eq!(classify(&snapshot(active, labels)), want, "{what}");
         }
+    }
+
+    #[test]
+    fn shop_preview_starts_after_the_seating_transition() {
+        let right = [0x4685aa33, 0x60c65eb4, 0xa987235f, 0xd2047988];
+        let left = [0x06c089d4, 0x226eb1ef, 0x31dd5833, 0x3f8d1351, 0x56b16645,
+            0x5bdbe841, 0x63898d36, 0x9ca97399, 0xe4530f9e, 0xf431d57a];
+        assert!(!preview_sticks(&[0x226eb1ef, 0xf431d57a], &right));
+        assert!(preview_sticks(&left, &right));
+        assert!(!preview_sticks(&left, &right[2..]));
+        assert!(!preview_sticks(&left[3..], &right));
     }
 
     #[test]

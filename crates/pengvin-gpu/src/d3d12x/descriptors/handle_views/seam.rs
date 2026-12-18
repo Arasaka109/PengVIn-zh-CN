@@ -25,7 +25,12 @@ pub(crate) enum BatchEndState<'a, C: Card> {
     /// The handle was released (and possibly re-opened as a newer generation when `reopened`
     /// is true). Any late-copied old slot from the dead generation is cleared to zero, and a
     /// re-opened generation's pins / release_slots are left untouched.
-    Released { reopened: bool },
+    Released {
+        // The seam acts on it (it calls `released` only for a handle that stayed closed); a card
+        // clears the dead generation's targets the same way either way, so only the tests read it.
+        #[cfg_attr(not(test), allow(dead_code))]
+        reopened: bool,
+    },
 }
 
 pub(crate) trait Card: Sized + Send + Sync + 'static {

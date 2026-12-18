@@ -437,9 +437,25 @@ pub fn set_title_priority(tid: u32, registration: u64, priority: i32) {
     if slot.registration.load(Ordering::Relaxed) == registration
         && slot.class.load(Ordering::Relaxed) == 0
     {
-        slot.priority.store(priority, Ordering::Relaxed);
+        let was = slot.priority.swap(priority, Ordering::Relaxed);
+        if (was == TIME_CRITICAL) != (priority == TIME_CRITICAL) {
+            let slice = if priority == TIME_CRITICAL {
+                LATENCY_SLICE_NS
+            } else {
+                0
+            };
+            let _ = sys::set_fair_slice(tid, slice);
+        }
     }
     slot.end_write(odd);
+}
+
+const TIME_CRITICAL: i32 = 15;
+
+const LATENCY_SLICE_NS: u64 = 500_000;
+
+pub fn prefer_latency() {
+    let _ = sys::set_fair_slice(tid(), LATENCY_SLICE_NS);
 }
 
 fn find(tid: u32) -> Option<&'static Slot> {

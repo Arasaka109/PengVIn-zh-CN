@@ -4,6 +4,7 @@
 mod browser;
 mod kerosene;
 mod library;
+pub(crate) use library::keep_one_kerosene;
 mod offer;
 mod readme;
 mod spotify;
@@ -447,31 +448,21 @@ impl App {
         });
     }
 
-    fn download_assets(&self, row: &str, include_fur: bool) {
+    fn download_assets(&self, row: &str) {
         if !villain_wear::package(row) || !self.app().get_free() || self.mods_ui().get_assets_busy() {
             return;
         }
         let Some(folder) = self.mod_folder(row) else { return };
         let row = row.to_owned();
         self.mods_ui().set_assets_busy(true);
-        let start_msg = if include_fur {
-            "Downloading Villain Wear assets..."
-        } else {
-            "Downloading Villain Wear hairstyles..."
-        };
-        self.app().set_message(s(start_msg));
+        self.app().set_message(s("Downloading Villain Wear assets..."));
         std::thread::spawn(move || {
-            let result = villain_wear::download_and_install(&folder, include_fur).map_err(|why| format!("{why:#}"));
+            let result = villain_wear::download_and_install(&folder).map_err(|why| format!("{why:#}"));
             post(move |app| {
                 app.mods_ui().set_assets_busy(false);
                 match result {
                     Ok(()) => {
-                        let done_msg = if include_fur {
-                            "Villain Wear assets installed."
-                        } else {
-                            "Villain Wear hairstyles installed."
-                        };
-                        app.app().set_message(s(done_msg));
+                        app.app().set_message(s("Villain Wear assets installed."));
                         app.fill_mods(Some(row));
                     }
                     Err(why) => app.app().set_message(s(format!("Villain Wear assets: {why}"))),
@@ -521,7 +512,7 @@ impl App {
             open(&folder.to_string_lossy());
         });
         let me = self.clone();
-        ui.on_download_assets(move |row, include_fur| me.download_assets(&row, include_fur));
+        ui.on_download_assets(move |row| me.download_assets(&row));
         self.wire_kerosene();
         self.wire_browser();
         let me = self.clone();

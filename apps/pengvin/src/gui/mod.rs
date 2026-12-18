@@ -7,6 +7,7 @@ mod dev;
 mod experiments;
 mod logs;
 mod mods;
+pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod notices;
@@ -642,6 +643,11 @@ impl App {
                 item.help = s(advice.description());
                 item.warn = item.on;
             }
+            if let Some((from, to)) = settings::button_pair(&entry.key, entry.value.as_ref())
+                && from != to
+            {
+                item.help = s(settings::button_line(&entry.title, to, &item.shown));
+            }
             if entry.key == "display.monitor" {
                 item.kind = pengvin_gui::SettingKind::Choice;
                 item.open = monitors.is_empty() || (!item.text.is_empty() && !monitors.iter().any(|(m, _)| m == item.text.as_str()));
@@ -651,8 +657,12 @@ impl App {
                 item.chosen = if item.text.is_empty() {
                     item.shown = s("Automatic");
                     0
+                } else if let Some(i) = monitors.iter().position(|(name, _)| name == item.text.as_str()) {
+                    // The closed row says what the open list says: the monitor's name, not its port.
+                    item.shown = s(&labels[i]);
+                    i as i32 + 1
                 } else {
-                    monitors.iter().position(|(name, _)| name == item.text.as_str()).map_or(-1, |i| i as i32 + 1)
+                    -1
                 };
             }
             if item.open {
@@ -1540,6 +1550,11 @@ impl App {
             }
             return self.write(key, Some(&toml::Value::String(raw.to_owned())));
         }
+        if key == "paths.saves"
+            && let Some(folder) = settings::saves_folder(&pengvin_core::paths::Place::new(raw))
+        {
+            return self.write(key, Some(&toml::Value::String(folder.display().to_string())));
+        }
         if matches!(key, "input.mouse_tune" | "display.hud_config") {
             let path = pengvin_core::paths::Place::new(raw);
             let file = path.metadata().ok().filter(|m| m.is_file() && m.len() <= 1_048_576)
@@ -2082,6 +2097,8 @@ impl App {
                 me.open_import(&file);
             }
         });
+        let me = self.clone();
+        app.on_import_saves(move || me.import_saves());
         let me = self.clone();
         app.on_accept_confirm(move || me.accept_confirm());
         let me = self.clone();
@@ -2789,18 +2806,12 @@ mod tests {
         refreshed(&app, &file);
         assert_eq!(read(multiplier).as_integer(), Some(6));
         pick("display.frame_generation", "fsr");
-        let fsr = deps.path().join("fsr4");
-        for top in [2, 5] {
-            if top == 5 {
-                std::fs::create_dir(&fsr).unwrap();
-                std::fs::write(fsr.join(pengvin_hle::modules::fidelityfx::MFG_DLL), []).unwrap();
-                refreshed(&app, &file);
-            }
+        {
             let state = app.state.borrow();
             let entry = state.snapshot.as_ref().unwrap().entry(multiplier).unwrap();
             let pengvin_core::config::Shape::Choice { options, .. } = &entry.shape else { panic!("multiplier") };
-            assert_eq!(options.iter().map(|o| o.value.as_integer().unwrap()).collect::<Vec<_>>(), (2..=top).collect::<Vec<_>>());
-            assert_eq!(entry.value.as_ref().and_then(toml::Value::as_integer), Some(top));
+            assert_eq!(options.iter().map(|o| o.value.as_integer().unwrap()).collect::<Vec<_>>(), (2..=5).collect::<Vec<_>>());
+            assert_eq!(entry.value.as_ref().and_then(toml::Value::as_integer), Some(5));
         }
         assert_eq!(read("display.frame_generation").as_str(), Some("fsr"));
         pick("display.upscaler", "off");
@@ -3026,6 +3037,18 @@ mod tests {
 
         app.choose("display.monitor", 1);
         assert_eq!(written(&file, None, "display.monitor"), Some("DP-3".into()));
+    }
+
+    #[test]
+    fn the_closed_monitor_row_names_the_monitor_not_its_port() {
+        let (_surface, _folder, _file, app) = settings_window("[display]\nmonitor = \"DP-3\"\n", None, "Display");
+        let monitor = |name: &str| (name.to_owned(), Some(60));
+
+        let names = || std::collections::HashMap::from([("DP-3".to_owned(), "M27QA".to_owned())]);
+        app.show_monitors(vec![monitor("DP-3"), monitor("HDMI-1")], names);
+        let row = item(&app, "display.monitor");
+        assert_eq!(choices(&row), ["Automatic", "M27QA", "HDMI-1"]);
+        assert_eq!((row.shown.as_str(), row.chosen), ("M27QA", 1));
     }
 
     #[test]

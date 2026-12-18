@@ -34,7 +34,7 @@ struct Item {
 static ROWS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 
 /// The settings the launcher shows that the pause menu has no row of its own for. Their rows follow the graphics
-/// ones, from `FIRST_SID + KEYS.len()`, and each applies on the next launch.
+/// ones, from `FIRST_SID + KEYS.len()`.
 pub(super) const LISTED: &[&str] = &[
     "audio.mute",
     "audio.speakers",
@@ -53,6 +53,22 @@ pub(super) const LISTED: &[&str] = &[
     "display.fast_shaders",
     "input.keyboard_mouse",
     "input.background_gamepad",
+    "input.buttons.a",
+    "input.buttons.b",
+    "input.buttons.x",
+    "input.buttons.y",
+    "input.buttons.lb",
+    "input.buttons.rb",
+    "input.buttons.lt",
+    "input.buttons.rt",
+    "input.buttons.ls",
+    "input.buttons.rs",
+    "input.buttons.view",
+    "input.buttons.menu",
+    "input.buttons.up",
+    "input.buttons.down",
+    "input.buttons.left",
+    "input.buttons.right",
 ];
 
 /// The steps a listed number offers; `None` first is the unset value. Labels are percents for the scales.
@@ -150,6 +166,11 @@ impl Listed {
 
     fn menu_row(&self) -> MenuRow {
         let mut help = vec![self.entry.help.to_string()];
+        if let Some(pick) = self.picks.get(self.selected)
+            && let Some((_, to)) = settings::button_pair(self.key, pick.value.as_ref())
+        {
+            help.push(settings::button_line(&self.entry.title, to, &pick.label));
+        }
         if self.pinned {
             help.push("Launch options override saved settings.".to_owned());
         }
@@ -231,6 +252,7 @@ pub(super) fn choose(sid: u32, index: usize) {
             Some((row.key, value))
         });
         if let Some((key, value)) = change {
+            apply_live(key, value.as_ref());
             super::config::queue(key, value);
             super::config::mark_dirty();
         }
@@ -314,6 +336,13 @@ fn fill_preset(rows: &mut [Item], index: usize) -> Option<Vec<(&'static str, tom
     Some(fill)
 }
 
+fn apply_live(key: &str, value: Option<&toml::Value>) {
+    if let Some((from, to)) = settings::button_pair(key, value) {
+        rico::pad::layout::set(from, to);
+        pengvin_loader::pad_effects::follow_button_layout();
+    }
+}
+
 /// Queues the removal of the row's key and gives the key; None for a pinned row or one that is not a graphics one.
 pub(super) fn reset(sid: u32) -> Option<&'static str> {
     if let Some(at) = listed_place(sid) {
@@ -322,6 +351,7 @@ pub(super) fn reset(sid: u32) -> Option<&'static str> {
         let row = rows.get_mut(at).filter(|row| !row.pinned)?;
         let value = entries.iter().find(|entry| entry.key == row.key).and_then(|entry| entry.value.clone());
         row.selected = row.at(value.as_ref());
+        apply_live(row.key, value.as_ref());
         super::config::queue::<toml::Value>(row.key, None);
         return Some(row.key);
     }

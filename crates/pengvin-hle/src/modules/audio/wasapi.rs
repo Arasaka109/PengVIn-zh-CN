@@ -1753,6 +1753,7 @@ fn pump_priority() {
         }
         set.set(true);
         let tid = pengvin_linux::sys::tid();
+        pengvin_linux::thread::prefer_latency();
         // Above the game's other threads, so a busy frame (20 fps and under) does not leave the
         // device short. Most sessions may not raise a nice value themselves (`RLIMIT_NICE`):
         // RealtimeKit is asked then, from a thread of its own, since the system bus can take up to
