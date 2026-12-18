@@ -487,13 +487,6 @@ pub fn heap_usage() -> Option<(u64, u64)> {
     Some((host_card, host_ram))
 }
 
-/// This process's VRAM use relative to the driver's budget for the device-local heaps
-/// (`VK_EXT_memory_budget`). It is a "near the limit" gate, not the card-wide resident figure the
-/// kernel counter gives on amdgpu. `None` when the extension or the live backend is absent.
-pub fn device_memory_percent() -> Option<f64> {
-    device_budget().map(|(used, budget)| 100.0 * used as f64 / budget as f64)
-}
-
 pub(crate) fn device_budget() -> Option<(u64, u64)> {
     let ctx = crate::console_side::context()?;
     let props = &ctx.memory_properties;

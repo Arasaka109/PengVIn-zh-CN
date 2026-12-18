@@ -64,17 +64,15 @@ struct Window {
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static SHOWN: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN: Mutex<FullscreenMode> = Mutex::new(FullscreenMode { boot: None, now: None });
+static FULLSCREEN: Mutex<FullscreenMode> = Mutex::new(FullscreenMode { now: None });
 
-/// The mode the window opened in and the one last sent to the compositor; None before the window opens.
+/// The mode last sent to the compositor; None before the window opens.
 struct FullscreenMode {
-    boot: Option<bool>,
     now: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
 enum ModeChange {
-    Open(bool),
     Set(bool),
     Toggle,
 }
@@ -83,10 +81,6 @@ enum ModeChange {
 fn change_mode(mode: &Mutex<FullscreenMode>, change: ModeChange, send: impl FnOnce(bool)) -> Option<bool> {
     let mut mode = mode.lock().unwrap_or_else(|e| e.into_inner());
     let fullscreen = match change {
-        ModeChange::Open(fullscreen) => {
-            mode.boot = Some(fullscreen);
-            fullscreen
-        }
         ModeChange::Set(fullscreen) => fullscreen,
         ModeChange::Toggle => !mode.now?,
     };
@@ -97,17 +91,6 @@ fn change_mode(mode: &Mutex<FullscreenMode>, change: ModeChange, send: impl FnOn
 
 pub fn fullscreen() -> Option<bool> {
     FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).now
-}
-
-/// Whether the window left the mode it opened in, by the menu or by Alt+Enter.
-pub fn fullscreen_changed() -> bool {
-    FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).changed()
-}
-
-impl FullscreenMode {
-    fn changed(&self) -> bool {
-        self.boot.zip(self.now).is_some_and(|(boot, now)| boot != now)
-    }
 }
 
 /// X11: the back and forward buttons held (bits 0 and 1) and the wheel's notches not yet taken
@@ -679,7 +662,7 @@ pub unsafe extern "win64" fn CreateWindowExA(
         handle,
         thread: crate::thread::GetCurrentThreadId(),
     });
-    change_mode(&FULLSCREEN, ModeChange::Open(fullscreen), |_| {});
+    change_mode(&FULLSCREEN, ModeChange::Set(fullscreen), |_| {});
     drop(slot);
     if backend == "wayland" {
         crate::steam_input::start();
@@ -2866,8 +2849,8 @@ mod tests {
     }
 
     fn opened(fullscreen: bool) -> Mutex<FullscreenMode> {
-        let mode = Mutex::new(FullscreenMode { boot: None, now: None });
-        change_mode(&mode, ModeChange::Open(fullscreen), |_| {});
+        let mode = Mutex::new(FullscreenMode { now: None });
+        change_mode(&mode, ModeChange::Set(fullscreen), |_| {});
         mode
     }
 
@@ -2876,7 +2859,6 @@ mod tests {
         // Arrange: opened fullscreen, then the menu picked windowed.
         let mode = opened(true);
         change_mode(&mode, ModeChange::Set(false), |_| {});
-        let left_boot = mode.lock().unwrap().changed();
 
         // Act
         let mut sent = None;
@@ -2884,10 +2866,8 @@ mod tests {
             sent = Some(fullscreen)
         });
 
-        // Assert: Alt+Enter goes back to fullscreen, which is the boot mode again.
-        assert!(left_boot, "windowed after a fullscreen boot is a change");
+        // Assert: Alt+Enter goes back to fullscreen.
         assert_eq!(sent, Some(true));
-        assert!(!mode.lock().unwrap().changed());
     }
 
     #[test]

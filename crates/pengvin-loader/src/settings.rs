@@ -26,12 +26,10 @@ pub struct Settings {
     pub geometry_probe_verify_candidates: bool,
 }
 
-/// Host session identity, the certificate's route and PE identities, and completed export states.
+/// Host session identity and completed export states.
 #[derive(Debug, serde::Deserialize)]
 pub struct SessionView {
     pub session_id: String,
-    pub certified_route_hash: String,
-    pub certified_build_id: String,
     pub route_path: PathBuf,
     pub runs: Vec<SessionRun>,
 }

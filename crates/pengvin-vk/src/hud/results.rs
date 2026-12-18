@@ -12,7 +12,7 @@ pub use pengvin_loader::script_hook::BenchmarkResultsAction as ResultsAction;
 use super::font::{Font, atlas_for_rows};
 use super::paint::{Align, Canvas, Colour};
 use super::theme::{
-    ACCENT, DISABLED, LINE, MUTED, OK, ON_ACCENT, PAGE, RAISED, TEXT, WARN, WELL,
+    ACCENT, DISABLED, LINE, MUTED, ON_ACCENT, PAGE, RAISED, TEXT, WARN, WELL,
 };
 
 fn results_actions(origin: BenchmarkOrigin) -> &'static [ResultsAction] {
@@ -37,14 +37,6 @@ fn action_label(action: ResultsAction) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultsVerdict {
-    Pending,
-    RouteCheck,
-    Yes,
-    No,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultsExportState {
     Saving,
     Saved,
@@ -56,8 +48,6 @@ pub enum ResultsExportState {
 pub struct ResultsExport {
     pub state: ResultsExportState,
     pub path: Option<PathBuf>,
-    pub verdict: ResultsVerdict,
-    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +57,6 @@ pub struct ResultsHandle(u64);
 pub(crate) struct ExportStatus {
     state: ResultsExportState,
     file_name: Option<String>,
-    verdict: ResultsVerdict,
-    reasons: Vec<String>,
 }
 
 fn export_file_name(path: &Path) -> Option<String> {
@@ -84,8 +72,6 @@ impl From<ResultsExport> for ExportStatus {
             file_name: (export.state == ResultsExportState::Saved)
                 .then(|| export.path.as_deref().and_then(export_file_name))
                 .flatten(),
-            verdict: export.verdict,
-            reasons: export.reasons,
         }
     }
 }
@@ -115,10 +101,8 @@ pub struct Results {
     pub origin: BenchmarkOrigin,
     pub samples: Vec<FrameSample>,
     pub windows: Vec<SegmentWindow>,
-    /// An eligible previous run with comparable settings.
+    /// A previous run with comparable settings.
     pub previous: Option<Summary>,
-    pub verdict: ResultsVerdict,
-    pub reasons: Vec<String>,
     pub system: SystemInfo,
     pub settings: ResultsSettings,
     pub timestamp: Option<String>,
@@ -341,7 +325,7 @@ pub fn show_benchmark_results(results: Results, on_action: fn(ResultsAction)) ->
 }
 
 fn initial_export(results: &Results) -> ExportStatus {
-    let state = if results.file_name.is_some() && results.verdict != ResultsVerdict::Pending {
+    let state = if results.file_name.is_some() {
         ResultsExportState::Saved
     } else {
         ResultsExportState::Saving
@@ -349,8 +333,6 @@ fn initial_export(results: &Results) -> ExportStatus {
     ResultsExport {
         state,
         path: results.file_name.as_ref().map(PathBuf::from),
-        verdict: results.verdict,
-        reasons: results.reasons.clone(),
     }
     .into()
 }
@@ -426,23 +408,6 @@ pub(super) fn paint(
     let footer = h - px(64);
     let body_bottom = footer - px(16);
     let data = &report.data;
-    let provisional = export.state == ResultsExportState::Saving;
-    let diagnostic =
-        export.state != ResultsExportState::Saved || export.verdict != ResultsVerdict::Yes;
-
-    let verdict = match export.verdict {
-        ResultsVerdict::Pending => "Validating...",
-        ResultsVerdict::RouteCheck => "Route check",
-        ResultsVerdict::Yes => "Valid run",
-        ResultsVerdict::No => "Invalid run",
-    };
-    let verdict = if provisional && export.verdict != ResultsVerdict::Pending {
-        format!("{verdict} (provisional)")
-    } else {
-        verdict.into()
-    };
-    let verdict_ink = if diagnostic { WARN } else { OK };
-
     c.rect(0, 0, w, px(3), ACCENT);
     let title = if data.rush_hour.is_some() {
         "Rush hour"
@@ -450,19 +415,6 @@ pub(super) fn paint(
         "Benchmark results"
     };
     let title_width = c.heading(left, px(48), title, TEXT, Align::Left);
-    let badge_x = left + title_width + px(16);
-    let badge_width = c.text_width(Font::Label, &verdict, 0) + px(16);
-    c.rect(badge_x, px(28), badge_width, px(24), verdict_ink.alpha(32));
-    c.text(
-        badge_x + px(8),
-        px(44),
-        Font::Label,
-        &verdict,
-        verdict_ink,
-        Align::Left,
-        0,
-    );
-
     let status = match export.state {
         ResultsExportState::Saving => "Saving...",
         ResultsExportState::Saved => "Saved",
@@ -473,7 +425,7 @@ pub(super) fn paint(
         Some(file) => format!("{status}   {file}"),
         None => status.into(),
     };
-    let status_width = right - badge_x - badge_width - px(16);
+    let status_width = right - left - title_width - px(32);
     if let Some(timestamp) = &data.timestamp {
         let timestamp = c.fit_text(Font::Label, timestamp, status_width);
         c.text(
@@ -490,20 +442,7 @@ pub(super) fn paint(
     c.text(right, px(52), Font::Label, &status, MUTED, Align::Right, 0);
     c.rect(left, px(64), right - left, 1, LINE);
 
-    let reason_count = export.reasons.len().min(6);
-    let reason_width = (right - left) / 2;
-    for (index, reason) in export.reasons.iter().take(reason_count).enumerate() {
-        let text = if index == 5 && export.reasons.len() > 6 {
-            format!("{} more in the report", export.reasons.len() - index)
-        } else {
-            c.fit_text(Font::Label, reason, reason_width - px(16))
-        };
-        let x = left + (index % 2) as i32 * reason_width;
-        let y = px(80 + 16 * (index / 2) as i32);
-        c.text(x, y, Font::Label, &text, MUTED, Align::Left, 0);
-    }
-
-    let stats_y = px(64 + 16 * reason_count.div_ceil(2) as i32);
+    let stats_y = px(64);
     let body_top = stats_y + px(96);
     let graph_right = left + (right - left - px(32)) * 57 / 100;
     let detail_x = graph_right + px(32);
@@ -556,7 +495,7 @@ pub(super) fn paint(
                 0,
             );
             let number_width = c.text(x, stats_y + px(64), font, &number, ink, Align::Left, 0);
-            if let Some(previous) = data.previous.as_ref().filter(|_| !diagnostic) {
+            if let Some(previous) = data.previous.as_ref() {
                 let delta = match index {
                     0 if data.rush_hour.is_some() => {
                         Some(1000. / summary.median_frame_ms - 1000. / previous.median_frame_ms)
@@ -719,7 +658,6 @@ pub(super) fn paint(
             detail,
             &stats.hitches,
             [left, body_top, graph_right, route_y - px(16)],
-            diagnostic,
         );
     } else {
         c.text(
@@ -1068,7 +1006,6 @@ fn draw_timelines(
     detail: &Detail,
     hitches: &[Hitch],
     [x, y, right, bottom]: [i32; 4],
-    diagnostic: bool,
 ) {
     let scale = f64::from(c.atlas.scale_milli) / 1000.0;
     let px = |value: i32| (f64::from(value) * scale).round() as i32;
@@ -1112,12 +1049,7 @@ fn draw_timelines(
         (title, y + px(12)),
         ("CPU and GPU busy (ms)", busy_y + px(12)),
     ] {
-        let title = if diagnostic {
-            format!("{title} (diagnostic)")
-        } else {
-            title.into()
-        };
-        c.text(x, baseline, Font::Value, &title, TEXT, Align::Left, 0);
+        c.text(x, baseline, Font::Value, title, TEXT, Align::Left, 0);
         c.text(right, baseline, Font::Label, &note, MUTED, Align::Right, 0);
     }
     let mut legend_x = x;
@@ -1639,8 +1571,6 @@ mod tests {
                 },
             ],
             previous,
-            verdict: ResultsVerdict::Yes,
-            reasons: Vec::new(),
             system: SystemInfo {
                 cpu: Some("AMD Ryzen 7 9800X3D".into()),
                 gpu: Some("AMD Radeon RX 9070 XT".into()),
@@ -1730,8 +1660,6 @@ mod tests {
         let export = || ResultsExport {
             state: ResultsExportState::Saved,
             path: Some("/synthetic/home/PengVIn/benchmarks/synthetic.json".into()),
-            verdict: ResultsVerdict::No,
-            reasons: vec!["Route incomplete".into()],
         };
 
         assert!(update_benchmark_results_export(handle, export()));
@@ -1740,8 +1668,6 @@ mod tests {
         assert_eq!(focus, 1);
         assert_eq!(status.state, ResultsExportState::Saved);
         assert_eq!(status.file_name.as_deref(), Some("synthetic.json"));
-        assert_eq!(status.verdict, ResultsVerdict::No);
-        assert_eq!(status.reasons, ["Route incomplete"]);
 
         assert_eq!(results_input(0x08), Some(ResultsAction::BackToGame));
         assert!(!update_benchmark_results_export(handle, export()));
@@ -1882,7 +1808,6 @@ mod tests {
         let pending = |origin| {
             let mut data = fixture();
             data.origin = origin;
-            data.verdict = ResultsVerdict::Pending;
             data.file_name = None;
             Report::new(data)
         };
@@ -1891,8 +1816,6 @@ mod tests {
         let failed = ExportStatus::from(ResultsExport {
             state: ResultsExportState::Failed,
             path: None,
-            verdict: ResultsVerdict::No,
-            reasons: Vec::new(),
         });
         let saved = initial_export(&report.data);
         let saving = initial_export(&pending.data);

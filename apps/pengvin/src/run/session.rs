@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -8,13 +8,11 @@ use std::time::Duration;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
 use pengvin_core::paths::{self, Place};
-use pengvin_loader::script_hook::builtin_benchmark_route_hash;
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{
-    Clock, EventKind, Evidence, Reason, Report, Requirements, RouteHash, RouteQualification,
-    RunChecks, RunId, RunOutcome, SCHEMA_VERSION, Segment, Statistics, Verdict, cli, export,
-    provenance, stats, validity,
+    Clock, EventKind, Evidence, RouteHash, RunId, RunOutcome, Segment, Statistics, cli, export,
+    provenance, stats,
 };
 
 use super::TitleHandoff;
@@ -169,169 +167,6 @@ pub(crate) struct TitleBenchmark {
     pub interactive: bool,
 }
 
-pub(crate) const OFFLINE_ROUTE_REPORT: &[u8] =
-    include_bytes!("../../../../contract/benchmark-route-report.json");
-
-pub(crate) fn offline_report_digest() -> String {
-    blake3::hash(OFFLINE_ROUTE_REPORT).to_hex().to_string()
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Certificate {
-    schema_version: u32,
-    route_hash: RouteHash,
-    title_build_id: String,
-    offline_report_digest: String,
-    live_flight: LiveFlight,
-    clearance: Clearance,
-    clipping_timing_impact: ClippingTimingImpact,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LiveFlight {
-    run_id: String,
-    export_digest: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Clearance {
-    NotProven,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ClippingTimingImpact {
-    Unproven,
-}
-
-impl Certificate {
-    pub(crate) fn installed(reporter: &Reporter) -> Option<Self> {
-        match Self::read(&paths::data_home().join("benchmark-route.json")) {
-            Ok(certificate) => certificate,
-            Err(failure) => {
-                reporter.note(failure.message());
-                None
-            }
-        }
-    }
-
-    fn read(path: &Path) -> Result<Option<Self>, Failure> {
-        let file = match File::open(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            other => other.at(path.display())?,
-        };
-        let certificate: Self = serde_json::from_reader(file)
-            .map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?;
-        if certificate.schema_version != 2
-            || certificate.route_hash.0 != builtin_benchmark_route_hash()
-            || certificate.offline_report_digest != offline_report_digest()
-            || !valid_title_build_id(&certificate.title_build_id)
-            || !valid_run_id(&certificate.live_flight.run_id)
-            || !hex(&certificate.live_flight.export_digest, 64)
-        {
-            return Err(Failure::Config(format!(
-                "invalid benchmark route certificate: {}",
-                path.display()
-            )));
-        }
-        Ok(Some(certificate))
-    }
-
-    pub(crate) fn certify(data_home: &Path, run_id: &str, build: &str) -> Result<(), Failure> {
-        let certificate = Self::from_export(data_home, run_id, build, false)?;
-        let path = data_home.join("benchmark-route.json");
-        pengvin_core::policy::ensure_outside_repo(&path).map_err(cli::tool_failure)?;
-        write_atomic_json(&path, &certificate)
-    }
-
-    fn from_export(data_home: &Path, run_id: &str, build: &str, automatic: bool) -> Result<Self, Failure> {
-        let invalid = |why: &str| Failure::Config(format!("cannot certify {run_id}: {why}"));
-        if !valid_run_id(run_id) {
-            return Err(invalid("invalid benchmark run ID"));
-        }
-        if !valid_title_build_id(build) {
-            return Err(invalid("invalid title build identity"));
-        }
-        let export = data_home.join("benchmarks").join(format!("{run_id}.json"));
-        let bytes = fs::read(&export).at(export.display())?;
-        let report: Report = serde_json::from_slice(&bytes).map_err(cli::tool_failure)?;
-        if report.schema_version != SCHEMA_VERSION || report.evidence.run_id.0 != run_id {
-            return Err(invalid("export schema or run ID does not match"));
-        }
-        let route_hash = RouteHash(builtin_benchmark_route_hash());
-        let offline = pengvin_loader::flight_check::check_builtin_route()
-            .map_err(|e| invalid(&e.to_string()))?;
-        if !offline.passes()
-            || serde_json::to_vec(&offline).map_err(cli::tool_failure)?
-                != OFFLINE_ROUTE_REPORT.trim_ascii()
-        {
-            return Err(invalid(
-                "the gameplay route does not match its offline report",
-            ));
-        }
-        validity::check_live_flight(&report.evidence, &route_hash, build)
-            .map_err(|why| invalid(&why))?;
-        if automatic {
-            let expected = Verdict::No { reasons: vec![Reason::Uncertified] };
-            if report.verdict != expected || validity::evaluate(&report.evidence).map_err(cli::tool_failure)? != expected {
-                return Err(invalid("the route must be the only missing qualification"));
-            }
-        }
-        let certificate = Self {
-            schema_version: 2,
-            route_hash,
-            title_build_id: build.to_owned(),
-            offline_report_digest: offline_report_digest(),
-            live_flight: LiveFlight {
-                run_id: run_id.to_owned(),
-                export_digest: blake3::hash(&bytes).to_hex().to_string(),
-            },
-            clearance: Clearance::NotProven,
-            clipping_timing_impact: ClippingTimingImpact::Unproven,
-        };
-        Ok(certificate)
-    }
-
-    fn previous(build: &str, reporter: &Reporter) -> Option<Self> {
-        let home = paths::data_home();
-        let mut reports: Vec<_> = fs::read_dir(home.join("benchmarks")).ok()?.flatten().filter_map(|entry| {
-            let path = entry.path();
-            let id = path.file_stem()?.to_str()?;
-            if path.extension()? != "json" || !valid_run_id(id) || !entry.file_type().ok()?.is_file() { return None; }
-            Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
-        }).collect();
-        reports.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, id) in reports {
-            if super::child::stopped() { return None; }
-            if let Ok(certificate) = Self::from_export(&home, &id, build, true) {
-                let path = home.join("benchmark-route.json");
-                if let Err(error) = pengvin_core::policy::ensure_outside_repo(&path).map_err(cli::tool_failure)
-                    .and_then(|_| write_atomic_json(&path, &certificate))
-                {
-                    reporter.note(error.message());
-                }
-                reporter.note(&format!("Benchmark route verified with run {id}."));
-                return Some(certificate);
-            }
-        }
-        None
-    }
-}
-
-fn valid_title_build_id(build: &str) -> bool {
-    let mut parts = build.splitn(4, '-');
-    parts.next() == Some("pe")
-        && parts.next().is_some_and(|part| hex(part, 8))
-        && parts.next().is_some_and(|part| hex(part, 8))
-        && parts.next().is_some_and(|key| {
-            key == "no-codeview"
-                || !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-}
-
 fn hex(text: &str, len: usize) -> bool {
     text.len() == len
         && text
@@ -355,31 +190,13 @@ pub(crate) fn export_directory() -> PathBuf {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RouteSelection<'a> {
-    BuiltIn(Option<&'a Certificate>),
+    BuiltIn,
     Manual(&'a Path),
-}
-
-impl RouteSelection<'_> {
-    fn requirements(self) -> Requirements {
-        let qualification = match self {
-            Self::BuiltIn(Some(cert)) => RouteQualification::OfflineCertified {
-                offline_report_digest: cert.offline_report_digest.clone(),
-            },
-            Self::BuiltIn(None) => RouteQualification::Uncertified,
-            Self::Manual(_) => RouteQualification::Manual,
-        };
-        Requirements {
-            route_hash: RouteHash(builtin_benchmark_route_hash()),
-            qualification,
-        }
-    }
 }
 
 #[derive(Serialize)]
 struct SessionFile {
     session_id: String,
-    certified_route_hash: String,
-    certified_build_id: String,
     route_path: PathBuf,
     system: crate::benchmark::Provenance,
     settings: provenance::LaunchSnapshot,
@@ -391,8 +208,6 @@ struct SessionRun {
     run_id: String,
     state: SaveState,
     path: Option<PathBuf>,
-    provisional_verdict: Option<Verdict>,
-    final_verdict: Option<Verdict>,
     summary: Option<Statistics>,
     shader_object_cache: Option<ShaderObjectCache>,
 }
@@ -406,7 +221,6 @@ enum SaveState {
 }
 
 struct Attempt {
-    epoch: u64,
     launch: bool,
     messages: Vec<Message>,
 }
@@ -461,26 +275,6 @@ impl DisplayReport {
 }
 
 impl HostState {
-    fn qualify_next_flight(&mut self, directory: &Path) {
-        if !self.file.route_path.as_os_str().is_empty() || !self.file.certified_build_id.is_empty() {
-            return;
-        }
-        let Some(run) = self.file.runs.last() else { return };
-        let Some(Verdict::No { reasons }) = &run.final_verdict else { return };
-        if !matches!(run.state, SaveState::Saved) || reasons.as_slice() != [Reason::Uncertified] {
-            return;
-        }
-        let Some(build) = self.title.as_deref() else { return };
-        if self.file.system.title_build_id.as_deref() == Some(build)
-            && let Some(home) = directory.parent()
-            && directory == home.join("benchmarks")
-            && let Ok(cert) = Certificate::from_export(home, &run.run_id, build, true)
-        {
-            self.file.certified_route_hash = cert.route_hash.0;
-            self.file.certified_build_id = cert.title_build_id;
-        }
-    }
-
     fn push(&mut self, message: &Message) {
         self.attempt
             .as_mut()
@@ -581,11 +375,10 @@ impl InteractiveBenchmark<'_> {
                 state.frame_generation = Some(*active)
             }
             Message::BenchmarkPrepare { request } => {
-                let certificate = Certificate::installed(self.reporter);
                 let result = cli::new_run_id().and_then(|id| {
                     self.session.arm_link(
                         id.0,
-                        RouteSelection::BuiltIn(certificate.as_ref()),
+                        RouteSelection::BuiltIn,
                         None,
                         self.reporter,
                         Arc::clone(&self.link),
@@ -640,7 +433,6 @@ pub(crate) struct BenchmarkHost<'a> {
     destination: Option<&'a Path>,
     reporter: &'a Reporter,
     evidence: Box<EvidenceFactory<'a>>,
-    journal: Option<cli::Journal>,
     presentation: ResultsPresentation,
     pub(crate) stream_samples: bool,
     clock: Mutex<HostClock>,
@@ -761,33 +553,15 @@ impl Session {
     ) -> Result<BenchmarkHost<'a>, Failure> {
         pengvin_core::policy::ensure_outside_repo(&link.path).map_err(cli::tool_failure)?;
         let system = provenance::collect(&self.resolved).map_err(cli::tool_failure)?;
-        let previous;
-        let route = match (route, system.title_build_id.as_deref()) {
-            (RouteSelection::BuiltIn(installed), Some(build)) if !installed.is_some_and(|cert| cert.title_build_id == build) => {
-                previous = Certificate::previous(build, reporter);
-                if previous.is_none() {
-                    reporter.note("The first clean run verifies the route for future benchmarks.");
-                }
-                RouteSelection::BuiltIn(previous.as_ref())
-            }
-            _ => route,
-        };
         let env = self.plan.title_env();
         let snapshot =
             move |id| provenance::snapshot(id, &self.resolved, &self.plan.decided, &env, spec::driver_variable);
-        let requirements = route.requirements();
-        let instruments_off = cli::instruments_off(&self.plan.settings);
         let evidence = move |run_id: RunId| Evidence {
             launch_snapshot: Some(snapshot(run_id.clone())),
             run_id,
             route_hash: None,
             clock: Clock::Monotonic,
             provenance: system.clone(),
-            checks: RunChecks {
-                instruments_off: Some(instruments_off),
-                ..RunChecks::default()
-            },
-            requirements: requirements.clone(),
             events: Vec::new(),
         };
         BenchmarkHost::open(
@@ -798,13 +572,11 @@ impl Session {
             destination,
             reporter,
             Box::new(evidence),
-            cli::Journal::open(),
         )
     }
 }
 
 impl<'a> BenchmarkHost<'a> {
-    #[expect(clippy::too_many_arguments, reason = "each is one part of the session the host is opened for")]
     fn open(
         session_id: String,
         link: Arc<BenchmarkLink>,
@@ -813,21 +585,14 @@ impl<'a> BenchmarkHost<'a> {
         destination: Option<&'a Path>,
         reporter: &'a Reporter,
         evidence: Box<EvidenceFactory<'a>>,
-        journal: Option<cli::Journal>,
     ) -> Result<Self, Failure> {
         let seed = evidence(RunId(session_id.clone()));
-        let (certificate, route_path) = match route {
-            RouteSelection::BuiltIn(certificate) => (certificate, PathBuf::new()),
-            RouteSelection::Manual(path) => (None, path.to_owned()),
+        let route_path = match route {
+            RouteSelection::BuiltIn => PathBuf::new(),
+            RouteSelection::Manual(path) => path.to_owned(),
         };
         let file = SessionFile {
             session_id,
-            certified_route_hash: certificate
-                .map(|cert| cert.route_hash.0.clone())
-                .unwrap_or_default(),
-            certified_build_id: certificate
-                .map(|cert| cert.title_build_id.clone())
-                .unwrap_or_default(),
             route_path,
             system: seed.provenance,
             settings: seed.launch_snapshot.expect("benchmark launch snapshot"),
@@ -840,7 +605,6 @@ impl<'a> BenchmarkHost<'a> {
             destination,
             reporter,
             evidence,
-            journal,
             presentation: ResultsPresentation::default(),
             stream_samples: false,
             clock: Mutex::default(),
@@ -973,12 +737,12 @@ impl<'a> BenchmarkHost<'a> {
             Message::BenchmarkRun { run_id, payload } => (run_id, payload.as_ref()),
             _ => return,
         };
-        if let Message::BenchmarkStarted { epoch, hash, launch, shader_object_cache } = payload {
+        if let Message::BenchmarkStarted { hash, launch, shader_object_cache, .. } = payload {
             if state.attempt.is_some() || *run_id != next_id(&state.file) {
                 state.protocol_errors += 1;
                 return;
             }
-            self.start(&mut state, *epoch, hash.clone(), *launch, shader_object_cache.clone());
+            self.start(&mut state, hash.clone(), *launch, shader_object_cache.clone());
             return;
         }
         if matches!(payload, Message::BenchmarkAbandoned) {
@@ -998,7 +762,7 @@ impl<'a> BenchmarkHost<'a> {
             return;
         }
         if self.stream_samples
-            && let Message::BenchmarkEvent { event } | Message::BenchmarkMemory { event, .. } = payload
+            && let Message::BenchmarkEvent { event } = payload
             && !matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. })
         {
             self.reporter.evidence(std::slice::from_ref(event));
@@ -1027,10 +791,7 @@ impl<'a> BenchmarkHost<'a> {
                 }
                 state.push(payload);
             }
-            Message::BenchmarkMemory { .. }
-            | Message::BenchmarkStartupTimedOut
-            | Message::BenchmarkMenu { .. }
-            | Message::BenchmarkDisplayChanged { .. } => {
+            Message::BenchmarkStartupTimedOut | Message::BenchmarkMenu { .. } => {
                 state.push(payload);
             }
             Message::BenchmarkFlush { at_ns, .. } => {
@@ -1065,8 +826,6 @@ impl<'a> BenchmarkHost<'a> {
                 run_id: run_id.into(),
                 state: SaveState::Failed,
                 path: None,
-                provisional_verdict: None,
-                final_verdict: Some(Verdict::No { reasons: vec![Reason::ExportFailed] }),
                 summary: None,
                 shader_object_cache: None,
             });
@@ -1094,26 +853,21 @@ impl<'a> BenchmarkHost<'a> {
     fn start(
         &self,
         state: &mut HostState,
-        epoch: u64,
         hash: Option<RouteHash>,
         launch: bool,
         shader_object_cache: Option<ShaderObjectCache>,
     ) {
-        state.qualify_next_flight(&self.directory);
         let first = state.file.runs.is_empty();
         let run_id = next_id(&state.file);
         state.file.runs.push(SessionRun {
             run_id: run_id.clone(),
             state: SaveState::Saving,
             path: None,
-            provisional_verdict: None,
-            final_verdict: None,
             summary: None,
             shader_object_cache: if launch { state.startup_cache.clone() } else { shader_object_cache },
         });
         self.clock().begin_attempt(cli::now_ns(), first);
         state.attempt = Some(Attempt {
-            epoch,
             launch,
             messages: hash
                 .into_iter()
@@ -1138,7 +892,7 @@ impl<'a> BenchmarkHost<'a> {
         let exit = ran.map_or(Exit::Code(1), |ran| ran.exit);
         let lost = ran.map_or(0, |ran| ran.transport_errors);
         if state.attempt.is_none() && state.file.runs.is_empty() && launch {
-            self.start(&mut state, elapsed, None, true, None);
+            self.start(&mut state, None, true, None);
         }
         if state.attempt.is_some() {
             if let Some(status) = before_title {
@@ -1170,14 +924,6 @@ impl<'a> BenchmarkHost<'a> {
         self.clock().disarm();
         let run_id = last_id(&state.file);
         let mut evidence = (self.evidence)(RunId(run_id));
-        if matches!(evidence.requirements.qualification, RouteQualification::Uncertified)
-            && !state.file.certified_build_id.is_empty()
-            && state.file.certified_route_hash == evidence.requirements.route_hash.0
-        {
-            evidence.requirements.qualification = RouteQualification::OfflineCertified {
-                offline_report_digest: offline_report_digest(),
-            };
-        }
         let mut messages = attempt.messages;
         if let Some(build_id) = &state.title {
             messages.push(Message::BenchmarkTitle {
@@ -1187,12 +933,6 @@ impl<'a> BenchmarkHost<'a> {
         if state.device_lost {
             messages.push(Message::DeviceLost { why: String::new() });
         }
-        let faults = self.journal.as_ref().and_then(|journal| {
-            journal.faults(
-                self.link.origin_ns.saturating_add(attempt.epoch),
-                self.link.origin_ns.saturating_add(elapsed),
-            )
-        });
         let status = cli::collect(
             &mut evidence,
             Some(Ran {
@@ -1205,8 +945,6 @@ impl<'a> BenchmarkHost<'a> {
             }),
             child::stopped(),
             elapsed,
-            faults,
-            &state.file.certified_build_id,
         );
         let measured = stats::measured_window(&evidence);
         for event in &mut evidence.events {
@@ -1245,57 +983,53 @@ impl<'a> BenchmarkHost<'a> {
             evidence.provenance.frame_generation = Some(active);
         }
         let path = self.directory.join(format!("{}.json", evidence.run_id.0));
-        let result = cli::report(evidence, status).and_then(|(report, status)| {
-            let run = state
-                .file
-                .runs
-                .last_mut()
-                .expect("active benchmark metadata");
-            run.provisional_verdict = Some(report.verdict.clone());
-            run.summary.clone_from(&report.statistics);
-            self.update(&state.file);
-            fs::create_dir_all(&self.directory).at(self.directory.display())?;
-            export::write(&report, &path).map_err(cli::tool_failure)?;
-            let mut code = cli::exit_code(status, &report.verdict);
-            if let Some(destination) = self.destination
-                && let Err(error) = export::write(&report, destination)
-            {
-                let failure = cli::tool_failure(error);
-                code = failure.code();
-                self.reporter.refused(&[failure]);
-            }
-            if self.stream_samples {
-                for event in &report.evidence.events {
-                    if matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. }) {
-                        self.reporter.evidence(std::slice::from_ref(event));
-                    }
-                }
-            } else {
-                self.reporter.evidence(&report.evidence.events);
-            }
-            Ok((report.verdict, status, code))
-        });
+        let report = cli::report(evidence);
         let run = state
             .file
             .runs
             .last_mut()
             .expect("active benchmark metadata");
-        let failed = || Verdict::No { reasons: vec![Reason::ExportFailed] };
-        let (mut verdict, mut status, mut code) = match result {
-            Ok(published) => {
+        run.summary.clone_from(&report.statistics);
+        self.update(&state.file);
+        let written = fs::create_dir_all(&self.directory)
+            .at(self.directory.display())
+            .and_then(|()| export::write(&report, &path).map_err(cli::tool_failure));
+        let run = state
+            .file
+            .runs
+            .last_mut()
+            .expect("active benchmark metadata");
+        let (mut status, mut code) = match written {
+            Ok(()) => {
                 run.state = SaveState::Saved;
                 run.path = Some(path);
-                published
+                let mut code = cli::exit_code(status);
+                if let Some(destination) = self.destination
+                    && let Err(error) = export::write(&report, destination)
+                {
+                    let failure = cli::tool_failure(error);
+                    code = failure.code();
+                    self.reporter.refused(&[failure]);
+                }
+                if self.stream_samples {
+                    for event in &report.evidence.events {
+                        if matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. }) {
+                            self.reporter.evidence(std::slice::from_ref(event));
+                        }
+                    }
+                } else {
+                    self.reporter.evidence(&report.evidence.events);
+                }
+                (status, code)
             }
             Err(failure) => {
                 let code = failure.code();
                 self.reporter.refused(&[failure]);
                 run.state = SaveState::Failed;
                 run.summary = None;
-                (failed(), cli::Status::ExportFailed, code)
+                (cli::Status::ExportFailed, code)
             }
         };
-        run.final_verdict = Some(verdict.clone());
         if let Err(failure) = write_atomic_json(&self.link.path, &state.file) {
             code = failure.code();
             status = cli::Status::ExportFailed;
@@ -1306,8 +1040,6 @@ impl<'a> BenchmarkHost<'a> {
                 .expect("active benchmark metadata");
             run.state = SaveState::Failed;
             run.path = None;
-            verdict = failed();
-            run.final_verdict = Some(verdict.clone());
             self.reporter.refused(&[failure]);
         }
         let run = state.file.runs.last().expect("active benchmark metadata");
@@ -1315,7 +1047,6 @@ impl<'a> BenchmarkHost<'a> {
             run: run.run_id.clone(),
             code,
             status,
-            verdict,
             path: run.path.clone(),
         });
         state.exit_code = Some(code);
@@ -1355,9 +1086,11 @@ fn write_atomic_json(path: &Path, file: &impl Serialize) -> Result<(), Failure> 
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
+    use pengvin_loader::script_hook::builtin_benchmark_route_hash;
     use pengvin_loader::settings::{SessionRunState, SessionView};
     use serde_json::json;
 
@@ -1368,7 +1101,7 @@ mod tests {
 
     const BUILD: &str = "pe-00000001-00000002-fixture";
 
-    fn completed_flight(run_id: &str, route: RouteSelection<'_>) -> Evidence {
+    fn completed_flight(run_id: &str) -> Evidence {
         let mut evidence = complete_run(&[16]);
         evidence.run_id = RunId(run_id.into());
         evidence.launch_snapshot = Some(provenance::sanitize_snapshot(
@@ -1377,7 +1110,6 @@ mod tests {
             [],
         ));
         evidence.provenance.title_build_id = Some(BUILD.into());
-        evidence.requirements = route.requirements();
         evidence
     }
 
@@ -1465,7 +1197,7 @@ mod tests {
             profiles: Vec::new(),
             explicit: Default::default(),
         };
-        let route = RouteSelection::BuiltIn(None);
+        let route = RouteSelection::BuiltIn;
         let host = BenchmarkHost::open(
             cli::new_run_id().unwrap().0,
             Arc::new(BenchmarkLink::open(root.path().join("session.json")).unwrap()),
@@ -1476,7 +1208,6 @@ mod tests {
             Box::new(|id| {
                 let mut evidence = complete_run(&[16]);
                 evidence.run_id = id.clone();
-                evidence.requirements = route.requirements();
                 evidence.launch_snapshot = Some(provenance::snapshot(
                     id,
                     &resolved,
@@ -1486,7 +1217,6 @@ mod tests {
                 ));
                 evidence
             }),
-            None,
         )
         .unwrap();
 
@@ -1515,126 +1245,18 @@ mod tests {
     }
 
     #[test]
-    fn an_uncertified_export_can_certify_the_next_embedded_flight() {
+    fn an_embedded_flight_exports_its_fixed_launch_conditions() {
         let home = tempfile::tempdir().unwrap();
-        let certificate_path = home.path().join("benchmark-route.json");
-        let exports = home.path().join("benchmarks");
-        let first = "1234567890abcdef1234567890abcdef-1";
-        assert!(Certificate::read(&certificate_path).unwrap().is_none());
-        assert!(Certificate::certify(home.path(), first, BUILD).is_err());
-        let evidence = completed_flight(first, RouteSelection::BuiltIn(None));
-        let (report, _) = cli::report(evidence, cli::Status::Completed).unwrap();
-        assert_eq!(
-            report.verdict,
-            Verdict::No {
-                reasons: vec![Reason::Uncertified]
-            }
-        );
-        fs::create_dir(&exports).unwrap();
-        let export_path = exports.join(format!("{first}.json"));
-        export::write(&report, &export_path).unwrap();
-
-        Certificate::certify(home.path(), first, BUILD).unwrap();
-
-        let bytes = fs::read(&certificate_path).unwrap();
-        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            document,
-            json!({
-                "schema_version": 2,
-                "route_hash": builtin_benchmark_route_hash(),
-                "title_build_id": BUILD,
-                "offline_report_digest": blake3::hash(OFFLINE_ROUTE_REPORT).to_hex().as_str(),
-                "live_flight": {
-                    "run_id": first,
-                    "export_digest": blake3::hash(&fs::read(&export_path).unwrap()).to_hex().as_str(),
-                },
-                "clearance": "not_proven",
-                "clipping_timing_impact": "unproven",
-            })
-        );
-        let certificate = Certificate::read(&certificate_path).unwrap().unwrap();
-        let second = "1234567890abcdef1234567890abcdef-2";
-        let evidence = completed_flight(second, RouteSelection::BuiltIn(Some(&certificate)));
-        let (report, _) = cli::report(evidence, cli::Status::Completed).unwrap();
-        assert_eq!(report.verdict, Verdict::Yes);
+        let run_id = "1234567890abcdef1234567890abcdef-1";
+        let report = cli::report(completed_flight(run_id));
         assert!(report.statistics.is_some());
-        let next_export = exports.join(format!("{second}.json"));
-        export::write(&report, &next_export).unwrap();
-        let exported: serde_json::Value =
-            serde_json::from_slice(&fs::read(next_export).unwrap()).unwrap();
+        let export = home.path().join(format!("{run_id}.json"));
+        export::write(&report, &export).unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&fs::read(export).unwrap()).unwrap();
         assert_eq!(
             exported["evidence"]["launch_snapshot"]["conditions"],
             json!({"clock": "17:45:00", "weather": "sunny", "max_wanted_level": 0, "invincible": true})
         );
-
-        let mut stale = document;
-        stale["offline_report_digest"] = json!("01".repeat(32));
-        write_atomic_json(&certificate_path, &stale).unwrap();
-        assert!(Certificate::read(&certificate_path).is_err());
-    }
-
-    #[test]
-    fn certify_requires_complete_fault_free_evidence_from_the_embedded_flight() {
-        let home = tempfile::tempdir().unwrap();
-        let exports = home.path().join("benchmarks");
-        fs::create_dir(&exports).unwrap();
-        let run_id = "1234567890abcdef1234567890abcdef-1";
-        let export_path = exports.join(format!("{run_id}.json"));
-        let certificate_path = home.path().join("benchmark-route.json");
-        let evidence = completed_flight(run_id, RouteSelection::BuiltIn(None));
-        let (report, _) = cli::report(evidence, cli::Status::Completed).unwrap();
-        export::write(&report, &export_path).unwrap();
-        Certificate::certify(home.path(), run_id, BUILD).unwrap();
-        let installed = fs::read(&certificate_path).unwrap();
-        type Change = fn(&mut Evidence);
-        let cases: [(&str, Change); 11] = [
-            ("missing fault sample", |e| e.checks.card_faults = None),
-            ("card fault", |e| e.checks.card_faults = Some(1)),
-            ("other build", |e| {
-                e.provenance.title_build_id = Some("pe-00000001-00000003-fixture".into())
-            }),
-            ("other route", |e| {
-                e.route_hash = Some(RouteHash("a".repeat(64)))
-            }),
-            ("missing route hash", |e| e.route_hash = None),
-            ("manual copy of embedded route", |e| {
-                e.requirements = RouteSelection::Manual(Path::new("copy.txt")).requirements();
-            }),
-            ("missing boundary", |e| {
-                e.events[0].kind = EventKind::Resources {
-                    ram_bytes: None,
-                    vram_bytes: None,
-                }
-            }),
-            ("retake", |e| e.events[1].kind = EventKind::CameraRetaken),
-            ("route aborted", |e| {
-                e.events[1].kind = EventKind::RouteAborted
-            }),
-            ("interrupted", |e| {
-                let end = e.events.len() - 2;
-                e.events[end].kind = EventKind::RunEnded {
-                    outcome: RunOutcome::Interrupted,
-                };
-            }),
-            ("incomplete flush", |e| {
-                e.events.last_mut().unwrap().kind = EventKind::Flush {
-                    outcome: crate::benchmark::FlushOutcome::Incomplete,
-                    lost_events: 0,
-                }
-            }),
-        ];
-        for (name, change) in cases {
-            let mut evidence = report.evidence.clone();
-            change(&mut evidence);
-            let (changed, _) = cli::report(evidence, cli::Status::Completed).unwrap();
-            export::write(&changed, &export_path).unwrap();
-            assert!(
-                Certificate::certify(home.path(), run_id, BUILD).is_err(),
-                "{name}"
-            );
-            assert_eq!(fs::read(&certificate_path).unwrap(), installed, "{name}");
-        }
     }
 
     fn send(script: &mut String, message: Message) {
@@ -1886,7 +1508,7 @@ ack=${BASH_REMATCH[1]}
             // Arrange: a host whose first run the title lost, after or before its start arrived.
             let root = tempfile::tempdir().unwrap();
             let reporter = Reporter::recording();
-            let route = RouteSelection::BuiltIn(None);
+            let route = RouteSelection::BuiltIn;
             let session_id = cli::new_run_id().unwrap().0;
             let host = BenchmarkHost::open(
                 session_id.clone(),
@@ -1898,10 +1520,8 @@ ack=${BASH_REMATCH[1]}
                 Box::new(|id| {
                     let mut evidence = complete_run(&[16]);
                     evidence.run_id = id.clone();
-                    evidence.requirements = route.requirements();
                     evidence
                 }),
-                None,
             )
             .unwrap();
             let run = |index: usize, payload: Message| Message::BenchmarkRun {
@@ -1932,7 +1552,7 @@ ack=${BASH_REMATCH[1]}
     fn benchmark_child_observes_its_saved_or_failed_export_before_acknowledged_exit() {
         for scenario in ["retry", "failed", "session-failed", "crash", "cancel", "unstarted-crash"] {
             let root = tempfile::tempdir().unwrap();
-            let route = RouteSelection::BuiltIn(None);
+            let route = RouteSelection::BuiltIn;
             let exports = root.path().join("exports");
             if scenario == "failed" {
                 fs::write(&exports, b"cannot create a report inside a file").unwrap();
@@ -1959,7 +1579,6 @@ ack=${BASH_REMATCH[1]}
                     evidence.run_id = id.clone();
                     evidence.events.clear();
                     evidence.route_hash = None;
-                    evidence.requirements = route.requirements();
                     evidence.launch_snapshot = Some(provenance::snapshot(
                         id,
                         &resolved,
@@ -1969,7 +1588,6 @@ ack=${BASH_REMATCH[1]}
                     ));
                     evidence
                 }),
-                None,
             )
             .unwrap();
             if scenario == "session-failed" {
@@ -2046,11 +1664,11 @@ ack=${BASH_REMATCH[1]}
                         Some(if index == 0 { crate::benchmark::CacheState::Cold } else { crate::benchmark::CacheState::Warm })
                     );
                 }
-                let Verdict::No { reasons } = &report.verdict else {
-                    panic!("{scenario} must be invalid");
-                };
                 if matches!(scenario, "crash" | "cancel") {
-                    assert!(reasons.contains(&Reason::IncompleteFlush));
+                    assert!(matches!(
+                        report.evidence.events.last().map(|event| &event.kind),
+                        Some(EventKind::Flush { outcome: crate::benchmark::FlushOutcome::Incomplete, .. })
+                    ));
                 }
                 assert!(
                     report
@@ -2071,7 +1689,7 @@ ack=${BASH_REMATCH[1]}
     fn the_handoff_carries_the_host_results_presentation() {
         let root = tempfile::tempdir().unwrap();
         let reporter = Reporter::recording();
-        let route = RouteSelection::BuiltIn(None);
+        let route = RouteSelection::BuiltIn;
         let mut host = BenchmarkHost::open(
             cli::new_run_id().unwrap().0,
             Arc::new(BenchmarkLink::open(root.path().join("session.json")).unwrap()),
@@ -2084,7 +1702,6 @@ ack=${BASH_REMATCH[1]}
                 evidence.run_id = id;
                 evidence
             }),
-            None,
         )
         .unwrap();
         let title = |host: &BenchmarkHost<'_>| {
@@ -2126,7 +1743,7 @@ ack=${BASH_REMATCH[1]}
     }
 
     #[test]
-    fn the_child_finishes_and_saves_with_only_measured_focus_loss_disqualified() {
+    fn the_child_finishes_and_saves_with_focus_loss_clipped_to_the_measured_window() {
         let start = MEASURED_START;
         let end = start + 33_000_000;
         for (case, input, expected) in [
@@ -2154,7 +1771,7 @@ ack=${BASH_REMATCH[1]}
             };
             let root = tempfile::tempdir().unwrap();
             let reporter = Reporter::recording();
-            let route = RouteSelection::BuiltIn(None);
+            let route = RouteSelection::BuiltIn;
             let host = BenchmarkHost::open(
                 cli::new_run_id().unwrap().0,
                 Arc::new(BenchmarkLink::open(root.path().join("session.json")).unwrap()),
@@ -2163,12 +1780,11 @@ ack=${BASH_REMATCH[1]}
                 None,
                 &reporter,
                 Box::new(|id| {
-                    let mut evidence = completed_flight(&id.0, route);
+                    let mut evidence = completed_flight(&id.0);
                     evidence.events.clear();
                     evidence.route_hash = None;
                     evidence
                 }),
-                None,
             )
             .unwrap();
 
@@ -2211,15 +1827,6 @@ ack=${BASH_REMATCH[1]}
                 Some(expected.map(span).into_iter().collect()),
                 "{case}",
             );
-            let Verdict::No { reasons } = report.verdict else {
-                panic!("{case}: expected a verdict for an uncertified route");
-            };
-            assert_eq!(
-                reasons.contains(&Reason::FocusLost),
-                expected.is_some(),
-                "{case}"
-            );
-            assert!(!reasons.contains(&Reason::RouteAborted), "{case}");
         }
     }
 }

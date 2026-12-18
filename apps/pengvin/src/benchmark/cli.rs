@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser as _;
@@ -9,8 +9,8 @@ use pengvin_loader::flight_check;
 use serde::Serialize;
 
 use super::{
-    Event, EventKind, Evidence, FlushOutcome, MonotonicNs, Report, RouteQualification, RunId,
-    RunOutcome, SCHEMA_VERSION, Segment, Verdict, export, stats, validity,
+    Event, EventKind, Evidence, FlushOutcome, MonotonicNs, Report, RunId, RunOutcome,
+    SCHEMA_VERSION, Segment, export, stats,
 };
 use crate::run;
 use crate::run::channel::Message;
@@ -19,7 +19,7 @@ use crate::run::failure::{At, Failure};
 use crate::run::precompile::{self, Passed};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
-    Certificate, ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
+    ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
 };
 use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 
@@ -33,7 +33,7 @@ pub(crate) struct Cli {
     task: Option<Task>,
     #[command(flatten)]
     config: run::Config,
-    /// Run an authored camera route for diagnostics. These runs are ineligible.
+    /// Run an authored camera route instead of the embedded one.
     #[arg(long, value_name = "FILE")]
     route: Option<PathBuf>,
     /// Which shaders compile before the title starts.
@@ -88,8 +88,6 @@ enum Command {
         #[arg(long, requires = "route")]
         geometry: Option<PathBuf>,
     },
-    #[command(about = "Certify Rush hour using a completed run.")]
-    Certify { run_id: String },
     /// Export the report for a specific completed attempt.
     Export {
         run_id: String,
@@ -194,7 +192,6 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             run_id,
             destination,
         }) => export_run(&cli, run_id, destination),
-        Some(Command::Certify { run_id }) => certify_run(&cli, run_id),
         Some(Command::Matrix(args)) => {
             super::matrix::run(args)?;
             return Ok(ExitCode::SUCCESS);
@@ -216,32 +213,13 @@ fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result
     Ok((passes, bytes))
 }
 
-fn certify_run(cli: &Cli, run_id: &str) -> Result<ExitCode, Failure> {
-    if !valid_run_id(run_id) {
-        return Err(Failure::Config("invalid benchmark run ID".into()));
-    }
-    let resolved = cli.config.asked(None, None)?.resolve()?;
-    let build = super::provenance::title_build_id(&resolved.settings)
-        .ok_or_else(|| Failure::Config("cannot identify the configured title build".into()))?;
-    Certificate::certify(&pengvin_core::paths::data_home(), run_id, &build)?;
-    Ok(ExitCode::SUCCESS)
-}
-
 fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let manual = cli.route.as_ref().map(pengvin_core::paths::Place::new);
-    let certificate = manual
-        .is_none()
-        .then(|| Certificate::installed(reporter))
-        .flatten();
-    let route = manual.as_deref().map_or(
-        RouteSelection::BuiltIn(certificate.as_ref()),
-        RouteSelection::Manual,
-    );
+    let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
     if manual.is_none() {
         if cli.task.is_none() {
-            refuse_ineligible(&asked)?;
             layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
         }
         layer.title.mods = Some(None);
@@ -296,12 +274,6 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         Ok(session) => session,
         Err(failures) => return Ok(run::refused(reporter, &failures)),
     };
-    if manual.is_none()
-        && let Some(why) = blocker(&session.plan.settings)
-    {
-        return Err(Failure::Config(why.to_owned()));
-    }
-
     configuration(&session.plan.settings, &session.plan.decided);
     let mut steps = session.plan.steps();
     if matches!(cli.task, Some(Task::Prepare)) {
@@ -556,13 +528,10 @@ pub(crate) fn collect(
     ran: Option<Ran>,
     cancelled: bool,
     at_ns: u64,
-    faults: Option<u64>,
-    certified_build: &str,
 ) -> Status {
     let (exit, stop, messages, transport_errors) = ran.map_or((None, None, Vec::new(), 0), |ran| {
         (Some(ran.exit), ran.stop, ran.said, ran.transport_errors)
     });
-    let mut memory = Vec::new();
     let mut device_lost = false;
     let mut loaded_title = None;
     let mut flight = None;
@@ -589,16 +558,6 @@ pub(crate) fn collect(
                 malformed |= flush.is_some();
                 evidence.events.push(event);
             }
-            Message::BenchmarkMemory {
-                event,
-                psi,
-                vram,
-                gtt,
-            } => {
-                malformed |= flush.is_some() || !matches!(event.kind, EventKind::Resources { .. });
-                memory.push((event.at_ns, psi, vram, gtt));
-                evidence.events.push(event);
-            }
             Message::BenchmarkFlush {
                 seq,
                 at_ns,
@@ -616,7 +575,6 @@ pub(crate) fn collect(
                     malformed |= snapshot.menu.replace(graphics).is_some();
                 }
             }
-            Message::BenchmarkDisplayChanged { changed } => evidence.checks.display_changed = Some(changed),
             Message::BenchmarkDisplay {
                 output,
                 render,
@@ -629,38 +587,8 @@ pub(crate) fn collect(
             _ => {}
         }
     }
-    if matches!(
-        evidence.requirements.qualification,
-        RouteQualification::OfflineCertified { .. }
-    ) && loaded_title.as_deref() != Some(certified_build)
-    {
-        evidence.requirements.qualification = RouteQualification::Uncertified;
-    }
     evidence.provenance.title_build_id = loaded_title;
     evidence.events.sort_by_key(|event| event.seq);
-    evidence.checks.card_faults = faults;
-    if let Some((start, end)) = stats::measured_window(evidence) {
-        for (_, psi, vram, gtt) in memory
-            .into_iter()
-            .filter(|(at, ..)| start <= *at && *at < end)
-        {
-            peak(&mut evidence.checks.peak_psi_some_avg10, psi);
-            peak(&mut evidence.checks.peak_vram_percent, vram);
-            use super::Gtt;
-            if let Some(sample) = gtt {
-                evidence.checks.peak_gtt = match (evidence.checks.peak_gtt, sample) {
-                    (Some(Gtt::Measured { percent: old }), Gtt::Measured { percent }) => {
-                        Some(Gtt::Measured {
-                            percent: old.max(percent),
-                        })
-                    }
-                    (Some(old @ Gtt::Measured { .. }), Gtt::NotApplicable) => Some(old),
-                    (_, sample) => Some(sample),
-                };
-            }
-        }
-    }
-
     let (status, forced) = match (stop, exit, phase, flight, flush) {
         _ if device_lost => (Status::DeviceLost, Some(RunOutcome::DeviceLost)),
         _ if cancelled || stop == Some(Stop::Cancelled) => {
@@ -743,12 +671,6 @@ fn next_after(events: &[Event]) -> u64 {
     events.last().map_or(1, |event| event.seq.saturating_add(1))
 }
 
-fn peak(peak: &mut Option<f64>, sample: Option<f64>) {
-    if let Some(sample) = sample {
-        *peak = Some(peak.map_or(sample, |old| old.max(sample)));
-    }
-}
-
 pub(crate) fn force_end(events: &mut Vec<Event>, at_ns: u64, outcome: RunOutcome) -> bool {
     if let Some(end) = events
         .iter_mut()
@@ -766,100 +688,21 @@ pub(crate) fn force_end(events: &mut Vec<Event>, at_ns: u64, outcome: RunOutcome
     false
 }
 
-pub(crate) fn exit_code(status: Status, verdict: &Verdict) -> u8 {
-    match (status, verdict) {
-        (Status::Completed, Verdict::Yes) => 0,
-        (Status::Cancelled, _) => 130,
-        (Status::TimedOut | Status::WarmupTimeout, _) => 124,
+pub(crate) fn exit_code(status: Status) -> u8 {
+    match status {
+        Status::Completed => 0,
+        Status::Cancelled => 130,
+        Status::TimedOut | Status::WarmupTimeout => 124,
         _ => 1,
     }
 }
 
-pub(crate) fn report(evidence: Evidence, status: Status) -> Result<(Report, Status), Failure> {
-    let verdict = validity::evaluate(&evidence).map_err(tool_failure)?;
-    let status = match (status, &verdict) {
-        (Status::Completed, Verdict::No { reasons })
-            if reasons.iter().all(|reason| reason.missing_evidence()) =>
-        {
-            Status::IncompleteEvidence
-        }
-        _ => status,
-    };
-    let statistics = match verdict {
-        Verdict::Yes => stats::summarize(&evidence).map_err(tool_failure)?,
-        Verdict::No { .. } => stats::per_segment(&evidence)
-            .into_iter()
-            .find(|segment| segment.segment == Segment::Measured)
-            .and_then(|segment| segment.statistics),
-    };
-    Ok((
-        Report {
-            schema_version: SCHEMA_VERSION,
-            evidence,
-            verdict,
-            statistics,
-        },
-        status,
-    ))
-}
-
-/// Stops a run of the embedded route before shaders compile when its export could only say `no`, as the launcher
-/// and the pause menu do. `--route` runs are ineligible diagnostics anyway, so they go ahead.
-fn refuse_ineligible(asked: &run::Asked) -> Result<(), Failure> {
-    match launch_blocker(&asked.resolve()?.settings) {
-        Some(why) => Err(Failure::Config(why.into())),
-        None => Ok(()),
+pub(crate) fn report(evidence: Evidence) -> Report {
+    Report {
+        schema_version: SCHEMA_VERSION,
+        statistics: stats::measured(&evidence),
+        evidence,
     }
-}
-
-pub(crate) fn launch_blocker(settings: &Settings) -> Option<&'static str> {
-    blocker_with_mods(settings, false)
-}
-
-pub(crate) fn blocker(settings: &Settings) -> Option<&'static str> {
-    blocker_with_mods(settings, crate::mods_folder::has_enabled_mods(settings.title.mods.as_deref()))
-}
-
-fn blocker_with_mods(settings: &Settings, mods: bool) -> Option<&'static str> {
-    let dev = &settings.dev;
-    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
-        Some("Benchmarks require a build without instrumentation.")
-    } else if settings.display.hud {
-        Some("Turn off MangoHud to run a benchmark.")
-    } else if mods || pengvin_loader::mods::is_active() {
-        Some("Run the benchmark from the launcher to skip active mods.")
-    } else if dev.threads_log.is_some() {
-        Some("Remove dev.threads_log to run a benchmark.")
-    } else if dev.hold_watchdog {
-        Some("Turn off dev.hold_watchdog to run a benchmark.")
-    } else if dev.marks {
-        Some("Turn off dev.marks to run a benchmark.")
-    } else if dev.present_limit.is_some() {
-        Some("Remove dev.present_limit to run a benchmark.")
-    } else if dev.script.geometry_probe.is_some() {
-        Some("Remove dev.script.geometry_probe to run a benchmark.")
-    } else if dev.draw_probe.is_some() {
-        Some("Remove dev.draw_probe to run a benchmark.")
-    } else if dev.keys.always.is_some() {
-        Some("Remove dev.keys.always to run a benchmark.")
-    } else if dev.keys.world.is_some() {
-        Some("Remove dev.keys.world to run a benchmark.")
-    } else {
-        settings.driver.env.iter().find_map(|(key, value)| match key.as_str() {
-            "MANGOHUD" if value == "1" => Some("Remove driver.env.MANGOHUD to run a benchmark."),
-            "VK_INSTANCE_LAYERS" if !value.trim().is_empty() => {
-                Some("Remove driver.env.VK_INSTANCE_LAYERS to run a benchmark.")
-            }
-            "VK_LOADER_LAYERS_ENABLE" if !value.trim().is_empty() => {
-                Some("Remove driver.env.VK_LOADER_LAYERS_ENABLE to run a benchmark.")
-            }
-            _ => None,
-        })
-    }
-}
-
-pub(crate) fn instruments_off(settings: &Settings) -> bool {
-    blocker(settings).is_none()
 }
 
 pub(crate) fn tool_failure(error: impl std::fmt::Display) -> Failure {
@@ -870,76 +713,6 @@ pub(crate) fn now_ns() -> u64 {
     pengvin_linux::clock::monotonic().as_nanos() as u64
 }
 
-pub(crate) struct Journal(String);
-
-impl Journal {
-    fn read(args: &[&str]) -> Option<Vec<serde_json::Value>> {
-        let output = std::process::Command::new("journalctl")
-            .args([
-                "--boot",
-                "--dmesg",
-                "--quiet",
-                "--no-pager",
-                "--output=json",
-            ])
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = std::str::from_utf8(&output.stdout).ok()?;
-        text.lines()
-            .map(|line| serde_json::from_str(line).ok())
-            .collect()
-    }
-
-    pub(crate) fn open() -> Option<Self> {
-        let entries = Self::read(&["--lines=1"])?;
-        Some(Self(entries.last()?.get("__CURSOR")?.as_str()?.to_owned()))
-    }
-
-    pub(crate) fn faults(&self, start_ns: u64, end_ns: u64) -> Option<u64> {
-        let entries = Self::read(&["--cursor", &self.0])?;
-        let (baseline, subsequent) = entries.split_first()?;
-        if baseline.get("__CURSOR")?.as_str()? != self.0 {
-            return None;
-        }
-        let mut faults = 0;
-        for entry in subsequent {
-            let at = entry
-                .get("__MONOTONIC_TIMESTAMP")?
-                .as_str()?
-                .parse::<u64>()
-                .ok()?
-                .checked_mul(1000)?;
-            if start_ns <= at
-                && at <= end_ns
-                && entry
-                    .get("MESSAGE")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(card_fault)
-            {
-                faults += 1;
-            }
-        }
-        Some(faults)
-    }
-}
-
-fn card_fault(message: &str) -> bool {
-    let text = message.to_ascii_lowercase();
-    text.contains("gpu reset")
-        || text.contains("gpu fault")
-        || text.contains("nvrm: xid")
-        || text.contains("page fault") && (text.contains("amdgpu") || text.contains("vmhub"))
-        || text
-            .split_once("ring ")
-            .is_some_and(|(_, rest)| rest.contains(" timeout"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -948,30 +721,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::benchmark::stats::test_fixture::{MEASURED_START, complete_run};
-    use crate::benchmark::{Gtt, Reason, RunChecks, provenance};
+    use crate::benchmark::provenance;
+    use crate::benchmark::stats::test_fixture::complete_run;
     use crate::run::session::take_run_lock;
     use crate::run::spec::Spec;
 
     const BUILD: &str = "pe-00000001-00000002-fixture";
-
-    #[test]
-    fn a_command_line_benchmark_with_an_instrument_on_stops_before_it_starts() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("config.toml");
-        fs::write(&config, "").unwrap();
-        for set in ["display.hud=true", "driver.env.MANGOHUD=1"] {
-            let cli = Cli::try_parse_from(["pengvin benchmark", "--config", config.to_str().unwrap(), "--set", set])
-                .unwrap();
-            let settings = cli.config.asked(None, None).unwrap().resolve().unwrap().settings;
-            let why = blocker(&settings).expect(set);
-
-            let refused = launch(&cli, &Reporter::new(false)).unwrap_err();
-
-            assert_eq!(refused, Failure::Config(why.into()), "{set}");
-            assert_eq!(refused.code(), 2, "{set}");
-        }
-    }
 
     #[test]
     fn the_gui_benchmarks_its_own_config_file_and_a_profile_with_a_leading_hyphen() {
@@ -989,7 +744,7 @@ mod tests {
         assert!(passes);
         let produced: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let committed: serde_json::Value =
-            serde_json::from_slice(crate::run::session::OFFLINE_ROUTE_REPORT).unwrap();
+            serde_json::from_slice(include_bytes!("../../../../contract/benchmark-route-report.json")).unwrap();
         assert!(
             reports_match(&produced, &committed),
             "the check no longer reproduces the committed motion report"
@@ -1121,7 +876,6 @@ mod tests {
             Message::BenchmarkTitle {
                 build_id: BUILD.into(),
             },
-            Message::BenchmarkDisplayChanged { changed: false },
         ];
         for event in std::mem::take(&mut evidence.events) {
             messages.push(match event.kind {
@@ -1131,26 +885,9 @@ mod tests {
                     lost_events,
                     no_present_progress,
                 },
-                EventKind::Resources { .. } => {
-                    let (psi, vram, gtt) = if event.at_ns.0 == MEASURED_START {
-                        (2.0, 60.0, 40.0)
-                    } else {
-                        (50.0, 100.0, 100.0)
-                    };
-                    Message::BenchmarkMemory {
-                        event,
-                        psi: Some(psi),
-                        vram: Some(vram),
-                        gtt: Some(Gtt::Measured { percent: gtt }),
-                    }
-                }
                 _ => Message::BenchmarkEvent { event },
             });
         }
-        evidence.checks = RunChecks {
-            instruments_off: Some(true),
-            ..RunChecks::default()
-        };
         messages
     }
 
@@ -1187,8 +924,6 @@ mod tests {
                 }),
                 false,
                 5_000_000_000,
-                Some(0),
-                BUILD,
             );
 
             assert_eq!(status, Status::Completed, "case {case}");
@@ -1223,8 +958,6 @@ mod tests {
             ("no_gameplay", Status::NoGameplay),
             ("no_new_presents", Status::NoPresentProgress),
             ("missing_flush", Status::IncompleteEvidence),
-            ("missing_resources", Status::IncompleteEvidence),
-            ("other_build", Status::Completed),
         ];
         for (case, expected) in cases {
             let mut evidence = complete_run(if case == "no_new_presents" {
@@ -1255,7 +988,7 @@ mod tests {
                     "exec /bin/sleep 30\n"
                 }
                 "warmup" | "warmup_exit" => {
-                    messages.truncate(4);
+                    messages.truncate(3);
                     if case == "warmup" {
                         "exec /bin/sleep 30\n"
                     } else {
@@ -1269,10 +1002,6 @@ mod tests {
                 "crash" => "kill -KILL $$\n",
                 "missing_flush" => {
                     messages.pop();
-                    "exit 0\n"
-                }
-                "missing_resources" => {
-                    messages.retain(|message| !matches!(message, Message::BenchmarkMemory { event, .. } if event.at_ns.0 == MEASURED_START));
                     "exit 0\n"
                 }
                 _ => "exit 0\n",
@@ -1314,33 +1043,12 @@ mod tests {
                     stop: &stop,
                 },
             );
-            let certified_build = if case == "other_build" {
-                "different"
-            } else {
-                BUILD
-            };
-            let status = collect(
-                &mut evidence,
-                Some(ran),
-                false,
-                5_000_000_000,
-                Some(0),
-                certified_build,
-            );
-            let (report, status) = report(evidence, status).unwrap();
+            let status = collect(&mut evidence, Some(ran), false, 5_000_000_000);
+            let report = report(evidence);
             assert_eq!(status, expected, "{case}");
-            assert_eq!(report.verdict == Verdict::Yes, case == "success", "{case}");
-            if case == "other_build" {
-                assert_eq!(
-                    report.verdict,
-                    Verdict::No {
-                        reasons: vec![super::super::Reason::Uncertified]
-                    }
-                );
-            }
             let has_intervals = matches!(
                 case,
-                "success" | "crash" | "missing_flush" | "missing_resources" | "other_build"
+                "success" | "crash" | "missing_flush"
             );
             assert_eq!(report.statistics.is_some(), has_intervals, "{case}");
             assert!(
@@ -1350,34 +1058,14 @@ mod tests {
                 ),
                 "{case}"
             );
-            if case == "success" {
-                assert_eq!(report.evidence.checks.peak_psi_some_avg10, Some(2.0));
-                assert_eq!(report.evidence.checks.peak_vram_percent, Some(60.0));
-                assert_eq!(
-                    report.evidence.checks.peak_gtt,
-                    Some(Gtt::Measured { percent: 40.0 })
-                );
-            }
         }
     }
 
     #[test]
     fn a_stopped_run_records_whether_the_terminal_flush_completed() {
         let cases = [
-            (
-                "the title failed after a complete flush",
-                true,
-                Verdict::No {
-                    reasons: vec![Reason::TitleFailed],
-                },
-            ),
-            (
-                "the title stopped before the terminal flush",
-                false,
-                Verdict::No {
-                    reasons: vec![Reason::TitleFailed, Reason::IncompleteFlush],
-                },
-            ),
+            ("the title failed after a complete flush", true, FlushOutcome::Complete),
+            ("the title stopped before the terminal flush", false, FlushOutcome::Incomplete),
         ];
         for (case, flushed, expected) in cases {
             let mut evidence = complete_run(&[16]);
@@ -1395,30 +1083,14 @@ mod tests {
                 }),
                 false,
                 5_000_000_000,
-                Some(0),
-                BUILD,
             );
-            let (report, status) = report(evidence, status).unwrap();
+            let flush = evidence.events.last().map(|event| &event.kind);
 
             assert_eq!(status, Status::TitleFailed, "{case}");
-            assert_eq!(report.verdict, expected, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_display_change_the_title_reports_at_run_start_disqualifies_the_run() {
-        for (changed, want) in [(false, Verdict::Yes), (true, Verdict::No { reasons: vec![Reason::DisplayChanged] })] {
-            let mut evidence = complete_run(&[16]);
-            let mut messages = simulated_flight(&mut evidence, false);
-            for message in &mut messages {
-                if let Message::BenchmarkDisplayChanged { changed: said } = message {
-                    *said = changed;
-                }
-            }
-            let ran = Ran { exit: Exit::Code(0), said: messages, stop: None, transport_errors: 0 };
-            let status = collect(&mut evidence, Some(ran), false, 5_000_000_000, Some(0), BUILD);
-            let (report, _) = report(evidence, status).unwrap();
-            assert_eq!(report.verdict, want, "changed={changed}");
+            assert!(
+                matches!(flush, Some(EventKind::Flush { outcome, .. }) if *outcome == expected),
+                "{case}: {flush:?}"
+            );
         }
     }
 
@@ -1432,7 +1104,7 @@ mod tests {
             let mut evidence = complete_run(&[16]);
             evidence.run_id = id.clone();
             evidence.launch_snapshot = Some(provenance::sanitize_snapshot(id.clone(), [], []));
-            let (report, _) = report(evidence, Status::Completed).unwrap();
+            let report = report(evidence);
             export::write(&report, &record_path(logs, &id.0).unwrap()).unwrap();
         }
         let destination = logs.join("shared.json");
@@ -1493,59 +1165,20 @@ wait
         assert!(take_run_lock(state.path(), "pengvin benchmark", None).is_ok());
     }
 
+    #[cfg(feature = "launcher")]
     #[test]
-    fn benchmark_allows_a_mods_folder_only_when_every_mod_is_disabled() {
-        let home = tempfile::tempdir().unwrap();
-        let mut settings = Settings::default();
-        let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
-
-        // (case, files, ids switched on, allowed)
-        let cases: &[(&str, &[&str], &[&str], bool)] = &[
-            ("empty folder", &[], &[], true),
-            ("mods never switched on", &["native.so", "package/lib.so"], &[], true),
-            ("enabled native mod", &["native.so"], &["native"], false),
-            ("enabled package", &["package/lib.so"], &["package"], false),
-        ];
-        for &(case, files, on, allowed) in cases {
-            let folder = home.path().join(case);
-            fs::create_dir(&folder).unwrap();
-            settings.title.mods = Some(pengvin_core::paths::Place::new(&folder));
-            for &name in files {
-                let path = folder.join(name);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, "").unwrap();
-            }
-            if files.iter().any(|name| name.starts_with("package/")) {
-                fs::write(folder.join("package/mod.toml"), "library = 'lib.so'\n").unwrap();
-            }
-            for &id in on {
-                pengvin_loader::mods::packages::save_enabled_override(&folder, id, true).unwrap();
-            }
-            assert_eq!(blocker(&settings).is_none(), allowed && !instrumented, "{case}");
-            assert_eq!(instruments_off(&settings), allowed && !instrumented, "{case}");
-        }
-    }
-
-    #[test]
-    fn blocker_refuses_hud_and_allows_clean_settings() {
+    fn an_experiment_refuses_an_instrumented_host() {
         let mut settings = Settings::default();
         if cfg!(feature = "diagnostics") || pengvin_probe::ON {
             assert_eq!(
-                blocker_with_mods(&settings, false),
+                experiment_blocker(&settings),
                 Some("Benchmarks require a build without instrumentation.")
             );
             return;
         }
-        assert_eq!(blocker_with_mods(&settings, false), None);
-        assert_eq!(
-            blocker_with_mods(&settings, true),
-            Some("Run the benchmark from the launcher to skip active mods.")
-        );
+        assert_eq!(experiment_blocker(&settings), None);
         settings.display.hud = true;
-        assert_eq!(
-            blocker_with_mods(&settings, false),
-            Some("Turn off MangoHud to run a benchmark.")
-        );
+        assert_eq!(experiment_blocker(&settings), Some("Turn off MangoHud to run a benchmark."));
     }
 }
 
@@ -1567,7 +1200,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
     let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &[Flag::without_mods()])
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let settings = &resolved.settings;
-    if let Some(why) = blocker(settings) {
+    if let Some(why) = experiment_blocker(settings) {
         anyhow::bail!(why);
     }
     let cards = run::driver::gpus();
@@ -1613,10 +1246,45 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         keep_free: settings.run.keep_free.mib(),
         compile_keep_free: settings.run.compile_keep_free.mib(),
         swap_max: settings.run.swap_max.mib(),
-        certificate: pengvin_core::paths::data_home().join("benchmark-route.json"),
         config,
         check_graphics: crate::settings::Settings::check_graphics,
     })
+}
+#[cfg(feature = "launcher")]
+fn experiment_blocker(settings: &Settings) -> Option<&'static str> {
+    let dev = &settings.dev;
+    if cfg!(feature = "diagnostics") || pengvin_probe::ON {
+        Some("Benchmarks require a build without instrumentation.")
+    } else if settings.display.hud {
+        Some("Turn off MangoHud to run a benchmark.")
+    } else if dev.threads_log.is_some() {
+        Some("Remove dev.threads_log to run a benchmark.")
+    } else if dev.hold_watchdog {
+        Some("Turn off dev.hold_watchdog to run a benchmark.")
+    } else if dev.marks {
+        Some("Turn off dev.marks to run a benchmark.")
+    } else if dev.present_limit.is_some() {
+        Some("Remove dev.present_limit to run a benchmark.")
+    } else if dev.script.geometry_probe.is_some() {
+        Some("Remove dev.script.geometry_probe to run a benchmark.")
+    } else if dev.draw_probe.is_some() {
+        Some("Remove dev.draw_probe to run a benchmark.")
+    } else if dev.keys.always.is_some() {
+        Some("Remove dev.keys.always to run a benchmark.")
+    } else if dev.keys.world.is_some() {
+        Some("Remove dev.keys.world to run a benchmark.")
+    } else {
+        settings.driver.env.iter().find_map(|(key, value)| match key.as_str() {
+            "MANGOHUD" if value == "1" => Some("Remove driver.env.MANGOHUD to run a benchmark."),
+            "VK_INSTANCE_LAYERS" if !value.trim().is_empty() => {
+                Some("Remove driver.env.VK_INSTANCE_LAYERS to run a benchmark.")
+            }
+            "VK_LOADER_LAYERS_ENABLE" if !value.trim().is_empty() => {
+                Some("Remove driver.env.VK_LOADER_LAYERS_ENABLE to run a benchmark.")
+            }
+            _ => None,
+        })
+    }
 }
 #[cfg(feature = "launcher")]
 fn experiment_report(
@@ -1629,7 +1297,7 @@ fn experiment_report(
     if !valid_run_id(&report.evidence.run_id.0) {
         return Err(ReportIssue::InvalidId);
     }
-    if report.schema_version != SCHEMA_VERSION {
+    if !matches!(report.schema_version, 4 | SCHEMA_VERSION) {
         return Err(ReportIssue::Incompatible);
     }
     let p = &report.evidence.provenance;
@@ -1653,7 +1321,7 @@ fn experiment_report(
         )
     });
     let valid = completed && stats::measured_window(&report.evidence).is_some();
-    let stats = stats::summarize(&report.evidence).map_err(|_| ReportIssue::InvalidStatistics)?;
+    let stats = stats::measured(&report.evidence);
     let clean = |s: &Option<String>| {
         s.as_deref()
             .unwrap_or_default()
@@ -1680,7 +1348,6 @@ fn experiment_report(
         ..Default::default()
     };
     Ok(pengvin_experiments::Report {
-        verdict: Some(report.verdict),
         settings,
         valid,
         intervals_ns: intervals,

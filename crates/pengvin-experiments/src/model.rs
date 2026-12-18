@@ -1201,11 +1201,8 @@ impl Execution {
 
     pub fn gpu_failed(&self) -> bool {
         use crate::evidence::{Diagnosis, End};
-        use pengvin_core::measurement::benchmark::Reason;
         let fault = |diagnosis: &Diagnosis| {
-            diagnosis.reasons.iter().any(|reason| {
-                matches!(reason, Reason::DeviceLost | Reason::CardFault)
-            })
+            diagnosis.reasons.iter().any(|reason| matches!(reason.as_str(), "device_lost" | "card_fault"))
         };
         self.stopped.as_ref().is_some_and(|stop| {
             stop.end == Some(End::DeviceLost) || stop.diagnosis.as_ref().is_some_and(fault)
@@ -1371,7 +1368,7 @@ impl Execution {
                     && stop
                         .diagnosis
                         .as_ref()
-                        .is_none_or(|d| { stop.stage == Stage::Benchmarking && d.valid() })
+                        .is_none_or(|_| stop.stage == Stage::Benchmarking)
                     && stop.reason.as_deref().is_none_or(|reason| {
                         (stop.stage.is_build()
                             || matches!(stop.stage, Stage::Benchmarking | Stage::Downloading | Stage::PreparingShaders))

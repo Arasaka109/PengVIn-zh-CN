@@ -362,6 +362,117 @@ index 1439b78..1ad29ca 100644
     /* Waiting for all stores is pointless */
     if (imm.vs == 0)
        return;
+diff --git a/src/amd/compiler/aco_interface.cpp b/src/amd/compiler/aco_interface.cpp
+index e6dae47..a01fc06 100644
+--- a/src/amd/compiler/aco_interface.cpp
++++ b/src/amd/compiler/aco_interface.cpp
+@@ -60,7 +60,7 @@ get_disasm_string(Program* program, enum radeon_family family, std::vector<uint3
+
+ static std::string
+ aco_postprocess_shader(const struct aco_compiler_options* options,
+-                       std::unique_ptr<Program>& program)
++                       std::unique_ptr<Program>& program, bool* tried_lds = nullptr)
+ {
+    std::string llvm_ir;
+
+@@ -101,7 +101,7 @@ aco_postprocess_shader(const struct aco_compiler_options* options,
+    live_var_analysis(program.get());
+    if (program->collect_statistics)
+       collect_presched_stats(program.get());
+-   spill(program.get());
++   spill(program.get(), tried_lds);
+
+    if (options->record_ir) {
+       char* data = NULL;
+@@ -180,6 +180,25 @@ aco_postprocess_shader(const struct aco_compiler_options* options,
+    return llvm_ir;
+ }
+
++static unsigned
++allocated_waves(Program* program)
++{
++   const ac_shader_config& config = *program->config;
++   const unsigned vgprs = config.num_vgprs + config.num_shared_vgprs / 2;
++   unsigned waves = program->dev.max_waves_per_simd;
++   waves = std::min<unsigned>(waves, program->dev.physical_vgprs / vgprs);
++   waves = std::min<unsigned>(waves, program->dev.physical_sgprs / config.num_sgprs);
++   return max_suitable_waves(program, waves);
++}
++
++static uint64_t
++cycles_per_wave(Program* program)
++{
++   if (!program->collect_statistics && !(debug_flags & DEBUG_PERF_INFO))
++      collect_preasm_stats(program);
++   return program->statistics.invthroughput;
++}
++
+ static void
+ finish_program(Program* program, bool append_endpgm, const std::string& ir,
+                const struct aco_compiler_options* options, aco_callback* build_binary,
+@@ -250,22 +269,38 @@ aco_compile_shader(const struct aco_compiler_options* options, const struct aco_
+ {
+    init();
+
+-   ac_shader_config config = {0};
+-   std::unique_ptr<Program> program{new Program};
+-
+-   program->collect_statistics = options->record_stats;
+-   memset(&program->statistics, 0, sizeof(program->statistics));
+-
+-   /* Instruction Selection */
+-   select_program(program.get(), shader_count, shaders, &config, options, info, args);
+-
+-   std::string llvm_ir = aco_postprocess_shader(options, program);
++   struct Variant {
++      std::unique_ptr<Program> program;
++      ac_shader_config config = {};
++      std::string ir;
++   };
++   auto compile = [&](Variant& variant, bool* tried_lds) {
++      variant.program.reset(new Program);
++      Program* program = variant.program.get();
++      program->collect_statistics = options->record_stats;
++      memset(&program->statistics, 0, sizeof(program->statistics));
++      select_program(program, shader_count, shaders, &variant.config, options, info, args);
++      variant.ir = aco_postprocess_shader(options, variant.program, tried_lds);
++   };
++
++   Variant candidate, original;
++   bool tried_lds = false;
++   compile(candidate, &tried_lds);
++   Variant* selected = &candidate;
++   if (tried_lds) {
++      compile(original, nullptr);
++      constexpr unsigned rounding_margin = 1;
++      if (candidate.config.scratch_bytes_per_wave ||
++          allocated_waves(candidate.program.get()) <= allocated_waves(original.program.get()) ||
++          cycles_per_wave(candidate.program.get()) + rounding_margin >= cycles_per_wave(original.program.get()))
++         selected = &original;
++   }
+
+    /* OpenGL combine multi shader parts into one continous code block,
+     * so only last part need the s_endpgm instruction.
+     */
+    bool append_endpgm = !(options->is_opengl && info->ps.has_epilog);
+-   finish_program(program.get(), append_endpgm, llvm_ir, options, build_binary, binary);
++   finish_program(selected->program.get(), append_endpgm, selected->ir, options, build_binary, binary);
+ }
+
+ void
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index 53f4ad5..5cb28e2 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2497,7 +2497,7 @@ void schedule_program(Program* program);
+ void schedule_ilp(Program* program);
+ void schedule_vopd(Program* program);
+ void insert_fp_mode(Program* program);
+-void spill(Program* program);
++void spill(Program* program, bool* tried_lds = nullptr);
+ void insert_waitcnt(Program* program);
+ void insert_delay_alu(Program* program);
+ void combine_delay_alu(Program* program);
 diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
 index 3ca5f0d..a25d464 100644
 --- a/src/amd/compiler/aco_optimizer.cpp
@@ -498,10 +609,20 @@ index b6e2e7f..466fadc 100644
           auto tied_defs = get_tied_defs(instr.get());
           handle_operands_tied_to_definitions(ctx, parallelcopy, instr, register_file, tied_defs);
 diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
-index 21afe26..ce7a07f 100644
+index 21afe26..2ec248a 100644
 --- a/src/amd/compiler/aco_spill.cpp
 +++ b/src/amd/compiler/aco_spill.cpp
-@@ -56,9 +56,15 @@ struct loop_info {
+@@ -43,9 +43,7 @@ template <> struct hash<aco::Temp> {
+  */
+
+ namespace aco {
+-
+ namespace {
+-
+ struct remat_info {
+    Instruction* instr;
+ };
+@@ -56,9 +54,15 @@ struct loop_info {
     IDSet live_in;
  };
 
@@ -517,7 +638,7 @@ index 21afe26..ce7a07f 100644
     float score() { return static_cast<float>(last_use) / static_cast<float>(num_uses); }
  };
 
-@@ -75,6 +81,8 @@ struct spill_ctx {
+@@ -75,6 +79,8 @@ struct spill_ctx {
     std::vector<loop_info> loop;
 
     std::vector<use_info> ssa_infos;
@@ -526,7 +647,47 @@ index 21afe26..ce7a07f 100644
     std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
     std::vector<std::vector<uint32_t>> affinities;
     std::vector<bool> is_reloaded;
-@@ -166,10 +174,22 @@ struct spill_ctx {
+@@ -93,16 +99,22 @@ struct spill_ctx {
+
+    unsigned max_lds_spill_slots;
+    Temp lds_m0_zero;
++   bool remat_vgpr_only;
++   bool lds_vgpr_only;
++   unsigned lds_vgpr_budget_used;
+
+    spill_ctx(const RegisterDemand target_pressure_, Program* program_, unsigned extra_vgprs_,
+-             unsigned max_lds_spill_slots_)
++             unsigned max_lds_spill_slots_, bool remat_vgpr_only_ = false,
++             bool lds_vgpr_only_ = false)
+        : target_pressure(target_pressure_), program(program_), memory(),
+          renames(program->blocks.size(), aco::map<Temp, Temp>(memory)),
+          spills_entry(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
+          spills_exit(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
+          processed(program->blocks.size(), false), ssa_infos(program->peekAllocationId()),
+          remat(memory), wave_size(program->wave_size), sgpr_spill_slots(0), vgpr_spill_slots(0),
+-         extra_vgprs(extra_vgprs_), resume_idx(0), max_lds_spill_slots(max_lds_spill_slots_)
++         extra_vgprs(extra_vgprs_), resume_idx(0), max_lds_spill_slots(max_lds_spill_slots_),
++         remat_vgpr_only(remat_vgpr_only_), lds_vgpr_only(lds_vgpr_only_),
++         lds_vgpr_budget_used(0)
+    {}
+
+    void add_affinity(uint32_t first, uint32_t second)
+@@ -137,6 +149,14 @@ struct spill_ctx {
+
+    uint32_t add_to_spills(Temp to_spill, aco::unordered_map<Temp, uint32_t>& spills)
+    {
++      if (lds_vgpr_only && to_spill.type() == RegType::vgpr) {
++         auto rm = remat.find(to_spill);
++         if (rm == remat.end()) {
++            assert(to_spill.regClass() == v1);
++            assert(lds_vgpr_budget_used < max_lds_spill_slots);
++            lds_vgpr_budget_used++;
++         }
++      }
+       const uint32_t spill_id = allocate_spill_id(to_spill.regClass());
+       for (auto pair : spills)
+          add_interference(spill_id, pair.second);
+@@ -166,10 +186,22 @@ struct spill_ctx {
        return next_spill_id++;
     }
 
@@ -550,12 +711,12 @@ index 21afe26..ce7a07f 100644
     }
 
     uint32_t next_spill_id = 0;
-@@ -182,16 +202,30 @@ struct spill_ctx {
+@@ -182,16 +214,30 @@ struct spill_ctx {
   * Phi definitions are added to live-ins.
   */
  void
 -gather_ssa_use_info(spill_ctx& ctx)
-+gather_ssa_use_info(spill_ctx& ctx, bool track_sgprs)
++gather_ssa_use_info(spill_ctx& ctx, bool track_sgprs = false)
  {
     unsigned instruction_idx = 0;
 -   for (Block& block : ctx.program->blocks) {
@@ -583,7 +744,7 @@ index 21afe26..ce7a07f 100644
                 info.last_use = std::max(info.last_use, instruction_idx + i);
              }
           }
-@@ -206,8 +240,6 @@ gather_ssa_use_info(spill_ctx& ctx)
+@@ -206,8 +252,6 @@ gather_ssa_use_info(spill_ctx& ctx)
           for (unsigned t : ctx.program->live.live_in[block.index])
              ctx.ssa_infos[t].num_uses++;
        }
@@ -592,7 +753,327 @@ index 21afe26..ce7a07f 100644
     }
  }
 
-@@ -919,6 +951,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+@@ -245,14 +289,86 @@ should_rematerialize(aco_ptr<Instruction>& instr)
+    return true;
+ }
+
++bool
++cheap_valu(Instruction* instr)
++{
++   if (instr->definitions.size() != 1 || !instr->definitions[0].isTemp() ||
++       instr->definitions[0].isFixed() || instr->definitions[0].regClass() != v1 ||
++       !(instr->format == Format::VOP1 || instr->format == Format::VOP2 ||
++         instr->format == asVOP3(Format::VOP2) || instr->format == Format::VOP3) ||
++       instr->usesModifiers() || instr->isDPP() || instr->isSDWA())
++      return false;
++
++   unsigned temps = 0;
++   unsigned vectors = 0;
++   for (const Operand& op : instr->operands) {
++      if (op.isConstant())
++         continue;
++      if (!op.isTemp() || op.isFixed() || ++temps > 2)
++         return false;
++      if (op.regClass().type() == RegType::vgpr && (op.regClass() != v1 || ++vectors > 1))
++         return false;
++   }
++
++   switch (instr->opcode) {
++   case aco_opcode::v_mov_b32:
++   case aco_opcode::v_cvt_f32_i32:
++   case aco_opcode::v_cvt_f32_u32:
++   case aco_opcode::v_cvt_u32_f32:
++   case aco_opcode::v_cvt_i32_f32:
++   case aco_opcode::v_and_b32:
++   case aco_opcode::v_or_b32:
++   case aco_opcode::v_xor_b32:
++   case aco_opcode::v_add_u32:
++   case aco_opcode::v_sub_u32:
++   case aco_opcode::v_subrev_u32:
++   case aco_opcode::v_lshlrev_b32:
++   case aco_opcode::v_lshrrev_b32:
++   case aco_opcode::v_ashrrev_i32:
++   case aco_opcode::v_add_f32:
++   case aco_opcode::v_sub_f32:
++   case aco_opcode::v_subrev_f32:
++   case aco_opcode::v_mul_f32:
++   case aco_opcode::v_fma_f32:
++   case aco_opcode::v_fmaak_f32:
++   case aco_opcode::v_fmamk_f32:
++   case aco_opcode::v_mul_i32_i24:
++   case aco_opcode::v_mul_u32_u24:
++   case aco_opcode::v_min_f32:
++   case aco_opcode::v_max_f32:
++   case aco_opcode::v_min_u32:
++   case aco_opcode::v_max_u32:
++   case aco_opcode::v_min_i32:
++   case aco_opcode::v_max_i32:
++   case aco_opcode::v_floor_f32:
++   case aco_opcode::v_trunc_f32:
++   case aco_opcode::v_fract_f32:
++   case aco_opcode::v_rndne_f32:
++   case aco_opcode::v_med3_f32:
++   case aco_opcode::v_med3_u32:
++   case aco_opcode::v_med3_i32:
++   case aco_opcode::v_mad_u32_u24:
++   case aco_opcode::v_mad_i32_i24:
++   case aco_opcode::v_cndmask_b32:
++   case aco_opcode::v_bfe_u32:
++   case aco_opcode::v_lshl_add_u32:
++   case aco_opcode::v_and_or_b32:
++   case aco_opcode::v_lshl_or_b32:
++   case aco_opcode::v_add3_u32:
++   case aco_opcode::v_bfi_b32:
++      return temps > 0;
++   default: return false;
++   }
++}
++
+ aco_ptr<Instruction>
+ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
+ {
+    std::unordered_map<Temp, remat_info>::iterator remat = ctx.remat.find(tmp);
+    if (remat != ctx.remat.end()) {
+       Instruction* instr = remat->second.instr;
+-      assert((instr->isVOP1() || instr->isSOP1() || instr->isPseudo() || instr->isSOPK()) &&
+-             "unsupported");
++      assert(ctx.remat_vgpr_only || instr->isVOP1() || instr->isSOP1() || instr->isPseudo() ||
++             instr->isSOPK());
+       assert((instr->format != Format::PSEUDO || instr->opcode == aco_opcode::p_create_vector ||
+               instr->opcode == aco_opcode::p_parallelcopy) &&
+              "unsupported");
+@@ -265,11 +381,12 @@ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
+          res->salu().imm = instr->salu().imm;
+
+       for (unsigned i = 0; i < instr->operands.size(); i++) {
+-         res->operands[i] = instr->operands[i];
+          if (instr->operands[i].isTemp()) {
+-            assert(false && "unsupported");
+-            if (ctx.remat.count(instr->operands[i].getTemp()))
+-               ctx.unused_remats.erase(ctx.remat[instr->operands[i].getTemp()].instr);
++            assert(ctx.remat_vgpr_only);
++            res->operands[i] = instr->operands[i];
++            res->operands[i].setKill(false);
++         } else {
++            res->operands[i] = instr->operands[i];
+          }
+       }
+       res->definitions[0] = Definition(new_name);
+@@ -286,24 +403,106 @@ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
+ void
+ get_rematerialize_info(spill_ctx& ctx)
+ {
++   std::vector<bool> protected_bases;
++   std::vector<std::pair<unsigned, unsigned>> last_use;
++   if (ctx.remat_vgpr_only) {
++      protected_bases.resize(ctx.ssa_infos.size());
++      last_use.resize(ctx.ssa_infos.size());
++   }
+    for (Block& block : ctx.program->blocks) {
++      if (ctx.remat_vgpr_only) {
++         for (unsigned i = 0; i < block.instructions.size(); ++i) {
++            for (const Operand& op : block.instructions[i]->operands) {
++               if (op.isTemp())
++                  last_use[op.tempId()] = {block.index, i + 1};
++            }
++         }
++      }
+       bool logical = false;
+       for (aco_ptr<Instruction>& instr : block.instructions) {
+          if (instr->opcode == aco_opcode::p_logical_start)
+             logical = true;
+          else if (instr->opcode == aco_opcode::p_logical_end)
+             logical = false;
+-         if (logical && should_rematerialize(instr)) {
+-            for (const Definition& def : instr->definitions) {
+-               if (def.isTemp()) {
+-                  ctx.remat[def.getTemp()] = remat_info{instr.get()};
+-                  ctx.unused_remats.insert(instr.get());
+-               }
++         if (!logical || instr->definitions.size() != 1 || !instr->definitions[0].isTemp())
++            continue;
++         Temp def = instr->definitions[0].getTemp();
++         if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && def.type() != RegType::vgpr)
++            continue;
++         if (!should_rematerialize(instr)) {
++            if (!ctx.remat_vgpr_only || !cheap_valu(instr.get()))
++               continue;
++            const auto [owner, last] = last_use[def.id()];
++            if (owner != block.index)
++               continue;
++            if (!last || !std::any_of(block.instructions[last - 1]->operands.begin(),
++                                      block.instructions[last - 1]->operands.end(),
++                                      [def](const Operand& op) {
++                                         return op.isTemp() && op.getTemp() == def && op.isFirstKill();
++                                      }))
++               continue;
++            bool available = true;
++            for (const Operand& op : instr->operands) {
++               if (op.isTemp() && (last_use[op.tempId()].first != block.index ||
++                                  last_use[op.tempId()].second < last))
++                  available = false;
+             }
++            if (!available)
++               continue;
++            for (const Operand& op : instr->operands) {
++               if (op.isTemp())
++                  protected_bases[op.tempId()] = true;
++            }
++         }
++         ctx.remat[def] = remat_info{instr.get()};
++         ctx.unused_remats.insert(instr.get());
++      }
++   }
++   if (ctx.remat_vgpr_only) {
++      for (auto it = ctx.remat.begin(); it != ctx.remat.end();) {
++         if (protected_bases[it->first.id()]) {
++            ctx.unused_remats.erase(it->second.instr);
++            it = ctx.remat.erase(it);
++         } else {
++            ++it;
+          }
+       }
+    }
+ }
++bool
++can_recover_pressure(Program* program, int16_t limit)
++{
++   spill_ctx ctx(RegisterDemand(limit, INT16_MAX), program, 0, 0, true);
++   get_rematerialize_info(ctx);
++   if (ctx.remat.empty())
++      return false;
++
++   for (Block& block : program->blocks) {
++      if (block.register_demand.vgpr <= limit)
++         continue;
++      int available = 0;
++      for (unsigned id : program->live.live_in[block.index]) {
++         Temp tmp(id, program->temp_rc[id]);
++         if (ctx.remat.count(tmp))
++            available += tmp.size();
++      }
++      for (auto& instr : block.instructions) {
++         if (is_phi(instr))
++            continue;
++         for (const Operand& op : instr->operands) {
++            if (op.isTemp() && op.isFirstKill() && ctx.remat.count(op.getTemp()))
++               available -= op.size();
++         }
++         if (instr->register_demand.vgpr > limit + available)
++            return false;
++         for (const Definition& def : instr->definitions) {
++            if (def.isTemp() && !def.isKill() && ctx.remat.count(def.getTemp()))
++               available += def.size();
++         }
++      }
++   }
++   return true;
++}
+
+ bool
+ is_spillable(spill_ctx& ctx, Temp var)
+@@ -376,6 +575,10 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+       spills_needed.update(loop_call_spills);
+       while (!spills_needed.empty()) {
+          RegType type = get_spill_regtype(spills_needed);
++         if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && type != RegType::vgpr) {
++            spills_needed[type] = 0;
++            continue;
++         }
+          std::pair<int, float> score{INT_MIN, 0.0};
+          unsigned remat = 0;
+          Temp to_spill;
+@@ -385,7 +588,14 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+                 !is_spillable(ctx, var))
+                continue;
+
+-            unsigned can_remat = ctx.remat.count(var);
++            auto rm_it = ctx.remat.find(var);
++            if (ctx.remat_vgpr_only && rm_it == ctx.remat.end())
++               continue;
++            const unsigned can_remat = rm_it != ctx.remat.end();
++            if (ctx.lds_vgpr_only && !can_remat &&
++                (var.regClass() != v1 || ctx.lds_vgpr_budget_used >= ctx.max_lds_spill_slots))
++               continue;
++
+             std::pair<int, float> var_score = ctx.get_score(var, spills_needed);
+             if (can_remat > remat || (can_remat == remat && var_score > score)) {
+                to_spill = var;
+@@ -394,7 +604,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+             }
+          }
+
+-         if (score.second == 0.0) {
++         if (to_spill == Temp() || score.second == 0.0) {
+             spills_needed[type] = 0;
+             continue;
+          }
+@@ -410,7 +620,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+       ctx.loop.emplace_back(std::move(info));
+
+       /* shortcut */
+-      if (!loop_demand.exceeds(ctx.target_pressure))
++      if (ctx.remat_vgpr_only || ctx.lds_vgpr_only || !loop_demand.exceeds(ctx.target_pressure))
+          return spilled_registers;
+
+       /* if reg pressure is too high at beginning of loop, add variables with furthest use */
+@@ -538,7 +748,7 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+          is_all_undef = false;
+       }
+
+-      if (is_all_spilled && !is_all_undef) {
++      if (!ctx.remat_vgpr_only && !ctx.lds_vgpr_only && is_all_spilled && !is_all_undef) {
+          /* The phi is spilled at all predecessors. Keep it spilled. */
+          ctx.add_to_spills(phi->definitions[0].getTemp(), ctx.spills_entry[block_idx]);
+          spilled_registers += phi->definitions[0].getTemp();
+@@ -555,15 +765,33 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+
+    RegisterDemand spills_needed = reg_pressure - ctx.target_pressure;
+    while (!spills_needed.empty()) {
+-      assert(!partial_spills.empty());
++      RegType type = get_spill_regtype(spills_needed);
++      if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && type != RegType::vgpr) {
++         spills_needed[type] = 0;
++         continue;
++      }
++      if (!ctx.remat_vgpr_only && !ctx.lds_vgpr_only)
++         assert(!partial_spills.empty());
+       std::map<Temp, bool>::iterator it = partial_spills.begin();
+       Temp to_spill = Temp();
+       bool is_partial_spill = false;
+       std::pair<int, float> score{INT_MIN, 0.0};
+-      RegType type = get_spill_regtype(spills_needed);
+
+       while (it != partial_spills.end()) {
+          assert(!ctx.spills_entry[block_idx].count(it->first));
++         if (ctx.remat_vgpr_only && !ctx.remat.count(it->first)) {
++            ++it;
++            continue;
++         }
++         if (ctx.lds_vgpr_only) {
++            auto rm_it = ctx.remat.find(it->first);
++            const unsigned can_remat = rm_it != ctx.remat.end();
++            if (!can_remat &&
++                (it->first.regClass() != v1 || ctx.lds_vgpr_budget_used >= ctx.max_lds_spill_slots)) {
++               ++it;
++               continue;
++            }
++         }
+
+          std::pair<int, float> var_score = ctx.get_score(it->first, spills_needed);
+          if (it->first.type() == type && is_spillable(ctx, it->first) &&
+@@ -575,6 +803,10 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
+          }
+          ++it;
+       }
++      if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && to_spill == Temp()) {
++         spills_needed[type] = 0;
++         continue;
++      }
+       assert(to_spill != Temp());
+       ctx.add_to_spills(to_spill, ctx.spills_entry[block_idx]);
+       partial_spills.erase(to_spill);
+@@ -919,6 +1151,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
     std::vector<Temp> call_spills;
 
     while (idx < block->instructions.size()) {
@@ -600,25 +1081,58 @@ index 21afe26..ce7a07f 100644
        aco_ptr<Instruction>& instr = block->instructions[idx];
 
        /* Spilling is handled as part of phis (they should always have the same or higher register
-@@ -1014,7 +1047,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+@@ -1000,6 +1233,8 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+             unsigned avoid_respill = 0;
+
+             RegType type = get_spill_regtype(spills_needed);
++            if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && type != RegType::vgpr)
++               break;
+
+             for (unsigned t : ctx.program->live.live_in[block_idx]) {
+                RegClass rc = ctx.program->temp_rc[t];
+@@ -1009,12 +1244,16 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
                    continue;
 
+                unsigned can_rematerialize = ctx.remat.count(var);
++               if (ctx.remat_vgpr_only && !can_rematerialize)
++                  continue;
+                unsigned loop_variable = block->loop_nest_depth && ctx.loop.back().spills.count(var);
+                if (avoid_respill > loop_variable || do_rematerialize > can_rematerialize)
+                   continue;
+
++               float var_score = ctx.score(var);
++
                 if (can_rematerialize > do_rematerialize || loop_variable > avoid_respill ||
 -                   ctx.ssa_infos[t].score() > score) {
-+                   ctx.score(var) > score) {
++                   var_score > score) {
                    bool is_operand = false;
                    bool is_clobbered = false;
                    bool can_spill = true;
-@@ -1062,7 +1095,7 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+@@ -1060,9 +1299,13 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+                      continue;
+
                    bool is_spilled_operand = is_operand && reloads.count(var);
++                  if (ctx.lds_vgpr_only && !can_rematerialize && !loop_variable &&
++                      !is_spilled_operand &&
++                      (rc != v1 || ctx.lds_vgpr_budget_used >= ctx.max_lds_spill_slots))
++                     continue;
 
                    to_spill = var;
 -                  score = ctx.ssa_infos[t].score();
-+                  score = ctx.score(var);
++                  score = var_score;
                    do_rematerialize = can_rematerialize;
                    avoid_respill = loop_variable || is_spilled_operand;
                    spill_is_operand = is_operand;
-@@ -1395,7 +1428,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+@@ -1077,6 +1320,8 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
+                      respill_slot = reloads[var].second;
+                }
+             }
++            if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && to_spill == Temp())
++               break;
+             assert(to_spill != Temp());
+
+             if (spill_is_operand) {
+@@ -1395,7 +1640,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
        for (unsigned i = 0; i < temp.size(); i++) {
           Temp elem = split->definitions[i].getTemp();
           if (i < lds_slots) {
@@ -629,7 +1143,7 @@ index 21afe26..ce7a07f 100644
              lds_offset += workgroup_size * 4;
           } else if (ctx.program->gfx_level >= GFX9) {
              bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
-@@ -1410,7 +1445,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+@@ -1410,7 +1657,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
           }
        }
     } else if (lds_slots) {
@@ -640,7 +1154,7 @@ index 21afe26..ce7a07f 100644
     } else if (ctx.program->gfx_level >= GFX9) {
        bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
                    memory_sync_info(storage_vgpr_spill, semantic_private));
-@@ -1458,8 +1495,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+@@ -1458,8 +1707,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
           Temp tmp = bld.tmp(v1.resize(MIN2(def.bytes() - i * 4, 4)));
           vec->operands[i] = Operand(tmp);
           if (i < lds_slots) {
@@ -652,7 +1166,7 @@ index 21afe26..ce7a07f 100644
              lds_offset += workgroup_size * 4;
           } else if (ctx.program->gfx_level >= GFX9) {
              bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
-@@ -1477,7 +1515,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+@@ -1477,7 +1727,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
        }
        bld.insert(vec);
     } else if (lds_slots) {
@@ -663,7 +1177,124 @@ index 21afe26..ce7a07f 100644
     } else if (ctx.program->gfx_level >= GFX9) {
        bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
                    memory_sync_info(storage_vgpr_spill, semantic_private));
-@@ -1938,7 +1978,7 @@ spill(Program* program)
+@@ -1547,13 +1799,18 @@ assign_spill_slots_helper(spill_ctx& ctx, RegType type, std::vector<bool>& is_as
+       if (ctx.interferences[vec[0]].first.type() != type)
+          continue;
+
++      bool any_reloaded = false;
+       for (unsigned id : vec) {
+          if (!ctx.is_reloaded[id])
+             continue;
+
++         any_reloaded = true;
+          add_interferences(ctx, is_assigned, slots, slots_used, id);
+       }
+
++      if ((ctx.remat_vgpr_only || ctx.lds_vgpr_only) && !any_reloaded)
++         continue;
++
+       unsigned slot = find_available_slot(
+          slots_used, ctx.wave_size, ctx.interferences[vec[0]].first.size(), type == RegType::sgpr);
+
+@@ -1665,7 +1922,6 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
+    /* replace pseudo instructions with actual hardware instructions */
+    unsigned last_top_level_block_idx = 0;
+    for (Block& block : ctx.program->blocks) {
+-
+       if (ctx.scratch_rsrc_block < ctx.program->blocks.size() &&
+           !(ctx.program->blocks[ctx.scratch_rsrc_block].kind & block_kind_top_level))
+          ctx.scratch_rsrc = Temp();
+@@ -1700,7 +1956,6 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
+       instructions.reserve(block.instructions.size());
+       Builder bld(ctx.program, &instructions);
+       for (it = block.instructions.begin(); it != block.instructions.end(); ++it) {
+-
+          /* Recreate the scratch_rsrc after calls, since we don't spill it. */
+          if ((*it)->isCall())
+             ctx.scratch_rsrc = Temp();
+@@ -1812,10 +2067,67 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
+    ctx.program->config->scratch_bytes_per_wave += scratch_slots_used * 4 * ctx.program->wave_size;
+ }
+
++void
++improve_occupancy(Program* program, RegisterDemand limit, bool* tried_lds)
++{
++   if (program->gfx_level < GFX11 || program->is_callee ||
++       program->config->scratch_bytes_per_wave || program->num_waves >= program->dev.max_waves_per_simd ||
++       program->max_call_spills != RegisterDemand())
++      return;
++
++   const int16_t next = get_addr_regs_from_waves(program, program->num_waves + 1).vgpr;
++   const bool wide = program->wave_size == 64;
++   const int16_t floor = wide ? 48 : 72;
++   RegisterDemand demand = program->fixed_reg_demand;
++   for (const Block& block : program->blocks) {
++      if (block.kind & block_kind_contains_call)
++         return;
++      demand.update(block.register_demand);
++   }
++   const int16_t peak = demand.vgpr;
++   if (next < floor || peak <= next || peak - next > (wide ? 10 : 24) ||
++       program->fixed_reg_demand.vgpr > next - 2 || demand.sgpr + 2 > limit.sgpr)
++      return;
++
++   const bool remat = can_recover_pressure(program, next);
++   const int16_t target = next - (remat && !wide && next >= 120 ? 4 : 2);
++   unsigned slots = 0;
++   if (!remat) {
++      if (!tried_lds || program->stage != compute_cs || !program->workgroup_size ||
++          program->workgroup_size > program->wave_size || program->config->lds_size ||
++          program->stack_ptr.id() || (!wide && next < 96) || peak - next > (int)program->dev.vgpr_alloc_granule / 4)
++         return;
++
++      const unsigned allocated = ALIGN_NPOT(next, program->dev.vgpr_alloc_granule);
++      const unsigned waves = MIN2(program->dev.physical_vgprs / allocated, program->dev.max_waves_per_simd);
++      if (waves <= program->num_waves)
++         return;
++      const unsigned bytes = ROUND_DOWN_TO(program->dev.lds_limit / (waves * program->dev.simd_per_cu),
++                                          ac_shader_get_lds_alloc_granularity(program->gfx_level));
++      const unsigned needed = peak - target;
++      slots = MIN2(bytes / (program->workgroup_size * 4), MIN2(24u, needed + 3));
++      if (slots < needed)
++         return;
++      *tried_lds = true;
++   }
++
++   lower_to_cssa(program);
++   spill_ctx ctx(RegisterDemand(target, INT16_MAX), program, 0, slots, remat, !remat);
++   gather_ssa_use_info(ctx);
++   get_rematerialize_info(ctx);
++   for (unsigned i = 0; i < program->blocks.size(); i++)
++      spill_block(ctx, i);
++   assign_spill_slots(ctx, 0);
++   assert(ctx.vgpr_spill_slots <= slots && !ctx.sgpr_spill_slots &&
++          !program->config->scratch_bytes_per_wave);
++   live_var_analysis(program);
++   assert(program->num_waves > 0);
++}
++
+ } /* end namespace */
+
+ void
+-spill(Program* program)
++spill(Program* program, bool* tried_lds)
+ {
+    program->config->spilled_vgprs = 0;
+    program->config->spilled_sgprs = 0;
+@@ -1871,9 +2183,10 @@ spill(Program* program)
+       }
+    }
+
+-   /* no spilling when register pressure is low enough */
+-   if (program->num_waves > 0)
++   if (program->num_waves > 0) {
++      improve_occupancy(program, limit, tried_lds);
+       return;
++   }
+
+    /* lower to CSSA before spilling to ensure correctness w.r.t. phis */
+    lower_to_cssa(program);
+@@ -1938,7 +2251,7 @@ spill(Program* program)
 
     /* initialize ctx */
     spill_ctx ctx(target, program, extra_vgprs, max_lds_spill_slots);
@@ -4858,6 +5489,133 @@ index 7bc63a5..6ac703d 100644
 
     if (compiler_info->key.mitigate_smem_oob)
        NIR_PASS(_, stage->nir, ac_nir_fixup_mem_access_gfx6, &stage->args.ac, 4096, true, true);
+diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
+index 5770fc4..c922d7a 100644
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -23,6 +23,7 @@
+ #include "vk_util.h"
+
+ #include "ac_binary.h"
++#include "ac_shader_util.h"
+ #include "aco_interface.h"
+ #include "sid.h"
+
+@@ -87,8 +88,8 @@ radv_compute_pipeline_init(struct radv_compute_pipeline *pipeline, const struct
+       pipeline->base.dynamic_offset_count = layout->dynamic_offset_count;
+ }
+
+-struct radv_shader_binary *
+-radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
++static struct radv_shader_binary *
++compile_cs_variant(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
+                 struct radv_shader_debug_info *dbg)
+ {
+
+@@ -149,6 +150,103 @@ radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shad
+    return cs_binary;
+ }
+
++static unsigned
++resident_threads(const struct ac_compiler_info *ac, const struct radv_shader_binary *bin)
++{
++   const struct ac_shader_config *cfg = &bin->config;
++   const unsigned width = bin->info.wave_size;
++   const unsigned scale = 64 / width;
++   const unsigned granule = ac->wave64_vgpr_alloc_granularity * scale;
++   const unsigned alloc = ALIGN_NPOT(MAX2(granule, cfg->num_vgprs), granule) + cfg->num_shared_vgprs / 2;
++   const unsigned waves = MIN2(ac->max_waves_per_simd, ac->num_physical_wave64_vgprs_per_simd * scale / alloc);
++   const unsigned units = cfg->wgp_mode ? 2 : 1;
++   const unsigned simds = ac->num_simd_per_compute_unit * units;
++   const unsigned per_group = DIV_ROUND_UP(bin->info.workgroup_size, width);
++   unsigned groups = waves * simds / per_group;
++   const unsigned lds = align(cfg->lds_size, ac_shader_get_lds_alloc_granularity(ac->gfx_level));
++   if (lds)
++      groups = MIN2(groups, ac->lds_size_per_workgroup * units / lds);
++   if (per_group > 1)
++      groups = MIN2(groups, 16 * units);
++   return groups * per_group * width / simds;
++}
++
++static bool
++prefer_alt_wave(const struct radv_compiler_info *compiler, const struct radv_shader_binary *first,
++                const struct radv_shader_binary *alt)
++{
++   const struct ac_shader_config *a = &first->config, *b = &alt->config;
++   const unsigned scratch_a = a->scratch_bytes_per_wave * (64 / first->info.wave_size);
++   const unsigned scratch_b = b->scratch_bytes_per_wave * (64 / alt->info.wave_size);
++   if (scratch_b != scratch_a)
++      return scratch_b < scratch_a;
++   if (b->spilled_vgprs != a->spilled_vgprs)
++      return b->spilled_vgprs < a->spilled_vgprs;
++   const unsigned slots_a = resident_threads(compiler->ac, first);
++   const unsigned slots_b = resident_threads(compiler->ac, alt);
++   if (b->spilled_sgprs > a->spilled_sgprs)
++      return false;
++   if (b->spilled_sgprs + 16 <= a->spilled_sgprs && slots_b * 4 >= slots_a * 3)
++      return true;
++
++   const bool alt32 = alt->info.wave_size == 32;
++   const struct radv_shader_binary *narrow = alt32 ? alt : first;
++   const unsigned narrow_slots = alt32 ? slots_b : slots_a;
++   const unsigned wide_slots = alt32 ? slots_a : slots_b;
++   struct radv_shader_debug_info counters = {0};
++   radv_parse_binary_debug_info(compiler, narrow, &counters);
++   const struct amd_stats *stats = counters.statistics;
++   bool dual = stats && stats->vopd >= 6 && stats->vopd * 200 >= (stats->valu + stats->vopd) * 16 &&
++               stats->valu + stats->vopd >= 8 * MAX2(1u, stats->vmem) && narrow_slots * 10 >= wide_slots * 7;
++   free(counters.statistics);
++   free(counters.ir_string);
++   free(counters.disasm_string);
++   free(counters.debug_info);
++   if (dual)
++      return alt32;
++   return slots_b > slots_a;
++}
++
++struct radv_shader_binary *
++radv_compile_cs(const struct radv_compiler_info *compiler, struct radv_shader_stage *stage, bool is_internal,
++                struct radv_shader_debug_info *dbg)
++{
++   const struct radv_shader_stage_key key = stage->key;
++   if (is_internal || compiler->ac->gfx_level < GFX11 || !stage->spirv.size || stage->internal_nir ||
++       compiler->min_subgroup_size > 32 || compiler->max_subgroup_size < 64 ||
++       !key.subgroup_allow_varying || key.subgroup_required_size || key.subgroup_require_full ||
++       key.keep_executable_info || key.keep_shader_arg_info || key.optimisations_disabled)
++      return compile_cs_variant(compiler, stage, is_internal, dbg);
++
++   struct radv_shader_stage alt = *stage;
++   stage->key.keep_statistic_info = true;
++   struct radv_shader_binary *first = compile_cs_variant(compiler, stage, false, dbg);
++   stage->key = key;
++   if (!first || dbg->dump_shader || stage->nir->info.uses_wide_subgroup_intrinsics ||
++       stage->nir->info.cs.has_cooperative_matrix || stage->nir->info.ray_queries ||
++       first->info.workgroup_size < 64 || first->info.workgroup_size % 64 ||
++       (first->config.num_vgprs < 48 && !first->config.scratch_bytes_per_wave &&
++        !first->config.spilled_sgprs && !first->config.spilled_vgprs))
++      return first;
++
++   alt.key.subgroup_allow_varying = false;
++   alt.key.subgroup_required_size = first->info.wave_size == 64 ? RADV_REQUIRED_WAVE32 : RADV_REQUIRED_WAVE64;
++   alt.key.keep_statistic_info = true;
++   struct radv_shader_debug_info other = {0};
++   struct radv_shader_binary *second = compile_cs_variant(compiler, &alt, false, &other);
++   if (second && prefer_alt_wave(compiler, first, second)) {
++      ralloc_free(stage->nir);
++      free(first);
++      *stage = alt;
++      stage->key = key;
++      *dbg = other;
++      return second;
++   }
++   ralloc_free(alt.nir);
++   free(second);
++   return first;
++}
++
+ void
+ radv_compute_pipeline_hash(const struct radv_device *device, const VkComputePipelineCreateInfo *pCreateInfo,
+                            unsigned char *hash)
 diff --git a/src/amd/vulkan/radv_pipeline_graphics.h b/src/amd/vulkan/radv_pipeline_graphics.h
 index 531f31d..cc0a793 100644
 --- a/src/amd/vulkan/radv_pipeline_graphics.h
@@ -5487,19 +6245,19 @@ index 0000000..56b081f
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..78cbe24 100644
+index ea78270..5881da7 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -9,11 +9,13 @@
   * SPDX-License-Identifier: MIT
   */
- 
+
 +#include "radv_pengvin_probe.h"
  #include <stdio.h>
- 
+
  #include "tools/radv_debug.h"
  #include "radv_amdgpu_bo.h"
- 
+
 +#include <errno.h>
  #include <inttypes.h>
  #include <pthread.h>
@@ -5507,7 +6265,7 @@ index ea78270..78cbe24 100644
 @@ -22,8 +24,10 @@
  #include <sys/mman.h>
  #include "ac_linux_drm.h"
- 
+
 +#include "radv_um.h"
  #include "util/os_drm.h"
  #include "util/os_time.h"
@@ -5517,11 +6275,11 @@ index ea78270..78cbe24 100644
  #include "util/u_memory.h"
 @@ -38,7 +42,7 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
     int r;
- 
+
     if (bo_handle) {
 -      flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
 +      flags |= AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
- 
+
        if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
           flags |= AMDGPU_VM_MTYPE_UC;
 @@ -137,6 +141,10 @@ radv_amdgpu_log_va_op(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_b
@@ -5534,11 +6292,11 @@ index ea78270..78cbe24 100644
 +      return bo->base.va | (1ull << ws->info.address_prt_wa_control_bit);
     return bo->base.va & ~(1ull << ws->info.address_prt_wa_control_bit);
  }
- 
-@@ -348,6 +356,2568 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
+
+@@ -348,6 +356,2600 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
- 
+
 +
 +
 +#include <stdatomic.h>
@@ -7759,6 +8517,28 @@ index ea78270..78cbe24 100644
 +   um->last_bind.valid = true;
 +}
 +
++static uint32_t
++radv_amdgpu_um_bind_end(const struct radeon_um_bind *binds, struct radv_amdgpu_winsys_bo **bos,
++                        uint32_t first, uint32_t count)
++{
++   const struct radeon_um_bind *base = &binds[first];
++   const struct radv_amdgpu_winsys_bo *bo = bos[first];
++   uint32_t end = first + 1;
++   while (end < count) {
++      const struct radeon_um_bind *prev = &binds[end - 1], *next = &binds[end];
++      if (prev->address + prev->size != next->address || bos[end] != bo)
++         break;
++      if (bo) {
++         if (next->no_shadow != base->no_shadow || prev->offset + prev->size != next->offset)
++            break;
++         if (bo->um_paged && ((base->offset ^ (next->offset + next->size - 1)) >> bo->um_grain))
++            break;
++      }
++      end++;
++   }
++   return end;
++}
++
 +/* #1191 N21b: what the card shows at title addresses, entry by entry in order (a later entry wins where two
 + * overlap), in both views: the address and its scalar-load shadow. Every entry is checked before anything
 + * changes, so a refusal changes nothing and names the entry. A kernel call that fails after the first change
@@ -7824,7 +8604,8 @@ index ea78270..78cbe24 100644
 +         bo = radv_amdgpu_winsys_bo(b->bo);
 +      else if (b->pool)
 +         bo = radv_amdgpu_um_pool_find(um, b->pool);
-+      if ((b->bo || b->pool) && (!bo || bo->base.is_virtual || b->offset + b->size > bo->base.size))
++      if ((b->bo || b->pool) && (!bo || bo->base.is_virtual || b->offset > bo->base.size ||
++                                  b->size > bo->base.size - b->offset))
 +         result = VK_ERROR_MEMORY_MAP_FAILED;
 +      /* A page given back has no buffer: binding it is refused, not sent with no handle. */
 +      for (uint64_t at = b->offset; bo && bo->um_paged && result == VK_SUCCESS && at < b->offset + b->size;
@@ -7841,11 +8622,18 @@ index ea78270..78cbe24 100644
 +   }
 +   simple_mtx_unlock(&um->lock);
 +
-+   for (i = 0; i < count && result == VK_SUCCESS; i++) {
++   for (i = 0; i < count && result == VK_SUCCESS;) {
 +      const struct radeon_um_bind *b = &binds[i];
-+      const uint64_t start = b->address, size = b->size;
++      uint32_t end = radv_amdgpu_um_bind_end(binds, bos, i, count);
++      const uint64_t start = b->address;
++      uint64_t size = binds[end - 1].address + binds[end - 1].size - start;
 +      const bool no_smem = !bos[i] || b->no_shadow;
-+      const int r = radv_amdgpu_um_mirrors_update_ex(ws, um, start, size, bos[i], b->offset, no_smem, va_flags);
++      int r = radv_amdgpu_um_mirrors_update_ex(ws, um, start, size, bos[i], b->offset, no_smem, va_flags);
++      if (r && end > i + 1 && !p_atomic_read(&um->lost)) {
++         end = i + 1;
++         size = b->size;
++         r = radv_amdgpu_um_mirrors_update_ex(ws, um, start, size, bos[i], b->offset, no_smem, va_flags);
++      }
 +      if (r) {
 +         *failed = i;
 +         if (i > 0)
@@ -7855,23 +8643,25 @@ index ea78270..78cbe24 100644
 +      }
 +
 +      simple_mtx_lock(&um->lock);
-+      if (t0)
-+         radv_amdgpu_um_bind_adjacency(um, b, bos[i], i == 0);
-+      struct radv_amdgpu_um_alias *tail = radv_amdgpu_um_drop(&um->aliases, start, start + size, false,
-+                                                              made[2 * i + 1], NULL);
-+      made[2 * i + 1] = tail;
-+      if (bos[i]) {
-+         struct radv_amdgpu_um_alias *alias = made[2 * i];
-+         made[2 * i] = NULL;
-+         alias->start = start;
-+         alias->size = size;
-+         alias->bo_offset = b->offset;
-+         alias->bo = bos[i];
-+         alias->cpu = false;
-+         alias->no_smem = b->no_shadow;
-+         bos[i]->um_aliases++;
-+         radv_amdgpu_um_page_refs_add(bos[i], b->offset, size, +1);
-+         rb_tree_insert(&um->aliases, &alias->node, radv_amdgpu_um_alias_cmp);
++      for (; i < end; i++) {
++         const struct radeon_um_bind *entry = &binds[i];
++         if (t0)
++            radv_amdgpu_um_bind_adjacency(um, entry, bos[i], i == 0);
++         made[2 * i + 1] = radv_amdgpu_um_drop(&um->aliases, entry->address, entry->address + entry->size,
++                                               false, made[2 * i + 1], NULL);
++         if (bos[i]) {
++            struct radv_amdgpu_um_alias *alias = made[2 * i];
++            made[2 * i] = NULL;
++            alias->start = entry->address;
++            alias->size = entry->size;
++            alias->bo_offset = entry->offset;
++            alias->bo = bos[i];
++            alias->cpu = false;
++            alias->no_smem = entry->no_shadow;
++            bos[i]->um_aliases++;
++            radv_amdgpu_um_page_refs_add(bos[i], entry->offset, entry->size, +1);
++            rb_tree_insert(&um->aliases, &alias->node, radv_amdgpu_um_alias_cmp);
++         }
 +      }
 +      simple_mtx_unlock(&um->lock);
 +   }
@@ -8104,10 +8894,10 @@ index ea78270..78cbe24 100644
  static void
  radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -355,12 +2925,21 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,12 +2957,21 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
- 
+
 +   if (bo->um_mirror) {
 +      radv_amdgpu_um_mirror_destroy(ws, bo);
 +      return;
@@ -8117,7 +8907,7 @@ index ea78270..78cbe24 100644
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
     }
- 
+
     ac_drm_va_range_free(bo->va_handle);
 +   if (bo->va_handle_hi)
 +      ac_drm_va_range_free(bo->va_handle_hi);
@@ -8125,11 +8915,11 @@ index ea78270..78cbe24 100644
 +      ac_drm_va_range_free(bo->va_handle_alias);
     FREE(bo);
  }
- 
-@@ -377,6 +2956,11 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+
+@@ -377,6 +2988,11 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
- 
+
 +   radv_pv_memory((uint64_t)(uintptr_t)bo, bo->base.size,
 +                  (bo->base.initial_domain & RADEON_DOMAIN_VRAM) ? PV_PLACE_VRAM : PV_PLACE_GTT, false, 0);
 +
@@ -8137,37 +8927,37 @@ index ea78270..78cbe24 100644
 +
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
- 
-@@ -392,6 +2976,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+
+@@ -392,6 +3008,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     }
- 
+
     radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
 +   radv_amdgpu_bo_name_for_list(ws, bo, RADV_AMDGPU_LIST_NAME_GONE);
     ac_drm_bo_free(ws->dev, bo->bo);
- 
+
     if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
-@@ -405,6 +2990,9 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -405,6 +3022,9 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
- 
+
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, -1);
 +   radv_amdgpu_bo_stats_maybe_report(ws);
 +
     ac_drm_va_range_free(bo->va_handle);
     FREE(bo);
  }
-@@ -433,6 +3021,7 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
+@@ -433,6 +3053,7 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
           return result;
        }
- 
+
 +      radv_amdgpu_bo_set_class(ws, radv_amdgpu_winsys_bo(bo), RADV_AMDGPU_BO_CLASS_NULL_PRT);
        p_atomic_set(&ws->null_prt_bug.bo, bo);
     }
     simple_mtx_unlock(&ws->null_prt_bug.lock);
-@@ -470,19 +3059,48 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -470,19 +3091,48 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     if (flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY)
        replay_address &= ~(1ull << ws->info.address_prt_wa_control_bit);
- 
+
 -   const uint64_t va_flags = AMDGPU_VA_RANGE_HIGH | (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
 +   /* A fixed address in the low half of the space, where the title's addresses are (#755 D11), is a
 +    * place in the general range, not in the replayable high one. */
@@ -8176,7 +8966,7 @@ index ea78270..78cbe24 100644
 +                             AMDGPU_VA_RANGE_HIGH | (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
                               (flags & RADEON_FLAG_REPLAYABLE ? AMDGPU_VA_RANGE_REPLAYABLE : 0);
     const uint64_t va_gap_size = ws->debug_vm ? MAX2(4 * virt_alignment, 64 * 1024) : 0;
- 
+
 -   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, size + va_gap_size, virt_alignment, replay_address,
 -                             &va, &va_handle, va_flags);
 -   if (r) {
@@ -8212,17 +9002,17 @@ index ea78270..78cbe24 100644
 +         goto error_va_alloc;
 +      }
     }
- 
+
     bo->base.va = va;
     bo->base.size = size;
 +   bo->va_handle_hi = va_handle_hi;
     bo->va_handle = va_handle;
     bo->emulate_sparse_residency = !!(flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY);
     bo->base.is_virtual = true;
-@@ -494,7 +3112,31 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -494,7 +3144,31 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
           goto error_ranges_alloc;
        }
- 
+
 -      bo->base.va |= 1ull << ws->info.address_prt_wa_control_bit;
 +      if (low_place) {
 +         /* #755 D11: the buffer stays at the title's address, and its alias goes above it, where the
@@ -8250,23 +9040,23 @@ index ea78270..78cbe24 100644
 +         bo->base.va |= 1ull << ws->info.address_prt_wa_control_bit;
 +      }
     }
- 
+
     /* Reserve a PRT VA region. */
-@@ -511,6 +3153,10 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -511,6 +3185,10 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     return VK_SUCCESS;
- 
+
  error_ranges_alloc:
 +   if (bo->va_handle_alias)
 +      ac_drm_va_range_free(bo->va_handle_alias);
 +   if (va_handle_hi)
 +      ac_drm_va_range_free(va_handle_hi);
     ac_drm_va_range_free(va_handle);
- 
+
  error_va_alloc:
-@@ -691,10 +3337,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -691,10 +3369,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     if (initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
- 
+
 +   bo->bo_class = radv_amdgpu_bo_infer_class(priority, alignment, flags);
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, +1);
 +   radv_amdgpu_bo_name_for_list(ws, bo, RADV_AMDGPU_LIST_NAME_MADE);
@@ -8281,16 +9071,16 @@ index ea78270..78cbe24 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
- 
+
 +   radv_pv_memory((uint64_t)(uintptr_t)bo, size, (initial_domain & RADEON_DOMAIN_VRAM) ? PV_PLACE_VRAM : PV_PLACE_GTT,
 +                  true, flags);
     *out_bo = (struct radeon_winsys_bo *)bo;
     return VK_SUCCESS;
  error_va_map:
-@@ -815,6 +3474,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +3506,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
- 
+
 +   result = radv_amdgpu_um_mirror_create(ws, pointer, size, out_bo);
 +   if (result != VK_INCOMPLETE)
 +      return result;
@@ -8299,10 +9089,10 @@ index ea78270..78cbe24 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -859,6 +3523,12 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
- 
+@@ -859,6 +3555,12 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+
     p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
- 
+
 +   /* Its own class, counted here as the destroy uncounts it (it was app_um by default, uncounted on create). */
 +   bo->bo_class = RADV_AMDGPU_BO_CLASS_USERPTR;
 +   bo->imported = true;
@@ -8312,10 +9102,10 @@ index ea78270..78cbe24 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
-@@ -962,6 +3632,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
+@@ -962,6 +3664,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
- 
+
 +   bo->bo_class = RADV_AMDGPU_BO_CLASS_IMPORTED;
 +   bo->imported = true;
 +   radv_amdgpu_bo_stat_update(ws, bo, bo->bo_class, +1);
@@ -8325,16 +9115,16 @@ index ea78270..78cbe24 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
-@@ -1212,7 +3888,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +3920,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
 -   if (bo->base.is_local)
 +   if (bo->base.is_local || bo->base.is_virtual)
        return VK_SUCCESS;
- 
+
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +4000,14 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +4032,14 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -10072,6 +10862,828 @@ index 7bea833..61d0b1d 100644
        /* clang-format off */
     IMG_CASE(store):
     IMG_CASE(atomic):
+diff --git a/src/compiler/nir/nir_lower_non_uniform_access.c b/src/compiler/nir/nir_lower_non_uniform_access.c
+index 6e1251a..72a16ce 100644
+--- a/src/compiler/nir/nir_lower_non_uniform_access.c
++++ b/src/compiler/nir/nir_lower_non_uniform_access.c
+@@ -24,46 +24,66 @@
+ #include "nir.h"
+ #include "nir_builder.h"
+
++#include "util/bitset.h"
+ #include "util/hash_table.h"
+ #include "util/u_dynarray.h"
+
++#define NU_MAX_HANDLES       4u
++#define NU_MAX_SPAN_ACCESSES 16u
++#define NU_MAX_SPAN_MID_ALU  64u
++#define NU_MAX_SPAN_WINDOW   384u
++
+ struct nu_handle {
+    nir_def *handle;
+    nir_def *first;
+ };
+
+-struct nu_handle_key {
+-   uint32_t block_index;
+-   uint32_t access_group;
++struct nu_span_key {
++   nir_def *defs[NU_MAX_HANDLES];
+    uint32_t handle_count;
+-   /* We can have at most one texture and one sampler handle */
+-   uint32_t handle_indixes[2];
+-   uint32_t access_type;
+-   /* Optional instruction index for emitting separate loops for non-reorderable instructions. */
+-   uint32_t instr_index;
+-};
+-
+-DERIVE_HASH_TABLE(nu_handle_key)
+-
+-struct nu_handle_data {
+-   struct nu_handle handles[2];
+-   struct util_dynarray srcs;
++   uint32_t channel_masks[NU_MAX_HANDLES];
+ };
+
+ struct nu_handle_src {
+-   nir_src *srcs[2];
++   nir_src *srcs[NU_MAX_HANDLES];
++   uint32_t local_idx;
+ };
+
+-struct nu_access_group_state {
++struct nu_span {
++   nir_block *block;
++   uint32_t block_base_ip;
++   struct nu_span_key key;
++   struct nu_handle handles[NU_MAX_HANDLES];
++   uint32_t start_idx;
++   uint32_t end_idx;
+    uint32_t last_first_use;
+-   uint32_t index;
++   bool has_implicit_deriv;
++   struct util_dynarray accesses;
++   struct util_dynarray pre;
++   struct util_dynarray mid;
++   BITSET_DECLARE(in_g, NU_MAX_SPAN_WINDOW);
++   BITSET_DECLARE(in_pre, NU_MAX_SPAN_WINDOW);
++   BITSET_DECLARE(in_mid, NU_MAX_SPAN_WINDOW);
++   uint32_t mid_count;
+ };
+
+ struct nu_state {
+-   struct hash_table *accesses;
+-   struct nu_access_group_state access_groups[nir_lower_non_uniform_access_type_count];
++   void *mem_ctx;
++   const nir_lower_non_uniform_access_options *options;
++   struct util_dynarray spans;
++   struct nu_span *active_span;
++   nir_block *cur_block;
++   uint32_t block_base_ip;
++   nir_instr **block_instrs;
+ };
+
++static inline uint32_t
++nu_local_idx(const nir_instr *instr, uint32_t block_base_ip)
++{
++   assert(instr->index >= block_base_ip);
++   return instr->index - block_base_ip;
++}
++
+ static bool
+ nu_handle_init(struct nu_handle *h, nir_src *src)
+ {
+@@ -92,14 +112,21 @@ nu_handle_init(struct nu_handle *h, nir_src *src)
+    }
+ }
+
++static nir_component_mask_t
++nu_handle_channel_mask(const nir_lower_non_uniform_access_options *options,
++                       const struct nu_handle *handle, const nir_src *src)
++{
++   nir_component_mask_t channel_mask = nir_component_mask(handle->handle->num_components);
++   if (options->callback)
++      channel_mask = options->callback(src, options->callback_data);
++   return channel_mask & nir_component_mask(handle->handle->num_components);
++}
++
+ static nir_def *
+ nu_handle_compare(const nir_lower_non_uniform_access_options *options,
+                   nir_builder *b, struct nu_handle *handle, nir_src *src)
+ {
+-   nir_component_mask_t channel_mask = ~0;
+-   if (options->callback)
+-      channel_mask = options->callback(src, options->callback_data);
+-   channel_mask &= nir_component_mask(handle->handle->num_components);
++   nir_component_mask_t channel_mask = nu_handle_channel_mask(options, handle, src);
+
+    nir_def *channels[NIR_MAX_VEC_COMPONENTS];
+    for (unsigned i = 0; i < handle->handle->num_components; i++)
+@@ -134,74 +161,250 @@ nu_handle_rewrite(nir_builder *b, struct nu_handle *h, nir_src *src)
+    }
+ }
+
++struct nu_first_use_ctx {
++   uint32_t block_base_ip;
++   uint32_t last_first_use;
++};
++
+ static bool
+-get_first_use(nir_def *def, void *state)
++get_first_use_local(nir_def *def, void *state)
+ {
+-   uint32_t *last_first_use = state;
+-   nir_foreach_use(use, def)
+-      *last_first_use = MIN2(*last_first_use, nir_src_use_instr(use)->index);
+-
++   struct nu_first_use_ctx *ctx = state;
++   nir_block *def_block = nir_def_instr(def)->block;
++   nir_foreach_use(use, def) {
++      nir_instr *u = nir_src_use_instr(use);
++      if (u->block == def_block)
++         ctx->last_first_use = MIN2(ctx->last_first_use, nu_local_idx(u, ctx->block_base_ip));
++   }
+    return true;
+ }
+
+-static void
+-add_non_uniform_instr(struct nu_state *state, struct nu_handle *handles,
+-                      nir_src **srcs, uint32_t handle_count, bool group,
+-                      enum nir_lower_non_uniform_access_type access_type)
++static bool
++nu_instr_is_pure_lane_local(const nir_instr *instr)
+ {
+-   nir_instr *instr = nir_src_use_instr(srcs[0]);
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++   case nir_instr_type_deref:
++      return true;
++   default:
++      return false;
++   }
++}
+
+-   struct nu_access_group_state *access_group = &state->access_groups[ffs(access_type) - 1];
++struct nu_fwd_ctx {
++   nir_block *block;
++   uint32_t block_base_ip;
++   uint32_t start_idx;
++   uint32_t cur_rel;
++   const BITSET_WORD *forward;
++   bool hit;
++};
+
+-   if (group) {
+-      uint32_t first_use = UINT32_MAX;
+-      nir_foreach_def(instr, get_first_use, &first_use);
++static bool
++nu_check_fwd_src(nir_src *src, void *state)
++{
++   struct nu_fwd_ctx *ctx = state;
++   nir_instr *def_instr = nir_def_instr(src->ssa);
++   if (def_instr->block == ctx->block) {
++      uint32_t def_local = nu_local_idx(def_instr, ctx->block_base_ip);
++      if (def_local >= ctx->start_idx && def_local < ctx->start_idx + ctx->cur_rel) {
++         if (BITSET_TEST(ctx->forward, def_local - ctx->start_idx)) {
++            ctx->hit = true;
++            return false;
++         }
++      }
++   }
++   return true;
++}
+
+-      /* Avoid moving accesses below their first use. */
+-      if (instr->index >= access_group->last_first_use) {
+-         access_group->last_first_use = first_use;
+-         access_group->index++;
+-      } else {
+-         /* Adjust the access group scope so that every access dominates its first use. */
+-         access_group->last_first_use = MIN2(access_group->last_first_use, first_use);
++struct nu_bwd_ctx {
++   nir_block *block;
++   uint32_t block_base_ip;
++   uint32_t start_idx;
++   uint32_t cur_rel;
++   const BITSET_WORD *in_g;
++   BITSET_WORD *back;
++   bool ok;
++};
++
++static bool
++nu_mark_bwd_src(nir_src *src, void *state)
++{
++   struct nu_bwd_ctx *ctx = state;
++   nir_instr *def_instr = nir_def_instr(src->ssa);
++   if (def_instr->block == ctx->block) {
++      uint32_t def_local = nu_local_idx(def_instr, ctx->block_base_ip);
++      if (def_local >= ctx->start_idx && def_local < ctx->start_idx + ctx->cur_rel) {
++         uint32_t rel = def_local - ctx->start_idx;
++         if (BITSET_TEST(ctx->in_g, rel))
++            return true;
++         if (!nu_instr_is_pure_lane_local(def_instr)) {
++            ctx->ok = false;
++            return false;
++         }
++         BITSET_SET(ctx->back, rel);
+       }
+    }
++   return true;
++}
+
+-   struct nu_handle_key key;
+-   memset(&key, 0, sizeof(key));
+-   key.block_index = instr->block->index;
+-   key.access_group = access_group->index;
+-   key.access_type = access_type;
+-   key.handle_count = handle_count;
++static void
++nu_close_active_span(struct nu_state *state)
++{
++   state->active_span = NULL;
++}
+
+-   if (!group)
+-      key.instr_index = instr->index;
++static bool
++nu_span_try_merge(struct nu_state *state, struct nu_span *span, uint32_t cand_idx,
++                  bool cand_implicit_deriv, uint32_t cand_first_use)
++{
++   if (span->block != state->cur_block)
++      return false;
+
+-   for (uint32_t i = 0; i < handle_count; i++)
+-      key.handle_indixes[i] = nir_def_instr(handles[i].handle)->index;
++   uint32_t num_accesses = util_dynarray_num_elements(&span->accesses, struct nu_handle_src);
++   if (num_accesses >= NU_MAX_SPAN_ACCESSES)
++      return false;
+
+-   struct hash_entry *entry = _mesa_hash_table_search(state->accesses, &key);
+-   if (!entry) {
+-      struct nu_handle_data *data = ralloc(state->accesses, struct nu_handle_data);
++   if (cand_idx <= span->start_idx)
++      return false;
++   uint32_t rel_cand = cand_idx - span->start_idx;
++   if (rel_cand >= NU_MAX_SPAN_WINDOW)
++      return false;
+
+-      for (uint32_t i = 0; i < handle_count; i++)
+-         data->handles[i] = handles[i];
++   bool any_implicit_deriv = span->has_implicit_deriv || cand_implicit_deriv;
++   if (any_implicit_deriv && cand_idx >= span->last_first_use)
++      return false;
++
++   BITSET_DECLARE(forward, NU_MAX_SPAN_WINDOW);
++   BITSET_DECLARE(back, NU_MAX_SPAN_WINDOW);
++   memcpy(forward, span->in_g, sizeof(forward));
++   BITSET_ZERO(back);
++   BITSET_SET(back, rel_cand);
++
++   for (uint32_t rel = 1; rel < rel_cand; rel++) {
++      if (BITSET_TEST(forward, rel))
++         continue;
++      struct nu_fwd_ctx fctx = {
++         .block = state->cur_block,
++         .block_base_ip = state->block_base_ip,
++         .start_idx = span->start_idx,
++         .cur_rel = rel,
++         .forward = forward,
++         .hit = false,
++      };
++      nir_foreach_src(state->block_instrs[span->start_idx + rel], nu_check_fwd_src, &fctx);
++      if (fctx.hit)
++         BITSET_SET(forward, rel);
++   }
++
++   for (uint32_t rel = rel_cand; rel > 0; rel--) {
++      if (!BITSET_TEST(back, rel))
++         continue;
++      struct nu_bwd_ctx bctx = {
++         .block = state->cur_block,
++         .block_base_ip = state->block_base_ip,
++         .start_idx = span->start_idx,
++         .cur_rel = rel,
++         .in_g = span->in_g,
++         .back = back,
++         .ok = true,
++      };
++      nir_foreach_src(state->block_instrs[span->start_idx + rel], nu_mark_bwd_src, &bctx);
++      if (!bctx.ok)
++         return false;
++   }
++
++   uint32_t added_mid = 0;
++   for (uint32_t rel = 1; rel < rel_cand; rel++) {
++      if (!BITSET_TEST(back, rel) || BITSET_TEST(span->in_g, rel))
++         continue;
++      if (BITSET_TEST(forward, rel) && !BITSET_TEST(span->in_mid, rel))
++         added_mid++;
++   }
++   if (any_implicit_deriv && (span->mid_count + added_mid > 0))
++      return false;
++   if (span->mid_count + added_mid > NU_MAX_SPAN_MID_ALU)
++      return false;
+
+-      util_dynarray_init(&data->srcs, state->accesses);
++   BITSET_SET(span->in_g, rel_cand);
++   for (uint32_t rel = 1; rel < rel_cand; rel++) {
++      if (!BITSET_TEST(back, rel) || BITSET_TEST(span->in_g, rel))
++         continue;
++      if (BITSET_TEST(forward, rel)) {
++         if (!BITSET_TEST(span->in_mid, rel)) {
++            BITSET_SET(span->in_mid, rel);
++            BITSET_CLEAR(span->in_pre, rel);
++            span->mid_count++;
++         }
++      } else {
++         if (!BITSET_TEST(span->in_pre, rel) && !BITSET_TEST(span->in_mid, rel))
++            BITSET_SET(span->in_pre, rel);
++      }
++   }
++   span->end_idx = cand_idx;
++   span->has_implicit_deriv = any_implicit_deriv;
++   span->last_first_use = MIN2(span->last_first_use, cand_first_use);
++   return true;
++}
++
++static void
++add_non_uniform_instr(struct nu_state *state, struct nu_handle *handles,
++                      nir_src **srcs, uint32_t handle_count, bool allow_merge,
++                      bool implicit_deriv)
++{
++   nir_instr *instr = nir_src_use_instr(srcs[0]);
++   uint32_t local_idx = nu_local_idx(instr, state->block_base_ip);
+
+-      struct nu_handle_key *key_copy = ralloc(state->accesses, struct nu_handle_key);
+-      memcpy(key_copy, &key, sizeof(key));
++   struct nu_span_key key = { .handle_count = handle_count };
++   for (uint32_t i = 0; i < handle_count; i++) {
++      key.defs[i] = handles[i].handle;
++      key.channel_masks[i] = nu_handle_channel_mask(state->options, &handles[i], srcs[i]);
++   }
+
+-      entry = _mesa_hash_table_insert(state->accesses, key_copy, data);
++   struct nu_first_use_ctx first_use_ctx = {
++      .block_base_ip = state->block_base_ip,
++      .last_first_use = UINT32_MAX,
++   };
++   nir_foreach_def(instr, get_first_use_local, &first_use_ctx);
++   uint32_t first_use = first_use_ctx.last_first_use;
++
++   struct nu_span *span = state->active_span;
++   if (allow_merge && span && memcmp(&span->key, &key, sizeof(key)) == 0 &&
++       nu_span_try_merge(state, span, local_idx, implicit_deriv, first_use)) {
++      struct nu_handle_src src = { .local_idx = local_idx };
++      for (uint32_t i = 0; i < handle_count; i++)
++         src.srcs[i] = srcs[i];
++      util_dynarray_append(&span->accesses, src);
++      return;
+    }
+
+-   struct nu_handle_data *data = entry->data;
++   nu_close_active_span(state);
+
+-   struct nu_handle_src src = { 0 };
++   span = rzalloc(state->mem_ctx, struct nu_span);
++   span->block = state->cur_block;
++   span->block_base_ip = state->block_base_ip;
++   span->key = key;
++   for (uint32_t i = 0; i < handle_count; i++)
++      span->handles[i] = handles[i];
++   span->start_idx = local_idx;
++   span->end_idx = local_idx;
++   span->last_first_use = first_use;
++   span->has_implicit_deriv = implicit_deriv;
++   util_dynarray_init(&span->accesses, state->mem_ctx);
++   util_dynarray_init(&span->pre, state->mem_ctx);
++   util_dynarray_init(&span->mid, state->mem_ctx);
++   BITSET_SET(span->in_g, 0);
++
++   struct nu_handle_src src = { .local_idx = local_idx };
+    for (uint32_t i = 0; i < handle_count; i++)
+       src.srcs[i] = srcs[i];
++   util_dynarray_append(&span->accesses, src);
++   util_dynarray_append(&state->spans, span);
+
+-   util_dynarray_append(&data->srcs, src);
++   if (allow_merge)
++      state->active_span = span;
+ }
+
+ static bool
+@@ -217,11 +420,8 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
+ {
+    enum nir_lower_non_uniform_access_type base_access_type;
+
+-   bool offset_non_uniform = false;
+-   if (opts->types & nir_lower_non_uniform_texture_offset_access) {
+-      int idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+-      offset_non_uniform = idx >= 0 && nir_src_is_divergent(&tex->src[idx].src);
+-   }
++   bool offset_non_uniform = (opts->types & nir_lower_non_uniform_texture_offset_access) &&
++                             is_offset_non_uniform(tex);
+
+    switch (tex->op) {
+    case nir_texop_txs:
+@@ -249,10 +449,9 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
+       break;
+    }
+
+-   /* We can have at most one texture and one sampler handle */
+    unsigned num_handles = 0;
+-   struct nu_handle handles[2];
+-   nir_src *srcs[2];
++   struct nu_handle handles[NU_MAX_HANDLES];
++   nir_src *srcs[NU_MAX_HANDLES];
+    for (unsigned i = 0; i < tex->num_srcs; i++) {
+       switch (tex->src[i].src_type) {
+       case nir_tex_src_texture_offset:
+@@ -309,45 +508,89 @@ lower_non_uniform_tex_access(struct nu_state *state, nir_tex_instr *tex,
+    tex->sampler_non_uniform = false;
+
+    add_non_uniform_instr(state, handles, srcs, num_handles, true,
+-                         base_access_type);
++                         nir_tex_instr_has_implicit_derivative(tex));
+
+    return true;
+ }
+
++static bool
++nu_intrin_is_store_or_atomic(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_store_global:
++   case nir_intrinsic_store_global_amd:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++   case nir_intrinsic_global_atomic_amd:
++   case nir_intrinsic_global_atomic_swap_amd:
++   case nir_intrinsic_store_buffer_amd:
++   case nir_intrinsic_store_shared:
++   case nir_intrinsic_shared_atomic:
++   case nir_intrinsic_shared_atomic_swap:
++   case nir_intrinsic_store_scratch:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_heap_store:
++   case nir_intrinsic_image_heap_atomic:
++   case nir_intrinsic_image_heap_atomic_swap:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static bool
+ lower_non_uniform_access_intrin(struct nu_state *state, nir_intrinsic_instr *intrin,
+-                                unsigned handle_src, enum nir_lower_non_uniform_access_type access_type)
++                                unsigned handle_src)
+ {
+-   if (!(nir_intrinsic_access(intrin) & ACCESS_NON_UNIFORM))
++   enum gl_access_qualifier access = nir_intrinsic_access(intrin);
++   if (!(access & ACCESS_NON_UNIFORM))
+       return false;
+
+    nir_src *src = &intrin->src[handle_src];
+
+    struct nu_handle handle;
+    if (!nu_handle_init(&handle, src)) {
+-      nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) & ~ACCESS_NON_UNIFORM);
++      nir_intrinsic_set_access(intrin, access & ~ACCESS_NON_UNIFORM);
+       return false;
+    }
+
+-   nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) & ~ACCESS_NON_UNIFORM);
++   nir_intrinsic_set_access(intrin, access & ~ACCESS_NON_UNIFORM);
++
++   bool is_write = nu_intrin_is_store_or_atomic(intrin->intrinsic);
++   bool volatile_or_coherent = (access & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0;
++   bool allow_merge = !is_write && !volatile_or_coherent && nir_intrinsic_can_reorder(intrin);
+
+-   add_non_uniform_instr(state, &handle, &src, 1, nir_intrinsic_can_reorder(intrin),
+-                         access_type);
++   add_non_uniform_instr(state, &handle, &src, 1, allow_merge, false);
+
+    return true;
+ }
+
+ static void
+-handle_barrier(struct nu_state *state, bool affects_derivatives)
++nu_finalize_block_spans(struct nu_state *state, uint32_t first_span_idx)
+ {
+-   enum nir_lower_non_uniform_access_type access_type =
+-      nir_lower_non_uniform_ssbo_access | nir_lower_non_uniform_image_access;
+-
+-   if (affects_derivatives)
+-      access_type |= nir_lower_non_uniform_texture_access;
+-
+-   u_foreach_bit(i, access_type) {
+-      state->access_groups[i].last_first_use = 0;
++   nu_close_active_span(state);
++   uint32_t total = util_dynarray_num_elements(&state->spans, struct nu_span *);
++   struct nu_span **arr = state->spans.data;
++   for (uint32_t si = first_span_idx; si < total; si++) {
++      struct nu_span *span = arr[si];
++      uint32_t len = span->end_idx - span->start_idx + 1;
++      for (uint32_t rel = 1; rel < len; rel++) {
++         if (BITSET_TEST(span->in_pre, rel))
++            util_dynarray_append(&span->pre, state->block_instrs[span->start_idx + rel]);
++         else if (BITSET_TEST(span->in_mid, rel))
++            util_dynarray_append(&span->mid, state->block_instrs[span->start_idx + rel]);
++      }
+    }
+ }
+
+@@ -357,16 +600,36 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+ {
+    bool progress = false;
+
++   void *mem_ctx = ralloc_context(NULL);
+    struct nu_state state = {
+-      .accesses = nu_handle_key_table_create(NULL),
++      .mem_ctx = mem_ctx,
++      .options = options,
+    };
++   util_dynarray_init(&state.spans, mem_ctx);
++
++   struct util_dynarray blk_buf;
++   util_dynarray_init(&blk_buf, mem_ctx);
+
+    nir_metadata_require(impl, nir_metadata_instr_index | nir_metadata_block_index);
+    if (options->types & nir_lower_non_uniform_texture_offset_access)
+       nir_metadata_require(impl, nir_metadata_divergence);
+
+    nir_foreach_block_safe(block, impl) {
++      util_dynarray_clear(&blk_buf);
++      uint32_t block_base_ip = block->start_ip + 1u;
++      nir_foreach_instr(instr, block) {
++         util_dynarray_append(&blk_buf, instr);
++      }
++
++      state.cur_block = block;
++      state.block_base_ip = block_base_ip;
++      state.block_instrs = blk_buf.data;
++      state.active_span = NULL;
++      uint32_t first_span_idx = util_dynarray_num_elements(&state.spans, struct nu_span *);
++
+       nir_foreach_instr_safe(instr, block) {
++         if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_cmat_call)
++            nu_close_active_span(&state);
+          switch (instr->type) {
+          case nir_instr_type_tex: {
+             nir_tex_instr *tex = nir_instr_as_tex(instr);
+@@ -380,73 +643,89 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+
+          case nir_instr_type_intrinsic: {
+             nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            if (!nir_intrinsic_can_reorder(intrin) ||
++                (nir_intrinsic_has_access(intrin) &&
++                 (nir_intrinsic_access(intrin) & (ACCESS_VOLATILE | ACCESS_COHERENT))))
++               nu_close_active_span(&state);
+             switch (intrin->intrinsic) {
+             case nir_intrinsic_terminate_if:
+             case nir_intrinsic_terminate:
+             case nir_intrinsic_demote_if:
+             case nir_intrinsic_demote:
+             case nir_intrinsic_barrier:
+-               handle_barrier(&state, intrin->intrinsic == nir_intrinsic_terminate_if ||
+-                                         intrin->intrinsic == nir_intrinsic_terminate);
++               nu_close_active_span(&state);
+                break;
+
+             case nir_intrinsic_load_ubo:
+                if ((options->types & nir_lower_non_uniform_ubo_access) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_ubo_access))
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
+                   progress = true;
+                break;
+
+             case nir_intrinsic_load_ssbo:
++               if ((options->types & nir_lower_non_uniform_ssbo_access) &&
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
++                  progress = true;
++               break;
++
+             case nir_intrinsic_ssbo_atomic:
+             case nir_intrinsic_ssbo_atomic_swap:
++               nu_close_active_span(&state);
+                if ((options->types & nir_lower_non_uniform_ssbo_access) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_ssbo_access))
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
+                   progress = true;
+                break;
+
+             case nir_intrinsic_store_ssbo:
++               nu_close_active_span(&state);
+                /* SSBO Stores put the index in the second source */
+                if ((options->types & nir_lower_non_uniform_ssbo_access) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 1, nir_lower_non_uniform_ssbo_access))
++                   lower_non_uniform_access_intrin(&state, intrin, 1))
+                   progress = true;
+                break;
+
+             case nir_intrinsic_get_ssbo_size:
+                if ((options->types & nir_lower_non_uniform_get_ssbo_size) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_get_ssbo_size))
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
+                   progress = true;
+                break;
+
+             case nir_intrinsic_image_load:
+             case nir_intrinsic_image_sparse_load:
+-            case nir_intrinsic_image_store:
+-            case nir_intrinsic_image_atomic:
+-            case nir_intrinsic_image_atomic_swap:
+             case nir_intrinsic_image_samples_identical:
+             case nir_intrinsic_image_fragment_mask_load_amd:
+             case nir_intrinsic_bindless_image_load:
+             case nir_intrinsic_bindless_image_sparse_load:
+-            case nir_intrinsic_bindless_image_store:
+-            case nir_intrinsic_bindless_image_atomic:
+-            case nir_intrinsic_bindless_image_atomic_swap:
+             case nir_intrinsic_bindless_image_samples_identical:
+             case nir_intrinsic_bindless_image_fragment_mask_load_amd:
+             case nir_intrinsic_image_deref_load:
+             case nir_intrinsic_image_deref_sparse_load:
+-            case nir_intrinsic_image_deref_store:
+-            case nir_intrinsic_image_deref_atomic:
+-            case nir_intrinsic_image_deref_atomic_swap:
+             case nir_intrinsic_image_deref_samples_identical:
+             case nir_intrinsic_image_deref_fragment_mask_load_amd:
+             case nir_intrinsic_image_heap_load:
+             case nir_intrinsic_image_heap_sparse_load:
++            case nir_intrinsic_image_heap_samples_identical:
++            case nir_intrinsic_image_heap_fragment_mask_load_amd:
++               if ((options->types & nir_lower_non_uniform_image_access) &&
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
++                  progress = true;
++               break;
++
++            case nir_intrinsic_image_store:
++            case nir_intrinsic_image_atomic:
++            case nir_intrinsic_image_atomic_swap:
++            case nir_intrinsic_bindless_image_store:
++            case nir_intrinsic_bindless_image_atomic:
++            case nir_intrinsic_bindless_image_atomic_swap:
++            case nir_intrinsic_image_deref_store:
++            case nir_intrinsic_image_deref_atomic:
++            case nir_intrinsic_image_deref_atomic_swap:
+             case nir_intrinsic_image_heap_store:
+             case nir_intrinsic_image_heap_atomic:
+             case nir_intrinsic_image_heap_atomic_swap:
+-            case nir_intrinsic_image_heap_samples_identical:
+-            case nir_intrinsic_image_heap_fragment_mask_load_amd:
++               nu_close_active_span(&state);
+                if ((options->types & nir_lower_non_uniform_image_access) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_image_access))
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
+                   progress = true;
+                break;
+
+@@ -463,7 +742,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+             case nir_intrinsic_image_heap_size:
+             case nir_intrinsic_image_heap_samples:
+                if ((options->types & nir_lower_non_uniform_image_query) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 0, nir_lower_non_uniform_image_query))
++                   lower_non_uniform_access_intrin(&state, intrin, 0))
+                   progress = true;
+                break;
+
+@@ -471,12 +750,13 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+             case nir_intrinsic_load_tile_res_pan:
+                /* render target can be nonuniform, but not conversion descriptor */
+                if ((options->types & nir_lower_non_uniform_image_access) &&
+-                   lower_non_uniform_access_intrin(&state, intrin, 2, nir_lower_non_uniform_image_access))
++                   lower_non_uniform_access_intrin(&state, intrin, 2))
+                   progress = true;
+                break;
+
+             default:
+-               /* Nothing to do */
++               if (nu_intrin_is_store_or_atomic(intrin->intrinsic))
++                  nu_close_active_span(&state);
+                break;
+             }
+             break;
+@@ -484,7 +764,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+
+          case nir_instr_type_call:
+          case nir_instr_type_cmat_call:
+-            handle_barrier(&state, true);
++            nu_close_active_span(&state);
+             break;
+
+          default:
+@@ -492,27 +772,41 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+             break;
+          }
+       }
++
++      nu_finalize_block_spans(&state, first_span_idx);
+    }
+
+    nir_builder b = nir_builder_create(impl);
+
+-   hash_table_foreach(state.accesses, entry) {
+-      const struct nu_handle_key *key = entry->key;
+-      struct nu_handle_data data = *(struct nu_handle_data *)entry->data;
+-
+-      nir_src *first_src = util_dynarray_top_ptr(&data.srcs, struct nu_handle_src)->srcs[0];
+-      b.cursor = nir_after_instr(nir_src_use_instr(first_src));
++   util_dynarray_foreach(&state.spans, struct nu_span *, span_ptr) {
++      struct nu_span *span = *span_ptr;
++      struct nu_handle_src *accesses = span->accesses.data;
++      uint32_t num_accesses = util_dynarray_num_elements(&span->accesses, struct nu_handle_src);
++      nir_instr **pre_instrs = span->pre.data;
++      uint32_t num_pre = util_dynarray_num_elements(&span->pre, nir_instr *);
++      nir_instr **mid_instrs = span->mid.data;
++      uint32_t num_mid = util_dynarray_num_elements(&span->mid, nir_instr *);
++
++      nir_src *first_src = accesses[0].srcs[0];
++      nir_instr *first_instr = nir_src_use_instr(first_src);
++
++      b.cursor = nir_before_instr(first_instr);
++      for (uint32_t i = 0; i < num_pre; i++) {
++         nir_instr_remove(pre_instrs[i]);
++         nir_builder_instr_insert(&b, pre_instrs[i]);
++      }
+
+       nir_push_loop(&b);
+
+       nir_def *all_equal_first = NULL;
+-      for (uint32_t i = 0; i < key->handle_count; i++) {
+-         if (i && data.handles[i].handle == data.handles[0].handle) {
+-            data.handles[i].first = data.handles[0].first;
++      for (uint32_t i = 0; i < span->key.handle_count; i++) {
++         if (i && span->handles[i].handle == span->handles[0].handle &&
++             span->key.channel_masks[i] == span->key.channel_masks[0]) {
++            span->handles[i].first = span->handles[0].first;
+             continue;
+          }
+
+-         nir_def *equal_first = nu_handle_compare(options, &b, &data.handles[i], first_src);
++         nir_def *equal_first = nu_handle_compare(options, &b, &span->handles[i], accesses[0].srcs[i]);
+          if (i == 0)
+             all_equal_first = equal_first;
+          else
+@@ -521,13 +815,30 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+
+       nir_push_if(&b, all_equal_first)->control = nir_selection_control_divergent_always_taken;
+
+-      util_dynarray_foreach(&data.srcs, struct nu_handle_src, src) {
+-         for (uint32_t i = 0; i < key->handle_count; i++)
+-            nu_handle_rewrite(&b, &data.handles[i], src->srcs[i]);
++      uint32_t ai = 0, mi = 0;
++      while (ai < num_accesses || mi < num_mid) {
++         bool take_access;
++         if (ai == num_accesses) {
++            take_access = false;
++         } else if (mi == num_mid) {
++            take_access = true;
++         } else {
++            take_access = accesses[ai].local_idx < nu_local_idx(mid_instrs[mi], span->block_base_ip);
++         }
+
+-         nir_instr *instr = nir_src_use_instr(src->srcs[0]);
+-         nir_instr_remove(instr);
+-         nir_builder_instr_insert(&b, instr);
++         if (take_access) {
++            struct nu_handle_src *src = &accesses[ai++];
++            for (uint32_t i = 0; i < span->key.handle_count; i++)
++               nu_handle_rewrite(&b, &span->handles[i], src->srcs[i]);
++
++            nir_instr *instr = nir_src_use_instr(src->srcs[0]);
++            nir_instr_remove(instr);
++            nir_builder_instr_insert(&b, instr);
++         } else {
++            nir_instr *instr = mid_instrs[mi++];
++            nir_instr_remove(instr);
++            nir_builder_instr_insert(&b, instr);
++         }
+       }
+
+       nir_jump(&b, nir_jump_break);
+@@ -536,7 +847,7 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
+       nir_pop_loop(&b, NULL);
+    }
+
+-   _mesa_hash_table_destroy(state.accesses, NULL);
++   ralloc_free(mem_ctx);
+
+    return nir_progress(progress, impl, nir_metadata_none);
+ }
 diff --git a/src/compiler/nir/nir_opt_uadd_carry.c b/src/compiler/nir/nir_opt_uadd_carry.c
 index 92d9dbb..e8557fa 100644
 --- a/src/compiler/nir/nir_opt_uadd_carry.c

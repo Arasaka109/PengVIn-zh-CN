@@ -192,6 +192,9 @@ struct Distrobox {
 impl Distrobox {
     fn current() -> Option<Self> {
         let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
+        if !Path::new("/run/.containerenv").exists() && !Path::new("/.dockerenv").exists() {
+            return None;
+        }
         // A rootful box is entered through sudo, which a menu entry cannot answer.
         let containerenv = std::fs::read_to_string("/run/.containerenv").unwrap_or_default();
         if containerenv.lines().any(|line| line == "rootless=0") {
@@ -203,6 +206,21 @@ impl Distrobox {
             .unwrap_or_else(|| "distrobox".to_owned());
         Some(Self { enter, name })
     }
+}
+
+pub fn from_host(command: &str) -> String {
+    match Distrobox::current() {
+        Some(distrobox) if container_name(&distrobox.name) => {
+            format!("distrobox enter -n {} -- {command}", distrobox.name)
+        }
+        _ => command.to_owned(),
+    }
+}
+
+fn container_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 /// The start of an entry's `Exec` line: the executable, entered through the distrobox when there is one.
@@ -288,8 +306,14 @@ pub struct Build {
     pub subject: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub commit: String,
+    pub notes: String,
+}
+
 pub struct Releases {
-    pub offer: Option<String>,
+    pub offer: Option<Offer>,
     pub previous: Vec<Build>,
 }
 
@@ -309,7 +333,8 @@ pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
         });
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines();
+    let (history, notes) = text.split_once('\0').unwrap_or((&text, ""));
+    let mut lines = history.lines();
     let newest = lines.next().unwrap_or_default();
     if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Failure::Fetch("Invalid signed release ID".into()));
@@ -332,7 +357,10 @@ pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
         })
         .collect();
     Ok(Releases {
-        offer: (current.commit != short(newest)).then(|| short(newest).to_owned()),
+        offer: (current.commit != short(newest)).then(|| Offer {
+            commit: short(newest).to_owned(),
+            notes: notes.trim().to_owned(),
+        }),
         previous,
     })
 }

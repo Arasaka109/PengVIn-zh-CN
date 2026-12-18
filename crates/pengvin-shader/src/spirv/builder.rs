@@ -142,6 +142,7 @@ pub struct SpirvBuilder {
     indexed_sampler_array: Option<u32>,
     indexed_sampled_arrays: HashMap<(u32, u32), (u32, u32)>,
     indexed_storage_arrays: HashMap<(u32, u32), (u32, u32)>,
+    pub(super) preserve_loop_vars: bool,
     cur_label: u32,
     dominator_cse: bool,
 }
@@ -178,6 +179,7 @@ impl SpirvBuilder {
             in_block: HashMap::new(),
             body: Body::default(),
             helper_funcs: Body::default(),
+            preserve_loop_vars: false,
             cur_label: 0,
             glsl_std450: 0,
             radv_raw_desc: None,
@@ -1600,7 +1602,11 @@ impl SpirvBuilder {
         super::dead_stores::drop_overwritten_stores(&mut out.words, owners.as_deref_mut());
         super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
         if self.dominator_cse {
-            super::mem2reg::promote_function_vars(&mut out.words, owners.as_deref_mut());
+            super::mem2reg::promote_function_vars(
+                &mut out.words,
+                owners.as_deref_mut(),
+                self.preserve_loop_vars,
+            );
             super::simplify::simplify_module(&mut out.words, owners.as_deref_mut());
             super::gvn::eliminate_redundant_pure(&mut out.words, owners.as_deref_mut());
         }

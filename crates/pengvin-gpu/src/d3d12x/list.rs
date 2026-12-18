@@ -3011,6 +3011,12 @@ impl CommandList {
         } else {
             deferred::emit(vk, self.cmd, call, programs, root_args.as_ref());
         }
+        if c2_program == super::radiance::EVALUATE
+            && let DrawCall::Dispatch([groups, 1, 1]) = call
+            && super::radiance::record(vk, self.cmd, self.compute_user[4], self.compute_user[5], groups)
+        {
+            self.compute_clobbered();
+        }
     }
 
     fn compute_clobbered(&mut self) {

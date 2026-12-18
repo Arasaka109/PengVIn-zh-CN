@@ -306,6 +306,9 @@ pengvin_core::section! {
         #[title = "Ray-traced lighting"]
         #[help = "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."]
         pub ray_traced_lighting: bool = true,
+        #[title = "Radiance cache"]
+        #[help = "Reuse nearby lighting samples within each frame."]
+        pub radiance_cache: bool = false,
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
@@ -624,6 +627,14 @@ pengvin_core::section! {
     }
     maps {
         pub env: BTreeMap<EnvName, String>,
+    }
+}
+
+impl Driver {
+    pub fn overrides_icd(&self) -> bool {
+        self.env.keys().any(|key| {
+            matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
+        })
     }
 }
 
@@ -1913,6 +1924,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
         ray_tracing: s.display.ray_tracing != RayTracing::Off,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
+        radiance_cache: s.display.radiance_cache,
         load_ray_tracing: s.display.load_ray_tracing,
         dlss: if s.display.upscaler == Upscaler::Dlss
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))

@@ -1,4 +1,4 @@
-import { Ink, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, BodyText, Caption, Toggle } from "kit.slint";
 import { ScrollView, ListView } from "std-widgets.slint";
 import { RunDetails } from "study.slint";
 import { Lab, Dashboard, ExperimentNav, ExperimentDetail, ExperimentViews, RunOffer, RunResult, RunStatus, RunSteps } from "experiment-model.slint";
@@ -164,7 +164,11 @@ component Catalog inherits VerticalLayout {
     }
     if root.ready && !root.automatic && root.free: VerticalLayout { spacing: Ink.space-3; vertical-stretch: 0;
         Rule {}
-        Caption { text: "Each run shares your installation ID, hardware, driver, settings, progress and results with PengVIn."; }
+        HorizontalLayout { spacing: Ink.space-4;
+            Caption { text: "Each run shares your installation ID, hardware, driver, settings, progress and results with PengVIn."; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+            Text { text: "Review screenshots before sending"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Toggle { checked: Lab.review-screenshots; label: "Review screenshots before sending"; toggled(on) => { Lab.set-review-screenshots(on); } } }
+        }
     }
 }
 

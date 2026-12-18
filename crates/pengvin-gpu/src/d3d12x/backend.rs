@@ -2672,6 +2672,21 @@ impl VkBackend {
         !self.ctx.host().provider.rect_lists_on_card && self.ctx.geometry_shader
     }
 
+    pub(crate) fn variable_compute(&self) -> Option<StageSubgroups> {
+        if self.host_gfx.gfx10()
+            || !self.shader_target.native_lanes()
+            || self.shader_target.nvidia_shapes
+            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, false) != Some(32)
+            || self.subgroup_size_for_stage(VK_SHADER_STAGE_COMPUTE_BIT, true) != Some(64)
+        {
+            return None;
+        }
+        Some(StageSubgroups {
+            required_size: None,
+            flags: crate::vk::ffi::VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT,
+        })
+    }
+
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
         let required_size = self.subgroup_size_for_stage(stage_bit, wave64);
         let stage_flags = if stage_bit == VK_SHADER_STAGE_COMPUTE_BIT {

@@ -39,6 +39,10 @@ pub enum Command {
         id: i64,
     },
     Detail(String),
+    Review {
+        id: String,
+        send: bool,
+    },
     Run {
         id: i64,
     },
@@ -97,6 +101,28 @@ pub enum Event {
     Paused,
 }
 type Emit = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;
+const REVIEW: &str = "review-screenshots-v1";
+const HELD: i64 = 4;
+const WITHHELD: i64 = 5;
+pub fn reviews_screenshots() -> bool {
+    storage::root().join(REVIEW).try_exists().unwrap_or(true)
+}
+pub fn review_screenshots(on: bool) -> Result<()> {
+    let root = storage::root();
+    let path = root.join(REVIEW);
+    let result = if on {
+        storage::folder(&root)?;
+        std::fs::File::create_new(&path).map(drop)
+    } else {
+        std::fs::remove_file(&path)
+    };
+    match result {
+        Err(error) if path.try_exists().ok() != Some(on) => {
+            Err(error).context("Could not save the screenshot review choice")
+        }
+        _ => Ok(()),
+    }
+}
 struct Download<'a> {
     client: &'a Client,
     experiment: i64,
@@ -190,7 +216,7 @@ impl History {
         self.db.execute("DELETE FROM running WHERE host=?1 AND id=?2", params![host, lease])?;
         Ok(())
     }
-    fn add(&self, host: &str, r: &Record) -> Result<()> {
+    fn add(&self, host: &str, r: &Record, review: bool) -> Result<()> {
         self.db.execute(
             "INSERT INTO records VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO NOTHING",
             params![
@@ -200,6 +226,8 @@ impl History {
                 zstd::bulk::compress(&serde_json::to_vec(r)?, 3)?,
                 if r.execution.outcome == Outcome::Cancelled {
                     3
+                } else if review {
+                    HELD
                 } else {
                     1
                 },
@@ -213,7 +241,7 @@ impl History {
             "SELECT r.id,r.completed IS NOT NULL AND r.pending<>2,json_extract(s.view,'$.id'),
                     json_extract(s.view,'$.revision'),CASE WHEN s.id IS NULL THEN r.data END
              FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text'
-             WHERE r.host=?1 AND r.pending IN (0,1,2)",
+             WHERE r.host=?1 AND r.pending IN (0,1,2,4,5)",
         )?;
         let mut rows = q.query([host])?;
         let mut attempts = std::collections::HashMap::new();
@@ -267,6 +295,12 @@ impl History {
         )?;
         Ok(())
     }
+    fn review(&self, id: &str, send: bool) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE records SET pending=?2 WHERE id=?1 AND pending=?3",
+            params![id, if send { 1 } else { WITHHELD }, HELD],
+        )? == 1)
+    }
     fn detail(&self, id: &str) -> Result<serde_json::Value> {
         let (data, pending): (Vec<u8>, i64) =
             self.db
@@ -278,8 +312,13 @@ impl History {
         Ok(row)
     }
     fn emit(&self, emit: &Emit) -> Result<()> {
-        let mut q=self.db.prepare("SELECT r.id,r.pending,s.view,CASE WHEN s.id IS NULL THEN r.data END FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text' ORDER BY r.at DESC LIMIT 100")?;
-        let mut items = q.query([])?;
+        let mut q = self.db.prepare(
+            "SELECT r.id,r.pending,s.view,CASE WHEN s.id IS NULL THEN r.data END
+             FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text'
+             WHERE r.pending=?1 OR r.id IN (SELECT id FROM records ORDER BY at DESC LIMIT 100)
+             ORDER BY r.at DESC",
+        )?;
+        let mut items = q.query([HELD])?;
         let mut rows = Vec::new();
         while let Some(row) = items.next()? {
             let mut item: serde_json::Value = if let Some(view) = row.get::<_, Option<String>>(2)? {
@@ -973,7 +1012,8 @@ impl Session {
                 hardware: job.hardware,
                 at: storage::now(),
             };
-            self.history.add(&self.host.to_string(), &record)?;
+            let review = !cancelled && record.execution.shares_images() && reviews_screenshots();
+            self.history.add(&self.host.to_string(), &record, review)?;
             self.history.clear(&self.host.to_string(), &record.lease.id)?;
             if retain || record.execution.outcome == Outcome::Completed {
                 checkpoint.clear();
@@ -1002,6 +1042,9 @@ impl Session {
                             message: message.into(),
                         })?;
                     }
+                    return self.idle();
+                }
+                if review {
                     return self.idle();
                 }
                 let progress = Progress {
@@ -1100,6 +1143,21 @@ impl Session {
                 }
             }
             Command::Detail(id) => {
+                let row = self.history.detail(&id);
+                (self.emit)(Event::Detail { id, row })?;
+            }
+            Command::Review { id, send } => {
+                if self.history.review(&id, send)? {
+                    self.history.emit(&self.emit)?;
+                    if send {
+                        self.refresh = true;
+                    } else if let Ok(client) = self.participate().await {
+                        let lease = id.clone();
+                        tokio::spawn(async move {
+                            let _ = client.ask(Request::Release { lease }).await;
+                        });
+                    }
+                }
                 let row = self.history.detail(&id);
                 (self.emit)(Event::Detail { id, row })?;
             }

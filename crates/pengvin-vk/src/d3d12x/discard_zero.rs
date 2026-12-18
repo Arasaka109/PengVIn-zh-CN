@@ -359,21 +359,21 @@ pub fn sizes() -> ((u32, u32), (u32, u32)) {
     TITLE.sizes()
 }
 
-/// Effective discard-zeroing mode for `host_gfx`.
+/// Effective discard-zeroing mode for the Radeon generation `amd` (`None` off AMD).
 ///
-/// On GFX11 (RDNA 3), skipping discard clears under `DiscardZero::Need` omits both
-/// `UNDEFINED -> GENERAL` transitions and clears on aliased transient colour targets,
-/// leaving stale DCC metadata or aliased bytes across render-target reallocations and
-/// live upscaler switches (#2942). Fall back to `DiscardZero::Fill` (which clears
+/// Before GFX12, RADV keeps DCC keys in a colour image's binding. Skipping discard clears
+/// under `DiscardZero::Need` omits the `UNDEFINED -> GENERAL` transition that resets them,
+/// so an aliased target reads keys another texture's bytes left behind (#2942 on RDNA 3;
+/// flashes and coloured blobs on RDNA 2). Fall back to `DiscardZero::Fill` (which clears
 /// every discarded texture with batched barriers) unless diagnostic poisoning is
 /// explicitly enabled.
 pub fn effective_mode(
     configured: DiscardZero,
-    host_gfx: pengvin_shader::HostGfx,
+    amd: Option<pengvin_shader::HostGfx>,
     poison: &DiscardPoison,
 ) -> DiscardZero {
     if configured == DiscardZero::Need
-        && host_gfx == pengvin_shader::HostGfx::Gfx11
+        && matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
         && *poison == DiscardPoison::None
     {
         DiscardZero::Fill
@@ -801,19 +801,19 @@ mod tests {
     }
 
     #[test]
-    fn effective_mode_falls_back_to_fill_for_need_on_gfx11() {
+    fn effective_mode_falls_back_to_fill_for_need_before_gfx12() {
         use pengvin_shader::HostGfx;
 
         let cases = [
-            ("need_gfx11_no_poison", DiscardZero::Need, HostGfx::Gfx11, DiscardPoison::None, DiscardZero::Fill),
-            ("need_gfx11_with_poison", DiscardZero::Need, HostGfx::Gfx11, DiscardPoison::Skipped, DiscardZero::Need),
-            ("fill_gfx11_no_poison", DiscardZero::Fill, HostGfx::Gfx11, DiscardPoison::None, DiscardZero::Fill),
-            ("each_gfx11_no_poison", DiscardZero::Each, HostGfx::Gfx11, DiscardPoison::None, DiscardZero::Each),
-            ("need_gfx12_no_poison", DiscardZero::Need, HostGfx::Gfx12, DiscardPoison::None, DiscardZero::Need),
-            ("need_gfx10_3_no_poison", DiscardZero::Need, HostGfx::Gfx10_3, DiscardPoison::None, DiscardZero::Need),
+            ("need_gfx11_no_poison", DiscardZero::Need, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Fill),
+            ("need_gfx11_with_poison", DiscardZero::Need, Some(HostGfx::Gfx11), DiscardPoison::Skipped, DiscardZero::Need),
+            ("fill_gfx11_no_poison", DiscardZero::Fill, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Fill),
+            ("each_gfx11_no_poison", DiscardZero::Each, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Each),
+            ("need_gfx12_no_poison", DiscardZero::Need, Some(HostGfx::Gfx12), DiscardPoison::None, DiscardZero::Need),
+            ("need_gfx10_3_no_poison", DiscardZero::Need, Some(HostGfx::Gfx10_3), DiscardPoison::None, DiscardZero::Fill),
         ];
-        for (name, configured, host_gfx, poison, want) in cases {
-            assert_eq!(effective_mode(configured, host_gfx, &poison), want, "case {name}");
+        for (name, configured, amd, poison, want) in cases {
+            assert_eq!(effective_mode(configured, amd, &poison), want, "case {name}");
         }
     }
 }

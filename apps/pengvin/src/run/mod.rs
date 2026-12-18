@@ -740,7 +740,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
             Some(decision) if decision.on.is_some() => println!("  {pair:<width$}  {}, {}: {}", entry.source, decision.shown(), decision.why),
             Some(decision) => println!("  {pair:<width$}  {}, {}", entry.source, decision.why),
             None if entry.key == "dev.discard_zero" => match decided.and_then(|d| d.discard_zero) {
-                Some(mode) => println!("  {pair:<width$}  {}, {}: RDNA 3 falls back from need", entry.source, pengvin_core::config::name(&mode)),
+                Some(mode) => println!("  {pair:<width$}  {}, {}: RDNA 2 and 3 fall back from need", entry.source, pengvin_core::config::name(&mode)),
                 None => println!("  {pair:<width$}  {}", entry.source),
             },
             None => println!("  {pair:<width$}  {}", entry.source),

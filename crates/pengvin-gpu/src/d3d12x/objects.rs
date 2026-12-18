@@ -572,11 +572,14 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"internal-compute");
     hash_spirv(&mut hasher, words);
+    let subgroups = vk.variable_compute()
+        .filter(|_| pengvin_shader::spirv::independent_lanes(words))
+        .unwrap_or_else(|| vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false));
     let input = StageInput {
         translation: *hasher.finalize().as_bytes(),
         stage: VK_SHADER_STAGE_COMPUTE_BIT,
         link: Link::default(),
-        subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false),
+        subgroups,
     };
     // Not through `stage`: an object of ours has no stored binary, so it is not listed for the warm-up.
     let (object, _) = stage_in(Registry::global(), vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())), Asker::Title)?;

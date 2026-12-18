@@ -164,7 +164,7 @@ fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
 fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
     let resolved = args.layers.asked(Vec::new())?.resolve()?;
     let settings = &resolved.settings;
-    let driver = Driver::choose(settings, &driver::gpus());
+    let driver = Driver::preferred(settings, &driver::gpus());
     let steps = if args.steps.is_empty() {
         used(settings, &driver)
     } else {

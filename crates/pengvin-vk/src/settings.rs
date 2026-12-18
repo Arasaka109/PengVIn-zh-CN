@@ -36,6 +36,7 @@ pub struct Settings {
     pub ray_tracing: bool,
     /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
     pub ray_tracing_parts_off: u32,
+    pub radiance_cache: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
@@ -333,6 +334,7 @@ impl Settings {
             deep: Deep::default(),
             ray_tracing: true,
             ray_tracing_parts_off: 0,
+            radiance_cache: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
             apex_nr: None,

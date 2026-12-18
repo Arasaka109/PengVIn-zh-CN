@@ -132,6 +132,7 @@ rows! {
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
+            "display.radiance_cache" Launcher NextLaunch,
         ],
         "Detail": [
             "display.texture_detail" Both Live,

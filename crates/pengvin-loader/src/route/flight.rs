@@ -843,7 +843,6 @@ pub enum BenchmarkExportAck {
 #[derive(Debug, Clone, Copy)]
 pub struct BenchmarkResultsHooks {
     pub show: fn(BenchmarkResults),
-    pub poll_export: fn(),
     pub update_export: fn(run_id: &str, acknowledgement: BenchmarkExportAck),
     pub input: fn(u8) -> Option<BenchmarkResultsAction>,
     pub visible: fn() -> bool,
@@ -1968,12 +1967,7 @@ pub(crate) fn service_benchmark_results() {
             pengvin_win32::psm::end_title("Benchmark results closed");
             Ok(())
         }
-        None => {
-            if let Some(hooks) = RESULTS_HOOKS.get() {
-                (hooks.poll_export)();
-            }
-            return;
-        }
+        None => return,
     };
     if let Err(why) = result {
         tracing::error!(%why, "benchmark results action failed");
@@ -3075,8 +3069,6 @@ mod tests {
         std::fs::write(&route_path, route).unwrap();
         let session = || SessionView {
             session_id: "fixture".into(),
-            certified_route_hash: String::new(),
-            certified_build_id: String::new(),
             route_path: route_path.clone(),
             runs: Vec::new(),
         };

@@ -402,7 +402,7 @@ graphics! {
     shadow_long_shadows: bool = "shadowLongShadows", FW_ADVANCED, 46, 0xc8, 0x6c37_f35, [Off, Off, Off, Off], "Long Shadows", "Extends distant sun and moon shadows and keeps smaller objects visible in them.";
     shadow_particle_shadows: bool = "shadowParticleShadows", FW_ADVANCED, 47, 0xc9, 0x6c37_f61, [On, On, On, On], "Particle Shadows", "Choose whether particle effects such as smoke cast shadows.";
     shadow_soft_shadows: Quality = "shadowSoftShadows", FW_ADVANCED, 48, 0xcc, 0x6c37_f8d, [High, High, High, High], "Soft Shadows", "The quality of shadow edge softening.";
-    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [On, On, On, On], "Built-in Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
+    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [Off, Off, Off, Off], "Built-in Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
     ssro_sample_count: u32 = "ssroSampleCount", FW_ADVANCED, 51, 0xd8, 0x6c38_01c, [2, 2, 2, 2], "SSRO Samples", "Probably: samples for screen-space reflection occlusion.";
     terrain_quality: Quality = "terrainQuality", FW_ADVANCED, 52, 0xdc, 0x6c38_048, [Low, Medium, Medium, Medium], "Terrain Quality", "The geometric detail of the ground.";
     terrain_shadow_quality: Quality = "terrainShadowQuality", FW_ADVANCED, 53, 0xe0, 0x6c38_07f, [Medium, Medium, Medium, Medium], "Terrain Shadow Quality", "The quality of shadows cast by the ground itself.";

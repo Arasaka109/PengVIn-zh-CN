@@ -26,7 +26,7 @@ export struct StudioMachine {
     activity: ActivityRow, eligible: [RunFact], recent: [AdminRun],
 }
 export struct RunResult {
-    record: string, title: string, gpu: string, finished: string, state: string, note: string, search: string,
+    record: string, title: string, gpu: string, finished: string, state: string, note: string, search: string, review: bool,
     variants: int, passes: string, reading: string, duration: string, mismatch: string,
     facts: [RunFact], highlights: [RunFact], conditions: [RunFact],
     shader-study: bool, trial-tail: string, trial-title: string, repeated: bool, draws: bool, trial-duration: bool, trial-reading: bool, trials: [StudyPass],
@@ -70,6 +70,8 @@ export global Lab {
     callback browse();
     in property <bool> profile-confirmed;
     callback confirm-profile() -> bool;
+    in property <bool> review-screenshots;
+    callback set-review-screenshots(bool);
     in property <[RunOffer]> experiments;
     in property <[RunResult]> history;
     in property <string> gpu;

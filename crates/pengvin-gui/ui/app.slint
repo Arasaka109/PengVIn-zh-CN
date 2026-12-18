@@ -152,6 +152,9 @@ export global App {
     in property <bool> notify-updates;
     in property <bool> unstable-updates;
     in property <string> update-offer;
+    in property <string> update-notes;
+    in-out property <string> dismissed-update;
+    out property <bool> announce-update: root.update-offer != "" && root.update-offer != root.dismissed-update;
     in property <[PreviousBuild]> previous-builds;
     in property <UpdateProgress> update-progress;
     in property <string> update-elapsed;
@@ -179,15 +182,9 @@ export global App {
     in property <[BenchmarkRunItem]> benchmark-runs;
     in property <string> benchmark-folder;
     in property <string> benchmark-status;
-    in property <string> benchmark-blocker;
-    in property <bool> benchmark-hud;
     out property <bool> benchmarking: root.activity == Activity.benchmarking;
     in property <string> benchmark-detail-id;
     in property <string> benchmark-detail-meta;
-    in property <string> benchmark-detail-verdict;
-    in property <bool> benchmark-detail-valid;
-    in property <string> benchmark-detail-reasons;
-    in property <string> benchmark-detail-note;
     in property <string> benchmark-detail-error;
     in property <[RunStat]> benchmark-detail-fps;
     in property <[RunScene]> benchmark-detail-scenes;
@@ -257,7 +254,6 @@ export global App {
     callback restart();
     callback set-update-notice(bool);
     callback set-unstable-updates(bool);
-    callback dismiss-update-notice();
     callback refresh();
     callback open(string);
     callback choose-game();
@@ -665,7 +661,7 @@ component Header inherits Rectangle {
             VerticalLayout { alignment: center; ShoulderHint { label: Nav.left-shoulder; available: App.main-tab > 0; } }
         }
         tab-experiments := Tab { label: "Experiments"; dot: Lab.working; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 0; activate => { App.navigate(Page.experiments); } }
-        tab-settings := Tab { label: "Settings"; dot: App.update-offer != ""; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 1; activate => { App.navigate(Page.settings); } }
+        tab-settings := Tab { label: "Settings"; dot: App.announce-update; pad-x: root.tight ? Ink.space-3 : Ink.space-4; selected: App.main-tab == 1; activate => { App.navigate(Page.settings); } }
         VerticalLayout { alignment: center; padding-left: Ink.space-2; padding-right: Ink.space-1; HeaderDivider {} }
     }
     tab-home := WordmarkTab {
@@ -2195,7 +2191,7 @@ component UpdatesPage inherits Rectangle {
     changed busy => { if root.busy { root.hide-log = false; } }
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
-        spacing: Ink.space-5;
+        spacing: App.update-notes != "" && root.height < 700px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: "Updates";
             Action { label: "Settings"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { App.navigate(Page.settings); } }
         }
@@ -2237,6 +2233,18 @@ component UpdatesPage inherits Rectangle {
                             icon: root.recheck ? "refresh" : "download";
                             kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
                             activate => { if root.recheck { App.check-updates(); } else { App.update(); } }
+                        }
+                    }
+                }
+                if !root.restoring && App.update-notes != "": HorizontalLayout {
+                    padding-left: Ink.space-8 + Ink.space-4;
+                    scroll := ScrollView {
+                        height: min(notes.preferred-height, root.height * 0.15);
+                        content-width: self.visible-width;
+                        content-height: notes.preferred-height;
+                        notes := BodyText {
+                            x: 0; y: 0; width: scroll.visible-width;
+                            text: App.update-notes; line-height-factor: 1.25;
                         }
                     }
                 }
@@ -2420,10 +2428,6 @@ component BenchmarkPage inherits Rectangle {
             BodyText { text: App.headline; }
             TextLink { label: "View checks"; activate => { App.navigate(Page.home); } }
         }
-        if App.ready && !App.benchmarking && App.benchmark-blocker != "": HorizontalLayout { spacing: Ink.space-3; alignment: start;
-            BodyText { text: App.benchmark-blocker; }
-            if App.benchmark-hud: TextLink { label: "Display settings"; activate => { App.edit-setting("display.hud"); } }
-        }
         if App.benchmarking && App.preparing: ShaderProgress { vertical-stretch: 0; }
         if App.benchmark-status != "" && !(App.benchmarking && App.preparing): BodyText { text: App.stopping && App.benchmarking ? "Stopping…" : App.benchmark-status; }
         Card { vertical-stretch: 1;
@@ -2436,7 +2440,7 @@ component BenchmarkPage inherits Rectangle {
                         TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
                     }
                     Action { label: "Open folder"; icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
-                    if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready && App.benchmark-blocker == ""; activate => { App.benchmark(); } }
+                    if !App.benchmarking: Action { label: "Start Rush hour"; kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready; activate => { App.benchmark(); } }
                     if App.benchmarking: StopAction {}
                 }
                 if App.benchmark-runs.length == 0: VerticalLayout { vertical-stretch: 1; alignment: center;
@@ -3048,9 +3052,12 @@ export component AppWindow inherits Window {
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
-        if App.notify-updates && App.update-offer != "" && App.page != Page.updates && App.page != Page.bindings: Banner {
+        if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings: Banner {
             icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Nightly update available" : "Update available"; detail: "Build " + App.update-offer;
-            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismiss-update-notice(); } } }
+            if App.update-notes != "": VerticalLayout { alignment: center;
+                TextLink { label: "What’s new"; activate => { App.navigate(Page.updates); } }
+            }
+            VerticalLayout { alignment: center; Action { label: "Later"; kind: ActionKind.quiet; activate => { App.dismissed-update = App.update-offer; } } }
             VerticalLayout { alignment: center; Action { label: "Update and restart"; kind: ActionKind.primary; enabled: App.free; activate => { App.update(); } } }
         }
         Rectangle { vertical-stretch: 1;
@@ -3081,10 +3088,6 @@ export component AppWindow inherits Window {
             if App.page == Page.details: PageIn { BenchmarkDetailsPage {
                 id: App.benchmark-detail-id;
                 meta: App.benchmark-detail-meta;
-                verdict: App.benchmark-detail-verdict;
-                valid: App.benchmark-detail-valid;
-                reason-line: App.benchmark-detail-reasons;
-                note: App.benchmark-detail-note;
                 error: App.benchmark-detail-error;
                 fps: App.benchmark-detail-fps;
                 scenes: App.benchmark-detail-scenes;

@@ -1,11 +1,11 @@
-use crate::install::Channel;
+use crate::install::{Channel, Offer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     Idle,
     Checking,
     Current,
-    Available(String),
+    Available(Offer),
     Failed(String),
 }
 
@@ -14,13 +14,4 @@ pub struct Notices {
     pub channel: Channel,
     pub check_id: u64,
     pub check: Check,
-}
-
-impl Notices {
-    pub fn offer(&self) -> &str {
-        match &self.check {
-            Check::Available(commit) => commit,
-            _ => "",
-        }
-    }
 }

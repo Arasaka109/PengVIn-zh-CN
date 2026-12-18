@@ -1035,7 +1035,6 @@ fn result(row: &Value) -> RunResult {
                     .report_issue
                     .into_iter()
                     .map(|issue| issue.label())
-                    .chain(d.reasons.iter().map(|r| r.label()))
                     .filter(|label| *label != text(&row["failure"]))
                     .collect::<Vec<_>>();
                 if !issues.is_empty() {
@@ -1455,13 +1454,16 @@ fn result(row: &Value) -> RunResult {
     if count > 1 {
         row_view.passes = s(plan_label(configs.len().max(1), count, ""));
     }
-    row_view.note = s(row["failure"]
-        .as_str()
-        .unwrap_or_else(|| match row["upload"].as_i64() {
+    row_view.review = row["upload"] == 4;
+    row_view.note = s(match row["upload"].as_i64() {
+        Some(4) => "Screenshots waiting for review",
+        upload => row["failure"].as_str().unwrap_or(match upload {
             Some(1) => "Waiting to send result",
             Some(2) => "Reservation expired. Result kept here.",
+            Some(5) => "Not sent",
             _ => "",
-        }));
+        }),
+    });
     let mut rows = Vec::new();
     let mut highlights = Vec::new();
     let featured: &[&str] = match kind {
@@ -1620,6 +1622,15 @@ impl App {
             }
             me.lab().set_profile_confirmed(true);
             true
+        });
+        ui.set_review_screenshots(pengvin_experiments::session::reviews_screenshots());
+        let me = self.clone();
+        ui.on_set_review_screenshots(move |on| {
+            let ui = me.lab();
+            if let Err(error) = pengvin_experiments::session::review_screenshots(on) {
+                ui.set_error(s(error.to_string()));
+            }
+            ui.set_review_screenshots(pengvin_experiments::session::reviews_screenshots());
         });
         let me = self.clone();
         ui.on_browse(move || {
@@ -1950,6 +1961,13 @@ impl App {
                     Some(seconds)
                 };
                 Command::Automatic { seconds, profile }
+            }
+            "send-result" | "withhold-result" => {
+                self.experiment_nav().set_pending(s(value));
+                Command::Review {
+                    id: value.to_owned(),
+                    send: kind == "send-result",
+                }
             }
             "hold" => Command::Hold,
             "continue" => Command::Continue,

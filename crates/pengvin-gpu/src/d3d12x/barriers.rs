@@ -1197,8 +1197,8 @@ impl Discard {
 
 fn effective_discard_mode() -> DiscardZero {
     let discard = &crate::settings::settings().discard;
-    let host_gfx = backend::get().map_or(pengvin_shader::HostGfx::Gfx10_3, |vk| vk.host_gfx);
-    super::discard_zero::effective_mode(discard.zero, host_gfx, &discard.poison)
+    let amd = backend::get().and_then(|vk| vk.ctx.host().generation());
+    super::discard_zero::effective_mode(discard.zero, amd, &discard.poison)
 }
 
 fn discard_target(entry: *const u8, discard_mode: DiscardZero) -> Option<Discard> {

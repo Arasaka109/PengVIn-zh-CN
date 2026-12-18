@@ -90,7 +90,6 @@ impl Checkpoint {
             modified(&game.join("game_scarlett_master.exe")),
             modified(&game.join("shaders.rpf")),
         ];
-        let route = modified(&profile.certificate);
         let id = model::digest(&serde_json::to_vec(&(
             host,
             id,
@@ -110,7 +109,6 @@ impl Checkpoint {
                 .then_some("isolated-profile-v1"),
             game,
             stamp,
-            route,
         ))?);
         Ok(Self(storage::cache().join("checkpoints").join(id)))
     }
@@ -231,22 +229,14 @@ impl Trace {
                 ReportIssue::Unreadable
             })
         })?;
-        let mut report =
-            (services.report)(file, revision).map_err(|issue| self.report_error(issue))?;
-        if let Some(verdict) = report.verdict.take() {
-            self.diagnosis.record(verdict);
-        }
-        Ok(report)
+        (services.report)(file, revision).map_err(|issue| self.report_error(issue))
     }
 
     fn failure_reason(&self) -> Option<String> {
         if self.route_reason.is_some() || self.end != End::IncompleteEvidence {
             return self.route_reason.clone();
         }
-        self.diagnosis
-            .missing()
-            .or_else(|| self.diagnosis.report_issue.map(ReportIssue::label))
-            .map(str::to_owned)
+        self.diagnosis.report_issue.map(|issue| issue.label().to_owned())
     }
 }
 
@@ -1108,7 +1098,6 @@ impl Executor {
                     let effective = trace.observed.clone().unwrap_or_default();
                     startup_ms = trace.start_us.unwrap_or_default() / 1000;
                     Report {
-                        verdict: None,
                         valid: completed,
                         settings: effective,
                         measured_ms: trace
@@ -1156,12 +1145,7 @@ impl Executor {
                 let missing = if overflow {
                     Some("The recording exceeded the frame limit")
                 } else if !output.valid {
-                    Some(
-                        trace
-                            .diagnosis
-                            .missing()
-                            .unwrap_or("The benchmark did not finish recording the measurement"),
-                    )
+                    Some("The benchmark did not finish recording the measurement")
                 } else if mode == Mode::FirstUse && startup_ms == 0 {
                     Some("The title did not report its startup time")
                 } else if study.scenario == Scenario::Visual && !visual {
@@ -1208,7 +1192,6 @@ impl Executor {
 }
 
 pub struct Report {
-    pub verdict: Option<pengvin_core::measurement::benchmark::Verdict>,
     pub measured_ms: u64,
     pub settings: Effective,
     pub valid: bool,

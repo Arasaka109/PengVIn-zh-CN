@@ -4,7 +4,13 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=c092980906b5f14f43c900f25356e4dd4b10dc31
-unstable_base=5221731c0665e04d7fa4da55d38b18fe407995ee
+unstable_base=79c91aa8060d47d708a7769a6ecccb74e468b78d
+box=pengvin
+box_image=docker.io/library/archlinux:latest
+box_mark=/etc/pengvin-installer-box
+box_packages=(base-devel git python rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
+  libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
+  alsa-lib libpulse)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -21,6 +27,64 @@ progress() {
   if [[ $mode == --update && $report == --progress ]]; then
     printf '::pengvin::%s\n' "$*"
   fi
+}
+
+contained() {
+  [[ -e /run/.containerenv || -e /.dockerenv ]]
+}
+
+box_needed() {
+  ! contained || return 1
+  [[ -e /run/ostree-booted || $(. /etc/os-release && echo "${ID:-}") == steamos ]] || return 1
+  local tool
+  for tool in cc glslangValidator rustup cargo; do
+    command -v "$tool" >/dev/null || return 0
+  done
+  return 1
+}
+
+enter_box() {
+  command -v distrobox >/dev/null ||
+    stop "Install Distrobox first: on this system PengVIn builds in a box of its own."
+  local script reply reported code=0
+  if [[ -f ${BASH_SOURCE[0]:-} ]]; then
+    script=$(<"${BASH_SOURCE[0]}")
+  elif [[ -n ${BASH_EXECUTION_STRING:-} ]]; then
+    script=$BASH_EXECUTION_STRING
+  else
+    stop "Run install.sh from its file."
+  fi
+  if ! distrobox list --no-color | awk -F'|' -v box="$box" '{ gsub(/ /, "", $2) } $2 == box { found = 1 } END { exit !found }'; then
+    step "Setting up the $box Distrobox to build in"
+    distrobox create --yes --name "$box" --image "$box_image" --init-hooks "touch $box_mark" >&2 ||
+      stop "Could not create the $box Distrobox."
+  fi
+  reply=$(mktemp "$HOME/.pengvin-install.XXXXXXXX")
+  trap 'rm -f -- "$reply"' EXIT
+  distrobox enter -n "$box" -- bash -c '
+    reply=$1; shift
+    report_exit() { echo "$?" >"$reply"; }
+    trap report_exit EXIT
+  '"$script" install.sh "$reply" "$@" || code=$?
+  if [[ $code == 1 ]] && read -r reported <"$reply"; then
+    case $reported in 12|14|20|30|40) code=$reported ;; esac
+  fi
+  exit "$code"
+}
+
+own_box() {
+  [[ ${CONTAINER_ID:-} == "$box" ]] && contained || return 1
+  [[ -e $box_mark ]] && command -v pacman >/dev/null && return 0
+  printf 'The %s Distrobox was not made by this installer, so it installs nothing in it.\n' "$box" >&2
+  return 1
+}
+
+box_tools() {
+  local listed lacking
+  listed=$(pacman -T "${box_packages[@]}") && return 0
+  mapfile -t lacking <<<"$listed"
+  step "Installing the build tools in the $box Distrobox"
+  sudo -n pacman -Syu --needed --noconfirm "${lacking[@]}" >&2 || stop "Could not install the build tools."
 }
 
 require_build_tools() {
@@ -247,6 +311,7 @@ main() {
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
   local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
+  local args=("$@")
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
   esac
@@ -265,11 +330,17 @@ main() {
     esac
   done
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+  if [[ $mode != --check ]] && own_box; then
+    box_tools
+  fi
   for tool in git timeout flock awk; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
   command -v rad >/dev/null || stop "Install Radicle to get PengVIn updates."
   store=$(rad self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with 'rad auth'."
+  if [[ $mode != --check ]] && box_needed; then
+    enter_box "${args[@]}"
+  fi
   if [[ $mode != --check ]]; then
     mkdir -p "$data"
     exec 9>>"$data/update.lock"
@@ -298,6 +369,8 @@ main() {
     if [[ $history == true ]]; then
       git -C "$store" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
         stop "Cannot read the $branch history." 30
+      git -C "$store" show --no-patch --no-show-signature --format='%x00%B' "$release" -- ||
+        stop "Cannot read the $branch release notes." 30
     fi
     return
   fi

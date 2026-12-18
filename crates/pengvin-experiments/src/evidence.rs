@@ -1,7 +1,7 @@
 use crate::model::{Collector, Effective, Scenario, Settings, hex};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use pengvin_core::measurement::benchmark::{Reason, Segment, Verdict};
+use pengvin_core::measurement::benchmark::Segment;
 use pengvin_core::measurement::{Batch, Event, Readings, Stage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,31 +88,12 @@ impl ReportIssue {
 #[serde(deny_unknown_fields)]
 pub struct Diagnosis {
     pub report_issue: Option<ReportIssue>,
-    pub reasons: Vec<Reason>,
+    pub reasons: Vec<String>,
     pub last_segment: Option<Segment>,
     pub frames: u64,
     pub rejected: u64,
     pub lost: u64,
     pub elapsed_ms: u64,
-}
-
-impl Diagnosis {
-    pub fn record(&mut self, verdict: Verdict) {
-        self.reasons.extend(verdict.reasons());
-        self.reasons.sort_unstable_by_key(|r| *r as u8);
-        self.reasons.dedup();
-    }
-
-    pub fn valid(&self) -> bool {
-        self.reasons.windows(2).all(|r| (r[0] as u8) < r[1] as u8)
-    }
-
-    pub fn missing(&self) -> Option<&'static str> {
-        self.reasons
-            .iter()
-            .find(|r| r.missing_evidence())
-            .map(|r| r.label())
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -188,6 +169,11 @@ impl Picture {
 }
 
 impl crate::model::Execution {
+    pub fn shares_images(&self) -> bool {
+        self.traces
+            .iter()
+            .any(|t| t.rgb_320x180.is_some() || t.pictures.iter().any(|p| p.rgb.is_some()))
+    }
     pub fn images(&self, dir: &std::path::Path, id: &str) -> Result<Vec<std::path::PathBuf>> {
         let mut paths = Vec::new();
         for (pass, t) in self.traces.iter().filter(|t| !t.diagnostic).enumerate() {
@@ -748,11 +734,7 @@ impl<'a> Capture<'a> {
                 code,
                 outcome,
                 cause,
-                verdict,
             } => {
-                if let Some(verdict) = verdict {
-                    self.data.diagnosis.record(verdict);
-                }
                 if code.is_some() {
                     self.data.exit_code = code;
                 }

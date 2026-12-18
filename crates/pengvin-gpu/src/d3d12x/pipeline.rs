@@ -2133,12 +2133,28 @@ struct MadeStage {
 }
 
 fn compute_input(vk: &backend::VkBackend, code: &[u8], opts: &SpirvTranslateOptions) -> StageInput {
-    StageInput {
-        translation: shader_hash(code, opts),
-        stage: VK_SHADER_STAGE_COMPUTE_BIT,
-        link: objects::Link::default(),
-        subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, opts.wave64),
-    }
+    let translation = shader_hash(code, opts);
+    let fixed = vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, opts.wave64);
+    let subgroups = if !opts.dispatch_threads
+        && opts.variants.is_none()
+        && pengvin_shader::spirv::full_compute_waves(opts.threads)
+        && code.len() <= 2048
+        && let Some(variable) = vk.variable_compute()
+    {
+        static FLEXIBLE: OnceLock<Mutex<HashMap<[u8; 32], bool>>> = OnceLock::new();
+        let cache = FLEXIBLE.get_or_init(Default::default);
+        let known = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&translation).copied();
+        let flexible = known.unwrap_or_else(|| {
+            let allowed = translate_once(code, opts).as_ref().as_ref()
+                .is_ok_and(|shader| pengvin_shader::spirv::independent_lanes(&shader.words));
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(translation, allowed);
+            allowed
+        });
+        if flexible { variable } else { fixed }
+    } else {
+        fixed
+    };
+    StageInput { translation, stage: VK_SHADER_STAGE_COMPUTE_BIT, link: objects::Link::default(), subgroups }
 }
 
 pub(crate) fn compute_stage_input(vk: &backend::VkBackend, cs: &NativeProgram, counted: bool) -> StageInput {

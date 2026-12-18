@@ -85,8 +85,6 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
 pub(super) fn run(config: Option<&Path>, profile: Option<&str>, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
     let cli = crate::benchmark::cli::from_gui(config, profile)?;
-    let resolved = crate::settings::resolve(config, profile, &[]).map_err(|e| e.to_string())?;
-    if let Some(why) = crate::benchmark::cli::launch_blocker(&resolved.settings) { return Err(why.into()); }
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -111,7 +109,6 @@ pub(super) struct Row {
 #[derive(Deserialize)]
 struct Header {
     evidence: Evidence,
-    verdict: serde_json::Value,
     statistics: Option<serde_json::Value>,
 }
 
@@ -200,12 +197,6 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
             let p = header.evidence.provenance;
-            let valid = header.verdict["status"] == "yes";
-            if !valid {
-                row.problem = if header.verdict["reasons"].as_array().is_some_and(|reasons| reasons.len() == 1 && reasons[0] == "uncertified") {
-                    "Route check"
-                } else { "Invalid run" }.into();
-            }
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
             if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
@@ -214,7 +205,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if valid && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)
@@ -246,9 +237,8 @@ mod tests {
     fn export_body(run_id: &str) -> Vec<u8> {
         format!(
             concat!(
-                r#"{{"schema_version":4,"verdict":{{"status":"no"}},"#,
-                r#""evidence":{{"run_id":"{run_id}","provenance":{{}},"checks":{{}},"#,
-                r#""requirements":{{"qualification":{{"status":"unknown"}}}},"events":[]}},"#,
+                r#"{{"schema_version":5,"#,
+                r#""evidence":{{"run_id":"{run_id}","provenance":{{}},"events":[]}},"#,
                 r#""diagnosis":{{"segments":[]}},"#,
                 r#""hud":{{"levels":[],"overhead_included":true}},"#,
                 r#""timing":{{"hud":{{}}}},"#,
@@ -332,7 +322,7 @@ mod tests {
         for snapshot in [
             r#"{"dev.script.benchmark_session":"/home/someone/run.json"}"#,
             r#"{"schema_version":4,"dev.script.benchmark_settings":{"game":"/home/someone"}}"#,
-            r#"{"schema_version":4,"verdict":{"status":"yes"},"evidence":{"run_id":"other"}}"#,
+            r#"{"schema_version":5,"evidence":{"run_id":"other"}}"#,
         ] {
             let source = export_path(dir.path(), CLI_RUN);
             std::fs::write(&source, snapshot).unwrap();

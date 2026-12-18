@@ -309,6 +309,7 @@ pub(crate) struct LoweringCtx<'a> {
     local_invocation_index_var: Option<u32>,
     lds_var: Option<u32>,
     pub lds_dwords: u32,
+    s45_material: bool,
     s46_raymarch: bool,
     s83_bloom: bool,
     s49_injection: bool,
@@ -595,6 +596,52 @@ fn is_s83_bloom(program: &[u8], opts: &ShaderOptions) -> bool {
         && Sha256::digest(program)[..] == SHA256
 }
 
+fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
+    use crate::native::{ResourceType, RootType, UsedResource};
+    use sha2::{Digest, Sha256};
+
+    const SHA256: [u8; 32] = [
+        0xaf, 0x5c, 0x80, 0x36, 0x6b, 0xdb, 0xfe, 0x97, 0x20, 0xe4, 0x34, 0x94, 0x25, 0xad, 0xad, 0x3b,
+        0xcf, 0x33, 0x57, 0xdb, 0x68, 0x9a, 0x81, 0x98, 0x02, 0xaa, 0x93, 0x10, 0xb1, 0xab, 0x04, 0xe1,
+    ];
+    opts.target.fast_shaders
+        && program.len() == 14528
+        && opts.stage == ShaderStage::Compute
+        && opts.workgroup_size == [64, 1, 1]
+        && opts.compute_rsrc2 == 0x194
+        && opts.vgprs == 72
+        && opts.lds_bytes == 0
+        && opts.scratch_bytes == 0
+        && opts.user_sgpr_count == 10
+        && opts.user_sgpr_base == 0
+        && opts.float_mode == 0xc0
+        && opts.entry_point == "main"
+        && !opts.dispatch_threads
+        && !opts.full_buffers
+        && opts.variants.is_none()
+        && opts.wave64
+        && opts.harness.is_none()
+        && opts.probe.is_none()
+        && opts.card_range.is_none()
+        && opts.card_check.is_none()
+        && opts.target.native_lanes()
+        && matches!(opts.target.gfx, super::HostGfx::Gfx11 | super::HostGfx::Gfx12)
+        && opts.table_cbvs.as_slice()
+            == [(1376, 15, 0), (1392, 6, 0), (1416, 11, 0), (1424, 5, 0), (64, 0, 1)].map(
+                |(table_offset_dwords, lower_bound, slot)| UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords,
+                    lower_bound,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4 + slot,
+                    slot,
+                },
+            )
+        && Sha256::digest(program)[..] == SHA256
+}
+
 // CS_ReconstructRaymarchClassifiedNoAlpha (5633f1ab), including both offset tables.
 fn is_s46_raymarch(program: &[u8], opts: &ShaderOptions) -> bool {
     use crate::native::{ResourceType, RootType, UsedResource};
@@ -715,9 +762,6 @@ pub(crate) fn lower_program<'a>(
     };
 
     let mut b = SpirvBuilder::new(exec_model, &opts.entry_point);
-    if opts.target.nvidia_shapes {
-        b.enable_dominator_cse();
-    }
     if opts.target.wave64 == super::Wave64::Paired {
         b.enable_vulkan_memory_model();
     }
@@ -751,6 +795,20 @@ pub(crate) fn lower_program<'a>(
             opts.workgroup_size[2].max(1),
         ]
     };
+    let promote_registers = opts.target.native_lanes()
+        && cfg.modifies_exec
+        && !cfg.uses_dynamic_vgprs
+        && (opts.stage != ShaderStage::Compute
+            || !cfg.uses_lds
+            || opts.wave64 && wg.iter().copied().try_fold(1u32, u32::checked_mul) == Some(64))
+        && vgpr_count >= 32
+        && harness.is_none()
+        && opts.probe.is_none();
+    if opts.target.nvidia_shapes || promote_registers {
+        b.enable_dominator_cse();
+        b.preserve_loop_vars =
+            !opts.target.nvidia_shapes && opts.stage == ShaderStage::Pixel && opts.wave64;
+    }
     let quad_derivatives = super::quad_derivatives(cfg, opts, wg);
     match opts.stage {
         _ if harness.is_some() || stream => {
@@ -960,6 +1018,7 @@ pub(crate) fn lower_program<'a>(
         lds_var: None,
         lds_dwords,
         s28_exposure: None,
+        s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
         s46_raymarch: native_amd && plain_wave32 && !nvidia_shapes
             && lds_dwords == 512 && is_s46_raymarch(&plan.program, opts),
         s83_bloom: native_amd && !nvidia_shapes && quad_derivatives.is_none()
@@ -3090,7 +3149,17 @@ impl<'a> LoweringCtx<'a> {
             self.demote_hidden_quad_pixels();
         }
         let bool_ty = self.b.ty_bool();
-        let (lo, hi) = if self.w64.active()
+        let (lo, hi) = if self.opts.stage == ShaderStage::Compute
+            && !self.opts.target.gfx.gfx10()
+            && self.opts.target.native_lanes()
+            && !self.opts.target.nvidia_shapes
+            && self.opts.harness.is_none()
+            && !self.opts.dispatch_threads
+            && super::full_compute_waves(self.opts.workgroup_size)
+        {
+            let full = self.b.const_u32(u32::MAX);
+            (full, if self.wave64 { full } else { self.b.const_u32(0) })
+        } else if self.w64.active()
             && !(self.opts.dispatch_threads && self.opts.stage == ShaderStage::Compute)
         {
             self.w64_initial_exec_mask()
@@ -7252,12 +7321,52 @@ impl<'a> LoweringCtx<'a> {
         self.write_sgpr(if y { 17 } else { 18 }, value);
     }
 
+    fn reduce_material_quad(&mut self) {
+        let u = self.b.ty_u32();
+        let mask = self.read_vgpr(8);
+        let present = self.read_vgpr(33);
+        let eight = self.b.const_u32(8);
+        let byte = self.b.const_u32(255);
+        let flag = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u, &[present, eight]);
+        let packed = self.b.emit_res(OP_BITWISE_OR, u, &[flag, mask]);
+        let across = self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, packed, 0);
+        let row = self.b.emit_res(OP_BITWISE_OR, u, &[packed, across]);
+        let down = self.quad_op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, row, 1);
+        let quad = self.b.emit_res(OP_BITWISE_OR, u, &[row, down]);
+        let row_mask = self.b.emit_res(OP_BITWISE_AND, u, &[row, byte]);
+        let any = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u, &[quad, eight]);
+        let bits = self.b.emit_res(OP_BITWISE_AND, u, &[quad, byte]);
+        self.write_vgpr_raw(8, row_mask);
+        self.write_vgpr_raw(33, any);
+        self.write_vgpr_raw(68, bits);
+    }
+
     fn lower_fields(
         &mut self,
         inst: &Instruction,
         name: &'static str,
         fields: &Fields,
     ) -> Result<(), SpirvError> {
+        if self.s45_material {
+            match inst.offset {
+                0x84 | 0x1a4 | 0x2fa0 | 0x2fc0 | 0x2fd0 => return Ok(()),
+                0x88 => {
+                    let xy = self.read_vgpr(3);
+                    self.write_vgpr_raw(4, xy);
+                    return Ok(());
+                }
+                0x1a8 => {
+                    let empty = self.is_reg_mask_zero(106);
+                    self.write_scc(empty);
+                    return Ok(());
+                }
+                0x2fb8 => {
+                    self.reduce_material_quad();
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if self.s46_raymarch && self.code_space
             && matches!(inst.offset, 0x400 | 0x408 | 0x444 | 0x44c)
         {

@@ -3970,7 +3970,7 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    fn quad_op(&mut self, op: u32, val: u32, k: u32) -> u32 {
+    pub(super) fn quad_op(&mut self, op: u32, val: u32, k: u32) -> u32 {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM_QUAD);
         let u32_ty = self.b.ty_u32();
         let scope = self.b.const_u32(SCOPE_SUBGROUP);

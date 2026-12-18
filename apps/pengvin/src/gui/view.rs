@@ -77,7 +77,7 @@ impl Snapshot {
                 graphics,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
                 bus,
-                components: setup::status(&resolved.settings, &driver),
+                components: setup::status(&resolved.settings, &Driver::preferred(&resolved.settings, &gpus)),
                 last: record::last(&resolved.settings.paths.logs),
                 driver,
                 resolved,
@@ -919,7 +919,7 @@ pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
     step.meta = match failure {
         Failure::Packages(missing) => {
             if let Some(command) = &missing.command {
-                step.install_command = s(command);
+                step.install_command = s(install::from_host(command));
             }
             s(format!("Missing: {}", missing.names))
         }

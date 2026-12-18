@@ -7,9 +7,8 @@ edge so they read over bright and dark scenes. Ultra retains the timing,
 display and memory information in Full and adds CPU, upscaling, frame
 generation and VRAM allocation details. Unavailable measurements use `-`.
 Every benchmark flight starts in Ultra and restores the previous level after
-the report. The result screen compares eligible runs at the same measured
-HUD level. See [the benchmark contract](benchmark.md) for export and verdict
-rules.
+the report. The result screen compares runs at the same measured
+HUD level. See [the benchmark contract](benchmark.md) for the export.
 
 ## Appearance and refresh
 

@@ -3,21 +3,21 @@ mod native_jobs;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pengvin_core::bench_stats::{Segment, ShaderObjectCache, Summary, segment_stats};
 use pengvin_core::hud::Level;
 use pengvin_gpu::hud::{
-    Results, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings, ResultsVerdict,
+    Results, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings,
     SystemInfo,
 };
 use pengvin_loader::frame_rate;
+use pengvin_loader::graphics_settings::{Graphics, Quality};
 use pengvin_loader::script_hook::{BenchmarkResults, BenchmarkResultsHooks};
 use pengvin_loader::settings::SessionRunState;
 
 use crate::benchmark::provenance::MenuGraphics;
-use crate::benchmark::{CacheState, Provenance, Verdict, measured_hud_levels, shader_object_cache_label};
+use crate::benchmark::{CacheState, Provenance, measured_hud_levels, shader_object_cache_label};
 
 #[derive(serde::Deserialize)]
 struct ResultsSession {
@@ -30,8 +30,6 @@ struct ResultsRun {
     run_id: String,
     state: SessionRunState,
     path: Option<PathBuf>,
-    provisional_verdict: Option<Verdict>,
-    final_verdict: Option<Verdict>,
     shader_object_cache: Option<ShaderObjectCache>,
 }
 
@@ -55,7 +53,6 @@ struct ShownBenchmark {
     summary: Option<Summary>,
     hud_level: Option<Level>,
     graphics: MenuGraphics,
-    next_read: Instant,
 }
 
 struct BenchmarkReports {
@@ -89,34 +86,13 @@ fn results_hud_level(results: &BenchmarkResults) -> Option<Level> {
     stable_hud_level(&results.hud_changes, window.start_ns, window.end_ns)
 }
 
-const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-fn hud_verdict(verdict: Verdict) -> (ResultsVerdict, Vec<String>) {
-    let (verdict, reasons) = match verdict {
-        Verdict::Yes => (ResultsVerdict::Yes, Vec::new()),
-        Verdict::No { reasons } if reasons.as_slice() == [crate::benchmark::Reason::Uncertified] => {
-            return (ResultsVerdict::RouteCheck, vec!["Run again for a score.".into()]);
-        }
-        Verdict::No { reasons } => (ResultsVerdict::No, reasons),
-    };
-    let reasons = reasons.into_iter().map(|reason| reason.label().to_owned()).collect();
-    (verdict, reasons)
-}
-
-fn provisional_verdict(verdict: Option<Verdict>) -> (ResultsVerdict, Vec<String>) {
-    verdict.map_or_else(|| (ResultsVerdict::Pending, Vec::new()), hud_verdict)
-}
-
 fn show_benchmark_results(results: BenchmarkResults) {
     let mut system = SystemInfo::default();
     let mut settings = ResultsSettings::default();
-    let mut verdict = ResultsVerdict::Pending;
-    let mut reasons = Vec::new();
     if let Some(mut session) = ResultsSession::read() {
-        let shader_object_cache = session.take_run(&results.run_id).and_then(|run| {
-            (verdict, reasons) = provisional_verdict(run.provisional_verdict);
-            run.shader_object_cache.as_ref().map(shader_object_cache_label)
-        });
+        let shader_object_cache = session
+            .take_run(&results.run_id)
+            .and_then(|run| run.shader_object_cache.as_ref().map(shader_object_cache_label));
         let source = session.system;
         system = SystemInfo {
             cpu: source.cpu,
@@ -147,8 +123,6 @@ fn show_benchmark_results(results: BenchmarkResults) {
             samples: results.samples,
             windows: results.windows,
             previous: reports.comparable(hud_level, &graphics),
-            verdict,
-            reasons,
             system,
             settings,
             timestamp: None,
@@ -162,57 +136,17 @@ fn show_benchmark_results(results: BenchmarkResults) {
         summary,
         hud_level,
         graphics,
-        next_read: Instant::now() + EXPORT_POLL_INTERVAL,
     });
-}
-
-fn poll_benchmark_results_export() {
-    let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let Some(shown) = reports
-        .shown
-        .as_mut()
-        .filter(|shown| now >= shown.next_read)
-    else {
-        return;
-    };
-    shown.next_read = now + EXPORT_POLL_INTERVAL;
-    if let Some(run) =
-        ResultsSession::read().and_then(|mut session| session.take_run(&shown.run_id))
-        && matches!(run.state, SessionRunState::Saving)
-    {
-        let (verdict, reasons) = provisional_verdict(run.provisional_verdict);
-        pengvin_gpu::hud::update_benchmark_results_export(
-            shown.handle,
-            ResultsExport {
-                state: ResultsExportState::Saving,
-                path: None,
-                verdict,
-                reasons,
-            },
-        );
-    }
 }
 
 fn completed_export(run: Option<ResultsRun>) -> ResultsExport {
     if let Some(run) = run
         && matches!(run.state, SessionRunState::Saved)
-        && let (Some(path), Some(verdict)) = (run.path, run.final_verdict)
+        && let Some(path) = run.path
     {
-        let (verdict, reasons) = hud_verdict(verdict);
-        ResultsExport {
-            state: ResultsExportState::Saved,
-            path: Some(path),
-            verdict,
-            reasons,
-        }
+        ResultsExport { state: ResultsExportState::Saved, path: Some(path) }
     } else {
-        ResultsExport {
-            state: ResultsExportState::Failed,
-            path: None,
-            verdict: ResultsVerdict::No,
-            reasons: Vec::new(),
-        }
+        ResultsExport { state: ResultsExportState::Failed, path: None }
     }
 }
 
@@ -228,16 +162,11 @@ fn update_benchmark_results_export(run_id: &str, acknowledgement: pengvin_loader
         .flatten()
         .and_then(|mut session| session.take_run(run_id));
     let export = if acknowledgement == BenchmarkExportAck::Unconfirmed {
-        ResultsExport {
-            state: ResultsExportState::Unconfirmed,
-            path: None,
-            verdict: ResultsVerdict::No,
-            reasons: Vec::new(),
-        }
+        ResultsExport { state: ResultsExportState::Unconfirmed, path: None }
     } else {
         completed_export(run)
     };
-    if export.verdict == ResultsVerdict::Yes
+    if export.state == ResultsExportState::Saved
         && let (Some(level), Some(summary)) = (shown.hud_level, shown.summary)
     {
         reports.previous.insert(level, (shown.graphics, summary));
@@ -728,18 +657,18 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::console_preset::apply(base, size, graphics.preset.key()) };
     let sun = crate::shadows::Preset::from_graphics(graphics);
-    let mut fields = graphics.fields();
+    let preset = Graphics::preset_values(graphics.preset);
+    let mut launch = graphics.clone();
+    launch.sharpen_enabled = graphics.sharpen_enabled.or(preset.sharpen_enabled);
     if display.title_gi_off() {
-        use pengvin_loader::graphics_settings::{Graphics, Quality};
         let own = graphics
             .global_illumination_quality
-            .or(Graphics::preset_values(graphics.preset).global_illumination_quality)
+            .or(preset.global_illumination_quality)
             .unwrap_or(Quality::Medium);
         crate::pengvin_menu::engine::launch_without_gi(own as u32);
-        let off = Graphics { global_illumination_quality: Some(Quality::Low), ..Graphics::default() }.fields();
-        fields.retain(|field| off.iter().all(|low| low.name != field.name));
-        fields.extend(off);
+        launch.global_illumination_quality = Some(Quality::Low);
     }
+    let mut fields = launch.fields();
     if let Some(sites) = sun_sites {
         if sun.needs_hooks() {
             // SAFETY: all retail sites were verified before starting title threads.
@@ -751,7 +680,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     } else if sun.needs_hooks() {
         tracing::warn!("enhanced directional shadows require the verified retail build");
     }
-    let text = match fields.len() {
+    let text = match graphics.fields().len() {
         0 => format!("graphics: {:?} preset", graphics.preset),
         n => format!("graphics: {:?} preset, custom ({n} settings set over it)", graphics.preset),
     };
@@ -791,7 +720,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     {
         pengvin_loader::script_hook::install_benchmark_results_hooks(BenchmarkResultsHooks {
             show: show_benchmark_results,
-            poll_export: poll_benchmark_results_export,
             update_export: update_benchmark_results_export,
             input: pengvin_gpu::hud::results_input,
             visible: pengvin_gpu::hud::benchmark_results_visible,
@@ -1490,16 +1418,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_export_replaces_the_provisional_verdict_and_stays_on_its_run() {
+    fn a_failed_export_stays_on_its_run() {
         let system = crate::benchmark::stats::test_fixture::complete_run(&[16]).provenance;
         let mut session: ResultsSession = serde_json::from_value(serde_json::json!({
             "system": system,
             "runs": [
-                {"run_id": "session-1", "state": "saved", "path": "/local/session-1.json",
-                 "provisional_verdict": {"status": "yes"}, "final_verdict": {"status": "yes"}},
-                {"run_id": "session-2", "state": "failed", "path": null,
-                 "provisional_verdict": {"status": "yes"},
-                 "final_verdict": {"status": "not_shown", "reasons": []}}
+                {"run_id": "session-1", "state": "saved", "path": "/local/session-1.json"},
+                {"run_id": "session-2", "state": "failed", "path": null}
             ]
         }))
         .unwrap();
@@ -1508,10 +1433,8 @@ mod tests {
         let saved = completed_export(session.take_run("session-1"));
 
         assert_eq!(failed.state, ResultsExportState::Failed);
-        assert_eq!(failed.verdict, ResultsVerdict::No);
         assert!(failed.path.is_none());
         assert_eq!(saved.state, ResultsExportState::Saved);
-        assert_eq!(saved.verdict, ResultsVerdict::Yes);
         assert_eq!(
             saved.path.as_deref(),
             Some(Path::new("/local/session-1.json"))

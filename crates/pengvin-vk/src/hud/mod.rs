@@ -15,7 +15,7 @@ pub(crate) mod theme;
 pub use pengvin_core::bench_stats::SegmentWindow;
 pub use results::{
     Results, ResultsAction, ResultsExport, ResultsExportState, ResultsHandle, ResultsSettings,
-    ResultsVerdict, SystemInfo, benchmark_results_visible, results_input, show_benchmark_results,
+    SystemInfo, benchmark_results_visible, results_input, show_benchmark_results,
     update_benchmark_results_export,
 };
 

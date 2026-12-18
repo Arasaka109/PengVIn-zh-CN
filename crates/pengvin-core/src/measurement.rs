@@ -145,8 +145,6 @@ pub enum Event<B = Box<Batch>> {
         cause: Option<String>,
         #[serde(alias = "status")]
         outcome: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verdict: Option<benchmark::Verdict>,
     },
     Flush {
         lost_events: u64,

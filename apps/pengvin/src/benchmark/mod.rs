@@ -9,13 +9,12 @@ pub(crate) mod matrix;
 pub(crate) mod provenance;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
-pub use pengvin_core::measurement::benchmark::{Reason, Segment, Verdict};
+pub use pengvin_core::measurement::benchmark::Segment;
 pub(crate) mod stats;
-pub(crate) mod validity;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug)]
 pub enum Error {
@@ -239,40 +238,6 @@ impl From<pengvin_gpu::frame::PresentSample> for Event {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Gtt {
-    Measured { percent: f64 },
-    NotApplicable,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RunChecks {
-    pub instruments_off: Option<bool>,
-    pub card_faults: Option<u64>,
-    pub peak_psi_some_avg10: Option<f64>,
-    pub peak_vram_percent: Option<f64>,
-    pub peak_gtt: Option<Gtt>,
-    /// Whether the PengVIn page changed a shared display key between boot and this run's start.
-    #[serde(default)]
-    pub display_changed: Option<bool>,
-}
-
-impl RunChecks {
-    fn observed(self) -> Self {
-        let valid = |value: &f64| value.is_finite() && *value >= 0.0;
-        Self {
-            peak_psi_some_avg10: self.peak_psi_some_avg10.filter(valid),
-            peak_vram_percent: self.peak_vram_percent.filter(valid),
-            peak_gtt: self.peak_gtt.filter(|value| match value {
-                Gtt::Measured { percent } => valid(percent),
-                Gtt::NotApplicable => true,
-            }),
-            ..self
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheState {
@@ -337,26 +302,7 @@ pub struct Evidence {
     pub clock: Clock,
     pub provenance: Provenance,
     pub launch_snapshot: Option<provenance::LaunchSnapshot>,
-    pub checks: RunChecks,
-    pub requirements: Requirements,
     pub events: Vec<Event>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Requirements {
-    pub route_hash: RouteHash,
-    pub qualification: RouteQualification,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum RouteQualification {
-    OfflineCertified { offline_report_digest: String },
-    Uncertified,
-    Manual,
-    Passed { geometry_hash: String },
-    Failed { geometry_hash: Option<String> },
-    NotShown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -392,6 +338,5 @@ pub struct ShownStatistics {
 pub struct Report {
     pub schema_version: u32,
     pub evidence: Evidence,
-    pub verdict: Verdict,
     pub statistics: Option<Statistics>,
 }

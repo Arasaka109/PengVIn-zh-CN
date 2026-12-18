@@ -175,26 +175,6 @@ impl LaunchSnapshot {
                 .all(|(key, value)| env_rule(key).is_some_and(|rule| rule.accepts(value)))
             && self.settings.iter().all(|(key, setting)| rules(key).any(|rule| rule.accepts(&setting.value)))
     }
-
-    pub(crate) fn without_depth_of_field(&self) -> bool {
-        self.settings
-            .get("display.depth_of_field")
-            .is_some_and(|setting| setting.value == Value::Bool(false))
-    }
-
-    pub(crate) fn with_capture_armed(&self) -> bool {
-        ["dev.fg_capture", "dev.upscaler_capture"].iter().any(|key| {
-            self.settings
-                .get(*key)
-                .is_some_and(|setting| setting.value == Value::String("set".into()))
-        })
-    }
-
-    pub(crate) fn with_allow_fg(&self) -> bool {
-        self.settings
-            .get("dev.benchmark_allow_fg")
-            .is_some_and(|setting| setting.value == Value::Bool(true))
-    }
 }
 
 /// Pass the same inherited-variable filter used to remove driver overrides at child spawn.
@@ -476,6 +456,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_reflections"
         | "display.ray_traced_lighting"
         | "display.ray_traced_shadows"
+        | "display.radiance_cache"
         | "audio.mute"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"

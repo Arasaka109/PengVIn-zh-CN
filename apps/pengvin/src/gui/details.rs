@@ -2,7 +2,6 @@
 //! export has no summary field for come from its measured intervals through pengvin_core::bench_stats.
 
 use pengvin_core::bench_stats::{self, Segment};
-use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -63,12 +62,7 @@ impl Default for Graph {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunDetails {
     pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
-    pub verdict: String,
-    pub qualifies: bool,
-    pub reasons: Vec<String>,
     pub measurements: Measurements,
-    /// Statistics from a run that does not count are still shown, marked as diagnostic.
-    pub diagnostic: bool,
     pub graph: Graph,
     pub system: Vec<Fact>,
     pub settings: Vec<Fact>,
@@ -84,48 +78,14 @@ pub fn read(path: &Path) -> Result<RunDetails, String> {
 
 /// Reads anything shaped like a benchmark export; missing or malformed parts show as not recorded.
 pub fn parse(export: &Value) -> RunDetails {
-    let (verdict, qualifies, reasons) = verdict(export["verdict"].as_object());
-    let route_check = !qualifies && export["verdict"]["reasons"].as_array().is_some_and(|why| why.len() == 1 && why[0] == "uncertified");
-    let (verdict, reasons) = if route_check {
-        ("Route check".into(), vec!["This run can verify the route for the next benchmark.".into()])
-    } else { (verdict, reasons) };
     let (measurements, graph) = measurements_and_graph(export);
-    let diagnostic = measurements.intervals.is_some() && !qualifies;
     RunDetails {
         rush_hour: export.pointer("/diagnosis/rush_hour").and_then(|v| serde_json::from_value(v.clone()).ok()),
-        verdict,
-        qualifies,
-        reasons,
         measurements,
-        diagnostic,
         graph,
         system: system(export),
         settings: settings(export),
     }
-}
-
-fn verdict(verdict: Option<&serde_json::Map<String, Value>>) -> (String, bool, Vec<String>) {
-    let Some(verdict) = verdict else {
-        return ("Invalid run".into(), false, vec!["Missing benchmark result".to_owned()]);
-    };
-    let mut reasons: Vec<_> = verdict
-        .get("reasons")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| {
-            let raw = value.as_str()?;
-            Some(crate::benchmark::Reason::deserialize(value)
-                .map_or_else(|_| raw.replace('_', " "), |reason| reason.label().to_owned()))
-        })
-        .collect();
-    if verdict.get("status").and_then(Value::as_str) == Some("yes") {
-        return ("Valid run".into(), true, reasons);
-    }
-    if reasons.is_empty() {
-        reasons.push("Incomplete benchmark report".to_owned());
-    }
-    ("Invalid run".into(), false, reasons)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -461,8 +421,8 @@ mod tests {
         })
     }
 
-    /// A schema-4 export whose measured segment holds exactly `intervals_ms`.
-    fn export(status: &str, intervals_ms: &[u64], reasons: &[&str]) -> Value {
+    /// An export whose measured segment holds exactly `intervals_ms`.
+    fn export(intervals_ms: &[u64]) -> Value {
         let mut at = MEASURED_START;
         let mut events = vec![
             json!({"seq": 1, "at_ns": 0, "event": "segment_started", "segment": "warmup"}),
@@ -500,18 +460,15 @@ mod tests {
             })
         });
         json!({
-            "schema_version": 4,
+            "schema_version": 5,
             "evidence": {
                 "run_id": "0123456789abcdef0123456789abcdef",
                 "route_hash": null,
                 "clock": "monotonic",
                 "provenance": provenance(),
                 "launch_snapshot": null,
-                "checks": {},
-                "requirements": {"route_hash": "00", "qualification": {"status": "uncertified"}},
                 "events": events,
             },
-            "verdict": {"status": status, "reasons": reasons},
             "statistics": statistics,
             "diagnosis": {"segments": [], "reported_lost_events": null},
             "lows_definition": bench_stats::LOWS_DEFINITION,
@@ -545,16 +502,12 @@ mod tests {
     }
 
     #[test]
-    fn a_counting_export_reports_the_core_summary_from_its_measured_intervals() {
+    fn an_export_reports_the_core_summary_from_its_measured_intervals() {
         let intervals = golden_intervals_ms();
-        let details = parse(&export("yes", &intervals, &[]));
+        let details = parse(&export(&intervals));
         let summary = reference(&intervals);
         let measurements = details.measurements;
 
-        assert!(details.qualifies);
-        assert_eq!(details.verdict, "Valid run");
-        assert!(details.reasons.is_empty());
-        assert!(!details.diagnostic);
         assert_eq!(measurements.intervals, Some(1_000));
         assert_eq!(measurements.mean_fps, Some(summary.mean_fps));
         assert_eq!(measurements.low_1_percent_fps, summary.low_1_percent_fps);
@@ -587,30 +540,9 @@ mod tests {
     }
 
     #[test]
-    fn a_non_counting_export_still_reports_its_measured_intervals_as_diagnostic() {
-        let intervals = golden_intervals_ms();
-        let details = parse(&export(
-            "no",
-            &intervals,
-            &["memory_pressure", "focus_lost"],
-        ));
-        let summary = reference(&intervals);
-
-        assert!(!details.qualifies);
-        assert_eq!(details.verdict, "Invalid run");
-        assert_eq!(details.reasons, ["High memory pressure", "Window lost focus"]);
-        assert!(details.diagnostic);
-        assert_eq!(details.measurements.mean_fps, Some(summary.mean_fps));
-        assert_eq!(
-            details.measurements.fastest_1_percent_fps,
-            Some(summary.fastest_1_percent_fps)
-        );
-    }
-
-    #[test]
     fn a_schema_three_export_without_statistics_is_read_from_its_events() {
         let intervals = golden_intervals_ms();
-        let mut export = export("no", &intervals, &["uncertified"]);
+        let mut export = export(&intervals);
         export["schema_version"] = json!(3);
         export.as_object_mut().unwrap().remove("statistics");
         export.as_object_mut().unwrap().remove("lows_definition");
@@ -626,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_statistics_only_export_reports_what_it_has_and_the_rest_as_not_recorded() {
-        let mut export = export("yes", &golden_intervals_ms(), &[]);
+        let mut export = export(&golden_intervals_ms());
         export["evidence"]["events"] = json!([]);
         let details = parse(&export);
 
@@ -639,7 +571,6 @@ mod tests {
         assert_eq!(details.measurements.p5_frame_ms, None);
         assert_eq!(details.measurements.p95_frame_ms, None);
         assert!(details.graph.bands.is_empty());
-        assert!(!details.diagnostic);
     }
 
     #[test]
@@ -649,7 +580,7 @@ mod tests {
             (20, Some(16.0), Some(16.0), None),
             (100, Some(16.0), Some(16.0), Some(16.0)),
         ] {
-            let details = parse(&export("yes", &vec![16; count], &[]));
+            let details = parse(&export(&vec![16; count]));
             assert_eq!(details.measurements.p5_frame_ms, p5, "p5 at {count}");
             assert_eq!(details.measurements.p95_frame_ms, p95, "p95 at {count}");
             assert_eq!(details.measurements.p99_frame_ms, p99, "p99 at {count}");
@@ -660,7 +591,6 @@ mod tests {
     fn a_partial_export_shows_not_recorded_instead_of_failing() {
         for partial in [json!({}), json!({"schema_version": 4, "evidence": {}})] {
             let details = parse(&partial);
-            assert_eq!(details.verdict, "Invalid run");
             assert_eq!(details.measurements, Measurements::default());
             assert!(details.graph.bands.is_empty());
             assert_eq!(details.system.len(), 4);
@@ -676,7 +606,7 @@ mod tests {
 
     #[test]
     fn system_and_settings_facts_name_the_recorded_values() {
-        let details = parse(&export("yes", &[16, 17, 18], &[]));
+        let details = parse(&export(&[16, 17, 18]));
         let values = |facts: &[Fact]| {
             facts
                 .iter()

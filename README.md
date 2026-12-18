@@ -21,6 +21,7 @@ This project is NOT fully complete and is in early alpha. Bugs and problems are 
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
 - Git, Rustup, a C compiler and glslang. g++ is optional: Kerosene needs it. Spotify Radio also needs pkg-config and the D-Bus, PipeWire, libcurl and OpenSSL development packages.
 - [Radicle](https://radicle.xyz) with a local identity (`rad auth`) and a running node (`rad node start`).
+- On Bazzite, SteamOS and the Fedora Atomic desktops, only Radicle and [Distrobox](https://distrobox.it): the installer builds PengVIn in a box that has the rest.
 
 ## Install
 
@@ -69,20 +70,26 @@ then build that directory and run CTest.
 - Cadyx
 - cbd
 - cerealfordinner
+- Class
+- ClosetPie
 - Communist Austin Ayers
 - d@wgson
 - Dazd
 - deadkid14
+- Dot
+- ę
 - eryk (larp)
 - Exo
 - FLOPPY
 - Florens
+- Freaknd
 - Fufunatorious
 - goldfishdev
 - Hellbound
 - HeroOfOlympus
 - Hufflez
 - igotinfected
+- Keldix
 - Kroete
 - ligmaballs
 - lobomfz
@@ -92,6 +99,7 @@ then build that directory and run CTest.
 - owlw
 - P@bc
 - post
+- Raptorbk45
 - Rollins
 - sandhu-s
 - Semog
@@ -100,6 +108,7 @@ then build that directory and run CTest.
 - tav5c
 - umceko
 - v.v
+- Valak
 - VC12
 - volcie
 - zocram

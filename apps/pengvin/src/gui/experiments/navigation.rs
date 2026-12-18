@@ -12,7 +12,7 @@ use super::{App, result, s};
 const ADMIN: i32 = 2;
 
 impl App {
-    fn experiment_nav(&self) -> ExperimentNav<'_> {
+    pub(super) fn experiment_nav(&self) -> ExperimentNav<'_> {
         self.ui.global::<ExperimentNav>()
     }
 

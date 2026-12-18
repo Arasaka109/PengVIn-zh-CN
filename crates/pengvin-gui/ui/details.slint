@@ -1,5 +1,5 @@
 // One benchmark export: the in-game figures, the measured frame times as a graph, system and settings.
-import { Ink, Action, ActionKind, Card, MonoText, Pill, PillVariant, PageTitle, SectionTitle, BodyText, Caption, TextLink, Glyph } from "kit.slint";
+import { Ink, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink } from "kit.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct RunStat { label: string, value: string, hero: bool }
@@ -136,10 +136,6 @@ component SceneTable inherits VerticalLayout {
 export component BenchmarkDetailsPage inherits Rectangle {
     in property <string> id;
     in property <string> meta;
-    in property <string> verdict;
-    in property <bool> valid;
-    in property <string> reason-line;
-    in property <string> note;
     in property <string> error;
     in property <[RunStat]> fps;
     in property <[RunScene]> scenes;
@@ -171,7 +167,6 @@ export component BenchmarkDetailsPage inherits Rectangle {
                         HorizontalLayout {
                             spacing: Ink.space-3; alignment: start;
                             PageTitle { text: root.scenes.length > 0 ? "Rush hour" : "Benchmark run"; }
-                            if root.id != "" && root.error == "": VerticalLayout { alignment: center; Pill { label: root.verdict; variant: root.valid ? PillVariant.ok : PillVariant.warn; } }
                         }
                     }
                     VerticalLayout { alignment: center; Action { label: "Export JSON"; icon: "download"; enabled: root.id != ""; activate => { root.export(); } } }
@@ -192,14 +187,6 @@ export component BenchmarkDetailsPage inherits Rectangle {
 
             if root.error == "" && root.id != "": VerticalLayout {
                 spacing: Ink.space-5;
-                if root.reason-line != "" || root.note != "": HorizontalLayout {
-                    spacing: Ink.space-3;
-                    VerticalLayout { alignment: start; Glyph { name: root.valid ? "check" : "alert"; colour: root.valid ? Ink.ok : Ink.warn; } }
-                    VerticalLayout { spacing: Ink.space-1; horizontal-stretch: 1;
-                        if root.reason-line != "": BodyText { text: root.reason-line; color: root.valid ? Ink.text : Ink.warn-text; }
-                        if root.note != "": Caption { text: root.note; }
-                    }
-                }
                 if root.fps.length > 0: HorizontalLayout { spacing: Ink.space-3;
                     for stat in root.fps: StatTile { stat: stat; horizontal-stretch: 1; }
                 }

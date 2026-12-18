@@ -83,7 +83,6 @@ pub enum Event {
         run: String,
         code: u8,
         status: crate::benchmark::cli::Status,
-        verdict: crate::benchmark::Verdict,
         path: Option<PathBuf>,
     },
     Refused {
@@ -314,20 +313,19 @@ impl Reporter {
             Event::BenchmarkEnded {
                 run,
                 status,
-                verdict,
                 path,
                 ..
             } => {
                 if let Some(path) = path {
                     let _ = writeln!(
                         out,
-                        "benchmark {run} {status}: {verdict:?}, report {}",
+                        "benchmark {run} {status}, report {}",
                         path.display()
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "benchmark {run} {status}: {verdict:?}, report unavailable"
+                        "benchmark {run} {status}, report unavailable"
                     );
                 }
             }

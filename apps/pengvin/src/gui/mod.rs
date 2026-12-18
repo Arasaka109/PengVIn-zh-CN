@@ -270,16 +270,20 @@ impl App {
                 })
                 .collect();
             if let Some(app) = APP.with(|app| app.borrow().clone()) {
-                app.show_monitors(monitors);
+                app.show_monitors(monitors, pengvin_linux::drm::connector_display_names);
             }
         });
     }
 
-    fn show_monitors(&self, monitors: Vec<(String, Option<u32>)>) {
+    fn show_monitors(
+        &self,
+        monitors: Vec<(String, Option<u32>)>,
+        names: impl FnOnce() -> std::collections::HashMap<String, String>,
+    ) {
         if self.state.borrow().monitors == monitors {
             return;
         }
-        let names = pengvin_linux::drm::connector_display_names();
+        let names = names();
         {
             let mut state = self.state.borrow_mut();
             state.monitors = monitors;
@@ -396,10 +400,6 @@ impl App {
             };
             app.set_console_mode(if is_series_s { 0 } else { 1 });
             app.set_headline(s(view::headline(snapshot)));
-            let blocked = snapshot.loaded.as_ref().ok()
-                .and_then(|loaded| crate::benchmark::cli::launch_blocker(&loaded.resolved.settings));
-            app.set_benchmark_blocker(s(blocked.unwrap_or_default()));
-            app.set_benchmark_hud(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.hud));
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
             app.set_has_last(last.is_some());
@@ -609,6 +609,9 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
+                    "display.radiance_cache" => !display.load_ray_tracing
+                        || display.ray_tracing == crate::settings::RayTracing::Off
+                        || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),
                     key @ ("display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
                         view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
                     }
@@ -867,10 +870,6 @@ impl App {
         let mut report = match details::read(&path) {
             Ok(report) => report,
             Err(error) => {
-                app.set_benchmark_detail_verdict(s(""));
-                app.set_benchmark_detail_valid(false);
-                app.set_benchmark_detail_reasons(s(""));
-                app.set_benchmark_detail_note(s(""));
                 app.set_benchmark_detail_fps(view::model(Vec::new()));
                 app.set_benchmark_detail_frames(view::model(Vec::new()));
                 app.set_benchmark_detail_bands(view::model(Vec::new()));
@@ -949,10 +948,6 @@ impl App {
         } else {
             format!("{:.1} ms", report.graph.max_ms)
         }));
-        app.set_benchmark_detail_verdict(s(&report.verdict));
-        app.set_benchmark_detail_valid(report.qualifies);
-        app.set_benchmark_detail_reasons(s(report.reasons.join("\n")));
-        app.set_benchmark_detail_note(s(if report.diagnostic { "For diagnostics only." } else { "" }));
         let facts = |facts: Vec<details::Fact>| {
             view::model(
                 facts
@@ -993,7 +988,14 @@ impl App {
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
         app.set_unstable_updates(state.notices.channel == Channel::Unstable);
-        app.set_update_offer(s(if app.get_restart_offered() || state.activity == Activity::Updating { "" } else { state.notices.offer() }));
+        let (commit, notes) = match &state.notices.check {
+            Check::Available(offer) if !app.get_restart_offered() && state.activity != Activity::Updating => {
+                (offer.commit.as_str(), offer.notes.as_str())
+            }
+            _ => ("", ""),
+        };
+        app.set_update_offer(s(commit));
+        app.set_update_notes(s(notes));
         app.set_checking(state.notices.check == Check::Checking);
         app.set_up_to_date(state.notices.check == Check::Current);
         app.set_check_error(s(match &state.notices.check {
@@ -1224,23 +1226,13 @@ impl App {
                         app.set_benchmark_status(s("Benchmark running"));
                     }
                     Said::Event(Event::BenchmarkEnded {
-                        run, status, verdict, path, ..
+                        run, status, path, ..
                     }) => {
-                        let outcome = match &verdict {
-                            crate::benchmark::Verdict::Yes => "valid",
-                            crate::benchmark::Verdict::No { .. } => "invalid",
-                        };
                         let export = path
                             .as_ref()
                             .map_or_else(String::new, |path| format!(", export {}", short(path)));
-                        state.output.line(&format!("benchmark {run}: {status}, verdict {outcome}{export}"));
-                        state.benchmark_report = path.as_ref().map(|_| match verdict {
-                            crate::benchmark::Verdict::Yes => "Valid run. Report saved.",
-                            crate::benchmark::Verdict::No { reasons } if reasons == [crate::benchmark::Reason::Uncertified] => {
-                                "Route check saved. Run again to measure performance."
-                            }
-                            crate::benchmark::Verdict::No { .. } => "Invalid run. Report saved.",
-                        });
+                        state.output.line(&format!("benchmark {run}: {status}{export}"));
+                        state.benchmark_report = path.as_ref().map(|_| "Report saved.");
                         if let Some(message) = state.benchmark_report {
                             app.set_benchmark_status(s(message));
                         }
@@ -1795,8 +1787,8 @@ impl App {
         let mut state = self.state.borrow_mut();
         let switched = state.notices.channel != channel;
         let changed = switched || state.notices.enabled != enabled;
-        if changed {
-            state.notices.enabled = enabled;
+        state.notices.enabled = enabled;
+        if switched {
             state.notices.channel = channel;
             state.notices.check = Check::Idle;
         }
@@ -2034,11 +2026,6 @@ impl App {
             }
             let saved = me.state.borrow_mut().preferences.set_update_channel(channel);
             me.preference_saved(saved);
-        });
-        let me = self.clone();
-        app.on_dismiss_update_notice(move || {
-            me.state.borrow_mut().notices.check = Check::Idle;
-            me.fill_notices();
         });
         let me = self.clone();
         app.on_set_theme(move |theme| me.set_theme(theme));
@@ -2988,15 +2975,16 @@ mod tests {
         let (_surface, _folder, file, app) = settings_window("[display]\nmonitor = \"HDMI-1\"\n", None, "Display");
         let monitor = |name: &str| (name.to_owned(), Some(60));
 
-        app.show_monitors(vec![monitor("DP-3"), monitor("HDMI-1")]);
+        let names = || std::collections::HashMap::from([("DP-3".to_owned(), "Desk".to_owned())]);
+        app.show_monitors(vec![monitor("DP-3"), monitor("HDMI-1")], names);
         let row = item(&app, "display.monitor");
-        assert_eq!(choices(&row), ["Automatic", "DP-3", "HDMI-1"]);
+        assert_eq!(choices(&row), ["Automatic", "Desk", "HDMI-1"]);
         assert_eq!(row.chosen, 2);
 
         // The file's monitor unplugged: it is no longer offered, and a name can be typed instead.
-        app.show_monitors(vec![monitor("DP-3")]);
+        app.show_monitors(vec![monitor("DP-3")], names);
         let row = item(&app, "display.monitor");
-        assert_eq!(choices(&row), ["Automatic", "DP-3", "Custom…"]);
+        assert_eq!(choices(&row), ["Automatic", "Desk", "Custom…"]);
         assert_eq!(row.chosen, -1);
 
         app.choose("display.monitor", 1);

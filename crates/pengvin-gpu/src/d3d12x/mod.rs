@@ -25,6 +25,7 @@ pub(crate) mod card_formats;
 pub(crate) mod indirect;
 pub(crate) mod list;
 mod native;
+mod radiance;
 pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};

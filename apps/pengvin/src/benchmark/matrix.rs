@@ -232,7 +232,6 @@ struct MatrixRow {
     stutter_count: Option<u64>,
     peak_ram_mb: Option<f64>,
     peak_vram_mb: Option<f64>,
-    peak_vram_percent: Option<f64>,
     fg_replay_gpu_mean_ms: Option<f64>,
     fg_replay_gpu_p50_ms: Option<f64>,
     fg_replay_gpu_p95_ms: Option<f64>,
@@ -396,25 +395,12 @@ fn load_fg_replay_metrics(report_path: &Path, map: &mut BTreeMap<String, ReplayM
     }
 }
 
-fn complete(report: &serde_json::Value, fg: bool, manual: bool) -> bool {
-    if f64_at(report, &["statistics", "mean_fps"]).is_none()
-        || report.pointer("/evidence/provenance/frame_generation").and_then(serde_json::Value::as_bool) != Some(fg)
-        || (fg && (f64_at(report, &["shown", "mean_fps"]).is_none()
-            || u64_at(report, &["shown", "generated_frames"]).unwrap_or(0) == 0))
-    {
-        return false;
-    }
-    match report.pointer("/verdict/status").and_then(serde_json::Value::as_str) {
-        Some("yes") => true,
-        Some("no") => report.pointer("/verdict/reasons").and_then(serde_json::Value::as_array).is_some_and(|reasons| {
-            !reasons.is_empty() && reasons.iter().all(|reason| match reason.as_str() {
-                Some("settings_mismatch") => fg,
-                Some("route_unqualified") => manual,
-                _ => false,
-            })
-        }),
-        _ => false,
-    }
+fn complete(report: &serde_json::Value, fg: bool) -> bool {
+    f64_at(report, &["statistics", "mean_fps"]).is_some()
+        && report.pointer("/evidence/provenance/frame_generation").and_then(serde_json::Value::as_bool) == Some(fg)
+        && (!fg
+            || (f64_at(report, &["shown", "mean_fps"]).is_some()
+                && u64_at(report, &["shown", "generated_frames"]).unwrap_or(0) != 0))
 }
 
 pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
@@ -501,9 +487,9 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
                 .unwrap()
                 .apply_args(&mut cap_cmd);
             let cap_status = cap_cmd.status().context("running benchmark FG capture pass")?;
-            if matches!(cap_status.code(), Some(0 | 1))
+            if cap_status.success()
                 && parse_export(&capture_json).is_some_and(|v| {
-                    complete(&v, true, args.route.is_some())
+                    complete(&v, true)
                         && source.matches(v.pointer("/evidence/provenance/upscaler").and_then(serde_json::Value::as_str), &qualities[0])
                 })
                 && std::fs::metadata(&pvfg_path).is_ok_and(|m| m.len() > 64)
@@ -571,8 +557,8 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
                     std::fs::rename(&current, &export_path)?;
                 }
                 let observed_upscaler = parsed.as_ref().and_then(|v| str_at(v, &["evidence", "provenance", "upscaler"]));
-                let ok = status_res.is_ok_and(|s| matches!(s.code(), Some(0 | 1)))
-                    && parsed.as_ref().is_some_and(|v| complete(v, *fg != FgMode::Off, args.route.is_some()));
+                let ok = status_res.is_ok_and(|s| s.success())
+                    && parsed.as_ref().is_some_and(|v| complete(v, *fg != FgMode::Off));
                 let measured = parsed.as_ref().and_then(measured_segment);
                 let replay = replay_map.get(&fg.label());
                 let vis_key_full = format!("{}-{q_label}", upscaler.label());
@@ -631,9 +617,6 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
                         .as_ref()
                         .and_then(|v| u64_at(v, &["statistics", "sampled_peak_vram_bytes"]))
                         .map(|b| b as f64 / (1024.0 * 1024.0)),
-                    peak_vram_percent: parsed
-                        .as_ref()
-                        .and_then(|v| f64_at(v, &["evidence", "checks", "peak_vram_percent"])),
                     fg_replay_gpu_mean_ms: replay.map(|r| r.gpu_ms_mean),
                     fg_replay_gpu_p50_ms: replay.map(|r| r.gpu_ms_p50),
                     fg_replay_gpu_p95_ms: replay.map(|r| r.gpu_ms_p95),
@@ -866,14 +849,14 @@ fn write_outputs(out_dir: &Path, rows: &[MatrixRow], rankings: &MatrixRankings) 
 
     let csv_path = out_dir.join("matrix-report.csv");
     let mut csv = String::from(
-        "label,upscaler,observed_upscaler,quality,fg,status,composite_score,pareto_optimal,base_fps,base_1pct_low,base_0_1pct_low,base_median_ms,base_p99_ms,base_max_ms,shown_fps,shown_1pct_low,shown_0_1pct_low,shown_median_ms,shown_p99_ms,shown_max_ms,pacing_jitter_ms,pacing_p95_delta_ms,generated_frames,cpu_busy_avg_ms,gpu_busy_avg_ms,gfx_busy_avg_ms,composition_gpu_avg_ms,stutter_count,peak_ram_mb,peak_vram_mb,peak_vram_percent,upscaler_psnr_db,upscaler_ssim,upscaler_vmaf,upscaler_mae,fg_replay_gpu_mean_ms,fg_replay_gpu_p50_ms,fg_replay_gpu_p95_ms,fg_replay_gpu_p99_ms,fg_gt_psnr_db,fg_gt_ssim,fg_gt_vmaf,fg_gt_mae\n",
+        "label,upscaler,observed_upscaler,quality,fg,status,composite_score,pareto_optimal,base_fps,base_1pct_low,base_0_1pct_low,base_median_ms,base_p99_ms,base_max_ms,shown_fps,shown_1pct_low,shown_0_1pct_low,shown_median_ms,shown_p99_ms,shown_max_ms,pacing_jitter_ms,pacing_p95_delta_ms,generated_frames,cpu_busy_avg_ms,gpu_busy_avg_ms,gfx_busy_avg_ms,composition_gpu_avg_ms,stutter_count,peak_ram_mb,peak_vram_mb,upscaler_psnr_db,upscaler_ssim,upscaler_vmaf,upscaler_mae,fg_replay_gpu_mean_ms,fg_replay_gpu_p50_ms,fg_replay_gpu_p95_ms,fg_replay_gpu_p99_ms,fg_gt_psnr_db,fg_gt_ssim,fg_gt_vmaf,fg_gt_mae\n",
     );
     for r in rows {
         let opt = |v: Option<f64>| v.map_or_else(String::new, |x| format!("{x:.4}"));
         let opt_u = |v: Option<u64>| v.map_or_else(String::new, |x| x.to_string());
         let obs = r.observed_upscaler.as_deref().unwrap_or("");
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             r.label,
             r.upscaler,
             obs,
@@ -904,7 +887,6 @@ fn write_outputs(out_dir: &Path, rows: &[MatrixRow], rankings: &MatrixRankings) 
             opt_u(r.stutter_count),
             opt(r.peak_ram_mb),
             opt(r.peak_vram_mb),
-            opt(r.peak_vram_percent),
             opt(r.upscaler_psnr_db),
             opt(r.upscaler_ssim),
             opt(r.upscaler_vmaf),
@@ -960,7 +942,6 @@ mod tests {
             stutter_count: Some(0),
             peak_ram_mb: None,
             peak_vram_mb: None,
-            peak_vram_percent: None,
             fg_replay_gpu_mean_ms: fg_ms,
             fg_replay_gpu_p50_ms: None,
             fg_replay_gpu_p95_ms: None,

@@ -1452,31 +1452,12 @@ fn row_sid(node: usize) -> Option<u32> {
     find_row_sid_by_lca(node)
 }
 
-fn benchmark_state() -> BenchmarkAvailability {
-    let reason = if let Some(why) = crate::benchmark::cli::blocker(crate::settings::get()) {
-        why
-    } else if !crate::title::depth_of_field_active() || !crate::settings::get().display.depth_of_field {
-        "Enable Depth of Field and restart before benchmarking."
-    } else if draft::picked_lod_scale() {
-        "Restart after changing Level of Detail before benchmarking."
-    } else if draft::upscaling_changed() {
-        "Restore the original upscaler and quality before benchmarking."
-    } else if draft::graphics_changed() {
-        "Restore the original graphics settings and resolution before benchmarking."
-    } else if draft::display_changed() {
-        "Restore window mode, VSync, frame rate and low latency before benchmarking."
-    } else {
-        return benchmark_availability();
-    };
-    BenchmarkAvailability::Unavailable(reason.to_owned())
-}
-
 fn handle_action_hash(h: u32) -> bool {
     match h {
         ACT_RUN_BENCHMARK => {
             let active = is_active();
             let pause_open = super::menu::pause_is_open();
-            if active && pause_open && matches!(benchmark_state(), BenchmarkAvailability::Available) {
+            if active && pause_open && matches!(benchmark_availability(), BenchmarkAvailability::Available) {
                 tracing::info!(target: "pengvin_menu", active, pause_open, "Pause menu: Run benchmark selected");
                 pengvin_hle::dismiss_benchmark_pause(|| {
                     is_active() || super::menu::pause_is_open()
@@ -3332,7 +3313,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
         match tab_id {
             TAB_GENERAL_ID => {
                 let benchmark = get_sec(items, &SectionKey { hash: H_SEC_BENCHMARK, sort_order: 110 });
-                push_item_to_section(base, benchmark, new_benchmark_item(benchmark_state()));
+                push_item_to_section(base, benchmark, new_benchmark_item(benchmark_availability()));
                 let game = get_sec(items, &SectionKey { hash: H_SEC_GAME, sort_order: 100 });
                 for key in ["audio.mute", "audio.speakers", "title.skip_bink", "title.add_ons", "title.first_person", "title.splash"] {
                     push_listed(base, game, key);

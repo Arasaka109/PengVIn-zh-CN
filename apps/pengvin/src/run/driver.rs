@@ -20,9 +20,9 @@ pub(crate) fn rdna4(gpu: &Gpu) -> bool {
         .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
 }
 
-pub(crate) fn rdna3(gpu: &Gpu) -> bool {
+pub(crate) fn rdna2_or_3(gpu: &Gpu) -> bool {
     gpu.device_id()
-        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
+        .is_some_and(|id| matches!(MenuFacts::resolve(gpu.vendor, id, "").rdna, Rdna::Rdna2 | Rdna::Rdna3))
 }
 
 pub(crate) fn nvidia_version_text() -> Option<String> {
@@ -51,24 +51,50 @@ impl Driver {
     }
 
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
+        let preferred = Self::preferred(settings, gpus);
+        if settings.driver.vulkan != Vulkan::Auto
+            || settings.driver.gpu.is_some()
+            || settings.driver.overrides_icd()
+            || preferred.family != Family::Radv
+            || preferred.icd.as_ref().is_none_or(|icd| icd.is_file())
+        {
+            return preferred;
+        }
+        let bound = gpus.iter().any(|gpu| {
+            gpu.vendor == NVIDIA
+                && gpu.sysfs.join("driver").read_link().is_ok_and(|path| path.ends_with("nvidia"))
+        });
+        let fallback = Self::nvidia("patched RADV missing, NVIDIA driver available");
+        if bound && fallback.icd.is_some() { fallback } else { preferred }
+    }
+
+    fn nvidia(reason: &str) -> Self {
+        Self {
+            family: Family::Nvidia,
+            icd: Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()),
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub fn preferred(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,
             icd,
-            reason: reason.to_owned(),
-        };
-        let nvidia = |reason: &str| Self {
-            family: Family::Nvidia,
-            icd: Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()),
             reason: reason.to_owned(),
         };
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
         match &settings.driver.vulkan {
             Vulkan::Radv => named(Family::Radv, patched, "driver.vulkan"),
-            Vulkan::Host if has_nvidia() => nvidia("driver.vulkan"),
+            Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
             Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
+                match settings.driver.gpu.map(|card| card.vendor) {
+                    Some(NVIDIA) => return Self::nvidia("driver.gpu"),
+                    Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
+                    _ => {}
+                }
                 let boot = gpus.iter().find(|gpu| gpu.boot).map(|gpu| gpu.vendor);
                 let largest = gpus
                     .iter()
@@ -76,11 +102,11 @@ impl Driver {
                     .max_by_key(|gpu| gpu.memory)
                     .map(|gpu| gpu.vendor);
                 match (boot, largest) {
-                    (Some(NVIDIA), _) => nvidia("primary NVIDIA GPU"),
+                    (Some(NVIDIA), _) => Self::nvidia("primary NVIDIA GPU"),
                     (Some(AMD), _) => named(Family::Radv, patched, "primary AMD GPU"),
-                    (_, Some(NVIDIA)) => nvidia("largest GPU is NVIDIA"),
+                    (_, Some(NVIDIA)) => Self::nvidia("largest GPU is NVIDIA"),
                     (_, Some(AMD)) => named(Family::Radv, patched, "largest GPU is AMD"),
-                    _ if has_nvidia() => nvidia("NVIDIA GPU detected"),
+                    _ if has_nvidia() => Self::nvidia("NVIDIA GPU detected"),
                     _ => named(Family::Radv, patched, "no NVIDIA GPU detected"),
                 }
             }

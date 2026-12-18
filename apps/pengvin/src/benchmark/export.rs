@@ -3,12 +3,11 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::{Error, EventKind, Evidence, GpuTimingStatus, PresentOutcome, Report, SCHEMA_VERSION, Segment, Verdict, stats};
+use super::{Error, EventKind, Evidence, GpuTimingStatus, PresentOutcome, Report, SCHEMA_VERSION, Segment, stats};
 
-const REPORT_KEYS: [&str; 9] = [
+const REPORT_KEYS: [&str; 8] = [
     "schema_version",
     "evidence",
-    "verdict",
     "statistics",
     "shown",
     "diagnosis",
@@ -29,14 +28,12 @@ const SHOWN_STATISTICS_KEYS: [&str; 11] = [
     "pacing_jitter_ms",
     "pacing_p95_delta_ms",
 ];
-const EVIDENCE_KEYS: [&str; 8] = [
+const EVIDENCE_KEYS: [&str; 6] = [
     "run_id",
     "route_hash",
     "clock",
     "provenance",
     "launch_snapshot",
-    "checks",
-    "requirements",
     "events",
 ];
 const PROVENANCE_KEYS: [&str; 13] = [
@@ -54,9 +51,12 @@ const PROVENANCE_KEYS: [&str; 13] = [
     "upscaler",
     "frame_generation",
 ];
-const REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
-const QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
-const VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
+const BEFORE_SCHEMA_5_REPORT_KEYS: [&str; 1] = ["verdict"];
+const BEFORE_SCHEMA_5_EVIDENCE_KEYS: [&str; 2] = ["checks", "requirements"];
+const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
+const BEFORE_SCHEMA_5_REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
+const BEFORE_SCHEMA_5_QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
+const BEFORE_SCHEMA_5_VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
 const EVENT_KEYS: [&str; 16] = [
     "seq",
     "at_ns",
@@ -91,7 +91,7 @@ const TIMING_SUMMARY_KEYS: [&str; 11] = [
 ];
 const DURATION_KEYS: [&str; 4] = ["count", "min", "avg", "max"];
 const WORK_KEYS: [&str; 4] = ["draws", "urgent_compiles", "urgent_links", "hold_ns"];
-const CHECK_KEYS: [&str; 6] = [
+const BEFORE_SCHEMA_5_CHECK_KEYS: [&str; 6] = [
     "instruments_off",
     "card_faults",
     "peak_psi_some_avg10",
@@ -129,7 +129,7 @@ const SEGMENT_KEYS: [&str; 8] = [
     "timing",
 ];
 const FRAME_KEYS: [&str; 4] = ["present_id", "at_ns", "interval_ns", "work"];
-const STATISTICS_KEYS: [&str; 11] = [
+const STATISTICS_KEYS: [&str; 10] = [
     "interval_count",
     "mean_fps",
     "low_1_percent_fps",
@@ -140,7 +140,6 @@ const STATISTICS_KEYS: [&str; 11] = [
     "max_frame_ms",
     "sampled_peak_ram_bytes",
     "sampled_peak_vram_bytes",
-    "diagnostic",
 ];
 const MAX_TEXT: usize = 160;
 const NOT_AN_EXPORT: &str = "not a shareable benchmark export";
@@ -201,30 +200,22 @@ fn persist(bytes: &[u8], destination: &Path) -> Result<(), Error> {
 }
 
 /// Confirms `bytes` is the shareable export of `run_id`, not a session or settings snapshot that
-/// happens to sit in the benchmark folder. The version, the verdict and the run the evidence
-/// belongs to must match, and the document must carry only what the shareable export may publish.
+/// happens to sit in the benchmark folder. The version and the run the evidence belongs to must
+/// match, and the document must carry only what the shareable export may publish.
 pub(crate) fn validated_export(bytes: &[u8], run_id: &str) -> Result<(), String> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("{NOT_AN_EXPORT}: {error}"))?;
     let report = value.as_object().ok_or_else(|| NOT_AN_EXPORT.to_owned())?;
-    let versioned = report.get("schema_version").is_some_and(Value::is_number);
-    let status = report
-        .get("verdict")
-        .and_then(Value::as_object)
-        .and_then(|verdict| verdict.get("status"))
-        .and_then(Value::as_str);
+    let version = report.get("schema_version").and_then(Value::as_u64);
     let evidence_run = report
         .get("evidence")
         .and_then(Value::as_object)
         .and_then(|evidence| evidence.get("run_id"))
         .and_then(Value::as_str);
-    let recognised = versioned
-        && matches!(status, Some("yes" | "no" | "not_shown"))
-        && evidence_run == Some(run_id);
-    if !recognised {
+    let Some(version) = version.filter(|_| evidence_run == Some(run_id)) else {
         return Err(NOT_AN_EXPORT.to_owned());
-    }
-    check_allowlist(&value).map_err(|error| format!("{NOT_AN_EXPORT}: {error}"))?;
+    };
+    check_allowlist(&value, version < u64::from(SCHEMA_VERSION)).map_err(|error| format!("{NOT_AN_EXPORT}: {error}"))?;
     check_text(&value).map_err(|error| format!("{NOT_AN_EXPORT}: {error}"))?;
     Ok(())
 }
@@ -236,9 +227,6 @@ pub(super) fn shareable(report: &Report) -> Result<Value, Error> {
             "schema version {} is not {SCHEMA_VERSION}",
             report.schema_version
         )));
-    }
-    if report.verdict == Verdict::Yes && report.statistics.is_none() {
-        return Err(invalid("a yes verdict without its statistics".to_owned()));
     }
     if report
         .evidence
@@ -253,26 +241,10 @@ pub(super) fn shareable(report: &Report) -> Result<Value, Error> {
     let mut value = serde_json::to_value(report).map_err(Error::Json)?;
     let hud = hud_timing(&report.evidence);
     let levels = report.evidence.hud_run().map_or(&[][..], |(levels, _)| levels);
-    if report.verdict == Verdict::Yes && (!hud.complete() || levels.len() != 1) {
-        return Err(invalid("a yes verdict without complete HUD timing".into()));
-    }
     value["lows_definition"] = pengvin_core::bench_stats::LOWS_DEFINITION.into();
     value["hud"] = serde_json::json!({ "levels": levels, "overhead_included": true });
     value["timing"] = serde_json::json!({ "hud": hud });
-    value["evidence"]["checks"] =
-        serde_json::to_value(report.evidence.checks.observed()).map_err(Error::Json)?;
     let diagnosis = stats::diagnose(&report.evidence);
-    if report.verdict != Verdict::Yes {
-        let measured = diagnosis
-            .segments
-            .iter()
-            .find(|segment| segment.segment == Segment::Measured)
-            .and_then(|segment| segment.statistics.as_ref());
-        value["statistics"] = serde_json::to_value(measured).map_err(Error::Json)?;
-        if measured.is_some() {
-            value["statistics"]["diagnostic"] = Value::Bool(true);
-        }
-    }
     if let Some(shown) = stats::summarize_shown(&report.evidence) {
         value["shown"] = serde_json::to_value(&shown).map_err(Error::Json)?;
     }
@@ -281,22 +253,16 @@ pub(super) fn shareable(report: &Report) -> Result<Value, Error> {
         value["diagnosis"]["segments"][index]["timing"] =
             segment_timing(&report.evidence, segment.segment);
     }
-    check_allowlist(&value)?;
+    check_allowlist(&value, false)?;
     check_text(&value)?;
     Ok(value)
 }
 
 #[derive(serde::Serialize, Default)]
-pub(crate) struct HudTiming {
+struct HudTiming {
     cpu_present_ns: Option<HudDuration>,
     cpu_sampler_ns: Option<HudDuration>,
     gpu_compose_ns: Option<HudDuration>,
-}
-
-impl HudTiming {
-    pub(crate) fn complete(&self) -> bool {
-        self.cpu_present_ns.is_some() && self.cpu_sampler_ns.is_some() && self.gpu_compose_ns.is_some()
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -321,7 +287,7 @@ impl HudDuration {
     }
 }
 
-pub(crate) fn hud_timing(evidence: &Evidence) -> HudTiming {
+fn hud_timing(evidence: &Evidence) -> HudTiming {
     let Some((start, end)) = stats::measured_window(evidence) else {
         return HudTiming::default();
     };
@@ -446,9 +412,17 @@ fn segment_timing(evidence: &Evidence, segment: Segment) -> Value {
     })
 }
 
-fn check_allowlist(value: &Value) -> Result<(), Error> {
+fn check_allowlist(value: &Value, before_schema_5: bool) -> Result<(), Error> {
     let report = object(value, "the report")?;
-    allowed(report, &REPORT_KEYS, "the report")?;
+    let or_older = |keys: &[&'static str], older: &[&'static str]| {
+        let mut keys = keys.to_vec();
+        if before_schema_5 {
+            keys.extend_from_slice(older);
+        }
+        keys
+    };
+    allowed(report, &or_older(&REPORT_KEYS, &BEFORE_SCHEMA_5_REPORT_KEYS), "the report")?;
+    let statistics_keys = or_older(&STATISTICS_KEYS, &BEFORE_SCHEMA_5_STATISTICS_KEYS);
     let hud = object(member(report, "hud")?, "hud")?;
     allowed(hud, &["levels", "overhead_included"], "hud")?;
     allow_array_entries(hud, "levels", &["at_ns", "level"])?;
@@ -460,7 +434,7 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
         allow_optional(hud_timing, metric, &HUD_DURATION_KEYS)?;
     }
     let evidence = object(member(report, "evidence")?, "evidence")?;
-    allowed(evidence, &EVIDENCE_KEYS, "evidence")?;
+    allowed(evidence, &or_older(&EVIDENCE_KEYS, &BEFORE_SCHEMA_5_EVIDENCE_KEYS), "evidence")?;
     let provenance = object(member(evidence, "provenance")?, "provenance")?;
     allowed(provenance, &PROVENANCE_KEYS, "provenance")?;
     allow_optional(provenance, "shader_object_cache", &["key", "listed"])?;
@@ -475,15 +449,15 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
             return Err(invalid("invalid shader-object cache observation".into()));
         }
     }
-    let checks = object(member(evidence, "checks")?, "checks")?;
-    allowed(checks, &CHECK_KEYS, "checks")?;
-    allow_optional(checks, "peak_gtt", &["status", "percent"])?;
-    let requirements = object(member(evidence, "requirements")?, "requirements")?;
-    allowed(requirements, &REQUIREMENTS_KEYS, "requirements")?;
-    let qualification = object(member(requirements, "qualification")?, "qualification")?;
-    allowed(qualification, &QUALIFICATION_KEYS, "qualification")?;
-    let verdict = object(member(report, "verdict")?, "verdict")?;
-    allowed(verdict, &VERDICT_KEYS, "verdict")?;
+    allow_optional(evidence, "checks", &BEFORE_SCHEMA_5_CHECK_KEYS)?;
+    if let Some(checks) = evidence.get("checks").and_then(Value::as_object) {
+        allow_optional(checks, "peak_gtt", &["status", "percent"])?;
+    }
+    allow_optional(evidence, "requirements", &BEFORE_SCHEMA_5_REQUIREMENTS_KEYS)?;
+    if let Some(requirements) = evidence.get("requirements").and_then(Value::as_object) {
+        allow_optional(requirements, "qualification", &BEFORE_SCHEMA_5_QUALIFICATION_KEYS)?;
+    }
+    allow_optional(report, "verdict", &BEFORE_SCHEMA_5_VERDICT_KEYS)?;
     let events = member(evidence, "events")?
         .as_array()
         .ok_or_else(|| invalid("evidence events are not a list".to_owned()))?;
@@ -522,7 +496,7 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
     for segment in segments {
         let segment = object(segment, "a segment diagnosis")?;
         allowed(segment, &SEGMENT_KEYS, "a segment diagnosis")?;
-        check_statistics(segment)?;
+        check_statistics(segment, &statistics_keys)?;
         allow_optional(segment, "timing", &TIMING_SUMMARY_KEYS)?;
         if let Some(timing) = segment.get("timing").and_then(Value::as_object) {
             for metric in &TIMING_SUMMARY_KEYS[..6] {
@@ -540,7 +514,7 @@ fn check_allowlist(value: &Value) -> Result<(), Error> {
         }
     }
     allow_optional(report, "shown", &SHOWN_STATISTICS_KEYS)?;
-    check_statistics(report)
+    check_statistics(report, &statistics_keys)
 }
 
 fn allow_array_entries(parent: &Map<String, Value>, key: &str, keys: &[&str]) -> Result<(), Error> {
@@ -560,21 +534,10 @@ fn allow_optional(parent: &Map<String, Value>, key: &str, keys: &[&str]) -> Resu
     Ok(())
 }
 
-fn check_statistics(parent: &Map<String, Value>) -> Result<(), Error> {
+fn check_statistics(parent: &Map<String, Value>, keys: &[&str]) -> Result<(), Error> {
     if let Some(statistics) = parent.get("statistics").filter(|value| !value.is_null()) {
         let statistics = object(statistics, "statistics")?;
-        allowed(statistics, &STATISTICS_KEYS, "statistics")?;
-        if let Some(label) = statistics.get("diagnostic")
-            && (label != &Value::Bool(true)
-                || !matches!(
-                    parent
-                        .get("verdict")
-                        .and_then(|verdict| verdict["status"].as_str()),
-                    Some("no" | "not_shown")
-                ))
-        {
-            return Err(invalid("invalid diagnostic statistics label".to_owned()));
-        }
+        allowed(statistics, keys, "statistics")?;
         for key in ["mean_fps", "median_frame_ms", "max_frame_ms"] {
             number(statistics, key)?;
         }
@@ -650,8 +613,7 @@ mod tests {
     use super::*;
     use crate::benchmark::{
         CacheState, Clock, Event, EventKind, Evidence, MonotonicNs, PresentId, PresentOutcome,
-        Provenance, Requirements, RouteHash, RouteQualification, RunChecks, RunId, Segment,
-        Statistics, provenance,
+        Provenance, RouteHash, RunId, Segment, Statistics, provenance,
     };
 
     fn report() -> Report {
@@ -662,7 +624,6 @@ mod tests {
                 route_hash: Some(RouteHash("ab".repeat(32))),
                 clock: Clock::Monotonic,
                 launch_snapshot: None,
-                checks: RunChecks::default(),
                 provenance: Provenance {
                     pengvin_revision: Some("35f2ffaf".to_owned()),
                     pengvin_dirty: Some(false),
@@ -677,12 +638,6 @@ mod tests {
                     output_extent_px: Some([3840, 2160]),
                     upscaler: Some("quality".to_owned()),
                     frame_generation: Some(false),
-                },
-                requirements: Requirements {
-                    route_hash: RouteHash("ab".repeat(32)),
-                    qualification: RouteQualification::Passed {
-                        geometry_hash: "cd".repeat(32),
-                    },
                 },
                 events: vec![
                     Event {
@@ -704,9 +659,6 @@ mod tests {
                     },
                 ],
             },
-            verdict: Verdict::No {
-                reasons: vec![crate::benchmark::Reason::MissingRunEnd],
-            },
             statistics: None,
         }
     }
@@ -727,42 +679,18 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_export_requires_unlabelled_statistics() {
-        let mut report = report();
-        report.evidence = stats::test_fixture::complete_run(&[16, 20]);
-        report.verdict = Verdict::Yes;
-
-        assert!(shareable(&report).is_err());
-        report.statistics = Some(statistics());
-        let json = shareable(&report).unwrap();
-        assert!(json["statistics"].get("diagnostic").is_none());
-    }
-
-    #[test]
-    fn nonpassing_exports_label_statistics_only_when_measured_intervals_exist() {
+    fn statistics_are_exported_only_when_measured_intervals_exist() {
         use crate::benchmark::{cli, stats::test_fixture::complete_run};
 
-        for faults in [Some(1), None] {
-            for intervals in [&[16][..], &[]] {
-                let mut evidence = complete_run(intervals);
-                evidence.checks.card_faults = faults;
+        for intervals in [&[16][..], &[]] {
+            let report = cli::report(complete_run(intervals));
+            let json = shareable(&report).unwrap();
 
-                let (mut report, _) = cli::report(evidence, cli::Status::Completed).unwrap();
-                let json = shareable(&report).unwrap();
-
-                assert_eq!(json["verdict"]["status"], "no");
-                if intervals.is_empty() {
-                    assert!(report.statistics.is_none());
-                    assert_eq!(json["statistics"], Value::Null);
-                } else {
-                    assert_eq!(report.statistics.as_ref().unwrap().interval_count, 1);
-                    assert_eq!(json["statistics"]["diagnostic"], true);
-                    assert_eq!(json["statistics"]["interval_count"], 1);
-                    assert_eq!(json["statistics"]["max_frame_ms"], 16.0);
-                }
-                report.statistics = None;
-                let legacy_export = shareable(&report).unwrap();
-                assert_eq!(legacy_export["statistics"], json["statistics"]);
+            if intervals.is_empty() {
+                assert_eq!(json["statistics"], Value::Null);
+            } else {
+                assert_eq!(json["statistics"]["interval_count"], 1);
+                assert_eq!(json["statistics"]["max_frame_ms"], 16.0);
             }
         }
     }
@@ -771,12 +699,12 @@ mod tests {
     fn an_extra_key_is_refused_by_the_allowlist() {
         let mut value = shareable(&report()).unwrap();
         value["evidence"]["provenance"]["hostname"] = Value::String("bench-host".to_owned());
-        assert!(check_allowlist(&value).is_err());
+        assert!(check_allowlist(&value, false).is_err());
         value["evidence"]["provenance"]
             .as_object_mut()
             .unwrap()
             .remove("hostname");
-        assert!(check_allowlist(&value).is_ok());
+        assert!(check_allowlist(&value, false).is_ok());
     }
 
     #[test]
@@ -793,10 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_report_with_a_non_finite_statistic_is_refused() {
+    fn a_report_with_a_non_finite_statistic_is_refused() {
         let mut report = report();
         report.evidence = stats::test_fixture::complete_run(&[16, 20]);
-        report.verdict = Verdict::Yes;
         let mut stats = statistics();
         stats.mean_fps = f64::NAN;
         report.statistics = Some(stats);
@@ -804,11 +731,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_four_reports_hud_cost_only_for_the_measured_window() {
+    fn the_export_reports_hud_cost_only_for_the_measured_window() {
         let mut report = report();
         report.evidence = stats::test_fixture::complete_run(&[16, 20]);
         let json = shareable(&report).unwrap();
-        assert_eq!(json["schema_version"], 4);
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
         assert_eq!(json["lows_definition"], pengvin_core::bench_stats::LOWS_DEFINITION);
         assert_eq!(json["hud"]["overhead_included"], true);
         assert_eq!(json["hud"]["levels"][0]["level"], "ultra");
@@ -912,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disqualified_export_keeps_segment_work_worst_frames_and_known_loss() {
+    fn the_export_keeps_segment_work_worst_frames_and_known_loss() {
         use crate::benchmark::stats::test_fixture::complete_run;
         use pengvin_gpu::frame::{PresentOutcome as GpuOutcome, PresentSample};
 
@@ -952,11 +879,9 @@ mod tests {
             panic!("expected fixture flush");
         };
         *lost_events = 7;
-        report.verdict = crate::benchmark::validity::evaluate(&report.evidence).unwrap();
+        report.statistics = stats::measured(&report.evidence);
 
         let json = shareable(&report).unwrap();
-        assert_eq!(json["verdict"]["status"], "no");
-        assert_eq!(json["statistics"]["diagnostic"], true);
         assert_eq!(json["statistics"]["interval_count"], 11);
         assert_eq!(json["diagnosis"]["reported_lost_events"], 7);
         let segments = json["diagnosis"]["segments"].as_array().unwrap();
@@ -981,29 +906,5 @@ mod tests {
         assert_eq!(worst[0]["present_id"], 4);
         assert_eq!(worst[0]["interval_ns"], 200_000_000);
         assert_eq!(worst[0]["work"]["urgent_links"], 3);
-    }
-
-    #[test]
-    fn gtt_export_distinguishes_unavailable_measurements_from_non_applicability() {
-        use crate::benchmark::Gtt;
-
-        let cases = [
-            (None, Value::Null),
-            (Some(Gtt::Measured { percent: f64::NAN }), Value::Null),
-            (
-                Some(Gtt::NotApplicable),
-                serde_json::json!({"status":"not_applicable"}),
-            ),
-            (
-                Some(Gtt::Measured { percent: 90.0 }),
-                serde_json::json!({"status":"measured","percent":90.0}),
-            ),
-        ];
-        for (peak_gtt, expected) in cases {
-            let mut report = report();
-            report.evidence.checks.peak_gtt = peak_gtt;
-            let json = shareable(&report).unwrap();
-            assert_eq!(json["evidence"]["checks"]["peak_gtt"], expected);
-        }
     }
 }

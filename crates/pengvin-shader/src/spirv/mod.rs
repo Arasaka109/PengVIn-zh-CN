@@ -1224,6 +1224,54 @@ pub fn barrier_shape(code: &[u8], wave64: bool, stage: ShaderStage) -> Result<(B
     Ok((console, cfg.barrier_paths(&left_out)))
 }
 
+pub fn full_compute_waves([x, y, z]: [u32; 3]) -> bool {
+    let threads = x.saturating_mul(y).saturating_mul(z);
+    threads != 0 && threads.is_multiple_of(64)
+}
+
+pub fn independent_lanes(words: &[u32]) -> bool {
+    use ops::*;
+    let [SPIRV_MAGIC, _, _, _, _, body @ ..] = words else { return false };
+    let mut instructions = body;
+    let mut whole = false;
+    let mut glsl = None;
+    let mut raw = None;
+    while let Some(&inst) = instructions.first() {
+        let count = (inst >> 16) as usize;
+        let Some((op, rest)) = instructions.split_at_checked(count) else { return false };
+        if count == 0 {
+            return false;
+        }
+        match (inst & 0xffff, op) {
+            (OP_EXT_INST_IMPORT, [_, id, name @ ..]) => {
+                let bytes = name.iter().flat_map(|word| word.to_le_bytes()).take_while(|&b| b != 0);
+                if bytes.clone().eq(RADV_RAW_DESC_EXT_NAME.bytes()) {
+                    raw = Some(*id);
+                } else if bytes.eq("GLSL.std.450".bytes()) {
+                    glsl = Some(*id);
+                } else {
+                    return false;
+                }
+            }
+            (OP_EXT_INST, [_, _, _, set, _, ..]) if glsl == Some(*set) => {}
+            (OP_EXT_INST, [_, _, _, set, RADV_RAW_DESC_SAMPLE..=RADV_RAW_DESC_UAV_STORE
+                | RADV_RAW_DESC_BUFFER_LOAD | RADV_RAW_DESC_BUFFER_STORE, ..]) if raw == Some(*set) => {}
+            (OP_CAPABILITY, [_, CAP_SHADER | CAP_FLOAT16 | CAP_FLOAT64 | CAP_INT64 | CAP_INT16 | CAP_INT8
+                | CAP_STORAGE_BUFFER_16BIT_ACCESS | CAP_STORAGE_BUFFER_8BIT_ACCESS | CAP_DENORM_FLUSH_TO_ZERO
+                | CAP_SIGNED_ZERO_INF_NAN_PRESERVE | CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]) => {}
+            (OP_EXT_INST | OP_CAPABILITY | OP_CONTROL_BARRIER..=242 | 259..=271 | 318..=319 | 333..=366, _) => return false,
+            (OP_DECORATE, [_, _, DEC_BUILTIN, 36..=41 | 4416..=4420])
+            | (OP_MEMBER_DECORATE, [_, _, _, DEC_BUILTIN, 36..=41 | 4416..=4420]) => return false,
+            (OP_EXECUTION_MODE, [_, _, EXEC_MODE_LOCAL_SIZE, x, y, z]) => {
+                whole = full_compute_waves([*x, *y, *z]);
+            }
+            _ => {}
+        }
+        instructions = rest;
+    }
+    whole
+}
+
 #[doc(hidden)]
 pub fn compute_group_splits(code: &[u8], wave64: bool, rsrc2: u32) -> Result<Vec<(usize, &'static str)>, SpirvError> {
     let cfg = cfg::Cfg::build(code, wave64, 0)?;

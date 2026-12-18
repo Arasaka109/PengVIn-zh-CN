@@ -144,6 +144,22 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    cloud_density("cloud_density.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: cloud_density::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    cloud_density_gfx11("cloud_density.comp", ["-DPENGVIN_GFX11"]) {
+        stage: Compute(Raw, F32),
+        matches: cloud_density_gfx11::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
     ray_bin_offsets("ray_bin_offsets.comp", []) {
         stage: Compute(Wave64, Integer),
         matches: ray_bin_offsets::matches,
@@ -152,11 +168,27 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    radix_scatter("radix_scatter.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: radix_scatter::matches,
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 264,
+        uses_raw_desc: true,
+    }
+
     s13("s13.comp", []) {
         stage: Compute(Hybrid, F32),
         matches: s13::matches,
         architectures: &[Architecture::Rdna4, Architecture::Nvidia],
         lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    fluid_projection("fluid_projection.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: fluid_projection::matches,
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 216,
         uses_raw_desc: true,
     }
 
@@ -276,6 +308,15 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+    }
+
+    terrain_material("terrain_material.frag", []) {
+        stage: Pixel(Quad, F32),
+        matches: terrain_material::matches,
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
     }
 
     deferred_textured_alpha_clip_mesh("deferred_textured_alpha_clip.mesh", []) {
@@ -398,6 +439,24 @@ shaders! {
         architectures: &[Architecture::Nvidia],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    foliage("foliage.frag", ["-DCAMERA=320u", "-DJITTER=192u"]) {
+        stage: Pixel(Quad, F32),
+        matches: foliage::matches,
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    animated_foliage("foliage.frag", ["-DCAMERA=384u", "-DJITTER=224u"]) {
+        stage: Pixel(Quad, F32),
+        matches: animated_foliage::matches,
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
     }
 
     prop_foliage_deferred_mesh_gfx103("prop_foliage_deferred.mesh", []) {

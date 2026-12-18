@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::session::ResultsPresentation;
 use crate::benchmark::{
-    Event, EventKind, FocusLoss, Gtt, HudSamplerSpan, MonotonicNs, RouteHash, RunOutcome, Segment,
+    Event, EventKind, FocusLoss, HudSamplerSpan, MonotonicNs, RouteHash, RunOutcome, Segment,
     measured_hud_levels,
 };
 
@@ -74,8 +74,6 @@ pub enum Message {
     BenchmarkStartupTimedOut,
     /// The title lost a run before its flush was written: the host ends that attempt with what it has.
     BenchmarkAbandoned,
-    /// Sent at a run's start: whether the display or pacing the PengVIn page applied differs from boot.
-    BenchmarkDisplayChanged { changed: bool },
     BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
     Started,
     Progress(Progress),
@@ -111,12 +109,6 @@ pub enum Message {
     },
     BenchmarkEvent {
         event: Event,
-    },
-    BenchmarkMemory {
-        event: Event,
-        psi: Option<f64>,
-        vram: Option<f64>,
-        gtt: Option<Gtt>,
     },
     BenchmarkFlush {
         seq: u64,
@@ -650,7 +642,7 @@ impl BenchmarkSink {
                 {
                     run.peak_vram = run.peak_vram.max(sample.process_vram);
                     run.next_memory = Instant::now() + Duration::from_secs(1);
-                    let message = Message::BenchmarkMemory {
+                    let message = Message::BenchmarkEvent {
                         event: Event {
                             seq: next_seq(),
                             at_ns: self.elapsed(),
@@ -659,9 +651,6 @@ impl BenchmarkSink {
                                 vram_bytes: sample.process_vram,
                             },
                         },
-                        psi: sample.psi,
-                        vram: sample.vram,
-                        gtt: sample.gtt,
                     };
                     drop(state);
                     self.send_unlocked(writing, &id, vec![message]);
@@ -715,22 +704,11 @@ fn start_run(start: &BenchmarkStart<'_>) {
         launch,
         shader_object_cache: shader_object_cache.cloned(),
     });
-    let changed = display_changed(
-        pengvin_win32::window::fullscreen_changed(),
-        crate::pengvin_menu::enabled(),
-        crate::pengvin_menu::config::display_changed,
-    );
-    run.unsent.push(Message::BenchmarkDisplayChanged { changed });
     run.unsent.push(Message::BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics::current() });
     // Sent with the outbox, so the script thread does not write the channel at the run's start.
     run.unsent.push(Message::BenchmarkFrameGeneration { active: pengvin_gpu::frame_generation_running() });
     state.run = Some(run);
     sink.wake.notify_one();
-}
-
-/// Alt+Enter changes the window with the page off too; the page's own picks count only with it on.
-fn display_changed(window_changed: bool, page_on: bool, page_changed: impl FnOnce() -> bool) -> bool {
-    window_changed || (page_on && page_changed())
 }
 
 fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
@@ -809,7 +787,6 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                             rr::begin_measurement();
                         } else if !rr::measurement_complete() {
                             tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
-                            run.unsent.push(Message::BenchmarkDisplayChanged { changed: true });
                         }
                     }
                 }
@@ -1274,55 +1251,25 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     }
 }
 
-#[derive(Default)]
 struct Memory {
     ram: Option<u64>,
     process_vram: Option<u64>,
-    psi: Option<f64>,
-    vram: Option<f64>,
-    gtt: Option<Gtt>,
 }
 
 impl Memory {
     fn read() -> Self {
-        let mut sample = Self {
+        Self {
             ram: std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|text| kib(field(&text, "VmRSS:")?)),
-            psi: std::fs::read_to_string("/proc/pressure/memory")
-                .ok()
-                .and_then(|text| psi_some(&text)),
-            ..Self::default()
-        };
-        let mut card = None;
-        if let Some((name, clients)) = card_clients(pengvin_gpu::device_pci_pdev().as_deref()) {
-            let directory = Path::new("/sys/bus/pci/devices").join(&name);
-            sample.process_vram = clients
-                .values()
-                .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?));
-            sample.vram = budget_percent(&directory, "vram");
-            sample.gtt = budget_percent(&directory, "gtt").map(|percent| Gtt::Measured { percent });
-            card = Some(directory);
+            process_vram: card_clients(pengvin_gpu::device_pci_pdev().as_deref()).and_then(|(_, clients)| {
+                clients
+                    .values()
+                    .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
+            }),
         }
-        // The NVIDIA driver publishes no GTT budget and its `/dev/nvidia*` nodes carry no
-        // `drm-pdev`, so card_clients() alone cannot tell that GTT does not apply there. The
-        // Vulkan device answers when the sysfs directory or its vendor file is unavailable.
-        let vendor = card_vendor(card.as_deref(), pengvin_gpu::device_vendor_id);
-        if gtt_not_applicable(sample.gtt.is_some(), vendor) {
-            sample.gtt = Some(Gtt::NotApplicable);
-        }
-        // amdgpu publishes `mem_info_vram_*`; a proprietary NVIDIA driver does not, so fall back
-        // to the driver's budget for this process.
-        sample.vram = vram_percent(sample.vram, pengvin_gpu::device_memory_percent);
-        sample
     }
 }
-
-fn vram_percent(sysfs: Option<f64>, vulkan: impl FnOnce() -> Option<f64>) -> Option<f64> {
-    sysfs.or_else(vulkan)
-}
-
-const NVIDIA_VENDOR: u32 = 0x10de;
 
 /// Whether the card the process holds a node to is the Vulkan device the title runs on. A hybrid
 /// host can keep the display iGPU in fdinfo while the title runs on a discrete NVIDIA GPU whose
@@ -1330,20 +1277,6 @@ const NVIDIA_VENDOR: u32 = 0x10de;
 /// When the Vulkan slot is unknown (the backend is not up) the sysfs card stays the best guess.
 fn same_card(card: &str, vulkan: Option<&str>) -> bool {
     vulkan.is_none_or(|vulkan| vulkan == card)
-}
-
-/// GTT cannot be measured and does not apply on the proprietary NVIDIA driver.
-fn gtt_not_applicable(measured: bool, vendor: Option<u32>) -> bool {
-    !measured && vendor == Some(NVIDIA_VENDOR)
-}
-
-/// The card's PCI vendor: the kernel's sysfs attribute when the card was found, else the Vulkan
-/// device's vendor ID.
-fn card_vendor(directory: Option<&Path>, vulkan: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    let sysfs = directory
-        .and_then(|directory| std::fs::read_to_string(directory.join("vendor")).ok())
-        .and_then(|vendor| u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok());
-    sysfs.or_else(vulkan)
 }
 
 fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -1358,27 +1291,6 @@ fn kib(value: &str) -> Option<u64> {
         "KiB" | "kB" => number.checked_mul(1024),
         _ => None,
     }
-}
-
-fn psi_some(text: &str) -> Option<f64> {
-    let psi: f64 = field(text, "some ")?
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("avg10="))?
-        .parse()
-        .ok()?;
-    (psi.is_finite() && psi >= 0.0).then_some(psi)
-}
-
-fn budget_percent(directory: &Path, name: &str) -> Option<f64> {
-    let read = |field| {
-        std::fs::read_to_string(directory.join(format!("mem_info_{name}_{field}")))
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    };
-    let total = read("total")?;
-    (total > 0).then_some(100.0 * read("used")? as f64 / total as f64)
 }
 
 /// A character device on the card: a DRM node under `/dev/dri`, or one of the NVIDIA driver's
@@ -1459,7 +1371,7 @@ fn chosen_card<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::benchmark::{PresentOutcome, Verdict, stats};
+    use crate::benchmark::{PresentOutcome, stats};
     use pengvin_gpu::frame::PresentOutcome as GpuOutcome;
 
     /// A prepared sink writing to `path`, its acknowledgements read from `ack`; it never starts the pump.
@@ -1783,20 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn the_display_check_counts_alt_enter_with_the_page_off() {
-        let cases = [
-            ("alt+enter, page off", true, false, false, true),
-            ("alt+enter, page on", true, true, false, true),
-            ("page pick", false, true, true, true),
-            ("page pick ignored with the page off", false, false, true, false),
-            ("nothing", false, true, false, false),
-        ];
-        for (case, window, page_on, page, want) in cases {
-            assert_eq!(display_changed(window, page_on, || page), want, "{case}");
-        }
-    }
-
-    #[test]
     fn a_selected_card_is_chosen_before_two_adapters_make_the_probe_ambiguous() {
         let igpu = "0000:00:02.0";
         let dgpu = "0000:03:00.0";
@@ -1915,10 +1813,6 @@ mod tests {
         );
         assert_eq!(report.origin, BenchmarkOrigin::Landing);
 
-        assert_eq!(
-            crate::benchmark::validity::evaluate(&evidence).unwrap(),
-            Verdict::Yes
-        );
         assert_eq!(report.windows.len(), 3);
         assert_eq!(
             report
@@ -1928,7 +1822,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [16_000_000, 20_000_000]
         );
-        let export = stats::summarize(&evidence).unwrap().unwrap();
+        let export = stats::measured(&evidence).unwrap();
         let hud = bench_stats::segment_stats(&report.samples, bench_stats::Segment::Measured)
             .unwrap()
             .summary;
@@ -1950,45 +1844,6 @@ mod tests {
         ];
         for (name, path, want) in cases {
             assert_eq!(is_gpu_node(Path::new(path)), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_gpu_vendor_comes_from_sysfs_or_the_vulkan_device() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("vendor"), "0x10de\n").unwrap();
-        let cases = [
-            ("the sysfs card knows", Some(directory.path()), Some(0x1002), Some(0x10de)),
-            ("no sysfs card, the Vulkan device knows", None, Some(0x10de), Some(0x10de)),
-            ("nothing knows", None, None, None),
-        ];
-        for (name, card, vulkan, want) in cases {
-            assert_eq!(card_vendor(card, || vulkan), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn nvidia_gtt_is_not_applicable_even_without_a_sysfs_card() {
-        let cases = [
-            ("NVIDIA, no GTT to measure", false, Some(NVIDIA_VENDOR), true),
-            ("NVIDIA, a GTT budget exists", true, Some(NVIDIA_VENDOR), false),
-            ("AMD", false, Some(0x1002), false),
-            ("vendor unknown", false, None, false),
-        ];
-        for (name, measured, vendor, want) in cases {
-            assert_eq!(gtt_not_applicable(measured, vendor), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn vram_uses_the_amdgpu_counter_first_and_the_vulkan_budget_when_it_is_missing() {
-        let cases = [
-            ("amdgpu counter", Some(42.0), Some(7.0), Some(42.0)),
-            ("vulkan budget", None, Some(7.0), Some(7.0)),
-            ("neither", None, None, None),
-        ];
-        for (name, sysfs, vulkan, want) in cases {
-            assert_eq!(vram_percent(sysfs, || vulkan), want, "case {name}");
         }
     }
 }

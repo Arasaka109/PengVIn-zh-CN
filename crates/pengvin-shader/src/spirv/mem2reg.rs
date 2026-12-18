@@ -185,6 +185,7 @@ fn compute_dom_and_frontiers(blocks: &[BlockInfo]) -> DomInfo {
 pub(super) fn promote_function_vars(
     words: &mut Vec<u32>,
     owners: Option<&mut Vec<super::op_tally::Key>>,
+    preserve_loop_vars: bool,
 ) {
     let insts = instructions(words);
     let initial_bound = words[3] as usize;
@@ -305,9 +306,15 @@ pub(super) fn promote_function_vars(
         }
 
         let DomInfo { rpo, reachable, dom_children, df } = compute_dom_and_frontiers(&blocks);
-        let has_unreachable_pred: Vec<bool> = blocks
+        let blocked_phis: Vec<bool> = blocks
             .iter()
-            .map(|b| b.preds.iter().any(|&p| !reachable[p]))
+            .map(|b| {
+                b.preds.iter().any(|&p| !reachable[p])
+                    || preserve_loop_vars
+                        && insts[b.inst_start..b.inst_end]
+                            .iter()
+                            .any(|&(_, op, _)| op == OP_LOOP_MERGE)
+            })
             .collect();
 
         // Collect Function-scope OpVariable candidates from entry block 0.
@@ -537,7 +544,7 @@ pub(super) fn promote_function_vars(
                     if !bit_get(&live_in[y * wpb..(y + 1) * wpb], li) {
                         continue;
                     }
-                    if has_unreachable_pred[y] {
+                    if blocked_phis[y] {
                         ok = false;
                         break;
                     }

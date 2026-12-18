@@ -24,7 +24,6 @@ pub struct Profile {
     pub keep_free: u64,
     pub compile_keep_free: u64,
     pub swap_max: u64,
-    pub certificate: PathBuf,
     pub check_graphics: fn(&str, &Path) -> Result<()>,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
@@ -570,14 +569,6 @@ pub fn benchmark(
         &data,
         "/home/experiment/.local/share/PengVIn",
     );
-    if profile.certificate.is_file() {
-        bind(
-            &mut cmd,
-            "--ro-bind",
-            &profile.certificate,
-            "/home/experiment/.local/share/PengVIn/benchmark-route.json",
-        );
-    }
     let destination = "/home/experiment/.cache";
     let action = match phase {
         Phase::Identify => Task::Identify,

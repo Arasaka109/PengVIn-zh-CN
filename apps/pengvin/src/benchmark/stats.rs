@@ -4,7 +4,7 @@ use pengvin_core::bench_stats::{self, FrameSample, Summary};
 use serde::Serialize;
 
 use super::{
-    Error, EventKind, Evidence, MonotonicNs, PresentId, PresentOutcome, PresentWork, Segment,
+    EventKind, Evidence, MonotonicNs, PresentId, PresentOutcome, PresentWork, Segment,
     ShownStatistics, Statistics,
 };
 
@@ -15,50 +15,6 @@ pub(crate) type Window = (MonotonicNs, MonotonicNs);
 
 fn inside((start, end): Window, at: MonotonicNs) -> bool {
     start <= at && at < end
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Windows {
-    pub warmup: Window,
-    pub measured: Window,
-    pub cooldown: Window,
-}
-
-const BOUNDARIES: [(bool, Segment); 6] = [
-    (true, Segment::Warmup),
-    (false, Segment::Warmup),
-    (true, Segment::Measured),
-    (false, Segment::Measured),
-    (true, Segment::Cooldown),
-    (false, Segment::Cooldown),
-];
-
-/// The three segments in contract order, or `None` when a boundary is missing or out of order.
-pub(crate) fn windows(evidence: &Evidence) -> Option<Windows> {
-    let mut at = [MonotonicNs(0); BOUNDARIES.len()];
-    let mut found = 0;
-    for event in &evidence.events {
-        let (started, segment) = match event.kind {
-            EventKind::SegmentStarted { segment } => (true, segment),
-            EventKind::SegmentEnded { segment } => (false, segment),
-            _ => continue,
-        };
-        if BOUNDARIES.get(found)? != &(started, segment) {
-            return None;
-        }
-        at[found] = event.at_ns;
-        found += 1;
-    }
-    if found != BOUNDARIES.len() {
-        return None;
-    }
-    let [w0, w1, m0, m1, c0, c1] = at;
-    let ordered = w0 < w1 && w1 <= m0 && m0 < m1 && m1 <= c0 && c0 < c1;
-    ordered.then_some(Windows {
-        warmup: (w0, w1),
-        measured: (m0, m1),
-        cooldown: (c0, c1),
-    })
 }
 
 pub(crate) fn measured_window(evidence: &Evidence) -> Option<Window> {
@@ -155,17 +111,9 @@ impl Frame {
     }
 }
 
-pub(crate) fn summarize(evidence: &Evidence) -> Result<Option<Statistics>, Error> {
-    if super::validity::evaluate(evidence)? != super::Verdict::Yes {
-        return Ok(None);
-    }
-    let windows = windows(evidence).ok_or_else(incomplete)?;
-    let intervals = intervals(evidence, windows.measured);
-    let (ram, vram) = peaks(evidence, windows.measured);
-    let statistics = bench_stats::summarize_intervals(intervals)
-        .map(|summary| statistics(summary, ram, vram))
-        .ok_or_else(|| Error::InvalidEvidence("no measured frame intervals to summarize".into()))?;
-    Ok(Some(statistics))
+pub(crate) fn measured(evidence: &Evidence) -> Option<Statistics> {
+    let window = measured_window(evidence)?;
+    segment_summary(evidence, Segment::Measured, window).statistics
 }
 
 /// One segment's frame times, for reports and diagnosis beyond the published summary.
@@ -301,10 +249,6 @@ fn segment_summary(evidence: &Evidence, segment: Segment, window: Window) -> Seg
     }
 }
 
-fn incomplete() -> Error {
-    Error::InvalidEvidence("the segment boundaries are missing or out of order".into())
-}
-
 fn peaks(evidence: &Evidence, (start, end): Window) -> (Option<u64>, Option<u64>) {
     let mut ram = None;
     let mut vram = None;
@@ -399,14 +343,11 @@ pub(crate) fn summarize_shown(evidence: &Evidence) -> Option<ShownStatistics> {
 #[cfg(test)]
 mod tests {
     use super::test_fixture::{complete_run, golden_intervals_ms, wall_ms};
-    use super::{per_segment, summarize, windows};
-    use crate::benchmark::validity::evaluate;
-    use crate::benchmark::{EventKind, Evidence, PresentOutcome, Reason, Segment, Verdict};
+    use super::{measured, measured_window, per_segment};
+    use crate::benchmark::{EventKind, Evidence, PresentOutcome, Segment};
 
     fn statistics(evidence: &Evidence) -> crate::benchmark::Statistics {
-        summarize(evidence)
-            .expect("evaluation is infallible")
-            .expect("a yes report carries statistics")
+        measured(evidence).expect("a measured flight carries statistics")
     }
 
     #[test]
@@ -509,24 +450,8 @@ mod tests {
                 *outcome = PresentOutcome::Rejected;
             }
         }
-        let measured = windows(&evidence).expect("segments").measured;
+        let measured = measured_window(&evidence).expect("segments");
         assert_eq!(super::intervals(&evidence, measured).len(), 6);
-    }
-
-    #[test]
-    fn statistics_are_published_only_for_a_yes_verdict() {
-        let mut evidence = complete_run(&wall_ms(8));
-        evidence
-            .events
-            .retain(|event| !matches!(event.kind, EventKind::RunEnded { .. }));
-        assert_eq!(
-            summarize(&evidence).expect("evaluation is infallible"),
-            None
-        );
-        assert_ne!(
-            evaluate(&evidence).expect("evaluation is infallible"),
-            Verdict::Yes
-        );
     }
 
     #[test]
@@ -550,84 +475,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_segments_invalidate_the_run() {
-        type Change = fn(&mut Evidence);
-        let cases: [(&str, Change, bool); 3] = [
-            ("a missing end", no_measured_end, true),
-            ("reversed measured", swap_measured, true),
-            ("an empty warmup", empty_warmup, false),
-        ];
-        for (name, change, missing_work) in cases {
-            let mut evidence = complete_run(&wall_ms(8));
-            change(&mut evidence);
-            assert!(windows(&evidence).is_none(), "case {name}");
-            let mut reasons = vec![Reason::InvalidSegments];
-            reasons.extend(missing_work.then_some(Reason::MissingUrgentCompiles));
-            assert_eq!(
-                evaluate(&evidence).expect("evaluation is infallible"),
-                Verdict::No { reasons },
-                "case {name}"
-            );
-        }
-    }
-
-    fn no_measured_end(evidence: &mut Evidence) {
-        evidence.events.retain(|event| {
-            !matches!(
-                event.kind,
-                EventKind::SegmentEnded {
-                    segment: Segment::Measured
-                }
-            )
-        });
-        for (index, event) in evidence.events.iter_mut().enumerate() {
-            event.seq = index as u64 + 1;
-        }
-    }
-
-    fn empty_warmup(evidence: &mut Evidence) {
-        for event in &mut evidence.events {
-            if matches!(
-                event.kind,
-                EventKind::SegmentEnded {
-                    segment: Segment::Warmup
-                }
-            ) {
-                event.at_ns.0 = 0;
-            }
-        }
-    }
-
-    fn measured_boundaries(evidence: &mut Evidence) -> [&mut u64; 2] {
-        let mut found = Vec::new();
-        for event in &mut evidence.events {
-            if matches!(
-                event.kind,
-                EventKind::SegmentStarted {
-                    segment: Segment::Measured
-                } | EventKind::SegmentEnded {
-                    segment: Segment::Measured
-                }
-            ) {
-                found.push(&mut event.at_ns.0);
-            }
-        }
-        found.try_into().expect("a measured start and end")
-    }
-
-    fn swap_measured(evidence: &mut Evidence) {
-        let [start, end] = measured_boundaries(evidence);
-        std::mem::swap(start, end);
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod test_fixture {
     use super::super::{
-        CacheState, Clock, Event, EventKind, Evidence, FlushOutcome, Gtt, MonotonicNs, PresentId,
-        PresentOutcome, PresentWork, Provenance, Requirements, RouteHash, RouteQualification,
-        RunChecks, RunId, RunOutcome, Segment, provenance,
+        CacheState, Clock, Event, EventKind, Evidence, FlushOutcome, MonotonicNs, PresentId,
+        PresentOutcome, PresentWork, Provenance, RouteHash, RunId, RunOutcome, Segment, provenance,
     };
 
     pub(crate) const MEASURED_START: u64 = 1_000_000_000;
@@ -681,7 +535,7 @@ pub(crate) mod test_fixture {
         }
     }
 
-    /// A complete, eligible run: full route, no retakes, present progress, and every provenance field.
+    /// A complete run: full route, no retakes, present progress, and every provenance field.
     pub(crate) fn complete_run(intervals_ms: &[u32]) -> Evidence {
         let mut events = vec![
             (0, started(Segment::Warmup)),
@@ -730,21 +584,13 @@ pub(crate) mod test_fixture {
         let route_hash = RouteHash(pengvin_loader::script_hook::builtin_benchmark_route_hash());
         Evidence {
             run_id: RunId("fixture".into()),
-            route_hash: Some(route_hash.clone()),
+            route_hash: Some(route_hash),
             clock: Clock::Monotonic,
             launch_snapshot: Some(provenance::sanitize_snapshot(
                 RunId("fixture".into()),
                 [],
                 [],
             )),
-            checks: RunChecks {
-                instruments_off: Some(true),
-                card_faults: Some(0),
-                peak_psi_some_avg10: Some(5.0),
-                peak_vram_percent: Some(98.0),
-                peak_gtt: Some(Gtt::Measured { percent: 90.0 }),
-                display_changed: Some(false),
-            },
             provenance: Provenance {
                 pengvin_revision: Some("fixture".into()),
                 pengvin_dirty: Some(false),
@@ -759,12 +605,6 @@ pub(crate) mod test_fixture {
                 output_extent_px: Some([1920, 1080]),
                 upscaler: Some("off".into()),
                 frame_generation: Some(false),
-            },
-            requirements: Requirements {
-                route_hash,
-                qualification: RouteQualification::OfflineCertified {
-                    offline_report_digest: crate::run::session::offline_report_digest(),
-                },
             },
             events: events
                 .into_iter()

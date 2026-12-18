@@ -1,7 +1,7 @@
-import { Ink, Card, Pressable, MonoText, IconButton, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Card, Pressable, MonoText, IconButton, SectionTitle, BodyText, Caption, Action, ActionKind } from "kit.slint";
 import { ScrollView } from "std-widgets.slint";
 import { FrametimeGraph } from "details.slint";
-import { RunResult, StudyFrame, ExperimentGraph, Destination } from "experiment-model.slint";
+import { RunResult, StudyFrame, ExperimentGraph, Destination, Lab } from "experiment-model.slint";
 import { Back, CenterIcon, Facts, Meter, Rule, Selection } from "experiment-controls.slint";
 
 component FrameReading inherits VerticalLayout {
@@ -136,6 +136,15 @@ component Measures inherits Card {
     }
 }
 
+component Shots inherits VerticalLayout {
+    in property <RunResult> entry;
+    spacing: Ink.space-4;
+    for shot in root.entry.shots: HorizontalLayout { spacing: Ink.space-4;
+        VerticalLayout { spacing: Ink.space-2; if shot.label != "": Caption { text: shot.label; } Image { source: shot.picture; height: 200px; image-fit: contain; } }
+        if shot.compared: VerticalLayout { spacing: Ink.space-2; Caption { text: "Pixel difference from first setup"; } Image { source: shot.difference; height: 200px; image-fit: contain; } }
+    }
+}
+
 component Conditions inherits VerticalLayout {
     in property <RunResult> entry;
     alignment: start; spacing: Ink.space-4;
@@ -195,11 +204,16 @@ export component RunDetails inherits VerticalLayout {
             if root.error != "": Caption { text: root.error; color: Ink.warn-text; }
             if root.entry.mismatch != "" || root.entry.note != "": HorizontalLayout { spacing: Ink.space-3;
                 CenterIcon { icon: "alert"; tone: Ink.warn-text; }
-                VerticalLayout { spacing: Ink.space-1; horizontal-stretch: 1;
+                VerticalLayout { alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
                     if root.entry.mismatch != "": BodyText { text: root.entry.mismatch; color: Ink.warn-text; }
                     if root.entry.note != "": BodyText { text: root.entry.note; color: Ink.warn-text; wrap: word-wrap; }
                 }
+                if root.entry.review: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 0;
+                    VerticalLayout { alignment: center; Action { label: "Don’t send"; enabled: !root.loading; activate => { Lab.command("withhold-result", root.entry.record); } } }
+                    VerticalLayout { alignment: center; Action { label: "Send result"; kind: ActionKind.primary; enabled: !root.loading; activate => { Lab.command("send-result", root.entry.record); } } }
+                }
             }
+            if root.entry.review && root.entry.shots.length > 0: Shots { entry: root.entry; }
             if root.entry.highlights.length > 0: Card {
                 VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
                     HorizontalLayout { spacing: root.narrow ? Ink.space-2 : Ink.space-4;
@@ -223,10 +237,7 @@ export component RunDetails inherits VerticalLayout {
             if root.entry.trials.length > 0: Trials { entry: root.entry; current <=> root.current; row-limit: root.row-limit; stack: root.width < (root.entry.shader-study ? 930px : 760px); }
             if root.entry.graphs.length > 0: StudyTimeline { entry: root.entry; pass: root.current; compact: root.width < 970px;
                 short: root.short-chart; show-pass: root.entry.trials.length > root.row-limit; }
-            for shot in root.entry.shots: HorizontalLayout { spacing: Ink.space-4;
-                VerticalLayout { spacing: Ink.space-2; if shot.label != "": Caption { text: shot.label; } Image { source: shot.picture; height: 200px; image-fit: contain; } }
-                if shot.compared: VerticalLayout { spacing: Ink.space-2; Caption { text: "Pixel difference from first setup"; } Image { source: shot.difference; height: 200px; image-fit: contain; } }
-            }
+            if !root.entry.review && root.entry.shots.length > 0: Shots { entry: root.entry; }
             if root.side-by-side: HorizontalLayout { spacing: Ink.space-4;
                 VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px; Measures { entry: root.entry; } }
                 Conditions { entry: root.entry; horizontal-stretch: 1; min-width: 0px; }

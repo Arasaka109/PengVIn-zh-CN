@@ -239,12 +239,6 @@ fn graphics_changed(detail: i32, mode: i32, parts: [bool; 3], small: i32) -> boo
             || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()))
 }
 
-pub fn display_changed() -> bool {
-    graphics_changed(texture_detail(), ray_tracing(), [0, 1, 2].map(ray_traced), small_objects())
-        || different_upscaler(upscaler_backend(), upscaler_quality(), fsr4_model(), dlss_preset())
-        || different_pacing(window_mode(), frame_rate_interval(), vsync_enabled(), frame_start())
-}
-
 /// Changes to the shared settings not yet written to config.toml: a value, or None to remove the key.
 struct Pending {
     changes: BTreeMap<&'static str, Option<toml::Value>>,

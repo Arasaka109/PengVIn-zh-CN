@@ -1147,6 +1147,7 @@ pub(crate) struct RetileJob {
 
 #[derive(Default)]
 struct Store {
+    mapping_generation: u64,
     sweep: OnceLock<BTreeMap<u64, u64>>,
     next: u64,
     entries: crate::d3d12x::slot_map::FastMap<u64, TrackedTexture>,
@@ -1258,19 +1259,47 @@ impl Store {
         depth_match.or(any_match)
     }
 
-    fn overlapping(&self, at: u64, len: u64) -> Vec<u64> {
-        if len == 0 {
-            return Vec::new();
+    fn mapping_added(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.mapping_generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn visit_overlapping(&self, at: u64, len: u64, mut visit: impl FnMut(u64, &TrackedTexture)) {
+        use std::cell::Cell;
+        thread_local! {
+            static MISSES: [Cell<(u64, u64, u64)>; 64] = const { [const { Cell::new((0, 0, 0)) }; 64] };
+        }
+        if len == 0 || self.buckets.is_empty() {
+            return;
         }
         let end = at.saturating_add(len);
-        let mut ids: Vec<u64> = buckets(at, len)
-            .filter_map(|b| self.buckets.get(&b))
-            .flatten()
-            .copied()
-            .filter(|id| self.entries.get(id).is_some_and(|e| e.va < end && e.va.saturating_add(e.size) > at))
-            .collect();
+        let slot = ((at >> 12) ^ (at >> BUCKET)) as usize & 63;
+        let generation = self.mapping_generation;
+        let (seen, start, stop) = MISSES.with(|slots| slots[slot].get());
+        if generation == seen && start <= at && end <= stop {
+            return;
+        }
+        let mut found = false;
+        for b in buckets(at, len) {
+            let Some(list) = self.buckets.get(&b) else { continue };
+            for &id in list {
+                let Some(e) = self.entries.get(&id) else { continue };
+                if e.va < end && e.va.saturating_add(e.size) > at && b == e.va.max(at) >> BUCKET {
+                    found = true;
+                    visit(id, e);
+                }
+            }
+        }
+        if !found {
+            MISSES.with(|slots| slots[slot].set((generation, at, end)));
+        }
+    }
+
+    fn overlapping(&self, at: u64, len: u64) -> Vec<u64> {
+        let mut ids = Vec::new();
+        self.visit_overlapping(at, len, |id, _| ids.push(id));
         ids.sort_unstable();
-        ids.dedup();
         ids
     }
 
@@ -1594,6 +1623,7 @@ impl Store {
     }
 
     fn bucket_insert(&mut self, id: u64, va: u64, size: u64) {
+        self.mapping_added();
         for b in buckets(va, size) {
             let list = self.buckets.entry(b).or_default();
             if !list.contains(&id) {
@@ -1660,6 +1690,7 @@ impl Store {
         self.at.entry(entry.va).or_default().push(id);
         spans::set(id, entry.va, Some(entry.size));
         if !entry.husk {
+            self.mapping_added();
             for b in buckets(entry.va, entry.size) {
                 self.buckets.entry(b).or_default().push(id);
             }
@@ -4185,34 +4216,19 @@ impl Store {
     fn notify_mapped_spans_counted(&self, spans: &[(u64, u64, u64)], marked: &mut u64) -> Vec<u64> {
         let mut queued = Vec::new();
         for &(at, len, seq) in spans {
-            if len == 0 {
-                continue;
-            }
-            let end = at.saturating_add(len);
-            for b in buckets(at, len) {
-                let Some(list) = self.buckets.get(&b) else {
-                    continue;
-                };
-                for &id in list {
-                    let Some(e) = self.entries.get(&id) else {
-                        continue;
-                    };
-                    if e.va >= end || e.va.saturating_add(e.size) <= at {
-                        continue;
-                    }
-                    e.told_rewritten(at, len, seq);
-                    if e.from_memory() {
-                        e.mark_bytes(at, len);
-                        *marked += u64::from(e.vk_image.is_some() && b == e.va.max(at) >> BUCKET);
-                        if e.vk_image.is_some()
-                            && !e.evicted.load(std::sync::atomic::Ordering::Relaxed)
-                            && e.try_queue()
-                        {
-                            queued.push(id);
-                        }
+            self.visit_overlapping(at, len, |id, e| {
+                e.told_rewritten(at, len, seq);
+                if e.from_memory() {
+                    e.mark_bytes(at, len);
+                    *marked += u64::from(e.vk_image.is_some());
+                    if e.vk_image.is_some()
+                        && !e.evicted.load(std::sync::atomic::Ordering::Relaxed)
+                        && e.try_queue()
+                    {
+                        queued.push(id);
                     }
                 }
-            }
+            });
         }
         queued
     }
@@ -4225,28 +4241,13 @@ impl Store {
         let mut seen = BTreeSet::new();
         let mut whole_gone = BTreeSet::new();
         for &(at, len) in gone {
-            if len == 0 {
-                continue;
-            }
-            let end = at.saturating_add(len);
-            for b in buckets(at, len) {
-                let Some(list) = self.buckets.get(&b) else {
-                    continue;
-                };
-                for &id in list {
-                    let Some(e) = self.entries.get(&id) else {
-                        continue;
-                    };
-                    if e.va >= end || e.va.saturating_add(e.size) <= at {
-                        continue;
-                    }
-                    if !e.whole && e.vk_image.as_ref().is_some_and(|i| i.paged()) {
-                        seen.insert(id);
-                    } else if !rules && whole_unmapped(e) {
-                        whole_gone.insert(id);
-                    }
+            self.visit_overlapping(at, len, |id, e| {
+                if !e.whole && e.vk_image.as_ref().is_some_and(|i| i.paged()) {
+                    seen.insert(id);
+                } else if !rules && whole_unmapped(e) {
+                    whole_gone.insert(id);
                 }
-            }
+            });
         }
         (seen, whole_gone)
     }

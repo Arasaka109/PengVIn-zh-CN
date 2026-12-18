@@ -130,15 +130,9 @@ impl Decided {
 }
 
 fn shadow_batch(launch: &Launch<'_>) -> Decision {
-    let overridden = launch
-        .settings
-        .driver
-        .env
-        .keys()
-        .any(|key| matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES"));
     if launch.driver.family != Family::Radv {
         Decision::off("needs patched RADV")
-    } else if overridden {
+    } else if launch.settings.driver.overrides_icd() {
         Decision::off("driver.env names another Vulkan driver")
     } else if !batches_shadows(launch.gpus) {
         Decision::off("no compatible Radeon card")
@@ -167,9 +161,12 @@ fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
         .gpus
         .iter()
         .filter(|gpu| gpu.vendor == AMD)
+        .filter(|gpu| launch.settings.driver.gpu.is_none_or(|card| {
+            gpu.vendor == card.vendor && gpu.device_id() == Some(card.device)
+        }))
         .max_by_key(|gpu| (gpu.memory, gpu.boot));
     primary_amd
-        .is_some_and(crate::run::driver::rdna3)
+        .is_some_and(crate::run::driver::rdna2_or_3)
         .then_some(DiscardZero::Fill)
 }
 

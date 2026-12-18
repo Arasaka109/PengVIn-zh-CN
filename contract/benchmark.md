@@ -2,8 +2,9 @@
 
 `pengvin benchmark` runs the embedded camera flight and writes one shareable
 JSON report. The CLI, launcher and in-game menu use the same embedded
-`config/flight-stress.txt` route and verdict. An explicit `--route FILE`
-selects a diagnostic flight ineligible for a passing verdict.
+`config/flight-stress.txt` route. An explicit `--route FILE` flies an
+authored route instead. The report states what was measured and passes no
+judgement on the run.
 Benchmark frame rates measure the host's acceptance of the title's base frames.
 No flight generates frames. `pengvin benchmark` launches with
 `display.frame_generation` off, whatever the config and `--set` say. In a
@@ -20,10 +21,7 @@ The route identity is lowercase BLAKE3 hex over the UTF-8 bytes
 NUL byte, and the exact route-file bytes in that order. Comments, whitespace,
 and line endings are part of the route identity. Compare the identity computed
 from the bytes actually parsed by the child with the expected identity.
-A change to the polygon definition requires a new area ID. The route
-certificate binds the embedded route hash, title build, offline motion
-report digest and one completed embedded flight. See the
-[session contract](benchmark-session.md) for certificate installation.
+A change to the polygon definition requires a new area ID.
 
 Each `at_ns` is an integer timestamp from Linux `CLOCK_MONOTONIC` in
 nanoseconds, relative to the same origin in every producer (the launcher's
@@ -68,17 +66,15 @@ segment.
 
 A complete flush comes last, after all producers have stopped and the
 collector has drained the stream through `run_ended`. Count all known
-transport drops, even if they leave no sequence gap. Missing terminal
-evidence, gaps, duplicated sequence numbers or present IDs, or a nonzero loss
-count prevent an eligible result. Preserve gaps in the captured sequence.
+transport drops, even if they leave no sequence gap. Preserve gaps in the
+captured sequence.
 
 The camera flight and present sampling continue when the title window loses
 focus. Startup auto-accept still requires focus. During the flight each
 observed loss lasts until focus returns or the flight ends. The optional
 `focus_run` event contains `{start_ns, end_ns}` intervals. Intersect each
 interval with the half-open measured window and omit empty intersections.
-An overlap disqualifies the run, which still opens its results and saves
-its export. Earlier schema-4 reports without the event remain readable.
+Earlier reports without the event remain readable.
 
 `work` carries `draws`, `urgent_compiles`, `urgent_links`, and `hold_ns`, or
 is null when the sample is unavailable. Attribute work to the next present
@@ -157,7 +153,7 @@ as soon as those samples resolve. `FlightFinished`, eight later PresentX
 calls, or 500 ms after `MeasureClosed` ends the drain, whichever comes
 first. A poll at that point includes completed query results and marks
 the remaining queries lost. Missing timing queries do not drop the
-present event or change benchmark eligibility.
+present event.
 
 The instrumentation adds two marker command buffers and timestamp writes
 per sampled title batch, two writes to the sampled composition command
@@ -165,78 +161,15 @@ buffer, bounded query storage, and nonblocking host reads of query values
 and existing lane timelines. It reuses the existing GPU submissions and
 completion signals. Query reads never request a wait.
 
-The collector records `checks` with `instruments_off`, a count of the run's
-`card_faults`, and the peak measured-segment `peak_psi_some_avg10`,
-`peak_vram_percent`, and `peak_gtt` from the machine and card probes.
-`display_changed` is true when, at the run's start, the window mode, frame
-pacing or VSync the PengVIn page applied differs from what the title booted
-with: the launch snapshot and display provenance then describe the boot
-values, not necessarily the run's. A pick or reset back to the boot value
-(a saved 16.667 ms is the 60 FPS row), or "title timing" on a capped boot, is
-no change; output size and upscaler picks only apply on the next launch.
-`instruments_off` covers the benchmark's perturbing debug instruments,
-including crumbs and kernel ioctl probes. `peak_gtt` is null for missing
-measurement, `{"status":"not_applicable"}` when the selected card has no GTT
-budget to measure, or `{"status":"measured","percent":…}` for a usable
-sample. The percentages refer to card-wide usage relative to the card's
-VRAM and GTT limits. When a driver exposes no card-wide VRAM counter
-(proprietary NVIDIA), `peak_vram_percent` is instead this process's use of
-the driver's device-local memory budget, and GTT is reported as not
-applicable. Per-process byte samples remain in resource events.
-
-## Verdict and statistics
-
-The verdict object has `status: "yes"` when the required evidence is complete
-and the run meets all conditions. Otherwise the verdict is `"no"`. Include
-all applicable reason codes once in the order below, including missing
-evidence. Readers treat `"not_shown"` in older reports as `"no"`.
-
-| Reason code | Meaning |
-| --- | --- |
-| `interrupted` | A run was interrupted |
-| `title_failed` | The title exited unsuccessfully |
-| `device_lost` | The runtime reported loss of the device |
-| `route_mismatch` | The observed route hash differs from the embedded route hash |
-| `route_aborted` | The camera route stopped early |
-| `camera_retaken` | The camera lost control during the benchmark |
-| `present_rejected` | A measured attempt was rejected or had no surface |
-| `settings_mismatch` | The effective configuration violates benchmark requirements, including enabled frame generation |
-| `uncertified` | No current certificate matches the embedded route, motion report, and loaded title build |
-| `route_unqualified` | The run used a manual route |
-| `instruments_on` | Perturbing instruments were enabled |
-| `card_fault` | At least one card fault, timeout or reset was observed |
-| `urgent_compile` | An urgent compile was attributed to a measured present attempt |
-| `memory_pressure` | Peak PSI some avg10 exceeded 5 |
-| `vram_near_limit` | Peak VRAM usage exceeded 98% |
-| `gtt_near_limit` | Peak GTT usage exceeded 90% |
-| `hud_changed` | The HUD level changed in the measured window |
-| `display_changed` | The display or pacing the PengVIn page applied differs from boot |
-| `focus_lost` | The title window was unfocused during part of the measured window |
-| `missing_run_end` | The terminal run outcome is unavailable |
-| `missing_samples` | Fewer than two accepted measurements are available in the measured interval |
-| `missing_provenance` | The observed route hash, required runtime identity, effective settings, or offline route qualification is unavailable |
-| `invalid_segments` | Segment boundaries are missing, malformed, or out of order |
-| `invalid_present_sequence` | Present IDs or measured timestamps fail the ordering contract |
-| `event_loss` | The event stream is discontinuous or reports drops |
-| `incomplete_flush` | The producer and collector did not confirm a complete drain |
-| `missing_launch_snapshot` | The launch configuration snapshot for this run is unavailable |
-| `missing_instruments` | The instrument state is unavailable |
-| `missing_display_check` | Whether the display or pacing changed since boot is unavailable |
-| `missing_card_faults` | The collector could not check for card faults |
-| `missing_urgent_compiles` | Urgent compile evidence for measured attempts is unavailable or incomplete |
-| `missing_memory_pressure` | No valid measured-segment PSI sample is available |
-| `missing_vram` | No valid measured-segment VRAM percentage is available |
-| `missing_gtt` | GTT applicability or a valid GTT percentage is unavailable |
-| `missing_hud_timing` | A required HUD measurement is unavailable |
+## Statistics
 
 The byte samples for title-process RAM and VRAM are optional.
-Required provenance consists of the
+Provenance consists of the
 runtime and title build identities, dirty state where the build embeds a
 source revision, CPU/GPU/driver and kernel identities, the effective render
-and output sizes, upscaler, actual frame-generation setting, cache state,
-and the fixed route's qualification. `cold` and `warm` describe the observed
-shader-cache state. Use null when a property is unknown and preserve the
-reason in the verdict where it applies.
+and output sizes, upscaler, actual frame-generation setting and cache state.
+`cold` and `warm` describe the observed shader-cache state. Use null when a
+property is unknown.
 
 Count intervals between adjacent accepted attempts with adjacent present IDs
 whose timestamps both lie in the measured interval. Exclude boundary
@@ -249,8 +182,8 @@ intervals for 1% low and P99, and at least 1,000 for 0.1% low and P99.9.
 Convert frame intervals to milliseconds in the report. Report the maximum
 observed RAM and VRAM samples inside the measured segment separately, in
 bytes. Missing resource values are null and are excluded from maxima.
-Publish the top-level summary statistics for a `yes` verdict.
-For `no` verdicts, top-level statistics describe valid measured intervals and include `diagnostic: true`. They are null when no valid measured intervals exist. These reports retain the evidence and diagnosis.
+The top-level statistics summarize the measured segment's intervals. They
+are null when it has none.
 
 The diagnosis lists segment summaries and the run-wide
 `reported_lost_events` from the flush, or null when no flush reported a
@@ -279,9 +212,8 @@ null when unavailable. The top-level object contains these fields.
 
 | Key | Shape |
 | --- | --- |
-| `schema_version` | Integer `4`. Schema 3 reports remain readable. |
-| `evidence` | Object with `run_id`, observed `route_hash` (null if unavailable), `clock: "monotonic"`, `provenance`, `launch_snapshot`, `checks`, `requirements`, and ordered `events` |
-| `verdict` | Object with `status` and, on `no`, nonempty `reasons` |
+| `schema_version` | Integer `5`. Schema 3 and 4 reports remain readable; their `verdict`, `evidence.checks`, `evidence.requirements` and `statistics.diagnostic` are ignored. |
+| `evidence` | Object with `run_id`, observed `route_hash` (null if unavailable), `clock: "monotonic"`, `provenance`, `launch_snapshot`, and ordered `events` |
 | `statistics` | Object described below, or null |
 | `diagnosis` | Object with `segments` and `reported_lost_events` |
 | `lows_definition` | `worst_frame_time_mean_v1` |
@@ -291,9 +223,8 @@ null when unavailable. The top-level object contains these fields.
 Every benchmark flight starts at F3 Ultra and restores the previous level
 after the report. The timeline starts with the level active at the measured
 window's opening timestamp, then lists each in-window change as
-`{at_ns, level}`. Any change inside the window gives `no` with
-`hud_changed`, including a change back to the opening level. Results
-compare eligible runs at the same measured level.
+`{at_ns, level}`. Results compare runs that held one level through the
+window, at the same level.
 
 The reported frame and composition times include HUD overhead. The
 `timing.hud` object records `cpu_present_ns` for panel preparation and draw
@@ -305,16 +236,7 @@ nanoseconds. Percentiles use nearest rank over accepted presents in the
 measured window. Sampler spans are clipped to that window and attributed
 to the next accepted present, or the final accepted present when the
 span ends after it. A known absence of overlay work contributes zero.
-An unavailable measure is null and cannot satisfy `yes`.
-
-`requirements` has the fixed `route_hash` and `qualification`.
-
-| Qualification status | Meaning | Eligible for `yes` |
-| --- | --- | --- |
-| `offline_certified` | A matching certificate is installed. Carries `offline_report_digest`. | Yes, when the other verdict checks pass |
-| `uncertified` | The embedded flight lacks a matching certificate. A complete export can be used to certify. | No |
-| `manual` | CLI `--route` selected a diagnostic flight, including an identical copy of the embedded route. | No |
-| `passed`, `failed`, `not_shown` | Legacy export statuses. | No |
+An unavailable measure is null.
 
 `provenance` has
 `pengvin_revision`, `pengvin_dirty`, `title_build_id`, `cpu`, `gpu`,
@@ -394,17 +316,15 @@ serials, path text, command lines, unfiltered environment, raw logs, title
 files, and saves out of the export. A host fact that named the user, the
 host, or one dot-separated label of the host name carries `[withheld]` where
 the name was. Finalize the export atomically. The
-optional CLI JSON event mode writes one evidence event per line and can emit
-a final verdict after the flush. The report remains the versioned exchange
-format.
+optional CLI JSON event mode writes one evidence event per line. The report
+remains the versioned exchange format.
 
 ## Offline route qualification
 
 `pengvin benchmark check-route --json` emits the deterministic embedded
 route report using the flight parser and pose interpolator. Its exit status
 reports whether all seven motion thresholds pass. The emitted bytes are
-committed as `contract/benchmark-route-report.json`. Clearance and the
-timing impact of clipping remain unproven for the route certificate.
+committed as `contract/benchmark-route-report.json`.
 
 `pengvin benchmark check-route ROUTE [--geometry FILE]` checks an authored
 route, with a successful exit requiring both motion and verified clearance.
