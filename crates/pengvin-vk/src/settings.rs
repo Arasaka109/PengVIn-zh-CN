@@ -11,6 +11,7 @@ use crate::vk::host::Portable;
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub cache: Place,
+    pub shader_cache_bytes: u64,
     pub splash: bool,
     pub vsync: bool,
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
@@ -306,6 +307,7 @@ impl Settings {
         let cache = pengvin_core::paths::configured("paths.cache").unwrap_or_else(pengvin_core::paths::cache_home);
         Self {
             cache: Place::new(cache),
+            shader_cache_bytes: 16 << 30,
             splash: false,
             vsync: false,
             refresh_slots: false,

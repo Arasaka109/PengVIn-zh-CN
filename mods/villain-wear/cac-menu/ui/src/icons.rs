@@ -14,6 +14,8 @@ pub enum Icon {
     Clothing,
     Details,
     Looks,
+    /// Random look / Random character: a die showing five.
+    Dice,
     /// The Animations tab: a dancing figure.
     Dance,
     /// The Settings tab: a gear.
@@ -39,6 +41,8 @@ pub enum Icon {
     // actions
     Check,
     Eye,
+    /// A droplet with a highlight: the Skin tab.
+    Skin,
     Search,
     Undo,
     Redo,
@@ -121,6 +125,12 @@ pub fn icon(g: &mut Gfx, kind: Icon, cx: f32, cy: f32, size: f32, c: Color) {
             poly(g, &[(12.0, 9.0), (12.0, 15.0), (8.0, 18.0), (9.0, 22.0)], false);
             poly(g, &[(12.0, 15.0), (16.0, 18.0), (19.0, 21.0)], false);
         }
+        Icon::Dice => {
+            rr(g, 4.0, 4.0, 16.0, 16.0, 3.5);
+            for (x, y) in [(8.5, 8.5), (15.5, 8.5), (12.0, 12.0), (8.5, 15.5), (15.5, 15.5)] {
+                dot(g, x, y, 1.4);
+            }
+        }
         Icon::Looks => {
             poly(g, &[(6.0, 3.0), (18.0, 3.0), (18.0, 21.0), (12.0, 16.5), (6.0, 21.0)], true);
         }
@@ -194,6 +204,10 @@ pub fn icon(g: &mut Gfx, kind: Icon, cx: f32, cy: f32, size: f32, c: Color) {
         Icon::Eye => {
             poly(g, &[(2.0, 12.0), (6.0, 7.0), (12.0, 5.0), (18.0, 7.0), (22.0, 12.0), (18.0, 17.0), (12.0, 19.0), (6.0, 17.0)], true);
             ring(g, 12.0, 12.0, 3.0);
+        }
+        Icon::Skin => {
+            poly(g, &[(12.0, 3.0), (18.0, 11.0), (18.5, 15.0), (16.5, 19.0), (12.0, 21.0), (7.5, 19.0), (5.5, 15.0), (6.0, 11.0)], true);
+            poly(g, &[(9.0, 15.0), (10.0, 17.5), (12.5, 18.5)], false);
         }
         Icon::Search => {
             ring(g, 10.5, 10.5, 6.0);

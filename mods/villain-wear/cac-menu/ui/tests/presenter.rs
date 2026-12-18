@@ -47,10 +47,10 @@ fn opening_publishes_exact_size_premultiplied_frames_with_a_transparent_centre()
     let f = r.acquire().expect("a frame");
     assert_eq!((f.w, f.h), (1280, 720));
     assert!(f.dirty.is_full());
-    // the middle of the screen is the game: fully transparent, and premultiplied pixels never exceed alpha
+    // the middle of the screen is the title: fully transparent, and premultiplied pixels never exceed alpha
     let (cx, cy) = (640usize, 360usize);
     let i = (cy * 1280 + cx) * 4;
-    assert_eq!(&f.pixels[i..i + 4], &[0, 0, 0, 0], "the centre shows the game");
+    assert_eq!(&f.pixels[i..i + 4], &[0, 0, 0, 0], "the centre shows the title");
     assert!(f.pixels.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
     // a panel is there (right side, opaque enough)
     let j = (400 * 1280 + 1100) * 4;
@@ -195,7 +195,7 @@ fn the_wheel_takes_input_draws_only_the_wheel_and_gives_everything_back() {
     assert!(p.draw_wheel(&v));
     let f = r.acquire().expect("a frame");
     assert_eq!((f.w, f.h), (1280, 720));
-    assert_eq!(&f.pixels[0..4], &[0, 0, 0, 0], "the corner shows the game");
+    assert_eq!(&f.pixels[0..4], &[0, 0, 0, 0], "the corner shows the title");
     assert!(f.pixels[(360 * 1280 + 640) * 4 + 3] > 200, "the centre is the wheel's Stop");
     // a studio tick does nothing while only the wheel shows
     assert!(!p.tick(10, 10, &idle()));
@@ -220,7 +220,7 @@ fn the_passive_wheel_shows_without_taking_input() {
     r.report_target(1280, 720);
     assert!(p.show_wheel_passive());
     assert!(p.wheel_open() && r.visible());
-    assert_eq!(focus.owner(1), Owner::Game, "the game keeps its input (LB holds its wheel open)");
+    assert_eq!(focus.owner(1), Owner::Game, "the title keeps its input (LB holds its wheel open)");
     // no heartbeat needed: the watchdog has nothing to take back
     assert!(p.wheel_alive(5 + cac_render::focus::WATCHDOG_MS + 10));
     let v = WheelView { title: "Favourites".into(), labels: vec!["Rock".into()], hints: game_hints(false), game: true, ..WheelView::default() };

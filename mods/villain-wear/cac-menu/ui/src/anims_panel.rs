@@ -1,6 +1,6 @@
 //! The Animations tab (findings/CN-animations-and-wheel.md). A widget over `cac_core::anims` shared state: the DLL
 //! installs the list (a local file beside it), plays what the tab wants on the PREVIEW COPY (never the player) and
-//! reports back. Nothing here touches the game.
+//! reports back. Nothing here touches the title.
 //!
 //! Layout: a status line with Stop, a category selector (`<  Dances  >`), the entries of the category (club sets first)
 //! with a favourite star each. Extra entries only under the extra category and only when unlocked.
@@ -236,7 +236,7 @@ impl AnimsPanel {
             (_, None) => ("Pick an animation: it plays on the preview character.".into(), MIST_DIM),
             (Status::Failed(why), Some(n)) => (format!("{n}: {why}"), DANGER),
             (Status::Playing, Some(n)) => (format!("Playing: {n}"), SUCCESS),
-            (Status::Unconfirmed, Some(n)) => (format!("Playing (not confirmed by the game): {n}"), WARNING),
+            (Status::Unconfirmed, Some(n)) => (format!("Playing (not confirmed by the title): {n}"), WARNING),
             (_, Some(n)) => (format!("Loading: {n}"), MIST),
         }
     }

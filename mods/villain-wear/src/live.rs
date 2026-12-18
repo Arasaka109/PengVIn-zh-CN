@@ -1,4 +1,4 @@
-//! The game, as the engine sees it (`cac_core::Game`). The runtime's adapter is `LiveGame::UNWIRED`: every call answers
+//! The title, as the engine sees it (`cac_core::Game`). The runtime's adapter is `LiveGame::UNWIRED`: every call answers
 //! `Unsupported`, so the job queue, engine and hook run end to end without touching the character. Only the self-test
 //! probes (`probe_live`, `probe_hat = on`, default off) build a WIRED one, which calls these routines (RVAs from
 //! findings/A-wardrobe.md, prologues checked in `probe_logic::PROLOGUES`, never run before the probes):
@@ -10,7 +10,7 @@
 //! - `worn`: the MetaPed component list (0x00FE83B0 -> +0x160 count, +0x168 blocks of 3, 0x28 each), read from memory.
 //! - `set_body_slider`: 0x27AB8D0, rebind 0x27AB9E0, write again. `set_height`: 0x3E95DF0. (not wired)
 //!
-//! Every call into the game goes through `guard::guarded`, and a `Fault` becomes `GameError::Fault` (details in
+//! Every call into the title goes through `guard::guarded`, and a `Fault` becomes `GameError::Fault` (details in
 //! `last_fault`).
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -106,7 +106,7 @@ impl LiveGame {
     }
 
     /// The 12-byte item key: BuildItemKey(key, item, metaped type, pack), then key[10] = LOD mask. A zeroed key is the
-    /// game's refusal (invalid gender/variation).
+    /// title's refusal (invalid gender/variation).
     pub fn key(&self, piece: Piece) -> Result<[u8; 12], GameError> {
         let w = self.writable()?;
         let mut key = [0u8; 12];

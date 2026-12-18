@@ -203,10 +203,10 @@ fn import(
                     || model::hex(name, 32)
                     || model::hex(name, 40)
             } else if objects {
-                name.strip_suffix(".sobj")
-                    .is_some_and(|id| model::hex(id, 64))
+                (depth == 1 && name == "literal-generation")
+                    || name.strip_suffix(".sobj").is_some_and(|id| model::hex(id, 64))
             } else {
-                name == "literal-samplers.bin"
+                matches!(name, "literal-samplers.bin" | "literal-samplers.backup")
                     || (!markers.is_empty()
                         && matches!(
                             name,

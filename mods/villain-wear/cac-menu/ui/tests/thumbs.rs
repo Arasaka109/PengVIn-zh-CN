@@ -376,7 +376,7 @@ fn cards_show_atlas_pictures_and_swatches_by_exact_id() {
 
 #[test]
 fn game_colours_colour_chips_and_category_art_replaces_the_glyph() {
-    // the biker jacket Black (0x1000) gets the game colour 212121; Rain Jacket (0x1004) a yellow; category art for
+    // the biker jacket Black (0x1000) gets the title colour 212121; Rain Jacket (0x1004) a yellow; category art for
     // Jackets & Coats is the cyan cell
     let atlas = Atlas::parse(&small(), "cat:Jackets & Coats\t1\t-\n00001000\t-\t-\t212121ff\t-\t-\n00001004\t-\t-\tE0C000FF\n").unwrap();
     let (app, cv) = rig(Some(atlas));

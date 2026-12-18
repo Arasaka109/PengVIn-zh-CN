@@ -1,4 +1,4 @@
-//! Adversarial tests for the world restore record. Files only under unique temp dirs; never the game folders.
+//! Adversarial tests for the world restore record. Files only under unique temp dirs; never the title folders.
 
 use cac_core::worldrec::{self, assess, checksum, clear, format, parse, parse_bytes, read_file, validate, write_atomic, MAX_FILE, MAX_LINE};
 use cac_core::{Assessment, CameraMode, Environment, Facet, FacetValue, Pose, ReadError, RecordError, Staleness, WorldRecord, WorldSubject};

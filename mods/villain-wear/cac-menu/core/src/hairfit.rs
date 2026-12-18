@@ -4,7 +4,7 @@
 //! family (the base drawable's cut before the rig suffix). A rig tag is not proof of a fit on every sculpted head.
 //!
 //! [`rig_twin`]: a style worn on the other body is swapped for the same cut made for that body, only where Modmee
-//! checked the pair in game (owner 12-13: "take what you can from Modmee"; their 0.31.17 Mullet fit).
+//! checked the pair in the title (owner 12-13: "take what you can from Modmee"; their 0.31.17 Mullet fit).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Style {
@@ -216,7 +216,7 @@ pub const STYLES: [Style; 196] = [
     Style { item: 0xff09_2f84, body: 2, hat: true, family: 7 },
 ];
 
-/// Pairs checked in game: (men's rig style, the women's rig style of the same cut).
+/// Pairs checked in the title: (men's rig style, the women's rig style of the same cut).
 /// Platinum Undercut Mullet floats on a female head; Choppy Mullet is its fitted cut (Modmee hairwear.inc).
 pub const CHECKED: [(u32, u32); 1] = [(0x30d3_1103, 0x5063_c02a)];
 

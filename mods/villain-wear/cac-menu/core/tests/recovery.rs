@@ -227,7 +227,7 @@ fn refused(ev: &[StudioEvent]) -> Option<String> {
 #[test]
 fn far_from_both_poses_restores_the_clock_leaves_the_drift_keeps_the_record() {
     let mut r = crashed(MOVE);
-    // the player was moved far from BOTH poses; the game changed entities to a value that is neither original nor studio
+    // the player was moved far from BOTH poses; the title changed entities to a value that is neither original nor studio
     r.w.vals.insert(Facet::Pose, FacetValue::Pose(pose(-1000.0)));
     let drifted = FacetValue::Entities { frozen: true, population_stopped: false };
     r.w.vals.insert(Facet::Entities, drifted);

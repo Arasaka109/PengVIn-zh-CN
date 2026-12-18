@@ -1,7 +1,7 @@
-//! A bounded job queue between the UI thread (submits, polls) and the game thread (runs jobs, once
+//! A bounded job queue between the UI thread (submits, polls) and the title thread (runs jobs, once
 //! per frame). A job that cannot finish yet answers `Step::Wait` and is run again next frame, up to
-//! a frame limit, so a multi-frame operation (ask the game for a piece, wait for it to load, put it on)
-//! never blocks the game thread. Nothing here knows the game.
+//! a frame limit, so a multi-frame operation (ask the title for a piece, wait for it to load, put it on)
+//! never blocks the title thread. Nothing here knows the title.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -13,7 +13,7 @@ pub struct Ticket(pub u64);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step<R> {
     Done(R),
-    /// Run me again next frame; I am waiting on the game (counts toward the frame limit).
+    /// Run me again next frame; I am waiting on the title (counts toward the frame limit).
     Wait,
     /// Run me again next frame; I made progress (starts the frame limit over).
     Progress,
@@ -90,7 +90,7 @@ impl<J, R> Executor<J, R> {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner<J, R>> {
-        // A panic in another thread must not wedge the game thread: the data is still consistent.
+        // A panic in another thread must not wedge the title thread: the data is still consistent.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 

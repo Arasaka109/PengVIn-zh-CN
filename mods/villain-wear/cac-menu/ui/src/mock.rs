@@ -107,9 +107,10 @@ impl ControlsApi for MockControls {
     fn set_mod_on(&mut self, on: bool) {
         self.state.mod_on = on;
     }
-    fn set_look(&mut self, look: usize) {
+    fn set_look(&mut self, look: usize) -> bool {
         let cap = self.state.look_count.max(1);
         self.state.look = look.min(cap - 1);
+        false
     }
     fn set_wardrobe(&mut self, mode: WardrobeMode) {
         self.state.wardrobe = mode;
@@ -117,7 +118,7 @@ impl ControlsApi for MockControls {
     fn save_outfit(&mut self) -> Result<usize, String> {
         self.state.saved_pieces = self.state.commit.as_ref().map_or(0, |c| c.pieces);
         if self.state.saved_pieces == 0 {
-            return Err("Nothing to save yet: change something in the game's wardrobe first".into());
+            return Err("Nothing to save yet: change something in the title's wardrobe first".into());
         }
         Ok(self.state.saved_pieces)
     }
@@ -129,7 +130,7 @@ impl ControlsApi for MockControls {
             return Err(e.clone());
         }
         if self.state.frame_work != FrameWork::On {
-            return Err("Not available yet: it needs the in-game thread test".into());
+            return Err("Not available yet: it needs the in-title thread test".into());
         }
         if self.state.saved_pieces == 0 {
             return Err("No outfit is saved".into());

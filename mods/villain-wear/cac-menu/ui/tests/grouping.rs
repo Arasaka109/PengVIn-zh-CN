@@ -311,11 +311,13 @@ fn keyboard_and_pad_choose_a_variation_in_the_strip_and_keep_it() {
         r.key(Key::VarNext);
         r.idle(700);
         assert_eq!(r.status(), S::Previewing(Piece::new(next)));
-        // A on the card keeps the variation shown (next) and opens the strip; B returns to the grid
+        // owner 12-17: A on the card only opens the strip on the variation shown; a second A wears it
         r.key(Key::Accept);
         assert_eq!(r.app.zone_now(), Zone::Variants);
         r.idle(800);
-        r.key(Key::Back);
+        assert!(r.worn().contains(&3) && !r.worn().contains(&next), "the first A wears nothing new: {:?}", r.worn());
+        r.key(Key::Accept);
+        r.idle(800);
         assert_eq!(r.app.zone_now(), Zone::Grid);
         assert!(r.worn().contains(&next) && !r.worn().contains(&3), "{:?}", r.worn());
     }

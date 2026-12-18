@@ -146,7 +146,7 @@ fn clean_enter_and_exit_restores_everything() {
     assert_eq!(r.a.vals[&Facet::Weather], FacetValue::Weather { id: 7, locked: true });
     assert_eq!(r.a.vals[&Facet::Entities], FacetValue::Entities { frozen: true, population_stopped: true });
     assert_eq!(r.a.vals[&Facet::Input], FacetValue::Input { blocked: true });
-    // the game does not advance a frozen clock
+    // the title does not advance a frozen clock
     r.a.advance_clock(600);
     assert_eq!(clock(&r), FacetValue::Clock { frozen: true, hour: 8, minute: 30, second: 0 });
     let ev = r.cmd(Command::Close);
@@ -585,7 +585,7 @@ fn fault_interrupt_goes_off_after_one_restore_pass() {
     let n = r.a.write_count;
     r.ticks(5);
     r.cmd(Command::Close);
-    assert_eq!(r.a.write_count, n, "no more game calls once off");
+    assert_eq!(r.a.write_count, n, "no more title calls once off");
     assert!(matches!(r.cmd(Command::Open)[0], PresentationEvent::Refused(_)));
 }
 
@@ -676,7 +676,7 @@ fn recovery_not_ready_defers_and_keeps_the_record() {
     a.not_ready = false;
     a.fail_writes.insert(Facet::Entities);
     let rep = p.recover(&mut a, &mut s, t + 200, DAY);
-    // premise update: a facet the game will not take back is RecoveryRequired (record kept), not Failed
+    // premise update: a facet the title will not take back is RecoveryRequired (record kept), not Failed
     assert!(matches!(rep.outcome, PresentationRecovery::RecoveryRequired(ref i) if i.unresolved == vec![Facet::Entities]), "{:?}", rep.outcome);
     assert!(s.rec.is_some());
     assert_eq!(p.phase(), Phase::RecoveryRequired);

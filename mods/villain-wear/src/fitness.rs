@@ -1,7 +1,7 @@
 //! Native game physique attributes (Weight = 14, Muscle = 29; Kerosene 0.12.0 `training_data.cpp`) and fitness
 //! metaped slot (`0x1e047664`, Modmee 0.31.20 `story_body.inc`) preservation.
 //!
-//! Reads the edited lead's Weight and Muscle ranks via the game's character-attribute natives, previews changes on
+//! Reads the edited lead's Weight and Muscle ranks via the title's character-attribute natives, previews changes on
 //! the preview copy ped (when open), and commits to the lead's character + live player ped on Wear (`wear_save`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -196,7 +196,7 @@ pub fn wear_save() {
     }
 }
 
-/// Menu opened: force re-read from the game's live character attributes so a Just exit leaves nothing behind.
+/// Menu opened: force re-read from the title's live character attributes so a Just exit leaves nothing behind.
 pub fn reload_on_open() {
     LAST_MODEL.store(0, Relaxed);
 }

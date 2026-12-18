@@ -315,7 +315,7 @@ fn crashed_required(b: &mut Bed) {
         b.machine(WorldInput::Tick);
     }
     assert_eq!(b.sw.phase(), WorldPhase::Active);
-    // the process "died": the world and the record remain, the machine is new; the game changed a facet meanwhile
+    // the process "died": the world and the record remain, the machine is new; the title changed a facet meanwhile
     b.sw = StudioWorld::new(cfg());
     b.w.vals.insert(Facet::Entities, FacetValue::Entities { frozen: true, population_stopped: false });
     b.t += 1000;

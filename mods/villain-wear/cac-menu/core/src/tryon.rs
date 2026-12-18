@@ -4,16 +4,16 @@
 //! - **committed**: the working appearance (what the player has chosen so far);
 //! - **preview**: a temporary look built from the committed one plus the piece being tried, never part of
 //!   the committed look until it is committed;
-//! - **flights**: the requests in progress in the game, each with a generation number.
+//! - **flights**: the requests in progress in the title, each with a generation number.
 //!
-//! The session is a pure state machine. It never calls the game: input events and completions go in,
+//! The session is a pure state machine. It never calls the title: input events and completions go in,
 //! `Command`s come out (`Show` a look, `Cancel` a request, `Prefetch` pieces) and the host (the UI and the
 //! DLL, or the tests' mock host) carries them out. Time is passed in as milliseconds.
 //!
 //! Three appearances, never interchangeable:
 //! - **committed**: what the player has accepted (`committed()`);
 //! - **displayed**: what the player is trying on (the preview look, `wanted()` while it is shown);
-//! - **actual**: what the game has confirmed is worn. The session only ever *believes* this (`shown`), and
+//! - **actual**: what the title has confirmed is worn. The session only ever *believes* this (`shown`), and
 //!   believes it only from a result that is not stale; after anything that can leave it unknown (a timeout, a
 //!   late or unmatched completion, an equip that never showed up) the belief is dropped and the session is
 //!   *uncertain*: new previews, commits and saves are refused until the actual appearance has been verified
@@ -27,7 +27,7 @@
 //!   never leaves a category bare; the previous piece stays until the new one is confirmed worn.
 //! - Stale results never apply: completions carry the generation of their request; one that is older than a
 //!   newer result, or unknown, never becomes the believed state, and the believed state is then re-checked
-//!   against the game with a fresh `Show` (an `Apply` is a diff against what is really worn, so it repairs).
+//!   against the title with a fresh `Show` (an `Apply` is a diff against what is really worn, so it repairs).
 //! - A request the host never answers is uncertain after `FLIGHT_TIMEOUT_MS` (checked in `tick`).
 //! - A rejected try-on: a piece the catalog does not know is never previewed.
 //! - A commits the displayed preview only; with none (or only a hover still in its debounce) it does nothing.
@@ -83,7 +83,7 @@ pub enum Input {
     Interrupt(Interrupt),
     /// Loading or the model change is over.
     Resume,
-    /// The game's save is finished.
+    /// The title's save is finished.
     SaveDone,
 }
 
@@ -93,9 +93,9 @@ pub enum Interrupt {
     /// A loading screen starts: nothing can be restored until `Resume`.
     Loading,
     ModelChanged,
-    /// The game is about to save: wait for `safe_to_save` before letting it.
+    /// The title is about to save: wait for `safe_to_save` before letting it.
     Saving,
-    /// The game faulted: the host has switched Villain Wear off; a restore is still asked, best effort.
+    /// The title faulted: the host has switched Villain Wear off; a restore is still asked, best effort.
     Fault,
 }
 
@@ -105,7 +105,7 @@ pub enum Command {
     Show { generation: u64, look: Appearance },
     /// Stop request `gen` if it has not begun to change the character (a no-op otherwise).
     Cancel { generation: u64 },
-    /// Ask the game to load these pieces ahead.
+    /// Ask the title to load these pieces ahead.
     Prefetch(Vec<Piece>),
 }
 
@@ -117,12 +117,12 @@ pub enum Outcome {
     /// Applied, and the plan found nothing to do: the character already matched. What verification counts.
     Clean,
     /// The request ran out of time or its result is not trusted (an equip that never showed, a piece still
-    /// worn after its take-off, an executor timeout): the game may still change on its own.
+    /// worn after its take-off, an executor timeout): the title may still change on its own.
     Uncertain,
     Failed,
     /// Stopped before it changed anything.
     Cancelled,
-    /// The game faulted.
+    /// The title faulted.
     Faulted,
 }
 
@@ -177,7 +177,7 @@ pub enum Status {
     Verifying,
     /// Verification gave up after `AUDIT_LIMIT` audits: saving stays disabled; B, closing the menu or a loading screen tries again.
     Unverified,
-    /// A loading screen or model change: no game calls until `Resume`.
+    /// A loading screen or model change: no title calls until `Resume`.
     Suspended,
     Saving,
     Faulted,
@@ -198,9 +198,9 @@ impl Status {
             Status::RestoreFailed => "Couldn't put your look back. Press B to try again.",
             Status::Verifying => "Making sure your character matches your look...",
             Status::Unverified => "Couldn't confirm your look. Press B to try again.",
-            Status::Suspended => "Waiting for the game...",
+            Status::Suspended => "Waiting for the title...",
             Status::Saving => "Getting ready to save...",
-            Status::Faulted => "Villain Wear stopped after an error. Your look is as the game left it.",
+            Status::Faulted => "Villain Wear stopped after an error. Your look is as the title left it.",
         })
     }
 }
@@ -210,7 +210,7 @@ impl Status {
 pub enum SaveWait {
     /// The committed look is being put back or verified.
     NotReady,
-    /// The game's worn list differs from the committed look: verification starts.
+    /// The title's worn list differs from the committed look: verification starts.
     Mismatch,
     Faulted,
 }
@@ -264,7 +264,7 @@ pub struct TryOn {
     faulted: bool,
     flights: Vec<Flight>,
     next_gen: u64,
-    /// The highest generation that has ended with a result that changed (or tried to change) the game.
+    /// The highest generation that has ended with a result that changed (or tried to change) the title.
     last_done: u64,
     /// What the character is believed to look like; `None` when that is not known.
     shown: Option<Appearance>,
@@ -286,7 +286,7 @@ pub struct TryOn {
     epoch: u64,
     /// A pending A was dropped by an interruption or an uncertainty; `take_commit_lost` tells the UI once.
     commit_lost: bool,
-    /// A save token is out: no request may be issued to the game until `end_save`.
+    /// A save token is out: no request may be issued to the title until `end_save`.
     save_lock: bool,
 }
 
@@ -336,7 +336,7 @@ impl TryOn {
         std::mem::take(&mut self.commit_lost)
     }
 
-    /// A request newer than every result so far is in the game. Older ones that have not ended yet are
+    /// A request newer than every result so far is in the title. Older ones that have not ended yet are
     /// stale: they may still land, but they are not what the character is going to look like.
     fn busy(&self) -> bool {
         self.flights.iter().any(|f| f.generation > self.last_done)
@@ -353,7 +353,7 @@ impl TryOn {
             && self.shown.as_ref() == Some(&self.committed)
     }
 
-    /// The host's last check before it lets a save through: `worn` is the game's own worn list, read just now.
+    /// The host's last check before it lets a save through: `worn` is the title's own worn list, read just now.
     /// If the character wears a different set of catalogued pieces than the committed look, the belief was wrong:
     /// the session goes uncertain (a preview dropped, audits scheduled) and the save must wait. This is the
     /// only place the session looks at the *actual* appearance directly; everything else is a belief built from
@@ -376,9 +376,9 @@ impl TryOn {
         (self.safe_to_save(), out)
     }
 
-    /// The authoritative save barrier. `worn` is a fresh read of the game's worn list. Returns `Go(token)` only if
-    /// the session is verified, the game's list matches the committed look right now, and nothing is in flight;
-    /// then no request is issued to the game until `end_save`, so no wardrobe operation can interleave with the
+    /// The authoritative save barrier. `worn` is a fresh read of the title's worn list. Returns `Go(token)` only if
+    /// the session is verified, the title's list matches the committed look right now, and nothing is in flight;
+    /// then no request is issued to the title until `end_save`, so no wardrobe operation can interleave with the
     /// save. Otherwise `Wait(..)` and the commands to run (audits, a restore); ask again later. `safe_to_save()`
     /// alone is only an indication; this is the gate. Calling it again with a token out replaces the token.
     pub fn request_save(&mut self, worn: &[Piece], now: u64) -> (SaveGate, Vec<Command>) {
@@ -475,7 +475,7 @@ impl TryOn {
         look
     }
 
-    /// Commands that bring the game to `wanted()`, if it is not there or on its way.
+    /// Commands that bring the title to `wanted()`, if it is not there or on its way.
     fn reconcile(&mut self) -> Vec<Command> {
         if self.suspended || self.faulted || self.uncertain || self.save_lock {
             return Vec::new();
@@ -535,7 +535,7 @@ impl TryOn {
                 self.suspended = false;
                 self.restore_failures = 0;
                 if self.uncertain {
-                    // The game is back (a new world): audit at once, and start the count and the limit afresh.
+                    // The title is back (a new world): audit at once, and start the count and the limit afresh.
                     self.audits = 0;
                     self.clean_streak = 0;
                     self.epoch = self.next_gen;
@@ -716,7 +716,7 @@ impl TryOn {
             return Vec::new();
         }
         if self.flights.iter().any(|f| f.generation > self.last_done) {
-            return Vec::new(); // an audit (or a newer request) is already in the game
+            return Vec::new(); // an audit (or a newer request) is already in the title
         }
         self.audits += 1;
         self.next_gen += 1;
@@ -768,7 +768,7 @@ impl TryOn {
                     return Vec::new();
                 }
                 // Same as `Interrupt::Fault`: cancel the rest, give up, and ask one best-effort restore
-                // (the host has switched the game side off and will probably refuse it).
+                // (the host has switched the title side off and will probably refuse it).
                 let mut out: Vec<Command> = self.flights.drain(..).map(|f| Command::Cancel { generation: f.generation }).collect();
                 self.clear_preview();
                 self.shown = None;
@@ -788,7 +788,7 @@ impl TryOn {
             }
             Outcome::Applied | Outcome::Clean if self.uncertain => {
                 // An audit. Only one that targeted the committed look, was the newest, and found nothing to do
-                // counts toward verification; anything else means the game was not as believed: look again.
+                // counts toward verification; anything else means the title was not as believed: look again.
                 let counts = generation > self.last_done && newest_in_flight && flight.target == self.committed && generation > self.epoch;
                 self.last_done = self.last_done.max(generation);
                 self.shown = None;
@@ -856,7 +856,7 @@ impl TryOn {
             self.verify_at = self.now.saturating_add(QUIET_MS);
             return Vec::new();
         }
-        // Nothing reached the game, so what is believed to be worn is unchanged.
+        // Nothing reached the title, so what is believed to be worn is unchanged.
         if let Some(p) = self.preview.as_mut().filter(|p| p.look == flight.target) {
             p.failed = true;
             p.commit = false;
@@ -911,7 +911,7 @@ impl TryOn {
                 self.clear_preview();
                 self.faulted = true;
                 self.next_gen += 1;
-                // Best effort: the host has switched the game side off and will probably refuse it.
+                // Best effort: the host has switched the title side off and will probably refuse it.
                 out.push(Command::Show { generation: self.next_gen, look: self.committed.clone() });
                 out
             }

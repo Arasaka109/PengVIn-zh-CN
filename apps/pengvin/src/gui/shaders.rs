@@ -11,6 +11,7 @@ use crate::run::channel::Progress;
 pub(super) struct ShaderState {
     pub stage: &'static str,
     pub count: String,
+    pub totals: [String; 4],
     pub time: String,
     pub percent: String,
     pub fraction: f32,
@@ -21,6 +22,9 @@ pub(super) struct Preparation {
     total: u64,
     done: u64,
     failed: u64,
+    skipped: u64,
+    compiled: u64,
+    recovered: u64,
     /// Seconds, shaders done and work done, over the last 12 seconds.
     samples: VecDeque<(u64, u64, u64)>,
 }
@@ -33,11 +37,21 @@ fn count(value: u64) -> String {
     }
 }
 
+fn totals([reused, recovered, compiled, left]: [String; 4]) -> pengvin_gui::ShaderTotals {
+    pengvin_gui::ShaderTotals {
+        reused: s(reused),
+        recovered: s(recovered),
+        compiled: s(compiled),
+        left: s(left),
+    }
+}
+
 impl Preparation {
     pub fn reset(&mut self, app: &App<'_>, starting: bool) {
         *self = Self::default();
         app.set_shader_stage(s(if starting { "Checking shader cache…" } else { "" }));
         app.set_shader_count(s(""));
+        app.set_shader_totals(Default::default());
         app.set_shader_time(s(""));
         app.set_shader_percent(s(""));
     }
@@ -89,13 +103,21 @@ impl Preparation {
         let done = p.done.min(self.total);
         let resuming = done < self.done;
         self.done = self.done.max(done);
-        if !resuming { self.failed = p.failed; }
-        let ready = self.done.saturating_sub(self.failed);
+        if !resuming {
+            self.failed = p.failed.min(done);
+            self.skipped = p.skipped.min(done - self.failed);
+            self.compiled = p.compiled.min(done - self.failed - self.skipped);
+            self.recovered = p.recovered.min(done - self.failed - self.skipped - self.compiled);
+        }
+        let total = self.total - self.skipped;
+        let ready = self.done - self.failed - self.skipped;
         let stage = if resuming {
             self.samples.clear();
             "Resuming shader compilation…"
         } else if done == self.total {
             "Finishing shaders…"
+        } else if p.compiled == 0 {
+            "Checking shader cache…"
         } else {
             "Compiling shaders…"
         };
@@ -109,17 +131,20 @@ impl Preparation {
                 None => format!("{}:{:02} elapsed", p.seconds / 60, p.seconds % 60),
             }
         };
+        let reused = ready - self.compiled - self.recovered;
+        let totals = [reused, self.recovered, self.compiled, self.total - self.done].map(count);
         let count = if self.failed == 0 {
-            format!("{} of {}", count(ready), count(self.total))
+            format!("{} of {}", count(ready), count(total))
         } else {
             format!("{} ready, {} unavailable", count(ready), count(self.failed))
         };
         Some(ShaderState {
             stage,
             count,
+            totals,
             time,
-            percent: format!("{}%", ready * 100 / self.total),
-            fraction: ready as f32 / self.total as f32,
+            percent: format!("{}%", (ready * 100).checked_div(total).unwrap_or(100)),
+            fraction: if total == 0 { 1. } else { ready as f32 / total as f32 },
         })
     }
 
@@ -130,6 +155,7 @@ impl Preparation {
         app.set_job(s(state.stage));
         app.set_shader_stage(s(state.stage));
         app.set_shader_count(s(state.count));
+        app.set_shader_totals(totals(state.totals));
         app.set_shader_time(s(state.time));
         app.set_shader_percent(s(state.percent));
         app.set_job_progress(state.fraction);
@@ -166,6 +192,7 @@ pub fn window() -> ExitCode {
                     if let Some(ui) = weak.upgrade() {
                         ui.set_stage(s(state.stage));
                         ui.set_count(s(state.count));
+                        ui.set_totals(totals(state.totals));
                         ui.set_time(s(state.time));
                         ui.set_percent(s(state.percent));
                         ui.set_fraction(state.fraction);
@@ -210,6 +237,8 @@ mod tests {
             seconds,
             work_done: 0,
             work_total: 0,
+            recovered: 0,
+            skipped: 0,
         }
     }
 

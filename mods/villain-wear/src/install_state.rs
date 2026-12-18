@@ -1,4 +1,4 @@
-//! The state of one group of hooks that is placed into the game's code, as an explicit state machine.
+//! The state of one group of hooks that is placed into the title's code, as an explicit state machine.
 //! Pure (std atomics only) so it is host-tested (`wears-pure`).
 //!
 //! ```text
@@ -22,9 +22,9 @@ pub enum InstallState {
     /// The patches are in place and working; at least one thread could not be resumed after the write (it is
     /// retried until it succeeds).
     Degraded = 3,
-    /// Nothing in the game's code was changed (or every change was put back). A retry is allowed.
+    /// Nothing in the title's code was changed (or every change was put back). A retry is allowed.
     FailedBeforeModification = 4,
-    /// The game's code may be partly patched (a rollback failed, or the installer panicked midway). Never retried.
+    /// The title's code may be partly patched (a rollback failed, or the installer panicked midway). Never retried.
     FailedModified = 5,
 }
 

@@ -116,7 +116,7 @@ fn hidden_by_default_and_without_model() {
     assert!(!app.tab_shown(Tab::Addon), "still hidden without model key");
     for _ in 0..12 {
         app.frame(&Input { pad: true, keys: vec![Key::TabNext], dt_ms: 16, ..Input::default() }, &mut cv);
-        assert_ne!(app.tab, Tab::Addon);
+        assert_ne!(app.rail_pick(), Some(Tab::Addon));
     }
 }
 

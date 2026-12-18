@@ -7,7 +7,7 @@
 //!   via OKLab `cac_core::colourway::pick_colour`
 //! - Active zone readout with split `Picked | Snapped` preview chip when using the wheel, `#RRGGBB` + `R G B`,
 //!   and up to 8 clickable Recent colour dots
-//! - Family-filterable, shade-sorted scrollable game swatch deck (`SwatchDeck`, `PaletteTable::deck`): the five
+//! - Family-filterable, shade-sorted scrollable title swatch deck (`SwatchDeck`, `PaletteTable::deck`): the five
 //!   garment palettes on top, then `ped_tint_hair` by family; a swatch from another palette snaps to the item's own
 //! - Reset / Default button to clear the current lead's colourway
 //! - Clear notice ("Colourways apply to Jason or Lucia only") when targeting an NPC (`lead` is None)
@@ -864,7 +864,7 @@ impl FurColourPanel {
                         Lead::Lucia => "Lucia",
                     };
                     let status = if pv.has_custom {
-                        format!("{lead_name}'s colourway active. Live on preview; Wear applies in game.")
+                        format!("{lead_name}'s colourway active. Live on preview; Wear applies in the title.")
                     } else {
                         format!("Editing {lead_name}'s colourway (default). Pick a swatch or drag the wheel.")
                     };

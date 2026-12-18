@@ -1,11 +1,11 @@
 //! Character presentation: ties the studio camera to the character state (which protagonist, which model, body or
-//! face focus) and to the screen the player is on. Pure: no game access, no clock (time arrives as `dt_ms`).
+//! face focus) and to the screen the player is on. Pure: no title access, no clock (time arrives as `dt_ms`).
 //!
 //! Nothing here assumes a human height. The character's size arrives as `CharacterBounds`; until it is known the
 //! camera uses its default and `Readout::bounds_known` says so (the UI can show "framing estimated"). A model
 //! change drops the old bounds at once (they belong to the old model) and eases to the new framing.
 //!
-//! The framing tables are tunables measured in game later (see `camera::Framing`); the only thing decided here is
+//! The framing tables are tunables measured in the title later (see `camera::Framing`); the only thing decided here is
 //! WHICH table (`BodyPlan`) and WHICH view each screen asks for. Never locks the camera: an area change frames once,
 //! the player can move freely afterwards, and `auto_frame` can be switched off.
 

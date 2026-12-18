@@ -10,7 +10,7 @@
 //!   NPC heads share: those NPCs' eyes change too.
 //!
 //! The colours are kept per character model in [`EYE_FILE`] beside the DLL (`eye <model key hex> rrggbb`; the old
-//! `eye lucia|jason rrggbb` lines still read). Needs `texture_override = on` as well.
+//! `eye lucia|jason rrggbb` lines still read). Off only with `texture_override = off`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
 
@@ -252,6 +252,12 @@ pub fn on_player_model_changed(model: u64) {
     sync_live_player(model);
 }
 
+/// The stand-in ped is gone (released, destroyed, save load): its address may be reused, so bump again next time.
+pub(crate) fn forget_copy() {
+    EYE_BUMPED_FOR_COPY.store(0, Relaxed);
+    EYE_HOVER_BUMPED_COPY.store(0, Relaxed);
+}
+
 /// The menu closed: an eye colour not taken by Wear (Just exit) goes back to the saved one.
 pub fn menu_closed() {
     use cac_body_pure::eyes as ey;
@@ -334,15 +340,26 @@ fn apply(model: u64, rgb: Option<[u8; 3]>) -> bool {
 
 /// Sets (or clears) a character model's eye colour, saves the book and puts it on: for the menu's Eyes tab.
 pub fn set_model_eye(model: u64, rgb: Option<[u8; 3]>) -> bool {
-    let mut book = read_book();
-    book.retain(|e| e.0 != model);
-    if let Some(c) = rgb {
-        book.push((model, c));
-    }
-    if !crate::write_beside_atomic(EYE_FILE, &format_book(&book)) {
-        crate::log(&format!("eye_colour: {EYE_FILE} not written"));
+    let book = read_book();
+    // untouched means no write: an unchanged colour (or a clear of a model that has none) leaves the file alone
+    if let Some(next) = book_with(&book, model, rgb) {
+        if !crate::write_beside_atomic(EYE_FILE, &format_book(&next)) {
+            crate::log(&format!("eye_colour: {EYE_FILE} not written"));
+        }
     }
     apply(model, rgb)
+}
+
+/// The book with `model`'s colour set (`None`: cleared); None when that changes nothing. Pure.
+fn book_with(book: &[(u64, [u8; 3])], model: u64, rgb: Option<[u8; 3]>) -> Option<Vec<(u64, [u8; 3])>> {
+    if colour_of(book, model) == rgb {
+        return None;
+    }
+    let mut next: Vec<(u64, [u8; 3])> = book.iter().filter(|e| e.0 != model).copied().collect();
+    if let Some(c) = rgb {
+        next.push((model, c));
+    }
+    Some(next)
 }
 
 #[cfg(test)]
@@ -362,6 +379,15 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(parse_scope(text), want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn an_unchanged_colour_writes_nothing() {
+        let book = vec![(5u64, [1u8, 2, 3])];
+        assert_eq!(book_with(&book, 5, Some([1, 2, 3])), None);
+        assert_eq!(book_with(&book, 6, None), None, "clearing a model with no colour is not a write");
+        assert_eq!(book_with(&book, 5, None), Some(vec![]));
+        assert_eq!(book_with(&book, 6, Some([9, 9, 9])), Some(vec![(5, [1, 2, 3]), (6, [9, 9, 9])]));
     }
 
     #[test]

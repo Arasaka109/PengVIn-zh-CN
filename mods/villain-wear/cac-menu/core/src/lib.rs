@@ -1,8 +1,8 @@
 //! Game-independent core of Villain Wear, the character creator: what can be worn (`catalog`), what is worn
 //! (`outfit`, `appearance`), how looks are kept (`store`), how changes are made safely (`jobs`, `engine`, against the
 //! `Game` trait), how items are tried on (`tryon`), and the telemetry and safety decisions the DLL uses
-//! (`telemetry`, `safety`). Nothing here touches the game, so all of it is tested on the host. The game adapter
-//! (equip, remove, streaming, game thread) lives in the DLL.
+//! (`telemetry`, `safety`). Nothing here touches the title, so all of it is tested on the host. The title adapter
+//! (equip, remove, streaming, title thread) lives in the DLL.
 
 pub mod anim_wheel;
 /// Villain Wear core — Copyright (c) 2026 Villain (https://github.com/Villain-GH), GPL-3.0-or-later.
@@ -49,6 +49,7 @@ pub mod studio;
 pub mod telemetry;
 pub mod tryon;
 pub mod unavailable;
+pub mod bare;
 pub mod wardrobe_reset;
 pub mod world;
 pub mod world_machine;

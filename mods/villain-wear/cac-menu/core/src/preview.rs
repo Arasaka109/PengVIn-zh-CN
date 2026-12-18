@@ -1,5 +1,5 @@
 //! The live preview as an interface: the editor asks for a camera around the player while it is open.
-//! Nothing implements it yet. What is known (findings/C-preview-camera.md, static only): the game's
+//! Nothing implements it yet. What is known (findings/C-preview-camera.md, static only): the title's
 //! camera is a 64-byte block at RVA 0xa02cf40 (right/forward/up vectors at +0x00/0x10/0x20, packed
 //! position at +0x30, FOV at 0xa02cf90) written after the call at 0xa81960; the player ped is at
 //! 0xab56e38 with position at +0x70; slowing the world is `SET_TIME_SCALE` plus the clock-pause byte
@@ -29,7 +29,7 @@ impl Orbit {
     }
 }
 
-/// Game-side preview. Methods are called on the game thread, like `Game`.
+/// Game-side preview. Methods are called on the title thread, like `Game`.
 pub trait Preview {
     /// Takes the camera and slows the world.
     fn enter(&mut self) -> Result<(), GameError> {

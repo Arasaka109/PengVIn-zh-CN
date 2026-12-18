@@ -83,6 +83,7 @@ fn editing_keys_do_nothing_while_the_search_box_is_focused() {
     // Accept leaves the box; Tab then switches the tab (the search is cleared with it)
     r.key(Key::Accept);
     r.key(Key::TabNext);
+    r.key(Key::Accept);
     r.idle(3);
     assert_ne!(r.app.result_count(), n);
 }
@@ -94,6 +95,7 @@ fn a_tab_switch_returns_the_focus_to_the_grid() {
     r.key(Key::Categories);
     assert_eq!(r.app.zone(), Zone::Chips);
     r.key(Key::TabNext);
+    r.key(Key::Accept);
     r.idle(3);
     assert_eq!(r.app.zone(), Zone::Grid);
 }
@@ -113,7 +115,7 @@ fn a_search_with_no_match_in_the_chosen_category_keeps_the_category() {
         r.key(Key::Backspace);
     }
     r.idle(3);
-    assert_eq!(r.app.result_count(), 5, "clearing the search brings the chosen category back (3 cards and its None / Default)");
+    assert_eq!(r.app.result_count(), 6, "clearing the search brings the chosen category back (3 cards, its None / Default and Random)");
 }
 
 #[test]
@@ -127,4 +129,25 @@ fn a_changed_search_starts_at_the_first_card() {
     r.type_text("o");
     r.idle(3);
     assert_eq!(r.app.focus_index(), 0);
+}
+
+#[test]
+fn the_tab_keys_highlight_a_tab_and_accept_opens_it() {
+    let mut r = rig!();
+    r.idle(6);
+    let start = r.app.tab;
+    r.key(Key::TabNext);
+    let picked = r.app.rail_pick().expect("Tab highlights a tab");
+    assert_ne!(picked, start);
+    assert_eq!(r.app.tab, start, "the highlight alone opens nothing");
+    r.key(Key::Down);
+    let next = r.app.rail_pick().expect("Down moves the highlight");
+    assert_ne!(next, picked);
+    r.key(Key::Back);
+    assert_eq!(r.app.rail_pick(), None, "B drops the highlight");
+    assert_eq!(r.app.tab, start);
+    r.key(Key::TabNext);
+    r.key(Key::Accept);
+    assert_eq!(r.app.tab, picked, "A opens the highlighted tab");
+    assert_eq!(r.app.rail_pick(), None);
 }

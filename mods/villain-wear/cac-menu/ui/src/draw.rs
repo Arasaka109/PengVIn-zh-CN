@@ -56,7 +56,7 @@ impl App {
             TryOnStatus::Loading(p) => (format!("Trying on {}...", named(p)), Tone::Active),
             TryOnStatus::Previewing(p) => (format!("Previewing {}", named(p)), Tone::Active),
             TryOnStatus::Peeking => ("Showing your look from before".into(), Tone::Active),
-            TryOnStatus::Suspended => ("Waiting for the game to finish loading...".into(), Tone::Neutral),
+            TryOnStatus::Suspended => ("Waiting for the title to finish loading...".into(), Tone::Neutral),
             s => (s.label().unwrap_or("").into(), Tone::Neutral),
         }
     }
@@ -80,7 +80,7 @@ impl App {
         let open = self.strip_for.is_some() && self.area().is_some();
         let keep = if in_strip { "Keep" } else if on_variations || mouse_on_variations { "Variations" } else { "Keep" };
         let back = if in_strip || open { "Close" } else { "Revert" };
-        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Hold click", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs"), ("F5", "Close")];
+        let mut kb: Vec<(&str, &str)> = vec![("Click / Enter", keep), ("Hold click", "Combine"), ("Right click / Esc", back), ("[ ]", "Undo / Redo"), ("Shift+\\", "Wear"), ("Tab", "Tabs"), ("F3", "Close")];
         let b = |x: PadButton| pad_label(self.pad_style, x);
         let close = format!("{}+Down", b(PadButton::Lb));
         let tabs = format!("{} {}", b(PadButton::Lb), b(PadButton::Rb));
@@ -112,7 +112,7 @@ impl App {
         let mut x = right - total + 22.0;
         for (k, l) in items {
             let w = self.keycap(g, x, y, k);
-            g.text(l, x + w + 8.0, y + 3.0, T_CAPTION + 1.0, Weight::Regular, GRAPHITE);
+            g.text(l, x + w + 8.0, y + 3.0, T_CAPTION + 1.0, Weight::Regular, MIST);
             x += w + 8.0 + g.text_w(l, T_CAPTION + 1.0, Weight::Regular) + 22.0;
         }
     }
@@ -126,6 +126,10 @@ impl App {
             (STEEL.faded(0.55), MIST_DIM)
         };
         g.rrect(r, RADIUS, bg);
+        if r.w <= ICON_BTN_W + 0.5 {
+            icon(g, ic, r.x + r.w / 2.0, r.y + r.h / 2.0, 24.0, fg);
+            return;
+        }
         icon(g, ic, r.x + 28.0, r.y + r.h / 2.0, 24.0, fg);
         g.text_in(label, Rect::new(r.x + 52.0, r.y, r.w - 52.0 - 14.0, r.h), T_BODY, Weight::Semibold, fg, Align::Left);
     }
@@ -142,11 +146,15 @@ impl App {
         g.cv.reset_clip();
         self.draw_rail(g);
         match self.tab {
-            Tab::Clothing | Tab::Hair | Tab::Headwear | Tab::Accessories | Tab::Tattoos | Tab::Addon | Tab::Fur => self.draw_browser(g),
+            Tab::Clothing | Tab::Hair | Tab::Makeup | Tab::Headwear | Tab::Accessories | Tab::Tattoos | Tab::Addon | Tab::Fur => self.draw_browser(g),
             Tab::Looks => self.draw_looks(g),
             Tab::Body if crate::body_panel::enabled() => {
                 self.header(g, "Body", "Shape and proportions");
                 self.body_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
+            }
+            Tab::Skin => {
+                self.header(g, "Skin", "Skin tone and how it matches across the body");
+                self.skin_sliders.draw(g, self.geo.grid, self.device == Device::Pad);
             }
             Tab::Body => self.draw_locked_sliders(g, "Body", "Shape and proportions", &["Height", "Torso", "Shoulders", "Arms", "Waist", "Hips", "Legs", "Chest"]),
             // Face sliders (face_sculpt = on): Modmee's bone controls (KLVS and Z-ROX)
@@ -168,7 +176,7 @@ impl App {
             }
             Tab::Character => self.draw_character(g),
             Tab::Settings => {
-                self.header(g, "Settings", "Options for the game world");
+                self.header(g, "Settings", "Options for the title world");
                 self.settings.draw(g, self.geo.grid, self.device == Device::Pad);
             }
             Tab::Animations => {
@@ -281,7 +289,7 @@ impl App {
         }
         g.clear(if self.overlay { Color::rgba(0, 0) } else { GRAPHITE });
         if !self.overlay {
-            // a soft pool of light behind the character; the real scene shows through in the game
+            // a soft pool of light behind the character; the real scene shows through in the title
             g.rrect_grad(geo.centre, 0.0, Color::rgb(0x1B1E24), Color::rgb(0x0F1114));
         }
         let (a, b) = self.centre_columns(g);
@@ -320,7 +328,7 @@ impl App {
         g.line(cx - 4.0 * k, cy, cx + 4.0 * k, cy + 7.0, 2.5, MIST);
     }
 
-    /// The studio's own pointer (the game's is unusable while the studio owns input).
+    /// The studio's own pointer (the title's is unusable while the studio owns input).
     fn draw_pointer(&self, g: &mut Gfx, x: f32, y: f32) {
         let s = g.s;
         let u = 1.0;
@@ -343,13 +351,14 @@ impl App {
         g.rrect_grad(bar, 0.0, at(0.0), at(TOP_BAR_H / geo.h.max(1.0)));
         g.rrect(Rect::new(0.0, TOP_BAR_H - 2.0, geo.w, 2.0), 0.0, STEEL);
         // the logo, title and look chip sit centred in the bar (compact UI: the bar is 80 high, was 96)
-        let (sx, _) = crate::theme::shell_bounds(geo.w);
+        let (sx, _) = crate::theme::shell_bounds(geo.w, geo.h);
         let dy = (TOP_BAR_H - 96.0) / 2.0;
         let mark = Rect::new(sx + PAD, 24.0 + dy, 48.0, 48.0);
         g.rrect_grad(mark, 12.0, CHAMPAGNE_HI, CHAMPAGNE);
         g.text_in("VW", mark, T_BODY, Weight::Semibold, GRAPHITE, Align::Center);
         g.text("VILLAIN WEAR", sx + PAD + 62.0, 20.0 + dy, T_SECTION, Weight::Semibold, IVORY);
-        g.text("BY VILLAIN (VILLAIN-GH)", sx + PAD + 62.0, 52.0 + dy, T_CAPTION, Weight::Regular, MIST_DIM);
+        let byline = crate::app::version().map_or_else(|| "BY VILLAIN (VILLAIN-GH)".to_string(), |v| format!("v{v}  \u{b7}  BY VILLAIN (VILLAIN-GH)"));
+        g.text(&byline, sx + PAD + 62.0, 52.0 + dy, T_CAPTION, Weight::Regular, MIST_DIM);
         // current look and its state
         let lx = sx + self.geo.rail.w.max(RAIL_W) + 40.0;
         g.text(&self.look_name, lx, 28.0 + dy, T_SECTION, Weight::Semibold, IVORY);
@@ -362,18 +371,36 @@ impl App {
         g.circle(cr.x + 16.0, cr.y + 17.0, 4.0, col);
         g.text_in(chip, Rect::new(cr.x + 26.0, cr.y, cr.w - 26.0, cr.h), T_CAPTION, Weight::Semibold, col, Align::Left);
         // actions
-        for (b, r) in &geo.btns {
+        for (b, r0) in &geo.btns {
             let hover = self.hit == Hit::Btn(*b);
+            // pressed: in for a moment (nudged down, darker), then lit, fading over a second
+            let age = self.btn_flash.filter(|(fb, _)| fb == b).map(|(_, t)| self.now.saturating_sub(t));
+            let pressed = age.is_some_and(|a| a < BTN_PRESS_MS);
+            let lit = age.map_or(0.0, |a| 1.0 - (a as f32 / BTN_LIT_MS as f32).min(1.0));
+            let r = &if pressed { Rect::new(r0.x + 1.0, r0.y + 2.0, r0.w - 2.0, r0.h - 2.0) } else { *r0 };
             match b {
                 Btn::Undo => self.button(g, *r, "Undo", Icon::Undo, self.can_undo(), hover, false),
                 Btn::Redo => self.button(g, *r, "Redo", Icon::Redo, self.can_redo(), hover, false),
                 Btn::Reset => self.button(g, *r, "Reset", Icon::Reset, self.can_reset(), hover, false),
                 Btn::Clean => self.button(g, *r, "Clean", Icon::Clean, true, hover, false),
-                Btn::Save => self.button(g, *r, "Save look", Icon::Save, self.can_save(), hover, true),
-                Btn::Wear => self.button(g, *r, "Wear", Icon::Hanger, true, hover, false),
+                Btn::Save => self.button(g, *r, "Save custom outfit", Icon::Save, self.can_save(), hover, false),
+                Btn::Wear => {
+                    g.rrect(*r, RADIUS, if hover { WEAR_HI } else { WEAR });
+                    icon(g, Icon::Hanger, r.x + 28.0, r.y + r.h / 2.0, 24.0, GRAPHITE);
+                    g.text_in("Wear", Rect::new(r.x + 52.0, r.y, r.w - 52.0 - 14.0, r.h), T_BODY, Weight::Semibold, GRAPHITE, Align::Left);
+                }
+                Btn::RandomLook => self.button(g, *r, "Random look", Icon::Dice, true, hover, false),
+                Btn::RandomCharacter => self.button(g, *r, "Random character", Icon::Dice, true, hover, false),
+            }
+            if pressed {
+                g.rrect(*r, RADIUS, Color::rgba(0, 70));
+            }
+            if lit > 0.0 {
+                g.rrect(*r, RADIUS, CHAMPAGNE.with_alpha((lit * 70.0) as u8));
+                g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI.with_alpha((lit * 255.0) as u8));
             }
         }
-        if self.device == Device::Pad && self.zone == Zone::TopBar && self.area().is_some() {
+        if self.device == Device::Pad && self.zone == Zone::TopBar {
             if let Some((_, r)) = geo.btns.get(self.zone_idx) {
                 g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
             }
@@ -395,6 +422,9 @@ impl App {
             } else if hover {
                 g.rrect(*r, RADIUS, STEEL.faded(0.55));
             }
+            if self.rail_pick == Some(tab) {
+                g.stroke(r.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
+            }
             let col = if sel { CHAMPAGNE } else if hover { IVORY } else { MIST };
             if self.rail_compact() {
                 // icons only (the tooltip names the tab); owner 12-12: no padlocks on Body and Face, both work
@@ -409,7 +439,8 @@ impl App {
             if let Some(last) = self.geo.tabs.iter().rev().find(|r| r.w > 0.0) {
                 let x = last.x + if self.rail_compact() { 0.0 } else { 8.0 };
                 let mut y = last.bottom() + 16.0;
-                for (k, l) in [(pad_label(self.pad_style, PadButton::Lb), "Tab up"), (pad_label(self.pad_style, PadButton::Rb), "Tab down")] {
+                let open = self.rail_pick.map(|_| (pad_label(self.pad_style, PadButton::A), "Open"));
+                for (k, l) in [(pad_label(self.pad_style, PadButton::Lb), "Tab up"), (pad_label(self.pad_style, PadButton::Rb), "Tab down")].into_iter().chain(open) {
                     if y + 32.0 > self.geo.rail.bottom() {
                         break;
                     }
@@ -427,20 +458,19 @@ impl App {
         let geo = &self.geo;
         let bar = Rect::new(0.0, geo.h - STATUS_H, geo.w, STATUS_H);
         g.shadow(bar, 0.0, 24.0, -4.0, Color::rgba(0, 130));
-        // the pale yellow the rail and panel gradient ends in (owner 12-10): the bar continues the gradient; dark text
-        g.rrect(bar, 0.0, SUNSET_BOTTOM);
-        g.rrect(Rect::new(0.0, bar.y, geo.w, 2.0), 0.0, CHAMPAGNE);
+        g.rrect(bar, 0.0, GRAPHITE.with_alpha(238));
+        g.rrect(Rect::new(0.0, bar.y, geo.w, 1.5), 0.0, CHAMPAGNE.faded(0.45));
         let (text, tone) = self.status_line();
         let col = Self::tone_colour(tone);
         let busy = matches!(self.view.status, TryOnStatus::Loading(_) | TryOnStatus::Restoring | TryOnStatus::Verifying | TryOnStatus::Waiting(_));
         let cy = bar.y + bar.h / 2.0;
-        let (sx, sw) = crate::theme::shell_bounds(geo.w);
+        let (sx, sw) = crate::theme::shell_bounds(geo.w, geo.h);
         if busy {
             self.spinner(g, sx + PAD + 14.0, cy, 11.0, col);
         } else {
             g.circle(sx + PAD + 14.0, cy, 6.0, col);
         }
-        g.text_in(&text, Rect::new(sx + PAD + 40.0, bar.y, (sw - 1240.0).max(240.0), bar.h), T_BODY, Weight::Regular, GRAPHITE, Align::Left);
+        g.text_in(&text, Rect::new(sx + PAD + 40.0, bar.y, (sw - 1240.0).max(240.0), bar.h), T_BODY, Weight::Regular, IVORY, Align::Left);
         self.hints(g, sx + PAD, sx + sw - PAD, bar.y);
     }
 
@@ -482,7 +512,8 @@ impl App {
         icon(g, Icon::Search, geo.search.x + 30.0, geo.search.y + geo.search.h / 2.0, 24.0, if focused { CHAMPAGNE } else { MIST });
         let addon_word = cac_core::addon::tab_label().unwrap_or_else(|| "add-on".to_string());
         let area_word = match self.tab {
-            Tab::Hair => "hair and makeup",
+            Tab::Hair => "hair",
+            Tab::Makeup => "makeup and nails",
             Tab::Headwear => "headwear",
             Tab::Accessories => "accessories",
             Tab::Tattoos => "tattoos",
@@ -491,6 +522,29 @@ impl App {
             _ => "clothing",
         };
         let tr = Rect::new(geo.search.x + 56.0, geo.search.y, geo.search.w - 110.0, geo.search.h);
+        if let Some(dr) = geo.garment_dye_btn {
+            let active = self.garment_dye_shown();
+            let dhov = self.hit == Hit::GarmentDyeBtn;
+            let fill = if active {
+                CHAMPAGNE.faded(0.28)
+            } else if dhov {
+                STEEL_HI.mix(CHAMPAGNE, 0.25)
+            } else {
+                STEEL_HI.mix(CHAMPAGNE, 0.14)
+            };
+            let r = dr.h / 2.0;
+            g.rrect(dr, r, fill);
+            g.stroke(dr, r, if active || dhov { 2.0 } else { 1.5 }, CHAMPAGNE);
+            if !active {
+                let cy = dr.y + dr.h / 2.0;
+                g.circle(dr.x + 17.0, cy, 5.5, Color::rgb(0xFF4D6D));
+                g.circle(dr.x + 24.5, cy, 5.5, Color::rgb(0x4CC9F0));
+                g.circle(dr.x + 20.8, cy - 3.2, 4.8, Color::rgb(0xFFD166));
+                g.text_in("Garment Dye", Rect::new(dr.x + 34.0, dr.y, dr.w - 42.0, dr.h), T_CAPTION + 2.0, Weight::Semibold, IVORY, Align::Center);
+            } else {
+                g.text_in("< Back", dr, T_CAPTION + 2.0, Weight::Semibold, CHAMPAGNE_HI, Align::Center);
+            }
+        }
         if self.search.is_empty() {
             g.text_in(&format!("Search {area_word}"), tr, T_BODY, Weight::Regular, MIST_DIM, Align::Left);
         } else {
@@ -629,6 +683,18 @@ impl App {
         if self.hair_colour_shown() {
             // the Hair tab's "Any colour" chip: the colour wheel instead of cards
             self.hair_colour.draw(g, geo.grid, self.fur_palettes(), self.device == Device::Pad);
+            g.unclip();
+            return;
+        }
+        if self.garment_dye_shown() {
+            // the Clothing tab's "Garment Dye" chip: live per-piece RGB dyeing
+            self.garment_dye.draw(g, geo.grid, self.device == Device::Pad);
+            g.unclip();
+            return;
+        }
+        if self.grillz_color_shown() {
+            // the Accessories tab's "Grillz Color" chip: live custom RGB Grillz tint
+            self.grillz_color.draw(g, geo.grid, self.device == Device::Pad);
             g.unclip();
             return;
         }
@@ -829,7 +895,7 @@ impl App {
     }
 
     /// A variation chip for one exact item: its baked swatch (a fabric crop, `thumbs::Atlas::swatch`) when the atlas
-    /// has one; else the chip below in the game's own swatch colour for the item (`thumbs::Atlas::colour`, a pattern
+    /// has one; else the chip below in the title's own swatch colour for the item (`thumbs::Atlas::colour`, a pattern
     /// keeps its procedural drawing on that ground); else the chip below as the label suggests.
     pub(crate) fn item_chip(&self, g: &mut Gfx, cx: f32, cy: f32, r: f32, item: u32, sw: &Swatch, fade: f32) {
         let atlas = self.thumbs.as_deref();
@@ -1079,7 +1145,7 @@ impl App {
         // the plate, by image type (UI-SPEC 4 "Imagery", `thumbs::Atlas::plate_for`): a garment icon (the variation's
         // own, or shared inside its verified mesh/split base) fills the picture square; the variation's own print fills
         // the plate as a fabric panel with its exact chip as a badge; otherwise a medallion in the shown variation's
-        // exact pattern texture, colour or label chip, with the category's art from the game
+        // exact pattern texture, colour or label chip, with the category's art from the title
         // (`thumbs::Atlas::category`) or the drawn category glyph on it. Nothing is ever taken from a sibling here.
         let sel = self.variant_of(m);
         let shown = self.shown_variation(idx, m);
@@ -1374,10 +1440,12 @@ impl App {
                     g.circle(cx, cy, 4.5, dc.faded(fade));
                     g.ring(cx, cy, 4.5, 0.8, Color::rgba(0xFFFFFF, (90.0 * fade) as u8));
                 }
+                let btn_lbl = if self.tab == Tab::Accessories { "Colour" } else { "Zones" };
                 let tr = Rect::new(pr.x + 42.0, pr.y, pr.w - 46.0, pr.h);
-                g.text_in("Zones", tr, T_CAPTION - 2.0, Weight::Semibold, IVORY.faded(fade), Align::Center);
+                g.text_in(btn_lbl, tr, T_CAPTION - 2.0, Weight::Semibold, IVORY.faded(fade), Align::Center);
             } else {
-                g.text_in("Zones", pr, T_CAPTION - 2.0, Weight::Semibold, if hov { IVORY } else { MIST }.faded(fade), Align::Center);
+                let btn_lbl = if self.tab == Tab::Accessories { "Colour" } else { "Zones" };
+                g.text_in(btn_lbl, pr, T_CAPTION - 2.0, Weight::Semibold, if hov { IVORY } else { MIST }.faded(fade), Align::Center);
             }
         }
     }
@@ -1394,7 +1462,17 @@ impl App {
         g.shadow(Rect::new(cx - 30.0, cy - 30.0, 60.0, 60.0), 30.0, 14.0, 4.0, Color::rgba(0, 120));
         match self.thumbs.as_deref().and_then(|a| a.swatch(model.items[0])) {
             Some(img) => g.image(img, Rect::new(cx - 30.0, cy - 30.0, 60.0, 60.0), Color::rgb(0xFFFFFF)),
-            None => g.circle(cx, cy, 30.0, c),
+            None => {
+                g.circle(cx, cy, 30.0, c);
+                let emblem = match model.category.as_str() {
+                    "Fingernails" | "Toenails" | "Nails" => Some(Icon::Nails),
+                    "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" => Some(Icon::Makeup),
+                    _ => None,
+                };
+                if let Some(ic) = emblem {
+                    icon(g, ic, cx, cy, 24.0, Color::rgba(0xFFFFFF, 190));
+                }
+            }
         }
         g.ring(cx, cy, 30.0, 1.5, Color::rgba(0xFFFFFF, 60));
         if equipped {
@@ -1471,12 +1549,12 @@ impl App {
         // hook state: a refused batch changed nothing, and the screen says so
         if let Some(r) = l.banner {
             let (tone, text) = match &c.hooks {
-                HookState::Refused { other_tool: true, .. } => (WARNING, "Look handling is off this session. Another tool is using the same spot (Menyoo's appearance swap). Nothing was changed. Turn that off and restart the game.".to_string()),
+                HookState::Refused { other_tool: true, .. } => (WARNING, "Look handling is off this session. Another tool is using the same spot (Menyoo's appearance swap). Nothing was changed. Turn that off and restart the title.".to_string()),
                 HookState::Refused { reason, .. } => (WARNING, format!("Look handling is off this session ({reason}). Nothing was changed.")),
                 HookState::Disabled => (MIST_DIM, "Look handling is switched off in the settings file (character_hooks). Your look settings are saved but not applied.".to_string()),
-                HookState::NotPlaced => (MIST_DIM, "Look handling is not in place yet. It starts once the game has loaded; see villain-wear.log if it stays this way.".to_string()),
-                HookState::Degraded { stuck } => (WARNING, format!("Look handling works, but {stuck} game thread(s) did not resume cleanly after it was set up. It keeps trying. If the game feels stuck, restart it.")),
-                HookState::Unsafe { reason } => (DANGER, format!("Look handling may be half set up ({reason}). Restart the game before playing on.")),
+                HookState::NotPlaced => (MIST_DIM, "Look handling is not in place yet. It starts once the title has loaded; see villain-wear.log if it stays this way.".to_string()),
+                HookState::Degraded { stuck } => (WARNING, format!("Look handling works, but {stuck} title thread(s) did not resume cleanly after it was set up. It keeps trying. If the title feels stuck, restart it.")),
+                HookState::Unsafe { reason } => (DANGER, format!("Look handling may be half set up ({reason}). Restart the title before playing on.")),
                 HookState::Placed => (DANGER, "Look changes while playing stopped after an error. Settings still apply at the next load.".to_string()),
             };
             let tone = if c.frame_work == FrameWork::Faulted && c.hooks == HookState::Placed { DANGER } else { tone };
@@ -1489,7 +1567,7 @@ impl App {
         let hov = self.hit == Hit::Ctl(Ctl::ModToggle);
         g.rrect(l.mod_row, RADIUS, if hov { STEEL_HI } else { STEEL });
         g.text("Wear another look", l.mod_row.x + 20.0, l.mod_row.y + 14.0, T_BODY + 2.0, Weight::Semibold, IVORY);
-        g.text(&if c.mod_on { format!("On: {} is dressed in the chosen look", self.who().0) } else { format!("Off: {} as the game has {}", self.who().0, self.who().2) }, l.mod_row.x + 20.0, l.mod_row.y + 50.0, T_CAPTION + 1.0, Weight::Regular, MIST);
+        g.text(&if c.mod_on { format!("On: {} is dressed in the chosen look", self.who().0) } else { format!("Off: {} as the title has {}", self.who().0, self.who().2) }, l.mod_row.x + 20.0, l.mod_row.y + 50.0, T_CAPTION + 1.0, Weight::Regular, MIST);
         self.switch(g, l.mod_row.right() - 92.0, l.mod_row.y + l.mod_row.h / 2.0, c.mod_on);
         self.focus_ring(g, Ctl::ModToggle, l.mod_row, RADIUS);
         // look picker (correlates to the chosen model's outfits)
@@ -1518,19 +1596,19 @@ impl App {
         }
         let (name, he, him) = self.who();
         let desc = match c.wardrobe {
-            crate::backend::WardrobeMode::Off => format!("Always the chosen look. The game's wardrobe, barber and shops do not change {him}."),
-            crate::backend::WardrobeMode::Auto => format!("The game's wardrobe, barber and shops win, unless the look holds {name}'s own body."),
-            crate::backend::WardrobeMode::On => format!("The game's wardrobe, barber and shops always win. The body is completed so {he} stays visible."),
+            crate::backend::WardrobeMode::Off => format!("Always the chosen look. The title's wardrobe, barber and shops do not change {him}."),
+            crate::backend::WardrobeMode::Auto => format!("The title's wardrobe, barber and shops win, unless the look holds {name}'s own body."),
+            crate::backend::WardrobeMode::On => format!("The title's wardrobe, barber and shops always win. The body is completed so {he} stays visible."),
         };
         g.paragraph(&desc, l.ward_desc, T_BODY - 2.0, Weight::Regular, MIST, 3);
-        // the last look the game committed
+        // the last look the title committed
         g.rrect(l.commit, RADIUS, STEEL.faded(0.6));
         g.text("LAST LOOK THE GAME BUILT", l.commit.x + 20.0, l.commit.y + 14.0, T_CAPTION, Weight::Semibold, MIST_DIM);
         match &c.commit {
             Some(ci) if ci.acted > 0 => {
                 g.circle(l.commit.x + 28.0, l.commit.y + 60.0, 6.0, SUCCESS);
                 g.text(&format!("{} pieces, {} body pieces added, {} left out for their category", ci.pieces, ci.body_added, ci.left_out), l.commit.x + 46.0, l.commit.y + 46.0, T_BODY - 2.0, Weight::Regular, IVORY);
-                g.text(&format!("{} completed, {} left alone since the game started", ci.acted, ci.left_alone), l.commit.x + 46.0, l.commit.y + 70.0, T_CAPTION, Weight::Regular, MIST_DIM);
+                g.text(&format!("{} completed, {} left alone since the title started", ci.acted, ci.left_alone), l.commit.x + 46.0, l.commit.y + 70.0, T_CAPTION, Weight::Regular, MIST_DIM);
             }
             _ => {
                 g.circle(l.commit.x + 28.0, l.commit.y + 60.0, 6.0, MIST_DIM);
@@ -1629,7 +1707,7 @@ impl App {
     fn draw_looks(&self, g: &mut Gfx) {
         use crate::backend::FrameWork;
         let p = self.page_panel();
-        self.header(g, "Looks", "Keep a look, come back to it later");
+        self.header(g, "Saved outfits", "Keep an outfit, come back to it later");
         g.clip(self.geo.grid);
         // the saved outfit: put on at every start
         let (card, b) = self.outfit_layout(p);
@@ -1643,10 +1721,10 @@ impl App {
         };
         g.paragraph(&line, Rect::new(card.x + 20.0, card.y + 58.0, card.w - 40.0, 60.0), T_BODY - 2.0, Weight::Regular, MIST, 2);
         if c.frame_work != FrameWork::On {
-            g.text("Put on now needs the in-game thread test first.", card.x + 20.0, card.y + 120.0, T_CAPTION, Weight::Regular, MIST_DIM);
+            g.text("Put on now needs the in-title thread test first.", card.x + 20.0, card.y + 120.0, T_CAPTION, Weight::Regular, MIST_DIM);
         }
         let can_put = c.saved_pieces > 0 && c.frame_work == FrameWork::On;
-        // secondary: the top bar's "Save look" is the one primary action on screen
+        // secondary: the top bar's "Save custom outfit" is the one primary action on screen
         self.button(g, b[0], "Set startup", Icon::Save, true, self.hit == Hit::Ctl(Ctl::SaveOutfit), false);
         self.button(g, b[1], "Put on now", Icon::Check, can_put, self.hit == Hit::Ctl(Ctl::PutOn), false);
         let clear_label = if self.confirming_clear() { "Press again" } else { "Clear outfit" };
@@ -1666,13 +1744,16 @@ impl App {
             g.text_in("Save up to 16 looks for each character.", Rect::new(r.x, r.y + 114.0, r.w, 28.0), T_CAPTION + 1.0, Weight::Regular, MIST_DIM, Align::Center);
             if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::New) {
                 self.button(g, *r, "Save new look", Icon::Save, self.can_save(), self.hit == Hit::LookBtn(LookAct::New), true);
+                self.focus_ring(g, Ctl::LookBtn(LookAct::New), *r, RADIUS);
             }
             if let Some((_, r)) = self.geo.look_btns.iter().find(|(a, _)| *a == LookAct::PhotoSpot) {
                 self.button(g, *r, "Set photo spot", Icon::Looks, true, self.hit == Hit::LookBtn(LookAct::PhotoSpot), false);
+                self.focus_ring(g, Ctl::LookBtn(LookAct::PhotoSpot), *r, RADIUS);
             }
             for (a, label) in [(LookAct::Export, "Export"), (LookAct::Import, "Import")] {
                 if let Some((_, r)) = self.geo.look_btns.iter().find(|(b, _)| *b == a) {
                     self.button(g, *r, label, Icon::Looks, true, self.hit == Hit::LookBtn(a), false);
+                    self.focus_ring(g, Ctl::LookBtn(a), *r, RADIUS);
                 }
             }
             g.unclip();
@@ -1680,7 +1761,7 @@ impl App {
             return;
         }
         for (i, r) in self.geo.looks.iter().enumerate() {
-            let sel = i == self.look_sel && self.ctl_focus.is_none();
+            let sel = i == self.look_sel && (self.ctl_focus.is_none() || matches!(self.ctl_focus, Some(Ctl::LookBtn(_))));
             let hover = self.hit == Hit::Look(i);
             g.rrect(*r, RADIUS, if sel { STEEL_HI } else if hover { STEEL } else { STEEL.faded(0.6) });
             if sel {
@@ -1716,6 +1797,7 @@ impl App {
                 LookAct::Export => self.button(g, *r, "Export", Icon::Looks, true, hover, false),
                 LookAct::Import => self.button(g, *r, "Import", Icon::Looks, true, hover, false),
             }
+            self.focus_ring(g, Ctl::LookBtn(*a), *r, RADIUS);
         }
         g.unclip();
         self.page_scrollbar(g);
@@ -1874,3 +1956,7 @@ fn image_in_rrect(g: &mut Gfx, img: crate::thumbs::ImageRef, dst: Rect, area: Re
     }
     g.cv.set_clip(saved);
 }
+
+/// A top bar button stays pressed in this long after a press, then stays lit for `BTN_LIT_MS` (owner 12-17).
+const BTN_PRESS_MS: u64 = 140;
+const BTN_LIT_MS: u64 = 1_000;

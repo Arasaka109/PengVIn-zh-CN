@@ -331,6 +331,11 @@ impl FacePanel {
         Rect::new(r.x + LABEL_W, r.y + 29.0, (r.w - LABEL_W - VALUE_W).max(10.0), 6.0)
     }
 
+    /// The first row has the focus (Up from here goes to the top bar).
+    pub fn at_top(&self) -> bool {
+        self.focus == 0
+    }
+
     pub fn key(&mut self, view: Rect, k: Key) -> bool {
         let list = focus_list(self.part);
         self.focus = self.focus.min(list.len() - 1);
@@ -379,8 +384,13 @@ impl FacePanel {
                     }
                 }
                 Foc::Own => {
-                    if Self::eye_state().1.is_ok() {
-                        ey::ui_set(None);
+                    let (rgb, st) = Self::eye_state();
+                    if st.is_ok() {
+                        if rgb.is_some() {
+                            ey::ui_set(None);
+                        } else {
+                            ey::ui_set(Some(ey::PRESETS[self.swatch].1));
+                        }
                     }
                 }
                 Foc::Hsv(_) => {}
@@ -491,17 +501,17 @@ impl FacePanel {
         let (tile_c, line) = match (rgb, state) {
             (_, Err(why)) => (STEEL_HI, why.to_string()),
             (Some(c), Ok(lead)) => (rgb_color(c), format!("{}'s eyes: {}   (previewed live, saved on Wear)", lead, rgb_to_hex(c))),
-            (None, Ok(lead)) => (STEEL_HI, format!("{}'s eyes: default   (pick a swatch or move the wheel to customise)", lead)),
+            (None, Ok(lead)) => (STEEL_HI, format!("{}'s eyes: default   (click Custom, a swatch, or the wheel to recolor)", lead)),
         };
         g.rrect(l.own_tile, 28.0, tile_c);
         g.stroke(l.own_tile, 28.0, 1.5, Color::rgba(0xFFFFFF, 70));
         g.paragraph(&line, Rect::new(l.own_tile.right() + 16.0, l.own_tile.y + 4.0, (l.own_btn.x - l.own_tile.right() - 32.0).max(80.0), 52.0), T_BODY - 2.0, Weight::Regular, if on { MIST } else { WARNING }, 2);
-        let own_active = on && rgb.is_none();
-        g.rrect(l.own_btn, RADIUS, if own_active { CHAMPAGNE.faded(0.22) } else { STEEL_HI });
-        if own_active {
+        let custom_active = on && rgb.is_some();
+        g.rrect(l.own_btn, RADIUS, if custom_active { CHAMPAGNE.faded(0.22) } else { STEEL_HI });
+        if custom_active {
             g.stroke(l.own_btn, RADIUS, 1.5, CHAMPAGNE);
         }
-        let own_lbl = if rgb.is_some() { "Reset to own" } else { "Own colour (active)" };
+        let own_lbl = if rgb.is_some() { "Reset to Default" } else { "Custom" };
         g.text_in(own_lbl, l.own_btn, T_BODY - 1.0, Weight::Semibold, if on { IVORY } else { MIST_DIM }, Align::Center);
         if focus == Some(Foc::Own) {
             g.stroke(l.own_btn.inset(-3.0), RADIUS + 3.0, 3.0, CHAMPAGNE_HI);
@@ -531,7 +541,7 @@ impl FacePanel {
         };
         sw::draw_wheel(g, l.wheel, t[0] * 359.0, t[1], t[2], on, rgb.is_some(), hsv_focus.is_some());
         let rd = l.readout;
-        let hex = rgb.map_or("Own colour".to_string(), rgb_to_hex);
+        let hex = rgb.map_or("Default".to_string(), rgb_to_hex);
         g.text(&hex, rd.x, rd.y + 20.0, T_SECTION, Weight::Semibold, if rgb.is_some() { IVORY } else { MIST_DIM });
         let vals = [format!("{:.0}", t[0] * 359.0), format!("{:.0}%", t[1] * 100.0), format!("{:.0}%", t[2] * 100.0)];
         for (k, name) in HSV_NAMES.iter().enumerate() {
@@ -608,7 +618,11 @@ impl FacePanel {
                 }
                 if click && in_body && eye_ok {
                     if l.own_btn.contains(mx, my) {
-                        ey::ui_set(None);
+                        if Self::eye_state().0.is_some() {
+                            ey::ui_set(None);
+                        } else {
+                            ey::ui_set(Some(ey::PRESETS[self.swatch].1));
+                        }
                         return true;
                     }
                     if let Some(k) = l.swatches.iter().position(|s| s.inset(-3.0).contains(mx, my)) {

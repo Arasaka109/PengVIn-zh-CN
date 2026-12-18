@@ -107,7 +107,7 @@ fn a_dead_appearance_side_does_not_stop_the_world_from_being_restored() {
     let mut w = W::new();
     let mut store = MemoryRecordStore::default();
     let mut sw = open_world(&mut w, &mut store);
-    // the appearance side is hopeless: every game call fails, it faults
+    // the appearance side is hopeless: every title call fails, it faults
     let (mut look, _) = appearance();
     let mut dead = DeadGame;
     look.input(TryOnInput::Hover(Piece::new(2)), 1000);

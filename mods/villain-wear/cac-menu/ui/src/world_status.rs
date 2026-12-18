@@ -69,7 +69,7 @@ impl FacetAvail {
     }
 }
 
-/// What the caller knows about reading the actual value back from the game.
+/// What the caller knows about reading the actual value back from the title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadBack {
     /// The actual value was not read (or could not be).
@@ -116,7 +116,7 @@ pub struct FacetStatusView {
     /// What `read_back` was compared with (default: the studio value).
     pub compared_to: CompareTo,
     /// Recovery only: `Some(true)` = a Retry can write the original back now (the read-back equals the studio
-    /// value); `Some(false)` = it cannot (changed by the game or the player, unreadable, record in doubt);
+    /// value); `Some(false)` = it cannot (changed by the title or the player, unreadable, record in doubt);
     /// `None` = not a recovery row. A facet already verified original is not owed: see `read_back`.
     pub restorable: Option<bool>,
 }
@@ -247,7 +247,7 @@ pub struct RecoveryView {
     pub unresolved: Vec<FacetName>,
     pub can_retry: bool,
     pub can_discard: bool,
-    /// What the last Retry said when it did nothing (for example "The game is not ready. Try again in a moment.").
+    /// What the last Retry said when it did nothing (for example "The title is not ready. Try again in a moment.").
     pub retry_note: Option<String>,
 }
 

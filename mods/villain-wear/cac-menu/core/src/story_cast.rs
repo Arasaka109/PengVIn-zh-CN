@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 pub const FILE: &str = "villain-wear-story-cast.tsv";
-/// Protagonist Swap's settings file, re-read by it while the game runs.
+/// Protagonist Swap's settings file, re-read by it while the title runs.
 pub const SWAP_INI: &str = "protagonist-swap.ini";
 
 #[derive(Default, Debug, Clone)]

@@ -696,8 +696,10 @@ fn nothing_of_the_browser_covers_the_left_two_thirds_of_the_stage() {
         let mut r = rig_sized(w, h, 1.0, &catalog());
         r.open();
         let a = r.app.model_browser_area();
-        let centre_w = r.design_w() - RAIL_W - r.app.geo().panel.w;
-        assert!(a.x >= RAIL_W + centre_w * 2.0 / 3.0 - 0.5, "{w}x{h}");
+        // ultrawide screens keep the shell in a centred 16:9 span (commit 5e892e3b3)
+        let (sx, sw) = cac_ui::theme::shell_bounds(r.design_w(), r.h as f32 / r.scale());
+        let centre_w = sw - RAIL_W - r.app.geo().panel.w;
+        assert!(a.x >= sx + RAIL_W + centre_w * 2.0 / 3.0 - 0.5, "{w}x{h}");
     }
 }
 
@@ -909,4 +911,31 @@ fn m7_switch_back_is_guarded_the_same_way_and_an_experimental_apply_is_pending_o
     assert!(!r.app.model_browser().pending(PendingOp::Apply), "Keep left nothing in flight");
     r.click_target(BT::Apply);
     assert!(r.app.model_confirm_focus().is_some(), "the card can be opened again");
+}
+
+#[test]
+fn random_character_never_repeats_straight_away() {
+    let mut b = ModelBrowser::new(&catalog());
+    b.set_view(cac_ui::model_browser::ModelBrowserView { protagonist: MP::Lucia, state: Default::default() });
+    let picks: Vec<u64> = (0..12).filter_map(|seed| match b.select_random(seed) { Some(BrowserAction::Apply { key, .. }) => Some(key), _ => None }).collect();
+    // with one allowed character a repeat cannot be avoided; with more, never twice running
+    if picks.iter().any(|k| *k != picks[0]) {
+        assert!(picks.windows(2).all(|w| w[0] != w[1]), "a repeat of the last random character looks like a dead press: {picks:x?}");
+    }
+}
+
+#[test]
+fn a_random_character_press_during_a_change_is_kept_and_goes_out_after() {
+    use cac_ui::app::Btn;
+    let mut r = rig();
+    r.app.set_protagonist(Protagonist::Lucia);
+    r.open();
+    r.app.set_model_swap_busy(true);
+    let Some(p) = r.app.btn_pos(Btn::RandomCharacter) else { return };
+    r.click_at(p);
+    assert!(r.app.take_browser_actions().iter().all(|a| !matches!(a, BrowserAction::Apply { .. })), "busy: nothing is sent yet");
+    r.app.set_model_swap_busy(false);
+    r.step(|_| {});
+    r.step(|_| {});
+    assert!(r.app.take_browser_actions().iter().any(|a| matches!(a, BrowserAction::Apply { .. })), "the kept press goes out once the change ends");
 }

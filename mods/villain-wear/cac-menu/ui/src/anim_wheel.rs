@@ -1,7 +1,7 @@
 //! The animation wheel's picture (findings/CN-animations-and-wheel.md s C; logic in `cac_core::anim_wheel`). Drawn into
 //! the overlay canvas by `Presenter::draw_wheel` while the studio menu is closed: a translucent disk in the middle of
 //! the screen, up to eight labelled slices around a centre "Stop", the page's group above, what plays and any refusal
-//! below, then the hints for the device that opened it. Only the wheel is drawn; the rest of the screen stays the game.
+//! below, then the hints for the device that opened it. Only the wheel is drawn; the rest of the screen stays the title.
 //! Cheap shapes only (circles, rounded rects, lines, one small marker): the software canvas redraws it on change.
 
 use crate::canvas::{Color, Rect};
@@ -34,13 +34,13 @@ pub struct WheelView {
     /// Shown instead of slices when there is nothing to list.
     pub empty_note: Option<String>,
     pub hints: String,
-    /// The Animations page of the game's own wheel (`anim_wheel_mode = game_wheel`): a dark disk covers the game's
+    /// The Animations page of the title's own wheel (`anim_wheel_mode = game_wheel`): a dark disk covers the title's
     /// wheel behind ours, the tabs show above (Items, Weapons, Animations), the centre reads "Close".
     pub game: bool,
 }
 
-/// Radius of the disk that covers the game's wheel behind our page (design units, height 1440). UNVERIFIED against
-/// the game's wheel on screen: centred and smaller than this is assumed.
+/// Radius of the disk that covers the title's wheel behind our page (design units, height 1440). UNVERIFIED against
+/// the title's wheel on screen: centred and smaller than this is assumed.
 pub const R_COVER: f32 = 470.0;
 
 /// The hint line for the device that opened the wheel.
@@ -52,7 +52,7 @@ pub fn hints(pad: bool, playstation: bool) -> String {
     }
 }
 
-/// The hint line on the game wheel's Animations page.
+/// The hint line on the title wheel's Animations page.
 pub fn game_hints(playstation: bool) -> String {
     if playstation {
         "Release L1: play    Triangle: stop    Hold Triangle: favourite on / off    D-pad Left / Right: page    R1: Items".into()
@@ -66,7 +66,7 @@ pub fn draw(g: &mut Gfx, v: &WheelView, w: f32, h: f32) {
     let (cx, cy) = (w / 2.0, h / 2.0);
     let n = v.labels.len();
     if v.game {
-        // over the game's own wheel (it stays open behind ours while LB is held)
+        // over the title's own wheel (it stays open behind ours while LB is held)
         g.circle(cx, cy, R_COVER, Color::rgba(0x000000, 246));
         let names = ["Items", "Weapons", "Animations"];
         let (tw, th, gap) = (200.0, 44.0, 12.0);
@@ -192,7 +192,7 @@ mod tests {
         // the cover reaches past the disk (between disk and cover radius, left of centre) and is near opaque
         let x = (640.0 - (R_OUT + 60.0) * s) as usize;
         assert!(cv.px[(360 * 1280 + x) * 4 + 3] > 230);
-        // corners stay the game's
+        // corners stay the title's
         for (x, y) in [(5usize, 5usize), (1270, 5), (5, 715), (1270, 715)] {
             assert_eq!(cv.px[(y * 1280 + x) * 4 + 3], 0, "({x},{y})");
         }
@@ -219,7 +219,7 @@ mod tests {
             for t in &texts {
                 assert!(t.rect.x >= 0.0 && t.rect.right() <= w + 0.5 && t.rect.y >= 0.0 && t.rect.bottom() <= h + 0.5, "{} at {:?}", t.text, t.rect);
             }
-            // the game stays visible around the wheel: corners and edges untouched
+            // the title stays visible around the wheel: corners and edges untouched
             for (x, y) in [(5usize, 5usize), (1270, 5), (5, 360), (1270, 715)] {
                 assert_eq!(cv.px[(y * 1280 + x) * 4 + 3], 0, "({x},{y}) with {n} slices");
             }

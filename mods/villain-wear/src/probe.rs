@@ -1,4 +1,4 @@
-//! Experiment 1: READ-ONLY game-state logging. A worker-side sampler that reads plain game memory with
+//! Experiment 1: READ-ONLY game-state logging. A worker-side sampler that reads plain title memory with
 //! `mem::bytes` (ReadProcessMemory: an unreadable address is a failed read, never a fault) about ten times a second
 //! and logs what CHANGED. It installs no hook, writes no memory, calls no game function and touches no input. It is
 //! switched on only by `probe = on` in villain-wear-render.txt.
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::mem;
 
-/// A field read from the game: name, RVA, byte length, how to show it.
+/// A field read from the title: name, RVA, byte length, how to show it.
 struct Field {
     name: &'static str,
     rva: usize,
@@ -85,34 +85,86 @@ fn show(b: &[u8], how: Show) -> String {
     }
 }
 
-/// One sample: `(name, rendered value)` for every field; `?` when unreadable.
-fn sample(base: usize) -> Vec<(String, String, bool)> {
-    let mut out = Vec::with_capacity(GLOBALS.len() + PED.len());
-    for fl in GLOBALS {
-        let mut b = vec![0u8; fl.len];
-        let v = if mem::bytes(base + fl.rva, &mut b) { show(&b, fl.show) } else { "?".to_string() };
-        out.push((fl.name.to_string(), v, fl.volatile));
+/// One field's raw reading. Rendering to text happens only when a value is logged (initial or changed).
+#[derive(Clone, Copy, PartialEq)]
+enum Cell {
+    Bytes([u8; 0x40], usize),
+    Unreadable,
+    NoPed,
+}
+
+fn render(c: &Cell, how: Show) -> String {
+    match c {
+        Cell::Bytes(b, n) => show(&b[..*n], how),
+        Cell::Unreadable => "?".to_string(),
+        Cell::NoPed => "no ped".to_string(),
     }
-    // the ped fields, through the pointer (an implausible pointer is shown as "no ped")
-    let ped = mem::u64(base + 0x0ab5_6e38).unwrap_or(0) as usize;
-    for (name, off, len, how, volatile) in PED {
-        let v = if ped < 0x1_0000 {
-            "no ped".to_string()
+}
+
+fn cell_of(b: &[u8]) -> Cell {
+    let mut a = [0u8; 0x40];
+    a[..b.len()].copy_from_slice(b);
+    Cell::Bytes(a, b.len())
+}
+
+/// Name, show mode and volatility of field `i` (GLOBALS first, then PED).
+fn meta(i: usize) -> (&'static str, Show, bool) {
+    if i < GLOBALS.len() {
+        let f = &GLOBALS[i];
+        (f.name, f.show, f.volatile)
+    } else {
+        let p = &PED[i - GLOBALS.len()];
+        (p.0, p.3, p.4)
+    }
+}
+
+/// Span of the ped struct read in one call: 0x20 up to the end of the last PED field.
+const PED_SPAN_LO: usize = 0x20;
+const PED_SPAN_LEN: usize = 0xa0 - PED_SPAN_LO;
+
+/// One sample: a raw `Cell` per field (GLOBALS then PED); unreadable is `Cell::Unreadable`.
+fn sample(base: usize) -> Vec<Cell> {
+    let mut out = Vec::with_capacity(GLOBALS.len() + PED.len());
+    let mut buf = [0u8; 0x40];
+    let mut ped = 0usize;
+    for (i, fl) in GLOBALS.iter().enumerate() {
+        let b = &mut buf[..fl.len];
+        if mem::bytes(base + fl.rva, b) {
+            if i == 0 {
+                // the ped pointer is the first global: reuse it instead of reading it again
+                ped = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+            }
+            out.push(cell_of(b));
         } else {
-            let mut b = vec![0u8; *len];
-            if mem::bytes(ped + off, &mut b) { show(&b, *how) } else { "?".to_string() }
-        };
-        out.push((name.to_string(), v, *volatile));
+            out.push(Cell::Unreadable);
+        }
+    }
+    // the ped fields, through the pointer (an implausible pointer is "no ped"): one read of the whole span
+    if ped < 0x1_0000 {
+        out.extend(PED.iter().map(|_| Cell::NoPed));
+        return out;
+    }
+    let mut span = [0u8; PED_SPAN_LEN];
+    let whole = mem::bytes(ped + PED_SPAN_LO, &mut span);
+    for (_, off, len, _, _) in PED {
+        if whole {
+            out.push(cell_of(&span[off - PED_SPAN_LO..off - PED_SPAN_LO + len]));
+        } else if mem::bytes(ped + off, &mut buf[..*len]) {
+            // the span failed (a field may still be readable): same per-field result as before
+            out.push(cell_of(&buf[..*len]));
+        } else {
+            out.push(Cell::Unreadable);
+        }
     }
     out
 }
 
-/// Starts the sampler thread. Never installs, writes or calls anything in the game.
+/// Starts the sampler thread. Never installs, writes or calls anything in the title.
 pub fn start(base: usize) {
     let spawned = std::thread::Builder::new().name("villain-wear-probe".into()).spawn(move || {
         let result = std::panic::catch_unwind(|| run(base));
         if result.is_err() {
-            crate::log("probe: the sampler PANICKED and stopped (read-only; nothing in the game was changed)");
+            crate::log("probe: the sampler PANICKED and stopped (read-only; nothing in the title was changed)");
         }
     });
     if let Err(e) = spawned {
@@ -121,13 +173,14 @@ pub fn start(base: usize) {
 }
 
 fn run(base: usize) {
-    crate::log("probe: READ-ONLY sampler running (experiment 1): no hooks, no writes, no game calls; ~10 samples a second, changes logged, volatile fields once a second");
+    crate::log("probe: READ-ONLY sampler running (experiment 1): no hooks, no writes, no title calls; ~10 samples a second, changes logged, volatile fields once a second");
     let first = sample(base);
-    for (name, value, _) in &first {
-        crate::log(&format!("probe: initial {name} = {value}"));
+    for (i, c) in first.iter().enumerate() {
+        let (name, how, _) = meta(i);
+        crate::log(&format!("probe: initial {name} = {}", render(c, how)));
     }
     let mut prev = first;
-    let mut lines = first_len(&prev);
+    let mut lines = prev.len();
     let (mut last_volatile, mut last_alive) = (Instant::now(), Instant::now());
     let mut samples = 0u64;
     loop {
@@ -135,26 +188,21 @@ fn run(base: usize) {
         samples += 1;
         let cur = sample(base);
         let flush_volatile = last_volatile.elapsed() >= Duration::from_secs(1);
-        for (p, c) in prev.iter().zip(cur.iter()) {
-            if p.1 == c.1 || (c.2 && !flush_volatile) {
+        for (i, (p, c)) in prev.iter_mut().zip(cur.iter()).enumerate() {
+            let (name, how, volatile) = meta(i);
+            // a volatile field keeps its previous value until it is flushed, so its change is reported once a second
+            if p == c || (volatile && !flush_volatile) {
                 continue;
             }
-            if lines >= MAX_LINES {
-                break;
+            if lines < MAX_LINES {
+                crate::log(&format!("probe: {name} {} -> {}", render(p, how), render(c, how)));
+                lines += 1;
             }
-            crate::log(&format!("probe: {} {} -> {}", c.0, p.1, c.1));
-            lines += 1;
+            *p = *c;
         }
         if flush_volatile {
             last_volatile = Instant::now();
         }
-        // a volatile field keeps its previous value until it is flushed, so its change is reported once a second
-        let merged: Vec<(String, String, bool)> = prev
-            .iter()
-            .zip(cur.into_iter())
-            .map(|(p, c)| if c.2 && !flush_volatile { (p.0.clone(), p.1.clone(), p.2) } else { c })
-            .collect();
-        prev = merged;
         if last_alive.elapsed() >= Duration::from_secs(10) {
             last_alive = Instant::now();
             crate::log(&format!("probe: alive, {samples} samples, {lines} lines"));
@@ -164,8 +212,4 @@ fn run(base: usize) {
             return;
         }
     }
-}
-
-fn first_len(v: &[(String, String, bool)]) -> usize {
-    v.len()
 }

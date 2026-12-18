@@ -137,6 +137,22 @@ pub fn set_book(book: MatOverrideBook) {
     }
 }
 
+/// Serialises `commit` so two writers (overlay, saved looks) cannot interleave live-state updates and the file write.
+static COMMIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Single entry for a changed material-override book: updates the saved-looks live copy and the worker book, then
+/// persists `MAT_FILE` atomically, all under one lock. Returns `false` if the file write failed (live state still updated).
+pub fn commit(book: &MatOverrideBook) -> bool {
+    let _g = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::saved_looks::set_live_mat_overrides(book);
+    set_book(book.clone());
+    let ok = crate::write_beside_atomic(cac_core::mat_override::MAT_FILE, &book.to_file_text());
+    if !ok {
+        crate::log(&format!("mat_override: {} not written", cac_core::mat_override::MAT_FILE));
+    }
+    ok
+}
+
 /// Save-load teardown: clears cached map-19 slot addresses and neutralization state so relocated resources re-scan cleanly.
 pub fn on_save_load() {
     if let Ok(_g) = WANT.lock() {

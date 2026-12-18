@@ -5,7 +5,7 @@
 //! (cac_core::menu_settings: `furry_hostility_npc`, `_npc_radius_m`, `_police`, `_police_radius_m`), which this module
 //! also installs at load (render config, then villain-wear-settings.txt) and writes back when the menu changes them.
 //!
-//! On the game's script thread (VISE tick), every 500 ms: guards (VISE attached, no loading screen, no model change in
+//! On the title's script thread (VISE tick), every 500 ms: guards (VISE attached, no loading screen, no model change in
 //! flight), the player ped (a new handle = respawn: restore), paused while the menu is open or the player is dead, the
 //! REAL player's worn list against villain-wear-furry.tsv (furry_aggro::wearing_furry: the player's metaped, never the
 //! preview copy or the parlor ped), then per nearby ped the facts of `Cand`, the machine's plan, and its acts.
@@ -19,7 +19,7 @@
 //! relationship group (research/bodyguards/POLICE.md), the nearby-ped array (src/game.cpp scanManaged). VISE (MIT):
 //! native hashes (profile natives.1.0.2.1.json) and argument layouts (docs cited per native). See NOTICE.md.
 //!
-//! UNVERIFIED in game (nothing here has run): see findings/DL-fur-hostility.md section 3 (LOS BOOLs, _IS_PED_A_COP,
+//! UNVERIFIED in the title (nothing here has run): see findings/DL-fur-hostility.md section 3 (LOS BOOLs, _IS_PED_A_COP,
 //! IS_PED_ARMED flags, TURN_PED_TO_FACE_ENTITY cells, whether combat / flee / cower tasks on ambient peds hold, the star).
 
 use std::collections::HashMap;
@@ -64,7 +64,7 @@ pub(crate) mod nat {
     pub const IS_PED_ARMED: u64 = 0xF5C1_568E_3496_F097;
     /// h->b, docs/re-shards/sweep-ped-entity-player-1.0.2.1.md:701 (rage.tools exe-ghidra-consensus); meaning UNVERIFIED.
     pub const IS_PED_A_COP: u64 = 0xCC53_2654_BF7A_E433;
-    /// h->u32, docs/re-shards/ped-camera-world-1.0.2.1.md:198 (corroborated); COP group: Kerosene POLICE.md (in game).
+    /// h->u32, docs/re-shards/ped-camera-world-1.0.2.1.md:198 (corroborated); COP group: Kerosene POLICE.md (in the title).
     pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26_A0FB_8242_2FB7;
     /// h,h,u32,i32,i32,i32, docs/re-shards/ped-camera-world-1.0.2.1.md:264; Kerosene npc.cpp:200 (ped, me, 0, 0, 0, 0).
     pub const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
@@ -342,7 +342,7 @@ fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Vec<Cand>> {
     let pos = coords(me)?;
     let mut buf = [0u64; 8];
     call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the game wrote its first cell behind the compiler's back
+    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
     let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
     let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
     let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {
@@ -351,7 +351,8 @@ fn nearby(st: &mut State, cfg: &hl::Config, me: H) -> R<Vec<Cand>> {
     };
     let far = cfg.npc_radius_m.max(cfg.police_radius_m) + hl::HYSTERESIS_M;
     let tracked = st.m.tasked();
-    let ours = crate::preview_copy::own_peds();
+    // busy lock: no scan this tick rather than risk tasking the copy
+    let Some(ours) = crate::preview_copy::own_peds_checked() else { return Ok(Vec::new()) };
     let partner = maybe("VI_GET_SECONDARY_PLAYER_PED", nat::GET_SECONDARY_PLAYER_PED, &[])?.map(|r| (r[0], r[1])).filter(|h| (h.0 | h.1) != 0);
     let mut out: Vec<Cand> = Vec::new();
     for i in 0..(count as usize).min(MAX_EXAMINED) {
@@ -428,7 +429,7 @@ fn story(h: H) -> R<bool> {
     Ok(maybe("VI_GET_PERSCHAR_CHARACTER_HASH", nat::PERSCHAR_CHARACTER_HASH, &[pc[0], pc[1]])?.is_some_and(|r| r[0] as u32 != 0))
 }
 
-/// Police: _IS_PED_A_COP (UNVERIFIED meaning) or the COP relationship group (Kerosene, seen in game). One log line per
+/// Police: _IS_PED_A_COP (UNVERIFIED meaning) or the COP relationship group (Kerosene, seen in the title). One log line per
 /// model with both answers, for the live check.
 fn cop(st: &mut State, h: H, model: u64) -> R<bool> {
     let native = maybe("_IS_PED_A_COP", nat::IS_PED_A_COP, &[h.0, h.1])?.map(|r| r[0] as u32 != 0);

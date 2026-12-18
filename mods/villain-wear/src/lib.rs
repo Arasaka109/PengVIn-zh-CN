@@ -28,7 +28,6 @@ mod parlor;
 mod gate_feed;
 mod live_world;
 mod studio_link;
-mod settings;
 mod wears;
 mod pswap;
 mod wears_logic;
@@ -49,11 +48,15 @@ mod target_logic;
 mod section_cam;
 mod card_capture;
 mod card_capture_logic;
+mod card_player;
+mod card_player_logic;
 mod owner_input_logic;
 mod body_shape;
 mod fitness;
 mod face_sculpt;
 mod hair_colour;
+mod skin_tone;
+mod skin_tone_logic;
 mod tint_test;
 mod strand_zones_logic;
 #[allow(dead_code)]
@@ -112,6 +115,20 @@ mod vb_refresh;
 mod people_slots;
 mod characters;
 mod saved_looks;
+mod portrait_refresh_logic;
+mod portrait_refresh;
+mod nails_logic;
+mod grillz_logic;
+mod item_alias;
+mod item_alias_sites;
+mod item_tables;
+mod item_tables_logic;
+mod grillz;
+mod garment_rgb;
+mod face_mesh;
+mod perf_throttle_logic;
+mod usability_logic;
+mod bug_report;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -123,7 +140,8 @@ use cac_core::{BaseTable, Catalog, SlotBook};
 use pengvin_mod::input::Pad;
 use pengvin_mod::{Host, LogLevel, NativeMod};
 
-const VERSION: &str = "0.1.0 (pengvin-abi-v1.1)";
+/// The version in Cargo.toml (kept equal to mod.toml by a test): bump both for every release.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (pengvin-abi-v1.1)");
 
 #[used]
 pub static VILLAIN_WEAR_ATTRIBUTION: &[u8] =
@@ -346,37 +364,38 @@ pub(crate) fn local_timestamp() -> String {
 
 /// Model menu "dress as": names the story cast id for the played lead in `protagonist-swap.ini`, which the built-in
 /// Protagonist Swap (`pswap`) reads again every second.
+/// Protagonist Swap's file with `lead` (`lucia` / `jason`) as the person of `key` on that person's own body (applies at
+/// the save-load under way: a character of the other body worn by a model change, owner 12-16).
+pub(crate) fn protag_swap_body_theirs(lead: &str, key: u64) -> Result<(), String> {
+    if !PROTAG_SWAP_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Protagonist Swap is not loaded".into());
+    }
+    let lead_index = match lead {
+        "lucia" => 0,
+        "jason" => 1,
+        _ => return Err(format!("unknown lead `{lead}`")),
+    };
+    crate::pswap::settings::set_person_body_theirs(lead_index, key)
+}
+
 pub(crate) fn protag_swap_dress(id: Option<&str>) -> Result<&'static str, String> {
     use std::sync::atomic::Ordering::Relaxed;
     if !PROTAG_SWAP_LOADED.load(Relaxed) {
         return Err("Protagonist Swap is not loaded".into());
     }
-    let lead = match model_swap::original_lead().or_else(add_items::player_body) {
+    let lead = match overlay::edited_lead() {
         Some(cac_core::Gender::Female) => "lucia",
         Some(cac_core::Gender::Male) => "jason",
         _ => return Err("the played lead is not known yet".into()),
     };
-    let text = match read_beside(cac_core::story_cast::SWAP_INI, 1 << 16) {
-        Some(Ok(t)) => t,
-        Some(Err(e)) => return Err(format!("{} not read: {e}", cac_core::story_cast::SWAP_INI)),
-        None => String::new(),
-    };
-    let new = cac_core::story_cast::swap_ini_with(&text, lead, id.unwrap_or(lead));
-    if write_beside_atomic(cac_core::story_cast::SWAP_INI, &new) {
-        if let Some(line) = crate::pswap::settings::reload() {
-            crate::pswap::log(&line);
-        }
-        Ok(lead)
-    } else {
-        Err(format!("{} not written", cac_core::story_cast::SWAP_INI))
-    }
+    let index = usize::from(lead == "jason");
+    crate::pswap::settings::set_by_id(index, id.unwrap_or(lead))?;
+    Ok(lead)
 }
 
 pub(crate) fn builtin_data(name: &str) -> Option<&'static str> {
     match name {
-        "catalog-kerosene.tsv" => Some(include_str!("../data/catalog-kerosene.tsv")),
-        "catalog-menyoo.tsv" => Some(include_str!("../data/catalog-menyoo.tsv")),
-        "catalog-modmee-extra.tsv" => Some(include_str!("../data/catalog-modmee-extra.tsv")),
+        "catalog-wear.tsv" => Some(include_str!("../data/catalog-wear.tsv")),
         "catalog-models.tsv" => Some(include_str!("../data/catalog-models.tsv")),
         "catalog-basemesh.tsv" => Some(include_str!("../data/catalog-basemesh.tsv")),
         "catalog-tattoo-zones.tsv" => Some(include_str!("../data/catalog-tattoo-zones.tsv")),
@@ -388,6 +407,7 @@ pub(crate) fn builtin_data(name: &str) -> Option<&'static str> {
         "villain-wear-fur-palette.tsv" => Some(include_str!("../data/villain-wear-fur-palette.tsv")),
         "villain-wear-anims.tsv" => Some(include_str!("../data/villain-wear-anims.tsv")),
         "villain-wear-unavailable.tsv" => Some(include_str!("../data/villain-wear-unavailable.tsv")),
+        "villain-wear-bare.tsv" => Some(cac_core::bare::TEXT),
         "villain-wear-pack-owners.tsv" => Some(include_str!("../data/villain-wear-pack-owners.tsv")),
         "villain-wear-heights.tsv" => Some(include_str!("../data/villain-wear-heights.tsv")),
         _ => None,
@@ -397,9 +417,22 @@ pub(crate) fn builtin_data(name: &str) -> Option<&'static str> {
 /// Reads `name` from `data_dir`, then `mod_dir`, falling back to the embedded copy so
 /// Villain Wear works out of the box with zero external files on disk.
 pub(crate) fn read_data_or_builtin(name: &str, max: u64) -> Option<String> {
+    let builtin = builtin_data(name);
     if let Some(path) = beside_read(name) {
         if path.exists() {
             if let Ok(text) = read_small(&path, max) {
+                // a shorter copy is taken for an older shipped one (data folders keep those): the built-in is newer
+                if builtin.is_none_or(|b| text.len() >= b.len()) {
+                    return Some(text);
+                }
+                log(&format!("{name}: {} is shorter than the built-in copy, the built-in is used", path.display()));
+            }
+        }
+    }
+    if name == STYLES_FILE {
+        static STYLES_ZLIB: &[u8] = include_bytes!("../data/villain-wear-styles.tsv.zlib");
+        if let Some(raw) = cac_body_pure::iris_bc7::zlib_inflate(STYLES_ZLIB, 2_527_945) {
+            if let Ok(text) = String::from_utf8(raw) {
                 return Some(text);
             }
         }
@@ -436,10 +469,38 @@ pub(crate) fn log(line: &str) {
     if let Some(h) = host() {
         h.log(LogLevel::Info, line);
     }
-    let Some(file) = beside("villain-wear.log") else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-        let _ = writeln!(f, "{}  {line}", local_timestamp());
+    let mut text = format!("{}  {line}", local_timestamp());
+    // the file is written by its own thread: a game-thread hook that logs never waits on a file open (a Windows
+    // virus scan can make that milliseconds); without the thread the line is written here as before
+    if let Some(tx) = LOG_TX.get_or_init(start_log_writer) {
+        match tx.send(text) {
+            Ok(()) => return,
+            Err(back) => text = back.0,
+        }
     }
+    append_beside("villain-wear.log", &[text]);
+}
+
+static LOG_TX: OnceLock<Option<std::sync::mpsc::Sender<String>>> = OnceLock::new();
+
+/// The `villain-wear.log` writer: lines that arrive together go out in one open and write.
+fn start_log_writer() -> Option<std::sync::mpsc::Sender<String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("villain-wear-log".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        batch.push(more);
+                    }
+                    append_beside("villain-wear.log", &batch);
+                }
+            }));
+        })
+        .ok()
+        .map(|_| tx)
 }
 
 pub(crate) fn heights() -> cac_core::height::HeightBook {
@@ -469,16 +530,21 @@ pub(crate) fn add_heights(measures: &[(u64, f32)]) -> usize {
 
 fn load_catalog() -> Catalog {
     let mut all = Catalog::new();
-    for name in ["catalog-kerosene.tsv", "catalog-menyoo.tsv", "catalog-modmee-extra.tsv"] {
+    for name in ["catalog-wear.tsv"] {
         if let Some(text) = read_data_or_builtin(name, MAX_CATALOG_BYTES) {
-            if let Ok(c) = Catalog::from_tsv(&text) {
-                log(&format!("{name}: {} items", c.len()));
-                all.merge(c);
+            match Catalog::from_tsv(&text) {
+                Ok(c) => {
+                    log(&format!("{name}: {} items", c.len()));
+                    all.merge(c);
+                }
+                Err(e) => {
+                    log(&format!("{name}: PARSE ERROR line {}: {}", e.line, e.what));
+                }
             }
         }
     }
     if let Some(text) = read_data_or_builtin(cac_core::people::PIECES_FILE, MAX_CATALOG_BYTES) {
-        // "People's Pieces" go under the worn slot the game's sweep found (people_slots.rs); the rest stay out
+        // "People's Pieces" go under the worn slot the title's sweep found (people_slots.rs); the rest stay out
         let slots = read_data_or_builtin(cac_core::people::SLOTS_FILE, MAX_CATALOG_BYTES)
             .map(|t| cac_core::people::parse_slots(&t))
             .unwrap_or_default();
@@ -499,12 +565,14 @@ fn load_catalog() -> Catalog {
             all.set_bases(t);
         }
     }
-    if let Some(root) = ASSETS.get() {
-        if let Ok(text) = read_small(&root.join(STYLES_FILE), MAX_CATALOG_BYTES) {
-            if let Ok(t) = cac_core::StyleTable::from_tsv(&text) {
-                log(&format!("{STYLES_FILE}: {} styled items", t.len()));
-                all.set_styles(t);
-            }
+    let styles_text = ASSETS
+        .get()
+        .and_then(|root| read_small(&root.join(STYLES_FILE), MAX_CATALOG_BYTES).ok())
+        .or_else(|| read_data_or_builtin(STYLES_FILE, MAX_CATALOG_BYTES));
+    if let Some(text) = styles_text {
+        if let Ok(t) = cac_core::StyleTable::from_tsv(&text) {
+            log(&format!("{STYLES_FILE}: {} styled items", t.len()));
+            all.set_styles(t);
         }
     }
     if let Some(text) = read_data_or_builtin("catalog-tattoo-zones.tsv", MAX_CATALOG_BYTES) {
@@ -576,6 +644,7 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
         mod_dir().map_or_else(|| "<none>".to_owned(), |p| p.display().to_string())
     ));
 
+    cac_ui::app::set_version(env!("CARGO_PKG_VERSION"));
     match guard::self_test() {
         Ok(line) => log(&format!("guard self-test: {line}")),
         Err(e) => {
@@ -595,18 +664,13 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
         log(&format!("villain-wear-render.txt line {line}: unknown key `{key}` (typo or an older build's key); ignored"));
     }
     let frame_hook_on = wears_logic::parse_flag(&cfg, "frame_hook");
-    let character_hooks_on = wears_logic::parse_flag(&cfg, "character_hooks");
-    wears::set_hooks_enabled(character_hooks_on);
-
-    if character_hooks_on {
-        if let Some(line) = settings::reload() {
-            log(&line);
-        }
-    }
 
     mask_texture::configure(&cfg);
     eye_colour::configure(&cfg);
-    probe_live::configure(game, &cfg, frame_hook_on, character_hooks_on);
+    if wears_logic::parse_flag(&cfg, "npc_items") {
+        item_tables::install(game);
+    }
+    probe_live::configure(game, &cfg, frame_hook_on);
     card_capture::configure(&cfg);
     world_freeze::configure(&cfg);
     dnd::configure(&cfg);
@@ -616,14 +680,14 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     furry_aggro::configure(&cfg);
     fur_hostility::configure(&cfg);
     menu_calm::configure(&cfg);
-    let builtin_swap = parse_builtin_swap(&cfg, character_hooks_on);
+    let builtin_swap = parse_builtin_swap(&cfg);
     if builtin_swap {
         if let Some(dir) = DATA_DIR.get() {
             pswap::start(dir.clone(), game);
             log("look swap: Protagonist Swap 2.2 built in (protagonist-swap.ini, protagonist-swap.log)");
         }
     }
-    appearance::configure(&cfg, character_hooks_on, builtin_swap, builtin_swap);
+    appearance::configure(&cfg, builtin_swap, builtin_swap);
     PROTAG_SWAP_LOADED.store(builtin_swap, Ordering::Relaxed);
 
     if let Some(Ok(text)) = read_beside(cac_core::story_cast::FILE, 1 << 20) {
@@ -666,12 +730,6 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
         vise_link::configure_skip(&cfg);
         vise_link::install_native_host(game);
     }
-
-    if character_hooks_on && wears::code_ready(game) {
-        if let Err(e) = wears::install(game, wears::VICKI_KEY) {
-            log(&format!("look hooks NOT placed: {e}"));
-        }
-    }
 }
 
 const DEFAULT_RENDER_CONFIG: &str = include_str!("../release-render.txt");
@@ -687,10 +745,7 @@ fn ensure_default_render_config(data_dir: &std::path::Path) {
 }
 
 /// Whether the built-in Protagonist Swap (`pswap`) is enabled for this session.
-pub(crate) fn parse_builtin_swap(cfg: &str, character_hooks_on: bool) -> bool {
-    if character_hooks_on {
-        return false;
-    }
+pub(crate) fn parse_builtin_swap(cfg: &str) -> bool {
     let mut enabled = true;
     for raw in cfg.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -781,6 +836,10 @@ impl NativeMod for VillainWearMod {
         vise_link::shutdown();
         addon_host::shutdown();
         mat_override::shutdown();
+        // their patches of the title's memory go back before the code that made them is gone
+        face_mesh::unload();
+        grillz::unload();
+        garment_rgb::unload();
         input::hooks::on_close();
         self.host.log(LogLevel::Info, "Villain Wear stopped");
     }
@@ -794,8 +853,7 @@ mod builtin_swap_tests {
 
     #[test]
     fn protag_swap_and_look_swap_disable_case_insensitively() {
-        assert!(parse_builtin_swap("", false));
-        assert!(!parse_builtin_swap("", true));
+        assert!(parse_builtin_swap(""));
         for line in [
             "protag_swap = off",
             "PROTAG_SWAP = OFF",
@@ -807,11 +865,11 @@ mod builtin_swap_tests {
             "look_swap = 0",
             "look_swap = no",
         ] {
-            assert!(!parse_builtin_swap(line, false), "expected off for {line:?}");
+            assert!(!parse_builtin_swap(line), "expected off for {line:?}");
         }
-        assert!(parse_builtin_swap("# protag_swap = off\n", false));
-        assert!(parse_builtin_swap("protag_swap = off\nprotag_swap = on\n", false));
-        assert!(!parse_builtin_swap("look_swap = on\nprotag_swap = off\n", false));
+        assert!(parse_builtin_swap("# protag_swap = off\n"));
+        assert!(parse_builtin_swap("protag_swap = off\nprotag_swap = on\n"));
+        assert!(!parse_builtin_swap("look_swap = on\nprotag_swap = off\n"));
     }
 
     #[test]
@@ -938,5 +996,47 @@ mod builtin_swap_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn the_logged_version_is_the_mod_toml_version() {
+        let toml = include_str!("../mod.toml");
+        let v = toml.lines().find_map(|l| l.strip_prefix("version = ")).map(|v| v.trim().trim_matches('"'));
+        assert_eq!(v, Some(env!("CARGO_PKG_VERSION")), "bump Cargo.toml and mod.toml together");
+        assert!(super::VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[cfg(test)]
+mod makeup_catalog_tests {
+    /// Owner 12-17: Makeup cards that were the title's look ids (BuildItemKey refused the zeroed key, takeover_single_failed,
+    /// takeover_not_drawn_reverted) never applied. The chip lists item records (full-face place 0xd45cc3ce) instead.
+    #[test]
+    fn full_face_makeup_cards_are_records_not_look_ids() {
+        let text = super::builtin_data("catalog-wear.tsv").expect("catalog-wear.tsv is built in");
+        let rows: Vec<Vec<&str>> = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+        let makeup: Vec<&Vec<&str>> = rows.iter().filter(|r| r.get(2) == Some(&"Makeup")).collect();
+        let mut ids: Vec<&str> = makeup.iter().map(|r| r[0]).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "a Makeup id is listed twice");
+        // look ids the title refuses as items (a few looks with no single record stay listed as before)
+        for look in ["d7286217", "dcae70bb", "86a9a277", "6847e5ec"] {
+            assert!(!ids.contains(&look), "look id {look} is no item record");
+        }
+        // their full-face records are listed, under the look's name
+        for (rec, name) in [("b7ecf59a", "80~case_lower~s~case_end~ Pop Shimmer")] {
+            let row = makeup.iter().find(|r| r[0] == rec).unwrap_or_else(|| panic!("record {rec} missing from Makeup"));
+            assert_eq!(row[3], name);
+        }
+        assert!(makeup.len() >= 103, "Makeup chip shrank to {}", makeup.len());
+        // owner 12-17: every full-face record the salon offers is listed (Full Face 06-38 had no names anywhere)
+        for rec in ["0098fa35", "44325839", "f5d2e585"] {
+            assert!(ids.contains(&rec), "full-face record {rec} missing from Makeup");
+        }
     }
 }

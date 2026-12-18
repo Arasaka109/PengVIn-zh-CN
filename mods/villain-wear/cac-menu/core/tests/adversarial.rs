@@ -265,7 +265,7 @@ fn sorted(v: &[Piece]) -> Vec<(u32, u32)> {
 }
 
 
-/// What the game wears versus what the session says is committed (plus the body). Uncatalogued pieces the engine can
+/// What the title wears versus what the session says is committed (plus the body). Uncatalogued pieces the engine can
 /// never take off (BUG-1) are ignored unless `strict`.
 fn worn_view(real: &[Piece], committed: &Appearance, catalog: &Catalog, strict: bool) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
     let r: Vec<Piece> = real
@@ -545,14 +545,14 @@ impl L1 {
             }
             if !set_committed && self.strict_commit {
                 for p in after.outfit.pieces() {
-                    ensure!(self.real.contains(p), "committed {:?} holds {:?} which the game does not wear: {:?}", items_of(&after), p, sorted(&self.real));
+                    ensure!(self.real.contains(p), "committed {:?} holds {:?} which the title does not wear: {:?}", items_of(&after), p, sorted(&self.real));
                 }
             }
         }
         // status consistency
         let st = self.s.status();
         if let (S::Previewing(p), true) = (st, self.reqs.is_empty() && self.outbox.is_empty() && self.dropped == 0 && self.hung == 0) {
-            ensure!(self.real.iter().any(|q| q.item == p.item), "Previewing({p:?}) but the game wears {:?}; trace {:?}", sorted(&self.real), tail(&self.trace));
+            ensure!(self.real.iter().any(|q| q.item == p.item), "Previewing({p:?}) but the title wears {:?}; trace {:?}", sorted(&self.real), tail(&self.trace));
         }
         if self.s.safe_to_save() {
             let (r, want) = worn_view(&self.real, self.s.committed(), &self.info.catalog, false);
@@ -879,7 +879,7 @@ impl Game for Sim2 {
             return Err(GameError::Refused("not loaded"));
         }
         if self.worn.contains(&p) || self.equip_pending.iter().any(|(q, _)| *q == p) {
-            return Ok(()); // the game ignores a second equip of the same piece
+            return Ok(()); // the title ignores a second equip of the same piece
         }
         let d = 1 + self.land_extra + if self.cfg.land_delay_max > 0 { self.rng.below(self.cfg.land_delay_max as usize + 1) as u32 } else { 0 };
         self.equip_pending.push((p, d));
@@ -1057,7 +1057,7 @@ impl L2 {
         let after = self.s.committed().clone();
         if after != *committed_before && !set_committed && self.strict_commit {
             for p in after.outfit.pieces() {
-                ensure!(self.sim.worn.contains(p), "committed {:?} holds {:?} that the game does not wear {:?}", items_of(&after), p, sorted(&self.sim.worn));
+                ensure!(self.sim.worn.contains(p), "committed {:?} holds {:?} that the title does not wear {:?}", items_of(&after), p, sorted(&self.sim.worn));
             }
         }
         if let (S::Previewing(p), true) = (self.s.status(), self.flights.is_empty()) {
@@ -1078,7 +1078,7 @@ impl L2 {
 
     pub fn frame(&mut self) -> Result<(), String> {
         self.frame += 1;
-        // The game is ready again after a hundred frames even if the host has not yet said `Resume`.
+        // The title is ready again after a hundred frames even if the host has not yet said `Resume`.
         if self.sim.down {
             self.down_frames += 1;
             if self.down_frames > 100 && self.auto_up {
@@ -1509,7 +1509,7 @@ fn l2_every_interrupt_at_every_frame() {
     eprintln!("l2_every_interrupt_at_every_frame: {cases} cases");
 }
 
-/// A fault from the game at every call index of a hover, commit, discard sequence.
+/// A fault from the title at every call index of a hover, commit, discard sequence.
 #[test]
 fn l2_fault_at_every_game_call() {
     let ops = vec![
@@ -1527,7 +1527,7 @@ fn l2_fault_at_every_game_call() {
     ];
     let scfg = SimCfg { load_delay_max: 8, land_delay_max: 2, unequip_delay_max: 2, ..Default::default() };
     let init = [Piece::new(1), Piece::new(4)];
-    // baseline: how many game calls the clean run makes
+    // baseline: how many title calls the clean run makes
     let total = {
         let mut w = L2::new(Kind::Std, 1, scfg.clone(), HostCfg2::default(), &init);
         for op in &ops {
@@ -1639,7 +1639,7 @@ fn engine_cancel_before_first_step_touches_nothing_and_is_idempotent() {
     h.clone().cancel();
     let r = drive_task(&engine, &mut sim, &mut task, 1).expect("done at once");
     assert!(r.cancelled);
-    assert_eq!(sim.calls, 0, "no game call for a task cancelled before it started");
+    assert_eq!(sim.calls, 0, "no title call for a task cancelled before it started");
     assert_eq!(sorted(&sim.worn), sorted(&[Piece::new(1), Piece::new(4), Piece::new(BODY)]));
     assert_eq!(ShowOutcome::from_report(&r), ShowOutcome::Cancelled);
 }
@@ -1819,7 +1819,7 @@ fn bug5_prefetch_dedup() {
     assert_eq!(uniq.len(), got.len(), "duplicate in one Prefetch: {got:?}");
 }
 
-/// Observation: RestoreFailed is sticky. After the game recovers, a menu close does not retry.
+/// Observation: RestoreFailed is sticky. After the title recovers, a menu close does not retry.
 #[test]
 fn restore_failed_is_sticky_until_a_new_trigger() {
     let scfg = SimCfg { stubborn_pm: 1000, land_delay_max: 0, ..Default::default() };
@@ -1834,14 +1834,14 @@ fn restore_failed_is_sticky_until_a_new_trigger() {
     w.sim.benign();
     w.op(&Op::Int(Interrupt::MenuClosed)).unwrap();
     pump(&mut w, 800).unwrap();
-    eprintln!("status after the game healed and the menu closed again: {:?}, worn {:?}", w.s.status(), l2_items(&w));
+    eprintln!("status after the title healed and the menu closed again: {:?}, worn {:?}", w.s.status(), l2_items(&w));
 }
 
 /// BUG-6: the engine plans an Apply with body() and worn() at its first step. If either answers NotReady the whole task
 /// ends at once with a Subject::Model failure, and `Outcome::from_report` calls that Applied.
 #[test]
 fn bug6_apply_planned_during_not_ready_is_not_reported_applied() {
-    // The game answers NotReady for worn() on its first call only.
+    // The title answers NotReady for worn() on its first call only.
     struct Flaky(Sim2, u32);
     impl Game for Flaky {
         fn body(&mut self) -> Result<Gender, GameError> {
@@ -1883,7 +1883,7 @@ fn bug6_apply_planned_during_not_ready_is_not_reported_applied() {
     // Either it waited and applied, or it reported a failure. It must not say Applied and leave the old look.
     assert!(
         worn.contains(&2) || ShowOutcome::from_report(&r) != ShowOutcome::Applied,
-        "reported {:?} ({r:?}) but the game wears {worn:?}",
+        "reported {:?} ({r:?}) but the title wears {worn:?}",
         ShowOutcome::from_report(&r)
     );
 }
@@ -1900,7 +1900,7 @@ fn bug7_two_packs_worn_apply_keeps_the_wanted_one() {
     let mut task = Task::new(Request::Apply(look_of(&[p(1), p(4)])));
     let r = drive_task(&engine, &mut sim, &mut task, 500).expect("done");
     assert_eq!(ShowOutcome::from_report(&r), ShowOutcome::Applied);
-    assert!(sim.worn.contains(&p(4)), "look wants (4, default pack) but the game wears {:?} after {r:?}", sorted(&sim.worn));
+    assert!(sim.worn.contains(&p(4)), "look wants (4, default pack) but the title wears {:?} after {r:?}", sorted(&sim.worn));
 }
 
 /// BUG-8: an equip that lands after the engine gave up (NotWorn at 180 frames) is invisible to the session: the
@@ -1915,10 +1915,10 @@ fn bug8_late_landing_equip_after_timeout_is_cleaned_up() {
     w.op(&Op::Int(Interrupt::MenuClosed)).unwrap();
     pump(&mut w, 700).unwrap();
     assert!(w.s.safe_to_save(), "status {:?}", w.s.status());
-    assert_eq!(l2_items(&w), vec![1, 4], "session says safe_to_save but the game wears {:?}", l2_items(&w));
+    assert_eq!(l2_items(&w), vec![1, 4], "session says safe_to_save but the title wears {:?}", l2_items(&w));
 }
 
-/// OBS-9: status says Previewing while the game has already been told to go back (and has).
+/// OBS-9: status says Previewing while the title has already been told to go back (and has).
 #[test]
 fn obs9_previewing_is_not_claimed_while_a_newer_request_is_in_flight() {
     let inf = info(Kind::Std);
@@ -1930,10 +1930,10 @@ fn obs9_previewing_is_not_claimed_while_a_newer_request_is_in_flight() {
     };
     s.completed(g1, ShowOutcome::Applied, 130);
     assert_eq!(s.status(), S::Previewing(p(2)));
-    s.input(I::Discard, 200); // Show(committed) g2 now in the game
+    s.input(I::Discard, 200); // Show(committed) g2 now in the title
     s.input(I::Hover(p(2)), 200);
     s.tick(320); // debounce over: preview wanted again, belief (shown) still equals its look
-    // g2 (restore) may already have run in the game; nothing has been reported yet.
+    // g2 (restore) may already have run in the title; nothing has been reported yet.
     assert_ne!(s.status(), S::Previewing(p(2)), "claims Previewing with a request in flight");
 }
 

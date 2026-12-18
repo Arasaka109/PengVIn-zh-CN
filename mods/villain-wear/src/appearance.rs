@@ -4,9 +4,9 @@
 //! phone, messages, missions and saves stay Lucia's. findings/DV-appearance-swap.md has the addresses, how each was
 //! checked against game_scarlett_master.exe 1.0.2.1, and the live checklist.
 //!
-//! On the game's script thread (VISE tick), every tick, one job at a time:
+//! On the title's script thread (VISE tick), every tick, one job at a time:
 //! 1. putting the look on (Kerosene looks.cpp order): the look's 16-byte key from DEFAULT_LOOK 0x5B56080(out, model
-//!    number, look) (the number from the game's model map, outfits.rs `model_of`); its files asked for with
+//!    number, look) (the number from the title's model map, outfits.rs `model_of`); its files asked for with
 //!    RequestMetaPedAsset 0x7A0E80; IsResident 0x19E4DD0 polled; OutfitRecord 0x2778940(key) gives the record whose
 //!    +0x3D8 stamp DirectEquipItem 0x19E4E60(ped, key, 2 = whole look, stamp, done, failed) checks. Retried while the
 //!    game says not yet, bounded (appearance_logic `Dressing`). What the owner wore over the look through the menu
@@ -32,7 +32,7 @@
 //! (metaped.cpp). Protagonist Swap (Sweet-Victory, GPL-3.0-or-later): the idea only, no code. Modmee (KLVS and Z-ROX,
 //! GPL-3.0-or-later): the outfit collection request routine. VISE (letilav0, MIT): native hashes. See NOTICE.md.
 //!
-//! UNVERIFIED in game (none of this has run): that DirectEquipItem mode 2 with another model's look puts Vicki's body
+//! UNVERIFIED in the title (none of this has run): that DirectEquipItem mode 2 with another model's look puts Vicki's body
 //! and head on Lucia's skeleton from a script tick (Kerosene 0.11.0 does exactly this from its script fiber; protag-swap
 //! does it from its hooks); that an outfit collection holding Lucia's own body parts gives her body back (Restore); the
 //! category hashes of worn-list entries (def +0x54) being the ones Kerosene names.
@@ -89,7 +89,7 @@ const COPY_AFTER_MS: u64 = 3_000;
 static CFG: Mutex<Option<Config>> = Mutex::new(None);
 /// Nothing else swaps looks this session (no character_hooks, no Protagonist Swap): `wear_story` may turn the feature on.
 static ALLOWED: AtomicBool = AtomicBool::new(false);
-/// Protagonist Swap built in (pswap) puts the look on while the game dresses the lead; this module then only puts
+/// Protagonist Swap built in (pswap) puts the look on while the title dresses the lead; this module then only puts
 /// the owner's saved outfit (`over`) back over it (owner 12-12 r19a: the swap swapped a body-less saved outfit for
 /// the look's default clothes).
 static OVER_ONLY: AtomicBool = AtomicBool::new(false);
@@ -189,7 +189,7 @@ fn tell(s: &str, good: bool) {
 
 /// Start-up (lib.rs), with the render config's text. `hooks`: the old look hooks are on (`character_hooks`);
 /// `protag_swap`: Protagonist Swap's DLL was loaded beside us.
-pub fn configure(cfg_text: &str, hooks: bool, protag_swap: bool, over_only: bool) {
+pub fn configure(cfg_text: &str, protag_swap: bool, over_only: bool) {
     let (mut cfg, warnings) = al::parse_config(cfg_text);
     if let Some(Ok(t)) = crate::read_beside(PICK_FILE, 4096) {
         let (pick, w) = al::parse_spec_list(t.trim());
@@ -204,12 +204,9 @@ pub fn configure(cfg_text: &str, hooks: bool, protag_swap: bool, over_only: bool
         crate::log(&format!("appearance: {w} (left out)"));
     }
     let what: Vec<String> = Lead::ALL.iter().filter_map(|l| cfg.get(*l).map(|s| format!("{} wears {} (model {}, look {})", l.name(), al::display_name(&s.name), pl::hex64(s.model), s.look))).collect();
-    let over_track = over_only && !hooks;
-    let on = (cfg.any() && !hooks && (!protag_swap || over_only)) || over_track;
-    OVER_ONLY.store(over_track, Release);
-    if hooks {
-        crate::log("appearance: OFF this session: character_hooks = on swaps looks through code patches; use one of the two");
-    } else if protag_swap && over_only {
+    let on = (cfg.any() && (!protag_swap || over_only)) || over_only;
+    OVER_ONLY.store(over_only, Release);
+    if protag_swap && over_only {
         if cfg.any() {
             crate::log(&format!("appearance: over-only mode (Protagonist Swap swaps looks; tracking owner outfit for {})", what.join(", ")));
         } else {
@@ -243,7 +240,7 @@ pub fn configure(cfg_text: &str, hooks: bool, protag_swap: bool, over_only: bool
     if let Ok(mut c) = CFG.lock() {
         *c = Some(cfg);
     }
-    ALLOWED.store(!hooks && !protag_swap, Release);
+    ALLOWED.store(!protag_swap, Release);
     ON.store(on, Release);
 }
 
@@ -252,7 +249,7 @@ pub fn configure(cfg_text: &str, hooks: bool, protag_swap: bool, over_only: bool
 /// start. Err = why not.
 pub fn wear_story(lucia: bool, model: u64, name: &str) -> Result<&'static str, String> {
     if !ALLOWED.load(Acquire) {
-        return Err("another look swapper is loaded (Protagonist Swap or character_hooks)".into());
+        return Err("another look swapper is loaded (Protagonist Swap)".into());
     }
     let lead = if lucia { Lead::Lucia } else { Lead::Jason };
     if model == lead.key() {
@@ -297,13 +294,35 @@ pub fn story_picked(lucia: bool, model: u64, name: &str) {
     if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
         o[lead.index()].clear();
     }
-    // 12-13 (owner): with `wardrobe = always` the game re-dressed the lead in its own outfits seconds after Apply; the
-    // game's wardrobe is held off for this lead (this session) until the owner switches it on in the menu again
+    // 12-13 (owner): with `wardrobe = always` the title re-dressed the lead in its own outfits seconds after Apply; the
+    // title's wardrobe is held off for this lead (this session) until the owner switches it on in the menu again
     crate::pswap::settings::hold_pick(lead.index());
     emit("appearance_pick", &[("lead", lead.name().into()), ("model", pl::hex64(model)), ("name", name.into()), ("via", "protagonist_swap".into())]);
     // owner 12-13: the menu's stand-in shows the new character at once (it kept the old look until the menu closed)
     crate::coll_dress::mark_player_pairs_stale();
     crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+}
+
+/// The pick list as `PICK_FILE` text (`off` when no lead has one).
+fn pick_text(c: &Config) -> String {
+    let list: String = Lead::ALL.iter().filter_map(|l| c.get(*l).map(|s| format!("{}:{:016x}#{}", l.tag(), s.model, s.look))).collect::<Vec<_>>().join(", ");
+    if list.is_empty() { "off\n".to_string() } else { format!("{list}\n") }
+}
+
+/// Drops `lead_tag`'s ("lucia" / "jason") story pick from the live config, `PICK_FILE` and `pswap::wears::OWNERS_OUTFIT`
+/// (this module is the file's only writer, so a stale in-memory pick is never written back).
+pub fn clear_pick(lead_tag: &str) {
+    let lead = if lead_tag == "jason" { Lead::Jason } else { Lead::Lucia };
+    let text = {
+        let Ok(mut g) = CFG.lock() else { return };
+        let c = g.get_or_insert_with(Config::default);
+        c.leads[lead.index()] = None;
+        pick_text(c)
+    };
+    let _ = crate::write_beside_atomic(PICK_FILE, &text);
+    if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
+        o[lead.index()].clear();
+    }
 }
 
 /// The previous look's pieces to leave off the lead played now (`al::shed_pieces` over `worn`, the
@@ -312,6 +331,14 @@ pub fn shed_now(worn: &[(u32, u32)]) -> Vec<u32> {
     let Some(lead) = Lead::of_model(PLAYED.load(Relaxed)) else { return Vec::new() };
     let shed = LIVE.lock().ok().and_then(|g| g.as_ref().map(|l| l.file.leads[lead.index()].shed.clone())).unwrap_or_default();
     if shed.is_empty() { Vec::new() } else { al::shed_pieces(worn, &shed) }
+}
+
+/// Restore Original on a lead through Protagonist Swap: the story pick goes from the live config too, so the lead's
+/// own clothes are no longer swapped for the character's (owner 12-16: Lucia restored, still in Sam's tank top).
+pub fn story_dropped(lucia: bool) {
+    let lead = if lucia { Lead::Lucia } else { Lead::Jason };
+    clear_pick(if lucia { "lucia" } else { "jason" });
+    emit("appearance_dropped", &[("lead", lead.name().into())]);
 }
 
 /// The menu's Restore Original.
@@ -435,7 +462,7 @@ fn fault_text(f: crate::guard::Fault) -> String {
 fn look_key(model: u64, look: u32) -> Result<Key, String> {
     let b = base();
     routines_ok(b)?;
-    let (number, record) = crate::outfits::model_of(b, model).ok_or("the look's model is not in the game's model list (not loaded yet)")?;
+    let (number, record) = crate::outfits::model_of(b, model).ok_or("the look's model is not in the title's model list (not loaded yet)")?;
     let filed = crate::mem::u32(record + RECORD_FILED).unwrap_or(0);
     if filed == 0 {
         return Err("the look's model has no looks of its own".into());
@@ -443,7 +470,7 @@ fn look_key(model: u64, look: u32) -> Result<Key, String> {
     let f: extern "win64" fn(*mut u8, u32, u32) = unsafe { std::mem::transmute(b + S_DEFAULT_LOOK.rva) };
     let mut k = Key([0; 16]);
     let p = k.0.as_mut_ptr();
-    // SAFETY: the game's look routine (bytes checked) filling 16 aligned bytes of ours (Kerosene looks.cpp); guarded.
+    // SAFETY: the title's look routine (bytes checked) filling 16 aligned bytes of ours (Kerosene looks.cpp); guarded.
     crate::guard::guarded(|| f(p, number, look)).map_err(|e| format!("DEFAULT_LOOK faulted ({})", fault_text(e)))?;
     let id = u32::from_le_bytes([k.0[0], k.0[1], k.0[2], k.0[3]]);
     let got = u32::from_le_bytes([k.0[4], k.0[5], k.0[6], k.0[7]]);
@@ -501,7 +528,7 @@ fn coll_release(c: u32) {
     }
 }
 
-/// The ped's outfit as (item, variant) pairs (COPY_PED_OUTFIT_TO_COLLECTION, read under the game's lock, released).
+/// The ped's outfit as (item, variant) pairs (COPY_PED_OUTFIT_TO_COLLECTION, read under the title's lock, released).
 fn capture(h: H) -> Option<Vec<(u32, u32)>> {
     let c = invoke(nat::REQUEST_OUTFIT_COLLECTION, &[]).map(|r| r[0] as u32).filter(|c| pl::coll_valid(*c))?;
     let ok = invoke(nat::COPY_PED_OUTFIT_TO_COLLECTION, &[h.0, h.1, u64::from(c)]).is_some_and(|r| r[0] as u32 != 0);
@@ -518,7 +545,7 @@ fn story_pairs(lead: Lead) -> Option<Vec<(u32, u32)>> {
     crate::coll_dress::coll_items(h).filter(|p| !p.is_empty())
 }
 
-/// Clear the game's held story outfit override (e.g. composed look override 51181400) before Restore so it does not
+/// Clear the title's held story outfit override (e.g. composed look override 51181400) before Restore so it does not
 /// flash the old look back (Kerosene wardrobe::clearHeldOutfit).
 fn clear_held_outfit(lead: Lead) {
     let Some(ch) = cac_core::outfits::character_of(lead.key()) else { return };
@@ -535,7 +562,7 @@ enum CollStart {
     Done(bool),
 }
 
-/// One collection of `pairs` for the player `h`: requested (the game's own request) or force-applied.
+/// One collection of `pairs` for the player `h`: requested (the title's own request) or force-applied.
 fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String> {
     let c = invoke(nat::REQUEST_OUTFIT_COLLECTION, &[]).ok_or("REQUEST_OUTFIT_COLLECTION refused by VISE")?[0] as u32;
     if !pl::coll_valid(c) {
@@ -561,7 +588,7 @@ fn coll_begin(h: H, pairs: &[(u32, u32)]) -> Result<CollStart, String> {
         let (done, failed) = ([0u64; 4], [0u64; 4]);
         let f: extern "win64" fn(u32, i32, *const u64, *const u64) -> u8 = unsafe { std::mem::transmute(b + S_OUTFIT_REQUEST.rva) };
         let (dp, fp) = (done.as_ptr(), failed.as_ptr());
-        // SAFETY: the game's outfit request (bytes checked), a live collection id, two zeroed delegate blocks (Modmee
+        // SAFETY: the title's outfit request (bytes checked), a live collection id, two zeroed delegate blocks (Modmee
         // internal_request, as player_wear); guarded.
         if crate::guard::guarded(|| f(c, OWNER_SCRIPT, dp, fp)).is_err() {
             coll_release(c);
@@ -674,7 +701,7 @@ pub fn tick() {
     let Some(me) = read_me() else { return };
     PLAYED.store(me.model, Relaxed);
     if me.ped != l.ped {
-        // a new ped (a load, a respawn, a switch): give the game a moment without resetting watching/limiter state
+        // a new ped (a load, a respawn, a switch): give the title a moment without resetting watching/limiter state
         l.ped = me.ped;
         l.control_since = now;
     }
@@ -724,8 +751,8 @@ pub fn tick() {
             Decision::Hold => {}
             Decision::Pause => {
                 let spec = cfg.get(lead).map(|s| al::display_name(&s.name)).unwrap_or_default();
-                emit("appearance_paused", &[("lead", lead.name().into()), ("look", cfg.get(lead).map(|s| s.text()).unwrap_or_default()), ("why", format!("the game dressed {} again more than {} times in {} minutes (a mission outfit?)", lead.name(), al::MOST_PER_WINDOW, al::WINDOW_MS / 60_000))]);
-                tell(&format!("{spec}'s look paused: the game keeps dressing {} itself. Character tab: Wear {spec}'s look to try again.", lead.name()), false);
+                emit("appearance_paused", &[("lead", lead.name().into()), ("look", cfg.get(lead).map(|s| s.text()).unwrap_or_default()), ("why", format!("the title dressed {} again more than {} times in {} minutes (a mission outfit?)", lead.name(), al::MOST_PER_WINDOW, al::WINDOW_MS / 60_000))]);
+                tell(&format!("{spec}'s look paused: the title keeps dressing {} itself. Character tab: Wear {spec}'s look to try again.", lead.name()), false);
                 set_menu(cfg, l, me.model);
             }
             Decision::Apply { first } => {
@@ -742,8 +769,8 @@ pub fn tick() {
         match al::guard(&mut l.guard[i], now, block.is_some() || late || now < l.hold_until[i], on) {
             GuardDecision::Hold => {}
             GuardDecision::Pause => {
-                emit("appearance_paused", &[("lead", lead.name().into()), ("look", "restored".into()), ("why", "the game put the look's pieces back more than 4 times in a minute".into())]);
-                tell(&format!("The game keeps dressing {} in the look: press Restore Original again outside a mission or cutscene.", lead.name()), false);
+                emit("appearance_paused", &[("lead", lead.name().into()), ("look", "restored".into()), ("why", "the title put the look's pieces back more than 4 times in a minute".into())]);
+                tell(&format!("The title keeps dressing {} in the look: press Restore Original again outside a mission or cutscene.", lead.name()), false);
             }
             GuardDecision::Restore => {
                 let left = worn_items.as_ref().map(|w| al::leftover(&brought, &before, w)).unwrap_or_default();
@@ -943,7 +970,7 @@ fn restore_begin(cfg: &Config, l: &mut Live, lead: Lead, me: &Me, h: H, guard: b
         Ok(CollStart::Wait { coll, key }) => Some(Job { lead, kind: Kind::Restore { guard }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Coll { coll, key, since: now }, tries: 1, how: source, why: why.into() }),
         Ok(CollStart::Done(true)) => Some(Job { lead, kind: Kind::Restore { guard }, ped: me.ped, handle: h, before: worn_items, phase: Phase::Settle(Settle::new(now)), tries: 1, how: source, why: why.into() }),
         Ok(CollStart::Done(false)) => {
-            fail(cfg, l, lead, Kind::Restore { guard }, "the game did not take their own outfit");
+            fail(cfg, l, lead, Kind::Restore { guard }, "the title did not take their own outfit");
             None
         }
         Err(e) => {
@@ -1060,7 +1087,7 @@ fn step(cfg: &Config, l: &mut Live, mut j: Job, now: u64) -> Option<Job> {
             emit("appearance_failed", &[("lead", j.lead.name().into()), ("what", "job".into()), ("why", format!("stopped: {why}"))]);
             guard_backoff(l, j.kind, j.lead, now);
             if let Kind::Restore { guard: false } = j.kind {
-                tell("Restore Original stopped: the game is busy (loading or a cutscene). Press it again.", false);
+                tell("Restore Original stopped: the title is busy (loading or a cutscene). Press it again.", false);
                 save(&l.file);
             }
             return None;
@@ -1091,7 +1118,7 @@ fn step(cfg: &Config, l: &mut Live, mut j: Job, now: u64) -> Option<Job> {
                     _ => Some(j),
                 },
                 DressStep::GiveUp => {
-                    fail(cfg, l, j.lead, j.kind, "the look's files did not load, or the game did not take it, in 10 s");
+                    fail(cfg, l, j.lead, j.kind, "the look's files did not load, or the title did not take it, in 10 s");
                     None
                 }
             }
@@ -1162,7 +1189,7 @@ fn finish(cfg: &Config, l: &mut Live, j: Job, samples: Vec<Vec<(u32, u32)>>, now
                 &[("lead", lead.name().into()), ("look", spec_text.clone()), ("how", j.how.into()), ("why", j.why.clone()), ("watched", expect.len().to_string()), ("brought", learned.brought.len().to_string()), ("shows", shows.to_string())],
             );
             if first && j.why == "first_time" {
-                tell(&format!("{} wears {name}'s look (still {} to the game: phone, missions and saves stay theirs).", lead.name(), lead.name()), true);
+                tell(&format!("{} wears {name}'s look (still {} to the title: phone, missions and saves stay theirs).", lead.name(), lead.name()), true);
             }
             let keep = std::mem::take(&mut l.keep[i]);
             let saved = l.file.leads[i].over.clone();

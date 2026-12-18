@@ -94,8 +94,6 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
         "crates/pengvin-gpu/src/signature.rs",
         "crates/pengvin-gpu/Cargo.toml",
         "crates/pengvin-vk/Cargo.toml",
-        "apps/pengvin/src/run/precompile.rs",
-        "apps/pengvin/src/shaders.rs",
     ] {
         for item in walkdir::WalkDir::new(root.join(path)).sort_by_file_name() {
             let item = item.expect("shader compilation input");

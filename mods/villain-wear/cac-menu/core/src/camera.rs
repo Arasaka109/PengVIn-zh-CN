@@ -1,6 +1,6 @@
 //! Studio camera mathematics: orbit, framing presets, smoothing, and the gameplay <-> studio blend. Pure: no game
 //! access, no clock (time arrives as `dt_ms`), no dependencies. The DLL feeds it input and writes the result
-//! (`CameraMode::Studio` or `CameraPose`) into the game's camera block; stopping the writes is the whole exit.
+//! (`CameraMode::Studio` or `CameraPose`) into the title's camera block; stopping the writes is the whole exit.
 //!
 //! Relation to `preview::Orbit`: SUPERSEDED for the studio, deliberately. `Orbit` clamps distance to [0.5, 6] m
 //! and wraps yaw, which would block a Face close-up (about 0.4 m) and cannot express a floor plane, per-channel
@@ -12,7 +12,7 @@
 //!   -cos psi, 0], up=[-sin th cos psi, -sin th sin psi, cos th]. CONFIRMED: hook.rs:1428-1432 (`look_basis`).
 //! - Heading h (degrees): ped forward = [-sin h, cos h, 0], right = [cos h, sin h, 0], i.e. counter-clockwise from
 //!   +Y seen from above. CONFIRMED in Menyoo: hook.rs:33589-33592 and 33477-33480 (matrix built from heading),
-//!   33677 (inverse `atan2(-fx, fy)`). UNPROVEN for THIS game's `Pose.heading` (units and sign): check at run time.
+//!   33677 (inverse `atan2(-fx, fy)`). UNPROVEN for THIS title's `Pose.heading` (units and sign): check at run time.
 //! - Mouse: dragging right turns the look yaw by -dx (hook.rs:1502), dragging down lowers the look pitch by dy
 //!   (hook.rs:1510). Same here: drag right moves the camera toward the character's right side.
 //! - FOV block value is a VERTICAL fov in degrees (Menyoo clamp 10..125). UNPROVEN (C-preview-camera.md and AB3
@@ -21,7 +21,7 @@
 //!   (`origin_above_feet`, used by `set_subject_origin`).
 //! - Angles stored here: `yaw` = camera position around the character in degrees, 0 = in front (looking at the
 //!   face), positive = toward the character's LEFT; `elev` = camera elevation above the target in degrees
-//!   (positive = camera above, looking down; the game-style look pitch is `-elev`).
+//!   (positive = camera above, looking down; the title-style look pitch is `-elev`).
 
 use std::f64::consts::PI;
 
@@ -29,7 +29,7 @@ pub const DEFAULT_HEIGHT_M: f32 = 1.75;
 pub const DEFAULT_FOV_DEG: f32 = 45.0;
 pub const DEFAULT_ELEV_DEG: f64 = 8.0;
 
-/// How the raw heading value read from the game maps to degrees. The ped's heading slot (ped+0x50) was observed in
+/// How the raw heading value read from the title maps to degrees. The ped's heading slot (ped+0x50) was observed in
 /// about -1..1, so it is NOT degrees; which encoding it is stays UNPROVEN and is chosen here, never hard-coded
 /// elsewhere. The three single-value encodings below are candidates, not findings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ pub enum HeadingEncoding {
 /// here is one switch: flipping it flips exactly one behaviour, consistently for mouse, stick and keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraConventions {
-    /// +1.0: heading is counter-clockwise from +Y (Menyoo). -1.0 flips the sense. UNPROVEN for this game.
+    /// +1.0: heading is counter-clockwise from +Y (Menyoo). -1.0 flips the sense. UNPROVEN for this title.
     pub heading_sign: f64,
     /// Added to the heading (degrees) after the sign, for a different zero direction. UNPROVEN, 0.
     pub heading_offset_deg: f64,
@@ -68,7 +68,7 @@ pub struct CameraConventions {
     pub drag_y_sign: f64,
     /// +1.0: stick right moves the camera toward the character's right. -1.0 flips. UNPROVEN.
     pub stick_x_sign: f64,
-    /// +1.0: stick up lowers the camera (look up), like the game's look stick. -1.0 flips. UNPROVEN.
+    /// +1.0: stick up lowers the camera (look up), like the title's look stick. -1.0 flips. UNPROVEN.
     pub stick_y_sign: f64,
 }
 
@@ -96,7 +96,7 @@ impl CameraConventions {
         [-h.sin(), h.cos()]
     }
 
-    /// Raw heading value from the game to degrees, by `heading_encoding`. `None` for a non-finite value or one that
+    /// Raw heading value from the title to degrees, by `heading_encoding`. `None` for a non-finite value or one that
     /// cannot be a sine/cosine (beyond 1 by more than 0.001); never a guess.
     pub fn decode_heading(&self, raw: f32) -> Option<f32> {
         let r = fin(raw)?;
@@ -139,7 +139,7 @@ pub fn look_basis(yaw: f64, pitch: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
     ([sy, -cy, 0.0], [cp * cy, cp * sy, sp], [-sp * cy, -sp * sy, cp])
 }
 
-/// Where the camera looks from, as the game's camera block wants it: position, forward and up (unit), vertical or
+/// Where the camera looks from, as the title's camera block wants it: position, forward and up (unit), vertical or
 /// block-convention fov in degrees. Right = forward x up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraPose {
@@ -292,7 +292,7 @@ impl CameraKeys {
     }
 }
 
-/// One framed region, as fractions of the character's height H. TUNABLES, to be measured in game (AB3 E3).
+/// One framed region, as fractions of the character's height H. TUNABLES, to be measured in the title (AB3 E3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shot {
     /// Height of the look-at point above the feet, fraction of H.
@@ -561,7 +561,7 @@ impl StudioCamera {
         self.set_subject(a, height, heading_deg);
     }
 
-    /// Like `set_subject_origin` but the heading is the game's RAW value, decoded by `conv.heading_encoding`.
+    /// Like `set_subject_origin` but the heading is the title's RAW value, decoded by `conv.heading_encoding`.
     /// Returns false (heading unchanged) when the raw value cannot be decoded.
     pub fn set_subject_raw(&mut self, origin: [f32; 3], height: Option<f32>, raw_heading: f32) -> bool {
         match self.conv.decode_heading(raw_heading) {
@@ -903,7 +903,7 @@ pub fn blend_poses(from: &CameraPose, to: &CameraPose, elapsed_ms: f32, duration
     }
 }
 
-/// Entering: from the game's CURRENT gameplay pose (re-read every frame) to the studio pose.
+/// Entering: from the title's CURRENT gameplay pose (re-read every frame) to the studio pose.
 pub fn blend_from_gameplay(gameplay: &CameraPose, studio: &CameraPose, elapsed_ms: f32, duration_ms: f32) -> CameraPose {
     blend_poses(gameplay, studio, elapsed_ms, duration_ms)
 }

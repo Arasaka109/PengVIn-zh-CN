@@ -1,6 +1,6 @@
 //! The Vicky mod's two data rules (vicky-rules.txt), done in memory. Darner's build changed the
-//! bytes of Vicki's wardrobe piece (packs.rpf at 0x3c74010, 128 KiB) as the game read them; a DLL
-//! cannot sit at that place on every runtime, so the piece is looked for in the game's memory and
+//! bytes of Vicki's wardrobe piece (packs.rpf at 0x3c74010, 128 KiB) as the title read them; a DLL
+//! cannot sit at that place on every runtime, so the piece is looked for in the title's memory and
 //! the same entries are changed there.
 //!
 //! 1. Look 14, her plain skin: in the list of her last look, five entries (a clothing piece or
@@ -9,11 +9,11 @@
 //!
 //! The list is an array of {component hash, filed hash} pairs (8 bytes; her pieces are filed
 //! under 0x44e21c90). Version 0.3.1 looked for all 120 bytes of the list at once and found only
-//! copies the game did not dress her from (seen on 2026-12-05: look 14 kept its clothes, the
-//! lipstick stayed): one of its entries ({fca45848, 0}) is likely changed by the game once the
+//! copies the title did not dress her from (seen on 2026-12-05: look 14 kept its clothes, the
+//! lipstick stayed): one of its entries ({fca45848, 0}) is likely changed by the title once the
 //! piece is in place. So the list is found by four of its entries that never change (9 to 12)
 //! and the entries to change are checked and changed one by one; the search goes on all the
-//! time, because the game loads the piece again (in each session, and as it pleases).
+//! time, because the title loads the piece again (in each session, and as it pleases).
 
 
 
@@ -88,13 +88,13 @@ fn swap_pair(at: usize, from: [u8; 8], to: [u8; 8]) -> bool {
     if read_pair(at) != Some(from) {
         return false;
     }
-    // SAFETY: the game's writable memory, read just now: one entry of her wardrobe piece, as
+    // SAFETY: the title's writable memory, read just now: one entry of her wardrobe piece, as
     // Darner's rule changed it on the way in.
     unsafe { std::ptr::copy_nonoverlapping(to.as_ptr(), at as *mut u8, 8) };
     true
 }
 
-/// One pass over the game's writable private memory. Returns a line for the log when something
+/// One pass over the title's writable private memory. Returns a line for the log when something
 /// was changed (with what), or every 20th pass a line saying how many lists were seen.
 pub fn pass() -> Option<String> {
     let n = PASSES.fetch_add(1, Relaxed) + 1;

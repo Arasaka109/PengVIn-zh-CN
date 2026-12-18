@@ -591,7 +591,7 @@ impl Atlas {
         self.format3
     }
 
-    /// The game's swatch colour for exactly this item (opaque), if the index has one.
+    /// The title's swatch colour for exactly this item (opaque), if the index has one.
     pub fn colour(&self, item: u32) -> Option<Color> {
         self.index.get(&item)?.colour
     }

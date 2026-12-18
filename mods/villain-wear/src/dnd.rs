@@ -12,10 +12,10 @@
 //!   exe-ghidra-medium, VISE re-shards hud-ui-camera). Signatures from those docs; values never seen in a live run.
 //! * (Removed 12-11: live r18e showed it answers the ringing call.) The decline was MOBILE::_SET_MOBILE_PHONE_STATE_FOR_PED 0xC0E4642E65478112 (Ped, int; vi-natives rage.tools evidence, VISE re-deep pass2 rates the name HIGH:
 //!   "state -1 clears"). INFERRED: that -1 puts a ringing phone away and that the story re-tries a missed call later.
-//!   UNVERIFIED in game; `menu_block_calls = off` turns it off.
+//!   UNVERIFIED in the title; `menu_block_calls = off` turns it off.
 //! * Texts and notifications: no native that holds them off or defers them is known (HUD::_STOP_ALL_HUD_MESSAGES_OF_TYPE
 //!   is rated low and its type numbers are unknown, so it is NOT called: it could drop mission text). Instead the
-//!   game's HUD is switched off while the menu is open: HUD::_SET_HUD_ENABLED 0xE51744387071BD00 (`b->`, VISE
+//!   title's HUD is switched off while the menu is open: HUD::_SET_HUD_ENABLED 0xE51744387071BD00 (`b->`, VISE
 //!   natives-verified-1.0.2.1.md: writes the global HUD flag byte at image +0x9E24F68; VISE cookbook uses it with
 //!   `true` to restore). The byte is read first: a HUD that was already off is left alone and never switched on by us.
 //!   INFERRED: that the flag hides the feed, help text and texts' pop-ups (it is the HUD-wide flag); a notice whose
@@ -33,7 +33,7 @@ const GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xA056_7FFC_02A3_0D36; // (Ped) -> i
 const IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030_AF24_5D52_AA90; // (Ped) -> BOOL
 const IS_UI_MESSAGE_QUEUE_EMPTY: u64 = 0x3F6D_1CC3_BE72_B720; // () -> BOOL
 const SET_HUD_ENABLED: u64 = 0xE517_4438_7071_BD00; // (BOOL)
-/// The byte SET_HUD_ENABLED writes (1.0.2.1 image offset; lib.rs only sets the game base for that build).
+/// The byte SET_HUD_ENABLED writes (1.0.2.1 image offset; lib.rs only sets the title base for that build).
 const HUD_FLAG_RVA: usize = 0x9E2_4F68;
 /// Reads at most this often (the phone rings for seconds; no need for every tick).
 const POLL_MS: u64 = 250;
@@ -49,11 +49,11 @@ struct St {
     /// logged (`phone_reject_effect`).
     rej: Option<l::Reject>,
     effect_at: Option<(u64, l::Try)>,
-    /// Conversation ids in the game's list when this episode began (never stopped by us).
+    /// Conversation ids in the title's list when this episode began (never stopped by us).
     conv_start: Vec<u32>,
 }
 static ST: Mutex<St> = Mutex::new(St { m: l::Dnd::new(), last_ms: 0, diag_ms: 0, rej: None, effect_at: None, conv_start: Vec::new() });
-/// The game's conversation manager (VERIFIED from the game's own lookup 0x142AA6C00 / 0x144C07C40 in
+/// The title's conversation manager (VERIFIED from the title's own lookup 0x142AA6C00 / 0x144C07C40 in
 /// game_scarlett_master.exe 1.0.2.1): a pointer at image +0xAB739C0; in it, the conversation count (i32) at +0xB78 and
 /// pointers to the conversations from +0xA58 (8 bytes each, 36 slots before the count); in a conversation, its id (the
 /// one the AUDIO natives take) at +0x188, its state at +0x19C (8 and 9 = ended) and the owning script thread at +0x1C4.
@@ -198,7 +198,7 @@ pub fn tick(menu_open: bool) {
                 l::Act::Decline => {
                     // NOT _SET_MOBILE_PHONE_STATE_FOR_PED(-1) any more: live r18e 07:25:21 and 07:25:24, each time it
                     // was set while the phone rang (state 15 / 4) the phone went to state 5 next (the call answered;
-                    // owner: "it answered my phone"). The ring is rejected the same way as a call instead: the game's
+                    // owner: "it answered my phone"). The ring is rejected the same way as a call instead: the title's
                     // cancel inputs held, and the conversations that came after do-not-disturb began stopped.
                     let _ = me;
                     crate::input::hooks::inject_cancel(l::PAD_CANCEL_MS);
@@ -295,7 +295,7 @@ fn ring_reads() -> Result<(Option<f32>, Option<bool>), Fault> {
     Ok((l::focus_median(&vals), conv))
 }
 
-/// The game's conversation list (read only; None when unreadable). Bounded by the slots before the count field.
+/// The title's conversation list (read only; None when unreadable). Bounded by the slots before the count field.
 fn conv_list() -> Option<Vec<l::ConvEntry>> {
     let base = crate::preview_copy::base();
     if base == 0 {

@@ -6,7 +6,7 @@
 //! Calm (live part, menu_calm.rs; natives cited there): CLEAR_PED_TASKS (stops a fight or flight already running),
 //! SET_BLOCKING_OF_NON_TEMPORARY_EVENTS TRUE (no new reaction to shots, bumps or the player), FREEZE_ENTITY_POSITION
 //! TRUE (stands still). Release: FREEZE_ENTITY_POSITION FALSE and SET_BLOCKING_OF_NON_TEMPORARY_EVENTS FALSE, only on
-//! the handles recorded here, only if the ped still exists. The cleared task is not given back: the game's ambient AI
+//! the handles recorded here, only if the ped still exists. The cleared task is not given back: the title's ambient AI
 //! picks the ped's next task itself (no native reads a task back).
 //!
 //! Never touched: the player, a player or the other protagonist, our own peds (preview copy, parlor ped), peds that

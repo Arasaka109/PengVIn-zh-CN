@@ -1,7 +1,7 @@
 //! Pack hold, the pure part (findings/DW-pack-hold-build.md; findings/DQ-unloaded-packs.md s7-8, route A).
 //!
 //! A pack-only item (the 15 fur ids of villain-wear-unavailable.tsv, the 199 pack-only People's Pieces) is known to
-//! the game only while the "0DRP" pack holding its record is merged, and that pack is its OWNER MODEL's wardrobe (model
+//! the title only while the "0DRP" pack holding its record is merged, and that pack is its OWNER MODEL's wardrobe (model
 //! record +0x21C, DQ s8.1). INSERT_OUTFIT_COLLECTION_ITEM, the fit lookup and BuildItemKey never load packs (DQ s7.1);
 //! a request for the owner's look does (run 38, cs_raul: pack 1861 read, our builds accepted his piece, refused again
 //! ~1 min after nothing held it). So while such an item is previewed, kept or worn, the owner's look stays asked for.
@@ -11,7 +11,7 @@
 //! and Z-ROX, GPL-3.0-or-later; facts only): wait up to 9 s for an owner, re-ask after 15 s, drop 30 s after the last
 //! use, back off 1, 2, 4, 8, 16 min after a refusal. The look request (Kerosene looks.cpp, ACDevkit, MIT: re-asked each
 //! second) goes first; the model + outfit request with its explicit release (Modmee) is added when the look request has
-//! not brought the items in after `LOOK_FALLBACK_MS`. No I/O here: `dll/src/pack_hold.rs` is the game side.
+//! not brought the items in after `LOOK_FALLBACK_MS`. No I/O here: `dll/src/pack_hold.rs` is the title side.
 //! Host-tested by dll/probe-pure.
 
 use std::collections::HashMap;
@@ -184,7 +184,7 @@ pub struct Hold {
 
 const MAX_WANTED: usize = 16;
 
-/// What the game side does or logs.
+/// What the title side does or logs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     /// Ask for the owner (`again`: a renewal of a request already made on that route).
@@ -197,7 +197,7 @@ pub enum Act {
     Refused { owner: u64, why: String, backoff_ms: u64 },
 }
 
-/// What the game side saw for an owner this tick.
+/// What the title side saw for an owner this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     /// The look (IsMetaPedAssetResident) or the model + outfit (loaded) is resident.
@@ -272,7 +272,7 @@ impl Table {
         }
     }
 
-    /// One step for every owner. `seen(owner, wanted items)` reads the game.
+    /// One step for every owner. `seen(owner, wanted items)` reads the title.
     pub fn tick(&mut self, now: u64, mut seen: impl FnMut(u64, &[u32]) -> Seen) -> Vec<Act> {
         let mut acts = Vec::new();
         let mut owners: Vec<u64> = self.holds.keys().copied().collect();
@@ -338,7 +338,7 @@ impl Table {
                 Phase::In { since, look_at } => {
                     let s = seen(owner, &h.wanted);
                     if !s.known {
-                        // let go by the game (or a new item of the owner is not in): asked anew
+                        // let go by the title (or a new item of the owner is not in): asked anew
                         h.phase = Phase::Asked { since: now, look_at: now, model_at: h.model_held.then_some(now), reasks: 0, resident_at: None };
                         acts.push(Act::Ask { owner, item, route: Route::Look, again: true });
                         continue;

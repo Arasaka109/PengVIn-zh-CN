@@ -4,18 +4,18 @@
 //! only with line of sight to the player (HAS_ENTITY_CLEAR_LOS_TO_ENTITY); the radius is the most distance.
 //!
 //! While the PLAYER wears any item listed in `villain-wear-furry.tsv` (beside the DLL), predator animals within
-//! `furry_aggro_radius_m` (default 15) attack the player. Nothing else changes. On the game's script thread (VISE
+//! `furry_aggro_radius_m` (default 15) attack the player. Nothing else changes. On the title's script thread (VISE
 //! tick), every 500 ms:
 //! 1. guards: feature on, not disabled by a fault, VISE attached, game found, no model change in flight, no loading
 //!    screen, a player ped that is human (a player swapped into an animal turns the feature off until swapped back);
 //! 2. worn items: the player's metaped worn list (probe_logic read_worn, read-only memory), checked against the list;
-//! 3. nearby peds: GET_PED_NEARBY_PEDS writes a pointer to the game's managed array into the first cell (Kerosene
+//! 3. nearby peds: GET_PED_NEARBY_PEDS writes a pointer to the title's managed array into the first cell (Kerosene
 //!    game.cpp scanManaged: count at +0x10, 16-byte refs from qword 5); the array is read with ReadProcessMemory;
 //! 4. per ped: exists, is a ped, not a player, not dead (IS_ENTITY_DEAD, never IS_PED_DEAD_OR_DYING: Kerosene saw it
-//!    hang the game on every-tick scans), distance, then IS_PED_HUMAN, model, predator test, IS_PED_IN_COMBAT;
+//!    hang the title on every-tick scans), distance, then IS_PED_HUMAN, model, predator test, IS_PED_IN_COMBAT;
 //! 5. the machine (furry_aggro_logic::Machine) says which peds to trigger once and which to clear.
 //!
-//! Attack start (owner change 12-10: once per predator, the game's AI runs it): `furry_aggro_task = charge` (default)
+//! Attack start (owner change 12-10: once per predator, the title's AI runs it): `furry_aggro_task = charge` (default)
 //! TASK_COMBAT_ANIMAL_CHARGE_PED(ped, player, 0, TRUE) as Kerosene animals.cpp calls it; `combat` TASK_COMBAT_PED(ped,
 //! player, 0, 0, 0, 0) as Kerosene engine_vicehook.cpp `fight` calls it. Undo: CLEAR_PED_TASKS(ped, FALSE, FALSE)
 //! only on peds we triggered, only if they still exist and are not dead.
@@ -28,7 +28,7 @@
 //! the charge / combat / clear call shapes, the dead-check rule. VISE (MIT): native hashes (profile 1.0.2.1). See
 //! NOTICE.md.
 //!
-//! UNVERIFIED in game (none of this has run): GET_PED_NEARBY_PEDS through VISE invoke (out cell gets the array
+//! UNVERIFIED in the title (none of this has run): GET_PED_NEARBY_PEDS through VISE invoke (out cell gets the array
 //! pointer); IS_PED_HUMAN on animals; GET_IS_PREDATOR semantics (logged per model, default source is the static list);
 //! which model key form GET_ENTITY_MODEL returns (both catalog forms are listed); that the charge task makes a
 //! predator attack and hurt the player, and how long it runs; that IS_PED_IN_COMBAT(ped, player) is true while the
@@ -284,7 +284,7 @@ fn nearby(st: &mut State, cfg: &fl::Config, me: H) -> R<Vec<Cand>> {
     let pos = coords(me)?;
     let mut buf = [0u64; 8];
     call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the game wrote its first cell behind the compiler's back
+    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
     let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
     let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
     let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {

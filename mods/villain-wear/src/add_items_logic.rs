@@ -1,19 +1,19 @@
 //! Add items, the pure part (findings/DN-adding-items.md, build notes findings/DP-add-items-build.md). Config, the
 //! file values of the records involved (packs.rpf metaped, PSIN section 2), the record / element / table header
 //! decoders, the checks of live memory against the file, the twin plans, the readback checks and the card ->
-//! variation rule. No I/O here: `dll/src/add_items.rs` is the game side. Host-tested by dll/probe-pure.
+//! variation rule. No I/O here: `dll/src/add_items.rs` is the title side. Host-tested by dll/probe-pure.
 //!
 //! Owner target (12-11): ONE card per hairstyle for either body. An fr1 item gets an mr1 "twin" (and an mr1 item an
 //! fr1 one, fur pieces later), and the dress paths pick it by the target's body (`apply_twins`): Lucia keeps the
 //! item's own default, Jason / male models get the twin. First proof: Beachy Waves 935c3e48 (fr1) gains an mr1
 //! variation (var `VAR_MR1`) that is a copy of the live default element of 840d4b5a "Long Wavy Ear Tuck"
 //! (hairlob_mr1_032, an existing mr1 hair drawable).
-//! - `Method::Element` (preferred, for a record that owns no elements, as Beachy): the game allocates one element
+//! - `Method::Element` (preferred, for a record that owns no elements, as Beachy): the title allocates one element
 //!   (0x4D9C140) and copy-constructs it from our source (0x14544A0E0), then the record's cap / count / array pointer
 //!   are set (pointer first, count last). Variation lookups walk the parent chain per var (0x3E47940), so the default
 //!   and the hat var still resolve through Beachy's base 7ad2ae8e.
 //! - `Method::ChildItem` (fallback, for a record with its own elements): a new hidden child item, id in our range,
-//!   parent = the item, through the game's Reserve 0x26A9E0 + Add 0x3E4A090; the card stays one, the dress layer
+//!   parent = the item, through the title's Reserve 0x26A9E0 + Add 0x3E4A090; the card stays one, the dress layer
 //!   swaps the id for that body.
 //!
 //! In-memory element layout (0xb8 bytes), PROVEN by disassembly 12-11 (copy constructor 0x14544A0E0 and 0x140A02000):
@@ -21,7 +21,7 @@
 //! colour texture, normal texture, h4c: INFERRED from the file order; the dump compares them with the file values),
 //! +0x28 u8 (file +0x54, 01), +0x30 list; +0x40 u32; +0x48/+0x4c/+0x50 list; +0x58 u8; +0x60 list of 0x24-byte items
 //! (u16 count +0x68); +0x70 u8; +0x78 list; +0x88 u8; +0x90 list (u16 count +0x98); +0xa0 u8; +0xa8 list. Every list
-//! is deep-copied by the game's copy constructors, so a source that points at the donor's own lists is only read.
+//! is deep-copied by the title's copy constructors, so a source that points at the donor's own lists is only read.
 //! File layout (tools/meshrender/gamedata.py): the same var at file +0x2c, drawable at +0x34 (the file is packed;
 //! the pointers after +0x28 do not map 1:1, the loader converts).
 
@@ -66,7 +66,7 @@ pub fn parse_mode(cfg_text: &str) -> (Mode, Option<String>) {
 /// Our added ids: 0xFFFB0001..=0xFFFB00FF. Checked 12-11: no aligned u32 of the whole metaped PSIN
 /// (~/.cache/vw-render/metaped.bin, 9.3 MB) lies in 0xFFFB0000..=0xFFFB00FF (the only aligned 0xFFFBxxxx values are
 /// 0xFFFB75BB and 0xFFFBBFDB, outside it), none of the 17,676 ids in catalog-*.tsv / villain-wear-*.tsv either. Live,
-/// the game's own lookup must also answer "absent" before the add (pack tables merged at load included).
+/// the title's own lookup must also answer "absent" before the add (pack tables merged at load included).
 pub const ADDED_FIRST: u32 = 0xFFFB_0001;
 pub const ADDED_LAST: u32 = 0xFFFB_00FF;
 /// The first child id (the fallback of the first twin).
@@ -87,7 +87,7 @@ pub const DEFAULT_VAR: u32 = 0x44E2_1C90;
 pub const HAT_VAR: u32 = 0x612d_31ea;
 /// Items type: every human item sits in type 0 (DN s1.4, PROVEN live).
 pub const ITEM_TYPE: u8 = 0;
-/// The game reserves type 0 to 35,000 records at init (0x0FB65A0); never past it.
+/// The title reserves type 0 to 35,000 records at init (0x0FB65A0); never past it.
 pub const TYPE0_RESERVE: u32 = 35_000;
 
 pub const REC: usize = 0x58;
@@ -105,7 +105,7 @@ pub const RVA_LOOKUP: usize = 0x0006_5FB0; // (u8 type, u32 item) -> record* or 
 pub const BYTES_LOOKUP: [u8; 16] = [0x0f, 0xb6, 0xc1, 0x48, 0x8d, 0x0c, 0x40, 0xc1, 0xe1, 0x04, 0x48, 0x03, 0x0d, 0xff, 0x06, 0xaf];
 pub const RVA_HAS_VAR: usize = 0x03E4_7940; // (u8 type, u32 item, u32 var) -> bool, per-var parent walk
 pub const BYTES_HAS_VAR: [u8; 16] = [0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc6, 0x89, 0xcb, 0xe8, 0x60, 0xe6, 0x21, 0xfc];
-pub const RVA_ALLOC: usize = 0x04D9_C140; // (u32 align, u64 size) -> memory of the game's allocator
+pub const RVA_ALLOC: usize = 0x04D9_C140; // (u32 align, u64 size) -> memory of the title's allocator
 pub const BYTES_ALLOC: [u8; 16] = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x48, 0x89, 0xc2, 0xe9, 0x12, 0x00, 0x00, 0x00, 0xcc, 0xcc];
 pub const RVA_ELEM_COPY: usize = 0x0544_A0E0; // (dst element*, const src element*): the element copy constructor
 pub const BYTES_ELEM_COPY: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x02];
@@ -417,7 +417,7 @@ pub fn layout_verified(seen: &[(u32, &Seen)]) -> Result<(), String> {
         if s.rec.is_none() {
             return Err(format!("record_{id:08x}_not_found"));
         }
-        // palette and tint are colour, not layout: the game sets them at load from the colourway book (owner 12-12
+        // palette and tint are colour, not layout: the title sets them at load from the colourway book (owner 12-12
         // run: Beachy live palette 0xa7c8d8e0 / tint 0 against the file's 0 / 0xffffff, every layout field matched)
         if let Some(c) = s.checks.iter().find(|c| !c.ok() && c.what != "palette" && c.what != "tint") {
             return Err(format!("record_{id:08x}_{}_differs", c.what));
@@ -517,7 +517,7 @@ pub fn parse_twins(text: &str) -> (Vec<TwinSpec>, Vec<String>) {
     (out, warn)
 }
 
-/// How a twin goes into the game.
+/// How a twin goes into the title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     /// Preferred: the item's own record gains one element (var = the rig's var). Only for a record that owns no
@@ -538,7 +538,7 @@ pub fn method_for(target: &Rec, index: usize) -> Method {
 }
 
 /// The source element: the donor's live element `donor_var`, byte for byte, its var set to `var` (its lists are
-/// deep-copied by the game's element copy constructor, so they are only read). `want_drawable`: the file value when
+/// deep-copied by the title's element copy constructor, so they are only read). `want_drawable`: the file value when
 /// known (the proof donor), checked.
 pub fn build_element(donor_elems: &[[u8; ELEM]], donor_var: u32, var: u32, want_drawable: Option<u64>) -> Result<[u8; ELEM], &'static str> {
     let e = donor_elems.iter().find(|b| u32_at(&b[..], 0) == donor_var).ok_or("donor_has_no_such_element")?;
@@ -560,7 +560,7 @@ pub fn file_drawable(donor: u32, var: u32) -> Option<u64> {
 }
 
 /// The element method's precondition on the live record: no own elements, and the rig var not already in the
-/// item's chain (`has_var` = the game's 0x3E47940 answer).
+/// item's chain (`has_var` = the title's 0x3E47940 answer).
 pub fn element_write_ok(target: &Rec, var_in_chain: bool) -> Result<(), &'static str> {
     if target.count != 0 || target.cap != 0 || target.elems != 0 {
         return Err("record_owns_elements");
@@ -584,7 +584,7 @@ pub fn verify_element_write(rec: &Rec, elem: Option<&Elem>, var: u32, drawable: 
 }
 
 /// The fallback child record: the item's live record with key `id`, parent = the item, one element at `elems`
-/// (category, palette, tint, material, flags and both tag lists stay the item's; the game deep-copies them).
+/// (category, palette, tint, material, flags and both tag lists stay the item's; the title deep-copies them).
 pub fn build_child_record(target_live: &[u8; REC], id: u32, elems: u64) -> Result<[u8; REC], &'static str> {
     let r = Rec::parse(target_live).ok_or("target_short")?;
     if !is_added(id) && !is_skin_child(id) {
@@ -655,7 +655,7 @@ pub fn verify_child(rec: &Rec, elem: Option<&Elem>, src: &[u8; REC], drawable: u
 
 // ------------------------------------------------------------------------------------------------ card -> variation
 
-/// A twin that is live in the game this session.
+/// A twin that is live in the title this session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveTwin {
     pub item: u32,
@@ -671,7 +671,7 @@ pub const MAX_CHAIN: usize = 6;
 
 /// The live twin covering `item` for `rig`: on the item itself, else on an ancestor (`parent_of`, the record's +0x04;
 /// 0 / None ends the chain). An element twin on a record is inherited by every child that owns no element for that
-/// var (the game's per-var parent walk, 0x3E47940), so one twin on a base carries all its colourways.
+/// var (the title's per-var parent walk, 0x3E47940), so one twin on a base carries all its colourways.
 pub fn twin_for(item: u32, rig: Rig, live: &[LiveTwin], parent_of: &dyn Fn(u32) -> Option<u32>) -> Option<LiveTwin> {
     let mut k = item;
     for depth in 0..=MAX_CHAIN {
@@ -729,7 +729,7 @@ pub fn card_item_of(worn: u32, live: &[LiveTwin]) -> u32 {
 
 // Per-character colourways (findings/DR-fur-suits.md section 2, findings/DX-colour-zones-live.md): one hidden child
 // item per (parent, colourway), parent = the card's item or its body twin (Lucia: the fr1 twin), palette +0x1c and
-// rows +0x20..+0x22 its own, NO elements (cap / count 0, array null: the game walks the parent chain per var). The
+// rows +0x20..+0x22 its own, NO elements (cap / count 0, array null: the title walks the parent chain per var). The
 // card stays one card; only the lead whose book names the colourway is dressed with the child. Added through the same
 // Reserve + Add as the twin fallback, once per session per (parent, colourway).
 
@@ -763,7 +763,7 @@ pub fn colourway_id(live: &[LiveColourway], taken: &[u32], parent: u32, cw: cac_
 /// The child record from the parent's live record: key = id, parent = the parent, cap / count 0, array null,
 /// palette + rows set (byte 3 of +0x20 kept), everything else (category, material, tag lists) the parent's. Refused
 /// unless the parent record is the one named, is zone-tinted (palette non-zero) and the colourway keeps its palette
-/// (a palette hash the game may not have loaded is never written).
+/// (a palette hash the title may not have loaded is never written).
 pub fn build_colourway_record(parent_live: &[u8; REC], id: u32, parent: u32, cw: cac_core::colourway::Colourway) -> Result<[u8; REC], &'static str> {
     let r = Rec::parse(parent_live).ok_or("parent_short")?;
     if !is_colourway(id) {
@@ -874,7 +874,7 @@ pub enum Step {
     Run,
 }
 
-/// Once per session, when the game is loaded, no model change runs, and either the menu is open or Lead-scope eye colour is active.
+/// Once per session, when the title is loaded, no model change runs, and either the menu is open or Lead-scope eye colour is active.
 pub fn step(mode: Mode, f: Facts) -> Step {
     if mode == Mode::Off || f.done || f.faulted {
         return Step::Nothing;
@@ -916,7 +916,7 @@ pub struct LiveEye {
 pub static LIVE_EYES: std::sync::RwLock<Vec<LiveEye>> = std::sync::RwLock::new(Vec::new());
 
 /// Eye children the cutscene (and any game-composed) outfits swap in: slots of `parent << 32 | body << 8 | (child -
-/// EYE_FIRST)`, 0 = empty. Lock-free: read by the game's add-a-piece hook on every piece.
+/// EYE_FIRST)`, 0 = empty. Lock-free: read by the title's add-a-piece hook on every piece.
 pub const EYE_SWAP_SLOTS: usize = 8;
 
 pub fn eye_swap_pack(parent: u32, body: u8, child: u32) -> u64 {

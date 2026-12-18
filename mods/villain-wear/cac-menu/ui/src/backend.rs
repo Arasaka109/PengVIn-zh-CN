@@ -1,9 +1,9 @@
 //! What the interface needs from the layer below it. The prototype implements it with a studio over a mock
-//! game; the DLL implements it with the runtime (inbox in, snapshot out). The interface never sees the game,
+//! game; the DLL implements it with the runtime (inbox in, snapshot out). The interface never sees the title,
 //! queues, streaming or item ids' meaning: only these calls.
 //!
 //! The three appearances are kept apart here, too: `committed` (what the player accepted), `shown`
-//! (what the character is asked to show: the preview, if any) and `actual` (the game's worn list as last read).
+//! (what the character is asked to show: the preview, if any) and `actual` (the title's worn list as last read).
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ pub struct View {
     /// The piece being shown on trial, if any.
     pub preview: Option<Piece>,
     pub committed: Appearance,
-    /// What the game reports worn. Not the same as `committed`: it differs while a preview or a repair is under way.
+    /// What the title reports worn. Not the same as `committed`: it differs while a preview or a repair is under way.
     pub actual: Vec<Piece>,
     pub safe_to_save: bool,
 }
@@ -26,7 +26,7 @@ pub trait Backend {
     fn send(&mut self, input: TryOnInput);
     /// The wear style the menu chose for `item` (findings/CS-wear-styles.md), told just before the Hover that shows it:
     /// Some(variant) = chosen in the strip's Style row (the default variant included), None = the item keeps its own
-    /// (a kept style, the player's, else the default). The mock ignores it; the DLL passes it to the game with the pick.
+    /// (a kept style, the player's, else the default). The mock ignores it; the DLL passes it to the title with the pick.
     fn style_hint(&mut self, _item: u32, _chosen: Option<u32>) {}
     /// Replaces the committed look (undo, redo, reset, apply a saved look).
     fn set_committed(&mut self, look: Appearance);
@@ -42,7 +42,7 @@ pub trait Backend {
 
 // ---- the player's look controls (the Vicky mod's settings, now part of the studio)
 
-/// How the game's own wardrobe, barber and shops treat the look: `Off` always the chosen look, `On` the game's
+/// How the title's own wardrobe, barber and shops treat the look: `Off` always the chosen look, `On` the title's
 /// wardrobe wins, `Auto` the wardrobe wins unless it holds Lucia's own body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WardrobeMode {
@@ -61,15 +61,15 @@ pub enum HookState {
     Placed,
     /// Placed and working, but a thread would not resume after the write; it is retried until it does.
     Degraded { stuck: usize },
-    /// The game's code may be partly patched: restart the game.
+    /// The title's code may be partly patched: restart the title.
     Unsafe { reason: String },
     /// The batch was refused; nothing was changed. `other_tool` is true for a conflict with another tool's patch
     /// (Menyoo's appearance swap armed at the same call site).
     Refused { reason: String, other_tool: bool },
 }
 
-/// The work that has to run on the game's frame thread (changing the look while the game runs, "put on now") is
-/// off until the in-game thread test has shown it safe.
+/// The work that has to run on the title's frame thread (changing the look while the title runs, "put on now") is
+/// off until the in-title thread test has shown it safe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameWork {
     Off,
@@ -79,19 +79,19 @@ pub enum FrameWork {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitInfo {
-    /// Pieces of the last composed look the game committed, how many body pieces were added to it and how many
+    /// Pieces of the last composed look the title committed, how many body pieces were added to it and how many
     /// were left out for their category.
     pub pieces: usize,
     pub body_added: usize,
     pub left_out: usize,
-    /// Commits acted on and left alone since the game started.
+    /// Commits acted on and left alone since the title started.
     pub acted: u64,
     pub left_alone: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Controls {
-    /// `false` = the mod is off: Lucia as the game has her.
+    /// `false` = the mod is off: Lucia as the title has her.
     pub mod_on: bool,
     /// Active outfit/look index of the chosen model.
     pub look: usize,
@@ -112,7 +112,8 @@ pub const LOOKS: usize = 15;
 pub trait ControlsApi: Send {
     fn read(&self) -> Controls;
     fn set_mod_on(&mut self, on: bool);
-    fn set_look(&mut self, look: usize);
+    /// True when only the menu's copy wears the look, so Wear is needed to put it on the player.
+    fn set_look(&mut self, look: usize) -> bool;
     fn set_wardrobe(&mut self, mode: WardrobeMode);
     /// Saves the player's current look as the outfit put on at every session start. Returns the piece count.
     fn save_outfit(&mut self) -> Result<usize, String>;

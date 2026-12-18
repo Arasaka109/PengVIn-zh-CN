@@ -1,5 +1,5 @@
 //! Pure logic of the card capture's photo session (owner 12-10: captures need "a bright area with good lighting for
-//! consistent photos"; chosen spot: Southpoint Airfield). The game side is `photo_spot.rs`. Std only, host-tested by
+//! consistent photos"; chosen spot: Southpoint Airfield). The title side is `photo_spot.rs`. Std only, host-tested by
 //! `card-capture-pure/` (`cargo +1.98.1 test --offline`).
 //!
 //! * `Config`: `card_capture_session = on|off` (default off), `photo_spot = x,y[,z]`, `photo_heading` (degrees),
@@ -8,7 +8,7 @@
 //!   find), and `effective`: which spot a session uses.
 //! * `Checks` / `refusal`: why a session may not start (vehicle, not on foot, wanted, cutscene, ...).
 //! * `GroundFind` / `ExactHold`: Kerosene's teleport landing (src/teleport.cpp, MIT), as tick-driven steps.
-//! * `Session`: the whole session as a state machine: inputs per script tick in, actions for the game side out.
+//! * `Session`: the whole session as a state machine: inputs per script tick in, actions for the title side out.
 //!
 //! Spot: Southpoint Airfield, Kerosene data/locations.txt L1562 (x -2776.2, y -4421.3, z 0 = find the ground); the
 //! positions come from the GTA VI Landmarks Data (gtadb.org and contributors, CC BY 4.0; NOTICE.md).
@@ -101,7 +101,7 @@ fn finite(v: &str) -> Option<f32> {
     v.trim().parse::<f32>().ok().filter(|f| f.is_finite())
 }
 
-/// Leonida's map is within about +-10 km (Kerosene locations.txt); heights within the game's -200..2000 m.
+/// Leonida's map is within about +-10 km (Kerosene locations.txt); heights within the title's -200..2000 m.
 fn plausible(x: f32, y: f32, z: Option<f32>) -> bool {
     x.abs() < 20_000.0 && y.abs() < 20_000.0 && z.is_none_or(|z| (-200.0..2_000.0).contains(&z))
 }
@@ -197,7 +197,7 @@ impl SpotFile {
     pub fn format(&self) -> String {
         let z = self.spot.z.unwrap_or(0.0);
         format!(
-            "# Villain Wear photo spot for the card capture session. Written by the game ({}); overrides photo_spot and\n\
+            "# Villain Wear photo spot for the card capture session. Written by the title ({}); overrides photo_spot and\n\
              # photo_heading in villain-wear-render.txt ({}). z is where the character's root stands (ground + 1 m).\n\
              # Delete this file to go back to the config.\n\
              source = {}\nx = {:.2}\ny = {:.2}\nz = {:.2}\nheading_deg = {:.1}\n",
@@ -233,7 +233,7 @@ pub fn effective(cfg: Spot, file: Option<SpotFile>) -> (Spot, &'static str) {
     }
 }
 
-/// What the game said about the player before a session. `None` = that read failed (refused: unknown is not safe).
+/// What the title said about the player before a session. `None` = that read failed (refused: unknown is not safe).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Checks {
     pub in_vehicle: Option<bool>,
@@ -291,7 +291,7 @@ const SETTLE_MAX_MS: u64 = 1_500;
 pub enum GStep {
     /// Hold the player at this root height over (x, y) this tick (and ask for the collision there).
     Hold(f32),
-    /// The ground; `said`: the game reported the collision loaded (else found by the probe alone).
+    /// The ground; `said`: the title reported the collision loaded (else found by the probe alone).
     Done { ground: f32, said: bool, ms: u64 },
     Failed { ms: u64 },
 }
@@ -303,7 +303,7 @@ enum GPhase {
 }
 
 /// Kerosene `findGround`, one tick at a time: the probe (`GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD` from 1000 m down,
-/// which answers only where collision has loaded) and the game's "collision loaded around the player" go in.
+/// which answers only where collision has loaded) and the title's "collision loaded around the player" go in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroundFind {
     start: u64,
@@ -358,7 +358,7 @@ impl GroundFind {
     }
 }
 
-/// Kerosene `holdUntilLoaded`: held at an exact spot until the game says its collision loaded or the probe answered
+/// Kerosene `holdUntilLoaded`: held at an exact spot until the title says its collision loaded or the probe answered
 /// for 0.6 s, at least `min_ms`, at most `max_ms`. `Some(confirmed)` when done.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExactHold {
@@ -457,6 +457,16 @@ enum Ph {
     Watch { until: u64, rescues: u8 },
 }
 
+/// Within this of the last session's home (metres, ground plane), a new session's home is that one.
+const SAME_HOME_M: f32 = 0.5;
+
+fn same_home(last: Option<Place>, now: Place) -> Place {
+    match last {
+        Some(l) if (l.pos[0] - now.pos[0]).hypot(l.pos[1] - now.pos[1]) < SAME_HOME_M && (l.pos[2] - now.pos[2]).abs() < 1.0 => l,
+        _ => now,
+    }
+}
+
 pub struct Session {
     pub cfg: Config,
     pub spot: Spot,
@@ -464,24 +474,32 @@ pub struct Session {
     pub source: &'static str,
     ph: Ph,
     home: Option<Place>,
+    /// The last session's home: a session that starts near it goes home to it, not to where the player was put back
+    /// (owner 12-16: each Random moved her 0.2 m forward until she fell into the water).
+    last_home: Option<Place>,
     at: Option<Place>,
     started: u64,
     why: &'static str,
     faded: bool,
     world: bool,
     weather: bool,
-    /// After a session ended, a new one waits for `want` to drop first (the owner's next idle period).
+    /// After the owner's input ended a session, a new one waits until the owner is quiet for `OWNER_QUIET_MS` (or
+    /// `want` drops).
     backoff: bool,
+    owner_at: u64,
     refused: Option<&'static str>,
     refused_at: u64,
-    /// A fault: off for the rest of the game session (after the way back).
+    /// A fault: off for the rest of the title session (after the way back).
     pub disabled: bool,
     pub sessions: u32,
 }
 
+/// Quiet time after the owner's last input before a session the owner ended starts again (ms).
+pub const OWNER_QUIET_MS: u64 = 5_000;
+
 impl Session {
     pub fn new(cfg: Config, spot: Spot, source: &'static str) -> Session {
-        Session { cfg, spot, source, ph: Ph::Idle, home: None, at: None, started: 0, why: "", faded: false, world: false, weather: false, backoff: false, refused: None, refused_at: 0, disabled: false, sessions: 0 }
+        Session { cfg, spot, source, ph: Ph::Idle, home: None, last_home: None, at: None, started: 0, why: "", faded: false, world: false, weather: false, backoff: false, owner_at: 0, refused: None, refused_at: 0, disabled: false, sessions: 0 }
     }
 
     /// A new spot (the Set photo spot button); used from the next session.
@@ -490,12 +508,12 @@ impl Session {
         self.source = source;
     }
 
-    /// The game side reads the checks and the player's place this tick.
+    /// The title side reads the checks and the player's place this tick.
     pub fn needs_start(&self, now: u64, want: bool) -> bool {
         self.ph == Ph::Idle && want && !self.backoff && !self.disabled && (self.refused.is_none() || now.saturating_sub(self.refused_at) >= REFUSE_RETRY_MS)
     }
 
-    /// The player is away from home (or on the way): the game side probes and holds.
+    /// The player is away from home (or on the way): the title side probes and holds.
     pub fn active(&self) -> bool {
         self.ph != Ph::Idle
     }
@@ -504,7 +522,7 @@ impl Session {
         self.ph == Ph::Ready
     }
 
-    /// The game side asks the ground probe this tick.
+    /// The title side asks the ground probe this tick.
     pub fn wants_probe(&self) -> bool {
         matches!(self.ph, Ph::Find(_) | Ph::Exact(_) | Ph::Back(..))
     }
@@ -518,7 +536,7 @@ impl Session {
         }
     }
 
-    /// A native faulted: the way back now (each step of it on its own), then off for the game session.
+    /// A native faulted: the way back now (each step of it on its own), then off for the title session.
     pub fn fault(&mut self, now: u64, what: &str) -> Vec<Act> {
         self.disabled = true;
         let mut out = vec![Act::Log("photo_session_fault", format!("{what}; going back, session off for this run"))];
@@ -618,8 +636,17 @@ impl Session {
     pub fn step(&mut self, i: &In) -> Vec<Act> {
         let mut out = Vec::new();
         let now = i.now;
-        if !i.want {
+        if i.owner_input {
+            self.owner_at = now;
+        }
+        // the owner let go: the capture still wants the session, so it starts again (12-17 unattended run: one
+        // pointer move left the capture waiting on "photo_session" until the title was restarted)
+        if !i.want || now.saturating_sub(self.owner_at) >= OWNER_QUIET_MS {
             self.backoff = false;
+        }
+        // a refusal is only forgotten when the capture stops wanting the session: forgetting it while the owner is
+        // idle would drop the REFUSE_RETRY_MS throttle and log "photo_session_refused" on every tick
+        if !i.want {
             self.refused = None;
         }
         // any owner input, or the capture no longer wanting the session: back home
@@ -642,6 +669,8 @@ impl Session {
                     }
                     Ok(home) => {
                         self.refused = None;
+                        let home = same_home(self.last_home, home);
+                        self.last_home = Some(home);
                         self.home = Some(home);
                         self.started = now;
                         self.sessions += 1;
@@ -889,7 +918,7 @@ mod tests {
         assert_eq!(g.step(1_600, Some(5.0), false), GStep::Hold(6.0));
         // more detail streams in: followed
         assert_eq!(g.step(1_700, Some(7.0), false), GStep::Hold(8.0));
-        // the same for 200 ms and the game says loaded
+        // the same for 200 ms and the title says loaded
         assert_eq!(g.step(1_800, Some(7.1), true), GStep::Hold(8.0));
         assert_eq!(g.step(1_900, Some(7.1), true), GStep::Done { ground: 7.0, said: true, ms: 1_900 });
     }
@@ -966,7 +995,7 @@ mod tests {
         assert!(has(&a, |x| matches!(x, Act::Hold(true))));
         assert!(has(&a, |x| matches!(x, Act::Put(p) if p.pos == [DEFAULT_X, DEFAULT_Y, 40.0])));
         assert!(s.wants_probe() && s.probe_xy() == Some((DEFAULT_X, DEFAULT_Y)));
-        // the ground answers at 2.0 and the game says loaded; copy moves; freeze holds
+        // the ground answers at 2.0 and the title says loaded; copy moves; freeze holds
         let all = run(&mut s, &mut t, |now, _| In { probe: Some(2.0), loaded: true, copy_moved: true, freeze_on: true, ..base(now) }, |s, _| s.ready());
         assert!(has(&all, |x| matches!(x, Act::SaveSpot(sp) if sp.z == Some(3.0))), "first ground find persisted");
         assert!(has(&all, |x| matches!(x, Act::MoveCopy(p) if p.pos == [DEFAULT_X, DEFAULT_Y, 3.0])));
@@ -1043,9 +1072,16 @@ mod tests {
         t += 50;
         s.step(&In { owner_input: true, ..base(t) });
         run(&mut s, &mut t, |now, _| In { faded_out: true, loaded: true, player_z: Some(30.0), ..base(now) }, |s, _| !s.active());
-        assert!(!s.needs_start(t + 50, true), "the owner took over: no new session while want never dropped");
+        s.step(&In { owner_input: true, ..base(t) });
+        assert!(!s.needs_start(t + 50, true), "the owner took over: no new session while the owner is busy");
         s.step(&In { want: false, ..base(t + 100) });
-        assert!(s.needs_start(t + 150, true));
+        assert!(s.needs_start(t + 150, true), "the capture let go");
+        s.step(&In { owner_input: true, ..base(t + 200) });
+        s.backoff = true;
+        s.step(&In { ..base(t + 200 + OWNER_QUIET_MS - 1) });
+        assert!(!s.needs_start(t + 200 + OWNER_QUIET_MS - 1, true), "owner still close");
+        s.step(&In { ..base(t + 200 + OWNER_QUIET_MS) });
+        assert!(s.needs_start(t + 200 + OWNER_QUIET_MS, true), "owner quiet: the session starts again while the capture still wants it");
     }
 
     #[test]
@@ -1102,5 +1138,14 @@ mod tests {
         let all = run(&mut s, &mut t, |now, _| In { loaded: true, player_z: Some(10.0), ..base(now) }, |s, _| !s.active());
         let n = all.iter().filter(|x| matches!(x, Act::Log("photo_session_sank", _))).count();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_session_started_near_the_last_home_goes_back_to_that_home() {
+        let p = |x: f32, y: f32| Place { pos: [x, y, 2.5], heading: 4.04 };
+        let first = p(-2581.45, -4606.12);
+        assert_eq!(super::same_home(None, first).pos, first.pos);
+        assert_eq!(super::same_home(Some(first), p(-2581.28, -4606.25)).pos, first.pos, "0.2 m drift: same home");
+        assert_eq!(super::same_home(Some(first), p(-2575.0, -4600.0)).pos, [-2575.0, -4600.0, 2.5], "walked away: new home");
     }
 }

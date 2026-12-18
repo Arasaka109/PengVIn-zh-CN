@@ -1,6 +1,6 @@
 //! Who the menu edits (owner 12-11): the played lead ("Me"), the other lead (the Jason / Lucia edit swap), the
-//! nearest person in the world, or a person we create in front of the player. Pure rules only (no game calls), so the
-//! host tests in `dll/probe-pure` cover them; the game side is `target.rs` and `preview_copy.rs`.
+//! nearest person in the world, or a person we create in front of the player. Pure rules only (no title calls), so the
+//! host tests in `dll/probe-pure` cover them; the title side is `target.rs` and `preview_copy.rs`.
 //!
 //! Sources (findings/CQ-character-switch.md): VI_GET_SECONDARY_PLAYER_PED = _GET_PARTNER_PED 0xDA47D31E9BE29968
 //! (Kerosene sdk natives.h, MIT); the partner resolve and its "no fallback to the played ped" rule (CQ D3, D8 step 0);
@@ -20,9 +20,9 @@ pub const CHAR_LUCIA: u32 = 0xD058_819F;
 pub const NEAREST_RADIUS_M: f32 = 10.0;
 /// A created person stands this far in front of the player, facing them (Kerosene spawnBeside: 3 m).
 pub const SPAWN_AHEAD_M: f32 = 2.5;
-/// At most this many entries are read from the game's nearby list (Kerosene scanManaged refuses more than 512).
+/// At most this many entries are read from the title's nearby list (Kerosene scanManaged refuses more than 512).
 pub const NEARBY_MAX: u64 = 512;
-/// The population types of the street's own people (Kerosene: 1..5; type 8 crashed the game when taken over).
+/// The population types of the street's own people (Kerosene: 1..5; type 8 crashed the title when taken over).
 pub const POP_STREET: std::ops::RangeInclusive<u32> = 1..=5;
 
 /// What the menu edits.
@@ -36,11 +36,25 @@ pub enum Kind {
     Nearest,
     /// A person of this model created in front of the player (deleted when the menu closes unless kept).
     Create(u64),
+    /// A person of this model standing in the player's place, the player hidden (Random character, a model picked in
+    /// the menu): Wear makes the player this person, closing without Wear deletes it and leaves the player as they were.
+    Stand(u64),
 }
 
 impl Kind {
     pub fn is_npc(self) -> bool {
-        matches!(self, Kind::Nearest | Kind::Create(_))
+        matches!(self, Kind::Nearest | Kind::Create(_) | Kind::Stand(_))
+    }
+    /// The model a made person has (Create, Stand).
+    pub fn made_model(self) -> Option<u64> {
+        match self {
+            Kind::Create(k) | Kind::Stand(k) => Some(k),
+            _ => None,
+        }
+    }
+    /// The played character is hidden while this stand-in is shown in their place.
+    pub fn hides_player(self) -> bool {
+        matches!(self, Kind::Me | Kind::Partner | Kind::Stand(_))
     }
     /// A preview copy is spawned and dressed (the leads); a person is dressed directly otherwise.
     pub fn uses_copy(self) -> bool {
@@ -52,6 +66,7 @@ impl Kind {
             Kind::Partner => "partner",
             Kind::Nearest => "nearest",
             Kind::Create(_) => "create",
+            Kind::Stand(_) => "stand",
         }
     }
     /// Same kind of target (a Create of another model is still a Create).
@@ -87,7 +102,7 @@ pub fn lead_name(male: bool) -> &'static str {
     if male { "Jason" } else { "Lucia" }
 }
 
-/// What the game said about the two leads (all read on the script thread; `None` = a native refused).
+/// What the title said about the two leads (all read on the script thread; `None` = a native refused).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PartnerFacts {
     pub player: H,
@@ -118,7 +133,7 @@ pub fn check_partner(f: &PartnerFacts) -> Result<Partner, &'static str> {
         return Err("the other lead is not in the world right now");
     }
     if p == f.player {
-        return Err("the game named the played character as the other lead");
+        return Err("the title named the played character as the other lead");
     }
     let Some(male) = male_of_model(f.partner_model) else { return Err("the other lead's model is not Jason's or Lucia's") };
     // the played lead: by model, else by character hash (a played NPC has neither)
@@ -135,7 +150,7 @@ pub fn check_partner(f: &PartnerFacts) -> Result<Partner, &'static str> {
     }
     if let Some(pc) = f.perschar_ped.filter(|h| (h.0 | h.1) != 0) {
         if pc != p {
-            return Err("the game's story character is a different ped");
+            return Err("the title's story character is a different ped");
         }
     }
     Ok(Partner { ped: p, model: f.partner_model, male })
@@ -224,7 +239,7 @@ pub fn refuse_ped(p: &PedFacts, ex: &Exclude, radius_m: f32) -> Option<&'static 
         return Some("in a vehicle");
     }
     if !p.ours && !p.pop.is_some_and(|t| POP_STREET.contains(&t)) {
-        return Some("part of a scene the game runs");
+        return Some("part of a scene the title runs");
     }
     if !p.dist_m.is_finite() || p.dist_m > radius_m {
         return Some("too far");
@@ -281,7 +296,7 @@ pub fn forward_from(at: [f32; 3], ahead: [f32; 3]) -> Option<[f32; 2]> {
     (l.is_finite() && l > 1e-3).then(|| [dx / l, dy / l])
 }
 
-/// Where a created person stands: `ahead_m` in front, a metre lower (the game sets a new ped down a metre above the
+/// Where a created person stands: `ahead_m` in front, a metre lower (the title sets a new ped down a metre above the
 /// place asked for: preview_copy, Modmee creator.inc).
 pub fn spawn_spot(at: [f32; 3], fwd: [f32; 2], ahead_m: f32) -> [f32; 3] {
     [at[0] + fwd[0] * ahead_m, at[1] + fwd[1] * ahead_m, at[2] - 1.0]
@@ -308,8 +323,8 @@ pub enum Release {
 pub fn release_of(kind: Kind, kept: bool) -> Release {
     match kind {
         Kind::Me | Kind::Partner => Release::DeleteCopy,
-        Kind::Create(_) if !kept => Release::Delete,
-        Kind::Create(_) | Kind::Nearest => Release::LetGo,
+        Kind::Create(_) | Kind::Stand(_) if !kept => Release::Delete,
+        Kind::Create(_) | Kind::Stand(_) | Kind::Nearest => Release::LetGo,
     }
 }
 
@@ -369,7 +384,7 @@ pub fn may_delete(ours: bool, kept: bool, h: H, player: Option<H>) -> bool {
     ours && !kept && (h.0 | h.1) != 0 && player != Some(h)
 }
 
-/// The entries of the game's managed ped list (Kerosene scanManaged): `count` handles of two cells each from +0x28.
+/// The entries of the title's managed ped list (Kerosene scanManaged): `count` handles of two cells each from +0x28.
 /// None when the count is not plausible.
 pub fn list_handles(count: u64, raw: &[u64]) -> Option<Vec<H>> {
     if count > NEARBY_MAX || raw.len() < count as usize * 2 {
@@ -457,6 +472,18 @@ mod tests {
         assert!(setup_stale(true, Kind::Create(0x1234), Kind::Create(0x5678)));
         assert!(setup_stale(true, Kind::Create(0x1234), Kind::Me));
         assert!(setup_stale(true, Kind::Nearest, Kind::Me));
+    }
+
+    #[test]
+    fn a_character_tried_on_hides_the_player_and_goes_unless_worn() {
+        let k = Kind::Stand(0x1234);
+        assert!(k.hides_player() && k.is_npc() && !k.uses_copy());
+        assert!(!Kind::Create(0x1234).hides_player());
+        assert_eq!(release_of(k, false), Release::Delete);
+        // Wear keeps it (play_begin marks it kept): the player becomes it
+        assert_eq!(release_of(k, true), Release::LetGo);
+        assert_eq!(k.made_model(), Some(0x1234));
+        assert_eq!(look_key(k, crate::target_logic::LUCIA_MODEL), 0);
     }
 
     #[test]

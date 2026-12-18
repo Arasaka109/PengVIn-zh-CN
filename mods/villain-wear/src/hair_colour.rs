@@ -1,20 +1,20 @@
-//! Any colour for hair, beard and eyebrows, the game side (Hair tab, "Any colour" chip). Config `hair_colour = on|off`
+//! Any colour for hair, beard and eyebrows, the title side (Hair tab, "Any colour" chip). Config `hair_colour = on|off`
 //! (default on). Pure part and tests: `cac_body_pure::haircol`. Findings: findings/DY-hair-colour.md.
 //!
 //! Ported from Modmee haircol_game.inc (KLVS, Z-ROX), GPL-3.0-or-later (Modmee Character Editor 0.31.0); credit
 //! "KLVS and Z-ROX". Reimplemented from the facts it documents, each re-checked in game_scarlett_master.exe.
 //!
-//! How the game colours strand hair: a hair object names a colour set at +0x1F0 (written only by 0x53DCFB when the
+//! How the title colours strand hair: a hair object names a colour set at +0x1F0 (written only by 0x53DCFB when the
 //! appearance is built); every frame the draw set-up (0x2BD4FE3) reads that name and looks the set up in the set table
 //! (0x7BDFEF0), whose record names four ramps in the ramp table (0x7BDFDC0); a ramp holds 16 baked colours, root to
 //! tip. We enter four ramps and a set of our own per (slot, target) once (game allocator, chained at a bucket head,
-//! never resizing the table and never touching the game's own nodes), recolour them in place, and write our set's name
-//! on the hair of the preview copy and of the played lead. The game's own name goes back on the hair when the colour
-//! is turned off; a new hairstyle, a re-dress or a load make the game write its name again, and the next tick writes
+//! never resizing the table and never touching the title's own nodes), recolour them in place, and write our set's name
+//! on the hair of the preview copy and of the played lead. The title's own name goes back on the hair when the colour
+//! is turned off; a new hairstyle, a re-dress or a load make the title write its name again, and the next tick writes
 //! ours again (per-hair flicker guard: a fight rests the colours, the third fight turns them off for the run).
 //!
 //! Safety: every routine byte-checked first (abort on mismatch), every read through ReadProcessMemory, every write
-//! through WriteProcessMemory (fails instead of faulting), the game's layout checked by baking its own black ramp our
+//! through WriteProcessMemory (fails instead of faulting), the title's layout checked by baking its own black ramp our
 //! way. Probe events: hair_colour_set, hair_colour_restored, hair_colour_refused.
 
 use std::collections::HashMap;
@@ -125,19 +125,19 @@ fn table(base: usize, m: Map) -> Option<(usize, u32)> {
     hc::table_ok(b, n).then_some((b, n))
 }
 
-/// The node of `key` (walked as the game's look-up does: bucket key % n, chain through `next`).
+/// The node of `key` (walked as the title's look-up does: bucket key % n, chain through `next`).
 fn find(base: usize, m: Map, key: u32) -> Result<Option<usize>, &'static str> {
-    let (b, n) = table(base, m).ok_or("the game's colour table cannot be read")?;
+    let (b, n) = table(base, m).ok_or("the title's colour table cannot be read")?;
     let mut node = rd(b + hc::bucket(key, n) * 8).unwrap_or(0);
     let mut steps = 0;
     while node != 0 {
         if node < 0x10000 || node & 7 != 0 || steps > 4096 {
-            return Err("a chain of the game's colour table is not as expected");
+            return Err("a chain of the title's colour table is not as expected");
         }
         if rd32(node) == Some(key) {
             return Ok(Some(node));
         }
-        node = rd(node + m.next).ok_or("a chain of the game's colour table cannot be read")?;
+        node = rd(node + m.next).ok_or("a chain of the title's colour table cannot be read")?;
         steps += 1;
     }
     Ok(None)
@@ -145,23 +145,23 @@ fn find(base: usize, m: Map, key: u32) -> Result<Option<usize>, &'static str> {
 
 /// A node of ours into its table unless its key is there already (an earlier copy of this DLL made it): the node is
 /// filled first, linked to the bucket's head, then swapped in at the head with a compare-and-swap; nothing of the
-/// game's moves. Never resizes (only the game's loader lays a table out); refused past 4 entries per bucket.
+/// title's moves. Never resizes (only the title's loader lays a table out); refused past 4 entries per bucket.
 fn enter(base: usize, m: Map, img: &[u8]) -> Result<usize, &'static str> {
     let key = u32::from_le_bytes([img[0], img[1], img[2], img[3]]);
     if let Some(n) = find(base, m, key)? {
         return Ok(n);
     }
-    let (b, n) = table(base, m).ok_or("the game's colour table cannot be read")?;
+    let (b, n) = table(base, m).ok_or("the title's colour table cannot be read")?;
     let count = rd32(base + m.rva + 0x10).unwrap_or(u32::MAX);
     if !hc::capacity_ok(count, n, 1) {
-        return Err("the game's colour table is full (left alone)");
+        return Err("the title's colour table is full (left alone)");
     }
     let alloc: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(base + RVA_ALLOC16) };
     let Ok(node) = crate::guard::guarded(|| alloc(m.node)) else {
-        return Err("the game's allocator faulted");
+        return Err("the title's allocator faulted");
     };
     if node < 0x10000 || node & 15 != 0 {
-        return Err("the game's allocator gave no memory");
+        return Err("the title's allocator gave no memory");
     }
     if !poke(node, img) {
         return Err("our node cannot be written");
@@ -179,10 +179,10 @@ fn enter(base: usize, m: Map, img: &[u8]) -> Result<usize, &'static str> {
         match cas {
             Ok(true) => return Ok(node),
             Ok(false) => {}
-            Err(_) => return Err("the game's colour table bucket faulted"),
+            Err(_) => return Err("the title's colour table bucket faulted"),
         }
     }
-    Err("the game's colour table kept changing")
+    Err("the title's colour table kept changing")
 }
 
 struct Hair {
@@ -204,7 +204,7 @@ fn inst(base: usize, handle: u32) -> Option<usize> {
     rd(ptrs + i * 8).filter(|p| p & 7 == 0)
 }
 
-/// The strand hair of a ped, as the game walks the played one's (0x35E1E90): ped+0x28 handler, its +0x150 appearance,
+/// The strand hair of a ped, as the title walks the played one's (0x35E1E90): ped+0x28 handler, its +0x150 appearance,
 /// the pieces in use (+0x384 bits, +0x20 array of 0x110, place at +0x1C), their hair handles ([+0xE0] + piece * 16).
 fn walk(base: usize, ped: usize, out: &mut Vec<Hair>) -> bool {
     out.clear();
@@ -271,13 +271,15 @@ struct St {
     active_key: [u64; hc::LEADS],
     last_player: usize,
     last_copy: usize,
+    /// The player's model when the twin lists were built: a model swap makes them stale.
+    last_player_model: u64,
     /// Other peds of the player's model (the mirror's / cutscene clones), partner lead peds, and when they were last looked up.
     twins: Vec<usize>,
     partner_twins: Vec<usize>,
     twins_at: u64,
     hairs: Vec<Hair>,
     /// Both tables' (buckets, bucket count, entry count) and since when they stood still (Modmee: 5 s before any
-    /// entry of ours, so the game is done filling them).
+    /// entry of ours, so the title is done filling them).
     sig: u64,
     still_since: u64,
     /// Dedicated colour sets for mask fur strands (`MASK_ITEMS`).
@@ -313,6 +315,10 @@ fn note(what: &str, detail: &str) {
     crate::probe_live::emit_ext(&format!("hair_colour_{what}"), &[("detail", detail.to_string())]);
 }
 
+fn note_with(what: &str, detail: impl FnOnce() -> String) {
+    crate::probe_live::emit_lazy("hair_colour_", what, detail);
+}
+
 fn refuse(st: &mut St, why: &str) {
     st.off = true;
     let mut g = hc::lock();
@@ -323,14 +329,14 @@ fn refuse(st: &mut St, why: &str) {
     note("refused", why);
 }
 
-/// The game's own black ramp baked our way gives the game's own colours: the lay-out is the one this was read from.
+/// The title's own black ramp baked our way gives the title's own colours: the lay-out is the one this was read from.
 fn layout_check(base: usize, st: &mut St) -> Result<(), &'static str> {
-    let node = find(base, RAMPS, hc::STOCK_RAMP)?.ok_or("the game's colours are not loaded yet")?;
+    let node = find(base, RAMPS, hc::STOCK_RAMP)?.ok_or("the title's colours are not loaded yet")?;
     let rec = node + RAMPS.rec;
     let mut raw = [0u8; 0x40];
     let mut px = [0u8; 64];
     if !crate::mem::bytes(rec + hc::R_STOPS, &mut raw) || !crate::mem::bytes(rec + hc::R_PX, &mut px) || !crate::mem::bytes(rec + hc::R_CURVE, &mut st.curve) {
-        return Err("the game's own black cannot be read");
+        return Err("the title's own black cannot be read");
     }
     let f = |i: usize| f32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
     let stops: [[f32; 4]; 4] = std::array::from_fn(|s| std::array::from_fn(|c| f(s * 4 + c)));
@@ -341,7 +347,7 @@ fn layout_check(base: usize, st: &mut St) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Our set of (slot, target) in the game's tables, baked in colour `c`. Ramps first: the game reads a set's ramps.
+/// Our set of (slot, target) in the title's tables, baked in colour `c`. Ramps first: the title reads a set's ramps.
 fn make(base: usize, st: &mut St, slot: usize, t: usize, c: &hc::HairCol) -> Result<(), &'static str> {
     if st.baked[slot][t] == Some(*c) && st.made[slot][t].is_some() {
         return Ok(());
@@ -383,10 +389,10 @@ fn make(base: usize, st: &mut St, slot: usize, t: usize, c: &hc::HairCol) -> Res
     Ok(())
 }
 
-/// One ped: every strand hair of a coloured target names our set; hair of a target turned off gets the game's name
+/// One ped: every strand hair of a coloured target names our set; hair of a target turned off gets the title's name
 /// back. Returns the writes made.
 fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now: u64, who: &str) -> u32 {
-    let ours = hc::all_set_names();
+    let ours = ours_sets();
     let mut hairs = std::mem::take(&mut st.hairs);
     let mut writes = 0;
     if walk(base, ped, &mut hairs) {
@@ -394,7 +400,7 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
             if spec[t].on && st.fails[slot][t] < 4 {
                 if let Err(e) = make(base, st, slot, t, &spec[t]) {
                     st.fails[slot][t] += 1;
-                    note("refused", &format!("{who} target {t}: {e}"));
+                    note_with("refused", || format!("{who} target {t}: {e}"));
                 }
             }
         }
@@ -402,7 +408,7 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
             let at = h.inst + hc::HAIR_SET_NAME;
             let Some(cur) = rd32(at) else { continue };
             let want_ours = spec[h.target].on && st.made[slot][h.target].is_some();
-            let mine = hc::names(slot, h.target).set;
+            let mine = set_of(slot, h.target);
             if want_ours {
                 if cur == mine {
                     continue;
@@ -410,23 +416,23 @@ fn apply(base: usize, st: &mut St, ped: usize, slot: usize, spec: &hc::Spec, now
                 if !ours.contains(&cur) {
                     let o = st.orig.entry(h.handle).or_insert(Orig { name: cur, back: hc::Back::default() });
                     if o.name != cur {
-                        o.name = cur; // the game gave a new look its own name: that is the one to restore
+                        o.name = cur; // the title gave a new look its own name: that is the one to restore
                     } else if o.back.again(now) {
                         st.fights += 1;
                         st.rest_until = now + hc::REST_MS;
-                        note("refused", &format!("{who}: the game kept putting its own colour back (fight {})", st.fights));
+                        note_with("refused", || format!("{who}: the title kept putting its own colour back (fight {})", st.fights));
                         return writes;
                     }
                 }
                 if poke(at, &mine.to_le_bytes()) {
                     writes += 1;
-                    note("set", &format!("{who} target {} hair {:08x} set {mine:08x}", h.target, h.handle));
+                    note_with("set", || format!("{who} target {} hair {:08x} set {mine:08x}", h.target, h.handle));
                 }
             } else if ours.contains(&cur) {
                 if let Some(o) = st.orig.get(&h.handle) {
                     if poke(at, &o.name.to_le_bytes()) {
                         writes += 1;
-                        note("restored", &format!("{who} target {} hair {:08x} set {:08x}", h.target, h.handle, o.name));
+                        note_with("restored", || format!("{who} target {} hair {:08x} set {:08x}", h.target, h.handle, o.name));
                     }
                 }
             }
@@ -452,7 +458,7 @@ fn load_char_look(lead: usize, key: u64) -> hc::LeadLook {
     if let Some(t) = text {
         let (l, bad) = hc::lead_from_text(&t);
         if bad > 0 {
-            note("refused", &format!("{}: {bad} unreadable lines in {fname}", hc::lead_name(lead)));
+            note_with("refused", || format!("{}: {bad} unreadable lines in {fname}", hc::lead_name(lead)));
         }
         l
     } else {
@@ -503,7 +509,7 @@ fn save_files(st: &mut St, now: u64) {
 }
 
 /// Owner 12-12 ("the custom hair color still takes a second or two to load in"): the colour goes on this long after a
-/// load or fade ends (was the shared 2.5 s), once the game's colour tables held still this long (was 5 s, polled 1 s).
+/// load or fade ends (was the shared 2.5 s), once the title's colour tables held still this long (was 5 s, polled 1 s).
 const HAIR_SETTLE_MS: u64 = 150;
 const TABLES_STILL_MS: u64 = 300;
 
@@ -518,6 +524,42 @@ fn mask_names(idx: usize) -> hc::Names {
         ramps: [0, 1, 2, 3].map(|r| j(&format!("villainwear_maskfur_{idx}_r{r}"))),
         set: j(&format!("villainwear_maskfur_{idx}")),
     }
+}
+
+/// Every name of ours, computed once: the names are fixed and `hc::all_set_names` formats and hashes 6 strings and
+/// allocates a Vec per call (it ran 3-5 times a tick).
+fn ours_sets() -> &'static [u32] {
+    static ALL: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    ALL.get_or_init(hc::all_set_names)
+}
+
+/// `hc::names(slot, target).set`, computed once per (slot, target).
+fn set_of(slot: usize, target: usize) -> u32 {
+    static SETS: std::sync::OnceLock<[[u32; hc::TARGETS]; hc::SLOTS]> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| std::array::from_fn(|s| std::array::from_fn(|t| hc::names(s, t).set)))[slot][target]
+}
+
+/// `mask_names(idx).set` of every mask item, computed once.
+fn mask_sets() -> &'static [u32; MASK_ITEMS.len()] {
+    static SETS: std::sync::OnceLock<[u32; MASK_ITEMS.len()]> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| std::array::from_fn(|m| mask_names(m).set))
+}
+
+/// `sz::zone_names(parent, slot)` remembered (it formats and hashes 10 strings): one entry per worn strand item and
+/// ped kind, bounded.
+fn zone_names_of(parent: u32, slot: u8) -> hc::Names {
+    static CACHE: Mutex<Vec<((u32, u8), hc::Names)>> = Mutex::new(Vec::new());
+    if let Ok(mut g) = CACHE.lock() {
+        if let Some((_, n)) = g.iter().find(|(k, _)| *k == (parent, slot)) {
+            return *n;
+        }
+        let n = sz::zone_names(parent, slot);
+        if g.len() < 512 {
+            g.push(((parent, slot), n));
+        }
+        return n;
+    }
+    sz::zone_names(parent, slot)
 }
 
 /// Compensates for multiplicative blending with each mask's vanilla fur albedo so the final hue matches the bodysuit:
@@ -578,7 +620,7 @@ fn make_mask_set(base: usize, st: &mut St, idx: usize, rgb: [u8; 3]) -> Option<u
     match st.mask_made[idx] {
         Some(n) => {
             // in place, like `make` (was the whole record from +0x10: that wrote 0 over the node's `next` link at
-            // +0x100 / +0x20 and cut the game's own nodes behind ours out of the bucket chain)
+            // +0x100 / +0x20 and cut the title's own nodes behind ours out of the bucket chain)
             if !recolour(n, &names, &ramps, &set) {
                 st.mask_made[idx] = None;
                 return None;
@@ -623,19 +665,19 @@ fn map_check(base: usize, st: &mut St, ped: usize, now: u64) {
     if !walk(base, ped, &mut hair) {
         return;
     }
-    let ours = hc::all_set_names();
+    let ours = ours_sets();
     let Some(set) = hair.iter().filter(|h| h.target == 0).filter_map(|h| rd32(h.inst + hc::HAIR_SET_NAME)).find(|n| *n != 0 && !ours.contains(n)) else {
         note("map_check", "no readable strand palette on the played body this pass");
         return;
     };
     let Some(m) = read_palette(base, set) else {
-        note("map_check", &format!("set={set:08x} not readable"));
+        note_with("map_check", || format!("set={set:08x} not readable"));
         return;
     };
     st.map_checks = 0;
     let (distinct, passed) = crate::hair_map_logic::isolation_check(&m);
     let rows: Vec<String> = m.px.iter().map(|r| format!("{:06x}/{:06x}/{:06x}/{:06x}", r[0] & 0xFF_FFFF, r[5] & 0xFF_FFFF, r[10] & 0xFF_FFFF, r[15] & 0xFF_FFFF)).collect();
-    note("map_check", &format!("set={set:08x} distinct_ramps={distinct} isolated_edits={passed}/16 rows={} (local copy, no writes)", rows.join(",")));
+    note_with("map_check", || format!("set={set:08x} distinct_ramps={distinct} isolated_edits={passed}/16 rows={} (local copy, no writes)", rows.join(",")));
 }
 
 /// Recolours a set of ours in place (Modmee hc_bake): each ramp's stops, 16 colours and average, then the set's
@@ -659,7 +701,7 @@ fn recolour(nodes: ([usize; 4], usize), names: &hc::Names, ramps: &[[u8; hc::RAM
 /// The zone set of ours for one item's strands on one ped kind, entered or recoloured to these four ramp colours.
 /// `Ok((set, baked))`: `baked` when its colours changed this call.
 fn make_zone_set(base: usize, st: &mut St, parent: u32, slot: u8, rgbs: [[u8; 3]; 4], tip: Option<[u8; 3]>) -> Result<(u32, bool), &'static str> {
-    let names = sz::zone_names(parent, slot);
+    let names = zone_names_of(parent, slot);
     let key = (rgbs, tip);
     if st.zone_baked.get(&names.set) == Some(&key) && st.zone_made.contains_key(&names.set) {
         return Ok((names.set, false));
@@ -707,11 +749,13 @@ fn zone_colours(item: u32, lead: Option<cac_core::colourway::Lead>, live: &[(u32
     (parent, src, zones)
 }
 
+type LiveChildren = Vec<(u32, u32, cac_core::colourway::Colourway)>;
+
 /// Dyes (or restores) the fur strand instances (`inst + 0x1F0`) of worn items. With `strand_zones = on` an item whose
 /// Fur tab zones have colours (mask parts or a colourway) gets a set of ours with one ramp per zone; otherwise the
 /// Fox (`c69879c5`), Cat (`f253ef95`) and Wolf (`5e569f2f`) masks keep the one-colour Part 0 ("Main Fur") set.
 /// Returns how many hair objects it wrote (counted by the fight guard).
-fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<cac_core::colourway::Lead>, who: &str) -> usize {
+fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<cac_core::colourway::Lead>, who: &str, live_opt: &mut Option<LiveChildren>) -> usize {
     let mut wrote = 0;
     let zones_on = ZONES_ON.load(Relaxed);
     if ped < 0x1_0000 {
@@ -730,7 +774,6 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
     let mut active_bits = [0u8; 28];
     let has_bits = crate::mem::bytes(app + 0x384, &mut active_bits);
     // Defer mutex lock + Vec clone until a worn piece actually has strands.
-    let mut live_opt: Option<Vec<(u32, u32, cac_core::colourway::Colourway)>> = None;
     let mut pal_guard: Option<std::sync::MutexGuard<'_, Option<cac_core::fur_palette::PaletteTable>>> = None;
     for i in 0..n as usize {
         if has_bits && (active_bits[i >> 3] >> (i & 7)) & 1 == 0 {
@@ -759,12 +802,12 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
             let tip = sz::even_tip_rgb(map, z);
             (map, rgbs, make_zone_set(base, st, parent, slot, rgbs, tip))
         });
-        let zone_names = [sz::zone_names(parent, 0).set, sz::zone_names(parent, 1).set];
+        let zone_names = [zone_names_of(parent, 0).set, zone_names_of(parent, 1).set];
         if let Some((map, rgbs, Err(e))) = &zone_set {
             if !st.zone_err_noted.contains(&(parent, *e)) && st.zone_err_noted.len() < 256 {
                 st.zone_err_noted.push((parent, *e));
                 let line = sz::zone_note(who, item, parent, &src, 0, *map, &zones, rgbs, cnt as usize, 0, false);
-                note("strand_zones", &format!("{line} err={e}"));
+                note_with("strand_zones", || format!("{line} err={e}"));
             }
         }
         let zone_target = zone_set.as_ref().and_then(|(_, _, r)| r.as_ref().ok().copied());
@@ -782,7 +825,7 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
                 if cur == target_set {
                     continue;
                 }
-                let ours = zone_names.contains(&cur) || (0..MASK_ITEMS.len()).any(|m| mask_names(m).set == cur);
+                let ours = zone_names.contains(&cur) || mask_sets().contains(&cur);
                 if !ours {
                     st.mask_orig.entry(handle).or_insert(cur);
                     if !st.stock_probed.contains(&cur) {
@@ -802,7 +845,7 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
             wrote += w;
             continue;
         }
-        // no zone colours (any more): strands still naming a zone set of ours go back to the game's set
+        // no zone colours (any more): strands still naming a zone set of ours go back to the title's set
         for k in 0..cnt as usize {
             let Some(handle) = rd32(p + k * 4) else { continue };
             let Some(hi) = inst(base, handle) else { continue };
@@ -811,7 +854,7 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
                 if let Some(&orig) = st.mask_orig.get(&handle) {
                     let ok = poke(hi + hc::HAIR_SET_NAME, &orig.to_le_bytes());
                     wrote += ok as usize;
-                    note("strand_zones", &format!("ped={who} item={item:08x} parent={parent:08x} h={handle:08x} restored={orig:08x} ok={ok}"));
+                    note_with("strand_zones", || format!("ped={who} item={item:08x} parent={parent:08x} h={handle:08x} restored={orig:08x} ok={ok}"));
                 }
             }
         }
@@ -831,7 +874,7 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
             let Some(handle) = rd32(p + k * 4) else { continue };
             let Some(hi) = inst(base, handle) else { continue };
             let Some(cur) = rd32(hi + 0x1F0) else { continue };
-            let our_set = mask_names(idx).set;
+            let our_set = mask_sets()[idx];
             if cur != our_set {
                 st.mask_orig.entry(handle).or_insert(cur);
             }
@@ -843,7 +886,7 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
                 Some(target_set) if cur != target_set => {
                     let ok = poke(hi + 0x1F0, &target_set.to_le_bytes());
                     wrote += ok as usize;
-                    note("mask_fur", &format!("item={item:08x} h={handle:08x} {cur:08x}->{target_set:08x} ok={ok}"));
+                    note_with("mask_fur", || format!("item={item:08x} h={handle:08x} {cur:08x}->{target_set:08x} ok={ok}"));
                 }
                 None if cur == our_set => {
                     if let Some(&orig) = st.mask_orig.get(&handle) {
@@ -861,15 +904,15 @@ fn apply_mask_fur(base: usize, st: &mut St, ped: usize, slot: u8, lead: Option<c
 /// learn whether the painted fur zones (Fox orange / white) are separate strand kinds that per-zone ramps can dye.
 fn probe_stock_set(base: usize, item: u32, set: u32) {
     let Ok(Some(sn)) = find(base, SETS, set) else {
-        note("mask_stock", &format!("item={item:08x} set={set:08x} not_found"));
+        note_with("mask_stock", || format!("item={item:08x} set={set:08x} not_found"));
         return;
     };
     let rec = sn + SETS.rec;
     let ramps: Vec<u32> = (0..4).filter_map(|r| rd32(rec + hc::S_RAMPS + r * 4)).collect();
-    note("mask_stock", &format!("item={item:08x} set={set:08x} ramps={ramps:08x?}"));
+    note_with("mask_stock", || format!("item={item:08x} set={set:08x} ramps={ramps:08x?}"));
     for (r, &name) in ramps.iter().enumerate() {
         let Ok(Some(rn)) = find(base, RAMPS, name) else {
-            note("mask_stock", &format!("item={item:08x} r{r}={name:08x} not_found"));
+            note_with("mask_stock", || format!("item={item:08x} r{r}={name:08x} not_found"));
             continue;
         };
         let rr = rn + RAMPS.rec;
@@ -878,7 +921,7 @@ fn probe_stock_set(base: usize, item: u32, set: u32) {
             .map(|k| format!("{:.3},{:.3},{:.3}", f(hc::R_STOPS + k * 16), f(hc::R_STOPS + k * 16 + 4), f(hc::R_STOPS + k * 16 + 8)))
             .collect();
         let px: Vec<String> = [0usize, 5, 10, 15].iter().filter_map(|&k| rd32(rr + hc::R_PX + k * 4)).map(|v| format!("{:06x}", v & 0xFF_FFFF)).collect();
-        note("mask_stock", &format!("item={item:08x} r{r}={name:08x} stops=[{}] px0/5/10/15={px:?}", stops.join(" ")));
+        note_with("mask_stock", || format!("item={item:08x} r{r}={name:08x} stops=[{}] px0/5/10/15={px:?}", stops.join(" ")));
     }
 }
 
@@ -893,7 +936,22 @@ pub fn on_save_load() {
         st.mask_orig.clear();
         st.last_player = 0;
         st.last_copy = 0;
+        st.last_player_model = 0;
         st.last_lead = [None, None];
+        // Our nodes live in the title's tables, which a load rebuilds: forget them so the ramps are entered
+        // again and never written through an old-world address.
+        st.made = [[None; hc::TARGETS]; hc::SLOTS];
+        st.baked = [[None; hc::TARGETS]; hc::SLOTS];
+        st.mask_made = [None; MASK_ITEMS.len()];
+        st.mask_baked = [None; MASK_ITEMS.len()];
+        st.zone_made.clear();
+        st.zone_baked.clear();
+        st.zone_err_noted.clear();
+        st.active_key = [hc::JASON_MODEL, hc::LUCIA_MODEL];
+        st.fights = 0;
+        st.rest_until = 0;
+        st.sig = 0;
+        st.still_since = 0;
     }
 }
 
@@ -925,6 +983,7 @@ pub fn tick() {
         active_key: [hc::JASON_MODEL, hc::LUCIA_MODEL],
         last_player: 0,
         last_copy: 0,
+        last_player_model: 0,
         twins: Vec::new(),
         partner_twins: Vec::new(),
         twins_at: 0,
@@ -957,7 +1016,7 @@ pub fn tick() {
             let mut b = vec![0u8; s.bytes.len()];
             !(crate::mem::bytes(base + s.rva, &mut b) && b == s.bytes)
         }) {
-            refuse(st, &format!("Any colour needs the game version this was read from ({} at {:#x} differs). The Hair Color cards still work.", s.what, s.rva));
+            refuse(st, &format!("Any colour needs the title version this was read from ({} at {:#x} differs). The Hair Color cards still work.", s.what, s.rva));
             return;
         }
         hc::lock().enabled = true;
@@ -989,7 +1048,7 @@ pub fn tick() {
     }
     if !st.ready {
         if now.saturating_sub(st.still_since) < TABLES_STILL_MS {
-            hc::lock().reason = "Waiting: the game may still be filling its colour tables.".into();
+            hc::lock().reason = "Waiting: the title may still be filling its colour tables.".into();
             return;
         }
         match layout_check(base, st) {
@@ -999,10 +1058,10 @@ pub fn tick() {
                 g.ready = true;
                 g.reason.clear();
                 drop(g);
-                note("enabled", "the game's colour tables checked");
+                note("enabled", "the title's colour tables checked");
             }
             Err("LAYOUT") => {
-                refuse(st, "The game's colours are not laid out as this version expects. The Hair Color cards still work.");
+                refuse(st, "The title's colours are not laid out as this version expects. The Hair Color cards still work.");
                 return;
             }
             Err(e) => {
@@ -1017,9 +1076,20 @@ pub fn tick() {
     if player != st.last_player || copy != st.last_copy {
         st.last_player = player;
         st.last_copy = copy;
+        // the lists drop the new player and copy; the next 500 ms refresh finds the rest. A rescan right away walked
+        // the whole ped pool on the script thread at every menu open and close (12-16: 48 ms each)
+        st.twins.retain(|p| *p != player && *p != copy);
+        st.partner_twins.retain(|p| *p != player && *p != copy);
+    }
+    // a model swap: the twins were peds of the old model and would take the new lead's colour for up to 500 ms
+    let now_model = (player != 0).then(|| model_of(player)).flatten().unwrap_or(0);
+    if now_model != 0 && st.last_player_model != 0 && now_model != st.last_player_model {
         st.twins.clear();
         st.partner_twins.clear();
         st.twins_at = 0;
+    }
+    if now_model != 0 {
+        st.last_player_model = now_model;
     }
     // a ped of another model (a model swap) keeps the colour slot of the lead with its body (owner 12-12: any colour
     // did nothing on other models, only Lucia's and Jason's own model keys were known)
@@ -1099,11 +1169,11 @@ pub fn tick() {
     };
     if st.last_lead != [copy_lead, player_lead] {
         st.last_lead = [copy_lead, player_lead];
-        note("peds", &format!("copy lead {copy_lead:?} player lead {player_lead:?}"));
+        note_with("peds", || format!("copy lead {copy_lead:?} player lead {player_lead:?}"));
     }
     let parlor_tgt = parlor_target(parlor, copy, player, copy_lead, player_lead);
     if now < st.rest_until || st.fights >= hc::FIGHTS_MAX {
-        // resting after a fight (Modmee: all hair gets the game's own colour meanwhile)
+        // resting after a fight (Modmee: all hair gets the title's own colour meanwhile)
         let off: hc::Spec = [hc::HairCol::default(); hc::TARGETS];
         if let Some(l) = copy_lead {
             apply(base, st, copy, hc::slot_of(true, l), &off, now, "copy");
@@ -1115,7 +1185,8 @@ pub fn tick() {
             apply(base, st, player, hc::slot_of(false, l), &off, now, "player");
         }
         if st.fights >= hc::FIGHTS_MAX {
-            refuse(st, "The game kept putting its own colour back: any colour is off until the game is started again.");
+            // resting until the next load (which clears the fights), never switched off for the session
+            hc::lock().reason = "The title kept putting its own colour back: any colour rests until the next load.".into();
         }
         return;
     }
@@ -1170,18 +1241,20 @@ pub fn tick() {
         st.mask_orig.retain(|h, _| inst(base, *h).is_some());
     }
     use cac_core::colourway::Lead;
+    // our colourway children, read once for the three apply_mask_fur passes of this tick
+    let mut live: Option<LiveChildren> = None;
     if copy != 0 {
-        w += apply_mask_fur(base, st, copy, 0, crate::probe_logic::edited_body().and_then(Lead::of_body), "copy") as u32;
+        w += apply_mask_fur(base, st, copy, 0, crate::probe_logic::edited_body().and_then(Lead::of_body), "copy", &mut live) as u32;
     }
     let player_cw_lead = crate::add_items::player_body().and_then(Lead::of_body);
     if player != 0 && player != copy {
-        w += apply_mask_fur(base, st, player, 1, player_cw_lead, "player") as u32;
+        w += apply_mask_fur(base, st, player, 1, player_cw_lead, "player", &mut live) as u32;
     }
     if !st.twins.is_empty() {
         let twins = std::mem::take(&mut st.twins);
         for &p in &twins {
             if p != 0 && p != copy && p != player {
-                w += apply_mask_fur(base, st, p, 1, player_cw_lead, "mirror") as u32;
+                w += apply_mask_fur(base, st, p, 1, player_cw_lead, "mirror", &mut live) as u32;
             }
         }
         st.twins = twins;
@@ -1195,7 +1268,7 @@ pub fn tick() {
             st.fights += 1;
             st.rest_until = now + hc::REST_MS;
             st.writes = 0;
-            note("refused", &format!("too many writes of ours in {} ms (fight {})", hc::FIGHT_MS, st.fights));
+            note_with("refused", || format!("too many writes of ours in {} ms (fight {})", hc::FIGHT_MS, st.fights));
         }
     }
     if st.orig.len() > 4096 {

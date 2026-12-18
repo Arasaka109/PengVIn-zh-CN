@@ -1,17 +1,17 @@
-//! Add items, game side (owner 12-11: "Can we not just add in a new hairstyle", then: ONE card per hairstyle for
+//! Add items, title side (owner 12-11: "Can we not just add in a new hairstyle", then: ONE card per hairstyle for
 //! either body). Pure logic and tests: add_items_logic.rs (dll/probe-pure). Evidence and live checklist:
 //! findings/DN-adding-items.md, findings/DP-add-items-build.md.
 //!
 //! Config `add_items = off|dump|on` in villain-wear-render.txt (default off: nothing runs, nothing changes).
-//! - `dump` (read-only): once per session, the first time the menu is open after loading, on the game's script thread
+//! - `dump` (read-only): once per session, the first time the menu is open after loading, on the title's script thread
 //!   (VISE tick): the type-0 table header, then the live records 935c3e48, 7ad2ae8e, 840d4b5a, 8f8bf2f1 (hex + decoded)
 //!   and each element (0xb8, hex + decoded), compared field by field with the file values. Every read is
 //!   ReadProcessMemory (`mem`): an unreadable address is a failed read, never a fault.
 //! - `on`: the same dump; then, only if every check passed, each twin (`add_items_logic::parse_twins`: Beachy's mr1
 //!   twin from 840d4b5a first, more rows from villain-wear-twins.tsv):
 //!   - Element method (the item owns no elements, as Beachy): the rig var must be absent from the item's chain
-//!     (0x3E47940); the game allocates one element (0x4D9C140) and copy-constructs it from our source (0x14544A0E0,
-//!     deep copy of every list); then, under the game's item lock 0x1498D4618, record +0x10 pointer, +0x08 cap = 1,
+//!     (0x3E47940); the title allocates one element (0x4D9C140) and copy-constructs it from our source (0x14544A0E0,
+//!     deep copy of every list); then, under the title's item lock 0x1498D4618, record +0x10 pointer, +0x08 cap = 1,
 //!     +0x0c count = 1 (count last: readers see 0 or the whole element). Readback + 0x3E47940(item, rig var).
 //!   - Child-item fallback: the id free (our walk and 0x65FB0), free capacity and no index rehash (never a resize),
 //!     Reserve 0x26A9E0(0, 1) then Add 0x3E4A090(0, &src) (both take the item lock themselves; we never hold it around
@@ -19,7 +19,7 @@
 //!   `add_items_added item=... method=...` or `add_items_refused why=...`; a fault turns the feature off for the
 //!   session. Live twins go to `LIVE_TWINS`; the dress paths (coll_dress preview / build-ahead, player_wear Wear) call
 //!   `twin_pairs`, so the item's single card dresses the twin on that body.
-//! Nothing persists: the element / record lives in game memory until the game exits. At DLL unload an element twin is
+//! Nothing persists: the element / record lives in the title memory until the title exits. At DLL unload an element twin is
 //! detached again (count back to 0, the element leaked). Worn on the real player: allowed, logged once as
 //! `add_items_warn` (whether a save keeps it is UNKNOWN).
 
@@ -56,12 +56,12 @@ static EYE_WANTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static EYE_TAKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// The body (1 male, 2 female, 0 unknown) each wanted eye parent was asked for on, for the swap below.
 static EYE_BODY: Mutex<Vec<(u32, u8)>> = Mutex::new(Vec::new());
-/// Cutscene eyes (owner 12-13: "eye color did not apply in cutscene"): the eye children standing, for the game's
+/// Cutscene eyes (owner 12-13: "eye color did not apply in cutscene"): the eye children standing, for the title's
 /// add-a-piece hook (`pswap::wears::piece_added`): a piece that is the player's eye item goes into any state as its
-/// child, so the title's own cutscene ped (and every re-dress the game makes) wears the colour. Lock-free.
+/// child, so the title's own cutscene ped (and every re-dress the title makes) wears the colour. Lock-free.
 static EYE_SWAP: [std::sync::atomic::AtomicU64; al::EYE_SWAP_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; al::EYE_SWAP_SLOTS];
 
-/// The eye child to put in place of `item` in a piece a game state is given, while the player's eye colour is on.
+/// The eye child to put in place of `item` in a piece a title state is given, while the player's eye colour is on.
 pub fn eye_swap(item: u32) -> Option<u32> {
     if !EYE_ON.load(Relaxed) {
         return None;
@@ -85,7 +85,7 @@ const S_LOOKUP: Site = Site { rva: al::RVA_LOOKUP, bytes: al::BYTES_LOOKUP };
 const S_HAS_VAR: Site = Site { rva: al::RVA_HAS_VAR, bytes: al::BYTES_HAS_VAR };
 const S_ALLOC: Site = Site { rva: al::RVA_ALLOC, bytes: al::BYTES_ALLOC };
 const S_ELEM_COPY: Site = Site { rva: al::RVA_ELEM_COPY, bytes: al::BYTES_ELEM_COPY };
-// the game's lock routines (as coll_dress)
+// the title's lock routines (as coll_dress)
 const S_LOCK_ENTER: Site = Site { rva: 0x0000_4B40, bytes: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48] };
 const S_LOCK_LEAVE: Site = Site { rva: 0x04D9_DAB0, bytes: [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff] };
 
@@ -418,7 +418,7 @@ fn colourway_pairs(pairs: &mut [(u32, u32)], cards: &[u32], body: Option<cac_cor
     }
 }
 
-/// On the game's script thread (VISE tick).
+/// On the title's script thread (VISE tick).
 pub fn tick() {
     let m = mode();
     if m == Mode::Off {
@@ -848,7 +848,7 @@ pub fn unload() {
     }
 }
 
-/// One record through the memory replica of the game's lookup: its address, bytes and elements (bounded).
+/// One record through the memory replica of the title's lookup: its address, bytes and elements (bounded).
 fn read_record(base: usize, id: u32) -> Result<Option<(usize, [u8; REC], Vec<[u8; ELEM]>)>, &'static str> {
     let at = match metaped_lookup(&ProcMem, base, al::ITEM_TYPE, id)? {
         Lookup::Found(a) => a,
@@ -935,7 +935,7 @@ struct SrcRec([u8; REC]);
 #[repr(C, align(16))]
 struct SrcElem([u8; ELEM]);
 
-/// The game routines, after their bytes were checked.
+/// The title routines, after their bytes were checked.
 struct Calls {
     lock: usize,
     enter: extern "win64" fn(usize),
@@ -1125,7 +1125,7 @@ fn add_element(c: &Calls, ty: u32, t: &TwinSpec, at: usize, target: &Rec, elem: 
         return Out::Refused("element_copy_readback_differs".into()); // the allocation is leaked, nothing attached
     }
     ev("add_items_plan", &[("item", hex32(t.item)), ("method", "element".into()), ("rig", t.rig.as_str().into()), ("var", hex32(var)), ("element", format!("{ptr:#x}")), ("from", format!("{:08x}:{:08x}", t.donor, t.donor_var)), ("record", hex64(at as u64)), ("before", target.decoded())]);
-    // the write, under the item lock: pointer, cap, then count (aligned stores; the record vector is the game's heap)
+    // the write, under the item lock: pointer, cap, then count (aligned stores; the record vector is the title's heap)
     if let Err(f) = crate::guard::guarded(|| (c.enter)(c.lock)) {
         fault("lock_enter", f);
         return Out::Fault;

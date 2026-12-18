@@ -1611,6 +1611,9 @@ extern "win64" fn present(
     parameters: *const Plane,
     present_parameters: *const PresentParameters,
 ) -> HRESULT {
+    if planes != 0 && !parameters.is_null() {
+        super::objects::warm::present();
+    }
     let mut timing = if planes != 0 && !parameters.is_null() {
         crate::frame::PresentCall::enter()
     } else {

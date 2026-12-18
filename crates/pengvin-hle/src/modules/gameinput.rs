@@ -2261,6 +2261,7 @@ fn report_frontend_menu(in_menu: bool) {
     let Some((in_menu, n)) = lock(&FRONTEND_MENU).observe(in_menu) else {
         return;
     };
+    pengvin_gpu::d3d12x::shader_frontend(in_menu);
     tracing::info!(
         target: HOST_LOG,
         event = "frontend_menu",

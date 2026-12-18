@@ -1,6 +1,6 @@
 //! Wear on the player: the pure part (host-tested through `dll/probe-pure`, `#[path]` include). Which owned wardrobe
 //! items come off and which go on so the player's inventory wardrobe matches the menu's base look, how an inventory
-//! record reads, and which wardrobe belongs to the played character. The game calls are in `player_wear.rs`.
+//! record reads, and which wardrobe belongs to the played character. The title calls are in `player_wear.rs`.
 //!
 //! Method: Kerosene (THIRD-PARTY, MIT, Copyright 2026 ACDevkit and the Kerosene contributors; see NOTICE.md),
 //! `src/wardrobe.cpp` `load`, `applyList`, `isBody` (issue #13: the body item is never taken off), `Rec`.
@@ -200,6 +200,39 @@ pub fn live_look(look: &[u32]) -> Vec<u32> {
     v
 }
 
+/// Whether the live player should be dressed with the saved eye colour's private eye child without the menu (owner
+/// 12-17: the title loaded Lucia with stock brown eyes until the menu opened). Pure.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveEye {
+    pub global_scope: bool,
+    pub tex_enabled: bool,
+    /// `EYE_ON`: the book holds a colour for the live model.
+    pub eye_on: bool,
+    pub menu_open: bool,
+    pub job_busy: bool,
+    pub model: u64,
+    /// The model this was last started for (0: none since the last load).
+    pub done_for: u64,
+    /// `add_items` still has an eye child queued, not yet created.
+    pub wants_pending: bool,
+    /// A guard (loading, cutscene, fade, switch, dead) is up.
+    pub blocked: bool,
+    pub wears_child: bool,
+}
+
+pub fn live_eye_dress_due(s: &LiveEye) -> bool {
+    !s.global_scope
+        && s.tex_enabled
+        && s.eye_on
+        && !s.menu_open
+        && !s.job_busy
+        && s.model != 0
+        && s.done_for != s.model
+        && !s.wants_pending
+        && !s.blocked
+        && !s.wears_child
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +348,33 @@ mod tests {
     #[test]
     fn live_look_is_sorted_without_repeats_or_zeros() {
         assert_eq!(live_look(&[5, 0, 3, 5, BODY_MALE]), vec![3, 5, BODY_MALE]);
+    }
+
+    fn due() -> LiveEye {
+        LiveEye { tex_enabled: true, eye_on: true, model: 7, ..Default::default() }
+    }
+
+    #[test]
+    fn live_eye_dress_fires_once_per_model() {
+        assert!(live_eye_dress_due(&due()));
+        assert!(!live_eye_dress_due(&LiveEye { done_for: 7, ..due() }), "already started for this model");
+        assert!(live_eye_dress_due(&LiveEye { done_for: 3, ..due() }), "model changed");
+    }
+
+    #[test]
+    fn live_eye_dress_waits_or_skips() {
+        for s in [
+            LiveEye { eye_on: false, ..due() },
+            LiveEye { global_scope: true, ..due() },
+            LiveEye { tex_enabled: false, ..due() },
+            LiveEye { menu_open: true, ..due() },
+            LiveEye { job_busy: true, ..due() },
+            LiveEye { model: 0, ..due() },
+            LiveEye { wants_pending: true, ..due() },
+            LiveEye { blocked: true, ..due() },
+            LiveEye { wears_child: true, ..due() },
+        ] {
+            assert!(!live_eye_dress_due(&s), "{s:?}");
+        }
     }
 }

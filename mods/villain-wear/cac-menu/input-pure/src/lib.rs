@@ -1,5 +1,5 @@
 //! Pure input logic for the studio's input hooks. No Windows types, no dependencies, nothing here blocks or
-//! allocates, so the hooks can call it from any game thread.
+//! allocates, so the hooks can call it from any title thread.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
 
@@ -133,14 +133,14 @@ pub fn sdl_to_xinput(bits: u32) -> u16 {
     SDL_TO_XINPUT.iter().filter(|&&(i, _)| bits & (1 << i) != 0).fold(0, |w, &(_, m)| w | m)
 }
 
-/// Window messages the game must not see while the studio owns the mouse. The larp host takes mouse buttons
+/// Window messages the title must not see while the studio owns the mouse. The larp host takes mouse buttons
 /// from its window procedure (a latch: down sets, up clears; larp-hle gameinput/mnk.rs `note_button`) and the
 /// wheel from `WM_MOUSEWHEEL`, beside the polled key state. Presses and the wheel are hidden; releases always
-/// pass, so a button held when the studio opened is still released in the game. The studio itself reads the
+/// pass, so a button held when the studio opened is still released in the title. The studio itself reads the
 /// mouse from raw input, so hiding these costs it nothing.
-/// Key presses and typed characters the studio hides from the game while it is open (owner 2026-12-10: WASD walked
+/// Key presses and typed characters the studio hides from the title while it is open (owner 2026-12-10: WASD walked
 /// the character behind the menu: the host latches keys from window messages). Releases always pass, so a key held
-/// when the menu opened is never stuck in the game. Alt+F4 (WM_SYSKEYDOWN of VK_F4) passes.
+/// when the menu opened is never stuck in the title. Alt+F4 (WM_SYSKEYDOWN of VK_F4) passes.
 pub fn window_key_hidden(message: u32, wparam: usize) -> bool {
     match message {
         0x0100 | 0x0102 | 0x0106 => true, // WM_KEYDOWN, WM_CHAR, WM_SYSCHAR
@@ -165,8 +165,8 @@ pub fn window_message_hidden(message: u32) -> bool {
 
 /// Mouse buttons still held down when the studio closed. The larp host reads a button as down from its
 /// window-message latch OR the polled key state (`mnk.rs`); the press itself was hidden from the latch, but the
-/// polled state would report the held button at once, so a click that closed the studio would fire in the game.
-/// Each such button reads as up to the game until it has really been released once.
+/// polled state would report the held button at once, so a click that closed the studio would fire in the title.
+/// Each such button reads as up to the title until it has really been released once.
 pub struct HeldAtClose(AtomicU32);
 
 impl HeldAtClose {
@@ -184,7 +184,7 @@ impl HeldAtClose {
     pub fn clear(&self) {
         self.0.store(0, Release);
     }
-    /// Whether the game may see `vk` as down, given the real state `real_down`.
+    /// Whether the title may see `vk` as down, given the real state `real_down`.
     pub fn allows_down(&self, vk: i32, real_down: bool) -> bool {
         if !Self::is_mouse_vk(vk) {
             return real_down;
@@ -210,7 +210,7 @@ impl HeldAtClose {
 }
 
 /// The close/open chord on an XInput button word: RB held and D-pad left held (owner 12-12: LB + D-pad Down drew the
-/// gun more than half the time, LB being the game's weapon button; RB + D-pad Down is Menyoo 4.x's pad open combo).
+/// gun more than half the time, LB being the title's weapon button; RB + D-pad Down is Menyoo 4.x's pad open combo).
 pub fn pad_chord(buttons: u16) -> bool {
     buttons & PAD_RB != 0 && buttons & PAD_DPAD_LEFT != 0
 }
@@ -221,7 +221,7 @@ pub fn sdl_chord(bits: u32) -> bool {
 
 // ---------------------------------------------------------------- what the hooks do with a buffer
 
-/// What an input hook does to the game's data (the pure image of `cac_render::Verdict` for buffers).
+/// What an input hook does to the title's data (the pure image of `cac_render::Verdict` for buffers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Leave every byte alone.
@@ -338,7 +338,7 @@ pub mod raw {
         }
     }
 
-    /// Applies the verdict to one item and returns what the game would have seen (read BEFORE neutralising).
+    /// Applies the verdict to one item and returns what the title would have seen (read BEFORE neutralising).
     /// `Action::Pass` never modifies a byte.
     pub fn apply(b: &mut [u8], action: Action) -> Option<RawEvent> {
         let ev = parse(b);
@@ -490,7 +490,7 @@ pub struct KeyEvent {
 
 /// Routes the window's own raw mouse input (`WM_INPUT`) while the studio is open. The larp host turns its camera
 /// from `WM_INPUT` in its window procedure, so the window guard reads each item first: normally it goes to the
-/// studio's pointer and the game never sees it; while the RIGHT button is held the motion goes to the game (the
+/// studio's pointer and the title never sees it; while the RIGHT button is held the motion goes to the title (the
 /// camera turns) and the pointer stays put. A right press and release with little travel between is still a right
 /// click for the studio (revert / close). Only the window thread calls `route`; atomics keep it `Sync`.
 pub struct RightDrag {
@@ -516,7 +516,7 @@ impl RightDrag {
         self.held.load(Relaxed) != 0
     }
 
-    /// One raw mouse item: what to feed the studio's sink (if anything) and whether the game should get the
+    /// One raw mouse item: what to feed the studio's sink (if anything) and whether the title should get the
     /// message (true only during a right drag). Keyboard items are not routed (`None`, pass).
     pub fn route(&self, ev: raw::RawEvent) -> (Option<raw::RawEvent>, bool) {
         let raw::RawEvent::Mouse { dx, dy, buttons, wheel, absolute } = ev else { return (None, true) };
@@ -872,7 +872,7 @@ impl InputSink {
         }
     }
 
-    /// Fallback key source for when the game does not use raw keyboard input: compares the real key state
+    /// Fallback key source for when the title does not use raw keyboard input: compares the real key state
     /// (`down(vk)`, called for vk 1..=255) with the previous scan and feeds the transitions. Rate limited;
     /// a scan after a pause only takes a baseline. Only one scanner runs at a time.
     pub fn scan_keys(&self, now_ms: u64, down: impl Fn(u8) -> bool) {
@@ -995,7 +995,7 @@ impl Default for InputSink {
 /// Run 38 (12-11), read from the live process: the exe's GetAsyncKeyState / GetRawInputData / XInputGetState slots
 /// pointed at protagonist-swap.dll, whose saved "real" functions were the same dxgi.dll addresses ours had chained to:
 /// both read the slot before either wrote it, it wrote last, and our three hooks were out of the chain. The larp host
-/// reads mouse buttons with GetAsyncKeyState (mnk.rs `sample`), so menu clicks reached the game as RT (Mouse1).
+/// reads mouse buttons with GetAsyncKeyState (mnk.rs `sample`), so menu clicks reached the title as RT (Mouse1).
 /// At each studio open the hook re-checks its slot: a slot not pointing at us is put in front again, chained to
 /// whatever the slot held (`rechain_target`). Should that function lead back to us (a loop), the re-entered hook
 /// calls the function it chained to at install instead (`chained`).
@@ -1013,7 +1013,7 @@ pub fn chained(reentered: bool, current: usize, first: usize) -> usize {
     }
 }
 
-/// Edges of "the studio hides the mouse from the game" for the `mouse_block on|off` probe events: `set` is true only
+/// Edges of "the studio hides the mouse from the title" for the `mouse_block on|off` probe events: `set` is true only
 /// when the state changed (open and close are called more than once per opening).
 pub struct BlockEdge(AtomicBool);
 
@@ -1473,7 +1473,7 @@ mod tests {
         for m in [0x0200, 0x0201, 0x0203, 0x0204, 0x0206, 0x0207, 0x0209, 0x020B, 0x020D, 0x020A, 0x020E] {
             assert!(window_message_hidden(m), "{m:#x}");
         }
-        // releases, focus and keyboard messages always reach the game here (key downs: `window_key_hidden`)
+        // releases, focus and keyboard messages always reach the title here (key downs: `window_key_hidden`)
         for m in [0x0202, 0x0205, 0x0208, 0x020C, 0x0008, 0x0100, 0x0101, 0x0020] {
             assert!(!window_message_hidden(m), "{m:#x}");
         }
@@ -1481,7 +1481,7 @@ mod tests {
 
     #[test]
     fn button_held_at_close_stays_up_until_released() {
-        // review BC-1: closing the studio with a click must not make the game fire until the release
+        // review BC-1: closing the studio with a click must not make the title fire until the release
         let h = HeldAtClose::new();
         h.capture(|vk| vk == 1);
         assert!(!h.allows_down(1, true)); // still held after close: hidden
@@ -1587,10 +1587,10 @@ mod tests {
         use raw::{RawEvent, BTN_L_DOWN, BTN_R_DOWN, BTN_R_UP};
         let m = |dx: i32, dy: i32, buttons: u16| RawEvent::Mouse { dx, dy, buttons, wheel: 0, absolute: false };
         let d = RightDrag::new();
-        // plain motion and clicks: the studio's, never the game's
+        // plain motion and clicks: the studio's, never the title's
         assert_eq!(d.route(m(5, 3, 0)), (Some(m(5, 3, 0)), false));
         assert_eq!(d.route(m(0, 0, BTN_L_DOWN)), (Some(m(0, 0, BTN_L_DOWN)), false));
-        // a drag: the press is held back, motion goes to the game, the pointer gets nothing
+        // a drag: the press is held back, motion goes to the title, the pointer gets nothing
         assert_eq!(d.route(m(0, 0, BTN_R_DOWN)), (None, true));
         assert!(d.dragging());
         assert_eq!(d.route(m(40, -10, 0)), (None, true));

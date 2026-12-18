@@ -5,10 +5,10 @@
 //! - the Settings page's "Mask vignette" is on (`mask_vignette`, default off) and its strength is above 0;
 //! - the Villain Wear menu is closed and the animation wheel is not on screen;
 //! - the script thread's facts are fresh (a paused game stops the script tick: stale facts hide it);
-//! - the game is in its own first-person view (`_IS_IN_FULL_FIRST_PERSON_MODE`, what the owner's View fourth step
+//! - the title is in its own first-person view (`_IS_IN_FULL_FIRST_PERSON_MODE`, what the owner's View fourth step
 //!   turns on), the rendered camera is the gameplay director's (not a cutscene / scripted camera), no cutscene
 //!   plays, the screen is not faded out and no loading screen shows;
-//! - the REAL player (the game's player ped, never the menu's preview copy) wears an item of a mask class.
+//! - the REAL player (the title's player ped, never the menu's preview copy) wears an item of a mask class.
 //!
 //! Mask classes (`Class`): fur / mascot heads (mask and head lines of villain-wear-furry.tsv), ski masks (eye holes;
 //! the one-hole ski mask a slot), full face masks (hockey, character masks; eye holes), gas masks (the full

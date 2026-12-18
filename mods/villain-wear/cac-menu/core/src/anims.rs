@@ -1,6 +1,6 @@
 //! The Animations tab (findings/CN-animations-and-wheel.md): the list of animations, the favourites file and the
-//! request / play / stop machine that runs on the game's script thread (the DLL's `anim_play` is its host). Nothing
-//! here touches the game.
+//! request / play / stop machine that runs on the title's script thread (the DLL's `anim_play` is its host). Nothing
+//! here touches the title.
 //!
 //! The list is read at run time from a local TSV (columns category, name, dict_hash, clip_hash, looped, upper_body,
 //! group). The research list findings/CN-anims/menyoo-3.7.0-animations.tsv is Menyoo's (not MIT): it is local data
@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-/// One animation of the list. `dict` / `clip` are JOAAT32 hashes (the game takes hashes, never names).
+/// One animation of the list. `dict` / `clip` are JOAAT32 hashes (the title takes hashes, never names).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub category: String,
@@ -225,13 +225,13 @@ impl Clip {
 pub const PARAMS_LEN: usize = 0x90;
 
 /// The 0x90-byte params for PLAY_ENTITY_SCRIPTED_ANIM, Menyoo's layout (menyoo-src hook.rs `PlayAnimParams`, used by
-/// its in-game Animation Player): +0x08 dict, +0x0C clip, +0x10 start phase, +0x14 rate, +0x18 weight, +0x1C filter
+/// its in-title Animation Player): +0x08 dict, +0x0C clip, +0x10 start phase, +0x14 rate, +0x18 weight, +0x1C filter
 /// hash (0 = none), +0x20 blend in, +0x24 blend out, +0x28 duration (-1 = whole clip / loop), +0x38 anim flags,
 /// +0x40 slot flags (bit 0 = secondary / upper body; VISE s5.2 agrees on +0x40), +0x50 second blend out.
 /// The VISE s5.2 table (+0x10/+0x14 blend in/out, +0x18 rate, +0x1C duration, +0x20 phase, +0x24 weight) is NOT used:
 /// the copy routine at exe 0x144A4F470.. (read by us) stores params+0x20, +0x24 and +0x50 into three fields 0x20 apart
 /// (r14+0xDC/+0xFC/+0x11C: three blend values, Menyoo), keeps params+0x1C only when non-zero (a filter hash, Menyoo) and
-/// takes params+0x28 as an int (duration, Menyoo). Under the old VISE fill the game read start phase 8.0, rate -8.0,
+/// takes params+0x28 as an int (duration, Menyoo). Under the old VISE fill the title read start phase 8.0, rate -8.0,
 /// filter 0xFFFFFFFF, blend in 0, duration 0: a looped clip running backwards at 8x, the "constantly restarting" jitter
 /// of run 38 (owner 12-11).
 pub fn scripted_anim_params(c: &Clip) -> [u8; PARAMS_LEN] {
@@ -252,7 +252,7 @@ pub fn scripted_anim_params(c: &Clip) -> [u8; PARAMS_LEN] {
     b
 }
 
-/// What the machine asks of the game (the DLL calls natives through VISE; tests record the calls).
+/// What the machine asks of the title (the DLL calls natives through VISE; tests record the calls).
 pub trait AnimHost {
     /// REQUEST_ANIM_DICT. false: the call was refused or faulted.
     fn request_dict(&mut self, dict: u32) -> bool;
@@ -490,7 +490,7 @@ impl Machine {
                 h.log("anim_unconfirmed", format!("{} is_playing={seen:?} unfrozen={unfrozen}", hx(&c)));
                 self.phase = Phase::Playing { c, unfrozen, confirmed: false, checked: now };
             }
-            // never played again from here: a looped clip loops in the game, a one-shot holds its last frame
+            // never played again from here: a looped clip loops in the title, a one-shot holds its last frame
             Phase::Playing { c, unfrozen, confirmed, checked } => {
                 if unfrozen {
                     h.hold_place();
@@ -870,7 +870,7 @@ Short\trow\n";
         assert!(ok.len() >= 9, "{ok:?}");
         assert!(ok.windows(2).all(|w| w[1] - w[0] >= CONFIRM_EVERY_MS), "{ok:?}");
         assert_eq!(m.plays(), 1);
-        // the game ends it: logged once, not played again
+        // the title ends it: logged once, not played again
         h.f.playing = false;
         while t <= 30_000 {
             h.now = t;

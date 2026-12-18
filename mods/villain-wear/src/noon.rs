@@ -15,6 +15,14 @@ const GET_CLOCK_SECONDS: u64 = 0x9D4A0F7F49EFE541;
 const HOLD_MS: u64 = 1_000;
 
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Hour held while on (`noon_hour = 0..23` in villain-wear-render.txt, default 12; owner 12-16: 11:00 for captures).
+pub static HOUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(12);
+
+/// Reads `noon_hour` (worker thread, from probe_live::configure).
+pub fn configure(cfg_text: &str) {
+    let h = crate::probe_logic::config_value(cfg_text, "noon_hour").and_then(|v| v.trim().parse::<u32>().ok()).filter(|h| *h < 24);
+    HOUR.store(h.unwrap_or(12), Relaxed);
+}
 /// The photo session (photo_spot.rs) holds noon while it stands at the photo spot, also with noon off in the config.
 pub static SESSION: AtomicBool = AtomicBool::new(false);
 
@@ -54,6 +62,6 @@ pub fn tick(open: bool) {
     }
     if now.saturating_sub(st.last_ms) >= HOLD_MS {
         st.last_ms = now;
-        set(12, 0, 0);
+        set(HOUR.load(Relaxed), 0, 0);
     }
 }

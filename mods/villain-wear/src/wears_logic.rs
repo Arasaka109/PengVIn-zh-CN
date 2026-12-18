@@ -1,7 +1,7 @@
-//! The pure decisions of the player's look handling, ported from the Vicky mod and kept free of the game and of
+//! The pure decisions of the player's look handling, ported from the Vicky mod and kept free of the title and of
 //! Windows so they run in host tests (`wears-pure`): the COMMIT gate and the category-skip planner (the fix for the
 //! invisible player), the "what to put on in place of this appearance" table, the repeat filter, the saved-outfit
-//! window and the settings text. `wears.rs` reads the game and executes what this decides.
+//! window and the settings text. `wears.rs` reads the title and executes what this decides.
 
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ pub const PLAYER_COMPOSED: [u32; 13] = [0x01f8_3d44, 0x0a47_80c5, 0x3845_e72b, 0
 
 /// The state entries of the composer: 0x80 bytes each, a state being (generation << 16) | index.
 pub const ENTRY_SIZE: usize = 0x80;
-/// A piece list may hold at most this many pieces (the game's count is a byte).
+/// A piece list may hold at most this many pieces (the title's count is a byte).
 pub const MAX_PIECES: usize = 0xff;
 /// How many of the player's composed ids a commit must hold to be the player's.
 pub const MIN_SHARED: usize = 10;
@@ -132,7 +132,7 @@ pub fn plan_add_missing(held_now: &[(u32, Option<u32>)], wanted: &[(u32, u32)], 
     plan
 }
 
-/// What to dress in place of an appearance the game asks for: `Some(look)` or None (leave it).
+/// What to dress in place of an appearance the title asks for: `Some(look)` or None (leave it).
 /// `kind` is the appearance's kind byte (low nibble: 1 a single item, 3 a composed look); `filed` its filed hash.
 #[allow(clippy::too_many_arguments)]
 pub fn worn_decision(
@@ -263,7 +263,7 @@ impl TickActions {
     }
 }
 
-/// Which actions run in a frame. With the frame work off nothing runs (none of them may call into the game from
+/// Which actions run in a frame. With the frame work off nothing runs (none of them may call into the title from
 /// the frame hook's threads); the caller still tracks what it has seen, so turning the work on later does not fire
 /// changes made while it was off. The order the actions run in is restore, live, look.
 pub fn tick_actions(frame_work_on: bool, look_changed: bool, restore_changed: bool, live_requested: bool) -> TickActions {

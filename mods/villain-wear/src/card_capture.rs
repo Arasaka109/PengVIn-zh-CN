@@ -1,4 +1,4 @@
-//! Game-native card captures, the game side (findings/CI-card-capture.md). Pure logic: `card_capture_logic` (driver,
+//! Title-native card captures, the title side (findings/CI-card-capture.md). Pure logic: `card_capture_logic` (driver,
 //! queue, checks); storage and the browser's lookup: `cac_ui::capture_cache`; the frame copy: `render::card_grab`.
 //!
 //! Off unless `card_capture = on` in villain-wear-render.txt, and it also needs `probe_scene`, `probe_takeover`,
@@ -12,7 +12,7 @@
 //!   exactly as a hover does, so the owner's next hover simply wins; it pauses on any input.
 //! - Present thread: `render::card_grab::begin/record/submitted` (one box copy per asked frame).
 //! - capture worker (one thread, started only when on): maps finished copies, converts and shrinks them, and stores
-//!   pictures (BC1 + deflate, pack file and index). No file I/O and no image work on the game, Present or UI threads.
+//!   pictures (BC1 + deflate, pack file and index). No file I/O and no image work on the title, Present or UI threads.
 //! The player is never dressed: the driver only names items for the takeover, which dresses its stand-in and stops
 //! itself if that is the player, and the driver works only while the stand-in is the preview copy.
 
@@ -39,7 +39,7 @@ static RETAKE: OnceLock<Vec<String>> = OnceLock::new();
 /// `card_capture_retake_since = <unix seconds>`: a retake picture taken at or after this time counts as done, so a
 /// stopped retake carries on where it left off instead of starting over (0 = every picture in the categories again).
 static RETAKE_SINCE: AtomicU64 = AtomicU64::new(0);
-/// Items the game never kept on the copy for a body (`l::Action::Unwearable`), from `UNWEARABLE_FILE` and this run:
+/// Items the title never kept on the copy for a body (`l::Action::Unwearable`), from `UNWEARABLE_FILE` and this run:
 /// skipped by the capture only (the browser still shows them; owner 12-11: auto_hide stays off).
 static UNWEARABLE: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
 const UNWEARABLE_FILE: &str = "villain-wear-capture-unwearable.tsv";
@@ -57,8 +57,14 @@ fn parse_unwearable(text: &str) -> HashSet<(u32, u64)> {
         .collect()
 }
 
+/// Every item the title never kept on `body` (the menu hides them, dressing leaves them out).
+pub(crate) fn unwearable_on(body: u64) -> Vec<u32> {
+    let _ = unwearable(0, body); // loads the file once
+    UNWEARABLE.lock().map(|g| g.as_ref().map(|s| s.iter().filter(|(_, b)| *b == body).map(|(i, _)| *i).collect()).unwrap_or_default()).unwrap_or_default()
+}
+
 fn unwearable(item: u32, body: u64) -> bool {
-    let Ok(mut g) = UNWEARABLE.try_lock() else { return false };
+    let Ok(mut g) = UNWEARABLE.lock() else { return false };
     let set = g.get_or_insert_with(|| {
         let s = match crate::read_beside(UNWEARABLE_FILE, 1024 * 1024) {
             Some(Ok(t)) => parse_unwearable(&t),
@@ -89,7 +95,7 @@ fn remember_unwearable(item: u32, body: u64) {
                 let _ = writeln!(f);
             }
             if fresh {
-                let _ = writeln!(f, "# items the game drops from the capture copy (card capture skips them; delete a line to retry)");
+                let _ = writeln!(f, "# items the title drops from the capture copy (card capture skips them; delete a line to retry)");
             }
             let _ = writeln!(f, "{item:08x}\t{body:016x}");
             crate::log(&format!("card_capture: {item:08x} unwearable for body {body:016x}: skipped from now on"));
@@ -115,7 +121,7 @@ pub fn capture_body(player: Option<u64>, copy_model: u64, copy_is_ours: bool, pa
 /// The section view the driver wants (255 = none: the owner's section).
 static VIEW: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(u16::MAX);
 
-// what the takeover shows, published atomically as one snapshot by the game thread (no torn multi-atomic reads)
+// what the takeover shows, published atomically as one snapshot by the title thread (no torn multi-atomic reads)
 #[derive(Clone, Copy)]
 struct TkSnapshot {
     beat: u64,
@@ -158,12 +164,16 @@ struct UiSide {
     driver: l::Driver,
     /// The takeover pick as last seen or written here; any other value means the owner picked.
     last_seen: u64,
+    /// When the owner last moved, clicked or typed (`owner_input`).
+    input_at: u64,
     /// The last pick the driver wrote.
     ours: u64,
     refused: HashSet<u32>,
     fit_version: u32,
     /// The parlor plan last applied to the queue's tattoo jobs: (version, failed), None = none yet.
     parlor_plan: Option<(u32, bool)>,
+    /// Nail cards on the player in the salon (`card_capture_target = player`).
+    player: crate::card_player::PlayerSide,
 }
 
 fn now_ms() -> u64 {
@@ -199,7 +209,17 @@ pub fn configure(cfg_text: &str) {
     if let Some(n) = &name {
         crate::log(&format!("card_capture: folder {n} (card_capture_dir), not {}", cc::DIR));
     }
-    let missing: Vec<&str> = ["probe_scene", "probe_takeover", "preview_copy", "section_cam"].into_iter().filter(|k| !flag(cfg_text, k)).collect();
+    let salon = flag(cfg_text, "card_capture_salon");
+    crate::probe_logic::SALON_CAPTURE.store(salon, Relaxed);
+    if salon {
+        crate::log("card_capture: salon chair mode ON (uses shop twin ped + live salon camera)");
+    }
+    let req: &[&str] = if salon || crate::card_player::target_on() {
+        &["probe_scene", "probe_takeover"]
+    } else {
+        &["probe_scene", "probe_takeover", "preview_copy", "section_cam"]
+    };
+    let missing: Vec<&str> = req.iter().copied().filter(|k| !flag(cfg_text, k)).collect();
     let run = cfg.on && missing.is_empty();
     if cfg.on && !run {
         crate::log(&format!("card_capture: on in the config but needs {} on too; captures are only shown, none taken", missing.join(", ")));
@@ -243,6 +263,8 @@ pub fn configure(cfg_text: &str) {
     };
     let cache = Arc::new(cc::CaptureCache::new(&dir, rows));
     cc::install(Some(cache.clone()));
+    // full-size pictures kept beside the cards until the card pack is approved (owner 12-16)
+    let _ = FULL_DIR.set(dir.join("full"));
     if let Some(host) = crate::host() {
         unsafe {
             host.gpu_ext().card_grab_set_notify(Some(wake_worker_ffi), 0);
@@ -287,6 +309,11 @@ pub fn configure(cfg_text: &str) {
     if let Some(t) = crate::probe_logic::config_value(cfg_text, "card_capture_retake_since").and_then(|v| v.trim().parse::<u64>().ok()) {
         crate::log(&format!("card_capture: retake keeps pictures taken since {t} (card_capture_retake_since)"));
         RETAKE_SINCE.store(t, Relaxed);
+    }
+    // `card_capture_target = player` (owner 12-17): nail cards retaken on the player in the salon (card_player.rs)
+    if crate::probe_logic::config_value(cfg_text, "card_capture_target").is_some_and(|v| v.eq_ignore_ascii_case("player")) {
+        crate::card_player::set_target(true);
+        crate::log("card_capture: nail cards on the player under the title's salon camera (card_capture_target = player)");
     }
     if crate::probe_logic::config_value(cfg_text, "card_capture_target").is_some_and(|v| v.eq_ignore_ascii_case("partner")) {
         TARGET_PARTNER.store(true, Relaxed);
@@ -336,6 +363,8 @@ fn make_queue() {
             .filter(|it| shown.contains(&it.id))
             .filter(|it| !l::skipped(&it.category, SKIP.get().map_or(&[][..], |v| v.as_slice())))
             .filter(|it| ONLY.get().is_none_or(|o| o.is_empty() || o.contains(&it.id)))
+            // on the player in the salon only the nail cards are taken (card_capture_target = player)
+            .filter(|it| !crate::card_player::target_on() || crate::card_player_logic::is_nail_category(&it.category))
             // 12-11 owner: colour-only categories get no picture; the browser shows them as colour swatches
             // (ui/src/models.rs is_colour category), so a card per hair or brow colour was wasted capture time.
             .filter(|it| !matches!(it.category.as_str(), "Hair Color" | "Facial Hair & Brow Color"))
@@ -343,8 +372,10 @@ fn make_queue() {
                 item: it.id,
                 pack: 0,
                 // tattoos: the place's own view and side, parlor mode, one block (owner 12-11); else the category's view
-                view: if it.category == "Nails" {
+                view: if matches!(it.category.as_str(), "Nails" | "Fingernails") {
                     l::nails_code()
+                } else if matches!(it.category.as_str(), "Toenails" | "Pedicure") {
+                    l::toenails_code()
                 } else if crate::probe_logic::is_tattoo_category(&it.category) {
                     tattoo_code(catalog, it.id, &it.category)
                 } else {
@@ -381,7 +412,7 @@ fn make_queue() {
     let retake = RETAKE.get().map_or(&[][..], |v| v.as_slice());
     let all_vars = ALL_VARIATIONS.load(Relaxed);
     let mut jobs = if all_vars { jobs } else { l::lead_jobs(jobs, &cards) };
-    if !only_outfits && !l::skipped("Animal Suits", SKIP.get().map_or(&[][..], |v| v.as_slice())) {
+    if !only_outfits && !crate::card_player::target_on() && !l::skipped("Animal Suits", SKIP.get().map_or(&[][..], |v| v.as_slice())) {
         let whole = l::Code::from(crate::section_cam::view_index(crate::section_cam::View::Whole));
         let only = ONLY.get().map_or(&[][..], |v| v.as_slice());
         for p in cac_core::mat_override::SUIT_PRESETS {
@@ -398,7 +429,10 @@ fn make_queue() {
             }
         }
     }
-    let again: HashSet<u32> = if retake.is_empty() { HashSet::new() } else { jobs.iter().filter(|j| l::skipped(&j.category, retake)).map(|j| j.item).collect() };
+    // the player's nail cards are always retaken (card_capture_retake_since still keeps the newer ones)
+    let again: HashSet<u32> = if crate::card_player::target_on() {
+        jobs.iter().map(|j| j.item).collect()
+    } else if retake.is_empty() { HashSet::new() } else { jobs.iter().filter(|j| l::skipped(&j.category, retake)).map(|j| j.item).collect() };
     let mut queue = l::Queue::new(jobs);
     if let Some(c) = cc::installed() {
         let since = RETAKE_SINCE.load(Relaxed);
@@ -420,17 +454,17 @@ fn make_queue() {
                 if only_outfits { "outfits only" } else if all_vars { "all variations" } else { "one per browser card" },
                 shown.len()
             ));
-            *u = Some(UiSide { driver: l::Driver::new(cfg, queue), last_seen: pick, ours: 0, refused: HashSet::new(), fit_version: u32::MAX, parlor_plan: None });
+            *u = Some(UiSide { driver: l::Driver::new(cfg, queue), last_seen: pick, input_at: 0, ours: 0, refused: HashSet::new(), fit_version: u32::MAX, parlor_plan: None, player: Default::default() });
         }
     }
 }
 
 /// UI thread: the Outfits cards of the edited model (owner 12-13: "if you can make the outfits work take captures for
-/// them"). They are no catalog items, so they join the queue when the game's list is read; whole view, `Outfits`
+/// them"). They are no catalog items, so they join the queue when the title's list is read; whole view, `Outfits`
 /// category (so `card_capture_skip = Outfits` still leaves them out). Keyed under `body_key` so swapped characters
 /// never collide with the lead's own outfit slots.
 pub fn add_outfits(ids: &[u32], body_key: u64) {
-    if !ON.load(Relaxed) || l::skipped(cac_core::outfits::CATEGORY, SKIP.get().map_or(&[][..], |v| v.as_slice())) {
+    if !ON.load(Relaxed) || crate::card_player::target_on() || l::skipped(cac_core::outfits::CATEGORY, SKIP.get().map_or(&[][..], |v| v.as_slice())) {
         return;
     }
     let only = ONLY.get().map_or(&[][..], |v| v.as_slice());
@@ -556,7 +590,14 @@ pub fn section_changed_for_menu(owner_view: u8, changed: bool) -> bool {
 }
 
 /// UI thread, once per tick after the menu handled its input: one driver step.
+/// How soon after the owner's own input a new hover counts as theirs (ms).
+const HOVER_INPUT_MS: u64 = 1_000;
+
+static OWNER_INPUT_AT: AtomicU64 = AtomicU64::new(0);
+
 pub fn ui_tick(menu_open: bool, owner_input: bool) {
+    // on the player in the salon the title's nail camera stands in for the open menu (no studio view is opened)
+    let menu_open = menu_open || crate::card_player::camera_on();
     // menu closed: the pointer place goes stale (the menu/game warps the cursor to the window centre on open)
     if !menu_open {
         if let Ok(mut t) = OWNER_TRACK.lock() {
@@ -575,14 +616,24 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
     if menu_open && TARGET_PARTNER.swap(false, Relaxed) {
         crate::target::ask(crate::target::Kind::Partner);
     }
+    // latched before the lock: a tick that loses the try_lock must not drop the owner's one-shot input
+    if owner_input {
+        OWNER_INPUT_AT.store(now_ms(), Relaxed);
+    }
     let Ok(mut g) = UI.try_lock() else { return };
     let Some(u) = g.as_mut() else { return };
     let now = now_ms();
+    let latched = OWNER_INPUT_AT.load(Relaxed);
+    if latched > u.input_at {
+        u.input_at = latched;
+    }
     let mut owner = owner_input;
     let cur = TAKEOVER_PICK.load(Relaxed);
     if cur != u.last_seen {
-        // a hover or keep went to the takeover: the owner's, and it goes ahead of the background fill
-        owner = true;
+        // a hover or keep went to the takeover: the owner's, and it goes ahead of the background fill. Only when the
+        // owner just touched something: a card moving under a resting pointer is no hover (12-17 unattended run:
+        // each one ended the photo session).
+        owner = now.saturating_sub(u.input_at) <= HOVER_INPUT_MS;
         u.last_seen = cur;
         if let Some((_, item)) = crate::probe_logic::unpack_pick(cur) {
             cc::note_hovered(item);
@@ -592,10 +643,19 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
         if ft.version() != u.fit_version {
             u.fit_version = ft.version();
             let fur = crate::characters::fur_list();
+            let cat = CATALOG.get();
             u.refused = ft
                 .refused()
                 .into_iter()
-                .filter(|id| fur.binary_search(id).is_err() && cac_core::mat_override::preset_of(*id).is_none())
+                .filter(|id| {
+                    let is_makeup = cat.and_then(|c| c.get(*id)).is_some_and(|it| {
+                        matches!(
+                            it.category.as_str(),
+                            "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails"
+                        )
+                    });
+                    !is_makeup && fur.binary_search(id).is_err() && cac_core::mat_override::preset_of(*id).is_none()
+                })
                 .collect();
         }
     }
@@ -631,9 +691,12 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
         };
         crate::log(&format!("card_capture: parlor plan applied to the tattoo cards ({n} moved): {plan:?}"));
     }
-    let copy_ok = fresh && kind != 3 && copy_id != 0 && crate::preview_copy::COPY_PED.load(Acquire) != 0 && !crate::model_swap::BUSY.load(Relaxed);
-    let body = snap.body;
-    let tk = l::Tk {
+    let on_player = crate::card_player::target_on();
+    let salon = crate::probe_logic::SALON_CAPTURE.load(Relaxed) || on_player;
+    let mut copy_ok = fresh && kind != 3 && copy_id != 0 && (salon || crate::preview_copy::COPY_PED.load(Acquire) != 0) && !crate::model_swap::BUSY.load(Relaxed);
+    let body = if on_player && snap.body == 0 { crate::coll_dress::PLAYER_MODEL.load(Relaxed) } else { snap.body };
+    let mut copy_id = copy_id;
+    let mut tk = l::Tk {
         state: match kind {
             1 => l::TkState::Requesting(item),
             2 => l::TkState::Showing(item),
@@ -647,11 +710,28 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
             _ => None,
         },
     };
-    let failed: Vec<u32> = TK_FAILED.try_lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+    let mut failed: Vec<u32> = TK_FAILED.try_lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+    if on_player {
+        // the player is the stand-in: its worn nails replace the takeover's state (card_player.rs)
+        let (v, gave_up) = u.player.step(now);
+        copy_id = 1;
+        copy_ok = crate::card_player::camera_on() && !crate::model_swap::BUSY.load(Relaxed);
+        failed.extend(gave_up);
+        tk = l::Tk {
+            state: match v.kind {
+                1 => l::TkState::Requesting(v.item),
+                2 => l::TkState::Showing(v.item),
+                _ => l::TkState::Idle,
+            },
+            since: v.since,
+            shown: v.since,
+            worn: (v.kind == 2).then_some(true),
+        };
+    }
     let grab = RESULTS.try_lock().ok().and_then(|mut r| if r.is_empty() { None } else { Some(r.remove(0)) });
     let demand = cc::demand_snapshot();
     let refused = &u.refused;
-    // items the game dropped from every look they were tried in are hidden in the browser: no picture for them either
+    // items the title dropped from every look they were tried in are hidden in the browser: no picture for them either
     let dropped = crate::dropped::dropped_items();
     // the tattoo block waits while the Mandy parlor copy is wanted and not decided (coming, or its fit check runs)
     let parlor_wait = crate::parlor::pending_capture();
@@ -673,7 +753,7 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
         let is_unw = |i: u32| unw_set.as_deref().is_some_and(|s| s.contains(&(i, body)));
         // the parlor copy is made only while tattoo cards are left to take (never for live browsing alone)
         let never = |i: u32| refused.contains(&i) || dropped.contains(&i) || is_unw(i);
-        crate::parlor::CAPTURE_WANTS.store(body != 0 && u.driver.queue.tattoos_left(body, l::capture_gender(crate::probe_logic::body_of_model(body), PARTNER_DIAG.load(Relaxed)), &never), Relaxed);
+        crate::parlor::CAPTURE_WANTS.store(body != 0 && u.driver.queue.tattoos_left(body, l::capture_gender(crate::probe_logic::body_of_model(body)), &never), Relaxed);
         let skip = |i: u32| refused.contains(&i) || dropped.contains(&i) || is_unw(i) || (parlor_wait && crate::parlor::is_tattoo(i));
         let inputs = l::Inputs {
             now,
@@ -681,9 +761,9 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
             owner_active: owner,
             copy: copy_ok.then_some(copy_id),
             body: (body != 0).then_some(body),
-            gender: l::capture_gender(crate::probe_logic::body_of_model(body), PARTNER_DIAG.load(Relaxed)),
-            section_active: crate::section_cam::active(),
-            cam_still_since: crate::section_cam::still_ms().map(|ms| now.saturating_sub(ms)),
+            gender: l::capture_gender(crate::probe_logic::body_of_model(body)),
+            section_active: if on_player { crate::card_player::camera_on() } else { salon || crate::section_cam::active() },
+            cam_still_since: if salon { Some(10_000) } else { crate::section_cam::still_ms().map(|ms| now.saturating_sub(ms)) },
             tk,
             failed: &failed,
             grab,
@@ -692,7 +772,8 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
             skip: &skip,
             // the nail or standing stillness pose holds (or neither was asked for): anim_play's machine says playing, or play
             // was called unconfirmed / failed (never stalls capture if a dict is unavailable)
-            pose_ready: (!crate::anim_play::NAILS_CAPTURE.load(Relaxed) && !crate::anim_play::CAPTURE_STILL.load(Relaxed))
+            pose_ready: salon
+                || (!crate::anim_play::NAILS_CAPTURE.load(Relaxed) && !crate::anim_play::CAPTURE_STILL.load(Relaxed))
                 || matches!(cac_core::anims::lock().status, cac_core::anims::Status::Playing | cac_core::anims::Status::Unconfirmed | cac_core::anims::Status::Failed(_)),
         };
         // the photo session (photo_spot.rs) and mesh_patch index readiness: wait until both are ready
@@ -721,11 +802,14 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
     crate::section_cam::AIM_OVERRIDE.store(ovr, Relaxed);
     // the Nails block: the copy holds the nail pose (anim_play) while the driver's view code says so;
     // all other capture views hold the still standing pose (Mirror Tall) so the model never sways between cards
-    let nails_capture = u.driver.view_override().is_some_and(|v| v & l::NAILS_BIT != 0);
+    let nails_capture = !salon && u.driver.view_override().is_some_and(|v| v & l::NAILS_BIT != 0);
     crate::anim_play::NAILS_CAPTURE.store(nails_capture, Relaxed);
-    crate::anim_play::CAPTURE_STILL.store(u.driver.capturing() && !nails_capture, Relaxed);
+    crate::anim_play::CAPTURE_STILL.store(!salon && u.driver.capturing() && !nails_capture, Relaxed);
     for a in actions {
         match a {
+            l::Action::Prefetch(_) if on_player => {}
+            l::Action::Pick(item) if on_player => u.player.pick(item),
+            l::Action::Clear { .. } if on_player => u.player.restore(),
             l::Action::Prefetch(item) => {
                 crate::probe_logic::TAKEOVER_PREFETCH.store(item, Relaxed);
             }
@@ -763,14 +847,15 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
                 crate::section_cam::hold(v.is_some());
             }
             l::Action::ResetOrbit => crate::section_cam::orbit_reset_refacing(),
+            l::Action::Reaim => crate::section_cam::hold(true),
             l::Action::Grab(seq) => {
-                let (side, fov) = crate::section_cam::lens();
+                let (side, fov) = if salon { (0.0, 14.0) } else { crate::section_cam::lens() };
                 if let Ok(mut p) = GRAB_PARAMS.lock() {
                     p[(seq as usize) & 3] = (seq, side, fov);
                 }
                 let rect = crate::host()
                     .and_then(|h| h.gpu_ext().card_grab_last_extent())
-                    .and_then(|(fw, fh)| l::crop_box(fw, fh, side, fov))
+                    .and_then(|(fw, fh)| if salon { l::salon_crop_box(fw, fh) } else { l::crop_box(fw, fh, side, fov) })
                     .map(|[l, t, r, b]| [l, t, r - l, b - t]);
                 if let Some(host) = crate::host() {
                     host.gpu_ext().card_grab_request_cropped(seq, rect);
@@ -793,10 +878,21 @@ pub fn ui_tick(menu_open: bool, owner_input: bool) {
     }
 }
 
+pub fn is_on() -> bool {
+    ON.load(Relaxed)
+}
+
+/// The catalog category of an item (None before the catalog is there or for an unknown id).
+pub fn category_of(id: u32) -> Option<String> {
+    CATALOG.get().and_then(|c| c.get(id)).map(|it| it.category.clone())
+}
+
 /// Game frame thread (takeover tick): what the takeover shows and on whom. `stand_in` = (ped, entity id, worn list).
 pub fn takeover_seen(phase: &TPhase, stand_in: Option<(usize, u32, Option<&[u32]>)>, copy: usize, body: Option<u64>, parlor: bool) {
     if let Some(b) = body {
-        cc::set_body(b); // the browser shows this body's captures (also with capturing off)
+        if ON.load(Relaxed) || cc::body() == 0 {
+            cc::set_body(b); // the browser shows the capture body while capturing; otherwise overlay tracks the edited target
+        }
     }
     if !ON.load(Relaxed) {
         return;
@@ -900,7 +996,8 @@ fn shrink(seq: u32, w: u32, h: u32, gpu_crop: Option<[u32; 4]>, rgba: Vec<u8>) -
                 .ok()
                 .and_then(|p| p.iter().find(|e| e.0 == seq).map(|e| (e.1, e.2)))
                 .unwrap_or((0.0, 0.0));
-            match l::crop_box(w, h, side, fov)
+            let salon = crate::probe_logic::SALON_CAPTURE.load(Relaxed);
+            match (if salon { l::salon_crop_box(w, h) } else { l::crop_box(w, h, side, fov) })
                 .map(|[l, t, r, b]| [l, t, r - l, b - t])
                 .filter(|_| rgba.len() == expected)
             {
@@ -914,22 +1011,66 @@ fn shrink(seq: u32, w: u32, h: u32, gpu_crop: Option<[u32; 4]>, rgba: Vec<u8>) -
 
 fn shrink_fmt(seq: u32, fmt: u32, crop: [u32; 4], px: Option<Vec<u8>>) -> l::Grab {
     let (w, h) = (crop[2], crop[3]);
-    let img = px
-        .and_then(|px| {
-            if fmt == RGBA8 {
-                // Fast-path RGBA8: skip redundant 4.7 MB to_rgba() allocation/copy; force opaque alpha on 96x120 output.
-                let mut out = l::downscale(&px, w, h, l::CARD_W, l::CARD_H)?;
-                for p in out.chunks_exact_mut(4) {
-                    p[3] = 255;
-                }
-                Some(out)
-            } else {
-                let rgba = l::to_rgba(fmt, w, h, &px)?;
-                l::downscale(&rgba, w, h, l::CARD_W, l::CARD_H)
+    // RGBA8 needs no conversion (skips a 4.7 MB copy); the alpha is made opaque on the kept full picture
+    let full = px.and_then(|px| if fmt == RGBA8 { Some(px) } else { l::to_rgba(fmt, w, h, &px) }).map(|mut px| {
+        for p in px.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        px
+    });
+    let small = |dw: u32, dh: u32| full.as_ref().and_then(|px| l::downscale(px, w, h, dw, dh)).map(|px| l::Small { w: dw, h: dh, px });
+    let (img, hd) = (small(l::CARD_W, l::CARD_H), small(l::HD_W, l::HD_H));
+    let full = full.filter(|_| w > 0 && h > 0).map(|px| Arc::new(l::Small { w, h, px }));
+    l::Grab { seq, img, crop, fmt, hd, full }
+}
+
+/// Folder the full-size pictures go to (`full` inside the capture folder); set once capture is on.
+static FULL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// An opaque RGB PNG of `rgba` (alpha dropped), fast deflate: the worker writes one per saved card.
+fn png_rgb(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             }
-        })
-        .map(|px| l::Small { w: l::CARD_W, h: l::CARD_H, px });
-    l::Grab { seq, img, crop, fmt }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let c = crc(&out[start..]);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for row in rgba.chunks_exact(w as usize * 4) {
+        raw.push(0);
+        for p in row.chunks_exact(4) {
+            raw.extend_from_slice(&p[..3]);
+        }
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 3));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn save_full(item: u32, body: u64, full: &l::Small) {
+    let Some(dir) = FULL_DIR.get() else { return };
+    let path = dir.join(format!("{item:08x}-{body:016x}.png"));
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, png_rgb(full.w, full.h, &full.px))) {
+        crate::log(&format!("card_capture: {item:08x} full picture not written ({e})"));
+    }
 }
 
 fn save(store: &mut cc::Store, cache: &cc::CaptureCache, c: l::Capture) {
@@ -948,6 +1089,9 @@ fn save(store: &mut cc::Store, cache: &cc::CaptureCache, c: l::Capture) {
         h: c.img.h,
         rgba: c.img.px,
     };
+    if let Some(f) = &c.full {
+        save_full(c.job.item, c.body, f);
+    }
     match store.put(n) {
         Ok((row, _fresh)) => cache.insert(row),
         Err(e) => crate::log(&format!("card_capture: {:08x} not stored: {e}", c.job.item)),
@@ -973,7 +1117,7 @@ fn worker(mut store: cc::Store, cache: Arc<cc::CaptureCache>) {
             crate::host().and_then(|h| h.gpu_ext().card_grab_take_cropped())
         {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shrink(seq, w, h, gpu_crop, rgba)))
-                .unwrap_or(l::Grab { seq, img: None, crop: [0, 0, 1, 1], fmt: 0 });
+                .unwrap_or(l::Grab { seq, img: None, crop: [0, 0, 1, 1], fmt: 0, hd: None, full: None });
             if let Ok(mut q) = RESULTS.lock() {
                 if q.len() >= 4 {
                     q.remove(0);

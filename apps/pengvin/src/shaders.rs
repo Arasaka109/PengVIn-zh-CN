@@ -45,6 +45,8 @@ fn progress(p: &precompile::Progress) -> Progress {
         total: wide(p.total),
         compiled: wide(p.compiled),
         cached: wide(p.cached),
+        recovered: wide(p.recovered),
+        skipped: wide(p.skipped),
         failed: wide(p.failed),
         seconds: p.elapsed.as_secs(),
         work_done: p.work_done,
@@ -58,12 +60,26 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
         pengvin_gpu::d3d12x::enable_shadow_batch();
     }
     let said = match handoff.work {
+        Work::Inspect { smart } => {
+            precompile::inspect(&handoff.settings.paths.cache, handoff.stamp.inputs(game), smart).map_or_else(
+                |why| Message::Failed { why },
+                |left| Message::Coverage {
+                    first: left.first_uses,
+                    all: left.all,
+                    poisoned: left.poisoned,
+                },
+            )
+        }
         Work::Probe { compute } => precompile::probe(game, compute).map_or_else(|why| Message::Failed { why }, |(hash, micros, peak_ram, cached)| Message::Probed { hash, micros, peak_ram, cached }),
         Work::Alone { which, spirv } => which
             .parse::<precompile::Alone>()
             .and_then(|which| precompile::alone(game, which, spirv.as_deref(), |n| println!("shaders: {n}")))
             .map_or_else(|why| Message::Failed { why }, |()| Message::Finished),
-        Work::Pass { first_uses, died } => {
+        Work::Pass {
+            first_uses,
+            smart,
+            died,
+        } => {
             let mut shown: Option<Instant> = None;
             let died = died.map(|code| precompile::Died { code });
             let result = precompile::run(
@@ -72,6 +88,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
                 died.as_ref(),
                 Some(handoff.memory_mib << 20),
                 first_uses,
+                smart,
                 |n| println!("shaders: {n}"),
                 |p| {
                     if p.done == p.total || shown.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {

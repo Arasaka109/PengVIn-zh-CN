@@ -875,14 +875,10 @@ pub fn hidden_strip_ids_for_cat(cat: &str) -> Vec<u32> {
 }
 
 pub fn preview_strip_cat(preview_cat: &str, worn_cat: &str) -> bool {
-    let g = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner());
-    match g.as_ref() {
-        Some(h) => (h.preview_strip_cat)(
-            preview_cat.as_ptr(),
-            preview_cat.len(),
-            worn_cat.as_ptr(),
-            worn_cat.len(),
-        ),
+    // Copy the fn pointer out so the lock is not held during the external call (re-entrant register would deadlock).
+    let cb = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.preview_strip_cat);
+    match cb {
+        Some(f) => f(preview_cat.as_ptr(), preview_cat.len(), worn_cat.as_ptr(), worn_cat.len()),
         None => false,
     }
 }
@@ -898,9 +894,9 @@ pub fn preset_look(
 }
 
 pub fn hide_under_clothes(id: u32, has_upper: bool, has_lower: bool) -> bool {
-    let g = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner());
-    match g.as_ref() {
-        Some(h) => (h.hide_under_clothes)(id, has_upper, has_lower),
+    let cb = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.hide_under_clothes);
+    match cb {
+        Some(f) => f(id, has_upper, has_lower),
         None => false,
     }
 }
@@ -923,9 +919,9 @@ pub fn resolve_skin_item(
 }
 
 pub fn worn_satisfies_item(worn: &[u32], item: u32, live: &[LiveSkinEntry]) -> bool {
-    let g = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner());
-    match g.as_ref() {
-        Some(h) => (h.worn_satisfies_item)(worn.as_ptr(), worn.len(), item, live.as_ptr(), live.len()),
+    let cb = TAB_HOOKS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.worn_satisfies_item);
+    match cb {
+        Some(f) => f(worn.as_ptr(), worn.len(), item, live.as_ptr(), live.len()),
         None => false,
     }
 }

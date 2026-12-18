@@ -722,6 +722,9 @@ pengvin_core::section! {
         #[title = "Precompile shaders"]
         #[help = "Builds shaders before play, so the title stutters less."]
         pub precompile: Precompile = Precompile::All,
+        #[title = "Shader cache size"]
+        #[help = "Active shaders stay on disk even above this limit."]
+        pub shader_cache: Memory = Memory::from_mib(16384),
         #[title = "Load cached shader objects at startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
         pub warm_objects: bool = true,
@@ -865,6 +868,7 @@ impl FrameGeneration {
 }
 
 pengvin_core::choices!(Precompile {
+    Precompile::Smart => "Start with essential shaders",
     Precompile::First => "Previously used shaders",
     Precompile::All => "All shaders",
     Precompile::Off => "Off",
@@ -875,6 +879,7 @@ pengvin_core::text!(Memory, WorldKeys);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Precompile {
+    Smart,
     First,
     All,
     Off,
@@ -1866,6 +1871,7 @@ impl Settings {
 fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
+        shader_cache_bytes: s.run.shader_cache.mib().saturating_mul(1 << 20),
         splash: s.title.splash,
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,

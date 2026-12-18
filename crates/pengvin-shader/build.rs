@@ -140,6 +140,30 @@ fn code(text: &[u8]) -> Vec<u8> {
     out
 }
 
+fn paths(tokens: proc_macro2::TokenStream, text: &str, ranges: &mut Vec<(std::ops::Range<usize>, usize)>) {
+    for token in tokens {
+        let proc_macro2::TokenTree::Group(group) = token else {
+            continue;
+        };
+        if group.delimiter() == proc_macro2::Delimiter::Brace {
+            let range = group.span().byte_range();
+            let body = text[range.clone()].strip_prefix('{').unwrap().trim_start();
+            if let Some(start) = body.strip_prefix("crate::dependencies::record(") {
+                let (index, _) = start.split_once(");").unwrap();
+                ranges.push((range, index.parse().unwrap()));
+                continue;
+            }
+        }
+        paths(group.stream(), text, ranges);
+    }
+}
+
+fn feed(state: &mut [u64; 2], name: &str, bytes: &[u8]) {
+    fnv(state, name.as_bytes());
+    fnv(state, &(bytes.len() as u64).to_le_bytes());
+    fnv(state, bytes);
+}
+
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let src = root.join("src");
@@ -152,20 +176,49 @@ fn main() {
         !rel.starts_with("harness/")
     });
     list.sort();
-    let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
-    let manifest = std::fs::read(root.join("Cargo.toml")).unwrap();
-    fnv(&mut state, &manifest);
+    let initial = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
+    let mut state = initial;
+    let mut common = initial;
+    let mut parts = std::collections::BTreeMap::new();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let runtime = manifest
+        .split_once("\n[build-dependencies]")
+        .map_or(&manifest[..], |p| p.0);
+    fnv(&mut state, runtime.as_bytes());
+    fnv(&mut common, manifest.as_bytes());
     for p in &list {
-        let rel = p
-            .strip_prefix(&src)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = code(&std::fs::read(p).unwrap_or_default());
-        fnv(&mut state, rel.as_bytes());
-        fnv(&mut state, &(text.len() as u64).to_le_bytes());
-        fnv(&mut state, &text);
+        let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let mut text = std::fs::read_to_string(p).unwrap();
+        if rel != "dependencies.rs" {
+            let source: String = text
+                .split_inclusive('\n')
+                .filter(|line| {
+                    line.trim() != "pub mod dependencies;"
+                        && !line.trim_start().starts_with("crate::dependencies::record(")
+                })
+                .collect();
+            feed(&mut state, &rel, &code(source.as_bytes()));
+        }
+        if text.contains("crate::dependencies::record(") {
+            let mut ranges = Vec::new();
+            paths(text.parse().unwrap(), &text, &mut ranges);
+            assert_eq!(ranges.len(), text.matches("crate::dependencies::record(").count());
+            for (range, index) in ranges.into_iter().rev() {
+                let mut hash = initial;
+                let body = &text[range.clone()];
+                feed(&mut hash, &rel, &code(body.as_bytes()));
+                assert!(index < 64 && parts.insert(index, hash).is_none());
+                text.replace_range(range, &format!("{{record({index})}}"));
+            }
+        }
+        feed(&mut common, &rel, &code(text.as_bytes()));
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("source_hash");
-    std::fs::write(out, format!("{:016x}{:016x}", state[0], state[1])).unwrap();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("source_hash"), format!("{:016x}{:016x}", state[0], state[1])).unwrap();
+    let parts: Vec<_> = (0..parts.len()).map(|i| parts[&i]).collect();
+    std::fs::write(
+        out.join("dependencies.rs"),
+        format!("pub const COMMON: [u64; 2] = {common:?};\npub const PATHS: &[[u64; 2]] = &{parts:?};\n"),
+    )
+    .unwrap();
 }

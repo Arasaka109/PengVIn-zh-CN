@@ -1,22 +1,22 @@
 //! The Wardrobe Studio's world state machine: enter a staged world (clock frozen at noon, weather clear, nearby
 //! entities frozen, player input blocked, studio camera, and for environments that move the player, a new
-//! position), keep it staged, and put EVERYTHING back, whatever happens. Pure: it never touches the game. Game
+//! position), keep it staged, and put EVERYTHING back, whatever happens. Pure: it never touches the title. Game
 //! operations arrive as `&mut dyn World`, the durable restore record as `&mut dyn RecordStore`, time as `now_ms`;
 //! the host (DLL or tests' mock) supplies them, like `Studio::frame` takes `&mut dyn Game`.
 //!
 //! # Three world states (never interchangeable)
-//! - ORIGINAL: read from the game before our first write; immutable until the studio closes; the only authority
+//! - ORIGINAL: read from the title before our first write; immutable until the studio closes; the only authority
 //!   for "give back".
-//! - STUDIO: what we want while active (`studio_values`), computed from the request, never from the game.
+//! - STUDIO: what we want while active (`studio_values`), computed from the request, never from the title.
 //! - ACTUAL: what the last read-back said (`report`). The machine only believes a facet from a read, never from
 //!   "I wrote it". Drift = ACTUAL differs from STUDIO while active.
 //!
 //! # Phases
 //! `Closed` -> `Entering` (one world write per `Tick`, so an interrupt can land between any two writes) ->
 //! `Active` -> `Leaving` (restore passes, bounded) -> `Closed`. Side states: `Yielded` (no studio write is
-//! made; the game or the player took the world, or a loading screen is running; restore is pending and runs on the
+//! made; the title or the player took the world, or a loading screen is running; restore is pending and runs on the
 //! next Tick/Close/Resume), `Failed` (restore did not complete after `RESTORE_TRIES` passes: record kept, plain
-//! reason, `Close` or a save/shutdown interrupt tries again), `Off` (a fault: no more game calls, after exactly one
+//! reason, `Close` or a save/shutdown interrupt tries again), `Off` (a fault: no more title calls, after exactly one
 //! best-effort restore pass), `RecoveryRequired` (crash recovery could not verify the record or some facets: record
 //! kept, `Open` refused, left only by `Input::RetryRecovery` / `Input::DiscardRecovery`; see "Crash recovery").
 //!
@@ -32,8 +32,8 @@
 //! Only ledger facets whose ACTUAL differs from ORIGINAL are written. Order: position FIRST, then camera, input,
 //! entities, then clock and weather. One facet failing never stops the others; failures are retried by later
 //! Ticks, then reported as `Failed` with the list. Position is written back only if the player is still near the
-//! studio pose (never teleport someone the game moved), and never after a death, mission, cutscene or a change of
-//! protagonist (the game owns the position then). A completed restore clears the record. Restoring twice is a
+//! studio pose (never teleport someone the title moved), and never after a death, mission, cutscene or a change of
+//! protagonist (the title owns the position then). A completed restore clears the record. Restoring twice is a
 //! read-only no-op.
 //!
 //! # Coordination contract with the appearance side
@@ -51,7 +51,7 @@
 //! copy of the rules. `worldrec::assess` is a lower-level, store-side helper and is NOT consulted by recovery.
 //! - Per facet: ORIGINAL (record), STUDIO (what the studio staged it to) and ACTUAL (read now) are compared. ACTUAL ==
 //!   ORIGINAL: resolved, nothing to write. ACTUAL == STUDIO: restored to ORIGINAL (a write, read back). ACTUAL matches
-//!   neither (the game or the player changed it since, or it cannot be read, or the record has no original): left alone
+//!   neither (the title or the player changed it since, or it cannot be read, or the record has no original): left alone
 //!   and reported UNRESOLVED. The pose is only ever written back when the player is near the STUDIO pose
 //!   (`POSE_NEAR`); near the ORIGINAL pose it is resolved; elsewhere, or unreadable/NaN, it is unresolved.
 //! - Record-level doubt (unknown version, dated in the future, too old, another character) disables every write (the
@@ -92,7 +92,7 @@ pub const POSE_NEAR: f32 = 4.0;
 /// evidence-based; entry is fail-closed, this keeps continuation from being fail-open for ever. A known-unsafe reading
 /// ends the session at once and never waits for this bound. While a loading screen is yielded the load lease applies.
 pub const GATE_UNKNOWN_TICKS: u32 = 5;
-/// Below this health fraction (when known) entry is refused. A design choice, not a game constant.
+/// Below this health fraction (when known) entry is refused. A design choice, not a title constant.
 pub const MIN_HEALTH_FRACTION: f32 = 0.25;
 
 /// The durable restore record (the lead reconciles this with the worldrec parser). Plain data, all public.
@@ -241,7 +241,7 @@ pub struct GateRefusal {
     pub blocking: Vec<&'static str>,
 }
 
-/// Names of the gates the game could not answer (`None`), in table order.
+/// Names of the gates the title could not answer (`None`), in table order.
 pub fn unknown_gates(g: &GateInfo) -> Vec<&'static str> {
     // Same rule as the gate policy (`gate_state`): a non-finite health reading is unknown, never "known".
     ["player", "pause", "vehicle", "wanted level", "health", "loading", "cutscene", "mission", "interior transition", "phone", "swimming", "ragdoll"]
@@ -256,7 +256,7 @@ pub fn check_gate_info(g: &GateInfo) -> Result<(), GateRefusal> {
     check_gate_policy(g, Environment::DressingRoom, None).map(|_| ())
 }
 
-/// Availability of the environment, then the game-state gates. `CurrentLocation` is allowed (development).
+/// Availability of the environment, then the title-state gates. `CurrentLocation` is allowed (development).
 pub fn check_gate(g: &GateInfo, env: Environment) -> Result<(), GateRefusal> {
     if let Availability::Locked(why) = env.availability() {
         return Err(GateRefusal { gate: "environment", reason: why.to_string(), blocking: Vec::new() });
@@ -267,7 +267,7 @@ pub fn check_gate(g: &GateInfo, env: Environment) -> Result<(), GateRefusal> {
 /// Caller-provided settings.
 #[derive(Clone, Copy, Debug)]
 pub struct StudioConfig {
-    /// Index of the "clear" weather in the game's loaded list, resolved by the caller at run time. None = weather
+    /// Index of the "clear" weather in the title's loaded list, resolved by the caller at run time. None = weather
     /// is left alone (and the status says so).
     pub weather_clear_id: Option<u32>,
     /// Where the player is put by environments that move them (required for those, otherwise entry is refused).
@@ -308,7 +308,7 @@ pub enum RecoverOutcome {
     RecoveryRequired(RecoveryRequired),
     /// Restore did not complete; record kept; the facets that failed.
     Failed(Vec<Facet>),
-    /// The game could not be asked yet (not ready): record kept, try again later.
+    /// The title could not be asked yet (not ready): record kept, try again later.
     Deferred(String),
     /// The store failed. When it failed to LOAD, the machine is also in `Phase::RecoveryRequired` (record unreadable).
     StoreError(String),
@@ -330,7 +330,7 @@ pub struct RecoverReport {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Observed {
     Value(FacetValue),
-    /// The game cannot be asked yet: the whole recovery is deferred (record kept, nothing written).
+    /// The title cannot be asked yet: the whole recovery is deferred (record kept, nothing written).
     NotReady,
     /// Unsupported / refused / wrong kind of value: the facet cannot be verified.
     Unreadable(String),
@@ -339,7 +339,7 @@ pub enum Observed {
 /// The current world as far as recovery needs it. Built by `snapshot_for_recovery` (or by a test).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldSnapshot {
-    /// None = the game could not say who the player is yet.
+    /// None = the title could not say who the player is yet.
     pub subject: Option<WorldSubject>,
     pub facets: BTreeMap<Facet, Observed>,
 }
@@ -377,7 +377,7 @@ pub enum PlanOutcome {
     Restored,
     /// Something is unresolved or the record cannot be trusted: keep the record, write nothing unrelated.
     RecoveryRequired,
-    /// The game could not be asked yet.
+    /// The title could not be asked yet.
     Deferred,
 }
 
@@ -462,10 +462,10 @@ pub fn recovery_facets(rec: &WorldRecord) -> Vec<Facet> {
 pub fn plan_recovery(rec: Option<&WorldRecord>, snap: &WorldSnapshot, now_ms: u64, max_age_ms: u64, model: &RecoveryModel) -> RecoveryPlan {
     let mk = |outcome, message: String| RecoveryPlan { outcome, facets: Vec::new(), doubt: None, nothing_to_restore: false, message };
     let Some(rec) = rec else { return mk(PlanOutcome::NoRecord, String::new()) };
-    let Some(subject) = snap.subject else { return mk(PlanOutcome::Deferred, "The game is not ready yet".into()) };
+    let Some(subject) = snap.subject else { return mk(PlanOutcome::Deferred, "The title is not ready yet".into()) };
     for f in recovery_facets(rec) {
         if matches!(snap.facets.get(&f), Some(Observed::NotReady)) {
-            return mk(PlanOutcome::Deferred, format!("The game cannot be asked about {:?} yet", f));
+            return mk(PlanOutcome::Deferred, format!("The title cannot be asked about {:?} yet", f));
         }
     }
     let doubt: Option<String> = if rec.version != RECORD_VERSION {
@@ -560,7 +560,7 @@ fn decide(f: Facet, a: &FacetValue, original: Option<&FacetValue>, rec: &WorldRe
     }
 }
 
-/// Reads what `plan_recovery` needs. Err(m) = the game faulted (the caller switches its layer off).
+/// Reads what `plan_recovery` needs. Err(m) = the title faulted (the caller switches its layer off).
 pub fn snapshot_for_recovery(rec: &WorldRecord, world: &mut dyn World) -> Result<WorldSnapshot, String> {
     let subject = match world.subject() {
         Ok(s) => Some(s),
@@ -572,10 +572,10 @@ pub fn snapshot_for_recovery(rec: &WorldRecord, world: &mut dyn World) -> Result
         for f in recovery_facets(rec) {
             let o = match world.read(f) {
                 Ok(v) if v.facet() == f => Observed::Value(v),
-                Ok(_) => Observed::Unreadable("the game returned the wrong kind of value".into()),
+                Ok(_) => Observed::Unreadable("the title returned the wrong kind of value".into()),
                 Err(WorldError::NotReady) => Observed::NotReady,
                 Err(WorldError::Unsupported) => Observed::Unreadable("not supported in this build".into()),
-                Err(WorldError::Refused(m)) => Observed::Unreadable(format!("the game refused: {}", m)),
+                Err(WorldError::Refused(m)) => Observed::Unreadable(format!("the title refused: {}", m)),
                 Err(WorldError::Fault(m)) => return Err(m.to_string()),
             };
             facets.insert(f, o);
@@ -593,7 +593,7 @@ pub fn apply_recovery(plan: &mut RecoveryPlan, world: &mut dyn World, model: &Re
             (Some(o), Some(c)) => (o, c),
             _ => continue,
         };
-        let mut last = "the game would not take the original value back".to_string();
+        let mut last = "the title would not take the original value back".to_string();
         let mut done = false;
         for _ in 0..RESTORE_TRIES {
             let v = (model.restore_value)(&orig, &cur);
@@ -601,7 +601,7 @@ pub fn apply_recovery(plan: &mut RecoveryPlan, world: &mut dyn World, model: &Re
                 Ok(()) => {}
                 Err(WorldError::Fault(m)) => return Err(m.to_string()),
                 Err(WorldError::NotReady) => {
-                    last = "the game could not be asked".into();
+                    last = "the title could not be asked".into();
                     continue;
                 }
                 Err(WorldError::Unsupported) => {
@@ -609,7 +609,7 @@ pub fn apply_recovery(plan: &mut RecoveryPlan, world: &mut dyn World, model: &Re
                     continue;
                 }
                 Err(WorldError::Refused(m)) => {
-                    last = format!("the game refused: {}", m);
+                    last = format!("the title refused: {}", m);
                     continue;
                 }
             }
@@ -620,9 +620,9 @@ pub fn apply_recovery(plan: &mut RecoveryPlan, world: &mut dyn World, model: &Re
                         done = true;
                         break;
                     }
-                    last = "the game did not take the original value back".into();
+                    last = "the title did not take the original value back".into();
                 }
-                Ok(_) => last = "the game returned the wrong kind of value".into(),
+                Ok(_) => last = "the title returned the wrong kind of value".into(),
                 Err(WorldError::Fault(m)) => return Err(m.to_string()),
                 Err(_) => last = "the value could not be read back".into(),
             }
@@ -687,7 +687,7 @@ const STUDIO_ORDER: [Facet; 6] = [Facet::Pose, Facet::Clock, Facet::Weather, Fac
 const RESTORE_ORDER: [Facet; 6] = [Facet::Pose, Facet::Camera, Facet::Input, Facet::Entities, Facet::Clock, Facet::Weather];
 
 /// Within `POSE_NEAR`. A non-finite position or distance (NaN, infinity) is never near: it is unknown, and unknown
-/// counts as far (the game owns the position; nothing is moved).
+/// counts as far (the title owns the position; nothing is moved).
 fn near(a: &Pose, b: &Pose) -> bool {
     let d = dist(a, b);
     d.is_finite() && d <= POSE_NEAR
@@ -817,7 +817,7 @@ impl StudioWorld {
     pub fn set_dev_override(&mut self, ov: Option<DevOverride>) {
         self.dev_override = ov;
     }
-    /// Gates the game could not answer at entry (the UI says "could not check ...").
+    /// Gates the title could not answer at entry (the UI says "could not check ...").
     pub fn unknown_gates(&self) -> &[&'static str] {
         &self.unknown
     }
@@ -887,11 +887,11 @@ impl StudioWorld {
                 FacetAvailability::Unsupported("No studio camera is configured".into())
             } else {
                 match world.read(f) {
-                    Ok(v) if v.facet() == f => FacetAvailability::Unverified("Readable; no run-time evidence yet that the game accepts a change".into()),
-                    Ok(_) => FacetAvailability::Unsupported("The game returned the wrong kind of value".into()),
+                    Ok(v) if v.facet() == f => FacetAvailability::Unverified("Readable; no run-time evidence yet that the title accepts a change".into()),
+                    Ok(_) => FacetAvailability::Unsupported("The title returned the wrong kind of value".into()),
                     Err(WorldError::Unsupported) => FacetAvailability::Unsupported("This build cannot read it".into()),
-                    Err(WorldError::Refused(m)) => FacetAvailability::Unsupported(format!("The game refused the read: {m}")),
-                    Err(WorldError::NotReady) => FacetAvailability::Unverified("The game could not be asked right now".into()),
+                    Err(WorldError::Refused(m)) => FacetAvailability::Unsupported(format!("The title refused the read: {m}")),
+                    Err(WorldError::NotReady) => FacetAvailability::Unverified("The title could not be asked right now".into()),
                     Err(WorldError::Fault(m)) => FacetAvailability::Unverified(format!("A fault happened while reading: {m}")),
                 }
             };
@@ -935,7 +935,7 @@ impl StudioWorld {
                 if d.is_empty() {
                     "Studio active".to_string()
                 } else {
-                    format!("Studio active; the game changed {}, putting it back", names(&d))
+                    format!("Studio active; the title changed {}, putting it back", names(&d))
                 }
             }
             Phase::Leaving => "Putting the world back".to_string(),
@@ -1061,7 +1061,7 @@ impl StudioWorld {
         let gates = match world.gate_info() {
             Ok(g) => g,
             Err(WorldError::Fault(m)) => return self.fault_off(world, store, m.to_string(), false, ev),
-            Err(WorldError::NotReady) => return self.refuse_open("The game is not ready".into(), ev),
+            Err(WorldError::NotReady) => return self.refuse_open("The title is not ready".into(), ev),
             Err(_) => GateInfo::default(), // cannot be asked at all: every gate unknown, entry refused (fail-closed)
         };
         let report = match check_gate_policy(&gates, env, self.dev_override.as_ref()) {
@@ -1073,7 +1073,7 @@ impl StudioWorld {
             Ok(s) => s,
             Err(WorldError::Fault(m)) => return self.fault_off(world, store, m.to_string(), false, ev),
             Err(WorldError::Unsupported) | Err(WorldError::Refused(_)) => return self.refuse_open("This character model is not supported".into(), ev),
-            Err(WorldError::NotReady) => return self.refuse_open("Could not read the character model (the game is not ready)".into(), ev),
+            Err(WorldError::NotReady) => return self.refuse_open("Could not read the character model (the title is not ready)".into(), ev),
         };
         // Capture ORIGINAL for every facet the world supports.
         let mut originals = Vec::new();
@@ -1083,8 +1083,8 @@ impl StudioWorld {
                 Ok(v) if v.facet() == f => originals.push(v),
                 Ok(_) => notes.push(format!("{:?} could not be read reliably, left alone", f)),
                 Err(WorldError::Unsupported) => notes.push(format!("{:?} is not supported in this build, left alone", f)),
-                Err(WorldError::Refused(_)) => notes.push(format!("{:?} was refused by the game, left alone", f)),
-                Err(WorldError::NotReady) => return self.refuse_open("The game is not ready".into(), ev),
+                Err(WorldError::Refused(_)) => notes.push(format!("{:?} was refused by the title, left alone", f)),
+                Err(WorldError::NotReady) => return self.refuse_open("The title is not ready".into(), ev),
                 Err(WorldError::Fault(m)) => return self.fault_off(world, store, m.to_string(), false, ev),
             }
         }
@@ -1246,7 +1246,7 @@ impl StudioWorld {
         ev.push(StudioEvent::Yielded(reason));
     }
 
-    /// Restore now, the position left alone: the game owns it.
+    /// Restore now, the position left alone: the title owns it.
     fn taken_by_game(&mut self, why: &str, world: &mut dyn World, store: &mut dyn RecordStore, ev: &mut Vec<StudioEvent>) {
         if !self.is_live() {
             return;
@@ -1294,14 +1294,14 @@ impl StudioWorld {
             return self.begin_leave(world, store, skip, ev);
         }
         if self.pose_far(world) == Some(true) {
-            ev.push(StudioEvent::Yielded("the game moved the player".into()));
+            ev.push(StudioEvent::Yielded("the title moved the player".into()));
             return self.begin_leave(world, store, true, ev);
         }
         if self.pending_leave || self.was_entering {
             let skip = self.yield_skip_pose;
             return self.begin_leave(world, store, skip, ev);
         }
-        // Still ours: the game may have reset what we set (a load resets the clock): put the studio back.
+        // Still ours: the title may have reset what we set (a load resets the clock): put the studio back.
         self.phase = Phase::Active;
         self.reasserts.clear();
         self.tick_not_ready = 0;
@@ -1328,7 +1328,7 @@ impl StudioWorld {
                     self.begin_leave(world, store, skip, ev);
                 } else {
                     // A missing `Resume` must never leave the player staged for ever: after the lease the machine
-                    // resumes by itself as soon as the game answers (the resume checks the subject and the pose).
+                    // resumes by itself as soon as the title answers (the resume checks the subject and the pose).
                     let since = *self.yield_since.get_or_insert(now_ms);
                     if now_ms.saturating_sub(since) >= LOADING_LEASE_MS {
                         self.on_resume(world, store, now_ms, ev);
@@ -1369,7 +1369,7 @@ impl StudioWorld {
                 self.tick_not_ready += 1;
                 if self.tick_not_ready >= NOT_READY_TICKS {
                     self.was_entering = self.phase == Phase::Entering;
-                    self.enter_yield("the game stopped answering (loading?)".into(), true, false, ev);
+                    self.enter_yield("the title stopped answering (loading?)".into(), true, false, ev);
                     return false;
                 }
                 // not ready this tick: skip it quietly
@@ -1412,13 +1412,13 @@ impl StudioWorld {
             Err(WorldError::NotReady) => {
                 self.not_ready += 1;
                 if self.not_ready > NOT_READY_TICKS {
-                    ev.push(StudioEvent::Refused(format!("The game was not ready to change {:?}", f)));
+                    ev.push(StudioEvent::Refused(format!("The title was not ready to change {:?}", f)));
                     self.begin_leave(world, store, false, ev);
                 }
             }
             Err(WorldError::Fault(m)) => self.fault_off(world, store, m.to_string(), true, ev),
             Err(_) => {
-                ev.push(StudioEvent::Refused(format!("The game would not change {:?}; the studio was not opened", f)));
+                ev.push(StudioEvent::Refused(format!("The title would not change {:?}; the studio was not opened", f)));
                 self.begin_leave(world, store, false, ev);
             }
         }
@@ -1443,7 +1443,7 @@ impl StudioWorld {
                 return false;
             }
             Err(_) => {
-                ev.push(StudioEvent::Refused("The game state could not be re-checked; the studio was not opened".into()));
+                ev.push(StudioEvent::Refused("The title state could not be re-checked; the studio was not opened".into()));
                 self.begin_leave(world, store, false, ev);
                 return false;
             }
@@ -1537,8 +1537,8 @@ impl StudioWorld {
                     return self.taken_by_game("a mission started", world, store, ev);
                 }
                 // Vehicle occupancy and the pause/phone state are unsafe states for a staged world (a vehicle moves the
-                // player and the game's own save/phone flows run in them): end the studio through the normal safe
-                // restore, as an urgent interrupt. A vehicle moves the player, so the pose is left alone (the game
+                // player and the title's own save/phone flows run in them): end the studio through the normal safe
+                // restore, as an urgent interrupt. A vehicle moves the player, so the pose is left alone (the title
                 // owns it). Pause byte 1 (pause menu or phone) and the phone go through the normal restore
                 // (`leave_on(false)`), which writes the pose back only while the player is still near the studio pose
                 // (the usual pose check), and are restored at once rather than yielded: the pause menu is where
@@ -1548,7 +1548,7 @@ impl StudioWorld {
                     return self.taken_by_game("the player is in a vehicle", world, store, ev);
                 }
                 if g.paused == Some(true) {
-                    ev.push(StudioEvent::Yielded("the game is paused".to_string()));
+                    ev.push(StudioEvent::Yielded("the title is paused".to_string()));
                     return self.leave_on(false, world, store, ev);
                 }
                 if g.phone_open == Some(true) {
@@ -1558,7 +1558,7 @@ impl StudioWorld {
                 // Known safe so far. A REQUIRED gate that cannot be read is not "fine": count it (bounded below).
                 if GATE_TABLE.iter().any(|s| s.class == GateClass::Required && gate_state(&g, s.name).is_none()) {
                     self.note_gate_unknown(world, store, ev);
-                    return; // no studio write while the game state cannot be verified
+                    return; // no studio write while the title state cannot be verified
                 }
                 self.gate_unknown_ticks = 0;
             }
@@ -1570,7 +1570,7 @@ impl StudioWorld {
         }
         match self.pose_far(world) {
             Some(true) => {
-                self.enter_yield("the game moved the player".into(), false, true, ev);
+                self.enter_yield("the title moved the player".into(), false, true, ev);
                 return;
             }
             _ => {}
@@ -1589,7 +1589,7 @@ impl StudioWorld {
             return;
         }
         self.gate_unknown_ticks = 0;
-        ev.push(StudioEvent::Yielded("the game state can no longer be verified".to_string()));
+        ev.push(StudioEvent::Yielded("the title state can no longer be verified".to_string()));
         self.leave_on(false, world, store, ev);
     }
 
@@ -1614,7 +1614,7 @@ impl StudioWorld {
             let n = self.reasserts.entry(f).or_insert(0);
             *n += 1;
             if *n > REASSERT_MAX {
-                ev.push(StudioEvent::Yielded(format!("the game keeps changing {:?}", f)));
+                ev.push(StudioEvent::Yielded(format!("the title keeps changing {:?}", f)));
                 return self.begin_leave(world, store, false, ev);
             }
             match world.write(v) {
@@ -1651,7 +1651,7 @@ impl StudioWorld {
 
     /// One restore pass over the ledger, with recovery's verification (see `decide`): a facet is written back to ORIGINAL
     /// only when ACTUAL equals the STUDIO value (or the pose is still near the studio pose); already original is left;
-    /// a facet that matches neither (the game or the player changed it, a load into another save), or a pose that is
+    /// a facet that matches neither (the title or the player changed it, a load into another save), or a pose that is
     /// skipped, far, NaN or unreadable while not original, is left alone and pushed to `unresolved` with a reason
     /// (never a silent "restored"). `failed` = writes or reads that failed (retried by later passes); a fault goes to
     /// `fault`.
@@ -1688,11 +1688,11 @@ impl StudioWorld {
                 continue; // diff-based: already original, nothing to write
             }
             if f == Facet::Pose {
-                // Never move a player the game moved: only undo our own teleport.
+                // Never move a player the title moved: only undo our own teleport.
                 match (self.skip_pose, self.pose_ref, &actual) {
                     (false, Some(r), FacetValue::Pose(p)) if near(p, &r) => {}
                     (true, _, _) => {
-                        unresolved.push((f, "the game owns the player's position now; it was left alone".into()));
+                        unresolved.push((f, "the title owns the player's position now; it was left alone".into()));
                         continue;
                     }
                     _ => {
@@ -1773,7 +1773,7 @@ impl StudioWorld {
             } else {
                 self.failed = failed;
                 if self.tries >= RESTORE_TRIES {
-                    self.fail_reason = "the game would not take the original values back".into();
+                    self.fail_reason = "the title would not take the original values back".into();
                     self.phase = Phase::Failed;
                     ev.push(StudioEvent::RestoreFailed(self.failed.clone()));
                 }
@@ -1798,7 +1798,7 @@ impl StudioWorld {
         }
     }
 
-    /// A fault: switch off, after at most one best-effort restore pass (`attempt`), then no more game calls.
+    /// A fault: switch off, after at most one best-effort restore pass (`attempt`), then no more title calls.
     fn fault_off(&mut self, world: &mut dyn World, store: &mut dyn RecordStore, why: String, attempt: bool, ev: &mut Vec<StudioEvent>) {
         if self.phase == Phase::Off {
             return;
@@ -1813,7 +1813,7 @@ impl StudioWorld {
                 // A failed clear is retried at once and then on every later tick (`clear_pending`).
                 self.clear_pending = (0..RESTORE_TRIES).all(|_| store.clear().is_err());
             } else {
-                self.mark_record_kept("the game faulted before the world could be put back");
+                self.mark_record_kept("the title faulted before the world could be put back");
             }
         } else if self.ledger.is_empty() && matches!(self.phase, Phase::Closed | Phase::Entering) && !self.record_kept {
             // Nothing was written: nothing to restore. (A saved record stays harmless: recovery clears it.)
@@ -1878,7 +1878,7 @@ impl StudioWorld {
     /// that cannot be verified (player not near a recorded pose, NaN or unreadable position, a value that matches
     /// neither ORIGINAL nor STUDIO, a stale, future-dated, wrong-version or other-character record, an unreadable
     /// record) is left alone, the record is KEPT and the machine enters `Phase::RecoveryRequired`. Leaving that state
-    /// needs `Input::RetryRecovery` or `Input::DiscardRecovery`. `Deferred` (the game cannot be asked yet) keeps the
+    /// needs `Input::RetryRecovery` or `Input::DiscardRecovery`. `Deferred` (the title cannot be asked yet) keeps the
     /// record and stays `Closed`. Only in `Closed`.
     pub fn recover(&mut self, world: &mut dyn World, store: &mut dyn RecordStore, now_ms: u64, max_age_ms: u64) -> RecoverReport {
         if self.phase != Phase::Closed {
@@ -1917,7 +1917,7 @@ impl StudioWorld {
         let snap = match snapshot_for_recovery(&rec, world) {
             Ok(s) => s,
             Err(m) => {
-                self.mark_record_kept("the game faulted while checking it");
+                self.mark_record_kept("the title faulted while checking it");
                 self.fault_off(world, store, m, false, ev);
                 return RecoverOutcome::Deferred("fault".into());
             }
@@ -1927,7 +1927,7 @@ impl StudioWorld {
             return RecoverOutcome::Deferred(plan.message);
         }
         if let Err(m) = apply_recovery(&mut plan, world, &model) {
-            self.mark_record_kept("the game faulted while restoring it");
+            self.mark_record_kept("the title faulted while restoring it");
             self.fault_off(world, store, m, false, ev);
             return RecoverOutcome::Deferred("fault during recovery".into());
         }

@@ -5,7 +5,7 @@
 //! (`outfits::tick`), read by the menu (cards) and by the takeover (`outfit_pairs`, when an outfit is previewed or
 //! kept). `Reader` walks the model's looks the way the protagonist-swap mod counts them (Sweet-Victory,
 //! GPL-3.0-or-later; wears.rs `take` and `look_pieces`, re-derived, no code copied): look 0, 1, ... while the look key
-//! is filed under the model's own hash and is not look 0 again, each look's pieces read through the game's composer.
+//! is filed under the model's own hash and is not look 0 again, each look's pieces read through the title's composer.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -154,12 +154,12 @@ pub fn outfit_pairs(id: u32) -> Option<Vec<(u32, u32)>> {
     OUTFITS.lock().ok()?.get(id).map(|e| e.pairs())
 }
 
-/// The reader's way to the game (the DLL's guarded calls; a script in the tests).
+/// The reader's way to the title (the DLL's guarded calls; a script in the tests).
 pub trait ReadEnv {
     /// DEFAULT_LOOK 0x5B56080(out16, model number, index): the 16-byte look key (id at 0, filed hash at 4). Err: the
     /// call faulted.
     fn look_key(&mut self, number: u32, index: usize) -> Result<[u8; 16], String>;
-    /// The look's (item, variant) pairs through the game's composer. Ok(None): not readable (no state free, no entry,
+    /// The look's (item, variant) pairs through the title's composer. Ok(None): not readable (no state free, no entry,
     /// count past the bound). Err: a call faulted.
     fn look_pieces(&mut self, key: &[u8; 16]) -> Result<Option<Vec<(u32, u32)>>, String>;
     fn log(&mut self, ev: &str, kv: &[(&str, String)]);
@@ -189,7 +189,7 @@ pub fn pairs_text(p: &[(u32, u32)]) -> String {
 }
 
 impl Reader {
-    /// `number` = the model's number in the game's model map, `filed` = the hash its looks are filed under (model
+    /// `number` = the model's number in the title's model map, `filed` = the hash its looks are filed under (model
     /// record +0x21C).
     pub fn new(model: u64, number: u32, filed: u32) -> Reader {
         Reader { model, number, filed, next: 0, first: 0, entries: Vec::new(), unreadable: 0 }

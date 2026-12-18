@@ -1,5 +1,5 @@
 //! Game-native card captures (findings/CI-card-capture.md): small pictures of exactly one catalog item, worn by the
-//! preview copy of the loaded body, framed by the section camera and copied from the game's own frame before any of
+//! preview copy of the loaded body, framed by the section camera and copied from the title's own frame before any of
 //! our UI is drawn. Written by the DLL's capture driver (`dll/src/card_capture.rs`) into a local folder beside the
 //! DLL; never shipped (local game-derived data, like `thumbs-atlas.bin`).
 //!
@@ -21,7 +21,7 @@
 //!  2 body       16 lower-case hex, the model key of the body that wore it (the preview copy's model)
 //!  3 view       token: section camera framing (whole upper legs feet head face neck ear wrist hand hips)
 //!  4 variation  the catalog's variation label (no tabs or control characters, at most 64 bytes) or -
-//!  5 crop       x,y,w,h: the box of the game's frame the picture was taken from (backbuffer pixels)
+//!  5 crop       x,y,w,h: the box of the title's frame the picture was taken from (backbuffer pixels)
 //!  6 w          picture width
 //!  7 h          picture height
 //!  8 fmt        DXGI format number of the backbuffer
@@ -31,6 +31,13 @@
 //! 12 len        blob length in bytes (at most 64 KiB)
 //! 13 captured   unix seconds
 //! ```
+//! Split packs (shipped form): `cards.pack` may be followed by `cards.1.pack`, `cards.2.pack`, ... (each its own file
+//! with the `VWCPACK1` magic, each under GitHub's 100 MB limit). Index offsets are then global: part N starts at the
+//! summed sizes of the parts before it, and a blob never straddles two parts. Parts are read while consecutive names
+//! exist. A folder with only `cards.pack` is the single-pack form (offsets are plain file offsets), so old folders
+//! read unchanged. The capture writer (`Store`) only ever appends to `cards.pack`; the shipped parts come from
+//! `split_dir` (example `cards_split`).
+//!
 //! Key = (item, pack, body). The browser asks `picture_in(items, shown, strip)`: the capture of the shown variation on
 //! the body loaded now, when one exists and passed its check. It replaces the atlas card for that item and is drawn as a
 //! verified picture (no "approx." mark). The same call records demand (the card is on screen now; the other
@@ -55,6 +62,7 @@ pub const DIR: &str = "villain-wear-captures";
 pub const CUTOUT_DIR: &str = "villain-wear-captures-cutout";
 pub const INDEX: &str = "index.tsv";
 pub const PACK: &str = "cards.pack";
+pub const MAX_PARTS: usize = 64;
 pub const PACK_MAGIC: &[u8; 8] = b"VWCPACK1";
 pub const BLOB_MAGIC: &[u8; 4] = b"VWC1";
 pub const CARD_W: u32 = 96;
@@ -234,18 +242,40 @@ pub fn encode_blob(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     (b.len() as u32 <= MAX_BLOB).then_some(b)
 }
 
+/// Blob magic of a WebP card (tools/cards-cutout.py): magic, size, then a WebP file whose 8-bit alpha carries the
+/// cut-out edge and its glow.
+pub const WEBP_MAGIC: &[u8; 4] = b"VWW1";
+
 /// (w, h, RGBA) of a blob; every size bounded before anything is allocated.
 pub fn decode_blob(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if b.len() < 8 || b.len() > MAX_BLOB as usize || &b[..4] != BLOB_MAGIC {
+    if b.len() < 8 || b.len() > MAX_BLOB as usize || (&b[..4] != BLOB_MAGIC && &b[..4] != WEBP_MAGIC) {
         return None;
     }
     let (w, h) = (u16::from_le_bytes([b[4], b[5]]) as u32, u16::from_le_bytes([b[6], b[7]]) as u32);
     if !(MIN_SIDE..=MAX_SIDE).contains(&w) || !(MIN_SIDE..=MAX_SIDE).contains(&h) || w % 4 != 0 || h % 4 != 0 {
         return None;
     }
+    if &b[..4] == WEBP_MAGIC {
+        return decode_webp(w, h, &b[8..]).map(|px| (w, h, px));
+    }
     let want = (w * h / 2) as usize;
     let blocks = miniz_oxide::inflate::decompress_to_vec_with_limit(&b[8..], want).ok()?;
     Some((w, h, bc1_decode(w, h, &blocks)?))
+}
+
+/// RGBA of a WebP card whose size must match the blob header (checked before the pixel buffer is allocated).
+fn decode_webp(w: u32, h: u32, data: &[u8]) -> Option<Vec<u8>> {
+    let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(data)).ok()?;
+    if d.dimensions() != (w, h) {
+        return None;
+    }
+    let alpha = d.has_alpha();
+    let mut buf = vec![0u8; d.output_buffer_size()?];
+    d.read_image(&mut buf).ok()?;
+    if alpha {
+        return Some(buf);
+    }
+    Some(buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect())
 }
 
 // ------------------------------------------------------------------------------------------------------ index
@@ -539,6 +569,124 @@ impl Store {
     }
 }
 
+/// File name of pack part `i` (0 = `cards.pack`).
+pub fn part_name(i: usize) -> String {
+    if i == 0 {
+        PACK.to_string()
+    } else {
+        format!("cards.{i}.pack")
+    }
+}
+
+/// The pack parts of a folder, in order, as (global base offset, size, path). Only consecutive non-empty parts count.
+pub fn pack_parts(dir: &Path) -> Vec<(u64, u64, PathBuf)> {
+    let mut v = Vec::new();
+    let mut base = 0u64;
+    for i in 0..MAX_PARTS {
+        let p = dir.join(part_name(i));
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() && m.len() > 0 => {
+                v.push((base, m.len(), p));
+                base += m.len();
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Total size of the (possibly split) pack: the bound for index offsets.
+pub fn pack_total_len(dir: &Path) -> u64 {
+    pack_parts(dir).iter().map(|p| p.1).sum()
+}
+
+/// The open parts of one pack folder.
+struct PackSet {
+    parts: Vec<(u64, u64, PathBuf, Option<std::fs::File>)>,
+}
+
+impl PackSet {
+    fn open(dir: &Path) -> PackSet {
+        PackSet { parts: pack_parts(dir).into_iter().map(|(b, l, p)| { let f = std::fs::File::open(&p).ok(); (b, l, p, f) }).collect() }
+    }
+
+    /// `len` bytes at global offset `off`; None when not inside one part, or inside a part's magic.
+    fn read(&self, off: u64, len: usize) -> Option<Vec<u8>> {
+        let (base, plen, path, file) = self.parts.iter().rev().find(|p| p.0 <= off)?;
+        let local = off - base;
+        if local < PACK_MAGIC.len() as u64 || local.checked_add(len as u64)? > *plen {
+            return None;
+        }
+        let mut b = vec![0u8; len];
+        #[cfg(unix)]
+        if let Some(f) = file {
+            use std::os::unix::fs::FileExt;
+            f.read_exact_at(&mut b, local).ok()?;
+            return Some(b);
+        }
+        let _ = file;
+        let mut f = std::fs::File::open(path).ok()?;
+        f.seek(SeekFrom::Start(local)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    }
+}
+
+/// Splits the single `cards.pack` + `index.tsv` of `src` into parts of at most `max_part` bytes in `dst` (new folder,
+/// must not hold packs). Blobs are copied in index order of first use, shared blobs stay shared, and the index is
+/// rewritten (compacted) with global offsets. Returns (rows, parts).
+pub fn split_dir(src: &Path, dst: &Path, max_part: u64) -> Result<(usize, usize), String> {
+    let parts = pack_parts(src);
+    let total: u64 = parts.iter().map(|p| p.1).sum();
+    let (rows, _) = read_index(src, total)?;
+    let set = PackSet::open(src);
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    if dst.join(PACK).exists() {
+        return Err(format!("{} already holds a pack", dst.display()));
+    }
+    let mut keys: Vec<Key> = rows.keys().copied().collect();
+    keys.sort_by_key(|k| (rows[k].offset, *k));
+    let mut out: Vec<Vec<u8>> = vec![PACK_MAGIC.to_vec()];
+    let mut done: HashMap<(u64, u32), u64> = HashMap::new();
+    let mut new_rows: HashMap<Key, Row> = HashMap::new();
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut flushed = 0u64;
+    let mut part_idx = 0usize;
+    let flush = |idx: usize, buf: &[u8]| -> Result<(), String> { std::fs::write(dst.join(part_name(idx)), buf).map_err(|e| e.to_string()) };
+    for k in keys {
+        let mut r = rows[&k].clone();
+        let b = set.read(r.offset, r.len as usize).ok_or_else(|| format!("row {:08x} reads past the pack", r.item))?;
+        if sha256::sha256(&b) != r.sha256 {
+            return Err(format!("row {:08x}: blob sha mismatch", r.item));
+        }
+        let g = match done.get(&(r.offset, r.len)) {
+            Some(g) => *g,
+            None => {
+                if PACK_MAGIC.len() as u64 + b.len() as u64 > max_part {
+                    return Err(format!("part size {max_part} is below one blob"));
+                }
+                if out[0].len() as u64 + b.len() as u64 > max_part {
+                    flush(part_idx, &out[0])?;
+                    flushed += out[0].len() as u64;
+                    sizes.push(out[0].len() as u64);
+                    part_idx += 1;
+                    out[0] = PACK_MAGIC.to_vec();
+                }
+                let g = flushed + out[0].len() as u64;
+                out[0].extend_from_slice(&b);
+                done.insert((r.offset, r.len), g);
+                g
+            }
+        };
+        r.offset = g;
+        new_rows.insert(k, r);
+    }
+    flush(part_idx, &out[0])?;
+    sizes.push(out[0].len() as u64);
+    std::fs::write(dst.join(INDEX), compact(&new_rows)).map_err(|e| e.to_string())?;
+    Ok((new_rows.len(), sizes.len()))
+}
+
 fn read_index(dir: &Path, pack_len: u64) -> Result<(HashMap<Key, Row>, Loaded), String> {
     let p = dir.join(INDEX);
     let text = match std::fs::metadata(&p) {
@@ -586,7 +734,7 @@ fn load_sibling_cutout(dir: &Path) -> (Option<PathBuf>, HashMap<Key, Row>) {
     if cdir == dir || !cdir.is_dir() {
         return (None, HashMap::new());
     }
-    let pack_len = std::fs::metadata(cdir.join(PACK)).map_or(0, |m| m.len());
+    let pack_len = pack_total_len(&cdir);
     if pack_len == 0 {
         return (None, HashMap::new());
     }
@@ -606,8 +754,8 @@ enum Hit {
 pub struct CaptureCache {
     dir: PathBuf,
     cutout_dir: Option<PathBuf>,
-    pack_file: Option<std::fs::File>,
-    cutout_pack_file: Option<std::fs::File>,
+    packs: PackSet,
+    cutout_packs: Option<PackSet>,
     rows: RwLock<HashMap<Key, Row>>,
     cutout_rows: RwLock<HashMap<Key, Row>>,
     lru: Mutex<Lru>,
@@ -616,13 +764,13 @@ pub struct CaptureCache {
 impl CaptureCache {
     pub fn new(dir: &Path, rows: HashMap<Key, Row>) -> CaptureCache {
         let (cutout_dir, cutout_rows) = load_sibling_cutout(dir);
-        let pack_file = std::fs::File::open(dir.join(PACK)).ok();
-        let cutout_pack_file = cutout_dir.as_ref().and_then(|d| std::fs::File::open(d.join(PACK)).ok());
+        let packs = PackSet::open(dir);
+        let cutout_packs = cutout_dir.as_ref().map(|d| PackSet::open(d));
         CaptureCache {
             dir: dir.to_path_buf(),
             cutout_dir,
-            pack_file,
-            cutout_pack_file,
+            packs,
+            cutout_packs,
             rows: RwLock::new(rows),
             cutout_rows: RwLock::new(cutout_rows),
             lru: Mutex::new(Lru::default()),
@@ -631,7 +779,7 @@ impl CaptureCache {
 
     /// Reads the folder without writing anything (a missing folder is an empty cache).
     pub fn load_dir(dir: &Path) -> Result<(CaptureCache, Loaded), String> {
-        let pack_len = std::fs::metadata(dir.join(PACK)).map_or(0, |m| m.len());
+        let pack_len = pack_total_len(dir);
         let (rows, l) = read_index(dir, pack_len)?;
         Ok((CaptureCache::new(dir, rows), l))
     }
@@ -746,28 +894,15 @@ impl CaptureCache {
             Hit::Miss => {}
         }
         let decoded = (|| {
-            let mut b = vec![0u8; r.len as usize];
-            #[cfg(unix)]
-            let cached_file = if self.cutout_dir.as_deref() == Some(dir) { self.cutout_pack_file.as_ref() } else { self.pack_file.as_ref() };
-            #[cfg(unix)]
-            if let Some(f) = cached_file {
-                use std::os::unix::fs::FileExt;
-                f.read_exact_at(&mut b, r.offset).ok()?;
-            } else {
-                let mut f = std::fs::File::open(dir.join(PACK)).ok()?;
-                f.seek(SeekFrom::Start(r.offset)).ok()?;
-                f.read_exact(&mut b).ok()?;
-            }
-            #[cfg(not(unix))]
-            {
-                let mut f = std::fs::File::open(dir.join(PACK)).ok()?;
-                f.seek(SeekFrom::Start(r.offset)).ok()?;
-                f.read_exact(&mut b).ok()?;
-            }
+            let set = if self.cutout_dir.as_deref() == Some(dir) { self.cutout_packs.as_ref()? } else { &self.packs };
+            let b = set.read(r.offset, r.len as usize)?;
             if sha256::sha256(&b) != r.sha256 {
                 return None;
             }
-            let (w, h, px) = decode_blob(&b)?;
+            let (w, h, mut px) = decode_blob(&b)?;
+            if &b[..4] == BLOB_MAGIC {
+                soften_cutout(w, h, &mut px); // a WebP card has its glow baked in
+            }
             ((w, h) == (r.w, r.h)).then_some(px)
         })();
         let mut l = self.lru.lock().ok()?;
@@ -797,6 +932,59 @@ impl CaptureCache {
             }
         }
     }
+}
+
+/// Halo strength (0..1) of the dark glow around a cut-out character.
+const GLOW: f32 = 0.55;
+
+/// A cut-out card (BC1 keeps 1-bit alpha only) gets its soft edge back at decode time, in memory only: the
+/// silhouette edge is feathered and a dark glow spreads a few pixels into the transparent background. A card with
+/// no transparent texel (not a cut-out) is left as is.
+pub fn soften_cutout(w: u32, h: u32, px: &mut [u8]) {
+    let (w, h) = (w as usize, h as usize);
+    if px.len() != w * h * 4 || !px.chunks_exact(4).any(|p| p[3] == 0) {
+        return;
+    }
+    let mask: Vec<f32> = px.chunks_exact(4).map(|p| if p[3] > 0 { 1.0 } else { 0.0 }).collect();
+    let edge = box_blur(&mask, w, h, 1);
+    let glow = box_blur(&box_blur(&mask, w, h, 2), w, h, 2);
+    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        let halo = GLOW * glow[i];
+        if mask[i] == 0.0 {
+            p.copy_from_slice(&[0, 0, 0, (halo * 255.0).round() as u8]);
+            continue;
+        }
+        let a = (0.3 + edge[i]).min(1.0);
+        if a >= 1.0 {
+            continue;
+        }
+        // the feathered texel over its own dark halo: colour at `a`, black beneath
+        let out = a + halo * (1.0 - a);
+        for c in &mut p[..3] {
+            *c = (*c as f32 * a / out).round() as u8;
+        }
+        p[3] = (out * 255.0).round() as u8;
+    }
+}
+
+/// Mean over the (2r+1)^2 window, edges clamped; separable.
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let n = (2 * r + 1) as f32;
+    let mut tmp = vec![0.0; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let s: f32 = (0..=2 * r).map(|k| src[y * w + (x + k).saturating_sub(r).min(w - 1)]).sum();
+            tmp[y * w + x] = s / n;
+        }
+    }
+    let mut out = vec![0.0; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let s: f32 = (0..=2 * r).map(|k| tmp[(y + k).saturating_sub(r).min(h - 1) * w + x]).sum();
+            out[y * w + x] = s / n;
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------------ demand
@@ -968,6 +1156,26 @@ pub fn picture_in(items: &[u32], shown: usize, strip: bool) -> Option<Picture> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn soften_cutout_glows_only_cutouts() {
+        let (w, h) = (8u32, 8u32);
+        let mut opaque = vec![200u8; 8 * 8 * 4];
+        let before = opaque.clone();
+        soften_cutout(w, h, &mut opaque);
+        assert_eq!(opaque, before);
+        let mut px = vec![0u8; 8 * 8 * 4];
+        for y in 2..6 {
+            for x in 2..6 {
+                px[(y * 8 + x) * 4..][..4].copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        soften_cutout(w, h, &mut px);
+        let at = |x: usize, y: usize| &px[(y * 8 + x) * 4..][..4];
+        assert_eq!(at(3, 3), &[200, 100, 50, 255]);
+        assert!(at(1, 3)[3] > 0 && at(1, 3)[..3] == [0, 0, 0]);
+        assert!(at(2, 2)[3] > 0 && at(2, 2)[3] < 255);
+    }
+
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -1212,6 +1420,53 @@ mod tests {
         let (c, _) = CaptureCache::load_dir(&dir).unwrap();
         assert!(c.picture_for(r4.key()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_packs_read_back_and_single_pack_still_reads() {
+        let src = tmpdir("split-src");
+        let dst = tmpdir("split-dst");
+        let (mut st, _, _) = Store::open(&src).unwrap();
+        let mut keys = Vec::new();
+        for i in 0..12u32 {
+            // 0x20 and 0x2b share a picture (dedup across parts must keep one copy)
+            let seed = if i == 11 { 0 } else { i + 100 };
+            let (r, _) = st.put(cap(0x20 + i, card(seed), Qc::Ok)).unwrap();
+            keys.push((r.key(), seed));
+        }
+        let (c, _) = CaptureCache::load_dir(&src).unwrap();
+        assert_eq!(keys.iter().filter(|(k, _)| c.picture_for(*k).is_some()).count(), 12, "single pack reads");
+        let one = std::fs::metadata(src.join(PACK)).unwrap().len();
+        let max = 8 + 3 * (one / 14).max(1);
+        let (rows, parts) = split_dir(&src, &dst, max).unwrap();
+        assert_eq!(rows, 12);
+        assert!(parts >= 2, "tiny limit gives several parts, got {parts}");
+        for i in 0..parts {
+            let len = std::fs::metadata(dst.join(part_name(i))).unwrap().len();
+            assert!(len <= max, "part {i} is {len}");
+            assert_eq!(&std::fs::read(dst.join(part_name(i))).unwrap()[..8], PACK_MAGIC);
+        }
+        assert!(!dst.join(part_name(parts)).exists());
+        let (c, l) = CaptureCache::load_dir(&dst).unwrap();
+        assert_eq!((c.len(), l.bad), (12, 0));
+        for (k, seed) in &keys {
+            let p = c.picture_for(*k).expect("row reads back from its part");
+            assert!(err(&card(*seed), &p.img.rgba).0 <= 4.0);
+        }
+        // a part cut short drops the rows that end past it; a flipped byte fails the hash
+        let last = dst.join(part_name(parts - 1));
+        let mut b = std::fs::read(&last).unwrap();
+        b[20] ^= 0xff;
+        std::fs::write(&last, &b).unwrap();
+        let (c, _) = CaptureCache::load_dir(&dst).unwrap();
+        assert!(keys.iter().filter(|(k, _)| c.picture_for(*k).is_some()).count() < 12);
+        // global offsets never reach into a part's magic or past its end
+        let set = PackSet::open(&dst);
+        assert!(set.read(0, 8).is_none());
+        let total = pack_total_len(&dst);
+        assert!(set.read(total - 2, 8).is_none());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 
     #[test]

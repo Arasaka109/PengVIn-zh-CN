@@ -5,8 +5,8 @@
 //!
 //! Here: the config (`anim_wheel`, `anim_wheel_key`, `anim_wheel_pad`), the chords, the pages, the selection geometry,
 //! the open / hold / latch / commit machine, the refusal rules (never in a vehicle, cutscene, ragdoll, falling, water
-//! or combat) and the move watch (moving stops it). The DLL (dll/src/anim_wheel.rs) reads the input and the game and
-//! draws through cac_ui. Nothing here touches the game; std only, host-tested.
+//! or combat) and the move watch (moving stops it). The DLL (dll/src/anim_wheel.rs) reads the input and the title and
+//! draws through cac_ui. Nothing here touches the title; std only, host-tested.
 
 use std::sync::atomic::{AtomicU8, Ordering::{AcqRel, Acquire}};
 
@@ -36,9 +36,9 @@ pub mod pad {
 /// Default keyboard key: 6 (0x36). Not used by RICO (`KEYBINDS.txt` binds N to Emote wheel), not one of the larp
 /// host's stand-in pad keys, not a key of ours, Menyoo, Kerosene, Vicky, ViceHook or larp.
 pub const DEFAULT_KEY: u16 = 0x36;
-/// Default pad chord: hold LB, press D-pad Up (our menu's chord was LB + D-pad Down until 12-12, now RB + D-pad Left). LB held first opens the game's
+/// Default pad chord: hold LB, press D-pad Up (our menu's chord was LB + D-pad Down until 12-12, now RB + D-pad Left). LB held first opens the title's
 /// own weapon wheel, which closes as soon as the wheel takes input; the D-pad press is the only tap that reaches the
-/// game before that, and with the game's weapon wheel up it is expected to do nothing (UNVERIFIED in game).
+/// game before that, and with the title's weapon wheel up it is expected to do nothing (UNVERIFIED in the title).
 pub const DEFAULT_PAD: u16 = pad::LB | pad::UP;
 pub const DEFAULT_PAD_CHORD: PadChord = PadChord { first: pad::LB, mask: DEFAULT_PAD };
 
@@ -77,8 +77,8 @@ pub enum Mode {
     Off,
     /// Our own wheel, opened by `anim_wheel_key` or `anim_wheel_pad` (the first wheel, 12-11).
     Standalone,
-    /// A third page in the game's own wheel: hold LB (items), RB (weapons), RB again (animations). The keyboard key
-    /// still opens the standalone wheel; the pad chord is not used (LB + D-pad is the game wheel's quick use).
+    /// A third page in the title's own wheel: hold LB (items), RB (weapons), RB again (animations). The keyboard key
+    /// still opens the standalone wheel; the pad chord is not used (LB + D-pad is the title wheel's quick use).
     GameWheel,
 }
 
@@ -216,7 +216,7 @@ impl Config {
                 c.key = None;
             } else {
                 match parse_key(v) {
-                    Some(k) if key_reserved(k) => w.push(format!("anim_wheel_key = {v:?}: used by the game, another tool or the wheel itself; 6 used")),
+                    Some(k) if key_reserved(k) => w.push(format!("anim_wheel_key = {v:?}: used by the title, another tool or the wheel itself; 6 used")),
                     Some(k) => c.key = Some(k),
                     None => w.push(format!("anim_wheel_key = {v:?}: a letter, digit, F-key or 0x code; 6 used")),
                 }
@@ -436,7 +436,7 @@ pub fn slice_dir(i: usize, n: usize) -> (f32, f32) {
     (a.sin(), a.cos())
 }
 
-/// A stick (already dead-zoned, -1..1) must lean this far to pick a slice; below, the last pick stays (as the game's
+/// A stick (already dead-zoned, -1..1) must lean this far to pick a slice; below, the last pick stays (as the title's
 /// own wheels do: letting go of the stick keeps the highlight).
 pub const STICK_PICK: f32 = 0.5;
 /// The mouse moves a virtual pointer of this many raw counts at most from the centre ...
@@ -489,7 +489,7 @@ pub struct Wheel {
     pub moved: bool,
     /// The mouse's virtual pointer (raw counts, x right y up), clamped to `MOUSE_RADIUS`.
     pub pointer: (f32, f32),
-    /// The page inside the game's wheel: letting go of LB closes the game's wheel too, so a quick release never
+    /// The page inside the title's wheel: letting go of LB closes the title's wheel too, so a quick release never
     /// latches, and a release on the centre changes nothing (Y stops instead).
     pub game: bool,
 }
@@ -499,7 +499,7 @@ impl Wheel {
         Wheel { opened_at: now, page: 0, sel: Sel::Stop, latched: false, moved: false, pointer: (0.0, 0.0), game: false }
     }
 
-    /// The animations page of the game's wheel (`anim_wheel_mode = game_wheel`).
+    /// The animations page of the title's wheel (`anim_wheel_mode = game_wheel`).
     pub fn open_game(now: u64) -> Wheel {
         Wheel { game: true, ..Wheel::open(now) }
     }
@@ -559,24 +559,24 @@ impl Wheel {
     }
 }
 
-// ---- the game's wheel (anim_wheel_mode = game_wheel)
+// ---- the title's wheel (anim_wheel_mode = game_wheel)
 //
-// Research 12-11 (game data, read-only): the game's wheel is the HUD scene HUD_QUICK_SELECT, data source
+// Research 12-11 (title data, read-only): the title's wheel is the HUD scene HUD_QUICK_SELECT, data source
 // `WeaponWheelRoot` with the tabs `_isCurrentTabItem`, `_isCurrentTabWeapon`, `_isCurrentTabVehicle` (shown only when
 // `_isTabVehicleVisible`) and one tab input, INPUT_HUD_QUICK_SELECT_NEXT_WHEEL (no "previous wheel"). Its open state
 // can be read (the HUD screen table, the DLL side); the active tab could not be (no handle to WeaponWheelRoot). So the
 // tab is tracked from the pad: LB pressed opens it on Items, each RB press while it shows goes to the next tab. On foot
-// (no vehicle tab) the RB press on Weapons is taken from the game and shows our Animations page over its wheel; RB
-// there goes on to Items (that press reaches the game, whose wheel goes Weapons -> Items, INFERRED: NEXT_WHEEL cycles).
+// (no vehicle tab) the RB press on Weapons is taken from the title and shows our Animations page over its wheel; RB
+// there goes on to Items (that press reaches the title, whose wheel goes Weapons -> Items, INFERRED: NEXT_WHEEL cycles).
 // Letting go of LB on our page plays the pick. While our page shows, RB, A, B, X, Y, the D-pad, the sticks and the
-// triggers are hidden from the game (its wheel must not move or quick-use under ours); LB passes, so its wheel stays
-// open behind our page. Nothing here touches the game.
+// triggers are hidden from the title (its wheel must not move or quick-use under ours); LB passes, so its wheel stays
+// open behind our page. Nothing here touches the title.
 
-/// Buttons hidden from the game while our page shows (XInput bits). LB passes: it holds the game's wheel open.
+/// Buttons hidden from the title while our page shows (XInput bits). LB passes: it holds the title's wheel open.
 pub const GAME_HIDE: u16 = pad::RB | pad::A | pad::B | pad::X | pad::Y | pad::DPAD | pad::L3 | pad::R3;
 
-/// After our page goes (LB let go, RB on, the game closed its wheel) the sticks and triggers stay hidden from the game
-/// this long, so a stick still leaning at the release does not pick in the game's wheel.
+/// After our page goes (LB let go, RB on, the title closed its wheel) the sticks and triggers stay hidden from the title
+/// this long, so a stick still leaning at the release does not pick in the title's wheel.
 pub const GAME_QUIET_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,7 +586,7 @@ pub enum Tab {
     Anims,
 }
 
-/// What the tracker sees. `lb` / `rb`: held (every pad OR-ed). `shown`: the game's wheel shows (HUD_QUICK_SELECT
+/// What the tracker sees. `lb` / `rb`: held (every pad OR-ed). `shown`: the title's wheel shows (HUD_QUICK_SELECT
 /// visible); None = it could not be read, then the pad alone decides. `allowed`: on foot (no vehicle tab), as last read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GameIn {
@@ -605,22 +605,22 @@ pub enum GameEv {
     Leave,
     /// LB let go on our page: play the pick.
     Release,
-    /// The game's wheel closed while our page showed (hit, cutscene, phone): nothing plays.
+    /// The title's wheel closed while our page showed (hit, cutscene, phone): nothing plays.
     Lost,
 }
 
-/// The game wheel's tab as the pad says. Stepped on every LB / RB change (from the input hooks, so the RB press that
+/// The title wheel's tab as the pad says. Stepped on every LB / RB change (from the input hooks, so the RB press that
 /// shows our page is hidden in the same read) and on every change of `shown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tracker {
     lb: bool,
     rb: bool,
     pub tab: Tab,
-    /// The game's wheel was seen showing during this LB hold.
+    /// The title's wheel was seen showing during this LB hold.
     seen: bool,
-    /// This hold is no longer tracked (the game closed its wheel, or a vehicle tab follows Weapons).
+    /// This hold is no longer tracked (the title closed its wheel, or a vehicle tab follows Weapons).
     gone: bool,
-    /// An RB press was taken from the game: it stays hidden until RB is let go.
+    /// An RB press was taken from the title: it stays hidden until RB is let go.
     rb_taken: bool,
     quiet_until: u64,
 }
@@ -670,7 +670,7 @@ impl Tracker {
                 Some(GameEv::Enter)
             }
             Tab::Weapons => {
-                // a vehicle tab comes next: the game's own business
+                // a vehicle tab comes next: the title's own business
                 self.gone = true;
                 None
             }
@@ -691,12 +691,12 @@ impl Tracker {
         self.lb && self.tab == Tab::Anims
     }
 
-    /// XInput buttons the game must not see now.
+    /// XInput buttons the title must not see now.
     pub fn hide_buttons(&self) -> u16 {
         (if self.ours() { GAME_HIDE } else { 0 }) | (if self.rb_taken { pad::RB } else { 0 })
     }
 
-    /// The sticks and triggers are hidden from the game now.
+    /// The sticks and triggers are hidden from the title now.
     pub fn hide_axes(&self, now: u64) -> bool {
         now < self.axes_until()
     }
@@ -707,7 +707,7 @@ impl Tracker {
     }
 }
 
-/// LB and RB from several sources (each SDL pad the game polls, and XInput), OR-ed. The game reads every pad button
+/// LB and RB from several sources (each SDL pad the title polls, and XInput), OR-ed. The title reads every pad button
 /// by button; one shared bit set flickered between pads (12-10), so each source keeps its own. A source not read for
 /// `PAD_STALE_MS` no longer counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -854,7 +854,7 @@ pub fn refusal_text(why: &str) -> &'static str {
         "in_combat" => "Not in combat",
         "model_change_busy" => "Wait for the character change",
         "no_player" => "No player",
-        _ => "Not now: the game state could not be read",
+        _ => "Not now: the title state could not be read",
     }
 }
 
@@ -1197,7 +1197,7 @@ mod tests {
         assert_eq!(refusal(&Checks { in_combat: None, ..clear() }), Some("combat_unread"));
         assert_eq!(refusal(&Checks { in_vehicle: Some(true), cutscene: Some(true), ..clear() }), Some("in_vehicle"), "first reason wins");
         assert_eq!(refusal_text("in_vehicle"), "Not in a vehicle");
-        assert_eq!(refusal_text("combat_unread"), "Not now: the game state could not be read");
+        assert_eq!(refusal_text("combat_unread"), "Not now: the title state could not be read");
     }
 
     #[test]
@@ -1259,12 +1259,12 @@ mod tests {
         assert_eq!(t.tab, Tab::Items);
         assert_eq!(t.step(gi(20, true, true, Some(true))), None);
         assert_eq!(t.tab, Tab::Weapons);
-        assert_eq!(t.hide_buttons(), 0, "the first RB reaches the game (Items -> Weapons)");
+        assert_eq!(t.hide_buttons(), 0, "the first RB reaches the title (Items -> Weapons)");
         assert_eq!(t.step(gi(30, true, false, Some(true))), None);
         assert_eq!(t.step(gi(40, true, true, Some(true))), Some(GameEv::Enter));
         assert!(t.ours());
         assert_eq!(t.hide_buttons(), GAME_HIDE);
-        assert!(t.hide_buttons() & pad::LB == 0, "LB passes: it holds the game's wheel open");
+        assert!(t.hide_buttons() & pad::LB == 0, "LB passes: it holds the title's wheel open");
         assert!(t.hide_axes(40));
         // repeated reads of the same state change nothing
         assert_eq!(t.step(gi(41, true, true, Some(true))), None);
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(t.step(gi(60, false, false, Some(true))), Some(GameEv::Release));
         assert!(!t.ours() && t.tab == Tab::Items);
         assert_eq!(t.hide_buttons(), 0);
-        assert!(t.hide_axes(60 + GAME_QUIET_MS - 1), "a stick still leaning must not pick in the game's wheel");
+        assert!(t.hide_axes(60 + GAME_QUIET_MS - 1), "a stick still leaning must not pick in the title's wheel");
         assert!(!t.hide_axes(60 + GAME_QUIET_MS));
         // a new hold starts on Items again
         t.step(gi(1000, true, false, Some(true)));
@@ -1287,11 +1287,11 @@ mod tests {
             t.step(gi(n, true, rb, Some(true)));
         }
         assert!(t.ours());
-        assert_eq!(t.hide_buttons() & pad::RB, pad::RB, "the press that showed our page is the game's no more");
+        assert_eq!(t.hide_buttons() & pad::RB, pad::RB, "the press that showed our page is the title's no more");
         t.step(gi(4, true, false, Some(true)));
         assert_eq!(t.step(gi(5, true, true, Some(true))), Some(GameEv::Leave));
         assert_eq!(t.tab, Tab::Items);
-        assert_eq!(t.hide_buttons(), 0, "this RB reaches the game: Weapons -> Items there too");
+        assert_eq!(t.hide_buttons(), 0, "this RB reaches the title: Weapons -> Items there too");
         assert!(t.hide_axes(5));
         // round again
         t.step(gi(6, true, false, Some(true)));
@@ -1307,7 +1307,7 @@ mod tests {
         for (n, rb) in [(0, false), (1, true), (2, false), (3, true)] {
             t.step(gi(n, true, rb, Some(true)));
         }
-        // LB let go first, RB still held: the game must not see RB go down late
+        // LB let go first, RB still held: the title must not see RB go down late
         assert_eq!(t.step(gi(4, false, true, Some(true))), Some(GameEv::Release));
         assert_eq!(t.hide_buttons(), pad::RB);
         t.step(gi(5, false, false, Some(false)));
@@ -1316,7 +1316,7 @@ mod tests {
 
     #[test]
     fn tracker_game_wheel_closed_or_not_shown_or_vehicle() {
-        // the game closes its wheel under our page
+        // the title closes its wheel under our page
         let mut t = Tracker::default();
         for (n, rb) in [(0, false), (1, true), (2, false), (3, true)] {
             t.step(gi(n, true, rb, Some(true)));
@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(t.step(gi(5, true, false, Some(true))), None);
         assert_eq!(t.step(gi(6, true, true, Some(true))), None, "no longer tracked this hold");
         assert_eq!(t.step(gi(7, false, false, Some(false))), None, "nothing to play");
-        // the game's wheel not showing (yet, or at all): RB is not counted
+        // the title's wheel not showing (yet, or at all): RB is not counted
         let mut t = Tracker::default();
         t.step(gi(0, true, false, Some(false)));
         t.step(gi(1, true, true, Some(false)));

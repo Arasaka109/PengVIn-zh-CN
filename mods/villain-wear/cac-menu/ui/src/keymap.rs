@@ -16,7 +16,7 @@
 //! codes instead and act as navigation, which is harmless.
 //!
 //! Section camera on / off (owner 12-10 run 12: hair partly missing while our camera draws; the switch shows the
-//! game's own camera for comparison, live, menu open): Numpad * (`VK_MULTIPLY`) and a hold of L3 past
+//! title's own camera for comparison, live, menu open): Numpad * (`VK_MULTIPLY`) and a hold of L3 past
 //! `A_HOLD_MS`. Numpad * is the same with NumLock on or off and nothing else of ours, ViceHook (Insert, backtick),
 //! Kerosene (F4 F5 F8 F11 F12, Pause, Scroll Lock), larp (F10) or Menyoo (F7) uses it. On the pad every button
 //! already has a meaning, so L3 became a tap / hold pair like Start: a tap is StudioFocus, a hold the camera switch.

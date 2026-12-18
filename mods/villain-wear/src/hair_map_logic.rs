@@ -3,18 +3,18 @@
 //! Ported from Modmee Character Editor 0.31.16 `haircol.inc` / `haircol_game.inc` (KLVS and Z-ROX,
 //! GPL-3.0-or-later; credit "KLVS and Z-ROX"): `HcMapColours`, `HcPick`, `hc_strand`, `hc_palette` (mapped part),
 //! `hc_paint`, `hc_ramp_image(exact)`, and the isolation check of `hc_check_snapshot`. Reimplemented in Rust from what
-//! that code does; nothing here touches the game.
+//! that code does; nothing here touches the title.
 //!
 //! A set's four ramps are four strand groups (Modmee: "All hair or a strand group, then Full length, Roots, Upper,
 //! Lower or Tips. The effect depends on which groups the hairstyle uses"). A map holds the 16 root-to-tip colours of
-//! each group as the game draws them; the four anchors are colours 0, 5, 10 and 15 (Roots, Upper, Lower, Tips).
+//! each group as the title draws them; the four anchors are colours 0, 5, 10 and 15 (Roots, Upper, Lower, Tips).
 //! Painting an anchor re-mixes only the colours next to it, so the other groups and the other end of the strand keep
 //! their own (even non-linear) colours. `strand_zones_logic` uses the group side (one zone per group); the Hair tab
 //! panel can use both once its file format carries a map (cac-menu findings/EM-fur-strand-zones.md, open item).
 
 use cac_body_pure::haircol as hc;
 
-/// The rendered colours of a set: `[group][root .. tip]`, packed like the game's (`hc::pack`).
+/// The rendered colours of a set: `[group][root .. tip]`, packed like the title's (`hc::pack`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapColours {
     pub px: [[u32; 16]; 4],
@@ -79,7 +79,7 @@ pub fn palette_of_map(map: &MapColours, tip: Option<[f32; 3]>, streak: i32) -> M
 }
 
 /// Modmee `hc_paint` on a map: `rgb` onto the picked groups and segment. Full length fills the row; an anchor is
-/// set and only the colours within 4 of it re-mixed from the row's four anchors (the game's mixing, `hc::bake_ramp`).
+/// set and only the colours within 4 of it re-mixed from the row's four anchors (the title's mixing, `hc::bake_ramp`).
 /// `Pick::default()` (all hair, full length) fills every row.
 pub fn paint(map: &mut MapColours, pick: Pick, rgb: [f32; 3]) -> bool {
     if pick.group > 4 || pick.part > 4 {
@@ -111,7 +111,7 @@ pub fn paint(map: &mut MapColours, pick: Pick, rgb: [f32; 3]) -> bool {
 }
 
 /// Modmee `hc_ramp_image(exact)`: a ramp node of ours that holds exactly these 16 colours (the anchors as its stops,
-/// the average as the game's: mean in linear light, gamma 2.4). Same layout as `hc::ramp_node_image`.
+/// the average as the title's: mean in linear light, gamma 2.4). Same layout as `hc::ramp_node_image`.
 pub fn ramp_node_image_exact(name: u32, px: &[u32; 16], curve: &[u8; hc::CURVE_LEN]) -> ([u8; hc::RAMP_NODE], u32) {
     let mut stops = [[0f32; 3]; 4];
     for (a, s) in stops.iter_mut().enumerate() {
@@ -222,7 +222,7 @@ mod tests {
         }
         assert_eq!(u32::from_le_bytes(img[rec + hc::R_AVG..rec + hc::R_AVG + 4].try_into().unwrap()), avg);
         assert_eq!(u32::from_le_bytes(img[0..4].try_into().unwrap()), 0x1234_5678);
-        // a ramp the game's way gives the same node as the exact one of its own colours (within rounding)
+        // a ramp the title's way gives the same node as the exact one of its own colours (within rounding)
         let st = [[0.2, 0.4, 0.6]; 4];
         let (plain, pavg) = hc::ramp_node_image(7, &st, &curve);
         let (exact, eavg) = ramp_node_image_exact(7, &hc::bake_ramp(&st).0, &curve);

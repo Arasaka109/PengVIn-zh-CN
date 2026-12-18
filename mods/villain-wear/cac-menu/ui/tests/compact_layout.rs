@@ -113,7 +113,12 @@ fn extra_width_goes_to_the_stage_not_the_ui() {
         let (ga, gb) = (a.geo(), b.geo());
         assert_eq!(ga.panel.w, gb.panel.w, "the panel keeps its width");
         assert_eq!(ga.rail.w, gb.rail.w, "the rail keeps its width");
-        assert!(gb.centre.w > ga.centre.w + 100.0, "the stage gets the extra width: {} vs {}", gb.centre.w, ga.centre.w);
+        // ultrawide: the shell stays in a centred 16:9 span and the world shows edge-to-edge in the wings beside it
+        // (5e892e3b3), so the extra width becomes the two equal wings, not a wider stage
+        assert!((gb.centre.w - ga.centre.w).abs() < 1.5, "the shell keeps its 16:9 width: {} vs {}", gb.centre.w, ga.centre.w);
+        let (_, dwb, _) = b.fit(ww, wh);
+        assert!(gb.rail.x > 100.0, "the extra width becomes a left wing: {}", gb.rail.x);
+        assert!((gb.rail.x - (dwb - gb.panel.right())).abs() < 1.5, "the wings are equal: {} vs {}", gb.rail.x, dwb - gb.panel.right());
         assert_eq!(a.fit(w, h).0, b.fit(ww, wh).0, "same height, same scale");
     }
 }

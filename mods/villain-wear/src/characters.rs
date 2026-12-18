@@ -80,7 +80,7 @@ pub fn import(catalog: &Catalog) -> (Vec<(String, Appearance)>, Vec<String>) {
     (out, notes)
 }
 
-/// The game's tint palettes for the Fur tab's zone colours: villain-wear-fur-palette.tsv beside the DLL (built
+/// The title's tint palettes for the Fur tab's zone colours: villain-wear-fur-palette.tsv beside the DLL (built
 /// locally by tools/furmat/tint_palettes.py --menu from the user's own files). Missing or unreadable: empty table.
 pub fn fur_palettes() -> cac_core::fur_palette::PaletteTable {
     const FILE: &str = "villain-wear-fur-palette.tsv";
@@ -98,7 +98,7 @@ pub fn fur_list() -> Vec<u32> {
     v
 }
 
-/// Items the game does not load by default: villain-wear-unavailable.tsv beside the DLL (findings/DQ-unloaded-packs.md).
+/// Items the title does not load by default: villain-wear-unavailable.tsv beside the DLL (findings/DQ-unloaded-packs.md).
 /// Missing: none (every card shown and previewable as before).
 pub fn unavailable_list() -> cac_core::unavailable::Unavailable {
     let file = cac_core::unavailable::FILE;
@@ -107,7 +107,7 @@ pub fn unavailable_list() -> cac_core::unavailable::Unavailable {
     let mut ids: Vec<u32> = t.keys().copied().collect();
     ids.sort_unstable();
     log(&format!(
-        "unavailable: {} items the game does not load, hidden unless \"Show unavailable\", never previewed, from {file}: {ids:08x?}{}",
+        "unavailable: {} items the title does not load, hidden unless \"Show unavailable\", never previewed, from {file}: {ids:08x?}{}",
         t.len(),
         if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }
     ));

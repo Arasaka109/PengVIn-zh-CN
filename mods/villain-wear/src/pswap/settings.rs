@@ -1,10 +1,10 @@
-//! The mod's settings: `protagonist-swap.ini` beside the DLL, read again every second while the game
+//! The mod's settings: `protagonist-swap.ini` beside the DLL, read again every second while the title
 //! runs, and set from the F5 menu (which writes the file). For each of the two leads: which
 //! character's look they wear, and which of that character's looks.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wardrobe {
@@ -14,15 +14,14 @@ pub enum Wardrobe {
 }
 
 /// A character a lead can wear the look of: the name in the file, the name in the menu, and the
-/// game's 64-bit key of the character's model (0: the lead as the game has them). The keys are
+/// title's 64-bit key of the character's model (0: the lead as the title has them). The keys are
 /// those of Menyoo DX12 3.1.0's names.json (MIT), whose keys for cs_vicki and the two leads are
 /// the ones this mod had already.
+#[derive(Clone, Copy)]
 pub struct Character {
     pub id: &'static str,
     pub name: &'static str,
     pub key: u64,
-    /// b'f' a woman, b'm' a man, b'?' not told by the name; 0 for the lead.
-    pub kind: u8,
 }
 
 /// The leads: 0 Lucia, 1 Jason.
@@ -43,24 +42,14 @@ const OWN_KIND: [u8; LEADS] = [b'f', b'm'];
 pub const LEAD_KEYS: [u64; LEADS] = [0x6b13_b6b4_3f95_9856, 0xfbf1_dae4_1545_b75d];
 static ROSTERS: [OnceLock<Vec<Character>>; LEADS] = [OnceLock::new(), OnceLock::new()];
 
-/// The groups of a lead's list, in the list's order.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Group {
-    Own,
-    Main,
-    Same,
-    Unknown,
-    Other,
-}
-
 /// The characters offered for a lead: the lead, the main cast, then all the others by group.
 pub fn roster(lead: usize) -> &'static [Character] {
     ROSTERS[lead].get_or_init(|| {
         let all = super::roster::ALL;
-        let make = |c: &(&'static str, &'static str, u64, u8)| Character { id: c.0, name: c.1, key: c.2, kind: c.3 };
-        let mut list = vec![Character { id: ["lucia", "jason"][lead], name: ["Lucia (herself)", "Jason (himself)"][lead], key: 0, kind: 0 }];
+        let make = |c: &(&'static str, &'static str, u64, u8)| Character { id: c.0, name: c.1, key: c.2 };
+        let mut list = vec![Character { id: ["lucia", "jason"][lead], name: ["Lucia (herself)", "Jason (himself)"][lead], key: 0 }];
         list.extend(TESTED[lead].iter().filter_map(|id| all.iter().find(|c| c.0 == *id)).map(make));
-        list.push(Character { id: ["jason", "lucia"][lead], name: ["Jason", "Lucia"][lead], key: LEAD_KEYS[1 - lead], kind: OWN_KIND[1 - lead] });
+        list.push(Character { id: ["jason", "lucia"][lead], name: ["Jason", "Lucia"][lead], key: LEAD_KEYS[1 - lead] });
         let rest = |kind: u8| all.iter().filter(move |c| c.3 == kind && !TESTED[lead].contains(&c.0));
         let other = if lead == 0 { b'm' } else { b'f' };
         list.extend(rest(OWN_KIND[lead]).map(make));
@@ -68,37 +57,6 @@ pub fn roster(lead: usize) -> &'static [Character] {
         list.extend(rest(other).map(make));
         list
     })
-}
-
-/// The group of the character at `index` of a lead's list.
-pub fn group(lead: usize, index: usize) -> Group {
-    let list = roster(lead);
-    let kind = list[index.min(list.len() - 1)].kind;
-    if index == 0 {
-        Group::Own
-    } else if index <= TESTED[lead].len() + 1 {
-        Group::Main
-    } else if kind == OWN_KIND[lead] {
-        Group::Same
-    } else if kind == b'?' {
-        Group::Unknown
-    } else {
-        Group::Other
-    }
-}
-
-/// How many of a lead's list Left and Right step through on the "plays as" row: the lead and
-/// the main cast. Everyone else is reached through the picker.
-pub fn quick(lead: usize) -> usize {
-    2 + TESTED[lead].len()
-}
-
-/// Whether the character at `index` of a lead's list is of the other kind than the lead (a man
-/// for Lucia, a woman for Jason), as far as the names tell: experimental on the lead's skeleton.
-pub fn other_kind(lead: usize, index: usize) -> bool {
-    let list = roster(lead);
-    let kind = list[index.min(list.len() - 1)].kind;
-    index != 0 && kind != b'?' && kind != OWN_KIND[lead]
 }
 
 /// The characters a lead was last given in the picker (ids, newest first, five at most), kept
@@ -163,16 +121,6 @@ fn parse_menu_key(v: &str) -> Option<u16> {
     key_allowed(k).then_some(k)
 }
 
-/// Sets the menu key (from the menu's "Menu key" row) and writes the file.
-pub fn set_menu_key(k: u16) {
-    if !key_allowed(k) {
-        return;
-    }
-    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    MENU_KEY.store(k, Relaxed);
-    save();
-}
-
 pub fn moves(lead: usize) -> u8 {
     MOVES[lead].load(Relaxed).min(2)
 }
@@ -198,18 +146,6 @@ fn lend_extra_text() -> String {
     lend_extra().iter().map(|o| format!("{o:x}")).collect::<Vec<_>>().join(", ")
 }
 
-pub fn set_moves(lead: usize, moves: u8) {
-    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    MOVES[lead].store(moves.min(2), Relaxed);
-    save();
-}
-
-/// The places in a lead's list of the characters last picked for them.
-pub fn recent(lead: usize) -> Vec<usize> {
-    let ids = RECENT.lock().map(|r| r[lead].clone()).unwrap_or_default();
-    ids.iter().filter_map(|id| roster(lead).iter().position(|c| c.id == *id)).collect()
-}
-
 fn recent_text(lead: usize) -> String {
     RECENT.lock().map(|r| r[lead].join(", ")).unwrap_or_default()
 }
@@ -229,7 +165,7 @@ static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// On unless the file says off: Lucia's 2 (`Auto` = `wardrobe = on`, blocks outfits made for Lucia herself so spawn
 /// keeps the swapped character), Jason's 1 (`On`), matching upstream Protagonist Swap.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
-/// Per lead: a story character was just picked in the model menu (Apply), so the game's own outfits stay off the
+/// Per lead: a story character was just picked in the model menu (Apply), so the title's own outfits stay off the
 /// look until the owner turns the wardrobe on or picks a look in the menu. This session only: never written to the
 /// file, so `wardrobe = always` in it still applies at the next start.
 static PICK_HOLD: [AtomicBool; LEADS] = [const { AtomicBool::new(false) }; LEADS];
@@ -255,15 +191,35 @@ pub fn character_index(lead: usize) -> usize {
     CHARACTER[lead].load(Relaxed).min(roster(lead).len() - 1)
 }
 
-pub fn character(lead: usize) -> &'static Character {
-    &roster(lead)[character_index(lead)]
+/// A person of any model a lead wears instead of a roster character (Villain Wear's random character, owner 12-16):
+/// its model key, 0 = none. Set by `<lead> = 0x<key>` in the file.
+static PERSON: [AtomicU64; LEADS] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub fn character(lead: usize) -> Character {
+    match PERSON[lead].load(Relaxed) {
+        0 => roster(lead)[character_index(lead)],
+        key => Character { id: "person", name: "this person", key },
+    }
+}
+
+/// The file's value for a lead's character: a roster id, or the person's key.
+fn character_text(lead: usize) -> String {
+    match PERSON[lead].load(Relaxed) {
+        0 => character(lead).id.to_string(),
+        key => format!("{key:#018x}"),
+    }
+}
+
+/// `0x<hex>` as a model key.
+fn person_key(v: &str) -> Option<u64> {
+    u64::from_str_radix(v.strip_prefix("0x")?, 16).ok().filter(|k| *k != 0)
 }
 
 pub fn look(lead: usize) -> usize {
     LOOK[lead].load(Relaxed)
 }
 
-/// Whether the game's own composed outfits (its wardrobe, barber, shops, a save's) go on a
+/// Whether the title's own composed outfits (its wardrobe, barber, shops, a save's) go on a
 /// lead who wears a character. AUTO is Lucia's only; for Jason it counts as ON.
 /// What is in force now: the file's value, OFF while a pick in the model menu holds the look ([`hold_pick`]).
 pub fn wardrobe(lead: usize) -> Wardrobe {
@@ -280,7 +236,7 @@ pub fn wardrobe_saved(lead: usize) -> Wardrobe {
 }
 
 /// The wardrobe in force: a pick hold only clamps Lucia's `always` (`Wardrobe::On`) down to `Auto` (`wardrobe = on`)
-/// so Lucia's own story outfits cannot overwrite the swapped character, while in-game stores, barber, and home wardrobe
+/// so Lucia's own story outfits cannot overwrite the swapped character, while in-title stores, barber, and home wardrobe
 /// stay editable by default for both Lucia (`Auto`) and Jason (`On`).
 fn held_over(lead: usize, saved: Wardrobe, hold: bool) -> Wardrobe {
     if hold && lead == 0 && saved == Wardrobe::On {
@@ -291,7 +247,7 @@ fn held_over(lead: usize, saved: Wardrobe, hold: bool) -> Wardrobe {
 }
 
 /// Villain Wear 12-13 (owner): Apply of a story character in the model menu. The look picked must be what the lead
-/// wears, also with `wardrobe = always` (the game re-dressed Lucia in its own outfits seconds after Apply). The game's
+/// wears, also with `wardrobe = always` (the title re-dressed Lucia in its own outfits seconds after Apply). The title's
 /// wardrobe stays off for this lead, this session only, until the owner switches the wardrobe on in the menu or picks
 /// a look there ([`set_wardrobe`], [`set_look`]).
 pub fn hold_pick(lead: usize) {
@@ -300,7 +256,7 @@ pub fn hold_pick(lead: usize) {
     }
 }
 
-/// Whether the game's own outfits are held off at spawn: Lucia (`lead == 0`) plays a story character (`character_key`
+/// Whether the title's own outfits are held off at spawn: Lucia (`lead == 0`) plays a story character (`character_key`
 /// not 0, keeping her own model and wearing the look) and the file's wardrobe lets every game outfit win (`always`,
 /// stored as `Wardrobe::On`). Jason's `jason_wardrobe = on` also parses as `Wardrobe::On` (he has no `Auto`), so he
 /// must not be held off at startup. Without this for Lucia the save's own outfit (made for Lucia herself) went on
@@ -326,14 +282,14 @@ pub fn swap_places() -> bool {
 }
 
 const HEAD: &str = "\
-; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
-; F5 in the game opens the menu, where all of these are set; its changes are written here.
-; mod: on, or off (both leads as the game has them).
+; The Protagonist Swap mod (standalone DLL). Read again while the title runs.
+; F5 in the title opens the menu, where all of these are set; its changes are written here.
+; mod: on, or off (both leads as the title has them).
 ; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
-; wardrobe: off (always the look above), on (the game's wardrobe, barber and shops on Lucia, not outfits made for Lucia herself) or always (every game outfit, also her own).
+; wardrobe: off (always the look above), on (the title's wardrobe, barber and shops on Lucia, not outfits made for Lucia herself) or always (every game outfit, also her own).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
-; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
+; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the title has them.
 ; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
 ; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
@@ -350,10 +306,10 @@ fn text_now() -> String {
     format!(
         "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
-        character(0).id,
+        character_text(0),
         look(0),
         match wardrobe_saved(0) { Wardrobe::Off => "off", Wardrobe::On => "always", Wardrobe::Auto => "on" },
-        character(1).id,
+        character_text(1),
         look(1),
         if wardrobe_saved(1) == Wardrobe::Off { "off" } else { "on" },
         if swap_places() { "on" } else { "off" },
@@ -386,13 +342,27 @@ fn summary() -> String {
 
 /// Reads the file (writing one if there is none). Returns a line for the log when something
 /// changed.
+/// Modification time and length of the settings file as last read or written by us.
+static SEEN: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+
+fn stamp_of(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 pub fn reload() -> Option<String> {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     let path = file()?;
     if !path.exists() {
         let _ = std::fs::write(&path, text_now());
     }
+    // Unchanged since our own last read or write: nothing to parse (the hand-edit reload runs every second).
+    let stamp = stamp_of(&path);
+    if stamp.is_some() && *SEEN.lock().unwrap_or_else(|e| e.into_inner()) == stamp {
+        return None;
+    }
     let text = std::fs::read_to_string(&path).ok()?;
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     let before = summary();
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or("").trim();
@@ -407,7 +377,7 @@ pub fn reload() -> Option<String> {
                     // "on" is what "auto" was (and "auto" is still read): the menu has
                     // only OFF and ON for Lucia since 0.6.0.
                     "on" | "1" | "auto" => 2,
-                    // Villain Wear 12-12 (owner): the game's wardrobe, barber and shops always win on Lucia,
+                    // Villain Wear 12-12 (owner): the title's wardrobe, barber and shops always win on Lucia,
                     // also an outfit made for Lucia herself
                     "always" | "2" => 1,
                     _ => 0,
@@ -462,14 +432,13 @@ pub fn reload() -> Option<String> {
                     LOOK[1].store(n, Relaxed);
                 }
             }
-            "lucia" => {
-                if let Some(i) = named(0) {
-                    CHARACTER[0].store(i, Relaxed);
-                }
-            }
-            "jason" => {
-                if let Some(i) = named(1) {
-                    CHARACTER[1].store(i, Relaxed);
+            "lucia" | "jason" => {
+                let lead = usize::from(k == "jason");
+                if let Some(i) = named(lead) {
+                    CHARACTER[lead].store(i, Relaxed);
+                    PERSON[lead].store(0, Relaxed);
+                } else if let Some(key) = person_key(&v) {
+                    PERSON[lead].store(key, Relaxed);
                 }
             }
             _ => {}
@@ -497,7 +466,7 @@ pub fn reload() -> Option<String> {
 
 /// The menu's changes: applied at once and written to the file, so the next start keeps them.
 ///
-/// Picks a preset look for `lead` while keeping in-game wardrobe/stores editable (`Auto` for Lucia, `On` for Jason).
+/// Picks a preset look for `lead` while keeping in-title wardrobe/stores editable (`Auto` for Lucia, `On` for Jason).
 /// If Lucia had `always` (`Wardrobe::On`), `hold_pick` clamps it to `Auto` (`wardrobe = on`) for this session so
 /// Lucia's own story outfits never overwrite the picked character while stores, barber, and home wardrobe stay open.
 pub fn set_look(lead: usize, n: usize) {
@@ -512,9 +481,11 @@ pub fn set_look(lead: usize, n: usize) {
 }
 
 /// Another character for a lead: their looks are numbered anew, so the look goes back to 0.
+#[cfg(test)]
 pub fn set_character(lead: usize, index: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     CHARACTER[lead].store(index.min(roster(lead).len() - 1), Relaxed);
+    PERSON[lead].store(0, Relaxed);
     LOOK[lead].store(0, Relaxed);
     if character(lead).key != 0 {
         SWAPPED[lead].store(true, Relaxed);
@@ -542,21 +513,124 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
     save();
 }
 
-pub fn set_body(lead: usize, theirs: bool) {
-    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    BODY[lead].store(theirs, Relaxed);
-    save();
-}
-
-pub fn set_swap_places(on: bool) {
-    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    PLACES.store(on, Relaxed);
-    save();
-}
-
 pub fn set_restore(off: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     RESTORE.store(off, Relaxed);
+    save();
+}
+
+/// A lead plays as `id`, in memory and in the file: a roster id (as `lucia = <id>` in the file), the lead's own name
+/// (plays as themself), or a person key `0x...`. Does what [`reload`] does for that line, and what a pick in the model
+/// menu does: the look goes back to 0, the lead has played as another, the picked character leads the recent list, and
+/// the title's own outfits stay off the look this session ([`hold_pick`]).
+pub fn set_by_id(lead: usize, id: &str) -> Result<(), String> {
+    if lead >= LEADS {
+        return Err(format!("no lead {lead}"));
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    apply_id(lead, id)?;
+    save();
+    Ok(())
+}
+
+/// [`set_by_id`] without the lock and the write.
+fn apply_id(lead: usize, id: &str) -> Result<(), String> {
+    let v = id.trim().to_ascii_lowercase();
+    if let Some(i) = roster(lead).iter().position(|c| c.id == v) {
+        CHARACTER[lead].store(i, Relaxed);
+        PERSON[lead].store(0, Relaxed);
+    } else if let Some(key) = person_key(&v) {
+        PERSON[lead].store(key, Relaxed);
+    } else {
+        return Err(format!("unknown character `{id}`"));
+    }
+    LOOK[lead].store(0, Relaxed);
+    let who = character(lead);
+    PICK_HOLD[lead].store(who.key != 0, Relaxed);
+    if who.key != 0 {
+        SWAPPED[lead].store(true, Relaxed);
+        if who.id != "person" {
+            if let Ok(mut r) = RECENT.lock() {
+                r[lead].retain(|x| *x != who.id);
+                r[lead].insert(0, who.id);
+                r[lead].truncate(5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A lead plays as the person of `key` on that person's own body (`<lead>_body = theirs`).
+pub fn set_person_body_theirs(lead: usize, key: u64) -> Result<(), String> {
+    if lead >= LEADS {
+        return Err(format!("no lead {lead}"));
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    apply_id(lead, &format!("{key:#018x}"))?;
+    BODY[lead].store(true, Relaxed);
+    save();
+    Ok(())
+}
+
+/// Everything the menu can change, to put back as it was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    character: [usize; LEADS],
+    person: [u64; LEADS],
+    look: [usize; LEADS],
+    body: [bool; LEADS],
+    wardrobe: [u8; LEADS],
+    pick_hold: [bool; LEADS],
+    swapped: [bool; LEADS],
+    recent: [Vec<&'static str>; LEADS],
+    restore: bool,
+}
+
+impl Snapshot {
+    /// Lead `lead` as themself (their own roster entry, first look), in this copy only: the live settings stay.
+    pub fn as_themself(&mut self, lead: usize) -> Result<(), String> {
+        let own = ["lucia", "jason"].get(lead).ok_or_else(|| format!("no lead {lead}"))?;
+        let i = roster(lead).iter().position(|c| c.id == *own).ok_or_else(|| format!("`{own}` not in the roster"))?;
+        self.character[lead] = i;
+        self.person[lead] = 0;
+        self.look[lead] = 0;
+        self.pick_hold[lead] = false;
+        Ok(())
+    }
+}
+
+pub fn snapshot() -> Snapshot {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    Snapshot {
+        character: std::array::from_fn(|i| CHARACTER[i].load(Relaxed)),
+        person: std::array::from_fn(|i| PERSON[i].load(Relaxed)),
+        look: std::array::from_fn(|i| LOOK[i].load(Relaxed)),
+        body: std::array::from_fn(|i| BODY[i].load(Relaxed)),
+        wardrobe: std::array::from_fn(|i| WARDROBE[i].load(Relaxed)),
+        pick_hold: std::array::from_fn(|i| PICK_HOLD[i].load(Relaxed)),
+        swapped: std::array::from_fn(|i| SWAPPED[i].load(Relaxed)),
+        recent: RECENT.lock().map(|r| r.clone()).unwrap_or_default(),
+        restore: RESTORE.load(Relaxed),
+    }
+}
+
+/// Puts `s` back in memory and the file. A lead whose character, person or look changes is dressed again by the
+/// swap's tick, which sees the change as it does one made by the file ([`wears::tick_now`]).
+pub fn restore_snapshot(s: &Snapshot) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    for lead in 0..LEADS {
+        CHARACTER[lead].store(s.character[lead], Relaxed);
+        PERSON[lead].store(s.person[lead], Relaxed);
+        LOOK[lead].store(s.look[lead], Relaxed);
+        BODY[lead].store(s.body[lead], Relaxed);
+        WARDROBE[lead].store(s.wardrobe[lead], Relaxed);
+        PICK_HOLD[lead].store(s.pick_hold[lead], Relaxed);
+        SWAPPED[lead].store(s.swapped[lead], Relaxed);
+    }
+    if let Ok(mut r) = RECENT.lock() {
+        *r = s.recent.clone();
+    }
+    RESTORE.store(s.restore, Relaxed);
     save();
 }
 
@@ -565,14 +639,32 @@ pub fn set_restore(off: bool) {
 fn save() {
     let Some(path) = file() else { return };
     let tmp = path.with_extension("ini.new");
-    if std::fs::write(&tmp, text_now()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if std::fs::write(&tmp, text_now()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        // Our own write is not a hand edit: the reload must not read it back.
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = stamp_of(&path);
     }
 }
+
+/// Host tests that write the lead's character (slot 0) hold this, so they do not see each other's picks.
+#[cfg(test)]
+static LEAD0_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod hold_tests {
     use super::*;
+
+    #[test]
+    fn a_person_of_any_model_is_worn_by_key_and_a_roster_pick_takes_its_place() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(person_key("0x937b49e4afc23440"), Some(0x937b_49e4_afc2_3440));
+        assert_eq!(person_key("cs_vicki"), None);
+        assert_eq!(person_key("0x0"), None);
+        PERSON[0].store(0x937b_49e4_afc2_3440, Relaxed);
+        assert_eq!(character(0).key, 0x937b_49e4_afc2_3440);
+        assert_eq!(character_text(0), "0x937b49e4afc23440");
+        set_character(0, 0);
+        assert_eq!(character(0).key, 0, "a roster pick (here Lucia herself) ends the person");
+    }
 
     #[test]
     fn a_pick_hold_clamps_lucia_always_to_auto_and_keeps_stores_editable() {
@@ -598,7 +690,7 @@ mod hold_tests {
         assert_eq!(wardrobe(1), Wardrobe::On);
         hold_pick(1);
         set_look(1, 3);
-        assert_eq!(wardrobe(1), Wardrobe::On, "picking a look keeps in-game stores/wardrobe editable");
+        assert_eq!(wardrobe(1), Wardrobe::On, "picking a look keeps in-title stores/wardrobe editable");
         assert!(!PICK_HOLD[1].load(Relaxed));
         hold_pick(7);
     }
@@ -606,7 +698,7 @@ mod hold_tests {
     #[test]
     fn spawn_holds_a_story_character_under_wardrobe_always_only() {
         assert!(startup_hold(0, 0x1234, Wardrobe::On));
-        assert!(!startup_hold(0, 0, Wardrobe::On), "the lead as themselves: the game's wardrobe stays");
+        assert!(!startup_hold(0, 0, Wardrobe::On), "the lead as themselves: the title's wardrobe stays");
         assert!(!startup_hold(0, 0x1234, Wardrobe::Off));
         assert!(!startup_hold(0, 0x1234, Wardrobe::Auto), "Auto already keeps Lucia's own outfits off");
     }
@@ -620,3 +712,37 @@ mod hold_tests {
         assert!(startup_hold(0, 0x1234, Wardrobe::On), "Lucia with wardrobe = always and a swapped character is held off at startup");
     }
 }
+
+#[cfg(test)]
+mod by_id_tests {
+    use super::*;
+
+    #[test]
+    fn set_by_id_reads_ids_names_and_keys_and_a_snapshot_puts_them_back() {
+        let _lead0 = LEAD0_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_g);
+        let before = snapshot();
+        assert!(set_by_id(0, "no_such_person").is_err());
+        assert!(set_by_id(0, "0x0").is_err());
+        assert!(set_by_id(0, " Mandy ").is_ok());
+        assert_eq!(character(0).id, "mandy");
+        assert_eq!(look(0), 0);
+        assert!(swapped(0));
+        assert_eq!(recent_text(0).split(", ").next(), Some("mandy"));
+        assert!(set_by_id(0, "0x937b49e4afc23440").is_ok());
+        assert_eq!(character(0).key, 0x937b_49e4_afc2_3440);
+        assert!(set_by_id(0, "lucia").is_ok());
+        assert_eq!(character(0).key, 0, "the lead's own name plays as themself");
+        let mid = snapshot();
+        assert!(set_person_body_theirs(1, 0x937b_49e4_afc2_3440).is_ok());
+        assert_eq!(character(1).key, 0x937b_49e4_afc2_3440);
+        assert!(BODY[1].load(Relaxed));
+        assert_ne!(snapshot(), mid);
+        restore_snapshot(&mid);
+        assert_eq!(snapshot(), mid);
+        restore_snapshot(&before);
+        assert_eq!(snapshot(), before);
+    }
+}
+

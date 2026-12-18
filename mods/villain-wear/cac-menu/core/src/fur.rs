@@ -1,10 +1,10 @@
 //! Fur / mascot items (owner 12-11: "Make the fur items unisex"): every item of `villain-wear-furry.tsv` is offered on
 //! both bodies, whatever the item's rig. Most of them exist only for the male rig (garment_*novelty_mr1_*,
-//! costumeanimal_mr1_*); where the game also has the female-rig piece of the same design, the two are TWINS: the menu
-//! shows them as one card (same name) and the takeover uses the twin when the game says the picked one does not fit the
+//! costumeanimal_mr1_*); where the title also has the female-rig piece of the same design, the two are TWINS: the menu
+//! shows them as one card (same name) and the takeover uses the twin when the title says the picked one does not fit the
 //! body (`crossfit`).
 //!
-//! Twins (agent B 12-11, game data read only: metaped records of packs.rpf and its 0DRP pack tables, drawable names via
+//! Twins (agent B 12-11, title data read only: metaped records of packs.rpf and its 0DRP pack tables, drawable names via
 //! tools/meshrender, colour bytes via tools/furmat; findings/DC-furry-items.md): same mesh number on the other rig and
 //! the same tint bytes and zone texture (PROVEN equal bytes), or (onesie) the same material override key (INFERRED).
 
@@ -20,8 +20,8 @@ pub const TWINS: [(u32, u32); 5] = [
 /// Female-rig fur pieces with no male twin (costumeanimal_fr1_000 plain onesie).
 pub const FEMALE_ONLY: [u32; 1] = [0xc620_dae0];
 
-/// A fur piece made for the male rig only (no female-rig version in the game data, DC-furry-items.md): it is put on a
-/// female body anyway, and the menu marks its card "male fit only".
+/// A fur piece made for the male rig only (no female-rig version in the title data, DC-furry-items.md): it is put on a
+/// female body anyway, where the fur remesh fits it.
 pub fn male_rig_only(item: u32) -> bool {
     !FEMALE_ONLY.contains(&item) && !TWINS.iter().any(|&(_, f)| f == item) && twin(item).is_none()
 }
@@ -32,24 +32,24 @@ pub fn twin(item: u32) -> Option<u32> {
 }
 
 /// The piece of a twin pair made for this body's rig (owner 12-12: a female body got the male-rig mesh, the unisex
-/// list made the game's fit check pass so the misfit twin swap never ran). `female`: the body is female.
+/// list made the title's fit check pass so the misfit twin swap never ran). `female`: the body is female.
 /// None = keep `item` (no twin, or it is already the body's rig).
 pub fn rig_twin(item: u32, female: bool) -> Option<u32> {
     TWINS.iter().find_map(|&(m, f)| if female && m == item { Some(f) } else if !female && f == item { Some(m) } else { None })
 }
 
-/// What the takeover does with a fur pick the game says does not fit the body.
+/// What the takeover does with a fur pick the title says does not fit the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossFit {
     /// Not a fur item: refused as before.
     Refuse,
     /// The twin fits: show it instead.
     UseTwin(u32),
-    /// No fitting twin: put it on anyway (the game may still refuse it; logged).
+    /// No fitting twin: put it on anyway (the title may still refuse it; logged).
     Apply,
 }
 
-/// `is_fur`: the item is on the fur list; `twin_fits`: the game's fit answer for its twin (None: no twin, or no answer).
+/// `is_fur`: the item is on the fur list; `twin_fits`: the title's fit answer for its twin (None: no twin, or no answer).
 pub fn crossfit(item: u32, is_fur: bool, twin_fits: Option<bool>) -> CrossFit {
     if !is_fur {
         return CrossFit::Refuse;

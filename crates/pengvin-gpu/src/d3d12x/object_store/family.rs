@@ -341,7 +341,16 @@ impl Store {
             .strip_prefix(&self.domain)?;
         let (stamp, pairs) = record.split_at_checked(32)?;
         let cache = &crate::settings::settings().cache;
-        if !first_use::stamp_matches(cache, precompile::COMPLETE, stamp.try_into().ok()?)
+        let legacy = || {
+            std::fs::read(super::objects_in(cache).join("precompile-complete.stamp")).is_ok_and(|data| {
+                match data.strip_prefix(stamp) {
+                    Some([0]) => true,
+                    Some([1]) => super::super::descriptors::indexed::literals_intact(&super::shaders_in(cache)),
+                    _ => false,
+                }
+            })
+        };
+        if (!first_use::stamp_matches(cache, precompile::COMPLETE, stamp.try_into().ok()?) && !legacy())
             || pairs.is_empty()
             || !pairs.len().is_multiple_of(64)
         {

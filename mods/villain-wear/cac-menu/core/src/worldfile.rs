@@ -3,7 +3,7 @@
 //!
 //! Rules (they are the safety argument):
 //! - `save` writes atomically (new file, then rename): the old record survives a failed write.
-//! - `load` hands the machine a record ONLY if it was written by an EARLIER run of the game (`boot_id` differs): a
+//! - `load` hands the machine a record ONLY if it was written by an EARLIER run of the title (`boot_id` differs): a
 //!   record of this very run is a live session, not a crash. A record of this run is left alone and reported as
 //!   absent. A corrupt, truncated or oversized file is an error and is NOT deleted (the caller decides); the
 //!   machine then writes nothing to the world.
@@ -20,7 +20,7 @@ use crate::worldrec::{self, WorldRecord as FileRecord};
 
 pub struct FileRecordStore {
     path: PathBuf,
-    /// A random id of this run of the game.
+    /// A random id of this run of the title.
     boot_id: u64,
 }
 

@@ -1,5 +1,5 @@
 //! Appearance swap, pure part (owner 12-11: "Become this character" = wear the character's whole look and stay Jason or
-//! Lucia; first use: Lucia permanently wears Vicki's look 0; findings/DV-appearance-swap.md). No game access here: the
+//! Lucia; first use: Lucia permanently wears Vicki's look 0; findings/DV-appearance-swap.md). No title access here: the
 //! config line, the per-lead state file, which worn pieces make a person who they are, the watcher's decisions and its
 //! bounds, and the restore check. `appearance.rs` is the live side.
 //!
@@ -23,7 +23,7 @@ pub const STATE_FILE: &str = "villain-wear-appearance.txt";
 pub const STATE_MAX_BYTES: u64 = 256 * 1024;
 
 /// Watcher bounds (Kerosene wearlook.cpp values; 12-13 Kerosene 0.11.1, #116/#119/#123: one read a second, and more
-/// than 4 put-backs in 5 minutes pause it, was twice a second and 5 a minute: its rebuild loops stalled the game).
+/// than 4 put-backs in 5 minutes pause it, was twice a second and 5 a minute: its rebuild loops stalled the title).
 /// The guard's limiter shares the window.
 pub const EVERY_MS: u64 = 1_000;
 pub const AGAIN_AFTER_MS: u64 = 3_000;
@@ -44,7 +44,7 @@ pub const GIVE_UP_MS: u64 = 10_000;
 pub const SETTLE_EVERY_MS: u64 = 200;
 pub const SETTLE_STILL: u32 = 3;
 pub const SETTLE_MS: u64 = 4_000;
-/// After a failed put-on (the look's model not in the game's list yet, its files late): tried again after 5 s, then
+/// After a failed put-on (the look's model not in the title's list yet, its files late): tried again after 5 s, then
 /// longer, at most every 60 s, so a look that cannot go on does not fill the log.
 pub fn retry_after_ms(fails_in_a_row: u32) -> u64 {
     (5_000u64 << fails_in_a_row.saturating_sub(1).min(4)).min(60_000)
@@ -96,7 +96,7 @@ impl Lead {
     pub const ALL: [Lead; 2] = [Lead::Lucia, Lead::Jason];
 }
 
-/// One lead's look: a model's own look `look` (0-based, the game's order).
+/// One lead's look: a model's own look `look` (0-based, the title's order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub model: u64,
@@ -310,7 +310,7 @@ pub fn learn(before: &[u32], samples: &[Vec<(u32, u32)>], skip_hair: bool) -> Le
                 continue;
             }
             brought.push(i);
-            // Kerosene 0.11.1 (#116): skin detail and make-up never tell whether the look is on (the game and other
+            // Kerosene 0.11.1 (#116): skin detail and make-up never tell whether the look is on (the title and other
             // mods change them; a missing one made the watcher put the look back again and again)
             if (is_person(c) && !is_skin_detail(c)) || (!skip_hair && is_hair(c)) {
                 expect.push(i);
@@ -332,7 +332,7 @@ pub fn showing(expect: &[u32], worn: &[u32]) -> bool {
 /// Jason's 1.0.2.1 base anatomy IDs (head, upper, lower, face; verified in Modmee `story_body.inc:23-24,115-116`).
 pub const JASON_BODY: [u32; 4] = [0x1ffa_54dc, 0xb9ba_b173, 0x2578_9079, 0x9035_5d25];
 
-/// The lead wears their own body (any of their own body parts): used to tell "the game dressed them again" when the
+/// The lead wears their own body (any of their own body parts): used to tell "the title dressed them again" when the
 /// look's own pieces are not known yet, and to accept a `before` snapshot as theirs.
 pub fn wears_own_body(lead: Lead, worn: &[u32]) -> bool {
     match lead {
@@ -388,9 +388,9 @@ pub struct Watch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub now: u64,
-    /// When the current player ped came under control (a load, a switch): the game is given a moment.
+    /// When the current player ped came under control (a load, a switch): the title is given a moment.
     pub control_since: u64,
-    /// Why the game must be left alone now (loading, faded, a switch, dead, the menu dressing the player...).
+    /// Why the title must be left alone now (loading, faded, a switch, dead, the menu dressing the player...).
     pub blocked: bool,
     /// The look's pieces are on the lead (None: the worn list cannot be read now).
     pub showing: Option<bool>,
@@ -402,7 +402,7 @@ pub enum Decision {
     Hold,
     /// Put the look on: `first` this session (said as appearance_on) or a put-back (appearance_reapplied).
     Apply { first: bool },
-    /// The game keeps undoing it: paused until asked again (appearance_paused).
+    /// The title keeps undoing it: paused until asked again (appearance_paused).
     Pause,
 }
 
@@ -514,7 +514,7 @@ pub fn guard(g: &mut Guard, now: u64, blocked: bool, look_on: Option<bool>) -> G
 // ------------------------------------------------------------------------------------------------ putting a look on
 
 /// The steps of one whole-look dressing (Kerosene looks.cpp timing): files asked for, first try after `FIRST_TRY_MS`
-/// (or once resident), then every `RETRY_EVERY_MS` while the game says not yet, asked again every `ASK_EVERY_MS`,
+/// (or once resident), then every `RETRY_EVERY_MS` while the title says not yet, asked again every `ASK_EVERY_MS`,
 /// given up after `GIVE_UP_MS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dressing {

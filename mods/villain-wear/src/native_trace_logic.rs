@@ -526,7 +526,7 @@ pub fn fmt_anim_params(b: &[u8]) -> Option<String> {
 
 // ------------------------------------------------------------------ filter, dedupe, rate
 
-/// Whether the caller's return address lies in the game's image (a game script's call through the script VM). Calls
+/// Whether the caller's return address lies in the title's image (a game script's call through the script VM). Calls
 /// from VISE (its native trampoline, plugins, our DLL through VISE) return into vise_core.dll: not traced.
 pub fn from_game(ret: usize, base: usize, size: usize) -> bool {
     base != 0 && ret >= base && ret < base.saturating_add(size)

@@ -1,10 +1,10 @@
-//! Garment-capture self-test probes, the game side (findings/BR-probe-build.md). Pure logic, formats and the hat machine
+//! Garment-capture self-test probes, the title side (findings/BR-probe-build.md). Pure logic, formats and the hat machine
 //! are in `probe_logic` (host-tested by dll/probe-pure). Everything here is OFF unless `probe_e0 = on` or `probe_hat = on`
 //! is in villain-wear-render.txt: with both off `configure` returns before writing any file or starting any thread, and
 //! the frame hook's only extra work is one atomic load (`active`).
 //!
-//! Runs on the frame hook thread (call site 0xB0BEE3, the thread that runs the game's frame body; findings/H, BL s1),
-//! inside `guard::guarded`; each game call is guarded again by `live::LiveGame` / `lookup_call`. Memory is read only with
+//! Runs on the frame hook thread (call site 0xB0BEE3, the thread that runs the title's frame body; findings/H, BL s1),
+//! inside `guard::guarded`; each title call is guarded again by `live::LiveGame` / `lookup_call`. Memory is read only with
 //! `mem::bytes` (ReadProcessMemory: an unreadable address is a failed read, never a fault).
 //!
 //! Files beside the DLL: `villain-wear-probe.log` (append, one `VWPROBE/1` line per event, written by a writer thread so the
@@ -69,6 +69,21 @@ pub(crate) fn emit_ext(ev: &str, kv: &[(&str, String)]) {
     emit(ev, kv);
 }
 
+/// Whether `emit` would still send a line (the writer runs and the line budget is not spent). Callers whose detail
+/// text costs a format ask this first (`emit_lazy`).
+fn line_wanted(lines_so_far: usize, writer_running: bool) -> bool {
+    writer_running && lines_so_far <= MAX_LINES
+}
+
+/// `emit_ext(&format!("{prefix}{what}"), [("detail", detail())])`, where neither string is built when the line would
+/// be dropped (no writer, or the budget is spent).
+pub(crate) fn emit_lazy(prefix: &str, what: &str, detail: impl FnOnce() -> String) {
+    if !line_wanted(LINES.load(Relaxed), TX.get().is_some()) {
+        return;
+    }
+    emit(&format!("{prefix}{what}"), &[("detail", detail())]);
+}
+
 /// One `VWPROBE/1` line to the writer thread (never blocks; dropped once the budget is spent).
 fn emit(ev: &str, kv: &[(&str, String)]) {
     let Some(tx) = TX.get() else { return };
@@ -113,7 +128,7 @@ fn fit_text(v: Option<bool>) -> String {
     }
 }
 
-/// The game's own lookup 0x65FB0(type, item), guarded. `Err` = it faulted (then it is not called again).
+/// The title's own lookup 0x65FB0(type, item), guarded. `Err` = it faulted (then it is not called again).
 fn lookup_call(base: usize, mtype: u8, item: u32) -> Result<u64, guard::Fault> {
     // the prologue at this RVA was checked in `configure`; the routine only reads the per-type table
     guard::guarded(|| probe_calls::lookup(base, mtype, item))
@@ -220,7 +235,7 @@ struct Scene {
 
 /// Reads the config and, if a probe switch is on, checks everything that can be checked before the first frame.
 /// Called once by the worker thread, before the frame hook is placed.
-pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hooks_on: bool) {
+pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool) {
     let (cfg, warnings) = ProbeConfig::parse(cfg_text);
     // `recolor_test = on|off` (default off): the one live recolour test, findings/CO-live-recolor.md s5
     crate::recolor_test::configure(base, cfg_text);
@@ -230,6 +245,8 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
     crate::add_items::configure(cfg_text);
     // `pack_hold = on|off` (default on): pack-only items while their owner model is held (findings/DW-pack-hold-build.md)
     crate::pack_hold::configure(cfg_text);
+    crate::portrait_refresh::configure(cfg_text);
+    crate::grillz::configure(cfg_text);
     // `mesh_patch = on|off` (default on): in-memory mesh patch for cross-body retargeted geometry (findings/DZ-mesh-patch.md)
     crate::mesh_patch::configure(cfg_text);
     crate::preview_copy::ENABLED.store(cfg.preview_copy, std::sync::atomic::Ordering::Relaxed);
@@ -238,6 +255,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
     crate::dropped::AUTO_HIDE.store(cfg.auto_hide, std::sync::atomic::Ordering::Relaxed);
     crate::model_swap::ENABLED.store(cfg.model_swap, std::sync::atomic::Ordering::Relaxed);
     crate::noon::ENABLED.store(cfg.noon, std::sync::atomic::Ordering::Relaxed);
+    crate::noon::configure(cfg_text);
     crate::section_cam::ENABLED.store(cfg.section_cam && cfg.preview_copy, std::sync::atomic::Ordering::Relaxed);
     // `body_shape = on|off` (default off): body sliders, findings/CJ-body-shape.integration.patch (needs VISE like preview_copy)
     crate::body_shape::ENABLED.store(cac_body_pure::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
@@ -245,6 +263,8 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
     crate::face_sculpt::ENABLED.store(cac_body_pure::face::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
     // `hair_colour = on|off` (default on): Hair tab any colour, Modmee's colour sets (findings/DY-hair-colour.md; KLVS and Z-ROX)
     crate::hair_colour::configure(cfg_text);
+    // `skin_tone = on|off` (default on): Body tab skin tone, Modmee's skin presets (KLVS and Z-ROX)
+    crate::skin_tone::ENABLED.store(cac_body_pure::skin::parse_config(cfg_text), std::sync::atomic::Ordering::Relaxed);
     crate::tint_test::configure(cfg_text);
     // `fur_capture = on|off` (default off): read-only dump of worn fur items (drawables, strands, skeleton) to fur-capture/
     crate::fur_capture::configure(cfg_text);
@@ -276,7 +296,6 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
             ("probe_e0", if cfg.e0 { "on" } else { "off" }.into()),
             ("probe_hat", if cfg.hat { "on" } else { "off" }.into()),
             ("frame_hook", if frame_hook_on { "on" } else { "off" }.into()),
-            ("character_hooks", if character_hooks_on { "on" } else { "off" }.into()),
             ("e0_every", cfg.e0_every.to_string()),
             ("e0_rounds", cfg.e0_rounds.to_string()),
             ("items_file", cfg.items_file.clone()),
@@ -348,9 +367,7 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
 
     let mut hat = None;
     if cfg.hat {
-        let refuse = if character_hooks_on {
-            Some("character_hooks_on".to_string())
-        } else if cfg.hat_item.is_none() {
+        let refuse = if cfg.hat_item.is_none() {
             Some("no_probe_hat_item".into())
         } else if !bad.is_empty() {
             Some("prologue_mismatch".into())
@@ -403,8 +420,6 @@ pub fn configure(base: usize, cfg_text: &str, frame_hook_on: bool, character_hoo
     if cfg.takeover {
         let refuse = if !cfg.scene {
             Some("probe_scene_off")
-        } else if character_hooks_on {
-            Some("character_hooks_on")
         } else if hat.is_some() {
             Some("probe_hat_on")
         } else if !bad.is_empty() {
@@ -832,7 +847,7 @@ fn game_tls_disp(base: usize) -> Option<usize> {
     host_tls_thunk_disp(&t).map(|d| d as usize)
 }
 
-/// This thread's game thread id as 0x4B40 reads it ([[gs:0x58][0] + 0x1454]), through the safe readers; None if
+/// This thread's title thread id as 0x4B40 reads it ([[gs:0x58][0] + 0x1454]), through the safe readers; None if
 /// unreadable or not yet assigned (0xFFFFFFFF; the probe does not assign one).
 fn game_thread_id(base: usize) -> Option<u32> {
     let tls = crate::frame::teb(0x58);
@@ -941,7 +956,7 @@ fn hat_frame(p: &mut Probe) {
     let raw = RawSignals { pause_byte: mem::u8(base + GAME_PAUSED_BYTE), vehicle_ptr: mem::u64(base + VEHICLE_PTR), ped_ptr: ped_raw, position };
     let obs = p.signals.observe(raw);
     let has_ped = pr.ped != 0;
-    // owner 2026-12-10: the protagonist that loads varies; while the machine still waits (before its first game call
+    // owner 2026-12-10: the protagonist that loads varies; while the machine still waits (before its first title call
     // that changes anything), switch to the alternate hat when the player is the alternate model
     if let (Some(ai), Some(am), Some(k)) = (p.cfg.hat_alt_item, p.cfg.hat_alt_model, pr.model_key) {
         if let Some(h) = p.hat.as_mut() {
@@ -969,7 +984,7 @@ fn hat_frame(p: &mut Probe) {
     let Some(h) = p.hat.as_mut() else { return };
     let item = h.plan.item;
     let fit = match (pr.mtype, p.lookup_ok) {
-        // the game's own lookup, only while the machine still decides (before the first call)
+        // the title's own lookup, only while the machine still decides (before the first call)
         (Some(t), true) if h.phase_name() == "wait" => match lookup_call(base, t, item) {
             Ok(v) => Some(v > 0x1_0000),
             Err(f) => {
@@ -1135,7 +1150,7 @@ fn worn_text(w: &Option<Vec<u32>>) -> String {
     w.as_ref().map_or("unreadable".into(), |v| v.iter().map(|i| format!("{i:08x}")).collect::<Vec<_>>().join(","))
 }
 
-/// Read-only: ReadProcessMemory reads only, no game call, no write.
+/// Read-only: ReadProcessMemory reads only, no title call, no write.
 fn scene_frame(p: &mut Probe) -> bool {
     let ms = now_ms();
     let base = p.base;
@@ -1151,7 +1166,9 @@ fn scene_frame(p: &mut Probe) -> bool {
     // the player
     let pr = read_player(&ProcMem, base);
     sc.player_ped = pr.ped;
-    if let Some(b) = pr.model_key.map(body_of_model).filter(|b| *b != 0) {
+    // any played model, not only the two leads: its body marker says male or female (a swapped-in man kept Lucia's
+    // body here, and with it bras, female twin shoes and hands, and female hair fits)
+    if let Some(b) = pr.model_key.map(body_of_model).filter(|b| *b != 0).or_else(|| pr.mtype.map(body_of_mtype)) {
         PLAYER_BODY.store(b, Relaxed);
     }
     let ppos = (pr.ped != 0).then(|| pos_of(pr.ped)).flatten();
@@ -1402,7 +1419,13 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         }
         _ => player_slots.clone(),
     };
-    let base_worn = base_slots.as_ref().map(|w| items_of(w));
+    let base_worn = base_slots.as_ref().map(|w| {
+        let mut items = items_of(w);
+        if crate::preview_copy::BASE_SRC.load(Acquire) != crate::preview_copy::BASE_PED_PTR {
+            crate::probe_logic::drop_taken_off(&mut items);
+        }
+        items
+    });
     // the parlor copy (owner 12-11, option A: Mandy shows Lucia's tattoos while parlor mode is on): it stands in for the
     // preview copy this tick when `parlor::frame` chooses it; Keep, Undo and Wear stay on Lucia's look book
     let parlor_ped = crate::preview_copy::PARLOR_PED.load(Acquire);
@@ -1440,7 +1463,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     let stand_in = verdict
         .ok()
         .filter(|ped| *ped != pr.ped && pr.ped == player_ped)
-        // owner 12-12: a cap, then shades, flashed on at the game's mirror: with the preview copy on, only our own copy
+        // owner 12-12: a cap, then shades, flashed on at the title's mirror: with the preview copy on, only our own copy
         // (or the parlor stand-in) is ever dressed, never another ped of the player's model (the mirror's)
         .filter(|ped| !crate::preview_copy::ENABLED.load(std::sync::atomic::Ordering::Relaxed) || (copy != 0 && *ped == copy))
         .and_then(|ped| {
@@ -1483,7 +1506,7 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
             }
         }
     };
-    // the menu's "Fits my body": the game's answer for the loaded body, a slice of the catalog per tick
+    // the menu's "Fits my body": the title's answer for the loaded body, a slice of the catalog per tick
     if let (true, Some(ft), Some(mt)) = (scene_tick, FIT_TABLE.get(), pr.mtype) {
         if !ft.step(mt, &mut fit) {
             emit("fit_table_stopped", &[("mtype", mt.to_string())]);
@@ -1522,9 +1545,14 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
         t.command(c, stand_in.as_ref().and_then(|s| s.worn.as_deref()), &mut log);
     }
     let player_model = pr.model_key.unwrap_or(0);
-    crate::coll_dress::PLAYER_MODEL.store(player_model, Relaxed);
+    crate::coll_dress::set_player_model(player_model);
     crate::eye_colour::sync_live_player(player_model);
     crate::addon_host::panels_sync_live_player(player_model);
+    let copy = if copy == 0 && crate::probe_logic::SALON_CAPTURE.load(Relaxed) {
+        stand_in.as_ref().map_or(0, |s| s.ped)
+    } else {
+        copy
+    };
     let mut dress = CollLink { copy, base, cats: &cats };
     t.step(ms, pr.ped, stand_in.as_ref(), &mut fit, &mut p.game, &mut dress, &mut log);
     // Wear (player_wear) puts on exactly the base look the menu built: the player's outfit plus every keep
@@ -1552,5 +1580,32 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool) {
     p.cap_takeover_due = shown;
     if due && p.cfg.capture {
         capture_now(p, "takeover_shown");
+    }
+}
+
+#[cfg(test)]
+mod lazy_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_wanted_only_while_the_writer_runs_and_the_budget_lasts() {
+        assert!(line_wanted(0, true));
+        assert!(line_wanted(MAX_LINES, true), "the log_limit line itself is still sent");
+        assert!(!line_wanted(MAX_LINES + 1, true));
+        assert!(!line_wanted(0, false));
+    }
+
+    #[test]
+    fn a_dropped_line_never_builds_its_detail() {
+        // no writer runs in unit tests: the line would be dropped
+        assert!(TX.get().is_none());
+        let built = std::cell::Cell::new(0);
+        for _ in 0..1000 {
+            emit_lazy("hair_colour_", "set", || {
+                built.set(built.get() + 1);
+                format!("target {} hair {:08x}", 1, 2)
+            });
+        }
+        assert_eq!(built.get(), 0);
     }
 }

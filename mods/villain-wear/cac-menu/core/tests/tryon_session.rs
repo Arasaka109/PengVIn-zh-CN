@@ -576,7 +576,7 @@ fn refused_submissions_count_as_failures() {
     let g = shows(&try_on(&mut s, 2, 0))[0].0;
     let c = s.refused(g, 10);
     assert_eq!(s.status(), S::Failed(p(2)));
-    assert!(shows(&c).is_empty(), "the game was never touched: nothing to restore");
+    assert!(shows(&c).is_empty(), "the title was never touched: nothing to restore");
     assert!(s.safe_to_save() == false && s.preview_piece() == Some(p(2)));
     s.input(I::HoverEnd, 20);
     s.tick(20 + DEBOUNCE_MS);

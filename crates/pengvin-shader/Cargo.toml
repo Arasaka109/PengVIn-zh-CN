@@ -23,3 +23,6 @@ pengvin-core.workspace = true
 
 [lints]
 workspace = true
+
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }

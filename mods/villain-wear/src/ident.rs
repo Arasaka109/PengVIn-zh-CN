@@ -1,5 +1,5 @@
 //! Which executable this is, before any fixed-address hook is placed. Pure (a byte reader in, a verdict out) so it is
-//! host-tested (`wears-pure`). The game is `game_scarlett_master.exe` of the Xbox version 1.0.2.1.
+//! host-tested (`wears-pure`). The title is `game_scarlett_master.exe` of the Xbox version 1.0.2.1.
 //!
 //! Two layers: the PE header (machine, timestamp, size of image: identifies the file) and the code signatures at
 //! every address a hook will touch (identifies the MAPPED image, not a copy of the file in memory, and shows that
@@ -21,9 +21,9 @@ pub const APPLY_OUTFIT: usize = 0x0277_8520;
 pub const APPLY_OUTFIT_PROLOGUE: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00];
 pub const BUILD_PED: usize = 0x00dc_3fb0;
 pub const BUILD_PED_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60];
-/// The call of the dress routine in the game's wrapper `+0x19e4e60`.
+/// The call of the dress routine in the title's wrapper `+0x19e4e60`.
 pub const WRAPPER_DRESS_SITE: usize = 0x019e_4ec8;
-/// The game's commit of a composed look.
+/// The title's commit of a composed look.
 pub const COMMIT: usize = 0x0277_43b0;
 pub const COMMIT_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
 
@@ -56,7 +56,7 @@ pub const SIGNATURES: [Signature; 5] = [
 /// put its own thunk there (Menyoo), which each installer handles itself.
 pub const CALL_SITES: [(&str, usize, Group); 2] = [("frame hook site", FRAME_SITE, Group::Frame), ("repeat filter site", WRAPPER_DRESS_SITE, Group::Look)];
 
-/// Whether the first bytes of an image are the game's PE header.
+/// Whether the first bytes of an image are the title's PE header.
 pub fn header_matches(h: &[u8]) -> bool {
     if h.len() < 0x40 || &h[..2] != b"MZ" {
         return false;

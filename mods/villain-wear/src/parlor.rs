@@ -70,7 +70,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Her own kept pieces of the current stand (`OwnBase::body`), for the dressing script's check (`protected`).
 static OWN_BODY: Mutex<(usize, Vec<u32>)> = Mutex::new((0, Vec::new()));
 
-/// Script thread (coll_dress), a look built for the parlor copy `ped`: her own head / body pieces the game refused in
+/// Script thread (coll_dress), a look built for the parlor copy `ped`: her own head / body pieces the title refused in
 /// it (None = none, or not known now). Such a look is not applied (run 37: her head went invisible).
 pub fn protected(ped: usize, refused: &[u32]) -> Option<Vec<u32>> {
     let g = OWN_BODY.try_lock().ok()?;
@@ -160,7 +160,7 @@ pub fn fail(why: &str) {
 }
 
 fn write_report(text: String) {
-    // no file I/O on a game thread
+    // no file I/O on a title thread
     let _ = std::thread::Builder::new().name("vw-parlor-report".into()).spawn(move || {
         let ok = crate::write_beside_atomic(REPORT, &text);
         crate::log(&format!("parlor: report {REPORT} written: {ok}"));

@@ -1,4 +1,4 @@
-//! Mesh patch, the game side (findings/DZ-mesh-patch.md). Config `mesh_patch = off|on` (default on). Pure part and
+//! Mesh patch, the title side (findings/DZ-mesh-patch.md). Config `mesh_patch = off|on` (default on). Pure part and
 //! tests: `mesh_patch_logic`.
 //!
 //! Every `TICK_MS` on the frame thread: the played character and the preview copy (`preview_copy::COPY_PED`) are
@@ -6,14 +6,14 @@
 //! handler, +0x150 appearance, +0x28 element count, +0x30 element array of 0x50-byte elements, three LOD model
 //! pointers per element (u64 0, 3, 6), each model node and the nodes it points at searched for pointers to
 //! vertex blocks (64 KiB aligned, u32 0x4042) and strand blocks (16-byte aligned, `strand_layout`) inside the same
-//! allocation as the model (the game's resource memory). A block whose (kind, count) is in the index is hashed
+//! allocation as the model (the title's resource memory). A block whose (kind, count) is in the index is hashed
 //! (sha256 of the original key bytes, as tools/meshpatch/pack.py) and patched only when:
 //!  - the hash is a row's original (else: already ours, or refused + logged `mesh_patch_refused`),
 //!  - the row's rig is the wearer's body (the twin dresses Lucia in an mr1 drawable: an fr1 row),
 //!  - no other ped in the pool wears the same model pointer (the block is the drawable's: EVERY ped wearing the
 //!    piece shows the edit, Modmee clothmesh.inc). Shared = `mesh_patch_shared`, nothing written.
 //! Right before each write the block is read again and must still hold the original. Blocks no longer worn by our
-//! peds get their original bytes back when they still hold ours (a block the game freed or rebuilt is left alone);
+//! peds get their original bytes back when they still hold ours (a block the title freed or rebuilt is left alone);
 //! a rebuilt block hashes to the original again and is patched again on the next walk. Unload restores everything.
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,12 @@ const GROOM_SLOT_START: usize = 0x158;
 const GROOM_SLOT_END: usize = 0x3E8;
 const TICK_MS: u64 = 100;
 const FAST_TICK_MS: u64 = 33;
+/// The oldest maps snapshot a pass right after a dress walks with (ms).
+const FRESH_MAPS_MS: u64 = 100;
+/// How long a fur block that matched no remesh row is still hashed again on fast passes. The faster first pass (12-17)
+/// read pieces before their vertices finished streaming in; marking those no-match for the whole dress left gloves, arms
+/// and masks on the stock mesh.
+const NO_MATCH_SETTLE_MS: u64 = 3000;
 /// Pool walk for the shared check: at most this many peds.
 const POOL_MAX: usize = 4096;
 const NODE: usize = 0x400;
@@ -47,7 +53,7 @@ static UNLOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_MS: AtomicU64 = AtomicU64::new(0);
 static CFG: Mutex<Option<Config>> = Mutex::new(None);
 static DATA: OnceLock<Option<Data>> = OnceLock::new();
-static STATE: Mutex<State> = Mutex::new(State { ours: Vec::new(), said: Vec::new(), sig: 0, retry: 0, last_pass: String::new(), strand_note_said: false, last_chest_sig: u64::MAX, walked: Vec::new(), shared_left: 0, shared_next: 0, mix_cache: Vec::new(), rig_refused: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { ours: Vec::new(), said: Vec::new(), sig: 0, retry: 0, last_pass: String::new(), strand_note_said: false, last_chest_sig: u64::MAX, walked: Vec::new(), shared_left: 0, shared_next: 0, mix_cache: Vec::new(), rig_refused: Vec::new(), no_match_blocks: Vec::new(), region_cache: crate::perf_throttle_logic::RegionCache { entries: Vec::new() }, items: ml::ItemTracker::new(), rig_sig: 0 });
 
 /// Masks that share strand blocks with another mask (e.g. German Shepherd `73a62cb1` shares Fox `c69879c5`
 /// `masksnovelty_mr1_060` blocks) and carry their own `<id>.<item_hex>.mix.bin` spatial zone table.
@@ -59,7 +65,10 @@ struct LoadedPayload {
 }
 
 struct Data {
-    dir: PathBuf,
+    /// Folders of the rows: the optional hair pack, the shipped fur folder.
+    dirs: [Option<PathBuf>; 2],
+    /// Per row: index into `dirs`.
+    row_dir: Vec<usize>,
     rows: Vec<Row>,
     lookup: Lookup,
     payloads: Mutex<HashMap<usize, Option<Arc<LoadedPayload>>>>,
@@ -77,8 +86,9 @@ impl Data {
             }
         }
         let r = &self.rows[i];
-        let p = std::fs::read(self.dir.join(format!("{}.bin", r.id))).unwrap_or_default();
-        let b = (r.kind == Kind::Vb).then(|| std::fs::read(self.dir.join(format!("{}.box.bin", r.id))).unwrap_or_default());
+        let Some(dir) = self.dirs[self.row_dir[i]].as_ref() else { return None };
+        let p = std::fs::read(dir.join(format!("{}.bin", r.id))).unwrap_or_default();
+        let b = (r.kind == Kind::Vb).then(|| std::fs::read(dir.join(format!("{}.box.bin", r.id))).unwrap_or_default());
         let loaded = match ml::verify_payload(r, &p, b.as_deref()) {
             Ok(()) => Some(Arc::new(LoadedPayload { payload: p, boxp: b })),
             Err(e) => {
@@ -126,7 +136,16 @@ struct State {
     /// Cached reconciled strand mix tables keyed by `(row_idx, item)` to avoid $O(N \times M)$ scans on retry passes.
     mix_cache: Vec<((usize, u32), Vec<u8>)>,
     /// Blocks refused for `why == "rig"` under the current `sig`: `(block_addr, orig_key)`, cleared when `sig` changes or on save load.
-    rig_refused: Vec<(usize, [u8; 32])>,
+    rig_refused: Vec<(usize, u64)>,
+    /// Blocks already hashed under the current `sig` that matched no row, with the `now_ms` they first did: skipped on
+    /// retry ticks once `NO_MATCH_SETTLE_MS` old (a block read while the title still streams its vertices in matches nothing).
+    no_match_blocks: Vec<(usize, u64, u64)>,
+    /// Cached `(lo, hi)` allocation bounds so repeated pointer checks avoid redundant VMA lookups.
+    region_cache: crate::perf_throttle_logic::RegionCache,
+    /// Per fur item: blocks written / refused, for the one `mesh_patch_done` / `mesh_patch_gave_up` line (plan F7).
+    items: ml::ItemTracker,
+    /// Signature of the peds and their rigs: `rig_refused` is only cleared when it changes (plan F6), not on every re-dress.
+    rig_sig: u64,
 }
 
 /// True when mesh patching is disabled or `index.tsv` has finished loading.
@@ -163,23 +182,62 @@ pub fn configure(cfg_text: &str) {
     ));
 }
 
+/// The shipped fur folder (`villain-wear-meshpatch-fur/index.tsv`): beside the assets, in the data folder, the mod
+/// folder or the mods root, whichever has it first.
+fn fur_dir() -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(a) = crate::assets_dir() {
+        roots.push(a.clone());
+    }
+    if let Some(d) = crate::data_dir() {
+        roots.push(d.to_path_buf());
+        if let Some(r) = crate::mods_root_from_data_dir(d) {
+            roots.push(r.to_path_buf());
+        }
+    }
+    if let Some(m) = crate::mod_dir() {
+        roots.push(m.to_path_buf());
+    }
+    roots.into_iter().map(|r| r.join(ml::FUR_DIR)).find(|d| d.join(ml::INDEX).is_file())
+}
+
+/// Rows of one folder's `index.tsv`; empty (and one log line) when it is missing.
+fn read_rows(dir: &std::path::Path) -> Vec<Row> {
+    let text = match std::fs::read_to_string(dir.join(ml::INDEX)) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::log(&format!("mesh_patch: {}/{} not read ({e})", dir.display(), ml::INDEX));
+            return Vec::new();
+        }
+    };
+    let (rows, warns) = ml::parse_index(&text);
+    for w in warns.iter().take(8) {
+        crate::log(&format!("mesh_patch: {w}"));
+    }
+    rows
+}
+
 fn data() -> Option<&'static Data> {
     DATA.get_or_init(|| {
-        let dir = crate::ASSETS.get()?.join(ml::DIR);
-        let text = match std::fs::read_to_string(dir.join(ml::INDEX)) {
-            Ok(t) => t,
-            Err(e) => {
-                crate::log(&format!("mesh_patch: {}/{} not read ({e}); nothing to patch", dir.display(), ml::INDEX));
-                return None;
-            }
-        };
-        let (rows, warns) = ml::parse_index(&text);
-        for w in warns.iter().take(8) {
-            crate::log(&format!("mesh_patch: {w}"));
+        // the optional hair pack (may be absent) and the fur rows that ship with the mod
+        let hair_dir = crate::ASSETS.get().map(|a| a.join(ml::DIR));
+        let fur = fur_dir();
+        let base_rows = hair_dir.as_deref().filter(|d| d.join(ml::INDEX).is_file()).map(read_rows).unwrap_or_default();
+        let fur_rows = fur.as_deref().map(read_rows).unwrap_or_default();
+        let (rows, from_fur) = ml::merge_rows(base_rows, fur_rows);
+        if rows.is_empty() {
+            crate::log(&format!("mesh_patch: no {} or {} found; nothing to patch", ml::DIR, ml::FUR_DIR));
+            return None;
         }
+        let mut row_dir = Vec::new();
         let keep: Vec<Row> = rows
             .into_iter()
-            .filter(|r| !r.label.starts_with("shoesnovelty_mr1_000") && !r.label.starts_with("fur_37d14207"))
+            .zip(from_fur)
+            .filter(|(r, _)| !r.label.starts_with("shoesnovelty_mr1_000") && !r.label.starts_with("fur_37d14207"))
+            .map(|(r, f)| {
+                row_dir.push(usize::from(f));
+                r
+            })
             .collect();
         let strand_ids: HashMap<&str, usize> = keep
             .iter()
@@ -187,14 +245,20 @@ fn data() -> Option<&'static Data> {
             .filter(|(_, r)| r.kind == Kind::Strand)
             .map(|(i, r)| (r.id.as_str(), i))
             .collect();
+        let dirs = [hair_dir, fur];
         let mut mix: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut item_mix: HashMap<(usize, u32), Vec<u8>> = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
+        for (di, dir) in dirs.iter().enumerate() {
+            let Some(dir) = dir else { continue };
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(fname) = name.to_str() else { continue };
                 let Some(stem) = fname.strip_suffix(".mix.bin") else { continue };
                 if let Some(&row_idx) = strand_ids.get(stem) {
+                    if row_dir[row_idx] != di {
+                        continue;
+                    }
                     if let Ok(bytes) = std::fs::read(entry.path()) {
                         mix.insert(row_idx, bytes);
                     }
@@ -203,6 +267,9 @@ fn data() -> Option<&'static Data> {
                         if let Ok(ov_item) = u32::from_str_radix(item_hex, 16) {
                             if MIX_ITEM_OVERRIDES.contains(&ov_item) {
                                 if let Some(&row_idx) = strand_ids.get(id_part) {
+                                    if row_dir[row_idx] != di {
+                                        continue;
+                                    }
                                     if let Ok(bytes) = std::fs::read(entry.path()) {
                                         item_mix.insert((row_idx, ov_item), bytes);
                                     }
@@ -215,13 +282,16 @@ fn data() -> Option<&'static Data> {
         }
         let mix_n = mix.len();
         let ov_n = item_mix.len();
+        let fur_n = row_dir.iter().filter(|&&d| d == 1).count();
         crate::log(&format!(
-            "mesh_patch: {} patch(es) indexed from {} ({mix_n} strand zone mix tables, {ov_n} per-item overrides; payloads lazy)",
+            "mesh_patch: {} patch(es) indexed ({fur_n} from {}, {} from {}; {mix_n} strand zone mix tables, {ov_n} per-item overrides; payloads lazy)",
             keep.len(),
+            ml::FUR_DIR,
+            keep.len() - fur_n,
             ml::DIR
         ));
         let lookup = Lookup::new(&keep);
-        Some(Data { dir, rows: keep, lookup, payloads: Mutex::new(HashMap::new()), mix, item_mix })
+        Some(Data { dirs, row_dir, rows: keep, lookup, payloads: Mutex::new(HashMap::new()), mix, item_mix })
     })
     .as_ref()
     .filter(|d| !d.rows.is_empty())
@@ -314,7 +384,7 @@ fn apply_strand_mix(d: &Data, st: &mut State, vmas: &mem::Vmas, block: usize, hd
     }
 }
 
-/// The allocation `seed` lies in, as a range (the game's resource memory for a model pointer; Modmee fm_res_range).
+/// The allocation `seed` lies in, as a range (the title's resource memory for a model pointer; Modmee fm_res_range).
 fn alloc_range(seed: usize, vmas: &mem::Vmas) -> Option<(usize, usize)> {
     let (lo, hi, r, _) = vmas.of(seed)?;
     (r && hi > lo).then_some((lo, hi))
@@ -368,6 +438,17 @@ struct Cand {
     hdr: [u8; ml::HDR],
     body: usize,
     n: u32,
+}
+
+/// A block's header and count, cheap to read: a refusal or no-match remembered by address holds only while the same
+/// block is there. The title frees fur and hair blocks and puts others at the same address; remembered by address
+/// alone, a fursuit arm or tail strand block on a reused address was never patched (owner 12-17).
+fn block_fp(c: &Cand) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in c.hdr.iter().chain(c.n.to_le_bytes().iter()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// `v` as a block of the index's (kind, count) set, bounded by the mapping it lies in.
@@ -518,20 +599,11 @@ fn strand_blocks_for(base: usize, pieces: &[(u32, Vec<u32>)], vmas: &mem::Vmas, 
 
 /// Every pool ped's strand-block pointers (via hair instances -> grooms), except `ours` (shared-user check).
 fn others_wearing_strands(ours: &[usize], base: usize) -> Option<HashSet<usize>> {
-    let pool = rd(base + 0x0ABB_6918)?;
-    let (storage, stride, cap, slots, mask) = (rd(pool)?, mem::u32(pool + 8)?, mem::u32(pool + 12)?, rd(pool + 0x28)?, mem::u32(pool + 0x30)?);
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return None;
-    }
+    let peds = crate::preview_copy::live_peds_shared(base)?;
     let groom_vt = base.wrapping_add(RVA_GROOM_VT);
     let mut out = HashSet::new();
     let mut gbuf = [0u64; NODE / 8];
-    for i in 0..(cap as usize).min(POOL_MAX) {
-        let st = mem::u32(slots + i * 4)?;
-        if st & mask != mask {
-            continue;
-        }
-        let p = storage + i * stride as usize;
+    for p in peds.into_iter().take(POOL_MAX) {
         // our menu copy (open or parked after close) is never another wearer: parked in the player's mask it kept
         // the mask refused as shared after a re-equip (owner 12-13: "stays stuck in male position")
         if ours.contains(&p) || crate::preview_copy::is_our_ped(p) {
@@ -577,18 +649,9 @@ fn say_strand_once(st: &mut State, block: usize, act: &'static str, kv: &[(&str,
 /// Every pool ped's worn model pointers, except `ours` (the shared check).
 fn others_wearing(ours: &[usize]) -> Option<HashSet<usize>> {
     let base = base();
-    let pool = rd(base + 0x0ABB_6918)?;
-    let (storage, stride, cap, slots, mask) = (rd(pool)?, mem::u32(pool + 8)?, mem::u32(pool + 12)?, rd(pool + 0x28)?, mem::u32(pool + 0x30)?);
-    if !(0x40..=0x4000).contains(&stride) || cap == 0 || cap > 16384 || mask == 0 {
-        return None;
-    }
+    let peds = crate::preview_copy::live_peds_shared(base)?;
     let mut out = HashSet::new();
-    for i in 0..(cap as usize).min(POOL_MAX) {
-        let st = mem::u32(slots + i * 4)?;
-        if st & mask != mask {
-            continue;
-        }
-        let p = storage + i * stride as usize;
+    for p in peds.into_iter().take(POOL_MAX) {
         // our menu copy (open or parked after close) is never another wearer: parked in the player's mask it kept
         // the mask refused as shared after a re-equip (owner 12-13: "stays stuck in male position")
         if ours.contains(&p) || crate::preview_copy::is_our_ped(p) {
@@ -638,6 +701,57 @@ fn restore(vmas: &mem::Vmas, o: &Ours, d: &Data) {
     ev("mesh_patch_restored", &[("at", format!("{:#x}", o.at)), ("id", d.rows[o.row].id.clone()), ("ok", ok.to_string())]);
 }
 
+/// Times the phases of one `tick` and logs them when the pass ran long (12-16 log: one pass held the script thread
+/// 2097 ms right after a model change; the log said which feature, not which phase). Logs at most `SLOW_LOGS` passes.
+struct PhaseLog {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    marks: Vec<(&'static str, u128)>,
+}
+
+const SLOW_PASS_US: u128 = 50_000;
+const SLOW_LOGS: usize = 12;
+static SLOW_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl PhaseLog {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self { start: now, last: now, marks: Vec::new() }
+    }
+    /// Ends the phase `what` (the time since the previous mark).
+    fn mark(&mut self, what: &'static str) {
+        let now = std::time::Instant::now();
+        self.marks.push((what, now.duration_since(self.last).as_micros()));
+        self.last = now;
+    }
+}
+
+/// The line for a slow pass, or `None` when the pass was quick: the total and every phase of 1 ms or more.
+fn slow_pass_line(total_us: u128, marks: &[(&'static str, u128)]) -> Option<String> {
+    if total_us < SLOW_PASS_US {
+        return None;
+    }
+    let mut line = format!("mesh_patch: slow pass {} ms:", total_us / 1000);
+    for (what, us) in marks.iter().filter(|(_, us)| *us >= 1000) {
+        line.push_str(&format!(" {what} {} ms", us / 1000));
+    }
+    Some(line)
+}
+
+impl Drop for PhaseLog {
+    fn drop(&mut self) {
+        if self.start.elapsed().as_micros() < SLOW_PASS_US {
+            return;
+        }
+        self.mark("rest");
+        if SLOW_LOGGED.fetch_add(1, Relaxed) < SLOW_LOGS {
+            if let Some(l) = slow_pass_line(self.start.elapsed().as_micros(), &self.marks) {
+                crate::log(&l);
+            }
+        }
+    }
+}
+
 pub fn tick() {
     if !ON.load(Relaxed) {
         return;
@@ -655,6 +769,10 @@ pub fn tick() {
     let Some(cfg) = CFG.lock().ok().and_then(|g| *g) else { return };
     let Ok(mut st) = STATE.try_lock() else { return };
     let st = &mut *st;
+    let mut phases = PhaseLog::new();
+    if RESET_PENDING.load(Acquire) {
+        reset_state(st);
+    }
     let player = rd(base + RVA_PLAYER_PED).unwrap_or(0);
     let copy = crate::preview_copy::COPY_PED.load(Acquire);
     // Player uses PLAYER_BODY; preview copy uses edited_body() (follows PLAYER_BODY unless another target is edited).
@@ -690,16 +808,19 @@ pub fn tick() {
             }
         }
     }
+    phases.mark("twins");
     let ped_addrs: Vec<usize> = peds.iter().map(|(p, _)| *p).collect();
     let mut worn: Vec<(usize, Vec<usize>, Option<Rig>)> = Vec::new();
     let mut hair_worn: Vec<(usize, Vec<(u32, Vec<u32>)>, Option<Rig>)> = Vec::new();
     let mut sig = 0u64;
+    let mut rsig = 0u64;
     for &(p, r) in &peds {
         let rtag = match r {
             Some(Rig::Mr1) => 1u64,
             Some(Rig::Fr1) => 2,
             None => 0,
         };
+        rsig = rsig.wrapping_mul(0x100_0000_01b3).wrapping_add(rtag ^ (p as u64));
         if let Some((m, raw)) = worn_models(p) {
             sig ^= (ml::fnv64(&raw) ^ rtag.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left((p & 63) as u32);
             worn.push((p, m, r));
@@ -711,6 +832,7 @@ pub fn tick() {
             }
         }
     }
+    phases.mark("worn_lists");
     let chest = crate::body_shape::chest_morph();
     let chest_sig = chest.sig();
     sig ^= chest_sig.wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -731,26 +853,44 @@ pub fn tick() {
     if !due && !polled {
         return;
     }
-    if sig != st.sig {
+    let first_pass = sig != st.sig;
+    if first_pass {
         st.walked.clear();
-        st.rig_refused.clear();
+        // plan F6: a rig refusal holds until the peds or their bodies change, not for every re-dress
+        if rsig != st.rig_sig {
+            st.rig_refused.clear();
+            st.rig_sig = rsig;
+        }
+        st.no_match_blocks.clear();
+        st.region_cache.clear();
         st.shared_left = 0;
     }
     let mut shared_n = 0usize;
     st.sig = sig;
+    let tick_start = std::time::Instant::now();
+    // plan F3: the pass right after a dress may walk longer once; later passes keep the small budget
+    let budget_us = ml::walk_budget_us(first_pass || st.retry > 0, crate::perf_throttle_logic::MESH_PATCH_BUDGET_US);
     // Reuse the shared 1 s `/proc/self/maps` snapshot instead of re-parsing ~75k maps (~80 ms) on every 33 ms retry pass.
-    let Some(vmas) = mem::vmas_snapshot() else {
+    // right after a dress the maps are read again within 100 ms: a new piece's blocks are in no older snapshot
+    let fresh_maps = first_pass || st.retry > 0;
+    let Some(vmas) = (if fresh_maps { mem::vmas_snapshot_within(FRESH_MAPS_MS) } else { mem::vmas_snapshot() }) else {
         say_pass(st, format!("peds={} worn={} maps=unread", peds.len(), worn.len()));
         return;
     };
+    phases.mark("maps");
     let mut found: Vec<(Cand, usize)> = Vec::new(); // block, model pointer
-    for (_, models, _) in &worn {
+    let mut budget_hit = false;
+    'walk_models: for (_, models, _) in &worn {
         for &m in models {
             let cands = if let Some((_, cached)) = st.walked.iter().find(|(cm, _)| *cm == m) {
                 cached.clone()
             } else {
+                if tick_start.elapsed().as_micros() >= budget_us {
+                    budget_hit = true;
+                    break 'walk_models;
+                }
                 let c = blocks_under(m, d, &vmas);
-                if !c.is_empty() || alloc_range(m, &vmas).is_some() {
+                if !c.is_empty() || st.region_cache.get_or_resolve(m, |a| alloc_range(a, &vmas)).is_some() {
                     st.walked.push((m, c.clone()));
                 }
                 c
@@ -762,6 +902,11 @@ pub fn tick() {
             }
         }
     }
+    if budget_hit {
+        st.retry = st.retry.max(2);
+        NEXT_MS.store(now + FAST_TICK_MS, Relaxed);
+    }
+    phases.mark("walk_models");
     let mut strand_found: Vec<StrandCand> = Vec::new();
     let mut strand_users: HashMap<usize, Vec<User>> = HashMap::new();
     if cfg.strands {
@@ -775,6 +920,7 @@ pub fn tick() {
             }
         }
     }
+    phases.mark("strand_blocks");
     let mut live: HashSet<usize> = found.iter().map(|(c, _)| c.at).collect();
     live.extend(strand_found.iter().map(|sc| sc.cand.at));
     // blocks that came off: originals back where ours are still there; a block we no longer hold is forgotten.
@@ -823,21 +969,31 @@ pub fn tick() {
                 }
             }
             keep.push(o);
-        } else if crate::vise_link::cutscene_playing() && holds(o.at, &o.put) {
-            // Transient cutscene ped swaps may momentarily remove blocks from `live`; keep patches intact mid-cutscene.
+        } else if !ml::restore_now(live.contains(&o.block), strand_geo_ok, holds(o.at, &o.put), crate::vise_link::cutscene_playing(), budget_hit) {
+            // not worn any more as far as a partial (budget) walk or a cutscene ped swap can tell: patches stay intact
+            // (12-17: every worn-list change restored the whole fursuit and patched it again, a visible flicker)
             keep.push(o);
         } else {
             restore(&vmas, &o, d);
         }
     }
     st.ours = keep;
+    phases.mark("restore");
     let mut others: Option<Option<HashSet<usize>>> = None;
     let (mut no_match, mut header_only, mut no_body) = (0usize, 0usize, 0usize);
     let models: usize = worn.iter().map(|(_, m, _)| m.len()).sum();
     let ranged = worn.iter().flat_map(|(_, m, _)| m).filter(|m| alloc_range(**m, &vmas).is_some()).count();
     for (c, model) in &found {
-        if st.ours.iter().any(|o| o.block == c.at) || st.rig_refused.iter().any(|&(at, _)| at == c.at) {
+        if st.ours.iter().any(|o| o.block == c.at)
+            || st.rig_refused.iter().any(|&(at, fp)| at == c.at && fp == block_fp(c))
+            || st.no_match_blocks.iter().any(|&(at, t, fp)| at == c.at && fp == block_fp(c) && now.saturating_sub(t) >= NO_MATCH_SETTLE_MS)
+        {
             continue;
+        }
+        if tick_start.elapsed().as_micros() >= budget_us {
+            st.retry = st.retry.max(2);
+            NEXT_MS.store(now + FAST_TICK_MS, Relaxed);
+            break;
         }
         let mut body = vec![0u8; 8 * c.n as usize];
         if !mem::bytes(c.at + c.body, &mut body) {
@@ -854,6 +1010,16 @@ pub fn tick() {
             }
             Err(false) => {
                 no_match += 1;
+                let fp = block_fp(&c);
+                st.no_match_blocks.retain(|&(at, _, f)| at != c.at || f == fp);
+                if !st.no_match_blocks.iter().any(|&(at, _, _)| at == c.at) && st.no_match_blocks.len() < 4096 {
+                    st.no_match_blocks.push((c.at, now, fp));
+                }
+                // still settling: look again on the next fast pass
+                if now.saturating_sub(st.no_match_blocks.iter().find(|&&(at, _, _)| at == c.at).map_or(0, |&(_, t, _)| t)) < NO_MATCH_SETTLE_MS {
+                    st.retry = st.retry.max(2);
+                    NEXT_MS.store(now + FAST_TICK_MS, Relaxed);
+                }
                 continue;
             }
         };
@@ -866,7 +1032,7 @@ pub fn tick() {
         // Check rig compatibility against our ped(s) before walking the ped pool.
         if let Err(why) = ml::may_patch(row.rig, &users) {
             if why == "rig" && !has_any_mix(d, i) && st.rig_refused.len() < 512 {
-                st.rig_refused.push((c.at, key));
+                st.rig_refused.push((c.at, block_fp(&c)));
             }
             say_once(st, c.at, why, &[("id", row.id.clone()), ("label", row.label.clone()), ("rig", row.rig.as_str().into())]);
             continue;
@@ -880,6 +1046,7 @@ pub fn tick() {
         }
         if let Err(why) = ml::may_patch(row.rig, &all) {
             shared_n += usize::from(why == "shared");
+            st.items.refused(&row.label, c.at, now);
             say_once(st, c.at, why, &[("id", row.id.clone()), ("label", row.label.clone()), ("rig", row.rig.as_str().into())]);
             continue;
         }
@@ -930,6 +1097,7 @@ pub fn tick() {
             &[("id", row.id.clone()), ("label", row.label.clone()), ("entry", row.entry.to_string()), ("block", row.block.to_string()), ("at", format!("{:#x}", c.at)), ("bytes", bytes.len().to_string()), ("ok", ok.to_string())],
         );
         if ok {
+            st.items.applied(&row.label, c.at, now);
             st.ours.push(Ours { block: c.at, at, row: i, is_mix: false, orig, put: bytes });
         }
     }
@@ -949,7 +1117,7 @@ pub fn tick() {
                 continue;
             }
         }
-        if st.ours.iter().any(|o| o.block == c.at && !o.is_mix) || st.rig_refused.iter().any(|&(at, _)| at == c.at) {
+        if st.ours.iter().any(|o| o.block == c.at && !o.is_mix) || st.rig_refused.iter().any(|&(at, fp)| at == c.at && fp == block_fp(c)) {
             continue;
         }
         let mut body = vec![0u8; 8 * c.n as usize];
@@ -967,6 +1135,16 @@ pub fn tick() {
             }
             Err(false) => {
                 no_match += 1;
+                let fp = block_fp(&c);
+                st.no_match_blocks.retain(|&(at, _, f)| at != c.at || f == fp);
+                if !st.no_match_blocks.iter().any(|&(at, _, _)| at == c.at) && st.no_match_blocks.len() < 4096 {
+                    st.no_match_blocks.push((c.at, now, fp));
+                }
+                // still settling: look again on the next fast pass
+                if now.saturating_sub(st.no_match_blocks.iter().find(|&&(at, _, _)| at == c.at).map_or(0, |&(_, t, _)| t)) < NO_MATCH_SETTLE_MS {
+                    st.retry = st.retry.max(2);
+                    NEXT_MS.store(now + FAST_TICK_MS, Relaxed);
+                }
                 continue;
             }
         };
@@ -980,7 +1158,7 @@ pub fn tick() {
             let leads_only_ours = !users.is_empty() && users.iter().all(|u| matches!(u, User::Ours(_)));
             if !(leads_only_ours && has_mix) {
                 if why == "rig" && st.rig_refused.len() < 512 {
-                    st.rig_refused.push((c.at, key));
+                    st.rig_refused.push((c.at, block_fp(&c)));
                 }
                 say_strand_once(st, c.at, "refused", &[("why", why.into()), ("id", row.id.clone()), ("item", format!("{:08x}", sc.item)), ("lod", sc.lod.to_string()), ("bytes", body.len().to_string())]);
                 continue;
@@ -1004,6 +1182,9 @@ pub fn tick() {
             } else {
                 let reason = if shared_with_other && has_mix { "shared" } else { why };
                 shared_n += usize::from(reason == "shared");
+                if !ml::is_hair_row(row) {
+                    st.items.refused(&format!("{:08x}", sc.item), c.at, now);
+                }
                 say_strand_once(st, c.at, "refused", &[("why", reason.into()), ("id", row.id.clone()), ("item", format!("{:08x}", sc.item)), ("lod", sc.lod.to_string()), ("bytes", body.len().to_string())]);
             }
             continue;
@@ -1051,6 +1232,9 @@ pub fn tick() {
                 st.strand_note_said = true;
                 crate::log("mesh_patch_strand: wrote strand points via mem::write_bytes (GPU twin notified); if strand sim cached rest points at equip, toggle the item once to rebuild");
             }
+            if !ml::is_hair_row(row) {
+                st.items.applied(&format!("{:08x}", sc.item), c.at, now);
+            }
             st.ours.push(Ours { block: c.at, at, row: i, is_mix: false, orig, put: bytes });
             apply_strand_mix(d, st, &vmas, c.at, &again, i, sc.item);
         }
@@ -1060,6 +1244,11 @@ pub fn tick() {
     } else if !polled {
         st.shared_left = ml::SHARED_POLLS;
         st.shared_next = now + ml::SHARED_POLL_MS;
+    }
+    // plan F7: one line per fur item once no pass is owed any more (done, or gave up)
+    let quiet = !budget_hit && st.retry == 0 && st.shared_left == 0;
+    for line in st.items.settle(quiet) {
+        crate::log(&line);
     }
     let rigs: Vec<String> = worn.iter().map(|(_, _, r)| r.map_or("unknown", |r| r.as_str()).to_string()).collect();
     say_pass(
@@ -1086,7 +1275,18 @@ fn say_pass(st: &mut State, detail: String) {
 
 /// Save-load teardown: restore any patched blocks still holding our bytes and drop cached pointers.
 pub fn on_save_load() {
-    let Ok(mut st) = STATE.try_lock() else { return };
+    // A busy lock must not skip the reset: tick runs it as soon as the lock is free.
+    RESET_PENDING.store(true, Release);
+    if let Ok(mut st) = STATE.try_lock() {
+        reset_state(&mut st);
+    }
+}
+
+/// Set by `on_save_load`, cleared by whoever runs `reset_state`.
+static RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn reset_state(st: &mut State) {
+    RESET_PENDING.store(false, Release);
     let vmas = mem::vmas_snapshot();
     let data = DATA.get().and_then(|o| o.as_ref());
     for o in st.ours.drain(..) {
@@ -1105,11 +1305,16 @@ pub fn on_save_load() {
     }
     st.walked.clear();
     st.rig_refused.clear();
+    st.no_match_blocks.clear();
+    st.region_cache.clear();
     st.said.clear();
     st.sig = 0;
     st.retry = 0;
     st.shared_left = 0;
     st.shared_next = 0;
+    st.last_chest_sig = u64::MAX;
+    st.mix_cache.clear();
+    st.rig_sig = 0;
 }
 
 /// Unload: originals back where our bytes still are (try_lock, no heap alloc or logging under loader lock).
@@ -1124,5 +1329,17 @@ pub fn unload() {
                 let _ = crate::mem::write_bytes(o.at, &o.orig);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slow_pass_tests {
+    use super::*;
+
+    #[test]
+    fn a_quick_pass_logs_nothing_and_a_slow_one_names_its_long_phases() {
+        assert_eq!(slow_pass_line(SLOW_PASS_US - 1, &[("walk_models", 49_000)]), None);
+        let l = slow_pass_line(2_097_000, &[("twins", 200), ("walk_models", 1_900_000), ("maps", 1_000)]).unwrap();
+        assert_eq!(l, "mesh_patch: slow pass 2097 ms: walk_models 1900 ms maps 1 ms");
     }
 }

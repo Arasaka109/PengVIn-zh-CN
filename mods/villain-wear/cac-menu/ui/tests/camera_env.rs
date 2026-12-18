@@ -231,7 +231,7 @@ fn rendering_changes_with_state_and_is_deterministic() {
 fn refusal(n: usize) -> EntryRefusal {
     EntryRefusal {
         kind: RefusalKind::Unverified,
-        reason: "The gate could not read these values from the game.".into(),
+        reason: "The gate could not read these values from the title.".into(),
         signals: (0..n).map(|i| UnverifiedSignal { name: format!("signal {i}"), detail: if i % 2 == 0 { Some("no reading yet".into()) } else { None } }).collect(),
     }
 }

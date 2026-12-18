@@ -1,5 +1,5 @@
-//! What a character wears: a list of pieces, each the game's `(component, variant)` pair. The pair
-//! is the game's own look-database pair (as the Vicky mod reads at COMMIT and saves in
+//! What a character wears: a list of pieces, each the title's `(component, variant)` pair. The pair
+//! is the title's own look-database pair (as the Vicky mod reads at COMMIT and saves in
 //! vicky-outfit.txt); its second half is `DEFAULT_PACK` 0x44E21C90 in every saved piece seen so
 //! far, which matches Kerosene's `pack` field. Treated as `(item, pack)` here; not proven for all items.
 
@@ -10,7 +10,7 @@ use crate::catalog::Catalog;
 /// The variant half of a piece when nothing else is chosen.
 pub const DEFAULT_PACK: u32 = 0x44E2_1C90;
 
-/// Most pieces one saved look may hold (the game's own list is about 45 long); the file parsers refuse more.
+/// Most pieces one saved look may hold (the title's own list is about 45 long); the file parsers refuse more.
 pub const MAX_PIECES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,7 +69,7 @@ impl Outfit {
         self.pieces.iter().any(|p| p.item == item)
     }
 
-    /// Puts a piece on. Pieces of the same catalog category are taken off first (the game adds a
+    /// Puts a piece on. Pieces of the same catalog category are taken off first (the title adds a
     /// piece next to what is there, so hair, hats and colours would otherwise pile up). An item the
     /// catalog does not know only replaces the same item. Returns the pieces that were replaced.
     pub fn put_on(&mut self, catalog: &Catalog, piece: Piece) -> Vec<Piece> {

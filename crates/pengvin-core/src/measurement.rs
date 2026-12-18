@@ -320,4 +320,8 @@ pub struct Progress {
     pub work_done: u64,
     #[serde(default)]
     pub work_total: u64,
+    #[serde(default)]
+    pub recovered: u64,
+    #[serde(default)]
+    pub skipped: u64,
 }

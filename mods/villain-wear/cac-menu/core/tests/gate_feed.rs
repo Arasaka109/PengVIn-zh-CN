@@ -155,7 +155,7 @@ fn load_start_interrupts_an_active_session_without_touching_the_world() {
     assert!(r.feed.clock_stale());
     // the entry gate shows the load
     assert_eq!(r.feed.entry_check().unwrap_err().gate, "loading");
-    // a yield writes nothing: the studio clock is still what we set until the game overwrites it
+    // a yield writes nothing: the studio clock is still what we set until the title overwrites it
     assert_eq!(r.w.clock(), FacetValue::Clock { frozen: true, hour: 12, minute: 0, second: 0 });
 }
 
@@ -165,7 +165,7 @@ fn load_end_resumes_and_reasserts_the_clock_after_the_quiet_window() {
     r.active();
     r.advance(1_000);
     r.pump(raw(2, 0, 5, P));
-    // the game's load overwrites the clock
+    // the title's load overwrites the clock
     r.w.vals.insert(Facet::Clock, FacetValue::Clock { frozen: false, hour: 7, minute: 30, second: 0 });
     r.advance(100);
     r.pump(raw(0, 0, 5, P));
@@ -280,7 +280,7 @@ fn a_resume_the_machine_cannot_take_yet_is_retried_then_dropped() {
     r.advance(500);
     r.pump(raw(0, 0, 5, P));
     assert_eq!(r.sw.phase(), WorldPhase::Yielded);
-    // the game answers: the retry is consumed, clock back
+    // the title answers: the retry is consumed, clock back
     r.w.subject_ready = true;
     r.advance(500);
     r.pump(raw(0, 0, 5, P));

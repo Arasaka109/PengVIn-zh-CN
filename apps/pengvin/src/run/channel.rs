@@ -36,6 +36,11 @@ pub use pengvin_core::measurement::Progress;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
+    Coverage {
+        first: bool,
+        all: bool,
+        poisoned: Option<String>,
+    },
     Readings {
         data: pengvin_core::measurement::Readings,
     },

@@ -696,7 +696,7 @@ fn resume_the_game_cannot_take_is_dropped_after_retry_window_then_the_lease_fini
         r.pump(raw(0, 0, 5, P));
         assert_eq!(r.sw.phase(), WorldPhase::Yielded);
     }
-    // the game answers again, no feed involvement: the machine's lease resumes it (first tick starts the lease clock)
+    // the title answers again, no feed involvement: the machine's lease resumes it (first tick starts the lease clock)
     r.w.subject_ready = true;
     r.now += 100;
     r.sw.input(WorldInput::Tick, &mut r.w, &mut r.store, r.now);

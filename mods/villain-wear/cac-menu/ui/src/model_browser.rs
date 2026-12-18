@@ -65,7 +65,7 @@ pub enum KindFilter {
     Ambient,
     Animal,
     Other,
-    /// The "Any person" list (cac_core::people, ported from Modmee): adults of the game's people list.
+    /// The "Any person" list (cac_core::people, ported from Modmee): adults of the title's people list.
     People,
     /// Models the owner starred (owner 12-12; kept in villain-wear-model-favourites.txt by the host).
     Favourites,
@@ -153,14 +153,14 @@ pub struct AppearanceLine {
 }
 
 /// The three SEPARATE appearance states. The host fills each from its own source; the browser never copies one into
-/// another. `actual` is `None` until something was read back from the game.
+/// another. `actual` is `None` until something was read back from the title.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppearanceStateView {
     /// Saved (committed) look.
     pub committed: Option<AppearanceLine>,
     /// The preview on screen (displayed).
     pub displayed: Option<AppearanceLine>,
-    /// Read back from the game.
+    /// Read back from the title.
     pub actual: Option<AppearanceLine>,
 }
 
@@ -310,6 +310,10 @@ fn flow(ws: &[f32], x: f32, y: f32, w: f32, h: f32, gap: f32) -> (Vec<Rect>, f32
 
 /// The widget state.
 pub struct ModelBrowser {
+    /// See `set_random_pool`.
+    random_pool: Vec<u64>,
+    /// The last character Random character took: not taken again straight away (a repeat looks like a dead press).
+    last_random: Option<u64>,
     entries: Vec<BrowserEntry>,
     by_key: HashMap<u64, usize>,
     view: ModelBrowserView,
@@ -369,6 +373,8 @@ impl ModelBrowser {
         let by_key = entries.iter().enumerate().map(|(i, e)| (e.key, i)).collect();
         let vehicles = entries.iter().filter(|e| e.class() == ModelClass::Vehicle).count();
         let mut b = ModelBrowser {
+            random_pool: Vec::new(),
+            last_random: None,
             entries,
             by_key,
             view: ModelBrowserView::default(),
@@ -622,14 +628,42 @@ impl ModelBrowser {
         let s = &self.view.state;
         match (s.actual, s.displayed) {
             (Some(a), Some(d)) if a != d => "Actual differs from displayed.",
-            (None, _) => "Actual is shown only after the game is read back; it is never copied from the other two.",
-            _ => "Actual is what the game reported on the last read back.",
+            (None, _) => "Actual is shown only after the title is read back; it is never copied from the other two.",
+            _ => "Actual is what the title reported on the last read back.",
         }
     }
 
     // ---- gating ----------------------------------------------------------------------------------------------
 
     /// Whether Apply is enabled now: the model to apply, or the plain reason it is not.
+    /// Random character: selects a random model the current character may become without a confirm (Works or Likely)
+    /// and returns its Apply. None when there is none.
+    /// The keys a random pick may take (sorted); empty = any.
+    pub fn set_random_pool(&mut self, mut keys: Vec<u64>) {
+        keys.sort_unstable();
+        self.random_pool = keys;
+    }
+
+    pub fn select_random(&mut self, seed: u64) -> Option<BrowserAction> {
+        let own = self.view.protagonist.key();
+        let mut pool: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| e.selectable() && Some(e.key) != own && gate_reason(self.verdict_of(e), false).is_ok())
+            // the host's pool: people of the lead's own body (owner 12-16: same-body random character); empty = any
+            .filter(|e| self.random_pool.is_empty() || self.random_pool.binary_search(&e.key).is_ok())
+            .map(|e| e.key)
+            .collect();
+        if pool.len() > 1 {
+            pool.retain(|k| Some(*k) != self.last_random);
+        }
+        let k = pool[cac_core::wardrobe_reset::random_index(pool.len(), seed)?];
+        self.last_random = Some(k);
+        self.selected = Some(k);
+        let (key, mechanism) = self.apply_state().ok()?;
+        Some(BrowserAction::Apply { key, mechanism, protagonist: self.view.protagonist })
+    }
+
     pub fn apply_state(&self) -> Result<(u64, Mechanism), String> {
         let Some(k) = self.selected else { return Err("Choose a model from the list first.".into()) };
         let Some(e) = self.entry(k) else { return Err("Choose a model from the list first.".into()) };
@@ -1082,10 +1116,10 @@ impl ModelBrowser {
             return "Still loading the previous model...".to_string();
         }
         if self.pending_apply {
-            return "Waiting for the game to answer the last Apply.".to_string();
+            return "Waiting for the title to answer the last Apply.".to_string();
         }
         match self.apply_state() {
-            Ok(_) => "Ready. Apply will ask the game to change your look; nothing is applied until you press it.".to_string(),
+            Ok(_) => "Ready. Apply will ask the title to change your look; nothing is applied until you press it.".to_string(),
             Err(e) => e,
         }
     }

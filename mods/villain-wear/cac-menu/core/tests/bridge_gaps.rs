@@ -244,7 +244,7 @@ fn a_failed_restore_exposes_its_reason_and_is_not_restored() {
     assert!(!r.m.world_restored(), "never reported as restored while it failed");
     assert!(!r.m.fail_reason().is_empty());
     assert!(r.m.status().text.contains(r.m.fail_reason()), "{}", r.m.status().text);
-    // the game takes writes again: close retries, the reason is cleared with the failure
+    // the title takes writes again: close retries, the reason is cleared with the failure
     r.w.refuse_writes = false;
     r.input(WorldInput::Close);
     r.ticks(20);
@@ -366,7 +366,7 @@ fn a_deferred_retry_says_so_and_a_working_retry_does_not() {
     let t = r.t;
     let out = r.m.recover(&mut r.w, &mut r.s, t, 86_400_000).outcome;
     assert!(matches!(out, RecoverOutcome::RecoveryRequired(_)), "{out:?}");
-    // the game cannot be asked
+    // the title cannot be asked
     r.w.not_ready = true;
     let ev = r.input(WorldInput::RetryRecovery);
     let msg = ev.iter().find_map(|e| if let StudioEvent::Refused(m) = e { Some(m.clone()) } else { None }).expect("a Retry that did nothing must emit an event");
@@ -376,7 +376,7 @@ fn a_deferred_retry_says_so_and_a_working_retry_does_not() {
     // the same Retry again says the same, it is not silent the second time
     let ev2 = r.input(WorldInput::RetryRecovery);
     assert_eq!(ev, ev2);
-    // the game answers again and the other tool let go: a real retry clears and emits Restored, no "did nothing"
+    // the title answers again and the other tool let go: a real retry clears and emits Restored, no "did nothing"
     r.w.not_ready = false;
     r.w.vals.insert(Facet::Entities, FacetValue::Entities { frozen: false, population_stopped: false });
     let ev = r.input(WorldInput::RetryRecovery);
@@ -498,13 +498,13 @@ fn report_has_values_only_while_a_record_exists_and_actual_is_a_read() {
     assert_eq!(r.p.phase(), PPhase::Active);
     for f in r.p.report() {
         let now = r.a.vals[&f.facet];
-        assert_eq!(f.actual, Some(now), "{:?}: ACTUAL is what the game read back", f.facet);
+        assert_eq!(f.actual, Some(now), "{:?}: ACTUAL is what the title read back", f.facet);
         assert_eq!(f.original, Some(orig[&f.facet]));
         assert!(!f.drifted, "{:?}", f.facet);
         let s = f.studio.expect("studio value requested");
         assert_ne!(Some(s), f.original, "{:?}: the request differs from the original", f.facet);
     }
-    // the game takes entities back behind our back: the report says drifted only after a READ shows it
+    // the title takes entities back behind our back: the report says drifted only after a READ shows it
     r.a.external_set(FacetValue::Entities { frozen: false, population_stopped: false });
     let before = r.p.report().into_iter().find(|f| f.facet == Facet::Entities).unwrap();
     assert!(!before.drifted, "no read yet: nothing is claimed");

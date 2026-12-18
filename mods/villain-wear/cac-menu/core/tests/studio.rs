@@ -1,5 +1,5 @@
 //! The host adapter (Studio) with a mock game: try-on end to end, timeouts, cancellation, late completions,
-//! the save barrier, and measurement of the game's latencies.
+//! the save barrier, and measurement of the title's latencies.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -249,7 +249,7 @@ fn a_fault_switches_the_studio_off_and_nothing_more_reaches_the_game() {
     let before = r.g.log.len();
     r.hover(3);
     r.frames(80);
-    assert_eq!(r.g.log.len(), before, "no further game call after a fault");
+    assert_eq!(r.g.log.len(), before, "no further title call after a fault");
     assert!(matches!(r.st.request_save(&mut r.g, r.now), SaveGate::Wait(SaveWait::Faulted)));
 }
 

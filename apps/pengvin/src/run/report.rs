@@ -388,6 +388,8 @@ mod tests {
             seconds: 3,
             work_done: 0,
             work_total: 0,
+            recovered: 0,
+            skipped: 0,
         };
         let sub = reporter.subscribe_shaders(tx);
         reporter.event(Event::Shaders(sample));

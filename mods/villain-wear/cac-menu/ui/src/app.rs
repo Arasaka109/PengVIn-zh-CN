@@ -2,7 +2,7 @@
 //!
 //! One frame: read the backend's view, lay everything out (`Geo`, in design units), find what is under the
 //! pointer or the focus, turn input into backend inputs and look edits, ease animations by real time (never by
-//! frame count), then draw. The interface never touches the game: it sends `TryOnInput`s and reads a `View`.
+//! frame count), then draw. The interface never touches the title: it sends `TryOnInput`s and reads a `View`.
 //!
 //! Try-on: the piece under the pointer (or the focused card) is sent as `Hover`, leaving sends `HoverEnd`;
 //! the session debounces and cancels stale requests. A or a click keeps it (`Commit`), B or a right click
@@ -37,10 +37,14 @@ use crate::theme::*;
 pub enum Tab {
     Character,
     Body,
+    /// Skin tone swatches and sliders (owner 12-17: its own tab after Body; on the rail while `skin_tone = on`).
+    Skin,
     Face,
     /// The eye colour and the eye sliders (owner 12-13: its own tab under Face).
     Eyes,
     Hair,
+    /// Dedicated Makeup & Nails tab (combinable Lipstick/Eyeshadow/Eyeliner/Blush/Brows/Lashes/Makeup + Fingernails/Toenails).
+    Makeup,
     Clothing,
     Headwear,
     Accessories,
@@ -60,18 +64,20 @@ pub enum Tab {
 /// Height kept under the tabs for the controller note (LB / RB).
 pub const RAIL_NOTE_H: f32 = 96.0;
 
-pub const TABS: [(Tab, &str, Icon); 14] = [
+pub const TABS: [(Tab, &str, Icon); 16] = [
     (Tab::Character, "Character", Icon::Character),
     (Tab::Body, "Body", Icon::Body),
+    (Tab::Skin, "Skin", Icon::Skin),
     (Tab::Face, "Face", Icon::Face),
     (Tab::Eyes, "Eyes", Icon::Eye),
     (Tab::Hair, "Hair", Icon::Hair),
+    (Tab::Makeup, "Makeup & Nails", Icon::Makeup),
     (Tab::Clothing, "Clothing", Icon::Clothing),
     (Tab::Headwear, "Headwear", Icon::Hat),
     (Tab::Accessories, "Accessories", Icon::Watch),
     (Tab::Tattoos, "Tattoos", Icon::Tattoo),
     (Tab::Fur, "Fur", Icon::Mask),
-    (Tab::Looks, "Looks", Icon::Looks),
+    (Tab::Looks, "Saved outfits", Icon::Looks),
     (Tab::Animations, "Animations", Icon::Dance),
     (Tab::Addon, "Add-on", Icon::Body),
     (Tab::Settings, "Settings", Icon::Gear),
@@ -216,6 +222,10 @@ pub enum Btn {
     Save,
     /// Wear the look on the player (after the confirm card). The menu only asks; the host does it (`take_wear`).
     Wear,
+    /// A random hairstyle, hair colour, top, bottom and shoes (`App::random_look`).
+    RandomLook,
+    /// A random character in its own look (`App::random_character`).
+    RandomCharacter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +258,18 @@ pub enum Zone {
     TopBar,
 }
 
+static VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The release the host ships (its Cargo version), drawn under the title in the top bar; set once at load.
+pub fn set_version(v: &'static str) {
+    let _ = VERSION.set(v);
+}
+
+/// The release set by the host, if any.
+pub fn version() -> Option<&'static str> {
+    VERSION.get().copied()
+}
+
 /// The look controls of the Character and Looks screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctl {
@@ -265,6 +287,8 @@ pub enum Ctl {
     Target(Choice),
     /// The button under the selector: Edit Jason / Lucia, Keep NPC, Play as NPC, Back to the lead.
     TargetAction(ts::Action),
+    /// Saved-look action buttons (Apply / Update / Delete / New / PhotoSpot / Export / Import) on Tab::Looks.
+    LookBtn(LookAct),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -274,6 +298,7 @@ pub enum Hit {
     WearMore,
     Strip,
     ClearSearch,
+    GarmentDyeBtn,
     NewLook,
     None,
     Tab(usize),
@@ -327,6 +352,7 @@ pub struct Geo {
     pub tabs: Vec<Rect>,
     pub btns: Vec<(Btn, Rect)>,
     pub search: Rect,
+    pub garment_dye_btn: Option<Rect>,
     pub chips_clip: Rect,
     pub chips: Vec<(usize, Rect)>,
     pub toggles: Vec<Rect>,
@@ -380,8 +406,10 @@ pub struct App {
     pub(crate) category: Option<String>,
     pub(crate) search: String,
     pub(crate) search_focus: bool,
+    /// The rail's highlighted tab (keyboard and pad, owner 12-17): Tab / LB / RB move it, Enter / A opens it.
+    pub(crate) rail_pick: Option<Tab>,
     pub(crate) fits_body: bool,
-    /// Items the game itself refuses for the loaded body (its fit lookup, from the DLL): hidden by "Fits my body".
+    /// Items the title itself refuses for the loaded body (its fit lookup, from the DLL): hidden by "Fits my body".
     refused: std::collections::HashSet<u32>,
     pub(crate) in_look: bool,
     pub(crate) show_unnamed: bool,
@@ -398,9 +426,24 @@ pub struct App {
     /// A model other than a player rig is played (a story or ambient character swapped in): it takes none of the player
     /// catalog's clothing (run 38, Raul: jacket, hair and colour came back missing after every apply), only its own looks.
     foreign_model: bool,
+    /// The own outfits a Random character tried on its new character, latest last (`random_own_outfit`).
+    random_outfit_tried: Vec<u32>,
+    /// See `set_random_pool`.
+    random_pool: Vec<u64>,
+    /// A Random character press that came while a character change ran: it goes again once that change ends (owner
+    /// 12-17: the press was dropped and had to be made twice).
+    random_queued: bool,
+    /// Random character changed the model and no Wear kept it since: closing without Wear switches back
+    /// (`take_model_revert`).
+    model_tried: bool,
+    model_revert: bool,
+    /// Random look: worn pieces still to be dyed a random colour once the preview copy wears them, and until when.
+    random_dyes: (Vec<u32>, u64),
+    /// The top bar button pressed last and when (`now`): drawn pressed in, then lit for a second (owner 12-17).
+    pub(crate) btn_flash: Option<(Btn, u64)>,
     /// Wear was used since the menu opened (Reset then also puts the player's starting outfit back).
     pub wore_this_session: bool,
-    /// Items the game dropped from every look they were tried in (host: `set_hidden_items`): their cards are hidden
+    /// Items the title dropped from every look they were tried in (host: `set_hidden_items`): their cards are hidden
     /// unless unnamed items are shown too (owner 12-10 run 11: "a lot of broken masks").
     hidden: std::collections::HashSet<u32>,
     pub(crate) results: Vec<usize>,
@@ -425,7 +468,8 @@ pub struct App {
     pub(crate) hit: Hit,
     pub(crate) strip_for: Option<usize>,
     variant_sel: HashMap<usize, usize>,
-    stepped_variant: Option<Piece>,
+    /// Cards with hidden variations taken out (`prune_hidden_variations`): their whole models, by index, to put back.
+    pruned: HashMap<usize, models::Model>,
     /// The wear style chosen per card (model index -> variant), for every variation that offers it
     /// (findings/CS-wear-styles.md). Cleared with the chosen variations.
     style_sel: HashMap<usize, u32>,
@@ -443,6 +487,8 @@ pub struct App {
     scroll_floor: f32,
     /// The Body screen's sliders (`body_shape = on`; shown only while `body_panel::enabled()`).
     pub(crate) body_sliders: crate::body_panel::BodyPanel,
+    /// The Skin tab's swatches and sliders (`skin_tone = on`; shown only while `body_panel::skin_enabled()`).
+    pub(crate) skin_sliders: crate::body_panel::BodyPanel,
     /// `capture_cache::state_key` the grid was last decided with (clothing without a capture is hidden).
     capture_seen: (usize, u64, u64),
     /// The Face screen's sliders (`face_sculpt = on`; shown only while `face_panel::enabled()`).
@@ -451,6 +497,10 @@ pub struct App {
     pub(crate) eye_sliders: crate::face_panel::FacePanel,
     /// The Hair tab's "Any colour" chip: colour wheel (`hair_colour = on`; findings/DY-hair-colour.md).
     pub(crate) hair_colour: crate::hair_colour_panel::HairColourPanel,
+    pub(crate) garment_dye: crate::garment_dye_panel::GarmentDyePanel,
+    garment_dye_open: bool,
+    last_clothing_item: Option<u32>,
+    pub(crate) grillz_color: crate::grillz_color_panel::GrillzColorPanel,
     /// External add-on customizer panel (spectrum wheel + preset swatches + 3 sliders).
     pub(crate) addon_panel: crate::addon_panel::AddonPanel,
     /// The Fur tab's per-card zone colourway picker panel (findings/DX-colour-zones-live.md).
@@ -468,15 +518,22 @@ pub struct App {
     pending_clean: bool,
     /// Pieces just kept and not yet confirmed by the host: (item, deadline ms). Cards show them worn at once.
     wear_pending: Vec<(u32, u64)>,
-    /// Pieces the game would not wear: (item, note until ms). The card says so for a moment.
+    /// Pieces the title would not wear: (item, note until ms). The card says so for a moment.
     wear_failed: Vec<(u32, u64)>,
+    /// The last Random card pick and when waiting for it ends: the next Random waits until the preview copy draws it,
+    /// the host refuses it, or the time is up (owner 12-17: fast Random clicks left pieces undrawn or combined).
+    random_wait: Option<(u32, u64)>,
+    /// A Random card press made while the last pick was still going on: run as soon as it is done (never dropped).
+    random_card_queued: Option<String>,
+    /// What the host's preview copy draws now (`set_copy_drawn`).
+    copy_drawn: HashSet<u32>,
     /// The last keep names the character label ("WEARING <name>" for a moment): (name, until ms).
     wearing_name: Option<(String, u64)>,
     /// Something was kept and nothing took it off since: the character label reads WEARING when not previewing.
     wearing: bool,
     /// Wearing now shows every chip (owner 12-12: "+N more" turned on the per-tab "In this look" filter instead).
     pub(crate) wear_all: bool,
-    /// Items the game now carries a twin of for the other body (add_items, owner 12-12: Beachy Waves on Jason).
+    /// Items the title now carries a twin of for the other body (add_items, owner 12-12: Beachy Waves on Jason).
     cross_fit: HashSet<u32>,
     /// Wear was answered and nothing changed since: the top pill reads Worn.
     worn_mark: bool,
@@ -484,7 +541,7 @@ pub struct App {
     redo: Vec<Appearance>,
     last_committed: Appearance,
     /// The committed look the result list was last built against: any change (a keep, take-off, undo, redo, reset,
-    /// or the game's own) rebuilds the list (the "In this look" filter and the worn markers follow it).
+    /// or the title's own) rebuilds the list (the "In this look" filter and the worn markers follow it).
     rebuilt_for: Appearance,
     /// The search text the variation preselection last ran for: a variation is preselected only when the search
     /// changes, never over a choice made since.
@@ -518,21 +575,21 @@ pub struct App {
     pub(crate) controls: Controls,
     pub(crate) ctl_focus: Option<Ctl>,
     confirm_clear_until: u64,
-    /// Drawing over the game: the centre stays transparent, no stand-in figure, and our own pointer is drawn.
+    /// Drawing over the title: the centre stays transparent, no stand-in figure, and our own pointer is drawn.
     pub overlay: bool,
-    /// The system cursor is shown over the game (owner 2026-12-10): no pointer of our own is drawn.
+    /// The system cursor is shown over the title (owner 2026-12-10): no pointer of our own is drawn.
     pub system_cursor: bool,
     look_actions: Vec<Btn>,
     /// Pieces the player chose to keep (A, click, Enter on a fitting piece not yet worn), for the host to put on its
-    /// preview character whatever the try-on backend made of the click (owner 2026-12-10: nothing kept in game).
+    /// preview character whatever the try-on backend made of the click (owner 2026-12-10: nothing kept in the title).
     kept: Vec<(u32, Option<u32>)>,
     /// None / Default changes for the host's copy, each one base change (pieces off, pieces on): `take_kind_changes`.
     kind_changes: Vec<(Vec<u32>, Vec<(u32, u32)>)>,
     /// The Fur tab's items (`set_fur`).
     fur: HashSet<u32>,
-    /// Fur items the game did not show on the edited body (host `set_unshown_items`): marked, never hidden.
+    /// Fur items the title did not show on the edited body (host `set_unshown_items`): marked, never hidden.
     unshown: HashSet<u32>,
-    /// Items the game does not load by default (villain-wear-unavailable.tsv, `set_unavailable`): their cards are hidden
+    /// Items the title does not load by default (villain-wear-unavailable.tsv, `set_unavailable`): their cards are hidden
     /// unless `show_unavailable`, and never previewed.
     unavailable: HashSet<u32>,
     /// Pack-only items whose owner pack the host is loading / could not load (`set_pack_state`, findings/DW).
@@ -542,7 +599,7 @@ pub struct App {
     pub(crate) show_unavailable: bool,
     /// Recolourable parts per item (`set_item_parts`, the colour panel of the Fur tab).
     item_parts: HashMap<u32, Vec<(String, [u8; 4])>>,
-    /// The game's tint palettes for the Fur tab's zone colours (`set_fur_palettes`).
+    /// The title's tint palettes for the Fur tab's zone colours (`set_fur_palettes`).
     fur_palettes: cac_core::fur_palette::PaletteTable,
     /// Per-lead zone colourways of Fur cards (findings/DX-colour-zones-live.md): the book, the lead the picker edits
     /// (None: an NPC target, no colourway), and whether the host has to take the book again.
@@ -552,7 +609,7 @@ pub struct App {
     /// Per-part full-RGB material overrides (`c69879c5` Fox, `f253ef95` Cat) synced to `dll/src/mat_override.rs`.
     mat_overrides: cac_core::mat_override::MatOverrideBook,
     mat_overrides_dirty: bool,
-    /// The game's default outfit of the edited lead (Default cards), when the host knows it; else their own start.
+    /// The title's default outfit of the edited lead (Default cards), when the host knows it; else their own start.
     default_outfit: Option<Vec<Piece>>,
     /// Pieces the player took off (click / A on a worn piece), for the host's character.
     removed: Vec<u32>,
@@ -666,6 +723,8 @@ const WEAR_ROWS: usize = 4;
 /// Rows when "+N more" is open.
 const WEAR_ROWS_ALL: usize = 12;
 const CARD_SHIFT: f32 = CARD_PLATE_H + 2.0 * CARD_PLATE_INSET - 58.0;
+/// Width of a top bar button shrunk to its icon on a narrow screen (its tooltip names it).
+pub(crate) const ICON_BTN_W: f32 = 56.0;
 /// Clothing card height (design units) and its variation chip row (UI-SPEC 4).
 pub const CARD_H: f32 = 196.0 + CARD_SHIFT;
 pub const CARD_CHIP_D: f32 = 24.0;
@@ -717,10 +776,8 @@ fn strip_cols(w: f32) -> (usize, usize) {
 
 /// The strip for `m`, `w` wide: the header, a Colours section and a Patterns section (each only when it has
 /// variations; the section headings only when both are there, owner 2026-12-10).
-fn strip_height(m: &models::Model, w: f32) -> f32 {
+fn strip_height(solids: usize, pats: usize, w: f32) -> f32 {
     let (cc, pc) = strip_cols(w);
-    let solids = m.solid_count();
-    let pats = m.items.len() - solids;
     let heads = if solids > 0 && pats > 0 { STRIP_SECTION_H } else { 0.0 };
     let mut h = STRIP_HEAD_H;
     if solids > 0 {
@@ -820,6 +877,7 @@ impl App {
             category: None,
             search: String::new(),
             search_focus: false,
+            rail_pick: None,
             fits_body: true,
             refused: std::collections::HashSet::new(),
             in_look: false,
@@ -830,6 +888,13 @@ impl App {
             equipped_cache: RefCell::new(None),
             host_outfits: HashSet::new(),
             foreign_model: false,
+            random_outfit_tried: Vec::new(),
+            random_pool: Vec::new(),
+            random_queued: false,
+            model_tried: false,
+            model_revert: false,
+            random_dyes: (Vec::new(), 0),
+            btn_flash: None,
             wore_this_session: false,
             hidden: std::collections::HashSet::new(),
             results: vec![],
@@ -849,7 +914,7 @@ impl App {
             hit: Hit::None,
             strip_for: None,
             variant_sel: HashMap::new(),
-            stepped_variant: None,
+            pruned: HashMap::new(),
             style_sel: HashMap::new(),
             style_focus: None,
             zones_focus: false,
@@ -857,10 +922,15 @@ impl App {
             last_pointer: None,
             scroll_floor: 0.0,
             body_sliders: crate::body_panel::BodyPanel::new(),
+            skin_sliders: crate::body_panel::BodyPanel::skin(),
             capture_seen: (0, 0, 0),
             face_sliders: crate::face_panel::FacePanel::new(),
             eye_sliders: crate::face_panel::FacePanel::eyes(),
             hair_colour: crate::hair_colour_panel::HairColourPanel::new(),
+            garment_dye: crate::garment_dye_panel::GarmentDyePanel::new(),
+            garment_dye_open: false,
+            last_clothing_item: None,
+            grillz_color: crate::grillz_color_panel::GrillzColorPanel::new(),
             addon_panel: crate::addon_panel::AddonPanel::new(),
             fur_colour: crate::fur_colour_panel::FurColourPanel::new(),
             anims: crate::anims_panel::AnimsPanel::new(),
@@ -872,6 +942,9 @@ impl App {
             pending_clean: false,
             wear_pending: Vec::new(),
             wear_failed: Vec::new(),
+            random_wait: None,
+            random_card_queued: None,
+            copy_drawn: HashSet::new(),
             wearing_name: None,
             wearing: false,
             wear_all: false,
@@ -1000,8 +1073,13 @@ impl App {
         }
         // outfit cards are always the last models: those of the old view go, the new ones are added
         // (keep synthetic Fur suit presets which share the "Outfits" chip name on the Fur tab)
+        self.restore_pruned();
         self.models.retain(|m| !models::is_outfit_category(&m.category) || m.items.iter().any(|&i| cac_core::mat_override::preset_of(i).is_some()));
         let first = self.models.len();
+        // the grid may still list cards of the old view until it rebuilds: a shorter new view left those numbers past
+        // the end (owner 12-16: the menu thread panicked and the title took the pad)
+        self.results.retain(|&m| m < first);
+        self.focus = self.focus.min(self.results.len().saturating_sub(1));
         self.variant_sel.retain(|m, _| *m < first);
         self.style_sel.retain(|m, _| *m < first);
         if self.strip_for.is_some_and(|m| m >= first) {
@@ -1021,6 +1099,7 @@ impl App {
         match self.tab {
             Tab::Clothing => Some(Area::Clothing),
             Tab::Hair => Some(Area::Hair),
+            Tab::Makeup => Some(Area::Makeup),
             Tab::Headwear => Some(Area::Headwear),
             Tab::Accessories => Some(Area::Accessories),
             Tab::Tattoos => Some(Area::Tattoos),
@@ -1094,7 +1173,7 @@ impl App {
     }
     /// Test hook: the layout last computed (design units).
     /// What the pointer is over now, and where (design units), for the host's click log (owner 12-10 run 12: mouse
-    /// clicks on a chip and drags on the scrollbar did nothing in game while the harness works).
+    /// clicks on a chip and drags on the scrollbar did nothing in the title while the harness works).
     pub fn hit_debug(&self) -> String {
         let m = self.mouse_px.map(|(x, y)| (x / self.scale, y / self.scale));
         format!("{:?} at {:?} scale {:.3} sb_drag {:?}", self.hit, m, self.scale, self.sb_drag)
@@ -1105,7 +1184,7 @@ impl App {
     }
     /// Test hook: the scrolling viewport of the current screen (Character, Body, Face, Looks), if it scrolls.
     pub fn page_view(&self) -> Option<Rect> {
-        matches!(self.tab, Tab::Character | Tab::Looks | Tab::Body | Tab::Face | Tab::Eyes).then(|| Self::page_view_of(self.geo.panel))
+        matches!(self.tab, Tab::Character | Tab::Looks | Tab::Body | Tab::Skin | Tab::Face | Tab::Eyes).then(|| Self::page_view_of(self.geo.panel))
     }
     /// How far the current page screen is scrolled (design units).
     pub fn page_scroll(&self) -> f32 {
@@ -1198,6 +1277,10 @@ impl App {
     pub fn zone(&self) -> Zone {
         self.zone
     }
+    /// The tab highlighted on the rail and not opened yet.
+    pub fn rail_pick(&self) -> Option<Tab> {
+        self.rail_pick
+    }
     /// The body the "Fits my body" filter uses: the DLL sets it from the protagonist that loaded (Jason or Lucia).
     /// The controller in use names its buttons this way (the host reads the pad's maker).
     /// The loaded protagonist's name and pronouns (subject, object) for the Character screen's wording.
@@ -1257,6 +1340,7 @@ impl App {
     /// The studio closed (or lost input): any trial is dropped, the session restores the committed look.
     pub fn on_close(&mut self) {
         self.backend.send(TryOnInput::Interrupt(cac_core::Interrupt::MenuClosed));
+        self.model_revert |= std::mem::take(&mut self.model_tried);
         self.unworn = false;
         self.wear_on_close = false;
         self.close_ready = false;
@@ -1267,6 +1351,7 @@ impl App {
         self.pending_click = None;
         self.peeking = false;
         self.search_focus = false;
+        self.rail_pick = None;
         self.pad_grid_armed = false;
         self.hover_hold = Some((-1.0, -1.0));
         // Never reopen Wear stuck on the Add-on tab (which may alter preview outfit state on entry).
@@ -1329,15 +1414,20 @@ impl App {
         set
     }
 
-    /// The host says the game would not wear `item` (takeover_skip / takeover_misfit / takeover_preview_missing):
+    /// The host says the title would not wear `item` (takeover_skip / takeover_misfit / takeover_preview_missing):
     /// the card goes back to not worn and says so.
     pub fn report_wear_refused(&mut self, item: u32) {
+        if self.random_wait.is_some_and(|w| w.0 == item) {
+            self.random_wait = None;
+        }
         if self.wear_pending.iter().any(|w| w.0 == item) {
             self.fail_wear(item);
         }
     }
 
     fn fail_wear(&mut self, item: u32) {
+        // a random outfit the character refused: another of its own, up to 3 tries
+        let reroll = self.random_outfit_tried.last() == Some(&item) && self.random_outfit_tried.len() < 3;
         self.wear_pending.retain(|w| w.0 != item);
         self.drop_equipped_cache();
         if self.wear_failed.len() < 16 {
@@ -1348,10 +1438,17 @@ impl App {
             self.wearing_name = None;
         }
         self.dirty = true;
+        if reroll {
+            self.random_own_outfit();
+        }
     }
 
     /// Confirms or times out the pending keeps. Called every frame.
     fn resolve_wear(&mut self) {
+        // a Random press held back by the last pick goes ahead once that one is done
+        if let Some(chip) = self.random_card_queued.take() {
+            self.random_card(&chip);
+        }
         self.wear_failed.retain(|f| f.1 > self.now);
         if self.wear_pending.is_empty() {
             return;
@@ -1406,7 +1503,7 @@ impl App {
         self.wearing && self.equipped_items().contains(&item)
     }
 
-    /// The game shows a try-on of a piece that is not worn (a worn piece under the pointer is not a trial).
+    /// The title shows a try-on of a piece that is not worn (a worn piece under the pointer is not a trial).
     pub(crate) fn trying_other(&self) -> bool {
         match &self.view.status {
             TryOnStatus::Previewing(p) | TryOnStatus::Loading(p) => !self.equipped_items().contains(&p.item),
@@ -1443,7 +1540,7 @@ impl App {
         self.results.get(idx).is_some_and(|&m| self.equipped_variant(m).is_some())
     }
 
-    /// The short note of result card `idx` after the game would not wear it.
+    /// The short note of result card `idx` after the title would not wear it.
     pub fn card_wear_note(&self, idx: usize) -> Option<&'static str> {
         self.results.get(idx).and_then(|&m| self.wear_fail_note(m))
     }
@@ -1475,6 +1572,11 @@ impl App {
             Some(n) => n,
             None => self.worn_labels.get(&item).map(|l| l.0.clone()).unwrap_or_else(|| worn_name(self.backend.catalog(), item)),
         }
+    }
+
+    /// What the host's preview copy draws now: a Random card pick waits for its piece here.
+    pub fn set_copy_drawn(&mut self, items: impl IntoIterator<Item = u32>) {
+        self.copy_drawn = items.into_iter().collect();
     }
 
     pub fn set_host_worn(&mut self, items: Option<Vec<u32>>) {
@@ -1553,6 +1655,44 @@ impl App {
         }
     }
 
+    /// A random hair colour on the copy (kept with Keep like any hair colour).
+    fn random_hair_colour(&mut self) {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let rnd = |k: u64, n: u64| cac_core::wardrobe_reset::random_index(n as usize, seed ^ k).unwrap_or(0) as i32;
+        // one of the title's hair colours (the hair panel's deck); a free colour only when the palette is not loaded
+        let deck: Vec<[u8; 3]> = self.fur_palettes.hair_deck().into_iter().flat_map(|(_, v)| v).map(|s| s.mid).collect();
+        let hair = match deck.get(rnd(10, deck.len().max(1) as u64) as usize) {
+            Some(c) => {
+                let (h, s, v) = cac_body_pure::haircol::hsv(c[0], c[1], c[2]);
+                cac_body_pure::haircol::HairCol { h, s, v, ..Default::default() }
+            }
+            None => cac_body_pure::haircol::HairCol { h: rnd(11, 360), s: 25 + rnd(12, 70), v: 20 + rnd(13, 75), ..Default::default() },
+        };
+        let _ = cac_body_pure::haircol::ui_try(0, hair);
+    }
+
+    /// One of the character's own outfits at random (never a fur suit preset, never one the title refused this time).
+    fn random_own_outfit(&mut self) {
+        let pool: Vec<usize> = (0..self.models.len())
+            .filter(|&m| {
+                let x = &self.models[m];
+                models::is_outfit_category(&x.category)
+                    && x.items.first().is_some_and(|&i| i != cac_core::outfits::PLACEHOLDER && cac_core::mat_override::preset_of(i).is_none())
+                    && !self.random_outfit_tried.contains(&x.items[0])
+            })
+            .collect();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        match cac_core::wardrobe_reset::random_index(pool.len(), seed).map(|i| pool[i]) {
+            Some(m) => {
+                let p = self.piece_for(m, None);
+                self.random_outfit_tried.push(p.item);
+                self.request_commit(p, m);
+            }
+            None if self.random_outfit_tried.is_empty() => self.note("This character can't wear player clothing", Tone::Neutral),
+            None => self.note("This character refused its outfits", Tone::Neutral),
+        }
+    }
+
     /// The note of a wardrobe card the played (non-player) model cannot wear; None for outfit cards (the model's own
     /// looks), model cards and every card while a player rig is played.
     pub fn foreign_note(&self, m: usize) -> Option<&'static str> {
@@ -1577,7 +1717,10 @@ impl App {
     /// The card's selected variation: the one chosen (chip, keys, a search that matched it), else the worn one, else the
     /// first. Hover, try-on and keep all use the exact item id of this variation.
     pub(crate) fn variant_of(&self, m: usize) -> usize {
-        self.variant_sel.get(&m).copied().or_else(|| self.equipped_variant(m)).unwrap_or(0).min(self.models[m].items.len() - 1)
+        let items = &self.models[m].items;
+        // with nothing chosen, the first variation the title loads (a card whose first one is hidden, owner 12-17)
+        let first = || if self.show_unavailable { 0 } else { items.iter().position(|i| !self.unavailable.contains(i)).unwrap_or(0) };
+        self.variant_sel.get(&m).copied().or_else(|| self.equipped_variant(m)).unwrap_or_else(first).min(items.len() - 1)
     }
 
     /// The selected variation of result card `idx` (tests and the host).
@@ -1592,7 +1735,7 @@ impl App {
         self.results.get(idx).map(|&m| self.models[m].items.as_slice())
     }
 
-    /// The small note of result card `idx` ("Not loaded in this game", "Male fit only", ...), as `fur_note`.
+    /// The small note of result card `idx` ("Not loaded in this title", "Won\'t show on this body", ...), as `fur_note`.
     pub fn card_note(&self, idx: usize) -> Option<&'static str> {
         self.results.get(idx).and_then(|&m| self.fur_note(m))
     }
@@ -1650,6 +1793,10 @@ impl App {
         self.zone
     }
 
+    pub fn search_focused(&self) -> bool {
+        self.search_focus
+    }
+
     pub(crate) fn piece_for(&self, m: usize, variant: Option<usize>) -> Piece {
         let v = variant.unwrap_or_else(|| self.variant_of(m));
         let item = self.models[m].items[v.min(self.models[m].items.len() - 1)];
@@ -1680,7 +1827,7 @@ impl App {
         self.style_sel.get(&m).copied().filter(|&v| self.backend.catalog().styles().offers(item, v))
     }
 
-    /// The style chosen for an item on its card (the host passes it to the game with the pick).
+    /// The style chosen for an item on its card (the host passes it to the title with the pick).
     pub fn chosen_style_of_item(&self, item: u32) -> Option<u32> {
         let m = self.models.iter().position(|x| x.items.contains(&item))?;
         self.chosen_style(m, item)
@@ -1742,7 +1889,7 @@ impl App {
 
     pub(crate) fn fits(&self, m: usize) -> bool {
         let model = &self.models[m];
-        // fur items are unisex (owner 12-11): on both bodies, whatever the game's fit answer (the takeover uses the
+        // fur items are unisex (owner 12-11): on both bodies, whatever the title's fit answer (the takeover uses the
         // other rig's twin or puts the piece on anyway)
         if model.items.iter().any(|i| self.fur.contains(i) || self.cross_fit.contains(i)) {
             return true;
@@ -1754,7 +1901,7 @@ impl App {
         model.gender.fits(self.body) && !model.items.iter().all(|i| self.refused.contains(i))
     }
 
-    /// The items the game refused for the loaded body (replaces the previous set; the grid rebuilds).
+    /// The items the title refused for the loaded body (replaces the previous set; the grid rebuilds).
     pub fn set_refused(&mut self, items: impl IntoIterator<Item = u32>) {
         self.refused = items.into_iter().collect();
         self.refresh();
@@ -1764,7 +1911,48 @@ impl App {
         self.models.iter().position(|m| m.items.contains(&p.item))
     }
 
+    /// Puts every card's taken-out variations back (`prune_hidden_variations`).
+    fn restore_pruned(&mut self) {
+        for (i, m) in std::mem::take(&mut self.pruned) {
+            if i < self.models.len() {
+                self.models[i] = m;
+                self.variant_sel.remove(&i);
+            }
+        }
+    }
+
+    /// Variations the host hides on this body (not drawn per the card capture, dropped, left off) leave their cards
+    /// entirely: no swatch, no hover, no strip, no Random (owner 12-17: "they should be ENTIRELY hidden"). A worn one
+    /// stays so it can be taken off; "Show unnamed" puts them all back. A card with every variation hidden is hidden
+    /// whole (`is_hidden`).
+    fn prune_hidden_variations(&mut self) {
+        self.restore_pruned();
+        if self.show_unnamed || self.hidden.is_empty() {
+            return;
+        }
+        let worn = self.equipped_items();
+        for i in 0..self.models.len() {
+            let m = &self.models[i];
+            if models::is_reset_card(m) || !m.items.iter().any(|x| self.hidden.contains(x)) {
+                continue;
+            }
+            let keep: Vec<usize> = (0..m.items.len()).filter(|&v| !self.hidden.contains(&m.items[v]) || worn.contains(&m.items[v])).collect();
+            if keep.is_empty() || keep.len() == m.items.len() {
+                continue;
+            }
+            let mut n = m.clone();
+            n.items = keep.iter().map(|&v| m.items[v]).collect();
+            n.variants = keep.iter().map(|&v| m.variants[v].clone()).collect();
+            n.kinds = keep.iter().map(|&v| m.kinds[v]).collect();
+            n.hay = keep.iter().map(|&v| m.hay[v].clone()).collect();
+            let old = std::mem::replace(&mut self.models[i], n);
+            self.pruned.insert(i, old);
+            self.variant_sel.remove(&i);
+        }
+    }
+
     fn rebuild(&mut self) {
+        self.prune_hidden_variations();
         let Some(area) = self.area() else {
             self.results.clear();
             self.dirty = false;
@@ -1786,7 +1974,7 @@ impl App {
         }
         let chip = |m: &models::Model| -> String {
             let c = models::area_chip(area, &m.category, &m.name);
-            if area != Area::Addon && !models::is_outfit_category(&c) && chip_n.get(&c).copied().unwrap_or(0) < models::MIN_CHIP_CARDS { models::OTHER_CHIP.to_string() } else { c }
+            if area != Area::Addon && area != Area::Makeup && !models::is_outfit_category(&c) && chip_n.get(&c).copied().unwrap_or(0) < models::MIN_CHIP_CARDS { models::OTHER_CHIP.to_string() } else { c }
         };
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut per_cat: Vec<(usize, bool)> = Vec::new();
@@ -1877,8 +2065,16 @@ impl App {
         if !res.is_empty() && res.iter().all(|&i| models::chip_of(&self.models[i].category, &self.models[i].name) == models::BRAS_BIKINIS) {
             res.sort_by_key(|&i| self.models[i].category.starts_with("Bikini Bottoms"));
         }
-        res.sort_by_key(|&i| cac_core::wardrobe_reset::decode(self.models[i].items[0]).map_or(2, |(_, c)| c as u8));
-        // outfits first, in the game's order (their ids follow it: looks, then the story outfit)
+        // Random first, then None and Default, then the pieces
+        res.sort_by_key(|&i| {
+            use cac_core::wardrobe_reset::{decode, Card};
+            decode(self.models[i].items[0]).map_or(3, |(_, c)| match c {
+                Card::Random => 0,
+                Card::None => 1,
+                Card::Default => 2,
+            })
+        });
+        // outfits first, in the title's order (their ids follow it: looks, then the story outfit)
         res.sort_by_key(|&i| {
             let m = &self.models[i];
             if models::is_outfit_category(&m.category) { (0, m.items[0]) } else { (1, 0) }
@@ -1890,8 +2086,89 @@ impl App {
             res.sort_by_key(|&i| addon_rank(&self.models[i].category));
         }
         let mut cats: Vec<(String, usize)> = counts.into_iter().collect();
-        // "Other" last, the rest by size
-        cats.sort_by(|a, b| (a.0 == models::OTHER_CHIP).cmp(&(b.0 == models::OTHER_CHIP)).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+        // Group like-items together logically (head-to-toe / tops -> full-body -> bottoms -> intimates -> footwear)
+        // rather than sorting purely by item count; "Other" always last.
+        let group_rank = |c: &str| -> usize {
+            if c == models::OTHER_CHIP {
+                return usize::MAX;
+            }
+            let list: &[&str] = match area {
+                Area::Clothing => &[
+                    "Outfits",
+                    "T-Shirts & Tops",
+                    "Shirts",
+                    "Hoodies",
+                    "Sweatshirts",
+                    "Sweaters",
+                    "Jackets & Coats",
+                    "Dresses & Jumpsuits",
+                    "Bodysuits & Swimsuits",
+                    "Coveralls & Unitards",
+                    "Pants",
+                    "Shorts",
+                    "Skirts",
+                    "Leggings",
+                    "Bras & Bikinis",
+                    "Bras & Bikini Tops",
+                    "Underwear",
+                    "Shoes",
+                    "Socks",
+                ],
+                Area::Makeup => &[
+                    "Makeup",
+                    "Blush",
+                    "Brows",
+                    "Eyebrows",
+                    "Lashes",
+                    "Eyeliner",
+                    "Eyeshadow",
+                    "Lipstick",
+                    "Fingernails",
+                    "Nails",
+                    "Toenails",
+                ],
+                Area::Accessories => &[
+                    "Glasses",
+                    "Masks",
+                    "Headphones & Earbuds",
+                    "Grills",
+                    "Piercings & Earrings",
+                    "Necklaces & Chains",
+                    "Watches",
+                    "Bracelets",
+                    "Rings",
+                    "Gloves",
+                    "Bags & Backpacks",
+                    "Belts",
+                ],
+                Area::Hair => &[
+                    "Hairstyles",
+                    "Facial Hair",
+                ],
+                Area::Tattoos => &[
+                    "Face",
+                    "Head",
+                    "Neck",
+                    "Chest",
+                    "Back",
+                    "Torso",
+                    "Left Arm",
+                    "Right Arm",
+                    "Arms",
+                    "Left Leg",
+                    "Right Leg",
+                    "Legs",
+                ],
+                _ => &[],
+            };
+            list.iter().position(|&k| k == c).unwrap_or(1000)
+        };
+        cats.sort_by(|a, b| {
+            group_rank(&a.0)
+                .cmp(&group_rank(&b.0))
+                .then(b.1.cmp(&a.1))
+                .then(a.0.cmp(&b.0))
+        });
         if area == Area::Addon {
             cats.sort_by_key(|c| addon_rank(&c.0));
         }
@@ -1916,7 +2193,7 @@ impl App {
         }
     }
 
-    /// Fur items the game did not show on the edited body: their cards say so (never hidden).
+    /// Fur items the title did not show on the edited body: their cards say so (never hidden).
     pub fn set_unshown_items(&mut self, items: Vec<u32>) {
         let set: HashSet<u32> = items.into_iter().collect();
         if set != self.unshown {
@@ -1924,7 +2201,7 @@ impl App {
         }
     }
 
-    /// Items the game does not load by default (villain-wear-unavailable.tsv): hidden unless "Show unavailable" is on,
+    /// Items the title does not load by default (villain-wear-unavailable.tsv): hidden unless "Show unavailable" is on,
     /// never previewed (owner 12-11).
     pub fn set_unavailable(&mut self, items: impl IntoIterator<Item = u32>) {
         let set: HashSet<u32> = items.into_iter().collect();
@@ -1935,7 +2212,7 @@ impl App {
     }
 
     /// Pack hold (findings/DW-pack-hold-build.md): items whose owner model's pack is loading (card reads "Loading...")
-    /// and items whose owner pack was refused (card reads "Not loaded in this game").
+    /// and items whose owner pack was refused (card reads "Not loaded in this title").
     pub fn set_pack_state(&mut self, loading: impl IntoIterator<Item = u32>, failed: impl IntoIterator<Item = u32>) {
         let (l, f): (HashSet<u32>, HashSet<u32>) = (loading.into_iter().collect(), failed.into_iter().collect());
         if l != self.pack_loading || f != self.pack_failed {
@@ -1945,7 +2222,7 @@ impl App {
         }
     }
 
-    /// The item is one the game does not load (villain-wear-unavailable.tsv).
+    /// The item is one the title does not load (villain-wear-unavailable.tsv).
     pub fn is_unavailable(&self, item: u32) -> bool {
         self.unavailable.contains(&item)
     }
@@ -1964,8 +2241,8 @@ impl App {
         !self.unavailable.is_empty() && self.models.iter().any(|m| self.unavailable_card(m) && self.in_area(m, area))
     }
 
-    /// The small note a fur card carries: "Not loaded in this game" (an unavailable card, any tab), "Won't show on this
-    /// body" (the game did not show it), else "Male fit only" on a female body for a piece with no female-rig version.
+    /// The small note a fur card carries: "Not loaded in this title" (an unavailable card, any tab), "Won't show on this
+    /// body" (the title did not show it). A male-rig piece on a female body carries no note: the fur remesh fits it (owner 12-17).
     /// None for every other card.
     pub fn fur_note(&self, m: usize) -> Option<&'static str> {
         let model = &self.models[m];
@@ -1983,8 +2260,6 @@ impl App {
         }
         if model.items.iter().any(|i| self.unshown.contains(i)) {
             Some("Won't show on this body")
-        } else if self.body == Gender::Female && model.items.iter().all(|i| self.unavailable.contains(i) || cac_core::fur::male_rig_only(*i)) {
-            Some("Male fit only")
         } else {
             None
         }
@@ -1999,11 +2274,25 @@ impl App {
         }
     }
 
+    /// Variations the strip lays out, solids then patterns: a variation the title does not draw on this body, or
+    /// does not load, is left out unless it is worn or its toggle shows it.
+    fn strip_variants(&self, m: usize) -> (Vec<usize>, Vec<usize>) {
+        let model = &self.models[m];
+        let worn = self.equipped_variant(m);
+        // a variation the title does not load (villain-wear-unavailable.tsv) stays off the strip too, unless shown
+        let shown = |v: &usize| {
+            let item = model.items[*v];
+            Some(*v) == worn || ((self.show_unnamed || !self.hidden.contains(&item)) && (self.show_unavailable || !self.unavailable.contains(&item)))
+        };
+        let solids = model.solid_count();
+        ((0..solids).filter(shown).collect(), (solids..model.items.len()).filter(shown).collect())
+    }
+
     fn is_hidden(&self, m: &models::Model) -> bool {
         if self.show_unnamed {
             return false;
         }
-        // owner 12-13: clothing without a game capture (the blank white mesh renders) mostly does not draw on the
+        // owner 12-13: clothing without a title capture (the blank white mesh renders) mostly does not draw on the
         // character; hidden until retested. "Show unnamed" shows them again.
         if self.tab == Tab::Clothing && !models::is_reset_card(m) && !models::is_outfit_category(&m.category) && crate::capture_cache::has_capture(&m.items) == Some(false) {
             return true;
@@ -2042,10 +2331,23 @@ impl App {
 
     // ---- layout
 
+    pub(crate) fn btn_label(b: Btn) -> &'static str {
+        match b {
+            Btn::Wear => "Wear",
+            Btn::Save => "Save custom outfit",
+            Btn::Reset => "Reset",
+            Btn::Clean => "Clean",
+            Btn::Redo => "Redo",
+            Btn::Undo => "Undo",
+            Btn::RandomCharacter => "Random character",
+            Btn::RandomLook => "Random look",
+        }
+    }
+
     fn compute_geo(&mut self, tx: &Text, w: f32, h: f32) {
         let mut g = Geo { w, h, ..Geo::default() };
         let body_h = h - TOP_BAR_H - STATUS_H;
-        let (sx, sw) = crate::theme::shell_bounds(w);
+        let (sx, sw) = crate::theme::shell_bounds(w, h);
         // small windows and large ui scales: the rail keeps its icons only, so the stage (the character) stays large
         let rail_w = if sw - RAIL_W - PANEL_W < RAIL_COMPACT_BELOW { RAIL_W_COMPACT } else { RAIL_W };
         let panel_w = crate::theme::panel_w(sw, rail_w);
@@ -2067,11 +2369,22 @@ impl App {
             }
         }
         // top bar buttons, right to left
+        let labels = [(Btn::Wear, "Wear"), (Btn::Save, "Save custom outfit"), (Btn::Reset, "Reset"), (Btn::Clean, "Clean"), (Btn::Redo, "Redo"), (Btn::Undo, "Undo"), (Btn::RandomCharacter, "Random character"), (Btn::RandomLook, "Random look")];
+        let mut widths: Vec<f32> = labels.iter().map(|(_, label)| tx.measure(label, Weight::Semibold, T_BODY) + 28.0 + 24.0 + 24.0).collect();
+        // a narrow screen: the buttons that do not fit before the title block shrink to their icon, the random ones
+        // first and Wear never (the tooltip names them)
+        let avail = sw - PAD - RAIL_W;
+        let fits = |w: &[f32]| w.iter().sum::<f32>() + 10.0 * (w.len() as f32 - 1.0) <= avail;
+        for idx in [6, 7, 3, 2, 4, 5, 1] {
+            if fits(&widths) {
+                break;
+            }
+            widths[idx] = ICON_BTN_W;
+        }
         let mut x = sx + sw - PAD;
-        for (b, label) in [(Btn::Save, "Save look"), (Btn::Wear, "Wear"), (Btn::Reset, "Reset"), (Btn::Clean, "Clean"), (Btn::Redo, "Redo"), (Btn::Undo, "Undo")] {
-            let bw = tx.measure(label, Weight::Semibold, T_BODY) + 28.0 + 24.0 + 24.0;
+        for ((b, _), bw) in labels.iter().zip(widths) {
             x -= bw;
-            g.btns.push((b, Rect::new(x, (TOP_BAR_H - 52.0) / 2.0, bw, 52.0)));
+            g.btns.push((*b, Rect::new(x, (TOP_BAR_H - 52.0) / 2.0, bw, 52.0)));
             x -= 10.0;
         }
         if self.area().is_some() {
@@ -2139,7 +2452,10 @@ impl App {
             let ex_w = ((iw - btns[4].w - 2.0 * gap) / 2.0).max(110.0);
             g.look_btns.push((LookAct::Export, Rect::new(btns[4].right() + gap, btns[4].y, ex_w, 56.0)));
             g.look_btns.push((LookAct::Import, Rect::new(btns[4].right() + gap + ex_w + gap, btns[4].y, ex_w, 56.0)));
-        } else if self.tab == Tab::Body || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Settings {
+            for &(a, r) in &g.look_btns {
+                g.ctl.push((Ctl::LookBtn(a), r));
+            }
+        } else if self.tab == Tab::Body || self.tab == Tab::Skin || self.tab == Tab::Face || self.tab == Tab::Eyes || self.tab == Tab::Animations || self.tab == Tab::Settings {
             g.grid = Self::page_view_of(g.panel);
             g.content_h = self.page_content_h(g.panel);
         }
@@ -2151,6 +2467,7 @@ impl App {
         let iw = g.panel.w - 2.0 * PAD;
         let mut y = g.panel.y + PAD;
         g.search = Rect::new(x0, y, iw, SEARCH_H);
+        g.garment_dye_btn = None;
         y += SEARCH_H + 12.0;
         // chips: All + categories, every one in view: they wrap onto as many rows as they need (owner 2026-12-10:
         // "display all categories at once, I don't like the left/right scroll")
@@ -2193,7 +2510,13 @@ impl App {
         y = cy + CHIP_H + 10.0;
         // toggles and count
         let mut tx0 = x0;
-        // the fourth, "Show unavailable", only on a tab that holds a card the game does not load (owner 12-11)
+        if Self::dye_tab(self.tab) && crate::garment_dye_panel::enabled() {
+            let label = if self.garment_dye_shown() { "< Back" } else { "Garment Dye" };
+            let bw = (tx.measure(label, Weight::Semibold, T_CAPTION + 2.0) + if self.garment_dye_shown() { 36.0 } else { 54.0 }).max(116.0);
+            g.garment_dye_btn = Some(Rect::new(tx0, y, bw, 38.0));
+            tx0 += bw + 8.0;
+        }
+        // the fourth, "Show unavailable", only on a tab that holds a card the title does not load (owner 12-11)
         let n_toggles = if self.area().is_some_and(|a| self.area_has_unavailable(a)) { 4 } else { 3 };
         for label in &TOGGLE_LABELS[..n_toggles] {
             let tw = tx.measure(label, Weight::Regular, T_CAPTION + 2.0) + 64.0;
@@ -2316,7 +2639,10 @@ impl App {
         let strip_has_zones = strip_idx.and_then(|i| self.card_zone_item(i)).is_some();
         let zones_h = if strip_has_zones { 44.0 } else { 0.0 };
         let strip_h = match (strip_m, strip_idx) {
-            (Some(m), Some(_)) => strip_height(&self.models[m], iw) + style_h + zones_h,
+            (Some(m), Some(_)) => {
+                let (solids, pats) = self.strip_variants(m);
+                strip_height(solids.len(), pats.len(), iw) + style_h + zones_h
+            }
             _ => 0.0,
         };
         let srow = strip_idx.map(|i| i / cols);
@@ -2345,7 +2671,7 @@ impl App {
                 }
             }
         }
-        if self.results.is_empty() && self.area().is_some() && !self.hair_colour_shown() && !self.fur_colour_shown() && self.addon_panel_shown().is_none() {
+        if self.results.is_empty() && self.area().is_some() && !self.hair_colour_shown() && !self.garment_dye_shown() && !self.grillz_color_shown() && !self.fur_colour_shown() && self.addon_panel_shown().is_none() {
             let gy = g.grid.y + 150.0;
             g.empty_btns.push(Rect::new(x0 + iw / 2.0 - 170.0, gy, 340.0, 56.0));
         }
@@ -2353,12 +2679,11 @@ impl App {
             let r = Rect::new(x0, g.grid.y + row_top(row) + card_h + gap - self.scroll, iw, strip_h);
             g.strip = Some(r);
             g.strip_model = Some(m);
-            let model = &self.models[m];
             let (cc, pc) = strip_cols(iw);
-            let solids = model.solid_count();
+            let (solids, pats) = self.strip_variants(m);
             let mut sy = r.y + STRIP_HEAD_H;
-            let both = solids > 0 && solids < model.items.len();
-            for (pattern, range, per_row, step, size) in [(false, 0..solids, cc, SWATCH_STEP, 56.0), (true, solids..model.items.len(), pc, PATTERN_STEP, PATTERN_STEP - 8.0)] {
+            let both = !solids.is_empty() && !pats.is_empty();
+            for (pattern, range, per_row, step, size) in [(false, solids, cc, SWATCH_STEP, 56.0), (true, pats, pc, PATTERN_STEP, PATTERN_STEP - 8.0)] {
                 if range.is_empty() {
                     continue;
                 }
@@ -2367,7 +2692,7 @@ impl App {
                     sy += STRIP_SECTION_H;
                 }
                 let n = range.len();
-                for (k, v) in range.enumerate() {
+                for (k, v) in range.into_iter().enumerate() {
                     let (row, col) = (k / per_row, k % per_row);
                     g.swatches.push((v, Rect::new(r.x + 20.0 + col as f32 * step, sy + row as f32 * step, size, size)));
                 }
@@ -2575,7 +2900,7 @@ impl App {
             // the Body sliders scroll inside their own widget
             Tab::Body if crate::body_panel::enabled() => 0.0,
             Tab::Body => self.locked_layout(self.page_panel()).2 + panel.y + PAD - top,
-            Tab::Face | Tab::Eyes => 0.0,
+            Tab::Skin | Tab::Face | Tab::Eyes => 0.0,
             _ => 0.0,
         }
     }
@@ -2619,6 +2944,9 @@ impl App {
         }
         if self.area().is_some() {
             let tall = |r: &Rect| Rect::new(r.x, r.y - (56.0 - r.h).max(0.0) / 2.0, r.w, r.h.max(56.0));
+            if g.garment_dye_btn.is_some_and(|r| r.contains(x, y)) {
+                return Hit::GarmentDyeBtn;
+            }
             if g.search.contains(x, y) {
                 return Hit::Search;
             }
@@ -2655,7 +2983,7 @@ impl App {
                 }
             }
             if g.grid.contains(x, y) {
-                if self.fur_colour_shown() || self.hair_colour_shown() || self.addon_panel_shown().is_some() {
+                if self.fur_colour_shown() || self.hair_colour_shown() || self.garment_dye_shown() || self.grillz_color_shown() || self.addon_panel_shown().is_some() {
                     return Hit::Panel;
                 }
                 // the strip lies in the grid (under its card's row), scrolled and clipped with it
@@ -2758,6 +3086,10 @@ impl App {
         self.scale = scale;
         let dt = input.dt_ms.min(250);
         self.now += dt as u64;
+        self.random_dye_step();
+        if self.random_queued && !self.mbrowser.borrow().pending(PendingOp::Apply) && !self.mbrowser.borrow().swap_busy() {
+            self.random_character();
+        }
         // captures installed or the body changed since the grid was built: the no-capture clothing filter is stale
         let ck = crate::capture_cache::state_key();
         if ck != self.capture_seen {
@@ -2837,7 +3169,7 @@ impl App {
         self.tooltip = None;
         if let Hit::Ctl(Ctl::PutOn) = self.hit {
             if self.controls.frame_work != crate::backend::FrameWork::On {
-                self.tooltip = Some(("Needs the in-game thread test first".to_string(), (self.mouse_px.map_or(0.0, |p| p.0) / scale - 150.0).max(8.0), self.mouse_px.map_or(0.0, |p| p.1) / scale + 24.0));
+                self.tooltip = Some(("Needs the in-title thread test first".to_string(), (self.mouse_px.map_or(0.0, |p| p.0) / scale - 150.0).max(8.0), self.mouse_px.map_or(0.0, |p| p.1) / scale + 24.0));
             }
         }
         if let Hit::Tab(i) = self.hit {
@@ -2863,8 +3195,12 @@ impl App {
                 }),
                 _ => None,
             };
-            if let (Some(t), Some(r)) = (why, self.geo.btns.iter().find(|(x, _)| *x == b).map(|x| x.1)) {
-                self.tooltip = Some((t.to_string(), (r.right() - 300.0).max(8.0), r.bottom() + 8.0));
+            if let Some(r) = self.geo.btns.iter().find(|(x, _)| *x == b).map(|x| x.1) {
+                // an icon-only button on a narrow screen is named by its tooltip
+                let t = why.or((r.w <= ICON_BTN_W + 0.5).then(|| Self::btn_label(b)));
+                if let Some(t) = t {
+                    self.tooltip = Some((t.to_string(), (r.right() - 300.0).max(8.0), r.bottom() + 8.0));
+                }
             }
         }
         self.handle_input(input, w, h);
@@ -3000,7 +3336,7 @@ impl App {
         self.sent = None;
     }
 
-    /// Undo / Redo / Reset that went through (button, key, pad), for the host to mirror on the game's copy.
+    /// Undo / Redo / Reset that went through (button, key, pad), for the host to mirror on the title's copy.
     /// The pieces chosen to keep since the last call (item ids, in order).
     pub fn take_kept(&mut self) -> Vec<u32> {
         self.take_kept_styled().into_iter().map(|k| k.0).collect()
@@ -3094,7 +3430,7 @@ impl App {
         std::mem::take(&mut self.kind_changes)
     }
 
-    /// The game's default outfit of the edited lead for the Default cards (None: not known, Default = their own start).
+    /// The title's default outfit of the edited lead for the Default cards (None: not known, Default = their own start).
     pub fn set_default_outfit(&mut self, pieces: Option<Vec<Piece>>) {
         self.default_outfit = pieces;
     }
@@ -3118,8 +3454,206 @@ impl App {
         }
     }
 
-    /// A None or Default card (Modmee cat_reset.inc): the kind's pieces off, or back to the default (the game's default
+    /// A None or Default card (Modmee cat_reset.inc): the kind's pieces off, or back to the default (the title's default
     /// outfit when the host knows it, else how the character started); one Undo step, mirrored on the host's copy.
+    /// Random card: one of the cards the menu shows for `chip` that this body can wear and does not wear yet takes the
+    /// place of the worn pieces of that kind (as Default does). One Undo step.
+    fn random_card(&mut self, chip: &str) {
+        // one pick at a time: the last one draws, is refused, or times out first (no host: nothing to wait for)
+        if let Some((item, until)) = self.random_wait {
+            let done = self.host_worn.is_none() || self.now >= until || self.copy_drawn.contains(&item) || self.wear_failed.iter().any(|f| f.0 == item);
+            if !done {
+                self.random_card_queued = Some(chip.to_string());
+                return;
+            }
+            self.random_wait = None;
+        }
+        let worn_ids = self.equipped_items();
+        let pool: Vec<usize> = self
+            .results
+            .iter()
+            .copied()
+            .filter(|&m| models::chip_of(&self.models[m].category, &self.models[m].name) == chip && self.random_pick_ok(m, &worn_ids))
+            .collect();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let Some(m) = cac_core::wardrobe_reset::random_index(pool.len(), seed).map(|i| pool[i]) else {
+            self.note(&format!("{chip}: nothing else to pick from"), Tone::Neutral);
+            return;
+        };
+        let v = self.random_variant(m, seed.rotate_left(17));
+        let p = self.piece_for(m, Some(v));
+        let remove: Vec<Piece> = self
+            .worn_with_host()
+            .into_iter()
+            .filter(|w| self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&w.item)).is_some_and(|x| models::chip_of(&x.category, &x.name) == chip))
+            .collect();
+        let name = self.models[m].name.clone();
+        self.random_wait = Some((p.item, self.now + RANDOM_WAIT_MS));
+        self.apply_kind_change(cac_core::wardrobe_reset::Change { remove, add: vec![p] });
+        self.note(&format!("{chip}: {name}. Undo brings the old one back."), Tone::Good);
+    }
+
+    /// Random look's garment dyes: one piece per frame once the preview copy wears it (the host takes one dye at a time).
+    fn random_dye_step(&mut self) {
+        use cac_body_pure::garment_rgb as gd;
+        if self.random_dyes.0.is_empty() {
+            return;
+        }
+        if self.now > self.random_dyes.1 {
+            self.random_dyes.0.clear();
+            return;
+        }
+        let mut g = gd::lock();
+        if !g.enabled || g.pending.is_some() {
+            return;
+        }
+        let Some(i) = g.pieces.iter().position(|p| self.random_dyes.0.contains(&p.item)) else { return };
+        let seed = self.now.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ g.pieces[i].item as u64;
+        let pick = |k: u64, n: usize| cac_core::wardrobe_reset::random_index(n, seed.rotate_left(k as u32)).unwrap_or(0) as f32;
+        // a hue at a readable strength and brightness: uniform RGB came out near black often (owner 12-16: random
+        // looks with all-black garments)
+        let rgb = dye_hsv(pick(7, 360), 0.20 + pick(23, 61) / 100.0, 0.45 + pick(41, 51) / 100.0);
+        let item = g.pieces[i].item;
+        g.selected = i;
+        g.pieces[i].dyed_rgb = Some(rgb);
+        g.pending = Some(gd::DyeAction::Try { slot: g.pieces[i].slot, item, rgb });
+        g.rev += 1;
+        drop(g);
+        self.random_dyes.0.retain(|&x| x != item);
+        self.garment_dye.reset_sync();
+    }
+
+    /// A None / Default / Random change: the look changes at once, the host's copy gets it as one change, one Undo step.
+    fn apply_kind_change(&mut self, change: cac_core::wardrobe_reset::Change) {
+        self.wear_state_reset();
+        if self.kind_changes.len() < 16 {
+            self.kind_changes.push((change.remove.iter().map(|p| p.item).collect(), change.add.iter().map(|p| (p.item, p.pack)).collect()));
+        }
+        let look = change.apply(&self.view.committed);
+        self.set_look(look, true);
+    }
+
+    /// The worn pieces: the look's, plus on the host's preview copy the takeover's base (`set_host_worn`), which holds
+    /// pieces the menu's own look never had (r18g: None / Default found nothing to change); the look's piece keeps its
+    /// variant.
+    fn worn_with_host(&self) -> Vec<Piece> {
+        let mut worn = self.view.committed.outfit.pieces().to_vec();
+        if let Some(h) = &self.host_worn {
+            let mut extra: Vec<u32> = h.iter().copied().filter(|i| !worn.iter().any(|p| p.item == *i)).collect();
+            extra.sort_unstable();
+            worn.extend(extra.into_iter().map(Piece::new));
+        }
+        worn
+    }
+
+    /// A random variation of card `m` the title draws on this body (the lead when the card shows none).
+    fn random_variant(&self, m: usize, seed: u64) -> usize {
+        let items = &self.models[m].items;
+        // never a variation the title does not draw or load (the gold-finish ones, owner 12-17)
+        let drawn: Vec<usize> = (0..items.len()).filter(|&v| !self.hidden.contains(&items[v]) && !self.unavailable.contains(&items[v])).collect();
+        cac_core::wardrobe_reset::random_index(drawn.len(), seed).map_or(0, |i| drawn[i])
+    }
+
+    /// Whether Random may pick card `m`: a piece this body can wear, listed by the menu, and not worn already.
+    fn random_pick_ok(&self, m: usize, worn: &HashSet<u32>) -> bool {
+        let x = &self.models[m];
+        !models::is_reset_card(x)
+            && !models::is_unwearable_card(x)
+            && x.note.is_none()
+            && !x.unnamed
+            && !models::auto_named(&x.name)
+            && !self.is_hidden(x)
+            && !self.unavailable_hidden(x)
+            && !x.items.iter().any(|i| cac_core::outfits::is_placeholder(*i) || worn.contains(i))
+            // a card with a hidden variation stays in play: only that variation is skipped (`random_variant`, owner 12-17)
+            && x.items.iter().any(|i| !self.unavailable.contains(i) && !self.hidden.contains(i))
+            // never a piece the card pictures caught showing nudity (owner 12-17), unless NSFWear is installed
+            && (cac_core::addon::is_loaded() || !x.items.iter().any(|i| cac_core::bare::shows_nudity(*i)))
+            && self.fits(m)
+    }
+
+    /// Random look: one random hairstyle, hair colour, top, bottom and shoes; whatever covers them (jackets, dresses,
+    /// suits, hats, masks) comes off. The rest stays. One Undo step, dressed like a None / Default card.
+    fn random_look(&mut self) {
+        use cac_core::wardrobe_reset::{random_index, Change};
+        if self.foreign_model {
+            // a character that can't wear player clothing: one of its own outfits and a hair colour (owner 12-16)
+            self.random_outfit_tried.clear();
+            self.random_own_outfit();
+            self.random_hair_colour();
+            return;
+        }
+        const GROUPS: [&[&str]; 4] = [
+            &["Hairstyles"],
+            &["T-Shirts & Tops", "Shirts", "Sweatshirts", "Hoodies"],
+            &["Pants", "Shorts", "Skirts"],
+            &["Shoes"],
+        ];
+        const COVERING: [&str; 10] = [
+            "Jackets & Coats",
+            "Dresses & Jumpsuits",
+            "Outfits & Uniforms",
+            "Full Suits",
+            "Coveralls & Unitards",
+            "Bodysuits & Swimsuits",
+            "Animal Suits",
+            "Hats & Caps",
+            "Helmets",
+            "Masks",
+        ];
+        let worn_ids = self.equipped_items();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let mut add = Vec::new();
+        let mut picked: Vec<&str> = Vec::new();
+        for (g, cats) in GROUPS.iter().enumerate() {
+            let pool: Vec<usize> =
+                (0..self.models.len()).filter(|&m| cats.contains(&self.models[m].category.as_str()) && self.random_pick_ok(m, &worn_ids)).collect();
+            let s = seed.wrapping_add((g as u64 + 1).wrapping_mul(0x9e37_79b9));
+            if let Some(m) = random_index(pool.len(), s).map(|i| pool[i]) {
+                let v = self.random_variant(m, s.rotate_left(17));
+                add.push(self.piece_for(m, Some(v)));
+                picked.extend_from_slice(cats);
+            }
+        }
+        if add.is_empty() {
+            self.note("Nothing to pick a random look from", Tone::Neutral);
+            return;
+        }
+        let replaced = |c: &str| COVERING.contains(&c) || picked.contains(&c);
+        let remove: Vec<Piece> = self
+            .worn_with_host()
+            .into_iter()
+            .filter(|p| self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&p.item)).is_some_and(|x| replaced(&x.category)))
+            .collect();
+        let dyed: Vec<u32> = add.iter().filter(|p| !self.models.iter().any(|x| x.items.contains(&p.item) && models::area_of(&x.category) == Area::Hair)).map(|p| p.item).collect();
+        let change = Change { remove, add };
+        self.apply_kind_change(change);
+        // colours: a random hair dye on the copy (kept with Keep like any hair colour) and random garment dyes
+        self.random_hair_colour();
+        self.random_dyes = (dyed, self.now + 10_000);
+        self.note("Random look. Undo brings the old one back.", Tone::Good);
+    }
+
+    /// Random character: becomes a random model the browser allows without a confirm; once the change is done the new
+    /// character gets a random look (`set_foreign_model` runs it), unless it cannot wear player clothing.
+    /// A random character; `look`: a random look on it once it stands there.
+    fn random_character(&mut self) {
+        if self.mbrowser.borrow().pending(PendingOp::Apply) || self.mbrowser.borrow().swap_busy() {
+            self.random_queued = true;
+            self.note("Still changing character... the next one follows.", Tone::Neutral);
+            return;
+        }
+        self.random_queued = false;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let Some(apply) = self.mbrowser.borrow_mut().select_random(seed) else {
+            self.note("No other character to pick", Tone::Neutral);
+            return;
+        };
+        self.model_tried = true;
+        self.mb_push(apply);
+        self.note("Changing character...", Tone::Neutral);
+    }
+
     fn reset_card(&mut self, m: usize) {
         use cac_core::wardrobe_reset::{self as wr, Card};
         let Some((_, card)) = wr::decode(self.models[m].items[0]) else { return };
@@ -3127,15 +3661,12 @@ impl App {
         let kind_of = |item: u32| {
             self.models.iter().find(|x| !models::is_reset_card(x) && x.items.contains(&item)).map(|x| models::chip_of(&x.category, &x.name))
         };
-        // on the host's preview copy the worn pieces are the takeover's base (`set_host_worn`), which holds pieces the
-        // menu's own look never had (r18g: None / Default found nothing to change); the look's piece keeps its variant
-        let mut worn = self.view.committed.outfit.pieces().to_vec();
-        if let Some(h) = &self.host_worn {
-            let mut extra: Vec<u32> = h.iter().copied().filter(|i| !worn.iter().any(|p| p.item == *i)).collect();
-            extra.sort_unstable();
-            worn.extend(extra.into_iter().map(Piece::new));
-        }
+        let worn = self.worn_with_host();
         let change = match card {
+            Card::Random => {
+                self.random_card(&chip);
+                return;
+            }
             Card::None => wr::none(&worn, kind_of, &chip),
             Card::Default => {
                 let source = self.default_outfit.clone().unwrap_or_else(|| self.start.outfit.pieces().to_vec());
@@ -3146,18 +3677,13 @@ impl App {
             self.note(&format!("{chip}: {} already", if card == Card::None { "none" } else { "the default" }), Tone::Neutral);
             return;
         }
-        self.wear_state_reset();
-        if self.kind_changes.len() < 16 {
-            self.kind_changes.push((change.remove.iter().map(|p| p.item).collect(), change.add.iter().map(|p| (p.item, p.pack)).collect()));
-        }
-        let look = change.apply(&self.view.committed);
-        self.set_look(look, true);
+        self.apply_kind_change(change);
         self.note(&format!("{chip}: {}. Undo brings it back.", if card == Card::None { "all off" } else { "back to the default" }), Tone::Neutral);
     }
 
     /// The worn chip hover when it changed since the last call: Some(Some(item)) previews the look without `item`,
     /// Some(None) ends that preview; None: unchanged.
-    /// The host's hover dwell before a preview starts (the game: `HOVER_DWELL_MS`; 0 = at once).
+    /// The host's hover dwell before a preview starts (the title: `HOVER_DWELL_MS`; 0 = at once).
     pub fn set_hover_dwell_ms(&mut self, ms: u64) {
         self.hover_dwell_ms = ms;
     }
@@ -3261,6 +3787,38 @@ impl App {
         self.tab == Tab::Hair && self.category.as_deref() == Some(crate::hair_colour_panel::CHIP)
     }
 
+    pub(crate) fn garment_dye_shown(&self) -> bool {
+        Self::dye_tab(self.tab) && self.garment_dye_open && crate::garment_dye_panel::enabled()
+    }
+
+    /// Tabs whose cards can be dyed: clothing and headwear (owner 12-17).
+    fn dye_tab(t: Tab) -> bool {
+        matches!(t, Tab::Clothing | Tab::Headwear)
+    }
+
+    /// Locks Garment Dye to the card the user is on: its worn item, or else the piece last put on from
+    /// this tab. Nothing else is ever dyed from the panel (owner 12-17).
+    fn select_garment_dye_for_context(&mut self) {
+        let worn = self.equipped_items();
+        let focused = self.results.get(self.focus).and_then(|&m| self.models.get(m)).and_then(|m| m.items.iter().copied().find(|i| worn.contains(i)));
+        let target = focused.or(self.last_clothing_item.filter(|i| worn.contains(i)));
+        {
+            let mut g = cac_body_pure::garment_rgb::lock();
+            for p in &mut g.pieces {
+                if p.label.starts_with("Piece #") {
+                    if let Some(m) = self.models.iter().find(|m| m.items.contains(&p.item)) {
+                        p.label = m.name.clone();
+                    }
+                }
+            }
+        }
+        self.garment_dye.set_target(target);
+    }
+
+    pub(crate) fn grillz_color_shown(&self) -> bool {
+        self.tab == Tab::Accessories && self.grillz_color.is_open()
+    }
+
     pub fn addon_panel_shown(&self) -> Option<usize> {
         if self.tab != Tab::Addon {
             return None;
@@ -3300,12 +3858,19 @@ impl App {
     /// Returns Some for 3-zone palette items, per-part RGB material masks (`c69879c5`/`f253ef95`),
     /// and Fox/Cat whole-suit presets (`PRESET_FOX`/`PRESET_CAT`).
     pub(crate) fn card_zone_item(&self, idx: usize) -> Option<u32> {
-        if self.tab != Tab::Fur {
-            return None;
-        }
         let &m = self.results.get(idx)?;
         let model = &self.models[m];
         if model.note.is_some() {
+            return None;
+        }
+        if self.tab == Tab::Accessories {
+            const RECOLORABLE_GRILLZ: [u32; 4] = [0x3B36_7C8F, 0x9CB0_EAB2, 0x5E8B_3D38, 0x11E6_C54D];
+            return (model.category == "Grills"
+                && crate::grillz_color_panel::enabled()
+                && RECOLORABLE_GRILLZ.contains(&model.items[0]))
+                .then(|| model.items[0]);
+        }
+        if self.tab != Tab::Fur {
             return None;
         }
         let item = model.items[self.variant_of(m).min(model.items.len() - 1)];
@@ -3490,19 +4055,24 @@ impl App {
             self.close_ready = true; // Wear or Just exit: either way the menu closes after
         }
         if b == ConfirmButton::Apply {
+            self.model_tried = false;
             self.wear_asked = true;
             self.wear_outfit = self.unworn;
             self.unworn = false;
+            // what is worn now is where Reset goes back to (owner 12-17)
+            self.start = self.view.committed.clone();
             // the kept hair colour goes on the lead's own ped (a colour tried and not kept yet is kept first)
             let lead = cac_body_pure::haircol::lock().edit_lead;
             if let Some(l) = lead {
                 cac_body_pure::haircol::ui_keep();
                 cac_body_pure::haircol::commit_wear(l);
             }
+            cac_body_pure::garment_rgb::lock().trials = Some(true);
             self.worn_mark = true;
             self.note("Wearing this look on your character...", Tone::Active);
         } else {
             cac_body_pure::haircol::ui_drop_trial();
+            cac_body_pure::garment_rgb::lock().trials = Some(false);
             self.note("Not worn. Your character is unchanged.", Tone::Neutral);
         }
     }
@@ -3562,6 +4132,17 @@ impl App {
         self.search_focus = false;
         self.dirty = true;
         false
+    }
+
+    /// True once after the menu closed with a Random character model never worn: the host puts back the model the
+    /// menu was opened with.
+    pub fn take_model_revert(&mut self) -> bool {
+        std::mem::take(&mut self.model_revert)
+    }
+
+    /// Reset: a Random character not worn is dropped here; the host puts back the character of the last Wear.
+    pub fn drop_model_trial(&mut self) -> bool {
+        std::mem::take(&mut self.model_tried) | std::mem::take(&mut self.model_revert)
     }
 
     /// True once after the close card was answered and any Wear it asked for was taken by the host.
@@ -3761,6 +4342,9 @@ impl App {
         // the copy goes back to the outfit it started with whatever happened (owner 2026-12-10)
         self.look_actions.push(Btn::Reset);
         self.wear_state_reset();
+        // the hair colour and garment dyes tried since (Random's) go too (owner 12-17: the hair stayed after Reset)
+        cac_body_pure::haircol::ui_drop_trial();
+        cac_body_pure::garment_rgb::lock().trials = Some(false);
         if self.view.committed != start {
             self.set_look(start, true);
         }
@@ -3831,10 +4415,80 @@ impl App {
             if self.search_focus && !matches!(k, Key::Accept | Key::Back | Key::Backspace | Key::Down | Key::Search | Key::Categories) {
                 continue;
             }
+            // The rail (owner 12-17, as in Menyoo): Tab / LB / RB and then Up / Down move a highlight along the tabs;
+            // Enter / A opens it, B / Esc drops it, any other key drops it and goes on to the open tab.
+            if matches!(k, Key::TabNext | Key::TabPrev) {
+                self.device = Device::Pad;
+                self.rail_pick = Some(self.step_tab(self.rail_pick.unwrap_or(self.tab), if *k == Key::TabNext { 1 } else { -1 }));
+                self.dirty = true;
+                continue;
+            }
+            if let Some(t) = self.rail_pick {
+                match k {
+                    Key::Up | Key::Down => {
+                        self.rail_pick = Some(self.step_tab(t, if *k == Key::Down { 1 } else { -1 }));
+                        self.dirty = true;
+                        continue;
+                    }
+                    Key::Accept => {
+                        self.rail_pick = None;
+                        self.set_tab(t);
+                        self.dirty = true;
+                        continue;
+                    }
+                    Key::Back => {
+                        self.rail_pick = None;
+                        self.dirty = true;
+                        continue;
+                    }
+                    _ => {
+                        self.rail_pick = None;
+                        self.dirty = true;
+                    }
+                }
+            }
             // Body sliders (pad / keyboard): the widget takes the direction keys and A on its screen
+            // slider tabs (Body, Face, Eyes, Settings, Character): Up from the first row reaches the top bar (owner 12-16)
+            if self.area().is_none() && !self.panel_open && !self.search_focus {
+                if self.zone == Zone::TopBar && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Back) {
+                    self.device = Device::Pad;
+                    match k {
+                        Key::Left => self.zone_idx = (self.zone_idx + 1).min(self.geo.btns.len().saturating_sub(1)),
+                        Key::Right => self.zone_idx = self.zone_idx.saturating_sub(1),
+                        Key::Down | Key::Back => self.zone = Zone::Grid,
+                        Key::Accept => self.top_bar_press(),
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    continue;
+                }
+                let top = match self.tab {
+                    Tab::Body => self.body_sliders.at_top(),
+                    Tab::Skin => self.skin_sliders.at_top(),
+                    Tab::Face => self.face_sliders.at_top(),
+                    Tab::Eyes => self.eye_sliders.at_top(),
+                    Tab::Settings => self.settings.at_top(),
+                    // the Models / studio entries sit above the first control (the target block), so Up from that block reaches them first
+                    Tab::Character => self.ctl_focus.is_none_or(|c| matches!(c, Ctl::Models | Ctl::Studio)),
+                    _ => false,
+                };
+                if *k == Key::Up && top {
+                    self.device = Device::Pad;
+                    (self.zone, self.zone_idx) = (Zone::TopBar, 0);
+                    self.dirty = true;
+                    continue;
+                }
+            }
             if self.tab == Tab::Body && !self.panel_open && !self.search_focus && crate::body_panel::enabled() && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
                 self.device = Device::Pad;
                 if self.body_sliders.key(self.geo.grid, *k) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            if self.tab == Tab::Skin && !self.panel_open && !self.search_focus && crate::body_panel::skin_enabled() && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept) {
+                self.device = Device::Pad;
+                if self.skin_sliders.key(self.geo.grid, *k) {
                     self.dirty = true;
                     continue;
                 }
@@ -3843,6 +4497,25 @@ impl App {
             if self.hair_colour_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::VarPrev | Key::VarNext) {
                 self.device = Device::Pad;
                 if self.hair_colour.key(*k) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            if self.garment_dye_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
+                self.device = Device::Pad;
+                if *k == Key::Back {
+                    self.garment_dye_open = false;
+                    self.dirty = true;
+                    continue;
+                }
+                if self.garment_dye.key(*k) {
+                    self.dirty = true;
+                    continue;
+                }
+            }
+            if self.grillz_color_shown() && !self.panel_open && !self.search_focus && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::Accept | Key::Reset | Key::Back) {
+                self.device = Device::Pad;
+                if self.grillz_color.key(*k) {
                     self.dirty = true;
                     continue;
                 }
@@ -3906,8 +4579,6 @@ impl App {
             }
             match k {
                 Key::Search if self.area().is_some() => self.search_focus = true,
-                Key::TabNext => self.switch_tab(1),
-                Key::TabPrev => self.switch_tab(-1),
                 Key::Undo => self.do_undo(),
                 Key::Redo => self.do_redo(),
                 Key::Save => self.do_save(),
@@ -3995,9 +4666,28 @@ impl App {
             body_used = self.body_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
             self.dirty = true; // the DLL changes what the screen shows (own values, ready) between frames
         }
+        if self.tab == Tab::Skin && !self.panel_open && crate::body_panel::skin_enabled() {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.skin_sliders.update(self.geo.grid, m, input.mouse_down, input.click, input.wheel);
+            self.dirty = true;
+        }
         if self.hair_colour_shown() && !self.panel_open {
             let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
             body_used = self.hair_colour.update(self.geo.grid, &self.fur_palettes, m, input.mouse_down, input.click, input.wheel);
+        }
+        if self.garment_dye_shown() && !self.panel_open {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.garment_dye.update(self.geo.grid, m, input.mouse_down, input.click);
+            if body_used {
+                self.dirty = true;
+            }
+        }
+        if self.grillz_color_shown() && !self.panel_open {
+            let m = input.mouse.map(|(x, y)| (x / self.scale, y / self.scale));
+            body_used = self.grillz_color.update(self.geo.grid, m, input.mouse_down, input.click);
+            if body_used {
+                self.dirty = true;
+            }
         }
         if let Some(idx) = self.addon_panel_shown() {
             if !self.panel_open {
@@ -4140,18 +4830,18 @@ impl App {
         }
     }
 
-    fn switch_tab(&mut self, d: i32) {
-        let i = TABS.iter().position(|t| t.0 == self.tab).unwrap() as i32;
+    /// The shown tab `d` steps from `from` on the rail (hidden tabs are stepped over, the ends wrap).
+    fn step_tab(&self, from: Tab, d: i32) -> Tab {
+        let i = TABS.iter().position(|t| t.0 == from).unwrap() as i32;
         let n = TABS.len() as i32;
-        // hidden tabs are stepped over
-        let next = (1..=n).map(|k| TABS[((i + d.signum() * k).rem_euclid(n)) as usize].0).find(|t| self.tab_shown(*t)).unwrap_or(self.tab);
-        self.set_tab(next);
+        (1..=n).map(|k| TABS[((i + d.signum() * k).rem_euclid(n)) as usize].0).find(|t| self.tab_shown(*t)).unwrap_or(from)
     }
 
     /// Whether a tab is on the rail: every tab, except Addon unless an add-on is loaded, enabled, and passes its gate.
     pub fn tab_shown(&self, t: Tab) -> bool {
         match t {
             Tab::Addon => self.addon_visible(),
+            Tab::Skin => crate::body_panel::skin_enabled() || self.tab == Tab::Skin,
             Tab::Fur => !self.fur.is_empty() && cac_core::menu_settings::snapshot().0.on(cac_core::menu_settings::SHOW_FUR_TAB),
             _ => true,
         }
@@ -4203,6 +4893,11 @@ impl App {
 
     /// Whether a card is listed on the tab of `area`: by its category, and on Fur when one of its items is a fur item.
     fn in_area(&self, m: &models::Model, area: Area) -> bool {
+        // the Hair tab's colours are the colour panel's (RGB and every hair swatch, beards and brows too), and Lucia
+        // gets no NPC beards: no colour cards, no beard cards (owner 12-17)
+        if area == Area::Hair && (models::is_swatch_category(&m.category) || (m.category == "Facial Hair" && self.body == Gender::Female)) {
+            return false;
+        }
         if area == Area::Fur {
             !models::is_reset_card(m) && m.items.iter().any(|i| self.fur.contains(i))
         } else {
@@ -4219,7 +4914,7 @@ impl App {
         self.item_parts.get(&item).map_or(&[], |v| v.as_slice())
     }
 
-    /// The game's tint palettes (villain-wear-fur-palette.tsv) for the zone colour picker: rows grouped by colour
+    /// The title's tint palettes (villain-wear-fur-palette.tsv) for the zone colour picker: rows grouped by colour
     /// family, plus snapping of a wheel colour to the nearest row. Empty when the file is absent.
     pub fn fur_palettes(&self) -> &cac_core::fur_palette::PaletteTable {
         &self.fur_palettes
@@ -4428,6 +5123,7 @@ impl App {
     }
 
     fn set_tab(&mut self, t: Tab) {
+        self.rail_pick = None;
         if t == Tab::Addon && !self.addon_visible() {
             return;
         }
@@ -4437,7 +5133,9 @@ impl App {
             }
             self.set_model_browser_open(false);
             self.fur_colour.close();
+            self.garment_dye_open = false;
             self.body_sliders.clear_drag();
+            self.skin_sliders.clear_drag();
             self.face_sliders.clear_drag();
             self.eye_sliders.release_preview();
             self.hair_colour.clear_drag();
@@ -4527,7 +5225,6 @@ impl App {
         let cur = self.variant_of(m) as i32;
         let v = (cur + d).rem_euclid(n) as usize;
         self.variant_sel.insert(m, v);
-        self.stepped_variant = Some(self.piece_for(m, Some(v)));
         if self.zone == Zone::Variants {
             self.zone_idx = v;
         }
@@ -4693,9 +5390,6 @@ impl App {
             Some(v) => {
                 self.zone_idx = v;
                 self.variant_sel.insert(m, v);
-                if v != i {
-                    self.stepped_variant = Some(self.piece_for(m, Some(v)));
-                }
                 self.scroll_to_focus();
             }
             None if k == Key::Up => {
@@ -4738,24 +5432,50 @@ impl App {
                     self.ctl_nav(k);
                 }
                 Tab::Looks => {
-                    if self.ctl_focus.is_some() {
-                        if !self.ctl_nav(k) && k == Key::Down {
-                            self.ctl_focus = None; // below the outfit buttons: the saved looks
+                    let on_top = matches!(self.ctl_focus, Some(Ctl::SaveOutfit | Ctl::PutOn | Ctl::ClearOutfit));
+                    let on_bottom = matches!(self.ctl_focus, Some(Ctl::LookBtn(_)));
+                    let last_look = self.saved.len().min(LOOKS_SHOWN).saturating_sub(1);
+                    if on_top {
+                        if k == Key::Down {
+                            if !self.saved.is_empty() {
+                                self.ctl_focus = None;
+                                self.look_sel = 0;
+                            } else {
+                                self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
+                            }
+                        } else {
+                            let _ = self.ctl_nav(k);
                         }
-                    } else if k == Key::Up && self.look_sel == 0 {
-                        self.ctl_focus = self.geo.ctl.first().map(|c| c.0);
+                    } else if on_bottom {
+                        let on_first_btn_row = matches!(
+                            self.ctl_focus,
+                            Some(Ctl::LookBtn(LookAct::Apply | LookAct::Overwrite | LookAct::Delete | LookAct::New))
+                        );
+                        if k == Key::Up && on_first_btn_row {
+                            if !self.saved.is_empty() {
+                                self.ctl_focus = None;
+                                self.look_sel = last_look;
+                            } else {
+                                self.ctl_focus = Some(Ctl::SaveOutfit);
+                            }
+                        } else {
+                            let _ = self.ctl_nav(k);
+                        }
                     } else if !self.saved.is_empty() {
                         self.confirm_delete = None;
                         match k {
+                            Key::Up if self.look_sel == 0 => self.ctl_focus = Some(Ctl::SaveOutfit),
                             Key::Up => self.look_sel = self.look_sel.saturating_sub(1),
-                            // only the rows shown can be selected (the rest would be acted on unseen)
-                            Key::Down => self.look_sel = (self.look_sel + 1).min(self.saved.len().min(LOOKS_SHOWN) - 1),
+                            Key::Down if self.look_sel >= last_look => {
+                                self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
+                            }
+                            Key::Down => self.look_sel = (self.look_sel + 1).min(last_look),
                             _ => {}
                         }
                     } else if k == Key::Up {
-                        self.ctl_focus = self.geo.ctl.first().map(|c| c.0);
+                        self.ctl_focus = Some(Ctl::SaveOutfit);
                     } else if k == Key::Down {
-                        self.ctl_focus = self.geo.ctl.first().map(|c| c.0);
+                        self.ctl_focus = self.geo.look_btns.first().map(|(a, _)| Ctl::LookBtn(*a));
                     }
                 }
                 _ => {}
@@ -4853,17 +5573,36 @@ impl App {
         self.reveal_chip = true;
     }
 
+    fn top_bar_press(&mut self) {
+        if let Some(b) = self.geo.btns.get(self.zone_idx).map(|b| b.0) {
+            self.press_btn(b);
+        }
+    }
+
+    /// A top bar button pressed (click or pad): it flashes, then does its action.
+    fn press_btn(&mut self, b: Btn) {
+        self.btn_flash = Some((b, self.now));
+        match b {
+            Btn::Undo => self.do_undo(),
+            Btn::Redo => self.do_redo(),
+            Btn::Reset => self.do_reset(),
+            Btn::Clean => self.do_clean(),
+            Btn::Save => self.do_save(),
+            Btn::Wear => self.do_wear(),
+            Btn::RandomLook => self.random_look(),
+            Btn::RandomCharacter => self.random_character(),
+        }
+    }
+
     fn accept_focus(&mut self) {
         if self.area().is_some() {
             match self.zone {
                 Zone::Grid => {
                     if let Some(&m) = self.results.get(self.focus) {
                         if self.opens_strip(m) {
+                            // Open the variation / style strip without forcing wear of variation 0 so users can
+                            // inspect or Combine any pattern variation without wiping out what they're wearing.
                             let v = self.variant_of(m);
-                            let piece = self.piece_for(m, Some(v));
-                            if self.stepped_variant.take() == Some(piece) && !self.equipped_items().contains(&piece.item) {
-                                self.request_commit(piece, m);
-                            }
                             self.open_strip(self.focus, false);
                             self.zone = Zone::Variants;
                             self.style_focus = None;
@@ -4908,15 +5647,7 @@ impl App {
                     }
                 }
                 Zone::Search => self.search_focus = true,
-                Zone::TopBar => match self.geo.btns.get(self.zone_idx).map(|b| b.0) {
-                    Some(Btn::Undo) => self.do_undo(),
-                    Some(Btn::Redo) => self.do_redo(),
-                    Some(Btn::Reset) => self.do_reset(),
-                    Some(Btn::Clean) => self.do_clean(),
-                    Some(Btn::Save) => self.do_save(),
-                    Some(Btn::Wear) => self.do_wear(),
-                    None => {}
-                },
+                Zone::TopBar => self.top_bar_press(),
                 Zone::Chips => {
                     let i = self.zone_idx;
                     self.set_category(self.cats.get(i).map(|c| c.0.clone()));
@@ -4962,7 +5693,6 @@ impl App {
 
     /// A click or A on a piece: keep it. If it is not yet shown the commit waits for it (a short while).
     fn request_commit(&mut self, p: Piece, m: usize) {
-        self.stepped_variant = None;
         self.request_commit_styled(p, m, false)
     }
 
@@ -4991,6 +5721,9 @@ impl App {
             self.take_off(p);
             self.note("Taken off. Undo brings it back.", Tone::Neutral);
             return;
+        }
+        if Self::dye_tab(self.tab) {
+            self.last_clothing_item = Some(p.item);
         }
         if self.kept.len() < 64 {
             self.kept.push((p.item, self.chosen_style(m, p.item)));
@@ -5024,18 +5757,22 @@ impl App {
                 let on = !self.controls.mod_on;
                 self.backend.controls_mut().set_mod_on(on);
                 let when = if on_now { "now" } else { "at the next load" };
-                self.note(if on { format!("Wearing the chosen look, {when}") } else { format!("{} as the game has {}, {when}", self.who().0, self.who().2) }.as_str(), Tone::Good);
+                self.note(if on { format!("Wearing the chosen look, {when}") } else { format!("{} as the title has {}, {when}", self.who().0, self.who().2) }.as_str(), Tone::Good);
             }
             Ctl::LookPick(i) => {
-                self.backend.controls_mut().set_look(i);
+                // a look shown on the menu's copy only is an unworn change: close asks Wear, and Wear puts it on
+                if self.backend.controls_mut().set_look(i) {
+                    self.unworn = true;
+                    self.worn_mark = false;
+                }
                 self.note(&format!("Look {i} chosen{}", if on_now { "" } else { ", shown at the next load" }), Tone::Good);
             }
             Ctl::Wardrobe(m) => {
                 self.backend.controls_mut().set_wardrobe(m);
                 let text = match m {
                     WardrobeMode::Off => "Wardrobe: always the chosen look".to_string(),
-                    WardrobeMode::Auto => format!("Wardrobe: the game's wardrobe wins unless the look has {}'s own body", self.who().0),
-                    WardrobeMode::On => "Wardrobe: the game's wardrobe, barber and shops always win".to_string(),
+                    WardrobeMode::Auto => format!("Wardrobe: the title's wardrobe wins unless the look has {}'s own body", self.who().0),
+                    WardrobeMode::On => "Wardrobe: the title's wardrobe, barber and shops always win".to_string(),
                 };
                 self.note(&text, Tone::Good);
             }
@@ -5052,6 +5789,9 @@ impl App {
             }
             Ctl::Studio => {
                 self.set_studio_panel_open(true);
+            }
+            Ctl::LookBtn(a) => {
+                self.look_action(a);
             }
             Ctl::Target(c) => self.target_choose(c),
             Ctl::TargetAction(a) => self.target_action(a),
@@ -5201,12 +5941,7 @@ impl App {
         match hit {
             Hit::Tab(i) => self.set_tab(TABS[i].0),
             Hit::Cam(a) => self.camera_action(a),
-            Hit::Btn(Btn::Undo) => self.do_undo(),
-            Hit::Btn(Btn::Redo) => self.do_redo(),
-            Hit::Btn(Btn::Reset) => self.do_reset(),
-            Hit::Btn(Btn::Clean) => self.do_clean(),
-            Hit::Btn(Btn::Save) => self.do_save(),
-            Hit::Btn(Btn::Wear) => self.do_wear(),
+            Hit::Btn(b) => self.press_btn(b),
             Hit::Search => self.search_focus = true,
             Hit::ChipScroll(d) => {
                 let max = (self.geo.chips_total_w - self.geo.chips_clip.w).max(0.0);
@@ -5214,7 +5949,10 @@ impl App {
             }
             Hit::Chip(i) if i >= self.cats.len() => {
                 self.zone = Zone::Grid;
-                self.set_category(None)
+                self.set_category(None);
+                if self.garment_dye_open {
+                    self.select_garment_dye_for_context();
+                }
             }
             Hit::Chip(i) => {
                 let c = self.cats.get(i).map(|c| c.0.clone());
@@ -5222,6 +5960,9 @@ impl App {
                 self.zone = Zone::Grid;
                 self.focus = 0;
                 self.scroll_target = 0.0;
+                if self.garment_dye_open {
+                    self.select_garment_dye_for_context();
+                }
             }
             Hit::Toggle(0) => {
                 self.fits_body = !self.fits_body;
@@ -5246,10 +5987,11 @@ impl App {
             }
             Hit::Card(i) => {
                 if let Some(&m) = self.results.get(i) {
-                    if self.opens_strip(m) {
-                        // A card with variations (or wear styles) opens/closes its strip without forcing wear of
-                        // variation 0 so users can pick or Combine any variation without replacing worn pieces.
-                        self.open_strip(i, true);
+                    if self.opens_strip(m) && self.strip_for != Some(m) {
+                        // First click on a card with variations (or wear styles) opens its strip without forcing
+                        // wear so users can pick or Combine any variation without replacing worn pieces.
+                        // A second click while the strip is already open wears the currently displayed variation.
+                        self.open_strip(i, false);
                     } else {
                         self.focus = i;
                         let p = self.piece_for(m, None);
@@ -5273,7 +6015,19 @@ impl App {
                 }
             }
             Hit::CardZones(i) => {
-                self.open_fur_colour_picker(i);
+                if self.tab == Tab::Accessories {
+                    if let Some(&m) = self.results.get(i) {
+                        let p = self.piece_for(m, None);
+                        if !self.equipped_items().contains(&p.item) {
+                            self.request_commit(p, m);
+                        }
+                        let title = self.models[m].name.clone();
+                        self.grillz_color.open_for(m, &title);
+                        self.dirty = true;
+                    }
+                } else {
+                    self.open_fur_colour_picker(i);
+                }
             }
             Hit::Style(k) => {
                 if let Some(m) = self.strip_for {
@@ -5291,6 +6045,14 @@ impl App {
             }
             Hit::LookBtn(a) => self.look_action(a),
             Hit::Ctl(c) => self.ctl_activate(c),
+            Hit::GarmentDyeBtn => {
+                self.garment_dye_open = !self.garment_dye_open;
+                self.search_focus = false;
+                if self.garment_dye_open {
+                    self.select_garment_dye_for_context();
+                }
+                self.dirty = true;
+            }
             Hit::ClearSearch => {
                 self.search.clear();
                 self.in_look = false;
@@ -5309,6 +6071,9 @@ impl App {
     fn target_piece(&self) -> Option<Piece> {
         if self.fur_colour_shown() {
             return self.fur_colour.open_model().and_then(|m| (m < self.models.len()).then(|| self.piece_for(m, None)));
+        }
+        if self.grillz_color_shown() {
+            return self.grillz_color.open_model().and_then(|m| (m < self.models.len()).then(|| self.piece_for(m, None)));
         }
         if self.device == Device::Mouse && self.hover_hold.is_some() {
             // the layout moved under a still pointer: keep the current trial until the pointer moves
@@ -5345,13 +6110,10 @@ impl App {
                 self.zone = Zone::Grid;
             }
         }
-        // an item the game does not load is never previewed (villain-wear-unavailable.tsv): its card says why instead
+        // an item the title does not load is never previewed (villain-wear-unavailable.tsv): its card says why instead
         let unloaded = self.target_piece().is_some_and(|p| self.unavailable.contains(&p.item));
         let unwearable_note = self.target_piece().and_then(|p| self.model_of_piece(p)).filter(|&m| models::is_unwearable_card(&self.models[m])).and_then(|m| self.models[m].note.clone());
         let target = self.target_piece().filter(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item) && !self.unavailable.contains(&p.item) && self.model_of_piece(*p).is_some_and(|m| !models::is_unwearable_card(&self.models[m]) && self.fits(m)));
-        if self.stepped_variant != target || self.device != Device::Pad {
-            self.stepped_variant = None;
-        }
         let why = if let Some(n) = unwearable_note.as_deref() { n } else if unloaded { cac_core::unavailable::NOTE } else { "Not compatible with this body" };
         if self.target_piece().is_some_and(|p| !cac_core::outfits::is_placeholder(p.item) && !cac_core::wardrobe_reset::is_card(p.item)) && target.is_none() && self.note.as_ref().is_none_or(|n| n.0 != why) {
             self.note(why, Tone::Warn);
@@ -5377,7 +6139,7 @@ impl App {
         if target != self.sent {
             match target {
                 Some(p) => {
-                    // the wear style chosen for it goes first (the host hands it to the game with the pick)
+                    // the wear style chosen for it goes first (the host hands it to the title with the pick)
                     let chosen = match self.hit {
                         Hit::Style(_) if self.device == Device::Mouse => Some(p.pack),
                         _ if self.device == Device::Pad && self.zone == Zone::Variants && self.style_focus.is_some() => Some(p.pack),
@@ -5554,7 +6316,7 @@ impl App {
         self.presenter.readout()
     }
 
-    /// The camera to write to the game this tick (`Gameplay` while the studio is not active).
+    /// The camera to write to the title this tick (`Gameplay` while the studio is not active).
     pub fn camera_mode(&self) -> CameraMode {
         if self.studio_active {
             self.presenter.camera().camera_mode()
@@ -5577,7 +6339,7 @@ impl App {
         }
     }
 
-    /// Where the camera widget sits (bottom of the centre, over the game's character).
+    /// Where the camera widget sits (bottom of the centre, over the title's character).
     pub(crate) fn camera_area(&self) -> Rect {
         let c = self.geo.centre;
         Rect::new(c.x, c.bottom() - 220.0, c.w, 220.0)
@@ -5596,7 +6358,7 @@ impl App {
     }
 
     /// Where the studio panel is docked: the right-hand browser panel plus the right third of the centre stage. The
-    /// left two thirds of the centre stay clear, so the character (the game's own, in the overlay) and its middle
+    /// left two thirds of the centre stay clear, so the character (the title's own, in the overlay) and its middle
     /// column stay visible while the panel is open.
     pub fn studio_panel_area(&self) -> Rect {
         let (c, p) = (self.geo.centre, self.geo.panel);
@@ -5637,15 +6399,20 @@ impl App {
     /// (footwear category on Clothing, makeup category on Hair).
     fn cam_key(&self) -> (bool, bool) {
         let cat = self.category.as_deref();
-        (self.tab == Tab::Clothing && matches!(cat, Some("Shoes" | "Socks")), self.tab == Tab::Accessories && cat == Some("Makeup"))
+        (
+            self.tab == Tab::Clothing && matches!(cat, Some("Shoes" | "Socks"))
+                || self.tab == Tab::Makeup && cat == Some("Toenails"),
+            self.tab == Tab::Makeup && !matches!(cat, Some("Fingernails" | "Toenails" | "Nails")),
+        )
     }
 
     fn cam_area_of_tab(&self) -> StudioArea {
         match self.tab {
             Tab::Character => StudioArea::Character,
-            Tab::Body => StudioArea::Body,
+            Tab::Body | Tab::Skin => StudioArea::Body,
             Tab::Face | Tab::Eyes => StudioArea::Face,
             Tab::Hair => StudioArea::Hair,
+            Tab::Makeup => StudioArea::Face,
             Tab::Clothing => StudioArea::Clothing,
             Tab::Headwear => StudioArea::Hair,
             Tab::Accessories | Tab::Tattoos => StudioArea::Details,
@@ -6055,7 +6822,7 @@ impl App {
         std::mem::take(&mut self.panel_actions)
     }
 
-    /// Whether the host confirms the game applied the camera (read back). Default false: the readout says "requested".
+    /// Whether the host confirms the title applied the camera (read back). Default false: the readout says "requested".
     pub fn set_camera_applied(&mut self, applied: bool) {
         self.camera_applied = applied;
     }
@@ -6304,18 +7071,20 @@ impl App {
     /// from local static data only, so unmeasured models are Experimental or lower, never Works or Likely.
     /// Gives the clothing browser its item imagery (a card picture and a swatch per exact item id), or takes it away.
     /// Grouping, ids and hit areas do not change; only what cards and chips draw.
-    /// Whether the search text box currently holds typing focus.
-    pub fn search_focused(&self) -> bool {
-        self.search_focus
-    }
-
     pub fn set_thumbs(&mut self, atlas: Option<Arc<crate::thumbs::Atlas>>) {
         self.thumbs = atlas.filter(|a| !a.is_empty());
+    }
+
+    /// The keys Random character picks from (the host's same-body people); empty = any. Kept across catalog loads.
+    pub fn set_random_pool(&mut self, keys: Vec<u64>) {
+        self.random_pool = keys.clone();
+        self.mbrowser.borrow_mut().set_random_pool(keys);
     }
 
     pub fn set_model_catalog(&mut self, c: &ModelCatalog) {
         let mut b = ModelBrowser::new(c);
         b.set_view(ModelBrowserView { protagonist: self.read_protagonist, state: self.mb_state });
+        b.set_random_pool(self.random_pool.clone());
         *self.mbrowser.borrow_mut() = b;
         *self.mb_layout.borrow_mut() = None;
         self.mb_confirm = None;
@@ -7007,7 +7776,7 @@ fn build_fur_picker_view<'a>(
 }
 
 /// Body, face or bounce sliders moved since their last save (owner 12-12: body and face changes go on the character
-/// only through Wear too). The game side saves them on Wear and sets `loaded_rev` to the saved revision; Just exit
+/// only through Wear too). The title side saves them on Wear and sets `loaded_rev` to the saved revision; Just exit
 /// leaves the file as it was and the next preview copy loads it.
 fn body_face_unworn() -> bool {
     let b = cac_body_pure::shared::lock();
@@ -7119,12 +7888,12 @@ mod auto_preview_tests {
         assert!(hovers.lock().unwrap().is_empty(), "no hover while pointer rests on Card 0 after open");
 
         // Switch tabs via pad (Clothing -> Headwear -> Accessories -> Clothing): still no Hover.
-        app.update(&Input { keys: vec![Key::TabNext], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
+        app.update(&Input { keys: vec![Key::TabNext, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
         app.update(&Input { dt_ms: 200, ..Input::default() }, w, h, scale);
-        app.update(&Input { keys: vec![Key::TabNext], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
+        app.update(&Input { keys: vec![Key::TabNext, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
         app.update(&Input { dt_ms: 200, ..Input::default() }, w, h, scale);
-        app.update(&Input { keys: vec![Key::TabPrev], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
-        app.update(&Input { keys: vec![Key::TabPrev], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
+        app.update(&Input { keys: vec![Key::TabPrev, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
+        app.update(&Input { keys: vec![Key::TabPrev, Key::Accept], pad: true, dt_ms: 16, ..Input::default() }, w, h, scale);
         app.update(&Input { dt_ms: 200, ..Input::default() }, w, h, scale);
         assert!(hovers.lock().unwrap().is_empty(), "no hover on tab switch");
 
@@ -7520,3 +8289,35 @@ mod saved_looks_tests {
         assert_eq!(app.combinable_hit_at(Some(card_pos)), None);
     }
 }
+
+/// Hue (degrees), saturation and value (0..1) to 8-bit RGB, for random garment dyes.
+fn dye_hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
+}
+
+#[cfg(test)]
+mod dye_hsv_tests {
+    #[test]
+    fn random_dyes_are_never_near_black() {
+        for h in (0..360).step_by(15) {
+            let rgb = super::dye_hsv(h as f32, 0.8, 0.45);
+            assert!(rgb.iter().copied().max().unwrap() >= 114, "{h}: {rgb:?}");
+        }
+        assert_eq!(super::dye_hsv(0.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(super::dye_hsv(120.0, 1.0, 1.0), [0, 255, 0]);
+    }
+}
+
+/// How long a Random card pick may take to draw on the preview copy before the next Random goes ahead anyway (ms).
+const RANDOM_WAIT_MS: u64 = 2500;

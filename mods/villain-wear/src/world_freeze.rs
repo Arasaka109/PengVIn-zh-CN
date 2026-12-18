@@ -1,5 +1,5 @@
 //! World freeze for consistent card captures (owner 12-10 run 14: "the lighting seems like it keeps changing in the
-//! background", "the game in the background isn't frozen", "Time and game freeze would be important for consistent
+//! background", "the title in the background isn't frozen", "Time and game freeze would be important for consistent
 //! captures"). Findings: findings/CV-world-freeze.md. Pure logic: `world_freeze_logic`.
 //!
 //! `world_freeze = off|capture|menu` (default menu; while an animation preview is selected the menu hold lets go): while the card capture actively captures (`menu`: the whole
@@ -11,7 +11,7 @@
 //!   re-deep discovered-unnamed-natives.json: exact R/W twin of SET_TIME_SCALE on the same global). UNVERIFIED: that
 //!   streaming and the preview copy's dressing carry on at 0.05 (streaming runs on loader threads; dress jobs are
 //!   polled on the real clock); 0.05 is used instead of 0 for that reason too.
-//! - weather: MISC::_SET_WEATHER_TYPE_FROZEN (0x247EEB5028B53208) makes the game skip its weather update (Kerosene
+//! - weather: MISC::_SET_WEATHER_TYPE_FROZEN (0x247EEB5028B53208) makes the title skip its weather update (Kerosene
 //!   research/weather/NOTES.md: no cycle step, no transitions), so the current weather (previous, next and the blend
 //!   between them) stays exactly as it is. The flag it had is read first with MISC::_IS_WEATHER_TYPE_FROZEN
 //!   (0x538F38AD956F1774, VISE natives-verified: reads the same byte) and put back as it was. The persistent weather
@@ -24,7 +24,7 @@
 //!
 //! Everything is put back on: capture stop, menu close, a fault (then off for the session), and DLL unload (only a
 //! flag in DllMain; natives can only run on the script thread, VISE natives-abi-1.1.md: not in DllMain nor in
-//! `vise_plugin_shutdown`; at process exit the game's state goes with the process). Every native call runs inside
+//! `vise_plugin_shutdown`; at process exit the title's state goes with the process). Every native call runs inside
 //! `guard::guarded`. Log lines: `world_freeze_on` / `world_freeze_off` with what was set.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -42,7 +42,7 @@ const GET_NEXT_WEATHER: u64 = 0x09D5_557C_AEFD_E2C9;
 const TC_SET: &str = "VISE::_SET_TIMECYCLE_VAR_OVERRIDE";
 const TC_CLEAR: &str = "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE";
 const TC_GET: &str = "VISE::_GET_TIMECYCLE_VAR";
-/// The game's own timecycle modifiers set this to 0 where exposure must not adapt (common.rpf timecycle xml).
+/// The title's own timecycle modifiers set this to 0 where exposure must not adapt (common.rpf timecycle xml).
 pub const EXPOSURE_VAR: &str = "postfx_exposure_adaption_step_mult";
 
 static CFG: OnceLock<l::Config> = OnceLock::new();
@@ -68,7 +68,7 @@ struct St {
     /// The exposure override is ours: (clear hash, variable hash).
     exposure: Option<(u64, u32)>,
     exposure_logged: bool,
-    /// The slow scale last put on the game (None: the configured one).
+    /// The slow scale last put on the title (None: the configured one).
     slow: Option<f32>,
 }
 static ST: Mutex<St> = Mutex::new(St { on: false, scale: None, weather: false, exposure: None, exposure_logged: false, slow: None });
@@ -185,7 +185,7 @@ fn on(st: &mut St, cfg: &l::Config) -> Result<(), Fault> {
         said.push(format!("weather {prev:08x}->{next:08x} frozen"));
     }
     if crate::noon::ENABLED.load(Relaxed) {
-        said.push("clock held at 12:00 by noon".into());
+        said.push(format!("clock held at {:02}:00 by noon", crate::noon::HOUR.load(Relaxed)));
     } else {
         said.push("clock not held (noon off)".into());
     }

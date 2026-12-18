@@ -1,6 +1,6 @@
-//! Shop camera logger (findings/DF-shop-cameras.md s7). Read-only: no hook of its own, no write, no game call except
+//! Shop camera logger (findings/DF-shop-cameras.md s7). Read-only: no hook of its own, no write, no title call except
 //! the entity reads the section camera already makes. With `shop_cam_log = on` it writes, four times a second, one
-//! `ev=shop_cam` line to the probe log: the game's final camera (world position, forward, up, fov, near, far, read from
+//! `ev=shop_cam` line to the probe log: the title's final camera (world position, forward, up, fov, near, far, read from
 //! the same block the section camera's hook uses), the player's position and heading, the camera in the player's frame
 //! (right, forward, up), and the world position of the main bones. The marker key logs `ev=shop_cam_mark n=<count>`
 //! with the same data, so the owner can mark "this is the nail view".
@@ -47,11 +47,11 @@ pub fn configure(cfg_text: &str) {
     }
 }
 
-fn v3(r: &[u64]) -> [f32; 3] {
+pub(crate) fn v3(r: &[u64]) -> [f32; 3] {
     [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)]
 }
 
-fn bone(h: H, id: u32, near: [f32; 3]) -> Option<[f32; 3]> {
+pub(crate) fn bone(h: H, id: u32, near: [f32; 3]) -> Option<[f32; 3]> {
     let i = invoke(GET_PED_BONE_INDEX, &[h.0, h.1, u64::from(id)])?[0] as u32 as i32;
     if i < 0 {
         return None;
@@ -151,7 +151,7 @@ fn twin(me: H) -> Option<H> {
     let ours = crate::preview_copy::own_peds_checked()?;
     let mut buf = [0u64; 8];
     invoke(GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the game wrote its first cell behind the compiler's back
+    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
     let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
     if arr < 0x10000 {
         return None;

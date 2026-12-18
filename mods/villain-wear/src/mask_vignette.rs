@@ -9,9 +9,9 @@
 //!   enters through the title's own toggle). Guards: IS_GAMEPLAY_CAM_RENDERING 0xB7CB1BED799F158E (the rendered
 //!   director is the gameplay director), ANIMSCENE::_IS_CUTSCENE_PLAYING 0x5729033625EDA6F2, IS_SCREEN_FADED_OUT
 //!   0x20D007B80AB8D37F, GET_IS_LOADING_SCREEN_ACTIVE (as furry_aggro). The mask: the REAL player's worn list
-//!   (probe_logic read_player / read_worn, read-only memory; the game's player ped, never the menu's preview copy)
+//!   (probe_logic read_player / read_worn, read-only memory; the title's player ped, never the menu's preview copy)
 //!   against the class table (catalog names, the furry list's heads, villain-wear-mask-vignette.tsv overrides).
-//!   Nothing is written to the game.
+//!   Nothing is written to the title.
 //! - UI thread (`Driver::tick`, from overlay.rs's UI loop): decides, builds the image for the backbuffer size on a
 //!   helper thread (once per size and look, cached), and hands it to the presenter as a passive image (one upload;
 //!   the renderer then blends the same texture every frame; no input is taken). Hidden at once when the menu or the

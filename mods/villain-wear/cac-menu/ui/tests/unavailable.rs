@@ -1,4 +1,4 @@
-//! Items the game does not load (owner 12-11, villain-wear-unavailable.tsv, findings/DQ-unloaded-packs.md): hidden
+//! Items the title does not load (owner 12-11, villain-wear-unavailable.tsv, findings/DQ-unloaded-packs.md): hidden
 //! unless "Show unavailable" is on; shown, the card says "Not loaded in this game" and is never previewed. Skipped
 //! when the system fonts are missing.
 

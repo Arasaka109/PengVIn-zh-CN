@@ -3,7 +3,7 @@
 //! Plan: findings/CP-furry-predators.md. Live part: furry_aggro.rs.
 //!
 //! Trigger rule (owner change 12-10, coordinator): no periodic re-issue. A predator that comes within the radius while
-//! a furry item is worn gets the game's own animal attack started ONCE, then the game's AI runs it. It is triggered
+//! a furry item is worn gets the title's own animal attack started ONCE, then the title's AI runs it. It is triggered
 //! again only when it left the radius (+2 m hysteresis) and came back, or when its attack ended while it is still in
 //! range (looked at no more often than every `RECHECK_MS`). CLEAR_PED_TASKS goes only to peds we triggered, when they
 //! leave the radius + 2 m, leave the nearby list, the item comes off, the feature stops, or any fault happens.
@@ -37,7 +37,7 @@ pub enum Source {
 pub enum TaskKind {
     /// TASK_COMBAT_ANIMAL_CHARGE_PED (Kerosene animals.cpp), the default.
     Charge,
-    /// TASK_COMBAT_PED with no duration (the game's combat start; Kerosene engine_vicehook.cpp `fight`).
+    /// TASK_COMBAT_PED with no duration (the title's combat start; Kerosene engine_vicehook.cpp `fight`).
     Combat,
 }
 
@@ -171,7 +171,7 @@ pub struct Cand {
     pub predator: bool,
     /// Squared distance to the player, m^2.
     pub dist2: f32,
-    /// IS_PED_IN_COMBAT(ped, player): untriggered peds already fighting are left to the game; for triggered peds,
+    /// IS_PED_IN_COMBAT(ped, player): untriggered peds already fighting are left to the title; for triggered peds,
     /// false = the attack ended (UNVERIFIED that the charge task sets it).
     pub in_combat: bool,
     /// HAS_ENTITY_CLEAR_LOS_TO_ENTITY(ped, player) (owner 12-11: a predator reacts only in line of sight; the radius is
@@ -291,7 +291,7 @@ impl Machine {
 }
 
 /// Static predator list (CP section 2; owner reviews). Generated offline from catalog-models.tsv (kind animal) by
-/// model name, both key forms the catalog has (the Menyoo `name||` and the plain name; UNVERIFIED which one the game's
+/// model name, both key forms the catalog has (the Menyoo `name||` and the plain name; UNVERIFIED which one the title's
 /// GET_ENTITY_MODEL returns, so both are listed): bears, bobcats, coyotes, panthers, Bengal tiger, feral cat, foxes,
 /// orca, alligators, caiman, crocodiles, Nile monitor, venomous snakes and pythons, sharks, eagles, hawks, falcon,
 /// osprey, owls, caracara. Left out on purpose: dogs (owner decision pending), boar, vultures, other birds and fish.

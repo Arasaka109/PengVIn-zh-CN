@@ -1,12 +1,12 @@
-//! The host of the try-on session: everything between the interface and the game that is not the game itself.
-//! The UI sends `TryOnInput`s and reads `status()`/`committed()`; the game thread calls `frame()` once per frame.
+//! The host of the try-on session: everything between the interface and the title that is not the title itself.
+//! The UI sends `TryOnInput`s and reads `status()`/`committed()`; the title thread calls `frame()` once per frame.
 //! Studio owns the session (`TryOn`), the engine and the job executor, turns the session's commands into engine
 //! requests, turns finished jobs back into the session's outcomes (`ShowOutcome::from_job`: a timeout or a dropped
 //! job is *uncertain*, never "failed" or "cancelled"), prefetches pieces, and gates saving (`request_save` reads
-//! the game's own worn list and hands out a token valid only while nothing changes).
+//! the title's own worn list and hands out a token valid only while nothing changes).
 //!
-//! It speaks to the game only through the `Game` trait and runs no game call outside `frame` and `request_save`,
-//! which are for the game thread. Everything here is host-tested with a mock game; the DLL adds the thread and
+//! It speaks to the title only through the `Game` trait and runs no title call outside `frame` and `request_save`,
+//! which are for the title thread. Everything here is host-tested with a mock game; the DLL adds the thread and
 //! fault-guard around `frame`.
 
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +25,7 @@ const CAPACITY: usize = 64;
 /// Frames a job may wait without progress, then it is abandoned (uncertain). 10 s at 60 fps.
 const MAX_WAIT_FRAMES: u32 = 600;
 const KEEP: usize = 64;
-/// Prefetch requests sent to the game per frame.
+/// Prefetch requests sent to the title per frame.
 const PREFETCH_PER_FRAME: usize = 2;
 /// Prefetch requests waiting; older ones are dropped (the visible page changed).
 const PREFETCH_QUEUE: usize = 64;
@@ -36,7 +36,7 @@ pub struct Studio {
     ex: Executor<Task, Report>,
     flights: HashMap<u64, (Ticket, CancelHandle)>,
     prefetch: VecDeque<Piece>,
-    /// A fault was reported: nothing more is sent to the game.
+    /// A fault was reported: nothing more is sent to the title.
     off: bool,
     /// Latencies seen so far (equip to worn, remove to absent, load), for the grace period's calibration.
     latencies: Vec<crate::engine::Latency>,
@@ -86,7 +86,7 @@ impl Studio {
         self.off
     }
 
-    /// An input from the interface (or an interruption from the game side).
+    /// An input from the interface (or an interruption from the title side).
     pub fn input(&mut self, input: Input, now: u64) {
         let cmds = self.session.input(input, now);
         self.run(cmds, now);
@@ -136,7 +136,7 @@ impl Studio {
         }
     }
 
-    /// One frame, on the game thread: the debounce clock, a few prefetch requests, one step of one job, and
+    /// One frame, on the title thread: the debounce clock, a few prefetch requests, one step of one job, and
     /// the results of finished jobs.
     pub fn frame(&mut self, game: &mut dyn Game, now: u64) {
         let cmds = self.session.tick(now);
@@ -167,7 +167,7 @@ impl Studio {
         }
     }
 
-    /// The save barrier, on the game thread. Reads the game's worn list itself (fresh), asks the session, and
+    /// The save barrier, on the title thread. Reads the title's worn list itself (fresh), asks the session, and
     /// returns `Go(token)` only if the look is verified right now. While a token is out nothing is sent to the
     /// game: call `end_save` when the save is over.
     pub fn request_save(&mut self, game: &mut dyn Game, now: u64) -> SaveGate {
@@ -180,7 +180,7 @@ impl Studio {
                 self.run(cmds, now);
                 return SaveGate::Wait(crate::tryon::SaveWait::Faulted);
             }
-            Err(_) => return SaveGate::Wait(crate::tryon::SaveWait::NotReady), // cannot see the game: not safe
+            Err(_) => return SaveGate::Wait(crate::tryon::SaveWait::NotReady), // cannot see the title: not safe
         };
         let (gate, cmds) = self.session.request_save(&worn, now);
         self.run(cmds, now);

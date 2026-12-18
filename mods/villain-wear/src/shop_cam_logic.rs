@@ -1,5 +1,5 @@
 //! Pure parts of the shop camera logger (shop_cam_log.rs, findings/DF-shop-cameras.md s7): config, bone names, the
-//! game's final camera block to a world-space camera, the marker key edge and the log text. No game access here.
+//! title's final camera block to a world-space camera, the marker key edge and the log text. No title access here.
 
 /// `shop_cam_log = on|off` (default off) and `shop_cam_mark_key = F1` (a function key F1..F12, or `pause`, `scroll`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +54,7 @@ pub fn parse_config(text: &str) -> (Config, Vec<String>) {
     (cfg, warns)
 }
 
-/// joaat32 (Jenkins one-at-a-time, lowercased), the game's bone id (findings/CE).
+/// joaat32 (Jenkins one-at-a-time, lowercased), the title's bone id (findings/CE).
 pub fn joaat(s: &str) -> u32 {
     let mut h: u32 = 0;
     for c in s.to_ascii_lowercase().bytes() {
@@ -72,7 +72,7 @@ pub const BONES: [&str; 11] = [
     "skel_head", "skel_neck1", "skel_spine3", "skel_l_hand", "skel_r_hand", "skel_l_forearm", "skel_r_forearm", "skel_l_thigh", "skel_r_thigh", "skel_l_calf", "skel_r_calf",
 ];
 
-/// The game's final camera block (0x80 bytes of f32 at FINAL_RVA) as a world camera. Layout (section_cam write_frame):
+/// The title's final camera block (0x80 bytes of f32 at FINAL_RVA) as a world camera. Layout (section_cam write_frame):
 /// 0..2 right, 4..6 forward, 8..10 up, 12..14 position relative to a sector origin packed in word 15 (two i16 in
 /// 32 m units, x low, y high), 20 fov degrees, 21 near, 22 far.
 #[derive(Clone, Copy, Debug, PartialEq)]

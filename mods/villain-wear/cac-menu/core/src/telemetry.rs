@@ -1,7 +1,7 @@
-//! Counters for a hook that is entered from the game's threads: how often, from which threads, whether
+//! Counters for a hook that is entered from the title's threads: how often, from which threads, whether
 //! two entries overlap in time, how many are in flight at once, and how often consecutive entries come
 //! from different threads. Lock-free (atomics only), so recording never blocks or allocates on the
-//! game's thread and the same code is tested here with real concurrent threads.
+//! title's thread and the same code is tested here with real concurrent threads.
 //!
 //! Built after the first runtime run showed the every-frame hook entered from five different thread ids
 //! within 100 ms: this tells sequential migration from overlapping execution.

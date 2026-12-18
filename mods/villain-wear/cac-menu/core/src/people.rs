@@ -1,8 +1,8 @@
 //! Ported from Modmee people_pieces.inc, people_adult.inc, people_tags.inc, wear_ui.inc (wd_extra_build) and plugin.cpp
 //! (people_load, src_adult) v0.30.1 (KLVS, Z-ROX), GPL-3.0-or-later.
 //!
-//! The game's people, as two local text files made by `tools/gen_people.py` from Modmee's data tables:
-//! - `catalog-people.tsv`: pieces worn by the game's adults that no shop sells, named after their owner ("Artim's
+//! The title's people, as two local text files made by `tools/gen_people.py` from Modmee's data tables:
+//! - `catalog-people.tsv`: pieces worn by the title's adults that no shop sells, named after their owner ("Artim's
 //!   hair"); rows `item owner_key pack gender category name [kind_by]`. They join the catalog with source `people`.
 //! - `catalog-people-models.tsv`: the "Any person" list (named people and the unnamed people of events and jobs); rows
 //!   `key model label sex age skin adult named`.
@@ -12,7 +12,7 @@
 //! taken only when its owner has no child signifier and the piece is no child's piece, head, body, or bare body
 //! layer; a person is listed only when their key is not on `CHILD_MODELS` and their name has no child word, whatever the file's
 //! `adult` and height columns say. Height is never a gate (the owner changes heights). `adult_by_look` is the same
-//! check on a person read in the game (with what they wear).
+//! check on a person read in the title (with what they wear).
 
 use std::collections::HashMap;
 
@@ -29,14 +29,14 @@ pub const PEOPLE_FILE: &str = "catalog-people-models.tsv";
 pub const ANY_PERSON: &str = "Any person";
 /// The category of people's pieces whose kind the offline pass could not tell.
 pub const OTHER_PIECES: &str = "People's Pieces";
-/// The worn-slot categories of "People's Pieces" found in the game (`item TAB category`, `#` comments), written by
+/// The worn-slot categories of "People's Pieces" found in the title (`item TAB category`, `#` comments), written by
 /// villain-wear's slot sweep beside the DLL (owner 12-12: a piece shows under the body slot it is worn in).
 pub const SLOTS_FILE: &str = "people-slots.tsv";
 /// Longest shown name or category taken from the files.
 pub const MAX_TEXT: usize = 80;
 
-/// The game's model key of a model name: the low 64 bits of MurmurHash3_x64_128 (seed 0) of the lower-case name
-/// (as tools/gen_models.py; checked against the keys known from the game).
+/// The title's model key of a model name: the low 64 bits of MurmurHash3_x64_128 (seed 0) of the lower-case name
+/// (as tools/gen_models.py; checked against the keys known from the title).
 pub fn model_key(name: &str) -> u64 {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
@@ -94,7 +94,7 @@ pub fn is_adult_model(key: u64) -> bool {
     key != 0 && !is_child_model(key)
 }
 
-/// Words of a model name the game uses for children (owner 12-11): one whole word of the name (split on `_` and
+/// Words of a model name the title uses for children (owner 12-11): one whole word of the name (split on `_` and
 /// digits), so "kidnap" / "kidnp" (kidnap mission roles), "sugarbaby" and "promotergirl" are not matched.
 pub const CHILD_WORDS: [&str; 12] = ["kid", "kids", "toddler", "baby", "babies", "child", "children", "infant", "teen", "teens", "teenager", "cousin"];
 
@@ -104,11 +104,11 @@ pub fn child_name(name: &str) -> bool {
 }
 
 /// The first known child signifier of a person, or None (= an adult): the child model list (Modmee people_adult.inc
-/// CHILD_MODELS, from the game's head part names; includes the Tomas family the owner named), a child word in the
+/// CHILD_MODELS, from the title's head part names; includes the Tomas family the owner named), a child word in the
 /// model name, or a worn child piece (Z-ROX CHILD_ITEMS).
 pub fn child_signifier(model: u64, name: &str, worn: &[u32]) -> Option<&'static str> {
     if is_child_model(model) {
-        return Some("the game's data names this person a child");
+        return Some("the title's data names this person a child");
     }
     if child_name(name) {
         return Some("the model's name names a child");
@@ -128,7 +128,7 @@ pub fn is_head_or_body(id: u32) -> bool {
     [&HEADS[..], &BODY_UPPER[..], &BODY_LOWER[..], &BODY_EXTRA[..], &BARE_LAYERS[..]].iter().any(|t| t.binary_search(&id).is_ok())
 }
 
-/// The gate on a person read in the game (Modmee src_adult, under the owner's 12-11 policy): refused only for a known
+/// The gate on a person read in the title (Modmee src_adult, under the owner's 12-11 policy): refused only for a known
 /// child signifier (`child_signifier`) or an unknown model; no head list, no height (Modmee's stature floor is dropped).
 pub fn adult_by_look(model: u64, name: &str, worn: &[u32]) -> Result<(), &'static str> {
     if model == 0 {
@@ -166,7 +166,7 @@ pub struct PeoplePieces {
     owners: HashMap<u32, Owner>,
     pub skipped: Skipped,
     /// "People's Pieces" rows (kind unknown offline) left out for want of a worn-slot category: item and gender, for
-    /// the in-game slot sweep (villain-wear people_slots, `SLOTS_FILE`). Adults' pieces only, none in the catalog.
+    /// the in-title slot sweep (villain-wear people_slots, `SLOTS_FILE`). Adults' pieces only, none in the catalog.
     pub unsorted: Vec<(u32, Gender)>,
     /// "People's Pieces" rows added under the category `SLOTS_FILE` gives them.
     pub slotted: usize,
@@ -307,7 +307,7 @@ pub struct Person {
 #[derive(Debug, Default)]
 pub struct PeopleList {
     people: Vec<Person>,
-    /// People who need the in-game head check (`adult_by_look`) before they can be listed.
+    /// People who need the in-title head check (`adult_by_look`) before they can be listed.
     pub waiting: usize,
     /// Rows refused: a child model, or a repeated key.
     pub refused: usize,

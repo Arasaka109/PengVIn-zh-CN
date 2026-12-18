@@ -2,7 +2,7 @@
 //! values start from the render config (villain-wear-render.txt, same keys: the defaults), then the settings file
 //! (villain-wear-settings.txt beside the DLL, `key = value` lines, written by the menu) overrides them. The menu
 //! changes them live through `ui_set` / `ui_step`; the DLL reads `snapshot()` every scan and writes the file when the
-//! version moved. Nothing here touches the game or the disk.
+//! version moved. Nothing here touches the title or the disk.
 //!
 //! Options today (owner 12-11): fur hostility for ordinary NPCs and for law enforcement, and the existing wildlife
 //! aggro (furry_aggro), each with its own radius. New options join `DEFS`; the page draws whatever is listed.

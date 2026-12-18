@@ -178,7 +178,7 @@ pub fn start_for(table: &PaletteTable, book: &ColourwayBook, lead: Lead, item: u
     }
     let p = table.palette_owned_by_item(item)?;
     if let Some(z) = table.item_zones(item) {
-        // a 0xff byte (Zone 1/2 switched off, NOT_A_ROW) shows as Zone 0's row: that is what the game draws there
+        // a 0xff byte (Zone 1/2 switched off, NOT_A_ROW) shows as Zone 0's row: that is what the title draws there
         let fix = |b: u8| if b == crate::fur_palette::NOT_A_ROW { z[0] } else { b };
         if z[0] != crate::fur_palette::NOT_A_ROW {
             return Some(Colourway { palette: p.hash, rows: [z[0], fix(z[1]), fix(z[2])] });

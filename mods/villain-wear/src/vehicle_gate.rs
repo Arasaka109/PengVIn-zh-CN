@@ -2,7 +2,7 @@
 //! Script thread (VISE tick, every SCAN_MS): IS_PED_IN_ANY_VEHICLE for the real player (driver or passenger) is
 //! published as an atomic fact; the overlay thread checks it (overlay.rs, the single open path SINK.take_toggle, which
 //! F3 and the RB + D-pad Left chord both feed). No native for "entering/exiting" is used: none is verified in our
-//! docs, so the fact flips when the game reports the ped in the vehicle.
+//! docs, so the fact flips when the title reports the ped in the vehicle.
 //! Native: hash, layout and citation are fur_hostility.rs's (nat::IS_PED_IN_ANY_VEHICLE, natives-verified-1.0.2.1.md:279).
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};

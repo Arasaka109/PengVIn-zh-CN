@@ -1,16 +1,16 @@
-//! The data model of the Wardrobe Studio's world handling: what can be read from and written to the game's world,
-//! as independent FACETS, plus the presets. No game access: `World` is a trait (the DLL implements it with the
-//! game's own routines, tests with a mock). The state machine (`world_machine`), the durable restore record
+//! The data model of the Wardrobe Studio's world handling: what can be read from and written to the title's world,
+//! as independent FACETS, plus the presets. No title access: `World` is a trait (the DLL implements it with the
+//! title's own routines, tests with a mock). The state machine (`world_machine`), the durable restore record
 //! (`worldrec`) and the camera maths (`camera`) are built on these types.
 //!
 //! Three world states are kept apart, like committed / displayed / actual appearance: ORIGINAL (captured before our
-//! first write), STUDIO (what we want while the studio is active) and ACTUAL (what the game reports now).
+//! first write), STUDIO (what we want while the studio is active) and ACTUAL (what the title reports now).
 //! World restoration is independent of character (appearance) restoration: neither may block the other.
 
 use crate::models::Protagonist;
 use crate::world_machine::GateRefusal;
 
-/// A place and heading. Positions are the game's world units; no coordinate here is a made-up value.
+/// A place and heading. Positions are the title's world units; no coordinate here is a made-up value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub pos: [f32; 3],
@@ -38,7 +38,7 @@ impl Facet {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CameraMode {
-    /// The game's own gameplay camera (nothing is written).
+    /// The title's own gameplay camera (nothing is written).
     Gameplay,
     /// Our camera: where it is and what it looks at, and its vertical field of view in degrees.
     Studio { pos: [f32; 3], target: [f32; 3], fov_deg: f32 },
@@ -49,8 +49,8 @@ pub enum FacetValue {
     Pose(Pose),
     /// The world clock: frozen or running, and the time of day.
     Clock { frozen: bool, hour: u8, minute: u8, second: u8 },
-    /// Weather: the id is an index into the game's loaded weather list (resolved at run time, never a constant),
-    /// `locked` stops the game from changing it.
+    /// Weather: the id is an index into the title's loaded weather list (resolved at run time, never a constant),
+    /// `locked` stops the title from changing it.
     Weather { id: u32, locked: bool },
     Entities { frozen: bool, population_stopped: bool },
     Input { blocked: bool },
@@ -91,16 +91,16 @@ impl Subject {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldError {
-    /// The game cannot answer now (no player, a loading screen).
+    /// The title cannot answer now (no player, a loading screen).
     NotReady,
     /// This build cannot do it (routine not found or not proven).
     Unsupported,
     Refused(&'static str),
-    /// A fault was caught while calling the game: the studio switches itself off.
+    /// A fault was caught while calling the title: the studio switches itself off.
     Fault(&'static str),
 }
 
-/// What the game says about its own state, for the entry gate. `None` = no way to know (never guessed).
+/// What the title says about its own state, for the entry gate. `None` = no way to know (never guessed).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GateInfo {
     pub player_present: Option<bool>,
@@ -246,11 +246,11 @@ pub(crate) fn gate_state(g: &GateInfo, name: &str) -> Option<bool> {
 fn unsafe_reason(name: &str) -> &'static str {
     match name {
         "player" => "The player character is not available",
-        "loading" => "The game is loading",
-        "pause" => "The game is paused",
+        "loading" => "The title is loading",
+        "pause" => "The title is paused",
         "cutscene" => "A cutscene is playing",
         "mission" => "A mission is running",
-        "interior transition" => "The game is changing interiors",
+        "interior transition" => "The title is changing interiors",
         "vehicle" => "Get out of the vehicle first",
         "wanted level" => "The police are after you: lose the wanted level first",
         "health" => "Health is too low",
@@ -299,7 +299,7 @@ pub fn check_gate_policy(g: &GateInfo, env: Environment, ov: Option<&DevOverride
     Err(GateRefusal { gate: "unverified", reason, blocking })
 }
 
-/// The game's world, as the studio needs it. Every method is called on the game thread; none may block.
+/// The title's world, as the studio needs it. Every method is called on the title thread; none may block.
 pub trait World {
     fn subject(&mut self) -> Result<Subject, WorldError>;
     fn read(&mut self, facet: Facet) -> Result<FacetValue, WorldError>;
@@ -343,7 +343,7 @@ impl Environment {
         }
     }
 
-    /// What the evidence supports today. Nothing is claimed to work that has not been shown to work in the game.
+    /// What the evidence supports today. Nothing is claimed to work that has not been shown to work in the title.
     pub fn availability(self) -> Availability {
         match self {
             Environment::DressingRoom => Availability::Locked("No suitable interior has been found in this build yet"),

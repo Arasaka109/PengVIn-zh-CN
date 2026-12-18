@@ -1,4 +1,4 @@
-//! The studio's own pointer. While the studio owns input the game's cursor is unusable (larp recentres or
+//! The studio's own pointer. While the studio owns input the title's cursor is unusable (larp recentres or
 //! clips it for mouse look), so the studio reads raw mouse motion and keeps its own position in canvas pixels.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

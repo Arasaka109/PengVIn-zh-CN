@@ -365,10 +365,16 @@ impl Registry {
 }
 
 pub(crate) trait Maker {
+    fn device(&self) -> Option<&backend::VkBackend> {
+        None
+    }
     fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String>;
 }
 
 impl Maker for backend::VkBackend {
+    fn device(&self) -> Option<&backend::VkBackend> {
+        Some(self)
+    }
     fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String> {
         self.create_shader_object(desc).map_err(Into::into)
     }
@@ -395,7 +401,7 @@ impl StageInput {
         spirv_object_key(words, self.stage, self.link.next_stage, self.flags(), self.subgroups.required_size)
     }
 
-    fn desc<'a>(&self, code: ShaderCode<'a>) -> ShaderObjectDesc<'a> {
+    pub(super) fn desc<'a>(&self, code: ShaderCode<'a>) -> ShaderObjectDesc<'a> {
         ShaderObjectDesc {
             stage: self.stage,
             next_stage: self.link.next_stage,
@@ -493,10 +499,26 @@ fn stage_in(
                 }
             }
         }
+        let vk = maker.device().filter(|vk| vk.keeps_objects());
+        if let Some(vk) = vk
+            && let Some(shader) = vk.object_store.recover(vk, input, None)
+        {
+            *unstored = !vk.object_is_stored(&key);
+            return Ok((registry.compiled(shader, None), Made::Binary));
+        }
         let spirv = timed("shader.translate_ns", translate);
         let words = (*spirv).as_ref().map_err(String::clone)?;
+        if let Some(catalog) = vk
+            .filter(|vk| vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed)
+            .and_then(|vk| vk.object_store.catalog.as_ref())
+            && let Some(slots) = super::pipeline::bindings(&input.translation, &spirv)
+        {
+            catalog.bind(&key, &slots);
+        }
         let spirv_key = input.spirv_key(words);
         let made = registry.compiled.get_or_make(spirv_key, registry, || {
+            let claim = vk.and_then(|vk| vk.object_store.catalog.as_ref())
+                .and_then(|catalog| catalog.claim("driver", &spirv_key));
             if let Some(binary) = stored_spirv(&spirv_key) {
                 match timed("shader.binary_ns", || maker.create(&input.desc(ShaderCode::Binary(&binary)))) {
                     Ok(shader) => return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary)),
@@ -507,8 +529,40 @@ fn stage_in(
                     }
                 }
             }
-            timed("shader.driver_ns", || maker.create(&input.desc(ShaderCode::Spirv(words))))
-                .map(|shader| (registry.compiled(shader, Some(spirv_key)), Made::Compiled))
+            if let Some(vk) = vk
+                && let Some(shader) = vk.object_store.recover(vk, input, Some(&spirv_key))
+            {
+                *unstored = !vk.object_is_stored(&key);
+                return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary));
+            }
+            let start = std::time::Instant::now();
+            let shader = timed("shader.driver_ns", || maker.create(&input.desc(ShaderCode::Spirv(words))))?;
+            let compiled = registry.compiled(shader, Some(spirv_key));
+            if let (Some(vk), Some(claim)) = (vk, claim) {
+                let cost = start.elapsed().as_micros() as u64;
+                let save = move |vk: &backend::VkBackend| {
+                    let _claim = claim;
+                    let binary = vk.shader_object_binary(shader).ok()?;
+                    vk.store_object_with_spirv(&key, Some(&spirv_key), true, &binary).ok()?;
+                    if let Some(catalog) = &vk.object_store.catalog {
+                        catalog.binary(&key, blake3::hash(&binary).as_bytes(), cost);
+                    }
+                    Some(())
+                };
+                if warm::listing() && !warm::background() {
+                    let hold = compiled.clone();
+                    warm::keep_binary(move || {
+                        if backend::initialized().and_then(save).is_none() {
+                            tracing::warn!("shader object not retained");
+                        }
+                        drop(hold);
+                    });
+                    *unstored = false;
+                } else {
+                    *unstored = save(vk).is_none();
+                }
+            }
+            Ok((compiled, Made::Compiled))
         });
         made.map(|(compiled, how)| (compiled, if how == Made::Registry { Made::Shared } else { how }))
     })

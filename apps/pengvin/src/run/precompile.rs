@@ -32,9 +32,21 @@ pub struct StepHandoff {
 
 #[derive(Serialize, Deserialize)]
 pub enum Work {
-    Probe { compute: Option<u32> },
-    Pass { first_uses: bool, died: Option<i32> },
-    Alone { which: String, spirv: Option<PathBuf> },
+    Inspect {
+        smart: bool,
+    },
+    Probe {
+        compute: Option<u32>,
+    },
+    Pass {
+        first_uses: bool,
+        smart: bool,
+        died: Option<i32>,
+    },
+    Alone {
+        which: String,
+        spirv: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,17 +62,36 @@ enum Pass {
     All,
 }
 
-pub fn left(steps: &Steps) -> Left {
-    pengvin_gpu::d3d12x::precompile::left(&steps.settings.paths.cache, steps.stamp.inputs(steps.game.path()))
+fn inspect(steps: &Steps, smart: bool) -> Left {
+    let spec = step_spec(steps, None, Work::Inspect { smart });
+    let quiet = Reporter::to(|_| {});
+    let checked = child::run(&spec, &quiet, None).ok().flatten();
+    checked
+        .and_then(|ran| {
+            ran.said.into_iter().find_map(|m| match m {
+                Message::Coverage { first, all, poisoned } => Some(Left {
+                    first_uses: first,
+                    all,
+                    poisoned,
+                }),
+                _ => None,
+            })
+        })
+        .unwrap_or(Left {
+            first_uses: true,
+            all: true,
+            poisoned: None,
+        })
 }
 
 pub fn ready(steps: &Steps, wanted: Precompile) -> bool {
-    let left = left(steps);
-    !left.first_uses && match wanted {
-        Precompile::Off => false,
-        Precompile::First => true,
-        Precompile::All => !left.all,
-    }
+    let left = inspect(steps, wanted == Precompile::Smart);
+    !left.first_uses
+        && match wanted {
+            Precompile::Off => false,
+            Precompile::Smart | Precompile::First => true,
+            Precompile::All => !left.all,
+        }
 }
 
 fn choose(wanted: Precompile, left: &Left, nvidia: bool, reporter: &Reporter) -> Option<Pass> {
@@ -77,8 +108,8 @@ fn choose(wanted: Precompile, left: &Left, nvidia: bool, reporter: &Reporter) ->
             None
         }
         Precompile::All if left.all => Some(Pass::All),
-        Precompile::First | Precompile::All if left.first_uses => Some(Pass::FirstUses),
-        Precompile::First | Precompile::All => None,
+        Precompile::Smart | Precompile::First | Precompile::All if left.first_uses => Some(Pass::FirstUses),
+        Precompile::Smart | Precompile::First | Precompile::All => None,
     }
 }
 
@@ -199,6 +230,27 @@ impl Drop for ProgressWindow<'_> {
     }
 }
 
+fn preparation_lock(steps: &Steps) -> std::io::Result<File> {
+    let dir = steps.settings.paths.cache.join("shaders");
+    std::fs::create_dir_all(&dir)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("preparation.lock"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) if child::stopped() => {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::park_timeout(Duration::from_millis(150)),
+        }
+    }
+}
+
 pub fn pass(
     steps: &Steps,
     wanted: Precompile,
@@ -207,7 +259,19 @@ pub fn pass(
     log: Option<&File>,
     show_window: bool,
 ) -> Result<Passed, Failure> {
-    let left = left(steps);
+    let _lease = if wanted == Precompile::Off {
+        None
+    } else {
+        match preparation_lock(steps) {
+            Ok(lock) => Some(lock),
+            Err(_) if child::stopped() => return Ok(Passed::Interrupted),
+            Err(why) => {
+                reporter.note(&format!("shaders: cannot reserve the preparation journal: {why}"));
+                return Ok(Passed::Failed);
+            }
+        }
+    };
+    let left = inspect(steps, wanted == Precompile::Smart);
     let Some(chosen) = choose(wanted, &left, steps.stamp.nvidia, reporter) else {
         if let Some(poisoned) = &left.poisoned {
             reporter.note(poisoned);
@@ -227,6 +291,7 @@ pub fn pass(
     let passed = loop {
         let work = Work::Pass {
             first_uses: chosen == Pass::FirstUses,
+            smart: wanted == Precompile::Smart,
             died: died.take(),
         };
         let spec = step_spec(steps, unit.map(|unit| format!("{unit}-{launches}")), work);
@@ -313,6 +378,8 @@ mod tests {
             seconds: 1,
             work_done: 0,
             work_total: 0,
+            recovered: 0,
+            skipped: 0,
         };
 
         let mut eof_cmd = Command::new("sh");

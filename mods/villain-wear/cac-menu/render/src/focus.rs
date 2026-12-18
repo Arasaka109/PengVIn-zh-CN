@@ -1,11 +1,11 @@
-//! Who owns the player's input. The game owns it by default and every intercepted call passes through
+//! Who owns the player's input. The title owns it by default and every intercepted call passes through
 //! untouched; the studio owns it only after an explicit `open`, and gives it back on `close`, on a fault, at
-//! shutdown, when the game window is not in front, and when the UI stops answering (a watchdog), so a hung
-//! or crashed studio can never leave the game without input.
+//! shutdown, when the title window is not in front, and when the UI stops answering (a watchdog), so a hung
+//! or crashed studio can never leave the title without input.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
-/// If the studio's UI has not stamped a heartbeat for this long while it owns input, the game takes it back.
+/// If the studio's UI has not stamped a heartbeat for this long while it owns input, the title takes it back.
 pub const WATCHDOG_MS: u64 = 750;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub enum Owner {
     Studio,
 }
 
-/// An input-related call the DLL intercepts in the game's imports.
+/// An input-related call the DLL intercepts in the title's imports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     AsyncKeyState,
@@ -25,7 +25,7 @@ pub enum Call {
     XInputState,
     SdlGamepadButton,
     SdlGamepadAxis,
-    /// `ClipCursor`; `clear` is true when the game asks to remove the clip.
+    /// `ClipCursor`; `clear` is true when the title asks to remove the clip.
     ClipCursor { clear: bool },
     SetCursorPos,
     ShowCursor,
@@ -38,14 +38,14 @@ pub enum Verdict {
     Pass,
     /// Do not call it; return the neutral answer (key up, no raw motion, pad at rest).
     Neutral,
-    /// Do not call it; report success without doing anything (the game's cursor recentring).
+    /// Do not call it; report success without doing anything (the title's cursor recentring).
     Swallow,
     /// Call the real `ClipCursor(NULL)` instead: the studio's cursor must be free to move.
     Unclip,
 }
 
 pub struct Focus {
-    /// 0 = the game owns input; otherwise the studio owns it and the value is `heartbeat_ms + 1`. One word, so the
+    /// 0 = the title owns input; otherwise the studio owns it and the value is `heartbeat_ms + 1`. One word, so the
     /// watchdog's compare_exchange names the heartbeat it judged stale and cannot undo a newer `open`.
     state: AtomicU64,
     window_active: AtomicBool,
@@ -93,7 +93,7 @@ impl Focus {
         self.state.store(0, Release);
     }
 
-    /// A fault or shutdown: the game owns input for good.
+    /// A fault or shutdown: the title owns input for good.
     pub fn kill(&self) {
         self.dead.store(true, Release);
         self.state.store(0, Release);
@@ -124,7 +124,7 @@ impl Focus {
         Owner::Studio
     }
 
-    /// What the hook for `call` should do. Total: with the game owning input this is always `Pass`.
+    /// What the hook for `call` should do. Total: with the title owning input this is always `Pass`.
     pub fn verdict(&self, call: Call, now_ms: u64) -> Verdict {
         if self.owner(now_ms) == Owner::Game {
             return Verdict::Pass;
@@ -240,7 +240,7 @@ mod tests {
         let f = Focus::new();
         f.open(0);
         f.set_window_active(false);
-        assert_eq!(f.verdict(Call::AsyncKeyState, 1), Verdict::Pass, "the game window is not in front");
+        assert_eq!(f.verdict(Call::AsyncKeyState, 1), Verdict::Pass, "the title window is not in front");
         f.set_window_active(true);
         assert_eq!(f.verdict(Call::AsyncKeyState, 2), Verdict::Neutral);
         f.kill();

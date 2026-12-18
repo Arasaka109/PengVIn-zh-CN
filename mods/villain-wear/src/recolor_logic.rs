@@ -1,7 +1,7 @@
 //! Live recolour test (findings/CO-live-recolor.md section 5, owner approval 12-10): the pure part. Config, the file copy
 //! of an item's swatch slot and record (data.rpf PSIN, tools/gen_item_assets.py read_swatches), the per-field compare,
 //! the signature and needle searches, the copy's worn-slot walk and the state machine that decides when the ONE write
-//! may happen and when it must be undone. No I/O here: `dll/src/recolor_test.rs` is the game side.
+//! may happen and when it must be undone. No I/O here: `dll/src/recolor_test.rs` is the title side.
 //! Compiled into the DLL (`#[path]`) and tested on the host by dll/probe-pure.
 
 use crate::probe_logic::{config_value, parse_hex_u32, plausible, Mem, DEF_ITEM, MAX_WORN, META_CHUNKS, META_COUNT, SLOT_SIZE};
@@ -424,7 +424,7 @@ pub fn dress_sig(slot_addr: usize, bytes: &[u8]) -> u64 {
 
 // ------------------------------------------------------------------------------------------------ machine
 
-/// What the game side read this tick.
+/// What the title side read this tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub now_ms: u64,

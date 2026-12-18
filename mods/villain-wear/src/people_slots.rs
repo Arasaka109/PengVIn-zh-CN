@@ -1,6 +1,6 @@
 //! The worn-slot sweep of "People's Pieces" (owner 12-12: a piece shows under the body slot it is worn in).
 //!
-//! `catalog-people.tsv` knows ~3100 pieces worn by the game's people only as "People's Pieces"; the kind is not known
+//! `catalog-people.tsv` knows ~3100 pieces worn by the title's people only as "People's Pieces"; the kind is not known
 //! offline. Once the MetaPed item tables are built, this walks those pieces for the player's body type (one pass per
 //! type per session, `PER_TICK` lookups per frame, memory reads only: `probe_logic::metaped_lookup`, the record's slot
 //! hash at +0x54 `DEF_CAT`, +0x50 `DEF_ITEM` checked to be the item), maps each slot with
@@ -9,7 +9,7 @@
 //! (`cac_core::people::load_pieces_slotted`); pieces it cannot place stay out of the menu as before.
 //!
 //! The tables of the player's body type hold none of these pieces (12-13: `found=0 absent=1942` every run), so the
-//! slots are also learned where the game already pairs an item with its slot: the worn lists of the people in the ped
+//! slots are also learned where the title already pairs an item with its slot: the worn lists of the people in the ped
 //! pool (ambient people, scene twins, the menu's calm peds, the parlor and preview copies; `learn_tick`, `SCAN_PEDS`
 //! peds every `SCAN_EVERY` frames, memory reads only) and the lists other modules read anyway (`observe`). Every
 //! (item, slot) seen is kept (`LEARN_CAP` items) for `learned_slot` (the parlor's piece kinds); unsorted pieces whose
@@ -122,7 +122,7 @@ impl Sweep {
     }
 }
 
-/// Worn slots learned from worn lists: (item, slot) pairs the game already holds.
+/// Worn slots learned from worn lists: (item, slot) pairs the title already holds.
 #[derive(Debug, Default)]
 pub struct Learned {
     slots: HashMap<u32, u32>,
@@ -216,7 +216,7 @@ pub fn merge_rows(existing: &str, add: &BTreeMap<u32, &str>) -> String {
     for (id, c) in add {
         rows.insert(*id, c.to_string());
     }
-    let mut out = String::from("# People's Pieces by the slot they are worn in (villain-wear people_slots.rs, from the game's MetaPed tables and the worn lists of the people around). item TAB category\n");
+    let mut out = String::from("# People's Pieces by the slot they are worn in (villain-wear people_slots.rs, from the title's MetaPed tables and the worn lists of the people around). item TAB category\n");
     for (id, c) in rows {
         out.push_str(&format!("{id:08x}\t{c}\n"));
     }

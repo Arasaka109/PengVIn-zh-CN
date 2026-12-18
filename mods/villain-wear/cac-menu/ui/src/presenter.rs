@@ -1,10 +1,10 @@
 //! The UI thread's side of the overlay: turns the studio's input ownership, the player's raw input and the
-//! renderer's backbuffer size into published canvases. Nothing here touches Direct3D or the game; the DLL
+//! renderer's backbuffer size into published canvases. Nothing here touches Direct3D or the title; the DLL
 //! drives it from its own thread and the Present hook consumes what it publishes.
 //!
-//! While the studio is closed this does nothing at all (no drawing, no publishing): the game runs exactly as
+//! While the studio is closed this does nothing at all (no drawing, no publishing): the title runs exactly as
 //! if the overlay were not there. While open it keeps the focus heartbeat alive, so a stalled UI hands input
-//! back to the game by itself (see `cac_render::focus`).
+//! back to the title by itself (see `cac_render::focus`).
 
 use std::sync::Arc;
 
@@ -39,11 +39,13 @@ pub struct Presenter {
     open: bool,
     /// The animation wheel is shown (menu closed; `open_wheel`).
     wheel: bool,
-    /// ... without taking input (`show_wheel_passive`: the page in the game's own wheel; the game keeps its input).
+    /// ... without taking input (`show_wheel_passive`: the page in the title's own wheel; the title keeps its input).
     wheel_passive: bool,
     size: (u32, u32),
     /// A passive full-screen image is up (`show_image`, the DLL's mask vignette): its key.
     image: Option<u64>,
+    /// Fast checksum of the last submitted studio canvas pixels so identical idle frames skip GPU upload.
+    last_px_hash: u64,
     /// Canvases published (for tests and the log).
     pub published: u64,
     /// Frames drawn (skipped idle frames are not drawn; for tests and the log).
@@ -83,7 +85,7 @@ impl Presenter {
     /// `fallback` is the canvas size used until the renderer reports the backbuffer size.
     pub fn new(mut app: App, writer: Writer, focus: Arc<Focus>, fallback: (u32, u32)) -> Presenter {
         app.overlay = true;
-        Presenter { app, canvas: Canvas::new(fallback.0, fallback.1), writer, pointer: Pointer::new(fallback.0, fallback.1), focus, open: false, wheel: false, wheel_passive: false, size: fallback, image: None, published: 0, drawn: 0, quiet: Quiet::default() }
+        Presenter { app, canvas: Canvas::new(fallback.0, fallback.1), writer, pointer: Pointer::new(fallback.0, fallback.1), focus, open: false, wheel: false, wheel_passive: false, size: fallback, image: None, last_px_hash: 0, published: 0, drawn: 0, quiet: Quiet::default() }
     }
 
     pub fn app(&self) -> &App {
@@ -100,6 +102,7 @@ impl Presenter {
 
     /// The player pressed the open key. Refused (false) after a fault. A wheel on screen closes first.
     pub fn open(&mut self, now_ms: u64) -> bool {
+        self.last_px_hash = 0;
         self.close_wheel();
         if self.open || !self.focus.open(now_ms) {
             return self.open;
@@ -114,6 +117,7 @@ impl Presenter {
 
     /// The player closed the studio (or it lost input): hide the overlay, give input back, drop any trial.
     pub fn close(&mut self) {
+        self.last_px_hash = 0;
         if !self.open {
             return;
         }
@@ -149,7 +153,7 @@ impl Presenter {
         true
     }
 
-    /// The wheel shows WITHOUT taking input (the Animations page in the game's own wheel: the game must keep seeing
+    /// The wheel shows WITHOUT taking input (the Animations page in the title's own wheel: the title must keep seeing
     /// LB, the DLL's input hooks hide only what our page uses). Refused while the studio menu is open.
     pub fn show_wheel_passive(&mut self) -> bool {
         if self.open {
@@ -164,8 +168,9 @@ impl Presenter {
         true
     }
 
-    /// The wheel goes: input back to the game, the overlay hidden. The studio's own state is untouched.
+    /// The wheel goes: input back to the title, the overlay hidden. The studio's own state is untouched.
     pub fn close_wheel(&mut self) {
+        self.last_px_hash = 0;
         if !self.wheel {
             return;
         }
@@ -195,6 +200,7 @@ impl Presenter {
 
     /// Draws and publishes the wheel (call when `v` changed). Returns true when a canvas was published.
     pub fn draw_wheel(&mut self, v: &crate::anim_wheel::WheelView) -> bool {
+        self.last_px_hash = 0;
         if !self.wheel {
             return false;
         }
@@ -246,6 +252,7 @@ impl Presenter {
         self.image = Some(key);
         // the next studio frame must draw in full (the canvas texture now holds the image)
         self.quiet = Quiet::default();
+        self.last_px_hash = 0;
         true
     }
 
@@ -280,6 +287,11 @@ impl Presenter {
         }
         // input may have been taken back (watchdog, window not in front): the studio closes itself
         if self.focus.owner(now_ms) != Owner::Studio {
+            self.close();
+            return false;
+        }
+        // the renderer went away: a frame identical to the last one is never submitted, so check here, not only on submit
+        if self.writer.is_closed() {
             self.close();
             return false;
         }
@@ -322,8 +334,19 @@ impl Presenter {
         };
         self.app.frame(&input, &mut self.canvas);
         self.drawn += 1;
+        // Dirty-only publish: skip D3D12 staging upload when the canvas bytes are identical to the last submitted frame.
+        let px_hash = canvas_checksum(&self.canvas.px);
+        // a frame after the wheel, an open or a close goes up in full even when it matches the last studio frame: the
+        // texture held something else meanwhile
+        if px_hash == self.last_px_hash && self.last_px_hash != 0 && !self.wheel {
+            self.quiet.changed = false;
+            return false;
+        }
         match self.writer.submit(self.size.0, self.size.1, &self.canvas.px) {
             Ok(published) => {
+                if published {
+                    self.last_px_hash = px_hash;
+                }
                 self.published += published as u64;
                 self.quiet.changed = published;
                 published
@@ -342,4 +365,16 @@ impl Presenter {
         self.focus.kill();
         self.writer.close();
     }
+}
+
+/// Fast 64-bit word-strided FNV-1a checksum over straight RGBA canvas bytes (dirty-only publish guard).
+fn canvas_checksum(px: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (px.len() as u64);
+    for chunk in px.chunks_exact(8) {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h = (h ^ w).wrapping_mul(0x0100_0000_01B3);
+    }
+    h | 1
 }

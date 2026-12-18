@@ -1,5 +1,5 @@
 //! World PRESENTATION for the CURRENT LOCATION only (no teleport, no coordinates): a host-testable layer on top of the
-//! `World` / `RecordStore` contracts of the Wardrobe Studio. Pure: it never touches the game; game access arrives as
+//! `World` / `RecordStore` contracts of the Wardrobe Studio. Pure: it never touches the title; title access arrives as
 //! `&mut dyn PresentationAdapter`, the durable record as `&mut dyn RecordStore`, time as `now_ms`.
 //!
 //! # What it owns (four INDEPENDENT facets)
@@ -51,8 +51,8 @@ const RESTORE_ORDER: [Facet; 4] = [Facet::Input, Facet::Entities, Facet::Clock, 
 /// What the layer promises never to stop or touch (documentation and test vocabulary; nothing here has a code path to
 /// any of them).
 pub const KEEP_RUNNING: [&str; 5] = ["rendering", "game ticks", "streaming", "wardrobe operations", "time scale"];
-pub const WEATHER_UNSUPPORTED: &str = "No verified 'clear' weather id exists yet (ids are indexes into the game's list)";
-const UNVERIFIED: &str = "No run-time evidence yet that the game accepts this change";
+pub const WEATHER_UNSUPPORTED: &str = "No verified 'clear' weather id exists yet (ids are indexes into the title's list)";
+const UNVERIFIED: &str = "No run-time evidence yet that the title accepts this change";
 
 /// The invariant gate: only these facets may ever be written by the presentation layer.
 pub fn may_write(f: Facet) -> bool {
@@ -84,7 +84,7 @@ pub trait PresentationAdapter: World {
             _ => Support::Unverified(UNVERIFIED.into()),
         }
     }
-    /// The verified index of the clear weather in the game's loaded list (resolved at run time). None = unknown.
+    /// The verified index of the clear weather in the title's loaded list (resolved at run time). None = unknown.
     fn clear_weather_id(&mut self) -> Option<u32> {
         None
     }
@@ -235,10 +235,10 @@ fn assess(a: &mut dyn PresentationAdapter, f: Facet) -> FacetAvailability {
             Support::Unverified(r) => FacetAvailability::Unverified(r),
             Support::Unsupported(_) => unreachable!(),
         },
-        Ok(_) => FacetAvailability::Unsupported("The game returned the wrong kind of value".into()),
+        Ok(_) => FacetAvailability::Unsupported("The title returned the wrong kind of value".into()),
         Err(WorldError::Unsupported) => FacetAvailability::Unsupported("This build cannot read it".into()),
-        Err(WorldError::Refused(m)) => FacetAvailability::Unsupported(format!("The game refused the read: {m}")),
-        Err(WorldError::NotReady) => FacetAvailability::Unverified("The game could not be asked right now".into()),
+        Err(WorldError::Refused(m)) => FacetAvailability::Unsupported(format!("The title refused the read: {m}")),
+        Err(WorldError::NotReady) => FacetAvailability::Unverified("The title could not be asked right now".into()),
         Err(WorldError::Fault(m)) => FacetAvailability::Unverified(format!("A fault happened while reading: {m}")),
     }
 }
@@ -420,7 +420,7 @@ impl Presentation {
     }
     /// ORIGINAL / STUDIO / ACTUAL per facet while a record exists (a session is open or a fault kept it). ORIGINAL is
     /// what was read before the first write; STUDIO is what the layer asked for (a request, never an achievement);
-    /// ACTUAL is the last value READ BACK from the game (before the first write it equals the original read). Empty
+    /// ACTUAL is the last value READ BACK from the title (before the first write it equals the original read). Empty
     /// when no record is outstanding (including after a clean restore, when `world_restored` is true). In `RecoveryRequired` use `recovery()`.
     pub fn report(&self) -> Vec<FacetReport> {
         if self.world_restored {
@@ -455,7 +455,7 @@ impl Presentation {
             },
             Phase::Entering => "Setting up the presentation".into(),
             Phase::Active => "Presentation active".into(),
-            Phase::Yielded => "Presentation paused while the game loads".into(),
+            Phase::Yielded => "Presentation paused while the title loads".into(),
             Phase::Leaving => "Putting the world back".into(),
             Phase::Failed => format!("Could not put back everything: {}", self.fail_reason),
             Phase::RecoveryRequired => self.recovery.as_ref().map(|r| r.message.clone()).unwrap_or_else(|| "Some world settings could not be restored.".into()),
@@ -548,7 +548,7 @@ impl Presentation {
         let gates: GateInfo = match a.gate_info() {
             Ok(g) => g,
             Err(WorldError::Fault(m)) => return self.fault_off(a, store, m.into(), ev),
-            Err(WorldError::NotReady) => return self.refuse("The game is not ready".into(), ev),
+            Err(WorldError::NotReady) => return self.refuse("The title is not ready".into(), ev),
             Err(_) => GateInfo::default(),
         };
         if let Err(r) = check_gate_info(&gates) {
@@ -558,7 +558,7 @@ impl Presentation {
             Ok(s) => s,
             Err(WorldError::Fault(m)) => return self.fault_off(a, store, m.into(), ev),
             Err(WorldError::Unsupported) | Err(WorldError::Refused(_)) => return self.refuse("This character model is not supported".into(), ev),
-            Err(WorldError::NotReady) => return self.refuse("Could not read the character model (the game is not ready)".into(), ev),
+            Err(WorldError::NotReady) => return self.refuse("Could not read the character model (the title is not ready)".into(), ev),
         };
         let clear_id = a.clear_weather_id();
         let mut slots = BTreeMap::new();
@@ -589,7 +589,7 @@ impl Presentation {
             let orig = match a.read(f) {
                 Ok(v) if v.facet() == f => v,
                 Err(WorldError::Fault(m)) => return self.fault_off(a, store, m.into(), ev),
-                Err(WorldError::NotReady) => return self.refuse("The game is not ready".into(), ev),
+                Err(WorldError::NotReady) => return self.refuse("The title is not ready".into(), ev),
                 _ => {
                     let why = "could not be read".to_string();
                     self.notes.push(format!("{f:?} left alone: {why}"));
@@ -695,7 +695,7 @@ impl Presentation {
                     self.begin_leave(a, store, ev);
                 }
             }
-            // everything else gives the world back at once, also from a yield (the game or the player owns it now)
+            // everything else gives the world back at once, also from a yield (the title or the player owns it now)
             _ => match self.phase {
                 Phase::Entering | Phase::Active | Phase::Yielded => self.begin_leave(a, store, ev),
                 Phase::Failed => self.close(a, store, ev),
@@ -783,7 +783,7 @@ impl Presentation {
             Err(WorldError::NotReady) => {
                 self.tick_not_ready += 1;
                 if self.tick_not_ready >= NOT_READY_TICKS {
-                    self.yield_loading("the game stopped answering", ev);
+                    self.yield_loading("the title stopped answering", ev);
                     return false;
                 }
                 true
@@ -812,7 +812,7 @@ impl Presentation {
     fn read_f(&mut self, a: &mut dyn PresentationAdapter, f: Facet) -> Result<FacetValue, WorldError> {
         let v = a.read(f)?;
         if v.facet() != f {
-            return Err(WorldError::Refused("the game returned the wrong kind of value"));
+            return Err(WorldError::Refused("the title returned the wrong kind of value"));
         }
         self.actual.insert(f, v);
         Ok(v)
@@ -847,17 +847,17 @@ impl Presentation {
                 self.slots.get_mut(&f).unwrap().state = FacetState::Entered;
                 ev.push(PresentationEvent::FacetEntered(f));
             }
-            Ok(false) => self.enter_retry(f, "the game ignored the change".into(), ev),
+            Ok(false) => self.enter_retry(f, "the title ignored the change".into(), ev),
             Err(WorldError::NotReady) => {
                 let s = self.slots.get_mut(&f).unwrap();
                 s.not_ready += 1;
                 if s.not_ready >= NOT_READY_TICKS {
-                    self.fail_facet(f, "the game was not ready".into(), ev);
+                    self.fail_facet(f, "the title was not ready".into(), ev);
                 }
             }
             Err(WorldError::Fault(m)) => self.fault_off(a, store, m.into(), ev),
             Err(WorldError::Unsupported) => self.fail_facet(f, "this build cannot do it".into(), ev),
-            Err(WorldError::Refused(m)) => self.enter_retry(f, format!("the game refused: {m}"), ev),
+            Err(WorldError::Refused(m)) => self.enter_retry(f, format!("the title refused: {m}"), ev),
         }
     }
 
@@ -940,7 +940,7 @@ impl Presentation {
                 let s = self.slots.get_mut(&f).unwrap();
                 s.enter_tries += 1;
                 if s.enter_tries >= ENTER_TRIES {
-                    self.release(a, store, f, "the game would not keep the change".into(), ev);
+                    self.release(a, store, f, "the title would not keep the change".into(), ev);
                 }
             }
             Err(WorldError::NotReady) => {}
@@ -997,11 +997,11 @@ impl Presentation {
                 ev.push(PresentationEvent::FacetRestored(f));
                 return Step::Done;
             }
-            Err(WorldError::NotReady) => return Step::Pending, // no try consumed: the game cannot be asked yet
+            Err(WorldError::NotReady) => return Step::Pending, // no try consumed: the title cannot be asked yet
             Err(WorldError::Fault(m)) => return Step::Fault(m),
-            Ok(false) => "the game did not take the original value back".to_string(),
+            Ok(false) => "the title did not take the original value back".to_string(),
             Err(WorldError::Unsupported) => "this build cannot write it".to_string(),
-            Err(WorldError::Refused(m)) => format!("the game refused: {m}"),
+            Err(WorldError::Refused(m)) => format!("the title refused: {m}"),
         };
         let s = self.slots.get_mut(&f).unwrap();
         s.restore_tries += 1;
@@ -1062,7 +1062,7 @@ impl Presentation {
         ev.push(PresentationEvent::Restored);
     }
 
-    /// A fault: no more game calls after exactly one best-effort restore pass.
+    /// A fault: no more title calls after exactly one best-effort restore pass.
     fn fault_off(&mut self, a: &mut dyn PresentationAdapter, store: &mut dyn RecordStore, why: String, ev: &mut Vec<PresentationEvent>) {
         let had_session = !self.world_restored;
         if self.record_kept {
@@ -1071,7 +1071,7 @@ impl Presentation {
             for f in RESTORE_ORDER {
                 if self.owed(f) {
                     if let Step::Fault(_) = self.restore_attempt(a, f, ev) {
-                        break; // the game faults again: no more calls
+                        break; // the title faults again: no more calls
                     }
                 }
             }
@@ -1082,7 +1082,7 @@ impl Presentation {
                     self.clear_pending = true;
                 }
             } else {
-                self.mark_record_kept("the game faulted before the world could be put back");
+                self.mark_record_kept("the title faulted before the world could be put back");
             }
         }
         self.phase = Phase::Off;
@@ -1168,7 +1168,7 @@ impl Presentation {
         let snap = match snapshot_for_recovery(&rec, a) {
             Ok(s) => s,
             Err(m) => {
-                self.mark_record_kept("the game faulted while checking it");
+                self.mark_record_kept("the title faulted while checking it");
                 self.fault_off(a, store, m, ev);
                 return PresentationRecovery::Deferred("fault".into());
             }
@@ -1178,7 +1178,7 @@ impl Presentation {
             return PresentationRecovery::Deferred(plan.message);
         }
         if let Err(m) = apply_recovery(&mut plan, a, &model) {
-            self.mark_record_kept("the game faulted while restoring it");
+            self.mark_record_kept("the title faulted while restoring it");
             self.fault_off(a, store, m, ev);
             return PresentationRecovery::Deferred("fault during recovery".into());
         }
@@ -1336,7 +1336,7 @@ pub mod mock {
             m.clear_id = Some(7);
             m
         }
-        /// The game's own time passes only while the clock is not frozen.
+        /// The title's own time passes only while the clock is not frozen.
         pub fn advance_clock(&mut self, seconds: u32) {
             if let Some(FacetValue::Clock { frozen: false, hour, minute, second }) = self.vals.get_mut(&Facet::Clock) {
                 let t = (*hour as u32 * 3600 + *minute as u32 * 60 + *second as u32 + seconds) % 86_400;

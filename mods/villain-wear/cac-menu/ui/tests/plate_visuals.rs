@@ -308,7 +308,7 @@ fn a_shape_render_is_tinted_from_its_label_unless_the_game_colour_disagrees_and_
     let c = r.show(2);
     assert_ne!(r.off(c, 0.0, 0.0), ORANGE, "tinted from Brown");
     assert_eq!(rgb(r.badge(c)), [0x6a, 0x4a, 0x2a], "the badge stays");
-    // the game colour of Brown stored as a strong blue contradicts the label: neutral shape, as baked, badge still there
+    // the title colour of Brown stored as a strong blue contradicts the label: neutral shape, as baked, badge still there
     let clash = rules("yes").replace("6a4a2aff", "2020ffff");
     let mut r = Rig::new(Some(atlas(&clash)), 1920, 1080);
     let c = r.show(2);
@@ -746,7 +746,7 @@ fn write_plate_screenshots() {
 
 #[test]
 fn an_opaque_game_icon_fills_the_plate_and_no_light_leaks_past_it() {
-    // item 0b's garment icon is a fully opaque cell (like the game's head renders on their own backdrop): it covers the
+    // item 0b's garment icon is a fully opaque cell (like the title's head renders on their own backdrop): it covers the
     // whole plate instead of sitting as a box in it
     let mut r = Rig::new(Some(atlas(&rules("yes"))), 1920, 1080);
     let c = r.show(0xb);

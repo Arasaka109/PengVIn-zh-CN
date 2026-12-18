@@ -41,7 +41,7 @@ fn settings_is_last_on_the_rail_and_changes_apply_live() {
     // pad / keyboard: Furry Settings is closed until opened (owner 12-12); A opens it, then A flips NPC aggro and
     // Down + Right steps the NPC radius
     let (v0, ver0) = ms::snapshot();
-    assert!(v0.on(NPC));
+    assert!(!v0.on(NPC), "furry aggro defaults to off");
     let general = ms::DEFS.len() - (NPC..=ms::WILDLIFE_RADIUS).count();
     for _ in 0..general {
         keys(&mut app, &mut cv, &[Key::Down]);
@@ -51,7 +51,7 @@ fn settings_is_last_on_the_rail_and_changes_apply_live() {
     keys(&mut app, &mut cv, &[Key::Down]);
     keys(&mut app, &mut cv, &[Key::Accept]);
     let (v1, ver1) = ms::snapshot();
-    assert!(!v1.on(NPC), "A flipped NPC aggro");
+    assert!(v1.on(NPC), "A flipped NPC aggro");
     assert!(ver1 > ver0);
     keys(&mut app, &mut cv, &[Key::Down]);
     keys(&mut app, &mut cv, &[Key::Right]);
@@ -59,9 +59,9 @@ fn settings_is_last_on_the_rail_and_changes_apply_live() {
     keys(&mut app, &mut cv, &[Key::Left, Key::Left]);
     assert_eq!(ms::snapshot().0.get(NPC_RADIUS), 15.0);
     // the tab keys leave the page as on any other
-    keys(&mut app, &mut cv, &[Key::TabPrev]);
+    keys(&mut app, &mut cv, &[Key::TabPrev, Key::Accept]);
     assert_ne!(app.tab, Tab::Settings);
-    keys(&mut app, &mut cv, &[Key::TabNext]);
+    keys(&mut app, &mut cv, &[Key::TabNext, Key::Accept]);
     assert_eq!(app.tab, Tab::Settings);
     ms::install(Values::default());
 }

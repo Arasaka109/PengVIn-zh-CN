@@ -8,10 +8,10 @@ import { ExperimentsIntro } from "experiments-intro.slint";
 import { ExperimentsPage } from "experiments.slint";
 import { Lab, Dashboard } from "experiment-model.slint";
 export { Lab, StudyShot, StudyFrame, StudyPass, Comparison, ExperimentGraph, ExperimentMetric, FrameStatus, ActivityRow, RunOffer, RunResult, StudioMachine, RunStatus, RunSteps, Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, AdminRun, AdminExperiment, Destination, IndexRow } from "experiment-model.slint";
-import { ShaderCard } from "shaders.slint";
+import { ShaderCard, ShaderTotals } from "shaders.slint";
 export { Ink, Theme, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
-export { ShaderWindow } from "shaders.slint";
+export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
 export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, dev }
 export enum Activity { idle, playing, setting-up, updating, previewing, benchmarking }
@@ -136,6 +136,7 @@ export global App {
     in property <float> job-progress;
     in property <string> shader-stage;
     in property <string> shader-count;
+    in property <ShaderTotals> shader-totals;
     in property <string> shader-time;
     in property <string> shader-percent;
     out property <bool> preparing: root.shader-stage != "";
@@ -949,6 +950,7 @@ component ShaderProgress inherits ShaderCard {
     stage: App.shader-stage;
     percent: App.shader-percent;
     count: App.shader-count;
+    totals: App.shader-totals;
     time: App.shader-time;
     fraction: App.job-progress;
     stopping: App.stopping;

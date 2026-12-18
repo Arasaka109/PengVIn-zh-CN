@@ -125,7 +125,7 @@ impl Canvas {
     fn over(d: &mut [u8], c: Color, a: f32) {
         if d[3] == 0 {
             // over a transparent pixel the formula below reduces exactly to the source colour at alpha `a`
-            // (the overlay canvas starts transparent, so this is the common case in the game)
+            // (the overlay canvas starts transparent, so this is the common case in the title)
             d[..4].copy_from_slice(&[c.r, c.g, c.b, (a * 255.0 + 0.5) as u8]);
             return;
         }
@@ -208,6 +208,50 @@ impl Canvas {
         }
     }
 
+    /// A row of a rounded rectangle that is not in its straight part, pixels `x0..x1`: `blend` of the signed distance
+    /// at every pixel. Between the two rounded ends the distance depends on the row only (the pixel is within the
+    /// straight run of the top or bottom edge), so it is computed once there.
+    fn corner_row(&mut self, r: &Rect, rad: f32, y: i32, x0: i32, x1: i32, c: Color) {
+        let fy = y as f32 + 0.5;
+        let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let qy = (fy - cy).abs() - (r.h / 2.0 - rad);
+        let flat = |x: i32| (((x as f32 + 0.5) - cx).abs() - (r.w / 2.0 - rad)) <= 0.0;
+        let (mut a, mut b) = (x0, x1);
+        if qy > 0.0 {
+            while a < x1 && !flat(a) {
+                a += 1;
+            }
+            while b > a && !flat(b - 1) {
+                b -= 1;
+            }
+        } else {
+            a = x1;
+            b = x1;
+        }
+        for x in x0..a.min(x1) {
+            self.blend(x, y, c, 0.5 - Self::sdf(r, rad, x as f32 + 0.5, fy));
+        }
+        if b > a {
+            let cov = (0.5 - Self::sdf(r, rad, cx, fy)).clamp(0.0, 1.0);
+            let al = (c.a as f32 / 255.0) * cov;
+            if al > 0.0 && y >= 0 && y < self.h as i32 && (fy >= self.clip.y && fy < self.clip.bottom()) {
+                // the per-pixel clip test (centre x + 0.5 in [clip.x, clip.right)) as one integer range
+                let sx0 = a.max((self.clip.x - 0.5).ceil() as i32).max(0);
+                let sx1 = b.min((self.clip.right() - 0.5).ceil() as i32).min(self.w as i32);
+                if sx1 > sx0 {
+                    let row = (y as u32 * self.w) as usize * 4;
+                    for d in self.px[row + sx0 as usize * 4..row + sx1 as usize * 4].chunks_exact_mut(4) {
+                        Self::over(d, c, al);
+                    }
+                }
+            }
+        }
+        for x in b.max(a)..x1 {
+            self.blend(x, y, c, 0.5 - Self::sdf(r, rad, x as f32 + 0.5, fy));
+        }
+    }
+
     pub fn fill_rrect(&mut self, r: Rect, rad: f32, c: Color) {
         let (x0, y0, x1, y1) = self.bounds(&r, 1.0);
         let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
@@ -216,13 +260,15 @@ impl Canvas {
             let straight = fy >= r.y + rad.max(1.0) && fy <= r.bottom() - rad.max(1.0);
             let (ix0, ix1) = if straight { ((r.x + 1.0).ceil() as i32, (r.right() - 1.0).floor() as i32) } else { (x1, x1) };
             let (ix0, ix1) = (ix0.clamp(x0, x1), ix1.clamp(x0, x1));
+            if ix1 <= ix0 {
+                self.corner_row(&r, rad, y, x0, x1, c);
+                continue;
+            }
             for x in x0..ix0 {
                 let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
                 self.blend(x, y, c, 0.5 - d);
             }
-            if ix1 > ix0 {
-                self.span(y, ix0, ix1, c);
-            }
+            self.span(y, ix0, ix1, c);
             for x in ix1.max(ix0)..x1 {
                 let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
                 self.blend(x, y, c, 0.5 - d);
@@ -241,13 +287,15 @@ impl Canvas {
             let straight = fy >= r.y + rad.max(1.0) && fy <= r.bottom() - rad.max(1.0);
             let (ix0, ix1) = if straight { ((r.x + 1.0).ceil() as i32, (r.right() - 1.0).floor() as i32) } else { (x1, x1) };
             let (ix0, ix1) = (ix0.clamp(x0, x1), ix1.clamp(x0, x1));
+            if ix1 <= ix0 {
+                self.corner_row(&r, rad, y, x0, x1, c);
+                continue;
+            }
             for x in x0..ix0 {
                 let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
                 self.blend(x, y, c, 0.5 - d);
             }
-            if ix1 > ix0 {
-                self.span(y, ix0, ix1, c);
-            }
+            self.span(y, ix0, ix1, c);
             for x in ix1.max(ix0)..x1 {
                 let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
                 self.blend(x, y, c, 0.5 - d);
@@ -260,14 +308,28 @@ impl Canvas {
         let (x0, y0, x1, y1) = self.bounds(&r, 1.0);
         let hole = r.inset(w + 1.0 + rad.min(r.w / 2.0).min(r.h / 2.0) * 0.3);
         for y in y0..y1 {
-            for x in x0..x1 {
-                if hole.contains(x as f32 + 0.5, y as f32 + 0.5) {
+            let fy = y as f32 + 0.5;
+            let row_has_hole = fy >= hole.y && fy < hole.bottom();
+            let mut x = x0;
+            while x < x1 {
+                if row_has_hole && hole.contains(x as f32 + 0.5, fy) {
+                    // the rest of the hole in this row is skipped in one step: first pixel whose centre is right of it
+                    let mut e = (hole.right() - 0.5).ceil() as i32;
+                    e = e.max(x + 1);
+                    while (e as f32 + 0.5) < hole.right() {
+                        e += 1;
+                    }
+                    while e - 1 > x && ((e - 1) as f32 + 0.5) >= hole.right() {
+                        e -= 1;
+                    }
+                    x = e;
                     continue;
                 }
-                let d = Self::sdf(&r, rad, x as f32 + 0.5, y as f32 + 0.5);
+                let d = Self::sdf(&r, rad, x as f32 + 0.5, fy);
                 let outer = 0.5 - d;
                 let inner = 0.5 + d + w;
                 self.blend(x, y, c, outer.min(inner));
+                x += 1;
             }
         }
     }
@@ -360,8 +422,24 @@ impl Canvas {
         let (bx0, by0, bx1, by1) = self.bounds(&r, w + 1.0);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len2 = (dx * dx + dy * dy).max(1e-6);
+        // a pixel is touched only within `reach` of the segment (coverage is 0.5 - (distance - w / 2)); `+ 1` is slack
+        let reach = w / 2.0 + 1.5;
         for y in by0..by1 {
-            for x in bx0..bx1 {
+            // the part of the segment whose rows lie within `reach` of this row bounds the pixels worth testing
+            let cy = y as f32 + 0.5;
+            let (lo, hi) = if dy.abs() < 1e-6 {
+                if (cy - y0).abs() <= reach { (0.0, 1.0) } else { continue }
+            } else {
+                let (ta, tb) = ((cy - reach - y0) / dy, (cy + reach - y0) / dy);
+                (ta.min(tb).max(0.0), ta.max(tb).min(1.0))
+            };
+            if lo > hi {
+                continue;
+            }
+            let (xa, xb) = (x0 + lo * dx, x0 + hi * dx);
+            let sx0 = ((xa.min(xb) - reach).floor() as i32).max(bx0);
+            let sx1 = ((xa.max(xb) + reach).ceil() as i32).min(bx1);
+            for x in sx0..sx1 {
                 let (px, py) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
                 let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
                 let d = ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt() - w / 2.0;

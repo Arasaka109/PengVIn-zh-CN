@@ -1071,6 +1071,7 @@ pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
 }
 
 pub(crate) fn submit_urgent(job: impl FnOnce() + Send + 'static) {
+    super::objects::warm::back_off();
     push(Box::new(job), Lane::Urgent);
 }
 

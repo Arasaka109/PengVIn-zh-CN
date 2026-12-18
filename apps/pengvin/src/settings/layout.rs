@@ -63,6 +63,7 @@ rows! {
         ],
         "Shaders": [
             "run.precompile" Launcher NextLaunch,
+            "run.shader_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
             "display.fast_shaders" Both NextLaunch,
         ],

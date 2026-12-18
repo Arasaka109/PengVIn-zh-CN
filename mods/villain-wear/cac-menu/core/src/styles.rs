@@ -1,8 +1,8 @@
-//! Wear styles: the second half of an outfit pair (findings/CS-wear-styles.md). The game's outfit collection holds
+//! Wear styles: the second half of an outfit pair (findings/CS-wear-styles.md). The title's outfit collection holds
 //! `(item, variant)` pairs; the variant selects which drawable of the item's metaped record is drawn: a T-shirt tucked
 //! or untucked or with rolled sleeves, a jacket open or closed, a hood up or down, a cap's second cut, a shoe's shaft
 //! height. Variant 0x44E21C90 (`DEFAULT_PACK`) is the record's first element. Hair has a hidden-mesh variant
-//! (`HAT_HAIR_VAR`, drawable `scextrahiddenpoly...`) that the game uses for hair under a hat.
+//! (`HAT_HAIR_VAR`, drawable `scextrahiddenpoly...`) that the title uses for hair under a hat.
 //!
 //! Loaded from `villain-wear-styles.tsv` beside the DLL (a copy of findings/CS-styles/item-variants.tsv). Plain
 //! tab-separated text, `#` starts a comment line:

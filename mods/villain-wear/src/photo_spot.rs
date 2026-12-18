@@ -1,4 +1,4 @@
-//! The card capture's photo session, game side (owner 12-10: captures need "a bright area with good lighting for
+//! The card capture's photo session, title side (owner 12-10: captures need "a bright area with good lighting for
 //! consistent photos"; spot: Southpoint Airfield). Pure logic and its tests: `photo_spot_logic`.
 //!
 //! `card_capture_session = on` (default off; card capture itself must be on too): when the card capture would start

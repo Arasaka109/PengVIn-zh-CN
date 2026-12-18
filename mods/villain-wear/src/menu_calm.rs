@@ -2,7 +2,7 @@
 //! exclusions and tests: menu_calm_logic.rs (dll/probe-pure). Config `menu_calm = on|off` (villain-wear-render.txt,
 //! default on).
 //!
-//! On the game's script thread (VISE tick, after fur_hostility), every 500 ms while the menu is open
+//! On the title's script thread (VISE tick, after fur_hostility), every 500 ms while the menu is open
 //! (preview_copy::WANT): the ambient human peds within 30 m of the player get CLEAR_PED_TASKS, then
 //! SET_BLOCKING_OF_NON_TEMPORARY_EVENTS TRUE and FREEZE_ENTITY_POSITION TRUE; every handle is recorded. On close, a
 //! fault, config off or DLL stop: FREEZE_ENTITY_POSITION FALSE and SET_BLOCKING_OF_NON_TEMPORARY_EVENTS FALSE on exactly
@@ -25,7 +25,7 @@
 //! (natives-verified:150/154, h,b) have no verified getter, so a mission's own setting could not be given back
 //! exactly; SET_PLAYER_INVINCIBLE is mislabeled in the VISE profile (natives-verified:18).
 //!
-//! UNVERIFIED in game: that frozen ambient peds hold still without sliding, that blocking events stops a fight from
+//! UNVERIFIED in the title: that frozen ambient peds hold still without sliding, that blocking events stops a fight from
 //! starting, and that the ambient AI takes the peds back after the release.
 
 use std::collections::HashMap;
@@ -242,7 +242,7 @@ fn scan(st: &mut State) -> R<Option<(H, Vec<Cand>)>> {
     let pos = coords(me)?;
     let mut buf = [0u64; 8];
     call("GET_PED_NEARBY_PEDS", nat::GET_PED_NEARBY_PEDS, &[me.0, me.1, buf.as_mut_ptr() as u64, 0xFFFF_FFFF])?;
-    // SAFETY: our own buffer; the game wrote its first cell behind the compiler's back
+    // SAFETY: our own buffer; the title wrote its first cell behind the compiler's back
     let arr = unsafe { std::ptr::read_volatile(buf.as_ptr()) } as usize;
     let count = if arr < 0x10000 { None } else { crate::mem::u64(arr + 0x10) };
     let Some(count) = count.filter(|c| *c <= MAX_ARRAY) else {

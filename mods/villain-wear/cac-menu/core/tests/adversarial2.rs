@@ -257,7 +257,7 @@ fn sorted(v: &[Piece]) -> Vec<(u32, u32)> {
 }
 
 
-/// What the game wears versus what the session says is committed (plus the body). Uncatalogued pieces the engine can
+/// What the title wears versus what the session says is committed (plus the body). Uncatalogued pieces the engine can
 /// never take off (BUG-1) are ignored unless `strict`.
 fn worn_view(real: &[Piece], committed: &Appearance, catalog: &Catalog, strict: bool) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
     let r: Vec<Piece> = real
@@ -775,7 +775,7 @@ impl W {
                 );
             }
         }
-        // committed only changes by A on the displayed preview, and only to a state the game wears
+        // committed only changes by A on the displayed preview, and only to a state the title wears
         let after = self.s.committed().clone();
         if after != *before && !set_committed {
             let mut ok = false;
@@ -788,7 +788,7 @@ impl W {
             }
             ensure!(ok, "committed changed {:?} -> {:?} but only {allowed:?} was displayed; trace tail {:?}", items_of(before), items_of(&after), tail(&self.trace));
             for p in after.outfit.pieces() {
-                ensure!(self.sim.worn.contains(p), "committed {:?} holds {p:?} that the game does not wear {:?}; sim log tail {:?}; trace tail {:?}", items_of(&after), sorted(&self.sim.worn), tail(&self.sim.log), tail(&self.trace));
+                ensure!(self.sim.worn.contains(p), "committed {:?} holds {p:?} that the title does not wear {:?}; sim log tail {:?}; trace tail {:?}", items_of(&after), sorted(&self.sim.worn), tail(&self.sim.log), tail(&self.trace));
             }
         }
         if let Some(p) = self.s.preview_piece() {
@@ -799,7 +799,7 @@ impl W {
         }
         let mut safe = self.s.safe_to_save();
         if safe && self.check_safe {
-            // The host's protocol before it lets a save through: read the game's worn list and ask `observed`.
+            // The host's protocol before it lets a save through: read the title's worn list and ask `observed`.
             // A difference makes the session uncertain, so the save waits: that is not a mismatch.
             let (still_safe, cmds) = self.s.observed(&self.sim.worn);
             assert!(cmds.is_empty());
@@ -1442,7 +1442,7 @@ fn s1c_b_press_shortens_quiet_period_sweep() {
     eprintln!("s1c: first failing delay without B {:?}, with B right after NotWorn {:?}", bad_plain.first(), bad_b.first());
 }
 
-/// Loading screen with an equip in the game queue; host handling of executor cancel_all.
+/// Loading screen with an equip in the title queue; host handling of executor cancel_all.
 fn loading_scenario(mc: Map, cancel_all: bool, land: u32, resume_after: u32) -> Result<(), String> {
     let mut host = Host3::good();
     host.map_cancel = mc;
@@ -1486,7 +1486,7 @@ fn s2_loading_screen_cancel_all_mapping() {
     }
 }
 
-/// Executor gives up (TimedOut) with the equip still queued in the game.
+/// Executor gives up (TimedOut) with the equip still queued in the title.
 fn timeout_scenario(mt: Map, exec_frames: u32, land: u32) -> Result<(), String> {
     let mut host = Host3::good();
     host.map_timeout = mt;
@@ -1525,7 +1525,7 @@ fn s3_executor_timeout_mapping() {
     }
 }
 
-/// BUG-B: a committed look that the game cannot fully apply (slider/height unsupported) can never be verified.
+/// BUG-B: a committed look that the title cannot fully apply (slider/height unsupported) can never be verified.
 #[test]
 fn s4_unsupported_sliders_do_not_block_verification() {
     let mut look = look_of(&[p(1), p(4), p(7), p(10)]);

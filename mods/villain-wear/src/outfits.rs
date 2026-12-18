@@ -1,11 +1,11 @@
 //! The Outfits category, live side (owner 12-10: "an 'outfits' category, that has entire outfits in it";
-//! findings/CR-outfits.md). On the game's script thread (VISE tick), while the menu is open:
+//! findings/CR-outfits.md). On the title's script thread (VISE tick), while the menu is open:
 //!
 //! 1. the edited body's model (the player's, as the takeover read it, else read here from memory) is found in the
-//!    game's model map (the map walk of dll/src/wears.rs: number, record, the hash its looks are filed under at
+//!    title's model map (the map walk of dll/src/wears.rs: number, record, the hash its looks are filed under at
 //!    record +0x21C);
-//! 2. its looks are read in the game's order, `LOOKS_PER_TICK` per tick (`outfits_logic::Reader`): DEFAULT_LOOK
-//!    0x5B56080(out16, number, index) gives each look's key; the game's composer, under the game's outfit lock, lists
+//! 2. its looks are read in the title's order, `LOOKS_PER_TICK` per tick (`outfits_logic::Reader`): DEFAULT_LOOK
+//!    0x5B56080(out16, number, index) gives each look's key; the title's composer, under the title's outfit lock, lists
 //!    its (item, variant) pairs: alloc 0x1AD8D40, clear 0x27750B0, add_look 0x2775560, OUTFIT_LOOKUP 0x2772490 (count
 //!    at entry +0x4C, pairs at +0x50), clear, release 0x1AD8A70 (CR route L1). Read only: nothing is dressed, equipped or
 //!    requested; the player is never touched here;
@@ -23,7 +23,7 @@
 //!
 //! Safety: every routine's first 16 bytes are checked before any call; each call is fault-guarded on its own, and the
 //! lock is always left once entered. A fault makes outfits unavailable for the session (`outfit_fault`): nothing is
-//! called again. UNVERIFIED in game (none of this has run): that the composer lists a look's pieces without its files
+//! called again. UNVERIFIED in the title (none of this has run): that the composer lists a look's pieces without its files
 //! being loaded; that the pairs' second half is the variant INSERT_OUTFIT_COLLECTION_ITEM takes; the story natives'
 //! argument shapes through VISE (character hash, outfit hash as cells) and that the handle's collection reads like ours.
 
@@ -55,7 +55,7 @@ const S_OUTFIT_LOOKUP: Site = Site { rva: 0x0277_2490, bytes: [0x0f, 0xb7, 0xc1,
 const S_LOCK_ENTER: Site = Site { rva: 0x0000_4B40, bytes: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48] };
 const S_LOCK_LEAVE: Site = Site { rva: 0x04D9_DAB0, bytes: [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff] };
 
-/// The game's model map (dll/src/wears.rs, protag-swap wears.rs).
+/// The title's model map (dll/src/wears.rs, protag-swap wears.rs).
 const MAP_COUNT: usize = 0x076d_5cd4;
 const MAP_BUCKETS: usize = 0x076d_5cd8;
 const IN_USE: usize = 0x076d_5cc0;
@@ -110,7 +110,7 @@ fn record_of(b: usize, number: u32) -> Option<usize> {
     (record >= 0x10000).then_some(record)
 }
 
-/// The model's number and record through the game's key map (memory reads only).
+/// The model's number and record through the title's key map (memory reads only).
 pub(crate) fn model_of(b: usize, key: u64) -> Option<(u32, usize)> {
     let buckets = u64::from(crate::mem::u32(b + MAP_COUNT)?);
     if key == 0 || buckets == 0 {
@@ -128,18 +128,18 @@ pub(crate) fn model_of(b: usize, key: u64) -> Option<(u32, usize)> {
 fn begin(model: u64) -> Result<Reader, String> {
     let b = base();
     if b == 0 {
-        return Err("the game is not located yet".into());
+        return Err("the title is not located yet".into());
     }
     for (name, s) in [("DEFAULT_LOOK", &S_DEFAULT_LOOK), ("alloc", &S_ALLOC), ("release", &S_RELEASE), ("clear", &S_CLEAR), ("add_look", &S_ADD_LOOK), ("OUTFIT_LOOKUP", &S_OUTFIT_LOOKUP), ("lock_enter", &S_LOCK_ENTER), ("lock_leave", &S_LOCK_LEAVE)] {
         if !site_ok(b, s) {
-            return Err(format!("this game version is not supported (the {name} routine differs from 1.0.2.1)"));
+            return Err(format!("this title version is not supported (the {name} routine differs from 1.0.2.1)"));
         }
     }
     crate::pswap::wears::locate(b);
     if !crate::pswap::wears::ready() {
-        return Err("the game is not located yet".into());
+        return Err("the title is not located yet".into());
     }
-    let (number, record) = model_of(b, model).ok_or("the character's model is not in the game's model list")?;
+    let (number, record) = model_of(b, model).ok_or("the character's model is not in the title's model list")?;
     let filed = crate::mem::u32(record + RECORD_FILED).unwrap_or(0);
     if filed == 0 {
         return Err("this character has no outfits of its own".into());
@@ -148,7 +148,7 @@ fn begin(model: u64) -> Result<Reader, String> {
     Ok(Reader::new(model, number, filed))
 }
 
-/// The guarded calls into the game for the reader. `faulted`: a call faulted (the session's outfits go off).
+/// The guarded calls into the title for the reader. `faulted`: a call faulted (the session's outfits go off).
 struct GameRead {
     faulted: bool,
 }
@@ -251,10 +251,10 @@ fn mandy_tick() {
     let Some(done) = r.step(LOOKS_PER_TICK, &mut env) else { return };
     *g = None;
     if env.faulted {
-        let why = done.as_ref().err().cloned().unwrap_or_else(|| "a game call faulted".into());
+        let why = done.as_ref().err().cloned().unwrap_or_else(|| "a title call faulted".into());
         emit("outfit_fault", &[("model", pl::hex64(crate::parlor_logic::MANDY_MODEL)), ("why", pl::clean(&why))]);
         if let Ok(mut o) = OFF.lock() {
-            o.get_or_insert_with(|| "Outfits are off for this session (a game call failed).".into());
+            o.get_or_insert_with(|| "Outfits are off for this session (a title call failed).".into());
         }
     }
     let looks = done.map(|es| es.into_iter().filter_map(|e| if let Source::Look { index, .. } = e.source { Some((index, e.pieces)) } else { None }).collect());
@@ -320,10 +320,10 @@ pub fn tick() {
         let Some(done) = r.step(LOOKS_PER_TICK, &mut env) else { return };
         l.reader = None;
         if env.faulted {
-            let why = done.as_ref().err().cloned().unwrap_or_else(|| "a game call faulted".into());
+            let why = done.as_ref().err().cloned().unwrap_or_else(|| "a title call faulted".into());
             emit("outfit_fault", &[("model", pl::hex64(model)), ("why", pl::clean(&why))]);
             if let Ok(mut o) = OFF.lock() {
-                o.get_or_insert_with(|| "Outfits are off for this session (a game call failed).".into());
+                o.get_or_insert_with(|| "Outfits are off for this session (a title call failed).".into());
             }
         }
         let mut new = ol::table_after(model, done, &table());
@@ -338,7 +338,13 @@ pub fn tick() {
             ol::swap_titles(&mut new.entries, s.name);
         }
         match &new.status {
-            Status::Ready => emit("outfit_ready", &[("model", pl::hex64(model)), ("outfits", new.entries.len().to_string())]),
+            Status::Ready => {
+                emit("outfit_ready", &[("model", pl::hex64(model)), ("outfits", new.entries.len().to_string())]);
+                // the leads' own outfits are their own wardrobe, never held as a pack
+                if cac_body_pure::haircol::lead_of_model(model).is_none() {
+                    crate::pack_hold::learn(model, "outfit owner", new.entries.iter().flat_map(|e| e.pieces.iter().map(|p| p.0)), crate::player_wear::in_catalog);
+                }
+            }
             Status::Unavailable(why) => emit("outfit_unavailable", &[("model", pl::hex64(model)), ("why", pl::clean(why))]),
             _ => {}
         }

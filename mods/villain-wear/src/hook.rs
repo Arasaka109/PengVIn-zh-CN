@@ -277,6 +277,62 @@ pub fn hook_entry_after_tagged(
     Ok(Patch { at: entry, expected: found, new, what })
 }
 
+/// Around a native handler `fn(ctx)`: `swap(ctx, tag)` before it, `restore(ctx, saved)` after it with what `swap`
+/// returned. The handler runs from a copy of its whole-instruction `prologue`.
+pub type Swap = unsafe extern "win64" fn(usize, u64) -> u64;
+pub type Restore = unsafe extern "win64" fn(usize, u64);
+
+pub fn around_stub(swap: usize, restore: usize, tag: u64, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut h = Vec::with_capacity(128);
+    h.extend([0x53, 0x56]); // push rbx; push rsi (entered with rsp 8 mod 16: still 8 mod 16)
+    h.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28 (shadow space; rsp 16-aligned for the calls)
+    h.extend([0x48, 0x89, 0xCB]); // mov rbx, rcx (ctx)
+    h.extend([0x48, 0xBA]);
+    h.extend(tag.to_le_bytes()); // mov rdx, tag
+    h.extend([0x48, 0xB8]);
+    h.extend((swap as u64).to_le_bytes());
+    h.extend([0xFF, 0xD0]); // call swap(ctx, tag)
+    h.extend([0x48, 0x89, 0xC6]); // mov rsi, rax (saved)
+    h.extend([0x48, 0x89, 0xD9]); // mov rcx, rbx
+    let call_pos = h.len();
+    h.extend([0xE8, 0, 0, 0, 0]); // call the handler
+    h.extend([0x48, 0x89, 0xD9]); // mov rcx, rbx
+    h.extend([0x48, 0x89, 0xF2]); // mov rdx, rsi
+    h.extend([0x48, 0x89, 0xC3]); // mov rbx, rax (its return value)
+    h.extend([0x48, 0xB8]);
+    h.extend((restore as u64).to_le_bytes());
+    h.extend([0xFF, 0xD0]); // call restore(ctx, saved)
+    h.extend([0x48, 0x89, 0xD8]); // mov rax, rbx
+    h.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    h.extend([0x5E, 0x5B, 0xC3]); // pop rsi; pop rbx; ret
+    let orig_pos = h.len();
+    let rel = (orig_pos as i32) - ((call_pos + 5) as i32);
+    h[call_pos + 1..call_pos + 5].copy_from_slice(&rel.to_le_bytes());
+    h.extend(replaced);
+    h.extend([0xFF, 0x25, 0, 0, 0, 0]);
+    h.extend((resume as u64).to_le_bytes());
+    h
+}
+
+pub fn hook_entry_around(entry: usize, prologue: &[u8], swap: Swap, restore: Restore, tag: u64, what: &'static str) -> Result<Patch, String> {
+    if prologue.len() < 5 {
+        return Err(format!("{what}: prologue < 5 bytes"));
+    }
+    let mut found = vec![0u8; prologue.len()];
+    if !crate::mem::bytes(entry, &mut found) {
+        return Err(format!("{what}: unreadable at {entry:#x}"));
+    }
+    if found != prologue {
+        return Err(format!("{what}: bytes at {entry:#x} differ"));
+    }
+    let code = around_stub(swap as usize, restore as usize, tag, prologue, entry + prologue.len());
+    let thunk = alloc_sealed(entry, &code)?;
+    let mut new = vec![0xE9];
+    new.extend(rel32(entry + 5, thunk)?);
+    new.resize(prologue.len(), 0x90);
+    Ok(Patch { at: entry, expected: found, new, what })
+}
+
 pub fn undo(p: &Patch) -> Patch {
     Patch { at: p.at, expected: p.new.clone(), new: p.expected.clone(), what: p.what }
 }

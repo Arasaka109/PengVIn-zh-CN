@@ -1,4 +1,4 @@
-//! The centre of the screen. In the game this area is left clear: the character on it is the game's own.
+//! The centre of the screen. In the title this area is left clear: the character on it is the title's own.
 //! The prototype draws a stand-in mannequin that wears whatever the backend's `actual` list says, so the
 //! try-on (a piece appearing, the old one staying until the new one is ready) is visible without a game.
 
@@ -117,7 +117,7 @@ fn outline_part(g: &mut Gfx, cx: f32, top: f32, ph: f32, p: Part, phase: f32, c:
 }
 
 impl App {
-    /// (icon, colour, piece) of every catalog piece in the game's worn list.
+    /// (icon, colour, piece) of every catalog piece in the title's worn list.
     fn worn_look(&self) -> (Vec<(Icon, Color, Piece)>, Option<Color>) {
         let cat = self.backend.catalog();
         let mut v = Vec::new();
@@ -141,7 +141,7 @@ impl App {
         self.draw_stage_labels(g);
     }
 
-    /// The stand-in figure on its backdrop (prototype only: in the game the centre stays clear).
+    /// The stand-in figure on its backdrop (prototype only: in the title the centre stays clear).
     fn draw_stage(&self, g: &mut Gfx) {
         let c = self.geo.centre;
         // the backdrop behind the character is part of the cached base layer (`draw_base`)
@@ -153,7 +153,7 @@ impl App {
         for p in body_parts() {
             draw_part(g, cx, top, ph, p, 0.0, skin);
         }
-        // what the game says is worn, over the body
+        // what the title says is worn, over the body
         let (worn, hair_tint) = self.worn_look();
         for (icon, col, _) in &worn {
             let col = if *icon == Icon::Hair { hair_tint.unwrap_or(*col) } else { *col };
@@ -174,10 +174,10 @@ impl App {
         // above the camera rows (three of them in a narrow stage), whether or not they are shown
         let cam_top = camera_ui::layout(self.camera_area()).buttons.iter().map(|(_, r)| r.y).fold(c.bottom(), f32::min);
         let cap_y = (c.bottom() - 190.0).min(cam_top - 34.0);
-        g.text_in("Stand-in figure. In the game, your own character appears here.", Rect::new(c.x + 12.0, cap_y, c.w - 24.0, 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Center);
+        g.text_in("Stand-in figure. In the title, your own character appears here.", Rect::new(c.x + 12.0, cap_y, c.w - 24.0, 24.0), T_CAPTION, Weight::Regular, MIST_DIM, Align::Center);
     }
 
-    /// Name, state pill and the camera row: drawn over the game's own character in the overlay.
+    /// Name, state pill and the camera row: drawn over the title's own character in the overlay.
     fn draw_stage_labels(&self, g: &mut Gfx) {
         let c = self.geo.centre;
         let cx = c.x + c.w / 2.0;
@@ -217,7 +217,7 @@ impl App {
             let hover = if let crate::app::Hit::Cam(a) = self.hit { Some(a) } else { None };
             camera_ui::draw_with(g, &l, &w, hover, self.camera_focus(), &self.camera_hint_text(), self.overlay);
             if w.is_ready() && self.studio_active() {
-                // what the camera was asked to do (read from the presenter), and whether the game confirmed it
+                // what the camera was asked to do (read from the presenter), and whether the title confirmed it
                 let text = camera_ui::readout_text_applied(&ro, self.camera_applied());
                 if let Some((_, first)) = l.buttons.first() {
                     let tw = g.text_w(&text, T_CAPTION, Weight::Regular) + 28.0;

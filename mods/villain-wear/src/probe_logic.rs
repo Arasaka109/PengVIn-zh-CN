@@ -76,7 +76,7 @@ pub const SAVE_LOCK: usize = 0x0aad_44e0;
 /// The lock word when nobody holds it: 0x4B40 takes it by `lock cmpxchg` from exactly this value to (thread id << 32) | 1,
 /// and 0x4D9DAB0 puts the high half back to 0xFFFFFFFF (disassembly).
 pub const LOCK_FREE: u64 = 0xFFFF_FFFF_0000_0000;
-/// 0x4B40 reads the caller's game thread id at [[gs:0x58][0] + 0x1454] (0xFFFFFFFF = not yet assigned; 0x4B40 would
+/// 0x4B40 reads the caller's title thread id at [[gs:0x58][0] + 0x1454] (0xFFFFFFFF = not yet assigned; 0x4B40 would
 /// then assign one, the probe does not). 0x4B40 can block (0xA7C330) when the word is not free, so the probe never
 /// calls it: it takes the lock with the same single `lock cmpxchg` (LOCK_FREE to `lock_taken(tid)`), sets the
 /// recursion count at +0x10 to 1 like 0x4BDF, and on any other word gives up for that frame (no wait, no spin).
@@ -118,7 +118,7 @@ pub const PROLOGUES: [Prologue; 12] = [
     Prologue { name: "lock_enter_count", rva: 0x4bdf, bytes: &[0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00], hat_only: true, force_only: true },
 ];
 
-/// RVA of the game thread-id read inside 0x4B40 (`mov rax, gs:[0x58]; mov rsi, rcx; mov rax, [rax]; mov edi, [rax+0x1454]`).
+/// RVA of the title thread-id read inside 0x4B40 (`mov rax, gs:[0x58]; mov rsi, rcx; mov rax, [rax]; mov edi, [rax+0x1454]`).
 pub const TID_READ_RVA: usize = 0x4b52;
 /// The original `mov rax, gs:[0x58]` at `TID_READ_RVA`.
 pub const TLS_LOAD_RAX: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
@@ -182,7 +182,7 @@ pub fn plausible(v: u64) -> Option<usize> {
     (0x1_0000..0x7FFF_FFFF_0000).contains(&v).then_some(v as usize)
 }
 
-/// The component of entity `ent` in column `col`, read the way 0xFE83B0 / 0x4DD490 compute it. `Ok(None)` = the game
+/// The component of entity `ent` in column `col`, read the way 0xFE83B0 / 0x4DD490 compute it. `Ok(None)` = the title
 /// would return null (not a ped-class handle, or no component); `Err` = a read failed or a pointer is implausible.
 pub fn component(m: &dyn Mem, base: usize, ent: u32, col: u32) -> Result<Option<usize>, &'static str> {
     if ent & 0x3e_0000 != 0x6_0000 {
@@ -190,7 +190,7 @@ pub fn component(m: &dyn Mem, base: usize, ent: u32, col: u32) -> Result<Option<
     }
     let stride = m.u32(base + POOL_STRIDE).ok_or("pool_stride_unreadable")?;
     let map = plausible(m.u64(base + POOL_MAP).ok_or("pool_map_unreadable")?).ok_or("pool_map_implausible")?;
-    // 32-bit arithmetic, as the game's imul/add on ecx
+    // 32-bit arithmetic, as the title's imul/add on ecx
     let index = (ent & 0x1_ffff).wrapping_mul(stride).wrapping_add(col) as usize;
     let w = m.u16(map + index * 2).ok_or("pool_index_unreadable")?;
     if w == 0xffff {
@@ -206,7 +206,7 @@ pub fn component(m: &dyn Mem, base: usize, ent: u32, col: u32) -> Result<Option<
 /// The result of the per-type item table lookup (0x65FB0 = 0x3E24460 on `[0xAB566C0] + type*0x30`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// `tbl+0x28 != 1`: the game returns null without probing.
+    /// `tbl+0x28 != 1`: the title returns null without probing.
     NotBuilt,
     Absent,
     /// The item's 0x58-byte record.
@@ -465,7 +465,7 @@ pub struct ProbeConfig {
     pub hat_pack: u32,
     /// The gate requires this player model key.
     pub hat_model: u64,
-    /// The protagonist the game loads varies between launches (owner 2026-12-10): when the player is `hat_alt_model`
+    /// The protagonist the title loads varies between launches (owner 2026-12-10): when the player is `hat_alt_model`
     /// the machine uses `hat_alt_item` instead, decided before any game call (`probe_hat_alt_item`/`_model`).
     pub hat_alt_item: Option<u32>,
     pub hat_alt_model: Option<u64>,
@@ -492,7 +492,7 @@ pub struct ProbeConfig {
     /// the first dress puts on / takes off only the pieces that differ (`single_plan`); whole outfits stay for the first
     /// dress, Reset, whole-look previews, the parlor copy and as fallback. Off: every change is a whole outfit.
     pub dress_single: bool,
-    /// `auto_hide = on|off` (default off, owner 12-11: "the auto-hide function isn't working properly"): items the game
+    /// `auto_hide = on|off` (default off, owner 12-11: "the auto-hide function isn't working properly"): items the title
     /// drops from the preview copy are hidden in the menu and remembered in villain-wear-dropped.tsv. Off: only logged.
     pub auto_hide: bool,
     /// `model_swap = on` (needs VISE): the model list's Apply becomes that model where you stand (Kerosene method).
@@ -904,7 +904,7 @@ pub enum JState {
     AbortedNoChange,
     /// DirectEquipItem returned 0.
     Refused,
-    /// A fault was caught; the game was not called again.
+    /// A fault was caught; the title was not called again.
     Fault,
     RestoreFailed,
 }
@@ -1050,7 +1050,7 @@ pub struct RoundFacts {
     pub inv: Option<usize>,
     pub inv_head: Vec<u8>,
     pub worn: Vec<u32>,
-    /// (item, fit type 0, fit type 1) from the game's own lookup.
+    /// (item, fit type 0, fit type 1) from the title's own lookup.
     pub fits: Vec<(u32, Option<bool>, Option<bool>)>,
 }
 
@@ -1088,7 +1088,7 @@ pub fn changed_facts(a: &RoundFacts, b: &RoundFacts) -> Vec<&'static str> {
 }
 
 /// E0 verdict: PASS needs at least two rounds with a player, the type and worn list read, no change between rounds in
-/// ped/ent/type/model/meta/worn/fits, the game's lookup and the memory replica agreeing for every item, and the hat
+/// ped/ent/type/model/meta/worn/fits, the title's lookup and the memory replica agreeing for every item, and the hat
 /// (if configured) fitting the player's type. Inventory changes are reported, not failed (no count field is located).
 pub fn e0_verdict(rounds: u32, type_known: bool, worn_ok: bool, changed: &[&str], disagreements: u32, hat_fit: Option<bool>) -> (&'static str, String) {
     let mut why = Vec::new();
@@ -1137,7 +1137,7 @@ impl HatPlan {
     pub fn piece(&self) -> Piece {
         Piece { item: self.item, pack: self.pack }
     }
-    /// The pack the game will use (BuildItemKey replaces 0 with the default variation).
+    /// The pack the title will use (BuildItemKey replaces 0 with the default variation).
     pub fn effective_pack(&self) -> u32 {
         if self.pack == 0 { DEFAULT_PACK } else { self.pack }
     }
@@ -1154,11 +1154,11 @@ pub struct Sense {
     pub mtype: Option<u8>,
     pub model: u64,
     pub worn: Option<Vec<WornSlot>>,
-    /// The game's lookup (0x65FB0) of the hat for the player's type.
+    /// The title's lookup (0x65FB0) of the hat for the player's type.
     pub fit: Option<bool>,
 }
 
-/// Everything the machine does besides the game calls.
+/// Everything the machine does besides the title calls.
 pub trait HatEnv {
     fn game(&mut self) -> &mut dyn Game;
     fn write_journal(&mut self, j: &Journal) -> bool;
@@ -1598,7 +1598,7 @@ impl HatMachine {
                         self.set_state(JState::RestoreFailed, env);
                         return self.finish(Verdict::Fail(format!("restore_gate_timeout_{b}")), env);
                     }
-                    return; // wait (paused, loading...) without calling the game
+                    return; // wait (paused, loading...) without calling the title
                 }
                 let Some(op) = ops.get(at).copied() else {
                     env.log("hat_step", &[("step", "restore_calls_done".into())]);
@@ -1862,7 +1862,7 @@ enum FPhase {
 }
 
 /// The one forced autosave of a launch (`probe_force_save = on`). Pure: the DLL feeds time, the hat state, the gate,
-/// the lock word and the save signals; it calls the game only when `step` answers `Call`, and reports the result.
+/// the lock word and the save signals; it calls the title only when `step` answers `Call`, and reports the result.
 pub struct ForceSave {
     phase: FPhase,
     pub delay_ms: u64,
@@ -2055,9 +2055,9 @@ pub fn floats_text(b: &[u8]) -> String {
 pub const TAKEOVER_RADIUS_M: f32 = 3.0;
 /// Jason: Redwood cap (proven in E-SAVE), Adorn Bomber Jacket, Ankle Cushion Logger Boots, Browline Shades.
 /// Lucia: 'L' Baseball Cap (proven in E1), Andy's Biker Jacket, Ankle Cushion Logger Boots, Butterfly Shades.
-/// The game's own lookup skips the ones that do not fit the stand-in's body.
+/// The title's own lookup skips the ones that do not fit the stand-in's body.
 pub const DEFAULT_TAKEOVER_ITEMS: &[u32] = &[0x06df1abc, 0x0c6bc76f, 0xb4c7e277, 0x614a7a58, 0x6e2a9db7, 0x315c9c28, 0xaf3b792a, 0xaa4393dc];
-/// The default list's halves per body: the game's fit lookup accepts the other body's items (a Lucia cap drawn
+/// The default list's halves per body: the title's fit lookup accepts the other body's items (a Lucia cap drawn
 /// off Jason's head, 2026-12-10), so the default cycle uses only the loaded body's four.
 pub const DEFAULT_TAKEOVER_ITEMS_JASON: &[u32] = &[0x06df1abc, 0x0c6bc76f, 0xb4c7e277, 0x614a7a58];
 pub const DEFAULT_TAKEOVER_ITEMS_LUCIA: &[u32] = &[0x6e2a9db7, 0x315c9c28, 0xaf3b792a, 0xaa4393dc];
@@ -2076,7 +2076,7 @@ pub const TAKEOVER_MAX_REEQUIP_COLL: u32 = 2;
 /// takeover saw a look the script had applied 342 ms later (p50, 1240 applies) only because it stepped every 500 ms
 /// (findings/DB-audit.md). Only whole-outfit mode: the piece-by-piece path counts some waits in ticks.
 pub const TAKEOVER_FAST_MS: u64 = 33;
-/// Piece-by-piece mode: how often a base piece the game keeps pushing off is put back within one preview.
+/// Piece-by-piece mode: how often a base piece the title keeps pushing off is put back within one preview.
 pub const RESTORE_TRIES_PER_PREVIEW: u8 = 1;
 
 /// Whether the takeover steps now between scene ticks (`TAKEOVER_FAST_MS`). `last`: when it last stepped.
@@ -2102,6 +2102,10 @@ pub const TAKEOVER_MAX_DZ_M: f32 = 0.5;
 /// The wardrobe's preview copy, or why there is none. `cands` = every same-model, non-player ped within the watcher's
 /// 30 m. All must hold: exactly one such ped, drawn, within `TAKEOVER_RADIUS_M`, on the player's floor, and it appeared
 /// wearing the player's exact worn list. Anything uncertain is a refusal: nothing is equipped.
+/// When true (`card_capture_salon = on`), `stand_in_verdict` accepts a shop/salon-spawned twin ped (`born_copy = false`)
+/// so card capture can dress and photograph the twin sitting in the nail salon chair under the title's salon camera.
+pub static SALON_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn stand_in_verdict(cands: &[Cand]) -> Result<usize, &'static str> {
     let c = match cands {
         [] => return Err("no_copy"),
@@ -2121,7 +2125,7 @@ pub fn stand_in_verdict(cands: &[Cand]) -> Result<usize, &'static str> {
         Some(_) => return Err("other_floor"),
         None => return Err("position_unknown"),
     }
-    if !c.born_copy {
+    if !c.born_copy && !SALON_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("not_born_as_player_copy");
     }
     Ok(c.ped)
@@ -2160,7 +2164,7 @@ pub enum TPhase {
     Stopped(&'static str),
 }
 
-/// Dresses the wardrobe's stand-in with one item at a time. The caller points the game adapter at `StandIn::ped` before
+/// Dresses the wardrobe's stand-in with one item at a time. The caller points the title adapter at `StandIn::ped` before
 /// each step; the machine refuses a stand-in that is the player.
 pub struct Takeover {
     /// A hovered worn chip's piece, left off the shown base (`TakeoverCmd::PreviewOff`).
@@ -2180,18 +2184,18 @@ pub struct Takeover {
     /// The menu's pick, when there is one: shown instead of the list, kept (no cycling) until the next pick.
     pinned: Option<u32>,
     pick_seq: u32,
-    /// The stand-in's own outfit when it was first targeted. Equipping one of ours makes the game drop whatever held
+    /// The stand-in's own outfit when it was first targeted. Equipping one of ours makes the title drop whatever held
     /// that slot (a hairstyle, a hat); once ours comes off, anything of this list that is missing is put back, so
     /// browsing never strips the copy (owner, 2026-12-10: hair colour on a copy whose hairstyle a pick had evicted).
     baseline: Vec<u32>,
-    /// Baseline items the game refused (or would not keep) to put back: not retried for this copy.
+    /// Baseline items the title refused (or would not keep) to put back: not retried for this copy.
     restore_failed: Vec<u32>,
     /// How often each baseline item was put back (an item two baseline items fight over is given up after 2).
     restore_tries: Vec<(u32, u8)>,
     /// What the stand-in wore when first targeted: its base instead when it refuses most of the asked base (run 06:
     /// the preview copy refused all 33 of the player's pieces, then every try-on taken off left its slot bare).
     own_worn: Vec<u32>,
-    /// Refusals per base piece while it is put back: DirectEquipItem returns 0 while a piece is not ready or the game's
+    /// Refusals per base piece while it is put back: DirectEquipItem returns 0 while a piece is not ready or the title's
     /// equip queue is full (Kerosene looks.cpp), so a refused piece is asked again, a few per tick (run 07: all 39 of
     /// the player's pieces asked in one tick and each given up at its first refusal).
     restore_refused: Vec<(u32, u8)>,
@@ -2249,20 +2253,33 @@ pub struct Takeover {
     single_off: Option<String>,
     /// The next posted look goes whole-outfit, for this reason (Reset).
     whole_next: Option<&'static str>,
-    /// Pieces a single change left for the game to swap (`SinglePlan::swap`): removed at the readback when still worn.
+    /// Pieces a single change left for the title to swap (`SinglePlan::swap`): removed at the readback when still worn.
     single_swap: Vec<u32>,
+    /// Pieces the last kind change (Random, None, Default) put on: they take their title slots from older base pieces
+    /// at the next post (`slot_losers`), and the losers leave the base.
+    newest_on: Vec<u32>,
+    /// The pieces of the latest kind change, kept for the draw check of its look (`newest_on` is taken by the post).
+    checked_new: Vec<u32>,
     /// The preview item one readback (taken `COLL_CHECK_MS` after the apply) lacked: a miss counts only when the next
     /// readback lacks it too (run 12: the worn list lacked good items while the look was still being applied).
     miss_pending: Option<(u32, u32)>,
     /// The catalog's category of an item (catalog-kerosene.tsv / catalog-menyoo.tsv, tattoo areas applied); set by the
-    /// DLL (`set_catalog`). None in the tests that use the game's numeric slots only.
+    /// DLL (`set_catalog`). None in the tests that use the title's numeric slots only.
     catalog: Option<CategoryFn>,
-    /// Categories the dress link answered (the game's slot as "slot:<hex>"), for Keep, which has no dress link.
+    /// Categories the dress link answered (the title's slot as "slot:<hex>"), for Keep, which has no dress link.
     slot_seen: Vec<(u32, String)>,
     /// Bumped per new preview (a pick or cycle item asked from Idle); a re-equip of the same preview keeps it.
     preview_no: u32,
     /// The preview (item, `preview_no`) whose one colour re-apply was done (cac_core::fur::colour_reapply_due).
     colour_redone: Option<(u32, u32)>,
+    /// A look just put on: (due ms, preview item or None for the base look, preview number). Once it has stood still
+    /// this long it is dressed whole once more, so the title also applies its colour (findings/DK-black-materials.md:
+    /// a piece equipped alone goes on jet black about 1 in 100 times, on its base map without its colour composite;
+    /// whole outfits do too, less often, and a second apply with everything loaded draws them right).
+    recolour: Option<(u64, Option<u32>, u32)>,
+    /// Last `grillz_logic::tint_revision()` applied to the ped, plus timestamp to throttle live wheel drags.
+    last_grillz_rev: u64,
+    last_grillz_reapply_ms: u64,
     /// Applied previews whose item was missing from the worn list afterwards: (item, preview number of the last miss,
     /// misses in separate previews).
     misses: Vec<(u64, u32, u8)>,
@@ -2271,7 +2288,7 @@ pub struct Takeover {
     /// `auto_hide` (default off): drops are logged but not handed on (`take_dropped` stays empty).
     auto_hide: bool,
     dropped_all: Vec<u64>,
-    /// Fur picks the game did not show on a body (never dropped, only marked: `take_unshown`).
+    /// Fur picks the title did not show on a body (never dropped, only marked: `take_unshown`).
     unshown_new: Vec<(u32, u8)>,
     /// The per-character look book (owner 12-11, the Jason / Lucia edit swap: "edit both of them at once"): the key the
     /// caller says the next stand-in edits (`set_look_key`; 0 = none), the key the current target was taken under, and
@@ -2292,8 +2309,13 @@ pub struct Takeover {
     addon_tab_shown: bool,
     mask_hide_tab_shown: bool,
     capture_updo_shown: bool,
-    /// Ticks until a `TakeoverCmd::Rebase` takes the stand-in again (0 = none asked).
-    rebase_ticks: u8,
+    /// A `TakeoverCmd::Rebase` is waiting for pswap to dress the player: the step clock at the first step since (None
+    /// until then). The copy is left alone while it is set.
+    rebase_wait: Option<Option<u64>>,
+    /// `pswap::wears::dress_pending`, injectable for tests.
+    pending_fn: fn() -> bool,
+    /// `pswap::INSTALLED`, injectable for tests.
+    installed_fn: fn() -> bool,
     /// The parlor copy (owner 12-11, option A: Mandy shows Lucia's tattoos), as the DLL found it (`set_parlor`).
     parlor: Option<ParlorStand>,
     /// The current target is the parlor copy: its looks are Mandy's clean look plus Lucia's tattoos and the preview,
@@ -2327,7 +2349,7 @@ pub type PlaceFn = Box<dyn Fn(u32) -> Option<&'static str> + Send>;
 
 /// The card capture's next item (0 = none): while the current pick shows, its look is built and loaded ahead on the
 /// copy's script (`DressLink::prefetch`), so the next card's dressing skips the build and the load. Modmee thumbs.inc
-/// "prefetch: each copy already has its next piece asked of the game while the current one is photographed" (KLVS,
+/// "prefetch: each copy already has its next piece asked of the title while the current one is photographed" (KLVS,
 /// Z-ROX, GPL-3.0-or-later). Written by the UI thread (card_capture), read by the takeover.
 pub static TAKEOVER_PREFETCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2369,6 +2391,8 @@ struct CollJob {
     since: u64,
     /// Some: dressed here on the frame thread piece by piece (`single_plan`), never posted to the copy's script.
     single: Option<SingleWork>,
+    /// The colour re-dress itself (`Takeover::recolour`): it schedules no other.
+    redress: bool,
 }
 
 /// How `Takeover::coll_post` is asked to dress a look.
@@ -2376,7 +2400,7 @@ struct CollJob {
 enum Post {
     /// A change: piece by piece when it can be (`Takeover::dress_mode`).
     Change,
-    /// The preview again (the game dropped it): piece by piece re-equips it even though the look is unchanged.
+    /// The preview again (the title dropped it): piece by piece re-equips it even though the look is unchanged.
     Again,
     /// One whole outfit, for this reason.
     Whole(&'static str),
@@ -2408,13 +2432,13 @@ pub struct SinglePlan {
     pub add: Vec<(u32, u32)>,
     /// Items worn before that the new look lacks and no added piece takes the slot of: removed.
     pub remove: Vec<u32>,
-    /// Items worn before that the new look lacks, in the slot of an added piece: the game swaps them itself (checked
+    /// Items worn before that the new look lacks, in the slot of an added piece: the title swaps them itself (checked
     /// at the readback, removed then when still worn: a hair colour adds a component, findings/B-appearance #14).
     pub swap: Vec<u32>,
 }
 
 /// The piece-by-piece difference between the dressed pairs `prev` (what the copy wears) and `next` (the new look's
-/// dressed pairs). `force`: items of `next` equipped again even when unchanged (a preview the game dropped). `slot_of`:
+/// dressed pairs). `force`: items of `next` equipped again even when unchanged (a preview the title dropped). `slot_of`:
 /// an item's game slot (def +0x54), None when unknown (then a lacking item is removed). Err(reason) when the change is
 /// too large for single equips (whole outfit instead). Pure.
 pub fn single_plan(prev: &[(u32, u32)], next: &[(u32, u32)], force: &[u32], slot_of: &mut dyn FnMut(u32) -> Option<u32>) -> Result<SinglePlan, &'static str> {
@@ -2456,8 +2480,10 @@ pub const COLL_MAX_ITEMS: usize = 255;
 pub const COLL_ANSWER_MS: u64 = 20_000;
 /// Failed applies of the base look before the stand-in is dressed piece by piece instead.
 pub const COLL_BASE_FAILS: u8 = 2;
-/// The worn list is compared with an applied look this long after the apply (the game's dress job runs later).
+/// The worn list is compared with an applied look this long after the apply (the title's dress job runs later).
 pub const COLL_CHECK_MS: u64 = 1_000;
+/// How long a look stands still before it is dressed whole once more for its colour (`recolour`).
+const RECOLOUR_MS: u64 = 1_500;
 
 /// The script thread's answer to a posted look.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2521,7 +2547,17 @@ impl DressLink for NoDress {
 /// "Other (grooming)" are mixed bags (INFERRED: no conflict known). Watches are single (one wrist piece).
 /// "People's Pieces" stack too (12-13): one previewed piece of a character's own must not take every other body piece
 /// of that character off (they share the category, not a slot).
-pub const STACKING_CATEGORIES: [&str; 10] = ["Tattoos", "Piercings & Earrings", "Rings", "Bracelets", "Necklaces & Chains", "Makeup", "Nails", "Other", "Other (grooming)", PEOPLES_PIECES];
+pub const STACKING_CATEGORIES: [&str; 9] = [
+    "Tattoos",
+    "Piercings & Earrings",
+    "Rings",
+    "Bracelets",
+    "Necklaces & Chains",
+    "Makeup",
+    "Other",
+    "Other (grooming)",
+    PEOPLES_PIECES,
+];
 
 /// A tattoo category: "Tattoos" or a placed "<Area> Tattoos" (core `Catalog::set_tattoo_zones`).
 pub fn is_tattoo_category(cat: &str) -> bool {
@@ -2539,6 +2575,9 @@ pub fn slot_group(cat: &str) -> Option<&str> {
     }
     Some(match cat {
         "Masks" | "Hats & Caps" | "Helmets" | "Glasses" => "head:gear",
+        "Brows" | "Eyebrows" => "face:brows",
+        "Nails" | "Fingernails" => "nails:finger",
+        "Toenails" => "nails:toe",
         // tails are one place, shared by the animal suits that have their own tail (owner 12-11: "two tails")
         c => cac_core::catalog::shared_place(c),
     })
@@ -2889,7 +2928,7 @@ pub fn worn_piece_labels(worn: &[(u32, u32)], whose: Option<&str>, named: &dyn F
 }
 
 /// The neutral briefs that go on when a strip leaves the groin bare (owner 12-11: "never a bare torso or groin in a
-/// card"): Menyoo "Black Briefs Underwear #01" (F) and "Black Boxers Underwear #01" (M). Look UNVERIFIED in game.
+/// card"): Menyoo "Black Briefs Underwear #01" (F) and "Black Boxers Underwear #01" (M). Look UNVERIFIED in the title.
 /// Mandy's bikini bottom piece (`0x662d_9bf7`), paired with `PARLOR_BRA` (`0x191c_995c`).
 pub const PARLOR_BRIEF_F: u32 = 0x662d_9bf7;
 pub const PARLOR_BRIEF_M: u32 = 0x4f17_7835;
@@ -3122,7 +3161,8 @@ pub fn tattoo_strip(cat: &str) -> &'static [&'static str] {
         "Hairstyles" | "Hair Color" => &["Masks", "Hats & Caps", "Helmets"],
         // the wrist shown bare (owner 12-12: "remove the arm covering to show the watch"): sleeves and gloves off
         "Watches" | "Bracelets" => &["Shirts", "Hoodies", "Sweatshirts", "Jackets & Coats", "Gloves"],
-        "Facial Hair" | "Facial Hair & Brow Color" | "Eyebrows" | "Makeup" | "Grills" => &["Masks", "Helmets"],
+        "Facial Hair" | "Facial Hair & Brow Color" | "Eyebrows" | "Brows" | "Lashes" | "Makeup" | "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Grills" => &["Masks", "Helmets"],
+        "Toenails" => &["Shoes", "Socks"],
         _ => &[],
     }
 }
@@ -3156,8 +3196,16 @@ fn outfit_keeps_category(cat: &str) -> bool {
             | "Facial Hair"
             | "Facial Hair & Brow Color"
             | "Eyebrows"
+            | "Brows"
+            | "Lashes"
             | "Makeup"
+            | "Lipstick"
+            | "Eyeshadow"
+            | "Eyeliner"
+            | "Blush"
             | "Nails"
+            | "Fingernails"
+            | "Toenails"
             | "Grills"
     ) || cat == "Tattoos"
         || cat.ends_with(" Tattoos")
@@ -3184,7 +3232,7 @@ pub static OWN_MODEL_LOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// outfit card's own body parts and hairstyle are left out (`outfit_look_for`).
 pub static OVER_APPEARANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A look built for a played (swapped-in) model that lost more than a quarter of its pieces to the game's refusals:
+/// A look built for a played (swapped-in) model that lost more than a quarter of its pieces to the title's refusals:
 /// not applied (the model's body and skin pieces are among them; run 38 Raul 22 of 40, Mandy parlor the same).
 pub fn own_pieces_lost(foreign: bool, asked: u32, refused: u32) -> bool {
     foreign && refused > 0 && refused * 4 > asked
@@ -3194,7 +3242,10 @@ pub fn outfit_look(base: &[u32], outfit: &[u32], cat: &mut dyn FnMut(u32) -> Opt
     if crate::outfits_logic::swap().is_some() {
         return outfit_look_over(base, outfit, cat, true, false);
     }
-    outfit_look_for(base, outfit, cat, OWN_MODEL_LOOKS.load(std::sync::atomic::Ordering::Relaxed))
+    // a person tried on (not played yet) dresses from that model's own pieces too: the last outfit's go (owner 12-16:
+    // kept outfits piled up to 117 pieces and the title dropped the tops)
+    let other = OWN_MODEL_LOOKS.load(std::sync::atomic::Ordering::Relaxed) || crate::model_swap::foreign_catalog();
+    outfit_look_for(base, outfit, cat, other)
 }
 
 /// `outfit_look`; `own_model`: another model than the player's is played (uncatalogued base pieces go).
@@ -3319,10 +3370,10 @@ pub struct Composed {
 const ONE_PIECE: [&str; 5] = ["Dresses & Jumpsuits", "Coveralls & Unitards", "Bodysuits & Swimsuits", "Outfits & Uniforms", "Animal Suits"];
 /// Upper-body garments that occupy the torso slot and clash with each other, with worn bras/bandeaus, and with
 /// one-pieces (owner 12-12 r19m-c: 20 T-Shirts & Tops, 5 Shirts, 2 Sweatshirts with hash < 0x28d00594 were dropped
-/// by the game against a worn Stretch Bandeau in `Bras & Bikini Tops`).
+/// by the title against a worn Stretch Bandeau in `Bras & Bikini Tops`).
 const TOPS: [&str; 4] = ["T-Shirts & Tops", "Shirts", "Hoodies", "Sweatshirts"];
 /// Lower-body garments that occupy the legs slot and clash with each other and with one-pieces (owner 12-12 r19m-c:
-/// 51 Pants and 13 Skirts with hash < 0xdaf6ac13 were dropped by the game against worn Cuffed Denim Shorts).
+/// 51 Pants and 13 Skirts with hash < 0xdaf6ac13 were dropped by the title against worn Cuffed Denim Shorts).
 const BOTTOMS: [&str; 4] = ["Pants", "Shorts", "Skirts", "Leggings"];
 
 /// A preview of `preview` takes `worn` off although they are not one slot: a one-piece over tops, bottoms, bras, or
@@ -3343,7 +3394,7 @@ pub fn body_clash(preview: &str, worn: &str) -> bool {
 /// The look for one apply: the base (no repeats, no zero ids) with `preview` in place of every base item of the same
 /// slot group (`slot_group` of the catalog category `cat` names; a stacking category replaces nothing). With `strip`
 /// and a tattoo preview, base items covering the tattoo's area are left off (`tattoo_strip`). A category not known
-/// on either side replaces nothing: the game resolves that conflict itself (UNVERIFIED how).
+/// on either side replaces nothing: the title resolves that conflict itself (UNVERIFIED how).
 /// Taking a kept piece off (owner 12-13): the pieces it replaced go back on `base`, each only where it replaces
 /// nothing now (a piece worn since in its slot stays). Returns those put back.
 pub fn put_back(base: &mut Vec<u32>, replaced: &[u32], cat: &mut dyn FnMut(u32) -> Option<String>) -> Vec<u32> {
@@ -3358,6 +3409,184 @@ pub fn put_back(base: &mut Vec<u32>, replaced: &[u32], cat: &mut dyn FnMut(u32) 
         }
     }
     put
+}
+
+/// Pieces of `look` that lose their title slot to one of `newest` (the title draws one piece per slot, so the older one
+/// would silently not draw and the guard would not know). Stacking categories never clash: tattoos, jewellery and a
+/// character's own pieces share slot values without replacing each other.
+fn slot_losers(look: &[u32], newest: &[u32], slot: &mut dyn FnMut(u32) -> Option<u32>, cat: &dyn Fn(u32) -> Option<String>) -> Vec<u32> {
+    let stacks = |i: u32| cat(i).is_some_and(|c| STACKING_CATEGORIES.contains(&c.as_str()) || is_tattoo_category(&c));
+    let won: Vec<u32> = newest.iter().copied().filter(|n| look.contains(n) && !stacks(*n)).filter_map(|n| slot(n)).collect();
+    if won.is_empty() {
+        return Vec::new();
+    }
+    look.iter().copied().filter(|i| !newest.contains(i) && !stacks(*i) && slot(*i).is_some_and(|c| won.contains(&c))).collect()
+}
+
+/// The underwear every look wears under its clothes when it brings none of its own: (female chest, female hips, male
+/// hips), Menyoo catalog items Black Bra #02, Black Briefs Underwear #01, Black Boxers Underwear #01.
+pub const MODEST_FALLBACK: (u32, u32, u32) = (0x2e61_2e46, 0xafea_d15f, 0x4f17_7835);
+
+/// Categories of clothes over the chest / over the hips: one the title leaves off leaves the base (`step_coll`).
+const CHEST_COVER: [&str; 11] = [
+    "T-Shirts & Tops", "Shirts", "Sweatshirts", "Hoodies", "Jackets & Coats", "Dresses & Jumpsuits", "Bodysuits & Swimsuits",
+    "Coveralls & Unitards", "Outfits & Uniforms", "Bras & Bikini Tops", "Vests & Gilets",
+];
+const HIP_COVER: [&str; 8] = [
+    "Pants", "Shorts", "Skirts", "Dresses & Jumpsuits", "Bodysuits & Swimsuits", "Coveralls & Unitards", "Outfits & Uniforms",
+    "Bikini Bottoms & Leggings",
+];
+
+/// Whether a category covers the chest or the hips.
+fn covers_body(cat: &str) -> bool {
+    CHEST_COVER.contains(&cat) || HIP_COVER.contains(&cat)
+}
+
+/// Clothes the title left off a look this session (owner 12-16: "these casual shirts always dress nude and then bra
+/// pops in"). Session only: what never draws is learned by the card capture (`card_capture::unwearable_on`, per
+/// variant and body), since a live readback cannot tell a refused piece from one that lost its slot to another
+/// (12-16: the bandeau and our own bra were learned that way and then stripped from every look).
+static UNDRAWN_COVER: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The body the learning is about: a piece that does not draw on one body may draw on the other.
+fn undrawn_body() -> u8 {
+    match edited_body() {
+        Some(cac_core::Gender::Male) => 1,
+        Some(_) => 2,
+        None => 0,
+    }
+}
+
+/// The lead's own hairstyle (from their outfit at takeover), worn in place of one the title leaves off (0: unknown).
+pub static LEAD_HAIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Categories that share the hair's slot: a hairstyle missing under one of these lost the slot, it was not refused.
+pub fn is_headwear_cat(cat: &str) -> bool {
+    matches!(cat, "Hats & Caps" | "Helmets" | "Masks")
+}
+
+/// Forgets what the previous lead taught this session (the lead's own hairstyle and the clothes the title left off):
+/// a different lead model or a save load starts clean.
+pub fn reset_lead_session() {
+    LEAD_HAIR.store(0, std::sync::atomic::Ordering::Relaxed);
+    UNDRAWN_COVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Bumped whenever `note_undrawn_cover` learns a piece: the menu hides it at once instead of at its next 5 s refresh.
+pub static UNDRAWN_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes clothes the title left off; true if any is new.
+pub fn note_undrawn_cover(items: &[u32]) -> bool {
+    let mut v = UNDRAWN_COVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut new = false;
+    let body = undrawn_body();
+    for &i in items {
+        if !v.contains(&(body, i)) && v.len() < 2048 {
+            v.push((body, i));
+            new = true;
+        }
+    }
+    if new {
+        UNDRAWN_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    new
+}
+
+/// Clothes the title left off a look this session.
+pub fn undrawn_items() -> Vec<u32> {
+    let body = undrawn_body();
+    UNDRAWN_COVER.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(b, _)| *b == body).map(|(_, i)| *i).collect()
+}
+
+
+/// Whether an Underwear item is worn on the chest (a bra) rather than the hips.
+fn underwear_on_chest(name: &str) -> bool {
+    name.contains("Bra") && !name.contains("Underwear")
+}
+
+/// A part of the body no piece of the look covers gets underwear (owner 12-16: "they should never be fully bare"). The
+/// look's own clothes are trusted: a top or bottom is never doubled with ours, since ours could take its slot and win
+/// (owner 12-16: Wear gave Lucia the bra instead of her tank top). A piece that does not draw on this body
+/// (`undrawn`: the card capture's record, and pieces the title left off this session) counts as bare and stays out,
+/// since it would take the underwear's slot and draw nothing. `info` answers an item's (category, name).
+/// Unknown body: as female. Never with the add-on (NSFWear) installed.
+pub fn modest(look: &mut Vec<u32>, male: bool, undrawn: &dyn Fn(u32) -> bool, info: &dyn Fn(u32) -> Option<(String, String)>) {
+    if cac_core::addon::is_loaded() {
+        return;
+    }
+    look.retain(|i| !undrawn(*i));
+    let (mut chest, mut hips) = (male, false);
+    for i in look.iter() {
+        let Some((cat, name)) = info(*i) else { continue };
+        // a piece the card pictures caught showing nudity covers nothing there (cac_core::bare, owner 12-17)
+        let (bare_chest, bare_hips) = cac_core::bare::of(*i);
+        if cat == "Underwear" {
+            if underwear_on_chest(&name) {
+                chest |= !bare_chest;
+            } else {
+                hips |= !bare_hips;
+            }
+            continue;
+        }
+        chest |= CHEST_COVER.contains(&cat.as_str()) && !bare_chest;
+        hips |= (HIP_COVER.contains(&cat.as_str()) || cat == "Leggings") && !bare_hips;
+    }
+    // first in the look, never twice
+    let under = if male { MODEST_FALLBACK.2 } else { MODEST_FALLBACK.1 };
+    if !hips && !look.contains(&under) {
+        look.insert(0, under);
+    }
+    if !chest && !look.contains(&MODEST_FALLBACK.0) {
+        look.insert(0, MODEST_FALLBACK.0);
+    }
+}
+
+/// How long a kit taken off the player stays out of the worn base (ms). The title works a removal off a moment after
+/// the call, so a worn read right after still lists the kit (ExtendedShops 1.2.1 behaviour, own implementation).
+pub const TAKEN_OFF_MS: u64 = 5_000;
+static TAKEN_OFF: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+static TAKEN_OFF_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn taken_off_now() -> u64 {
+    TAKEN_OFF_CLOCK.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// A new look for the player: `off` was just taken off, `look` is what it wears now (worn again = no longer off).
+pub fn note_dressed(look: &[u32], off: &[u32]) {
+    if let Ok(mut l) = TAKEN_OFF.lock() {
+        taken_off_update(&mut l, look, off, taken_off_now());
+    }
+}
+
+/// The player's worn items without those just taken off.
+pub fn drop_taken_off(worn: &mut Vec<u32>) {
+    if let Ok(l) = TAKEN_OFF.lock() {
+        taken_off_filter(&l, worn, taken_off_now());
+    }
+}
+
+fn taken_off_update(l: &mut Vec<(u32, u64)>, look: &[u32], off: &[u32], now: u64) {
+    l.retain(|(i, at)| now.saturating_sub(*at) < TAKEN_OFF_MS && !look.contains(i) && !off.contains(i));
+    l.extend(off.iter().filter(|i| **i != 0 && !look.contains(i)).map(|i| (*i, now)));
+}
+
+fn taken_off_filter(l: &[(u32, u64)], worn: &mut Vec<u32>, now: u64) {
+    worn.retain(|w| !l.iter().any(|(i, at)| i == w && now.saturating_sub(*at) < TAKEN_OFF_MS));
+}
+
+/// The leads' own brow kits (Jason, Lucia): no catalog item, part of every base face. A brows kit brings its own,
+/// and two on one face are refused (ExtendedShops GPL b8a3078 `kept_styles_tied_hair`, GPL-3.0).
+pub const BASE_BROW_KITS: [u32; 4] = [0xF63C_8256, 0x025F_155A, 0x2E50_B2E8, 0xAACA_11B0];
+/// The leads' own lash kits (Jason, Lucia), the same way for a lashes kit.
+pub const BASE_LASH_KITS: [u32; 4] = [0x1C25_D5E8, 0x5D08_BCE5, 0x5305_781B, 0xD76E_68C3];
+
+/// The base face kits a kit of this category takes the place of.
+fn own_face_of(cat: &str) -> &'static [u32] {
+    match cat {
+        "Brows" | "Eyebrows" => &BASE_BROW_KITS,
+        "Lashes" => &BASE_LASH_KITS,
+        _ => &[],
+    }
 }
 
 pub fn compose_look(base: &[u32], preview: Option<u32>, strip: bool, cat: &mut dyn FnMut(u32) -> Option<String>) -> Composed {
@@ -3388,9 +3617,14 @@ pub fn compose_look(base: &[u32], preview: Option<u32>, strip: bool, cat: &mut d
             let group = slot_group(&pc).map(str::to_string);
             let cover = if strip { tattoo_strip(&pc) } else { &[] };
             let hidden = if strip { hidden_cover(&pc) } else { Vec::new() };
+            let own_face = own_face_of(&pc);
             look.retain(|b| {
                 if *b == p {
                     return true;
+                }
+                if own_face.contains(b) {
+                    replaced.push(*b);
+                    return false;
                 }
                 let bc = cat(*b);
                 if let (Some(g), Some(bc)) = (group.as_deref(), bc.as_deref()) {
@@ -3448,7 +3682,7 @@ pub fn with_vars(look: &[u32], player: &[(u32, u32)]) -> (Vec<(u32, u32)>, usize
 /// means the default and is passed over; `HAIR_UNHIDDEN` takes the player's variant unless it is the hat variant.
 /// Pairs left on the default variant whose item has no default element get the item's first listed variant
 /// (`alt`; findings/DO-fur-on-lucia.md: the novelty shoes 7c92e429 / 37d14207 list only low_fh / mid_fh / calf
-/// variants, and with the default one the game accepts and applies the look but never wears them, on both bodies).
+/// variants, and with the default one the title accepts and applies the look but never wears them, on both bodies).
 /// Only items `alt` answers for change. Returns the items changed. Pure.
 pub fn fix_missing_default(pairs: &mut [(u32, u32)], alt: &dyn Fn(u32) -> Option<u32>) -> Vec<u32> {
     let mut changed = Vec::new();
@@ -3463,7 +3697,7 @@ pub fn fix_missing_default(pairs: &mut [(u32, u32)], alt: &dyn Fn(u32) -> Option
     changed
 }
 
-/// Non-fur items whose metaped record has no default (`44e21c90`) element and that the game refuses when sent the
+/// Non-fur items whose metaped record has no default (`44e21c90`) element and that the title refuses when sent the
 /// default variant (findings/DR-lucia-refused-72.md Class A: Pullover Hoodie #07, Sneakers #50, White Boots #05;
 /// 2026-12-14 audit Class C concrete `fr1` children with 1 element, absent from `styles.tsv`: Casual Shirt #18,
 /// Jacket #01).
@@ -3526,7 +3760,7 @@ pub fn with_vars_over(look: &[u32], over: &[(u32, u32)], player: &[(u32, u32)]) 
 }
 
 /// An `over` variant (`look_style_vars`, read by `with_vars_over`): this hair is not under a hat; it takes the
-/// player's variant unless that is the hidden hat variant, which becomes the default. Never sent to the game.
+/// player's variant unless that is the hidden hat variant, which becomes the default. Never sent to the title.
 pub const HAIR_UNHIDDEN: u32 = 1;
 
 pub use cac_core::styles::HAT_HAIR_VAR;
@@ -3583,6 +3817,9 @@ pub enum TakeoverCmd {
     Redo,
     /// Back to the outfit the copy started with, whatever was kept since (undoable).
     Reset,
+    /// The look was worn: what the copy wears now is where Reset goes back to (owner 12-17: Reset after Wear went
+    /// back to the look from before the Wear).
+    Worn,
     /// The card capture (findings/CI): the preview with this pick sequence comes off and nothing is shown instead (the
     /// copy goes back to its base outfit). Ignored when a newer pick was adopted. Sequence 0 (no pick yet) also ends
     /// the default cycle. Never touches the base, the undo history or a pending keep of another pick.
@@ -3649,8 +3886,8 @@ pub fn base_after_kind_change(base: &[u32], vars: &[(u32, u32)], off: &[u32], on
 /// The fur list (villain-wear-furry.tsv, sorted), set once by the overlay: fur items are unisex (owner 12-11).
 pub static FUR_ITEMS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
-/// A fur pick the game's fit lookup refused on this body (owner 12-11: "Make the fur items unisex"): its twin of the
-/// other rig when that one fits, else the pick itself (put on anyway; the game may still refuse it). None: not a fur
+/// A fur pick the title's fit lookup refused on this body (owner 12-11: "Make the fur items unisex"): its twin of the
+/// other rig when that one fits, else the pick itself (put on anyway; the title may still refuse it). None: not a fur
 /// item (the misfit stands). Logged as `takeover_fur_crossfit`.
 /// Items put on through a crossfit apply (not on the fur list, e.g. a twin): never dropped either.
 static CROSSFIT_ITEMS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -3708,7 +3945,7 @@ fn fur_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
 }
 
 /// A hairstyle made for the other body's head swapped for the same cut made for the edited body (Modmee 0.31.17 Mullet
-/// fit, owner 12-13): only pairs checked in game (`cac_core::hairfit::CHECKED`). Logged as `takeover_hair_rig`.
+/// fit, owner 12-13): only pairs checked in the title (`cac_core::hairfit::CHECKED`). Logged as `takeover_hair_rig`.
 fn hair_rig(item: u32, log: &mut dyn FnMut(&str, &[(&str, String)])) -> u32 {
     let female = match edited_body() {
         Some(cac_core::Gender::Female) => true,
@@ -3742,7 +3979,7 @@ fn fur_misfit(item: u32, mtype: u8, fit: &mut dyn FnMut(u8, u32) -> FitAnswer, l
     }
 }
 
-/// Commands from the UI thread, drained by the game thread each scene tick (`try_lock`: never waits).
+/// Commands from the UI thread, drained by the title thread each scene tick (`try_lock`: never waits).
 pub static TAKEOVER_CMDS: std::sync::Mutex<Vec<TakeoverCmd>> = std::sync::Mutex::new(Vec::new());
 
 pub fn push_takeover_cmd(c: TakeoverCmd) {
@@ -3754,7 +3991,7 @@ pub fn push_takeover_cmd(c: TakeoverCmd) {
 }
 
 /// The Villain Wear menu's pick for the takeover: (sequence << 32) | item id, 0 = none yet. Written by the UI thread
-/// (hover or commit of a garment), read by the takeover on the game's frame thread; the latest pick wins.
+/// (hover or commit of a garment), read by the takeover on the title's frame thread; the latest pick wins.
 pub static TAKEOVER_PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The loaded protagonist's body for the menu's "Fits my body" filter: 0 unknown, 1 male (Jason), 2 female (Lucia).
@@ -3793,8 +4030,8 @@ pub fn edited_body() -> Option<cac_core::Gender> {
     }
 }
 
-/// The game's own fit answer for every catalog item on the loaded body: filled a slice per scene tick on the game's
-/// frame thread (`step`), read by the UI thread (`refused`) so "Fits my body" hides what the game would refuse
+/// The title's own fit answer for every catalog item on the loaded body: filled a slice per scene tick on the title's
+/// frame thread (`step`), read by the UI thread (`refused`) so "Fits my body" hides what the title would refuse
 /// (owner, 2026-12-10: makeup listed for Jason but every one refused). States: 0 not asked yet, 1 fits, 2 refused.
 pub struct FitTable {
     items: Vec<u32>,
@@ -3858,7 +4095,7 @@ impl FitTable {
         self.version.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Sets one item's answer (an item added to the game's table after it was asked: add_items). False = not listed.
+    /// Sets one item's answer (an item added to the title's table after it was asked: add_items). False = not listed.
     pub fn set_answer(&self, item: u32, fits: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Ok(i) = self.items.binary_search(&item) else { return false };
@@ -3867,7 +4104,7 @@ impl FitTable {
         true
     }
 
-    /// The items the game refused for the current body.
+    /// The items the title refused for the current body.
     pub fn refused(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         self.items.iter().zip(&self.state).filter(|(_, s)| s.load(Relaxed) == 2).map(|(i, _)| *i).collect()
@@ -3880,6 +4117,11 @@ pub fn body_of_model(key: u64) -> u8 {
         LUCIA_KEY => 2,
         _ => 0,
     }
+}
+
+/// The `PLAYER_BODY` code for a body marker type (`PlayerRead::mtype`: 0 = male marker, else female).
+pub fn body_of_mtype(mtype: u8) -> u8 {
+    if mtype == 0 { 1 } else { 2 }
 }
 
 pub fn set_takeover_pick(item: u32) {
@@ -3897,6 +4139,20 @@ pub fn set_takeover_pick_styled(item: u32, var: u32) {
     TAKEOVER_STYLE.store(if var == 0 { 0 } else { (u64::from(item) << 32) | u64::from(var) }, SeqCst);
     let seq = ((TAKEOVER_PICK.load(Relaxed) >> 32) as u32).wrapping_add(1).max(1);
     TAKEOVER_PICK.store((u64::from(seq) << 32) | u64::from(item), SeqCst);
+}
+
+/// The pick word that means "no pick" (item 0, a new sequence): the takeover ignores it and `bump_takeover_pick` has
+/// nothing to re-fire. Pure.
+pub fn cleared_pick(cur: u64) -> u64 {
+    u64::from(((cur >> 32) as u32).wrapping_add(1).max(1)) << 32
+}
+
+/// Forgets the last pick (owner 12-17: after Restore Original the Eyes tab's colour bump re-fired the old pick and the
+/// last outfit showed on the copy again): called where the look the pick belonged to is gone.
+pub fn clear_takeover_pick() {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    TAKEOVER_STYLE.store(0, SeqCst);
+    TAKEOVER_PICK.store(cleared_pick(TAKEOVER_PICK.load(Relaxed)), SeqCst);
 }
 
 /// Re-triggers the current preview or base look (e.g. after a colourway book change or `add_items` colourway creation).
@@ -3924,19 +4180,19 @@ pub fn unpack_pick(v: u64) -> Option<(u32, u32)> {
 
 /// NotReady answers retried before an item is skipped.
 pub const TAKEOVER_NOT_READY_RETRIES: u32 = 4;
-/// Base pieces put back per takeover tick (the game's equip queue turns away a burst).
+/// Base pieces put back per takeover tick (the title's equip queue turns away a burst).
 pub const RESTORE_PER_TICK: usize = 16;
 /// A new copy is dressed as the player before the first preview, for at most this many ticks (owner 12-10 r17p:
 /// "default jason gets loaded still": the base went on 6 a tick and only between previews, so it never caught up).
 pub const DRESS_TICKS: u16 = 24;
-/// Takeover ticks (500 ms) from `TakeoverCmd::Rebase` until the stand-in is taken again.
-pub const REBASE_TICKS: u8 = 3;
+/// Longest a `TakeoverCmd::Rebase` waits for pswap to dress the player before the copy is taken anyway.
+pub const REBASE_TIMEOUT_MS: u64 = 1500;
 /// Refusals of one base piece before it is given up (about 15 s at the takeover's 500 ms tick).
 pub const RESTORE_REFUSALS: u8 = 30;
 /// Ticks a base piece may take to load before it is given up (about 15 s at the takeover's 500 ms tick).
 pub const RESTORE_LOAD_TICKS: u8 = 30;
 
-/// What the game's fit lookup said: Ok(Some(false)) skips the item, Ok(None) = unknown (tried anyway, BuildItemKey refuses
+/// What the title's fit lookup said: Ok(Some(false)) skips the item, Ok(None) = unknown (tried anyway, BuildItemKey refuses
 /// a misfit), Err = the lookup faulted (the takeover stops).
 pub type FitAnswer = Result<Option<bool>, ()>;
 
@@ -3959,7 +4215,7 @@ fn kept_start(kept: Option<&(u64, Vec<u32>)>, key: u64, restored: bool) -> Optio
 
 impl Takeover {
     pub fn new(items: Vec<u32>, cycle_s: u32, resident_s: u32) -> Takeover {
-        Takeover { items, idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_seq: 0, baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_ticks: 0, start: Vec::new(), rebase_start: None, coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, misses: Vec::new(), dropped_new: Vec::new(), auto_hide: false, dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, book: Vec::new(), pick_style: None, hat_hair: None, prefetched: None, parlor_shown: false, addon_tab_shown: false, mask_hide_tab_shown: false, capture_updo_shown: false, parlor: None, parlor_target: false, parlor_refused: None, place: None }
+        Takeover { items, idx: 0, cycle_ms: u64::from(cycle_s) * 1000, resident_ms: u64::from(resident_s) * 1000, target: None, phase: TPhase::Idle, worn_by_us: None, not_ready: 0, pinned: None, pick_seq: 0, baseline: Vec::new(), restore_failed: Vec::new(), restore_tries: Vec::new(), own_worn: Vec::new(), restore_refused: Vec::new(), restore_loading: Vec::new(), dressing: 0, shed: Vec::new(), ours: Vec::new(), undo: Vec::new(), redo: Vec::new(), base_vars: Vec::new(), pending_keep: None, displaced: Vec::new(), displaced_key: 0, preview_off: None, rebase_wait: None, pending_fn: crate::pswap::wears::dress_pending, installed_fn: || crate::pswap::INSTALLED.load(std::sync::atomic::Ordering::Acquire), start: Vec::new(), rebase_start: None, coll: false, coll_job: None, coll_applied: None, coll_seq: 0, coll_base_fails: 0, coll_dressed: false, coll_off: None, coll_stalled: false, coll_check: None, coll_pairs: None, single_off: None, whole_next: None, single_swap: Vec::new(), newest_on: Vec::new(), checked_new: Vec::new(), miss_pending: None, catalog: None, slot_seen: Vec::new(), preview_no: 0, colour_redone: None, recolour: None, last_grillz_rev: crate::grillz_logic::tint_revision(), last_grillz_reapply_ms: 0, misses: Vec::new(), dropped_new: Vec::new(), auto_hide: false, dropped_all: Vec::new(), unshown_new: Vec::new(), look_key: 0, target_key: 0, book: Vec::new(), pick_style: None, hat_hair: None, prefetched: None, parlor_shown: false, addon_tab_shown: false, mask_hide_tab_shown: false, capture_updo_shown: false, parlor: None, parlor_target: false, parlor_refused: None, place: None }
     }
 
     /// The character the next stand-in edits (the look book's key; 0 = no book: start from what it wears). A stand-in
@@ -4062,7 +4318,7 @@ impl Takeover {
         std::mem::take(&mut self.dropped_new)
     }
 
-    /// Fur items (or any crossfit apply) the game did not show on a body since the last call: marked in the menu, never
+    /// Fur items (or any crossfit apply) the title did not show on a body since the last call: marked in the menu, never
     /// hidden (owner 12-11 run 37: "Why are items disappearing from the menu").
     pub fn take_unshown(&mut self) -> Vec<(u32, u8)> {
         std::mem::take(&mut self.unshown_new)
@@ -4338,7 +4594,7 @@ impl Takeover {
         if let TakeoverCmd::Rebase = c {
             // Must run even while `self.target` is None (e.g. right after ModelBrowser's `end_model_preview()`):
             // drop ALL cached look-book pages immediately so the incoming `me` copy never restores the previous
-            // swapped character's outfit, and arm `rebase_ticks` so the copy also re-reads once pswap finishes.
+            // swapped character's outfit, and wait (`rebase_wait`) for pswap to dress the player before the copy re-reads.
             if !self.stopped() {
                 self.book.clear();
                 self.rebase_start = None;
@@ -4350,7 +4606,17 @@ impl Takeover {
                 self.coll_dressed = false;
                 self.coll_pairs = None;
                 self.phase = TPhase::Idle;
-                self.rebase_ticks = REBASE_TICKS;
+                self.rebase_wait = Some(None);
+                // an outfit card is the character's own look N: after a character change the same id is the new
+                // character's look N (owner 12-16: Outfit 1 kept on Lucia came back on each Random character as
+                // their 5-piece look 1, no body, an invisible preview)
+                if self.pinned.is_some_and(cac_core::outfits::is_outfit) {
+                    log("takeover_outfit_pick_dropped", &[("item", format!("{:08x}", self.pinned.unwrap_or(0)))]);
+                    self.pinned = None;
+                    self.pending_keep = None;
+                    self.pick_style = None;
+                    self.idx = self.items.len();
+                }
                 log("takeover_rebase_asked", &[("key", format!("0x{:x}", self.look_key))]);
             }
             return;
@@ -4387,10 +4653,12 @@ impl Takeover {
                     if b != self.baseline || v != self.base_vars {
                         self.push_base(b, v);
                     }
+                    self.newest_on = on.iter().map(|(i, _)| *i).collect();
                     self.pinned = None;
                     self.pending_keep = None;
                     self.phase = TPhase::Idle;
-                    log("takeover_kind_change", &[("off", off.len().to_string()), ("on", on.len().to_string()), ("base", self.baseline.len().to_string())]);
+                    let on_ids: Vec<u32> = on.iter().map(|(i, _)| *i).collect();
+                    log("takeover_kind_change", &[("off", off.len().to_string()), ("on", on.len().to_string()), ("base", self.baseline.len().to_string()), ("on_ids", item_list(&on_ids))]);
                 }
             }
             TakeoverCmd::Keep(item) | TakeoverCmd::Combine(item) => {
@@ -4399,7 +4667,12 @@ impl Takeover {
                 // keep ever landed while the preview had moved on to the next pick)
                 let landed = worn.is_some_and(|w| pick_on_copy(&self.phase, item, w));
                 // a repeated Keep of the outfit that is already the base changes nothing (its card shows worn)
-                if cac_core::outfits::is_outfit(item) && crate::outfits_logic::worn_outfits(&crate::outfits_logic::snapshot().1, &self.baseline).contains(&item) {
+                // (only when the base is that outfit alone: with other pieces over it, the card puts the outfit back whole;
+                // owner 12-16: a one-outfit character could never get its outfit back)
+                if cac_core::outfits::is_outfit(item)
+                    && crate::outfits_logic::worn_outfits(&crate::outfits_logic::snapshot().1, &self.baseline).contains(&item)
+                    && crate::outfits_logic::outfit_pairs(item).is_some_and(|p| self.baseline.iter().all(|b| p.iter().any(|(i, _)| i == b) || is_model_anatomy_piece(*b)))
+                {
                     self.pinned = None;
                     self.pending_keep = None;
                     self.phase = TPhase::Idle;
@@ -4530,6 +4803,10 @@ impl Takeover {
                 self.whole_next = Some("reset");
                 log("takeover_reset", &[("base", self.baseline.len().to_string())]);
             }
+            TakeoverCmd::Worn => {
+                self.start = self.baseline.clone();
+                log("takeover_worn_start", &[("base", self.baseline.len().to_string())]);
+            }
             TakeoverCmd::Undo | TakeoverCmd::Redo => {
                 let (from, to) = if c == TakeoverCmd::Undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
                 let Some((b, v, d)) = from.pop() else { return };
@@ -4552,7 +4829,7 @@ impl Takeover {
 
     /// The kept look becomes the base: the composed look (the item in place of the base items of its slot group,
     /// nothing stripped for a tattoo), never the worn readback (run 11: the readback still held the replaced piece and
-    /// the game kept drawing it). Combine: the base with the item added, nothing replaced.
+    /// the title kept drawing it). Combine: the base with the item added, nothing replaced.
     fn keep(&mut self, item: u32, combine: bool, _worn: &[u32], log: &mut dyn FnMut(&str, &[(&str, String)])) {
         // a whole outfit is kept whole: held A combines nothing into it
         let outfit = cac_core::outfits::is_outfit(item);
@@ -4784,7 +5061,7 @@ impl Takeover {
         }
     }
 
-    /// Another worn piece in the tail place (`fur:tail`: tails and animal suits) when `item` is in it: the game drops
+    /// Another worn piece in the tail place (`fur:tail`: tails and animal suits) when `item` is in it: the title drops
     /// one of two clashing pieces itself, which is no preview miss.
     fn tail_clash(&self, item: u32, worn: &[u32]) -> Option<u32> {
         let place = |i: u32| self.known_cat(i).filter(|c| slot_group(c) == Some("fur:tail"));
@@ -4821,6 +5098,11 @@ impl Takeover {
             if self.known_cat(i).is_some_and(|c| covers(&c).1) {
                 return Err("lower_atomic".into());
             }
+        }
+        // a piece that shows nudity (cac_core::bare) needs the modesty guard's underwear, which only the whole
+        // `collection` post adds (coll_dress::covered): a single swap would show it bare (owner 12-17)
+        if !cac_core::addon::is_loaded() && look.iter().any(|i| cac_core::bare::shows_nudity(*i)) {
+            return Err("bare_cover".into());
         }
         if let Some(why) = self.whole_next.take() {
             return Err(why.into());
@@ -4896,6 +5178,29 @@ impl Takeover {
             }
         }
         self.strip_mask_hair(&mut look, s.mtype, dress);
+        // the newest piece takes its title slot from older ones before the dress (owner 12-17: a Random jacket over
+        // coveralls left her bare): the modesty guard then sees what will really be worn and covers it in the same dress
+        if !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+            let mtype = s.mtype;
+            let newest = std::mem::take(&mut self.newest_on);
+            if !newest.is_empty() {
+                self.checked_new = newest.clone();
+            }
+            let lost = slot_losers(&look, &newest, &mut |i| dress.category(mtype, i), &|i| self.known_cat(i));
+            if !lost.is_empty() {
+                // a kind change's losers leave the base: Wear and every later look go without them
+                look.retain(|i| !lost.contains(i));
+                self.baseline.retain(|i| !lost.contains(i));
+                self.base_vars.retain(|(i, _)| !lost.contains(i));
+                log("takeover_slot_taken", &[("by", item_list(&newest)), ("items", item_list(&lost))]);
+            }
+            let shown: Vec<u32> = item.filter(|p| !cac_core::outfits::is_outfit(*p) && !cac_core::addon::is_preset(*p)).into_iter().collect();
+            let lost = slot_losers(&look, &shown, &mut |i| dress.category(mtype, i), &|i| self.known_cat(i));
+            if !lost.is_empty() {
+                look.retain(|i| !lost.contains(i));
+                log("takeover_slot_taken", &[("by", item_list(&shown)), ("items", item_list(&lost))]);
+            }
+        }
         self.coll_seq = self.coll_seq.wrapping_add(1).max(1);
         let seq = self.coll_seq;
         if !self.coll_dressed && item.is_none() {
@@ -4940,7 +5245,8 @@ impl Takeover {
                 None
             }
         };
-        self.coll_job = Some(CollJob { seq, item, look, vars, since: now, single });
+        let redress = how == Post::Whole("recolour");
+        self.coll_job = Some(CollJob { seq, item, look, vars, since: now, single, redress });
     }
 
     /// One tick of a change dressed piece by piece (`SingleWork`): the added pieces' assets are asked for, and once all
@@ -5026,10 +5332,10 @@ impl Takeover {
     /// One takeover tick in whole-outfit mode: never an equip or unequip; every change is one look posted to the copy's
     /// script, which builds an outfit collection, waits for it to load and applies it in one call. The base look goes
     /// on first, previews only after it. An equip queue that refuses piece number 57 (run 10) is not involved: every look
-    /// replaces the whole outfit, so the copy never wears more than base + 1 pieces (UNVERIFIED in game: that an applied
+    /// replaces the whole outfit, so the copy never wears more than base + 1 pieces (UNVERIFIED in the title: that an applied
     /// collection replaces rather than adds; Modmee's Naked strips clothes this way).
     fn step_coll(&mut self, now: u64, s: &StandIn, who: (usize, u32), fit: &mut dyn FnMut(u8, u32) -> FitAnswer, game: &mut dyn Game, dress: &mut dyn DressLink, log: &mut dyn FnMut(&str, &[(&str, String)])) {
-        // what the game made of the last applied look, said once
+        // what the title made of the last applied look, said once
         if let (Some((at, shown, look)), Some(w)) = (self.coll_check.clone(), s.worn.as_ref()) {
             if now >= at {
                 let missing: Vec<u32> = look
@@ -5051,7 +5357,48 @@ impl Takeover {
                     ],
                 );
                 self.coll_check = None;
-                // a single change's same-slot pieces the game did not swap itself come off now
+                // a character's own outfit the title left pieces off: their underwear from now on, so never bare (owner 12-16)
+                if !missing.is_empty() && crate::model_swap::foreign_catalog() && !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && crate::coll_dress::under_npc(true) {
+                    log("takeover_npc_underwear", &[("missing", item_list(&missing[..missing.len().min(6)]))]);
+                    return self.coll_post(now, shown.map(|(i, _)| i), Post::Whole("npc_underwear"), s, dress, log);
+                }
+                // a piece just put on (a Random look, a card's kind change) that the title left off is known bad on this
+                // body: Random and the cards leave it out from now on (owner 12-17: "remove known bad items from random").
+                // Older base pieces never are (owner 12-17: banned shorts stayed off after the menu reopened); pieces that
+                // lost their slot to a newer one already left the look before the dress (`slot_losers`)
+                if !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                    let bad: Vec<u32> = missing.iter().copied().filter(|i| self.checked_new.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
+                    if note_undrawn_cover(&bad) {
+                        log("takeover_new_undrawn", &[("items", item_list(&bad))]);
+                    }
+                }
+                // base clothes the title left off (slot unknown before the dress, or refused) leave the base and the look
+                // goes on again, so the underwear covers what they left bare. Never a session ban: the same piece is
+                // worn again whenever it is picked (owner 12-17: banned shorts stayed off after the menu reopened)
+                if !cac_core::addon::is_loaded() && !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                    let bare: Vec<u32> = missing.iter().copied().filter(|i| self.baseline.contains(i) && self.known_cat(*i).is_some_and(|c| covers_body(&c))).collect();
+                    if !bare.is_empty() {
+                        self.baseline.retain(|i| !bare.contains(i));
+                        self.base_vars.retain(|(i, _)| !bare.contains(i));
+                        log("takeover_cover_missing", &[("items", item_list(&bare))]);
+                        return self.coll_post(now, shown.map(|(i, _)| i), Post::Whole("cover_missing"), s, dress, log);
+                    }
+                }
+                // a hairstyle the title left off left the lead bald: it stays out, and the lead's own hair goes back on
+                // (owner 12-16: Random character gave bald NPC looks)
+                if !crate::card_capture::is_on() && !crate::model_swap::foreign_catalog() {
+                    let hair: Vec<u32> = missing.iter().copied().filter(|i| self.known_cat(*i).as_deref() == Some("Hairstyles")).collect();
+                    if let Some(own) = self.own_worn.iter().copied().find(|i| self.known_cat(*i).as_deref() == Some("Hairstyles") && !hair.contains(i)) {
+                        LEAD_HAIR.store(own, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // a hairstyle under a hat or mask is hidden by the slot clash, not refused: never banned for that
+                    let headwear = look.iter().any(|i| self.known_cat(*i).is_some_and(|c| is_headwear_cat(&c)));
+                    if !headwear && note_undrawn_cover(&hair) {
+                        log("takeover_hair_missing", &[("items", item_list(&hair))]);
+                        return self.coll_post(now, shown.map(|(i, _)| i).filter(|i| !hair.contains(i)), Post::Whole("hair_missing"), s, dress, log);
+                    }
+                }
+                // a single change's same-slot pieces the title did not swap itself come off now
                 let left: Vec<u32> = std::mem::take(&mut self.single_swap).into_iter().filter(|i| w.contains(i)).collect();
                 if !left.is_empty() {
                     log("takeover_single_swap_left", &[("items", item_list(&left))]);
@@ -5073,7 +5420,7 @@ impl Takeover {
                     if !missing.contains(&item) || is_whole_look(item) {
                         self.miss_pending = None;
                     } else if let Some(other) = self.tail_clash(item, w) {
-                        // a suit / tail clash the game settled itself: not a preview miss
+                        // a suit / tail clash the title settled itself: not a preview miss
                         self.miss_pending = None;
                         log("takeover_clash_not_missed", &[("item", format!("{item:08x}")), ("with", format!("{other:08x}"))]);
                     } else {
@@ -5143,6 +5490,10 @@ impl Takeover {
                             self.single_swap.clear();
                         }
                     }
+                    // every look once more after it settles, whole: some go on black the first time (owner 12-16). Not a
+                    // character's own outfits: rebuilt from the list, the title refuses some of their pieces (owner 12-16
+                    // video: a police officer dressed whole, then bare after the second dress)
+                    self.recolour = (!job.redress && !crate::model_swap::foreign_catalog()).then_some((now + RECOLOUR_MS, job.item, self.preview_no));
                     if self.miss_pending.map(|p| p.0) != job.item {
                         self.miss_pending = None;
                     }
@@ -5233,6 +5584,12 @@ impl Takeover {
                     log("takeover_parlor", &[("on", parlor_on().to_string()), ("addon_tab", addon_tab_on().to_string()), ("updo", capture_updo_on().to_string()), ("mat_dirty", mat_dirty.to_string()), ("item", format!("{item:08x}"))]);
                     return self.coll_post(now, Some(item), if mat_dirty { Post::Whole("material") } else { Post::Change }, s, dress, log);
                 }
+                // a piece put on alone, settled: dressed whole once so its colour is applied too
+                if self.coll_job.is_none() && self.recolour.is_some_and(|(due, i, no)| i == Some(item) && no == self.preview_no && now >= due) {
+                    self.recolour = None;
+                    log("takeover_recolour", &[("item", format!("{item:08x}"))]);
+                    return self.coll_post(now, Some(item), Post::Whole("recolour"), s, dress, log);
+                }
                 // the card capture's next item: prefetch its whole collection only when whole-outfit mode is active
                 // (when single-item dressing is on, DirectEquipItem equips the piece directly and avoids whole-collection slot collisions)
                 let next = TAKEOVER_PREFETCH.load(std::sync::atomic::Ordering::Relaxed);
@@ -5254,6 +5611,20 @@ impl Takeover {
                     && s.worn
                         .as_ref()
                         .is_some_and(|w| !w.contains(&item) && !crate::add_items_logic::worn_has_skin_child(w, item));
+                let grillz_rev = crate::grillz_logic::tint_revision();
+                if self.coll_job.is_none()
+                    && !is_whole_look(item)
+                    && crate::grillz_logic::is_recolorable_grill(item)
+                    && grillz_rev != self.last_grillz_rev
+                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
+                {
+                    self.last_grillz_rev = grillz_rev;
+                    self.last_grillz_reapply_ms = now;
+                    log("takeover_grillz_tint_reapply", &[("item", format!("{item:08x}")), ("rev", grillz_rev.to_string())]);
+                    self.whole_next = Some("grillz_tint");
+                    self.phase = TPhase::Showing { item, since, equipped: now, reequips };
+                    return self.coll_post(now, Some(item), Post::Again, s, dress, log);
+                }
                 if self.coll_job.is_none() && !is_whole_look(item) && self.colour_due(item, gone, now.saturating_sub(equipped)) {
                     self.colour_redone = Some((item, self.preview_no));
                     // owner 12-12 ("only apply the current item, not recreate the entire model"): the one colour
@@ -5273,6 +5644,23 @@ impl Takeover {
                 self.coll_post(now, Some(item), Post::Again, s, dress, log);
             }
             TPhase::Idle => {
+                let grillz_rev = crate::grillz_logic::tint_revision();
+                if grillz_rev != self.last_grillz_rev
+                    && self.coll_job.is_none()
+                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
+                {
+                    self.last_grillz_rev = grillz_rev;
+                    if let Some(&g_item) = s
+                        .worn
+                        .as_ref()
+                        .and_then(|w| w.iter().find(|&&it| crate::grillz_logic::is_recolorable_grill(it)))
+                    {
+                        self.last_grillz_reapply_ms = now;
+                        log("takeover_grillz_tint_reapply", &[("item", format!("{g_item:08x}")), ("rev", grillz_rev.to_string())]);
+                        self.whole_next = Some("grillz_tint");
+                        return self.coll_post(now, Some(g_item), Post::Again, s, dress, log);
+                    }
+                }
                 if self.pinned.is_none() && capture_updo_on() != self.capture_updo_shown && self.coll_job.is_none() {
                     log("takeover_updo", &[("on", capture_updo_on().to_string())]);
                     return self.coll_post(now, None, Post::Change, s, dress, log);
@@ -5284,10 +5672,17 @@ impl Takeover {
                         self.pinned = None;
                         return;
                     }
-                    // an add-on preset or an outfit is no item: nothing for the game's fit lookup; virtual add-on cards check their anchor
+                    // an add-on preset or an outfit is no item: nothing for the title's fit lookup; virtual add-on cards check their anchor
                     let mut item = if is_whole_look(item) { item } else { hair_rig(fur_rig(item, log), log) };
                     let fit_id = cac_core::addon::fit_anchor(item);
-                    match if is_whole_look(item) { Ok(None) } else { fit(s.mtype, fit_id) } {
+                    let bypass_fit = is_whole_look(item)
+                        || self.known_cat(item).is_some_and(|c| {
+                            matches!(
+                                c.as_str(),
+                                "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails" | "Grills"
+                            )
+                        });
+                    match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
                         Err(()) => return self.stop("fault", log),
                         Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
                             Some(use_item) => item = use_item,
@@ -5344,6 +5739,10 @@ impl Takeover {
                     self.coll_post(now, None, Post::Whole("material"), s, dress, log);
                 } else if self.coll_applied.as_ref() != Some(&(base, vars)) {
                     self.coll_post(now, None, Post::Change, s, dress, log);
+                } else if self.coll_job.is_none() && self.recolour.is_some_and(|(due, i, no)| i.is_none() && no == self.preview_no && now >= due) {
+                    self.recolour = None;
+                    log("takeover_recolour", &[("item", "-".into())]);
+                    self.coll_post(now, None, Post::Whole("recolour"), s, dress, log);
                 }
             }
         }
@@ -5381,21 +5780,27 @@ impl Takeover {
             return self.stop("target_is_player", log);
         }
         let who = (s.ped, s.ent);
-        if self.rebase_ticks > 0 {
-            self.rebase_ticks -= 1;
-            if self.rebase_ticks == 0 {
-                let k = self.look_key;
-                self.rebase_start = None;
-                self.book.clear();
-                self.target = None;
-                self.target_key = 0; // nothing of the old character's look is stashed
-                self.worn_by_us = None;
-                self.preview_off = None;
-                self.coll_applied = None;
-                self.coll_dressed = false;
-                self.coll_pairs = None;
-                log("takeover_rebase", &[("key", format!("0x{k:x}")), ("base", s.base.as_ref().or(s.worn.as_ref()).map_or(0, |b| b.len()).to_string())]);
+        if let Some(since) = self.rebase_wait {
+            let since = since.unwrap_or(now);
+            self.rebase_wait = Some(Some(since));
+            // nothing left to dress (a pick of what is worn, a close with nothing tried) goes on at once
+            let done = !(self.installed_fn)() || !(self.pending_fn)() || now.saturating_sub(since) >= REBASE_TIMEOUT_MS;
+            if !done {
+                // pswap is still dressing the player: the copy is left to its dress (no repair, no old base)
+                return;
             }
+            self.rebase_wait = None;
+            let k = self.look_key;
+            self.rebase_start = None;
+            self.book.clear();
+            self.target = None;
+            self.target_key = 0; // nothing of the old character's look is stashed
+            self.worn_by_us = None;
+            self.preview_off = None;
+            self.coll_applied = None;
+            self.coll_dressed = false;
+            self.coll_pairs = None;
+            log("takeover_rebase", &[("key", format!("0x{k:x}")), ("base", s.base.as_ref().or(s.worn.as_ref()).map_or(0, |b| b.len()).to_string())]);
         }
         if self.target != Some(who) {
             self.stash();
@@ -5533,6 +5938,23 @@ impl Takeover {
         match self.phase.clone() {
             TPhase::Stopped(_) => {}
             TPhase::Idle => {
+                let grillz_rev = crate::grillz_logic::tint_revision();
+                if grillz_rev != self.last_grillz_rev
+                    && self.coll_job.is_none()
+                    && now.saturating_sub(self.last_grillz_reapply_ms) >= 120
+                {
+                    self.last_grillz_rev = grillz_rev;
+                    if let Some(&g_item) = s
+                        .worn
+                        .as_ref()
+                        .and_then(|w| w.iter().find(|&&it| crate::grillz_logic::is_recolorable_grill(it)))
+                    {
+                        self.last_grillz_reapply_ms = now;
+                        log("takeover_grillz_tint_reapply", &[("item", format!("{g_item:08x}")), ("rev", grillz_rev.to_string())]);
+                        self.whole_next = Some("grillz_tint");
+                        return self.coll_post(now, Some(g_item), Post::Again, s, dress, log);
+                    }
+                }
                 if self.pinned.is_none() && capture_updo_on() != self.capture_updo_shown && self.coll_job.is_none() {
                     log("takeover_updo", &[("on", capture_updo_on().to_string())]);
                     return self.coll_post(now, None, Post::Change, s, dress, log);
@@ -5580,7 +6002,7 @@ impl Takeover {
                         // (live r18e 07:20: a fur suit and her own pieces in the same slots put back in turn every 0.5 s:
                         // a count cleared on landing never reached the limit) counts hold until the next preview
                         let mut missing: Vec<u32> = self.baseline.iter().copied().filter(|b| !w.contains(b) && !self.restore_failed.contains(b)).collect();
-                        // two base items the game will not wear together: each is put on once per preview, then given up
+                        // two base items the title will not wear together: each is put on once per preview, then given up
                         // (logged `takeover_restore_conflict`; owner 12-11: a fur suit flickered against her own pieces)
                         missing.retain(|m| {
                             let n = self.restore_tries.iter().find(|(i, _)| i == m).map_or(0, |(_, n)| *n);
@@ -5699,7 +6121,13 @@ impl Takeover {
                 if let Some(item) = self.pinned {
                     let mut item = hair_rig(fur_rig(item, log), log);
                     let fit_id = cac_core::addon::fit_anchor(item);
-                    match fit(s.mtype, fit_id) {
+                    let bypass_fit = self.known_cat(item).is_some_and(|c| {
+                        matches!(
+                            c.as_str(),
+                            "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Makeup" | "Fingernails" | "Toenails" | "Nails" | "Grills"
+                        )
+                    });
+                    match if bypass_fit { Ok(None) } else { fit(s.mtype, fit_id) } {
                         Err(()) => return self.stop("fault", log),
                         Ok(Some(false)) => match fur_misfit(item, s.mtype, fit, log) {
                             Some(use_item) => item = use_item,
@@ -5878,6 +6306,91 @@ pub fn parlor_diag_orders(prev: &[(u32, u32)], now: &[(u32, u32)]) -> (Vec<(u32,
 #[cfg(test)]
 mod parlor_diag_tests {
     #[test]
+    fn underwear_fills_only_the_parts_no_piece_covers_and_refused_clothes_stay_out() {
+        let info = |i: u32| -> Option<(String, String)> {
+            let (c, n) = match i {
+                1 => ("T-Shirts & Tops", "Crop Top"),
+                2 => ("Pants", "Jeans"),
+                3 => ("Shoes", "Sneakers"),
+                4 => ("Underwear", "Black Bra"),
+                5 => ("Underwear", "Briefs Underwear"),
+                6 => ("Bodysuits & Swimsuits", "Swimsuit"),
+                0x5eed_0008 => ("Shirts", "Casual Shirt"),
+                _ => return None,
+            };
+            Some((c.to_string(), n.to_string()))
+        };
+        let (bra, briefs, boxers) = super::MODEST_FALLBACK;
+        let drawn = |_: u32| false;
+        let mut l = vec![1, 2, 3];
+        super::modest(&mut l, false, &drawn, &info);
+        assert_eq!(l, vec![1, 2, 3], "covered by its clothes: nothing added");
+        let mut l = vec![4, 5, 3];
+        super::modest(&mut l, false, &drawn, &info);
+        assert_eq!(l, vec![4, 5, 3], "own underwear kept");
+        let mut l = vec![3];
+        super::modest(&mut l, false, &drawn, &info);
+        assert_eq!(l, vec![bra, briefs, 3], "nothing over chest or hips: both");
+        let mut l = vec![3];
+        super::modest(&mut l, true, &drawn, &info);
+        assert_eq!(l, vec![boxers, 3], "male: hips only");
+        let mut l = vec![1];
+        super::modest(&mut l, false, &drawn, &info);
+        assert_eq!(l, vec![briefs, 1], "a top alone: briefs, never a bra under it");
+        assert!(super::note_undrawn_cover(&[0x5eed_0008]), "new");
+        assert!(!super::note_undrawn_cover(&[0x5eed_0008]), "noted once");
+        let refused = |i: u32| i == 0x5eed_0008;
+        let mut l = vec![0x5eed_0008, 2];
+        super::modest(&mut l, false, &refused, &info);
+        assert_eq!(l, vec![bra, 2], "a refused shirt is taken out and its place covered");
+    }
+
+    #[test]
+    fn only_headwear_shares_the_hair_slot() {
+        assert!(super::is_headwear_cat("Hats & Caps") && super::is_headwear_cat("Masks") && super::is_headwear_cat("Helmets"));
+        assert!(!super::is_headwear_cat("Hairstyles") && !super::is_headwear_cat("Shirts"));
+    }
+
+    #[test]
+    fn a_kit_just_taken_off_stays_out_of_the_worn_base_for_five_seconds() {
+        let mut l = Vec::new();
+        super::taken_off_update(&mut l, &[1, 2], &[3], 1_000);
+        let mut w = vec![1, 2, 3];
+        super::taken_off_filter(&l, &mut w, 3_000);
+        assert_eq!(w, vec![1, 2], "the title still lists it: kept out");
+        let mut w = vec![1, 2, 3];
+        super::taken_off_filter(&l, &mut w, 6_000);
+        assert_eq!(w, vec![1, 2, 3], "after 5 s the read is trusted");
+        super::taken_off_update(&mut l, &[1, 2, 3], &[], 2_000);
+        let mut w = vec![1, 2, 3];
+        super::taken_off_filter(&l, &mut w, 3_000);
+        assert_eq!(w, vec![1, 2, 3], "worn again: no longer off");
+    }
+
+    #[test]
+    fn brows_preview_takes_the_base_brows_off_lashes_the_base_lashes_and_eyeshadow_neither() {
+        let cat = |i: u32| match i {
+            0x10 => Some("Brows".to_string()),
+            0x20 => Some("Eyeshadow".to_string()),
+            0x30 => Some("Lashes".to_string()),
+            _ => None,
+        };
+        // Lucia's base brows and lashes
+        let face = [0x2E50_B2E8, 0x5305_781B, 0x99];
+        let c = super::compose_look(&face, Some(0x10), false, &mut |i| cat(i));
+        assert_eq!(c.look, vec![0x10, 0x99, 0x5305_781B]);
+        assert_eq!(c.replaced, vec![0x2E50_B2E8]);
+        let c = super::compose_look(&face, Some(0x30), false, &mut |i| cat(i));
+        assert_eq!(c.replaced, vec![0x5305_781B]);
+        assert!(c.look.contains(&0x2E50_B2E8));
+        let c = super::compose_look(&face, Some(0x20), false, &mut |i| cat(i));
+        assert!(c.replaced.is_empty());
+        // taking the brows off puts the base brows back
+        let mut base = vec![0x5305_781B, 0x99];
+        assert_eq!(super::put_back(&mut base, &[0x2E50_B2E8], &mut |i| cat(i)), vec![0x2E50_B2E8]);
+    }
+
+    #[test]
     fn taking_a_kept_piece_off_puts_back_what_it_replaced_where_its_place_is_free() {
         // 1 cap, 2 its replacement (a mask: same head gear place), 3 shoes, 4 other shoes
         let mut cat = |i: u32| match i {
@@ -5996,6 +6509,76 @@ mod edited_body_code_tests {
         assert_eq!(edited_body_code(Some(Some(Female)), Some(Male)), 2);
         assert_eq!(edited_body_code(Some(Some(Male)), None), 1);
         assert_eq!(edited_body_code(Some(None), None), 3);
+    }
+
+    #[test]
+    fn a_whole_look_is_dressed_once_more_after_it_settles_and_the_redress_starts_no_other() {
+        struct Answers(Vec<Vec<u32>>);
+        impl DressLink for Answers {
+            fn ready(&mut self, _: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn post(&mut self, _: u32, _: usize, look: &[u32]) {
+                self.0.push(look.to_vec());
+            }
+            fn poll(&mut self, _: u32) -> DressAnswer {
+                DressAnswer::Applied { asked: 2, refused: 0 }
+            }
+            fn category(&mut self, _: u8, _: u32) -> Option<u32> {
+                None
+            }
+        }
+        struct NoGame;
+        impl Game for NoGame {
+            fn body(&mut self) -> Result<cac_core::Gender, GameError> {
+                Err(GameError::Fault("unused"))
+            }
+            fn worn(&mut self) -> Result<Vec<Piece>, GameError> {
+                Ok(Vec::new())
+            }
+            fn request(&mut self, _: Piece) -> Result<(), GameError> {
+                Ok(())
+            }
+            fn resident(&mut self, _: Piece) -> Result<bool, GameError> {
+                Ok(true)
+            }
+            fn equip(&mut self, _: Piece) -> Result<(), GameError> {
+                Ok(())
+            }
+            fn unequip(&mut self, _: u32) -> Result<(), GameError> {
+                Ok(())
+            }
+        }
+        let _g = TEST_COPY_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_copy_slots(Vec::new());
+        // a combine test (same lock) leaves the material re-dress flag set; it would add a fourth dress here
+        MAT_OVERRIDE_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut t = Takeover::new(vec![0x2001], 5, 5);
+        let base = vec![0x1001, 0x1002];
+        let mut dress = Answers(Vec::new());
+        let mut lines = Vec::new();
+        let mut log = |ev: &str, kv: &[(&str, String)]| lines.push(format!("{ev} {kv:?}"));
+        let mut fit = |_: u8, _: u32| -> FitAnswer { Ok(Some(true)) };
+        let mut game = NoGame;
+        // within one preview's turn (cycle 5 s): the base, the preview, its colour re-dress
+        for ms in (0..4_500).step_by(100) {
+            let worn = dress.0.last().cloned().unwrap_or_else(|| base.clone());
+            let s = StandIn { ped: 0x1000, ent: 1, mtype: 0, worn: Some(worn), base: Some(base.clone()) };
+            t.step(ms, 0x2000, Some(&s), &mut fit, &mut game, &mut dress, &mut log);
+        }
+        let redone = lines.iter().filter(|l| l.starts_with("takeover_recolour")).count();
+        assert_eq!(redone, 1, "{lines:?}");
+        assert_eq!(dress.0.len(), 3, "the base, the preview and one colour re-dress: {:?} {lines:#?}", dress.0);
+        assert_eq!(dress.0[1], dress.0[2], "the re-dress is the same look");
+    }
+
+    #[test]
+    fn a_cleared_pick_is_a_newer_pick_of_nothing() {
+        let cur = (7u64 << 32) | 0x1234;
+        let c = cleared_pick(cur);
+        assert_eq!(unpack_pick(c), Some((8, 0)), "newer sequence, item 0: the takeover ignores it");
+        assert_eq!(unpack_pick(cleared_pick(u64::from(u32::MAX) << 32)), Some((1, 0)), "sequence 0 means no pick, never produced");
+        assert_eq!(unpack_pick(cleared_pick(0)), Some((1, 0)));
     }
 
     #[test]
@@ -6132,7 +6715,87 @@ mod edited_body_code_tests {
         });
         assert!(logged);
         assert!(t.book.is_empty(), "stale book page dropped so incoming copy never restores previous character");
-        assert_eq!(t.rebase_ticks, REBASE_TICKS);
+        assert!(t.rebase_wait.is_some());
+    }
+
+    fn rebase_rig() -> (Takeover, StandIn) {
+        let mut t = Takeover::new(vec![0x1], 0, 0);
+        t.pending_fn = || true;
+        t.installed_fn = || true;
+        let s = StandIn { ped: 0x1000, ent: 7, mtype: 0, worn: Some(vec![1, 2]), base: Some(vec![1, 2]), };
+        (t, s)
+    }
+
+    fn rebase_step(t: &mut Takeover, s: &StandIn, now: u64) -> Vec<String> {
+        struct NoGame;
+        impl Game for NoGame {
+            fn body(&mut self) -> Result<cac_core::Gender, GameError> {
+                Err(GameError::Fault("unused"))
+            }
+            fn worn(&mut self) -> Result<Vec<Piece>, GameError> {
+                Ok(Vec::new())
+            }
+            fn request(&mut self, _: Piece) -> Result<(), GameError> {
+                Ok(())
+            }
+            fn resident(&mut self, _: Piece) -> Result<bool, GameError> {
+                Ok(true)
+            }
+            fn equip(&mut self, _: Piece) -> Result<(), GameError> {
+                Ok(())
+            }
+            fn unequip(&mut self, _: u32) -> Result<(), GameError> {
+                Ok(())
+            }
+        }
+        let mut lines = Vec::new();
+        let mut log = |ev: &str, _: &[(&str, String)]| lines.push(ev.to_string());
+        let mut fit = |_: u8, _: u32| -> FitAnswer { Ok(Some(true)) };
+        t.step(now, 0x2000, Some(s), &mut fit, &mut NoGame, &mut NoDress, &mut log);
+        lines
+    }
+
+    #[test]
+    fn rebase_waits_for_pswap_then_completes_once_dressed() {
+        let (mut t, s) = rebase_rig();
+        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        for ms in [0, 500, 1000] {
+            let l = rebase_step(&mut t, &s, ms);
+            assert!(l.is_empty(), "no rebase, no repair while pending: {l:?}");
+            assert!(t.rebase_wait.is_some() && t.target.is_none());
+        }
+        t.pending_fn = || false;
+        let l = rebase_step(&mut t, &s, 1100);
+        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
+        assert!(t.rebase_wait.is_none());
+    }
+
+    #[test]
+    fn rebase_completes_after_timeout_while_still_pending() {
+        let (mut t, s) = rebase_rig();
+        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        assert!(rebase_step(&mut t, &s, 10_000).is_empty());
+        assert!(rebase_step(&mut t, &s, 10_000 + REBASE_TIMEOUT_MS - 1).is_empty());
+        let l = rebase_step(&mut t, &s, 10_000 + REBASE_TIMEOUT_MS);
+        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
+    }
+
+    #[test]
+    fn rebase_is_immediate_with_nothing_to_dress() {
+        let (mut t, s) = rebase_rig();
+        t.pending_fn = || false;
+        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        let l = rebase_step(&mut t, &s, 0);
+        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
+    }
+
+    #[test]
+    fn rebase_is_immediate_without_pswap() {
+        let (mut t, s) = rebase_rig();
+        t.installed_fn = || false;
+        t.command(TakeoverCmd::Rebase, None, &mut |_, _| {});
+        let l = rebase_step(&mut t, &s, 0);
+        assert!(l.contains(&"takeover_rebase".to_string()), "{l:?}");
     }
 
     #[test]

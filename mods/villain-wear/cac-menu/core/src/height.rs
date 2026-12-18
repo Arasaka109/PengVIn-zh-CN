@@ -2,7 +2,7 @@
 //! Lucia height the limit doesn't sit right with me"): nothing here gates anything; the adults gate is the known child
 //! signifiers (`crate::people::child_signifier`). Kept for display, logs and other agents' tools (the parlour).
 //!
-//! Source: the model's size factor (model data + 0x1CC, the factor the game multiplies the posed skeleton with; Modmee
+//! Source: the model's size factor (model data + 0x1CC, the factor the title multiplies the posed skeleton with; Modmee
 //! plugin.cpp `frame_of` / `src_stature`, KLVS and Z-ROX, GPL-3.0-or-later: player_lucia 0.942, cs_mandy 1.000; body
 //! length = factor x 1.435 m), read live from the peds in the world (dll preview_copy `pool_frames`), cached per model in
 //! `villain-wear-heights.tsv` beside the DLL.
@@ -21,7 +21,7 @@ pub const FILE: &str = "villain-wear-heights.tsv";
 /// Most models the file keeps.
 pub const MAX_ROWS: usize = 20_000;
 
-/// A size factor the game can hold (Modmee `frame_of` takes 0.8 .. 1.25; anything else is a bad read).
+/// A size factor the title can hold (Modmee `frame_of` takes 0.8 .. 1.25; anything else is a bad read).
 pub fn valid(frame: f32) -> bool {
     frame.is_finite() && (0.8..=1.25).contains(&frame)
 }

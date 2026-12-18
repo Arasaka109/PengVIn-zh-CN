@@ -1,13 +1,13 @@
 //! Any colour for hair, beard and eyebrows, the pure part: the choice, its file line, and the 4 x 16 colour ramps the
-//! game's strand hair reads.
+//! title's strand hair reads.
 //!
 //! Ported from Modmee haircol.inc (KLVS, Z-ROX), GPL-3.0-or-later (Modmee Character Editor v0.30.1, checked against
-//! 0.31.0). Credit "KLVS and Z-ROX". The game side (entering a colour set and four ramps of ours in the game's tables
+//! 0.31.0). Credit "KLVS and Z-ROX". The title side (entering a colour set and four ramps of ours in the title's tables
 //! and naming it on the character's hair objects, Modmee haircol_game.inc) is `dll/src/hair_colour.rs`; the record
 //! images, the per-lead storage, the shared UI / DLL state and the flicker guard below are its pure part
 //! (findings/DY-hair-colour.md).
 //!
-//! The game colours strand hair from a "colour set": four ramps, one for each kind of strand a groom mixes, each a row
+//! The title colours strand hair from a "colour set": four ramps, one for each kind of strand a groom mixes, each a row
 //! of 16 colours from the root to the tip. Target 0 is the hair of the head; target 1 beard, eyebrows and chest hair.
 
 pub const TARGETS: usize = 2;
@@ -224,7 +224,7 @@ pub fn pack(c: [f32; 3]) -> u32 {
     px
 }
 
-/// The game's own mixing for the 16 colours of a ramp (Modmee: game routine 0x1E74CB0 with a straight curve): stops
+/// The title's own mixing for the 16 colours of a ramp (Modmee: title routine 0x1E74CB0 with a straight curve): stops
 /// mixed in linear light (power 2.4), back to screen values, rounded to a byte. Returns the 16 colours and their mean.
 pub fn bake_ramp(stops: &[[f32; 3]; 4]) -> ([u32; 16], u32) {
     let lin: Vec<[f32; 3]> = stops.iter().map(|s| s.map(|x| x.clamp(0.0, 1.0).powf(2.4))).collect();
@@ -292,7 +292,7 @@ pub fn empty_spec() -> Spec {
     [HairCol::default(); TARGETS]
 }
 
-/// A spec that colours nothing (every target off) shows the game's own colours.
+/// A spec that colours nothing (every target off) shows the title's own colours.
 pub fn spec_any(spec: &Spec) -> bool {
     spec.iter().any(|c| c.on)
 }
@@ -354,7 +354,7 @@ pub fn lead_from_text(text: &str) -> (LeadLook, usize) {
 pub struct HairShared {
     /// Config on and every game site matched (the DLL says so); false: the UI shows why (`reason`).
     pub enabled: bool,
-    /// The game's colour tables are ready and checked.
+    /// The title's colour tables are ready and checked.
     pub ready: bool,
     pub reason: String,
     /// The lead the preview copy is (published by the DLL); None: no copy of a lead stands.
@@ -447,7 +447,7 @@ pub fn ui_try(t: usize, mut c: HairCol) -> bool {
     true
 }
 
-/// UI (Home, the Game colour chip): target `t` of the edited lead back to the game's own colour (tried, then kept
+/// UI (Home, the Game colour chip): target `t` of the edited lead back to the title's own colour (tried, then kept
 /// with Keep like any other choice).
 pub fn ui_game_colour(t: usize) -> bool {
     let mut g = lock();
@@ -487,9 +487,9 @@ pub fn commit_wear(lead: usize) -> bool {
     true
 }
 
-// ------------------------------------------------------------------------------------------ the game's tables
+// ------------------------------------------------------------------------------------------ the title's tables
 
-/// Ramp table node (Modmee haircol_game.inc, read from the game's look-up 0x76A8F0 and its node allocation
+/// Ramp table node (Modmee haircol_game.inc, read from the title's look-up 0x76A8F0 and its node allocation
 /// 0x1E46C53): 0x110 bytes, key at +0, record at +0x10, next at +0x100.
 pub const RAMP_NODE: usize = 0x110;
 pub const RAMP_NEXT: usize = 0x100;
@@ -508,7 +508,7 @@ pub const R_PX: usize = 0xA4;
 /// Set record (0x18): +0 name, +4 four ramp names, +0x14 its average.
 pub const S_RAMPS: usize = 0x04;
 pub const S_AVG: usize = 0x14;
-/// joaat("black_jet_000"): the game's own ramp the lay-out check bakes (four stops of 18, 18, 18).
+/// joaat("black_jet_000"): the title's own ramp the lay-out check bakes (four stops of 18, 18, 18).
 pub const STOCK_RAMP: u32 = 0x2F94_D443;
 /// The hair object's colour set name.
 pub const HAIR_SET_NAME: usize = 0x1F0;
@@ -545,7 +545,7 @@ pub fn all_set_names() -> Vec<u32> {
     (0..SLOTS).flat_map(|s| (0..TARGETS).map(move |t| names(s, t).set)).collect()
 }
 
-/// The game's look-up: bucket `key % n` (unsigned, n read at table+8).
+/// The title's look-up: bucket `key % n` (unsigned, n read at table+8).
 pub fn bucket(key: u32, n: u32) -> usize {
     if n == 0 {
         0
@@ -554,14 +554,14 @@ pub fn bucket(key: u32, n: u32) -> usize {
     }
 }
 
-/// A bucket array the game's look-up could be using: an aligned pointer and a sane bucket count.
+/// A bucket array the title's look-up could be using: an aligned pointer and a sane bucket count.
 pub fn table_ok(buckets: usize, n: u32) -> bool {
     buckets >= 0x10000 && buckets & 7 == 0 && (16..=0x10_0000).contains(&n)
 }
 
 /// Capacity check before a node of ours goes in (INFERRED: the u32 at table+0x10 is the entry count). Chains are
-/// walked by the game's look-up every frame, so we never add to a table whose chains are already long, and we never
-/// resize it (the game's own loader is the only one that lays a table out anew).
+/// walked by the title's look-up every frame, so we never add to a table whose chains are already long, and we never
+/// resize it (the title's own loader is the only one that lays a table out anew).
 pub fn capacity_ok(count: u32, n: u32, ours_to_add: u32) -> bool {
     n >= 16 && u64::from(count) + u64::from(ours_to_add) <= u64::from(n) * 4
 }
@@ -624,7 +624,7 @@ pub fn colour_images(n: &Names, c: &HairCol, curve: &[u8; CURVE_LEN]) -> ([[u8; 
     (ramps, set_node_image(n, set_avg(&avg)))
 }
 
-/// The lay-out check (Modmee hc_init): the game's own black ramp, baked our way, gives the game's own 16 colours
+/// The lay-out check (Modmee hc_init): the title's own black ramp, baked our way, gives the title's own 16 colours
 /// (within one step per channel). `stops` as read (r g b w per stop), `px` its baked colours.
 pub fn stock_matches(stops: &[[f32; 4]; 4], px: &[u32; 16]) -> bool {
     let s3: [[f32; 3]; 4] = stops.map(|s| [s[0], s[1], s[2]]);
@@ -636,7 +636,7 @@ pub fn stock_matches(stops: &[[f32; 4]; 4], px: &[u32; 16]) -> bool {
 }
 
 /// The places (slots of a look, the piece's +0x1C) whose strand hair a target colours (Modmee hc_target_of):
-/// 0 the hair of the head, 1 beard, eyebrows and chest hair. Fur and eyelashes keep the game's colours.
+/// 0 the hair of the head, 1 beard, eyebrows and chest hair. Fur and eyelashes keep the title's colours.
 pub fn target_of_place(place: u32) -> Option<usize> {
     match place {
         0x864B_03AE | 0x5438_003C | 0x83BC_550A => Some(0),
@@ -648,13 +648,13 @@ pub fn target_of_place(place: u32) -> Option<usize> {
 
 // ------------------------------------------------------------------------------------------ flicker guard
 
-/// The game's name back on ONE hair that had ours more than this many times within `FIGHT_MS` is a fight, not a new
+/// The title's name back on ONE hair that had ours more than this many times within `FIGHT_MS` is a fight, not a new
 /// look (Modmee: 24 in 2 s); the colour rests then.
 pub const FIGHT: u32 = 24;
 pub const FIGHT_MS: u64 = 2_000;
 /// Over all hair: more than this many writes of ours within `FIGHT_MS` is a fight too.
 pub const FIGHT_WRITES: u32 = 400;
-/// A fight rests the colours this long; the third fight turns them off for the game's run.
+/// A fight rests the colours this long; the third fight turns them off for the title's run.
 pub const REST_MS: u64 = 30_000;
 pub const FIGHTS_MAX: u32 = 3;
 
@@ -665,7 +665,7 @@ pub struct Back {
 }
 
 impl Back {
-    /// The game's own name came back on this hair at `now`. True: a fight.
+    /// The title's own name came back on this hair at `now`. True: a fight.
     pub fn again(&mut self, now: u64) -> bool {
         if self.count == 0 || now.saturating_sub(self.since) > FIGHT_MS {
             self.count = 0;
@@ -807,7 +807,7 @@ mod tests {
         assert!(!commit_wear(LUCIA), "nothing new to wear");
         assert!(lock().wanted(false, LUCIA)[0].on);
         assert!(!lock().wanted(false, JASON)[0].on, "per lead");
-        // the game colour: tried, kept, worn
+        // the title colour: tried, kept, worn
         assert!(ui_game_colour(0));
         assert!(lock().has_trial());
         assert!(!lock().wanted(true, LUCIA)[0].on);
@@ -836,7 +836,7 @@ mod tests {
             assert_eq!(u(img, 0), n.ramps[r], "key");
             assert_eq!(u(img, RAMP_REC), n.ramps[r], "record name");
             assert_eq!(f32::from_bits(u(img, RAMP_REC + R_STOPS)), 1.0, "stop 0 red");
-            assert_eq!(img[RAMP_REC + R_CURVE], 7, "the game's curve");
+            assert_eq!(img[RAMP_REC + R_CURVE], 7, "the title's curve");
             assert_eq!(u(img, RAMP_REC + R_PX), 0xFF00_00FF);
             assert_eq!(u(img, RAMP_REC + R_AVG), 0xFF00_00FF);
             assert_eq!(u64::from_le_bytes(img[RAMP_NEXT..RAMP_NEXT + 8].try_into().unwrap()), 0, "next written on entry");
@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(slot_of(true, LUCIA), SLOT_COPY);
         assert_eq!(slot_of(false, JASON), 1);
         assert_eq!(slot_of(false, LUCIA), 2);
-        // the stock ramp check: the game's black bakes as ours
+        // the stock ramp check: the title's black bakes as ours
         let st = [[18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.0]; 4];
         let (px, _) = bake_ramp(&st.map(|s| [s[0], s[1], s[2]]));
         assert!(stock_matches(&st, &px));

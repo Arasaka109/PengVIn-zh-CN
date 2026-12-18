@@ -12,12 +12,12 @@
 //! 5. sets `camera_applied` ONLY when a read-back confirms (none exists today, so it stays false: "requested");
 //! 6. sets the camera key hint from the real key map;
 //! 7. drains the model browser's actions: `Apply` and `SwitchBack` are answered with `LIVE_OPS_DISABLED` and logged
-//!    (bounded); no game call exists on this path; each answer calls `App::set_action_result`, which re-enables the
+//!    (bounded); no title call exists on this path; each answer calls `App::set_action_result`, which re-enables the
 //!    button (an Apply is idempotent while one is in flight: the widget queues no second one until then). The other
 //!    browser actions are bookkeeping for the UI.
 //! Without a world (no adapter running) the panel shows the facets as "not assessed" and entry as refused.
 //!
-//! Nothing here touches the game: it only reads the machine's public getters and the `World`'s read-only gate info.
+//! Nothing here touches the title: it only reads the machine's public getters and the `World`'s read-only gate info.
 
 use cac_core::{Environment, GateInfo, RecordStore, StudioWorld, World, WorldPhase};
 
@@ -37,7 +37,7 @@ pub const LOG_MAX: usize = 40;
 /// What the host READ BACK about the camera. `None` (no read-back path, today's DLL) keeps "requested".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CameraReadBack {
-    /// The game's camera, read back, equals what was requested.
+    /// The title's camera, read back, equals what was requested.
     pub matches_request: bool,
 }
 
@@ -131,7 +131,7 @@ impl StudioHost {
         // the camera: applied only on a confirming read-back
         app.set_camera_applied(camera.is_some_and(|c| c.matches_request));
         app.set_camera_key_hint(Some(keymap::camera_key_hint()));
-        // model operations: nothing reaches the game
+        // model operations: nothing reaches the title
         for a in app.take_browser_actions() {
             match a {
                 BrowserAction::Apply { key, mechanism, protagonist } => {

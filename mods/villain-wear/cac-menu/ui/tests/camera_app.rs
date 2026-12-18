@@ -216,7 +216,7 @@ fn footwear_and_makeup_categories_frame_feet_and_face_and_auto_frame_off_is_resp
     r.step(16, |_| {});
     assert_eq!(r.app.camera_readout().view, Some(ViewPreset::FullBody));
     // makeup
-    r.tab(Tab::Accessories);
+    r.tab(Tab::Makeup);
     let mk = r.app.chip_pos("Makeup").expect("Makeup chip");
     r.mouse = Some(mk);
     r.step(16, |i| i.click = true);

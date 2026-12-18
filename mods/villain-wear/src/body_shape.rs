@@ -1,8 +1,8 @@
 //! Body shape sliders (owner decisions 2026-12-10: body sliders now, face sculpt later). Config `body_shape = on|off`
 //! (default off). Spec: findings/CC-bone-scales-spec.md sections 1, 4, 5; pure logic and tests: `body-pure/`.
 //!
-//! Method (credit "KLVS and Z-ROX" for the method and the game routines, SixNG for the control names; see
-//! findings/CJ-body-shape.NOTICE-additions.md): the game's own body-control DOFs are written with the game routine
+//! Method (credit "KLVS and Z-ROX" for the method and the title routines, SixNG for the control names; see
+//! findings/CJ-body-shape.NOTICE-additions.md): the title's own body-control DOFs are written with the title routine
 //! SET_FLOAT_PARAM onto the ped's shape store, whole-body size is two spare float slots in the ped's entity matrices.
 //! No bone is touched.
 //!
@@ -10,11 +10,11 @@
 //! nothing is written (`body_refused why=not_copy`) and the per-ped state is dropped. The choices are per character (model key), kept
 //! in `cac_body_pure::shared` (the UI edits them there) and saved beside the DLL, one file per model.
 //!
-//! Safety: every game routine is byte-checked once (a mismatch turns the feature off with a log line); nothing is
-//! written while the game loads, a screen fades, or for 2.5 s after; every game call and write is `guard::guarded`;
+//! Safety: every title routine is byte-checked once (a mismatch turns the feature off with a log line); nothing is
+//! written while the title loads, a screen fades, or for 2.5 s after; every title call and write is `guard::guarded`;
 //! adults-only limits are code constants in `cac_body_pure` (size floor 0.942 and never below the character's own,
 //! max 1.25; DOF clamp -0.5..1.5; age control and head-scale controls never offered, dropped on load and on write).
-//! Runs on the game's script thread, from `vise_link::tick`.
+//! Runs on the title's script thread, from `vise_link::tick`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -100,6 +100,10 @@ pub fn note(what: &str, detail: &str) {
     crate::probe_live::emit_ext(&format!("body_{what}"), &[("detail", detail.to_string())]);
 }
 
+pub fn note_with(what: &str, detail: impl FnOnce() -> String) {
+    crate::probe_live::emit_lazy("body_", what, detail);
+}
+
 fn site_ok(base: usize, s: &Site) -> bool {
     let mut b = [0u8; 16];
     crate::mem::bytes(base + s.rva, &mut b) && b == s.bytes
@@ -132,7 +136,7 @@ fn slot_of(o: usize, t: usize) -> Option<usize> {
 fn store_of(base: usize, ped: usize) -> Option<usize> {
     let eid = crate::mem::u32(ped + PED_ENT)?;
     let f: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(base + S_ENTITY_FROM_ID.rva) };
-    // SAFETY: the game's entity lookup (bytes checked), one u32 argument; guarded.
+    // SAFETY: the title's entity lookup (bytes checked), one u32 argument; guarded.
     let ent = crate::guard::guarded(|| f(eid)).ok().filter(|e| *e >= 0x10000)?;
     let t3 = crate::mem::u8(base + RVA_TYPE3)? as usize;
     let t1 = crate::mem::u8(base + RVA_TYPE1)? as usize;
@@ -185,7 +189,7 @@ fn set_param(base: usize, store: usize, id: u32, v: f32) -> bool {
     }
     let Some(v) = bp::clamp_ctl(v) else { return false };
     let f: extern "win64" fn(usize, u32, f32) = unsafe { std::mem::transmute(base + S_SET_FLOAT_PARAM.rva) };
-    // SAFETY: the game's SetFloatParam (bytes checked) on the store the chain gave, an offered id and a clamped value; guarded.
+    // SAFETY: the title's SetFloatParam (bytes checked) on the store the chain gave, an offered id and a clamped value; guarded.
     crate::guard::guarded(|| f(store, id, v)).is_ok()
 }
 
@@ -287,9 +291,9 @@ fn save_file(model: u64, ov: &bp::Overrides, own: Option<f32>) {
     let tmp = p.with_extension("tmp");
     let text = bp::to_text(ov, own);
     if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-        note("saved", &format!("model={model:#x} sliders={} size={}", ov.ctl.len(), ov.size.map_or("own".into(), |s| format!("{s:.3}"))));
+        note_with("saved", || format!("model={model:#x} sliders={} size={}", ov.ctl.len(), ov.size.map_or("own".into(), |s| format!("{s:.3}"))));
     } else {
-        note("save_failed", &format!("model={model:#x}"));
+        note_with("save_failed", || format!("model={model:#x}"));
     }
 }
 
@@ -462,7 +466,7 @@ fn apply_saved_to_player(base: usize, player: usize, copy: usize, open: bool, no
                         let _ = set_param(base, c.store, id, want);
                     }
                     bp::Decision::LetGo => {
-                        note("clone_let_go", &format!("ped={:#x} id={id:#010x}", c.ped));
+                        note_with("clone_let_go", || format!("ped={:#x} id={id:#010x}", c.ped));
                     }
                     bp::Decision::InSync | bp::Decision::Skip => {}
                 }
@@ -513,7 +517,7 @@ fn model_of(ped: usize) -> Option<u64> {
     crate::mem::u64(rec + REC_MODEL_KEY).filter(|k| *k != 0)
 }
 
-/// On the game's script thread, through VISE, every script tick.
+/// On the title's script thread, through VISE, every script tick.
 pub fn tick() {
     if !ENABLED.load(Relaxed) {
         return;
@@ -553,7 +557,7 @@ pub fn tick() {
         st.sites_ok = site_ok(base, &S_ENTITY_FROM_ID) && site_ok(base, &S_SET_FLOAT_PARAM);
         let types_ok = [RVA_TYPE3, RVA_TYPE1, RVA_TYPE2].iter().all(|r| crate::mem::u8(base + r).is_some());
         if !st.sites_ok || !types_ok {
-            disable(if st.sites_ok { "type index data not readable" } else { "game routines are not what this build expects (byte check failed)" });
+            disable(if st.sites_ok { "type index data not readable" } else { "title routines are not what this build expects (byte check failed)" });
             return;
         }
         let mut g = shared::lock();
@@ -563,7 +567,7 @@ pub fn tick() {
         note("enabled", "sites checked");
     }
     let now = crate::preview_copy::now_ms();
-    // nothing is written (and nothing is readable as "ours") while the game loads or fades
+    // nothing is written (and nothing is readable as "ours") while the title loads or fades
     let is_blocked = blocked(base);
     let open = st.gate.update(is_blocked, now);
     let player_open = st.player_gate.update(is_blocked, now);
@@ -585,7 +589,7 @@ pub fn tick() {
             }
             if !st.refused_logged {
                 st.refused_logged = true;
-                note("refused", &format!("why={why}"));
+                note_with("refused", || format!("why={why}"));
             }
             publish_not_ready(st);
             shared::lock().reason = "Waiting for the preview character. Body sliders only change the preview.".to_string();
@@ -633,9 +637,9 @@ pub fn tick() {
             g.loaded_rev = g.rev;
             st.last_rev = g.rev;
             drop(g);
-            note("character", &format!("model={model:#x} refused_lines={}", l.refused));
+            note_with("character", || format!("model={model:#x} refused_lines={}", l.refused));
         }
-        note("target", &format!("ped={target:#x} copy=true"));
+        note_with("target", || format!("ped={target:#x} copy=true"));
     }
     // the shape store and its body DOF slots
     let Some(store) = store_of(base, target) else {
@@ -647,7 +651,7 @@ pub fn tick() {
             publish_not_ready(st);
             return;
         };
-        note("store", &format!("ped={target:#x} store={store:#x} body_dofs={}", slots.len()));
+        note_with("store", || format!("ped={target:#x} store={store:#x} body_dofs={}", slots.len()));
         st.store = store;
         st.slots = slots;
     }
@@ -656,7 +660,7 @@ pub fn tick() {
     if !st.bases.contains_key(&model) {
         let v = slot_vals(st, store);
         st.bases.insert(model, v);
-        note("base", &format!("model={model:#x} dofs={} from_copy={}", st.bases[&model].len(), target == copy));
+        note_with("base", || format!("model={model:#x} dofs={} from_copy={}", st.bases[&model].len(), target == copy));
     }
     if !st.diff_logged && target == copy && player != 0 {
         // does the copy carry the played character's shape? (verify live)
@@ -665,13 +669,13 @@ pub fn tick() {
             let cv = &st.bases[&model];
             let diff = pv.iter().filter(|(i, v)| cv.iter().any(|(j, w)| j == i && (w - v).abs() > 1e-4)).count();
             st.diff_logged = true;
-            note("copy_vs_player", &format!("dofs={} differ={diff}", pv.len()));
+            note_with("copy_vs_player", || format!("dofs={} differ={diff}", pv.len()));
         }
     }
     if !st.own.contains_key(&model) && !st.written.size {
         if let Some(o) = read_own_size(target) {
             st.own.insert(model, o);
-            note("own_size", &format!("model={model:#x} size={o:.4}"));
+            note_with("own_size", || format!("model={model:#x} size={o:.4}"));
         }
     }
     let own = st.own.get(&model).copied();
@@ -692,7 +696,7 @@ pub fn tick() {
     };
     if !st.ready_logged {
         st.ready_logged = true;
-        note("ready", &format!("ped={target:#x} model={model:#x}"));
+        note_with("ready", || format!("ped={target:#x} model={model:#x}"));
     }
     for id in &moved {
         st.hold.reset(*id);

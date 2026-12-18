@@ -1,5 +1,5 @@
 //! The Studio panel (UI-SPEC 10b, 10c): the environment selection and, beside it, a WORLD STATUS section that shows
-//! what the game ACTUALLY reports, never what the studio assumes.
+//! what the title ACTUALLY reports, never what the studio assumes.
 //!
 //! The panel is a widget over plain input (`WorldStatusView`, `EntryRefusal`): it depends on no game code and never
 //! acts by itself. Every click or key press that means something returns a `PanelAction`; the caller decides what
@@ -47,9 +47,9 @@ pub enum Target {
     ConfirmDiscard,
 }
 
-pub const DISCARD_WARNING: &str = "Discard the saved world record? The settings listed above will not be put back, and the game may stay changed.";
+pub const DISCARD_WARNING: &str = "Discard the saved world record? The settings listed above will not be put back, and the title may stay changed.";
 /// Used when no setting is listed (the record could not be read or checked): it must not point at a list.
-pub const DISCARD_WARNING_UNLISTED: &str = "Discard the saved world record? It could not be checked, so nothing will be put back, and the game may stay changed.";
+pub const DISCARD_WARNING_UNLISTED: &str = "Discard the saved world record? It could not be checked, so nothing will be put back, and the title may stay changed.";
 
 pub fn discard_warning(r: &RecoveryView) -> &'static str {
     if r.unresolved.is_empty() {

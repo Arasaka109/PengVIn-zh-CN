@@ -4,6 +4,10 @@
 //! in its frame. Nothing is compiled here: an input whose binary is not stored is passed over,
 //! and the title makes it as it would have.
 
+mod pacing;
+pub use pacing::frontend;
+pub(in crate::d3d12x) use pacing::{back_off, background, keep_binary, present, yield_to_title};
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::Path;
@@ -19,9 +23,30 @@ const FILE: &str = "made.inputs";
 const RECORD: usize = 32 + 5 * 4;
 /// The newest inputs kept from one run to the next: a run asks for about 2,000.
 pub(crate) const MAX_INPUTS: usize = 65_536;
-/// The newest inputs made at the start, about two runs' asks: what is made is held until the
-/// title asks for it, so this bounds what the warm-up holds that the title never asks for.
 const MAX_WARMED: usize = 4_096;
+
+pub(in crate::d3d12x) fn available() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| super::super::precompile::status_bytes(&s, "MemAvailable:"))
+        .unwrap_or(4 << 30)
+}
+
+pub(in crate::d3d12x) fn memory_budget() -> usize {
+    static BUDGET: AtomicUsize = AtomicUsize::new(0);
+    static CHECK: AtomicUsize = AtomicUsize::new(0);
+    if CHECK.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+        BUDGET.store(
+            (available() as usize / 64).clamp(16 << 20, 256 << 20),
+            Ordering::Relaxed,
+        );
+    }
+    BUDGET.load(Ordering::Relaxed).max(16 << 20)
+}
+
+fn object_limit() -> usize {
+    ((available() as usize / 64) / (64 << 10)).clamp(256, MAX_WARMED)
+}
 
 fn encode(input: &StageInput) -> [u8; RECORD] {
     let mut out = [0u8; RECORD];
@@ -76,6 +101,7 @@ fn compacted(bytes: &[u8], max: usize) -> (Vec<StageInput>, bool) {
 struct Noted {
     keys: HashSet<[u8; 32]>,
     unwritten: Vec<u8>,
+    seen: HashSet<[u8; 32]>,
 }
 
 impl Noted {
@@ -91,6 +117,12 @@ impl Noted {
 /// `Some` from the start of the title's process: nothing is listed in any other.
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
+pub(in crate::d3d12x) fn observe(key: [u8; 32]) -> Option<(u8, usize)> {
+    let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = guard.as_mut()?;
+    noted.seen.insert(key).then(|| (pacing::phase(), noted.seen.len()))
+}
+
 pub(crate) fn listing() -> bool {
     NOTED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
@@ -98,6 +130,9 @@ pub(crate) fn listing() -> bool {
 /// A title's ask got `object`: its input is listed again, and the warm-up's hold on the object, if
 /// it made it, goes to the title.
 pub(crate) fn asked(input: &StageInput, object: &Arc<StageObject>) {
+    if background() {
+        return;
+    }
     if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         noted.push(input);
     }
@@ -150,6 +185,28 @@ impl Held {
 
     fn asked(&self, key: &[u8; 32]) -> bool {
         self.with(|held| held.asked.contains(key))
+    }
+
+    fn trim(&self, limit: usize, history: &HashMap<[u8; 32], super::super::object_store::catalog::History>) {
+        if self.len() <= limit {
+            return;
+        }
+        let phase = pacing::phase();
+        let mut keys = self.with(|held| held.objects.keys().copied().collect::<Vec<_>>());
+        keys.sort_by_cached_key(|key| {
+            history
+                .get(key)
+                .map_or((false, 0), |h| (h.phase >= phase, h.priority(0)))
+        });
+        let n = keys.len().saturating_sub(limit);
+        for batch in keys[..n].chunks(64) {
+            drop(self.with(|held| {
+                batch
+                    .iter()
+                    .filter_map(|key| held.objects.remove(key))
+                    .collect::<Vec<_>>()
+            }));
+        }
     }
 
     fn len(&self) -> usize {
@@ -253,58 +310,129 @@ fn make(
 /// Starts listing the objects the title makes, and with `warm` makes the ones earlier runs listed
 /// once the device is up. Called once, by the title's process only: the precompile makes its
 /// objects through the same path and must not list them.
-pub fn start(warm: bool) {
+pub fn start(warm: bool, smart: Option<std::path::PathBuf>) {
     WARMING.store(warm, Ordering::Relaxed);
     *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted::default());
-    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
-    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-list", 0, move || {
-        let vk = loop {
-            if let Some(vk) = backend::initialized() {
-                break vk;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        let path = vk.object_store_root().join(FILE);
-        let listed = compact(&path);
-        if warm && !listed.is_empty() {
-            let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-warm", 0, move || {
-                use crate::d3d12x::accounts::{heap_usage, mb, process_rss};
-                // Startup runs concurrently. These are process snapshots, not per-object costs.
-                let rss_before = process_rss().total.map(mb);
-                let heaps_before = heap_usage();
-                let started = std::time::Instant::now();
-                let passed = AtomicUsize::new(0);
-                // Newest first: the last run's asks before the run's before it.
-                let warmed: Vec<StageInput> = listed.iter().rev().take(MAX_WARMED).copied().collect();
-                make(Registry::global(), vk, &warmed, &|key| vk.warm_object_binary(key), threads, &HELD, &passed);
-                let elapsed = started.elapsed();
-                let heaps_after = heap_usage();
-                tracing::info!(
-                    rss_before_mib = rss_before,
-                    rss_after_mib = process_rss().total.map(mb),
-                    device_heap_before_mib = heaps_before.map(|(device, _)| mb(device)),
-                    device_heap_after_mib = heaps_after.map(|(device, _)| mb(device)),
-                    host_heap_before_mib = heaps_before.map(|(_, host)| mb(host)),
-                    host_heap_after_mib = heaps_after.map(|(_, host)| mb(host)),
-                    listed = listed.len(),
-                    warmed = warmed.len(),
-                    held = HELD.len(),
-                    passed = passed.load(Ordering::Relaxed),
-                    threads,
-                    ms = elapsed.as_millis() as u64,
-                    "shader objects: the ones the title made on its last runs are made from their stored binaries"
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
+    let spawned = pengvin_linux::thread::spawn(
+        pengvin_linux::thread::Class::Background,
+        "pengvin-objects-list",
+        0,
+        move || {
+            let vk = loop {
+                if let Some(vk) = backend::initialized() {
+                    break vk;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            };
+            let path = vk.object_store_root().join(FILE);
+            let mut listed = compact(&path);
+            if let Some(game) = smart {
+                let launched = pengvin_linux::thread::spawn(
+                    pengvin_linux::thread::Class::Background,
+                    "shader-idle",
+                    0,
+                    move || {
+                        pacing::BACKGROUND.set(true);
+                        pengvin_linux::thread::lower_current(15);
+                        if let Err(why) = super::super::precompile::smart::continue_when_idle(&game) {
+                            tracing::warn!(%why,"background shaders left to the title");
+                        }
+                    },
                 );
-            });
-            if let Err(why) = spawned {
-                tracing::warn!(%why, "shader objects: no thread to make the listed ones with");
+                if let Err(why) = launched {
+                    tracing::warn!(%why,"no background shader worker");
+                }
             }
-        }
-        vk.warm_families(warm);
-        loop {
-            write_noted(&path, &NOTED);
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
-    });
+            if warm && !listed.is_empty() {
+                let spawned = pengvin_linux::thread::spawn(
+                    pengvin_linux::thread::Class::Background,
+                    "pengvin-objects-warm",
+                    0,
+                    move || {
+                        use crate::d3d12x::accounts::{heap_usage, mb, process_rss};
+                        // Startup runs concurrently. These are process snapshots, not per-object costs.
+                        let rss_before = process_rss().total.map(mb);
+                        let heaps_before = heap_usage();
+                        let started = std::time::Instant::now();
+                        let passed = AtomicUsize::new(0);
+                        let history = vk
+                            .object_store
+                            .catalog
+                            .as_ref()
+                            .map(|c| c.history())
+                            .unwrap_or_default();
+                        listed.reverse();
+                        listed.sort_by_cached_key(|input| {
+                            history
+                                .get(&input.key())
+                                .map_or((u8::MAX, usize::MAX, std::cmp::Reverse(0)), |h| {
+                                    (h.phase, h.position / 128, std::cmp::Reverse(h.priority(0)))
+                                })
+                        });
+                        let startup = object_limit().min(listed.len());
+                        make(
+                            Registry::global(),
+                            vk,
+                            &listed[..startup],
+                            &|key| vk.warm_object_binary(key),
+                            threads,
+                            &HELD,
+                            &passed,
+                        );
+                        let elapsed = started.elapsed();
+                        let heaps_after = heap_usage();
+                        tracing::info!(
+                            rss_before_mib = rss_before,
+                            rss_after_mib = process_rss().total.map(mb),
+                            device_heap_before_mib = heaps_before.map(|(device, _)| mb(device)),
+                            device_heap_after_mib = heaps_after.map(|(device, _)| mb(device)),
+                            host_heap_before_mib = heaps_before.map(|(_, host)| mb(host)),
+                            host_heap_after_mib = heaps_after.map(|(_, host)| mb(host)),
+                            listed = listed.len(),
+                            warmed = startup,
+                            held = HELD.len(),
+                            passed = passed.load(Ordering::Relaxed),
+                            threads,
+                            ms = elapsed.as_millis() as u64,
+                            "shader objects: the ones the title made on its last runs are made from their stored binaries"
+                        );
+                        for batch in listed[startup..].chunks(64) {
+                            while HELD.len() + batch.len() > object_limit() {
+                                std::thread::park_timeout(std::time::Duration::from_secs(1));
+                            }
+                            yield_to_title();
+                            make(
+                                Registry::global(),
+                                vk,
+                                batch,
+                                &|key| vk.warm_object_binary(key),
+                                1,
+                                &HELD,
+                                &passed,
+                            );
+                        }
+                    },
+                );
+                if let Err(why) = spawned {
+                    tracing::warn!(%why, "shader objects: no thread to make the listed ones with");
+                }
+            }
+            vk.warm_families(warm);
+            loop {
+                if warm && HELD.len() > 256 {
+                    let cap = object_limit();
+                    if HELD.len() > cap
+                        && let Some(catalog) = &vk.object_store.catalog
+                    {
+                        HELD.trim(cap, &catalog.history());
+                    }
+                }
+                write_noted(&path, &NOTED);
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+            }
+        },
+    );
     if let Err(why) = spawned {
         tracing::warn!(%why, "shader objects: no thread to list the made ones with");
     }

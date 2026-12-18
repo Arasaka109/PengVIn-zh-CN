@@ -1,5 +1,5 @@
 //! Ported from Modmee ui1.inc v0.30.1 (KLVS, Z-ROX), GPL-3.0-or-later: the tattoo places' own names (SU_TAT_PLACES).
-//! The game's place ids are joaat("tattoo" + part + side + position), lowercase, no separators ("tattoostomach");
+//! The title's place ids are joaat("tattoo" + part + side + position), lowercase, no separators ("tattoostomach");
 //! Modmee found 83 of the 109 places by trying body words offline; 36 more (12-13) are the `slot` words of Menyoo's
 //! names.json tattoos list, each checked: joaat(slot) == the item's metaped +0x18 key. Our place of a tattoo item is the metaped +0x18 key
 //! of catalog-tattoo-zones.tsv (`grp=`, findings/BZ: 109 groups = the parlour's slot keys), the same id.
@@ -140,7 +140,7 @@ pub fn name(place: u32) -> Option<&'static str> {
     PLACES.binary_search_by_key(&place, |p| p.0).ok().map(|i| PLACES[i].1)
 }
 
-/// joaat (Jenkins one-at-a-time), lower-case, as the game hashes the place words.
+/// joaat (Jenkins one-at-a-time), lower-case, as the title hashes the place words.
 pub fn joaat(s: &str) -> u32 {
     let mut h: u32 = 0;
     for b in s.bytes() {

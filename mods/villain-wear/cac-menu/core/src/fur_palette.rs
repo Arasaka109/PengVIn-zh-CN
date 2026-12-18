@@ -1,4 +1,4 @@
-//! The game's tint palettes for the Fur tab's zone colours (findings/DD-fur-materials.md section 12). A zone-mapped
+//! The title's tint palettes for the Fur tab's zone colours (findings/DD-fur-materials.md section 12). A zone-mapped
 //! item's metaped record names a palette (+0x1c = joaat of the palette's name) and three rows of it (+0x20..+0x22,
 //! the tint bytes). `villain-wear-fur-palette.tsv` (built from the user's own files by
 //! `tools/furmat/tint_palettes.py --menu`, never shipped) lists every row of the palettes the tab offers:
@@ -248,7 +248,7 @@ impl PaletteTable {
         self.palettes.iter().find(|p| p.name == name)
     }
 
-    /// The game's hair tint palette (`ped_tint_hair`), when loaded.
+    /// The title's hair tint palette (`ped_tint_hair`), when loaded.
     pub fn hair_palette(&self) -> Option<&Palette> {
         self.by_name(HAIR_PALETTE)
     }
@@ -308,6 +308,29 @@ impl PaletteTable {
             out.push((DECK_LABEL.to_string(), all));
         }
         out
+    }
+
+    /// The Hair tab's deck: only the title's hair colours (`ped_tint_hair`, the rows the salon's hair colours are
+    /// drawn from), near duplicates dropped, in rainbow order; no garment palettes (owner 12-17).
+    pub fn hair_deck(&self) -> Vec<(String, Vec<&Swatch>)> {
+        let max2 = DECK_DEDUP_DELTA * DECK_DEDUP_DELTA;
+        let mut shown: Vec<[u8; 3]> = Vec::new();
+        let mut all: Vec<&Swatch> = Vec::new();
+        if let Some(hp) = self.hair_palette() {
+            for (_, rows) in self.groups(hp) {
+                for s in rows {
+                    if shown.iter().all(|c| oklab_dist2(*c, s.mid) >= max2) {
+                        shown.push(s.mid);
+                        all.push(s);
+                    }
+                }
+            }
+        }
+        all.sort_by_key(|s| deck_order(s.mid));
+        if all.is_empty() {
+            return Vec::new();
+        }
+        vec![(DECK_LABEL.to_string(), all)]
     }
 
     /// Resolves `(palette, row)` to its kept swatch in `deck`: exact match when kept, or the nearest kept deck swatch

@@ -635,6 +635,7 @@ dependencies = [
  "cac-core",
  "cac-font",
  "cac-render",
+ "image-webp",
  "miniz_oxide 0.8.9",
 ]
 
@@ -4651,12 +4652,14 @@ dependencies = [
  "pengvin-vk",
  "pengvin-win32",
  "resvg",
+ "rusqlite",
  "serde",
  "sha2 0.10.9",
  "smallvec",
  "tempfile",
  "tracing",
  "zlib-rs",
+ "zstd",
 ]
 
 [[package]]
@@ -4791,6 +4794,7 @@ name = "pengvin-shader"
 version = "0.2.3"
 dependencies = [
  "pengvin-core",
+ "proc-macro2",
  "sha2 0.10.9",
  "smallvec",
  "thiserror 2.0.21",
@@ -7093,7 +7097,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "villain-wear"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "cac-body-pure",
  "cac-core",
@@ -7101,6 +7105,7 @@ dependencies = [
  "cac-render",
  "cac-ui",
  "libc",
+ "miniz_oxide 0.8.9",
  "pengvin-mod",
 ]
 

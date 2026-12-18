@@ -265,7 +265,7 @@ pub enum Role {
 
 /// The swapchains created through our factory hooks with a D3D12 queue (up to 8, with the queue of each),
 /// and which one is drawn on. The first to present wins; another takes over only after the first has been
-/// silent for `STALE_MS` (the game rebuilt its swapchain). Lock-free; callable from any thread.
+/// silent for `STALE_MS` (the title rebuilt its swapchain). Lock-free; callable from any thread.
 pub struct Registry {
     sc: [AtomicUsize; MAX_SWAPCHAINS],
     queue: [AtomicUsize; MAX_SWAPCHAINS],

@@ -328,7 +328,7 @@ fn review_gaps_at_review_scales() {
 
 /// The review matrix (owner, 2026-12-09): Clothing (grid, strip open by click, strip by controller), Hair and Details
 /// at 1920x1080, 1280x720 and 1024x768, each at ui_scale 1.0, 1.25 and 1.6. Hair and Details use named colours,
-/// styles and tattoos so their swatches and cards read as in the game.
+/// styles and tattoos so their swatches and cards read as in the title.
 #[test]
 #[ignore = "manual visual review: writes PNGs to temp dir"]
 fn review_matrix_at_owner_sizes() {

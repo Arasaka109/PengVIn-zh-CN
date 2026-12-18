@@ -117,7 +117,7 @@ fn hex32(s: &str) -> Option<u32> {
     (!s.is_empty() && s.len() <= 8).then(|| u32::from_str_radix(s, 16).ok()).flatten()
 }
 
-/// Reads a character file. `known`: a piece this game has (the catalog, or what the game was seen wearing). Err: why
+/// Reads a character file. `known`: a piece this game has (the catalog, or what the title was seen wearing). Err: why
 /// it is not read, in plain words.
 pub fn import(text: &str, known: impl Fn(u32) -> bool) -> Result<Imported, String> {
     if text.len() > MAX_BYTES {

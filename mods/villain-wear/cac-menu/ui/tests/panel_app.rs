@@ -188,7 +188,7 @@ fn retry_note_from_the_host_is_drawn() {
     v.recovery = Some(recovery(true, true));
     r.open(v.clone());
     let before = hash(&r);
-    v.recovery.as_mut().unwrap().retry_note = Some("The game is not ready. Try again in a moment.".into());
+    v.recovery.as_mut().unwrap().retry_note = Some("The title is not ready. Try again in a moment.".into());
     r.app.set_world_status(v);
     r.step(|_| {});
     assert_ne!(hash(&r), before);
@@ -425,7 +425,7 @@ fn m7_hints_list_real_keys_and_avoid_jargon() {
     let f = hint_for(HintFor::PadFocused, None);
     assert!(f.contains("Reset") && f.contains("Accept") && f.contains("Back"), "{f}");
     assert!(!camera_ui::LOCKED_REASON.contains("arrive"), "no promise of a future");
-    assert_eq!(camera_ui::LOCKED_REASON, "Camera controls are off: not tested in the game yet");
+    assert_eq!(camera_ui::LOCKED_REASON, "Camera controls are off: not tested in the title yet");
 }
 
 #[test]
@@ -553,13 +553,15 @@ fn the_stage_centre_column_stays_unobstructed_at_16_9_and_21_9() {
         let area = r.app.studio_panel_area();
         let s = h as f32 / cac_ui::theme::DESIGN_H;
         let w_design = w as f32 / s;
-        let (rail, tabs_w) = (cac_ui::theme::RAIL_W, r.app.geo().panel.w);
-        let centre_l = rail;
-        let centre_r = w_design - tabs_w;
+        // ultrawide screens keep the shell in a centred 16:9 span (commit 5e892e3b3); the stage is inside it
+        let (sx, sw) = cac_ui::theme::shell_bounds(w_design, h as f32 / s);
+        let (rail, tabs_w) = (r.app.geo().rail.w, r.app.geo().panel.w);
+        let centre_l = sx + rail;
+        let centre_r = sx + sw - tabs_w;
         // the docked panel sits at the right of the stage and never reaches the middle column
         let mid = (centre_l + centre_r) / 2.0;
         assert!(area.x >= mid + (centre_r - centre_l) * 0.15, "{w}x{h}: panel starts at {} but the middle is {mid}", area.x);
-        assert!(area.right() <= w_design + 0.5);
+        assert!(area.right() <= sx + sw + 0.5);
         // pixel check: in the overlay the stage is transparent, and with the panel open the middle column still is
         let (cx0, cx1) = (mid - (centre_r - centre_l) * 0.15, mid + (centre_r - centre_l) * 0.15);
         let (y0, y1) = (cac_ui::theme::TOP_BAR_H + 200.0, h as f32 / s - 300.0);

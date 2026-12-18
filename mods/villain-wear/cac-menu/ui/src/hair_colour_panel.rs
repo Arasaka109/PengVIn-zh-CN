@@ -1,13 +1,13 @@
 //! The Hair tab's "Any colour" chip (owner 12-11: custom hair colour from Modmee's work). A widget over
-//! `cac_body_pure::haircol`: the DLL (`hair_colour.rs`) says whether the game's colour tables are ready and which lead
+//! `cac_body_pure::haircol`: the DLL (`hair_colour.rs`) says whether the title's colour tables are ready and which lead
 //! the preview copy is; this draws the shared RGB/HSV spectrum wheel (120-segment hue ring + 40-strip gradient S/V
 //! square), live `#RRGGBB` readout + 8 recent dots, the tips toggle, root-to-tip ramp, streak slider, and the full
-//! shade-sorted game swatch deck: the garment palettes first, then `ped_tint_hair` organized by colour family. Keep makes it the lead's look;
+//! shade-sorted title swatch deck of the title's hair colours (`ped_tint_hair` only, owner 12-17). Keep makes it the lead's look;
 //! Wear (the studio's) puts the kept look on the lead's own ped. Method: Modmee haircol.inc (KLVS, Z-ROX),
 //! GPL-3.0-or-later; credit "KLVS and Z-ROX".
 //!
 //! Keys, as Modmee's wheel: Left / Right hue, Up / Down brightness, the variation keys (`,` / `.`) strength,
-//! Home the game's own colour, Enter Keep. Up at full brightness walks up to the buttons above the wheel, Down at
+//! Home the title's own colour, Enter Keep. Up at full brightness walks up to the buttons above the wheel, Down at
 //! none to the streak slider and the buttons below; there Left / Right move along a row (on the slider: change it)
 //! and A presses. Mouse: press and drag on the ring, square or slider; click any game hair swatch, family filter
 //! chip, or recent dot; mouse wheel rotates hue over the wheel or scrolls the swatch deck.
@@ -496,9 +496,9 @@ impl HairColourPanel {
         let ro_geo = ReadoutGeo::layout(l.readout, self.recents.items().len());
         self.hover_recent = ro_geo.hit_recent(x, y);
 
-        // Right-pane game swatch deck: garment palettes on top, then `ped_tint_hair` by family (owner 12-11)
+        // Right-pane title swatch deck: the title's hair colours only (`ped_tint_hair`, owner 12-17)
         if self.drag.is_none() {
-            let groups = palettes.deck();
+            let groups = palettes.hair_deck();
             if !groups.is_empty() {
                 let (deck_used, pick) = self.deck.update(l.deck_area, &groups, Some((x, y)), click, wheel);
                 if let Some(pick) = pick {
@@ -588,7 +588,7 @@ impl HairColourPanel {
         let l = lay_mode(view, adv);
         let live = enabled && ready && lead.is_some();
         let note = if !enabled || !ready {
-            if reason.is_empty() { "Waiting for the game's colour tables.".to_string() } else { reason }
+            if reason.is_empty() { "Waiting for the title's colour tables.".to_string() } else { reason }
         } else if let Some(ld) = lead {
             format!("{}'s preview. Keep, then Wear, to put it on {} in the world.", hc::lead_name(ld), hc::lead_name(ld))
         } else {
@@ -665,7 +665,7 @@ impl HairColourPanel {
             g.stroke(l.ramp, 4.0, 1.0, STEEL_HI);
         } else {
             g.rrect(l.ramp, 4.0, STEEL.faded(0.45));
-            g.text_in("The game's own colour", l.ramp, T_CAPTION, Weight::Regular, MIST, Align::Center);
+            g.text_in("The title's own colour", l.ramp, T_CAPTION, Weight::Regular, MIST, Align::Center);
         }
 
         // Streak slider
@@ -682,8 +682,8 @@ impl HairColourPanel {
         self.pill(g, l.game, "Game colour", !c.on, live, Btn::Game, pad);
         self.pill(g, l.keep, if trial { "Keep" } else { "Kept" }, trial, live && trial, Btn::Keep, pad);
 
-        // Right column: game swatches, garment palettes first, then `ped_tint_hair` by family and shade
-        let groups = palettes.deck();
+        // Right column: title swatches, the title's hair colours (`ped_tint_hair`) by shade
+        let groups = palettes.hair_deck();
         if !groups.is_empty() {
             let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
             let head = format!("GAME SWATCHES ({total})");
@@ -720,16 +720,16 @@ impl HairColourPanel {
     /// Screen rect of `ped_tint_hair` row `row` in the deck.
     pub fn swatch_rect(&self, view: Rect, palettes: &PaletteTable, row: u8) -> Option<Rect> {
         let hp = palettes.hair_palette()?.hash;
-        self.deck.swatch_rect(lay(view).deck_area, &palettes.deck(), hp, row)
+        self.deck.swatch_rect(lay(view).deck_area, &palettes.hair_deck(), hp, row)
     }
 
     /// The deck's section labels in order (garment palette titles, then hair families).
     pub fn deck_sections(&self, palettes: &PaletteTable) -> Vec<String> {
-        palettes.deck().into_iter().map(|(l, _)| l).collect()
+        palettes.hair_deck().into_iter().map(|(l, _)| l).collect()
     }
 
     pub fn filter_chip_rect(&self, view: Rect, palettes: &PaletteTable, family: Option<&str>) -> Option<Rect> {
-        let groups = palettes.deck();
+        let groups = palettes.hair_deck();
         self.deck.filter_chip_rect(lay(view).deck_area, &groups, family)
     }
 

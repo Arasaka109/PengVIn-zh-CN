@@ -1,5 +1,5 @@
-//! Owner 12-13 ("try a tint test in game and one on the fur masks too"): does a live write of a drawable's own
-//! `tintOverride` constant (joaat f08653a5, a vec4 that is (1,1,1,0) in the game files) change how it draws?
+//! Owner 12-13 ("try a tint test in the title and one on the fur masks too"): does a live write of a drawable's own
+//! `tintOverride` constant (joaat f08653a5, a vec4 that is (1,1,1,0) in the title files) change how it draws?
 //! Findings: cac-menu/findings/EY-eye-rgb.md s1.4.
 //!
 //! Config `tint_test = eyes|masks|both` (default off), `tint_test_value = r,g,b,w` (floats, default 1,0,0,1) and

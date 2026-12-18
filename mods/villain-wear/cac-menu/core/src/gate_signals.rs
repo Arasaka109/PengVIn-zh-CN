@@ -1,5 +1,5 @@
 //! Experiment 1 gate signals as pure logic (DESIGN.md "Experiment 1 result"). The DLL reads the raw values
-//! (read-only, nothing here touches the game) and feeds them to `GateSignals`; the result is a `GateInfo` for
+//! (read-only, nothing here touches the title) and feeds them to `GateSignals`; the result is a `GateInfo` for
 //! `check_gate_info` / `StudioWorld`, plus load edges the host may map to `Interrupt::LoadingScreen` / `Input::Resume`.
 //!
 //! Evidence rules:
@@ -93,7 +93,7 @@ impl GateSignals {
         GateSignals::default()
     }
 
-    /// A load happened since the clock was last re-asserted: the game may have overwritten it.
+    /// A load happened since the clock was last re-asserted: the title may have overwritten it.
     pub fn clock_stale(&self) -> bool {
         self.clock_stale
     }

@@ -164,7 +164,7 @@ fn owed_phase(p: PhaseView) -> bool {
 
 /// StudioWorld -> view. Off with a kept record is shown as RecoveryRequired (Retry / Discard, world NOT restored).
 /// Every phase is mapped: Closed (with the refusal of the last Open, and per-facet availability when assessed), Entering,
-/// Active (a facet the game changed shows as DIFFERS), Yielded (the pause reason), Leaving, Failed (with the reason from
+/// Active (a facet the title changed shows as DIFFERS), Yielded (the pause reason), Leaving, Failed (with the reason from
 /// `fail_reason`), Off, and RecoveryRequired (per facet ORIGINAL / STUDIO / ACTUAL and whether Retry can put it back).
 pub fn studio_status(sw: &StudioWorld) -> WorldStatusView {
     let text = sw.status().text;
@@ -202,7 +202,7 @@ pub fn studio_status(sw: &StudioWorld) -> WorldStatusView {
                 let f = if owed { values_view_vs_original } else { values_view };
                 let mut fv = f(r.facet, avail_of(av, r.facet), r.original.as_ref(), r.studio.as_ref(), r.actual.as_ref(), None);
                 if r.drifted && !owed {
-                    fv.note = Some("The game changed this; the studio is putting it back".into());
+                    fv.note = Some("The title changed this; the studio is putting it back".into());
                 }
                 fv
             })

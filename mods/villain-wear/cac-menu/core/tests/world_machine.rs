@@ -285,7 +285,7 @@ fn locked_environment_refused_with_its_reason() {
         StudioEvent::Refused(r) => assert!(r.contains("interior"), "{r}"),
         e => panic!("{e:?}"),
     }
-    assert!(w.log.is_empty(), "no game call at all");
+    assert!(w.log.is_empty(), "no title call at all");
     assert!(m.status().label().contains("not opened"));
     let g = check_gate(&known_gates(), Environment::DogIsland).unwrap_err();
     assert_eq!(g.gate, "environment");
@@ -563,7 +563,7 @@ fn double_close_and_close_when_closed() {
     let saves = rig.s.clears;
     assert!(rig.input(Input::Close).is_empty());
     rig.tick();
-    assert_eq!(rig.w.log.len(), n, "second close and ticks make no game call");
+    assert_eq!(rig.w.log.len(), n, "second close and ticks make no title call");
     assert_eq!(rig.s.clears, saves);
 }
 
@@ -671,7 +671,7 @@ fn drift_that_cannot_be_fixed_is_bounded_then_leaves() {
     }
     assert!(left);
     // leaving: weather was never ours to restore if it still fails, but others are restored
-    // premise update: a weather value the game changed to something that is neither original nor studio is left alone (unresolved)
+    // premise update: a weather value the title changed to something that is neither original nor studio is left alone (unresolved)
     assert!(matches!(rig.m.phase(), Phase::Leaving | Phase::Failed | Phase::Closed | Phase::RecoveryRequired));
     let reasserts = rig.w.writes().iter().filter(|v| v.facet() == Facet::Weather && matches!(v, FacetValue::Weather { id: 0, .. })).count();
     assert_eq!(reasserts as u32, REASSERT_MAX + 1, "one entry write plus the bounded re-asserts");
@@ -706,7 +706,7 @@ fn world_taken_pose_far_yields_and_restore_skips_position() {
     assert!(ev.iter().any(|e| matches!(e, StudioEvent::RecoveryRequired(_))));
     assert_eq!(rig.m.phase(), Phase::RecoveryRequired);
     assert_eq!(rig.m.recovery().unwrap().unresolved, vec![Facet::Pose]);
-    assert_eq!(rig.w.vals[&Facet::Pose], far, "never teleport a player the game moved");
+    assert_eq!(rig.w.vals[&Facet::Pose], far, "never teleport a player the title moved");
     assert_world_original(&rig.w, &[Facet::Pose]);
     assert!(rig.s.rec.is_some());
     assert!(!rig.m.save_allowed());
@@ -768,7 +768,7 @@ fn loading_screen_then_resume_with_reset_clock_reasserts() {
     assert_eq!(rig.m.phase(), Phase::Yielded);
     assert!(matches!(&ev[0], StudioEvent::Yielded(_)));
     assert!(rig.s.rec.is_some(), "record kept");
-    // the game reset the clock bit after the load
+    // the title reset the clock bit after the load
     rig.w.vals.insert(Facet::Clock, FacetValue::Clock { frozen: false, hour: 7, minute: 0, second: 0 });
     let n = rig.w.log.len();
     for _ in 0..5 {
@@ -892,7 +892,7 @@ fn mission_cutscene_death_restore_immediately_without_teleport() {
     for i in [Interrupt::MissionStarted, Interrupt::CutsceneStarted, Interrupt::Death] {
         let mut rig = Rig::new();
         rig.enter(MOVE_ENV);
-        // player still at the studio pose: even so the position is the game's now
+        // player still at the studio pose: even so the position is the title's now
         let ev = rig.irq(i);
         assert!(matches!(&ev[0], StudioEvent::Yielded(_)), "{i:?}");
         // premise update: the position was left alone, so it is unresolved: record kept, no "Restored"
@@ -911,7 +911,7 @@ fn game_state_polled_in_tick_acts_like_the_interrupts() {
     rig.enter(MOVE_ENV);
     rig.w.gates.cutscene = Some(true);
     let ev = rig.tick();
-    // premise update: the game owns the position: left alone = unresolved, record kept (everything else restored)
+    // premise update: the title owns the position: left alone = unresolved, record kept (everything else restored)
     assert!(ev.iter().any(|e| matches!(e, StudioEvent::RecoveryRequired(_))));
     assert_world_original(&rig.w, &[Facet::Pose]);
     let mut rig = Rig::new();
@@ -950,7 +950,7 @@ fn fault_goes_off_with_one_best_effort_restore() {
     assert_world_original(&rig.w, &[]);
     assert!(rig.s.rec.is_none(), "verified restore clears the record");
     assert!(rig.m.save_allowed());
-    // no more game calls
+    // no more title calls
     let log = rig.w.log.len();
     rig.tick();
     rig.input(Input::Close);
@@ -1198,7 +1198,7 @@ fn recover_failing_facet_is_retried_then_reported() {
     rig.w.fail_write.insert(Facet::Clock, u32::MAX);
     let t = rig.t + 1;
     let r = rig.m.recover(&mut rig.w, &mut rig.s, t, 60_000);
-    // premise update: a facet the game will not take back is RecoveryRequired (record kept), not Failed
+    // premise update: a facet the title will not take back is RecoveryRequired (record kept), not Failed
     assert!(matches!(&r.outcome, RecoverOutcome::RecoveryRequired(i) if i.unresolved == vec![Facet::Clock]), "{:?}", r.outcome);
     assert!(rig.s.rec.is_some());
 }
@@ -1237,7 +1237,7 @@ fn randomized_walk_400_seeds() {
         }
         let mut touched: BTreeSet<Facet> = BTreeSet::new();
         let mut mutated: BTreeSet<Facet> = BTreeSet::new();
-        let mut pose_excused = false; // the game owns the position in this session
+        let mut pose_excused = false; // the title owns the position in this session
         let mut session_orig: Vec<FacetValue> = Vec::new();
         let mut max_planned: Vec<Facet> = Vec::new();
         let mut initial = original_world();
@@ -1328,9 +1328,9 @@ fn randomized_walk_400_seeds() {
             for v in &new_writes {
                 touched.insert(v.facet());
             }
-            // Off: no game calls and no store changes
+            // Off: no title calls and no store changes
             if phase_before == Phase::Off {
-                assert!(new_calls.is_empty(), "{ctx}: game call while Off");
+                assert!(new_calls.is_empty(), "{ctx}: title call while Off");
                 assert_eq!((rig.s.saves, rig.s.clears), store_ops_before, "{ctx}");
             }
             // Writes outside Entering/Active are restore writes: they carry ORIGINAL values only
@@ -1383,7 +1383,7 @@ fn randomized_walk_400_seeds() {
                 assert!(rig.s.rec.is_none(), "{ctx}: record left");
                 assert!(rig.m.save_allowed(), "{ctx}");
                 // (only facets a restore pass looked at in this step: after an earlier complete pass whose record removal
-                // failed, later world changes by the game are not ours to undo)
+                // failed, later world changes by the title are not ours to undo)
                 for f in max_planned.iter().filter(|f| touched.contains(*f) && new_calls.contains(&Call::Read(**f))) {
                     if *f == Facet::Pose && pose_excused {
                         continue;
@@ -1453,7 +1453,7 @@ fn randomized_walk_400_seeds() {
             let rep = m2.recover(&mut rig.w, &mut rig.s, t, 10_000_000);
             match rep.outcome {
                 RecoverOutcome::NoRecord | RecoverOutcome::Restored(_) | RecoverOutcome::Cleared(_) => assert!(rig.s.rec.is_none(), "seed {seed}"),
-                // premise update: a world the game changed after the crash (player moved, clock moved on) is unresolved,
+                // premise update: a world the title changed after the crash (player moved, clock moved on) is unresolved,
                 // not silently overwritten or cleared: the record is kept, unresolved facets are untouched, and only the
                 // explicit discard removes it
                 RecoverOutcome::RecoveryRequired(info) => {

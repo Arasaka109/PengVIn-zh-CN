@@ -1,22 +1,22 @@
 //! The wardrobe engine: turns a request (wear a piece, take one off, apply a whole look) into small
-//! steps against a `Game`, one phase per frame, so the game thread is never blocked.
+//! steps against a `Game`, one phase per frame, so the title thread is never blocked.
 //!
 //! Rules that keep the character safe:
 //! - Only pieces the catalog knows are ever taken off by the engine. The body, head and base
-//!   components the game keeps in the same list are not in the catalog, so they are never removed
+//!   components the title keeps in the same list are not in the catalog, so they are never removed
 //!   (the invisible-player bug of the Vicky mod came from losing exactly those). A piece the catalog
 //!   does not know is put on but never replaced or removed by the engine.
 //! - Make before break: a new piece is loaded first, then put on, and only when it shows as worn is what
 //!   it replaces taken off. If it never loads, or the equip fails, the old piece was never touched, so a
 //!   category is never bare, not even for a frame (the one exception is the same item id in another
-//!   pack: the game removes by item id, so the old one has to go first).
+//!   pack: the title removes by item id, so the old one has to go first).
 //! - A task can be cancelled (`Task::cancel_handle`) until it has made its first visible change, that is
 //!   while it is only loading; after that it runs to the end, a few frames.
 //! - Wearing a piece takes off what the player wears of the same non-empty catalog category;
 //!   applying a look takes off only what the look does not have.
-//! - A fault from the game aborts the task at once with no further call (the first fault of
+//! - A fault from the title aborts the task at once with no further call (the first fault of
 //!   `body`/`worn` counts, even when the other call answers differently).
-//! - `NotReady` from the game is waited out, not treated as a failure.
+//! - `NotReady` from the title is waited out, not treated as a failure.
 //! - One failed piece does not stop the others; every failure is reported with its reason.
 
 use std::collections::VecDeque;
@@ -31,7 +31,7 @@ use crate::outfit::{Outfit, Piece};
 
 /// Frames to wait for a piece's files (6 s at 60 fps; Kerosene gives up at the same time).
 pub const LOAD_FRAMES: u32 = 360;
-/// Frames between asking the game again while a piece has not loaded.
+/// Frames between asking the title again while a piece has not loaded.
 pub const REREQUEST_EVERY: u32 = 60;
 /// Frames for a change to show in the worn list.
 pub const SETTLE_FRAMES: u32 = 180;
@@ -58,9 +58,9 @@ pub enum Why {
     Game(GameError),
     /// The piece's files did not load in time.
     NotLoaded,
-    /// The game took the piece but it did not show up as worn.
+    /// The title took the piece but it did not show up as worn.
     NotWorn,
-    /// The piece is still worn after the game was asked to remove it.
+    /// The piece is still worn after the title was asked to remove it.
     StillWorn,
     /// The engine only removes pieces the catalog knows.
     NotInCatalog,
@@ -81,15 +81,15 @@ pub struct Report {
     pub removed: Vec<u32>,
     pub worn: Vec<Piece>,
     pub failed: Vec<Failure>,
-    /// A fault from the game stopped the task; the caller should switch the feature off.
+    /// A fault from the title stopped the task; the caller should switch the feature off.
     pub aborted: bool,
     /// The task was cancelled before it changed anything visible.
     pub cancelled: bool,
     /// The plan found the character already wearing everything wanted: no piece was loaded, put on or
     /// taken off. (Sliders and height do not count: they are not pieces.) Together with no failures this
-    /// is the engine's "the game matches" answer, which the try-on session uses to verify a restore.
+    /// is the engine's "the title matches" answer, which the try-on session uses to verify a restore.
     pub unchanged: bool,
-    /// How long the game took, in frames of the caller's pump, from the request to the effect being seen: the
+    /// How long the title took, in frames of the caller's pump, from the request to the effect being seen: the
     /// measurement the grace period of the try-on session should be based on once the real game is observed.
     pub latencies: Vec<Latency>,
 }
@@ -176,7 +176,7 @@ pub struct Engine {
 
 /// What a frame of one action decided.
 enum Frame {
-    /// Waiting on the game; same action next frame.
+    /// Waiting on the title; same action next frame.
     Wait,
     /// A step finished; same action, next step, next frame.
     Phase,
@@ -217,7 +217,7 @@ impl Engine {
         self.catalog.get(item).map(|i| i.category.as_str()).filter(|c| !c.is_empty())
     }
 
-    /// Runs one frame of `task`. Call from the game thread (`Executor::pump`).
+    /// Runs one frame of `task`. Call from the title thread (`Executor::pump`).
     pub fn step(&self, game: &mut dyn Game, task: &mut Task) -> Step<Report> {
         if task.cancel.load(Ordering::SeqCst) && task.run.as_ref().is_none_or(|r| !r.visible) {
             // Nothing visible has happened yet (the task never started, or is only loading): drop it.
@@ -349,7 +349,7 @@ impl Engine {
                     }
                 }
                 let mut diff = Outfit::from_pieces(worn.clone()).diff_to(&Outfit::from_pieces(target.clone()));
-                // The game removes by item id: a wanted piece worn next to another pack of the same item
+                // The title removes by item id: a wanted piece worn next to another pack of the same item
                 // would go with it, so it is put on again after the take-off.
                 for p in &target {
                     if worn.contains(p) && worn.iter().any(|w| w.item == p.item && w != p) && !diff.add.contains(p) {
@@ -411,7 +411,7 @@ impl Engine {
         for item in after {
             actions.push_back(take_off(item, group));
         }
-        // The same item in another pack had to come off before the new one went on (the game removes by
+        // The same item in another pack had to come off before the new one went on (the title removes by
         // item id). The new piece is resident already (loaded first), so the bare time is the take-off
         // and the equip only; and if the equip fails, the old pack's piece is put back.
         if let Some(old) = rollback {
@@ -464,7 +464,7 @@ impl Engine {
                 Frame::Next
             }
             Err(_) => {
-                // Asked to take it off but the game would not say whether it went: it may still go.
+                // Asked to take it off but the title would not say whether it went: it may still go.
                 report.failed.push(Failure { subject, why: Why::StillWorn });
                 Frame::Next
             }
@@ -581,7 +581,7 @@ impl Engine {
                 Frame::Abandon
             }
             Err(_) => {
-                // The equip was accepted but the game would not say whether it showed: it may still land.
+                // The equip was accepted but the title would not say whether it showed: it may still land.
                 report.failed.push(Failure { subject, why: Why::NotWorn });
                 Frame::Abandon
             }

@@ -1,5 +1,5 @@
 //! Regression tests for the AI safety review (findings/AI-safety-ux-review.md): H1, H3, M1, M2, M3, M5. Each test fails
-//! on the code before the fix. Mock world, memory or file record stores only; nothing here touches a game.
+//! on the code before the fix. Mock world, memory or file record stores only; nothing here touches a title.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -273,7 +273,7 @@ fn h3_studio_fault_during_recover_is_not_a_restored_world() {
     let text = m.status().label().to_string();
     assert!(text.contains("NOT restored") && !text.contains("was put back"), "{text}");
     assert!(m.recovery().is_some());
-    // never automatic: ticks, interrupts and Close make no game call and keep the record
+    // never automatic: ticks, interrupts and Close make no title call and keep the record
     let calls = w.calls;
     m.input(Input::Tick, &mut w, &mut s, 6_100);
     m.input(Input::Close, &mut w, &mut s, 6_100);
@@ -296,7 +296,7 @@ fn h3_studio_retry_from_off_resolves_and_stays_off_while_the_game_keeps_faulting
     m.input(Input::RetryRecovery, &mut w, &mut s, 6_200);
     assert_eq!(m.phase(), Phase::Off);
     assert!(m.record_kept() && s.rec.is_some() && !m.save_allowed());
-    // the game answers: the explicit retry verifies, restores and clears
+    // the title answers: the explicit retry verifies, restores and clears
     w.fault_reads = false;
     m.input(Input::RetryRecovery, &mut w, &mut s, 6_400);
     assert_eq!(m.phase(), Phase::Closed);
@@ -416,7 +416,7 @@ fn m1_override_note_is_emitted_whenever_a_gate_is_waived() {
 fn m2_a_facet_that_matches_neither_original_nor_studio_is_left_alone_and_reported() {
     let mut rig = Rig::new();
     rig.enter(HERE);
-    // the game (or a load into another save) set the weather to something that is neither original nor studio
+    // the title (or a load into another save) set the weather to something that is neither original nor studio
     let other = FacetValue::Weather { id: 9, locked: false };
     rig.w.vals.insert(Facet::Weather, other);
     let n = rig.w.writes.len();

@@ -1,7 +1,7 @@
-//! Pack hold, the game side (findings/DW-pack-hold-build.md; findings/DQ-unloaded-packs.md s7-8 route A;
+//! Pack hold, the title side (findings/DW-pack-hold-build.md; findings/DQ-unloaded-packs.md s7-8 route A;
 //! findings/DS-pack-fix-upstream.md). `pack_hold = on|off` (default on).
 //!
-//! A pack-only item is known to the game only while its owner model's wardrobe pack is loaded. While such an item is
+//! A pack-only item is known to the title only while its owner model's wardrobe pack is loaded. While such an item is
 //! used (its card pointed at in the menu, in the menu's look, or worn on the player) the owner's look is asked for:
 //!
 //! - look route (Kerosene looks.cpp, MIT): DEFAULT_LOOK 0x5B56080(out16, model number, 0) -> RequestMetaPedAsset
@@ -11,7 +11,7 @@
 //!   -> MODEL_REQUEST 0x7A0F90 (flags 6), polled with 0x32AC60, released with 0x52D56F0.
 //!
 //! "Known" is the memory-only item table lookup (`probe_logic::metaped_lookup`, = 0x65FB0) on either body. The UI
-//! thread only notes wants (`note_hover`, `note_look`); every game call runs on the script tick (`tick`). The first 16 bytes
+//! thread only notes wants (`note_hover`, `note_look`); every title call runs on the script tick (`tick`). The first 16 bytes
 //! of every routine are checked against the loaded game_scarlett_master.exe (PE stamp 0x6AF783D4)
 //! before the first call; any mismatch turns the feature off for the session (logged). Unload: DllMain sets a flag
 //! only; the next script tick releases every held request.
@@ -45,6 +45,14 @@ const SITES: [(&str, &Site); 9] = [
     ("PED_OUTFIT_ID", &S_OUTFIT_ID),
     ("PED_OUTFIT_LOADED", &S_OUTFIT_LOADED),
 ];
+/// Direct outfit-by-model preload (iMex6K/ExtendedShops v1.1.2 `npc_outfits.cpp`, GPL-3.0):
+/// `PED_OUTFIT_LIST` (+0x00FB4C70) -> `OUTFIT_ID_BY_MODEL` (+0x027946F0) -> `RequestMetaPedAsset` (+0x007A0E80, owner 6),
+/// released via `MISC::_RELEASE_OUTFIT_REQUEST` (0x73D9CF64D8561193). Streams NPC-only kits without spawning peds.
+const RVA_OUTFIT_BY_MODEL: usize = 0x0279_46F0;
+const OUTFIT_BY_MODEL_HEAD: [u8; 10] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0xB8];
+const DIRECT_OUTFIT_OWNER: u8 = 6;
+const NAT_RELEASE_OUTFIT_REQUEST: u64 = 0x73D9_CF64_D856_1193;
+
 /// Model record -> the hash its looks are filed under (DQ s8.1).
 const RECORD_FILED: usize = 0x21c;
 const NO_MODEL: u32 = 0x3f_ffff;
@@ -55,7 +63,7 @@ const REQUEST_INDEX_MASK: u16 = 0x3fff;
 pub static ON: AtomicBool = AtomicBool::new(true);
 /// DllMain DETACH: the next tick releases everything.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-/// The game script (program) the parlor copy's pack is held for (cs_mandy's hold, `preview_copy::mandy_holder`); 0:
+/// The title script (program) the parlor copy's pack is held for (cs_mandy's hold, `preview_copy::mandy_holder`); 0:
 /// none. Taken when that hold is made, let go once from the same program when it ends (one ask, one release).
 static PARLOR_BY: AtomicUsize = AtomicUsize::new(0);
 /// When `PARLOR_BY` last ran (ms): a holder that stopped running is let go of after `PARLOR_OWNER_LOST_MS` (logged).
@@ -75,6 +83,16 @@ struct Key([u8; 16]);
 #[repr(C, align(32))]
 struct Block32([u8; 32]);
 
+/// 12-byte outfit request returned by `+0x027946F0` / `+0x007A0E80` (ExtendedShops v1.1.2, GPL-3.0).
+/// Padded to 16 and aligned as `Key`, the input `ask_look` gives the same request routine.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct DirectOutfitReq {
+    lo: u64,
+    hi: u32,
+    _pad: u32,
+}
+
 /// The model route's request for one owner.
 struct ModelHold {
     word: u16,
@@ -88,13 +106,17 @@ struct State {
     /// Owner -> its look key (built once).
     looks: std::collections::HashMap<u64, [u8; 16]>,
     models: std::collections::HashMap<u64, ModelHold>,
+    /// Owner -> direct outfit-by-model request (released via `MISC::_RELEASE_OUTFIT_REQUEST`).
+    direct_outfits: std::collections::HashMap<u64, DirectOutfitReq>,
+    /// Burst throttle: at most 3 outfit requests per 250 ms window (prevents tab-switch hitches).
+    throttle: crate::perf_throttle_logic::BurstThrottle,
     /// 0 unchecked, 1 ok, 2 a prologue differs (off).
     sites: u8,
     /// The lists last handed to the UI (compared on the tick thread only).
     lists: (Vec<u32>, Vec<u32>),
 }
 
-/// What the UI thread writes and reads. Kept apart from `State` so the UI never waits on a tick's game calls: both
+/// What the UI thread writes and reads. Kept apart from `State` so the UI never waits on a tick's title calls: both
 /// sides hold this lock only to copy a few words in or out (EH r18h P2 1).
 #[derive(Default)]
 struct Ui {
@@ -107,7 +129,9 @@ struct Ui {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static UI: OnceLock<Mutex<Ui>> = OnceLock::new();
-static OWNERS: OnceLock<Owners> = OnceLock::new();
+static OWNERS: OnceLock<Mutex<std::sync::Arc<Owners>>> = OnceLock::new();
+/// Owners learned in play (beside the DLL): a piece of a character's outfit that is not in the base wardrobe.
+const LEARNED_FILE: &str = "villain-wear-pack-owners-learned.tsv";
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::default()))
@@ -117,17 +141,64 @@ fn ui() -> &'static Mutex<Ui> {
     UI.get_or_init(|| Mutex::new(Ui::default()))
 }
 
-/// The item -> owner table beside the DLL (read once; missing file = empty table, logged).
-pub fn owners() -> &'static Owners {
-    OWNERS.get_or_init(|| {
-        let Some(text) = crate::read_data_or_builtin(phl::FILE, 4 * 1024 * 1024) else {
-            crate::log(&format!("pack_hold: {} not available; no pack-only item is held", phl::FILE));
-            return Owners::new();
+/// The item -> owner table beside the DLL (read once; missing file = empty table, logged), plus the owners learned in
+/// play (`learn`).
+pub fn owners() -> std::sync::Arc<Owners> {
+    let m = OWNERS.get_or_init(|| {
+        let mut t = match crate::read_data_or_builtin(phl::FILE, 4 * 1024 * 1024) {
+            Some(text) => {
+                let (t, bad) = phl::parse_owners(&text);
+                crate::log(&format!("pack_hold: {} owned items, {} owners from {}{}", t.len(), t.values().map(|o| o.key).collect::<HashSet<_>>().len(), phl::FILE, if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }));
+                t
+            }
+            None => {
+                crate::log(&format!("pack_hold: {} not available", phl::FILE));
+                Owners::new()
+            }
         };
-        let (t, bad) = phl::parse_owners(&text);
-        crate::log(&format!("pack_hold: {} owned items, {} owners from {}{}", t.len(), t.values().map(|o| o.key).collect::<HashSet<_>>().len(), phl::FILE, if bad.is_empty() { String::new() } else { format!("; unreadable lines {bad:?}") }));
-        t
-    })
+        if let Some(text) = crate::beside(LEARNED_FILE).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| t.len() < 4 * 1024 * 1024) {
+            let (l, _) = phl::parse_owners(&text);
+            let before = t.len();
+            for (i, o) in l {
+                t.entry(i).or_insert(o);
+            }
+            crate::log(&format!("pack_hold: {} more owned items learned in play ({LEARNED_FILE})", t.len() - before));
+        }
+        Mutex::new(std::sync::Arc::new(t))
+    });
+    m.lock().map(|g| g.clone()).unwrap_or_else(|e| e.into_inner().clone())
+}
+
+/// A character's outfits were read (Outfits tab): each of their pieces the base wardrobe does not hold gets that
+/// character as its owner, so a look saved with it holds the right pack at the next load (owner 12-17: Sam's
+/// pieces were refused at startup). Kept in `LEARNED_FILE`.
+pub fn learn(model: u64, name: &str, pieces: impl IntoIterator<Item = u32>, in_wardrobe: impl Fn(u32) -> bool) {
+    if model == 0 {
+        return;
+    }
+    let cur = owners();
+    let new: Vec<u32> = pieces.into_iter().filter(|i| *i != 0 && !cur.contains_key(i) && !in_wardrobe(*i)).collect::<HashSet<_>>().into_iter().collect();
+    if new.is_empty() {
+        return;
+    }
+    let Some(m) = OWNERS.get() else { return };
+    let Ok(mut g) = m.lock() else { return };
+    let mut t = (**g).clone();
+    let name = name.replace(['\t', '\n'], " ");
+    let mut lines = String::new();
+    for i in &new {
+        t.insert(*i, phl::Owner { key: model, name: name.clone() });
+        lines.push_str(&format!("{i:08x}\t{model:016x}\t{name}\tlearned in play\n"));
+    }
+    *g = std::sync::Arc::new(t);
+    drop(g);
+    if let Some(p) = crate::beside(LEARNED_FILE) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(lines.as_bytes());
+        }
+    }
+    crate::log(&format!("pack_hold: learned {} pieces owned by {name} ({model:016x})", new.len()));
 }
 
 /// villain-wear.txt: `pack_hold = on|off`.
@@ -162,6 +233,10 @@ pub fn on_save_load(base: usize) {
     for (owner, m) in s.models.drain() {
         release_model(base, m);
         crate::log(&format!("pack_hold drop owner={owner:016x} why=save_load"));
+    }
+    for (owner, req) in s.direct_outfits.drain() {
+        release_direct_outfit(req);
+        crate::log(&format!("pack_hold drop direct_outfit owner={owner:016x} why=save_load"));
     }
     s.looks.clear();
     publish(s);
@@ -208,6 +283,24 @@ pub fn note_look(items: impl IntoIterator<Item = u32>) {
 /// The menu's lists: (items whose owner is loading, items whose owner was refused), sorted.
 pub fn ui_lists() -> (Vec<u32>, Vec<u32>) {
     ui().lock().map(|u| u.lists.clone()).unwrap_or_default()
+}
+
+/// True while any item in `items` belongs to an NPC pack owner that has not finished loading
+/// (and has not backed off). Used to wait briefly before applying a saved/startup outfit so
+/// pack-only pieces (such as pants from another character's pack) are never silently dropped.
+pub fn any_loading(items: &[u32]) -> bool {
+    if !ON.load(Relaxed) {
+        return false;
+    }
+    let o = owners();
+    let Ok(s) = state().try_lock() else { return false };
+    items.iter().any(|item| {
+        let Some(owner) = o.get(item) else { return false };
+        !matches!(
+            s.table.holds.get(&owner.key).map(|h| h.phase),
+            Some(phl::Phase::In { .. } | phl::Phase::Backoff { .. })
+        )
+    })
 }
 
 fn sites_ok(s: &mut State, b: usize) -> bool {
@@ -261,15 +354,16 @@ pub fn tick() {
         }
         let looks = &s.looks;
         let models = &s.models;
-        let acts = s.table.tick(now, |owner, items| seen(b, owner, items, looks.get(&owner), models.get(&owner)));
+        let direct = &s.direct_outfits;
+        let acts = s.table.tick(now, |owner, items| seen(b, owner, items, looks.get(&owner), models.get(&owner), direct.contains_key(&owner)));
         return run(s, b, acts, now);
     }
     // wants: the menu's while it is open (closed: preview-only holds let go DROP_MS later) and the player's worn items
     if crate::preview_copy::WANT.load(Relaxed) {
-        // copied out under the short UI lock; the game calls below run without it
+        // copied out under the short UI lock; hovered/previewed items prioritized ahead of look & warm items
         let menu: Vec<u32> = ui()
             .lock()
-            .map(|u| u.menu_hover.iter().chain(u.menu_warm.iter()).chain(u.menu_look.iter()).copied().collect())
+            .map(|u| crate::perf_throttle_logic::prioritize_wants(&u.menu_hover, &u.menu_look, &u.menu_warm))
             .unwrap_or_default();
         for i in menu {
             if let Some(ow) = o.get(&i) {
@@ -278,7 +372,7 @@ pub fn tick() {
         }
     }
     // the Tattoos tab dresses her in Mandy's bikini (parlor mode, owner 12-13): cs_mandy's pack-only pieces are known
-    // to the game only while her pack is held, so it is held while the tab is open
+    // to the title only while her pack is held, so it is held while the tab is open
     static COVER_KNOWN: AtomicBool = AtomicBool::new(false);
     if crate::probe_logic::PARLOR_TAB.load(Relaxed) {
         for i in PARLOR_COVER {
@@ -309,7 +403,8 @@ pub fn tick() {
     }
     let models = &s.models;
     let looks = &s.looks;
-    let acts = s.table.tick(now, |owner, items| seen(b, owner, items, looks.get(&owner), models.get(&owner)));
+    let direct = &s.direct_outfits;
+    let acts = s.table.tick(now, |owner, items| seen(b, owner, items, looks.get(&owner), models.get(&owner), direct.contains_key(&owner)));
     run(s, b, acts, now);
     publish(s);
 }
@@ -363,7 +458,7 @@ pub fn parlor_pack(now: u64) -> phl::ParlorPack {
 }
 
 fn publish(s: &mut State) {
-    let lists = s.table.ui_lists(owners());
+    let lists = s.table.ui_lists(&owners());
     if lists != s.lists {
         s.lists = lists.clone();
         if let Ok(mut u) = ui().lock() {
@@ -383,11 +478,12 @@ fn known(b: usize, item: u32) -> bool {
     (0..2u8).any(|t| pl::metaped_lookup(&ProcMem, b, t, item).is_ok_and(|l| l.fits()))
 }
 
-fn seen(b: usize, _owner: u64, items: &[u32], look: Option<&[u8; 16]>, model: Option<&ModelHold>) -> Seen {
+/// `direct`: an outfit-by-model request is held for the owner (no look key); it counts as resident once its kits are known.
+fn seen(b: usize, _owner: u64, items: &[u32], look: Option<&[u8; 16]>, model: Option<&ModelHold>, direct: bool) -> Seen {
     let known = !items.is_empty() && items.iter().all(|i| known(b, *i));
     let look_in = look.is_some_and(|k| look_resident(b, k) == Some(true));
     let model_in = model.is_some_and(|m| model_loaded(b, m) == Some(true));
-    Seen { resident: look_in || model_in, known }
+    Seen { resident: look_in || model_in || (direct && known), known }
 }
 
 fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
@@ -395,12 +491,27 @@ fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
     for a in acts {
         match a {
             Act::Ask { owner, item, route: Route::Look, again } => {
+                if !again && !s.throttle.try_take(now) {
+                    continue;
+                }
                 if !s.looks.contains_key(&owner) {
                     match look_key(b, owner) {
                         Ok(k) => {
                             s.looks.insert(owner, k);
                         }
                         Err(e) => {
+                            if !s.direct_outfits.contains_key(&owner) {
+                                if let Some(req) = ask_direct_outfit(b, owner) {
+                                    s.direct_outfits.insert(owner, req);
+                                    crate::log(&format!(
+                                        "pack_hold ask owner={owner:016x} item={item:08x} route=direct_outfit lo={:016x} hi={:08x}",
+                                        req.lo, req.hi
+                                    ));
+                                    continue;
+                                }
+                            } else {
+                                continue;
+                            }
                             if !again {
                                 crate::log(&format!("pack_hold ask owner={owner:016x} item={item:08x} route=look: {e} (the model route follows)"));
                             }
@@ -415,6 +526,9 @@ fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
                 }
             }
             Act::Ask { owner, item, route: Route::Model, again } => {
+                if !s.throttle.try_take(now) {
+                    continue;
+                }
                 if let Some(m) = s.models.remove(&owner) {
                     release_model(b, m);
                 }
@@ -442,6 +556,9 @@ fn run(s: &mut State, b: usize, acts: Vec<Act>, now: u64) {
                 if let Some(m) = s.models.remove(&owner) {
                     release_model(b, m);
                 }
+                if let Some(req) = s.direct_outfits.remove(&owner) {
+                    release_direct_outfit(req);
+                }
                 crate::log(&format!("pack_hold drop owner={owner:016x} why={why}"));
             }
             Act::Refused { owner, why, backoff_ms } => {
@@ -466,15 +583,15 @@ fn model_number(b: usize, owner: u64) -> Result<u32, String> {
     // SAFETY: ArchetypeFromHash (bytes checked) writing one u32 of ours (Modmee model_id_of); guarded.
     let arch = crate::guard::guarded(|| f(owner, p, 0)).map_err(|_| "ArchetypeFromHash faulted".to_string())?;
     if arch == 0 || id & NO_MODEL == NO_MODEL {
-        return Err("the owner model is not in the game's model list".into());
+        return Err("the owner model is not in the title's model list".into());
     }
     Ok(id)
 }
 
 /// DEFAULT_LOOK(out, number, 0), accepted when it is filed under the model's own hash (+0x21C) and has an id.
 fn look_key(b: usize, owner: u64) -> Result<[u8; 16], String> {
-    // the model's number and record through the game's key map (memory reads; as appearance.rs look_key)
-    let (number, record) = crate::outfits::model_of(b, owner).ok_or("the owner model is not in the game's model list (not loaded yet)")?;
+    // the model's number and record through the title's key map (memory reads; as appearance.rs look_key)
+    let (number, record) = crate::outfits::model_of(b, owner).ok_or("the owner model is not in the title's model list (not loaded yet)")?;
     let filed = crate::mem::u32(record + RECORD_FILED).unwrap_or(0);
     if filed == 0 {
         return Err("the owner model has no wardrobe hash (+0x21C)".into());
@@ -564,10 +681,82 @@ fn release_model(b: usize, mut m: ModelHold) {
     let _ = crate::guard::guarded(|| f(p));
 }
 
+fn direct_outfit_site_ok(b: usize) -> bool {
+    let mut head = [0u8; 10];
+    b != 0 && crate::mem::bytes(b + RVA_OUTFIT_BY_MODEL, &mut head) && head == OUTFIT_BY_MODEL_HEAD
+}
+
+/// Direct engine outfit-by-model preload (ExtendedShops v1.1.2 `npc_outfits.cpp`, GPL-3.0):
+/// `PED_OUTFIT_LIST` (+0x00FB4C70) -> `OUTFIT_ID_BY_MODEL` (+0x027946F0) -> `RequestMetaPedAsset` (+0x007A0E80, owner 6).
+/// Loads all of the model's character kits without spawning peds or requiring the model archetype to be resident.
+fn ask_direct_outfit(b: usize, owner: u64) -> Option<DirectOutfitReq> {
+    if !direct_outfit_site_ok(b) {
+        return None;
+    }
+    let list: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(b + S_OUTFIT_LIST.rva) };
+    let l = crate::guard::guarded(|| list(owner)).ok()?;
+    if l < 0x1_0000 {
+        return None;
+    }
+    let count = crate::mem::u32(l + 4).unwrap_or(0);
+    let data = crate::mem::u64(l + 8).unwrap_or(0) as usize;
+    if count == 0 || count > 1024 || data < 0x1_0000 {
+        return None;
+    }
+    let outfit = crate::mem::u32(data).filter(|&h| h != 0)?;
+
+    let outfit_id: extern "win64" fn(*mut DirectOutfitReq, u64, u32) -> *mut DirectOutfitReq =
+        unsafe { std::mem::transmute(b + RVA_OUTFIT_BY_MODEL) };
+    let mut id = DirectOutfitReq::default();
+    let id_ptr: *mut DirectOutfitReq = &mut id;
+    crate::guard::guarded(|| outfit_id(id_ptr, owner, outfit)).ok()?;
+    if id.lo == 0 && id.hi == 0 {
+        return None;
+    }
+
+    let req_load: extern "win64" fn(
+        *mut u8,
+        *const DirectOutfitReq,
+        u32,
+        *const u8,
+        *const u8,
+        *const u8,
+    ) -> *mut u8 = unsafe { std::mem::transmute(b + S_REQUEST.rva) };
+    // the routine writes a 32-byte result, as `ask_look` gives it
+    let mut out = Block32([0; 32]);
+    let zero = Key([0; 16]);
+    let (on_loaded, on_failed) = (Block32([0; 32]), Block32([0; 32]));
+    let (lp, ip, zp, ap, fp) = (
+        out.0.as_mut_ptr(),
+        &id as *const DirectOutfitReq,
+        zero.0.as_ptr(),
+        on_loaded.0.as_ptr(),
+        on_failed.0.as_ptr(),
+    );
+    crate::guard::guarded(|| req_load(lp, ip, u32::from(DIRECT_OUTFIT_OWNER), zp, ap, fp)).ok()?;
+    let loading = DirectOutfitReq {
+        lo: u64::from_le_bytes(out.0[0..8].try_into().unwrap_or_default()),
+        hi: u32::from_le_bytes(out.0[8..12].try_into().unwrap_or_default()),
+        _pad: 0,
+    };
+    if loading.lo == id.lo && loading.hi == id.hi {
+        Some(loading)
+    } else {
+        None
+    }
+}
+
+fn release_direct_outfit(req: DirectOutfitReq) {
+    if req.lo == 0 && req.hi == 0 {
+        return;
+    }
+    let _ = crate::vise_link::invoke(NAT_RELEASE_OUTFIT_REQUEST, &[req.lo, u64::from(req.hi)]);
+}
+
 /// Mandy's bikini, the parlor's cover (`probe_logic::PARLOR_BRA`, `PARLOR_BRIEF_F`).
 const PARLOR_COVER: [u32; 2] = [crate::probe_logic::PARLOR_BRA, crate::probe_logic::PARLOR_BRIEF_F];
 
-/// Whether the game knows Mandy's bikini now (her pack in): parlor mode strips a woman only then, so a refused bikini
+/// Whether the title knows Mandy's bikini now (her pack in): parlor mode strips a woman only then, so a refused bikini
 /// never leaves her unclothed in the Tattoos tab.
 pub fn parlor_cover_known() -> bool {
     let b = base();

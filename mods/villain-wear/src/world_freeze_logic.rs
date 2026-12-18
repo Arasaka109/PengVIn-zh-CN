@@ -1,4 +1,4 @@
-//! Pure logic of the world freeze (findings/CV-world-freeze.md); the game side is `world_freeze.rs`. Std only,
+//! Pure logic of the world freeze (findings/CV-world-freeze.md); the title side is `world_freeze.rs`. Std only,
 //! host-tested by `card-capture-pure/` (`cargo +1.98.1 test --offline`).
 //!
 //! * `Config`: `world_freeze = off|capture|menu` (default off, owner 12-11 run 37: the menu freeze stuck after close and stopped animations; "turn off time freeze entirely for now"; Modmee freezes only the preview ped), `world_freeze_time_scale` (default 0.05, kept in
@@ -62,7 +62,7 @@ impl Config {
             match v.parse::<f32>() {
                 Ok(s) if s.is_finite() && (MIN_SCALE..=1.0).contains(&s) => c.time_scale = s,
                 Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => {
-                    w.push(format!("world_freeze_time_scale = {v}: below {MIN_SCALE} locks the game's time scale (VISE); {MIN_SCALE} used"));
+                    w.push(format!("world_freeze_time_scale = {v}: below {MIN_SCALE} locks the title's time scale (VISE); {MIN_SCALE} used"));
                     c.time_scale = MIN_SCALE;
                 }
                 _ => w.push(format!("world_freeze_time_scale = {v:?}: {MIN_SCALE} to 1.0; {DEFAULT_SCALE} used")),
@@ -97,8 +97,8 @@ pub fn held_scale(cfg: f32, slow: Option<f32>) -> f32 {
 }
 
 /// The time scale to put back: always 1.0 (normal speed). The `_GET_SCRIPT_TIME_SCALE` read is logged only: owner run 37
-/// (12-11) read 0.10 at the first menu open before anything had slowed the game, and putting that back left the world at
-/// 10 % speed after the menu closed (player could not move). The read does not reliably give the game's own scale.
+/// (12-11) read 0.10 at the first menu open before anything had slowed the title, and putting that back left the world at
+/// 10 % speed after the menu closed (player could not move). The read does not reliably give the title's own scale.
 pub fn restore_scale(_saved: Option<f32>) -> f32 {
     1.0
 }

@@ -1,20 +1,20 @@
-//! The character model catalog: which models the game might have, by key, with names where data exists. Candidates
-//! only: the game's own model map decides which of them exist in this build (a read-only run of the DLL logs that).
+//! The character model catalog: which models the title might have, by key, with names where data exists. Candidates
+//! only: the title's own model map decides which of them exist in this build (a read-only run of the DLL logs that).
 //!
 //! Text format (`tools/gen_models.py` writes it), tab separated, `#` starts a comment:
 //! `key_hex  model  display_name  kind  category  sources`
-//! The key is the game's 64-bit model key (low 64 bits of MurmurHash3_x64_128 of the lowercase model name).
+//! The key is the title's 64-bit model key (low 64 bits of MurmurHash3_x64_128 of the lowercase model name).
 //! Model selection is first-class (DESIGN.md): both protagonists, any model; this catalog is the browse list.
 
 use std::collections::HashMap;
 
 use crate::catalog::{ParseError, Sources, MAX_ITEMS, MAX_LINE};
 
-/// The player characters' keys (CONFIRMED: Lucia in game; Jason by the key hash and Menyoo's list).
+/// The player characters' keys (CONFIRMED: Lucia in the title; Jason by the key hash and Menyoo's list).
 pub const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
 pub const JASON_KEY: u64 = 0xfbf1_dae4_1545_b75d;
 
-/// Who the player IS, as READ from the game. Separate from what the ped looks like (`model_key`): with appearance
+/// Who the player IS, as READ from the title. Separate from what the ped looks like (`model_key`): with appearance
 /// replacement the ped keeps the protagonist's own model while wearing another look; with entity swap the ped model
 /// itself changes (research only, unproven). The only evidenced read of "who is played" is the ped's own model key
 /// equalling a lead's key. Anything else is `Unknown`: the protagonist is NEVER guessed (not from body gender, not
@@ -235,7 +235,7 @@ impl ModelCatalog {
     }
 }
 
-/// cs_vicki (catalog key; Vicky mod, in-game run 2026-12-07).
+/// cs_vicki (catalog key; Vicky mod, in-title run 2026-12-07).
 pub const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
 
 /// How a model is put on the player. Never conflate: they have different evidence and different risks.
@@ -257,7 +257,7 @@ pub enum Level {
     Blocked,
 }
 
-/// The PROVEN table: (protagonist, target key, mechanism) tuples with a recorded successful in-game run on this
+/// The PROVEN table: (protagonist, target key, mechanism) tuples with a recorded successful in-title run on this
 /// stack. Data, not code: add a row only with a recorded run. Today: Lucia x cs_vicki, appearance replacement.
 pub const PROVEN: [(Protagonist, u64, Mechanism); 1] = [(Protagonist::Lucia, VICKI_KEY, Mechanism::AppearanceReplacement)];
 
@@ -315,7 +315,7 @@ impl Verdict {
 /// s3). Pure.
 /// 1. Blocked, data reasons only: vehicle; key does not resolve; (appearance replacement) animal/non-human or no
 ///    MetaPed; (appearance replacement) no look data. Never for age or sex. Modmee's adult gate is NOT adopted.
-/// 2. Works only for a tuple in `PROVEN` (recorded in-game run).
+/// 2. Works only for a tuple in `PROVEN` (recorded in-title run).
 /// 3. Likely: appearance replacement, protagonist known, every data fact measured and passing, and the filed hash
 ///    equals the protagonist's, or a third-party claim exists for this (protagonist, key), or the key is proven for the
 ///    other protagonist (sibling donor).
@@ -329,7 +329,7 @@ pub fn verdict_for(model_key: u64, protagonist: Protagonist, facts: &ModelFacts,
         return v(Level::Blocked, "This is a vehicle, not a character.");
     }
     if facts.key_resolves == Some(false) {
-        return v(Level::Blocked, "This model does not exist in this build of the game.");
+        return v(Level::Blocked, "This model does not exist in this build of the title.");
     }
     if a {
         if facts.kind == Some(Kind::Animal) {
@@ -349,10 +349,10 @@ pub fn verdict_for(model_key: u64, protagonist: Protagonist, facts: &ModelFacts,
         if matches!(facts.kind, Some(Kind::Ped) | Some(Kind::Player)) {
             return v(Level::Likely, "Become this model where you stand (Kerosene's model change); not yet run here.");
         }
-        return v(Level::Experimental, "Not a known character model: the game may refuse it.");
+        return v(Level::Experimental, "Not a known character model: the title may refuse it.");
     }
     if PROVEN.iter().any(|&(p, k, m)| p == protagonist && k == model_key && m == mechanism) {
-        return v(Level::Works, "Worked in a recorded in-game run.");
+        return v(Level::Works, "Worked in a recorded in-title run.");
     }
     if protagonist == Protagonist::Unknown {
         return v(Level::Experimental, "The playing character could not be identified, so no compatibility claim can be made.");

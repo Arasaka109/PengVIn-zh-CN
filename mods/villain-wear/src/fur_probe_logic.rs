@@ -1,7 +1,7 @@
 //! Fur discovery probe (findings/DD-fur-materials.md section 6): the pure part. Config, the file values of the fur
 //! items' metaped records (tools/furmat/fur_materials.py --rust), the in-memory record check, the zone tint write
 //! value, the appearance-entry snapshot diff and the state machine that runs the candidate writes one after the
-//! other on the preview copy's item. No I/O here: `dll/src/fur_probe.rs` is the game side. Host-tested by
+//! other on the preview copy's item. No I/O here: `dll/src/fur_probe.rs` is the title side. Host-tested by
 //! dll/probe-pure.
 //!
 //! What it tests (DD s2, s5): a zone-mapped fur item (tails, suits, gloves, shoes) takes its colours from the 3 tint

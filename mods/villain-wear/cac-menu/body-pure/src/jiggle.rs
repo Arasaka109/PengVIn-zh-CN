@@ -1,9 +1,9 @@
 //! Breast and butt bounce, the pure part: the controls, the spring constants and one spring step per pose pass.
 //!
 //! Ported from Modmee jiggle.inc (KLVS, Z-ROX), GPL-3.0-or-later (Modmee Character Editor v0.30.1). Credit "KLVS and
-//! Z-ROX". Each time the game poses the skeleton (the pose hook, dll `face_sculpt.rs`), the bone's place given by the
-//! animation is the spring's target; the bone lags behind it and swings back. The offset goes on top of the game's own
-//! value, so animation and body sliders keep working. 0 = the game's own motion. Preview copy only in our DLL.
+//! Z-ROX". Each time the title poses the skeleton (the pose hook, dll `face_sculpt.rs`), the bone's place given by the
+//! animation is the spring's target; the bone lags behind it and swings back. The offset goes on top of the title's own
+//! value, so animation and body sliders keep working. 0 = the title's own motion. Preview copy only in our DLL.
 //! Game side (binding the four bones on the pose hook): PENDING, findings/CZ-modmee-port.md.
 
 #[derive(Clone, Copy, Debug)]
@@ -104,40 +104,45 @@ pub fn to_local(off: [f32; 3], p: &[f32; 12]) -> [f32; 3] {
     std::array::from_fn(|a| if p[8 + a].abs() > 1e-3 { lo[a] / p[8 + a] } else { 0.0 })
 }
 
-/// One spring bone of a binding: its pose slots, group, the game's value as last seen and the spring.
+/// One spring bone of a binding: its pose slots, group, the title's value as last seen and the spring.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JEnt {
     pub slot: usize,
     pub pslot: usize,
     pub grp: usize,
+    pub side: usize,
     pub base: [f32; 3],
     pub last: [f32; 3],
     pub seen: bool,
     pub spring: Spring,
 }
 
-/// One pose pass of one spring bone: `d` its local slot, `p` its parent's object-space slot. Writes the new local
-/// translation into `d` and returns true when it wrote.
-pub fn pose_bone(e: &mut JEnt, d: &mut [f32; 12], p: &[f32; 12], dt: f64, k: f32, c: f32, amt: f32) -> bool {
-    // per axis, finite input first (ported from Modmee 0.31.4 jiggle.inc jg_pose `pose_base`, KLVS and Z-ROX (Modmee
-    // 0.31.4), GPL-3.0-or-later): an axis the animation left alone keeps its base, a non-finite slot changes nothing
+/// One pose pass of one spring bone returning the object-space swing offset (for garment coupling)
+/// when it wrote into `d`.
+pub fn pose_bone_out(e: &mut JEnt, d: &mut [f32; 12], p: &[f32; 12], dt: f64, k: f32, c: f32, amt: f32) -> Option<[f32; 3]> {
     if !crate::face::pose_base(e.seen, &d[4..7], &e.last, &mut e.base) {
-        return false;
+        return None;
     }
     let pt = object_target(e.base, p);
     if !(pt[0] + pt[1] + pt[2]).is_finite() {
-        return false;
+        return None;
     }
-    let Some(off) = step(&mut e.spring, pt, dt, k, c, amt) else { return false };
+    let off = step(&mut e.spring, pt, dt, k, c, amt)?;
     let lo = to_local(off, p);
     let nt = [e.base[0] + lo[0], e.base[1] + lo[1], e.base[2] + lo[2]];
     if !(nt[0] + nt[1] + nt[2]).is_finite() {
-        return false;
+        return None;
     }
     d[4..7].copy_from_slice(&nt);
     e.last = nt;
     e.seen = true;
-    true
+    Some(off)
+}
+
+/// One pose pass of one spring bone: `d` its local slot, `p` its parent's object-space slot. Writes the new local
+/// translation into `d` and returns true when it wrote.
+pub fn pose_bone(e: &mut JEnt, d: &mut [f32; 12], p: &[f32; 12], dt: f64, k: f32, c: f32, amt: f32) -> bool {
+    pose_bone_out(e, d, p, dt, k, c, amt).is_some()
 }
 
 // ------------------------------------------------------------------------------------------ values, file, shared
@@ -261,7 +266,7 @@ mod tests {
         assert!((t[0] - 1.0).abs() < 1e-5 && (t[1] - 2.2).abs() < 1e-5 && (t[2] - 3.0).abs() < 1e-5, "{t:?}");
         let lo = to_local([0.0, 0.2, 0.0], &p);
         assert!((lo[0] - 0.1).abs() < 1e-5 && lo[1].abs() < 1e-5, "{lo:?}");
-        // a bone pass: first pass at rest writes the game's own value back, a sudden parent move makes it lag
+        // a bone pass: first pass at rest writes the title's own value back, a sudden parent move makes it lag
         let mut e = JEnt::default();
         let mut d = [0.0f32; 12];
         d[4..7].copy_from_slice(&[0.1, 0.0, 0.0]);

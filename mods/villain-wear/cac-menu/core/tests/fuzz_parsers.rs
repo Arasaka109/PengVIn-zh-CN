@@ -1,4 +1,4 @@
-//! The parsers read files a person can edit and the DLL reads them inside the game process, so none
+//! The parsers read files a person can edit and the DLL reads them inside the title process, so none
 //! may panic on any input. Deterministic mutation fuzzing: no dependency, same inputs every run.
 //! A failed round trip or a panic fails the test.
 

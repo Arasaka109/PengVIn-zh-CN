@@ -1,12 +1,12 @@
-//! The every-frame hook: the game's frame body (RVA 0xB0BED0) calls four routines in a row; ours
+//! The every-frame hook: the title's frame body (RVA 0xB0BED0) calls four routines in a row; ours
 //! goes on the call at 0xB0BEE3 (to 0xB0BF00), the last of them. That call is not patched by any tool
 //! known here: Menyoo patches the first (0xB0BED4) and a call inside it (0xB0C9BD), the Vicky mod
-//! uses a different frame site (0x21F1FE4). The call is made every frame, also while the game is paused
+//! uses a different frame site (0x21F1FE4). The call is made every frame, also while the title is paused
 //! (it sits in the frame body itself, not behind the pause check that guards 0xB0C9BD).
 //!
 //! Chaining: if the call at our site already goes somewhere other than 0xB0BF00 (another tool put its
 //! thunk there), ours is placed in front of whatever it calls now; the other tool's code still runs.
-//! The thunk runs `tick` and then jumps to the call's target, so the call's own return goes to the game.
+//! The thunk runs `tick` and then jumps to the call's target, so the call's own return goes to the title.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::OnceLock;
@@ -15,11 +15,11 @@ use std::time::Instant;
 
 
 use crate::hook::{self, Regs};
-use crate::{guard, log, mem, runtime, wears};
+use crate::{guard, log, mem, runtime};
 
 use crate::ident::FRAME_SITE as SITE;
 
-/// Bytes patched by other tools still in play (Menyoo): (RVA in the game image, length). Villain Wear's own
+/// Bytes patched by other tools still in play (Menyoo): (RVA in the title image, length). Villain Wear's own
 /// 5-byte patch must not overlap any of them: checked at compile time (the neighbouring call at 0xB0BED4 is
 /// Menyoo's; ours is a different instruction). Villain Wear replaces the Vicky mod, so Vicky's sites are
 /// ours to hook, listed in `wears` when they are ported.
@@ -64,7 +64,7 @@ static RING_SEQ: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 static RING_TID: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
 static RING_NS: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 
-/// Image size of the game (PE header), for telling game frames from others in a backtrace.
+/// Image size of the title (PE header), for telling title frames from others in a backtrace.
 const IMAGE_SIZE: usize = 0x0B06_D000;
 /// RVAs from findings/H and J (static analysis, unproven at run time).
 const TITLE_TLS_INDEX: usize = 0x06E0_8B2C;
@@ -79,7 +79,7 @@ fn call_target(site: usize) -> Option<usize> {
     Some((site as i64 + 5 + i64::from(i32::from_le_bytes([b[1], b[2], b[3], b[4]]))) as usize)
 }
 
-/// Whether the mapped image has this game build's frame code (`ident::verify_image`): the frame body and its call
+/// Whether the mapped image has this title build's frame code (`ident::verify_image`): the frame body and its call
 /// site. This is also what `find_game` uses to tell the mapped image from a copy of the file.
 pub fn code_ready(base: usize) -> bool {
     crate::ident::verify_image(&mut |rva, b| mem::bytes(base + rva, b)).is_ok()
@@ -96,7 +96,7 @@ pub fn install(base: usize) -> Result<bool, String> {
     let state = INSTALL.run(|| {
         // The executable is identified by its code before any fixed address is touched.
         if let Err(e) = crate::ident::verify_image(&mut |rva, b| mem::bytes(base + rva, b)) {
-            return Outcome::FailedBefore(format!("this is not the game build the hook was made for: {e}"));
+            return Outcome::FailedBefore(format!("this is not the title build the hook was made for: {e}"));
         }
         BASE.store(base, Relaxed);
         let _ = now_ns(); // starts the clock before any entry
@@ -138,7 +138,7 @@ const SUMMARY_AT: [u64; 4] = [600, 6000, 60_000, 600_000];
 /// Entries (besides each thread's first) at which this thread's state and backtrace are logged.
 const PROBE_AT: [u64; 6] = [1, 2, 3, 50, 600, 6000];
 
-/// A return address as a game RVA with a tag for the two thread roles named in findings/H.
+/// A return address as a title RVA with a tag for the two thread roles named in findings/H.
 fn frame_text(addr: usize) -> String {
     let base = BASE.load(Relaxed);
     if base != 0 && addr >= base && addr < base + IMAGE_SIZE {
@@ -168,10 +168,10 @@ fn hex32(v: Option<u32>) -> String {
     v.map_or("unreadable".into(), |v| format!("{v:#x}"))
 }
 
-/// Read-only look at this thread's TLS the way the game's locks read it (findings/J): slot 0 and the
-/// game's own block (`_tls_index` at RVA 0x6E08B2C), the cached thread-id words at +0x1438, +0x1440,
-/// +0x1448 and +0x1454 of each, the script-context words of the game block, whether the slot 0 window
-/// is mapped writable, and the first words of three lock objects. No game routine is called.
+/// Read-only look at this thread's TLS the way the title's locks read it (findings/J): slot 0 and the
+/// title's own block (`_tls_index` at RVA 0x6E08B2C), the cached thread-id words at +0x1438, +0x1440,
+/// +0x1448 and +0x1454 of each, the script-context words of the title block, whether the slot 0 window
+/// is mapped writable, and the first words of three lock objects. No title routine is called.
 fn tls_probe(tid: u32) -> String {
     let base = BASE.load(Relaxed);
     let arr = teb(0x58) as usize;
@@ -266,7 +266,7 @@ fn diagnostics(e: &cac_core::FrameEntry, tid: u32, now: u64) {
     }
 }
 
-/// Called from the thunk on the game's frame thread, with the game's registers saved. Nothing may
+/// Called from the thunk on the title's frame thread, with the title's registers saved. Nothing may
 /// unwind out of it: a panic is caught, logged, and switches the creator off.
 unsafe extern "win64" fn tick(_regs: *mut Regs) {
     let tid = mem::current_tid();
@@ -297,12 +297,6 @@ unsafe extern "win64" fn tick(_regs: *mut Regs) {
     }
     leave.owns = true;
     let outcome = std::panic::catch_unwind(|| {
-        // the player's look work (changes of the look or of the mod on/off): independent of the job runtime, so a
-        // switched-off runtime does not stop it (with frame_work off it touches no game code at all)
-        if let Err(fault) = guard::guarded(wears::tick) {
-            log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in the look work; it is not run again this session", fault.code, fault.address, fault.data));
-            wears::tick_failed();
-        }
         if let Err(fault) = guard::guarded(crate::pswap::wears::tick_now) {
             log(&format!("frame hook: FAULT {:#010x} at {:#x} (touching {:#x}) in pswap::wears::tick_now", fault.code, fault.address, fault.data));
         }

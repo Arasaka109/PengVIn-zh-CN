@@ -71,7 +71,7 @@ pub fn hit(l: &ConfirmLayout, x: f32, y: f32) -> Option<ConfirmButton> {
 
 /// The body text: the model, core's own one-sentence reason, and what keeping means.
 pub fn body_text(name: &str, reason: &str) -> String {
-    format!("{name}: {reason} It is Experimental: it may not work in the game. Keep your current model unless you want to try it.")
+    format!("{name}: {reason} It is Experimental: it may not work in the title. Keep your current model unless you want to try it.")
 }
 
 pub fn draw(g: &mut Gfx, l: &ConfirmLayout, body: &str, focus: ConfirmButton, hover: Option<(f32, f32)>) {

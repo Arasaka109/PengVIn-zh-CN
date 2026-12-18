@@ -27,12 +27,12 @@
 //! menu is open). Extra entries appear only when unlocked by an external add-on (`cac_core::anim_wheel::pages`).
 //!
 //! `anim_wheel_mode = game_wheel` (owner 12-11: "a third wheel in the weapons/items menu"): no chord; hold LB (the
-//! game's wheel on Items), RB (Weapons), RB again: our Animations page over the game's wheel, favourites first. The
+//! title's wheel on Items), RB (Weapons), RB again: our Animations page over the title's wheel, favourites first. The
 //! stick points, letting go of LB plays, Y stops, holding Y adds / removes the slice's favourite, D-pad Left / Right
 //! pages, RB goes on to Items. The tab is tracked from the pad (`cac_core::anim_wheel::Tracker`, from the input hooks
-//! so the RB press that shows our page never reaches the game); the game wheel's open state is read from the HUD
+//! so the RB press that shows our page never reaches the title); the title wheel's open state is read from the HUD
 //! screen table (`quick_select_shown`, RE of VODKA 0.5.5 mouselook.rs and VISE gta6-scarlett-ecs-reference.md s 8.3,
-//! game 1.0.2.1; UNVERIFIED by us in game). Events `wheel_game_*`, `wheel_hud`, `wheel_fav`.
+//! game 1.0.2.1; UNVERIFIED by us in the title). Events `wheel_game_*`, `wheel_hud`, `wheel_fav`.
 //!
 //! Natives (VISE docs natives-verified-1.0.2.1.md and re-shards/sweep-ped-entity-player-1.0.2.1.md, all UNVERIFIED in
 //! game by us): IS_PED_IN_COMBAT 0x9959D871B7A60E03 (h, target h: none passed as 0, the "any target" meaning is
@@ -80,7 +80,7 @@ mod nat {
 
 /// While an animation plays (or the wheel is open): the player is checked this often.
 const CHECK_EVERY_MS: u64 = 250;
-/// A confirmed animation is asked whether it still plays this often (the game may end it: then it is let go).
+/// A confirmed animation is asked whether it still plays this often (the title may end it: then it is let go).
 const SEEN_EVERY_MS: u64 = 500;
 
 static CFG: OnceLock<Config> = OnceLock::new();
@@ -148,7 +148,7 @@ pub fn configure(host: pengvin_mod::Host, cfg_text: &str, canvas: bool) {
             "{} or {}",
             cfg.key.map_or("no key".into(), aw::key_name),
             if cfg.mode == Mode::GameWheel {
-                "LB, RB, RB (the game's wheel)".into()
+                "LB, RB, RB (the title's wheel)".into()
             } else {
                 cfg.pad.map_or("no pad chord".into(), aw::pad_name_chord)
             }
@@ -169,7 +169,7 @@ pub fn configure(host: pengvin_mod::Host, cfg_text: &str, canvas: bool) {
 enum Opener {
     Key,
     Pad,
-    /// The Animations page of the game's wheel (passive: the game keeps its input).
+    /// The Animations page of the title's wheel (passive: the title keeps its input).
     Game,
 }
 
@@ -190,7 +190,7 @@ pub struct Driver {
     pad_prev: u16,
     watch: aw::MoveWatch,
     shown: Option<WheelView>,
-    /// Y on the game wheel's page: tap stops, hold toggles the favourite.
+    /// Y on the title wheel's page: tap stops, hold toggles the favourite.
     y: aw::HoldTap,
     /// The HUD read worked at least once (else the pad alone tracks the tab).
     hud_ok: bool,
@@ -203,7 +203,7 @@ pub struct Driver {
 
 impl Driver {
     pub fn new() -> Driver {
-        // key_prev starts "held": a key already down when the game starts does not open the wheel;
+        // key_prev starts "held": a key already down when the title starts does not open the wheel;
         // chord_gate starts idle, so a chord already held must be released and pressed again, first button first.
         Driver {
             cfg: CFG.get().copied().unwrap_or_default(),
@@ -303,7 +303,7 @@ impl Driver {
         if !ON.load(Relaxed) {
             return;
         }
-        // the pad as SDL has it (also while the game owns input) merged with XInput
+        // the pad as SDL has it (also while the title owns input) merged with XInput
         hooks::poll_sdl_pad();
         let pad = sink.pad();
         let buttons = pad.buttons;
@@ -424,7 +424,7 @@ impl Driver {
 
 
 impl Driver {
-    /// game_wheel mode, every UI tick (no standalone wheel open). True: the game wheel's page owns this tick.
+    /// game_wheel mode, every UI tick (no standalone wheel open). True: the title wheel's page owns this tick.
     fn game_tick(&mut self, p: &mut Presenter, sink: &InputSink, now: u64, playstation: bool, pad: &cac_input_pure::xinput::PadState) -> bool {
         let lb = game_lb_held(now) || pad.buttons & aw::pad::LB != 0;
         let shown = if lb {
@@ -534,7 +534,7 @@ impl Driver {
     }
 }
 
-// ---------------------------------------------------------------- the game's wheel: shared with the input hooks
+// ---------------------------------------------------------------- the title's wheel: shared with the input hooks
 
 /// `anim_wheel_mode = game_wheel` and the wheel is on.
 static GAME_ON: AtomicBool = AtomicBool::new(false);
@@ -542,7 +542,7 @@ static GAME_ON: AtomicBool = AtomicBool::new(false);
 static HUD_SHOWN: AtomicU8 = AtomicU8::new(2);
 /// Not in a vehicle as last read (script thread): only then does our page follow Weapons.
 static ALLOWED: AtomicBool = AtomicBool::new(true);
-/// What the hooks hide from the game now (XInput bits), and until when the sticks and triggers.
+/// What the hooks hide from the title now (XInput bits), and until when the sticks and triggers.
 static HIDE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static HIDE_AXES_UNTIL: AtomicU64 = AtomicU64::new(0);
 static OURS: AtomicBool = AtomicBool::new(false);
@@ -573,7 +573,7 @@ fn game_step(g: &mut GameShared, now: u64) {
     OURS.store(g.t.ours(), Relaxed);
 }
 
-/// Input hooks, on every pad read the game makes: source `src` (the SDL pad pointer, or 1 for XInput) read the
+/// Input hooks, on every pad read the title makes: source `src` (the SDL pad pointer, or 1 for XInput) read the
 /// buttons in `mask` (XInput bits) as `bits`. Only LB and RB matter; nothing happens unless game_wheel is on.
 pub fn game_pad_read(src: usize, mask: u16, bits: u16) {
     let m = mask & (aw::pad::LB | aw::pad::RB);
@@ -590,7 +590,7 @@ pub fn game_pad_read(src: usize, mask: u16, bits: u16) {
     }
 }
 
-/// XInput buttons the game must not see now.
+/// XInput buttons the title must not see now.
 pub fn game_hidden_buttons() -> u16 {
     if !GAME_ON.load(Relaxed) {
         return 0;
@@ -598,7 +598,7 @@ pub fn game_hidden_buttons() -> u16 {
     HIDE_BUTTONS.load(Relaxed) as u16
 }
 
-/// The sticks and triggers are hidden from the game now.
+/// The sticks and triggers are hidden from the title now.
 pub fn game_axes_hidden() -> bool {
     GAME_ON.load(Relaxed) && hooks::now_ms() < HIDE_AXES_UNTIL.load(Relaxed)
 }
@@ -637,7 +637,7 @@ fn game_refresh(now: u64) -> Vec<GameEv> {
 
 // HUD screen table (game 1.0.2.1; VODKA 0.5.5 crates/larp-hle/src/mouselook.rs `radial_wheel_active`, VISE
 // docs/architecture/gta6-scarlett-ecs-reference.md s 8.3). Read with ReadProcessMemory (a bad address fails, never
-// faults). UNVERIFIED by us in game.
+// faults). UNVERIFIED by us in the title.
 mod hud {
     pub const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
     pub const USER_PAUSE: usize = 0x0abb_e2e0;
@@ -648,7 +648,7 @@ mod hud {
     pub const QUICK_SELECT: u32 = 0x2c79_0e9c;
 }
 
-/// The game's wheel (HUD_QUICK_SELECT) shows. None: the table or the component could not be read as expected (then
+/// The title's wheel (HUD_QUICK_SELECT) shows. None: the table or the component could not be read as expected (then
 /// the pad alone tracks the tab); a pause or front end reads as hidden.
 fn quick_select_shown() -> Option<bool> {
     use crate::mem;

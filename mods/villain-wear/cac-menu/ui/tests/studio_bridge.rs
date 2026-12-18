@@ -205,13 +205,13 @@ fn studio_yielded_leaving_failed_off() {
     let v = studio_status(&r.m);
     assert_eq!((r.m.phase(), v.phase), (WorldPhase::Yielded, PhaseView::Yielded));
     assert!(v.notes[0].starts_with("Paused:"), "{:?}", v.notes);
-    // Leaving: the game is not ready, so the restore waits
+    // Leaving: the title is not ready, so the restore waits
     let mut r = Rig::active(HERE);
     r.w.not_ready = true;
     r.input(WorldInput::Close);
     let v = studio_status(&r.m);
     assert_eq!((r.m.phase(), v.phase), (WorldPhase::Leaving, PhaseView::Leaving));
-    // Failed: the game refuses the restore writes
+    // Failed: the title refuses the restore writes
     let mut r = Rig::active(HERE);
     r.w.refuse_writes = true;
     r.input(WorldInput::Close);
@@ -233,7 +233,7 @@ fn studio_yielded_leaving_failed_off() {
 #[test]
 fn studio_recovery_required_from_real_recovery_with_unresolved_facet() {
     let mut r = Rig::crashed(MOVE);
-    // the game changed entities to a value that is neither original nor studio
+    // the title changed entities to a value that is neither original nor studio
     let drifted = FacetValue::Entities { frozen: true, population_stopped: false };
     r.w.vals.insert(Facet::Entities, drifted);
     r.w.vals.insert(Facet::Pose, FacetValue::Pose(pose(-1000.0)));
@@ -771,7 +771,7 @@ fn presentation_values_are_shown_while_a_record_exists_and_actual_is_only_ever_r
     let v = presentation_status(&r.p);
     for f in &v.facets {
         let actual = r.a.vals[&f.facet_core()];
-        assert_eq!(f.actual.as_deref(), Some(format_value(&actual).as_str()), "ACTUAL is the game's value, {f:?}");
+        assert_eq!(f.actual.as_deref(), Some(format_value(&actual).as_str()), "ACTUAL is the title's value, {f:?}");
         assert_eq!(f.compared_to, CompareTo::Studio);
         assert_eq!(f.read_back, ReadBack::Matches, "staged and read back: {f:?}");
         assert_ne!(f.original, f.actual, "the original was recorded separately");

@@ -1,5 +1,5 @@
-//! Items the game does not load by default (owner 12-11, findings/DO-fur-on-lucia.md, findings/DQ-unloaded-packs.md):
-//! their metaped records live only in packs.rpf "0DRP" content packs that the game streams on demand, so the fit
+//! Items the title does not load by default (owner 12-11, findings/DO-fur-on-lucia.md, findings/DQ-unloaded-packs.md):
+//! their metaped records live only in packs.rpf "0DRP" content packs that the title streams on demand, so the fit
 //! lookup and INSERT_OUTFIT_COLLECTION_ITEM refuse them on both bodies. `villain-wear-unavailable.tsv` (beside the DLL)
 //! lists them: `item<TAB>reason<TAB>owner_model_key`, `#` starts a comment. The menu hides their cards unless "Show unavailable" is on;
 //! shown, they carry a "Not loaded in this game" note and are never previewed.

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::basemesh::BaseTable;
 use crate::styles::StyleTable;
 
-/// Limits that keep a hostile or broken file from exhausting memory or time inside the game process.
+/// Limits that keep a hostile or broken file from exhausting memory or time inside the title process.
 pub const MAX_ITEMS: usize = 200_000;
 pub const MAX_LINE: usize = 4096;
 
@@ -50,8 +50,11 @@ impl Sources {
     pub const NONE: Sources = Sources(0);
     pub const KEROSENE: Sources = Sources(1);
     pub const MENYOO: Sources = Sources(2);
-    /// Pieces worn by the game's people that no shop sells (catalog-people.tsv, `crate::people`).
+    /// Pieces worn by the title's people that no shop sells (catalog-people.tsv, `crate::people`).
     pub const PEOPLE: Sources = Sources(4);
+    /// Unlocked makeup/nails/grillz kits from ExtendedShops v1.1.2 (GPL-3.0).
+    pub const EXTENDEDSHOPS: Sources = Sources(8);
+    pub const MODMEE: Sources = Sources(16);
 
     pub fn has(self, other: Sources) -> bool {
         self.0 & other.0 == other.0 && other.0 != 0
@@ -72,6 +75,9 @@ impl Sources {
                 "kerosene" => Sources::KEROSENE,
                 "menyoo" => Sources::MENYOO,
                 "people" => Sources::PEOPLE,
+                "extendedshops" | "extendedshops-1.1.2" | "extendedshops-gpl-b8a3078" => Sources::EXTENDEDSHOPS,
+                "modmee" => Sources::MODMEE,
+                "wear" => Sources::KEROSENE,
                 _ => return None,
             });
         }
@@ -85,7 +91,7 @@ pub struct Item {
     pub gender: Gender,
     pub category: String,
     pub name: String,
-    /// Colour or variant label; every colour is its own item id in the game.
+    /// Colour or variant label; every colour is its own item id in the title.
     pub variant: Option<String>,
     pub sources: Sources,
 }
@@ -117,7 +123,7 @@ pub struct Catalog {
     bases: BaseTable,
     /// Wear styles per item (`villain-wear-styles.tsv`, findings/CS-wear-styles.md); empty = no style row.
     styles: StyleTable,
-    /// Tattoo item -> the game's tattoo place (metaped +0x18, catalog-tattoo-zones.tsv `grp=`); names: `crate::tattoo_places`.
+    /// Tattoo item -> the title's tattoo place (metaped +0x18, catalog-tattoo-zones.tsv `grp=`); names: `crate::tattoo_places`.
     tattoo_places: HashMap<u32, u32>,
 }
 
@@ -162,7 +168,7 @@ impl Catalog {
                 "T-Shirts & Tops".to_string()
             } else if f[2] == "Watches" && is_bracelet_name(&name) {
                 // owner 12-12: "A lot of the watches are actually bracelets" (bead, bangle and bracelet sets filed
-                // under the game's watch slot)
+                // under the title's watch slot)
                 "Bracelets".to_string()
             } else {
                 f[2].to_string()
@@ -282,7 +288,7 @@ impl Catalog {
         n
     }
 
-    /// The game's tattoo place of a tattoo item (from `set_tattoo_zones`), `None` when not known.
+    /// The title's tattoo place of a tattoo item (from `set_tattoo_zones`), `None` when not known.
     pub fn tattoo_place(&self, id: u32) -> Option<u32> {
         self.tattoo_places.get(&id).copied()
     }
@@ -308,7 +314,7 @@ impl Catalog {
                 }
                 n += 1;
             } else if !cat.trim().is_empty() && id != 0 && !crate::people::is_child_item(id) && !crate::addon::is_addon_category(cat.trim()) && self.items.len() < MAX_ITEMS {
-                // an item the owner found in the game that no catalog lists (the furry list, 12-11): added with the
+                // an item the owner found in the title that no catalog lists (the furry list, 12-11): added with the
                 // category given (never a child's piece, never an add-on category)
                 self.add(Item { id, gender: Gender::Any, category: cat.trim().chars().take(80).collect(), name: name.chars().take(80).collect(), variant: None, sources: Sources::NONE });
                 n += 1;
@@ -391,6 +397,12 @@ fn design_first(name: &str, variant: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_catalog_parses() {
+        let c = Catalog::from_tsv(include_str!("../../../data/catalog-wear.tsv")).expect("catalog-wear.tsv parses");
+        assert!(c.len() > 13_000);
+    }
 
     const SAMPLE: &str = "# sample\n\
         89a8d826\tF\thair\tAfro Hairstyle\n\
@@ -607,7 +619,7 @@ pub fn tattoo_place_zone_label(place: u32) -> Option<&'static str> {
     }
 }
 
-/// The game's text markup left in some catalog names (owner 12-10 run 12: "90~case_lower~s~case_end~ Beachy Waves"):
+/// The title's text markup left in some catalog names (owner 12-10 run 12: "90~case_lower~s~case_end~ Beachy Waves"):
 /// `~case_lower~X~case_end~` becomes `x`, `~case_upper~X~case_end~` becomes `X` upper-cased; any other `~tag~` is dropped.
 pub fn game_markup(s: &str) -> String {
     if !s.contains('~') {

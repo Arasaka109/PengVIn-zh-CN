@@ -2,7 +2,7 @@
 //! for orbit by mouse, keyboard or stick. Pure layout, hit testing and drawing: the widget owns no camera. The
 //! presenter (`cac_core::presenter`) owns the camera; this reads its `Readout` and returns `CameraAction`s.
 //!
-//! Locked until the camera is proven in the game: the same layout is drawn dimmed with the plain reason, nothing
+//! Locked until the camera is proven in the title: the same layout is drawn dimmed with the plain reason, nothing
 //! is clickable, and no action is ever returned.
 
 use cac_core::camera::{CameraKeys, ViewPreset};
@@ -14,8 +14,8 @@ use crate::icons::{icon, Icon};
 use crate::text::Weight;
 use crate::theme::*;
 
-/// The reason shown while the camera is not proven in the game.
-pub const LOCKED_REASON: &str = "Camera controls are off: not tested in the game yet";
+/// The reason shown while the camera is not proven in the title.
+pub const LOCKED_REASON: &str = "Camera controls are off: not tested in the title yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Orbit {
@@ -202,7 +202,7 @@ fn label(a: CameraAction) -> &'static str {
 }
 
 /// What the camera is doing, from the presenter readout (never assumed). The presenter only knows what was
-/// REQUESTED; the text says "Camera requested" until the host confirms the game applied it (`applied`), then
+/// REQUESTED; the text says "Camera requested" until the host confirms the title applied it (`applied`), then
 /// "Camera applied (read back)". It shows the view or "Free camera", the distance, the angles, and whether the
 /// size of the model is known or the framing is estimated.
 pub fn readout_text_applied(r: &Readout, applied: bool) -> String {

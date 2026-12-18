@@ -1,6 +1,6 @@
 //! Age facts for minor-safety checks. GENERATED from data tables only (no code): model keys and
 //! item ids are game facts. Source of the lists: Modmee 0.26.x `people_adult.inc` (ADULT_MODELS, CHILD_MODELS, made by
-//! its tools/gen_people_adult.py from the game's own head part names) and `zrox_tables.hpp` CHILD_ITEMS (Z-ROX
+//! its tools/gen_people_adult.py from the title's own head part names) and `zrox_tables.hpp` CHILD_ITEMS (Z-ROX
 //! people_data.rs). Credit: KLVS and Z-ROX (GPL-3.0-or-later, NOTICE-Z-ROX.md). Sorted for binary search.
 
 /// People whose own head part carries an adult age letter and a grown build (324 model keys).

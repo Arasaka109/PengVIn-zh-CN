@@ -18,7 +18,7 @@
 //! - pre-swap & live safety guards block/auto-revert on save-load, cutscene, fade, switch, arrest, phone (edge-latched),
 //!   and death (backoff-latched). SET_PLAYER_MODEL is inert in free roam and is never used.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 use crate::preview_copy::{
@@ -147,6 +147,9 @@ const GIVE_REASON_DEFAULT: u64 = 0xE4DF_46D5u64 << 32; // joaat("default")
 const WEAPON_UNARMED: u32 = 0x5595_784F;
 
 // Modmee bodyswap.inc:63-66 character-switch inputs (rising edge triggers SwitchBack)
+/// How long a character-switch press waits for the menu to open before it counts (see the auto-reverts).
+const SWITCH_CONFIRM_MS: u64 = 400;
+
 const SWITCH_INPUTS: [u32; 4] = [
     0xF72F_6DE8, // joaat("input_show_switch_character")
     0x970E_ED9E, // joaat("input_switch_character")
@@ -256,7 +259,7 @@ enum St {
     BackWait { since: u64, ready_at: u64, kill: bool },
     /// Staged SwitchBack phase 3: wait for control to land on `orig`, delete/release `ours`, then seat in vehicle.
     BackAwait { since: u64, kill: bool },
-    /// Non-blocking PERSCHAR recovery when `s.original` was dropped by the game.
+    /// Non-blocking PERSCHAR recovery when `s.original` was dropped by the title.
     Recover { since: u64, pc: H, char_hash: u32, stage: RecoverStage, stage_since: u64, kill: bool },
 }
 
@@ -303,6 +306,12 @@ struct PendingWeapon {
 
 struct Swap {
     st: St,
+    /// The switch back running for a cutscene: the played person is kept, hidden, to be played again after it.
+    cut_park: bool,
+    /// The person played before a cutscene, hidden and frozen until it ends (0,0 none), and when it was last waited on.
+    parked: H,
+    parked_at: u64,
+    parked_borrowed: bool,
     /// The script program every touch comes from (0 before the first spawn).
     owner: usize,
     /// The exact script thread handle (`vise_link::current_thread()`) that created our ped / hid orig.
@@ -344,6 +353,10 @@ impl Swap {
     const fn empty() -> Self {
         Self {
             st: St::Idle,
+            cut_park: false,
+            parked: (0, 0),
+            parked_at: 0,
+            parked_borrowed: false,
             owner: 0,
             owner_thread: 0,
             owner_thread_seen: 0,
@@ -425,8 +438,13 @@ pub(crate) fn original() -> Option<H> {
 /// The played ped is not a player rig (Jason / Lucia): the player wardrobe does not take (run 38, Raul).
 static FOREIGN: AtomicBool = AtomicBool::new(false);
 
+/// The edited model can't wear player clothing: the menu's stand-in while it is open (a character tried on, a
+/// person), else the played model.
 pub fn foreign_catalog() -> bool {
-    FOREIGN.load(Relaxed)
+    match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
+        0 => FOREIGN.load(Relaxed),
+        m => !takes_player_catalog(m),
+    }
 }
 
 /// Only the two leads' rigs (player_story000_00 / _01) wear the player catalog; every story or ambient model has its
@@ -497,6 +515,10 @@ pub fn on_save_load() {
 
 fn note(what: &str, detail: &str) {
     crate::probe_live::emit_ext(&format!("swap_{what}"), &[("detail", detail.to_string())]);
+}
+
+fn note_with(what: &str, detail: impl FnOnce() -> String) {
+    crate::probe_live::emit_lazy("swap_", what, detail);
 }
 
 fn answer(back: bool, ok: bool, msg: &str) {
@@ -886,7 +908,7 @@ fn let_go(s: &mut Swap, p: H) {
         }
     }
     unhide_plain(p);
-    note("borrowed_released", &format!("{:#x}:{:#x} stays in the world", p.0, p.1));
+    note_with("borrowed_released", || format!("{:#x}:{:#x} stays in the world", p.0, p.1));
 }
 
 // ------------------------------------------------------------------------------------------ delete & orphan queue
@@ -956,7 +978,7 @@ fn drain_orphans(cur_prog: Option<usize>, cur_thread: usize, now: u64) {
                     if !(in_creator && delete_now(h)) {
                         queue_orphan(h, item.sp.owner, item.thread, now, u32::from(in_creator));
                     }
-                    note("orphan_spawn_cleaned", &format!("ped={:#x}:{:#x}", h.0, h.1));
+                    note_with("orphan_spawn_cleaned", || format!("ped={:#x}:{:#x}", h.0, h.1));
                 }
                 continue;
             }
@@ -984,14 +1006,14 @@ fn drain_orphans(cur_prog: Option<usize>, cur_thread: usize, now: u64) {
                 && (q[i].thread == 0 || cur_thread == q[i].thread);
             if in_creator {
                 if delete_now(h) {
-                    note("orphan_deleted", &format!("ped={:#x}:{:#x} tries={}", h.0, h.1, q[i].tries + 1));
+                    note_with("orphan_deleted", || format!("ped={:#x}:{:#x} tries={}", h.0, h.1, q[i].tries + 1));
                     q.swap_remove(i);
                     continue;
                 }
                 q[i].tries = q[i].tries.saturating_add(1);
             }
             if now.saturating_sub(q[i].since) > ORPHAN_MAX_MS || q[i].tries >= ORPHAN_MAX_TRIES {
-                note("orphan_dropped", &format!("ped={:#x}:{:#x} tries={}", h.0, h.1, q[i].tries));
+                note_with("orphan_dropped", || format!("ped={:#x}:{:#x} tries={}", h.0, h.1, q[i].tries));
                 q.swap_remove(i);
                 continue;
             }
@@ -1169,21 +1191,55 @@ fn start_perschar_recovery(s: &mut Swap, now: u64, kill: bool) -> Result<Option<
         if let Some(p) = perschar_ped_if_alive(pc, s.ours) {
             s.original = p;
             s.original_char = hash;
-            note("perschar_recovered", &format!("char={hash:#x} ped={:#x}:{:#x} immediate=true", p.0, p.1));
+            note_with("perschar_recovered", || format!("char={hash:#x} ped={:#x}:{:#x} immediate=true", p.0, p.1));
             return Ok(Some(p));
         }
         if b(invoke(nat::IS_PERSISTENT_CHARACTER_DEAD, &[pc.0, pc.1])) {
             let _ = invoke(nat::REVIVE_PERSCHAR, &[pc.0, pc.1]);
             s.st = St::Recover { since: now, pc, char_hash: hash, stage: RecoverStage::ReviveWait, stage_since: now, kill };
-            note("perschar_revive", &format!("char={hash:#x}"));
+            note_with("perschar_revive", || format!("char={hash:#x}"));
             return Ok(None);
         }
         let _ = invoke(nat::FORCE_SPAWN_PERSCHAR, &[pc.0, pc.1]);
         s.st = St::Recover { since: now, pc, char_hash: hash, stage: RecoverStage::SpawnWait, stage_since: now, kill };
-        note("perschar_spawn", &format!("char={hash:#x}"));
+        note_with("perschar_spawn", || format!("char={hash:#x}"));
         return Ok(None);
     }
-    Err("Your story character is gone (the game dropped it and PERSCHAR recovery found no valid character).")
+    Err("Your story character is gone (the title dropped it and PERSCHAR recovery found no valid character).")
+}
+
+/// The person played before a cutscene, played again once it is over and the screen is up for 1.5 s. True: asked.
+fn resume_after_cutscene(s: &mut Swap, now: u64) -> bool {
+    const SETTLE_MS: u64 = 1_500;
+    let p = s.parked;
+    if !exists(p) {
+        s.parked = (0, 0);
+        note("parked_gone", "the person kept through the cutscene is gone");
+        return false;
+    }
+    if b(invoke(nat::IS_CUTSCENE_PLAYING, &[])) || b(invoke(nat::IS_SCREEN_FADING_OUT, &[])) || b(invoke(nat::IS_SCREEN_FADED_OUT, &[])) {
+        s.parked_at = now;
+        return false;
+    }
+    if now.saturating_sub(s.parked_at) < SETTLE_MS {
+        return false;
+    }
+    let Some(me) = player() else { return false };
+    if swap_blocked(me, true).is_some() {
+        s.parked_at = now;
+        return false;
+    }
+    let Some(at) = snapshot(me) else { return false };
+    s.parked = (0, 0);
+    let _ = invoke(nat::SET_ENTITY_COLLISION, &[p.0, p.1, 1, 1, 0]);
+    ent_bool(nat::FREEZE_ENTITY_POSITION, p, false);
+    s.at = at;
+    s.t0 = now;
+    s.pending_combat = Some(capture_combat(me));
+    BUSY.store(true, Relaxed);
+    s.st = St::Switch { key: 0, np: p, borrowed: s.parked_borrowed, since: now };
+    note_with("resumed_after_cutscene", || format!("ped={:#x}:{:#x}", p.0, p.1));
+    true
 }
 
 fn begin_back(s: &mut Swap, now: u64, kill: bool) {
@@ -1219,8 +1275,18 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
     // 1. Clear tasks on orig first so it is immediately under player control.
     clear_tasks_now(orig);
 
-    // 2. Delete or release `ours` BEFORE seating `orig` into any vehicle (vacates the seat).
-    if ours != (0, 0) {
+    // 2. Delete or release `ours` BEFORE seating `orig` into any vehicle (vacates the seat); for a cutscene it is kept
+    // hidden, frozen and without collision, and played again once the cutscene is over
+    let park = std::mem::take(&mut s.cut_park) && exists(ours);
+    if park {
+        ent_bool(nat::SET_ENTITY_VISIBLE, ours, false);
+        let _ = invoke(nat::SET_ENTITY_COLLISION, &[ours.0, ours.1, 0, 0, 0]);
+        ent_bool(nat::FREEZE_ENTITY_POSITION, ours, true);
+        s.parked = ours;
+        s.parked_at = now;
+        s.parked_borrowed = was_borrowed;
+        note_with("parked_for_cutscene", || format!("ped={:#x}:{:#x}", ours.0, ours.1));
+    } else if ours != (0, 0) {
         if was_borrowed {
             let_go(s, ours);
         } else {
@@ -1270,14 +1336,59 @@ fn finish_back(s: &mut Swap, cur_prog: Option<usize>, cur_thread: usize, now: u6
 
 // ------------------------------------------------------------------------------------------ tick & state machine
 
-/// On the game's script thread, through VISE, every script tick (before the preview copy's tick).
+/// On the title's script thread, through VISE, every script tick (before the preview copy's tick).
+/// A character of the other body worn by a model change (lucia?, model key), kept for the next save-load: Protagonist
+/// Swap then builds the lead as that person on their own body, so the choice outlives the load (owner 12-16). The
+/// model change itself is not kept by a load.
+const NEXT_BODY_FILE: &str = "villain-wear-next-body.txt";
+
+/// Sets (or with None clears) the character kept for the next save-load.
+pub fn next_body(pick: Option<(bool, u64)>) {
+    let text = pick.map_or(String::new(), |(lucia, key)| format!("{} {key:#018x}\n", if lucia { "lucia" } else { "jason" }));
+    if crate::write_beside_atomic(NEXT_BODY_FILE, &text) {
+        note("next_body", &text.trim().replace(' ', "_"));
+    }
+}
+
+/// The save-load began: the kept character goes to Protagonist Swap, once.
+fn next_body_at_load() {
+    let Some(Ok(text)) = crate::read_beside(NEXT_BODY_FILE, 256) else { return };
+    let mut it = text.split_whitespace();
+    let (Some(lead @ ("lucia" | "jason")), Some(key)) = (it.next(), it.next().and_then(|k| u64::from_str_radix(k.trim_start_matches("0x"), 16).ok())) else {
+        return;
+    };
+    match crate::protag_swap_body_theirs(lead, key) {
+        Ok(()) => {
+            note_with("next_body_applied", || format!("{lead}_{key:#x}"));
+            let _ = crate::write_beside_atomic(NEXT_BODY_FILE, "");
+        }
+        Err(e) => {
+            note("next_body_failed", &crate::probe_logic::clean(&e));
+            // Third token counts failed loads; after MAX tries the kept pick is dropped instead of replaying forever.
+            const MAX_TRIES: u32 = 3;
+            let tries = it.next().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0) + 1;
+            if tries >= MAX_TRIES {
+                let _ = crate::write_beside_atomic(NEXT_BODY_FILE, "");
+                note_with("next_body_cleared", || format!("{lead}_{key:#x}_after_{tries}_failures"));
+            } else {
+                let _ = crate::write_beside_atomic(NEXT_BODY_FILE, &format!("{lead} {key:#018x} {tries}\n"));
+            }
+        }
+    }
+}
+
 pub fn tick() {
     if !ENABLED.load(Relaxed) {
         return;
     }
+    static LOADING: AtomicBool = AtomicBool::new(false);
     if crate::vise_link::save_loading(crate::preview_copy::base()) {
+        if !LOADING.swap(true, Relaxed) {
+            next_body_at_load();
+        }
         return;
     }
+    LOADING.store(false, Relaxed);
     let now = now_ms();
     let cur_prog = crate::preview_copy::current().map(|(p, _)| p);
     let cur_thread = crate::vise_link::current_thread();
@@ -1320,6 +1431,9 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             if in_owner && s.owner != 0 {
                 follow(s, cur, cur_thread, now);
                 if s.st != St::Idle {
+                    return;
+                }
+                if s.parked != (0, 0) && resume_after_cutscene(s, now) {
                     return;
                 }
             }
@@ -1365,9 +1479,10 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     OWNER_PROG.store(s.owner, Relaxed);
                     OWNER_THREAD.store(s.owner_thread, Relaxed);
                     s.st = St::Switch { key: 0, np: ped, borrowed: true, since: now };
-                    note("asked_ped", &format!("ped={:#x}:{:#x} ours={ours} program={:#x}", ped.0, ped.1, s.owner));
+                    note_with("asked_ped", || format!("ped={:#x}:{:#x} ours={ours} program={:#x}", ped.0, ped.1, s.owner));
                 }
                 Ask::SwitchBack => {
+                    next_body(None); // back to the lead (or another character chosen): nothing kept for the next load
                     if s.ours == (0, 0) {
                         answer(true, false, "Already your own character.");
                         return;
@@ -1403,7 +1518,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     BUSY.store(true, Relaxed);
                     s.t0 = now;
                     s.st = St::Loading { key, since: now };
-                    note("asked", &format!("model={key:#x} preloaded={}", b(invoke(nat::HAS_MODEL_LOADED, &[key]))));
+                    note_with("asked", || format!("model={key:#x} preloaded={}", b(invoke(nat::HAS_MODEL_LOADED, &[key]))));
                 }
             }
         }
@@ -1440,9 +1555,9 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     }
                     s.at = at;
                     s.st = St::Spawning { key, sp };
-                    note("spawning", &format!("loaded={loaded} program={:#x} thread={:#x}", sp.owner, cur_thread));
+                    note_with("spawning", || format!("loaded={loaded} program={:#x} thread={:#x}", sp.owner, cur_thread));
                 }
-                Err(e) => fail(s, key, &format!("The game refused to make the character ({e}).")),
+                Err(e) => fail(s, key, &format!("The title refused to make the character ({e}).")),
             }
         }
         St::Spawning { key, sp } => match spawn_poll(&sp, now) {
@@ -1462,7 +1577,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                         }
                     }
                 }
-                fail(s, key, &format!("The game did not make the character ({e})."));
+                fail(s, key, &format!("The title did not make the character ({e})."));
             }
         },
         St::Switch { key, np, borrowed, since } => {
@@ -1520,7 +1635,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                     s.original_char = 0;
                 }
                 s.pending_combat = None;
-                fail(s, 0, "The game did not hand control to the new character.");
+                fail(s, 0, "The title did not hand control to the new character.");
                 return;
             }
             if !in_owner {
@@ -1568,7 +1683,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             let np_model = model_of(np);
             crate::eye_colour::on_player_model_changed(np_model);
             crate::addon_host::panels_on_player_model_changed(np_model);
-            note("timing", &format!("asked_to_done_ms={}", now.saturating_sub(s.t0)));
+            note_with("timing", || format!("asked_to_done_ms={}", now.saturating_sub(s.t0)));
             answer(
                 false,
                 true,
@@ -1638,7 +1753,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         }
         St::BackWait { since, ready_at, kill } => {
             if back_timed_out(since, now) {
-                abort_back(s, "The game did not hand control back.");
+                abort_back(s, "The title did not hand control back.");
                 return;
             }
             if !back_prep_ready(ready_at, now) {
@@ -1662,7 +1777,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         }
         St::BackAwait { since, kill } => {
             if now.saturating_sub(since) > CONTROL_MS + 500 {
-                abort_back(s, "The game did not hand control back.");
+                abort_back(s, "The title did not hand control back.");
                 return;
             }
             if !in_owner {
@@ -1687,7 +1802,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
             if let Some(p) = perschar_ped_if_alive(pc, s.ours) {
                 s.original = p;
                 s.original_char = char_hash;
-                note("perschar_recovered", &format!("char={char_hash:#x} ped={:#x}:{:#x} stage={stage:?}", p.0, p.1));
+                note_with("perschar_recovered", || format!("char={char_hash:#x} ped={:#x}:{:#x} stage={stage:?}", p.0, p.1));
                 s.st = St::BackPrep { since: now, kill };
                 return;
             }
@@ -1724,7 +1839,7 @@ fn step(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
                         s.at = ([0; 2], 0, (0, 0), -2);
                         s.st = St::Idle;
                         BUSY.store(false, Relaxed);
-                        answer(true, false, "The game would not bring your story character back right now.");
+                        answer(true, false, "The title would not bring your story character back right now.");
                     }
                 }
             }
@@ -1753,7 +1868,7 @@ fn fail(s: &mut Swap, key: u64, msg: &str) {
 }
 
 /// While another ped is played: re-show it for 2 s, keep the story character hidden 25 m below, auto-revert on
-/// cutscene/fade/arrest/character-switch/phone/death, and release cleanly if the game took control back.
+/// cutscene/fade/arrest/character-switch/phone/death, and release cleanly if the title took control back.
 fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     if s.ours == (0, 0) {
         return;
@@ -1777,7 +1892,7 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         s.borrowed = false;
         mark(s);
         notify_after_switch_back(restored_lead, orig);
-        note("released", "the game gave control back to the story character");
+        note("released", "the title gave control back to the story character");
         return;
     }
     let Some(me) = me else { return };
@@ -1814,11 +1929,15 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
     }
     // Live safety auto-reverts (cutscene, fade-out, arrest, character-switch button edge)
     if b(invoke(nat::IS_CUTSCENE_PLAYING, &[])) {
+        // the cutscene needs the story character; the person played is kept and played again after it (owner 12-16)
+        s.cut_park = true;
         begin_back(s, now, false);
         note("auto_revert", "cutscene started");
         return;
     }
     if b(invoke(nat::IS_SCREEN_FADING_OUT, &[])) {
+        // a mission's fade usually leads into a cutscene: the person played is kept for after it as well
+        s.cut_park = true;
         begin_back(s, now, false);
         note("auto_revert", "screen fading out");
         return;
@@ -1830,7 +1949,18 @@ fn follow(s: &mut Swap, cur: Option<usize>, cur_thread: usize, now: u64) {
         return;
     }
     let switch_pressed = SWITCH_INPUTS.iter().any(|&act| b(invoke(nat::IS_CONTROL_PRESSED, &[0, u64::from(act)])));
-    if switch_edge_step(&mut s.switch_btn_was, switch_pressed) {
+    // the menu's open combo (LB+Down) presses the switch input too (owner 12-16: reopening Wear gave back the own
+    // character): a press counts only if the menu stays shut for SWITCH_CONFIRM_MS after it
+    static SWITCH_AT: AtomicU64 = AtomicU64::new(0);
+    let menu = crate::preview_copy::WANT.load(Relaxed);
+    if switch_edge_step(&mut s.switch_btn_was, switch_pressed) && !menu {
+        SWITCH_AT.store(now.max(1), Relaxed);
+    }
+    let at = SWITCH_AT.load(Relaxed);
+    if at != 0 && menu {
+        SWITCH_AT.store(0, Relaxed);
+    } else if at != 0 && now.saturating_sub(at) >= SWITCH_CONFIRM_MS {
+        SWITCH_AT.store(0, Relaxed);
         begin_back(s, now, false);
         note("auto_revert", "character switch input pressed");
         return;

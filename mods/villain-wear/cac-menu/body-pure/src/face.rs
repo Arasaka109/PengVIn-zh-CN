@@ -5,7 +5,7 @@
 //! Z-ROX" (NOTICE.md, NOTICE-Z-ROX.md).
 //!
 //! What it is: the head's own bones (head, eyes, iris, pupils, ears, teeth, back of the head, throat, neck sides) get
-//! a scale or a small move written on top of the game's pose every time the game poses the skeleton (the pose hook,
+//! a scale or a small move written on top of the title's pose every time the title poses the skeleton (the pose hook,
 //! dll `face_sculpt.rs`). Only Modmee's bone controls are here; its mesh controls (jaw, chin, cheeks, nose, lips:
 //! facemesh.inc rewrites the head mesh in memory) are not ported.
 //!
@@ -34,16 +34,40 @@ pub enum FKind {
     MoveBack,
 }
 
+/// Head mesh vertex sculpt shape (Modmee v0.37.1 `sculpt.inc` / `facemesh.inc`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshShape {
+    JawSize,
+    JawWidth,
+    JawFwd,
+    JawLen,
+    ChinSize,
+    ChinWidth,
+    ChinFwd,
+    ChinHeight,
+    CheekFull,
+    CheekOut,
+    CheekHeight,
+    NoseWidth,
+    NoseLen,
+    NoseTipHeight,
+    NoseBridge,
+    LipFull,
+    MouthWidth,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FaceCtl {
     pub key: &'static str,
     pub label: &'static str,
     pub sect: &'static str,
-    /// The left (or only) bone and the right-hand bone.
+    /// The left (or only) bone and the right-hand bone (`[None, None]` for head mesh vertex controls).
     pub bones: [Option<&'static str>; 2],
     pub kind: FKind,
     pub lo: f32,
     pub hi: f32,
+    /// `Some(shape)` for LOD0 head mesh vertex sculpting controls; `None` for skeleton bone controls.
+    pub mesh: Option<MeshShape>,
 }
 
 /// Head and eyes grow at most this much (Modmee FS_HEAD_MAX, FS_EYE_MAX).
@@ -53,14 +77,35 @@ pub const EYE_MAX: f32 = 0.12;
 use FKind::*;
 
 const fn c(key: &'static str, label: &'static str, sect: &'static str, b0: &'static str, b1: Option<&'static str>, kind: FKind, lo: f32, hi: f32) -> FaceCtl {
-    FaceCtl { key, label, sect, bones: [Some(b0), b1], kind, lo, hi }
+    FaceCtl { key, label, sect, bones: [Some(b0), b1], kind, lo, hi, mesh: None }
 }
 
-/// Modmee FS_CTLS, the bone controls (keys, labels, bones and ranges as in sculpt.inc v0.30.1).
-pub const FACE_CTLS: [FaceCtl; 17] = [
+const fn m(key: &'static str, label: &'static str, sect: &'static str, kind: FKind, lo: f32, hi: f32, shape: MeshShape) -> FaceCtl {
+    FaceCtl { key, label, sect, bones: [None, None], kind, lo, hi, mesh: Some(shape) }
+}
+
+/// Modmee FS_CTLS: 17 bone controls + 17 LOD0 head mesh vertex sculpt controls (Modmee v0.37.1, GPL-3.0-or-later).
+pub const FACE_CTLS: [FaceCtl; 34] = [
     c("head_w", "Head width", "Head", "bm_head", None, ScaleSide, -0.15, HEAD_MAX),
     c("head_h", "Head height", "Head", "bm_head", None, ScaleUp, -0.15, HEAD_MAX),
     c("head_d", "Head depth", "Head", "bm_head", None, ScaleFwd, -0.15, HEAD_MAX),
+    m("jaw_s", "Jaw size", "Jaw and chin", ScaleAll, -0.12, 0.12, MeshShape::JawSize),
+    m("jaw_wm", "Jaw width", "Jaw and chin", MoveSide, -0.010, 0.012, MeshShape::JawWidth),
+    m("jaw_f", "Jaw forward", "Jaw and chin", MoveFwd, -0.008, 0.008, MeshShape::JawFwd),
+    m("jaw_u", "Jaw length", "Jaw and chin", MoveUp, -0.008, 0.008, MeshShape::JawLen),
+    m("chin_s", "Chin size", "Jaw and chin", ScaleAll, -0.30, 0.30, MeshShape::ChinSize),
+    m("chin_w", "Chin width", "Jaw and chin", ScaleSide, -0.30, 0.30, MeshShape::ChinWidth),
+    m("chin_f", "Chin forward", "Jaw and chin", MoveFwd, -0.010, 0.010, MeshShape::ChinFwd),
+    m("chin_u", "Chin height", "Jaw and chin", MoveUp, -0.008, 0.008, MeshShape::ChinHeight),
+    m("cheek_s", "Cheek fullness", "Cheeks", ScaleAll, -0.30, 0.30, MeshShape::CheekFull),
+    m("cheek_o", "Cheekbones out", "Cheeks", MoveSide, -0.008, 0.010, MeshShape::CheekOut),
+    m("cheek_u", "Cheekbone height", "Cheeks", MoveUp, -0.006, 0.006, MeshShape::CheekHeight),
+    m("nose_w", "Nose width", "Nose", ScaleSide, -0.30, 0.30, MeshShape::NoseWidth),
+    m("nose_l", "Nose length (shorter)", "Nose", MoveFwd, -0.006, 0.0, MeshShape::NoseLen),
+    m("nose_u", "Nose tip height", "Nose", MoveUp, -0.005, 0.005, MeshShape::NoseTipHeight),
+    m("nose_b", "Nose bridge", "Nose", MoveFwd, -0.005, 0.005, MeshShape::NoseBridge),
+    m("lip_f", "Lip fullness", "Lips", ScaleAll, -0.30, 0.30, MeshShape::LipFull),
+    m("mouth_w", "Mouth width", "Lips", ScaleSide, -0.25, 0.25, MeshShape::MouthWidth),
     c("eye_s", "Eye size", "Eyes", "fb_l_eyeball", Some("fb_r_eyeball"), ScaleAll, -0.12, EYE_MAX),
     c("eye_o", "Eyes apart", "Eyes", "fb_l_eyeball", Some("fb_r_eyeball"), MoveSide, -0.004, 0.004),
     c("eye_u", "Eye height", "Eyes", "fb_l_eyeball", Some("fb_r_eyeball"), MoveUp, -0.004, 0.004),
@@ -80,7 +125,7 @@ pub const FACE_CTLS: [FaceCtl; 17] = [
 pub const N: usize = FACE_CTLS.len();
 
 /// The sections in display order.
-pub const SECTIONS: [&str; 5] = ["Head", "Eyes", "Ears", "Teeth", "Head and neck"];
+pub const SECTIONS: [&str; 9] = ["Head", "Jaw and chin", "Cheeks", "Nose", "Lips", "Eyes", "Ears", "Teeth", "Head and neck"];
 
 /// The bones that give the head's directions (Modmee fs_bind).
 pub const FRAME_BONES: [&str; 4] = ["fb_l_eyeball", "fb_r_eyeball", "skel_head", "skel_neck1"];
@@ -89,7 +134,7 @@ pub fn find(key: &str) -> Option<usize> {
     FACE_CTLS.iter().position(|c| c.key == key)
 }
 
-/// joaat of the lower-case name (the game's bone ids, Modmee st_bone_id).
+/// joaat of the lower-case name (the title's bone ids, Modmee st_bone_id).
 pub fn joaat(s: &str) -> u32 {
     let mut h: u32 = 0;
     for b in s.bytes() {
@@ -208,7 +253,7 @@ pub fn head_frame(el: V3, er: V3, head: V3, neck: V3) -> Option<[V3; 3]> {
     Some([side, up, fwd])
 }
 
-/// What one bone gets on top of the game's pose: a local move and a local scale factor per axis.
+/// What one bone gets on top of the title's pose: a local move and a local scale factor per axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Offset {
     pub t: V3,
@@ -283,7 +328,7 @@ pub fn add_control(off: &mut Offset, kind: FKind, v: f32, right: bool, bone_rot:
     }
 }
 
-/// The game's own values of one posed slot as last seen, and what we last wrote (Modmee FsEnt).
+/// The title's own values of one posed slot as last seen, and what we last wrote (Modmee FsEnt).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SlotState {
     pub base_t: V3,
@@ -293,9 +338,9 @@ pub struct SlotState {
     pub seen: bool,
 }
 
-/// The game's own value of each axis as the base, per axis (ported from Modmee 0.31.4 sculpt.inc `pose_base`, KLVS and
+/// The title's own value of each axis as the base, per axis (ported from Modmee 0.31.4 sculpt.inc `pose_base`, KLVS and
 /// Z-ROX (Modmee 0.31.4), GPL-3.0-or-later): a pose can write one axis anew and leave our output on the others, so only
-/// the axes the game changed (or all, before the first pass) take the slot's value. False, and `base` untouched, when
+/// the axes the title changed (or all, before the first pass) take the slot's value. False, and `base` untouched, when
 /// any input axis is not finite.
 pub fn pose_base(seen: bool, now: &[f32], last: &[f32], base: &mut [f32]) -> bool {
     if !now.iter().all(|v| v.is_finite()) {
@@ -309,8 +354,8 @@ pub fn pose_base(seen: bool, now: &[f32], last: &[f32], base: &mut [f32]) -> boo
     true
 }
 
-/// Writes `off` on top of the game's values in a 48-byte pose slot `d` (floats 4..6 translate, 8..10 scale), keeping
-/// the game's own value as the base, per axis, whenever the game wrote it anew (Modmee 0.31.4 fs_adjust, KLVS and Z-ROX
+/// Writes `off` on top of the title's values in a 48-byte pose slot `d` (floats 4..6 translate, 8..10 scale), keeping
+/// the title's own value as the base, per axis, whenever the title wrote it anew (Modmee 0.31.4 fs_adjust, KLVS and Z-ROX
 /// (Modmee 0.31.4)). False (nothing written, the state untouched) when an input or the result is not finite.
 pub fn pose_apply(st: &mut SlotState, off: &Offset, d: &mut [f32; 12]) -> bool {
     // the bases are worked on copies and kept only when the whole result is finite (Modmee 0.31.4 fs_adjust)
@@ -333,7 +378,7 @@ pub fn pose_apply(st: &mut SlotState, off: &Offset, d: &mut [f32; 12]) -> bool {
     true
 }
 
-/// Skeleton header values read from the game are believed only inside these bounds (Modmee st_open).
+/// Skeleton header values read from the title are believed only inside these bounds (Modmee st_open).
 pub fn skeleton_ok(n: i32, count: u32, parts: u32, n0: u32) -> bool {
     n > 0 && n <= 2048 && count > 0 && count <= 4096 && parts > 0 && parts <= 48 && n0 <= count
 }
@@ -363,7 +408,7 @@ pub fn parse_config(text: &str) -> bool {
 // ------------------------------------------------------------------------------------------ shared with the UI
 
 pub struct FaceShared {
-    /// Config on and every game routine matched.
+    /// Config on and every title routine matched.
     pub enabled: bool,
     /// The pose hook is in and a target skeleton is bound.
     pub ready: bool,
@@ -419,7 +464,7 @@ mod tests {
     #[test]
     fn table_is_adults_only_and_unique() {
         for (i, c) in FACE_CTLS.iter().enumerate() {
-            assert!(c.lo < 0.0 && c.hi > 0.0 && c.lo < c.hi, "{}", c.key);
+            assert!(c.lo <= 0.0 && c.hi >= 0.0 && c.lo < c.hi, "{}", c.key);
             assert!(SECTIONS.contains(&c.sect), "{}", c.key);
             assert_eq!(find(c.key), Some(i));
             if c.key.starts_with("head_") {
@@ -445,7 +490,7 @@ mod tests {
         for i in 0..N {
             assert!((back.0[i] - v.0[i]).abs() < 1e-5);
         }
-        let (w, bad) = from_text("face head_w 9\nface nose_w 0.1\nface eye_s x\nbody 1\n");
+        let (w, bad) = from_text("face head_w 9\nface unknown_xyz 0.1\nface eye_s x\nbody 1\n");
         assert_eq!(w.0[0], HEAD_MAX, "clamped");
         assert_eq!(bad, 3);
         assert_eq!(file_name(0xfbf1_dae4_1545_b75d), "villain-wear-face-fbf1dae41545b75d.txt");
@@ -508,11 +553,11 @@ mod tests {
         assert!(pose_apply(&mut st, &off, &mut d));
         assert_eq!(&d[4..7], &[1.0, 2.0, 3.01]);
         assert_eq!(&d[8..11], &[1.1, 1.0, 1.0]);
-        // the game did not write again: our value is in the slot, the base stays the game's (no compounding)
+        // the title did not write again: our value is in the slot, the base stays the title's (no compounding)
         assert!(pose_apply(&mut st, &off, &mut d));
         assert_eq!(&d[4..7], &[1.0, 2.0, 3.01]);
         assert_eq!(&d[8..11], &[1.1, 1.0, 1.0]);
-        // the game wrote a new pose: that is the new base
+        // the title wrote a new pose: that is the new base
         d[4..7].copy_from_slice(&[0.5, 0.5, 0.5]);
         assert!(pose_apply(&mut st, &off, &mut d));
         assert_eq!(&d[4..7], &[0.5, 0.5, 0.51]);
@@ -536,7 +581,7 @@ mod tests {
         d[5] = 5.0; // the animation moved y only
         d[8] = 0.5; // and scale x only
         assert!(pose_apply(&mut st, &off, &mut d));
-        assert_eq!(st.base_t, [1.0, 5.0, 3.0], "untouched axes keep the game's base, no compounding");
+        assert_eq!(st.base_t, [1.0, 5.0, 3.0], "untouched axes keep the title's base, no compounding");
         assert_eq!(st.base_s, [0.5, 1.0, 1.0]);
         assert!(d[4..7].iter().zip([1.1f32, 5.1, 3.1]).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", &d[4..7]);
         assert_eq!(&d[8..11], &[1.0, 1.0, 1.0]);
@@ -547,7 +592,7 @@ mod tests {
         assert!(!pose_apply(&mut st, &off, &mut d));
         assert_eq!(st, keep);
         assert_eq!(d[4..6], before[4..6]);
-        // the game writes a finite value again: back to normal from the kept base
+        // the title writes a finite value again: back to normal from the kept base
         d[6] = 3.0;
         assert!(pose_apply(&mut st, &off, &mut d));
         assert_eq!(st.base_t, [1.0, 5.0, 3.0]);

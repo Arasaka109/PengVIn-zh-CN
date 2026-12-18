@@ -58,7 +58,7 @@ fn centre(r: &Rect) -> (f32, f32) {
 }
 
 fn facet(f: FacetName) -> FacetStatusView {
-    FacetStatusView::new(f, FacetAvail::Unverified("No run-time evidence yet that the game accepts this change".into()))
+    FacetStatusView::new(f, FacetAvail::Unverified("No run-time evidence yet that the title accepts this change".into()))
 }
 
 fn recovery(retry: bool, discard: bool) -> RecoveryView {
@@ -564,11 +564,11 @@ fn focus_ring_shows_after_keys_and_hides_after_a_click() {
 #[test]
 fn h2_failed_phase_offers_a_labelled_retry_and_shows_the_reason() {
     let mut v = full_view(PhaseView::Failed);
-    v.fail_reason = Some("The game stopped answering.".into());
+    v.fail_reason = Some("The title stopped answering.".into());
     let p = StudioPanel::new(None);
     assert_eq!(p.primary(&v), Ok(PanelAction::Leave), "Failed offers Close as the retry");
     assert_eq!(RETRY_RESTORE_LABEL, "Retry putting the world back");
-    assert!(v.normalized().notes[0].contains("The game stopped answering."), "reason is the first note");
+    assert!(v.normalized().notes[0].contains("The title stopped answering."), "reason is the first note");
     let mut r = rig(1920, 1080);
     let mut p = StudioPanel::new(None);
     let l = r.draw(&mut p, &v);
@@ -632,7 +632,7 @@ fn l1_retry_note_gives_feedback_and_stays_out_of_the_confirm() {
     let area = Rect::new(0.0, 0.0, 2560.0, DESIGN_H);
     let h0 = p.layout(None, &v, area).recovery.unwrap().h;
     let mut rec = recovery(true, true);
-    rec.retry_note = Some("The game is not ready. Try again in a moment.".into());
+    rec.retry_note = Some("The title is not ready. Try again in a moment.".into());
     v.recovery = Some(rec);
     let h1 = p.layout(None, &v, area).recovery.unwrap().h;
     assert!(h1 > h0, "the note takes room");
@@ -896,7 +896,7 @@ fn h1_the_confirm_buttons_never_occupy_the_pixels_of_the_original_discard_button
         let mut v = full_view(PhaseView::RecoveryRequired);
         let mut rec = recovery(true, true);
         if note {
-            rec.retry_note = Some("The game is not ready. Try again in a moment, then press Retry again please.".into());
+            rec.retry_note = Some("The title is not ready. Try again in a moment, then press Retry again please.".into());
         }
         v.recovery = Some(rec);
         let area = Rect::new(0.0, 0.0, w, DESIGN_H);

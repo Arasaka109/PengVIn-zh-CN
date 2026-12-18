@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-/// How a part's colour is reached in the game.
+/// How a part's colour is reached in the title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartKind {
     /// The swatch slot's ground colour (slot +0x08).
@@ -83,7 +83,7 @@ pub struct Part {
     pub kind: PartKind,
     /// What the menu calls it ("Fur", "Trim", "Eyes").
     pub label: String,
-    /// The game's own colour (RRGGBBAA as bytes R, G, B, A).
+    /// The title's own colour (RRGGBBAA as bytes R, G, B, A).
     pub default: [u8; 4],
     /// A live run showed the change on the preview copy, consistently. Only verified parts are offered.
     pub verified: bool,

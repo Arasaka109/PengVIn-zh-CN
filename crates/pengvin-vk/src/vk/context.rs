@@ -72,8 +72,6 @@ fn missing_draw_feature(
     .find_map(|(name, supported)| (supported == 0).then_some(name))
 }
 
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR: VkStructureType = 1_000_235_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR: VkStructureType = 1_000_434_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: VkStructureType = 1_000_102_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT: VkStructureType = 1_000_482_001;
 
@@ -390,6 +388,19 @@ pub fn wait_gpu(timeout_ns: u64, why: &'static str, mut wait: impl FnMut(u64) ->
     }
 }
 
+struct Selection {
+    lib: VulkanLibrary,
+    inst: VkInstanceFns,
+    instance: VkInstance,
+    physical_device: VkPhysicalDevice,
+    props: VkPhysicalDeviceProperties,
+    requested_api: u32,
+    has_surface: bool,
+    hdr_requested: bool,
+    hdr10_colorspace: bool,
+    surface_capabilities2: bool,
+}
+
 impl VkContext {
     pub fn global() -> Result<&'static VkContext, VkError> {
         static GLOBAL: OnceLock<Result<VkContext, VkError>> = OnceLock::new();
@@ -400,7 +411,7 @@ impl VkContext {
         }
     }
 
-    pub fn create() -> Result<Self, VkError> {
+    fn select() -> Result<Selection, VkError> {
         let lib = VulkanLibrary::load().map_err(VkError::Loader)?;
 
         let mut instance_api = VK_API_VERSION_1_3;
@@ -491,7 +502,61 @@ impl VkContext {
 
         let inst = VkInstanceFns::load(&lib, instance).map_err(VkError::Loader)?;
 
-        let (physical_device, props) = select_physical_device(instance, &inst)?;
+        let (physical_device, props) = select_physical_device(instance, &inst).inspect_err(|_| unsafe {
+            (inst.destroy_instance)(instance, std::ptr::null());
+        })?;
+        Ok(Selection {
+            lib,
+            inst,
+            instance,
+            physical_device,
+            props,
+            requested_api,
+            has_surface,
+            hdr_requested,
+            hdr10_colorspace,
+            surface_capabilities2,
+        })
+    }
+
+    pub fn shader_identity() -> Result<(u32, u32, [u8; 16], u32), VkError> {
+        let selected = Self::select()?;
+        let mut binary = VkPhysicalDeviceShaderObjectPropertiesEXT {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT,
+            pNext: std::ptr::null_mut(),
+            shaderBinaryUUID: [0; 16],
+            shaderBinaryVersion: 0,
+        };
+        let mut info = VkPhysicalDeviceProperties2 {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext: (&raw mut binary).cast(),
+            properties: selected.props,
+        };
+        unsafe {
+            (selected.inst.get_physical_device_properties2)(selected.physical_device, &mut info);
+            (selected.inst.destroy_instance)(selected.instance, std::ptr::null());
+        }
+        Ok((
+            info.properties.vendorID,
+            info.properties.deviceID,
+            binary.shaderBinaryUUID,
+            binary.shaderBinaryVersion,
+        ))
+    }
+
+    pub fn create() -> Result<Self, VkError> {
+        let Selection {
+            lib,
+            inst,
+            instance,
+            physical_device,
+            props,
+            requested_api,
+            has_surface,
+            hdr_requested,
+            hdr10_colorspace,
+            surface_capabilities2,
+        } = Self::select()?;
         let device_name = c_bytes_to_string(&props.deviceName);
         let api_version = props.apiVersion.min(requested_api);
         if api_version < VK_API_VERSION_1_3 {
@@ -653,16 +718,6 @@ impl VkContext {
             pNext: std::ptr::null_mut(),
             enabled: 0,
             second: 0,
-        };
-        let mut q_quad = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_reconverge = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
-            ..q_quad
         };
         let mut q_addr_cmds = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR,
@@ -832,10 +887,13 @@ impl VkContext {
             && subgroup_size_props.minSubgroupSize == 32
             && subgroup_size_props.maxSubgroupSize == 32
             && subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT != 0
-            && subgroup.supportedOperations & pixel_ops == pixel_ops
+            && subgroup.supportedOperations & pixel_ops == pixel_ops;
+        let rdna3_mesh = driver_props.driverID == VK_DRIVER_ID_MESA_RADV
+            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID);
+        if (pixel_packets || rdna3_mesh)
             && avail_dev_exts.contains("VK_KHR_shader_quad_control")
-            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence");
-        if pixel_packets {
+            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence")
+        {
             chain!(q_quad);
             chain!(q_reconverge);
         }
@@ -924,14 +982,6 @@ impl VkContext {
         }
         if avail_dev_exts.contains("VK_KHR_maintenance5") {
             chain!(q_maint5);
-        }
-        if driver_props.driverID == VK_DRIVER_ID_MESA_RADV
-            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID)
-            && avail_dev_exts.contains("VK_KHR_shader_quad_control")
-            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence")
-        {
-            chain!(q_quad);
-            chain!(q_reconverge);
         }
         if avail_dev_exts.contains("VK_EXT_mesh_shader") {
             chain!(q_mesh);
@@ -1252,15 +1302,16 @@ impl VkContext {
         chain_en!(en_shader_obj);
         enabled_dev_exts.push(c"VK_EXT_depth_clip_enable".as_ptr());
         chain_en!(en_depth_clip);
-        let mesh_multi_draw = en_features.multiDrawIndirect != 0
-            && en_vk11.shaderDrawParameters != 0
-            && q_quad.enabled != 0
-            && q_reconverge.enabled != 0;
-        if mesh_multi_draw {
+        let quad_control = q_quad.enabled != 0 && q_reconverge.enabled != 0;
+        let mesh_multi_draw =
+            rdna3_mesh && quad_control && en_features.multiDrawIndirect != 0 && en_vk11.shaderDrawParameters != 0;
+        exts.fragment_quad_derivatives =
+            pixel_packets && quad_control && en_vk12.vulkanMemoryModel != 0 && en_vk12.subgroupBroadcastDynamicId != 0;
+        if mesh_multi_draw || exts.fragment_quad_derivatives {
             enabled_dev_exts.push(c"VK_KHR_shader_quad_control".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
-            chain_en!(q_quad);
-            chain_en!(q_reconverge);
+            chain_en!(en_quad);
+            chain_en!(en_reconverge);
         }
         if avail_dev_exts.contains("VK_EXT_mesh_shader") && q_mesh.meshShader != 0 {
             enabled_dev_exts.push(c"VK_EXT_mesh_shader".as_ptr());
@@ -1335,18 +1386,6 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_fragment_shader_barycentric".as_ptr());
             exts.fragment_shader_barycentric = true;
             chain_en!(en_bary);
-        }
-        if pixel_packets
-            && q_quad.enabled != 0
-            && q_reconverge.enabled != 0
-            && en_vk12.vulkanMemoryModel != 0
-            && en_vk12.subgroupBroadcastDynamicId != 0
-        {
-            enabled_dev_exts.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
-            enabled_dev_exts.push(c"VK_KHR_shader_quad_control".as_ptr());
-            chain_en!(en_reconverge);
-            chain_en!(en_quad);
-            exts.fragment_quad_derivatives = true;
         }
         if avail_dev_exts.contains("VK_EXT_shader_stencil_export") {
             enabled_dev_exts.push(c"VK_EXT_shader_stencil_export".as_ptr());

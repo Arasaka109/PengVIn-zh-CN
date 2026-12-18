@@ -27,7 +27,7 @@ pub(crate) mod list;
 mod native;
 pub(crate) mod object_store;
 pub(crate) mod objects;
-pub use objects::warm::start as warm_objects;
+pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;

@@ -4,7 +4,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod budget;
+pub(super) mod catalog;
 pub(super) mod family;
+pub(super) mod translation;
 
 const FILE_MAGIC: &[u8; 8] = b"PVSHOBJ\0";
 const FORMAT_VERSION: u32 = 1;
@@ -113,7 +116,7 @@ impl ObjectStoreIdentity {
         }
     }
 
-    fn hash_device(&self, h: &mut blake3::Hasher) {
+    pub(super) fn hash_device(&self, h: &mut blake3::Hasher) {
         let (vendor, device) = self.device;
         h.update(&vendor.to_le_bytes());
         h.update(&device.to_le_bytes());
@@ -218,6 +221,9 @@ pub(crate) struct ObjectStore {
     spirv_root: PathBuf,
     merged_root: PathBuf,
     leases: [Option<File>; 3],
+    pub(super) catalog: Option<catalog::Catalog>,
+    peers: [Vec<catalog::Peer>; 2],
+    pub(super) identity: ObjectStoreIdentity,
     hits: AtomicU64,
     delta_hits: AtomicU64,
     misses: AtomicU64,
@@ -244,7 +250,16 @@ impl ObjectStore {
         } else {
             report_cache_opened(&root, || read_ahead::listed_count(&root));
         }
+        let catalog = catalog::Catalog::open(&base_dir, identity)
+            .inspect_err(|why| {
+                tracing::warn!(%why, "shader catalog not opened; using individual entries");
+            })
+            .ok();
+        let peers = [false, true].map(|spirv| catalog.as_ref().map(|c| c.peers(spirv)).unwrap_or_default());
         Self {
+            catalog,
+            peers,
+            identity,
             root,
             spirv_root,
             merged_root,
@@ -268,9 +283,10 @@ impl ObjectStore {
             return;
         };
         let open = self.dir_names();
+        let budget = crate::settings::settings().shader_cache_bytes;
         let pruned = std::thread::Builder::new()
             .name("shader-objects-prune".into())
-            .spawn(move || prune_other_identities(&base, &open));
+            .spawn(move || budget::maintain(&base, &open, budget));
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }
@@ -332,7 +348,72 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn recover(
+        &self,
+        vk: &super::backend::VkBackend,
+        input: &super::objects::StageInput,
+        spirv: Option<&[u8; 32]>,
+    ) -> Option<crate::vk::ffi::VkShaderEXT> {
+        use super::backend::{ShaderCode, ShaderError};
+        if !Self::keeps() {
+            return None;
+        }
+        let catalog = self.catalog.as_ref()?;
+        let object = input.key();
+        for peer in &self.peers[usize::from(spirv.is_some())] {
+            let dir = &peer.path;
+            let Ok(raw) = std::fs::read(Self::entry_path_in(dir, spirv.unwrap_or(&object))) else {
+                continue;
+            };
+            let Ok(digest) = check_entry(&raw) else { continue };
+            if catalog.rejected(digest.as_bytes()) {
+                continue;
+            }
+            let slots = if peer.check_slots {
+                let Some(bytes) = catalog.bindings(dir, &object) else {
+                    continue;
+                };
+                let (records, tail) = bytes.as_chunks::<21>();
+                if !tail.is_empty()
+                    || !records.iter().all(|record| {
+                        let word = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap());
+                        record[20] <= 1
+                            && vk
+                                .descriptors
+                                .literal_sampler_slot(std::array::from_fn(word), record[20] != 0)
+                                == Some(word(4))
+                    })
+                {
+                    continue;
+                }
+                Some(bytes)
+            } else {
+                None
+            };
+            match vk.create_shader_object(&input.desc(ShaderCode::Binary(&raw[HEADER_LEN..]))) {
+                Ok(shader) => {
+                    if let Ok(binary) = vk.shader_object_binary(shader) {
+                        if self.save_with_spirv(&object, spirv, true, &binary).is_ok()
+                            && let Some(slots) = slots.or_else(|| catalog.bindings(dir, &object))
+                        {
+                            catalog.bind(&object, &slots);
+                        }
+                    }
+                    catalog::recovered();
+                    catalog.recovered.fetch_add(1, Ordering::Relaxed);
+                    return Some(shader);
+                }
+                Err(ShaderError::Driver(crate::vk::ffi::VK_INCOMPATIBLE_SHADER_BINARY_EXT)) => {
+                    catalog.reject(digest.as_bytes())
+                }
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
     pub(crate) fn record_delta_hit(&self) {
+        catalog::recovered();
         self.delta_hits.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -529,7 +610,34 @@ impl ObjectStore {
     ) -> std::io::Result<()> {
         self.save_with_spirv_by(key, spirv_key, replace_spirv, binary, &|from, to| {
             std::fs::hard_link(from, to)
-        })
+        })?;
+        if let Some(catalog) = &self.catalog {
+            let digest = *blake3::hash(binary).as_bytes();
+            if let Some(existing) = catalog.identical(&digest)
+                && existing != self.entry_path(key)
+                && Self::holds_entry(&existing, &entry_header(binary), binary)
+            {
+                let _ = self.link_identical(&existing, &self.entry_path(key), key, &digest);
+                if let Some(spirv) = spirv_key {
+                    let path = Self::entry_path_in(&self.spirv_root, spirv);
+                    if Self::holds_entry(&path, &entry_header(binary), binary) {
+                        let _ = self.link_identical(&existing, &path, spirv, &digest);
+                    }
+                }
+            }
+            catalog.binary(key, &digest, 0);
+        }
+        Ok(())
+    }
+
+    fn link_identical(&self, source: &Path, dest: &Path, key: &[u8; 32], digest: &[u8; 32]) -> std::io::Result<()> {
+        let tmp = Self::tmp_beside(dest, key)?;
+        std::fs::hard_link(source, &tmp)?;
+        if std::fs::read(&tmp).is_ok_and(|raw| check_entry(&raw).is_ok_and(|hash| hash.as_bytes() == digest)) {
+            Self::rename_tmp(&tmp, dest)?;
+        }
+        let _ = std::fs::remove_file(tmp);
+        Ok(())
     }
 
     /// [`Self::save_with_spirv`] with the link operation as a parameter.
@@ -726,71 +834,6 @@ fn idle_directory(dir: &Path) -> Option<File> {
     (file.metadata().ok()?.nlink() != 0).then_some(file)
 }
 
-/// The directory name prefixes of each store layout, with how many identities other than the open one keep their
-/// directories on disk. Two installed versions, or two cards in one machine, alternate identities, so the most
-/// recently used other one of each kind is kept; `v1-` is a layout no build reads any more.
-const IDENTITY_KINDS: [(&str, usize); 3] = [("v2-", 1), ("spirv-v1-", 1), ("v1-", 0)];
-
-/// A `v2-<hex>` store keeps its merged records beside it in `v2-<hex>-merged`: the two are one identity.
-const MERGED_SUFFIX: &str = "-merged";
-
-/// Removes the directories of other identities under `base`, past the most recently used few of each kind, after
-/// marking the open ones used. Every update that changes the translator or RADV starts new ones, at ~0.7 GB each.
-fn prune_other_identities(base: &Path, open: &[String]) {
-    let identity = |name: &str| name.strip_suffix(MERGED_SUFFIX).unwrap_or(name).to_owned();
-    let now = std::time::SystemTime::now();
-    for name in open {
-        let _ = std::fs::File::open(base.join(name)).and_then(|dir| dir.set_modified(now));
-    }
-    let open: Vec<String> = open.iter().map(|name| identity(name)).collect();
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    // Each other identity with its kind, its most recent use over its directories, and the directories.
-    let mut others: Vec<(String, usize, std::time::SystemTime, Vec<PathBuf>)> = Vec::new();
-    for entry in entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let id = identity(&name);
-        let Some(kind) = IDENTITY_KINDS.iter().position(|(prefix, _)| {
-            id.strip_prefix(prefix).is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        }) else {
-            continue;
-        };
-        if open.contains(&id) || (id != name && !id.starts_with("v2-")) {
-            continue;
-        }
-        let Ok(used) = entry.metadata().and_then(|meta| meta.modified()) else {
-            return;
-        };
-        match others.iter_mut().find(|other| other.0 == id) {
-            Some(other) => {
-                other.2 = other.2.max(used);
-                other.3.push(entry.path());
-            }
-            None => others.push((id, kind, used, vec![entry.path()])),
-        }
-    }
-    others.sort_by_key(|other| std::cmp::Reverse(other.2));
-    for (kind, (_, kept)) in IDENTITY_KINDS.iter().enumerate() {
-        for (_, _, _, dirs) in others.iter().filter(|other| other.1 == kind).skip(*kept) {
-            let Some(_leases) = dirs.iter().map(|dir| idle_directory(dir)).collect::<Option<Vec<_>>>() else {
-                continue;
-            };
-            for dir in dirs {
-                match std::fs::remove_dir_all(dir) {
-                    Ok(()) => tracing::info!(dir = %dir.display(), "shader objects of another identity removed"),
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        tracing::warn!(%err, dir = %dir.display(), "shader objects of another identity not removed");
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn resolve_object_store_dir() -> PathBuf {
     objects_in(&crate::settings::settings().cache)
 }
@@ -807,17 +850,39 @@ pub(crate) fn shaders_in(cache: &Path) -> PathBuf {
     cache.join("shaders")
 }
 
-pub(crate) fn forget() -> bool {
-    forget_in(&resolve_object_store_dir())
+pub(crate) fn new_sampler_generation() -> bool {
+    let root = resolve_object_store_dir();
+    if !root.exists() {
+        return true;
+    }
+    let begin = || -> std::io::Result<()> {
+        use std::io::Read;
+        let mut generation = [0u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut generation)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+        tmp.write_all(&generation)?;
+        tmp.as_file().sync_data()?;
+        tmp.persist(root.join("literal-generation"))?;
+        Ok(())
+    };
+    if let Err(why) = begin() {
+        tracing::warn!(%why,"cannot isolate missing sampler positions");
+        forget_here();
+        return false;
+    }
+    true
 }
 
-fn forget_in(dir: &Path) -> bool {
-    match std::fs::remove_dir_all(dir) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!(%err, "shader objects not forgotten on disk");
-            false
+impl ObjectStoreIdentity {
+    pub(super) fn with_samplers(mut self, root: &Path) -> Self {
+        match std::fs::read(root.join("literal-generation")) {
+            Ok(bytes) if bytes.len() == 32 => {
+                self.translator = *blake3::keyed_hash(&self.translator, &bytes).as_bytes()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => forget_here(),
         }
-        _ => true,
+        self
     }
 }
 
@@ -969,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_removes_other_identities_past_the_most_recent_of_each_kind() {
+    fn pruning_keeps_all_current_formats_within_budget_and_protects_active_stores() {
         let scratch = Scratch::new("prune");
         let hours_ago = |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
         let age = |dir: &Path, hours: u64| std::fs::File::open(dir).unwrap().set_modified(hours_ago(hours)).unwrap();
@@ -987,9 +1052,9 @@ mod tests {
             ("v2-aaaaaaaaaaaaaaaa", 1, true),
             ("v2-aaaaaaaaaaaaaaaa-merged", 6, true),
             ("spirv-v1-aaaaaaaaaaaaaaaa", 1, true),
-            ("v2-bbbbbbbbbbbbbbbb", 2, false),
-            ("v2-bbbbbbbbbbbbbbbb-merged", 2, false),
-            ("spirv-v1-bbbbbbbbbbbbbbbb", 2, false),
+            ("v2-bbbbbbbbbbbbbbbb", 2, true),
+            ("v2-bbbbbbbbbbbbbbbb-merged", 2, true),
+            ("spirv-v1-bbbbbbbbbbbbbbbb", 2, true),
             ("v1-cccccccccccccccc", 0, false),
             ("unrelated", 9, true),
         ];
@@ -1001,7 +1066,7 @@ mod tests {
         }
         std::fs::write(scratch.0.join("v2-a-file"), b"x").unwrap();
 
-        prune_other_identities(&scratch.0, &open);
+        budget::prune(&scratch.0, &open, 1 << 20);
 
         for name in &open {
             assert!(scratch.0.join(name).is_dir(), "the open store's {name}");
@@ -1010,6 +1075,9 @@ mod tests {
         for (name, _, kept) in others {
             assert_eq!(scratch.0.join(name).is_dir(), kept, "{name}");
         }
+        budget::prune(&scratch.0, &open, 0);
+        assert!(!scratch.0.join("v2-bbbbbbbbbbbbbbbb").exists());
+        assert!(store.contains(&k));
         assert!(scratch.0.join("v2-a-file").is_file());
         let open_used = std::fs::metadata(store.root()).unwrap().modified().unwrap();
         assert!(open_used > hours_ago(1), "the open store is marked used, so another identity's run keeps it");

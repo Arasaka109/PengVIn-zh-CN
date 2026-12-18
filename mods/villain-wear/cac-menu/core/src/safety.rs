@@ -39,7 +39,7 @@ pub fn gate(survey: &ThreadSurvey, spans: &[(usize, usize)]) -> Gate {
         .iter()
         .any(|&rip| spans.iter().any(|&(at, len)| rip as usize > at && (rip as usize) < at + len));
     if inside {
-        return Gate::Retry("a game thread stood inside the code to be changed");
+        return Gate::Retry("a title thread stood inside the code to be changed");
     }
     Gate::Write
 }

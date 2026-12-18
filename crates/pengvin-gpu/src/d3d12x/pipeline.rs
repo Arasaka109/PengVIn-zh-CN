@@ -57,11 +57,14 @@ const STATE_OBJECT_IIDS: [Iid; 4] = [
 
 type CachedSpirv = Arc<Result<Vec<u32>, String>>;
 
-static SHADER_CACHE: OnceLock<Mutex<HashMap<[u8; 32], CachedSpirv>>> = OnceLock::new();
-
-fn shader_cache() -> &'static Mutex<HashMap<[u8; 32], CachedSpirv>> {
-    SHADER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct Translations {
+    entries: HashMap<[u8; 32], (CachedSpirv, u64, Vec<u8>)>,
+    clock: u64,
+    bytes: usize,
 }
+
+static SHADER_CACHE: std::sync::LazyLock<Mutex<Translations>> = std::sync::LazyLock::new(Default::default);
 
 struct Blake3Feed<'a>(&'a mut blake3::Hasher);
 
@@ -120,27 +123,76 @@ fn shader_hash(code: &[u8], opts: &SpirvTranslateOptions) -> [u8; 32] {
 pub(crate) fn translate_cached(code: &[u8], opts: &SpirvTranslateOptions) -> CachedSpirv {
     let key = shader_hash(code, opts);
     {
-        let cache = shader_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&key) {
+        let mut cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clock += 1;
+        let tick = cache.clock;
+        if let Some((hit, last, _)) = cache.entries.get_mut(&key) {
+            *last = tick;
             return hit.clone();
         }
     }
-    let result = backend::translate_gfx10_to_spirv(code, opts);
+    let mut bindings = Vec::new();
+    let result = unpatched(code, opts, &key).map(|mut module| {
+        if !module.literal_samplers.is_empty()
+            && let Some(vk) = backend::get()
+        {
+            for literal in &module.literal_samplers {
+                if let Some(slot) = vk.descriptors.literal_sampler_slot(literal.ssharp, literal.compare) {
+                    for word in literal.ssharp {
+                        bindings.extend_from_slice(&word.to_le_bytes());
+                    }
+                    bindings.extend_from_slice(&slot.to_le_bytes());
+                    bindings.push(u8::from(literal.compare));
+                    module.words[literal.word_offset] = slot;
+                }
+            }
+        }
+        module.words
+    });
+    let size = result.as_ref().map_or(0, |words| words.len() * 4);
     let arc = Arc::new(result);
-    let mut cache = shader_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 256 {
-        cache.clear();
+    let mut cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((hit, _, _)) = cache.entries.get(&key) {
+        return hit.clone();
     }
-    cache.entry(key).or_insert_with(|| arc.clone()).clone()
+    let budget = super::objects::warm::memory_budget();
+    while cache.entries.len() >= 512 || cache.bytes + size > budget {
+        let Some((&old, _)) = cache.entries.iter().min_by_key(|(_, (_, tick, _))| tick) else {
+            break;
+        };
+        if let Some((old, _, _)) = cache.entries.remove(&old) {
+            cache.bytes -= old.as_ref().as_ref().map_or(0, |words| words.len() * 4);
+        }
+    }
+    let tick = cache.clock;
+    if size <= budget {
+        cache.entries.insert(key, (arc.clone(), tick, bindings));
+        cache.bytes += size;
+    }
+    arc
 }
 
-type CachedCompiled = Arc<Result<pengvin_shader::CompiledShader, String>>;
+pub(super) fn bindings(recipe: &[u8; 32], words: &CachedSpirv) -> Option<Vec<u8>> {
+    let cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (found, _, slots) = cache.entries.get(recipe)?;
+    Arc::ptr_eq(found, words).then(|| slots.clone())
+}
 
-/// Not cached: the precompile's looks at stage sizes, largest first, would fill the cache's 256
-/// entries with up to 3 GiB of SPIR-V cleared before the builds asked again (#1562). Unpatched:
-/// a look only sizes, and must leave the literal sampler slots to the build.
+type CachedCompiled = Arc<Result<super::object_store::translation::Module, String>>;
+
+fn unpatched(
+    code: &[u8],
+    opts: &SpirvTranslateOptions,
+    key: &[u8; 32],
+) -> Result<super::object_store::translation::Module, String> {
+    let catalog = backend::initialized().and_then(|vk| vk.object_store.catalog.as_ref());
+    super::object_store::translation::Module::translate(catalog, key, || {
+        backend::translate_gfx10_unpatched_compiled(code, opts)
+    })
+}
+
 fn translate_once(code: &[u8], opts: &SpirvTranslateOptions) -> CachedCompiled {
-    Arc::new(backend::translate_gfx10_unpatched_compiled(code, opts))
+    Arc::new(unpatched(code, opts, &shader_hash(code, opts)))
 }
 
 fn stage_size(input: &StageInput, code: &[u8], opts: &SpirvTranslateOptions) -> Option<StageSize> {
@@ -1995,8 +2047,9 @@ pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
 
 fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl FnOnce() -> [u8; 32]) {
     probe_stages(stages);
-    keep_after_title(stages);
-    let mut variant = Some(variant);
+    let key = variant();
+    keep_after_title(stages, key);
+    let mut variant = Some(|| key);
     let mut journal: Option<(String, &'static str)> = None;
     for stage in stages {
         MISSES.note(stage.made, stage.took);
@@ -2031,17 +2084,30 @@ fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl
 /// A stage the title's thread had to make (`Compiled`, or `DeltaBinary` or `Shared` under a new key) is
 /// written to the object store on a compiler worker, so the next start finds it as `Binary`.
 /// The precompile cannot rebuild these: they come from programs it has no source for (#1576).
-fn keep_after_title(stages: &[MadeStage]) {
-    let keep: Vec<MadeStage> = stages.iter().filter(|stage| kept_after_title(stage.made)).cloned().collect();
-    if keep.is_empty() {
+fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
+    let Some((phase, position)) = super::objects::warm::observe(variant) else {
         return;
-    }
-    crate::d3d12x::compiler::submit_later(move || {
+    };
+    let objects: Vec<_> = stages.iter().map(|s| *s.object.key()).collect();
+    let mut waits: Vec<_> = stages
+        .iter()
+        .map(|s| (*s.object.key(), s.took.as_micros() as u64))
+        .collect();
+    waits.push((variant, waits.iter().map(|(_, us)| us).sum()));
+    let keep: Vec<MadeStage> = stages
+        .iter()
+        .filter(|stage| stage.object.unstored() && kept_after_title(stage.made))
+        .cloned()
+        .collect();
+    super::objects::warm::keep_binary(move || {
         let Some(vk) = backend::get().filter(|vk| vk.keeps_objects()) else {
             return;
         };
         if let Err(why) = store_objects(vk, &keep) {
             tracing::warn!(%why, "a stage the title's thread made was not stored: the next start makes it again");
+        } else if let Some(catalog) = &vk.object_store.catalog {
+            catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
+            catalog.learn(phase, position, &waits);
         }
     });
 }
@@ -2084,6 +2150,9 @@ struct ComputeMaker<'a> {
 }
 
 impl objects::Maker for ComputeMaker<'_> {
+    fn device(&self) -> Option<&backend::VkBackend> {
+        Some(self.vk)
+    }
     fn create(&self, desc: &ShaderObjectDesc) -> Result<crate::vk::ffi::VkShaderEXT, String> {
         self.vk.create_shader_object(desc).map_err(|error| {
             const VK_ERROR_UNKNOWN: i32 = -13;
@@ -2277,6 +2346,10 @@ fn store_objects(vk: &backend::VkBackend, stages: &[MadeStage]) -> Result<(), St
     }
     for stage in stages {
         let key = stage.object.key();
+        super::object_store::catalog::observe(*key);
+        if stage.made == Made::Compiled && !stage.object.unstored() {
+            continue;
+        }
         let in_store = !stage.object.unstored() && vk.object_is_stored(key);
         if !needs_storing(stage.made, in_store) {
             continue;

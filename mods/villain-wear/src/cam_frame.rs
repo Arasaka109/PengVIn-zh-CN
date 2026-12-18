@@ -1,7 +1,7 @@
 //! Where the section camera looks for each view: a body point of the framed ped and the angle, distance and lens
 //! (Modmee 0.26.2 creator.inc cc_cam_view numbers: pitch 2/4/6/14/20 degrees and distance 1.0/1.9/3.7/2.2/1.5 m for
 //! face/upper/whole/legs/feet, lens 32 degrees; the closer views are ours). Body points come from the ped's bones by
-//! name (ENTITY natives on the script thread); a bone the game does not answer for falls back to a fixed height over
+//! name (ENTITY natives on the script thread); a bone the title does not answer for falls back to a fixed height over
 //! the ped's position, so a view never fails for a missing bone.
 
 use crate::preview_copy::H;
@@ -34,7 +34,7 @@ fn v3(r: &[u64]) -> [f32; 3] {
     [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)]
 }
 
-/// A bone's world position, if the game names it and it lies near the ped (a wrong answer is never framed).
+/// A bone's world position, if the title names it and it lies near the ped (a wrong answer is never framed).
 fn bone(h: H, id: u32, near: [f32; 3]) -> Option<[f32; 3]> {
     let i = invoke(GET_PED_BONE_INDEX, &[h.0, h.1, u64::from(id)])?[0] as u32 as i32;
     if i < 0 {
@@ -56,6 +56,9 @@ const SKEL_R_HAND: u32 = 0xB35ABA83;
 const SKEL_L_FOREARM: u32 = 0x052EA8FA;
 const EARRIG_L_LOBE: u32 = 0xD72E561E;
 const EARRIG_R_LOBE: u32 = 0x3C93EA81;
+/// fb_l_eyeball (findings/CE table) and fb_r_eyeball (joaat32, same function as the table's hashes).
+const FB_L_EYEBALL: u32 = 0x28FCAB60;
+const FB_R_EYEBALL: u32 = 0x67904650;
 
 /// The next joint down a limb bone (its other end) and the fraction along the bone to aim at.
 /// Upper arm aims closer to the shoulder (0.3) so shoulder/upper-arm tattoos do not drop into the elbow.
@@ -83,6 +86,25 @@ fn mid(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn up(p: [f32; 3], dz: f32) -> [f32; 3] {
     [p[0], p[1], p[2] + dz]
+}
+
+/// `head` moved along the ped's left-right axis onto the midpoint of the eyes (the nose line). `front` is the ped's
+/// forward angle; its right is `front - 90 degrees`. Unchanged when an eye is not found or the shift is over 10 cm
+/// (a bad bone read).
+fn nose_line<F>(head: [f32; 3], front: f32, bone_pos: &F) -> [f32; 3]
+where
+    F: Fn(u32) -> Option<[f32; 3]>,
+{
+    let (Some(l), Some(r)) = (bone_pos(FB_L_EYEBALL), bone_pos(FB_R_EYEBALL)) else {
+        return head;
+    };
+    let side = [front.sin(), -front.cos()];
+    let mid = [(l[0] + r[0]) * 0.5 - head[0], (l[1] + r[1]) * 0.5 - head[1]];
+    let d = mid[0] * side[0] + mid[1] * side[1];
+    if !d.is_finite() || d.abs() > 0.10 {
+        return head;
+    }
+    [head[0] + side[0] * d, head[1] + side[1] * d, head[2]]
 }
 
 /// The hair card's turn from straight ahead (positive = towards the ped's left as seen by the camera's heading).
@@ -187,6 +209,13 @@ where
                 .filter(|&d| d.is_finite() && d > 0.2 && d < 4.0)
                 .or_else(|| aim_dist_ok.then_some(aim_dist));
             if let Some(dist) = dist {
+                if (aim_bone == SKEL_L_FOOT || aim_bone == SKEL_R_FOOT) && dist <= 0.52 {
+                    let sign = if aim_bone == SKEL_L_FOOT { 1.0 } else { -1.0 };
+                    let target = [p[0] + front.cos() * 0.13, p[1] + front.sin() * 0.13, p[2] + dz_ovr - 0.05];
+                    let head = front + deg(22.0 * sign);
+                    let side = if capture_centred { 0.0 } else { 0.10 };
+                    return (Framing { target, front, head, pitch: deg(38.0), dist: 0.38, fov: 32.0, side }, None);
+                }
                 let head = front + ovr.map_or(0.0, |(az, _, _, _)| az);
                 return (Framing { target: up(p, dz_ovr), front, head, pitch: deg(4.0), dist, fov: 32.0, side: 0.12 }, None);
             }
@@ -197,24 +226,27 @@ where
     // Nails close-up: frame the left hand's fingers & nails from outer-front (owner 12-14: overhead 85 deg on
     // mid(L, R) framed her head/back/ass because the two hands sit ~0.5 m apart). Extrapolating forearm -> hand
     // by 1.32 lands ~8 cm past the wrist directly on the fingertips in any pose.
-    if view == View::Nails || nails_capture {
+    // owner 12-17 card review: all 157 nail cards of the 12-17 run framed only the ground (the fingertip
+    // extrapolation and the 78 degree side angle aim past the hand of the standing still pose), while the hand view's
+    // own framing below showed the left hand and its nails sharp on every hand tattoo card; nail cards use it.
+    if view == View::Nails || (nails_capture && view != View::Hand) {
         let capture = nails_capture || capture_centred;
         let hand_tip = |hand: Option<[f32; 3]>, forearm: Option<[f32; 3]>| {
             hand.map(|hd| match forearm {
-                Some(fa) => lerp(fa, hd, 1.32),
+                Some(fa) => lerp(fa, hd, 1.35),
                 None => up(hd, -0.07),
             })
         };
         let (target, az_deg) = if let Some(t) = hand_tip(bone_pos(SKEL_L_HAND), bone_pos(SKEL_L_FOREARM)) {
-            (t, 45.0f32)
+            (t, 78.0f32)
         } else if let Some(t) = hand_tip(bone_pos(SKEL_R_HAND), bone_pos(0xB409_B89D)) {
-            (t, -45.0f32)
+            (t, -78.0f32)
         } else {
-            (up(pelvis(), 0.0), 45.0f32)
+            (up(pelvis(), 0.0), 78.0f32)
         };
-        let dist = if capture { 0.30 } else { 0.38 };
+        let dist = if capture { 0.34 } else { 0.38 };
         return (
-            Framing { target, front, head: front + deg(az_deg), pitch: deg(15.0), dist, fov: 32.0, side: if capture { 0.0 } else { 0.12 } },
+            Framing { target, front, head: front + deg(az_deg), pitch: deg(28.0), dist, fov: 32.0, side: if capture { 0.0 } else { 0.12 } },
             Some((target, 0.10, dist, capture)),
         );
     }
@@ -222,12 +254,19 @@ where
         // owner 12-12 parlor trace: the parlor's face and eyebrow cameras frame the face at the equivalent of 0.45-0.55 m at
         // our 32 degree lens ("also a good face camera"); was 0.40 (too tight on eyebrows/nose jewelry, 12-14)
         // owner 12-12: "face sculpt camera is just a bit too low": aimed at the head bone (was 4 cm under it)
+        // owner 12-16 ("still swaying side to side, center on her nose"): the head bone sits behind the face, so its
+        // side-to-side sway does not match the nose; the target moves sideways onto the line between the eyes (the
+        // nose line), keeping the head bone's height and depth so the card size stays the same
+        View::Face if capture_centred => (nose_line(head_b(), front, bone_pos), front, deg(2.0), 0.58, 0.0),
         View::Face => (head_b(), front, deg(2.0), 0.50, 0.08),
         // card capture (owner 12-13: "head-on isn't capturing the actual hairstyle very well"): a three-quarter view
         // from the side the face turns to, so the hair's sides and back show. Owner 12-14 ("zoomed hair cards look
         // awful"): HAIR_CARD_DIST_M brings the head from ~40% to ~70% of the card height.
         View::Head if capture_centred => (up(head_b(), 0.075), front + deg(HAIR_CARD_TURN_DEG), deg(6.0), HAIR_CARD_DIST_M, 0.2),
         View::Head => (up(head_b(), 0.04), front, deg(4.0), 1.3, 0.2),
+        // owner 12-17 card review: hat cards aimed at the hat left the top third sky and cut the face at the chin;
+        // cards aim 10 cm lower so the hat and the whole face fill the card
+        View::Hat if capture_centred => (up(head_b(), 0.04), front, deg(12.0), 1.1, 0.0),
         View::Hat => (up(head_b(), 0.14), front, deg(12.0), 1.1, 0.18),
         // Fix tattoofacetemplert / right-side ear views with bone=0: pick EARRIG_R_LOBE when facing right,
         // and avoid adding +70 deg on top of an explicit facing or parlor azimuth override.
@@ -304,7 +343,7 @@ where
             };
             (t, front, deg(8.0), 0.65, 0.0)
         }
-        View::Hand => (bone_pos(SKEL_L_HAND).unwrap_or(up(at, 0.0)), front + deg(60.0), deg(15.0), 0.6, 0.12),
+        View::Hand => (bone_pos(SKEL_L_HAND).unwrap_or(up(at, 0.0)), front + deg(60.0), deg(15.0), 0.6, if nails_capture { 0.0 } else { 0.12 }),
         View::Hips => (pelvis(), front, deg(6.0), 1.6, 0.2),
         View::PelvisClose => (up(pelvis(), -0.15), front, deg(6.0), 0.62, 0.08),
         View::Tail => (up(pelvis(), -0.04), front + deg(150.0), deg(10.0), 1.45, 0.16),
@@ -413,17 +452,47 @@ mod hair_card_tests {
     }
 
     #[test]
+    fn hat_cards_aim_low_enough_for_the_face() {
+        let (menu, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hat, 0, None, None, 0.0, false, false, false, false, &stub_bones);
+        let (card, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hat, 0, None, None, 0.0, true, false, false, false, &stub_bones);
+        assert!((menu.target[2] - card.target[2] - 0.10).abs() < 1e-4, "{:?} {:?}", menu.target, card.target);
+        assert_eq!(card.side, 0.0);
+    }
+
+    #[test]
     fn turntable_view_offset_preserved_for_non_front_views() {
         let (hand, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hand, 0, None, None, 0.0, false, false, false, false, &stub_bones);
         assert!((hand.head - hand.front - 60.0f32.to_radians()).abs() < 1e-4);
         let (tail, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Tail, 0, None, None, 0.0, false, false, false, false, &stub_bones);
         assert!((tail.head - tail.front - 150.0f32.to_radians()).abs() < 1e-4);
         let (nails, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Nails, 0, None, None, 0.0, false, false, false, false, &stub_bones);
-        assert!((nails.head - nails.front - 45.0f32.to_radians()).abs() < 1e-4);
+        assert!((nails.head - nails.front - 78.0f32.to_radians()).abs() < 1e-4);
         assert!((nails.dist - 0.38).abs() < 1e-4);
-        // Capture nails frames closer (0.30 m) on extrapolated fingertips past wrist.
-        let (nails_cap, _) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hand, 0, None, None, 0.0, true, false, false, true, &stub_bones);
-        assert!((nails_cap.dist - 0.30).abs() < 1e-4);
-        assert!(nails_cap.target[2] < 0.90, "extrapolates down past wrist onto fingertips");
+        // Nail cards use the hand view's framing, centred (owner 12-17: the 0.34 m fingertip close-up framed only ground)
+        let (nails_cap, info) = compute_framing([0.0, 0.0, 1.0], 0.5, View::Hand, 0, None, None, 0.0, true, false, false, true, &stub_bones);
+        assert!((nails_cap.dist - hand.dist).abs() < 1e-4 && (nails_cap.head - hand.head).abs() < 1e-4, "{nails_cap:?}");
+        assert_eq!(nails_cap.target, hand.target, "aimed at the left hand bone itself");
+        assert_eq!(nails_cap.side, 0.0, "centred on the card");
+        assert!(info.is_none());
+    }
+}
+
+#[cfg(test)]
+mod nose_line_tests {
+    use super::*;
+
+    #[test]
+    fn face_target_follows_the_nose_sideways_only() {
+        // ped heading 0: forward +y, front = 90 deg; eyes 8 cm ahead of the head bone and 3 cm to its right
+        let front = std::f32::consts::FRAC_PI_2;
+        let head = [0.0, 0.0, 1.6];
+        let bones = |b: u32| match b {
+            FB_L_EYEBALL => Some([0.0, 0.08, 1.62]),
+            FB_R_EYEBALL => Some([0.06, 0.08, 1.62]),
+            _ => None,
+        };
+        let t = nose_line(head, front, &bones);
+        assert!((t[0] - 0.03).abs() < 1e-5 && t[1].abs() < 1e-5 && t[2] == 1.6, "{t:?}");
+        assert_eq!(nose_line(head, front, &|_| None), head);
     }
 }

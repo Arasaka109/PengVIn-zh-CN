@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+zstd = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pengvin-probe.workspace = true
 libdeflater.workspace = true

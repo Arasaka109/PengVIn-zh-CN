@@ -1,5 +1,5 @@
 //! Fur hostility, pure part (host-tested in dll/probe-pure). Owner rules 12-11 (findings/DL-fur-hostility.md): while
-//! the REAL player wears any item of `villain-wear-furry.tsv` (worn by Wear or by the game; never the preview copy,
+//! the REAL player wears any item of `villain-wear-furry.tsv` (worn by Wear or by the title; never the preview copy,
 //! the parlor ped or menu browsing; paused while the menu is open):
 //! - ordinary NPCs, "mixed reactions": within the NPC radius (default 20 m) and in line of sight, most react (stare /
 //!   insult, cower, flee), about 1 in 4 pick a fist fight, armed peds may draw and attack. Each ped is decided once (the
@@ -33,7 +33,7 @@ pub const MAX_BUSY_NPC: usize = 4;
 pub const MAX_BUSY_COPS: usize = 3;
 /// A record (roll) not seen in the nearby list for this long is forgotten (handles are recycled).
 pub const FORGET_MS: u64 = 60_000;
-/// After we gave a star, no new one for this long (the game owns the escalation).
+/// After we gave a star, no new one for this long (the title owns the escalation).
 pub const STAR_GAP_MS: u64 = 10_000;
 
 /// Render-config switches (villain-wear-render.txt). The NPC / police toggles and radii are live values from the
@@ -120,7 +120,7 @@ pub enum Reaction {
     Flee,
     /// A fist fight (unarmed ped, TASK_COMBAT_PED).
     Fight,
-    /// An armed ped draws and attacks (TASK_COMBAT_PED; the game picks the weapon).
+    /// An armed ped draws and attacks (TASK_COMBAT_PED; the title picks the weapon).
     Armed,
     /// A cop approaches and turns hostile (TASK_COMBAT_PED).
     Harass,
@@ -190,7 +190,7 @@ pub struct Cand {
     pub cop: bool,
     /// Armed with a gun (IS_PED_ARMED).
     pub armed: bool,
-    /// Already fighting the player (left to the game).
+    /// Already fighting the player (left to the title).
     pub in_combat: bool,
     /// The preview copy or the parlor ped (never ours to touch).
     pub ours: bool,
@@ -451,7 +451,7 @@ impl Machine {
             }
             for &(c, _) in seen.iter().filter(|(_, k)| *k == class) {
                 if c.in_combat {
-                    continue; // already fighting the player: the game's
+                    continue; // already fighting the player: the title's
                 }
                 let seed = self.seed;
                 let i = match self.recs.iter().position(|r| r.h == c.h) {
@@ -641,7 +641,7 @@ mod tests {
         // no cop: no star, whatever the NPCs do
         let acts = m.plan(&cfg, &scan(0, &[Cand::street(A, 3.0)]));
         assert!(!acts.contains(&Act::SetWanted(1)));
-        // already wanted: the game escalates, we add nothing
+        // already wanted: the title escalates, we add nothing
         let acts = m.plan(&cfg, &Scan { wanted: Some(2), ..scan(100, &[cop(B, 10.0, true)]) });
         assert!(!acts.contains(&Act::SetWanted(1)));
         // unreadable wanted level: no star

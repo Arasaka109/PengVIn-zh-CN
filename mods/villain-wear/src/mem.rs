@@ -87,6 +87,25 @@ fn snapshot_stale(age_ms: u64, hit: bool) -> bool {
     age_ms >= SNAPSHOT_MAX_AGE_MS || (!hit && age_ms >= SNAPSHOT_MISS_MIN_AGE_MS)
 }
 
+/// What `snapshot_of` does with the shared snapshot it found.
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotAction {
+    /// Answer from it as is.
+    Answer,
+    /// Answer from it now and read `/proc/self/maps` again off-thread.
+    AnswerAndRefresh,
+    /// Read `/proc/self/maps` here, then answer (a miss on an old snapshot).
+    ReadNow,
+}
+
+fn snapshot_action(age_ms: u64, hit: bool) -> SnapshotAction {
+    match (snapshot_stale(age_ms, hit), hit) {
+        (false, _) => SnapshotAction::Answer,
+        (true, true) => SnapshotAction::AnswerAndRefresh,
+        (true, false) => SnapshotAction::ReadNow,
+    }
+}
+
 static SNAPSHOT: std::sync::Mutex<Option<(Instant, std::sync::Arc<Vmas>)>> = std::sync::Mutex::new(None);
 static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -98,9 +117,13 @@ fn trigger_async_refresh() {
     if std::thread::Builder::new()
         .name("vw-vmas-refresh".into())
         .spawn(|| {
+            let started = Instant::now();
             if let Some(fresh) = Vmas::read() {
                 if let Ok(mut g) = SNAPSHOT.lock() {
-                    *g = Some((Instant::now(), std::sync::Arc::new(fresh)));
+                    // a read the script thread made while this one ran is newer: keep it
+                    if g.as_ref().is_none_or(|(at, _)| *at < started) {
+                        *g = Some((Instant::now(), std::sync::Arc::new(fresh)));
+                    }
                 }
             }
             REFRESHING.store(false, Release);
@@ -116,7 +139,16 @@ fn snapshot_of(address: usize) -> Option<(usize, usize, bool, bool)> {
     let cur = SNAPSHOT.lock().ok().and_then(|g| g.clone());
     if let Some((at, v)) = &cur {
         let found = v.of(address);
-        if !snapshot_stale(now.duration_since(*at).as_millis() as u64, found.is_some()) {
+        let age = now.duration_since(*at).as_millis() as u64;
+        let action = snapshot_action(age, found.is_some());
+        if action == SnapshotAction::Answer {
+            return found;
+        }
+        // an old snapshot that still holds the address answers now and is read again off-thread: the synchronous
+        // read cost 45-50 ms on the script thread about once a second (12-17 log). Writes run behind the fault
+        // guard, so a mapping that changed since is refused safely. Only a miss reads again here.
+        if action == SnapshotAction::AnswerAndRefresh {
+            trigger_async_refresh();
             return found;
         }
     }
@@ -128,9 +160,28 @@ fn snapshot_of(address: usize) -> Option<(usize, usize, bool, bool)> {
     found
 }
 
+/// Tests: memory they just allocated is not in an older snapshot, and a miss right after a read does not read again.
+#[cfg(test)]
+pub(crate) fn read_snapshot_now() {
+    if let (Some(fresh), Ok(mut g)) = (Vmas::read(), SNAPSHOT.lock()) {
+        *g = Some((Instant::now(), std::sync::Arc::new(fresh)));
+    }
+}
+
 /// Returns a shared snapshot of `/proc/self/maps`, refreshing off-thread when older than
 /// `SNAPSHOT_MAX_AGE_MS` (1 s) so `mesh_patch` never stalls the script thread for 50-80 ms
 /// parsing ~75,000 mappings.
+/// The shared snapshot, read again off-thread when it is older than `max_ms` (the mesh patch right after a dress: the
+/// streamed blocks of a new piece are in no older snapshot, and a 1 s old one held fursuits back; owner 12-17).
+pub fn vmas_snapshot_within(max_ms: u64) -> Option<std::sync::Arc<Vmas>> {
+    if let Some((at, _)) = SNAPSHOT.lock().ok().and_then(|g| g.clone()) {
+        if Instant::now().duration_since(at).as_millis() >= u128::from(max_ms) {
+            trigger_async_refresh();
+        }
+    }
+    vmas_snapshot()
+}
+
 pub fn vmas_snapshot() -> Option<std::sync::Arc<Vmas>> {
     let now = Instant::now();
     if let Some((at, v)) = SNAPSHOT.lock().ok().and_then(|g| g.clone()) {
@@ -242,6 +293,21 @@ pub fn vmas(writable_only: bool) -> Vec<(usize, usize)> {
     out
 }
 
+/// Every mapped range, whatever its protection (reserved `---p` ranges included): for finding address space that is free.
+pub fn mapped_ranges() -> Vec<(usize, usize)> {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return Vec::new();
+    };
+    let mut out: Vec<(usize, usize)> = maps
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.split_once('-'))
+        .filter_map(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)))
+        .filter(|&(lo, hi)| hi > lo)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 pub fn current_tid() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
@@ -265,7 +331,24 @@ mod snapshot_tests {
     #[test]
     fn an_old_snapshot_or_a_miss_reads_again() {
         assert!(snapshot_stale(1000, true));
-        assert!(snapshot_stale(5, false), "new memory the game just mapped is found on a miss");
+        assert!(snapshot_stale(5, false), "new memory the title just mapped is found on a miss");
+    }
+
+    #[test]
+    fn an_old_snapshot_that_holds_the_address_answers_and_only_a_miss_reads_here() {
+        use SnapshotAction::*;
+        for (age, hit, want) in [
+            (0, true, Answer),
+            (999, true, Answer),
+            (0, false, Answer),
+            (4, false, Answer),
+            (1000, true, AnswerAndRefresh),
+            (60_000, true, AnswerAndRefresh),
+            (5, false, ReadNow),
+            (1000, false, ReadNow),
+        ] {
+            assert_eq!(snapshot_action(age, hit), want, "age {age} ms, hit {hit}");
+        }
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Do not disturb while the Villain Wear menu is open or a card-capture photo session runs (owner 12-11: "Why am I
 //! getting a phone call while in this menu, we should have some kind of stop in place for that"; also texts and
-//! notifications). Pure decisions only; the game side is `dnd.rs`. Std only, host-tested by `dll/probe-pure/`.
+//! notifications). Pure decisions only; the title side is `dnd.rs`. Std only, host-tested by `dll/probe-pure/`.
 //!
 //! Config (villain-wear-render.txt):
 //! * `menu_do_not_disturb = on|off` (default on): the master switch, sets both below.
 //! * `menu_block_calls = on|off` (default: the master): an incoming call is declined while the menu is open.
-//! * `menu_block_notifications = on|off` (default: the master): the game's HUD (notifications, help text, texts'
+//! * `menu_block_notifications = on|off` (default: the master): the title's HUD (notifications, help text, texts'
 //!   pop-ups, minimap) is switched off while the menu is open and back on at close, only when it was on and only by
 //!   us (`Act::HudOff` / `Act::HudOn`); the message queue is watched and counted. Nothing is deferred (no native that
 //!   defers was found: see `dnd.rs`); texts stay in the phone.
@@ -21,7 +21,7 @@
 pub const NO_STATE: i32 = -1;
 /// A call that is still there this long after a decline is declined again.
 pub const RETRY_MS: u64 = 1_000;
-/// Declines per call before it is left alone (a call the game insists on: a mission's).
+/// Declines per call before it is left alone (a call the title insists on: a mission's).
 pub const MAX_DECLINES: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub const RING_FOCUS: std::ops::Range<f32> = 0.6..0.8;
 /// One reject try a second.
 pub const TRY_MS: u64 = 1_000;
 
-/// One way of rejecting (game side in dnd.rs). UNVERIFIED which works: each is tried and its effect logged.
+/// One way of rejecting (title side in dnd.rs). UNVERIFIED which works: each is tried and its effect logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Try {
     /// PAD::SET_CONTROL_VALUE_NEXT_FRAME(0, INPUT_CELLPHONE_CANCEL by hash 0x43D3B373, 1.0).
@@ -102,20 +102,20 @@ pub enum Try {
     CancelByIndex,
     /// AUDIO::STOP_SCRIPTED_CONVERSATION(id, false, false): the conversation id is not known, small ids are tried.
     StopConv(i32),
-    /// STOP_SCRIPTED_CONVERSATION with every id read from the game's conversation list that was not there when
-    /// do-not-disturb began (`new_conversations`; the list layout is verified from the game's own lookup, see dnd.rs).
+    /// STOP_SCRIPTED_CONVERSATION with every id read from the title's conversation list that was not there when
+    /// do-not-disturb began (`new_conversations`; the list layout is verified from the title's own lookup, see dnd.rs).
     StopListed,
-    /// The game reads the cancel inputs as held for `PAD_CANCEL_MS` (input/hooks.rs: pad B, SDL east, Backspace).
+    /// The title reads the cancel inputs as held for `PAD_CANCEL_MS` (input/hooks.rs: pad B, SDL east, Backspace).
     PadCancel,
 }
 
 /// How long one PadCancel holds the cancel inputs (a few frames).
 pub const PAD_CANCEL_MS: u64 = 150;
 
-/// One entry of the game's conversation list: (id at +0x188, state at +0x19c, owner script thread at +0x1c4).
+/// One entry of the title's conversation list: (id at +0x188, state at +0x19c, owner script thread at +0x1c4).
 pub type ConvEntry = (u32, u32, u32);
 
-/// Ended states (the game's lookup skips them: `state & !1 == 8`).
+/// Ended states (the title's lookup skips them: `state & !1 == 8`).
 pub fn conv_ended(state: u32) -> bool {
     state & !1 == 8
 }
@@ -208,16 +208,16 @@ pub fn wanted(cfg: Config, menu_open: bool, photo_session: bool) -> bool {
     cfg.any() && (menu_open || photo_session)
 }
 
-/// One tick's reading of the game. None = that read failed or was not offered (it then changes nothing).
+/// One tick's reading of the title. None = that read failed or was not offered (it then changes nothing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Obs {
     /// _GET_MOBILE_PHONE_STATE_FOR_PED(player).
     pub phone_state: Option<i32>,
     /// _IS_PED_MOBILE_PHONE_ACTIVE(player).
     pub phone_active: Option<bool>,
-    /// _IS_UI_MESSAGE_QUEUE_EMPTY(): the game's on-screen message queue (notifications, help, texts' pop-ups).
+    /// _IS_UI_MESSAGE_QUEUE_EMPTY(): the title's on-screen message queue (notifications, help, texts' pop-ups).
     pub queue_empty: Option<bool>,
-    /// The game's HUD enable flag (the byte HUD::_SET_HUD_ENABLED writes).
+    /// The title's HUD enable flag (the byte HUD::_SET_HUD_ENABLED writes).
     pub hud_enabled: Option<bool>,
 }
 
@@ -247,7 +247,7 @@ struct Episode {
     queue_was_empty: Option<bool>,
     /// The HUD was switched off by us (it was on when do-not-disturb started): it goes back on at the end.
     hud_ours: bool,
-    /// The game switched the HUD back on while ours was off (switched off again each time).
+    /// The title switched the HUD back on while ours was off (switched off again each time).
     hud_reasserted: u32,
 }
 
@@ -366,10 +366,10 @@ impl Dnd {
             ep.hud_reasserted += 1;
             acts.push(Act::HudOff);
             if ep.hud_reasserted == 1 || ep.hud_reasserted % 20 == 0 {
-                acts.push(Act::Log("phone_hud_reasserted", format!("n={} (the game switched the HUD on; off again)", ep.hud_reasserted)));
+                acts.push(Act::Log("phone_hud_reasserted", format!("n={} (the title switched the HUD on; off again)", ep.hud_reasserted)));
             }
         }
-        // notifications: counted when the game's message queue fills while the menu is open
+        // notifications: counted when the title's message queue fills while the menu is open
         if cfg.notices {
             if let Some(empty) = o.queue_empty {
                 if ep.queue_was_empty == Some(true) && !empty {

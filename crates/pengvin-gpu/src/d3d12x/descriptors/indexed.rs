@@ -561,6 +561,7 @@ impl Slots {
 #[derive(Default)]
 struct KeptFile {
     file: Option<std::fs::File>,
+    backup: Option<std::path::PathBuf>,
     next_slot: u32,
     pending: BTreeMap<u32, LiteralKey>,
     stopped: Option<fn()>,
@@ -576,7 +577,11 @@ impl KeptFile {
             // each slot must survive a crash before the next one is written
             let written = file
                 .write_all(&literal_record(key))
-                .and_then(|()| file.sync_data());
+                .and_then(|()| file.sync_data())
+                .and_then(|()| match &self.backup {
+                    Some(path) => checkpoint(path, file),
+                    None => Ok(()),
+                });
             if let Err(e) = written {
                 tracing::warn!(err = %e, "indexed descriptors: literal samplers no longer kept");
                 self.stop();
@@ -721,7 +726,7 @@ impl IndexedDescriptors {
         let path = crate::d3d12x::object_store::shaders_dir().join(LITERALS_FILE);
         let literals = Some(LiteralFile {
             path: &path,
-            lost: crate::d3d12x::object_store::forget,
+            lost: crate::d3d12x::object_store::new_sampler_generation,
             held_elsewhere: crate::d3d12x::object_store::forget_here,
             stopped: crate::d3d12x::object_store::stop_keeping,
         });
@@ -784,6 +789,7 @@ impl IndexedDescriptors {
         );
         *self.ledger.file.get_mut().unwrap_or_else(|e| e.into_inner()) = KeptFile {
             stopped: file.as_ref().map(|_| literals.stopped),
+            backup: Some(literals.path.to_owned()),
             file,
             next_slot: slots.next_literal,
             ..KeptFile::default()
@@ -1347,15 +1353,36 @@ fn literal_records(data: &[u8]) -> Option<&[[u8; LITERAL_RECORD_SIZE]]> {
     Some(&records[..valid])
 }
 
-pub(crate) fn literals_intact(dir: &Path) -> bool {
-    std::fs::read(dir.join(LITERALS_FILE)).is_ok_and(|data| {
-        literal_records(&data).is_some_and(|records| {
-            LITERALS_MAGIC.len() + records.len() * LITERAL_RECORD_SIZE == data.len()
-        })
+fn whole(data: &[u8]) -> bool {
+    literal_records(data).is_some_and(|records| {
+        LITERALS_MAGIC.len() + records.len() * LITERAL_RECORD_SIZE == data.len()
+            && records.len() <= (LITERAL_SAMPLERS - FIRST_LITERAL_SLOT) as usize
     })
 }
 
-/// Begins the file again when it is missing or not one and cuts a torn last record, once `lost` has made the programs that read the slots go; a file this run cannot open or lock is left to another run.
+fn checkpoint(path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0; file.metadata()?.len() as usize];
+    file.read_exact_at(&mut bytes, 0)?;
+    let mut copy = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    copy.write_all(blake3::hash(&bytes).as_bytes())?;
+    copy.write_all(&bytes)?;
+    copy.as_file().sync_data()?;
+    copy.persist(path.with_extension("backup"))?;
+    Ok(())
+}
+
+fn backup(path: &Path) -> Option<Vec<u8>> {
+    let copy = std::fs::read(path.with_extension("backup")).ok()?;
+    let (checksum, bytes) = copy.split_first_chunk::<32>()?;
+    (whole(bytes) && blake3::hash(bytes).as_bytes() == checksum).then(|| bytes.to_vec())
+}
+
+pub(crate) fn literals_intact(dir: &Path) -> bool {
+    let path = dir.join(LITERALS_FILE);
+    std::fs::read(&path).is_ok_and(|data| whole(&data) && backup(&path).is_none_or(|copy| data.starts_with(&copy)))
+}
+
 fn open_literals(
     path: &Path,
     lost: fn() -> bool,
@@ -1391,15 +1418,39 @@ fn open_literals(
         }
     }
     let mut data = Vec::new();
-    let read = file.read_to_end(&mut data).is_ok();
-    let Some(records) = literal_records(&data).filter(|_| read) else {
+    if file.read_to_end(&mut data).is_err() {
+        held_elsewhere();
+        return (Vec::new(), None);
+    }
+    if let Some(copy) = backup(path)
+        && (!whole(&data) || !data.starts_with(&copy))
+    {
+        let restored = (|| -> std::io::Result<()> {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&copy)?;
+            file.set_len(copy.len() as u64)?;
+            file.sync_data()
+        })();
+        if restored.is_err() {
+            held_elsewhere();
+            return (Vec::new(), None);
+        }
+        tracing::info!(
+            slots = (copy.len() - LITERALS_MAGIC.len()) / LITERAL_RECORD_SIZE,
+            "restored literal sampler positions"
+        );
+        data = copy;
+    }
+    let Some(records) = literal_records(&data) else {
         if !lost() {
             return (Vec::new(), None);
         }
         let begun = (|| {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
-            file.write_all(LITERALS_MAGIC)
+            file.write_all(LITERALS_MAGIC)?;
+            file.sync_data()?;
+            checkpoint(path, &file)
         })();
         return (Vec::new(), begun.is_ok().then_some(file));
     };
@@ -1419,7 +1470,8 @@ fn open_literals(
     }
     let at_end = (|| {
         file.set_len(whole as u64)?;
-        file.seek(SeekFrom::Start(whole as u64))
+        file.seek(SeekFrom::Start(whole as u64))?;
+        checkpoint(path, &file)
     })();
     (kept, at_end.is_ok().then_some(file))
 }

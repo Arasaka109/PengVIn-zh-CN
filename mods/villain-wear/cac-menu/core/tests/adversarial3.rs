@@ -222,7 +222,7 @@ fn refused(ev: &[StudioEvent]) -> bool {
 
 // ---------------------------------------------------------------------------------------------- crash sweeps
 
-/// Open, optionally have the game overwrite the clock, close; killing the process after `budget` effects (world
+/// Open, optionally have the title overwrite the clock, close; killing the process after `budget` effects (world
 /// writes and record save/clear). Returns (world values left behind, effects used, dir).
 fn crashed_run(env: Environment, budget: Option<usize>, drift: bool, dir: &PathBuf) -> (BTreeMap<Facet, FacetValue>, usize) {
     let k = kill(budget);
@@ -530,7 +530,7 @@ fn recover_twice_and_recover_when_not_closed_are_inert() {
 
 #[test]
 fn recover_with_world_drifted_after_the_record() {
-    // premise update: the clock moved on by the game (running, other time) matches neither the original nor the studio value:
+    // premise update: the clock moved on by the title (running, other time) matches neither the original nor the studio value:
     // recovery leaves it alone and reports it (RecoveryRequired, record kept) instead of overwriting it with the recorded original.
     let dir = tmpdir("drift");
     put_record(&dir, 1, 10_000);
@@ -567,7 +567,7 @@ fn recover_other_character_or_model_changes_nothing() {
 
 #[test]
 fn recover_deferred_keeps_record_and_open_afterwards_must_not_clobber_it() {
-    // recover could not ask the game (not ready): Deferred, record kept. If the studio is then opened before recover is retried,
+    // recover could not ask the title (not ready): Deferred, record kept. If the studio is then opened before recover is retried,
     // the new session's ORIGINALs are the still-staged values and the old record is overwritten.
     let dir = tmpdir("deferred");
     put_record(&dir, 1, 10_000);
@@ -778,7 +778,7 @@ fn lease_with_game_not_answering_then_answering_and_close_meanwhile() {
         s.at(WorldInput::Tick, 100_000 + i * LOADING_LEASE_MS);
         assert_eq!(s.sw.phase(), WorldPhase::Yielded, "game silent: nothing may be written");
     }
-    assert!(s.w.writes.len() <= 6, "no writes while the game does not answer");
+    assert!(s.w.writes.len() <= 6, "no writes while the title does not answer");
     let n = s.w.writes.len();
     s.w.subject = Ok(WorldSubject { protagonist: cac_core::WorldProtagonist::Lucia, model_key: 10 });
     s.at(WorldInput::Tick, 100_000 + 6 * LOADING_LEASE_MS);
@@ -790,7 +790,7 @@ fn lease_with_game_not_answering_then_answering_and_close_meanwhile() {
 
 #[test]
 fn leave_while_yielded_for_pose_and_character_reasons() {
-    // pose moved by the game
+    // pose moved by the title
     let mut s = mem_sess();
     s.enter(Environment::CharacterStudio);
     s.w.set_pose_x(900.0);
@@ -801,7 +801,7 @@ fn leave_while_yielded_for_pose_and_character_reasons() {
     // premise update: the skipped position is unresolved: record kept, RecoveryRequired (never a silent Closed)
     assert_eq!(s.sw.phase(), WorldPhase::RecoveryRequired);
     assert!(s.s.rec.is_some());
-    assert_eq!(s.w.vals[&Facet::Pose], FacetValue::Pose(Pose { pos: [900.0, 500.0, 50.0], heading: 0.0 }), "never teleport a player the game moved");
+    assert_eq!(s.w.vals[&Facet::Pose], FacetValue::Pose(Pose { pos: [900.0, 500.0, 50.0], heading: 0.0 }), "never teleport a player the title moved");
     assert!(s.w.is_original(&[Facet::Clock, Facet::Input, Facet::Entities, Facet::Camera, Facet::Weather]).is_ok());
     // another protagonist: no teleport either
     let mut s = mem_sess();
@@ -914,7 +914,7 @@ fn clock_wraparound_original_is_restored_exactly() {
         s.w.vals.insert(Facet::Clock, orig);
         s.enter(Environment::CurrentLocation);
         s.irq(WorldInterrupt::LoadingScreen);
-        // the game overwrote the clock across midnight during the load
+        // the title overwrote the clock across midnight during the load
         s.w.vals.insert(Facet::Clock, FacetValue::Clock { frozen: false, hour: 0, minute: 0, second: 1 });
         s.input(WorldInput::Resume);
         assert_eq!(s.sw.phase(), WorldPhase::Active);

@@ -2,18 +2,18 @@
 //! whole outfits for the edited body, research in findings/CR-outfits.md.
 //!
 //! Sources (CR section 1):
-//! - A: the model's own looks ("kit list"), in the game's order, read live by the DLL with the game's own look routine
+//! - A: the model's own looks ("kit list"), in the title's order, read live by the DLL with the title's own look routine
 //!   and composer (method first shipped by the protagonist-swap mod, Sweet-Victory, GPL-3.0-or-later; Kerosene's
 //!   "Look N" rows, ACDevkit, MIT). B (`_GET_KIT_ENTRIES_FOR_MODEL`) is the same list and is not read separately.
-//! - C: the story (persistent character) outfit of Jason or Lucia, when the game has one stored (VISE natives, MIT).
+//! - C: the story (persistent character) outfit of Jason or Lucia, when the title has one stored (VISE natives, MIT).
 //! D (situational outfits) is not enumerable and E (catalog "Outfits & Uniforms") stays a catalog category.
 //!
-//! An outfit is not a game item: like synthetic add-on presets it gets an id no catalog or metaped record uses
+//! An outfit is not a title item: like synthetic add-on presets it gets an id no catalog or metaped record uses
 //! (`ID_BASE` .. `ID_END`, checked against both catalogs 12-10), which the takeover turns into the outfit's pieces
-//! (`probe_logic::outfit_look` in the DLL). The id never reaches the game.
+//! (`probe_logic::outfit_look` in the DLL). The id never reaches the title.
 //!
-//! Names: the game has no display names for looks (CR: none in the text files), so a card is "Outfit N" with N the
-//! game's own 0-based order (protag-swap's "Outfit" row and Kerosene's "Look N" count the same way), and its subtitle
+//! Names: the title has no display names for looks (CR: none in the text files), so a card is "Outfit N" with N the
+//! title's own 0-based order (protag-swap's "Outfit" row and Kerosene's "Look N" count the same way), and its subtitle
 //! lists the top pieces by name.
 
 use crate::catalog::Catalog;
@@ -30,7 +30,7 @@ pub const ID_END: u32 = 0xfffd_0fff;
 pub const PLACEHOLDER: u32 = ID_END;
 /// Most looks read per model (protag-swap reads up to 128; its README counts 9 to 45 per character).
 pub const MAX_LOOKS: usize = 128;
-/// Most pieces one look holds as the game's composer reports it (protag-swap refuses more than 128).
+/// Most pieces one look holds as the title's composer reports it (protag-swap refuses more than 128).
 pub const MAX_PIECES: usize = 128;
 /// Most story outfits listed.
 pub const MAX_STORY: usize = 4;
@@ -73,7 +73,7 @@ pub enum Source {
     Story { character: u32, outfit: u32 },
 }
 
-/// One whole outfit: its (item, variant) pairs as the game lists them.
+/// One whole outfit: its (item, variant) pairs as the title lists them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: u32,
@@ -95,7 +95,7 @@ impl Entry {
         }
     }
 
-    /// The pieces as (item, variant) with the default variant where the game gave 0 (the Vicky mod's live dress did
+    /// The pieces as (item, variant) with the default variant where the title gave 0 (the Vicky mod's live dress did
     /// the same: variant 0 means the default 0x44E21C90).
     pub fn pairs(&self) -> Vec<(u32, u32)> {
         self.pieces.iter().filter(|(i, _)| *i != 0).map(|&(i, v)| (i, if v == 0 { DEFAULT_PACK } else { v })).collect()

@@ -1437,7 +1437,7 @@ pub(crate) struct VkBackend {
     shader_target: pengvin_shader::Target,
     gfx1151_buffers: bool,
     pub descriptors: crate::d3d12x::descriptors::DescriptorBackend,
-    object_store: crate::d3d12x::object_store::ObjectStore,
+    pub(super) object_store: crate::d3d12x::object_store::ObjectStore,
     families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
     retiler: OnceLock<Option<crate::vk::GpuRetiler>>,
@@ -1806,10 +1806,13 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         ctx.shader_binary_version,
         &object_layout(&descriptors.layout_description()),
     );
-    let object_store = crate::d3d12x::object_store::ObjectStore::open(
-        crate::d3d12x::object_store::resolve_object_store_dir(),
-        identity,
-    );
+    let base = crate::d3d12x::object_store::resolve_object_store_dir();
+    let identity = if ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed {
+        identity.with_samplers(&base)
+    } else {
+        identity
+    };
+    let object_store = crate::d3d12x::object_store::ObjectStore::open(base, identity);
     let shader_families = (shader_target.nvidia_shapes && props.vendorID == 0x10de)
         .then(|| Box::new(families::Families::new(&object_store, identity, props.driverVersion)));
     super::pipeline::load_outputs(object_store.root());

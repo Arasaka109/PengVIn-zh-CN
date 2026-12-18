@@ -595,11 +595,11 @@ fn a_click_opens_the_variations_under_the_row_and_the_card_stays_put() {
     assert_eq!(r.status(), trial, "the switch tries on nothing new under the still pointer");
     let s = r.app.geo().strip.unwrap();
     assert!(s.y * k > after.bottom(), "card 4's strip is under its row");
-    // clicking the open card again closes it
+    // clicking the open card again wears the variation it shows
     r.hover(cols + 1);
     r.click();
-    r.idle(100);
-    assert!(!r.app.geo_has_strip());
+    r.idle(700);
+    assert!(!r.worn_items().is_empty(), "the second click wears the card");
 }
 
 #[test]

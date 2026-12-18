@@ -1,4 +1,4 @@
-//! Shared RGB/HSV spectrum colour wheel, live readout + recents bar, and shade-sorted game swatch deck
+//! Shared RGB/HSV spectrum colour wheel, live readout + recents bar, and shade-sorted title swatch deck
 //! used by both the Hair ("Any colour") panel and the Fur zone colourway picker panel.
 
 use cac_core::fur_palette::{oklab_dist2, PaletteTable, Swatch};
@@ -369,7 +369,7 @@ pub struct SwatchPick {
     pub label: String,
 }
 
-/// Reusable family-filterable, shade-sorted, scrollable game swatch deck.
+/// Reusable family-filterable, shade-sorted, scrollable title swatch deck.
 #[derive(Clone, Debug, Default)]
 pub struct SwatchDeck {
     /// None = All families, Some(family) = single family filter.

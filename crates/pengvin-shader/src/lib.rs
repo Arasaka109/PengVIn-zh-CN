@@ -1,3 +1,4 @@
+pub mod dependencies;
 pub mod dxbc;
 pub mod gfx10;
 pub mod harness;

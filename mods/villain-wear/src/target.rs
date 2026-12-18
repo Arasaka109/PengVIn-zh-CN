@@ -22,7 +22,7 @@
 //! 0xC2AFEF69CD5E1C47, VI_GET_PERSISTENT_CHARACTER 0xCFF4391AEED220A9, _GET_PERSCHAR_PED_INDEX 0x9351E011CE38F58E,
 //! GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS 0x4F1ED7B7E7660CD7.
 //!
-//! UNVERIFIED in game (none of this has run): the managed list layout through VISE; the argument shapes of the
+//! UNVERIFIED in the title (none of this has run): the managed list layout through VISE; the argument shapes of the
 //! perschar natives through VISE; that a frozen person of the world takes the collection apply; that the parked other
 //! lead accepts a live apply (player_wear.rs says "saved, shown when they next appear" when it does not).
 
@@ -123,7 +123,7 @@ pub fn ask(kind: Kind) {
             // a Keep / Play asked for the person before must never land on the next one made
             KEEP.store(false, Release);
             PLAY.store(false, Release);
-            emit("target_asked", &[("kind", kind.tag().into()), ("model", if let Kind::Create(k) = kind { crate::probe_logic::hex64(k) } else { "-".into() })]);
+            emit("target_asked", &[("kind", kind.tag().into()), ("model", kind.made_model().map_or("-".into(), crate::probe_logic::hex64))]);
         }
     }
 }
@@ -182,6 +182,7 @@ pub(crate) fn refuse(kind: Kind, why: &str) {
         Kind::Partner => "The other lead",
         Kind::Nearest => "Nearest NPC",
         Kind::Create(_) => "Create NPC",
+        Kind::Stand(_) => "This character",
     };
     tell(&format!("{what}: not available ({why}). Editing your own character."), false);
     if let Ok(mut w) = WANTED.lock() {
@@ -226,7 +227,7 @@ pub(crate) fn resolve_partner(me: H) -> Result<Partner, &'static str> {
     let partner_exists = partner.is_some_and(exists);
     let partner_model = partner.filter(|_| partner_exists).map_or(0, model_of);
     let partner_char = partner.filter(|_| partner_exists).and_then(char_of);
-    // the story character of that hash, by the game's own table: must be the same ped
+    // the story character of that hash, by the title's own table: must be the same ped
     let perschar_ped = partner_char.filter(|c| *c != 0).and_then(|c| call(nat::GET_PERSISTENT_CHARACTER, &[u64::from(c)])).filter(|r| (r[0] | r[1]) != 0).and_then(|pc| call(nat::GET_PERSCHAR_PED_INDEX, &[pc[0], pc[1]])).map(|r| (r[0], r[1]));
     let f = PartnerFacts { player: me, player_model: model_of(me), player_char: char_of(me), partner, partner_exists, partner_model, partner_char, perschar_ped };
     let r = tl::check_partner(&f);
@@ -272,7 +273,7 @@ fn facts(h: H, at: [f32; 3], ours: &[H]) -> PedFacts {
     }
 }
 
-/// The game's list of peds near `me` (Kerosene scanManaged: the native fills a 64-byte block whose first cell points
+/// The title's list of peds near `me` (Kerosene scanManaged: the native fills a 64-byte block whose first cell points
 /// at a managed array, count at +0x10, handles from +0x28). Every read is a checked read.
 fn nearby(me: H) -> Result<Vec<H>, &'static str> {
     #[repr(C, align(16))]

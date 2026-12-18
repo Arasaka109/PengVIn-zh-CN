@@ -2,7 +2,7 @@
 //! `probe_logic::Takeover`) decides the look: the player's worn items, with a preview in its slot. It posts the look
 //! here; the copy's own script (VISE tick, `preview_copy::tick` while the copy stands) turns it into ONE outfit
 //! collection and ONE apply, instead of a DirectEquipItem per piece (run 10, 12-10: both copies refused every equip once
-//! they wore 56 pieces; the player wears 82 because the game dresses it from outfit collections).
+//! they wore 56 pieces; the player wears 82 because the title dresses it from outfit collections).
 //!
 //! Method: Modmee (KLVS and Z-ROX, GPL-3.0-or-later; THIRD-PARTY, see NOTICE.md) `plugin.cpp` coll_new / coll_capture /
 //! coll_items / coll_insert / internal_request / coll_request_id / request_loaded / apply_request, its apply_mode=1;
@@ -10,21 +10,21 @@
 //!
 //! Per look, on the copy's script thread:
 //! 1. once per copy: REQUEST_OUTFIT_COLLECTION, COPY_PED_OUTFIT_TO_COLLECTION(player), the collection's (item, variant)
-//!    pairs read under the game's outfit lock (OUTFIT_LOOKUP, entry +76 count, +80 pairs), RELEASE: the player's variants;
+//!    pairs read under the title's outfit lock (OUTFIT_LOOKUP, entry +76 count, +80 pairs), RELEASE: the player's variants;
 //! 2. REQUEST_OUTFIT_COLLECTION; INSERT_OUTFIT_COLLECTION_ITEM per pair (`var << 32 | item`);
-//! 3. OUTFIT_REQUEST 0x27993D0(coll, owner 6, done, failed) (the game's own request, no native); its key from
+//! 3. OUTFIT_REQUEST 0x27993D0(coll, owner 6, done, failed) (the title's own request, no native); its key from
 //!    GET_APPEARANCE_OF_OUTFIT_COLLECTION; HAS_OUTFIT_REQUEST_LOADED(key) polled (bounded, COLL_LOAD_MS);
 //! 4. APPLY_INVENTORY_ITEM_TO_PED(copy, key, false) (= DirectEquipItem with the collection's key); RELEASE.
 //!    Without the OUTFIT_REQUEST routine (bytes differ): FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL, else
 //!    FORCE_APPLY_OUTFIT_FROM_COLL, then RELEASE (Modmee apply_mode 0).
 //!
-//! UNVERIFIED in game (none of this has run): that an applied collection replaces the copy's whole outfit (Modmee's
+//! UNVERIFIED in the title (none of this has run): that an applied collection replaces the copy's whole outfit (Modmee's
 //! Naked relies on it); that the copy, still invisible, accepts the apply; that the player's captured pairs are the 82
 //! pieces of its worn list; that INSERT accepts the default variant 0x44E21C90 for picks.
 //! A native VISE refuses (or a routine whose bytes differ, or a fault) makes whole-outfit dressing Unavailable for the
 //! session: the takeover falls back to piece by piece and says so (`takeover_coll_fallback`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 use crate::preview_copy::{base, rd, site_ok, Site, H};
@@ -35,6 +35,20 @@ use crate::vise_link::invoke;
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// The player's model key (frame thread, `probe_live`), for the header of the player's pairs file. 0 = not read.
 pub static PLAYER_MODEL: AtomicU64 = AtomicU64::new(0);
+
+/// Whole looks the copy was dressed in: each rebuilds every piece's render state, so the dyes on it are gone
+/// (`garment_rgb` dyes the pieces again; owner 12-17: Random look dyes flipped back to stock in the menu).
+pub static COPY_DRESSED: AtomicU64 = AtomicU64::new(0);
+/// The look of the latest whole dress counted in `COPY_DRESSED`: only its pieces get their dyes again (a fursuit over a
+/// Random look left the replaced shirt listed in its slot, and its dye went onto the fur, owner 12-17).
+pub static DRESSED_LOOK: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Stores the player's model; a change to another known model drops the session's lead-specific learning.
+pub fn set_player_model(m: u64) {
+    let prev = PLAYER_MODEL.swap(m, Relaxed);
+    if prev != 0 && m != 0 && prev != m {
+        pl::reset_lead_session();
+    }
+}
 /// Ground truth for variants: the player's (item, variant) pairs, rewritten once per copy beside the DLL.
 const PAIRS_FILE: &str = "villain-wear-player-pairs.tsv";
 /// The current copy's base look went on (the copy may be shown).
@@ -62,7 +76,7 @@ const S_LOCK_LEAVE: Site = Site { rva: 0x04D9_DAB0, bytes: [0x48, 0x8b, 0x01, 0x
 const RVA_OUTFIT_LOCK: usize = 0x0789_5AB8;
 const OUTFIT_ITEM_COUNT: usize = 76;
 const OUTFIT_ITEMS: usize = 80;
-/// The request owner the game's script requests use (`mov r8b, 6`, findings/BU 4.5; Modmee OWNER_SCRIPT).
+/// The request owner the title's script requests use (`mov r8b, 6`, findings/BU 4.5; Modmee OWNER_SCRIPT).
 const OWNER_SCRIPT: i32 = 6;
 /// A requested look that does not load in this long is given up (Modmee waits 15 s for a person's look).
 const COLL_LOAD_MS: u64 = 15_000;
@@ -88,6 +102,7 @@ struct Job {
     since: u64,
     asked: u32,
     refused: u32,
+    look: Vec<u32>,
 }
 
 /// A look built and requested ahead (the card capture's next card), not applied: a later post of the same look and
@@ -138,7 +153,7 @@ const PARLOR_PROBE_LOOKS: u32 = 0;
 
 /// Mandy parlor memory trace (12-13, findings/DG-mandy-parlor.md): after her first applied look, her ped is read at
 /// these offsets (ms) with memory reads only (no native, no collection): handle, model, the direct worn list and whether
-/// the game's item table still knows each piece of that look.
+/// the title's item table still knows each piece of that look.
 const PARLOR_TRACE_MS: [u64; 6] = [0, 250, 500, 1000, 2000, 3000];
 struct ParlorTrace {
     ped: usize,
@@ -234,7 +249,7 @@ fn parlor_insert_probe(label: &str, seq: u32, pairs: &[(u32, u32)]) {
     emit("parlor_diag_insert", &[("label", label.into()), ("seq", seq.to_string()), ("pieces", pairs.len().to_string()), ("refused", no.to_string()), ("held", held), ("pairs", out.join(","))]);
 }
 
-/// Her worn (item, variant) pairs as the game copies them off the ped now.
+/// Her worn (item, variant) pairs as the title copies them off the ped now.
 fn parlor_worn_snapshot(label: &str, seq: u32, ped: H) {
     let pairs = match capture(ped) {
         Ok(p) => p.iter().map(|(i, v)| format!("{i:08x}:{v:08x}")).collect::<Vec<_>>().join(","),
@@ -291,14 +306,82 @@ pub fn post(seq: u32, ped: usize, look: &[u32]) {
 /// As `post`, with the variants an outfit gives some of the look's items.
 pub fn post_vars(seq: u32, ped: usize, look: &[u32], vars: &[(u32, u32)]) {
     if let Ok(mut w) = WANT.try_lock() {
-        *w = Some(Want { seq, ped, look: look.to_vec(), vars: vars.to_vec() });
+        *w = Some(Want { seq, ped, look: covered(look), vars: vars.to_vec() });
     }
+}
+
+/// The look with the chest and hips covered (`probe_logic::modest`): no look the copy shows is nude.
+pub(crate) fn covered(look: &[u32]) -> Vec<u32> {
+    let mut l = look.to_vec();
+    // a card capture dresses every piece as it is: its pictures are what teaches the guard what does not draw (owner 12-16)
+    if crate::card_capture::is_on() {
+        return l;
+    }
+    // a model that can't wear player clothing (an NPC's own outfits) gets no player underwear: it pushes the outfit's
+    // own top out of its slot (owner 12-16). Only once the title left pieces of its outfit off (`under_npc`) does it
+    // get the underwear, under everything.
+    if crate::model_swap::foreign_catalog() {
+        if under_npc(false) && !cac_core::addon::is_loaded() {
+            let male = pl::edited_body() == Some(cac_core::Gender::Male);
+            let (bra, briefs, boxers) = pl::MODEST_FALLBACK;
+            let under: &[u32] = if male { &[boxers] } else { &[bra, briefs] };
+            for &u in under.iter().rev() {
+                if !l.contains(&u) {
+                    l.insert(0, u);
+                }
+            }
+        }
+        return l;
+    }
+    // pieces the title never draws on this body would take a slot and show skin: they stay out
+    let body = match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
+        0 => PLAYER_MODEL.load(Relaxed),
+        m => m,
+    };
+    let mut bad = crate::card_capture::unwearable_on(body);
+    bad.extend(pl::undrawn_items());
+    let male = pl::edited_body() == Some(cac_core::Gender::Male);
+    let info = |i: u32| crate::catalog().and_then(|c| c.get(i)).map(|it| (it.category.clone(), it.name.clone()));
+    let had_hair = l.iter().any(|&i| info(i).is_some_and(|(c, _)| c == "Hairstyles"));
+    pl::modest(&mut l, male, &|i| bad.contains(&i), &info);
+    // a look with no eye item (a save dropped the runtime-only eye child) leaves empty sockets: the lead's own eye
+    // goes on (owner 12-17: no eyes on menu open)
+    let base = crate::preview_copy::base();
+    if base != 0 && l.len() >= 15 && !l.iter().any(|&i| crate::pswap::wears::item_is_eye(base, i)) {
+        l.push(if male { 0x9035_5d25 } else { 0x9b09_8d4e });
+    }
+    // a hairstyle that does not draw here went out with the rest: the lead keeps their own hair, never bald
+    let own = pl::LEAD_HAIR.load(Relaxed);
+    if had_hair && own != 0 && !bad.contains(&own) && !l.iter().any(|&i| info(i).is_some_and(|(c, _)| c == "Hairstyles")) {
+        l.push(own);
+    }
+    l
+}
+
+/// The stand-in (by its ped) whose own outfit lost pieces: it wears underwear under its looks from then on.
+static UNDER_NPC_PED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the current stand-in wears underwear under its own outfits; `set`: from now on (true when newly set).
+pub(crate) fn under_npc(set: bool) -> bool {
+    let ped = crate::preview_copy::COPY_PED.load(Acquire);
+    if ped == 0 {
+        return false;
+    }
+    if set {
+        return UNDER_NPC_PED.swap(ped, Relaxed) != ped;
+    }
+    UNDER_NPC_PED.load(Relaxed) == ped
+}
+
+/// The stand-in is gone (released, destroyed, save load): its ped address may be reused, so forget it.
+pub(crate) fn forget_under_npc() {
+    UNDER_NPC_PED.store(0, Relaxed);
 }
 
 /// Frame thread: build and load `look` ahead of its post (the card capture's next card); replaces an older one.
 pub fn prefetch(ped: usize, look: &[u32], vars: &[(u32, u32)]) {
     if let Ok(mut w) = PREFETCH.try_lock() {
-        *w = Some(Want { seq: 0, ped, look: look.to_vec(), vars: vars.to_vec() });
+        *w = Some(Want { seq: 0, ped, look: covered(look), vars: vars.to_vec() });
     }
 }
 
@@ -347,7 +430,7 @@ fn coll_release(c: u32) {
     }
 }
 
-/// The collection's (item, variant) pairs, read under the game's outfit lock (Modmee coll_items). None: routines not
+/// The collection's (item, variant) pairs, read under the title's outfit lock (Modmee coll_items). None: routines not
 /// this build's, or the entry unreadable.
 pub(crate) fn coll_items(c: u32) -> Option<Vec<(u32, u32)>> {
     let b = base();
@@ -358,7 +441,7 @@ pub(crate) fn coll_items(c: u32) -> Option<Vec<(u32, u32)>> {
     let leave: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + S_LOCK_LEAVE.rva) };
     let lookup: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(b + S_OUTFIT_LOOKUP.rva) };
     let lock = b + RVA_OUTFIT_LOCK;
-    // SAFETY: the game's lock routines (bytes checked) on its outfit lock; guarded. The lookup is guarded on its own so a
+    // SAFETY: the title's lock routines (bytes checked) on its outfit lock; guarded. The lookup is guarded on its own so a
     // fault there still leaves the lock.
     crate::guard::guarded(|| enter(lock)).ok()?;
     let e = crate::guard::guarded(|| lookup(c)).unwrap_or(0);
@@ -423,7 +506,7 @@ pub fn drop_all() {
     FIRST_APPLIED.store(false, Relaxed);
 }
 
-/// Builds `want` into a collection and asks the game's outfit request for it, without applying (prefetch). None: not
+/// Builds `want` into a collection and asks the title's outfit request for it, without applying (prefetch). None: not
 /// possible now (no request routine, a native refused, nothing inserted); never marks the session refused.
 fn build_ahead(st: &State, want: &Want, now: u64) -> Option<Pre> {
     let b = base();
@@ -457,7 +540,7 @@ fn build_ahead(st: &State, want: &Want, now: u64) -> Option<Pre> {
     }
     let (done, failed) = ([0u64; 4], [0u64; 4]);
     let f: extern "win64" fn(u32, i32, *const u64, *const u64) -> u8 = unsafe { std::mem::transmute(b + S_OUTFIT_REQUEST.rva) };
-    // SAFETY: as in `tick`: the game's outfit request (bytes checked) on a live collection; guarded.
+    // SAFETY: as in `tick`: the title's outfit request (bytes checked) on a live collection; guarded.
     if crate::guard::guarded(|| f(c, OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())).is_err() {
         coll_release(c);
         return None;
@@ -492,6 +575,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     if let Some(job) = st.job.as_ref() {
         let How::Request { key } = job.how;
         let (seq, coll, since, asked, refused) = (job.seq, job.coll, job.since, job.asked, job.refused);
+        let look = job.look.clone();
         match invoke(nat::HAS_OUTFIT_REQUEST_LOADED, &[key.0, key.1]) {
             None => {
                 st.job = None;
@@ -507,6 +591,10 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
                     None => return refuse(seq, "APPLY_INVENTORY_ITEM_TO_PED refused by VISE"),
                     Some(r) if truthy(r) => {
                         emit("coll_applied", &kv);
+                        if let Ok(mut l) = DRESSED_LOOK.lock() {
+                            *l = look;
+                        }
+                        COPY_DRESSED.fetch_add(1, Relaxed);
                         FIRST_APPLIED.store(true, Relaxed);
                         answer(seq, DressAnswer::Applied { asked, refused });
                         if copy_ped == crate::preview_copy::PARLOR_PED.load(Acquire) {
@@ -539,7 +627,8 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     }
     // a new look
     let Some(want) = WANT.try_lock().ok().and_then(|mut w| w.take()) else {
-        // nothing to dress now: the next card's look is built and requested ahead
+        // nothing to dress now: the next card's look is built and requested ahead (no underwear collection is held
+        // loaded: a held one leaked its bra onto the copy and the look's top went, owner 12-16)
         if let Some(pw) = PREFETCH.try_lock().ok().and_then(|mut w| w.take()) {
             let same = st.pre.as_ref().is_some_and(|p| p.ped == pw.ped && p.look == pw.look && p.vars == pw.vars);
             if !same && pw.ped == copy_ped && st.player.is_some() && REFUSED.lock().ok().is_some_and(|r| r.is_none()) {
@@ -557,7 +646,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     if st.pre.as_ref().is_some_and(|p| p.ped == want.ped && p.look == want.look && p.vars == want.vars) {
         let p = st.pre.take().expect("checked");
         emit("coll_prefetch_used", &[("seq", seq.to_string()), ("pieces", p.asked.to_string()), ("ahead_ms", now.saturating_sub(p.since).to_string())]);
-        st.job = Some(Job { seq, coll: p.coll, how: How::Request { key: p.key }, since: now, asked: p.asked, refused: p.refused });
+        st.job = Some(Job { seq, coll: p.coll, how: How::Request { key: p.key }, since: now, asked: p.asked, refused: p.refused, look: p.look.clone() });
         return;
     }
     if let Some(why) = REFUSED.lock().ok().and_then(|r| r.clone()) {
@@ -696,7 +785,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
         if let Some(lost) = crate::parlor::protected(want.ped, &ref_all) {
             coll_release(c);
             emit("coll_parlor_own_refused", &[("seq", seq.to_string()), ("items", pl::item_list(&lost))]);
-            crate::parlor::fail(&format!("the game refused Mandy's own head or body pieces in a parlor look ({}); she would show without them", pl::item_list(&lost)));
+            crate::parlor::fail(&format!("the title refused Mandy's own head or body pieces in a parlor look ({}); she would show without them", pl::item_list(&lost)));
             return answer(seq, DressAnswer::Failed("the parlor copy's own pieces refused".into()));
         }
     }
@@ -704,7 +793,7 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
     if b != 0 && site_ok(b, &S_OUTFIT_REQUEST) {
         let (done, failed) = ([0u64; 4], [0u64; 4]);
         let f: extern "win64" fn(u32, i32, *const u64, *const u64) -> u8 = unsafe { std::mem::transmute(b + S_OUTFIT_REQUEST.rva) };
-        // SAFETY: the game's outfit request (bytes checked), a live collection id, two zeroed 32-byte delegate blocks
+        // SAFETY: the title's outfit request (bytes checked), a live collection id, two zeroed 32-byte delegate blocks
         // (Modmee internal_request); guarded.
         let Ok(rq) = crate::guard::guarded(|| f(c, OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())) else {
             coll_release(c);
@@ -720,10 +809,10 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
             return answer(seq, DressAnswer::Failed("the collection has no request key".into()));
         };
         emit("coll_requested", &[("seq", seq.to_string()), ("request", rq.to_string()), ("key", format!("{}:{}", pl::hex64(key.0), pl::hex64(key.1)))]);
-        st.job = Some(Job { seq, coll: c, how: How::Request { key }, since: now, asked, refused });
+        st.job = Some(Job { seq, coll: c, how: How::Request { key }, since: now, asked, refused, look: want.look.clone() });
         return;
     }
-    // without the game's request routine: the force apply natives (Modmee apply_mode 0), at once
+    // without the title's request routine: the force apply natives (Modmee apply_mode 0), at once
     let ov = invoke(nat::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL, &[u64::from(c), 0, copy.0, copy.1, 0, 0, 0]);
     let ok = match ov {
         Some(r) if truthy(r) => Some(true),
@@ -735,6 +824,10 @@ pub fn tick(copy: H, player: H, copy_ped: usize, now: u64) {
         None => refuse(seq, "FORCE_APPLY_OUTFIT_FROM_COLL refused by VISE"),
         Some(true) => {
             emit("coll_applied", &kv);
+            if let Ok(mut l) = DRESSED_LOOK.lock() {
+                *l = want.look.clone();
+            }
+            COPY_DRESSED.fetch_add(1, Relaxed);
             FIRST_APPLIED.store(true, Relaxed);
             answer(seq, DressAnswer::Applied { asked, refused });
         }

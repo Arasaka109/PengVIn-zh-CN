@@ -1,10 +1,27 @@
 // Shared shader compilation progress card (`App` and standalone `ShaderWindow`, #2460).
 import { Ink, Motion, Card, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 
+export struct ShaderTotals {
+    reused: string,
+    recovered: string,
+    compiled: string,
+    left: string,
+}
+
+component Amount inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    horizontal-stretch: 1;
+    spacing: Ink.space-1;
+    Caption { text: root.label; }
+    SectionTitle { text: root.value; }
+}
+
 export component ShaderCard inherits Card {
     in property <string> stage;
     in property <string> percent;
     in property <string> count;
+    in property <ShaderTotals> totals;
     in property <string> time;
     in property <float> fraction;
     in property <bool> stopping;
@@ -36,6 +53,13 @@ export component ShaderCard inherits Card {
             BodyText { text: root.count; horizontal-stretch: 1; }
             Caption { text: root.time; vertical-alignment: center; horizontal-alignment: right; }
         }
+        if root.totals.reused != "": HorizontalLayout {
+            spacing: Ink.space-3;
+            Amount { label: "Reused"; value: root.totals.reused; }
+            Amount { label: "Recovered"; value: root.totals.recovered; }
+            Amount { label: "Compiled"; value: root.totals.compiled; }
+            Amount { label: "Remaining"; value: root.totals.left; }
+        }
         @children
     }
 }
@@ -44,13 +68,14 @@ export component ShaderWindow inherits Window {
     in property <string> stage: "Checking shader cache…";
     in property <string> percent;
     in property <string> count;
+    in property <ShaderTotals> totals;
     in property <string> time;
     in property <float> fraction;
     title: "PengVIn — Shaders";
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 480px;
     min-width: 360px;
-    min-height: 128px;
+    min-height: 244px;
     background: Ink.page;
     default-font-family: "Inter";
     VerticalLayout {
@@ -59,6 +84,7 @@ export component ShaderWindow inherits Window {
             stage: root.stage;
             percent: root.percent;
             count: root.count;
+            totals: root.totals;
             time: root.time;
             fraction: root.fraction;
             stopping: false;

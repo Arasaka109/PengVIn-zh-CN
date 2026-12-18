@@ -4,7 +4,7 @@
 //!
 //! The colours live in the same book as the map-19 part colours (`villain-wear-mat-colours.txt`,
 //! `MatOverrideBook`), under part ids the map-19 worker never writes: [`PART_ZONES`] (Main, Accent, Trim) and
-//! [`PART_EYE`]. Off unless `texture_override = on` in villain-wear-render.txt.
+//! [`PART_EYE`]. On unless `texture_override = off` in villain-wear-render.txt.
 
 /// Swappable painted-eye style stamped into a mask's eye UV box (matches PengVIn host ABI `u8`).
 #[repr(u8)]
@@ -90,7 +90,9 @@ pub const PART_EYE_STYLE: u8 = 21;
 /// Reads `texture_override = on|off` (default off) and sets PengVIn's switch. Call before the title streams
 /// textures (install).
 pub fn configure(cfg_text: &str) {
-    let on = crate::wears_logic::parse_flag(cfg_text, "texture_override");
+    // on unless the config says `texture_override = off`: iris colours always work; a lead with no chosen colour keeps
+    // the model's own eyes
+    let on = crate::probe_logic::config_value(cfg_text, "texture_override").is_none_or(|v| !v.trim().eq_ignore_ascii_case("off"));
     if let Some(host) = crate::host() {
         host.gpu_ext().tex_set_enabled(on);
     }

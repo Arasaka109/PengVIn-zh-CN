@@ -33,7 +33,7 @@ fn live_player_model(base: usize) -> u64 {
         if let Some(ped) = crate::mem::u64(base + RVA_PLAYER_PED).map(|v| v as usize).filter(|v| *v >= 0x1_0000) {
             if let Some(rec) = crate::mem::u64(ped + 0x20).map(|v| v as usize).filter(|v| *v >= 0x1_0000) {
                 if let Some(m) = crate::mem::u64(rec + 0x60).filter(|m| *m != 0) {
-                    crate::coll_dress::PLAYER_MODEL.store(m, Relaxed);
+                    crate::coll_dress::set_player_model(m);
                     return m;
                 }
             }
@@ -145,14 +145,19 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
             crate::log("save_load: releasing holds, copies, and hooks before teardown");
             PINNED.store(0, Relaxed);
             let _ = std::panic::catch_unwind(crate::model_swap::on_save_load);
+            crate::probe_logic::reset_lead_session();
+            crate::garment_rgb::on_save_load();
             let _ = std::panic::catch_unwind(|| crate::preview_copy::on_save_load(base));
             let _ = std::panic::catch_unwind(crate::appearance::on_save_load);
             let _ = std::panic::catch_unwind(crate::hair_colour::on_save_load);
             let _ = std::panic::catch_unwind(|| crate::pack_hold::on_save_load(base));
             let _ = std::panic::catch_unwind(crate::mesh_patch::on_save_load);
+            let _ = std::panic::catch_unwind(crate::player_wear::forget_base);
             let _ = std::panic::catch_unwind(crate::mat_override::on_save_load);
             let _ = std::panic::catch_unwind(crate::pswap::wears::on_save_load);
             let _ = std::panic::catch_unwind(crate::section_cam::on_save_load);
+            let _ = std::panic::catch_unwind(crate::portrait_refresh::on_save_load);
+            let _ = std::panic::catch_unwind(crate::saved_looks::on_save_load);
             crate::world_freeze::CAPTURING.store(false, Relaxed);
             crate::world_freeze::SESSION.store(false, Relaxed);
             let _ = std::panic::catch_unwind(|| crate::world_freeze::tick(false));
@@ -241,7 +246,7 @@ pub fn shutdown() {
 }
 
 /// The script-thread features, by name, in tick order.
-const FEATURES: [(&str, fn()); 27] = [
+const FEATURES: &[(&str, fn())] = &[
     ("model_swap", crate::model_swap::tick),
     ("preview_copy", crate::preview_copy::tick),
     ("outfits", crate::outfits::tick),
@@ -249,8 +254,10 @@ const FEATURES: [(&str, fn()); 27] = [
     ("fitness", crate::fitness::tick_script),
     ("face_sculpt", crate::face_sculpt::tick),
     ("hair_colour", crate::hair_colour::tick),
+    ("skin_tone", crate::skin_tone::tick),
     ("fur_capture", crate::fur_capture::tick),
     ("player_wear", crate::player_wear::tick),
+    ("card_player", crate::card_player::tick),
     ("appearance", crate::appearance::tick),
     ("furry_aggro", crate::furry_aggro::tick),
     ("fur_hostility", crate::fur_hostility::tick),
@@ -258,6 +265,7 @@ const FEATURES: [(&str, fn()); 27] = [
     ("vehicle_gate", crate::vehicle_gate::tick),
     ("mask_vignette", crate::mask_vignette::tick),
     ("add_items", crate::add_items::tick),
+    ("npc_items", crate::item_tables::tick),
     ("pack_hold", crate::pack_hold::tick),
     ("mesh_patch", crate::mesh_patch::tick),
     ("minimap_zoom", crate::minimap_zoom::tick),
@@ -269,15 +277,20 @@ const FEATURES: [(&str, fn()); 27] = [
     ("shop_cam_log", crate::shop_cam_log::tick),
     ("native_trace", crate::native_trace::tick),
     ("section_cam", || crate::section_cam::tick(crate::preview_copy::base(), crate::preview_copy::target())),
+    ("portrait_refresh", crate::portrait_refresh::tick),
+    ("saved_looks", crate::saved_looks::tick),
+    ("grillz", crate::grillz::tick),
+    ("garment_rgb", crate::garment_rgb::tick),
+    ("face_mesh", crate::face_mesh::tick),
 ];
 
 /// Bit i set: FEATURES[i] is skipped (`script_host_skip = name,name` in villain-wear-render.txt).
-static SKIP: AtomicU32 = AtomicU32::new(0);
-static SLOW_SAID: AtomicU32 = AtomicU32::new(0);
+static SKIP: AtomicU64 = AtomicU64::new(0);
+static SLOW_SAID: AtomicU64 = AtomicU64::new(0);
 
 /// Reads `script_host_skip`; `all` skips every feature (the observer alone runs).
 pub fn configure_skip(cfg: &str) {
-    let mut skip = 0u32;
+    let mut skip = 0u64;
     for line in cfg.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -286,8 +299,8 @@ pub fn configure_skip(cfg: &str) {
         }
         for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             match FEATURES.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                Some(i) => skip |= 1 << i,
-                None if name.eq_ignore_ascii_case("all") => skip = u32::MAX,
+                Some(i) => skip |= 1u64 << i,
+                None if name.eq_ignore_ascii_case("all") => skip = u64::MAX,
                 None => crate::log(&format!("vise_link: script_host_skip: no feature `{name}`")),
             }
         }
@@ -296,7 +309,7 @@ pub fn configure_skip(cfg: &str) {
         let names: Vec<&str> = FEATURES
             .iter()
             .enumerate()
-            .filter(|(i, _)| skip & (1 << i) != 0)
+            .filter(|(i, _)| skip & (1u64 << i) != 0)
             .map(|(_, (n, _))| *n)
             .collect();
         crate::log(&format!("vise_link: skipping {}", names.join(",")));
@@ -321,7 +334,7 @@ fn tick() {
     }
     let skip = SKIP.load(Relaxed);
     for (i, (_, feature)) in FEATURES.iter().enumerate() {
-        if skip & (1 << i) == 0 {
+        if skip & (1u64 << i) == 0 {
             let t = std::time::Instant::now();
             let _ = std::panic::catch_unwind(*feature);
             let ms = t.elapsed().as_millis() as u32;

@@ -1,6 +1,6 @@
-//! Native call tracer (findings/DH-native-trace.md). Read-only: logs what the game's own scripts call while the owner
+//! Native call tracer (findings/DH-native-trace.md). Read-only: logs what the title's own scripts call while the owner
 //! browses a shop (tattoo parlor, nail salon), so the shop's animations and cameras can be replayed on our preview
-//! copy. Nothing is changed in what the game does: each traced native's HANDLER gets a post-call stub
+//! copy. Nothing is changed in what the title does: each traced native's HANDLER gets a post-call stub
 //! (`hook::hook_entry_after_tagged`) that runs the handler unchanged, then hands us its call context; we read the
 //! arguments and results and write one `ev=native_trace` line to villain-wear-probe.log.
 //!
@@ -10,7 +10,7 @@
 //! position-independent instructions, VISE (when attached) must resolve the name to the same hash, and `write_live`
 //! checks the bytes again with every other thread suspended. All patches go in at once, or none.
 //!
-//! Only calls from game scripts are logged: the caller's return address must be inside the game's image (the script
+//! Only calls from game scripts are logged: the caller's return address must be inside the title's image (the script
 //! VM). VISE's native trampoline, VISE plugins and our own calls (which go through VISE) return into vise_core.dll and
 //! are skipped before anything is read. Per native: identical consecutive calls are folded (`rep=` on the next
 //! different one), and at most `native_trace_rate` lines a second are written (`drop=` counts the rest).
@@ -134,7 +134,7 @@ fn image_size(base: usize) -> usize {
 fn install(base: usize) -> Result<usize, String> {
     let size = image_size(base);
     if size == 0 {
-        return Err("game image size unreadable".into());
+        return Err("title image size unreadable".into());
     }
     GAME_LO.store(base, Relaxed);
     GAME_HI.store(base + size, Relaxed);
@@ -218,7 +218,7 @@ fn install(base: usize) -> Result<usize, String> {
     }
 }
 
-/// Script thread id of the calling thread: the game's TLS block (slot 0) +0x1454, as VISE 0.4.0 core_dll.cpp
+/// Script thread id of the calling thread: the title's TLS block (slot 0) +0x1454, as VISE 0.4.0 core_dll.cpp
 /// `read_title_tls_thunk` reads it. `None` when not readable.
 fn script_tid() -> Option<u32> {
     let tls: usize;
@@ -239,7 +239,7 @@ fn string_at(p: u64) -> Option<String> {
 }
 
 /// The post-call stub's callback: `ctx` = the handler's call context, `ret` = where its caller returns, `tag` = index
-/// into TABLE. Runs on the game's script thread right after the handler.
+/// into TABLE. Runs on the title's script thread right after the handler.
 unsafe extern "win64" fn on_call(ctx: usize, ret: usize, tag: u64) {
     if !ON.load(Relaxed) {
         return;

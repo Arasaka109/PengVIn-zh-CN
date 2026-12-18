@@ -2,7 +2,7 @@
 //! person in the world) or "Create NPC" (a person of the model chosen in Models, made in front of the player, behind a
 //! confirm), plus the Jason / Lucia edit swap, Keep NPC, Play as NPC (behind a confirm) and Back to the lead. Plain data
 //! and wording only: the App queues `TargetAsk`s for the host and shows what the host reports (`TargetView`); it never
-//! acts on the game.
+//! acts on the title.
 
 use cac_core::Gender;
 
@@ -64,6 +64,8 @@ pub enum Current {
     Lead { male: bool, partner: bool },
     Nearest,
     Created,
+    /// A character tried on in the player's place (Random character, a model applied in the menu).
+    Standing,
 }
 
 impl TargetView {
@@ -71,7 +73,7 @@ impl TargetView {
         self.current.map(|c| match c {
             Current::Lead { .. } => Choice::Me,
             Current::Nearest => Choice::Nearest,
-            Current::Created => Choice::Create,
+            Current::Created | Current::Standing => Choice::Create,
         })
     }
 }
@@ -139,6 +141,7 @@ pub fn status_line(v: &TargetView, npc_name: &str) -> String {
         Some(Current::Nearest) => format!("Editing {npc_name}, the nearest person. They stay in the world."),
         Some(Current::Created) if v.kept => format!("Editing {npc_name}. Kept: they stay after the menu closes."),
         Some(Current::Created) => format!("Editing {npc_name}. Removed when the menu closes unless you press Keep NPC."),
+        Some(Current::Standing) => format!("Trying on {npc_name}. Wear makes you this character."),
         None => String::new(),
     };
     format!("{main}{tail}")

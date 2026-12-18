@@ -1,4 +1,4 @@
-//! Mesh patch, the pure part (findings/DZ-mesh-patch.md). Retargeted geometry goes in through the game's memory: the
+//! Mesh patch, the pure part (findings/DZ-mesh-patch.md). Retargeted geometry goes in through the title's memory: the
 //! worn piece's vertex blocks (u32 0x4042, stream table, base f32x3 +0x60, axis mode u32 +0x6C, step f32x3 +0x70,
 //! 8-byte position words from +0x80) and Beachy Waves' strand blocks (u32 points start/end +0x44/+0x48, u16 strand
 //! count +0x58, u32 points per strand +0x5C, f16 x,y,z + u16 per point) are found from the ped's appearance list,
@@ -8,7 +8,7 @@
 //! Data beside the DLL: `villain-wear-meshpatch/index.tsv` + `<id>.bin` (+ `<id>.box.bin`), made offline by
 //! tools/meshpatch/pack.py. Config: `mesh_patch = off|on` (default on), `mesh_patch_header = on|off` (default on:
 //! a block whose box the retarget grew gets the new box too; off: the words re-encoded into the block's own box, refused
-//! when that clamps a point further than `mesh_patch_clamp_mm`, default 3). No I/O here: `mesh_patch.rs` is the game
+//! when that clamps a point further than `mesh_patch_clamp_mm`, default 3). No I/O here: `mesh_patch.rs` is the title
 //! side. Host-tested by dll/probe-pure.
 
 use std::collections::HashMap;
@@ -381,16 +381,143 @@ pub fn pass_due(sig: u64, last: u64, ours_ok: bool, left: u8) -> (bool, u8) {
     }
 }
 
+/// Folder of the fur rows (masks, costume animal suits, gloves, tail belt, shoes, fur strands; about 2.5 MB). Ships with
+/// the mod itself on both platforms (data folder / beside the DLL), unlike the large optional hair pack in `DIR`.
+pub const FUR_DIR: &str = "villain-wear-meshpatch-fur";
+
+/// Hair retarget rows (the big optional pack): strand rows labelled `hair_*` or by hair drawable `935c3e48-*`.
+pub fn is_hair_row(row: &Row) -> bool {
+    row.label.starts_with("hair_") || row.label.starts_with("935c3e48")
+}
+
+/// Rows of the optional hair pack (`base`) and of the shipped fur folder, one list. With a fur folder present, the
+/// base keeps only its hair rows: an old full pack still carries (older) fur rows, which must not compete with it.
+/// Without one the base is used whole. The flag is true for rows from the fur
+/// folder, so payloads are read from the folder the row came from.
+pub fn merge_rows(base: Vec<Row>, fur: Vec<Row>) -> (Vec<Row>, Vec<bool>) {
+    let have_fur = !fur.is_empty();
+    let mut rows = Vec::with_capacity(base.len() + fur.len());
+    let mut from_fur = Vec::with_capacity(base.len() + fur.len());
+    for r in base {
+        if !have_fur || is_hair_row(&r) {
+            rows.push(r);
+            from_fur.push(false);
+        }
+    }
+    for r in fur {
+        rows.push(r);
+        from_fur.push(true);
+    }
+    (rows, from_fur)
+}
+
+/// The walk time budget (us) of a pass: no limit on the passes right after the worn lists changed (the first one and
+/// its retries), as in 0.1.10, so a fursuit is patched in the pass that first sees its blocks (owner 12-17: a 2 ms /
+/// 8 ms capped walk left previewed fursuits unpatched); the normal small one on every later check.
+pub const FIRST_PASS_BUDGET_US: u128 = u128::MAX;
+
+pub fn walk_budget_us(first_pass_after_change: bool, normal_us: u128) -> u128 {
+    if first_pass_after_change { normal_us.max(FIRST_PASS_BUDGET_US) } else { normal_us }
+}
+
+/// Whether a block we patched is put back to its original bytes now (plan F1: only on a complete walk).
+/// `listed` the block is still under a worn model, `holds` it still holds our bytes, `cutscene` a cutscene plays,
+/// `partial_walk` the walk stopped at its time budget so `listed` is incomplete.
+pub fn restore_now(listed: bool, geo_ok: bool, holds: bool, cutscene: bool, partial_walk: bool) -> bool {
+    if listed && geo_ok && holds {
+        return false;
+    }
+    !(holds && (cutscene || partial_walk))
+}
+
+/// One summary per fur item (plan F7): when its last block landed, or that it gave up.
+#[derive(Debug, Default)]
+pub struct ItemRun {
+    pub key: String,
+    pub start_ms: u64,
+    pub last_ms: u64,
+    pub applied: Vec<usize>,
+    pub refused: Vec<usize>,
+    pub said: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ItemTracker {
+    pub runs: Vec<ItemRun>,
+}
+
+impl ItemTracker {
+    pub const fn new() -> Self {
+        Self { runs: Vec::new() }
+    }
+
+    fn run(&mut self, key: &str, now: u64) -> &mut ItemRun {
+        if let Some(i) = self.runs.iter().position(|r| r.key == key) {
+            if self.runs[i].said {
+                // a new equip after the item was reported: a new run
+                self.runs.remove(i);
+            } else {
+                return &mut self.runs[i];
+            }
+        }
+        if self.runs.len() >= 128 {
+            self.runs.remove(0);
+        }
+        self.runs.push(ItemRun { key: key.to_string(), start_ms: now, last_ms: now, ..ItemRun::default() });
+        self.runs.last_mut().expect("just pushed")
+    }
+
+    pub fn applied(&mut self, key: &str, block: usize, now: u64) {
+        let r = self.run(key, now);
+        r.refused.retain(|&b| b != block);
+        if !r.applied.contains(&block) {
+            r.applied.push(block);
+            r.last_ms = now;
+        }
+    }
+
+    pub fn refused(&mut self, key: &str, block: usize, now: u64) {
+        let r = self.run(key, now);
+        if !r.applied.contains(&block) && !r.refused.contains(&block) {
+            r.refused.push(block);
+        }
+    }
+
+    /// The log lines owed once no pass is owed any more (`quiet`): "done" for an item with blocks written, "gave up" for
+    /// one whose blocks were only refused. Each run is reported once.
+    pub fn settle(&mut self, quiet: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if !quiet {
+            return out;
+        }
+        for r in self.runs.iter_mut().filter(|r| !r.said) {
+            r.said = true;
+            out.push(if r.applied.is_empty() {
+                format!("mesh_patch_gave_up item={} refused={} (nothing written; stays in the title's own fit)", r.key, r.refused.len())
+            } else {
+                format!(
+                    "mesh_patch_done item={} ms={} blocks={} refused={}",
+                    r.key,
+                    r.last_ms.saturating_sub(r.start_ms),
+                    r.applied.len(),
+                    r.refused.len()
+                )
+            });
+        }
+        out
+    }
+}
+
 /// Gap between slow re-check passes while a block was refused as `shared` (ms).
 pub const SHARED_POLL_MS: u64 = 500;
 /// Slow re-check passes owed after a `shared` refusal (120 x 500 ms = 60 s), reset by every re-dress.
 pub const SHARED_POLLS: u8 = 120;
 
 /// Whether a quiet tick (no pass owed by `pass_due`) still runs a pass because a block was refused as `shared`:
-/// another pool ped (the game's item-menu preview ped, a ped being torn down) held the same model when the piece was
+/// another pool ped (the title's item-menu preview ped, a ped being torn down) held the same model when the piece was
 /// put back on, and the fast retries (`RETRY_PASSES` x 33 ms, about 1.7 s) ended before it let go. `pending` slow
 /// polls owed, `now`/`next` the clock and the earliest time of the next poll. Without this a mask put back through the
-/// game's item menu kept its stock strand zones and fit for good (owner 12-13).
+/// title's item menu kept its stock strand zones and fit for good (owner 12-13).
 pub fn shared_poll_due(due: bool, pending: u8, now: u64, next: u64) -> bool {
     !due && pending > 0 && now >= next
 }
@@ -1192,6 +1319,87 @@ mod tests {
         let vp2 = morph_vb_payload(&vp, 1, m).unwrap();
         assert_eq!(&vp2[12..16], &1u32.to_le_bytes());
         assert_ne!(&vp2[0x20..], &vp[0x20..]);
+    }
+
+    fn labelled(id: &str, label: &str) -> Row {
+        let mut r = row(Kind::Strand, 1, false, 0.0, [0; 32], [0; 32]);
+        r.id = id.into();
+        r.label = label.into();
+        r
+    }
+
+    #[test]
+    fn fur_rows_merge_with_the_hair_pack_by_id() {
+        assert!(is_hair_row(&labelled("a", "hair_cs_e102126_mr1")));
+        assert!(is_hair_row(&labelled("a", "935c3e48-e115576_10d4280f0_10")));
+        assert!(!is_hair_row(&labelled("a", "fur_408405aa_lod0")));
+        assert!(!is_hair_row(&labelled("a", "masksnovelty_mr1_048_fc_un_full")));
+        // an old full pack still has (older) fur rows: the fur folder replaces them all
+        let base = vec![labelled("h1", "hair_x"), labelled("f0", "fur_old"), labelled("f1", "fur_a")];
+        let fur = vec![labelled("f1", "fur_a"), labelled("f2", "fur_b")];
+        let (rows, from_fur) = merge_rows(base.clone(), fur);
+        let got: Vec<(&str, bool)> = rows.iter().map(|r| r.id.as_str()).zip(from_fur.iter().copied()).collect();
+        assert_eq!(got, vec![("h1", false), ("f1", true), ("f2", true)]);
+        // no fur folder: the old pack's fur rows stay
+        let (rows, _) = merge_rows(base, Vec::new());
+        assert_eq!(rows.len(), 3);
+        // no hair pack at all: fur only
+        let (rows, from_fur) = merge_rows(Vec::new(), vec![labelled("f1", "fur_a")]);
+        assert_eq!((rows.len(), from_fur), (1, vec![true]));
+    }
+
+    #[test]
+    fn first_pass_gets_a_larger_budget_and_restore_waits_for_a_complete_walk() {
+        assert_eq!(walk_budget_us(true, 2_000), FIRST_PASS_BUDGET_US);
+        assert_eq!(walk_budget_us(false, 2_000), 2_000);
+        // worn and ours still there: kept
+        assert!(!restore_now(true, true, true, false, false));
+        // dropped from a partial walk or a cutscene swap: kept while it holds our bytes
+        assert!(!restore_now(false, true, true, false, true));
+        assert!(!restore_now(false, true, true, true, false));
+        // dropped from a complete walk: original back
+        assert!(restore_now(false, true, true, false, false));
+        // a block we no longer hold is "restored" (forgotten) even on a partial walk
+        assert!(restore_now(false, true, false, false, true));
+    }
+
+    #[test]
+    fn each_fur_item_logs_one_done_or_gave_up_line() {
+        let mut t = ItemTracker::new();
+        t.applied("408405aa", 0x1000, 1_000);
+        t.applied("408405aa", 0x2000, 1_450);
+        t.applied("408405aa", 0x2000, 1_900); // same block again: not counted
+        t.refused("408405aa", 0x3000, 1_500);
+        t.refused("73597fb1", 0x4000, 1_200);
+        assert!(t.settle(false).is_empty(), "passes still owed: not yet");
+        let lines = t.settle(true);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "mesh_patch_done item=408405aa ms=450 blocks=2 refused=1");
+        assert!(lines[1].starts_with("mesh_patch_gave_up item=73597fb1 refused=1"));
+        assert!(t.settle(true).is_empty(), "said once");
+        // a refusal later written: the refusal is dropped from the count; a re-equip starts a new run
+        t.refused("73597fb1", 0x4000, 5_000);
+        t.applied("73597fb1", 0x4000, 5_300);
+        assert_eq!(t.settle(true), vec!["mesh_patch_done item=73597fb1 ms=300 blocks=1 refused=0".to_string()]);
+    }
+
+    /// The fur folder built by `pack.py --fur-from` parses whole, has no hair row and every payload verifies, when present.
+    #[test]
+    fn mesh_patch_fur_folder() {
+        let mut dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/meshpatch/out").join(FUR_DIR);
+        if !dir.exists() {
+            // the author's build tree
+            dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("larp-test/cac-menu/tools/meshpatch/out").join(FUR_DIR);
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { return };
+        let (rows, w) = parse_index(&text);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!rows.is_empty() && rows.iter().all(|r| !is_hair_row(r)));
+        for r in &rows {
+            let p = std::fs::read(dir.join(format!("{}.bin", r.id))).unwrap();
+            let b = (r.kind == Kind::Vb).then(|| std::fs::read(dir.join(format!("{}.box.bin", r.id))).unwrap());
+            verify_payload(r, &p, b.as_deref()).unwrap();
+        }
     }
 
     /// The shipped index (tools/meshpatch/out) parses whole and every payload hashes to its row, when present.

@@ -128,6 +128,11 @@ impl SettingsPanel {
     }
 
     /// Pad / keyboard: (used here, what to apply).
+    /// The first row has the focus (Up from here goes to the top bar).
+    pub fn at_top(&self) -> bool {
+        self.focus == 0
+    }
+
     pub fn key_on(&mut self, view: Rect, k: Key) -> (bool, Option<Act>) {
         let n = self.rows().len();
         let row = self.focus();

@@ -1,6 +1,6 @@
 //! `ModelFacts` from LOCAL STATIC data only: the loaded model catalog (`ModelCatalog`, read from the local
-//! `catalog-models.tsv`) and name patterns in that catalog row. Nothing here reads game memory, executes anything,
-//! extracts an archive or opens a game binary. Every derived fact keeps its provenance and its confidence next to
+//! `catalog-models.tsv`) and name patterns in that catalog row. Nothing here reads title memory, executes anything,
+//! extracts an archive or opens a title binary. Every derived fact keeps its provenance and its confidence next to
 //! the value (`Fact`), and only a fact that static data actually establishes is `Some`.
 //!
 //! What static data establishes (findings/AJ-model-facts.md):
@@ -202,7 +202,7 @@ impl DerivedFacts {
         } else if self.facts.kind == Some(Kind::Vehicle) {
             "Catalog says this is a vehicle."
         } else {
-            "Only the catalog entry is known; nothing was read from the game."
+            "Only the catalog entry is known; nothing was read from the title."
         }
     }
 

@@ -66,7 +66,7 @@ pub struct WorldRecord {
     /// LATER process, so it must survive a restart: not boot-relative or process-relative. A smaller epoch than
     /// `now_ms` of the assessing run is required for the record to be accepted (otherwise `FromTheFuture`).
     pub written_at_ms: u64,
-    /// Random id of the game run that wrote it.
+    /// Random id of the title run that wrote it.
     pub boot_id: u64,
     pub studio_pose: Option<Pose>,
     /// One value per facet at most.
@@ -774,7 +774,7 @@ pub fn assess(rec: &WorldRecord, now_ms: u64, boot_id: u64, max_age_ms: u64, cur
         }
         let d2: f64 = (0..3).map(|i| (cur.pos[i] as f64 - studio.pos[i] as f64).powi(2)).sum();
         if d2.sqrt() > near_radius as f64 {
-            return a(Staleness::FarFromStudio, "the player is not near the studio pose (the game or the player moved on)");
+            return a(Staleness::FarFromStudio, "the player is not near the studio pose (the title or the player moved on)");
         }
     }
     a(Staleness::Fresh, "record is recent, from an earlier run, for this character")

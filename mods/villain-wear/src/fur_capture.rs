@@ -1,6 +1,6 @@
 //! Fur capture: a read-only probe that dumps what a worn fur item is made of, so the strand fur (whiskers, brows,
 //! body fur strands) can later be refitted from the male body to the female one. Config `fur_capture = on|off`
-//! (default off) in villain-wear-render.txt. Nothing is written into the game's memory.
+//! (default off) in villain-wear-render.txt. Nothing is written into the title's memory.
 //!
 //! Ported walks (reimplemented, GPL-3.0-or-later, credit "KLVS and Z-ROX", Modmee Character Editor 0.31.x):
 //!  - the worn pieces' models: ped +0x28 draw handler, +0x150 appearance, +0x28 element count, +0x30 elements of
@@ -10,7 +10,7 @@
 //!    handle resolved through the hair instance pool (gen 0x07C17778, ptrs 0x07C177A8) (haircol_game.inc hc_walk,
 //!    hc_inst; findings/DY-hair-colour.md);
 //!  - the skeleton: the entity's vtable +0xA8 getter, the object's header (posehook.inc st_open, as `face_sculpt`).
-//!    The getter is the only game routine called; guarded.
+//!    The getter is the only title routine called; guarded.
 //! Block recognisers from `mesh_patch_logic`: vertex blocks (u32 0x4042, `vb_count`) and strand blocks
 //! (`strand_layout`, findings/DZ-mesh-patch.md, from the Beachy Waves streamed dumps).
 //!
@@ -493,7 +493,7 @@ fn skeleton(b: usize, ped: usize, img: (usize, usize)) -> Option<(usize, Option<
     let vt = rd(ped).filter(|v| in_image(*v))?;
     let getter = rd(vt + 0xA8).filter(|v| in_image(*v))?;
     let _ = b;
-    // SAFETY: a getter of the entity's own vtable (inside the game image), one pointer argument; guarded (face_sculpt).
+    // SAFETY: a getter of the entity's own vtable (inside the title image), one pointer argument; guarded (face_sculpt).
     let f: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(getter) };
     let obj = crate::guard::guarded(|| f(ped)).ok().filter(|o| *o >= 0x1_0000 && o & 7 == 0)?;
     mem::u64(obj)?; // readable

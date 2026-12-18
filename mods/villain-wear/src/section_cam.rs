@@ -1,14 +1,14 @@
-//! The section camera: while the studio is open the picture the game is about to draw is replaced by ours, a camera
+//! The section camera: while the studio is open the picture the title is about to draw is replaced by ours, a camera
 //! that frames the part of the body the open section is about (feet for shoes, wrist for watches ...), on the preview
-//! copy (or the player when there is none). No script camera is made; the game's cameras keep running underneath and
+//! copy (or the player when there is none). No script camera is made; the title's cameras keep running underneath and
 //! are back the moment the studio closes.
 //!
 //! Ported from Modmee 0.26.2 (GPL-3.0, creator.inc "the view": cv_frame_cb, cv_hook_install, cv_hook2_install,
-//! cc_cam_view). The game writes its final camera picture in one place (a 15-byte routine at S_CAM_FINAL_SET that
+//! cc_cam_view). The title writes its final camera picture in one place (a 15-byte routine at S_CAM_FINAL_SET that
 //! copies a frame into the final frame); a stub there runs the copy and then `frame_cb` on the final frame. A second
-//! stub, where the game hands that final frame on each frame (S_CAM_TO_VIEW), writes ours over it just before.
+//! stub, where the title hands that final frame on each frame (S_CAM_TO_VIEW), writes ours over it just before.
 //!
-//! Threads: `frame_cb` runs on the game's camera threads; `tick` (targets, framing) runs on the script thread through
+//! Threads: `frame_cb` runs on the title's camera threads; `tick` (targets, framing) runs on the script thread through
 //! VISE. They share only atomics. Lamps (Modmee's S_DRAW_LIGHT) are not ported.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::*};
@@ -38,8 +38,8 @@ static PITCH: AtomicU32 = AtomicU32::new(0);
 static DIST: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0
 static FOV: AtomicU32 = AtomicU32::new(0x4200_0000); // 32.0
 static SIDE: AtomicU32 = AtomicU32::new(0);
-/// Card capture running: the target is centred in the game frame (no sideways shift). The shift only makes room for
-/// our panel, which is not in the captured frame, and with it the crop reached the game's minimap in the bottom-left
+/// Card capture running: the target is centred in the title frame (no sideways shift). The shift only makes room for
+/// our panel, which is not in the captured frame, and with it the crop reached the title's minimap in the bottom-left
 /// corner (run 20, 12-10: a light-blue box in the upper and legs cards; no HUD-hide native is known, findings/C).
 pub static CAPTURE_CENTRED: AtomicBool = AtomicBool::new(false);
 static NEAR: AtomicU32 = AtomicU32::new(0x3D4C_CCCD); // 0.05
@@ -95,13 +95,13 @@ fn now_ms() -> u64 {
     crate::mem::tick_ms()
 }
 
-/// Called by both stubs with the game's final frame (floats). Writes ours over it while `ON`.
+/// Called by both stubs with the title's final frame (floats). Writes ours over it while `ON`.
 unsafe extern "win64" fn frame_cb(frame: *mut f32) {
     if !ON.load(Acquire) || frame.is_null() {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the game's final camera frame (at least 0x2c floats, Modmee reads that many), ours to change here.
+        // SAFETY: the title's final camera frame (at least 0x2c floats, Modmee reads that many), ours to change here.
         let m = unsafe { std::slice::from_raw_parts_mut(frame, 0x2c) };
         write_frame(m);
     });
@@ -223,7 +223,7 @@ fn ensure_hooks(base: usize) -> bool {
 
 fn install(base: usize) -> Result<(), String> {
     if base == 0 || !site_ok(base, &S_CAM_FINAL_SET) || !site_ok(base, &S_CAM_TO_VIEW) {
-        return Err("the game's camera routines are not what this build expects".into());
+        return Err("the title's camera routines are not what this build expects".into());
     }
     let (fin, cp, cb) = ((base + FINAL_RVA) as u64, (base + COPY_RVA) as u64, frame_cb as unsafe extern "win64" fn(*mut f32) as usize as u64);
     // 1: the whole 15-byte routine (rcx = the frame to copy): copy it into the final frame, then ours over it
@@ -311,7 +311,7 @@ pub fn view_of(category: &str) -> View {
         return v;
     }
     match category {
-        "Shoes" | "Socks" => View::Feet,
+        "Shoes" | "Socks" | "Feet" | "Toenails" | "Pedicure" => View::Feet,
         "Pants" | "Shorts" | "Skirts" | "Leggings" => View::Legs,
         "Underwear" | "Bikini Bottoms & Leggings" => View::Hips,
         "Bags" => View::Whole,
@@ -320,13 +320,13 @@ pub fn view_of(category: &str) -> View {
         // owner 12-10 (run 11): gloves gave the watch view; a glove is the whole hand
         "Gloves" => View::Hand,
         "Rings" => View::Hand,
-        "Nails" => View::Nails,
+        "Nails" | "Fingernails" | "Manicure" => View::Nails,
         "Piercings & Earrings" | "Headphones & Earbuds" => View::Ear,
         "Necklaces & Chains" => View::Neck,
         // the Hair tab's colour wheel chip (owner 12-12: "hair color editing should give me a head cam")
         "Hats & Caps" | "Helmets" => View::Hat,
         "Glasses" | "Masks" | "Hairstyles" | "Hair Color" | "Any colour" => View::Head,
-        "Makeup" | "Eyebrows" | "Face Piercings" | "Facial Hair" | "Facial Hair & Brow Color" | "Grills" => View::Face,
+        "Makeup" | "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes" | "Eyebrows" | "Face Piercings" | "Facial Hair" | "Facial Hair & Brow Color" | "Grills" | "Grillz Color" => View::Face,
         // tattoo area chips (ui models::chip_of)
         "Left Leg" | "Right Leg" | "Back of Left Leg" | "Back of Right Leg" => View::Legs,
         "Neck" => View::Neck,
@@ -338,13 +338,21 @@ pub fn view_of(category: &str) -> View {
     }
 }
 
+/// Item-aware framing: routes toenail/pedicure items inside `"Nails"` to `View::Feet` (`SKEL_L_Foot`/`SKEL_R_Foot`).
+pub fn view_of_item(category: &str, item_name: &str) -> View {
+    if crate::nails_logic::wants_feet_camera(category, item_name) {
+        return View::Feet;
+    }
+    view_of(category)
+}
+
 /// The framing of a whole tab ("All" chosen, no single category), by the tab's label (owner 2026-12-10: Hair with
 /// "All" kept the last view, only "Hairstyles" brought the head in).
 pub fn view_of_tab(tab: &str) -> View {
     match tab {
         "Hair" | "Headwear" => View::Head,
         // owner 12-13: the Eyes tab frames the face close-up, as the face jewelry does
-        "Face" | "Eyes" => View::Face,
+        "Face" | "Eyes" | "Makeup & Nails" => View::Face,
         "Clothing" => View::Upper,
         _ => View::Whole,
     }
@@ -434,7 +442,7 @@ pub fn unpack_aim_override_ext(v: u64) -> Option<(f32, Option<f32>, f32, bool)> 
 
 /// The side a category is shown from: the back for back tattoos, the arm's own side for arm tattoos, else the front.
 /// Left = the character's left; the sign follows the frame's heading (positive turns counter-clockwise, z up: from the
-/// front towards the character's left). UNVERIFIED in game: the two arms may come out swapped.
+/// front towards the character's left). UNVERIFIED in the title: the two arms may come out swapped.
 pub fn facing_of(category: &str) -> f32 {
     use std::f32::consts::{FRAC_PI_2, PI};
     match category {
@@ -452,6 +460,7 @@ static LAST_VIEW: AtomicU8 = AtomicU8::new(255);
 /// The player's own turn of the section camera (right stick, mouse drag) and zoom (triggers, wheel): yaw and pitch
 /// offsets in radians, zoom a distance factor. Back to none on each new section.
 static USER_YAW: AtomicU32 = AtomicU32::new(0);
+static USER_CAM_YAW: AtomicU32 = AtomicU32::new(0);
 static USER_PITCH: AtomicU32 = AtomicU32::new(0);
 static USER_ZOOM: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
 static USER_Z: AtomicU32 = AtomicU32::new(0);
@@ -469,6 +478,14 @@ pub fn orbit(dyaw: f32, dpitch: f32, zoom: f32) {
     st(&USER_YAW, (ld(&USER_YAW) + dyaw).rem_euclid(std::f32::consts::TAU));
     st(&USER_PITCH, (ld(&USER_PITCH) + dpitch).clamp(-0.6, 1.1));
     st(&USER_ZOOM, (ld(&USER_ZOOM) * zoom).clamp(0.08, 2.5));
+}
+
+/// Moves the physical section camera around the character in the world by `dyaw` radians (positive = right).
+pub fn orbit_cam(dyaw: f32) {
+    if !dyaw.is_finite() || dyaw == 0.0 {
+        return;
+    }
+    st(&USER_CAM_YAW, (ld(&USER_CAM_YAW) + dyaw).rem_euclid(std::f32::consts::TAU));
 }
 
 /// Moves the section camera's target vertically by `dz` metres (positive = up, clamped to ±0.90 m).
@@ -499,6 +516,7 @@ pub fn widget_input(reset: bool, frame: Option<View>, yaw_to: Option<f32>, dyaw:
     }
     if let Some(y) = yaw_to.filter(|y| y.is_finite()) {
         st(&USER_YAW, y.rem_euclid(std::f32::consts::TAU));
+        st(&USER_CAM_YAW, 0.0);
     }
     orbit(dyaw, dpitch, zoom);
 }
@@ -518,6 +536,7 @@ fn wanted_view() -> u8 {
 
 pub(crate) fn orbit_reset() {
     st(&USER_YAW, 0.0);
+    st(&USER_CAM_YAW, 0.0);
     st(&USER_PITCH, 0.0);
     st(&USER_ZOOM, 1.0);
     st(&USER_Z, 0.0);
@@ -655,9 +674,13 @@ fn collide_dist(target: [f32; 3], cam_pos: [f32; 3], dist: f32) -> f32 {
     out
 }
 
+/// Nail cards on the player in the salon (`card_capture_target = player`): the title's own camera passes through, ours
+/// never writes a frame.
+pub static GAME_CAMERA: AtomicBool = AtomicBool::new(false);
+
 /// On the script thread (VISE tick): frames the preview copy (else the player) for the wanted section.
 pub fn tick(base: usize, target: Option<(u64, u64)>) {
-    let want = view_from(wanted_view()).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed));
+    let want = view_from(wanted_view()).filter(|_| ENABLED.load(Relaxed) && !USER_OFF.load(Relaxed) && !GAME_CAMERA.load(Relaxed));
     let (Some(view), Some(h)) = (want, target) else {
         ON.store(false, Relaxed);
         LAST_VIEW.store(255, Relaxed);
@@ -713,9 +736,10 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
         TURNTABLE_LOCKED.store(false, Relaxed);
         st(&HEAD, f.head + user_yaw);
     } else {
-        // Turntable mode: latch the initial clear camera heading and rotate the preview character instead of
-        // orbiting the camera into walls/furniture. Only rotate the preview copy (never the live player ped),
-        // and only invoke SET_ENTITY_HEADING when the heading actually changes.
+        // Turntable mode: latch the initial clear camera heading so right-stick / mouse turn rotates the
+        // preview character in place while left-stick horizontal can optionally orbit the physical camera
+        // around the character (clamped by `collide_dist` against walls/furniture). Only rotate the preview
+        // copy (never the live player ped), and only invoke SET_ENTITY_HEADING when the heading changes.
         static LAST_PED_HEAD: std::sync::Mutex<Option<((u64, u64), f32)>> = std::sync::Mutex::new(None);
         if !TURNTABLE_LOCKED.swap(true, Relaxed) {
             st(&TURNTABLE_BASE, f.front);
@@ -723,11 +747,12 @@ pub fn tick(base: usize, target: Option<(u64, u64)>) {
                 *lp = None;
             }
         }
-        let cam_head = ld(&TURNTABLE_BASE);
+        let base_head = ld(&TURNTABLE_BASE);
+        let cam_head = (base_head + ld(&USER_CAM_YAW)).rem_euclid(std::f32::consts::TAU);
         st(&HEAD, cam_head);
         if crate::preview_copy::COPY_PED.load(Acquire) != 0 {
             let view_off = f.head - f.front;
-            let ped_heading = (cam_head - std::f32::consts::FRAC_PI_2 - view_off - user_yaw).rem_euclid(std::f32::consts::TAU);
+            let ped_heading = (base_head - std::f32::consts::FRAC_PI_2 - view_off - user_yaw).rem_euclid(std::f32::consts::TAU);
             let need = LAST_PED_HEAD
                 .lock()
                 .ok()

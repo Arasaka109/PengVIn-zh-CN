@@ -1,7 +1,7 @@
 //! Gate feed: READ-ONLY sampler that turns the Experiment 1 signals into `StudioWorld` inputs (loading interrupt,
 //! resume, clock re-assertion) through `cac_core::GateFeed`. All decisions are in the core crate (host-tested); this
-//! file only reads plain game memory with `mem::*` (an unreadable address is a failed read, never a fault) about ten
-//! times a second. It installs no hook, writes no game memory, calls no game function and touches no input. It is
+//! file only reads plain title memory with `mem::*` (an unreadable address is a failed read, never a fault) about ten
+//! times a second. It installs no hook, writes no title memory, calls no game function and touches no input. It is
 //! started only by `gate_feed = on` in villain-wear-render.txt (default off).
 //!
 //! The `World` handed to the machine is `SignalWorld`: it answers `Unsupported` to every read and write and has no
@@ -69,11 +69,11 @@ fn read_raw(base: usize) -> RawSignals {
     RawSignals { pause_byte: mem::u8(base + GAME_PAUSED_BYTE), vehicle_ptr: mem::u64(base + VEHICLE_PTR), ped_ptr: ped, position }
 }
 
-/// Starts the sampler thread. Never installs, writes or calls anything in the game.
+/// Starts the sampler thread. Never installs, writes or calls anything in the title.
 pub fn start(base: usize) {
     let spawned = std::thread::Builder::new().name("villain-wear-gate-feed".into()).spawn(move || {
         if std::panic::catch_unwind(|| run(base)).is_err() {
-            crate::log("gate_feed: the sampler PANICKED and stopped (read-only; nothing in the game was changed)");
+            crate::log("gate_feed: the sampler PANICKED and stopped (read-only; nothing in the title was changed)");
         }
     });
     if let Err(e) = spawned {
@@ -82,7 +82,7 @@ pub fn start(base: usize) {
 }
 
 fn run(base: usize) {
-    crate::log("gate_feed: READ-ONLY sampler running: no hooks, no writes, no game calls; ~10 samples a second, changes logged");
+    crate::log("gate_feed: READ-ONLY sampler running: no hooks, no writes, no title calls; ~10 samples a second, changes logged");
     let mut feed = GateFeed::new();
     let mut sw = StudioWorld::new(StudioConfig::default());
     let mut store = MemoryRecordStore::default();
@@ -147,7 +147,7 @@ fn lock_adapter(m: &Mutex<StudioAdapter<MemReader>>) -> MutexGuard<'_, StudioAda
 /// Runs `f` on the read-only adapter's machine, world and record store (for the UI thread's bridge, `studio_ui = on`).
 /// Never blocks and never waits for the pump: `None` when no adapter is running (`studio_adapter` is off), when the
 /// pump holds the lock for its few reads right now, or when the lock was poisoned. The adapter's `World` answers every
-/// write with `Unsupported` while `LIVE_WRITES_ENABLED` is false, so nothing `f` is handed can change the game.
+/// write with `Unsupported` while `LIVE_WRITES_ENABLED` is false, so nothing `f` is handed can change the title.
 pub fn with_studio<T>(f: impl FnOnce(&mut StudioWorld, &mut dyn World, &mut dyn RecordStore) -> T) -> Option<T> {
     let shared = SHARED.get()?;
     let mut guard = shared.try_lock().ok()?;
@@ -164,7 +164,7 @@ fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Starts the read-only adapter pump. Never installs, writes or calls anything in the game.
+/// Starts the read-only adapter pump. Never installs, writes or calls anything in the title.
 pub fn start_adapter(base: usize) {
     let spawned = std::thread::Builder::new().name("villain-wear-studio-adapter".into()).spawn(move || run_adapter(base));
     if let Err(e) = spawned {
@@ -202,7 +202,7 @@ fn run_adapter(base: usize) {
                     let mut a = lock_adapter(&shared);
                     a.fault(wall_ms())
                 })).unwrap_or_default();
-                crate::log(&format!("studio_adapter: the pump PANICKED; fault routed to the machine ({ev:?}); stopped (read-only; nothing in the game was changed)"));
+                crate::log(&format!("studio_adapter: the pump PANICKED; fault routed to the machine ({ev:?}); stopped (read-only; nothing in the title was changed)"));
                 return;
             }
         };

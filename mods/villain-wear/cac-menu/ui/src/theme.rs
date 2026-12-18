@@ -14,6 +14,9 @@ pub const IVORY: Color = Color::rgb(0xF4F1EA);
 pub const CHAMPAGNE: Color = Color::rgb(0xC8A96A);
 pub const CHAMPAGNE_HI: Color = Color::rgb(0xE0C48A);
 pub const SUCCESS: Color = Color::rgb(0x6FB38A);
+/// Wear, the menu's main button: its own colour, used nowhere else.
+pub const WEAR: Color = Color::rgb(0x3FA66B);
+pub const WEAR_HI: Color = Color::rgb(0x55BE82);
 pub const WARNING: Color = Color::rgb(0xD9A441);
 pub const DANGER: Color = Color::rgb(0xD0605E);
 /// The menu's sunset wash (owner, 2026-12-10): pastel pink-purple at the top fading to soft yellow at the bottom,
@@ -36,15 +39,19 @@ pub const PANEL_W: f32 = 720.0;
 /// up to `PANEL_W_MAX` while the stage keeps at least `STAGE_KEEP` units; a 4th card column fits from 836 units inside.
 pub const PANEL_W_MAX: f32 = 880.0;
 pub const STAGE_KEEP: f32 = 1200.0;
-/// Maximum horizontal span of the interactive studio shell in design units (16:9 at DESIGN_H = 1440).
-/// On 16:9 screens (`w <= MAX_SHELL_W`) the shell spans edge-to-edge (`x = 0`).
-/// On ultrawide screens (21:9, 32:9) the rail, stage, panel, top-bar actions and status hints stay
-/// centered inside `MAX_SHELL_W` while the game world remains visible edge-to-edge behind the wings.
-pub const MAX_SHELL_W: f32 = 2560.0;
+/// Aspect ratio threshold above which the screen is treated as ultrawide (21:9 is ~2.37, 32:9 is ~3.56).
+/// Windowed 16:9 screens (e.g. 2560x1370 -> 1.87) and 18:9 screens (2.0) stay edge-to-edge.
+pub const ULTRAWIDE_ASPECT: f32 = 2.1;
 
-/// Left edge and width `(x, w)` of the interactive studio shell inside a canvas `w` design units wide.
-pub fn shell_bounds(w: f32) -> (f32, f32) {
-    let sw = w.min(MAX_SHELL_W);
+/// Left edge and width `(x, w)` of the interactive studio shell inside a canvas `w x h` design units.
+/// On standard widescreens (`w / h <= ULTRAWIDE_ASPECT`) the shell spans edge-to-edge (`x = 0`).
+/// On ultrawide screens (21:9, 32:9) the rail, stage, panel, top-bar actions and status hints stay
+/// centered inside a 16:9 span (`h * 16/9`) while the title's world remains visible edge-to-edge behind the wings.
+pub fn shell_bounds(w: f32, h: f32) -> (f32, f32) {
+    if h <= 0.0 || w / h <= ULTRAWIDE_ASPECT {
+        return (0.0, w);
+    }
+    let sw = w.min((h * (16.0 / 9.0)).round());
     let sx = ((w - sw) * 0.5).floor().max(0.0);
     (sx, sw)
 }
@@ -125,13 +132,16 @@ mod tests {
 
     #[test]
     fn shell_bounds_preserves_16_9_and_centers_ultrawide() {
-        assert_eq!(shell_bounds(2560.0), (0.0, 2560.0));
-        assert_eq!(shell_bounds(1920.0), (0.0, 1920.0));
-        let (sx21, sw21) = shell_bounds(3440.0);
-        assert_eq!(sw21, MAX_SHELL_W);
+        assert_eq!(shell_bounds(2560.0, 1440.0), (0.0, 2560.0));
+        assert_eq!(shell_bounds(1920.0, 1440.0), (0.0, 1920.0));
+        // Windowed 16:9 (e.g. 2560x1370 -> design w ~ 2691) stays edge-to-edge
+        assert_eq!(shell_bounds(2691.0, 1440.0), (0.0, 2691.0));
+        // 21:9 (3440x1440) and 32:9 (5120x1440) center to 16:9 (2560u)
+        let (sx21, sw21) = shell_bounds(3440.0, 1440.0);
+        assert_eq!(sw21, 2560.0);
         assert_eq!(sx21, 440.0);
-        let (sx32, sw32) = shell_bounds(5120.0);
-        assert_eq!(sw32, MAX_SHELL_W);
+        let (sx32, sw32) = shell_bounds(5120.0, 1440.0);
+        assert_eq!(sw32, 2560.0);
         assert_eq!(sx32, 1280.0);
     }
 }

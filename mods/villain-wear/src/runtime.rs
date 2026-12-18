@@ -1,7 +1,7 @@
-//! The state shared between the UI side (sends inputs, reads the snapshot) and the game thread (the
-//! frame hook runs the studio). Built once by the worker thread after the game is found.
+//! The state shared between the UI side (sends inputs, reads the snapshot) and the title thread (the
+//! frame hook runs the studio). Built once by the worker thread after the title is found.
 //!
-//! The UI never touches the studio or the game. It pushes `TryOnInput`s into an inbox and reads a
+//! The UI never touches the studio or the title. It pushes `TryOnInput`s into an inbox and reads a
 //! snapshot; the frame thread drains the inbox, runs `Studio::frame` (debounce clock, prefetch, one
 //! job step, finished jobs) and publishes the snapshot. A frame thread never waits for a lock.
 
@@ -35,7 +35,7 @@ pub struct Runtime {
     game: Mutex<LiveGame>,
     snapshot: Mutex<Snapshot>,
     clock: Instant,
-    /// Set by a fault or a panic: the game is not called again this session.
+    /// Set by a fault or a panic: the title is not called again this session.
     off: AtomicBool,
 }
 
@@ -92,7 +92,7 @@ impl Runtime {
         self.off.load(Relaxed)
     }
 
-    /// Stops all game calls for this session; returns how many inputs were dropped.
+    /// Stops all title calls for this session; returns how many inputs were dropped.
     pub fn switch_off(&self) -> usize {
         self.off.store(true, Relaxed);
         let mut inbox = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
@@ -110,7 +110,7 @@ impl Runtime {
         if self.is_off() {
             return;
         }
-        // A frame thread never waits: if another thread holds the studio or the game, this frame is skipped.
+        // A frame thread never waits: if another thread holds the studio or the title, this frame is skipped.
         let Ok(mut studio) = self.studio.try_lock() else { return };
         let Ok(mut game) = self.game.try_lock() else { return };
         let now = self.now_ms();

@@ -2,8 +2,8 @@
 //! (the live Tattoos tab and the card capture's tattoo block). Pure logic, host-tested in probe-pure: the config key,
 //! Mandy's own look made clean (her tattoos, clothes, hair and underwear off; her bikini look's swimwear on, owner
 //! addition 12-11 "the Mandy model with her bikini outfit", else the parlor's up-do and underwear), the
-//! game's fit answers for Lucia's tattoo items on Mandy's body (summary, plan, report), the height rule and the choice
-//! of stand-in. The game side: `preview_copy` (spawn, park, delete), `parlor` (frame thread), `probe_live`.
+//! title's fit answers for Lucia's tattoo items on Mandy's body (summary, plan, report), the height rule and the choice
+//! of stand-in. The title side: `preview_copy` (spawn, park, delete), `parlor` (frame thread), `probe_live`.
 //!
 //! Owner text: "Use Mandy as the separate tattoo-display model. Verify that Lucia's tattoo items fit Mandy's body,
 //! remove Mandy's own tattoos before each capture, and use the clean underwear and up-do setup. Store the resulting
@@ -223,7 +223,7 @@ pub fn tied_hair(name: &str) -> bool {
     ["bun", "knot", "updo", "up-do", "up do", "chignon", "topknot"].iter().any(|w| n.contains(w))
 }
 
-/// A piece by the catalog's category and name when known, else by its worn slot (item def +0x54 through the game's
+/// A piece by the catalog's category and name when known, else by its worn slot (item def +0x54 through the title's
 /// item lookup).
 pub fn classify(cat: Option<&str>, name: Option<&str>, slot: Option<u32>) -> PieceKind {
     // "People's Pieces" says nothing of where a piece is worn: the slot decides, as for a piece no catalog knows
@@ -295,7 +295,7 @@ impl Swim {
 }
 
 /// The bikini look among Mandy's looks (index, (item, variant) pairs): a look with swimwear and no clothing over the
-/// body; the one with the most swimwear pieces, the first of those in game order. None = no such look.
+/// body; the one with the most swimwear pieces, the first of those in the title order. None = no such look.
 pub fn pick_bikini(looks: &[(u16, Vec<(u32, u32)>)], kind: &mut dyn FnMut(u32) -> PieceKind) -> Option<Swim> {
     let mut best: Option<(usize, Swim)> = None;
     for (index, pairs) in looks {
@@ -446,7 +446,7 @@ pub fn display_base(own: &[u32], lucia_base: &[u32], cat: &mut dyn FnMut(u32) ->
 /// Lookups per frame-thread tick of the fit check (as `FitTable`).
 pub const SWEEP_PER_TICK: usize = 400;
 
-/// The game's fit answer for each of Lucia's tattoo items on Mandy's body (owner: "verify that Lucia's tattoo items
+/// The title's fit answer for each of Lucia's tattoo items on Mandy's body (owner: "verify that Lucia's tattoo items
 /// fit Mandy's body"): asked a slice per tick through the takeover's fit lookup (metaped type lookup, `takeover_misfit`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FitSweep {
@@ -672,7 +672,7 @@ pub fn spawned_bikini(worn: &[(u32, u32)], kind: &mut dyn FnMut(u32) -> PieceKin
 }
 
 /// Her own pieces a built look must not lose (run 37, 12-11, "head became invisible"): every kept piece of her worn
-/// list (head, eyes, body, skin) that is not the parlor's or her bikini's. From the second tattoo preview on the game's
+/// list (head, eyes, body, skin) that is not the parlor's or her bikini's. From the second tattoo preview on the title's
 /// INSERT_OUTFIT_COLLECTION_ITEM refused 0x9342c964 (eyes slot 0xea24b45e), 0x9a933fc0 and 0xda41b1ae (a head, Z-ROX
 /// HEADS) in every look (coll_built refused=3, takeover_coll_worn missing those 3), so she was dressed without a head;
 /// after that apply her own worn list had 29 pieces (head gone for good). The refused ones among `protect` (None =

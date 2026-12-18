@@ -18,6 +18,7 @@ use crate::canvas::Color;
 pub enum Area {
     Clothing,
     Hair,
+    Makeup,
     Headwear,
     Accessories,
     Tattoos,
@@ -27,12 +28,22 @@ pub enum Area {
     Fur,
 }
 
-// owner 12-10 (run 10): nails and makeup are listed under Accessories
 const HAIR: [&str; 4] = ["Hairstyles", "Hair Color", "Facial Hair", "Facial Hair & Brow Color"];
-const HEADWEAR: [&str; 2] = ["Hats & Caps", "Helmets"];
-const ACCESSORIES: [&str; 13] = [
+const MAKEUP: [&str; 11] = [
+    "Lipstick",
+    "Eyeshadow",
+    "Eyeliner",
+    "Blush",
+    "Brows",
+    "Eyebrows",
+    "Lashes",
     "Makeup",
+    "Fingernails",
+    "Toenails",
     "Nails",
+];
+const HEADWEAR: [&str; 2] = ["Hats & Caps", "Helmets"];
+const ACCESSORIES: [&str; 11] = [
     "Masks",
     "Glasses",
     "Piercings & Earrings",
@@ -46,9 +57,17 @@ const ACCESSORIES: [&str; 13] = [
     "Bags",
 ];
 
+/// A piece named after its hash ("Head wrap C487E4B1"): found by a sweep, never named or checked on a body (owner
+/// 12-16: such a head wrap floated over short hair). Random leaves these out; they stay pickable by hand.
+pub fn auto_named(name: &str) -> bool {
+    name.rsplit_once(' ').is_some_and(|(_, h)| h.len() == 8 && h.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)))
+}
+
 pub fn area_of(category: &str) -> Area {
     if HAIR.contains(&category) {
         Area::Hair
+    } else if MAKEUP.contains(&category) {
+        Area::Makeup
     } else if HEADWEAR.contains(&category) {
         Area::Headwear
     } else if ACCESSORIES.contains(&category) {
@@ -63,7 +82,7 @@ pub fn area_of(category: &str) -> Area {
 }
 
 /// The chip a card is listed under (owner 2026-12-10): bras, bikini tops and bikini bottoms share one "Bras & Bikinis"
-/// chip; the leggings and tights of the game's "Bikini Bottoms & Leggings" go to "Leggings", its briefs to "Underwear".
+/// chip; the leggings and tights of the title's "Bikini Bottoms & Leggings" go to "Leggings", its briefs to "Underwear".
 /// Chips with fewer than `MIN_CHIP_CARDS` cards are folded into "Other" by the menu.
 pub fn chip_of(category: &str, name: &str) -> String {
     let n = name.to_ascii_lowercase();
@@ -72,6 +91,8 @@ pub fn chip_of(category: &str, name: &str) -> String {
         "Bikini Bottoms & Leggings" if n.contains("bikini") || n.contains("thong") => BRAS_BIKINIS.into(),
         "Bikini Bottoms & Leggings" if n.contains("brief") => "Underwear".into(),
         "Bikini Bottoms & Leggings" => "Leggings".into(),
+        "Nails" => "Fingernails".into(),
+        "Eyebrows" => "Brows".into(),
         "Other (grooming)" => OTHER_CHIP.into(),
         // tattoos: one chip per body area (catalog-tattoo-zones.tsv, owner parlor calibration 12-10); unplaced: Other
         "Tattoos" => OTHER_CHIP.into(),
@@ -107,7 +128,7 @@ pub fn is_outfit_category(category: &str) -> bool {
     category == cac_core::outfits::CATEGORY
 }
 
-/// The Outfits chip's cards (owner 12-10, findings/CR-outfits.md): one per whole outfit, in the game's order, each
+/// The Outfits chip's cards (owner 12-10, findings/CR-outfits.md): one per whole outfit, in the title's order, each
 /// with the outfit's id as its only variation; while the outfits are read, or when none can be, one placeholder card
 /// that is never tried on or kept.
 pub fn outfit_models(v: &cac_core::outfits::View) -> Vec<Model> {
@@ -132,9 +153,9 @@ pub fn outfit_models(v: &cac_core::outfits::View) -> Vec<Model> {
     }
 }
 
-/// Categories drawn as colour swatches (the game offers these colours only as named items; no wheel).
+/// Categories drawn as colour swatches (the title offers these colours only as named items; no wheel).
 pub fn is_swatch_category(category: &str) -> bool {
-    category == "Hair Color" || category == "Facial Hair & Brow Color"
+    matches!(category, "Hair Color" | "Facial Hair & Brow Color")
 }
 
 #[derive(Clone, Debug)]
@@ -157,7 +178,7 @@ pub struct Model {
     pub unnamed: bool,
     /// The card's own second line instead of the variation count (outfit cards: "37 pieces", or why none is listed).
     pub note: Option<String>,
-    /// The group the card stands in inside its chip, by rank (tattoos: the game's tattoo place and its own name, Modmee
+    /// The group the card stands in inside its chip, by rank (tattoos: the title's tattoo place and its own name, Modmee
     /// ui1.inc; `None` = no group, listed after the grouped cards).
     pub group: Option<(u32, String)>,
 }
@@ -308,7 +329,12 @@ pub fn build(catalog: &Catalog) -> Vec<Model> {
     // the base row of an item. A numbered Menyoo name ("Brown Boots #06") joins only on game mesh evidence (the exact
     // parent record and cut): its name rows say nothing, but its mesh is as real as any (owner, 2026-12-10: "group them
     // by exact meshes")
-    let row_of = |i: &cac_core::Item| bases.get(i.id).filter(|r| !is_numbered_name(&i.name) || r.evidence != BaseEvidence::Name);
+    let row_of = |i: &cac_core::Item| {
+        if i.category == "Grills" {
+            return None;
+        }
+        bases.get(i.id).filter(|r| !is_numbered_name(&i.name) || r.evidence != BaseEvidence::Name)
+    };
     // pass 1: the bases each name group's mesh rows point at (in first-seen order)
     let mut mesh_of: HashMap<Node, Vec<String>> = HashMap::new();
     for it in &items {
@@ -529,7 +555,7 @@ pub fn build(catalog: &Catalog) -> Vec<Model> {
         m.kinds = order.iter().map(|&i| m.kinds[i]).collect();
         m.hay = order.iter().map(|&i| m.hay[i].clone()).collect();
     }
-    // like the game's wardrobe, cards of one shape sit together inside a category (boots with boots, slides with
+    // like the title's wardrobe, cards of one shape sit together inside a category (boots with boots, slides with
     // slides): the shape is the mesh cut key after the parent record ("c764970d.boot"). Otherwise catalog order;
     // cards with no mesh keep their order after the shaped ones
     let first_cat: HashMap<String, usize> = out.iter().enumerate().rev().map(|(i, m)| (m.category.clone(), i)).collect();
@@ -579,7 +605,7 @@ pub fn build(catalog: &Catalog) -> Vec<Model> {
     out
 }
 
-/// Tattoo cards stand under the game's place they take (Modmee ui1.inc su_wd_cards: one place holds one tattoo; owner
+/// Tattoo cards stand under the title's place they take (Modmee ui1.inc su_wd_cards: one place holds one tattoo; owner
 /// 12-11: "if we can't stack them we should group them"): the place's own name (`cac_core::tattoo_places`, 83 of 109
 /// named) as the card's group, ranked by name; a place with no name, or none known, is not grouped. The place name is
 /// also searchable ("chest left").
@@ -602,7 +628,7 @@ pub fn tattoo_groups(catalog: &Catalog, models: &mut [Model]) {
 
 /// The None and Default cards (Modmee ui2, cac_core::wardrobe_reset) of every chip of `models`: one pair per chip that
 /// a category names on its own (not "Other", the outfits or the add-on tab), the None card only where a body can go
-/// without the kind. `who` names the Default card's owner ("Lucia"), `default_known`: the game's default outfit is
+/// without the kind. `who` names the Default card's owner ("Lucia"), `default_known`: the title's default outfit is
 /// known (else Default is the character's own). Cards whose id the catalog uses are left out.
 pub fn reset_cards(models: &[Model], catalog: &Catalog, who: &str, default_known: bool) -> Vec<Model> {
     use cac_core::wardrobe_reset::{card_id, card_line, none_allowed, Card};
@@ -616,13 +642,13 @@ pub fn reset_cards(models: &[Model], catalog: &Catalog, who: &str, default_known
             continue;
         }
         // the card files under the same chip with its own name ("None" is no bikini: leggings' chip)
-        if chip_of(&m.category, Card::None.title()) == chip && chip_of(&m.category, Card::Default.title()) == chip {
+        if [Card::Random, Card::None, Card::Default].iter().all(|c| chip_of(&m.category, c.title()) == chip) {
             chips.push((chip, m.category.clone()));
         }
     }
     let mut out = Vec::new();
     for (k, (chip, category)) in chips.iter().enumerate() {
-        for card in [Card::None, Card::Default] {
+        for card in [Card::Random, Card::None, Card::Default] {
             if card == Card::None && !none_allowed(chip) {
                 continue;
             }
@@ -647,7 +673,7 @@ pub fn reset_cards(models: &[Model], catalog: &Catalog, who: &str, default_known
     out
 }
 
-/// Whether a card is a None / Default card.
+/// Whether a card is a Random / None / Default card.
 pub fn is_reset_card(m: &Model) -> bool {
     m.items.first().is_some_and(|i| cac_core::wardrobe_reset::is_card(*i))
 }
@@ -799,8 +825,9 @@ const COLOURS: [(&str, u32); 82] = [
 const LIGHTER: [&str; 6] = ["light", "pale", "baby", "pastel", "soft", "faded"];
 const DARKER: [&str; 4] = ["dark", "deep", "midnight", "rich"];
 
-fn words(s: &str) -> Vec<String> {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+/// The alphanumeric words of an already lower-cased text, borrowed from it.
+fn words(lower: &str) -> Vec<&str> {
+    lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
 }
 
 fn mix_all(cs: &[Color]) -> Color {
@@ -812,16 +839,17 @@ fn mix_all(cs: &[Color]) -> Color {
 /// The colour named by the colour words of a phrase ("Midnight Blue", "Earthy Green"), with light / dark modifiers;
 /// `None` when it names no colour.
 pub fn colour_word(phrase: &str) -> Option<Color> {
-    let ws = words(phrase);
+    let lower = phrase.to_lowercase();
+    let ws = words(&lower);
     let found: Vec<Color> = ws.iter().filter_map(|w| COLOURS.iter().find(|(k, _)| k == w).map(|(_, h)| Color::rgb(*h))).collect();
     if found.is_empty() {
         return None;
     }
     let mut c = mix_all(&found);
-    if ws.iter().any(|w| LIGHTER.contains(&w.as_str())) {
+    if ws.iter().any(|w| LIGHTER.contains(w)) {
         c = c.mix(Color::rgb(0xFFFFFF), 0.35);
     }
-    if ws.iter().any(|w| DARKER.contains(&w.as_str())) {
+    if ws.iter().any(|w| DARKER.contains(w)) {
         c = c.mix(Color::rgb(0x000000), 0.35);
     }
     Some(c)
@@ -846,7 +874,8 @@ pub fn colour_of(label: &str) -> Color {
 /// The pattern a label names, if any (word based; checked in this order, so "Tiger Camo" is camo and "Leopard Print"
 /// is spots, not a generic print).
 pub fn pattern_word(label: &str) -> Option<Pattern> {
-    let ws = words(label);
+    let lower = label.to_lowercase();
+    let ws = words(&lower);
     let has = |keys: &[&str]| ws.iter().any(|w| keys.iter().any(|k| if k.len() <= 4 { w == k } else { w.contains(k) }));
     if has(&["camo", "camouflage"]) {
         Some(Pattern::Camo)
@@ -905,8 +934,8 @@ pub fn initials(label: &str, index: usize) -> String {
 
 /// What the chip for a variation shows. `kind` (from the base table) overrides guessing from the label: a solid is never
 /// drawn as a pattern and a pattern never as a solid. Unknown labels get a neutral chip with initials.
-/// A chip with the game's own swatch colour for the item (`thumbs::Atlas::colour`, from `catalog-assets.tsv`): a solid
-/// or a label that names no colour becomes that colour; a pattern keeps its procedural drawing with the game colour as
+/// A chip with the title's own swatch colour for the item (`thumbs::Atlas::colour`, from `catalog-assets.tsv`): a solid
+/// or a label that names no colour becomes that colour; a pattern keeps its procedural drawing with the title colour as
 /// its ground (the second colour stays unless it is too close to the ground, then it contrasts with it).
 pub fn with_game_colour(sw: Swatch, game: Color) -> Swatch {
     match sw {
@@ -941,7 +970,40 @@ fn names_a_graphic(label: &str) -> bool {
     words.len() >= 2 || words.iter().any(|w| matches!(w.as_str(), "graphic" | "logo" | "emblem" | "print" | "printed"))
 }
 
+/// `swatch_of` answers by label and kind alone (the index only names an unlabelled chip), and the menu asks for the
+/// same few thousand labels on every frame: the answers are kept, per kind, and dropped wholesale past `SWATCH_MEMO_MAX`.
+const SWATCH_MEMO_MAX: usize = 8192;
+type SwatchMemo = [std::collections::HashMap<String, Swatch>; 3];
+thread_local! {
+    static SWATCHES: std::cell::RefCell<SwatchMemo> = std::cell::RefCell::new(Default::default());
+}
+
 pub fn swatch_of(label: &str, kind: Option<VariantKind>, index: usize) -> Swatch {
+    let slot = match kind {
+        None => 0,
+        Some(VariantKind::Solid) => 1,
+        Some(VariantKind::Pattern) => 2,
+    };
+    let hit = SWATCHES.with(|m| m.borrow()[slot].get(label).cloned());
+    match hit {
+        // the neutral chip's initials name the index of an unlabelled variation
+        Some(Swatch::Unknown(_)) => Swatch::Unknown(initials(label, index)),
+        Some(sw) => sw,
+        None => {
+            let sw = swatch_uncached(label, kind, index);
+            SWATCHES.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.iter().map(|t| t.len()).sum::<usize>() >= SWATCH_MEMO_MAX {
+                    m.iter_mut().for_each(|t| t.clear());
+                }
+                m[slot].insert(label.to_string(), sw.clone());
+            });
+            sw
+        }
+    }
+}
+
+fn swatch_uncached(label: &str, kind: Option<VariantKind>, index: usize) -> Swatch {
     if kind != Some(VariantKind::Solid) && names_a_graphic(label) && pattern_word(label).is_none() {
         let c = label.split_once(',').and_then(|(c, _)| colour_word(c));
         return match c {
@@ -1020,6 +1082,14 @@ pub fn variation_summary(m: &Model) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_named_is_a_trailing_eight_digit_hex_hash_only() {
+        assert!(super::auto_named("Head wrap C487E4B1"));
+        assert!(!super::auto_named("Bucket Hat 1"));
+        assert!(!super::auto_named("Army Cap"));
+        assert!(!super::auto_named("Cap DEADBEEF1"));
+    }
+
     use super::*;
 
     #[test]
@@ -1035,17 +1105,20 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                ("Hats & Caps".into(), "Random".into()),
                 ("Hats & Caps".into(), "None".into()),
                 ("Hats & Caps".into(), "Default".into()),
+                ("Hairstyles".into(), "Random".into()),
                 ("Hairstyles".into(), "Default".into()),
+                (BRAS_BIKINIS.into(), "Random".into()),
                 (BRAS_BIKINIS.into(), "None".into()),
                 (BRAS_BIKINIS.into(), "Default".into()),
             ],
-            "no None for hair, one pair for the bras & bikinis chip, none for Other"
+            "no None for hair, one set for the bras & bikinis chip, none for Other"
         );
         assert!(r.iter().all(is_reset_card) && !ms.iter().any(is_reset_card));
-        assert_eq!(r[0].note.as_deref(), Some("All hats & caps off"));
-        assert_eq!(r[1].note.as_deref(), Some("Lucia's own"));
+        assert_eq!(r[1].note.as_deref(), Some("All hats & caps off"));
+        assert_eq!(r[2].note.as_deref(), Some("Lucia's own"));
         let ids: std::collections::HashSet<u32> = r.iter().map(|m| m.items[0]).collect();
         assert_eq!(ids.len(), r.len());
     }
@@ -1132,7 +1205,7 @@ mod tests {
             Swatch::Pattern(Pattern::Spots, a, _) => assert_eq!(a, Color::rgb(0xB08040)),
             other => panic!("{other:?}"),
         }
-        // a second colour too close to the game ground is replaced by a contrasting one
+        // a second colour too close to the title ground is replaced by a contrasting one
         match with_game_colour(Swatch::Pattern(Pattern::Stripes, Color::rgb(0xFFFFFF), Color::rgb(0x202020)), g) {
             Swatch::Pattern(Pattern::Stripes, a, b) => {
                 assert_eq!(a, g);

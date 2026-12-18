@@ -521,7 +521,16 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
                 };
                 let _ = cac_body_pure::haircol::read_line(&full, &mut spec);
             }
-            if hc.leads[idx].kept != spec || hc.trial.is_some() {
+            if app.is_none() {
+                // put on the player (startup outfit, Put on now): an outfit saved without a hair colour leaves the
+                // hair alone (owner 12-17: it wiped the menu's colour at every load); one with a colour is worn too
+                if cac_body_pure::haircol::spec_any(&spec) && (hc.leads[idx].kept != spec || hc.leads[idx].worn != spec) {
+                    hc.leads[idx].kept = spec;
+                    hc.leads[idx].worn = spec;
+                    hc.trial = None;
+                    hc.rev += 1;
+                }
+            } else if hc.leads[idx].kept != spec || hc.trial.is_some() {
                 hc.leads[idx].kept = spec;
                 hc.trial = None;
                 hc.rev += 1;
@@ -562,14 +571,7 @@ fn apply_live_extras_inner(lead: Gender, look: &Appearance, mut app: Option<&mut
     }
     let mat_changed = mat_book != current_mat_overrides();
     if mat_changed {
-        set_live_mat_overrides(&mat_book);
-        if let Some(p) = crate::beside(cac_core::mat_override::MAT_FILE) {
-            let tmp = p.with_extension("txt.tmp");
-            if let Err(e) = std::fs::write(&tmp, mat_book.to_file_text()).and_then(|_| std::fs::rename(&tmp, &p)) {
-                crate::log(&format!("mat_override: {} not written ({e})", cac_core::mat_override::MAT_FILE));
-            }
-        }
-        crate::mat_override::set_book(mat_book.clone());
+        crate::mat_override::commit(&mat_book);
         if let Some(a) = app.as_deref_mut() {
             a.set_mat_overrides(mat_book.clone());
         }
@@ -592,6 +594,173 @@ pub fn apply_live_extras(lead: Gender, look: &Appearance, app: &mut cac_ui::app:
 /// Headless variant for `controls::put_on_now`, queuing any book updates for `overlay.rs` to sync into `App`.
 pub fn apply_live_extras_headless(lead: Gender, look: &Appearance) -> bool {
     apply_live_extras_inner(lead, look, None)
+}
+
+/// A saved/startup look waiting for `pack_hold` to finish streaming its NPC pack pieces
+/// (e.g. pants from another character's pack) before applying to the ped.
+struct PendingLook {
+    lead: Gender,
+    look: Option<Appearance>,
+    items: Vec<u32>,
+    vars: Vec<(u32, u32)>,
+    wear_on_player: bool,
+    why: &'static str,
+    since_ms: u64,
+    /// Bump the takeover pick after the look is pushed (the menu's extras changed the preview copy).
+    bump: bool,
+}
+
+static PENDING_APPLY: OnceLock<Mutex<Option<PendingLook>>> = OnceLock::new();
+static STARTUP_DONE: [std::sync::atomic::AtomicBool; 2] = [
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+];
+static STARTUP_SEEN_MS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static T0: OnceLock<std::time::Instant> = OnceLock::new();
+
+const PACK_WAIT_MAX_MS: u64 = 3500;
+const STARTUP_SETTLE_MS: u64 = 2500;
+
+fn now_ms() -> u64 {
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn pending_slot() -> &'static Mutex<Option<PendingLook>> {
+    PENDING_APPLY.get_or_init(|| Mutex::new(None))
+}
+
+fn lead_idx(g: Gender) -> usize {
+    match g {
+        Gender::Male => 1,
+        Gender::Female | Gender::Any => 0,
+    }
+}
+
+fn dispatch_look(
+    lead: Gender,
+    look: Option<&Appearance>,
+    items: Vec<u32>,
+    vars: Vec<(u32, u32)>,
+    wear_on_player: bool,
+    why: &str,
+    waited_ms: u64,
+    bump: bool,
+) {
+    let mut needs_bump = bump;
+    if let Some(a) = look {
+        needs_bump = apply_live_extras_headless(lead, a);
+    }
+    let count = items.len();
+    crate::probe_logic::push_apply_look(items.clone(), vars.clone());
+    if needs_bump {
+        crate::probe_logic::bump_takeover_pick();
+    }
+    if wear_on_player {
+        crate::player_wear::publish_base_and_vars(&items, &vars);
+        crate::player_wear::request_whole();
+    }
+    crate::log(&format!(
+        "saved_looks: applied {why} ({count} pieces, waited {waited_ms} ms for packs)"
+    ));
+}
+
+/// Queues a saved or startup look to apply as soon as `pack_hold` finishes streaming any NPC pack
+/// pieces it references (or immediately if all packs are already loaded; capped at 3.5 s).
+pub fn queue_apply_when_ready(
+    lead: Gender,
+    look: Option<Appearance>,
+    items: Vec<u32>,
+    vars: Vec<(u32, u32)>,
+    wear_on_player: bool,
+    why: &'static str,
+    bump: bool,
+) {
+    crate::pack_hold::note_look(items.iter().copied());
+    if items.is_empty() || !crate::pack_hold::any_loading(&items) {
+        // a newer look wins: an older one still waiting for its packs must not land on top of it later
+        if let Ok(mut g) = pending_slot().lock() {
+            *g = None;
+        }
+        dispatch_look(lead, look.as_ref(), items, vars, wear_on_player, why, 0, bump);
+        return;
+    }
+    if let Ok(mut g) = pending_slot().lock() {
+        *g = Some(PendingLook {
+            lead,
+            look,
+            items,
+            vars,
+            wear_on_player,
+            why,
+            since_ms: now_ms(),
+            bump,
+        });
+    }
+}
+
+/// Resets per-session startup outfit tracking on save load so `"Set startup"` applies again.
+pub fn on_save_load() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for i in 0..2 {
+        STARTUP_DONE[i].store(false, Relaxed);
+        STARTUP_SEEN_MS[i].store(0, Relaxed);
+    }
+    if let Ok(mut g) = pending_slot().lock() {
+        *g = None;
+    }
+}
+
+/// Script-thread tick: applies the saved `"Set startup"` quick outfit once per session after spawn
+/// settles (so Protagonist Swap finishes first) and flushes any pack-deferred saved look once ready.
+pub fn tick() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = now_ms();
+
+    // 1. Flush any look waiting for NPC packs to stream in.
+    let ready = {
+        let Ok(mut g) = pending_slot().lock() else { return };
+        if let Some(p) = g.as_ref() {
+            if !crate::pack_hold::any_loading(&p.items) || now.saturating_sub(p.since_ms) >= PACK_WAIT_MAX_MS {
+                g.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(p) = ready {
+        let waited = now.saturating_sub(p.since_ms);
+        dispatch_look(p.lead, p.look.as_ref(), p.items, p.vars, p.wear_on_player, p.why, waited, p.bump);
+    }
+
+    // 2. Auto-apply "Set startup" quick outfit once per session per lead.
+    if crate::vise_link::cutscene_playing() {
+        return;
+    }
+    let Some(lead) = crate::add_items::player_body() else { return };
+    let idx = lead_idx(lead);
+    if STARTUP_DONE[idx].load(Relaxed) {
+        return;
+    }
+    let first = STARTUP_SEEN_MS[idx].load(Relaxed);
+    if first == 0 {
+        STARTUP_SEEN_MS[idx].store(now, Relaxed);
+        return;
+    }
+    if now.saturating_sub(first) < STARTUP_SETTLE_MS {
+        return;
+    }
+    STARTUP_DONE[idx].store(true, Relaxed);
+    let Some(look) = load_quick_outfit(lead) else { return };
+    let (items, vars) = split_look_pieces(&look);
+    if items.is_empty() {
+        return;
+    }
+    queue_apply_when_ready(lead, Some(look), items, vars, true, "startup_quick_outfit", false);
 }
 
 #[cfg(test)]

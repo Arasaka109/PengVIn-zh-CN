@@ -1,8 +1,8 @@
-//! Fur strand colour zones, the game-free part (cac-menu findings/EM-fur-strand-zones.md, owner ledger B46).
+//! Fur strand colour zones, the title-free part (cac-menu findings/EM-fur-strand-zones.md, owner ledger B46).
 //!
 //! The Fur tab's "Zones" picker recolours an item's mesh (metaped tint rows, or the map-19 part colours of the Fox and
-//! Cat masks). Fur strands (masks, tails, paws, bodysuits) take their colour from the game's strand hair colour sets
-//! instead: the hair object names a set at +0x1F0, the set names four ramps, and the game copies the four ramps' 16
+//! Cat masks). Fur strands (masks, tails, paws, bodysuits) take their colour from the title's strand hair colour sets
+//! instead: the hair object names a set at +0x1F0, the set names four ramps, and the title copies the four ramps' 16
 //! colours into four rows, one per strand kind (0x76A5C0; Modmee 0.31.16 calls them strand groups 1..4). Each groom
 //! mixes the four kinds in its own proportions (INFERRED from the fur-capture strand blocks: a cumulative byte table,
 //! `[64, 128, 191, 255]` for an even mix, `[22, 246, 251, 255]` on the Wolf mask's first groom).
@@ -10,7 +10,7 @@
 //! So a strand "zone" is a strand kind, not a place: one ramp per zone, and each zone shows on the share of strands of
 //! the kinds that ramp colours. This module decides which ramp takes which zone's colour, turns the picker's zone
 //! colours into four ramps of a set of ours, names those sets, and words the probe line. `hair_colour.rs` enters the
-//! sets in the game's tables and names them on the strands, guarded like the rest of any colour.
+//! sets in the title's tables and names them on the strands, guarded like the rest of any colour.
 //!
 //! Ramp/set node images come from `cac_body_pure::haircol` (port of Modmee haircol.inc, KLVS and Z-ROX,
 //! GPL-3.0-or-later).
@@ -36,7 +36,7 @@ pub fn parse_config(text: &str) -> bool {
     on
 }
 
-/// Most zone sets of ours entered per session (each is 4 ramps + 1 set in the game's tables, never taken out).
+/// Most zone sets of ours entered per session (each is 4 ramps + 1 set in the title's tables, never taken out).
 pub const ZONE_SETS_MAX: usize = 32;
 
 /// The strand kind mix of a groom with all four kinds equally often (the common value in the 12-12 fur captures).
@@ -105,7 +105,7 @@ pub fn ramp_zone_map_for(parent: u32, mix: Option<[u8; 4]>) -> [u8; 4] {
 }
 
 /// The three zone colours, a zone without its own colour taking Main fur's. `None` when Main fur has none either
-/// (nothing of ours: the strands keep the game's set).
+/// (nothing of ours: the strands keep the title's set).
 pub fn fill_zones(z: ZoneRgb) -> Option<[[u8; 3]; ZONES]> {
     let main = z[0].or(z[1]).or(z[2])?;
     Some([z[0].unwrap_or(main), z[1].unwrap_or(main), z[2].unwrap_or(main)])

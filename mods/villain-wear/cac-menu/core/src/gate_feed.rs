@@ -1,5 +1,5 @@
 //! Pure integration of the Experiment 1 gate signals into the `StudioWorld` machine: raw samples in, `GateInfo` for the
-//! entry gate plus `Interrupt::LoadingScreen` / `Input::Resume` and the studio clock re-assertion out. No game access
+//! entry gate plus `Interrupt::LoadingScreen` / `Input::Resume` and the studio clock re-assertion out. No title access
 //! at all: the DLL only READS the raw values (read-only memory reads) and calls `GateFeed::pump`; the machine's own
 //! `World` adapter does whatever writes exist. Nothing here assumes pause stops the simulation.
 //!
@@ -107,7 +107,7 @@ impl GateFeed {
 
         if let Some(since) = self.resume_since {
             events.extend(sw.input(Input::Resume, world, store, now_ms));
-            // still waiting for the game to answer: retry for a while; otherwise the machine took it (or has no session)
+            // still waiting for the title to answer: retry for a while; otherwise the machine took it (or has no session)
             if sw.phase() == Phase::Yielded && now_ms.saturating_sub(since) < RESUME_RETRY_MS {
                 // keep resume_since
             } else {

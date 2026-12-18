@@ -12,16 +12,18 @@ use pengvin_shader::native::{NativeProgram, header as nh, primitive_header as ph
 
 use super::compiler::{self, HeavyRoom, HeavySemaphore, JobWeight, StageSize};
 use super::first_use::{self, Use};
+use super::object_store::catalog::Outcome;
 use super::objects::StageInput;
 use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
 use super::shipped::Shipped;
 use crate::vk::host::PrecompileBuckets;
 
 mod graphics;
+pub(super) mod smart;
 
 const STATE: &str = "precompile.state";
 const POISONED: &str = "precompile-poisoned.txt";
-pub(super) const COMPLETE: &str = "precompile-complete.stamp";
+pub(super) const COMPLETE: &str = "all";
 
 pub struct Left {
     pub first_uses: bool,
@@ -57,6 +59,29 @@ impl Inputs {
         h.update(JOB_KINDS);
         Self { seed: *h.finalize().as_bytes(), bvh }
     }
+}
+
+fn device_seed(cache: &Path, seed: &[u8; 32], identity: super::object_store::ObjectStoreIdentity) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(seed);
+    identity.hash_device(&mut h);
+    if let Ok(generation) = std::fs::read(super::object_store::objects_in(cache).join("literal-generation")) {
+        h.update(&generation);
+    }
+    *h.finalize().as_bytes()
+}
+
+pub fn inspect(cache: &Path, mut inputs: Inputs, smart: bool) -> Result<Left, String> {
+    let (vendor, device, uuid, version) = crate::vk::VkContext::shader_identity().map_err(|err| err.to_string())?;
+    inputs.seed = device_seed(
+        cache,
+        &inputs.seed,
+        super::object_store::ObjectStoreIdentity::of((vendor, device), uuid, version, &[]),
+    );
+    let essential = smart && first_use::stamp_matches(cache, smart::ESSENTIAL, &inputs.seed);
+    let mut missing = left(cache, inputs);
+    missing.first_uses &= !essential;
+    Ok(missing)
 }
 
 pub fn left(cache: &Path, inputs: Inputs) -> Left {
@@ -207,6 +232,7 @@ impl Job {
 
 #[derive(Default)]
 struct Counts {
+    recovered: AtomicUsize,
     done: AtomicUsize,
     cached: AtomicUsize,
     compiled: AtomicUsize,
@@ -230,6 +256,8 @@ struct Counts {
 }
 
 pub struct Progress {
+    pub skipped: usize,
+    pub recovered: usize,
     pub done: usize,
     pub total: usize,
     pub cached: usize,
@@ -2043,6 +2071,31 @@ struct Programs {
 }
 
 impl Programs {
+    fn new(
+        db: Shipped,
+        roots: HashMap<[u8; 32], Option<u32>>,
+        by_source: HashMap<[u8; 32], Job>,
+        uses: Vec<Use>,
+        origins: HashMap<[u8; 32], (u8, Vec<u8>)>,
+        bvh: BTreeMap<usize, NativeProgram>,
+    ) -> Self {
+        Programs {
+            db,
+            roots,
+            by_source,
+            uses,
+            origins,
+            bvh,
+            merged: HashMap::new(),
+            families: HashSet::new(),
+            graphics_families: graphics::Groups::default(),
+            files: HashMap::new(),
+            layouts: HashMap::new(),
+            pairs: Vec::new(),
+            laid: Vec::new(),
+        }
+    }
+
     /// Pair `i`'s vertex-like and pixel files.
     fn pair_files(&self, i: usize) -> [Option<&[u8]>; 2] {
         match self.pairs.get(i) {
@@ -3001,6 +3054,75 @@ fn near_identical_groups(programs: &Programs, jobs: &[Job]) -> HashMap<(usize, b
     }
 }
 
+fn reuse_groups(vk: &super::backend::VkBackend, programs: &Programs, jobs: &[Job], planned: usize) -> ComputeGroups {
+    let mut groups = ComputeGroups::new();
+    let mut candidates = HashMap::<_, Vec<(Job, StageInput, u32)>>::new();
+    let mut uncovered = HashSet::new();
+    for (i, &job) in jobs.iter().enumerate() {
+        let Job::Compute(k, counted) = job else { continue };
+        let Some(cs) = shipped_compute(programs, k) else {
+            continue;
+        };
+        let input = pipeline::compute_stage_input(vk, &cs, counted);
+        let key = input.key();
+        let standalone = vk.object_is_stored(&key);
+        if i < planned && !standalone && !vk.planned_compute_family(&key) {
+            uncovered.insert(job);
+        }
+        if let Some((merged, slot)) = vk.stored_merged(&key) {
+            if i >= planned && !candidates.contains_key(&merged) {
+                continue;
+            }
+            candidates.entry(merged).or_default().push((job, input, slot));
+        }
+    }
+    for (merged, entries) in candidates {
+        let Some(&(Job::Compute(..), input, _)) = entries.first() else {
+            continue;
+        };
+        if !vk.object_is_stored(
+            &StageInput {
+                translation: merged,
+                ..input
+            }
+            .key(),
+        ) {
+            continue;
+        }
+        let members: Vec<Job> = entries.iter().map(|e| e.0).collect();
+        let candidates = restore_groups(
+            &members,
+            members.len(),
+            |k, counted| entries.iter().find(|e| e.0 == Job::Compute(k, counted)).map(|e| e.1),
+            |key| entries.iter().find(|e| e.1.key() == *key).map(|e| (merged, e.2)),
+            |key| vk.object_is_stored(key),
+            |members, counted| {
+                let shaders = members
+                    .iter()
+                    .map(|&k| shipped_compute(programs, k).filter(|cs| !cs.wave64))
+                    .collect::<Option<Vec<_>>>()?;
+                let refs = shaders.iter().collect::<Vec<_>>();
+                let mut hash = None;
+                pipeline::merged_compute_translation(&refs, counted, &mut |_, h, _| hash = Some(h));
+                hash
+            },
+        );
+        if let Some(valid) = candidates {
+            for job in &members {
+                uncovered.remove(job);
+            }
+            groups.extend(valid);
+        }
+    }
+    let remaining: Vec<Job> = jobs[..planned]
+        .iter()
+        .copied()
+        .filter(|job| uncovered.contains(job))
+        .collect();
+    groups.extend(near_identical_groups(programs, &remaining));
+    groups
+}
+
 /// Redirects name variant slots, while the first job in the current plan sets priority.
 /// Reject the whole reconstruction if any planned build lacks a matching object.
 fn restore_groups(
@@ -3422,11 +3544,27 @@ fn build_prepared(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
                 let started = Instant::now();
-                let ((built, refusal), inside) = super::backend::time_job(|| {
-                    shared.programs.graphics_families.ensure(&shared.programs, job);
-                    ready.build()
+                let vk = super::backend::initialized().unwrap();
+                let catalog = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects());
+                let skip =
+                    !matches!(ready, Ready::Merged(..) | Ready::Family(..)) && catalog.is_some_and(|c| c.covered(&key));
+                let (((built, refusal), objects, recovered), inside) = super::backend::time_job(|| {
+                    super::object_store::catalog::recording(|| {
+                        if skip {
+                            return (Built::Cached, None);
+                        }
+                        shared.programs.graphics_families.ensure(&shared.programs, job);
+                        ready.build()
+                    })
                 });
                 let took = started.elapsed();
+                if recovered && built == Built::Cached {
+                    c.recovered.fetch_add(1, Ordering::Relaxed);
+                }
+                if !skip && let Some(catalog) = catalog {
+                    let status = Outcome::of(built, refusal.as_ref());
+                    catalog.job(&key, &objects, took.as_micros() as u64, status);
+                }
                 if built == Built::Failed {
                     let whose = match refusal.as_ref().map(|r| &r.why) {
                         Some(pipeline::Why::Translation(_)) => Some(&c.failed_translation),
@@ -4286,7 +4424,7 @@ fn sizes_up_front(heavy_permits: compiler::HeavyAdmission, buckets: Option<Preco
 const WORKER_BYTES: u64 = 512 << 20;
 const SLOWEST: usize = 50;
 
-fn status_bytes(status: &str, field: &str) -> Option<u64> {
+pub(super) fn status_bytes(status: &str, field: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix(field) {
             let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
@@ -4319,11 +4457,25 @@ pub fn run(
     died: Option<&Died>,
     memory: Option<u64>,
     first_uses_only: bool,
+    smart: bool,
     mut note: impl FnMut(&str),
     mut progress: impl FnMut(&Progress),
 ) -> Result<Report, String> {
     let t0 = Instant::now();
-    let stamp = inputs.seed;
+    let initial_workers = workers(memory);
+    super::compiler::full_width();
+    super::compiler::set_pool_workers(initial_workers);
+    let vk = super::backend::get().ok_or("no Vulkan device")?;
+    let stamp = device_seed(
+        &crate::settings::settings().cache,
+        &inputs.seed,
+        vk.object_store.identity,
+    );
+    let state_seed = if smart {
+        *blake3::keyed_hash(&stamp, smart::ESSENTIAL.as_bytes()).as_bytes()
+    } else {
+        stamp
+    };
     let cache = &crate::settings::settings().cache;
     if first_uses_only && died.is_none() && first_use::unchanged_in(cache, &stamp) {
         return Ok(Report {
@@ -4332,10 +4484,6 @@ pub fn run(
             ..Report::default()
         });
     }
-    let initial_workers = workers(memory);
-    super::compiler::full_width();
-    super::compiler::set_pool_workers(initial_workers);
-    let vk = super::backend::get().ok_or("no Vulkan device")?;
     // The heavy builds' share of the budget is the driver's: asked once the device is made.
     let policy = super::backend::compile_policy();
     super::compiler::set_heavy_permits(
@@ -4354,6 +4502,29 @@ pub fn run(
     let (graphics, compute) = sources(&db)?;
     let roots = first_use::roots();
     let (mut uses, unread, use_snapshot) = first_use::uses();
+    let history = vk
+        .object_store
+        .catalog
+        .as_ref()
+        .map(|catalog| {
+            let kind = if smart {
+                smart::ESSENTIAL
+            } else if first_uses_only {
+                first_use::USES_STAMP
+            } else {
+                COMPLETE
+            };
+            note(&format!("checking shader cache: {}", catalog.reason(kind, &stamp)));
+            catalog.history()
+        })
+        .unwrap_or_default();
+    if smart {
+        smart::essentials(&mut uses, &history);
+        note(&format!(
+            "{} essential variants before launch; the rest can run while idle",
+            uses.len()
+        ));
+    }
     let support = crate::vk::image::format_support();
     let mut retargeted = 0;
     for u in &mut uses {
@@ -4372,7 +4543,7 @@ pub fn run(
     let keep_completed = policy.precompile_rss_limit.is_some();
     let mut notes = Vec::new();
     let opened = open_guard(
-        &stamp,
+        &state_seed,
         died,
         keep_completed,
         &|job| describe(&uses, &origins, job),
@@ -4396,6 +4567,23 @@ pub fn run(
         }
     };
 
+    if let Some(catalog) = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects()) {
+        for key in &guard.poisoned {
+            catalog.job(key, &[], 0, Outcome::Quarantined);
+        }
+        for (key, outcome) in catalog.blocked() {
+            if outcome == Outcome::Quarantined {
+                guard.poisoned.insert(key);
+            }
+            if outcome == Outcome::Translation && !guard.refused.iter().any(|r| r.key == key) {
+                guard.refused.push(Refused {
+                    key,
+                    whose: REFUSED_BY_TRANSLATION,
+                    line: format!("{}: previously refused by this translator", hex(&key)),
+                });
+            }
+        }
+    }
     let mut by_source: HashMap<[u8; 32], Job> = HashMap::new();
     let (mut guesses, mut guessed) = (Vec::new(), HashSet::new());
     for (k, s) in compute.iter().enumerate() {
@@ -4424,8 +4612,7 @@ pub fn run(
     } else {
         BTreeMap::new()
     };
-    let eligible = first_uses_only && super::backend::shader_target().nvidia_shapes;
-    let include_suffix = eligible && first_use::stamp_matches(cache, COMPLETE, &stamp);
+    let include_suffix = first_uses_only && super::backend::shader_target().nvidia_shapes;
     let (mut jobs, use_jobs, ordered_by_first_use) = plan_jobs(&uses, &by_source, &origins, &bvh, first_uses_only && !include_suffix);
     if !first_uses_only {
         jobs.extend(guesses);
@@ -4435,30 +4622,14 @@ pub fn run(
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
-    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let mut programs = Programs::new(db, roots, by_source, uses, origins, bvh);
     let grouping = Instant::now();
     let planned = if first_uses_only { ordered_by_first_use } else { jobs.len() };
-    let restored = if eligible {
-        restore_groups(
-            &jobs,
-            planned,
-            |k, counted| Some(pipeline::compute_stage_input(vk, &shipped_compute(&programs, k)?, counted)),
-            |key| vk.stored_merged(key),
-            |key| vk.object_is_stored(key) || (include_suffix && vk.planned_compute_family(key)),
-            |members, counted| {
-                let shaders = members.iter()
-                    .map(|&k| shipped_compute(&programs, k).filter(|cs| !cs.wave64))
-                    .collect::<Option<Vec<_>>>()?;
-                let refs = shaders.iter().collect::<Vec<_>>();
-                let mut hash = None;
-                pipeline::merged_compute_translation(&refs, counted, &mut |_, h, _| hash = Some(h));
-                hash
-            },
-        )
+    programs.merged = if include_suffix {
+        reuse_groups(vk, &programs, &jobs, planned)
     } else {
-        None
+        near_identical_groups(&programs, &jobs[..planned])
     };
-    programs.merged = restored.unwrap_or_else(|| near_identical_groups(&programs, &jobs[..planned]));
     if !first_uses_only && vk.keeps_objects() && super::backend::shader_target().nvidia_shapes {
         group_resolves(&mut programs, &jobs[..planned], ordered_by_first_use);
     }
@@ -4496,15 +4667,21 @@ pub fn run(
         programs.graphics_families = graphics::Groups::plan(&programs, vk, &jobs, priority);
     }
     let total = jobs.len();
+    let costs = vk.object_store.catalog.as_ref().map(|c| c.costs()).unwrap_or_default();
+    let priorities = smart::priorities(&programs.uses, &use_jobs, &history, &costs);
     let classified: Vec<(u8, Job, JobComplexity)> = jobs
         .into_iter()
         .enumerate()
         .map(|(idx, job)| {
-            let tier = u8::from(idx >= report.ordered_by_first_use);
+            let tier = priorities
+                .get(&job)
+                .map_or_else(|| if idx >= report.ordered_by_first_use { 2 } else { 1 }, |p| p.0);
             let complexity = classify_job(&programs, job);
             (tier, job, complexity)
         })
         .collect();
+    let mut classified = classified;
+    classified.sort_by_key(|(tier, job, _)| (*tier, Reverse(priorities.get(job).map_or(0, |p| p.1))));
     let work_total: u64 = classified
         .iter()
         .map(|&(_, job, cx)| job_work(&programs.uses, job, cx.estimated_spirv_words))
@@ -4645,6 +4822,17 @@ pub fn run(
     let snapshot = |shared: &Shared, total| {
         let c = &shared.counts;
         Progress {
+            skipped: [
+                &c.refused,
+                &c.wrong_guesses,
+                &c.unknown_targets,
+                &c.other_stages,
+                &c.unreplayable,
+            ]
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum(),
+            recovered: c.recovered.load(Ordering::Relaxed),
             done: c.done.load(Ordering::Relaxed),
             total,
             cached: c.cached.load(Ordering::Relaxed),
@@ -4710,6 +4898,9 @@ pub fn run(
     if checkpointed && shared.counts.done.load(Ordering::Relaxed) + deferred(&shared) < total {
         flush_state();
         report.object_store = super::backend::object_store_stats();
+        if let Some(catalog) = &vk.object_store.catalog {
+            note(&catalog.report());
+        }
         let p = snapshot(&shared, total);
         progress(&p);
         let c = &shared.counts;
@@ -4773,7 +4964,9 @@ pub fn run(
     drop(building);
     let _finalize = span_us("prep.finalize_us");
     let retained = vk.keeps_objects() && !shared.counts.store_failed.load(Ordering::Relaxed);
-    let descriptors = retained.then_some(vk.ctx.host().descriptors());
+    let failed = shared.counts.failed.load(Ordering::Relaxed);
+    let retry = failed > shared.counts.failed_translation.load(Ordering::Relaxed);
+    let descriptors = (retained && !retry).then_some(vk.ctx.host().descriptors());
     if !first_uses_only && retained && completes(&report)
         && let Err(why) = vk.keep_compute_family_manifest(&stamp)
     {
@@ -4790,10 +4983,13 @@ pub fn run(
         note(&format!("mesh family manifest: {why}; families will be loaded on demand"));
     }
     if !first_uses_only && completes(&report) && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
-        note(&format!("{COMPLETE}: {why}; the next run compiles everything again"));
+        note(&format!("{COMPLETE}: {why}; the next run rechecks the catalog"));
     }
     record(&[FINISHED]);
     report.object_store = super::backend::object_store_stats();
+    if let Some(catalog) = &vk.object_store.catalog {
+        note(&catalog.report());
+    }
 
     let c = &shared.counts;
     report.cached = c.cached.load(Ordering::Relaxed);
@@ -4840,20 +5036,28 @@ pub fn run(
         kept.push(Use { key, ..*u });
     }
     report.first_uses = kept.len();
-    match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
-        Ok(true) => {}
-        Ok(false) => note(
-            "the first-use journal changed while precompiling; its rekey was skipped and will be done on a later run",
-        ),
-        Err(why) => {
-            note(&format!(
-                "the first-use journal could not be rewritten with the current keys: {why}"
-            ));
+    if smart {
+        if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {
+            note(&format!("essential coverage not saved: {why}"));
         }
-    }
-    match first_use::new_since_last_precompile(&covered_keys) {
-        Ok(new) => report.first_uses_new = new,
-        Err(why) => note(&format!("the list of the first uses this precompile built was not kept: {why}")),
+    } else {
+        match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
+            Ok(true) => {}
+            Ok(false) => note(
+                "the first-use journal changed while precompiling; its rekey was skipped and will be done on a later run",
+            ),
+            Err(why) => {
+                note(&format!(
+                    "the first-use journal could not be rewritten with the current keys: {why}"
+                ));
+            }
+        }
+        match first_use::new_since_last_precompile(&covered_keys) {
+            Ok(new) => report.first_uses_new = new,
+            Err(why) => note(&format!(
+                "the list of the first uses this precompile built was not kept: {why}"
+            )),
+        }
     }
     let mut slowest_builds = std::mem::replace(
         &mut *shared.slowest.lock().unwrap_or_else(|e| e.into_inner()),
@@ -5197,7 +5401,7 @@ pub fn translation_requests_named(
     }
     let bvh = if translation_target().nvidia_shapes { bvh_programs(&read_bvh(game)) } else { BTreeMap::new() };
     let (mut jobs, _, _) = plan_jobs(&uses, &by_source, &origins, &bvh, first_uses_only);
-    let mut programs = Programs { db, roots, by_source, uses, origins, bvh, merged: HashMap::new(), families: HashSet::new(), graphics_families: graphics::Groups::default(), files: HashMap::new(), layouts: HashMap::new(), pairs: Vec::new(), laid: Vec::new() };
+    let mut programs = Programs::new(db, roots, by_source, uses, origins, bvh);
     if !first_uses_only {
         // As the precompile does: without the file jobs where planning them fails, and saying so.
         match planned_or_left_out(false, || plan_from_files(&mut programs, game, HashSet::new(), |_| {})) {

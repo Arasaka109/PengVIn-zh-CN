@@ -688,6 +688,7 @@ pub(crate) fn mesh_plan<'a>(
     items: &[Region],
     opts: &ShaderOptions,
 ) -> Option<MeshPlan<'a>> {
+    crate::dependencies::record(1);
     if cfg.uses_dynamic_vgprs
         || opts.vgprs != 0 && cfg.max_vgpr > opts.vgprs
         || opts.workgroup_size != [128, 1, 1]
@@ -708,6 +709,7 @@ pub(crate) struct ExportGuard<'a> {
 }
 
 fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
+    crate::dependencies::record(2);
     let [.., vertices, primitives, Region::End(end)] = seq else {
         return None;
     };

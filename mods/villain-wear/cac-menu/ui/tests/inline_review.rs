@@ -472,10 +472,18 @@ fn back_in_each_zone() {
     assert!(!r.app.geo_has_strip());
     assert_eq!(r.app.zone_now(), Zone::Grid);
     assert_eq!(r.status(), trial);
-    // A on the card keeps the variation being tried (owner, 2026-12-10) and opens the strip; walk up into the toggles
+    // owner 12-17: A on the card opens the strip on the variation being tried; a second A wears it
+    let Piece { item: tried, .. } = match trial { S::Previewing(p) => p, _ => unreachable!() };
     r.key(Key::Accept);
     r.idle(900);
-    let kept = r.status();
+    assert!(r.app.geo_has_strip());
+    assert!(!r.worn().contains(&tried), "the first A wears nothing: {:?}", r.worn());
+    r.key(Key::Accept);
+    r.idle(900);
+    assert!(r.worn().contains(&tried), "the second A wears the variation shown: {:?}", r.worn());
+    // open the strip again and walk up into the toggles
+    r.key(Key::Accept);
+    r.idle(900);
     r.key(Key::Up);
     r.key(Key::Up);
     assert!(r.app.geo_has_strip());
@@ -486,7 +494,7 @@ fn back_in_each_zone() {
     assert_eq!(r.app.zone_now(), Zone::TopBar, "then up to Save look");
     r.key(Key::Back);
     r.idle(900);
-    assert_eq!(r.status(), kept, "B never undoes a keep");
+    assert!(r.worn().contains(&tried), "B never undoes a wear: {:?}", r.worn());
 }
 
 // ---------------------------------------------------------------- loading, pending clicks, commit/cancel
@@ -591,8 +599,8 @@ fn keep_and_undo_use_the_exact_item() {
 
 // ---------------------------------------------------------------- pointer safety
 
-// OK: open, close and switch with the pointer parked on a card: the trial the pointer started never changes
-// without a pointer move, across ten operations.
+// OK: open and wear with the pointer parked on a card: nothing but the variation the pointer started is tried or
+// worn without a pointer move, across ten operations.
 #[test]
 fn still_pointer_through_open_switch_close_tries_nothing_new() {
     let mut r = rig(&tees(12), &[], false, 1920, 1080);
@@ -601,14 +609,24 @@ fn still_pointer_through_open_switch_close_tries_nothing_new() {
     let base = r.status();
     assert_eq!(base, S::Previewing(Piece::new(0x200)));
     let p = r.mouse;
-    for _ in 0..5 {
+    // owner 12-17: a click opens the strip, a second click wears the variation shown (here the one being tried)
+    r.click();
+    r.idle(500);
+    assert!(r.app.geo_has_strip());
+    assert_eq!(r.status(), base, "open under a still pointer");
+    assert!(r.worn().is_empty(), "the first click wears nothing: {:?}", r.worn());
+    r.click();
+    r.idle(500);
+    assert_eq!(r.worn(), vec![0x200], "the second click wears the variation shown");
+    // more clicks under the still pointer take that piece off, reopen the strip and wear it again: nothing else is
+    // tried or worn
+    for n in 0..8 {
         r.mouse = p;
-        r.click(); // opens (strip appears under the pointer's row)
+        r.click();
         r.idle(500);
-        assert_eq!(r.status(), base, "open under a still pointer");
-        r.click(); // closes
-        r.idle(500);
-        assert_eq!(r.status(), base, "close under a still pointer");
+        let w = r.worn();
+        assert!(w.is_empty() || w == vec![0x200], "click {} under a still pointer: {:?}", n + 3, w);
+        assert!(matches!(r.status(), S::Idle) || r.status() == base, "nothing new is tried: {:?}", r.status());
     }
 }
 

@@ -404,7 +404,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::after_suspend(finish_play);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
-        pengvin_gpu::d3d12x::warm_objects(crate::settings::get().run.warm_objects);
+        let run = &crate::settings::get().run;
+        let smart = run.precompile == crate::settings::Precompile::Smart && !route_run();
+        pengvin_gpu::d3d12x::warm_objects(run.warm_objects, smart.then(|| title_dir.to_owned()));
     }
     if execute && let Some(set) = &crate::settings::get().dev.title_set {
         let shadow = crate::settings::get().paths.cache.join(format!("{:08X}/title-set", title.id));

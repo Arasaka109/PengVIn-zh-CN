@@ -1,7 +1,7 @@
 //! A complete character look in memory: which model, what is worn, and the continuous settings
-//! (height, body sliders). Colours that the game only offers as items (hair colour, makeup, skin
+//! (height, body sliders). Colours that the title only offers as items (hair colour, makeup, skin
 //! tone) are pieces of the outfit. Face sliders and any further parameter find their place here
-//! once their game routines are proven; until then nothing is stored for them.
+//! once their title routines are proven; until then nothing is stored for them.
 
 use crate::catalog::{Catalog, Gender};
 use crate::outfit::Outfit;
@@ -41,7 +41,7 @@ pub struct Appearance {
 /// A reason a stored look may not apply cleanly.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Issue {
-    /// Piece not in the catalog (may still be valid: the catalog is not the limit of the game).
+    /// Piece not in the catalog (may still be valid: the catalog is not the limit of the title).
     UnknownItem(u32),
     /// Piece made for the other body.
     WrongGender(u32),

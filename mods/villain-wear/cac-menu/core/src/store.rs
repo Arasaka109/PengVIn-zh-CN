@@ -25,7 +25,7 @@ use crate::colourway::{Colourway, MAX_ENTRIES as MAX_COLOURWAYS};
 use crate::outfit::{Outfit, Piece, MAX_PIECES};
 
 pub const VERSION: u32 = 3;
-/// Limits that keep a hostile or broken file from exhausting memory or time inside the game process.
+/// Limits that keep a hostile or broken file from exhausting memory or time inside the title process.
 pub const MAX_SLOTS: usize = 1000;
 pub const MAX_LINE: usize = 1024;
 const MAGIC: &str = "cac-outfits";

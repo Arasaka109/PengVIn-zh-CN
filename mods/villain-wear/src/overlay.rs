@@ -1,5 +1,5 @@
 //! Starts the overlay pieces the player's config asks for. Nothing is installed unless
-//! `villain-wear-render.txt` (beside the DLL) says so; the default is the game exactly as it was.
+//! `villain-wear-render.txt` (beside the DLL) says so; the default is the title exactly as it was.
 //!
 //! ```text
 //! mode = off | observe | rect | canvas      (default off)
@@ -8,7 +8,7 @@
 //!   canvas  : draws the studio canvas as a textured quad, installs the input hooks, runs the UI thread
 //!             (steps 3 to 5). The studio runs on a MOCK game for the try-on; its look controls are the real ones.
 //! frame_work = off | on                     (default off)
-//!   on      : the look changes, mod on/off and "put on now" that call into the game run from the frame hook.
+//!   on      : the look changes, mod on/off and "put on now" that call into the title run from the frame hook.
 //!             Off, the settings take effect at the next load (next dress).
 //! studio_ui = off | on                      (default off; only meaningful with mode = canvas)
 //!   on      : the UI thread calls the studio bridge each tick (`cac_ui::studio_host`): the real world status, entry
@@ -23,10 +23,10 @@
 //!   on      : holding `anim_wheel_key` (default 6) or `anim_wheel_pad` (default LB + D-pad Up) with the menu closed
 //!             shows the animation wheel; what is picked plays on the PLAYER.
 //! anim_wheel_mode = off | standalone | game_wheel   (wins over anim_wheel; game_wheel: hold LB, RB, RB shows an
-//!             Animations page in the game's own wheel, letting go of LB plays; see anim_wheel.rs)
+//!             Animations page in the title's own wheel, letting go of LB plays; see anim_wheel.rs)
 //! ```
 //! Runs on the worker thread (never under the loader lock). Every piece is optional and failing to install
-//! one leaves the game untouched.
+//! one leaves the title untouched.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
@@ -70,15 +70,11 @@ pub(crate) fn register_actions(host: pengvin_mod::Host, text: &str) {
     crate::anim_wheel::configure(host, text, level == Level::Canvas);
 }
 
-fn read_frame_work() -> bool {
-    crate::wears_logic::parse_frame_work(&read_render_cfg())
-}
-
 fn read_studio_ui() -> bool {
     crate::wears_logic::parse_studio_ui(&read_render_cfg())
 }
 
-/// `catalog-models.tsv` beside the DLL (local game data, never shipped): the model browser's list. Missing, too big or
+/// `catalog-models.tsv` beside the DLL (local title data, never shipped): the model browser's list. Missing, too big or
 /// unparsable: only the two leads are listed, and the log says why.
 fn load_model_catalog() -> ModelCatalog {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -110,6 +106,23 @@ enum EditedTarget {
     Lead(Gender),
     Npc(u64),
     Played(u64),
+}
+
+/// The lead the menu edits: the other lead while it is the target (Partner), else the played one. Random character's
+/// pool and Protagonist Swap's line follow it (owner 12-16: Lucia picked from Jason still rolled men).
+pub(crate) fn edited_lead() -> Option<Gender> {
+    let st = crate::target::status();
+    match (st.kind, st.lead_male) {
+        (Some(crate::target::Kind::Partner), Some(m)) => Some(if m { Gender::Male } else { Gender::Female }),
+        _ => crate::model_swap::original_lead().or_else(crate::add_items::player_body),
+    }
+}
+
+/// Protagonist Swap dresses the edited lead: keep the target on it (Me or Partner).
+fn keep_lead_target() {
+    if !matches!(crate::target::status().kind, Some(crate::target::Kind::Me | crate::target::Kind::Partner)) {
+        crate::target::ask(crate::target::Kind::Me);
+    }
 }
 
 fn edited_target_model(e: EditedTarget) -> Option<u64> {
@@ -172,7 +185,7 @@ fn add_people(c: &mut ModelCatalog) {
     }
 }
 
-/// `thumbs-atlas.bin` + `thumbs-index.tsv` beside the DLL (local game data baked by `tools/thumbs/bake.py`, never
+/// `thumbs-atlas.bin` + `thumbs-index.tsv` beside the DLL (local title data baked by `tools/thumbs/bake.py`, never
 /// shipped): the clothing browser's item pictures and swatches. Read once, read-only, size-checked and parsed by
 /// `cac_ui::thumbs::Atlas`; missing or unusable, the browser keeps its glyphs and procedural chips and the log says why.
 fn load_thumbs() -> Option<Arc<cac_ui::thumbs::Atlas>> {
@@ -205,9 +218,6 @@ pub fn start(catalog: Arc<Catalog>) {
     if STARTED.set(()).is_err() {
         return;
     }
-    let frame_work = read_frame_work();
-    crate::wears::set_frame_work(frame_work);
-    log(&format!("frame work (look changes and put on now from the frame hook): {} (set `frame_work = on` in villain-wear-render.txt; default off)", if frame_work { "ON" } else { "off" }));
     let studio_ui = read_studio_ui();
     log(&format!("overlay: studio_ui (studio bridge in the UI thread, no Open, no write): {} (set `studio_ui = on` in villain-wear-render.txt; default off; needs mode = canvas)", if studio_ui { "ON" } else { "off" }));
     let level = LEVEL.get().copied().unwrap_or(Level::Off);
@@ -246,8 +256,10 @@ pub fn start(catalog: Arc<Catalog>) {
             crate::eye_colour::menu_closed();
             crate::addon_host::panels_menu_closed();
             crate::fitness::menu_closed();
+            pswap_trial_closed();
+            hover_pick_clear();
             focus.kill();
-            log("overlay: the UI thread PANICKED; the studio is off for this session and the game has its input");
+            log("overlay: the UI thread PANICKED; the studio is off for this session and the title has its input");
         }
     });
     if let Err(e) = spawned {
@@ -258,7 +270,7 @@ pub fn start(catalog: Arc<Catalog>) {
 /// The section camera was switched by the owner (Numpad *, L3 held) or back on as the menu closed.
 fn section_cam_toggle_log(on: bool, by: &str) {
     let state = if on { "on" } else { "off" };
-    log(&format!("section_cam_toggle: {state} ({by}); off shows the game's own camera"));
+    log(&format!("section_cam_toggle: {state} ({by}); off shows the title's own camera"));
     crate::probe_live::emit_ext("section_cam_toggle", &[("on", state.into()), ("by", by.into())]);
 }
 
@@ -275,6 +287,8 @@ fn pad_keys(prev: u16, cur: u16, lt: (u8, u8), rt: (u8, u8)) -> Vec<Key> {
 /// wardrobe takeover (`probe_logic::TAKEOVER_PICK`), which dresses the home wardrobe's copy with it when
 /// `probe_takeover = on` (otherwise nobody reads the pick).
 /// Set for the frame in which a held A or held left-click raised a combine commit.
+/// The model played when the menu opened (0: the lead's own), put back when a Random character model was not worn.
+static OPEN_MODEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COMBINE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The pick sequence (`TAKEOVER_PICK` >> 32) of the last kept piece (UI thread): a trial that ends must not clear it,
 /// since its preview is the base already and a ClearPick would drop its pending keep.
@@ -321,7 +335,7 @@ impl cac_ui::backend::Backend for PickBackend {
             }
             cac_core::TryOnInput::Commit => {
                 // the keep itself goes from the menu's own list (`App::take_kept`, drained in the UI loop): this
-                // backend only sees a commit when its mock preview was ready, which in game it often was not
+                // backend only sees a commit when its mock preview was ready, which in the title it often was not
                 if let Some(item) = self.hovered {
                     crate::probe_logic::set_takeover_pick_styled(item, self.hovered_style);
                     self.committed_seq = (crate::probe_logic::TAKEOVER_PICK.load(std::sync::atomic::Ordering::Relaxed) >> 32) as u32;
@@ -377,7 +391,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             return;
         }
     };
-    // the game's fit answers for every catalog item: asked on the game thread, read here for "Fits my body"
+    // the title's fit answers for every catalog item: asked on the title thread, read here for "Fits my body"
     let _ = crate::probe_logic::FIT_TABLE.set(crate::probe_logic::FitTable::new(catalog.iter_ids().collect()));
     crate::card_capture::set_catalog(&catalog);
     // Wear on the player equips and takes off only catalog pieces (the adult wardrobe)
@@ -450,20 +464,24 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
         .unwrap_or_default();
     app.set_model_favourites(favs);
-    // items the game does not load (owner 12-11, findings/DQ-unloaded-packs.md): hidden unless "Show unavailable"
+    // items the title does not load (owner 12-11, findings/DQ-unloaded-packs.md): hidden unless "Show unavailable"
     // with pack_hold on, those whose owner model is known are shown: the owner is held while the card is used (DW)
     // r18h (owner: "unhide all items, we have the pack unlock fix"): with pack_hold on nothing is hidden; the owner
     // table is still read here (logged once) for the hold itself. With it off, the old filter stays.
-    let unavailable = crate::characters::unavailable_list().into_keys();
+    let unavailable = crate::characters::unavailable_list();
     if crate::pack_hold_logic::parse_mode(&ui_cfg).0 {
         let _ = crate::pack_hold::owners();
-        app.set_unavailable(Vec::<u32>::new());
+        // only the pack-only rows come back with the hold: the gold-finish and duplicate rows stay hidden (owner
+        // 12-17: Random kept putting on gold pieces because this list was emptied)
+        let mut keep: Vec<u32> = unavailable.into_iter().filter(|(_, why)| !why.starts_with("pack ")).map(|(i, _)| i).collect();
+        keep.sort_unstable();
+        app.set_unavailable(keep);
     } else {
-        app.set_unavailable(crate::pack_hold_logic::still_unavailable(unavailable, crate::pack_hold::owners(), false));
+        app.set_unavailable(crate::pack_hold_logic::still_unavailable(unavailable.into_keys(), &crate::pack_hold::owners(), false));
     }
     let mut presenter = Presenter::new(app, writer, focus, (1920, 1080));
     presenter.app_mut().set_hover_dwell_ms(cac_ui::app::HOVER_DWELL_MS); // owner 12-13: 0.3 s rest before a preview
-    // raw mouse counts carry no Windows pointer acceleration: 1:1 felt very slow in game (owner, 2026-12-10)
+    // raw mouse counts carry no Windows pointer acceleration: 1:1 felt very slow in the title (owner, 2026-12-10)
     presenter.pointer_mut().speed = POINTER_SPEED;
     let mut fit_version = 0u32;
     let mut pack_version = 0u64;
@@ -495,6 +513,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
     // the Wear confirm card was shown last tick; the pick sequence of the last keep (its preview is part of the base)
     let (mut wear_card, mut last_keep_seq) = (false, 0u32);
     let mut last_stats = last;
+    // what the hidden cards were last worked out for: (undrawn revision, edited body)
+    let mut hidden_for = (u64::MAX, 0u64);
     // the animation wheel (owner 12-11): held key or chord with the menu closed, plays on the player
     let mut wheel = crate::anim_wheel::Driver::new();
     // the mask vignette (owner 12-11, mask_vignette.rs): first person with a mask on, menu and wheel closed
@@ -524,7 +544,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         if ov != outfits_version {
             outfits_version = ov;
             let (_, t) = crate::outfits_logic::snapshot();
-            // the Default cards: the body's own look 0 (the game's DEFAULT_LOOK), None while it is not read yet
+            // the Default cards: the body's own look 0 (the title's DEFAULT_LOOK), None while it is not read yet
             let default_look = cac_core::outfits::look_id(0).and_then(|id| t.get(id)).map(|e| e.pairs().into_iter().map(|(item, pack)| cac_core::Piece { item, pack }).collect());
             presenter.app_mut().set_default_outfit(default_look);
             // a lead in a Protagonist Swap character's look: the table is that character's (outfits::swap_of)
@@ -583,20 +603,38 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         if presenter.is_open() {
             presenter.app_mut().set_pad_style(if hooks::pad_is_playstation() { cac_ui::app::PadStyle::PlayStation } else { cac_ui::app::PadStyle::Xbox });
             presenter.app_mut().set_addon(crate::addon_host::is_loaded());
+            // Random character's pool: people of the lead's own body, again when the lead or the people list changes
+            {
+                static POOL_FOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                let lead = edited_lead();
+                let stamp = match lead { Some(Gender::Female) => 1, Some(Gender::Male) => 2, _ => 0 } | if PEOPLE.get().is_some() { 4 } else { 0 };
+                if stamp & 3 != 0 && POOL_FOR.swap(stamp, Relaxed) != stamp {
+                    presenter.app_mut().set_random_pool(lead.map(same_body_keys).unwrap_or_default());
+                }
+            }
             let st = crate::target::status();
             let played = crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed);
             let lead = |m: bool| if m { Gender::Male } else { Gender::Female };
             let (edited, npc_body) = match st.kind {
-                Some(crate::target::Kind::Nearest | crate::target::Kind::Create(_)) => {
+                Some(crate::target::Kind::Nearest | crate::target::Kind::Create(_) | crate::target::Kind::Stand(_)) => {
                     let name = models_cat.get(st.npc_model).map_or(String::new(), |m| m.model.clone());
                     let listed = PEOPLE.get().and_then(|l| l.get(st.npc_model)).and_then(|p| p.female);
                     let body = body_of_target(st.npc_model, &name, listed);
                     (if body.is_some() { EditedTarget::Npc(st.npc_model) } else { EditedTarget::Npc(0) }, Some(body))
                 }
+                // Me while another model is played: the played model's body, not the lead's (a man swapped in by Random
+                // character was dressed with Lucia's bra, twin shoes and hands)
+                Some(crate::target::Kind::Me) if crate::model_swap::playing_other() => (EditedTarget::Played(played), None),
                 Some(crate::target::Kind::Me | crate::target::Kind::Partner) if st.lead_male.is_some() => (EditedTarget::Lead(lead(st.lead_male.unwrap_or(false))), None),
                 _ => (EditedTarget::Played(played), None),
             };
-            presenter.app_mut().set_addon_model(edited_target_model(edited));
+            let edited_model = edited_target_model(edited);
+            presenter.app_mut().set_addon_model(edited_model);
+            if !crate::card_capture::is_on() {
+                if let Some(m) = edited_model {
+                    cac_ui::capture_cache::set_body(m);
+                }
+            }
             let addon_name = match edited {
                 EditedTarget::Npc(m) | EditedTarget::Played(m) => models_cat.get(m).map_or(String::new(), |x| x.model.clone()),
                 EditedTarget::Lead(_) => String::new(),
@@ -631,14 +669,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 }
             }
             if let Some(m) = presenter.app_mut().take_mat_overrides() {
-                if let Some(p) = beside(cac_core::mat_override::MAT_FILE) {
-                    let tmp = p.with_extension("txt.tmp");
-                    if let Err(e) = std::fs::write(&tmp, m.to_file_text()).and_then(|_| std::fs::rename(&tmp, &p)) {
-                        log(&format!("mat_override: {} not written ({e})", cac_core::mat_override::MAT_FILE));
-                    }
-                }
-                crate::saved_looks::set_live_mat_overrides(&m);
-                crate::mat_override::set_book(m);
+                crate::mat_override::commit(&m);
             }
         }
         if presenter.is_open() && !crate::player_wear::busy() && presenter.app_mut().take_close() {
@@ -648,7 +679,14 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             crate::eye_colour::menu_closed();
             crate::addon_host::panels_menu_closed();
             crate::fitness::menu_closed();
+            pswap_trial_closed();
+            hover_pick_clear();
             was_open = false;
+        }
+        if !presenter.is_open() && presenter.app_mut().take_model_revert() {
+            // closed without wearing a Random character: back to the model the menu was opened with
+            put_back_character();
+            log("model: random character not worn, switching back");
         }
         if SINK.take_toggle() {
             // the menu's key wins over a wheel on screen
@@ -661,6 +699,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                     crate::eye_colour::menu_closed();
                     crate::addon_host::panels_menu_closed();
                     crate::fitness::menu_closed();
+            pswap_trial_closed();
+            hover_pick_clear();
                     was_open = false;
                 } else {
                     presenter.wake();
@@ -673,6 +713,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 // Stop the takeover's legacy pre-UI demo cycle (DEFAULT_TAKEOVER_ITEMS) before the preview copy
                 // spawns so opening Wear never auto-equips Lucia's hat / biker jacket / boots / shades.
                 crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::ClearPick(0));
+                hover_pick_clear();
+                let played = if crate::model_swap::playing_other() { crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+                OPEN_MODEL.store(played, std::sync::atomic::Ordering::Relaxed);
                 // the menu lists what fits the protagonist that loaded (scene watcher; unknown keeps the last body). It
                 // opens on the played lead (target Me): that lead's own Undo / saved looks come back (set_edited_lead)
                 match crate::probe_logic::PLAYER_BODY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -692,6 +735,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             crate::eye_colour::menu_closed();
             crate::addon_host::panels_menu_closed();
             crate::fitness::menu_closed();
+            pswap_trial_closed();
+            hover_pick_clear();
             was_open = false;
             log(&format!("menu_closed why={}", crate::vehicle_gate_logic::WHY_CLOSED));
             crate::probe_live::emit_ext("menu_closed", &[("why", crate::vehicle_gate_logic::WHY_CLOSED.into())]);
@@ -729,6 +774,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                     ("Piercings & Earrings", Some("Piercings & Earrings" | "Accessories") | None) => crate::probe_logic::piercing_part(&it.name),
                     ("Bracelets" | "Watches", _) => Some(crate::probe_logic::wrist_part(item)),
                     ("Necklaces & Chains", _) => crate::probe_logic::necklace_part(&it.name),
+                    ("Nails", _) if crate::nails_logic::wants_feet_camera(&it.category, &it.name) => Some("Toenails"),
                     _ => None,
                 }
             });
@@ -741,7 +787,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 pick_it.map(|(_, it)| it.category.as_str())
             });
             let cat = hovered.or_else(|| app.current_category());
-            let v = if app.tab == cac_ui::app::Tab::Body {
+            let v = if matches!(app.tab, cac_ui::app::Tab::Body | cac_ui::app::Tab::Skin) {
                 facing = 0.0;
                 crate::section_cam::View::Whole
             } else if let Some(panel_idx) = app.addon_panel_shown() {
@@ -818,8 +864,16 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         );
         // the nail pose while the Nails category is open (owner 12-11: nails were hidden in a clenched fist)
         crate::anim_play::NAILS_TAB.store(presenter.is_open() && presenter.app().current_category() == Some("Nails"), std::sync::atomic::Ordering::Relaxed);
-        // the makeup pose while the Makeup category is open (owner 12-11: the copy jostled around in the makeup view)
-        crate::anim_play::MAKEUP_TAB.store(presenter.is_open() && presenter.app().current_category() == Some("Makeup"), std::sync::atomic::Ordering::Relaxed);
+        // the makeup pose while any Makeup face sub-category is open, and the grin/teeth pose while Grills is open
+        let cur_cat = presenter.app().current_category();
+        crate::anim_play::MAKEUP_TAB.store(
+            presenter.is_open() && matches!(cur_cat, Some("Makeup" | "Lipstick" | "Eyeshadow" | "Eyeliner" | "Blush" | "Brows" | "Lashes")),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::anim_play::GRILLZ_TAB.store(
+            presenter.is_open() && matches!(cur_cat, Some("Grills" | "Grillz Color")),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // while the card capture works (owner idle) its view; any owner input gives the section back the same tick.
         // The menu hears only of the owner's own section changes (card_capture off: exactly as before).
         let owner_view = view;
@@ -844,6 +898,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 crate::eye_colour::menu_closed();
                 crate::addon_host::panels_menu_closed();
                 crate::fitness::menu_closed(); // the studio closed itself (watchdog, window, renderer gone)
+                pswap_trial_closed();
+                hover_pick_clear();
                 crate::probe_logic::EDITED_BODY.store(0, Relaxed);
                 last_host_pairs = None;
                 was_open = false;
@@ -964,12 +1020,15 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
             left = (0.0, 0.0);
         }
         (pad_prev, lt_prev, rt_prev) = (pad.buttons, pad.lt, pad.rt);
-        // while the section camera draws, the right stick turns it, the triggers zoom it (RT in, LT out), and the left
-        // stick vertical axis pans camera height up/down; the menu's own camera gets nothing
+        // while the section camera draws, the right stick turns the character/pitch, triggers zoom (RT in, LT out),
+        // and the left stick moves the physical camera left/right in the world and up/down in height
         let section = crate::section_cam::active();
         if section {
             let s = dt as f32 / 1000.0;
             crate::section_cam::orbit(-stick.0 * 2.2 * s, stick.1 * 1.4 * s, (-trig * 1.6 * s).exp());
+            if left.0 != 0.0 {
+                crate::section_cam::orbit_cam(left.0 * 2.2 * s);
+            }
             if left.1 != 0.0 {
                 crate::section_cam::pan_z(left.1 * 1.1 * s);
             }
@@ -1063,6 +1122,7 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 }
             }
             let app = presenter.app_mut();
+            app.set_copy_drawn(copy_slots.iter().map(|(i, _)| *i));
             let labels = crate::probe_logic::worn_piece_labels(&merged_slots, whose, &|i| app.names_item(i));
             app.set_worn_labels(labels);
             if pairs_changed {
@@ -1099,12 +1159,9 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         }
         if let Some(look) = presenter.app_mut().take_applied_look() {
             let (items, vars) = crate::saved_looks::split_look_pieces(&look);
-            crate::pack_hold::note_look(items.iter().copied());
-            crate::probe_logic::push_apply_look(items, vars);
             let lead = presenter.app().edited_body();
-            if crate::saved_looks::apply_live_extras(lead, &look, presenter.app_mut()) {
-                crate::probe_logic::bump_takeover_pick();
-            }
+            let bump = crate::saved_looks::apply_live_extras(lead, &look, presenter.app_mut());
+            crate::saved_looks::queue_apply_when_ready(lead, None, items, vars, false, "saved_look", bump);
         }
         if pressed {
             // every mouse press: where it landed and what it hit (capped by the log's own budget)
@@ -1139,8 +1196,23 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         }
         let asked = presenter.app_mut().take_wear();
         if asked {
-            if presenter.app().wear_changes_outfit() {
+            // a character put on the Protagonist Swap way while the menu was open stays (Wear keeps it)
+            if let Ok(mut t) = PSWAP_TRIAL.lock() {
+                *t = None;
+            }
+            if let Some(crate::target::Kind::Stand(k)) = crate::target::status().kind {
+                // a character tried on: Wear makes the player this person, as dressed now; one of the other body is also
+                // kept for the next save-load, when Protagonist Swap builds the lead as them on their own body
+                crate::target::ask_play();
+                let lead = crate::model_swap::original_lead().or_else(crate::add_items::player_body);
+                if let (Some(l @ (Gender::Female | Gender::Male)), Some(them)) = (lead, body_of_key(k)) {
+                    if l != them && crate::PROTAG_SWAP_LOADED.load(Relaxed) {
+                        crate::model_swap::next_body(Some((l == Gender::Female, k)));
+                    }
+                }
+            } else if presenter.app().wear_changes_outfit() {
                 presenter.app_mut().wore_this_session = true;
+                crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Worn);
                 crate::player_wear::request();
             } else {
                 crate::player_wear::request_saves_only();
@@ -1212,21 +1284,50 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
                 cac_ui::app::Btn::Redo => push_takeover_cmd(TakeoverCmd::Redo),
                 cac_ui::app::Btn::Reset => {
                     push_takeover_cmd(TakeoverCmd::Reset);
-                    // a Wear this session: the player's own outfit from before the menu goes back on too
-                    if presenter.app().wore_this_session {
-                        crate::player_wear::request_restore();
-                        presenter.app_mut().wore_this_session = false;
+                    // a character tried and not worn goes too: back to the one of the last Wear (owner 12-16)
+                    let tried = presenter.app_mut().drop_model_trial();
+                    let pswap_tried = PSWAP_TRIAL.lock().is_ok_and(|t| t.is_some());
+                    if tried || pswap_tried {
+                        pswap_trial_closed();
+                        hover_pick_clear();
+                        put_back_character();
+                        if !matches!(crate::target::status().kind, Some(crate::target::Kind::Me) | None) {
+                            crate::target::ask(crate::target::Kind::Me);
+                        }
+                        log("model: Reset: back to the character of the last Wear");
                     }
+                    // a Wear this session is where Reset goes back to: the player keeps what was worn (owner 12-17)
                 }
-                cac_ui::app::Btn::Save | cac_ui::app::Btn::Wear | cac_ui::app::Btn::Clean => {}
+                cac_ui::app::Btn::Save | cac_ui::app::Btn::Wear | cac_ui::app::Btn::Clean | cac_ui::app::Btn::RandomLook | cac_ui::app::Btn::RandomCharacter => {}
             }
         }
         // the card capture after the menu's own picks and keeps of this tick: they always win
         crate::card_capture::ui_tick(true, owner_input);
+        // the body being edited (another lead, a stand-in), else the player's: its bad pieces are the ones hidden
+        let edited_body = match crate::preview_copy::TARGET_MODEL.load(std::sync::atomic::Ordering::Acquire) {
+            0 => crate::coll_dress::PLAYER_MODEL.load(std::sync::atomic::Ordering::Relaxed),
+            m => m,
+        };
+        let hidden_now = (crate::probe_logic::UNDRAWN_REV.load(std::sync::atomic::Ordering::Relaxed), edited_body);
+        if hidden_now != hidden_for {
+            hidden_for = hidden_now;
+            let mut hide = crate::dropped::dropped_items();
+            if !crate::model_swap::foreign_catalog() {
+                hide.extend(crate::card_capture::unwearable_on(edited_body));
+                hide.extend(crate::probe_logic::undrawn_items());
+            }
+            presenter.app_mut().set_hidden_items(hide);
+        }
         if now.saturating_sub(last_stats) >= 5000 {
             last_stats = now;
-            // items the game keeps dropping from looks: their cards hide (crate::dropped)
-            presenter.app_mut().set_hidden_items(crate::dropped::dropped_items());
+            // items the title keeps dropping from looks: their cards hide (crate::dropped)
+            // plus the pieces this body never draws, and clothes the title left off a look (owner 12-16: remove them)
+            let mut hide = crate::dropped::dropped_items();
+            if !crate::model_swap::foreign_catalog() {
+                hide.extend(crate::card_capture::unwearable_on(edited_body));
+                hide.extend(crate::probe_logic::undrawn_items());
+            }
+            presenter.app_mut().set_hidden_items(hide);
             presenter.app_mut().set_unshown_items(crate::dropped::unshown_items());
             log(&format!("overlay: {} canvases published; input hooks: {}", presenter.published, hooks::stats_line()));
         }
@@ -1237,6 +1338,8 @@ fn ui_thread(catalog: Arc<Catalog>, writer: cac_render::Writer, focus: Arc<Focus
         crate::eye_colour::menu_closed();
         crate::addon_host::panels_menu_closed();
         crate::fitness::menu_closed();
+        pswap_trial_closed();
+        hover_pick_clear();
     }
     wheel.close(&mut presenter, "shutdown");
 }
@@ -1258,6 +1361,7 @@ fn target_ops(app: &mut App) {
         Kind::Partner => Current::Lead { male: edited_male, partner: true },
         Kind::Nearest => Current::Nearest,
         Kind::Create(_) => Current::Created,
+        Kind::Stand(_) => Current::Standing,
     });
     app.set_target_view(TargetView {
         available: crate::preview_copy::ENABLED.load(Relaxed),
@@ -1267,7 +1371,9 @@ fn target_ops(app: &mut App) {
         kept: st.kept,
         playing_npc: st.playing_other,
         busy: st.busy,
-        look: crate::appearance::menu_state(),
+        // the other lead edited (Partner): their Protagonist Swap character, not the played lead's look (owner 12-16:
+        // Restore on Lucia showed Jason's "Wear ...'s look")
+        look: if st.kind == Some(Kind::Partner) { partner_look(edited_male) } else { crate::appearance::menu_state() },
     });
     for a in app.take_target_asks() {
         log(&format!("target: {a:?} asked"));
@@ -1282,17 +1388,24 @@ fn target_ops(app: &mut App) {
             TargetAsk::SwitchBack if crate::model_swap::ENABLED.load(Relaxed) => crate::model_swap::ask(crate::model_swap::Ask::SwitchBack),
             TargetAsk::SwitchBack => app.show_notice("Model change is off (model_swap).", Tone::Warn),
             TargetAsk::RestoreLook => {
+                let partner = st.kind == Some(Kind::Partner);
                 if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
                     match crate::protag_swap_dress(None) {
                         Ok(lead) => {
                             clear_appearance_pick(lead);
+                            crate::appearance::story_dropped(lead == "lucia");
                             crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
                             log(&format!("target: restore look: {lead} back to own look (Protagonist Swap)"));
                         }
                         Err(e) => log(&format!("target: restore look: Protagonist Swap not reset: {e}")),
                     }
                 }
-                crate::appearance::request_restore();
+                // the last pick belonged to the look just dropped: a later bump (the Eyes tab) must not show it again
+                crate::probe_logic::clear_takeover_pick();
+                // the appearance look is the played lead's: only theirs is restored from here
+                if !partner {
+                    crate::appearance::request_restore();
+                }
             }
             TargetAsk::WearLook => crate::appearance::request_wear(),
         }
@@ -1312,6 +1425,107 @@ fn target_ops(app: &mut App) {
 /// when the list closes, unless the owner picked another target meanwhile. Vehicles are never previewed.
 static MODEL_PREVIEW: std::sync::Mutex<Option<(crate::target::Kind, u64)>> = std::sync::Mutex::new(None);
 
+/// A character asked to stand in the player's place (Apply, Random character): the menu waits for it.
+/// Protagonist Swap's settings as they were before the menu put a character on the lead (owner 12-16: the player is left
+/// alone until Wear): restored when the menu closes without Wear. None: nothing tried this way.
+static PSWAP_TRIAL: std::sync::Mutex<Option<crate::pswap::settings::Snapshot>> = std::sync::Mutex::new(None);
+
+/// Set when `pswap_trial_closed` put the settings back; read once by the close-without-Wear model revert.
+static PSWAP_TRIAL_PUT_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The edited other lead's Protagonist Swap character for Restore Original: shown only while one is on (their own
+/// look has nothing to restore).
+fn partner_look(male: bool) -> Option<(bool, String)> {
+    let c = crate::pswap::settings::character(usize::from(male));
+    (crate::PROTAG_SWAP_LOADED.load(Relaxed) && c.key != 0).then(|| (true, c.name.to_string()))
+}
+
+/// Back to the model the menu was opened with (a character worn before stays).
+fn put_back_character() {
+    match OPEN_MODEL.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            // the Protagonist Swap settings were already put back as they were at open
+            if !PSWAP_TRIAL_PUT_BACK.swap(false, Relaxed) {
+                switch_back_look();
+            }
+            if crate::model_swap::playing_other() {
+                crate::model_swap::ask(crate::model_swap::Ask::SwitchBack);
+            }
+        }
+        m => crate::model_swap::ask(crate::model_swap::Ask::Become(m)),
+    }
+}
+
+/// Keeps Protagonist Swap's settings once, before the menu's first character change on the lead.
+fn pswap_trial_begin() {
+    let Ok(mut t) = PSWAP_TRIAL.lock() else { return };
+    if t.is_none() {
+        let mut kept = crate::pswap::settings::snapshot();
+        // a character of the other body on a lead's own skeleton (left by the build before the body check, 12-16:
+        // Jason wore dj_sj_manager) is not put back: Reset and close give the lead their own look. One on their own
+        // body (worn, then a save load) stays.
+        for (lead, name, body) in [(0, "lucia", Gender::Female), (1, "jason", Gender::Male)] {
+            let c = crate::pswap::settings::character(lead);
+            if c.key != 0 && !crate::pswap::settings::body_theirs(lead) && body_of_key(c.key).is_some_and(|b| b != body) {
+                log(&format!("model: {name} wore {} of the other body on their own skeleton: not kept", c.id));
+                if let Err(e) = kept.as_themself(lead) {
+                    log(&format!("model: {name} not reset to themself in the kept settings: {e}"));
+                }
+            }
+        }
+        *t = Some(kept);
+    }
+}
+
+/// The menu closes or opens: a piece still hovered (no hover end came) comes off the copy and is not shown again on
+/// the next open (owner 12-17: an outfit card re-previewed at every open); a kept one stays.
+fn hover_pick_clear() {
+    let pick = crate::probe_logic::TAKEOVER_PICK.load(Relaxed);
+    if trial_end_clear(pick, &[LAST_KEEP_SEQ.load(Relaxed)]).is_some() {
+        crate::probe_logic::clear_takeover_pick();
+    }
+}
+
+/// The menu closed: a character tried on the lead and not worn goes, the lead's own setting comes back.
+fn pswap_trial_closed() {
+    let Some(before) = PSWAP_TRIAL.lock().ok().and_then(|mut t| t.take()) else { return };
+    crate::pswap::settings::restore_snapshot(&before);
+    // a lead back to themself loses the tried person's look pick too, as Restore original does (owner 12-17: Reset
+    // after Random character left Hammerlady's look on Lucia)
+    for (lead, tag) in [(0usize, "lucia"), (1, "jason")] {
+        if crate::pswap::settings::character(lead).key == 0 {
+            crate::appearance::story_dropped(tag == "lucia");
+        }
+    }
+    crate::coll_dress::mark_player_pairs_stale();
+    crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+    PSWAP_TRIAL_PUT_BACK.store(true, Relaxed);
+    log("model: not worn: the character tried on the lead goes (Protagonist Swap settings put back)");
+}
+
+/// A person's body: the people list, then Protagonist Swap's roster.
+fn body_of_key(key: u64) -> Option<Gender> {
+    if let Some(f) = PEOPLE.get().and_then(|l| l.get(key)).and_then(|p| p.female) {
+        return Some(if f { Gender::Female } else { Gender::Male });
+    }
+    match crate::pswap::roster::ALL.iter().find(|c| c.2 == key).map(|c| c.3) {
+        Some(b'f') => Some(Gender::Female),
+        Some(b'm') => Some(Gender::Male),
+        _ => None,
+    }
+}
+
+/// The keys a random character is picked from: people and story characters of the lead's body.
+fn same_body_keys(lead: Gender) -> Vec<u64> {
+    let mut keys: Vec<u64> = PEOPLE.get().map(|l| l.iter().map(|p| p.key).collect()).unwrap_or_default();
+    keys.extend(crate::pswap::roster::ALL.iter().map(|c| c.2));
+    keys.retain(|k| body_of_key(*k) == Some(lead));
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+static STAND_ASKED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
 fn model_preview(app: &mut App, select: Option<u64>) {
     use crate::target::Kind;
     let Ok(mut pv) = MODEL_PREVIEW.lock() else { return };
@@ -1323,7 +1537,7 @@ fn model_preview(app: &mut App, select: Option<u64>) {
         // a refused preview drops the target to Me (target::refuse): still the same preview session, keep its prior;
         // only a target the owner picked meanwhile (Nearest, Partner) starts a new one
         let prior = match (*pv, crate::target::wanted()) {
-            (Some((prior, _)), Kind::Create(_) | Kind::Me) => prior,
+            (Some((prior, _)), Kind::Create(_) | Kind::Stand(_) | Kind::Me) => prior,
             // a Create target is a made person: the restore would make a second one, so the session goes back to Me
             (_, Kind::Create(_)) => Kind::Me,
             (_, w) => w,
@@ -1342,13 +1556,13 @@ fn model_preview(app: &mut App, select: Option<u64>) {
             return;
         }
         log(&format!("model: preview {key:#x} (back to {} on close)", prior.tag()));
-        crate::target::ask(Kind::Create(key));
+        crate::target::ask(Kind::Stand(key));
         *pv = Some((prior, key));
         return;
     }
     if let Some((prior, shown)) = *pv {
         if !app.model_browser_open() {
-            if crate::target::wanted() == Kind::Create(shown) {
+            if crate::target::wanted() == Kind::Stand(shown) {
                 log(&format!("model: preview {shown:#x} closed, target back to {}", prior.tag()));
                 crate::target::ask(prior);
             }
@@ -1361,35 +1575,16 @@ fn model_preview(app: &mut App, select: Option<u64>) {
 fn end_model_preview() {
     let Ok(mut pv) = MODEL_PREVIEW.lock() else { return };
     if let Some((_, shown)) = pv.take() {
-        if crate::target::wanted() == crate::target::Kind::Create(shown) {
+        if crate::target::wanted() == crate::target::Kind::Stand(shown) {
             log(&format!("model: preview {shown:#x} ended"));
             crate::target::ask(crate::target::Kind::Me);
         }
     }
 }
 
-/// Clears the played lead's story pick from `appearance::PICK_FILE` and `pswap::wears::OWNERS_OUTFIT`.
+/// Clears the played lead's story pick (`appearance::clear_pick` owns the file and the live config).
 fn clear_appearance_pick(lead_tag: &str) {
-    let existing = crate::read_beside(crate::appearance::PICK_FILE, 4096)
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let (mut cfg, _) = crate::appearance_logic::parse_spec_list(existing.trim());
-    let lead = if lead_tag == "jason" {
-        crate::appearance_logic::Lead::Jason
-    } else {
-        crate::appearance_logic::Lead::Lucia
-    };
-    cfg.leads[lead.index()] = None;
-    let list: String = crate::appearance_logic::Lead::ALL
-        .iter()
-        .filter_map(|l| cfg.get(*l).map(|s| format!("{}:{:016x}#{}", l.tag(), s.model, s.look)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let content = if list.is_empty() { "off\n".to_string() } else { format!("{list}\n") };
-    let _ = crate::write_beside_atomic(crate::appearance::PICK_FILE, &content);
-    if let Ok(mut o) = crate::pswap::wears::OWNERS_OUTFIT.lock() {
-        o[lead.index()].clear();
-    }
+    crate::appearance::clear_pick(lead_tag);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1426,6 +1621,22 @@ fn apply_route(
 
 /// The model list's Apply and Switch back (no studio bridge): a model change through `model_swap` (`model_swap = on`),
 /// else answered with a plain refusal so the buttons are usable again. Answers come back on later ticks.
+/// Switch back's look half: the lead's own look again (a story character is worn as a look, the model stays).
+fn switch_back_look() {
+    if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
+        match crate::protag_swap_dress(None) {
+            Ok(lead) => {
+                clear_appearance_pick(lead);
+                crate::coll_dress::mark_player_pairs_stale();
+                crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
+            }
+            Err(e) => log(&format!("model: switch back: Protagonist Swap not reset: {e}")),
+        }
+    } else {
+        crate::appearance::request_restore();
+    }
+}
+
 fn model_ops(app: &mut App) {
     use cac_ui::app::Tone;
     use cac_ui::model_browser::{BrowserAction, PendingOp};
@@ -1448,12 +1659,55 @@ fn model_ops(app: &mut App) {
             let pswap = crate::PROTAG_SWAP_LOADED.load(Relaxed);
             let playing_other = crate::model_swap::playing_other();
             // While playing another model/NPC, `PLAYER_BODY` reflects the NPC's gender; consult `original_lead` first (P1-1).
-            let lead_body = crate::model_swap::original_lead().or_else(crate::add_items::player_body);
+            let lead_body = edited_lead();
+            // a person of the lead's own body with looks of its own is put on the lead the Protagonist Swap way (owner
+            // 12-16: no spawn, the rig stays, cutscenes keep the look); anyone else is tried on in the player's place
+            let same_body = lead_body.is_some() && body_of_key(key) == lead_body;
+            let looks = || crate::guard::guarded(|| crate::pswap::wears::looks_of(key)).ok().flatten().map_or(0, |l| l.2);
+            if pswap && same_body && cast_id(key).is_none() && lead_body != Some(Gender::Any) && looks() > 0 {
+                pswap_trial_begin();
+                let hex = format!("{key:#018x}");
+                let name = PEOPLE.get().and_then(|l| l.get(key)).map_or(hex.clone(), |p| p.label.clone());
+                match crate::protag_swap_dress(Some(&hex)) {
+                    Ok(l) => {
+                        crate::appearance::story_picked(l == "lucia", key, &name);
+                        log(&format!("model: {key:#x} ({name}): {l} wears their look (Protagonist Swap, person)"));
+                        if playing_other {
+                            crate::model_swap::ask(crate::model_swap::Ask::SwitchBack);
+                        }
+                        keep_lead_target();
+                        // nothing for the swap to dress: said at once instead of a wait for a dress that never comes
+                        if crate::pswap::wears::dress_pending() {
+                            app.show_notice(&format!("Loading {name}..."), Tone::Good);
+                        } else {
+                            app.show_notice("Nothing changed: already wearing this.", Tone::Good);
+                        }
+                    }
+                    Err(e) => {
+                        log(&format!("model: {key:#x} ({name}): not dressed: {e}"));
+                        app.show_notice(&format!("Could not wear this character: {e}"), Tone::Bad);
+                    }
+                }
+                app.set_action_result(PendingOp::Apply);
+                continue;
+            }
             match apply_route(key, lead_body, cast_id(key), pswap, playing_other) {
+                ApplyRoute::WearStory(id) if on && !same_body => {
+                    // tried on in the player's place like anyone else (owner 12-16: leave the player alone until Wear; a
+                    // story pick dressed the real lead while the last person tried on still stood, invisible)
+                    log(&format!("model: try on story cast {id} ({key:#x}) asked"));
+                    crate::target::ask(crate::target::Kind::Stand(key));
+                    if let Ok(mut p) = STAND_ASKED.lock() {
+                        *p = Some(key);
+                    }
+                    continue;
+                }
                 ApplyRoute::WearStory(id) => {
                     // our own look swap (owner 12-12: Protagonist Swap dropped; the real lead and the preview copy alike),
                     // Protagonist Swap only while it is still loaded
                     let dressed = if pswap {
+                        pswap_trial_begin();
+                        keep_lead_target();
                         crate::protag_swap_dress(Some(&id)).map(|l| {
                             crate::appearance::story_picked(l == "lucia", key, &id);
                             (l, "Protagonist Swap")
@@ -1471,7 +1725,11 @@ fn model_ops(app: &mut App) {
                             if playing_other {
                                 crate::model_swap::ask(crate::model_swap::Ask::SwitchBack);
                             }
-                            app.show_notice(&format!("Loading {id}... (streaming look)"), Tone::Good);
+                            if how == "Protagonist Swap" && !crate::pswap::wears::dress_pending() {
+                                app.show_notice("Nothing changed: already wearing this.", Tone::Good);
+                            } else {
+                                app.show_notice(&format!("Loading {id}... (streaming look)"), Tone::Good);
+                            }
                         }
                         Err(e) => {
                             log(&format!("model: {key:#x} story cast {id}: not dressed: {e}"));
@@ -1513,18 +1771,7 @@ fn model_ops(app: &mut App) {
             }
         }
         if let BrowserAction::SwitchBack = a {
-            if crate::PROTAG_SWAP_LOADED.load(Relaxed) {
-                match crate::protag_swap_dress(None) {
-                    Ok(lead) => {
-                        clear_appearance_pick(lead);
-                        crate::coll_dress::mark_player_pairs_stale();
-                        crate::probe_logic::push_takeover_cmd(crate::probe_logic::TakeoverCmd::Rebase);
-                    }
-                    Err(e) => log(&format!("model: switch back: Protagonist Swap not reset: {e}")),
-                }
-            } else {
-                crate::appearance::request_restore();
-            }
+            switch_back_look();
         }
         match a {
             BrowserAction::Select(key) => {
@@ -1538,9 +1785,12 @@ fn model_ops(app: &mut App) {
                 model_preview(app, Some(key));
             }
             BrowserAction::Apply { key, mechanism: Mechanism::EntitySwap, .. } if on => {
-                log(&format!("model: become {key:#x} asked"));
-                crate::model_swap::ask(crate::model_swap::Ask::Become(key));
-                app.show_notice("Changing character...", Tone::Active);
+                // tried on in the player's place; the player becomes it only on Wear (owner 12-16)
+                log(&format!("model: try on {key:#x} asked"));
+                crate::target::ask(crate::target::Kind::Stand(key));
+                if let Ok(mut p) = STAND_ASKED.lock() {
+                    *p = Some(key);
+                }
             }
             BrowserAction::SwitchBack if on => {
                 log("model: switch back asked");
@@ -1557,6 +1807,17 @@ fn model_ops(app: &mut App) {
                 app.set_action_result(PendingOp::SwitchBack);
             }
             _ => {}
+        }
+    }
+    // a character tried on answers the menu once it stands dressed in the player's place, or was refused
+    if let Ok(mut p) = STAND_ASKED.lock() {
+        if let Some(key) = *p {
+            let st = crate::target::status();
+            let stands = st.kind == Some(crate::target::Kind::Stand(key)) && !st.busy;
+            if stands || crate::target::wanted() != crate::target::Kind::Stand(key) {
+                *p = None;
+                app.set_action_result(PendingOp::Apply);
+            }
         }
     }
     for (back, ok, msg) in crate::model_swap::take_answers() {

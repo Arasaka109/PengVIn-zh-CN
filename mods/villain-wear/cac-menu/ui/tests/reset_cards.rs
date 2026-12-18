@@ -160,3 +160,36 @@ fn a_worn_piece_no_catalog_lists_is_a_removable_chip_but_a_body_part_is_not() {
     r.click();
     assert!(r.app.take_removed().contains(&unknown), "its chip takes it off the host's copy");
 }
+
+// owner 12-16: a Random card first on every kind; it wears one of that kind's cards the body can wear.
+#[test]
+fn random_card_is_first_and_wears_another_piece_of_the_kind() {
+    let mut r = Rig::new(&[1, 5]);
+    r.tab(cac_ui::app::Tab::Headwear);
+    r.chip("Hats & Caps");
+    let first = r.app.card_items(0).and_then(|v| cac_core::wardrobe_reset::decode(v[0]));
+    assert_eq!(first.map(|(_, c)| c), Some(Card::Random), "Random is the first card");
+    r.card(Card::Random);
+    r.idle(3000);
+    let worn = r.worn();
+    assert!(worn.contains(&2) || worn.contains(&6), "a new hat: {worn:?}");
+    assert!(worn.contains(&5), "the boots stay: {worn:?}");
+}
+
+// owner 12-16: Random look in the top bar, left of Undo: a hairstyle goes on, the hat comes off, one host change.
+#[test]
+fn random_look_button_changes_hair_and_takes_the_hat_off_in_one_change() {
+    let mut r = Rig::new(&[1, 5]);
+    let undo = r.app.btn_pos(cac_ui::app::Btn::Undo).expect("Undo");
+    let random = r.app.btn_pos(cac_ui::app::Btn::RandomLook).expect("Random look button");
+    let character = r.app.btn_pos(cac_ui::app::Btn::RandomCharacter).expect("Random character button");
+    assert!(random.0 < character.0 && character.0 < undo.0, "Random look, Random character, then Undo");
+    r.mouse = Some(random);
+    r.idle(50);
+    r.click();
+    let changes = r.app.take_kind_changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let (off, on) = &changes[0];
+    assert_eq!(off, &vec![1], "the hat comes off");
+    assert!(on.iter().any(|(i, _)| *i == 3 || *i == 4), "a hairstyle goes on: {on:?}");
+}

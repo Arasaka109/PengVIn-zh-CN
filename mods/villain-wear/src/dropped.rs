@@ -1,4 +1,4 @@
-//! Items the game drops from the preview copy: an applied look's preview item missing from the copy's worn list after
+//! Items the title drops from the preview copy: an applied look's preview item missing from the copy's worn list after
 //! two separate previews (`probe_logic::Takeover::take_dropped`). Kept in `villain-wear-dropped.tsv` beside the DLL
 //! (`item<TAB>dropped` lines, appended), read once at start. The menu hides them through `dropped_items`.
 
@@ -12,7 +12,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 pub static AUTO_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static DROPPED: Mutex<Vec<(u32, u8)>> = Mutex::new(Vec::new());
-/// Fur items the game did not show on a body (this run only): the menu marks their cards, never hides them.
+/// Fur items the title did not show on a body (this run only): the menu marks their cards, never hides them.
 static UNSHOWN: Mutex<Vec<(u32, u8)>> = Mutex::new(Vec::new());
 
 /// The entries of a dropped file's text (`item<TAB>dropped[<TAB>body]`, hex ids; `#` lines and others skipped).
@@ -53,7 +53,7 @@ pub(crate) fn load() {
         }
     };
     if !ids.is_empty() {
-        crate::log(&format!("{FILE}: {} items dropped by the game earlier", ids.len()));
+        crate::log(&format!("{FILE}: {} items dropped by the title earlier", ids.len()));
     }
     if let Ok(mut d) = DROPPED.lock() {
         *d = ids;
@@ -73,7 +73,7 @@ pub(crate) fn record(item: u32, body: u8) {
     crate::append_beside(FILE, &[format!("{item:08x}\tdropped\t{body}")]);
 }
 
-/// A fur item the game did not show on a body (not persisted, never hides the card).
+/// A fur item the title did not show on a body (not persisted, never hides the card).
 pub(crate) fn note_unshown(item: u32, body: u8) {
     if let Ok(mut u) = UNSHOWN.lock() {
         if item != 0 && !u.contains(&(item, body)) && u.len() < 512 {

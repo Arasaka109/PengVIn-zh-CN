@@ -20,7 +20,7 @@ impl ControlsApi for Shared {
     fn set_mod_on(&mut self, on: bool) {
         self.0.lock().unwrap().set_mod_on(on)
     }
-    fn set_look(&mut self, look: usize) {
+    fn set_look(&mut self, look: usize) -> bool {
         self.0.lock().unwrap().set_look(look)
     }
     fn set_wardrobe(&mut self, mode: WardrobeMode) {

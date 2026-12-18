@@ -15,6 +15,8 @@ pub mod backend;
 pub mod body_panel;
 pub mod face_panel;
 pub mod fur_colour_panel;
+pub mod garment_dye_panel;
+pub mod grillz_color_panel;
 pub mod addon_panel;
 pub mod hair_colour_panel;
 pub mod camera_ui;

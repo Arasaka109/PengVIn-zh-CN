@@ -249,10 +249,15 @@ pub(crate) fn benchmark_profile(
         .tempdir()
         .at("benchmark saves")?;
     let game = plan.game.path();
-    let shared = pengvin_experiments::BenchmarkSave::local();
+    #[cfg(feature = "launcher")]
+    let save = pengvin_experiments::BenchmarkSave::local();
+    #[cfg(feature = "launcher")]
+    let shared = save.as_ref().map(|save| save.blobs());
+    #[cfg(not(feature = "launcher"))]
+    let shared = None;
     let local;
-    let story = match &shared {
-        Some(story) => story.blobs(),
+    let story = match shared {
+        Some(story) => story,
         None => {
             local = pengvin_hle::modules::benchmark_autosave(game, &plan.settings.paths.saves)
                 .map_err(|e| {

@@ -2,9 +2,9 @@
 //! Any reuse or derivative work must credit Villain (Villain-GH) and keep NOTICE.md intact.
 //! Body shape, the pure part (findings/CJ-body-shape.md notes, spec findings/CC-bone-scales-spec.md sections 1, 4, 5).
 //!
-//! Method (facts from the spec, reimplemented here; credit "KLVS and Z-ROX" for the method and the game routines, SixNG
-//! for the control names, see findings/CJ-body-shape.NOTICE-additions.md): the game's own body-control DOFs
-//! (type `DOF_BODY`) are written with the game routine onto a ped's shape store, and whole-body size is two spare float
+//! Method (facts from the spec, reimplemented here; credit "KLVS and Z-ROX" for the method and the title routines, SixNG
+//! for the control names, see findings/CJ-body-shape.NOTICE-additions.md): the title's own body-control DOFs
+//! (type `DOF_BODY`) are written with the title routine onto a ped's shape store, and whole-body size is two spare float
 //! slots in the ped's entity matrices. No bone is touched.
 //!
 //! ADULTS-ONLY CONSTANTS. Everything in the block below is a fixed code constant, never a setting. Do not widen them,
@@ -13,10 +13,16 @@
 pub mod addon_panel;
 pub mod eyes;
 pub mod face;
+pub mod face_mesh;
+pub mod fit;
 pub mod fitness;
+pub mod garment_rgb;
+pub mod grillz_color;
 pub mod haircol;
+pub mod iris_bc7;
 pub mod jiggle;
 pub mod shared;
+pub mod skin;
 
 use std::collections::{HashMap, VecDeque};
 
@@ -24,7 +30,7 @@ use std::collections::{HashMap, VecDeque};
 
 /// The DOF type of the body controls.
 pub const DOF_BODY: u32 = 0x2DEE_FADD;
-/// DOF value clamp (read from a file, written to the game, shown in the UI).
+/// DOF value clamp (read from a file, written to the title, shown in the UI).
 pub const CTL_MIN: f32 = -0.5;
 pub const CTL_MAX: f32 = 1.5;
 /// Whole-body size: allowed down to `CC_MIN_SIZE` (0.80x) and up to `CC_MAX_SIZE` (1.25x).
@@ -38,10 +44,10 @@ pub const AGE_CONTROL: u32 = 0x976B_DCAB;
 /// The head-scale controls: never offered, dropped on load, never written.
 pub const HEAD_SCALE_CONTROLS: [u32; 2] = [0x9C97_8205, 0x5EBE_BBE7];
 
-/// Hold rule: a control the game rewrites more than this many times inside the window is let go for that ped.
+/// Hold rule: a control the title rewrites more than this many times inside the window is let go for that ped.
 pub const LET_GO_REWRITES: usize = 45;
 pub const LET_GO_WINDOW_MS: u64 = 3_000;
-/// Nothing is written until the game has been out of a loading screen / fade for this long.
+/// Nothing is written until the title has been out of a loading screen / fade for this long.
 pub const SETTLE_MS: u64 = 2_500;
 /// Two floats closer than this are the same value.
 pub const EPS: f32 = 1e-5;
@@ -133,7 +139,7 @@ const fn p(group: Group, label: &'static str, more: u32, less: u32) -> Slider {
 
 use Group::*;
 
-/// Every slider offered, 36 (19 pairs, 17 singles). Ids are the game's literal DOF ids; labels follow the game's own
+/// Every slider offered, 36 (19 pairs, 17 singles). Ids are the title's literal DOF ids; labels follow the title's own
 /// control names (SixNG).
 pub const SLIDERS: [Slider; 36] = [
     p(Chest, "Chest fat", 0xfbc1_8785, 0x4716_4eb7),
@@ -373,7 +379,7 @@ pub fn from_text(text: &str) -> Loaded {
 /// What to do with one control this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// The game holds the wanted value already.
+    /// The title holds the wanted value already.
     InSync,
     /// Write it.
     Write,
@@ -390,8 +396,8 @@ struct Entry {
     let_go: bool,
 }
 
-/// The hold rule for one ped (spec 5): the wanted values are written again whenever the game changes them; a control
-/// the game rewrites more than `LET_GO_REWRITES` times within `LET_GO_WINDOW_MS` is let go until `reset` (a slider move).
+/// The hold rule for one ped (spec 5): the wanted values are written again whenever the title changes them; a control
+/// the title rewrites more than `LET_GO_REWRITES` times within `LET_GO_WINDOW_MS` is let go until `reset` (a slider move).
 #[derive(Default)]
 pub struct Hold {
     e: HashMap<u32, Entry>,
@@ -402,7 +408,7 @@ impl Hold {
         Hold::default()
     }
 
-    /// `cur`: the value the game holds now. `want`: ours. `now`: ms.
+    /// `cur`: the value the title holds now. `want`: ours. `now`: ms.
     pub fn decide(&mut self, id: u32, cur: f32, want: f32, now: u64) -> Decision {
         let e = self.e.entry(id).or_default();
         if e.let_go {
@@ -412,7 +418,7 @@ impl Hold {
             e.last = Some(want);
             return Decision::InSync;
         }
-        // we wrote exactly this wanted value before and the game changed it back: a rewrite by the game
+        // we wrote exactly this wanted value before and the title changed it back: a rewrite by the title
         if e.last.is_some_and(|l| (l - want).abs() <= EPS) {
             e.rewrites.push_back(now);
             while e.rewrites.front().is_some_and(|t| now.saturating_sub(*t) > LET_GO_WINDOW_MS) {
@@ -450,7 +456,7 @@ impl Hold {
 
 // ------------------------------------------------------------------------------------------ load gate
 
-/// Nothing is written while the game loads, a screen fades, or for `SETTLE_MS` after that.
+/// Nothing is written while the title loads, a screen fades, or for `SETTLE_MS` after that.
 #[derive(Default)]
 pub struct Gate {
     quiet_since: Option<u64>,
@@ -462,7 +468,7 @@ impl Gate {
     pub fn new() -> Gate {
         Gate::default()
     }
-    /// A gate that opens `ms` after the game goes quiet (hair colour, owner 12-12: "takes a second or two to load in").
+    /// A gate that opens `ms` after the title goes quiet (hair colour, owner 12-12: "takes a second or two to load in").
     pub fn with_settle(ms: u64) -> Gate {
         Gate { quiet_since: None, settle_ms: ms.max(1) }
     }

@@ -1,10 +1,10 @@
-//! Pure logic of the game-native card capture (findings/CI-card-capture.md); the game, Direct3D and file side is
+//! Pure logic of the title-native card capture (findings/CI-card-capture.md); the title, Direct3D and file side is
 //! `card_capture.rs` (driver glue, worker) and `render/card_grab.rs` (the frame copy). Std only, host-tested by
 //! `card-capture-pure/` (`cargo +1.98.1 test --offline`).
 //!
 //! * `Config`: `card_capture = on|off` (default off), `card_capture_order = demand|catalog` (default demand),
 //!   `card_capture_idle_s` (default 60; the overnight script may set 6).
-//! * `crop_box`: the box of the game's frame where the section camera puts the framed body part.
+//! * `crop_box`: the box of the title's frame where the section camera puts the framed body part.
 //! * `to_rgba`, `downscale`, `mean_abs_diff`, `changed_frac`, `luma_std`: pixels and checks.
 //! * `Queue`: what to capture next: cards on screen, then the open card's other variations and hovered items, then
 //!   the rest of the catalog (grouped by camera view so the camera moves rarely); within each of those tiers an item of
@@ -27,6 +27,9 @@ use std::collections::{HashMap, HashSet};
 /// Stored picture size (4:5, the card plate's picture; ui `capture_cache::CARD_W/H`).
 pub const CARD_W: u32 = 96;
 pub const CARD_H: u32 = 120;
+/// Size a saved card is stored at: twice the checked size, about one picture pixel per screen pixel on a card.
+pub const HD_W: u32 = 2 * CARD_W;
+pub const HD_H: u32 = 2 * CARD_H;
 /// Share of the frame height the crop box takes (the section camera frames the part in the middle 84%).
 pub const CROP_H: f32 = 0.84;
 
@@ -439,7 +442,7 @@ pub const PARLOR_BIT: Code = 0x40;
 /// Set in the view code of every Nails job: the copy holds the nail pose (`anim_play::NAILS_CAPTURE`) and the queue's
 /// grouping makes Nails one block after every other card (owner 12-11).
 pub const NAILS_BIT: Code = 0x80;
-/// Set in the view code of a tattoo job the Mandy parlor copy cannot show (the game's fit lookup refused it on her
+/// Set in the view code of a tattoo job the Mandy parlor copy cannot show (the title's fit lookup refused it on her
 /// body, or the plan moved the whole block; owner 12-11 option A): it is taken on the clean Lucia copy. Its own group,
 /// so the stand-in changes once per group, not per card.
 pub const LUCIA_BIT: Code = 0x1000;
@@ -485,16 +488,18 @@ pub fn capture_body(player: Option<u64>, copy_model: u64, copy_is_ours: bool, pa
     }
 }
 
-/// The catalog gender filter the capture applies for a body (`probe_logic::body_of_model`). The partner diagnostic
-/// captures every item on the other lead's copy (12-13 cross-body remesh: all items on both bodies), so no gender
-/// filter: Jason's copy otherwise left female-only items (bags) with nothing to capture and the photo session never
-/// started (12-12 run: `paused (photo_session)` for good).
-pub fn capture_gender(body_gender: u8, partner_diag: bool) -> u8 {
-    if partner_diag {
-        0
-    } else {
-        body_gender
-    }
+/// The catalog gender filter the capture applies for a body (`probe_logic::body_of_model`). It stays on with the
+/// partner diagnostic too: clothing has no cross-body remesh yet, so a female shoe on Jason's copy is the female mesh
+/// stretched over his rig (owner 12-17: "gender filter on for clothing, off for hair"). Hair is exempt per job
+/// (`cross_body_ok`), since the mesh patch store retargets hair to both bodies.
+pub fn capture_gender(body_gender: u8) -> u8 {
+    body_gender
+}
+
+/// Categories captured on both bodies whatever their catalog gender: hair and facial hair have cross-body mesh
+/// patches (`villain-wear-meshpatch`, 12-13 cross-body remesh), hair colour is a tint on whatever hair is worn.
+pub fn cross_body_ok(category: &str) -> bool {
+    matches!(category, "Hairstyles" | "Facial Hair" | "Hair Color")
 }
 
 /// The view code of a Nails card: the hand, from the front, in the nail pose.
@@ -502,10 +507,15 @@ pub fn nails_code() -> Code {
     aim_code(V_HAND, 0) | NAILS_BIT
 }
 
+/// The view code of a Toenails card: close-up top-down on the left foot and toes.
+pub fn toenails_code() -> Code {
+    aim_code(V_FEET, 0) | preset_bits(P::FootL)
+}
+
 /// Close-up views (ear, wrist, hand): idle motion fills a bigger share of the picture, so a pair is also settled at
 /// the looser `CLOSE_*` measures (owner 12-11: five "unstable" failures at hand, ear and wrist).
 pub fn close_up(code: Code) -> bool {
-    matches!(code_view(code), V_EAR | V_WRIST | V_HAND)
+    matches!(code_view(code), V_EAR | V_WRIST | V_HAND | V_FACE)
 }
 pub const CLOSE_LOW_MEAN: f32 = 5.0;
 pub const CLOSE_LOW_FRAC: f32 = 0.06;
@@ -804,7 +814,7 @@ pub struct Config {
     /// `card_capture_prefetch = on` (default off; on with `fast`): while an item is photographed, the next item's look
     /// is built and loaded ahead on the copy's script (Modmee thumbs.inc prefetch).
     pub prefetch: bool,
-    /// `card_capture_slow_time_scale` in percent (default 20 = 0.2; 100 = off): the game's time scale while a view that
+    /// `card_capture_slow_time_scale` in percent (default 20 = 0.2; 100 = off): the title's time scale while a view that
     /// needs it is photographed (`needs_slow`). Hair keeps moving on face, neck and ear views at normal speed.
     pub slow_pct: u8,
 }
@@ -943,6 +953,21 @@ pub fn crop_box(w: u32, h: u32, side: f32, fov_deg: f32) -> Option<[u32; 4]> {
     }
     let left = (cx - cw as f32 / 2.0).round().clamp(0.0, (w - cw) as f32) as u32;
     let top = (h - ch) / 2;
+    Some([left, top, left + cw, top + ch])
+}
+
+/// Tight 4:5 crop around the curled left hand in the nail salon chair camera (centered on all 5
+/// fingernails with clean white cushion and above the bottom-left swatch HUD).
+pub fn salon_crop_box(w: u32, h: u32) -> Option<[u32; 4]> {
+    if w < 64 || h < 64 {
+        return None;
+    }
+    let ch = (h as f32 * 0.56).round() as u32;
+    let cw = (ch as f32 * 4.0 / 5.0).round().min(w as f32) as u32;
+    let cx = w as f32 * 0.285;
+    let cy = h as f32 * 0.42;
+    let left = (cx - cw as f32 * 0.5).round().clamp(0.0, (w - cw) as f32) as u32;
+    let top = (cy - ch as f32 * 0.5).round().clamp(0.0, (h - ch) as f32) as u32;
     Some([left, top, left + cw, top + ch])
 }
 
@@ -1234,6 +1259,25 @@ pub fn item_verdict_for(item: u32, view: Code, img: &Small, base: Option<&Small>
     }
 }
 
+/// Categories whose item sits on bare skin: the picture changing against the base proves nothing there, because the
+/// base's own top or bottom comes off whatever the item does (a bra that does not draw still "changes" the card).
+pub fn needs_bare_ref(category: &str) -> bool {
+    matches!(category, "Bras & Bikini Tops" | "Underwear" | "Bodysuits & Swimsuits")
+}
+
+/// Verdict against the bare reference: the same body and view with the item's slot emptied (and the base's own
+/// layer off). A card that matches the reference shows no item. `None` when the card is fine or the reference cannot
+/// tell (the base itself matches the reference, so removing nothing changed nothing; a card of another size).
+pub fn bare_verdict(category: &str, img: &Small, base: &Small, bare: &Small) -> Option<&'static str> {
+    if !needs_bare_ref(category) || (img.w, img.h) != (bare.w, bare.h) || (base.w, base.h) != (bare.w, bare.h) {
+        return None;
+    }
+    if changed_frac(base, bare, CHANGE_THR) < VISIBLE_FRAC {
+        return None;
+    }
+    (changed_frac(bare, img, CHANGE_THR) < VISIBLE_FRAC).then_some("not_visible")
+}
+
 /// Share of changed pixels (`CHANGE_THR`) below which two cards of `view` count as `same_as_previous` even when
 /// `pair_diff.stable()` is true. Tiny subjects (nails, face piercings, rings, ear/wrist/hand/neck close-ups, small
 /// tattoos) legitimately change only ~0.1–0.4% of card pixels, which leaves whole-card `pair_diff.full < 2.5`.
@@ -1332,7 +1376,7 @@ impl Queue {
         self.jobs.len()
     }
 
-    /// A job known only after the start (the Outfits cards, read from the game with the model); a repeated item is
+    /// A job known only after the start (the Outfits cards, read from the title with the model); a repeated item is
     /// left as it was. Returns whether it was added.
     pub fn add(&mut self, j: Job) -> bool {
         if self.by_item.contains_key(&j.item) {
@@ -1400,12 +1444,12 @@ impl Queue {
         }
         let key_body = j.body_override.unwrap_or(body);
         let k = (j.item, j.pack, key_body);
-        !self.done.contains(&k) && self.tries.get(&k).copied().unwrap_or(0) < MAX_TRIES && (gender == 0 || j.gender == 0 || j.gender == gender) && !skip(j.item)
+        !self.done.contains(&k) && self.tries.get(&k).copied().unwrap_or(0) < MAX_TRIES && (gender == 0 || j.gender == 0 || j.gender == gender || cross_body_ok(&j.category)) && !skip(j.item)
     }
 
     /// The next job for `body`: with `Order::Demand` the items on screen (in drawing order), then the strip and hovered
     /// items (newest first), then the catalog grouped by view; with `Order::Catalog` the catalog in order. Items not
-    /// in the catalog are ignored. `skip` = the game refused the item for this body (fit table).
+    /// in the catalog are ignored. `skip` = the title refused the item for this body (fit table).
     ///
     /// `cur_view`: the view the camera shows now. Within each tier (on screen, strip, the fill) an item of that view
     /// goes first, so the camera changes view only when a tier has nothing left for it (owner 12-10 run 14).
@@ -1453,14 +1497,14 @@ impl Queue {
         n
     }
 
-    /// Jobs still to do for this body (for the log).
-    pub fn remaining(&self, body: u64, gender: u8) -> usize {
-        (0..self.jobs.len()).filter(|&i| self.eligible(i, body, gender, &|_| false)).count()
+    /// Jobs still to do for this body (for the log); `skip` items (unwearable, hidden) are not counted, as `next` does not offer them.
+    pub fn remaining(&self, body: u64, gender: u8, skip: &dyn Fn(u32) -> bool) -> usize {
+        (0..self.jobs.len()).filter(|&i| self.eligible(i, body, gender, skip)).count()
     }
 
     /// Some job with `PARLOR_BIT` (a tattoo card) is still to do for this body: the Mandy parlor copy is made only then
     /// (owner 12-11 run 37: Mandy for tattoo card captures only).
-    /// `never`: items the capture will not take (the game refused or dropped them): not left, so the parlor copy is let
+    /// `never`: items the capture will not take (the title refused or dropped them): not left, so the parlor copy is let
     /// go once only those remain (12-13: 142 such jobs kept her copy and its holds for the whole session).
     pub fn tattoos_left(&self, body: u64, gender: u8, never: &dyn Fn(u32) -> bool) -> bool {
         (0..self.jobs.len()).any(|i| self.jobs[i].view & PARLOR_BIT != 0 && self.eligible(i, body, gender, never))
@@ -1469,7 +1513,7 @@ impl Queue {
 
 // ------------------------------------------------------------------------------------------------------ driver
 
-/// What the takeover shows on the preview copy, as published by the game thread.
+/// What the takeover shows on the preview copy, as published by the title thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TkState {
     /// Nothing of the menu's on the copy (its base outfit), or base pieces being put back.
@@ -1491,7 +1535,7 @@ pub struct Tk {
     pub worn: Option<bool>,
 }
 
-/// The capture guard: how long after the item showed the worn list may still lack it (the game's dress job lands a
+/// The capture guard: how long after the item showed the worn list may still lack it (the title's dress job lands a
 /// tick later; live 12-10/11: 19 % of first readbacks lacked a good item) before the dress is retried once.
 pub const NOT_WORN_GRACE_MS: u64 = 800;
 
@@ -1503,6 +1547,10 @@ pub struct Grab {
     /// `[x, y, w, h]` of the box in backbuffer pixels.
     pub crop: [u32; 4],
     pub fmt: u32,
+    /// The same picture at `HD_W` x `HD_H`, the size a saved card is stored at (the checks use `img`).
+    pub hd: Option<Small>,
+    /// The box at full backbuffer size, kept beside the cards until the card pack is approved (owner 12-16).
+    pub full: Option<std::sync::Arc<Small>>,
 }
 
 pub struct Inputs<'a> {
@@ -1535,6 +1583,7 @@ pub struct Capture {
     pub job: Job,
     pub body: u64,
     pub img: Small,
+    pub full: Option<std::sync::Arc<Small>>,
     pub crop: [u32; 4],
     pub fmt: u32,
     /// None = ok, else the suspect reason.
@@ -1551,24 +1600,27 @@ pub enum Action {
     View(Option<Code>),
     /// The owner's camera turn and zoom back to none (canonical framing).
     ResetOrbit,
+    /// The held framing is taken again from where the copy stands now (once per card, just before its shot), so an
+    /// idle sway between cards does not move the face in the picture (owner 12-16).
+    Reaim,
     /// Copy the box of the next presented frame (sequence number).
     Grab(u32),
     /// Load this item's look ahead (the next card), while the current one is photographed (`card_capture_prefetch`).
     Prefetch(u32),
     Save(Capture),
     Log(String),
-    /// The game's time scale for the pictures of the current view: Some(x) slow, None = back to the configured one.
+    /// The title's time scale for the pictures of the current view: Some(x) slow, None = back to the configured one.
     /// Always None again when the view is given back (view change, pause, stop).
     TimeScale(Option<f32>),
-    /// The game would not keep this item on the copy for this body (`MAX_TRIES` attempts, each `item_not_worn` or
+    /// The title would not keep this item on the copy for this body (`MAX_TRIES` attempts, each `item_not_worn` or
     /// `takeover_refused`): remembered across runs so later runs skip it (owner 12-13: failed cards left the copy
     /// half dressed on screen every run). The browser still shows the item.
     Unwearable { item: u32, body: u64 },
 }
 
-/// A final failure that means the game drops the item from this body, not a picture problem.
+/// A final failure that means the title does not draw the item on this body (dropped, refused, or worn but invisible), not a picture problem.
 pub fn means_unwearable(why: &str) -> bool {
-    matches!(why, "item_not_worn" | "takeover_refused")
+    matches!(why, "item_not_worn" | "takeover_refused" | "not_visible")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1627,6 +1679,8 @@ pub struct Driver {
     prefetch_for: Option<u32>,
     /// The capture guard: the item whose dress was asked again because the copy did not wear it.
     worn_retry: Option<u32>,
+    /// The target the held framing was last taken again for (`Action::Reaim`).
+    aimed: Option<Target>,
     /// The last saved card per view (item, picture), and the target retaken once for looking the same as it.
     last_card: HashMap<Code, (u32, Small)>,
     dup_retaken: Option<u32>,
@@ -1661,6 +1715,7 @@ impl Driver {
             retake: None,
             prefetch_for: None,
             worn_retry: None,
+            aimed: None,
             last_card: HashMap::new(),
             dup_retaken: None,
             slow: None,
@@ -1703,6 +1758,7 @@ impl Driver {
     fn release(&mut self, out: &mut Vec<Action>) {
         self.st = St::Idle;
         self.expo_view = None;
+        self.aimed = None;
         if self.view.take().is_some() {
             out.push(Action::View(None));
         }
@@ -1849,7 +1905,7 @@ impl Driver {
                     self.stats.suspect += 1;
                 }
                 out.push(Action::Log(format!("card_capture: {:08x} {} view {} saved{}", job.item, job.category, view_token(job.view), qc.map_or(String::new(), |q| format!(" as suspect ({q})")))));
-                out.push(Action::Save(Capture { job, body: key_body, img, crop: g.crop, fmt: g.fmt, qc }));
+                out.push(Action::Save(Capture { job, body: key_body, img: g.hd.clone().unwrap_or(img), full: g.full.clone(), crop: g.crop, fmt: g.fmt, qc }));
             }
         }
     }
@@ -1900,12 +1956,13 @@ impl Driver {
         } else {
             self.hold
         };
-        self.held_work = gate.is_some() && gate == self.hold && self.queue.remaining(i.body.unwrap_or(0), i.gender) > 0;
+        let has_next = self.queue.next(i.body.unwrap_or(0), i.gender, self.cfg.order, self.view, i.visible, i.strip, i.skip).is_some();
+        self.held_work = gate.is_some() && gate == self.hold && has_next;
         if gate != self.gate {
             self.empty_logged = false;
             out.push(Action::Log(match gate {
                 Some(g) => format!("card_capture: paused ({g})"),
-                None => format!("card_capture: running ({} of {} items left for this body)", self.queue.remaining(i.body.unwrap_or(0), i.gender), self.queue.len()),
+                None => format!("card_capture: running ({} of {} items left for this body)", self.queue.remaining(i.body.unwrap_or(0), i.gender, i.skip), self.queue.len()),
             }));
             self.gate = gate;
         }
@@ -2007,6 +2064,16 @@ impl Driver {
                         }
                         return out;
                     }
+                    self.st = St::Wait { t, at };
+                    return out;
+                }
+                // once per card, the framing is taken again on the copy as it stands now; the shot waits for the
+                // camera to stand still again (view settle + `CAM_STILL_MS`). Not for the parlor or nails cameras.
+                let reaims = self.view.is_some_and(|v| v & (PARLOR_BIT | NAILS_BIT) == 0);
+                if shown && settled && reaims && self.aimed.as_ref() != Some(&t) {
+                    self.aimed = Some(t.clone());
+                    self.view_at = now;
+                    out.push(Action::Reaim);
                     self.st = St::Wait { t, at };
                     return out;
                 }
@@ -2141,6 +2208,7 @@ mod tests {
         assert!(means_unwearable("item_not_worn"));
         assert!(means_unwearable("takeover_refused"));
         assert!(!means_unwearable("picture_black"));
+        assert!(means_unwearable("not_visible"), "worn but drawing nothing is what the menu hides");
         assert!(!means_unwearable("worn_list_unread"));
         assert!(!means_unwearable("no_section_camera"));
     }
@@ -2205,10 +2273,10 @@ mod tests {
         assert_eq!(logs(&a), 1);
         assert!(!d.waits_for_hold());
         assert_eq!(logs(&d.step(&i(2_100, 1))), 0, "once");
-        // the partner diagnostic lifts the gender filter: the session is wanted
-        d.step(&i(2_200, capture_gender(1, true)));
+        // no gender filter (0): the female-only job is wanted
+        d.step(&i(2_200, 0));
         assert!(d.waits_for_hold());
-        assert_eq!(capture_gender(1, false), 1);
+        assert_eq!(capture_gender(1), 1);
     }
 
     #[test]
@@ -2255,7 +2323,7 @@ mod tests {
         let (mut now, mut pending, mut logs, mut shot_at) = (100_000u64, None::<u32>, Vec::new(), None);
         while now < 140_000 && shot_at.is_none() {
             now += 50;
-            let grab = pending.take().map(|seq| Grab { seq, img: Some(small(luma_of(now))), crop: [0, 0, 968, 1210], fmt: 28 });
+            let grab = pending.take().map(|seq| Grab { seq, img: Some(small(luma_of(now))), crop: [0, 0, 968, 1210], fmt: 28, hd: None, full: None });
             let i = Inputs { now, menu_open: true, owner_active: false, copy: Some(1), body: Some(7), gender: 0, section_active: true, cam_still_since: Some(0), tk, failed: &[], grab, visible: &[], strip: &[], skip: &|_| false, pose_ready: true };
             for a in d.step(&i) {
                 match a {
@@ -2363,6 +2431,31 @@ mod tests {
         assert_eq!(verdict(&b, Some(&a), 28), None);
     }
 
+    #[test]
+    fn the_items_left_count_leaves_out_skipped_items() {
+        let q = Queue::new(vec![job(1, 0, "Shirts", 0), job(2, 0, "Shirts", 0)]);
+        assert_eq!(q.remaining(5, 0, &|_| false), 2);
+        assert_eq!(q.remaining(5, 0, &|i| i == 2), 1);
+    }
+
+    #[test]
+    fn a_bra_card_equal_to_the_bare_reference_is_not_visible() {
+        let base = small(100);
+        let bare = small(160);
+        let mut bra = bare.clone();
+        for p in bra.px.chunks_exact_mut(4).take((CARD_W * 30) as usize) {
+            p[1] = 250;
+        }
+        // the base's top came off (card != base), but nothing was drawn (card == bare)
+        assert_eq!(bare_verdict("Bras & Bikini Tops", &bare, &base, &bare), Some("not_visible"));
+        assert_eq!(bare_verdict("Underwear", &bare, &base, &bare), Some("not_visible"));
+        assert_eq!(bare_verdict("Bodysuits & Swimsuits", &bare, &base, &bare), Some("not_visible"));
+        assert_eq!(bare_verdict("Bras & Bikini Tops", &bra, &base, &bare), None);
+        // other categories and a reference the base already matches are left alone
+        assert_eq!(bare_verdict("Shirts", &bare, &base, &bare), None);
+        assert_eq!(bare_verdict("Bras & Bikini Tops", &bare, &bare, &bare), None);
+    }
+
     fn hash(x: i32, y: i32, seed: u32) -> u32 {
         let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
         h ^= h >> 15;
@@ -2433,7 +2526,7 @@ mod tests {
             now += 50;
             let grab = pending.take().map(|seq| {
                 grabs += 1;
-                Grab { seq, img: Some(frames(grabs)), crop: [0, 0, 968, 1210], fmt: 28 }
+                Grab { seq, img: Some(frames(grabs)), crop: [0, 0, 968, 1210], fmt: 28, hd: None, full: None }
             });
             let i = Inputs { now, menu_open: true, owner_active: false, copy: Some(1), body: Some(7), gender: 0, section_active: true, cam_still_since: still(now), tk, failed: &[], grab, visible: &[], strip: &[], skip: &|_| false, pose_ready: true };
             for a in d.step(&i) {
@@ -2474,6 +2567,16 @@ mod tests {
 
     fn job(item: u32, view: Code, cat: &str, gender: u8) -> Job {
         Job { item, pack: 0, view, category: cat.into(), variation: None, gender, body_override: None }
+    }
+
+    #[test]
+    fn female_clothing_skips_jason_but_female_hair_does_not() {
+        let q = Queue::new(vec![job(1, 3, "Shoes", 2), job(2, 5, "Hairstyles", 2), job(3, 5, "Facial Hair", 1), job(4, 3, "Shoes", 0), job(5, 5, "Hair Color", 2)]);
+        let none = |_: u32| false;
+        let mut got: Vec<u32> = (0..q.jobs.len()).filter(|&i| q.eligible(i, 7, 1, &none)).map(|i| q.jobs[i].item).collect();
+        got.sort();
+        assert_eq!(got, vec![2, 3, 4, 5], "Jason (1): female shoe out, female hair and hair colour in");
+        assert_eq!(q.remaining(8, 2, &none), 5, "Lucia (2): male beard still in (hair), the rest hers or unisex");
     }
 
     fn queue() -> Queue {
@@ -2521,7 +2624,7 @@ mod tests {
         assert_eq!(fill, vec![1, 3, 2, 5, 4]);
         // catalog order ignores demand
         assert_eq!(q2.next(b, 0, Order::Catalog, None, &[4], &[5], &none).unwrap().item, 1);
-        // refused by the game, failed twice, done for this body only
+        // refused by the title, failed twice, done for this body only
         let refused = |i: u32| i == 1;
         assert_eq!(q2.next(b, 0, Order::Catalog, None, &[], &[], &refused).unwrap().item, 2);
         let mut q3 = queue();
@@ -2557,7 +2660,7 @@ mod tests {
             let end = self.now + ms;
             while self.now < end {
                 self.now += 100;
-                let grab = self.pending_grab.take().map(|seq| Grab { seq, img: Some(self.frame.clone()), crop: [1, 2, 968, 1210], fmt: 28 });
+                let grab = self.pending_grab.take().map(|seq| Grab { seq, img: Some(self.frame.clone()), crop: [1, 2, 968, 1210], fmt: 28, hd: None, full: None });
                 let i = Inputs { now: self.now, menu_open: true, owner_active: owner, copy, body: Some(7), gender: 1, section_active: true, cam_still_since: Some(0), tk: self.tk, failed: &[], grab, visible: &[], strip: &[], skip: &|_| false, pose_ready: true };
                 for a in d.step(&i) {
                     match &a {
@@ -2691,7 +2794,7 @@ mod tests {
         let mut tk = Tk { state: TkState::Idle, since: 0, shown: 0, worn: None };
         for _ in 0..2000 {
             now += 100;
-            let i = Inputs { now, menu_open: true, owner_active: false, copy: Some(1), body: Some(7), gender: 0, section_active: true, cam_still_since: Some(0), tk, failed: &[9], grab: Some(Grab { seq: d.seq, img: Some(small(1)), crop: [0, 0, 1, 1], fmt: 28 }), visible: &[], strip: &[], skip: &|_| false, pose_ready: true };
+            let i = Inputs { now, menu_open: true, owner_active: false, copy: Some(1), body: Some(7), gender: 0, section_active: true, cam_still_since: Some(0), tk, failed: &[9], grab: Some(Grab { seq: d.seq, img: Some(small(1)), crop: [0, 0, 1, 1], fmt: 28, hd: None, full: None }), visible: &[], strip: &[], skip: &|_| false, pose_ready: true };
             for a in d.step(&i) {
                 if let Action::Log(l) = a {
                     fails += l.contains("takeover_refused") as u32;
@@ -3193,7 +3296,7 @@ mod tests {
         assert!(!q.tattoos_left(7, 0, &none), "only the shirt left");
         assert!(q.tattoos_left(8, 0, &none), "another body's cards are its own");
         assert!(!Queue::new(vec![job(1, 1, "Shirts", 0)]).tattoos_left(7, 2, &none));
-        // only tattoos the capture will never take (refused / dropped by the game) left: not wanted any more
+        // only tattoos the capture will never take (refused / dropped by the title) left: not wanted any more
         let q = Queue::new(vec![job(2, 6 | PARLOR_BIT, "Left Arm Tattoos", 0), job(3, 6 | PARLOR_BIT, "Back Tattoos", 0)]);
         assert!(q.tattoos_left(7, 2, &|i| i == 2), "item 3 still to take");
         assert!(!q.tattoos_left(7, 2, &|i| i == 2 || i == 3), "both never taken");
@@ -3338,14 +3441,14 @@ mod tests {
         assert_eq!(q.replace_outfits(vec![o0, o1]), 2);
         assert_eq!(q.len(), 3);
         q.mark_done((outfit0, 0, lucia));
-        assert_eq!(q.remaining(lucia, 0), 2);
+        assert_eq!(q.remaining(lucia, 0, &|_| false), 2);
 
         // switch to Mandy: same outfit IDs, new body_override -> outfit0 is NOT done for Mandy, outfit1 removed
         let mut m0 = job(outfit0, 0, "Outfits", 0);
         m0.body_override = Some(mandy);
         assert_eq!(q.replace_outfits(vec![m0]), 1);
         assert_eq!(q.len(), 2);
-        assert_eq!(q.remaining(lucia, 0), 2, "shirt + Mandy outfit0");
+        assert_eq!(q.remaining(lucia, 0, &|_| false), 2, "shirt + Mandy outfit0");
         assert_eq!(q.next(lucia, 0, Order::Demand, None, &[], &[], &|_| false).unwrap().body_override, Some(mandy));
 
         // Driver saves under body_override (mandy) while keeping base under copy body (lucia), and skips not_visible

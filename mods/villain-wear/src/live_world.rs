@@ -1,8 +1,8 @@
 //! The DLL-side `World` / `PresentationAdapter` for the Wardrobe Studio, READ-ONLY.
 //!
-//! This file is deliberately free of game access: it is generic over a `Reader` (the DLL supplies `mem::bytes`, the
+//! This file is deliberately free of title access: it is generic over a `Reader` (the DLL supplies `mem::bytes`, the
 //! host tests supply a fake) and uses nothing from the DLL crate, so `wears-pure` compiles and tests it on the host.
-//! It contains no `unsafe`, no memory write, no hook, no game call and no file write other than the restoration
+//! It contains no `unsafe`, no memory write, no hook, no title call and no file write other than the restoration
 //! record, which is created lazily and only when a studio session saves one (see `LazyFileStore`).
 //!
 //! `LIVE_WRITES_ENABLED` is `false` and stays false until a separate authorization: while it is false EVERY
@@ -12,7 +12,7 @@
 //! Evidence levels used in the comments below:
 //!   OBSERVED   seen in our own Experiment 1 run (DESIGN.md "Experiment 1 result", findings/exp1-probe.log)
 //!   SOURCE     confirmed in code we ship or audited (wears.rs, findings AB2/AD), not observed live for this use
-//!   THIRD      third-party source claim only (findings AC2 Modmee), never read by us in the game
+//!   THIRD      third-party source claim only (findings AC2 Modmee), never read by us in the title
 //! Nothing here assumes more than that. Anything without evidence is `None` / `Unsupported` / `NotReady`.
 //!
 //! The adapter NEVER sends `Input::Open`: no studio session can start from this file. The interrupts it routes to
@@ -33,9 +33,9 @@ use cac_core::{
     StudioWorld, World, WorldError, WorldInput, WorldInterrupt, WorldProtagonist, WorldSubject,
 };
 
-/// The master switch for every write to the game's world. FALSE. Flipping it is a separate, authorized change.
+/// The master switch for every write to the title's world. FALSE. Flipping it is a separate, authorized change.
 pub const LIVE_WRITES_ENABLED: bool = false;
-/// `Interrupt::SaveStarting` has no signal to hang on (the game autosaves unannounced), so it is not connected.
+/// `Interrupt::SaveStarting` has no signal to hang on (the title autosaves unannounced), so it is not connected.
 pub const SAVE_SIGNAL_CONNECTED: bool = false;
 /// What every facet reports while writes are off.
 pub const WRITES_OFF: &str = "Live world writes are disabled in this build";
@@ -53,14 +53,14 @@ pub const PED_POS_PACKED: usize = 0x70;
 /// a pointer that changes when the placeholder ped is replaced).
 pub const PED_MODEL_RECORD: usize = 0x20;
 /// [record+0x60] = the 64-bit model key. THIRD (Modmee, findings AC2: "a live ped's model = qword at [ped+0x20]+0x60").
-/// Never read by us in the game; the read is plain and fails closed (unreadable or 0 is `NotReady`).
+/// Never read by us in the title; the read is plain and fails closed (unreadable or 0 is `NotReady`).
 pub const RECORD_MODEL_KEY: usize = 0x60;
 /// Clock pause byte, bit 0 = clock frozen. SOURCE (Menyoo `direct_set_clock_paused`, findings AB2); the byte itself read 0 in Exp. 1.
 pub const CLOCK_PAUSE_BYTE: usize = 0x0800_4560;
 /// Hour, minute, second as i32 at 0xab5cdc0 + 0x10 / 0x14 / 0x18. OBSERVED (running, overwritten by a load); meaning SOURCE (AB2).
 pub const CLOCK_HMS: usize = 0x0ab5_cdd0;
 
-/// Plain reads of the game's memory. An unreadable address is `false`, never a fault.
+/// Plain reads of the title's memory. An unreadable address is `false`, never a fault.
 pub trait Reader {
     fn bytes(&self, address: usize, out: &mut [u8]) -> bool;
 }

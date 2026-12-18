@@ -1,5 +1,5 @@
 //! The Outfits chip of the Clothing tab (owner 12-10, findings/CR-outfits.md): absent until the host lists outfits;
-//! leads the chips; its cards are whole outfits in the game's order, listed under their own chip (and in a search),
+//! leads the chips; its cards are whole outfits in the title's order, listed under their own chip (and in a search),
 //! not under All; a click keeps the outfit; the placeholder card ("Reading outfits", "Outfits not available") is never
 //! tried on or kept. Skipped when the system fonts are missing.
 
@@ -105,4 +105,19 @@ fn the_placeholder_is_never_tried_or_kept() {
     assert_eq!(names(&app), vec!["Outfit 0", "Outfit 1", "Story outfit"]);
     assert!(!names(&app).iter().any(|n| n.contains("not available")));
     let _ = PLACEHOLDER;
+}
+
+#[test]
+fn a_shorter_outfit_list_never_leaves_the_grid_pointing_past_the_cards() {
+    let Some((mut app, mut cv)) = rig() else { return };
+    app.set_outfits(cards(11));
+    frames(&mut app, &mut cv, 2);
+    let last = app.result_count().saturating_sub(1);
+    // the host swaps in a shorter list before the grid has rebuilt (owner 12-16: the menu thread panicked)
+    app.set_outfits(cards(2));
+    for i in 0..=last {
+        let _ = app.selected_variant(i);
+    }
+    frames(&mut app, &mut cv, 2);
+    assert_eq!(names(&app), vec!["Outfit 0", "Outfit 1", "Story outfit"]);
 }
