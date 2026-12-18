@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "cc",
  "object",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4578,7 +4578,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4591,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-experiments"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -4618,14 +4618,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "pengvin-game"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "pengvin-core",
@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "iced-x86",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gui"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fontique",
  "i-slint-core",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-hle"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -4700,14 +4700,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-kernel"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengvin-linux"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "gimli",
  "libc",
@@ -4718,7 +4718,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-loader"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4743,11 +4743,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-mod"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "pengvin-mod-sdk"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4759,11 +4759,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-nvml"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "pengvin-pe"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -4771,11 +4771,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-probe"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "pengvin-profile"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "gimli",
  "iced-x86",
@@ -4791,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-shader"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "pengvin-core",
  "proc-macro2",
@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-vk"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "image",
@@ -4827,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -5436,7 +5436,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",
@@ -7111,7 +7111,7 @@ dependencies = [
 
 [[package]]
 name = "vise-bridge"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "pengvin-mod",
  "serde_json",

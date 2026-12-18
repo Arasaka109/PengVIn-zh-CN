@@ -24,6 +24,13 @@ struct Stored {
     experiments_seen: bool,
     #[serde(default)]
     fluxer_dismissed: bool,
+    /// Off until it has been tried: updates remove cargo's earlier builds of PengVIn's crates
+    /// before building (`install.sh --clean-builds`). Set only by editing gui.json for now.
+    #[serde(default)]
+    clean_builds: bool,
+    /// The graphics card warning last dismissed: a different one shows again.
+    #[serde(default)]
+    card_dismissed: Option<String>,
 }
 
 impl Default for Stored {
@@ -36,6 +43,8 @@ impl Default for Stored {
             gpu: None,
             experiments_seen: false,
             fluxer_dismissed: false,
+            clean_builds: false,
+            card_dismissed: None,
         }
     }
 }
@@ -102,6 +111,18 @@ impl Preferences {
 
     pub fn dismiss_fluxer(&mut self) -> Result<(), Failure> {
         self.update(|stored| stored.fluxer_dismissed = true)
+    }
+
+    pub fn clean_builds(&self) -> bool {
+        self.stored.clean_builds
+    }
+
+    pub fn card_dismissed(&self) -> Option<&str> {
+        self.stored.card_dismissed.as_deref()
+    }
+
+    pub fn dismiss_card(&mut self, warning: &str) -> Result<(), Failure> {
+        self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
     pub fn notify_updates(&self) -> bool {
@@ -252,5 +273,22 @@ mod tests {
         assert!(reloaded.fluxer_dismissed());
         assert_eq!(reloaded.theme(), Theme::Dark, "dismissing Fluxer keeps other preferences");
         assert!(!reloaded.notify_updates());
+    }
+
+    #[test]
+    fn card_dismissal_keeps_the_warning_dismissed_and_persists() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("gui.json");
+        std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
+
+        let mut preferences = Preferences::load_from(file.clone()).unwrap();
+        assert_eq!(preferences.card_dismissed(), None, "absent field: nothing dismissed");
+
+        preferences.dismiss_card("Resizable BAR is off").unwrap();
+        preferences.dismiss_card("The card runs on PCIe x8 of x16").unwrap();
+
+        let reloaded = Preferences::load_from(file).unwrap();
+        assert_eq!(reloaded.card_dismissed(), Some("The card runs on PCIe x8 of x16"), "the last one dismissed replaces the first");
+        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing the card warning keeps other preferences");
     }
 }

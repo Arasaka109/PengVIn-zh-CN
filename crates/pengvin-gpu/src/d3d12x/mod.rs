@@ -20,6 +20,7 @@ pub(crate) mod draw_state;
 pub(crate) mod dxgi;
 pub(crate) mod fence;
 pub(crate) mod first_use;
+mod floating_ui;
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
@@ -307,7 +308,8 @@ fn ram_side_full(why: &str, used: u64, cap: u64, card_unreached: bool) -> Option
     }
     let (used, cap) = (accounts::mb(used), accounts::mb(cap));
     let hint = if card_unreached {
-        "resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS"
+        "resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS, \
+         with CSM off"
     } else {
         "close other programs using the GPU and try again"
     };
@@ -327,7 +329,8 @@ mod ram_side_tests {
         assert_eq!(
             told,
             "VK_ERROR_DEVICE_LOST in vkQueueSubmit2: the GPU ran out of system RAM it may use (7949 of 7949 MB); \
-             resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS"
+             resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS, \
+             with CSM off"
         );
         let told = ram_side_full(why, 7900 * MB, 7949 * MB, false).unwrap();
         assert!(told.contains("(7900 of 7949 MB)") && !told.contains("resizable BAR"), "{told}");

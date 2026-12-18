@@ -1631,6 +1631,7 @@ impl SwapchainPresenter {
         } else {
             Vec::new()
         };
+        let title_has_ui = planes.len() == 2;
         let combined_planes: Vec<Plane<'_>>;
         let (planes, hdr_composition) = if !mod_overlays.is_empty() {
             combined_planes = planes
@@ -1656,6 +1657,9 @@ impl SwapchainPresenter {
         let over = self.composer.as_ref().filter(|_| amd_over || generation.is_some()).and_then(|composer| {
             let mut over = composer.split(planes, self.extent, sdr_output)?;
             composer.cache_layer(&mut over, self.extent, amd_over)?;
+            if title_has_ui {
+                over.track_hud(title_frame, self.extent, planes.len());
+            }
             if planes.len() > 1 {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| tracing::info!(hdr10, amd_over, planes = planes.len(),
@@ -1723,14 +1727,46 @@ impl SwapchainPresenter {
             let menu_overlays = self.menu_overlay.planes();
             let drawn = if let Some(over) = &over {
                 composer.record_scene(cmd, planes, picture.image, self.views[image], picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                composer.record_layer(cmd, self.extent, over, overlays, &menu_overlays)
+                // Static UI is composed once. With motion each output needs
+                // its own layer, including the final unshifted real frame.
+                if over.moving() {
+                    None
+                } else {
+                    composer.record_layer(cmd, self.extent, over, overlays, &menu_overlays, 0.0)
+                }
             } else {
                 composer.record_with_overlays(
                     cmd, planes, picture.image, self.views[image], picture.extent,
                     sdr_output, hdr_composition.as_ref(), overlays, &menu_overlays,
                 )
             };
-            if let Some(draw) = drawn && has_perf_hud {
+            let drawn = std::cell::Cell::new(drawn);
+            if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
+                let targets: Vec<_> = generated_images.iter().map(|&i| self.images[i as usize]).collect();
+                let (ready, values) = (generation.ready, generation.values);
+                let combine = over.as_ref().map(|over| |k: usize, source, remaining| {
+                    if over.moving() {
+                        let real = k == generated_images.len();
+                        let mut layers = overlays;
+                        if !real && let Some(hud) = &mut layers.perf_hud {
+                            hud.query = None;
+                        }
+                        let cost = composer.record_layer(cmd, self.extent, over, layers, &menu_overlays, remaining);
+                        if real {
+                            drawn.set(cost);
+                        }
+                    }
+                    let i = generated_images.get(k).copied().unwrap_or(image_index) as usize;
+                    composer.combine_layer(
+                        cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
+                        (self.images[i], self.views[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
+                    );
+                });
+                let made = dlssg.record(cmd, slot, generation, picture.image, &targets,
+                    combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView, f32)));
+                recorded = Some((ready, values, made));
+            }
+            if let Some(draw) = drawn.get() && has_perf_hud {
                 hud.cpu_ns = hud.cpu_ns.map(|prepare| prepare + draw);
                 hud_query = true;
             }
@@ -1742,20 +1778,6 @@ impl SwapchainPresenter {
                 }
             }
             curtain = self.hud.record_benchmark(self.ctx, cmd, slot, &picture, layer);
-            if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
-                let targets: Vec<_> = generated_images.iter().map(|&i| self.images[i as usize]).collect();
-                let (ready, values) = (generation.ready, generation.values);
-                let combine = over.as_ref().map(|over| |k: usize, source| {
-                    let i = generated_images.get(k).copied().unwrap_or(image_index) as usize;
-                    composer.combine_layer(
-                        cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
-                        (self.images[i], self.views[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
-                    );
-                });
-                let made = dlssg.record(cmd, slot, generation, picture.image, &targets,
-                    combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView)));
-                recorded = Some((ready, values, made));
-            }
         }
 
         if let Some(query) = &query {

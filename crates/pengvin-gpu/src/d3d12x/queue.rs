@@ -1646,6 +1646,9 @@ extern "win64" fn present(
     }
     crate::frame::scripted_present();
     let title_frame = crate::frame::current();
+    if crate::frame_generation_running() {
+        super::floating_ui::present(&resolved, title_frame);
+    }
     pengvin_probe::emit!(Present { id: 0, frame: title_frame, step: pengvin_probe::facts::PresentStep::Asked, at: 0 });
     let token = given.first().map_or(0, |p| p.token);
     if !resolved.is_empty() {

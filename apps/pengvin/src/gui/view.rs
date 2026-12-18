@@ -194,6 +194,7 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" => display.can_regenerate(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
+        "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr_gen && !mfg,
@@ -593,9 +594,9 @@ fn card(bus: &Bus) -> CheckItem {
     let mut short = Vec::new();
     if bus.rebar() == Some(false) {
         let detail = if bus.runs_out() {
-            "The title will run out of GPU memory. Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
+            "The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
         } else {
-            "The title's memory stays in system RAM. Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
+            "The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
         };
         short.push(CheckPart { title: s("Resizable BAR off"), detail: s(detail), mark: Mark::Note });
     }
@@ -627,7 +628,12 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         return "Configuration error";
     };
     match &loaded.plan {
-        Ok(_) => "Ready to play",
+        // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
+        Ok(_) => match &loaded.bus {
+            Some(bus) if bus.rebar() == Some(false) => "Resizable BAR off",
+            Some(bus) if bus.narrowed.is_some() => "PCIe lanes reduced",
+            _ => "Ready to play",
+        },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
             if loaded.resolved.settings.game.as_ref().is_some_and(|path| path.is_dir()) {
                 "Title files missing"
@@ -637,6 +643,21 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         }
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => "Vulkan driver not found",
         Err(_) => "Not ready",
+    }
+}
+
+/// The bar above every page when the card is short: what is wrong, and the fix. Empty when nothing is.
+pub fn card_warning(snapshot: &Snapshot) -> (SharedString, SharedString) {
+    let Some(bus) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()) else {
+        return Default::default();
+    };
+    let rebar = "Turn on Above 4G Decoding and Re-Size BAR in the BIOS.";
+    let slot = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
+    match (bus.rebar() == Some(false), bus.narrowed) {
+        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title will run badly"), s(format!("{rebar} {slot}"))),
+        (true, None) => (s("Resizable BAR is off: the title will run badly"), s(rebar)),
+        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title will run badly")), s(slot)),
+        (false, None) => Default::default(),
     }
 }
 
@@ -661,7 +682,7 @@ pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
         Outcome::Exited => "Exited normally".to_owned(),
         Outcome::DeviceLost => match last.cause {
-            Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: turn on Resizable BAR in the BIOS".to_owned(),
+            Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
             Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
             None => "GPU device lost".to_owned(),
         },

@@ -606,7 +606,7 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     "<LIFT>",
 ];
 
-fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
+pub(crate) fn cap_token_for_vk(vk: u32) -> Option<&'static str> {
     const LETTERS: [&str; 26] = [
         "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
         "S", "T", "U", "V", "W", "X", "Y", "Z",

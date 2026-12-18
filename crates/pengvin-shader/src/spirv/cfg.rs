@@ -746,6 +746,10 @@ impl Cfg {
             return;
         }
 
+        self.split_blocks(plan);
+    }
+
+    pub(super) fn split_blocks(&mut self, plan: Vec<Vec<usize>>) {
         let mut old_to_new = Vec::with_capacity(self.blocks.len());
         let mut cur = 0usize;
         for cuts in &plan {

@@ -369,6 +369,57 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
 }
 
 #[test]
+fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() {
+    use floating::{Element, Layout, publish};
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_B8G8R8A8_UNORM, Output::Sdr).unwrap();
+    let extent = VkExtent2D { width: W, height: H };
+    let texture = |data: &[u8]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), data);
+    let scene = texture(&[0, 0, 0, 255].repeat((W * H) as usize));
+    let mut pixels = vec![0; (W * H * 4) as usize];
+    for x in [57, 91, 109] {
+        let start = ((36 * W + x) * 4) as usize;
+        pixels[start..start + 4].fill(128);
+    }
+    let hud = texture(&pixels);
+    let planes = [&scene, &hud].map(|image| Plane { image, space: Space::Srgb, source: None, placement: None, key: None });
+    let mut over = composer.split(&planes, extent, true).unwrap();
+    composer.cache_layer(&mut over, extent, false).unwrap();
+    let layout = |x: f32| Layout {
+        canvas: [128.0, 72.0],
+        image: hud.image,
+        elements: vec![
+            Element { key: (1, 0), center: [64.0, 36.0], size: [128.0, 72.0] },
+            Element { key: (2, 0), center: [x + 6.0, 36.0], size: [12.0, 8.0] },
+            Element { key: (3, 0), center: [92.0, 36.0], size: [8.0, 8.0] },
+            Element { key: (3, 0), center: [110.0, 36.0], size: [8.0, 8.0] },
+        ],
+    };
+    publish(501, layout(29.0));
+    publish(502, layout(53.0));
+    publish(503, layout(71.0));
+    over.track_hud(502, extent, planes.len());
+
+    let draw = |remaining| render_with(ctx, &composer, 87, |cmd, output, view, extent| {
+        composer.record_layer(cmd, extent, &over, Overlays::default(), &[], remaining);
+        composer.combine_layer(cmd, (scene.default_view, VK_IMAGE_LAYOUT_GENERAL),
+            (output, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), extent, &over);
+    });
+    for (remaining, expected) in [(2.0/3.0, 41), (1.0/3.0, 49), (0.0, 57)] {
+        let shown = draw(remaining);
+        let lit: Vec<_> = (0..W).filter(|&x| pixel(&shown, x, 36)[0] > 0).collect();
+        assert_eq!(lit, [expected, 91, 109], "remaining {remaining}");
+    }
+    let half_pixel = draw(0.5 / 24.0);
+    for x in [56, 57] {
+        assert!(pixel(&half_pixel, x, 36)[0].abs_diff(64) <= 1, "subpixel motion at {x}");
+    }
+    over.track_hud(508, extent, planes.len());
+    assert!(!over.moving(), "a reused history slot cannot carry motion into a later frame");
+}
+
+#[test]
 fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
@@ -397,6 +448,7 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
                 &over,
                 None,
                 &[],
+                false,
             );
         });
         unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
@@ -688,7 +740,7 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         );
         composer
-            .record_layer(cmd, extent, &over, Overlays { layered: Some(layered), ..Default::default() }, &[])
+            .record_layer(cmd, extent, &over, Overlays { layered: Some(layered), ..Default::default() }, &[], 0.0)
             .expect("cached layer");
         composer.combine_layer(
             cmd,
@@ -722,6 +774,7 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
             &direct_over,
             Some(layered),
             &[],
+            false,
         );
     });
     unsafe { (ctx.dev.destroy_image_view)(ctx.device, frame_view, std::ptr::null()) };
@@ -1054,7 +1107,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, true).expect("AMD SDR cache_layer");
         sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
         sdr.record_shown(
             cmd,
             (frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1063,6 +1116,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
             &over,
             None,
             &[],
+            false,
         );
     });
     let within = |a: &[u8], b: &[u8], tol: u8, what: &str| {
@@ -1086,7 +1140,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = sdr.split(&combined, extent, true).expect("SDR split with mod overlay");
         sdr.cache_layer(&mut over, extent, false).expect("DLSS-G/Apex NR/XeFG SDR cache_layer");
         sdr.record_scene(cmd, &combined, frame.image, frame_view, extent, VK_IMAGE_LAYOUT_GENERAL);
-        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
+        sdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
         sdr.combine_layer(
             cmd,
             (frame_view, VK_IMAGE_LAYOUT_GENERAL),
@@ -1122,7 +1176,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
         let mut over = hdr.split(&combined, extent, false).expect("HDR10 split with mod overlay");
         hdr.cache_layer(&mut over, extent, true).expect("AMD HDR10 cache_layer");
         hdr.record_scene(cmd, &combined, hdr_frame.image, hdr_frame_view, extent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        hdr.record_layer(cmd, extent, &over, Overlays::default(), &[]);
+        hdr.record_layer(cmd, extent, &over, Overlays::default(), &[], 0.0);
         hdr.record_shown(
             cmd,
             (hdr_frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1131,6 +1185,7 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
             &over,
             None,
             &[],
+            false,
         );
     });
     unsafe { (ctx.dev.destroy_image_view)(ctx.device, hdr_frame_view, std::ptr::null()) };

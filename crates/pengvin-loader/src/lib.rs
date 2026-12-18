@@ -30,10 +30,12 @@ pub fn rico_image(base: usize, info: &pengvin_pe::ImageInfo) -> rico::image::Ima
 }
 pub mod model_lists;
 pub mod pad_effects;
+pub mod phone_exposure;
 mod pad_speaker;
 mod sony_pad;
 mod vehicle_notch;
 pub mod prepare;
+pub mod recording_threads;
 pub mod render_phases;
 pub mod resolution;
 pub mod ultrawide;

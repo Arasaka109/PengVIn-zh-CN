@@ -390,6 +390,7 @@ pub struct OwnedAs {
     pub size: u64,
     _backing: AsBacking,
     _hud_usage: Option<crate::d3d12x::usage::Charge>,
+    pub(crate) reach: std::sync::atomic::AtomicU8,
 }
 
 impl OwnedAs {
@@ -485,6 +486,7 @@ fn create_as_on(
         bda,
         size: alloc_size,
         _backing: backing,
+        reach: std::sync::atomic::AtomicU8::new(0),
         _hud_usage: None,
     })
 }
@@ -536,6 +538,7 @@ pub fn create_as_in_pool(
         bda,
         size: alloc_size,
         _backing: backing,
+        reach: std::sync::atomic::AtomicU8::new(0),
         _hud_usage: on_card.then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
@@ -802,6 +805,16 @@ impl CompactedSizeSlot {
                     .cast::<u64>(),
             )
         }
+    }
+
+    pub fn read_bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+        let start = self.offset + at;
+        if self.buf.alloc.mapped.is_null() || start + N as u64 > self.buf.alloc.size {
+            return None;
+        }
+        let mut out = [0u8; N];
+        unsafe { std::ptr::copy_nonoverlapping(self.buf.alloc.mapped.add(start as usize), out.as_mut_ptr(), N) };
+        Some(out)
     }
 }
 
@@ -1227,6 +1240,8 @@ pub struct BlasEntry {
     pub history: BlasHistory,
     /// The title destroyed a buffer resource over the structure's address that did not own the memory; the structure stands on and follows it.
     pub left: bool,
+    pub ram_copy: Option<Arc<OwnedAs>>,
+    pub(crate) bounds: super::near::Bounds,
 }
 
 /// The top-level structure at a title address: its host structure is the same address's, so a program names it with

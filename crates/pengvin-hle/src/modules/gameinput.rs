@@ -1038,6 +1038,13 @@ impl State {
             let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            if !in_menu
+                && !in_wheel
+                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && pengvin_loader::keyboard_events::partial_press_scroll(nm.wheel)
+            {
+                nm.wheel = 0;
+            }
 
             for (bit, (vk, scan)) in [
                 (0x7cu8, 0x64u32),

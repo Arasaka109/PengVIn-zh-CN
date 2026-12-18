@@ -572,6 +572,20 @@ fn a_write_matching_the_shadow_keeps_card_bytes_except_where_announced() {
     setup.flush(&[Change::Announced { at: T + 9, end: T + 11 }]).unwrap();
     assert_eq!(setup.on_card(T + 8, 4), [0xcc, 0, 0, 0xcc]);
     assert_eq!(setup.sent()[0].regions, [(T + 9, 2)]);
+
+    for announced in [true, false] {
+        setup.card.borrow_mut().write(T + 8, &[0xcc; 4]);
+        setup.ram.borrow().mapped_reads.set(0);
+        if announced {
+            setup.flush(&[Change::Announced { at: T, end: T + P }]).unwrap();
+        } else {
+            setup.feed.wrote_pool(1, 0, P);
+            setup.flush(&[]).unwrap();
+        }
+        assert_eq!(setup.ram.borrow().mapped_reads.get(), 1, "announced={announced}");
+        assert_eq!(setup.on_card(T + 8, 4), [0; 4], "announced={announced}");
+        assert_eq!(setup.sent()[0].regions, [(T, P)], "announced={announced}");
+    }
 }
 
 #[test]

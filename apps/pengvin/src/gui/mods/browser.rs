@@ -5,9 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pengvin_gui::slint::{ModelRc, VecModel};
-use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus};
+use pengvin_gui::slint::{Image, ModelRc, VecModel};
+use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry};
 
+use super::icon;
 use super::super::{App, post, s, view};
 use crate::mod_browser::{
     self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
@@ -29,6 +30,8 @@ pub(super) struct BrowserState {
     pub cancel_load: Arc<AtomicBool>,
     /// Why the sources file could not be read, as last shown; cleared once it reads again.
     pub file_problem: String,
+    /// The icons the catalog gives its mods, decoded once per catalog.
+    pub icons: HashMap<String, Image>,
 }
 
 /// What a load's thread works from.
@@ -101,12 +104,15 @@ fn to_browser_mod(
     item: &CatalogMod,
     statuses: &HashMap<String, ModStatus>,
     has_root: bool,
+    installed: &[ModEntry],
+    icon: Option<&Image>,
 ) -> BrowserMod {
     let status = match statuses.get(&item.id) {
-        Some(ModStatus::Installed { .. }) => BrowserStatus::Installed,
+        Some(ModStatus::Installed { .. } | ModStatus::OtherSource { .. }) => BrowserStatus::Installed,
         Some(ModStatus::UpdateAvailable { .. }) => BrowserStatus::Update,
         _ => BrowserStatus::Available,
     };
+    let managed = statuses.get(&item.id).is_some_and(ModStatus::managed);
 
     let requires_summary = item
         .requires
@@ -174,6 +180,30 @@ fn to_browser_mod(
             .filter(|origin| origin.link.is_some())
             .map(|origin| origin.label.as_str())
             .unwrap_or_default()),
+        managed,
+        other_source: matches!(statuses.get(&item.id), Some(ModStatus::OtherSource { .. })),
+        ..tile(installed, &item.id, &item.name, icon)
+    }
+}
+
+/// The tile of the mod `id` named `name`: its row's on the Installed list, where it is installed or
+/// offered, else the `icon` its catalog gives it, else its initial on its tint.
+fn tile(installed: &[ModEntry], id: &str, name: &str, icon: Option<&Image>) -> BrowserMod {
+    let packaged = |file: &str| file.strip_prefix(id).is_some_and(|rest| rest.starts_with('/'));
+    match installed.iter().find(|row| packaged(&row.file) || row.file.strip_prefix('/') == Some(id)) {
+        Some(row) => BrowserMod {
+            icon: row.icon.clone(),
+            wordmark: row.wordmark,
+            initial: row.initial.clone(),
+            tint: row.tint,
+            ..BrowserMod::default()
+        },
+        None => BrowserMod {
+            icon: icon.cloned().unwrap_or_default(),
+            initial: s(icon::initial(name)),
+            tint: icon::tint(name),
+            ..BrowserMod::default()
+        },
     }
 }
 
@@ -263,7 +293,7 @@ impl App {
         BrowserLoad { id, links, prune, file_problem, cancel }
     }
 
-    /// Saves a GitHub or Radicle link as an added source, then reloads the catalog with it. Allowed
+    /// Saves a GitHub, GTAHub or Radicle link as an added source, then reloads the catalog with it. Allowed
     /// while a load runs: the reload replaces it.
     pub(super) fn browser_add_source(&self, input: &str) {
         let ui = self.mods_ui();
@@ -342,9 +372,18 @@ impl App {
         {
             let mut shelf = self.mods.borrow_mut();
             shelf.browser.categories = categories;
+            shelf.browser.icons = snapshot
+                .catalog
+                .mods
+                .iter()
+                .filter_map(|item| Some((item.id.clone(), icon::Icon::from_catalog(&item.icon)?.image())))
+                .filter(|(_, image)| image.size().width > 0)
+                .collect();
             shelf.browser.snapshot = Some(snapshot);
         }
         self.refresh_browser_statuses();
+        self.mark_updates();
+        self.show_mods(None);
         self.show_browser(None);
     }
 
@@ -369,7 +408,7 @@ impl App {
             .mods
             .iter()
             .filter(|item| matches_browser(item, &query, category))
-            .map(|item| to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root))
+            .map(|item| to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.id)))
             .collect();
 
         let wanted = select_id.unwrap_or_else(|| ui.get_browser_chosen().id.to_string());
@@ -380,6 +419,9 @@ impl App {
             .cloned()
             .unwrap_or_default();
 
+        if chosen.id != ui.get_browser_chosen().id {
+            ui.set_browser_removing(s(""));
+        }
         ui.set_browser_items(ModelRc::new(VecModel::from(shown)));
         ui.set_browser_chosen(chosen);
         drop(shelf);
@@ -453,7 +495,13 @@ impl App {
         self.show_browser(Some(id.to_owned()));
     }
 
-    pub(super) fn browser_install(&self, id: &str, mode: InstallMode) {
+    /// Installs the catalog's `id` over the one in the folder, which keeps its switch.
+    pub(super) fn browser_update(&self, id: &str) {
+        self.browser_install(id, None);
+    }
+
+    /// Installs the catalog's `id` in `mode`, or, without one, updates it.
+    pub(super) fn browser_install(&self, id: &str, mode: Option<InstallMode>) {
         // While sources are fetched, an install would wait on the build lock behind them.
         let ui = self.mods_ui();
         if !self.app().get_free() || ui.get_build_busy() || ui.get_browser_loading() {
@@ -467,21 +515,27 @@ impl App {
             return;
         };
         let target_id = id.to_owned();
+        let name = snapshot.catalog.get(id).map_or(id, |item| item.name.as_str());
+        ui.set_working(s(format!("Installing {name}…")));
         ui.set_build_busy(true);
         ui.set_browser_status(s("Preparing installation…"));
         self.app().set_message(s(""));
         std::thread::spawn(move || {
-            let result = mod_browser::install_mod(&snapshot, &target_id, &root, mode, |msg| {
-                post(move |app| app.mods_ui().set_browser_status(s(msg)));
-            })
+            let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
+            let result = match mode {
+                Some(mode) => mod_browser::install_mod(&snapshot, &target_id, &root, mode, progress),
+                None => mod_browser::update_mod(&snapshot, &target_id, &root, progress),
+            }
             .map_err(|why| format!("{why:#}"));
             post(move |app| {
                 let ui = app.mods_ui();
                 ui.set_build_busy(false);
+                ui.set_working(s(""));
                 ui.set_browser_status(s(""));
                 match result {
                     Ok(names) => {
-                        app.app().set_success(s(format!("Installed {}.", names.join(", "))));
+                        let done = if mode.is_some() { "Installed" } else { "Updated" };
+                        app.app().set_success(s(format!("{done} {}.", names.join(", "))));
                         app.refresh_browser_statuses();
                         app.fill_mods(None);
                         app.show_browser(Some(target_id));
@@ -500,6 +554,7 @@ impl App {
         if !self.app().get_free() || self.mods_ui().get_build_busy() {
             return;
         }
+        self.mods_ui().set_browser_removing(s(""));
         let Some(root) = self.mods.borrow().root.clone() else {
             return;
         };
@@ -527,13 +582,18 @@ impl App {
         let me = self.clone();
         ui.on_browser_filter(move || me.show_browser(None));
         let me = self.clone();
-        ui.on_browser_chose(move || me.fill_browser_relations());
+        ui.on_browser_chose(move || {
+            me.mods_ui().set_browser_removing(s(""));
+            me.fill_browser_relations();
+        });
         let me = self.clone();
         ui.on_browser_select_id(move |id| me.browser_select_id(&id));
         let me = self.clone();
-        ui.on_browser_install(move |id| me.browser_install(&id, InstallMode::PrebuiltPreferred));
+        ui.on_browser_install(move |id| me.browser_install(&id, Some(InstallMode::PrebuiltPreferred)));
         let me = self.clone();
-        ui.on_browser_install_source(move |id| me.browser_install(&id, InstallMode::SourceOnly));
+        ui.on_browser_install_source(move |id| me.browser_install(&id, Some(InstallMode::SourceOnly)));
+        let me = self.clone();
+        ui.on_browser_update(move |id| me.browser_update(&id));
         let me = self.clone();
         ui.on_browser_remove(move |id| me.browser_remove(&id));
         let me = self.clone();

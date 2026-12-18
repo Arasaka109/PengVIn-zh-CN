@@ -181,6 +181,20 @@ enum SourceReach {
     Unshown,
 }
 
+fn source_reach(at: u64, len: u64) -> SourceReach {
+    let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
+    if shown == 0 && cpu_alone(at, len) {
+        return SourceReach::Whole;
+    }
+    classify_reach(shown, total)
+}
+
+fn cpu_alone(at: u64, len: u64) -> bool {
+    len != 0
+        && pengvin_linux::mem::readable(at as usize, len as usize)
+        && !pengvin_linux::mem::shown_any(at as usize, len as usize)
+}
+
 fn classify_reach(shown: usize, total: usize) -> SourceReach {
     if total == 0 || shown >= total {
         SourceReach::Whole
@@ -512,7 +526,14 @@ impl TrackedTexture {
         if !image.linear || self.desc.dimension != resource::TEXTURE_2D {
             return Keep::Card;
         }
-        linear_2d_keep(image.format_info.vk_format, self.desc.width, self.desc.height, self.desc.flags)
+        let format = image.format_info.vk_format;
+        if format == crate::vk::ffi::VK_FORMAT_R32_SFLOAT
+            && self.desc.flags & 0x4 != 0
+            && crate::settings::settings().linear_readback
+        {
+            return Keep::LinearReadback;
+        }
+        linear_2d_keep(format, self.desc.width, self.desc.height, self.desc.flags)
     }
 
     fn touch_audit(&self, frame: u64) {
@@ -862,10 +883,7 @@ impl TrackedTexture {
                 if !self.dirty_bit(bit) {
                     continue;
                 }
-                let reach = self.source_span(mip, layer).map_or(SourceReach::Whole, |(at, len)| {
-                    let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
-                    classify_reach(shown, total)
-                });
+                let reach = self.source_span(mip, layer).map_or(SourceReach::Whole, |(at, len)| source_reach(at, len));
                 if reach != SourceReach::Unshown {
                     return Some(mip);
                 }
@@ -879,10 +897,7 @@ impl TrackedTexture {
         let mut unknown = false;
         let runs = self.take_dirty_with_defer(
             paged,
-            |at, len| {
-                let (shown, total) = crate::um::shown_page_counts(at as usize, len as usize);
-                classify_reach(shown, total)
-            },
+            source_reach,
             || {
                 let floor = slot_floor(image, va);
                 unknown |= floor == Err(defer_finer::NotDeferred::FloorUnknown);
@@ -1087,14 +1102,20 @@ impl Drop for SourceCopy {
     }
 }
 
-/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), yet the title
-/// makes textures there (the phone's photos): the CPU copies such a source into a buffer the card reads.
-fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u64) -> Option<SourceCopy> {
+/// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), and committed title
+/// memory no store backs has no page on the card, yet the title makes textures in both (the phone's photos, the HUD's
+/// tint ramps): the CPU copies such a source into a buffer the card reads.
+fn source_from_cpu(
+    ctx: &'static crate::vk::VkContext,
+    src_va: u64,
+    len: u64,
+    what: &'static str,
+) -> Option<SourceCopy> {
     use crate::vk::ffi::{
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
     };
     static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if len > isize::MAX as u64 || !crate::um::mapped(src_va as usize, len as usize) {
+    if len > isize::MAX as u64 || !pengvin_linux::mem::readable(src_va as usize, len as usize) {
         return None;
     }
     let buffer = ctx
@@ -1123,7 +1144,8 @@ fn source_from_cpu_only(ctx: &'static crate::vk::VkContext, src_va: u64, len: u6
             at = format_args!("{src_va:#x}"),
             len = format_args!("{len:#x}"),
             times,
-            "a retile's source is in title memory asked for without GPU access: retiled from a CPU copy"
+            what,
+            "a retile's source is in title memory the card does not read: retiled from a CPU copy"
         );
     }
     Some(copy)
@@ -3918,11 +3940,18 @@ fn record_retile_job(
     let three_d = job.desc.dimension == 4;
     let reach_source = |at: u64, len: u64| crate::um::reach("a retile's source", at, len);
     let mut unshown_span: Option<(u64, u64)> = None;
-    let copy_source = job.gpu_write.is_none() && src_va != 0
-        && crate::um::cpu_only_holds(src_va as usize, source_len as usize);
+    let copy_source = if job.gpu_write.is_some() || src_va == 0 {
+        None
+    } else if crate::um::cpu_only_holds(src_va as usize, source_len as usize) {
+        Some("asked for without GPU access")
+    } else if cpu_alone(src_va, source_len) {
+        Some("committed with no store behind it")
+    } else {
+        None
+    };
     let mut copied = None;
-    if copy_source {
-        let Some(copy) = source_from_cpu_only(vk.ctx, src_va, source_len) else {
+    if let Some(what) = copy_source {
+        let Some(copy) = source_from_cpu(vk.ctx, src_va, source_len, what) else {
             requeue_runs(job.va, &job.image, &job.runs);
             return;
         };

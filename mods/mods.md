@@ -34,7 +34,10 @@ Each mod is either a package folder containing `mod.toml` + its `.so`, or a loos
 <title.mods>/
 ├── example-mod/
 │   ├── mod.toml
-│   └── libexample_mod.so
+│   ├── libexample_mod.so
+│   ├── icon.svg                   # optional: its tile on the Mods page (or icon.png)
+│   ├── README.md                  # optional: shown on the Mods page
+│   └── images/                    # optional: PNG or JPEG pictures shown beside the README
 ├── quick-test.so                  # optional loose .so (mod id = "quick-test")
 └── .pengvin/                      # created and managed automatically by PengVIn
     ├── state.toml                 # enabled/disabled overrides per mod
@@ -46,6 +49,8 @@ Each mod is either a package folder containing `mod.toml` + its `.so`, or a loos
     └── logs/
         └── <mod-id>.log           # asynchronous per-mod log output
 ```
+
+A package's `README.md` is shown under its settings on the Mods page, with the pictures in its `images/` folder (up to six, in file-name order) beside it. A loose `.so` keeps both in its data folder, `.pengvin/data/<mod-id>/`, or its README beside itself as `<mod-id>.md`, which shows no pictures. See [Icon, README and pictures](#icon-readme-and-pictures).
 
 Dot-prefixed entries (such as `.pengvin/`) are skipped during discovery. Symlinked package directories and libraries resolving outside their package folder are rejected. A failing manifest, missing dependency, failed `dlopen`, or refused init is isolated to that mod (and its dependents) and shown in the Launcher's **Mods** tab (and logs) without stopping other mods.
 
@@ -80,6 +85,20 @@ abi = "1.4"                      # optional: the mod interface it needs (ABI_MIN
 ```
 
 Unknown fields are rejected, except that a mod whose `abi` is newer than PengVIn's mod interface fails as needing a newer PengVIn. `library` must be a plain filename inside the package folder with no path separators.
+
+For the mods PengVIn builds itself, `version` is what tells players about an update: the **Mods** tab offers to build one again when its source declares a later version than the build in the folder carries (Kerosene's is `KEROSENE_VERSION_STRING` in `kerosene/upstream/src/version.h`). Raise it when a change should reach them. Versions compare part by part as numbers (`1.10.0` is after `1.9.0`), and a release is after its pre-releases (`0.13.1` is after `0.13.1-alpha`).
+
+### Icon, README and pictures
+
+What the Launcher's **Mods** tab shows of a package, all optional, beside its `mod.toml`:
+
+- **`icon.svg` or `icon.png`:** the mod's tile, square (40×40, corners rounded for you; transparent parts show the tile behind). When both are there, `icon.svg` wins. Files over 1 MiB, PNGs over 2048 pixels on a side, symlinks and files that don't decode are ignored. A mod without an icon gets its initial on a colour picked from its name. The mods that come with PengVIn keep theirs in their source folders (`mods/<id>/icon.svg`), and [`example-mod`](example-mod/) carries one.
+- **`README.md`:** what the mod is and how to use it, shown in place of its `description`. Headings, lists, tables, quotes, code, links and emphasis are drawn, and so is the HTML READMEs often use: centred headings, paragraphs and logos, picture sizes, line breaks and keys. A first heading that repeats the mod's name is left out. Up to 128 KiB and 500 blocks are read.
+  - Pictures in it are PNG or JPEG files inside the README's own folder (up to 16, 8 MiB each); nothing is fetched, so a picture on the web shows as a link to it.
+  - Links open in the browser on a click, `http` and `https` only.
+- **`images/`:** up to six PNG or JPEG pictures of the mod, in file-name order, beside the README on a wide window or above it on a narrow one. A click shows one larger.
+
+A mod in the Mod Browser's catalog (`catalog.json` on the `mods` branch) can show its icon before it is installed: the catalog entry's `icon` holds the text of its `icon.svg` (up to 64 KiB). PNG icons show once the mod is installed.
 
 ### Rust Quickstart (`pengvin-mod`)
 

@@ -109,6 +109,7 @@ unsafe extern "win64" fn push(binding: usize, descriptor: usize, entry: usize) {
     let Some(&base) = BASE.get() else {
         return;
     };
+    super::look_lift::note(binding, descriptor, entry, base, read);
     if left_out(binding, descriptor, base, read) {
         if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
             tracing::info!(binding = %format_args!("{binding:#x}"), "first person: an eye offset of 0 left out");

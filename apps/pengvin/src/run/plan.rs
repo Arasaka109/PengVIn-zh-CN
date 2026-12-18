@@ -352,6 +352,9 @@ impl Plan {
             problems.push(Failure::Config(format!("input.key_binds: {why}")));
         }
         problems.extend(settings.display.conflicts().into_iter().map(|why| Failure::Config(why.to_owned())));
+        if let Some(why) = settings.experiments.conflict() {
+            problems.push(Failure::Config(why.to_owned()));
+        }
         if vise_preloaded() {
             problems.push(Failure::Config("VISE loads from the Mods page, not from LD_PRELOAD.".to_owned()));
         }

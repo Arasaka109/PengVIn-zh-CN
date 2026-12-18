@@ -50,6 +50,8 @@ pub(super) struct Entry {
     pub data: Option<PathBuf>,
     /// Its programs may use the network.
     pub network: bool,
+    /// Its package's icon, or the one PengVIn keeps for a mod it builds.
+    pub icon: Option<super::icon::Icon>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -167,6 +169,7 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
             readme: None,
             data: None,
             network: false,
+            icon: None,
         };
     };
     let (label, mut meta, mut problem) = if item.windows {
@@ -214,7 +217,15 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
     let kerosene = super::kerosene::find(root, file, label, &meta);
     let data = item.packaged.then(|| mods::data_dir(root, &path)).flatten();
     let network = item.network;
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network }
+    let own = item.packaged.then(|| path.parent().and_then(super::icon::Icon::find)).flatten();
+    // A build placed before PengVIn's own mods carried their icons.
+    let built_in = match &kerosene {
+        Some(_) => crate::mod_builds::spec(crate::mod_builds::KEROSENE),
+        None => item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec)
+            .filter(|spec| matches!(spec.form, crate::mod_builds::Form::Package { .. })),
+    };
+    let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon }
 }
 
 #[derive(Default)]

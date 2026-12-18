@@ -2643,7 +2643,15 @@ impl Pages {
 
                 let announced;
                 let mut shadow_slot = None;
-                let runs = if matches!(kind, Kind::Announced) {
+                // A full named page reads through the mapping instead of `pread` and skips the diff,
+                // still sending the whole page even when it matches the CPU shadow.
+                let runs = if !no_named
+                    && self.named(page).any(|range| range == (page, page + PAGE))
+                {
+                    title
+                        .read_changed(view.pool, view.offset(page), page_copy)?
+                        .then_some(&[(0, PAGE)][..])
+                } else if matches!(kind, Kind::Announced) {
                     announced = self.read_announced(title, &view, page, page_copy)?;
                     announced.as_ref().map(|runs| runs.0.as_slice())
                 } else {

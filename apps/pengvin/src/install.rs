@@ -376,12 +376,16 @@ pub fn update(
     reporter: &Reporter,
     channel: Channel,
     restore: Option<&str>,
+    clean_builds: bool,
 ) -> Result<Updated, Failure> {
     let previous = installed();
     reporter.note("update: syncing with Radicle");
     let mut command = installer("--update", channel);
     if let Some(commit) = restore {
         command.arg(format!("--restore={commit}"));
+    }
+    if clean_builds {
+        command.arg("--clean-builds");
     }
     if reporter.listens() {
         command

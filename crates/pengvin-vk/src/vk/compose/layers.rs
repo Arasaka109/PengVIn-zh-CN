@@ -27,6 +27,20 @@ const WRITTEN: VkMemoryBarrier2 = VkMemoryBarrier2 {
 pub(crate) struct Over<'a> {
     planes: Vec<(Plane<'a>, Placed)>,
     cached: Option<Cached>,
+    motion: Option<floating::Motion>,
+}
+
+impl Over<'_> {
+    pub(crate) fn track_hud(&mut self, frame: u64, extent: VkExtent2D, plane_count: usize) {
+        // If placement discarded a plane, do not risk moving a mod overlay.
+        if self.planes.len() + 1 == plane_count && let Some((plane, placed)) = self.planes.first() {
+            self.motion = floating::motion(frame, plane.image.image, placed, extent);
+        }
+    }
+
+    pub(crate) fn moving(&self) -> bool {
+        self.motion.is_some()
+    }
 }
 
 struct Cached {
@@ -73,6 +87,7 @@ impl Composer {
         Some(Over {
             planes,
             cached: None,
+            motion: None,
         })
     }
 
@@ -133,6 +148,16 @@ impl Composer {
         );
     }
 
+    fn draw_over(&self, cmd: VkCommandBuffer, onto: usize, over: &Over, remaining: f32) {
+        for (i, (plane, placed)) in over.planes.iter().enumerate() {
+            if i == 0 && remaining > 0.0 && let Some(motion) = &over.motion {
+                motion.draw(self, cmd, onto, plane, placed, remaining);
+            } else {
+                self.draw_plane(cmd, onto, true, plane, placed);
+            }
+        }
+    }
+
     pub(crate) fn record_layer(
         &self,
         cmd: VkCommandBuffer,
@@ -140,6 +165,7 @@ impl Composer {
         over: &Over,
         mut overlays: Overlays<PerfHud<'_>>,
         extra: &[Option<PerfHud<'_>>],
+        remaining: f32,
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
         let onto = usize::from(self.output == Output::Hdr10);
@@ -149,9 +175,7 @@ impl Composer {
             &[transition(layer.image, DISCARD, DRAWN)],
         );
         self.begin_clearing(cmd, layer.view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
-        for (plane, placed) in &over.planes {
-            self.draw_plane(cmd, onto, true, plane, placed);
-        }
+        self.draw_over(cmd, onto, over, remaining);
         let mut cost = None;
         for (kind, overlay) in overlays.take_in_order() {
             let draw_cost = self.draw_perf_hud(cmd, onto, extent, overlay);
@@ -178,8 +202,13 @@ impl Composer {
         over: &Over,
         layered: Option<PerfHud<'_>>,
         overlays: &[Option<PerfHud<'_>>],
+        generated: bool,
     ) {
+        let remaining = if generated { 0.5 } else { 0.0 };
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
+            if over.moving() {
+                self.record_layer(cmd, extent, over, Overlays { layered, ..Default::default() }, overlays, remaining);
+            }
             copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
             self.combine_layer(cmd, (view, SAMPLED.0), output, extent, over);
             return;
@@ -188,9 +217,7 @@ impl Composer {
         copy_shown(self.ctx, cmd, frame, (image, DRAWN), extent);
         self.barrier(cmd, Some(&WRITTEN), &[]);
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
-        for (plane, placed) in &over.planes {
-            self.draw_plane(cmd, 0, true, plane, placed);
-        }
+        self.draw_over(cmd, 0, over, remaining);
         if let Some(layered) = layered {
             self.draw_perf_hud(cmd, 0, extent, layered);
         }

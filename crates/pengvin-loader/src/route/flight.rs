@@ -1020,6 +1020,7 @@ pub(crate) fn asks() -> u64 {
 
 pub(crate) fn settled(landing_armed: bool) -> bool {
     !landing_armed
+        && story_hold().is_none()
         && !BENCHMARK_PREPARING.load(Ordering::SeqCst)
         && !BENCHMARK_LOADING.load(Ordering::SeqCst)
         && BENCHMARK_PREPARATION.lock().unwrap_or_else(|e| e.into_inner()).is_none()
@@ -1522,6 +1523,41 @@ pub fn benchmark_controls_player() -> bool {
     BENCHMARK_CONTROL_COUNT.load(Ordering::Acquire) != 0
 }
 
+static STORY_HOLD: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+fn story_hold() -> pengvin_probe::MutexGuard<'static, Option<[f32; 3]>> {
+    STORY_HOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn story_saves_held() -> bool {
+    benchmark_controls_player() || story_hold().is_some()
+}
+
+pub fn story_save_loaded() {
+    if story_hold().take().is_some() {
+        tracing::info!("benchmark: a story save was loaded, story saves are written again");
+    }
+}
+
+fn release_story_hold(ped_exists: bool, n: &Natives<'_>) {
+    if !ped_exists || benchmark_controls_player() {
+        return;
+    }
+    let Some(home) = *story_hold() else {
+        return;
+    };
+    if !at_destination(n.coords(n.player()), home) {
+        return;
+    }
+    let mut hold = story_hold();
+    if *hold == Some(home) {
+        *hold = None;
+        tracing::info!(
+            "benchmark: the player is back where the benchmark took them, story saves are written again"
+        );
+    }
+}
+
 impl PlayerPosition {
     fn capture(n: &Natives<'_>) -> Self {
         let ped = n.player();
@@ -1981,6 +2017,9 @@ pub(crate) fn tick(
     n: &Natives<'_>,
     tick_world: bool,
 ) -> (bool, bool, Option<BenchmarkExit>) {
+    if tick_world {
+        release_story_hold(ped_exists, n);
+    }
     let Ok(mut flight) = FLIGHT.try_lock() else {
         return (true, false, None);
     };
@@ -2094,6 +2133,7 @@ impl Flight {
                             );
                             return self.abort();
                         }
+                        story_hold().get_or_insert(state.at);
                         self.return_to = Some(state);
                         if crate::turn::request_player_look_snapshot() {
                             self.phase = Phase::CaptureLook {

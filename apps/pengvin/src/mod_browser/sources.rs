@@ -1,6 +1,6 @@
 //! Extra Mod Browser sources the user adds by link: another catalog (a repo with a `catalog.json`)
 //! or a single mod (a repo, or a folder in one, with a `mod.toml` and its Cargo source), hosted on
-//! GitHub or Radicle. Their mods are listed beside the built-in catalog's and installed the same way.
+//! GitHub, GTAHub or Radicle. Their mods are listed beside the built-in catalog's and installed the same way.
 //!
 //! These repositories are not reviewed by PengVIn, so their checkouts are read defensively: git
 //! writes symlinks as plain files, every path read is checked to stay inside the checkout, and
@@ -20,11 +20,13 @@ use pengvin_loader::mods::abi_refusal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CATALOG_FILE, Catalog, CatalogMod, GITHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
+    CATALOG_FILE, Catalog, CatalogMod, GITHUB_REPOSITORY, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
     git_run, is_safe_relative, is_safe_segment,
 };
 
 pub const DEFAULT_RADICLE_SEED: &str = "seed.radicle.garden";
+/// The GTAHub community forge (Forgejo).
+pub const GTAHUB_HOST: &str = "git.gtahub.st";
 const SOURCES_FILE: &str = "mod-sources.toml";
 const MANIFEST_FILE: &str = "mod.toml";
 const MAX_CATALOG_BYTES: u64 = 4 << 20;
@@ -50,10 +52,11 @@ const GIT_GUARDS: [&str; 10] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Host {
     GitHub { owner: String, repo: String },
+    GtaHub { owner: String, repo: String },
     Radicle { rid: String, seed: String },
 }
 
-/// A parsed GitHub or Radicle link: the repository, an optional branch/tag/commit, and an optional
+/// A parsed GitHub, GTAHub or Radicle link: the repository, an optional branch/tag/commit, and an optional
 /// folder inside it that holds the `catalog.json` or `mod.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLink {
@@ -84,7 +87,7 @@ fn is_safe_ref(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
-/// A GitHub owner or repository name: letters, digits, `.`, `_` and `-`.
+/// A GitHub or GTAHub owner or repository name: letters, digits, `.`, `_` and `-`.
 fn is_github_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 100
@@ -163,11 +166,13 @@ fn folder_of(rest: &[&str]) -> String {
 impl SourceLink {
     /// Accepts GitHub links (`https://github.com/owner/repo`, optionally `/tree/<ref>/<folder>` or a
     /// `/blob/<ref>/.../catalog.json` file link, `git@github.com:owner/repo.git`,
-    /// `raw.githubusercontent.com` file links) and Radicle links (`rad:z…`, `rad://z…`,
+    /// `raw.githubusercontent.com` file links), GTAHub links (`https://git.gtahub.st/owner/repo`,
+    /// optionally `/src/branch/<ref>/<folder>` or a `/raw/...` file link, `git@git.gtahub.st:…`)
+    /// and Radicle links (`rad:z…`, `rad://z…`,
     /// `https://app.radicle.xyz/nodes/<seed>/rad:z…/tree/<ref>/<folder>`, `https://<seed>/z….git`).
     pub fn parse(input: &str) -> Result<Self> {
         let raw = input.trim();
-        ensure!(!raw.is_empty(), "Paste a GitHub or Radicle link.");
+        ensure!(!raw.is_empty(), "Paste a GitHub, GTAHub or Radicle link.");
         ensure!(
             !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
             "Links cannot contain spaces."
@@ -197,13 +202,16 @@ impl SourceLink {
         } else {
             raw
         };
-        let without_scheme = without_scheme
-            .strip_prefix("git@github.com:")
-            .map(|rest| format!("github.com/{rest}"))
+        let without_scheme = ["github.com", GTAHUB_HOST]
+            .iter()
+            .find_map(|host| {
+                let rest = without_scheme.strip_prefix("git@")?.strip_prefix(host)?.strip_prefix(':')?;
+                Some(format!("{host}/{rest}"))
+            })
             .unwrap_or_else(|| without_scheme.to_owned());
         let segments: Vec<&str> = without_scheme.split('/').filter(|s| !s.is_empty()).collect();
         let Some((host, rest)) = segments.split_first() else {
-            bail!("Paste a GitHub or Radicle link.");
+            bail!("Paste a GitHub, GTAHub or Radicle link.");
         };
         let host = host.to_ascii_lowercase();
 
@@ -219,6 +227,19 @@ impl SourceLink {
                     _ => bail!("Link to the repository, or to a folder in it with /tree/<branch>/<folder>."),
                 };
                 Self::build(Host::GitHub { owner: owner.to_owned(), repo: repo.to_owned() }, &git_ref, &subpath)
+            }
+            GTAHUB_HOST => {
+                let (owner, repo, rest) = match rest {
+                    [owner, repo, rest @ ..] => (*owner, repo.strip_suffix(".git").unwrap_or(repo), rest),
+                    _ => bail!("A GTAHub link needs an owner and a repository, like git.gtahub.st/owner/repo."),
+                };
+                let (git_ref, subpath) = match rest {
+                    [] => (String::new(), String::new()),
+                    ["src" | "raw" | "media", "branch" | "tag" | "commit", git_ref, folder @ ..]
+                    | ["src", git_ref, folder @ ..] => ((*git_ref).to_owned(), folder_of(folder)),
+                    _ => bail!("Link to the repository, or to a folder in it with /src/branch/<branch>/<folder>."),
+                };
+                Self::build(Host::GtaHub { owner: owner.to_owned(), repo: repo.to_owned() }, &git_ref, &subpath)
             }
             "raw.githubusercontent.com" => {
                 let (owner, repo, rest) = match rest {
@@ -258,7 +279,7 @@ impl SourceLink {
                     "",
                     "",
                 ),
-                _ => bail!("Only GitHub and Radicle links are supported."),
+                _ => bail!("Only GitHub, GTAHub and Radicle links are supported."),
             },
         }
     }
@@ -271,6 +292,13 @@ impl SourceLink {
                     "{owner}/{repo} is not a valid GitHub repository."
                 );
                 Host::GitHub { owner, repo }
+            }
+            Host::GtaHub { owner, repo } => {
+                ensure!(
+                    is_github_name(&owner) && is_github_name(&repo),
+                    "{owner}/{repo} is not a valid GTAHub repository."
+                );
+                Host::GtaHub { owner, repo }
             }
             Host::Radicle { rid, seed } => {
                 ensure!(is_radicle_rid(&rid), "{rid:?} is not a Radicle repository ID.");
@@ -286,32 +314,34 @@ impl SourceLink {
 
     /// The form stored in `mod-sources.toml`.
     pub fn canonical(&self) -> String {
-        let tail = |base: String| match (self.git_ref.is_empty(), self.subpath.is_empty()) {
+        let tail = |base: String, tree: &str| match (self.git_ref.is_empty(), self.subpath.is_empty()) {
             (true, true) => base,
-            (false, true) => format!("{base}/tree/{}", self.git_ref),
+            (false, true) => format!("{base}/{tree}/{}", self.git_ref),
             // A folder needs a ref in the URL; `HEAD` stands for the default branch.
             (_, false) => format!(
-                "{base}/tree/{}/{}",
+                "{base}/{tree}/{}/{}",
                 if self.git_ref.is_empty() { "HEAD" } else { &self.git_ref },
                 self.subpath
             ),
         };
         match &self.host {
-            Host::GitHub { owner, repo } => tail(format!("https://github.com/{owner}/{repo}")),
+            Host::GitHub { owner, repo } => tail(format!("https://github.com/{owner}/{repo}"), "tree"),
+            // Forgejo finds whether `src/<ref>` names a branch, a tag or a commit.
+            Host::GtaHub { owner, repo } => tail(format!("https://{GTAHUB_HOST}/{owner}/{repo}"), "src"),
             Host::Radicle { rid, seed }
                 if seed == DEFAULT_RADICLE_SEED && self.git_ref.is_empty() && self.subpath.is_empty() =>
             {
                 format!("rad:{rid}")
             }
-            Host::Radicle { rid, seed } => tail(format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}")),
+            Host::Radicle { rid, seed } => tail(format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}"), "tree"),
         }
     }
 
-    /// Tells sources apart: the canonical form, with GitHub's case-insensitive owner and repository
-    /// lowercased. Installed mods record it as the source they came from.
+    /// Tells sources apart: the canonical form, with GitHub's and GTAHub's case-insensitive owner and
+    /// repository lowercased. Installed mods record it as the source they came from.
     pub fn key(&self) -> String {
         let mut normal = self.clone();
-        if let Host::GitHub { owner, repo } = &mut normal.host {
+        if let Host::GitHub { owner, repo } | Host::GtaHub { owner, repo } = &mut normal.host {
             owner.make_ascii_lowercase();
             repo.make_ascii_lowercase();
         }
@@ -322,6 +352,7 @@ impl SourceLink {
     pub fn label(&self) -> String {
         let base = match &self.host {
             Host::GitHub { owner, repo } => format!("github.com/{owner}/{repo}"),
+            Host::GtaHub { owner, repo } => format!("{GTAHUB_HOST}/{owner}/{repo}"),
             Host::Radicle { rid, .. } => format!("rad:{}…{}", &rid[..6], &rid[rid.len() - 4..]),
         };
         let at = if self.git_ref.is_empty() { String::new() } else { format!("@{}", self.git_ref) };
@@ -331,7 +362,7 @@ impl SourceLink {
     /// Page to open for the source in a browser.
     pub fn web_url(&self) -> String {
         match &self.host {
-            Host::GitHub { .. } => self.canonical(),
+            Host::GitHub { .. } | Host::GtaHub { .. } => self.canonical(),
             Host::Radicle { rid, seed } => {
                 let base = format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}");
                 if self.git_ref.is_empty() && self.subpath.is_empty() {
@@ -352,13 +383,20 @@ impl SourceLink {
     pub fn kind(&self) -> SourceKind {
         match self.host {
             Host::GitHub { .. } => SourceKind::GitHub,
+            Host::GtaHub { .. } => SourceKind::GtaHub,
             Host::Radicle { .. } => SourceKind::Radicle,
         }
+    }
+
+    /// Whether it is fetched from GitHub, where `gh`'s token can authenticate the fetch.
+    pub fn is_github(&self) -> bool {
+        self.kind() == SourceKind::GitHub
     }
 
     fn fetch_url(&self) -> String {
         match &self.host {
             Host::GitHub { owner, repo } => format!("https://github.com/{owner}/{repo}.git"),
+            Host::GtaHub { owner, repo } => format!("https://{GTAHUB_HOST}/{owner}/{repo}.git"),
             Host::Radicle { rid, seed } => format!("https://{seed}/{rid}.git"),
         }
     }
@@ -368,6 +406,9 @@ impl SourceLink {
         match &self.host {
             Host::GitHub { owner, repo } => {
                 format!("{owner}/{repo}").eq_ignore_ascii_case(GITHUB_REPOSITORY)
+            }
+            Host::GtaHub { owner, repo } => {
+                format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY)
             }
             Host::Radicle { rid, .. } => rid == RADICLE_RID,
         }
@@ -437,7 +478,7 @@ pub fn load_from(file: &Path) -> Result<Loaded> {
 
 fn save_to(file: &Path, sources: Vec<String>) -> Result<()> {
     let text = format!(
-        "# Mod Browser sources added in the launcher: GitHub or Radicle links to a catalog or a mod.\n{}",
+        "# Mod Browser sources added in the launcher: GitHub, GTAHub or Radicle links to a catalog or a mod.\n{}",
         toml::to_string_pretty(&SourcesFile { sources }).context("serializing mod sources")?
     );
     let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -566,11 +607,11 @@ fn guarded<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// The `git` arguments that shallow-fetch `want` from `url`. A Radicle seed's answer is never
-/// followed elsewhere, so a seed cannot send the fetch to this computer or its network. GitHub
-/// keeps git's default, which follows the redirect of a renamed repository.
+/// followed elsewhere, so a seed or forge cannot send the fetch to this computer or its network.
+/// GitHub keeps git's default, which follows the redirect of a renamed repository.
 fn fetch_args<'a>(link: &SourceLink, url: &'a str, want: &'a str) -> Vec<&'a str> {
     let mut args = Vec::new();
-    if matches!(link.host, Host::Radicle { .. }) {
+    if !link.is_github() {
         args.extend(["-c", "http.followRedirects=false"]);
     }
     args.extend(["fetch", "--depth", "1", "--no-tags", "--", url, want]);
@@ -806,7 +847,7 @@ fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result
 
     let folder_name = link.subpath.rsplit('/').next().filter(|s| !s.is_empty());
     let repo_name = match &link.host {
-        Host::GitHub { repo, .. } => Some(repo.as_str()),
+        Host::GitHub { repo, .. } | Host::GtaHub { repo, .. } => Some(repo.as_str()),
         Host::Radicle { .. } => None,
     };
     let id = folder_name
@@ -891,6 +932,62 @@ mod tests {
         let head_folder = SourceLink { host: gh("a", "b"), git_ref: String::new(), subpath: "m".into() };
         let back = SourceLink::parse(&head_folder.canonical()).unwrap();
         assert_eq!((back.git_ref.as_str(), back.subpath.as_str()), ("HEAD", "m"));
+    }
+
+    #[test]
+    fn parses_gtahub_links() {
+        let hub = |owner: &str, repo: &str| Host::GtaHub { owner: owner.into(), repo: repo.into() };
+        for raw in [
+            "https://git.gtahub.st/pengvin-community/pengvin-community-mods",
+            "git.gtahub.st/pengvin-community/pengvin-community-mods/",
+            "https://git.gtahub.st/pengvin-community/pengvin-community-mods.git",
+            "git@git.gtahub.st:pengvin-community/pengvin-community-mods.git",
+            "HTTPS://Git.GTAHub.st/pengvin-community/pengvin-community-mods?tab=readme",
+        ] {
+            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(link.host, hub("pengvin-community", "pengvin-community-mods"), "{raw}");
+            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), ("", ""), "{raw}");
+            assert_eq!(link.canonical(), "https://git.gtahub.st/pengvin-community/pengvin-community-mods");
+            assert_eq!(link.fetch_url(), "https://git.gtahub.st/pengvin-community/pengvin-community-mods.git");
+            assert_eq!(link.kind(), SourceKind::GtaHub, "{raw}");
+            assert!(!link.is_github() && link.is_builtin());
+        }
+
+        let folder = SourceLink::parse("https://git.gtahub.st/a/mods/src/branch/dev/phone/app").unwrap();
+        assert_eq!((folder.git_ref.as_str(), folder.subpath.as_str()), ("dev", "phone/app"));
+        assert_eq!(folder.canonical(), "https://git.gtahub.st/a/mods/src/dev/phone/app");
+        assert_eq!(SourceLink::parse(&folder.canonical()).unwrap(), folder);
+        assert_eq!(folder.label(), "git.gtahub.st/a/mods@dev/phone/app");
+
+        for (raw, git_ref, subpath) in [
+            ("https://git.gtahub.st/a/mods/src/branch/main/catalog.json", "main", ""),
+            ("https://git.gtahub.st/a/mods/raw/branch/main/x/mod.toml", "main", "x"),
+            ("https://git.gtahub.st/a/mods/src/tag/v1/x", "v1", "x"),
+            ("https://git.gtahub.st/a/mods/src/commit/d301d337b2/x", "d301d337b2", "x"),
+            ("https://git.gtahub.st/a/mods/src/v1/x", "v1", "x"),
+        ] {
+            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), (git_ref, subpath), "{raw}");
+        }
+
+        assert!(!SourceLink::parse("https://git.gtahub.st/a/mods").unwrap().is_builtin());
+
+        // Names are case-insensitive, and the same names on GitHub are another source.
+        let upper = SourceLink::parse("https://git.gtahub.st/A/B").unwrap();
+        let lower = SourceLink::parse("https://git.gtahub.st/a/b").unwrap();
+        assert_eq!(upper.key(), lower.key());
+        assert_ne!(lower.key(), SourceLink::parse("https://github.com/a/b").unwrap().key());
+
+        for bad in [
+            "https://git.gtahub.st/a",
+            "https://git.gtahub.st/a/b/issues/3",
+            "https://git.gtahub.st/a/b/tree/main",
+            "https://git.gtahub.st/a/b/src/branch/--upload-pack=x",
+            "https://git.gtahub.st/a/b/src/branch/main/../../etc",
+            "https://git.gtahub.st/../b",
+        ] {
+            assert!(SourceLink::parse(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

@@ -1102,6 +1102,17 @@ pub fn set_controller_speaker(v: bool) {
 }
 
 pub fn taa_mode() -> i32 { TAA_MODE.load(Ordering::Relaxed).clamp(0, 2) }
+
+/// The mode the title is given. An upscaler replaces the title's TAA, but with TAA off the title freezes the noise
+/// its cutouts (fences, leaves) are drawn with, and no upscaler can average still noise into an edge.
+pub fn title_taa_mode() -> i32 {
+    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
+    title_taa(taa_mode(), running)
+}
+
+pub(super) fn title_taa(mode: i32, backend: i32) -> i32 {
+    if mode == 0 && backend != super::gpu_caps::UpscalerBackend::Native as i32 { 1 } else { mode }
+}
 pub fn set_taa_mode(v: i32) {
     let v = v.clamp(0, 2);
     TAA_MODE.store(v, Ordering::SeqCst);
@@ -1791,6 +1802,16 @@ mod tests {
     use crate::settings::TextureDetail;
 
     #[test]
+    fn an_upscaler_keeps_the_titles_taa_on() {
+        use super::super::gpu_caps::UpscalerBackend::{Fsr4, Native, XeSS};
+        use super::super::gpu_caps::UpscalerBackend::BuiltIn;
+        let cases = [(0, Native, 0), (0, Fsr4, 1), (0, XeSS, 1), (0, BuiltIn, 1), (1, Native, 1), (2, Fsr4, 2), (2, Native, 2)];
+        for (mode, backend, want) in cases {
+            assert_eq!(title_taa(mode, backend as i32), want, "mode {mode} with {backend:?}");
+        }
+    }
+
+    #[test]
     fn tree_lod_ini_defaults_to_stock_for_missing_or_invalid_values() {
         for value in ["NaN", "inf", "-inf", "", "invalid"] {
             assert!(shared::from_old_ini(&format!("tree_lod_distance = {value}")).is_empty());
@@ -2106,13 +2127,13 @@ mod tests {
     }
 
     #[test]
-    fn only_custom_leaves_a_part_out_and_only_the_parts_switched_off() {
+    fn off_leaves_out_shadows_and_custom_the_parts_switched_off() {
         use crate::settings::{RayTracing, parts_off};
         use pengvin_gpu::host_rt::parts::Part;
         // (mode, reflections, lighting, shadows, parts off)
         let cases = [
             (RayTracing::On, [false, false, false], 0),
-            (RayTracing::Off, [false, true, false], 0),
+            (RayTracing::Off, [false, true, false], Part::Shadows.bit()),
             (RayTracing::Custom, [true, true, true], 0),
             (RayTracing::Custom, [false, true, true], Part::Reflections.bit()),
             (RayTracing::Custom, [true, false, false], Part::Lighting.bit() | Part::Shadows.bit()),

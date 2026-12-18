@@ -105,6 +105,7 @@ impl Settings {
         } else {
             self.clone()
         };
+        settings.experiments = Experiments::default();
         let schema = schema();
         for key in v.set.keys() {
             anyhow::ensure!(
@@ -163,6 +164,9 @@ impl Settings {
             "custom driver paths are not allowed"
         );
         if let Some(problem) = settings.display.conflicts().first() {
+            anyhow::bail!("{problem}");
+        }
+        if let Some(problem) = settings.experiments.conflict() {
             anyhow::bail!("{problem}");
         }
         settings.graphics.validate().map_err(anyhow::Error::msg)?;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::d3d12x::sync;
 use crate::host_rt::gone::Holds;
-use crate::host_rt::kernels::{REMAP_ROW_LEFT, RemapStats};
+use crate::host_rt::kernels::{REMAP_ROW_LEFT, REMAP_ROW_RAM, REMAP_ROW_REACH_SHIFT, RemapStats};
 use crate::host_rt::pool::{OwnedAs, RemapTableBuf, RowUpdates, hash_remap_rows, remap_row};
 use crate::host_rt::{range_contains, take_range};
 use crate::vk::ffi::VkCommandBuffer;
@@ -18,7 +18,8 @@ pub(crate) trait Structure: Clone {
 
 impl Structure for Arc<OwnedAs> {
     fn bda(&self) -> u64 {
-        self.bda
+        let reach = u64::from(self.reach.load(std::sync::atomic::Ordering::Relaxed)) << REMAP_ROW_REACH_SHIFT;
+        self.bda | reach | if self.in_ram() == Some(true) { REMAP_ROW_RAM } else { 0 }
     }
 
     fn same_as(&self, other: &Self) -> bool {
@@ -460,6 +461,16 @@ impl<S: Structure, T: Table> Ledger<S, T> {
 
     pub(crate) fn visible(&self) -> usize {
         self.cache.visible.len()
+    }
+
+    pub(crate) fn restamp(&mut self, va: u64, s: &S) {
+        if self.cache.has(va, s)
+            && let Some(r) = self.cache.visible.get_mut(&va)
+        {
+            r.bda = s.bda();
+            self.cache.changed(va);
+            self.cache.valid = false;
+        }
     }
 
     pub(super) fn previous_tlas(&self, cmd: VkCommandBuffer, turn: u64) -> Option<&T> {

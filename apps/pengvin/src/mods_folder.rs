@@ -54,13 +54,11 @@ pub fn migrate_legacy_setup(
     let target_vw = mods_root.join(".pengvin/data/villain-wear");
     let vw_marker = target_vw.join(VW_MIGRATED_MARKER);
     if (custom_vw.is_some() || has_legacy_saves) && vw_marker.symlink_metadata().is_err() {
-        if let Some(custom) = custom_vw {
-            copy_missing_villain_wear_user_files(custom, &target_vw);
-        }
-        if has_legacy_saves {
-            copy_missing_villain_wear_user_files(&legacy_saves_vw, &target_vw);
-        }
-        if std::fs::create_dir_all(&target_vw).is_ok() {
+        // Both run, so one that fails still lets the other copy what it can; the marker waits
+        // until nothing failed, so the next start tries again.
+        let custom_copied = custom_vw.is_none_or(|custom| copy_missing_villain_wear_user_files(custom, &target_vw));
+        let saves_copied = !has_legacy_saves || copy_missing_villain_wear_user_files(&legacy_saves_vw, &target_vw);
+        if custom_copied && saves_copied && std::fs::create_dir_all(&target_vw).is_ok() {
             let _ = std::fs::write(&vw_marker, b"");
         }
     }
@@ -161,60 +159,71 @@ fn is_migratable_vw_file(name: &str) -> bool {
         })
 }
 
-fn copy_missing_regular_file(src: &Path, dst: &Path) {
+/// Copies `src` to `dst` unless `dst` is there or `src` is not a regular file small enough to
+/// migrate. False when a copy it should make fails.
+fn copy_missing_regular_file(src: &Path, dst: &Path) -> bool {
     if dst.symlink_metadata().is_ok() {
-        return;
+        return true;
     }
     let Ok(meta) = src.symlink_metadata() else {
-        return;
+        return false;
     };
     if !meta.is_file() || meta.len() > MAX_MIGRATE_FILE_BYTES {
-        return;
+        return true;
     }
-    if let Some(parent) = dst.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let _ = std::fs::copy(src, dst);
+    dst.parent().is_none_or(|parent| std::fs::create_dir_all(parent).is_ok()) && std::fs::copy(src, dst).is_ok()
 }
 
-fn copy_missing_villain_wear_user_files(src_dir: &Path, dst_dir: &Path) {
+/// Copies the Villain Wear files a player wrote from `src_dir` into `dst_dir`, as far as it can.
+/// False when one of them could not be read or copied.
+fn copy_missing_villain_wear_user_files(src_dir: &Path, dst_dir: &Path) -> bool {
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src_dir), std::fs::canonicalize(dst_dir))
         && a == b
     {
-        return;
+        return true;
     }
     let Ok(entries) = std::fs::read_dir(src_dir) else {
-        return;
+        return false;
     };
-    for entry in entries.flatten() {
+    let mut copied = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            copied = false;
+            continue;
+        };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else {
+            copied = false;
             continue;
         };
         if meta.is_file() && is_migratable_vw_file(name_str) {
-            copy_missing_regular_file(&path, &dst_dir.join(name_str));
+            copied &= copy_missing_regular_file(&path, &dst_dir.join(name_str));
         } else if meta.is_dir() && name_str == "villain-wear-characters" {
             let Ok(chars) = std::fs::read_dir(&path) else {
+                copied = false;
                 continue;
             };
             let dst_chars = dst_dir.join(name_str);
-            for child in chars.flatten() {
+            for child in chars {
+                let Ok(child) = child else {
+                    copied = false;
+                    continue;
+                };
                 let child_name = child.file_name();
                 let Some(child_str) = child_name.to_str() else {
                     continue;
                 };
                 if is_migratable_vw_file(child_str) {
-                    copy_missing_regular_file(&child.path(), &dst_chars.join(child_str));
+                    copied &= copy_missing_regular_file(&child.path(), &dst_chars.join(child_str));
                 }
             }
         }
     }
+    copied
 }
 
 #[cfg(test)]
@@ -309,6 +318,31 @@ mod tests {
         migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
         assert!(!new_vw.join("vicky-swap.ini").exists());
         assert!(!new_vw.join("villain-wear-characters/hero.txt").exists());
+    }
+
+    #[test]
+    fn villain_wear_files_that_failed_to_copy_are_copied_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods = tmp.path().join("mods");
+        let saves = tmp.path().join("saves");
+        let legacy_vw = saves.join("villain-wear");
+        fs::create_dir_all(legacy_vw.join("villain-wear-characters")).unwrap();
+        fs::write(legacy_vw.join("villain-wear-looks-lucia.txt"), "looks").unwrap();
+        fs::write(legacy_vw.join("villain-wear-characters/hero.txt"), "char").unwrap();
+        let new_vw = mods.join(".pengvin/data/villain-wear");
+        // A file where the characters' folder goes: that copy fails.
+        fs::create_dir_all(&new_vw).unwrap();
+        fs::write(new_vw.join("villain-wear-characters"), "in the way").unwrap();
+        let prefs = crate::settings::LegacyModPrefs::default();
+
+        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
+        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-looks-lucia.txt")).unwrap(), "looks", "what could be copied was");
+        assert!(!new_vw.join(VW_MIGRATED_MARKER).exists(), "marked done with a copy missing");
+
+        fs::remove_file(new_vw.join("villain-wear-characters")).unwrap();
+        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
+        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-characters/hero.txt")).unwrap(), "char");
+        assert!(new_vw.join(VW_MIGRATED_MARKER).is_file());
     }
 
     #[test]

@@ -91,6 +91,7 @@ pub struct DeepBinds {
     spec: String,
     pub(crate) keys: Vec<(u32, Vec<u32>)>,
     pub(crate) moves: [u32; 4],
+    pub(crate) partial: u32,
 }
 
 impl DeepBinds {
@@ -101,6 +102,7 @@ impl DeepBinds {
                 if !action.starts_with("INPUT_")
                     && !action.starts_with("0x")
                     && crate::keyboard_events::movement(action).is_none()
+                    && action != crate::keyboard_events::PARTIAL_PRESS.0
                 {
                     text.push_str("INPUT_");
                 }
@@ -114,11 +116,12 @@ impl DeepBinds {
     }
 
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let (keys, moves) = crate::keyboard_events::parse_deep_binds(spec)?;
+        let (keys, moves, partial) = crate::keyboard_events::parse_deep_binds(spec)?;
         Ok(Self {
             spec: spec.to_owned(),
             keys,
             moves,
+            partial,
         })
     }
 }

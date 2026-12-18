@@ -25,6 +25,7 @@ MOVE_FORWARD = W
 MOVE_BACK = S
 MOVE_LEFT = A
 MOVE_RIGHT = D
+PARTIAL_PRESS = Insert
 
 # --- Home keys of the pad's buttons -----------------------------------------------------
 # PAD_<button> = Key: every action whose first binding is that button and that this file gives no

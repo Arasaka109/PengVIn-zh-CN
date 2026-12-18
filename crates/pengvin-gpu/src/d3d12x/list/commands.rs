@@ -982,19 +982,19 @@ impl CommandList {
     }
 
     pub(super) fn wait_memory(&mut self, at: u64, func: u32, reference: u64, mask: u64, wide: bool) {
-        self.seg_work = true;
         self.run_batch();
         if !(2..=7).contains(&func) || at == 0 || self.cmd == 0 {
             return;
         }
         match crate::d3d12x::queue::Gate::new(at, func, reference, mask, wide) {
-            Some(gate) if self.gate(gate) => return,
+            Some(gate) if self.try_leading_wait(gate) || self.gate(gate) => return,
             Some(_) => {}
             None => {
                 static SEEN: std::sync::Once = std::sync::Once::new();
                 SEEN.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait at an unaligned address cannot wait on the CPU: it waits on the GPU, and a page-mapping copy handed while it runs waits for it"));
             }
         }
+        self.seg_work = true;
         let Some(vk) = backend::get() else {
             return;
         };
@@ -1463,11 +1463,11 @@ pub(super) extern "win64" fn execute_bundle(_this: This, _bundle: This) {
 }
 
 pub(super) extern "win64" fn wait32(this: This, at: u64, func: u32, reference: u32, mask: u32, _flags: u32) {
-    list(this).wait_memory(at, func, u64::from(reference), u64::from(mask), false);
+    super::accessed(this).wait_memory(at, func, u64::from(reference), u64::from(mask), false);
 }
 
 pub(super) extern "win64" fn wait64(this: This, at: u64, func: u32, reference: u64, _flags: u32) {
-    list(this).wait_memory(at, func, reference, u64::MAX, true);
+    super::accessed(this).wait_memory(at, func, reference, u64::MAX, true);
 }
 
 const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide: bool) -> bool {

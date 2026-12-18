@@ -1,4 +1,5 @@
 // @NAME@: a script on the title's script thread.
+// To ship it with a name, an icon and a README, see Install in the SDK README (mods/sdk/README.md).
 #include <pengvin_mod.hpp>
 
 // The host starts this once the title runs. Porting a mod that has its own loop? Declare that

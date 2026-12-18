@@ -160,7 +160,7 @@ fn a_click_on_a_link_in_a_readme_opens_it() {
     ui.global::<App>().set_page(Page::Mods);
     let mods = ui.global::<Mods>();
     mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
-    let text = StyledText::from_markdown(&format!("[{}](<https://example.com>)", "link ".repeat(300).trim())).unwrap();
+    let text = StyledText::from_markdown(&format!("[{}](<https://example.com>)", "link ".repeat(900).trim())).unwrap();
     let block = ReadmeBlock { kind: BlockKind::Paragraph, text, ..Default::default() };
     mods.set_readme(ModelRc::new(VecModel::from(vec![block])));
     let opened = Rc::new(RefCell::new(Vec::new()));
@@ -169,7 +169,7 @@ fn a_click_on_a_link_in_a_readme_opens_it() {
     ui.show().expect("show");
     surface.frame();
 
-    // Its last line in view, above the card's foot.
+    // A line low in the card, just above its foot: the link runs past it at any README width.
     for _ in 0..2 {
         click(&ui, 700.0, 590.0);
     }

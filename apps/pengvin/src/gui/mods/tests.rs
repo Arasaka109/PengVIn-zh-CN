@@ -16,6 +16,7 @@ fn entry(file: &str, name: &str, author: &str, version: &str) -> Entry {
         readme: None,
         data: None,
         network: false,
+        icon: None,
     }
 }
 
@@ -27,6 +28,88 @@ fn package(root: &std::path::Path, id: &str, name: &str) -> String {
     std::fs::write(folder.join("mod.toml"), format!("name = '{name}'\nlibrary = '{library}'\nenabled = false\n")).unwrap();
     std::fs::write(folder.join(&library), super::kerosene::tests::library(name, "PengVIn")).unwrap();
     format!("{id}/{library}")
+}
+
+/// Records the package `id` in the mods folder `root` as one Browse installed.
+fn installed_from_browse(root: &std::path::Path, id: &str) {
+    let record = crate::mod_browser::InstalledRecord {
+        id: id.into(),
+        version: "0.1.1".into(),
+        commit: String::new(),
+        source_tree: String::new(),
+        source: crate::mod_browser::SourceKind::Radicle,
+        requires: Vec::new(),
+        method: crate::mod_browser::InstallMethod::Source,
+        prebuilt_sha256: String::new(),
+        origin: String::new(),
+    };
+    std::fs::write(root.join(id).join(".pengvin-browser.json"), serde_json::to_string(&record).unwrap()).unwrap();
+}
+
+/// A square SVG `side` pixels wide.
+fn svg(side: u32) -> String {
+    format!("<svg xmlns='http://www.w3.org/2000/svg' width='{side}' height='{side}'><rect width='{side}' height='{side}' fill='#d11430'/></svg>")
+}
+
+#[test]
+fn a_package_row_shows_its_icon_else_the_one_pengvin_keeps_for_it_else_its_initial() {
+    // What each package folder holds besides its mod.toml and library, and the width of the tile's
+    // picture (none: 0).
+    let png = |side: u32| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(side, side).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let too_big = svg(16).replace("<rect", &format!("<!--{}--><rect", " ".repeat(1 << 20)));
+    let cases: [(&str, &[(&str, Vec<u8>)], f32); 8] = [
+        ("an-svg", &[("icon.svg", svg(16).into_bytes())], 16.0),
+        ("a-png", &[("icon.png", png(8))], 8.0),
+        ("both", &[("icon.svg", svg(16).into_bytes()), ("icon.png", png(8))], 16.0),
+        ("none", &[], 0.0),
+        ("broken", &[("icon.png", b"\x89PNG\r\n\x1a\nnot a picture".to_vec())], 0.0),
+        ("too-big", &[("icon.svg", too_big.into_bytes())], 0.0),
+        ("linked", &[], 0.0),
+        // PengVIn's own build from before its icon came with it: the 48-pixel one PengVIn keeps.
+        ("cheat-menu", &[], 48.0),
+    ];
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    let outside = home.path().join("icon.svg");
+    std::fs::write(&outside, svg(16)).unwrap();
+    for (id, files, _) in &cases {
+        package(&root, id, &id.replace('-', " "));
+        for (name, bytes) in *files {
+            std::fs::write(root.join(id).join(name), bytes).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(&outside, root.join("linked/icon.svg")).unwrap();
+
+    let rows: Vec<_> = super::library::list(&root).unwrap().entries.into_iter().map(Entry::row).collect();
+    for (id, _, want) in cases {
+        let row = rows.iter().find(|row| row.file.starts_with(&format!("{id}/"))).unwrap_or_else(|| panic!("no {id} row"));
+        assert_eq!(row.icon.size().width as f32, want, "{id}");
+        assert!(!row.wordmark, "{id}");
+        assert_eq!(row.initial.as_str(), id[..1].to_uppercase(), "{id}");
+    }
+}
+
+#[test]
+fn a_tile_without_a_picture_shows_an_initial_on_a_tint_that_its_name_keeps() {
+    use pengvin_gui::slint::{ComponentHandle, Model};
+
+    let cases = [("Photo Mode", "P"), ("  über menu", "Ü"), ("3D Radar", "3"), ("[ES] Traductor", "E"), ("!!!", "")];
+    for (title, want) in cases {
+        assert_eq!(super::icon::initial(title), want, "{title:?}");
+    }
+
+    let _surface = pengvin_gui::Offscreen::new(64, 64).expect("offscreen window");
+    let window = super::super::AppWindow::new().unwrap();
+    let tints = window.global::<pengvin_gui::Ink>().get_tints().row_count();
+    let titles: Vec<String> = (0..64).map(|i| format!("Mod {i}")).collect();
+    let picked: std::collections::HashSet<_> = titles.iter().map(|title| super::icon::tint(title)).collect();
+    assert!(picked.iter().all(|&tint| usize::try_from(tint).is_ok_and(|tint| tint < tints)), "{picked:?} of {tints}");
+    assert_eq!(picked.len(), tints, "64 names leave a tint unused");
+    assert_eq!(super::icon::tint("PHOTO MODE"), super::icon::tint("photo mode"));
 }
 
 #[test]
@@ -181,8 +264,10 @@ fn a_finished_build_is_switched_on_once_and_a_failed_one_says_why() {
 
     // Failed: nothing is switched on, and the page says why.
     app.mods_ui().set_build_busy(true);
+    app.mods_ui().set_working("Building Cheat Menu…".into());
     app.mod_built(menu, &root, Err("Cheat Menu did not build.".into()));
     assert!(!app.mods_ui().get_build_busy());
+    assert!(app.mods_ui().get_working().is_empty(), "the page's foot still says it builds");
     assert_eq!(app.app().get_message().as_str(), "Cheat Menu did not build.");
     assert!(!switched_on(&root, "cheat-menu"));
 
@@ -203,24 +288,55 @@ fn a_finished_build_is_switched_on_once_and_a_failed_one_says_why() {
 }
 
 #[test]
+fn updates_are_read_from_the_checkout_the_kept_answers_came_from() {
+    use super::offer::Refusals;
+    use crate::mod_builds::{SPECS, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    let checkout = home.path().join("build");
+    // (where this program builds mods from, the checkout updates are read from, whether every mod
+    // can be built, when that is known without asking the checkout)
+    let cases: [(Result<Option<Source>, String>, Option<&std::path::Path>, Option<bool>); 3] = [
+        (Ok(Some(Source::installer(checkout.clone()))), Some(&checkout), None),
+        (Ok(None), None, Some(true)),
+        (Err("No source here.".into()), None, Some(false)),
+    ];
+    for (source, want, builds) in cases {
+        let refusals = Refusals::of(&root, &source);
+        assert_eq!(refusals.checkout(), want, "{:?}", source.as_ref().err());
+        if let Some(builds) = builds {
+            assert!(SPECS.iter().all(|spec| refusals.builds(spec) == builds), "{:?}", source.as_ref().err());
+        }
+    }
+}
+
+#[test]
 fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
-    use super::offer::{Offer, read};
+    use super::offer::{Offer, Refusals, read};
 
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("mods");
     std::fs::create_dir_all(&root).unwrap();
     let rows = |source: Result<Option<crate::mod_builds::Source>, String>| {
-        read(&root, &source).into_iter().map(Offer::row).collect::<Vec<_>>()
+        read(&root, &Refusals::of(&root, &source)).into_iter().map(Offer::row).collect::<Vec<_>>()
     };
 
     let offered = rows(Ok(None));
     let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
     assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"]);
-    assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.contains("Switching it on builds it first")), "{offered:?}");
+    // Nothing is wrong with one that only needs building: it says what switching it on means.
+    assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.is_empty() && !row.note.is_empty()), "{offered:?}");
 
     let another_build = "PengVIn's source checkout holds another build. Update PengVIn, then try again.";
     let refused = rows(Err(another_build.into()));
-    assert!(refused.iter().all(|row| !row.switchable && row.problem == another_build), "{refused:?}");
+    assert!(refused.iter().all(|row| !row.switchable && row.problem == another_build && row.note.is_empty()), "{refused:?}");
+
+    // Each shows its own icon before it is built, whether or not it can be; Kerosene its banner's letter.
+    for row in offered.iter().chain(&refused) {
+        assert!(row.icon.size().width > 0, "{}: no icon", row.file);
+        assert_eq!(row.wordmark, row.file == "/kerosene", "{}", row.file);
+    }
 
     // Each in the folder, switched off: offered no more.
     std::fs::create_dir_all(root.join("villain-wear")).unwrap();
@@ -232,6 +348,78 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
     std::fs::write(root.join("libwasted_extender.so"), b"").unwrap();
     let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
     assert_eq!(files, ["/cheat-menu", "/spotify-radio", "/radio-volume"]);
+}
+
+#[test]
+fn the_page_counts_and_names_the_mods_in_the_folder_not_the_ones_it_would_build() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use pengvin_gui::slint::Model;
+    use pengvin_loader::mods::save_enabled_override;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("config.toml");
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.mods.borrow_mut().source = Some(Ok(()));
+    // The packages in the folder, the ones switched on -> (installed, on, the one on's title).
+    let cases: [(&str, &[(&str, &str)], &[&str], (i32, i32, &str)); 4] = [
+        ("an empty folder", &[], &[], (0, 0, "")),
+        ("one off", &[("photo", "Photo Mode")], &[], (1, 0, "")),
+        ("one on", &[("photo", "Photo Mode"), ("cheat-menu", "Cheat Menu")], &["cheat-menu"], (2, 1, "Cheat Menu")),
+        ("two on", &[("photo", "Photo Mode"), ("cheat-menu", "Cheat Menu")], &["photo", "cheat-menu"], (2, 2, "")),
+    ];
+    for (i, (case, packages, on, want)) in cases.into_iter().enumerate() {
+        let root = home.path().join(format!("mods-{i}"));
+        std::fs::create_dir_all(&root).unwrap();
+        for (id, name) in packages {
+            package(&root, id, name);
+        }
+        for id in on {
+            save_enabled_override(&root, id, true).unwrap();
+        }
+        std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+        app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+        app.fill_mods_now();
+        let ui = app.mods_ui();
+        assert!(ui.get_items().iter().any(|row| row.offered), "{case}: nothing offered");
+        assert_eq!((ui.get_installed_count(), ui.get_enabled_count(), ui.get_enabled_name().as_str()), want, "{case}");
+    }
+}
+
+#[test]
+fn refresh_waits_for_a_build_and_asks_again_what_a_build_lacks() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use super::offer::Refusals;
+    use pengvin_gui::slint::Model;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("mods");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", root.display())).unwrap();
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    app.state.borrow_mut().config = Some(file.clone());
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    let problems = || app.mods_ui().get_items().iter().filter(|row| row.offered).map(|row| row.problem.to_string()).collect::<Vec<_>>();
+
+    // What was asked before is kept: the read asks nothing.
+    app.mods.borrow_mut().refusals = Some(Refusals::of(&root, &Err("asked before".into())));
+    app.fill_mods_now();
+    assert!(problems().iter().all(|why| why == "asked before"), "{:?}", problems());
+
+    // Refresh during a build reads nothing and keeps the answers.
+    app.mods_ui().set_build_busy(true);
+    app.mods_ui().invoke_refresh();
+    assert!(!app.mods_ui().get_busy(), "a read started during a build");
+    assert!(app.mods.borrow().refusals.is_some());
+
+    // Refresh after it asks again.
+    app.mods_ui().set_build_busy(false);
+    app.mods_ui().invoke_refresh();
+    assert!(app.mods_ui().get_busy(), "no read started");
+    app.fill_mods_now();
+    assert!(problems().iter().all(|why| why != "asked before"), "{:?}", problems());
 }
 
 #[test]
@@ -376,6 +564,60 @@ fn the_page_shows_the_chosen_mods_readme_and_keeps_its_place_until_the_file_chan
 }
 
 #[test]
+fn a_mods_own_pictures_show_in_a_row_with_its_readme_and_the_mods_folders_do_not() {
+    use super::super::{AppWindow, Preferences, Snapshot, assemble};
+    use super::kerosene::tests::library;
+    use pengvin_gui::slint::Model;
+
+    let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
+    let home = tempfile::tempdir().unwrap();
+    let mods = home.path().join("mods");
+    let png = |path: std::path::PathBuf, width, height| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::GrayImage::new(width, height).save(path).unwrap();
+    };
+    let shots = package(&mods, "shots", "Shots");
+    std::fs::write(mods.join("shots/README.md"), "one").unwrap();
+    png(mods.join("shots/images/a.png"), 4, 4);
+    png(mods.join("shots/images/b.png"), 2, 4);
+    png(mods.join("shots/images/c.png"), 4, 2);
+    png(mods.join("shots/images/d.png"), 1, 4);
+    let alone = package(&mods, "alone", "Alone");
+    std::fs::write(mods.join("alone/README.md"), "one").unwrap();
+    png(mods.join("alone/images/a.png"), 3, 2);
+    // A README that can't be read.
+    let unread = package(&mods, "unread", "Unread");
+    std::fs::create_dir(mods.join("unread/README.md")).unwrap();
+    png(mods.join("unread/images/a.png"), 1, 1);
+    std::fs::write(mods.join("Menu.so"), library("Menu", "PengVIn")).unwrap();
+    std::fs::write(mods.join("Menu.md"), "one").unwrap();
+    png(mods.join("images/a.png"), 1, 1);
+    let app = assemble(AppWindow::new().unwrap(), Preferences::fresh(home.path().join("gui.json")), None, None, None);
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, format!("[title]\nmods = '{}'\n", mods.display())).unwrap();
+    app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+    let ui = app.mods_ui();
+    app.fill_mods_now();
+    // (row, where each picture starts at a height of one, the row's length, the longest two side by side)
+    let cases = [
+        (shots.as_str(), vec![0.0, 1.0, 1.5, 3.5], 3.75, 2.5),
+        (unread.as_str(), vec![], 0.0, 0.0),
+        (alone.as_str(), vec![0.0], 1.5, 1.5),
+        ("Menu.so", vec![], 0.0, 0.0),
+        (shots.as_str(), vec![0.0, 1.0, 1.5, 3.5], 3.75, 2.5),
+    ];
+    for (row, starts, span, pair) in cases {
+        ui.set_zoomed(0);
+        ui.set_featured(1);
+        ui.set_chosen(app.mods.borrow().all.iter().find(|entry| entry.file == row).unwrap().clone());
+        app.show_readme(true);
+        let shown: Vec<f32> = ui.get_gallery().iter().map(|picture| picture.start).collect();
+        assert_eq!((shown, ui.get_gallery_span(), ui.get_gallery_pair()), (starts, span, pair), "{row}");
+        assert_eq!((ui.get_zoomed(), ui.get_featured()), (-1, 0), "{row}: the larger picture closes and the first shows large");
+    }
+}
+
+#[test]
 fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
@@ -417,6 +659,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use crate::mod_browser::{Catalog, CatalogSnapshot, SourceKind};
     use pengvin_gui::BrowserStatus;
+    use pengvin_gui::slint::ComponentHandle;
     use pengvin_gui::slint::Model;
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
@@ -431,7 +674,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     app.mods.borrow_mut().source = Some(Ok(()));
     app.fill_mods_now();
 
-    let catalog = Catalog::parse(r#"{
+    let catalog = Catalog::parse(&r#"{
         "schema": 1,
         "branch": "mods",
         "updated": "2026-12-16",
@@ -461,6 +704,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
                 "path": "palmshift",
                 "workspace": false,
                 "requires": ["vise"],
+                "icon": "ICON",
                 "prebuilt": {
                     "repo": "Piixell/Palmshift",
                     "tag": "v0.1.1",
@@ -470,7 +714,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
                 }
             }
         ]
-    }"#).unwrap();
+    }"#.replace("ICON", &svg(24))).unwrap();
 
     let snapshot = CatalogSnapshot::builtin(
         SourceKind::Radicle,
@@ -511,18 +755,45 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     assert_eq!(ui.get_browser_required_by().row_count(), 1);
     assert!(!ui.get_browser_has_installed_dependents());
 
-    // Simulate both mods installed and check reverse-dependent warning + removal.
+    // VISE put in the folder by hand, Palmshift installed from Browse: both installed, and the
+    // dependent's warning shows.
     package(&root, "vise", "VISE");
     package(&root, "palmshift", "Palmshift");
+    installed_from_browse(&root, "palmshift");
     app.refresh_browser_statuses();
     app.show_browser(Some("vise".into()));
     assert_eq!(ui.get_browser_chosen().status, BrowserStatus::Installed);
     assert!(ui.get_browser_has_installed_dependents());
 
-    app.browser_remove("palmshift");
+    // Browse offers to remove only what it installed, and asks first.
+    app.ui.show().unwrap();
+    app.app().set_page(pengvin_gui::Page::Mods);
+    ui.set_browsing(true);
+    let remove = || pengvin_gui::navigation::activate(&app.ui, "Remove");
+    assert!(!ui.get_browser_chosen().managed && remove().is_err(), "Remove offered for a folder put there by hand");
+    app.browser_select_id("palmshift");
+    assert!(ui.get_browser_chosen().managed);
+    remove().unwrap();
+    assert!(root.join("palmshift").exists(), "removed without asking");
+    remove().unwrap();
     assert!(!root.join("palmshift").exists());
     app.show_browser(Some("vise".into()));
     assert!(!ui.get_browser_has_installed_dependents());
+    assert!(root.join("vise").exists());
+
+    // An installed mod has the tile of its row on the Installed list; one that is not, the icon
+    // its catalog gives it.
+    std::fs::write(root.join("vise/icon.svg"), svg(16)).unwrap();
+    app.fill_mods_now();
+    let tiles: Vec<_> = ui.get_browser_items().iter().map(|row| (row.id.to_string(), row.icon.size().width, row.initial.to_string())).collect();
+    assert_eq!(tiles, [("vise".to_owned(), 16, "V".to_owned()), ("palmshift".to_owned(), 24, "P".to_owned())]);
+
+    // A catalog icon that is missing, too long or no picture leaves the initial.
+    let too_long = svg(24).replace("<rect", &format!("<!--{}--><rect", " ".repeat(64 << 10)));
+    for (case, icon) in [("none", String::new()), ("too long", too_long), ("not a picture", "<svg".to_owned())] {
+        let shown = super::icon::Icon::from_catalog(&icon).map_or(0, |icon| icon.image().size().width);
+        assert_eq!(shown, 0, "{case}");
+    }
 }
 
 #[test]
@@ -600,7 +871,7 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
 
     // A bad link is refused without saving anything.
     app.browser_add_source("https://gitlab.com/a/b");
-    assert!(ui.get_browser_source_problem().contains("GitHub and Radicle"));
+    assert!(ui.get_browser_source_problem().contains("GitHub, GTAHub and Radicle"));
     assert!(!home.path().join("mod-sources.toml").exists());
 
     // A load leaves that problem as it is. A sources file that cannot be read is reported until a
@@ -610,7 +881,7 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
         app.browser_loaded(id, snapshot.clone(), file_problem.to_owned());
         ui.get_browser_source_problem().to_string()
     };
-    assert!(load(2, "").contains("GitHub and Radicle"));
+    assert!(load(2, "").contains("GitHub, GTAHub and Radicle"));
     assert_eq!(load(3, "mod-sources.toml could not be read"), "mod-sources.toml could not be read");
     assert_eq!(load(4, "mod-sources.toml could not be read"), "mod-sources.toml could not be read");
     assert_eq!(load(5, ""), "", "the file reads again");
@@ -668,7 +939,7 @@ fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is
     assert!(ui.get_browser_loading());
     app.mods.borrow_mut().browser.snapshot =
         Some(CatalogSnapshot::builtin(SourceKind::GitHub, String::new(), Catalog::default()));
-    app.browser_install("not-listed", InstallMode::PrebuiltPreferred);
+    app.browser_install("not-listed", Some(InstallMode::PrebuiltPreferred));
     assert!(!ui.get_build_busy());
 }
 

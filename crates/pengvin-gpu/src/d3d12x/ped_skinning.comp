@@ -1423,28 +1423,15 @@ void main() {
 
     // Stage 1: batch search in table(s4, 0x1c0), stride 0xb0
     uvec4 desc1c0 = loadDescTable(s4, 0x1c0u);
-#ifndef PED_NATIVE_TYPED
-    uint batchIdx = 0xffffffffu;
-    for (uint i = 0u; i < s7; ++i) {
-        uint curBatch = i + s6;
-        uint off = curBatch * 0xb0u + 64u;
-        uvec2 hdr = sBufLoad2(desc1c0, off);
-        if ((hdr.x <= tid) && ((hdr.x + hdr.y) > tid)) {
-            batchIdx = curBatch;
-            break;
-        }
-    }
-    if (batchIdx == 0xffffffffu) {
-        return;
-    }
-#else
+    // The raw_desc loads take the V# as a scalar operand: RADV reads it from the first active lane.
+    // A wave whose vertices span two batches would use one batch's heap descriptors for both, so
+    // the batches are walked with a wave-uniform batchIdx.
     for (uint i = 0u; i < s7; ++i) {
         uint batchIdx = i + s6;
         uint off = batchIdx * 0xb0u + 64u;
         uvec2 hdr = sBufLoad2(desc1c0, off);
         if (!(hdr.x <= tid && tid < hdr.x + hdr.y)) continue;
         if (batchIdx == 0xffffffffu) return;
-#endif
 
     // Stage 2: batch fields & mode decode
     RawBuf buf1c0 = makeRawBuf(desc1c0);
@@ -2200,8 +2187,6 @@ void main() {
         }
         formattedStore(outUavDesc, outIdx + 1u, uvec4(velWord), unskinned);
     }
-#ifdef PED_NATIVE_TYPED
         break;
     }
-#endif
 }

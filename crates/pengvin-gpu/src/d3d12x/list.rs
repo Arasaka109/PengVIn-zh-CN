@@ -1342,6 +1342,12 @@ fn list<'a>(this: This) -> &'a mut CommandList {
 }
 
 fn staging<'a>(this: This) -> &'a mut CommandList {
+    let l = accessed(this);
+    l.seg_work = true;
+    l
+}
+
+fn accessed<'a>(this: This) -> &'a mut CommandList {
     let list = unsafe { &mut *(this as *mut CommandList) };
     if pengvin_probe::ON {
         list.called();
@@ -2711,6 +2717,14 @@ impl CommandList {
         {
             return;
         }
+        if !mesh && self.rtv_count == 1 && self.viewport_count == 1
+            && let Some(target) = self.rtvs[0]
+            && matches!(target.dxgi_format, 27..=29)
+            && let Some(image) = target.native
+            && let DrawCall::Indexed { count, instances: 1, .. } = call
+        {
+            super::floating_ui::draw(pso, image, self.viewports[0], self.graphics_user[8], self.vertex_buffers[0], count);
+        }
         if mesh && vk.mesh_via_compute() {
             self.draw_stream(vk, pso, call, quad_mask);
             return;
@@ -3341,6 +3355,16 @@ impl CommandList {
         self.kind == 3 && backend::get().is_some_and(|vk| vk.copies_on_dma())
     }
 
+    fn try_leading_wait(&mut self, gate: Gate) -> bool {
+        if self.seg_work {
+            return false;
+        }
+        // Keep the first buffer behind the wait instead of cutting off an empty buffer.
+        self.seg_work = true;
+        self.gates.push((0, Hold::Memory(gate)));
+        true
+    }
+
     fn gate(&mut self, gate: Gate) -> bool {
         if self.cmd == 0 {
             return false;
@@ -3900,7 +3924,8 @@ extern "win64" fn descriptor_heaps(this: This, n: u32, heaps_ptr: *const This) {
     if heaps_ptr.is_null() {
         return;
     }
-    let l = staging(this);
+    // Selecting heaps only changes CPU state, so a wait can still lead the list.
+    let l = accessed(this);
     let heaps = unsafe { std::slice::from_raw_parts(heaps_ptr, n as usize) };
     let mut changed = false;
     for &h in heaps {
@@ -5490,6 +5515,58 @@ mod shadow_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_leading_memory_wait_keeps_previous_lists_before_the_gate() {
+        use super::*;
+
+        let sampler = [[1, 1, 1, 0], [0x1_0000, 0, 16, 0]];
+        let mut heap = std::ptr::null();
+        assert_eq!(
+            heap::create_heap(std::ptr::null(), sampler.as_ptr(), &object::IUNKNOWN, &mut heap),
+            S_OK
+        );
+        let mut l = CommandList::new_boxed(0);
+        l.closed = false;
+        l.cmd = 0x2850_0001;
+        l.opened.push((l.cmd, 0));
+        let this = std::ptr::from_mut(&mut *l).cast();
+        descriptor_heaps(this, 1, &heap);
+        commands::wait64(this, 0x2000, 3, 5, 0);
+        l.closed = true;
+        object::release_through_table(heap);
+
+        let mut batch = vec![0x2850_0000];
+        let mut before = Vec::new();
+        append_recording(std::ptr::from_ref(&*l).cast(), &mut batch, |cmds, hold| {
+            let Hold::Memory(gate) = hold else { panic!("expected memory gate") };
+            before.push((cmds, gate));
+        });
+        assert_eq!(before, [(vec![0x2850_0000], Gate::new(0x2000, 3, 5, u64::MAX, true).unwrap())]);
+        assert_eq!(batch, [l.cmd]);
+    }
+
+    #[test]
+    fn a_memory_wait_after_list_work_does_not_take_the_leading_path() {
+        use super::*;
+
+        let mut l = CommandList::new_boxed(0);
+        l.closed = false;
+        l.cmd = 0x2850_0002;
+        l.opened.push((l.cmd, 0));
+        let this = std::ptr::from_mut(&mut *l).cast();
+        dispatch(this, 1, 1, 1);
+        commands::wait64(this, 0x2000, 3, 5, 0);
+        l.closed = true;
+
+        let mut batch = vec![0x2850_0000];
+        let mut splits = Vec::new();
+        append_recording(std::ptr::from_ref(&*l).cast(), &mut batch, |cmds, hold| {
+            splits.push((cmds, hold));
+        });
+        assert!(splits.is_empty());
+        assert_eq!(batch, [0x2850_0000, l.cmd]);
+    }
+
     #[test]
     fn a_recycled_upload_keeps_the_mesh_count_null_after_gpu_output() {
         let (output_bytes, table_bytes) = (4096 + 12, 86 * 48);

@@ -50,6 +50,9 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 
 const WILL_LOOP: u32 = 0x80;
 
+const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+const TENEBRAE_LUX_OPENING: (u32, u32, u32) = (2560, 1440, 2177);
+
 const NAMES: [&str; 9] = [
     "BinkClose",
     "BinkWait",
@@ -155,10 +158,12 @@ fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie) -> bool 
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
         let mode = MODE.load(Ordering::Relaxed);
+        let shape = (m.width, m.height, m.frames);
         let skip = if mode == SkipBink::Intro as u8 {
-            !looping && (m.width, m.height, m.frames) == (3840, 2160, 450)
+            !looping && shape == INTRO
         } else {
-            m.frames > 0 && (!looping || mode == SkipBink::All as u8)
+            let asked = !looping || mode == SkipBink::All as u8;
+            m.frames > 0 && asked && shape != TENEBRAE_LUX_OPENING
         };
         tracing::info!(
             width = m.width,

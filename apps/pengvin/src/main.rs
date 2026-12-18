@@ -31,6 +31,8 @@ mod settings;
 mod setup;
 mod shaders;
 mod slot2;
+#[cfg(feature = "launcher")]
+mod space;
 mod stream_pager;
 mod shadows;
 mod title;
@@ -341,7 +343,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         #[cfg(feature = "launcher")]
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
-                .and_then(|prefs| install::update(&run::Reporter::new(false), prefs.update_channel(), None))
+                .and_then(|prefs| {
+                    install::update(&run::Reporter::new(false), prefs.update_channel(), None, prefs.clean_builds())
+                })
                 .map(|updated| match updated {
                     install::Updated::To(commit) => println!("update: commit {commit} is installed"),
                     install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),

@@ -1,4 +1,4 @@
-import { TextField, Ink, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { TextField, Ink, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
 // Kerosene's own settings.ini, for its row: the choices and what each is now.
@@ -40,9 +40,15 @@ export struct BrowserMod {
     status: BrowserStatus,
     // The added source that lists it; empty for PengVIn's own catalog.
     origin: string,
+    // Installed by Browse, which may then update, reinstall or remove it; not a folder put there by hand.
+    managed: bool,
+    // Installed by Browse from another source than the one listing it now: Browse may only remove it.
+    other-source: bool,
+    // Its tile, as an installed mod's.
+    icon: image, wordmark: bool, initial: string, tint: int,
 }
 
-// A catalog or mod source: PengVIn's own catalog, or a GitHub/Radicle link the user added.
+// A catalog or mod source: PengVIn's own catalog, or a GitHub, GTAHub or Radicle link the user added.
 export struct BrowserSource {
     key: string,
     label: string,
@@ -68,6 +74,13 @@ export struct ModEntry {
     network: bool,
     // Under its title in the list: its author, or what kind of mod it is when it has none or has a problem.
     caption: string,
+    // What switching it on means, when nothing is wrong with it.
+    note: string,
+    // What updating it changes, when a later version of it is available.
+    update: string,
+    // Its tile in the list: its icon (Kerosene's banner, a wordmark, cut to its first letter), else
+    // its initial on one of Ink.tints.
+    icon: image, wordmark: bool, initial: string, tint: int,
 }
 
 // One part of a mod's README, as readme.rs reads it.
@@ -86,6 +99,9 @@ export struct ReadmeBlock {
     plain: string,
 }
 
+// One of a mod's own pictures, in a row of them: where the ones before it end, at a height of one.
+export struct ModPicture { picture: image, start: float }
+
 export global Mods {
     in property <string> folder;
     // The open profile names the folder itself, so it can also stop naming it.
@@ -97,9 +113,13 @@ export global Mods {
     in property <bool> assets-busy;
     // A mod switched on is being built: nothing starts, and nothing else is switched, until it is.
     in property <bool> build-busy;
+    // What that build or install is doing, for the page's foot.
+    in property <string> working;
     in property <[ModEntry]> items;
     in-out property <ModEntry> chosen;
     in property <int> enabled-count;
+    // The title of the mod that is on, when only one is.
+    in property <string> enabled-name;
     in property <int> installed-count;
     // The mods folder holds no mod.
     in property <bool> no-files;
@@ -109,12 +129,22 @@ export global Mods {
     // The chosen mod's README, in place of its description.
     in property <[ReadmeBlock]> readme;
     in-out property <length> scrolled;
+    // The chosen mod's own pictures, their row's length at a height of one, and the longest two side by side.
+    in property <[ModPicture]> gallery;
+    in property <float> gallery-span;
+    in property <float> gallery-pair;
+    // The picture shown larger, or -1.
+    in-out property <int> zoomed: -1;
+    // The first of the two pictures shown large in the detail.
+    in-out property <int> featured;
     callback chose();
     callback open-link(string);
     callback filter();
     callback install();
     callback refresh();
     callback toggle(string, bool);
+    // Updates the row with this file to the later version it has.
+    callback update(string);
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
@@ -126,7 +156,7 @@ export global Mods {
     callback set-menu-key(string, string);
     callback set-menu-pad(string, int, string);
     callback open-settings(string);
-    // Community Mod Browser state (Radicle for public, GitHub for devs).
+    // Community Mod Browser state (GTAHub for public, GitHub for devs).
     in-out property <bool> browsing;
     in property <string> browser-source;
     in property <string> browser-commit;
@@ -148,8 +178,9 @@ export global Mods {
     callback browser-select-id(string);
     callback browser-install(string);
     callback browser-install-source(string);
+    callback browser-update(string);
     callback browser-remove(string);
-    // Sources: extra catalogs or single mods added by GitHub or Radicle link.
+    // Sources: extra catalogs or single mods added by GitHub, GTAHub or Radicle link.
     in-out property <bool> browser-sources-open;
     in property <[BrowserSource]> browser-sources;
     in-out property <string> browser-source-input;
@@ -157,9 +188,33 @@ export global Mods {
     in property <int> browser-added-count;
     callback browser-add-source(string);
     callback browser-remove-source(string);
+    // The mod whose removal waits for a second click, or "".
+    in-out property <string> browser-removing;
 }
 
 component Rule inherits Rectangle { height: 1px; background: Ink.line; }
+
+// A mod's tile in a list.
+component ModIcon inherits Rectangle {
+    in property <image> icon;
+    in property <bool> wordmark;
+    in property <string> initial;
+    in property <int> tint;
+    property <bool> drawn: root.icon.width > 0;
+    property <color> hue: Ink.tints[root.tint];
+    width: 40px; height: 40px; border-radius: 9px; clip: true;
+    background: root.wordmark && root.drawn ? Ink.control-hover : root.drawn ? transparent : root.hue.transparentize(78%);
+    if root.wordmark && root.drawn: Image {
+        width: 30px; height: 35px; source: root.icon; image-fit: contain;
+        source-clip-width: Math.min(self.source.width, Math.round(self.source.height * 0.71));
+    }
+    if !root.wordmark && root.drawn: Image { width: 100%; height: 100%; source: root.icon; image-fit: cover; }
+    if !root.drawn: Text {
+        text: root.initial; font-size: 19px; font-weight: Ink.bold;
+        color: Ink.theme == Theme.light ? root.hue.darker(35%) : root.hue.brighter(25%);
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
 component ModRow inherits Rectangle {
     in property <ModEntry> entry;
     in property <bool> editable;
@@ -182,24 +237,25 @@ component ModRow inherits Rectangle {
         HorizontalLayout {
             padding-left: 14px; padding-right: 14px; spacing: Ink.space-3;
             VerticalLayout { alignment: center;
-                Rectangle { width: 40px; height: 40px; border-radius: 9px;
-                    background: Ink.control-hover;
-                    // Kerosene's banner, cut to its first letter.
-                    if root.entry.kerosene && root.entry.settings.banner.width > 0: Image {
-                        width: 30px; height: 35px; source: root.entry.settings.banner; image-fit: contain;
-                        source-clip-width: Math.min(self.source.width, Math.round(self.source.height * 0.71));
+                ModIcon { icon: root.entry.icon; wordmark: root.entry.wordmark; initial: root.entry.initial; tint: root.entry.tint;
+                    // Something is wrong: the alert over its tile.
+                    if root.entry.problem != "": Rectangle {
+                        x: parent.width - 18px; y: parent.height - 18px; width: 18px; height: 18px; border-radius: 5px;
+                        background: Ink.raised;
+                        Glyph { name: "alert"; colour: Ink.warn; width: 13px; height: 13px; }
                     }
-                    if !root.entry.kerosene || root.entry.settings.banner.width == 0: Glyph {
-                        name: root.entry.problem != "" ? "alert" : root.entry.offered ? "layers" : "box";
-                        colour: root.entry.problem != "" ? Ink.warn : root.selected ? Ink.accent : Ink.muted;
-                        width: 21px; height: 21px;
+                    // A later version: the download over its tile.
+                    if root.entry.problem == "" && root.entry.update != "": Rectangle {
+                        x: parent.width - 18px; y: parent.height - 18px; width: 18px; height: 18px; border-radius: 5px;
+                        background: Ink.raised;
+                        Glyph { name: "download"; colour: Ink.accent; width: 13px; height: 13px; }
                     }
                 }
             }
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 4px;
                 Text { text: root.entry.title; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
                 Caption { text: root.entry.caption;
-                    color: root.entry.problem != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
+                    color: root.entry.problem != "" ? Ink.warn-text : root.entry.update != "" ? Ink.accent : Ink.muted; wrap: no-wrap; overflow: elide; }
                 if root.entry.last-load != "": Caption { text: root.entry.last-load;
                     color: root.entry.load-error != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
             }
@@ -222,7 +278,7 @@ component Library inherits Card {
         HorizontalLayout { height: 36px; padding-left: Ink.space-1; padding-right: Ink.space-1; spacing: Ink.space-2;
             SectionTitle { text: "Installed"; vertical-alignment: center; horizontal-stretch: 1; }
             IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: "Refresh list";
-                enabled: !Mods.busy; activate => { Mods.refresh(); } }
+                enabled: !Mods.busy && !Mods.build-busy; activate => { Mods.refresh(); } }
         }
         if Mods.installed-count > 4 || Mods.query != "": TextField {
             label: "Search mods"; placeholder: "Search by mod, author or API";
@@ -231,7 +287,7 @@ component Library inherits Card {
         }
         if Mods.items.length == 0 || (Mods.no-files && Mods.query == ""): VerticalLayout {
             vertical-stretch: Mods.items.length == 0 ? 1 : 0; padding: 12px; alignment: start;
-            Caption { text: Mods.query != "" ? "No matching mods" : Mods.busy ? "Reading mods…" : Mods.folder == "" ? "No folder selected." : "No mods found."; }
+            Caption { text: Mods.query != "" ? "No matching mods" : Mods.busy ? "Reading mods…" : Mods.folder == "" ? "No folder selected." : "Nothing installed yet."; }
         }
         if Mods.items.length > 0: ListView { vertical-stretch: 1; min-height: 85px;
             for item[i] in Mods.items: ModRow { entry: item; editable: root.editable;
@@ -256,8 +312,10 @@ component Library inherits Card {
 }
 
 component Hero inherits Rectangle {
-    // Lower over a README, to leave it the room.
-    min-height: 112px; max-height: Mods.chosen.readme != "" || Mods.readme.length > 0 ? 132px : 242px; vertical-stretch: 1;
+    // The most of the page's height it may take.
+    in property <length> room: 242px;
+    // Lower over a README, to leave it the room, and lower still in a short window.
+    min-height: 84px; max-height: min(root.room, Mods.chosen.readme != "" || Mods.readme.length > 0 ? 132px : 242px); vertical-stretch: 1;
     border-radius: Ink.card-radius; clip: true;
     background: @linear-gradient(112deg, #1e1125 0%, #391433 50%, #792143 100%);
     Image {
@@ -267,10 +325,12 @@ component Hero inherits Rectangle {
         colorize: #f95871; opacity: 0.74;
     }
     Rectangle { background: @linear-gradient(90deg, #1e1125 0%, #29112c99 52%, #380d2411 85%); }
-    property <image> banner: Mods.chosen.kerosene ? Mods.chosen.settings.banner : @image-url("");
+    // Kerosene's banner, also before it is built.
+    property <image> banner: Mods.chosen.kerosene ? Mods.chosen.settings.banner : Mods.chosen.wordmark ? Mods.chosen.icon : @image-url("");
     if root.banner.width > 0: Image {
         x: 28px; y: (parent.height - self.height - 27px) / 2;
-        width: min(parent.width * 0.5, (parent.height - 44px) * root.banner.width / root.banner.height);
+        // No taller over a mod without a README than over one with it.
+        width: min(parent.width * 0.5, min(parent.height - 44px, 88px) * root.banner.width / root.banner.height);
         height: self.width * root.banner.height / root.banner.width;
         source: root.banner; image-fit: contain;
         accessible-role: text; accessible-label: Mods.chosen.title;
@@ -363,9 +423,121 @@ component ReadmePart inherits Rectangle {
     }
 }
 
+// A round button over the pictures that moves them along by one.
+component Step inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    callback activate();
+    width: 40px; height: 40px; border-radius: self.height / 2;
+    background: touch.has-hover ? #000000d8 : #000000a8;
+    border-width: 1px; border-color: #ffffff24;
+    Glyph { name: root.icon; colour: #ffffff; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.activate(); } }
+    accessible-role: button; accessible-label: root.label;
+    accessible-action-default => { root.activate(); }
+}
+
+// The chosen mod's pictures in a row, two at a time as large as fits and no taller than `limit`, the ones beside
+// them peeking in at the edges, and all of them small under it.
+component Showcase inherits VerticalLayout {
+    in property <length> limit;
+    in property <length> thumbnails;
+    property <int> last: Mods.gallery.length - 1;
+    // The first of the two shown large.
+    property <int> first: Math.max(0, Math.min(Mods.featured, root.last - 1));
+    property <length> gap: Ink.space-3;
+    property <length> tall: min(root.limit, (root.width - (root.last > 0 ? root.gap : 0px)) / max(0.01, Mods.gallery-pair));
+    property <length> length: Mods.gallery-span * root.tall + root.last * root.gap;
+    // Longer than the room for it, past rounding.
+    property <bool> longer: root.length > root.width + 0.5px;
+    property <ModPicture> second: Mods.gallery[Math.min(root.first + 1, root.last)];
+    // The middle of the two, as far from the row's start as it is.
+    property <length> middle: (Mods.gallery[root.first].start * root.tall + root.first * root.gap
+        + root.second.start * root.tall + Math.min(root.first + 1, root.last) * root.gap
+        + root.tall * root.second.picture.width / max(1, root.second.picture.height)) / 2;
+    // How far the row is moved left: the two in the middle, the row's ends at the edges, or a short row centred.
+    property <length> moved: !root.longer ? (root.length - root.width) / 2
+        : clamp(root.middle - root.width / 2, 0px, root.length - root.width);
+    spacing: Ink.space-3;
+    Rectangle {
+        height: root.tall; clip: true;
+        for shot[i] in Mods.gallery: Rectangle {
+            x: shot.start * root.tall + i * root.gap - root.moved; y: 0px;
+            animate x { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
+            width: root.tall * shot.picture.width / max(1, shot.picture.height); height: root.tall;
+            border-radius: Ink.card-radius; clip: true; background: Ink.well;
+            Image { width: 100%; height: 100%; source: shot.picture; image-fit: fill;
+                accessible-role: AccessibleRole.image; accessible-label: Mods.chosen.title; }
+            Rectangle { background: enlarge.has-hover ? #ffffff0c : transparent; }
+            Rectangle { border-radius: Ink.card-radius; border-width: 1px; border-color: #ffffff14; }
+            enlarge := TouchArea { mouse-cursor: pointer; clicked => { Mods.zoomed = i; } }
+            accessible-role: button; accessible-label: "Show larger";
+            accessible-action-default => { Mods.zoomed = i; }
+        }
+        if root.moved > 0.5px: Rectangle { x: 0px; width: 64px;
+            background: @linear-gradient(90deg, Ink.raised 0%, Ink.raised.transparentize(100%) 100%); }
+        if root.moved < root.length - root.width - 0.5px: Rectangle { x: parent.width - self.width; width: 64px;
+            background: @linear-gradient(90deg, Ink.raised.transparentize(100%) 0%, Ink.raised 100%); }
+        if root.longer && root.first > 0: Step {
+            x: Ink.space-3; y: (parent.height - self.height) / 2;
+            icon: "arrow-left"; label: "Previous picture";
+            activate => { Mods.featured = root.first - 1; }
+        }
+        if root.longer && root.first < root.last - 1: Step {
+            x: parent.width - self.width - Ink.space-3; y: (parent.height - self.height) / 2;
+            icon: "arrow-right"; label: "Next picture";
+            activate => { Mods.featured = root.first + 1; }
+        }
+    }
+    if root.last > 0: Rectangle {
+        property <length> tall: min(root.thumbnails, (self.width - root.last * Ink.space-2) / max(0.01, Mods.gallery-span));
+        height: self.tall;
+        for shot[i] in Mods.gallery: Rectangle {
+            property <bool> on: i == root.first || i == root.first + 1;
+            x: (parent.width - Mods.gallery-span * parent.tall - root.last * Ink.space-2) / 2 + shot.start * parent.tall + i * Ink.space-2;
+            y: 0px;
+            width: parent.tall * shot.picture.width / max(1, shot.picture.height); height: parent.tall;
+            border-radius: Ink.control-radius; clip: true; background: Ink.well;
+            Image { width: 100%; height: 100%; source: shot.picture; image-fit: fill; opacity: on || pick.has-hover ? 1 : 0.5; }
+            Rectangle { border-radius: Ink.control-radius; border-width: on ? 2px : 1px; border-color: on ? Ink.accent : Ink.line-soft; }
+            pick := TouchArea { mouse-cursor: pointer; clicked => { Mods.featured = i; } }
+            accessible-role: button; accessible-label: "Show this picture"; accessible-item-selected: on;
+            accessible-action-default => { Mods.featured = i; }
+        }
+    }
+}
+
+// One of the chosen mod's pictures over the page, as large as fits and at most twice its size.
+component PictureView inherits Rectangle {
+    property <image> shown: Mods.gallery[Mods.zoomed].picture;
+    background: #00000099;
+    TouchArea { clicked => { Mods.zoomed = -1; } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { Mods.zoomed = -1; return accept; }
+            if event.text == Key.LeftArrow { Mods.zoomed = Math.max(0, Mods.zoomed - 1); Mods.featured = Math.max(0, Math.min(Mods.zoomed, Mods.gallery.length - 2)); return accept; }
+            if event.text == Key.RightArrow { Mods.zoomed = Math.min(Mods.gallery.length - 1, Mods.zoomed + 1); Mods.featured = Math.max(0, Math.min(Mods.zoomed, Mods.gallery.length - 2)); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(root.shown.width * 2px, parent.width - 72px, (parent.height - 72px) * root.shown.width / max(1, root.shown.height)) / 1px) * 1px;
+        height: round(self.width * root.shown.height / max(1, root.shown.width) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: Ink.well; border-radius: Ink.card-radius; clip: true;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        Image { width: 100%; height: 100%; source: root.shown; image-fit: fill;
+            accessible-role: AccessibleRole.image; accessible-label: Mods.chosen.title; }
+    }
+}
+
 component Detail inherits Card {
     in property <bool> editable;
     property <KeroseneSettings> kerosene: Mods.chosen.settings;
+    // Wide enough for the pictures beside the settings and the README.
+    property <bool> beside: Mods.gallery.length > 0 && view.visible-width >= 860px + Ink.space-6 + 400px + Ink.space-4;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 32px;
             SectionTitle { text: Mods.chosen.offered ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide;
@@ -375,7 +547,13 @@ component Detail inherits Card {
             if Mods.chosen.kerosene && root.kerosene.file: VerticalLayout { alignment: center;
                 TextLink { label: "Open settings.ini"; activate => { Mods.open-settings(Mods.chosen.file); } }
             }
-            VerticalLayout { alignment: center;
+            if Mods.chosen.update != "": Action {
+                label: "Update"; icon: "download"; kind: ActionKind.primary; target-height: 32px;
+                enabled: root.editable && !Mods.build-busy;
+                activate => { Mods.update(Mods.chosen.file); }
+            }
+            // A mod PengVIn has yet to build is neither: its row's switch builds it.
+            if !Mods.chosen.offered: VerticalLayout { alignment: center;
                 Pill { label: Mods.chosen.enabled ? "Enabled" : "Disabled";
                     variant: Mods.chosen.enabled ? PillVariant.ok : PillVariant.accent; }
             }
@@ -388,13 +566,20 @@ component Detail inherits Card {
             view := ScrollView {
                 content-width: self.visible-width;
                 content-y <=> Mods.scrolled;
-                VerticalLayout { alignment: start; spacing: 14px; padding-right: Ink.space-4;
+                HorizontalLayout { spacing: Ink.space-6; padding-right: Ink.space-4;
+                VerticalLayout { alignment: start; spacing: 14px;
+                    min-width: root.beside ? 860px : 0px; max-width: root.beside ? 860px : 100000px;
+                    if Mods.chosen.update != "": HorizontalLayout { spacing: Ink.space-3;
+                        VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.accent; } }
+                        BodyText { text: Mods.chosen.update; vertical-alignment: center; horizontal-stretch: 1; }
+                    }
                     if Mods.chosen.last-load != "": BodyText {
                         text: Mods.chosen.load-error != "" ? Mods.chosen.last-load + ": " + Mods.chosen.load-error : Mods.chosen.last-load;
                         color: Mods.chosen.load-error != "" ? Ink.warn-text : Ink.muted; }
-                    if Mods.chosen.problem != "" || (Mods.chosen.description != "" && Mods.readme.length == 0): BodyText {
-                        text: Mods.chosen.problem != "" ? Mods.chosen.problem : Mods.chosen.description;
-                        color: Mods.chosen.problem != "" ? Ink.warn-text : Mods.chosen.offered ? Ink.text : Ink.muted; }
+                    if Mods.chosen.description != "" && Mods.readme.length == 0: BodyText {
+                        text: Mods.chosen.description; color: Mods.chosen.offered ? Ink.text : Ink.muted; }
+                    if Mods.chosen.problem != "": BodyText { text: Mods.chosen.problem; color: Ink.warn-text; }
+                    if Mods.chosen.note != "": BodyText { text: Mods.chosen.note; color: Ink.muted; }
                     if Mods.chosen.network: HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "globe"; colour: Ink.muted; } }
                         Caption { text: "Uses the internet."; vertical-alignment: center; horizontal-stretch: 1; }
@@ -417,7 +602,8 @@ component Detail inherits Card {
                         }
                         VerticalLayout { alignment: center;
                             TextLink {
-                                label: Mods.chosen.styles == StylePack.outdated ? "Update"
+                                // Beside the mod's own Update, this one names the styles it updates.
+                                label: Mods.chosen.styles == StylePack.outdated ? (Mods.chosen.update != "" ? "Update styles" : "Update")
                                     : Mods.chosen.styles == StylePack.current ? "Reinstall"
                                     : Mods.chosen.styles == StylePack.external ? "Install here"
                                     : Mods.chosen.styles == StylePack.other ? "Replace" : "Download";
@@ -426,7 +612,8 @@ component Detail inherits Card {
                             }
                         }
                     }
-                    if Mods.chosen.kerosene: VerticalLayout { spacing: 4px;
+                    // As wide as the README under it, so a label stays near its choice.
+                    if Mods.chosen.kerosene: VerticalLayout { spacing: 4px; max-width: 860px;
                         SettingLine { icon: "sliders"; title: "Language";
                             VerticalLayout { alignment: center;
                                 Select { width: 232px; enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
@@ -454,12 +641,14 @@ component Detail inherits Card {
                         }
                     }
                     if (Mods.chosen.kerosene || Mods.chosen.offered || Mods.chosen.folder != "") && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
+                    if !root.beside && Mods.gallery.length > 0: Showcase { max-width: 860px;
+                        limit: clamp(view.visible-height * 0.75, 220px, 340px); thumbnails: 72px; }
                     readme := FocusScope {
                         max-width: 860px;
                         enabled: Mods.readme.length > 0 && body.end < 0px;
                         focus-gained(reason) => {
                             if reason == FocusReason.pointer-click { Ink.focus-visible = false; Ink.controller-active = false; }
-                            else if self.y + view.content-y > view.visible-height / 2 { body.scroll-to(-self.y); }
+                            else if readme.y + view.content-y > view.visible-height / 2 { body.scroll-to(-readme.y); }
                         }
                         key-pressed(event) => {
                             if event.text == Key.UpArrow { body.scroll-to(view.content-y + 60px); return accept; }
@@ -475,9 +664,13 @@ component Detail inherits Card {
                         }
                     }
                 }
+                if root.beside: VerticalLayout { alignment: start; horizontal-stretch: 1;
+                    Showcase { limit: view.visible-height * 0.66; thumbnails: 96px; }
+                }
+                }
             }
             if Ink.focus-visible && readme.has-focus: Rectangle {
-                x: -8px; width: parent.width + 16px;
+                x: -8px; width: readme.width + 16px;
                 y: max(0px, readme.y + view.content-y) - 6px; height: parent.height + 6px - self.y;
                 border-radius: Ink.control-radius; border-width: 2px; border-color: Ink.focus;
             }
@@ -506,15 +699,7 @@ component BrowserRow inherits Rectangle {
         HorizontalLayout {
             padding-left: 14px; padding-right: 14px; spacing: Ink.space-3;
             VerticalLayout { alignment: center;
-                Rectangle {
-                    width: 40px; height: 40px; border-radius: 9px;
-                    background: Ink.control-hover;
-                    Glyph {
-                        name: root.entry.status == BrowserStatus.installed ? "check" : (root.entry.category == "Runtime" || root.entry.category == "Framework") ? "layers" : "box";
-                        colour: root.entry.status == BrowserStatus.installed ? Ink.ok : root.entry.status == BrowserStatus.update ? Ink.warn : root.selected ? Ink.accent : Ink.muted;
-                        width: 20px; height: 20px;
-                    }
-                }
+                ModIcon { icon: root.entry.icon; wordmark: root.entry.wordmark; initial: root.entry.initial; tint: root.entry.tint; }
             }
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 3px;
                 HorizontalLayout { spacing: Ink.space-2;
@@ -617,13 +802,20 @@ component BrowserDetail inherits Card {
     property <bool> can-act: root.editable && !Mods.build-busy && Mods.folder != "";
     // An install waits for the sources being fetched, so it starts once they are in.
     property <bool> can-install: root.can-act && !Mods.browser-loading;
+    property <bool> asking: root.item.id != "" && Mods.browser-removing == root.item.id;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 44px;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 SectionTitle { text: root.item.id; overflow: elide; }
                 Caption { text: root.item.library; wrap: no-wrap; overflow: elide; }
             }
-            VerticalLayout { alignment: center;
+            if root.asking: BodyText { text: "Remove " + root.item.name + " from your mods folder?"; vertical-alignment: center; horizontal-stretch: 0; }
+            if root.asking: Action {
+                label: "Remove"; icon: "x"; kind: ActionKind.danger; enabled: root.can-act;
+                activate => { Mods.browser-remove(root.item.id); }
+            }
+            if root.asking: Action { label: "Cancel"; activate => { Mods.browser-removing = ""; } }
+            if !root.asking: VerticalLayout { alignment: center;
                 Pill {
                     label: root.item.status == BrowserStatus.installed ? "Installed"
                         : root.item.status == BrowserStatus.update ? "Update available"
@@ -633,28 +825,29 @@ component BrowserDetail inherits Card {
                         : PillVariant.accent;
                 }
             }
-            if root.item.status == BrowserStatus.available: Action {
+            if !root.asking && root.item.status == BrowserStatus.available: Action {
                 label: root.item.missing-deps-count > 0
                     ? "Install (+" + root.item.missing-deps-count + (root.item.missing-deps-count == 1 ? " dep)" : " deps)")
                     : "Install";
                 icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.id); }
             }
-            if root.item.status == BrowserStatus.update: Action {
+            if !root.asking && root.item.managed && root.item.status == BrowserStatus.update: Action {
                 label: "Update"; icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
-                activate => { Mods.browser-install(root.item.id); }
+                activate => { Mods.browser-update(root.item.id); }
             }
-            if root.item.status == BrowserStatus.installed: Action {
+            if !root.asking && root.item.managed && root.item.status == BrowserStatus.installed: Action {
                 label: "Reinstall"; icon: "refresh"; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.id); }
             }
-            if root.item.has-prebuilt && root.item.has-source: Action {
+            if !root.asking && root.item.has-prebuilt && root.item.has-source
+                && (root.item.managed || root.item.status == BrowserStatus.available): Action {
                 label: "Build from source"; icon: "code"; enabled: root.can-install;
                 activate => { Mods.browser-install-source(root.item.id); }
             }
-            if root.item.status != BrowserStatus.available: Action {
+            if !root.asking && (root.item.managed || root.item.other-source): Action {
                 label: "Remove"; icon: "x"; kind: ActionKind.danger; enabled: root.can-act;
-                activate => { Mods.browser-remove(root.item.id); }
+                activate => { Mods.browser-removing = root.item.id; }
             }
         }
         Rule {}
@@ -682,6 +875,14 @@ component BrowserDetail inherits Card {
                             vertical-alignment: center; horizontal-stretch: 1;
                         }
                     }
+                }
+                if root.item.other-source: BodyText {
+                    text: "It was installed from another source. Remove it to install this one.";
+                    color: Ink.muted;
+                }
+                if root.item.status != BrowserStatus.available && !root.item.managed && !root.item.other-source: BodyText {
+                    text: "It was put in your mods folder by hand, so Browse leaves it as it is.";
+                    color: Ink.muted;
                 }
                 if root.item.summary != "": BodyText { text: root.item.summary; font-weight: Ink.semibold; }
                 if root.item.description != "": BodyText { text: root.item.description; color: Ink.muted; }
@@ -717,7 +918,7 @@ component BrowserDetail inherits Card {
                             VerticalLayout { alignment: center; Glyph { name: "box"; colour: Ink.muted; } }
                             Text { text: "Required by"; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; }
                         }
-                        if Mods.browser-has-installed-dependents && root.item.status != BrowserStatus.available: Caption {
+                        if Mods.browser-has-installed-dependents && (root.item.managed || root.item.other-source): Caption {
                             text: "Removing this mod will break installed mods that depend on it.";
                             color: Ink.warn-text;
                         }
@@ -807,7 +1008,7 @@ component SourcesPanel inherits Card {
         HorizontalLayout { spacing: Ink.space-3;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 SectionTitle { text: "Sources"; }
-                Caption { text: "Add another catalog, or a single mod, by its GitHub or Radicle link."; }
+                Caption { text: "Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."; }
             }
             VerticalLayout { alignment: center;
                 Action { label: "Done"; activate => { Mods.browser-sources-open = false; } }
@@ -892,7 +1093,7 @@ export component ModsPage inherits Rectangle {
         if !Mods.browsing: HorizontalLayout { vertical-stretch: 1; spacing: 20px;
             Library { width: min(404px, max(312px, root.width * 0.28)); editable: root.editable; logs => { root.logs(); } }
             if Mods.items.length > 0: VerticalLayout { spacing: 14px; horizontal-stretch: 1;
-                Hero { preferred-height: min(232px, max(112px, root.height * 0.27)); }
+                Hero { preferred-height: min(232px, max(112px, root.height * 0.27)); room: max(84px, (root.height - 600px) * 0.6); }
                 Detail { vertical-stretch: 1; editable: root.editable; }
             }
             if Mods.items.length == 0: Card { horizontal-stretch: 1;
@@ -950,8 +1151,11 @@ export component ModsPage inherits Rectangle {
             VerticalLayout { alignment: center; spacing: 5px; horizontal-stretch: 1;
                 Text { text: root.playing ? "Title running" : Mods.problem != "" ? "Check mods" : "Story mode";
                     color: Mods.problem != "" ? Ink.warn-text : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
-                Caption { text: Mods.problem != "" ? Mods.problem : root.playing ? "Close the title to change mods." :
-                    Mods.modded ? Mods.folder : "No mods are on.";
+                Caption { text: Mods.problem != "" ? Mods.problem : root.playing ? "Close the title to change mods."
+                    : Mods.build-busy && Mods.working != "" ? Mods.working
+                    : !Mods.modded ? "No mods are on."
+                    : Mods.enabled-count == 1 && Mods.enabled-name != "" ? Mods.enabled-name + " is on."
+                    : Mods.enabled-count + " mods are on.";
                     wrap: no-wrap; overflow: elide; }
             }
             if !root.playing && !root.ready: Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
@@ -968,4 +1172,5 @@ export component ModsPage inherits Rectangle {
             @children
         }
     }
+    if Mods.zoomed >= 0 && Mods.zoomed < Mods.gallery.length: PictureView {}
 }

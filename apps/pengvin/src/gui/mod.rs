@@ -14,6 +14,7 @@ mod notices;
 mod transfer;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
+mod space;
 mod updates;
 mod view;
 
@@ -139,6 +140,7 @@ struct State {
     revealed_achievements: std::collections::HashSet<String>,
     /// The next Play leaves `title.mods` unset for that run only (Play without mods).
     without_mods: bool,
+    space: space::Space,
 }
 
 #[derive(Default)]
@@ -403,6 +405,10 @@ impl App {
             };
             app.set_console_mode(if is_series_s { 0 } else { 1 });
             app.set_headline(s(view::headline(snapshot)));
+            let (warning, fix) = view::card_warning(snapshot);
+            let shown = state.preferences.card_dismissed() != Some(warning.as_str());
+            app.set_card_warning(if shown { warning } else { s("") });
+            app.set_card_fix(fix);
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
             app.set_has_last(last.is_some());
@@ -1183,10 +1189,13 @@ impl App {
             }
             Activity::Updating => {
                 app.set_page(Page::Updates);
-                let channel = self.state.borrow().notices.channel;
+                let (channel, clean_builds) = {
+                    let state = self.state.borrow();
+                    (state.notices.channel, state.preferences.clean_builds())
+                };
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter, channel, restore.as_deref()))
+                    Done::Updated(install::update(&reporter, channel, restore.as_deref(), clean_builds))
                 });
             }
             Activity::Benchmarking => {
@@ -1874,7 +1883,11 @@ impl App {
                 }
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
-                Page::Setup | Page::Updates => me.show_output(),
+                Page::Setup => me.show_output(),
+                Page::Updates => {
+                    me.show_output();
+                    me.measure_space();
+                }
                 Page::Dev => {
                     me.fill_dev();
                     me.show_output();
@@ -1960,6 +1973,13 @@ impl App {
             me.preference_saved(saved);
         });
         let me = self.clone();
+        app.on_dismiss_card_warning(move || {
+            let warning = me.app().get_card_warning();
+            me.app().set_card_warning(s(""));
+            let saved = me.state.borrow_mut().preferences.dismiss_card(&warning);
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
         app.on_dismiss_fluxer_forever(move || {
             me.app().set_fluxer_open(false);
             let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
@@ -2012,6 +2032,12 @@ impl App {
         });
         let me = self.clone();
         app.on_update(move || me.start(Activity::Updating));
+        let me = self.clone();
+        app.on_review_cleanup(move |which| me.review_cleanup(which));
+        let me = self.clone();
+        app.on_confirm_cleanup(move || me.confirm_cleanup());
+        let me = self.clone();
+        app.on_cancel_cleanup(move || me.cancel_cleanup());
         let me = self.clone();
         app.on_restore_build(move |index| {
             if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
@@ -2372,6 +2398,23 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     let path = folder.join("settings-transfer.png");
     surface.save(&path)?;
     println!("{}", path.display());
+    // The disk space card as an installed build shows it, and the dialog each Remove… opens.
+    let restart_offered = app.app().get_restart_offered();
+    app.app().set_has_install(true);
+    app.app().set_restart_offered(false);
+    app.measure_space_now();
+    app.app().set_page(Page::Updates);
+    for (name, which) in [("updates-space", None), ("cleanup-builds", Some(0)), ("cleanup-logs", Some(1))] {
+        if let Some(which) = which {
+            app.review_cleanup(which);
+        }
+        let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+        app.cancel_cleanup();
+    }
+    app.app().set_has_install(false);
+    app.app().set_restart_offered(restart_offered);
     app.app().set_setup_open(true);
     let setup_path = folder.join("setup.png");
     surface.save(&setup_path)?;
@@ -2382,6 +2425,25 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     let checks_path = folder.join("checks.png");
     surface.save(&checks_path)?;
     println!("{}", checks_path.display());
+    // The same checks on a card with resizable BAR off and half its PCIe lanes.
+    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)) };
+    let swap = |bus| {
+        let mut state = app.state.borrow_mut();
+        let loaded = state.snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok());
+        loaded.map(|loaded| std::mem::replace(&mut loaded.bus, bus)).flatten()
+    };
+    let was = swap(Some(short));
+    app.fill();
+    let short_path = folder.join("checks-short-card.png");
+    surface.save(&short_path)?;
+    println!("{}", short_path.display());
+    app.app().set_checks_open(false);
+    let short_path = folder.join("home-short-card.png");
+    surface.save(&short_path)?;
+    println!("{}", short_path.display());
+    app.app().set_checks_open(true);
+    swap(was);
+    app.fill();
     app.app().set_checks_open(false);
     app.app().set_fluxer_open(true);
     let fluxer_path = folder.join("fluxer.png");
@@ -2521,6 +2583,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             achievements_filter: 0,
             revealed_achievements: std::collections::HashSet::new(),
             without_mods: false,
+            space: space::Space::default(),
         }),
         feed: Arc::new(Feed::default()),
         update_timer: slint::Timer::default(),

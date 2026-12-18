@@ -533,6 +533,15 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     };
     let dev = &crate::settings::get().dev;
     let decided = crate::settings::decided();
+    let experiments = &crate::settings::get().experiments;
+    let threads = experiments.recording_threads.0 as usize;
+    if threads > pengvin_loader::recording_threads::BUILT {
+        unsafe { pengvin_loader::recording_threads::install(&hash, base, threads, experiments.recording_async_compute) }
+            .map_err(anyhow::Error::msg)?;
+    } else if decided.lighting_first.is_on() {
+        unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
+        println!("lighting       starts first");
+    }
     if let Some(workers) = dev.streaming_budget.map(|w| w.get()) {
         pengvin_hle::modules::dstorage::set_budget(workers as usize);
         println!("streaming      at most {workers} workers unpack while the title simulates (dev.streaming_budget)");
@@ -612,6 +621,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
             // SAFETY: as above.
             unsafe { pengvin_loader::hdr_calibration::install(base, size) };
         }
+        // SAFETY: as above.
+        unsafe { pengvin_loader::phone_exposure::install(base, size) };
         // SAFETY: as above.
         if let Err(left) = unsafe { pengvin_loader::first_person::apply_view_key(base, size) } {
             anyhow::bail!("camera key: a failed write left the title's code patched or writable: {left}");

@@ -2,6 +2,7 @@
 //! title's loader will see them, and the mods PengVIn builds itself while that folder lacks them.
 //! Files are inspected and renamed here, never loaded.
 mod browser;
+mod icon;
 mod kerosene;
 mod library;
 pub(crate) use library::keep_one_kerosene;
@@ -10,14 +11,15 @@ mod readme;
 mod spotify;
 #[cfg(test)]
 mod tests;
+mod update;
 mod villain_wear;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use pengvin_gui::slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use pengvin_gui::{ModEntry, Mods, StylePack};
+use pengvin_gui::slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use pengvin_gui::{ModEntry, ModPicture, Mods, StylePack};
 
 use super::{Activity, App, open, post, s, view};
 use crate::settings::Settings;
@@ -31,8 +33,16 @@ pub(super) struct Shelf {
     /// The folder's, then the ones it lacks that PengVIn builds.
     all: Vec<ModEntry>,
     /// Whether mods can be built into the folder (or why not), when fixed here instead of asked of
-    /// the program's source at each read.
+    /// the program's source.
     source: Option<Result<(), String>>,
+    /// What the program's source last said about building each mod into the folder, kept until
+    /// Refresh.
+    refusals: Option<offer::Refusals>,
+    /// The checkout whose mods' versions the folder's builds of them are compared with, when fixed
+    /// here instead of the program's source.
+    checkout: Option<PathBuf>,
+    /// The rows that have an update.
+    updates: Vec<update::Update>,
     reading: u64,
     reader: Reader,
     browser: browser::BrowserState,
@@ -45,6 +55,12 @@ struct Listed {
     offers: Vec<offer::Offer>,
     /// Villain Wear's optional styles, when it is in the folder.
     styles: Option<StylePack>,
+    /// What the read was told about building each mod into the folder, to keep.
+    refusals: Option<offer::Refusals>,
+    /// The updates to PengVIn's builds in the folder.
+    updates: Vec<update::Update>,
+    /// The folder has a mod from the catalog, which may have an update.
+    catalogued: bool,
 }
 
 /// The README on the page.
@@ -98,8 +114,18 @@ impl library::Entry {
         } else {
             self.label.to_owned()
         };
+        let title = if self.meta.name.is_empty() { stem } else { self.meta.name };
+        let wordmark = self.kerosene.is_some();
+        let settings = self.kerosene.map(kerosene::Settings::row).unwrap_or_default();
+        // Kerosene's own banner first, as it shows above its settings.
+        let banner = Some(settings.banner.clone()).filter(|banner| wordmark && banner.size().width > 0);
+        let icon = banner.or_else(|| self.icon.map(|icon| icon.image())).unwrap_or_default();
         ModEntry {
-            title: s(if self.meta.name.is_empty() { stem } else { self.meta.name }),
+            initial: s(icon::initial(&title)),
+            tint: icon::tint(&title),
+            title: s(title),
+            icon,
+            wordmark,
             caption: s(caption),
             label: s(self.label),
             byline: s(byline),
@@ -110,14 +136,32 @@ impl library::Entry {
             switchable: self.switchable,
             last_load: s(last_load),
             load_error: s(load_error),
-            kerosene: self.kerosene.is_some(),
+            kerosene: wordmark,
             readme: s(self.readme.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default()),
-            settings: self.kerosene.map(kerosene::Settings::row).unwrap_or_default(),
+            settings,
             folder: s(self.data.map(|data| data.display().to_string()).unwrap_or_default()),
             network: self.network,
             ..ModEntry::default()
         }
     }
+}
+
+/// The pictures in one row, each where the ones before it end at a height of one, the row's length
+/// at that height, and the longest two side by side there (the one picture's own, when alone).
+fn gallery(pictures: Vec<readme::Picture>) -> (Vec<ModPicture>, f32, f32) {
+    let wide: Vec<f32> = pictures.iter().map(|picture| picture.width() as f32 / picture.height().max(1) as f32).collect();
+    let pair = wide.windows(2).map(|two| two[0] + two[1]).fold(if wide.len() == 1 { wide[0] } else { 0.0 }, f32::max);
+    let mut span = 0.0;
+    let row = pictures
+        .into_iter()
+        .zip(&wide)
+        .map(|(picture, wide)| {
+            let start = span;
+            span += wide;
+            ModPicture { picture: Image::from_rgba8(picture), start }
+        })
+        .collect();
+    (row, span, pair)
 }
 
 fn matches(entry: &ModEntry, query: &str) -> bool {
@@ -176,6 +220,8 @@ impl App {
             shelf.reading
         };
         let fixed_source = self.mods.borrow().source.clone();
+        let asked = self.mods.borrow().refusals.clone();
+        let fixed_checkout = self.mods.borrow().checkout.clone();
         let fallback = self.mods.borrow().fallback.clone();
         let migration = {
             let state = self.state.borrow();
@@ -204,11 +250,11 @@ impl App {
                 );
             }
             let Some(root) = root else {
-                return Listed { listing: Ok(library::Listing::default()), offers: Vec::new(), styles: None };
+                return Listed { listing: Ok(library::Listing::default()), offers: Vec::new(), styles: None, refusals: None, updates: Vec::new(), catalogued: false };
             };
             let listing = library::list(&root).map_err(|why| format!("{why:#}"));
             if listing.is_err() {
-                return Listed { listing, offers: Vec::new(), styles: None };
+                return Listed { listing, offers: Vec::new(), styles: None, refusals: asked, updates: Vec::new(), catalogued: false };
             }
             let styles = listing
                 .iter()
@@ -218,16 +264,33 @@ impl App {
                     let package = root.join(Path::new(&entry.file).parent()?);
                     Some(villain_wear::discover(entry.data.as_deref()?, &package, &root))
                 });
-            // Off the UI thread: finding the source asks git.
-            let source = match fixed_source {
-                Some(fixed) => fixed.map(|()| None),
-                None => crate::mod_builds::Source::of_running().map(Some).map_err(|why| format!("{why:#}")),
+            // Off the UI thread: finding the source asks git, and what a build lacks asks more.
+            let refusals = match asked.filter(|asked| fixed_source.is_none() && asked.of_folder(&root)) {
+                Some(asked) => asked,
+                None => {
+                    let source = match fixed_source {
+                        Some(fixed) => fixed.map(|()| None),
+                        None => crate::mod_builds::Source::of_running().map(Some).map_err(|why| format!("{why:#}")),
+                    };
+                    offer::Refusals::of(&root, &source)
+                }
             };
-            let offers = offer::read(&root, &source);
-            Listed { listing, offers, styles }
+            let offers = offer::read(&root, &refusals);
+            let entries = listing.as_ref().map(|found| found.entries.as_slice()).unwrap_or_default();
+            let updates = match fixed_checkout.as_deref().or(refusals.checkout()) {
+                Some(checkout) => update::built(&root, entries, checkout, &refusals),
+                None => Vec::new(),
+            };
+            let catalogued = entries.iter().any(|entry| {
+                entry.data.is_some()
+                    && entry.file.split_once('/').is_some_and(|(id, _)| crate::mod_browser::read_record(&root, id).is_some())
+            });
+            Listed { listing, offers, styles, refusals: Some(refusals), updates, catalogued }
         };
         if offscreen {
-            self.listed_mods(id, read(), select);
+            // An offscreen capture asks no catalog.
+            let listed = Listed { catalogued: false, ..read() };
+            self.listed_mods(id, listed, select);
             return self.show_readme(true);
         }
         ui.set_busy(true);
@@ -244,7 +307,10 @@ impl App {
         if self.mods.borrow().reading != id {
             return;
         }
-        let Listed { listing, offers, styles } = listed;
+        let Listed { listing, offers, styles, refusals, updates, catalogued } = listed;
+        if refusals.is_some() {
+            self.mods.borrow_mut().refusals = refusals;
+        }
         let ui = self.mods_ui();
         ui.set_busy(false);
         let (entries, problem) = match listing {
@@ -266,10 +332,21 @@ impl App {
             })
             .chain(offers.into_iter().map(offer::Offer::row))
             .collect();
-        self.show_mods(select);
-        if self.mods.borrow().browser.snapshot.is_some() {
+        self.mods.borrow_mut().updates = updates;
+        let (loaded, asked) = {
+            let browser = &self.mods.borrow().browser;
+            (browser.snapshot.is_some(), browser.last_source.is_some())
+        };
+        if loaded {
             self.refresh_browser_statuses();
+        }
+        self.mark_updates();
+        self.show_mods(select);
+        if loaded {
             self.show_browser(None);
+        } else if catalogued && !asked {
+            // Once, for the updates it may have.
+            self.browser_refresh();
         }
     }
 
@@ -279,8 +356,14 @@ impl App {
         let query = ui.get_query().to_lowercase();
         let shelf = self.mods.borrow();
         let shown: Vec<ModEntry> = shelf.all.iter().filter(|e| matches(e, &query)).cloned().collect();
-        ui.set_installed_count(i32::try_from(shelf.all.len()).unwrap_or(i32::MAX));
-        ui.set_enabled_count(i32::try_from(shelf.all.iter().filter(|e| e.enabled).count()).unwrap_or(i32::MAX));
+        // A mod PengVIn has yet to build is not installed.
+        ui.set_installed_count(i32::try_from(shelf.all.iter().filter(|e| !e.offered).count()).unwrap_or(i32::MAX));
+        let enabled: Vec<_> = shelf.all.iter().filter(|e| e.enabled).collect();
+        ui.set_enabled_count(i32::try_from(enabled.len()).unwrap_or(i32::MAX));
+        ui.set_enabled_name(match enabled[..] {
+            [one] => one.title.clone(),
+            _ => s(""),
+        });
         ui.set_no_files(shelf.all.iter().all(|e| e.offered));
         let wanted = select.unwrap_or_else(|| ui.get_chosen().file.to_string());
         let chosen = shown
@@ -312,25 +395,34 @@ impl App {
                 *reader = Reader { path: key, stamp: None, reading: reader.reading };
                 reader.reading
             };
-            self.read_readme(id, Some((readme::Stamp::default(), readme::parse_inline(md, pictures))));
+            let blocks = readme::parse_inline(md, pictures);
+            self.read_readme(id, Some((readme::Stamp::default(), blocks, Vec::new())));
             return;
         }
         let path = chosen.readme;
-        let (known, id) = {
+        let (known, id, gallery) = {
             let mut shelf = self.mods.borrow_mut();
+            // A README in the mods folder itself is beside a loose library, whose pictures are not
+            // the ones there.
+            let gallery = Path::new(path.as_str()).parent() != shelf.root.as_deref();
             let reader = &mut shelf.reader;
             reader.reading += 1;
             if reader.path != path {
                 *reader = Reader { path: path.clone(), stamp: None, reading: reader.reading };
                 ui.set_readme(ModelRc::default());
+                ui.set_gallery(ModelRc::default());
+                ui.set_gallery_span(0.0);
+                ui.set_gallery_pair(0.0);
+                ui.set_zoomed(-1);
+                ui.set_featured(0);
                 ui.set_scrolled(0.0);
             }
-            (reader.stamp.clone(), reader.reading)
+            (reader.stamp.clone(), reader.reading, gallery)
         };
         if path.is_empty() {
             return;
         }
-        let read = move || readme::read(Path::new(path.as_str()), known.as_ref());
+        let read = move || readme::read(Path::new(path.as_str()), known.as_ref(), gallery);
         if offscreen {
             return self.read_readme(id, read());
         }
@@ -340,8 +432,8 @@ impl App {
         });
     }
 
-    fn read_readme(&self, id: u64, found: Option<(readme::Stamp, Vec<readme::Block>)>) {
-        let Some((stamp, mut blocks)) = found else { return };
+    fn read_readme(&self, id: u64, found: Option<(readme::Stamp, Vec<readme::Block>, Vec<readme::Picture>)>) {
+        let Some((stamp, mut blocks, pictures)) = found else { return };
         let mut shelf = self.mods.borrow_mut();
         if shelf.reader.reading != id {
             return;
@@ -353,6 +445,10 @@ impl App {
             blocks.remove(0);
         }
         ui.set_readme(ModelRc::new(VecModel::from(blocks.into_iter().map(readme::Block::row).collect::<Vec<_>>())));
+        let (gallery, span, pair) = gallery(pictures);
+        ui.set_gallery(ModelRc::new(VecModel::from(gallery)));
+        ui.set_gallery_span(span);
+        ui.set_gallery_pair(pair);
         ui.set_scrolled(0.0);
     }
 
@@ -402,8 +498,10 @@ impl App {
             return self.fill_mods(None);
         }
         let ui = self.mods_ui();
+        let working = s(format!("Building {}…", spec.name));
         ui.set_build_busy(true);
-        self.app().set_message(s(format!("Building {}…", spec.name)));
+        ui.set_working(working.clone());
+        self.app().set_message(working);
         std::thread::spawn(move || {
             let result = crate::mod_builds::build_for_running(spec, &root).map_err(|why| format!("{why:#}"));
             post(move |app| app.mod_built(spec, &root, result));
@@ -415,6 +513,7 @@ impl App {
     /// PengVIn's switch) loads it as it is.
     fn mod_built(&self, spec: &crate::mod_builds::Spec, root: &Path, result: Result<(), String>) {
         self.mods_ui().set_build_busy(false);
+        self.mods_ui().set_working(s(""));
         match result {
             Ok(()) if spec.switched_on(root) => {
                 self.app().set_message(s(""));
@@ -487,11 +586,22 @@ impl App {
         });
         let me = self.clone();
         ui.on_refresh(move || {
-            me.mods.borrow_mut().reader.stamp = None;
+            // A build or an install still fills the folder: a read now could list half of it.
+            if me.mods_ui().get_build_busy() {
+                return;
+            }
+            {
+                let mut shelf = me.mods.borrow_mut();
+                shelf.reader.stamp = None;
+                // A compiler or a library installed since is found again.
+                shelf.refusals = None;
+            }
             me.fill_mods(None);
         });
         let me = self.clone();
         ui.on_toggle(move |file, on| me.toggle_mod(&file, on));
+        let me = self.clone();
+        ui.on_update(move |file| me.update_mod(&file));
         let me = self.clone();
         ui.on_install(move || me.import_mod());
         let me = self.clone();

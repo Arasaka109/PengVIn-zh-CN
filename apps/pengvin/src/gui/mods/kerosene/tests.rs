@@ -149,7 +149,12 @@ fn only_kerosene_gets_settings_and_they_offer_its_languages_with_a_locale_file()
 /// A Linux x86-64 shared object as far as the page reads one: `pengvin_mod_entry` and the
 /// launcher's metadata section.
 pub(in super::super) fn library(name: &str, author: &str) -> Vec<u8> {
-    let meta = format!(r#"{{"name":"{name}","author":"{author}","version":"1"}}"#);
+    library_at(name, author, "1")
+}
+
+/// [`library`], carrying `version`.
+pub(in super::super) fn library_at(name: &str, author: &str, version: &str) -> Vec<u8> {
+    let meta = format!(r#"{{"name":"{name}","author":"{author}","version":"{version}"}}"#);
     let dynstr = b"\0pengvin_mod_entry\0";
     let mut dynsym = vec![0u8; 48];
     dynsym[24..28].copy_from_slice(&1u32.to_le_bytes());

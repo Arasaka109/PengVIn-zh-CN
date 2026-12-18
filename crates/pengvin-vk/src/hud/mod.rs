@@ -311,6 +311,26 @@ impl BenchmarkLayer {
     }
 }
 
+fn partial_press() -> Option<pengvin_loader::keyboard_events::PartialPressView> {
+    if pengvin_loader::keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    pengvin_loader::keyboard_events::partial_press_view()
+}
+
+fn draw_overlay(
+    surface: &pengvin_loader::mods::Overlay,
+    mods: bool,
+    partial: Option<&pengvin_loader::keyboard_events::PartialPressView>,
+) {
+    if mods {
+        pengvin_loader::mods::overlay(surface);
+    }
+    if let Some(view) = partial {
+        overlay::partial_press(surface, view);
+    }
+}
+
 pub(crate) struct Hud {
     worker: Option<Worker>,
     worker_refused: bool,
@@ -562,7 +582,8 @@ impl Hud {
         layer: &BenchmarkLayer,
     ) -> Option<Plane<'_>> {
         self.mod_held[slot] = None;
-        if !matches!(layer, BenchmarkLayer::None) || !pengvin_loader::mods::has_overlay() {
+        let (mods, partial) = (pengvin_loader::mods::has_overlay(), partial_press());
+        if !matches!(layer, BenchmarkLayer::None) || (!mods && partial.is_none()) {
             return None;
         }
         let request = Request {
@@ -572,7 +593,8 @@ impl Hud {
             shown: picture.shown,
             made: picture.made,
         };
-        let ready = overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay).map(Arc::new)?;
+        let ready =
+            overlay::render(request, &mut self.mod_images, |surface| draw_overlay(surface, mods, partial.as_ref())).map(Arc::new)?;
         if self.mod_uploaded.as_ref().is_none_or(|(panel, _)| !Arc::ptr_eq(panel, &ready)) {
             let image = Self::upload_panel(ctx, cmd, &mut self.mod_staging[slot], &self.mod_uploaded, &ready, "mod overlay")?;
             self.mod_uploaded = Some((ready, image));
@@ -728,12 +750,13 @@ impl Hud {
     }
 
     fn paint_mod_overlay(&mut self, ctx: &VkContext, slot: usize, picture: &Picture) -> Option<Painted> {
-        if !pengvin_loader::mods::has_overlay() {
+        let (mods, partial) = (pengvin_loader::mods::has_overlay(), partial_press());
+        if !mods && partial.is_none() {
             return None;
         }
         let output = (picture.extent.width, picture.extent.height);
         let request = Request { level: Level::Off, output, pq: picture.pq, shown: picture.shown, made: picture.made };
-        let panel = overlay::render(request, &mut self.mod_images, pengvin_loader::mods::overlay)?;
+        let panel = overlay::render(request, &mut self.mod_images, |surface| draw_overlay(surface, mods, partial.as_ref()))?;
         let bytes = panel.pixels.len() as u64 * 4;
         let buffer = Self::buffer(ctx, self.mod_staging.get_mut(slot)?, bytes)?;
         // SAFETY: the slot fence has completed and the staging allocation holds the whole crop.

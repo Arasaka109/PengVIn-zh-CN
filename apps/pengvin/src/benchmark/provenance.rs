@@ -80,7 +80,7 @@ impl MenuGraphics {
             minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != config::DEFAULT_MINIMAP_ZOOM)
                 .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
-            taa: (fields & config::TAA != 0).then(config::taa_mode),
+            taa: (fields & config::TAA != 0).then(config::title_taa_mode),
             motion_blur: (fields & config::BLUR != 0).then(config::motion_blur),
             // Changed on the page this run: config.toml's graphics keys give what the run launched with.
             view_distance: (fields & config::LOD != 0).then(config::lod_scale),

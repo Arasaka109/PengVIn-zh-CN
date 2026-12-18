@@ -14,6 +14,7 @@ pub mod console_blas;
 pub mod gone;
 pub mod hidden;
 pub(crate) mod remap;
+mod near;
 mod steps;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,7 +32,7 @@ use crate::vk::ffi::*;
 
 pub mod console_tlas;
 use kernels::{
-    CopyDwordsArgs, DecodeMeshletIbArgs, DecodeQuant24Args, HostRtPipelines, PrepKernel,
+    CopyDwordsArgs, DecodeMeshletIbArgs, DecodeQuant24Args, EXTREMES_THREADS, HostRtPipelines, PrepKernel, VertexExtremesArgs,
     RemapInstancesArgs,
 };
 use pool::{
@@ -525,7 +526,7 @@ pub(crate) fn check_update_source(
 static RAY_TRACING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNSET);
 const UNSET: u8 = 2;
 
-/// Rays see the scene (on) or nothing (off) from the next TLAS build.
+/// Rays see the whole scene (on) or what stands near the camera (off) from the next TLAS build.
 pub fn set_ray_tracing(on: bool) {
     RAY_TRACING.store(u8::from(on), Ordering::Relaxed);
 }
@@ -557,12 +558,12 @@ fn tlas_updates_from(built: Option<bool>, rays: bool) -> bool {
 /// How much of the pooled structures one TLAS build moves between the card and system memory.
 const MOVE_STEP: u64 = 64 << 20;
 
-/// The pooled structures `(va, bytes, in_ram)` to move next: off to system memory with ray tracing off, back to the card with it on.
+/// The pooled structures `(va, bytes, in_ram, on_card)` to move next, each toward the card or system memory as `on_card` wants.
 /// At least one moves, so one larger than `step` still goes.
-fn to_move(pooled: impl IntoIterator<Item = (u64, u64, bool)>, rays: bool, step: u64) -> Vec<u64> {
+fn to_move(pooled: impl IntoIterator<Item = (u64, u64, bool, bool)>, step: u64) -> Vec<u64> {
     let (mut picked, mut bytes) = (Vec::new(), 0);
-    for (va, size, in_ram) in pooled {
-        if in_ram != rays {
+    for (va, size, in_ram, on_card) in pooled {
+        if in_ram != on_card {
             continue;
         }
         if !picked.is_empty() && bytes + size > step {
@@ -618,11 +619,14 @@ pub struct HostRtEngine {
     as_pool: AsSlabPool,
     /// Where pooled structures wait while ray tracing is off.
     as_pool_ram: AsSlabPool,
-    settled_rays: Option<bool>,
+    settled: Option<(bool, u64)>,
+    near: near::Near,
     scratch: DeviceRing,
     staging: DeviceRing,
     decode_tables: DeviceRing,
     compacted_sizes: CompactedSizeRing,
+    bounds: CompactedSizeRing,
+    bounds_one: Option<CompactedSizeSlot>,
     query_pools: QueryPoolRing,
     blases: BTreeMap<u64, BlasEntry>,
     /// Disjoint live in-place BLAS ranges (`va -> size`), in sync with `blases`, for O(log N) overlap checks.
@@ -678,11 +682,14 @@ impl HostRtEngine {
             pipelines,
             as_pool: AsSlabPool::new(ctx),
             as_pool_ram: AsSlabPool::in_ram(ctx),
-            settled_rays: Some(true),
+            settled: Some((true, 0)),
+            near: near::Near::default(),
             scratch: make_scratch_ring(ctx),
             staging: make_staging_ring(ctx),
             decode_tables: DeviceRing::decode_tables(ctx),
             compacted_sizes: CompactedSizeRing::new(ctx),
+            bounds: CompactedSizeRing::new(ctx),
+            bounds_one: None,
             query_pools: QueryPoolRing::new(ctx),
             blases: BTreeMap::new(),
             in_place_blases: BTreeMap::new(),
@@ -996,6 +1003,7 @@ impl HostRtEngine {
         self.remap.lock().unbuilt(cmd, turn, dest_va);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_blas(
         &mut self,
         (cmd, turn): (VkCommandBuffer, u64),
@@ -1004,7 +1012,11 @@ impl HostRtEngine {
         vk_flags: VkFlags,
         compacted_slot: Option<CompactedSizeSlot>,
         history: BlasHistory,
+        bounds: near::Bounds,
     ) {
+        if let near::Bounds::Known(b) = bounds {
+            as_obj.reach.store(near::reach_code(b), Ordering::Relaxed);
+        }
         // Fast path for in-place updates reusing the same live `OwnedAs`: range already registered, BDA unchanged.
         if as_obj.is_in_place()
             && let Some(existing) = self.blases.get_mut(&console_va)
@@ -1049,8 +1061,8 @@ impl HostRtEngine {
             self.redirects.remove(&console_va);
         }
         // Command lists still referencing the replaced `OwnedAs` hold their own `Arc`, so no retire lag is needed.
-        if !left && let Some(in_ram) = as_obj.in_ram() && self.settled_rays == Some(in_ram) {
-            self.settled_rays = None;
+        if !left && let Some(in_ram) = as_obj.in_ram() && self.settled.is_some_and(|(rays, _)| in_ram == self.on_card(rays, console_va)) {
+            self.settled = None;
         }
         let replaced = self.blases.insert(
             console_va,
@@ -1060,6 +1072,8 @@ impl HostRtEngine {
                 compacted_slot,
                 history,
                 left,
+                ram_copy: None,
+                bounds,
             },
         );
         if !left && replaced.is_some_and(|e| e.left) {
@@ -1484,11 +1498,15 @@ impl HostRtEngine {
                 let vertices = decode.vertices.len();
                 let indices = decode.indices.len();
                 let short = decode.short_indices.len();
+                let bounds = (decode.bounds.len(), decode.extremes.len(), decode.marks.len());
                 let prep = self.prepare_blas(cmd, build, pinned, &mut decode);
                 if !matches!(prep, Ok(Some(_))) {
                     decode.vertices.truncate(vertices);
                     decode.indices.truncate(indices);
                     decode.short_indices.truncate(short);
+                    decode.bounds.truncate(bounds.0);
+                    decode.extremes.truncate(bounds.1);
+                    decode.marks.truncate(bounds.2);
                 }
                 match prep {
                     Ok(Some(p)) => {
@@ -1505,6 +1523,9 @@ impl HostRtEngine {
                                 vertices: decode.vertices.split_off(vertices),
                                 indices: decode.indices.split_off(indices),
                                 short_indices: decode.short_indices.split_off(short),
+                                bounds: decode.bounds.split_off(bounds.0),
+                                extremes: decode.extremes.split_off(bounds.1),
+                                marks: decode.marks.split_off(bounds.2),
                                 dispatched: false,
                             };
                             recorded += prepared.len();
@@ -1593,7 +1614,7 @@ impl HostRtEngine {
         self.next_sub();
         let mut pinned = PinnedResources::default();
 
-        if let Some((src_as, src_flags, src_compacted, src_history)) = self
+        if let Some((src_as, src_flags, src_compacted, src_history, src_bounds)) = self
             .blases
             .get(&src_va)
             .map(|e| {
@@ -1602,6 +1623,7 @@ impl HostRtEngine {
                     e.vk_flags,
                     e.compacted_slot.clone(),
                     e.history,
+                    e.bounds.clone(),
                 )
             })
         {
@@ -1675,6 +1697,7 @@ impl HostRtEngine {
                 dst_flags,
                 dst_compacted,
                 dst_history,
+                src_bounds,
             );
             pinned.push_as(src_as);
             pinned.push_as(Arc::clone(&dst_as));
@@ -1829,6 +1852,7 @@ impl HostRtEngine {
         let mut vk_geoms = Vec::with_capacity(build.geometries.len());
         let mut build_ranges = Vec::with_capacity(build.geometries.len());
         let mut prim_counts = Vec::with_capacity(build.geometries.len());
+        let mut parts = (!wants_update).then(Vec::new);
 
         for g in &build.geometries {
             match *g {
@@ -1856,6 +1880,20 @@ impl HostRtEngine {
                         triangle_primitive_count(index_format, index_count, vertex_count);
                     if prim_count == 0 || (index_format == ROCKSTAR_MESHLET_IFMT && index_buffer == 0) {
                         continue;
+                    }
+                    if let Some(list) = &mut parts {
+                        let form = match vertex_format {
+                            ROCKSTAR_QUANT24_VFMT => Some(near::Form::Quant24),
+                            1 | 2 | 5 | 6 => Some(near::Form::Extremes),
+                            _ => None,
+                        };
+                        match form {
+                            Some(form) => {
+                                let at = (vertex_buffer, vertex_count, eff_stride as u32, transform3x4);
+                                list.push(self.bounds_part(form, at, pinned, decode)?);
+                            }
+                            None => parts = None,
+                        }
                     }
                     let (vb_va, vb_stride) = if vertex_format == ROCKSTAR_QUANT24_VFMT {
                         let out_bytes = u64::from(vertex_count).saturating_mul(12);
@@ -1974,6 +2012,7 @@ impl HostRtEngine {
                     if count == 0 || start_address == 0 {
                         continue;
                     }
+                    parts = None;
                     let prim = count.min(u64::from(u32::MAX)) as u32;
                     vk_geoms.push(VkAccelerationStructureGeometryKHR {
                         sType: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
@@ -2147,7 +2186,44 @@ impl HostRtEngine {
             dst_as,
             scratch_va,
             scratch_size,
+            bounds: parts.filter(|p| !p.is_empty()).map_or(near::Bounds::Unknown, |p| near::Bounds::Waiting(p.into())),
         }))
+    }
+
+    fn bounds_part(
+        &mut self,
+        form: near::Form,
+        (vertices, count, stride, transform): (u64, u32, u32, u64),
+        pinned: &mut PinnedResources,
+        decode: &mut DecodeBatch,
+    ) -> Result<near::Part, String> {
+        let data = form.words();
+        let words = 1 + data + if transform != 0 { 12 } else { 0 };
+        let (buf, offset, retired) = self.bounds.alloc_batch(words.div_ceil(2) as usize)?;
+        if let Some(r) = retired {
+            pinned.push_buf(r);
+        }
+        pinned.push_buf(Arc::clone(&buf));
+        let at = buf.alloc.device_address + offset;
+        match form {
+            near::Form::Quant24 => decode.bounds.push(CopyDwordsArgs { src_va: vertices.wrapping_sub(32), dst_va: at + 4, count: data, _pad: 0 }),
+            near::Form::Extremes => decode.extremes.push(VertexExtremesArgs { src_vb: vertices, dst: at + 4, vertex_count: count, stride }),
+        }
+        if transform != 0 {
+            decode.bounds.push(CopyDwordsArgs { src_va: transform, dst_va: at + 4 + u64::from(data) * 4, count: 12, _pad: 0 });
+        }
+        let one = match &self.bounds_one {
+            Some(slot) => slot.buf.alloc.device_address + slot.offset,
+            None => {
+                let (buf, offset, _) = self.bounds.alloc_batch(1)?;
+                unsafe { buf.alloc.mapped.add(offset as usize).cast::<u32>().write_volatile(near::MARK) };
+                let va = buf.alloc.device_address + offset;
+                self.bounds_one = Some(CompactedSizeSlot { buf, offset });
+                va
+            }
+        };
+        decode.marks.push(CopyDwordsArgs { src_va: one, dst_va: at, count: 1, _pad: 0 });
+        Ok(near::Part { slot: CompactedSizeSlot { buf, offset }, form, transformed: transform != 0 })
     }
 
     fn decode_rows<T: Copy>(
@@ -2216,6 +2292,19 @@ impl HostRtEngine {
                 |v| v.vertex_count,
             )?;
             self.stats.quant24_dispatches.add(dispatched);
+        }
+        if !decode.marks.is_empty() {
+            self.decode_rows(cmd, pinned, &mut decode.bounds, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count)?;
+            self.decode_rows(cmd, pinned, &mut decode.extremes, PrepKernel::VertexExtremes, PrepKernel::VertexExtremesBatch, |_| EXTREMES_THREADS)?;
+            barrier2(
+                self.ctx,
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT,
+            );
+            self.decode_rows(cmd, pinned, &mut decode.marks, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count)?;
         }
         for (rows, single, batch) in [
             (&mut decode.short_indices, PrepKernel::DecodeMeshletIb16, PrepKernel::MeshletBatch16),
@@ -2333,6 +2422,7 @@ impl HostRtEngine {
             || !decode.vertices.is_empty()
             || !decode.short_indices.is_empty()
             || !decode.indices.is_empty()
+            || !decode.marks.is_empty()
         {
             if let Err(why) = self.dispatch_decode(cmd, pinned, decode) {
                 for p in prepared.drain(..) {
@@ -2433,6 +2523,7 @@ impl HostRtEngine {
                 p.vk_flags,
                 compacted_slot,
                 history,
+                p.bounds,
             );
         }
         Ok(())
@@ -2676,10 +2767,14 @@ impl HostRtEngine {
         }
     }
 
-    /// Clones the next `MOVE_STEP` of pooled structures to where `rays` wants them; `insert_blas` repoints the TLAS remap at each clone.
+    /// Clones the next `MOVE_STEP` of pooled structures to where `on_card` wants them; `insert_blas` repoints the TLAS remap at each clone.
     fn move_pooled(&mut self, cmd: VkCommandBuffer, rays: bool, pinned: &mut PinnedResources) {
-        if self.settled_rays == Some(rays) {
+        let placed = (rays, self.near.generation());
+        if self.settled == Some(placed) {
             return;
+        }
+        if rays {
+            self.blases.values_mut().for_each(|e| e.ram_copy = None);
         }
         let Some(cmd_copy) = self.ctx.dev.cmd_copy_acceleration_structure_khr else {
             return;
@@ -2688,13 +2783,13 @@ impl HostRtEngine {
             .blases
             .iter()
             .filter(|(_, e)| !e.left)
-            .filter_map(|(&va, e)| e.as_obj.in_ram().map(|ram| (va, e.as_obj.size, ram)));
-        let vas = to_move(pooled, rays, MOVE_STEP);
+            .filter_map(|(&va, e)| e.as_obj.in_ram().map(|ram| (va, e.as_obj.size, ram, self.on_card(rays, va))));
+        let vas = to_move(pooled, MOVE_STEP);
         if vas.is_empty() {
-            self.settled_rays = Some(rays);
+            self.settled = Some(placed);
             return;
         }
-        self.settled_rays = None;
+        self.settled = None;
         let order = |cmd| {
             barrier2(
                 self.ctx,
@@ -2706,11 +2801,18 @@ impl HostRtEngine {
             )
         };
         order(cmd);
-        let (mut count, mut bytes) = (0usize, 0u64);
+        let (mut count, mut bytes, mut to_card) = (0usize, 0u64, 0usize);
         for va in vas {
             let Some(e) = self.blases.get(&va) else { continue };
-            let (src, flags, slot, history) = (Arc::clone(&e.as_obj), e.vk_flags, e.compacted_slot.clone(), e.history.clone());
-            let pool = if rays { &self.as_pool } else { &self.as_pool_ram };
+            let (src, flags, slot, history, bounds) = (Arc::clone(&e.as_obj), e.vk_flags, e.compacted_slot.clone(), e.history, e.bounds.clone());
+            let card = self.on_card(rays, va);
+            if !card && let Some(ram) = e.ram_copy.clone() {
+                count += 1;
+                pinned.push_as(src);
+                self.insert_blas((cmd, sync::turn(cmd)), va, ram, flags, slot, history, bounds);
+                continue;
+            }
+            let pool = if card { &self.as_pool } else { &self.as_pool_ram };
             let dst = match create_as_in_pool(self.ctx, pool, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, src.size) {
                 Ok(made) => made.with_layout(src.layout.clone()),
                 Err(why) => {
@@ -2726,21 +2828,26 @@ impl HostRtEngine {
                 mode: VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
             };
             unsafe { cmd_copy(cmd, &info) };
-            (count, bytes) = (count + 1, bytes + src.size);
-            pinned.push_as(src);
+            (count, bytes, to_card) = (count + 1, bytes + src.size, to_card + usize::from(card));
+            pinned.push_as(Arc::clone(&src));
             pinned.push_as(Arc::clone(&dst));
-            self.insert_blas((cmd, sync::turn(cmd)), va, dst, flags, slot, history);
+            self.insert_blas((cmd, sync::turn(cmd)), va, dst, flags, slot, history, bounds);
+            if card && !rays && let Some(e) = self.blases.get_mut(&va) {
+                e.ram_copy = Some(src);
+            }
         }
         order(cmd);
-        let mib = |pool: &AsSlabPool| pool.stats().1 >> 20;
-        tracing::info!(
-            to = if rays { "card" } else { "ram" },
-            count,
-            mib = bytes >> 20,
-            card_slab_mib = mib(&self.as_pool),
-            ram_slab_mib = mib(&self.as_pool_ram),
-            "host_rt: moved pooled BLAS"
-        );
+        let (card_slab_mib, ram_slab_mib) = (self.as_pool.stats().1 >> 20, self.as_pool_ram.stats().1 >> 20);
+        let (to_ram, mib) = (count - to_card, bytes >> 20);
+        if rays || !ray_tracing_loaded() {
+            tracing::info!(to_card, to_ram, mib, card_slab_mib, ram_slab_mib, "host_rt: moved pooled BLAS");
+        } else {
+            tracing::debug!(to_card, to_ram, mib, card_slab_mib, ram_slab_mib, "host_rt: moved pooled BLAS near the camera");
+        }
+    }
+
+    fn on_card(&self, rays: bool, blas: u64) -> bool {
+        rays || self.near.has(blas)
     }
 
     /// Everything that can fail comes first and records nothing, so a failed build leaves no instance pass or table.
@@ -2765,11 +2872,29 @@ impl HostRtEngine {
             .ok_or("missing vkCmdBuildAccelerationStructuresKHR")?;
 
         let (vk_flags, wants_update) = vk_build_flags(build.flags, false, false);
-        // `display.ray_tracing` off: an empty TLAS, so every ray the title casts misses.
         let rays = ray_tracing();
-        let num_inst = if rays { build.num_descs } else { 0 };
+        let near = !rays && ray_tracing_loaded();
+        if near {
+            let (blases, remap) = (&mut self.blases, &self.remap);
+            self.near.look(build.dest_va, build.instance_descs_va, build.num_descs, Instant::now(), crate::d3d12x::crumbs::peek, |va| {
+                let e = blases.get_mut(&va)?;
+                let waiting = matches!(e.bounds, near::Bounds::Waiting(_));
+                let known = e.bounds.known();
+                if waiting && let Some(b) = known {
+                    let code = near::reach_code(b);
+                    for s in std::iter::once(&e.as_obj).chain(&e.ram_copy) {
+                        s.reach.store(code, Ordering::Relaxed);
+                    }
+                    remap.lock().restamp(va, &e.as_obj);
+                }
+                known
+            });
+        } else {
+            self.near.clear();
+        }
+        let num_inst = if rays || near { build.num_descs } else { 0 };
         // An update can read the previous result. A pool move changes the BLASes the remap sees.
-        let single = wants_update || !build.postbuild.is_empty() || self.settled_rays != Some(rays);
+        let single = wants_update || !build.postbuild.is_empty() || self.settled != Some((rays, self.near.generation()));
         if single {
             self.flush_tlases(cmd, pending);
         }
@@ -2790,7 +2915,8 @@ impl HostRtEngine {
             |old| matches!(old, UpdateLayout::Tlas(n) if *n == num_inst),
         )?
             // A source built before the last switch has the other instance count: built in full instead.
-            && tlas_updates_from(src_slot.map(|s| s.rays), rays);
+            && tlas_updates_from(src_slot.map(|s| s.rays), rays)
+            && !near;
         let scratch = if wants_update && !can_update { 0 } else { build.scratch_va };
         let refit = src_slot.filter(|_| can_update);
         let src_tlas_opt = refit.map(|s| Arc::clone(&s.as_obj));
@@ -2955,7 +3081,7 @@ impl HostRtEngine {
                 num_instances: num_inst,
                 table_mask: table.cap - 1,
                 passthrough_unmapped: 0,
-                _pad: 0,
+                near_radius: if near { near::RADIUS.to_bits() } else { 0 },
             };
             self.pipelines
                 .dispatch_pipeline(cmd, *pipe, &args, num_inst.div_ceil(64));
@@ -3258,6 +3384,9 @@ struct DecodeBatch {
     vertices: Vec<DecodeQuant24Args>,
     short_indices: Vec<DecodeMeshletIbArgs>,
     indices: Vec<DecodeMeshletIbArgs>,
+    bounds: Vec<CopyDwordsArgs>,
+    extremes: Vec<VertexExtremesArgs>,
+    marks: Vec<CopyDwordsArgs>,
     dispatched: bool,
 }
 
@@ -3299,6 +3428,7 @@ struct PreparedBlas<'a> {
     dst_as: Arc<OwnedAs>,
     scratch_va: u64,
     scratch_size: u64,
+    bounds: near::Bounds,
 }
 
 pub(crate) struct ListScratch {
@@ -4170,6 +4300,7 @@ mod tests {
     fn pooled_structures_move_toward_the_ray_tracing_switch_a_step_at_a_time() {
         // (va, bytes, in_ram)
         let pooled = [(1, 30, false), (2, 30, true), (3, 30, false), (4, 30, false), (5, 100, false)];
+        let wanting = |on_card: bool| pooled.map(|(va, size, in_ram)| (va, size, in_ram, on_card));
         let cases: [(bool, u64, &[u64]); 5] = [
             (false, 64, &[1, 3]),
             (false, 1000, &[1, 3, 4, 5]),
@@ -4178,9 +4309,9 @@ mod tests {
             (true, 0, &[2]),
         ];
         for (rays, step, want) in cases {
-            assert_eq!(to_move(pooled, rays, step), want, "rays={rays} step={step}");
+            assert_eq!(to_move(wanting(rays), step), want, "rays={rays} step={step}");
         }
-        assert!(to_move([(9, 30, true)], false, 64).is_empty(), "already in RAM with rays off");
+        assert!(to_move([(9, 30, true, false)], 64).is_empty(), "already in RAM with rays off");
     }
 
     #[test]

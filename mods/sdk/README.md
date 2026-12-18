@@ -47,7 +47,9 @@ file name (see [`mods.md`](../mods.md) for the folder layout):
 - `.pengvin/data/MyMod/` is the mod's own folder, `pengvin::host->data_dir`.
 
 To ship a name, version and author, put the library in a `MyMod/` folder with a `mod.toml` whose
-`library = "MyMod.so"`; `pengvin::ini_path` then points into that folder.
+`library = "MyMod.so"`; `pengvin::ini_path` then points into that folder. Beside the `mod.toml`, an
+`icon.svg` (or `icon.png`) is the mod's tile on the Mods page, and a `README.md` with an `images/`
+folder of PNG or JPEG pictures is shown there too (see [`mods.md`](../mods.md#icon-readme-and-pictures)).
 
 Mods load when the title starts; a rebuilt library takes effect at the next start. They do not
 load on downtown or flight route runs.

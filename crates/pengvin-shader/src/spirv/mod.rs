@@ -11,6 +11,7 @@ mod exact;
 mod execflow;
 mod float_mode;
 mod fp_clean;
+mod fuse_waterfalls;
 pub mod fsr4;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
@@ -1141,6 +1142,9 @@ fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::P
     } else {
         rayquery::Plan::default()
     };
+    if !rq_plan.is_active() {
+        fuse_waterfalls::fuse(&mut cfg, options);
+    }
     Ok((cfg, rq_plan))
 }
 

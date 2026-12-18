@@ -260,6 +260,9 @@ pub enum Act {
     Poison,
     /// Not zeroed: the title is taken to write every texel it reads.
     Skip,
+    /// As `Skip`, but the range still takes its `UNDEFINED -> GENERAL` barrier, which resets the DCC keys a host
+    /// before GFX12 keeps in the binding (`resets_skipped`).
+    Reset,
 }
 
 /// What a poisoned discard is cleared to: loud and finite in every format (1.0 in UNORM, the float's bits in integer ones).
@@ -361,25 +364,30 @@ pub fn sizes() -> ((u32, u32), (u32, u32)) {
 
 /// Effective discard-zeroing mode for the Radeon generation `amd` (`None` off AMD).
 ///
-/// Before GFX12, RADV keeps DCC keys in a colour image's binding. Skipping discard clears
-/// under `DiscardZero::Need` omits the `UNDEFINED -> GENERAL` transition that resets them,
-/// so an aliased target reads keys another texture's bytes left behind (#2942 on RDNA 3;
-/// flashes and coloured blobs on RDNA 2). Fall back to `DiscardZero::Fill` (which clears
-/// every discarded texture with batched barriers) unless diagnostic poisoning is
-/// explicitly enabled.
+/// Before GFX12, RADV keeps DCC keys in a colour image's binding. A discard `need` skips without its
+/// `UNDEFINED -> GENERAL` transition leaves them, so an aliased target reads keys another texture's bytes left
+/// behind (#2942 on RDNA 3; flashes and coloured blobs on RDNA 2). On GFX11 fall back to `DiscardZero::Fill`
+/// (which clears every discarded texture with batched barriers) unless diagnostic poisoning is explicitly
+/// enabled; on GFX10.3 `need` stays, and the discards it skips keep the transition (`resets_skipped`).
 pub fn effective_mode(
     configured: DiscardZero,
     amd: Option<pengvin_shader::HostGfx>,
     poison: &DiscardPoison,
 ) -> DiscardZero {
     if configured == DiscardZero::Need
-        && matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
+        && amd == Some(pengvin_shader::HostGfx::Gfx11)
         && *poison == DiscardPoison::None
     {
         DiscardZero::Fill
     } else {
         configured
     }
+}
+
+/// Whether the discards `need` skips on the Radeon generation `amd` still take their `UNDEFINED -> GENERAL`
+/// barrier (`Act::Reset`): on GFX10.3 that resets the DCC keys without the clear `fill` pays for.
+pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
+    amd == Some(pengvin_shader::HostGfx::Gfx10_3)
 }
 
 /// What `fill` and `need` do with a discard of `image` (`Zero` under `each`), and the table's row for its class.
@@ -479,7 +487,7 @@ fn write(t: &Tally, now: u64, classes: bool) {
     let per = |n: u64| n as f64 / frames;
     let sum = |keep: &dyn Fn(&Key) -> bool| t.keys.iter().filter(|(k, _)| keep(k)).fold((0, 0), |a, (_, v)| (a.0 + v.0, a.1 + v.1));
     let all = sum(&|_| true);
-    let skipped = sum(&|k| k.act == Act::Skip);
+    let skipped = sum(&|k| matches!(k.act, Act::Skip | Act::Reset));
     let poisoned = sum(&|k| k.act == Act::Poison);
     let unlisted = sum(&|k| k.row.is_none());
     let (render, output) = sizes();
@@ -834,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_mode_falls_back_to_fill_for_need_before_gfx12() {
+    fn effective_mode_falls_back_to_fill_for_need_on_gfx11() {
         use pengvin_shader::HostGfx;
 
         let cases = [
@@ -843,7 +851,7 @@ mod tests {
             ("fill_gfx11_no_poison", DiscardZero::Fill, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Fill),
             ("each_gfx11_no_poison", DiscardZero::Each, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Each),
             ("need_gfx12_no_poison", DiscardZero::Need, Some(HostGfx::Gfx12), DiscardPoison::None, DiscardZero::Need),
-            ("need_gfx10_3_no_poison", DiscardZero::Need, Some(HostGfx::Gfx10_3), DiscardPoison::None, DiscardZero::Fill),
+            ("need_gfx10_3_no_poison", DiscardZero::Need, Some(HostGfx::Gfx10_3), DiscardPoison::None, DiscardZero::Need),
         ];
         for (name, configured, amd, poison, want) in cases {
             assert_eq!(effective_mode(configured, amd, &poison), want, "case {name}");

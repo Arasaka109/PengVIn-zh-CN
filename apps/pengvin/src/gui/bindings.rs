@@ -2,7 +2,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use pengvin_gui::{BindingRow, Page};
-use rico::keyboard_events::{DEFAULT_KEY_BINDS, MOVEMENT, bindings};
+use rico::keyboard_events::{DEFAULT_KEY_BINDS, MOVEMENT, PARTIAL_PRESS, bindings};
 use rico::settings::KeyBinds;
 
 use super::{
@@ -99,10 +99,11 @@ fn readable(name: &str) -> String {
     label
 }
 
-fn with_movement(mut text: String) -> String {
+fn with_single_keys(mut text: String) -> String {
     let missing: Vec<String> = match bindings(&text) {
         Ok(rows) => MOVEMENT
             .iter()
+            .chain([&PARTIAL_PRESS])
             .filter(|(name, _)| !rows.iter().any(|row| row.action == *name))
             .map(|(name, key)| format!("{name} = {key}\n"))
             .collect(),
@@ -118,9 +119,11 @@ fn with_movement(mut text: String) -> String {
 fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
     let rows = bindings(text)?;
     let row = rows.get(index).ok_or("No such key binding.")?;
-    let moves = |action: &str| MOVEMENT.iter().any(|(name, _)| *name == action);
+    let single = |action: &str| {
+        action == PARTIAL_PRESS.0 || MOVEMENT.iter().any(|(name, _)| *name == action)
+    };
     let mut edits = vec![(row.range.clone(), key)];
-    if moves(row.action) {
+    if single(row.action) {
         edits.extend(
             rows.iter()
                 .enumerate()
@@ -129,7 +132,7 @@ fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
         );
     } else if let Some(taken) = rows
         .iter()
-        .find(|b| moves(b.action) && b.key.eq_ignore_ascii_case(key))
+        .find(|b| single(b.action) && b.key.eq_ignore_ascii_case(key))
     {
         return Err(format!("{key} is bound to {}.", readable(taken.action)));
     }
@@ -155,6 +158,7 @@ impl App {
             "MOVE_BACK",
             "MOVE_LEFT",
             "MOVE_RIGHT",
+            PARTIAL_PRESS.0,
             "INPUT_SPRINT",
             "INPUT_JUMP",
             "INPUT_DUCK",
@@ -295,7 +299,7 @@ impl App {
             if let Err(error) = bindings(&text) {
                 return me.app().set_message(s(error));
             }
-            let text = with_movement(text);
+            let text = with_single_keys(text);
             *me.bindings.borrow_mut() = Some(Editor {
                 original: text.clone(),
                 text,

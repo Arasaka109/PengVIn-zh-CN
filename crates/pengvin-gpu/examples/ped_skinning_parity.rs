@@ -351,6 +351,10 @@ impl Arena {
         self.write_bytes(off, &val.to_le_bytes());
     }
 
+    fn read_u32(&self, off: u32) -> u32 {
+        u32::from_le_bytes(self.read_bytes(off, 4).try_into().unwrap())
+    }
+
     fn write_f32(&self, off: u32, val: f32) {
         self.write_u32(off, val.to_bits());
     }
@@ -2919,6 +2923,7 @@ fn verify_target_suites(
     verify_batch_mix(arena, ref_pipe, nat_pipe).map_err(std::io::Error::other)?;
     verify_batch_layouts(arena, ref_pipe, nat_pipe).map_err(std::io::Error::other)?;
     verify_raw_boundaries(arena, ref_pipe, nat_pipe).map_err(std::io::Error::other)?;
+    verify_split_wave_heaps(arena, ref_pipe, nat_pipe).map_err(std::io::Error::other)?;
     Ok((ref_pipe, nat_pipe))
 }
 
@@ -3052,6 +3057,65 @@ fn verify_batch_layouts(
         "[PASS] batch layouts: {} overlap/gap/empty/first-hit cases, streams and guards exact",
         layouts.len()
     );
+    Ok(())
+}
+
+/// Split waves across batches with distinct input and output slots. A per-lane batch lookup
+/// would let the first active lane select the vertex buffer for the entire wave.
+fn verify_split_wave_heaps(
+    arena: &Arena,
+    reference: VkPipeline,
+    candidate: VkPipeline,
+) -> Result<(), String> {
+    const OFF_VBUF_COPY: u32 = 0x0140_0000;
+    const VBUF_SLOT: u32 = 5;
+    const UAV_SLOT: u32 = 1;
+    let verts = 7 * 32u32;
+    let uav_elems = verts * 2;
+    // Batches start at vertices 0, 74 and 149: waves 64..95 and 128..159 hold two batches each.
+    let push = setup_batch_mix(arena, 7, 3, true, true);
+    let vbuf_bytes = arena.read_u32(OFF_HEAP + VBUF_SLOT * 32 + 8);
+    let base = arena.read_bytes(OFF_VBUF_BENCH, vbuf_bytes as usize);
+    for (batch, uav_off) in [(1u32, OFF_OUT_UAV1), (2, OFF_OUT_UAV2)] {
+        let copy = OFF_VBUF_COPY + batch * 0x10_0000;
+        arena.write_bytes(copy, &base);
+        // Distinct positions (the first stream, vec3 f32) so a wrong V# shows in the output.
+        let pos: Vec<f32> = base[..(verts * 12) as usize]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()) * 1.5 + 0.25 * batch as f32)
+            .collect();
+        arena.write_f32s(copy, &pos);
+        let vbuf_slot = 20 + batch;
+        let uav_slot = 30 + batch;
+        write_heap_slot(arena, vbuf_slot, raw_vsharp(arena.va(copy), vbuf_bytes));
+        write_heap_slot(
+            arena,
+            uav_slot,
+            UavFormat::R32Uint.vsharp(arena.va(uav_off), uav_elems),
+        );
+        let header = OFF_BATCHES + batch * 176;
+        let w48 = arena.read_u32(header + 60);
+        assert_eq!(w48 & 0x00ff_ffff, UAV_SLOT);
+        arena.write_u32(header + 60, (w48 & 0xff00_0000) | uav_slot);
+        assert_eq!(arena.read_u32(header + 72), VBUF_SLOT);
+        arena.write_u32(header + 72, vbuf_slot);
+    }
+    dispatch_and_check(
+        "split-wave heaps",
+        "3 batches, own vbuf/UAV slots",
+        arena,
+        &push,
+        [7, 1, 1],
+        &[
+            (OFF_OUT_POS - 64, (verts * 12 + 128) as usize),
+            (OFF_OUT_UAV0 - 64, (uav_elems * 4 + 128) as usize),
+            (OFF_OUT_UAV1 - 64, (uav_elems * 4 + 128) as usize),
+            (OFF_OUT_UAV2 - 64, (uav_elems * 4 + 128) as usize),
+        ],
+        reference,
+        candidate,
+    )?;
+    println!("[PASS] split-wave heaps: waves across batches with distinct heap V#s, streams and guards exact");
     Ok(())
 }
 

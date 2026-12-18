@@ -127,6 +127,9 @@ unsafe extern "win64" fn hk_needs_update(manager: usize) -> u8 {
                 BOOT_GAMMA.store(gam, Ordering::Relaxed);
                 BOOT_TAA.store(taa, Ordering::Relaxed);
                 config::title_picture(gam, taa);
+                if config::title_taa_mode() != taa.min(2) as i32 {
+                    mark_engine_dirty(config::TAA);
+                }
                 if config::small_objects_scale() != 1.0 {
                     mark_engine_dirty(config::SMALL_OBJECTS);
                 }
@@ -212,7 +215,7 @@ fn apply_block_now(manager: usize, fields: u32) {
             (blk.add(OFF_GAMMA) as *mut u32).write_unaligned(gamma);
         }
 
-        let taa = config::taa_mode().clamp(0, 2) as u32;
+        let taa = config::title_taa_mode().clamp(0, 2) as u32;
         if fields & config::TAA != 0 {
             (blk.add(OFF_TAA) as *mut u32).write_unaligned(taa);
         }

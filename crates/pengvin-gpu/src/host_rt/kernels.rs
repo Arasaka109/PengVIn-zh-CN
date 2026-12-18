@@ -38,7 +38,7 @@ pub struct RemapInstancesArgs {
     pub table_mask: u32,
     /// Non-zero: unmapped valid BLAS VAs pass through (in-place host structure); zero: they are zeroed as misses.
     pub passthrough_unmapped: u32,
-    pub _pad: u32,
+    pub near_radius: u32,
 }
 const _: () = assert!(size_of::<RemapInstancesArgs>() == 48);
 
@@ -54,6 +54,9 @@ pub const REMAP_STAT_LEFT_NAMED: usize = 7;
 pub const REMAP_STATS_WORDS: usize = 8;
 /// Bit 0 of a row's host address marks a structure left behind; host addresses are 256-byte aligned and the pass clears it.
 pub const REMAP_ROW_LEFT: u64 = 1;
+pub const REMAP_ROW_RAM: u64 = 2;
+pub const REMAP_ROW_REACH_SHIFT: u32 = 2;
+pub const REMAP_ROW_FLAGS: u64 = 0xff;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemapStats {
@@ -94,6 +97,18 @@ pub struct CopyDwordsArgs {
     pub _pad: u32,
 }
 const _: () = assert!(size_of::<CopyDwordsArgs>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VertexExtremesArgs {
+    pub src_vb: u64,
+    pub dst: u64,
+    pub vertex_count: u32,
+    pub stride: u32,
+}
+const _: () = assert!(size_of::<VertexExtremesArgs>() == 24);
+
+pub const EXTREMES_THREADS: u32 = 256;
 
 const MAGIC: u32 = 0x0723_0203;
 const VERSION_1_5: u32 = 0x0001_0500;
@@ -154,17 +169,21 @@ const OP_ISUB: u16 = 130;
 const OP_FSUB: u16 = 131;
 const OP_IMUL: u16 = 132;
 const OP_FMUL: u16 = 133;
+const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_AND: u16 = 167;
 const OP_SELECT: u16 = 169;
 const OP_IEQUAL: u16 = 170;
 const OP_INOT_EQUAL: u16 = 171;
+const OP_UGREATER_THAN: u16 = 172;
 const OP_ULESS_THAN: u16 = 176;
+const OP_FORD_GREATER_THAN: u16 = 186;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_UMAX: u16 = 239;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
@@ -521,6 +540,14 @@ impl K {
             .op_res(OP_ATOMIC_IADD, self.t_u32, &[p, scope, sem, delta])
     }
 
+    fn atomic_umax32(&mut self, addr: u32, value: u32) -> u32 {
+        let p = self.b.op_res(OP_CONVERT_UTOPTR, self.p_mem_u32, &[addr]);
+        let scope = self.u32c(SCOPE_DEVICE);
+        let sem = self.u32c(SEMANTICS_NONE);
+        self.b
+            .op_res(OP_ATOMIC_UMAX, self.t_u32, &[p, scope, sem, value])
+    }
+
     fn id(&mut self) -> u32 {
         self.b.id()
     }
@@ -848,6 +875,8 @@ fn remap_instances(count_resolved: bool) -> Vec<u32> {
     let after_not_found = k.id();
     let after_store = k.id();
     let after_xfm = k.id();
+    let on_far = k.id();
+    let after_far = k.id();
     let done = k.id();
     k.begin();
 
@@ -864,6 +893,7 @@ fn remap_instances(count_resolved: bool) -> Vec<u32> {
     let num_instances = k.arg(4);
     let table_mask = k.arg(5);
     let passthrough_unmapped = k.arg(6);
+    let near_radius = k.arg(7);
 
     let idx = k.invocation();
     let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[idx, num_instances]);
@@ -954,6 +984,7 @@ fn remap_instances(count_resolved: bool) -> Vec<u32> {
     let mask_zero = k.u32c(0x00FF_FFFF);
     let has_stats = k.op(OP_INOT_EQUAL, k.t_bool, &[stats_va, zero64]);
 
+    k.b.inst(OP_STORE, &[h_lo_var, zero32]);
     k.b.inst(OP_SELECTION_MERGE, &[after_xfm, 0]);
     k.b.inst(OP_BRANCH_CONDITIONAL, &[xfm_valid, on_valid_xfm, on_bad_xfm]);
 
@@ -1075,7 +1106,7 @@ fn remap_instances(count_resolved: bool) -> Vec<u32> {
     let row_lo = k.op(OP_LOAD, k.t_u32, &[h_lo_var]);
     let out_hi = k.op(OP_LOAD, k.t_u32, &[h_hi_var]);
     let row_left = k.u32c(REMAP_ROW_LEFT as u32);
-    let not_left = k.u32c(!(REMAP_ROW_LEFT as u32));
+    let not_left = k.u32c(!(REMAP_ROW_FLAGS as u32));
     let out_lo = k.op(OP_BITWISE_AND, k.t_u32, &[row_lo, not_left]);
     k.store32(d48, d12);
     k.store32(d52, d13);
@@ -1172,20 +1203,90 @@ fn remap_instances(count_resolved: bool) -> Vec<u32> {
     k.branch(after_xfm);
 
     k.label(after_xfm);
+    let held = k.op(OP_LOAD, k.t_u32, &[h_lo_var]);
+    let ram_bit = k.u32c(REMAP_ROW_RAM as u32);
+    let in_ram = k.op(OP_BITWISE_AND, k.t_u32, &[held, ram_bit]);
+    let waits = k.op(OP_INOT_EQUAL, k.t_bool, &[in_ram, zero32]);
+    let shift = k.u32c(REMAP_ROW_REACH_SHIFT);
+    let shifted = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[held, shift]);
+    let c63 = k.u32c(63);
+    let code = k.op(OP_BITWISE_AND, k.t_u32, &[shifted, c63]);
+    let known = k.op(OP_INOT_EQUAL, k.t_bool, &[code, zero32]);
+    let step = k.op(OP_ISUB, k.t_u32, &[code, one32]);
+    let c2 = k.u32c(2);
+    let c3 = k.u32c(3);
+    let whole = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[step, c2]);
+    let quarter = k.op(OP_BITWISE_AND, k.t_u32, &[step, c3]);
+    let mantissas = [0x0018_37f1, 0x0035_04f4, 0x0057_44fd].map(|m| k.u32c(m));
+    let is_q3 = k.op(OP_IEQUAL, k.t_bool, &[quarter, c3]);
+    let q3 = k.op(OP_SELECT, k.t_u32, &[is_q3, mantissas[2], zero32]);
+    let is_q2 = k.op(OP_IEQUAL, k.t_bool, &[quarter, c2]);
+    let q2 = k.op(OP_SELECT, k.t_u32, &[is_q2, mantissas[1], q3]);
+    let is_q1 = k.op(OP_IEQUAL, k.t_bool, &[quarter, one32]);
+    let mantissa = k.op(OP_SELECT, k.t_u32, &[is_q1, mantissas[0], q2]);
+    let bias = k.u32c(127);
+    let c23 = k.u32c(23);
+    let biased = k.op(OP_IADD, k.t_u32, &[whole, bias]);
+    let exponent = k.op(OP_SHIFT_LEFT_LOGICAL, k.t_u32, &[biased, c23]);
+    let reach_bits = k.op(OP_BITWISE_OR, k.t_u32, &[exponent, mantissa]);
+    let reach = k.op(OP_BITCAST, k.t_f32, &[reach_bits]);
+    let column = |k: &mut K, a: u32, b: u32, c: u32| {
+        let aa = k.op(OP_FMUL, k.t_f32, &[a, a]);
+        let bb = k.op(OP_FMUL, k.t_f32, &[b, b]);
+        let cc = k.op(OP_FMUL, k.t_f32, &[c, c]);
+        let ab = k.op(OP_FADD, k.t_f32, &[aa, bb]);
+        k.op(OP_FADD, k.t_f32, &[ab, cc])
+    };
+    let col0 = column(&mut k, m00, m10, m20);
+    let col1 = column(&mut k, m01, m11, m21);
+    let col2 = column(&mut k, m02, m12, m22);
+    let wider01 = k.op(OP_FORD_GREATER_THAN, k.t_bool, &[col0, col1]);
+    let max01 = k.op(OP_SELECT, k.t_f32, &[wider01, col0, col1]);
+    let wider2 = k.op(OP_FORD_GREATER_THAN, k.t_bool, &[max01, col2]);
+    let scale_sq = k.op(OP_SELECT, k.t_f32, &[wider2, max01, col2]);
+    let f_one = k.op(OP_BITCAST, k.t_f32, &[f_one_bits]);
+    let f_half_bits = k.u32c(0x3F00_0000);
+    let f_half = k.op(OP_BITCAST, k.t_f32, &[f_half_bits]);
+    let scale_sum = k.op(OP_FADD, k.t_f32, &[f_one, scale_sq]);
+    let scale = k.op(OP_FMUL, k.t_f32, &[scale_sum, f_half]);
+    let radius = k.op(OP_BITCAST, k.t_f32, &[near_radius]);
+    let reach_scaled = k.op(OP_FMUL, k.t_f32, &[reach, scale]);
+    let limit = k.op(OP_FADD, k.t_f32, &[radius, reach_scaled]);
+    let limit_sq = k.op(OP_FMUL, k.t_f32, &[limit, limit]);
+    let tx = k.op(OP_BITCAST, k.t_f32, &[xfm_w[3]]);
+    let ty = k.op(OP_BITCAST, k.t_f32, &[xfm_w[7]]);
+    let tz = k.op(OP_BITCAST, k.t_f32, &[xfm_w[11]]);
+    let dist_sq = column(&mut k, tx, ty, tz);
+    let beyond = k.op(OP_FORD_GREATER_THAN, k.t_bool, &[dist_sq, limit_sq]);
+    let out_of_reach = k.op(OP_LOGICAL_AND, k.t_bool, &[known, beyond]);
+    let left_out = k.op(OP_LOGICAL_OR, k.t_bool, &[waits, out_of_reach]);
+    let culls = k.op(OP_INOT_EQUAL, k.t_bool, &[near_radius, zero32]);
+    let far = k.op(OP_LOGICAL_AND, k.t_bool, &[culls, left_out]);
+    k.select_if(far, on_far, after_far);
+    k.label(on_far);
+    let d12_far = k.op(OP_BITWISE_AND, k.t_u32, &[d12, mask_zero]);
+    k.store32(d48, d12_far);
+    k.store32(d56, zero32);
+    k.store32(d60, zero32);
+    k.branch(after_far);
+    k.label(after_far);
     k.branch(done);
     k.label(done);
     k.end()
 }
 
 pub fn copy_dwords_spirv() -> Vec<u32> {
-    let mut k = K::new(&[true, true, false, false], 64);
+    copy_dwords(false)
+}
+
+fn copy_dwords(batched: bool) -> Vec<u32> {
+    let fields = [true, true, false, false];
+    let mut k = K::new(if batched { &[true] } else { &fields }, 64);
     let body = k.id();
     let done = k.id();
     k.begin();
 
-    let src_va = k.arg(0);
-    let dst_va = k.arg(1);
-    let count = k.arg(2);
+    let [src_va, dst_va, count, _] = k.decode_args(batched, fields);
     let i = k.invocation();
     let in_range = k.op(OP_ULESS_THAN, k.t_bool, &[i, count]);
     k.select_if(in_range, body, done);
@@ -1198,6 +1299,90 @@ pub fn copy_dwords_spirv() -> Vec<u32> {
 
     k.branch(done);
     k.label(done);
+    k.end()
+}
+
+pub fn vertex_extremes_spirv() -> Vec<u32> {
+    vertex_extremes(false)
+}
+
+fn vertex_extremes(batched: bool) -> Vec<u32> {
+    let fields = [true, true, false, false];
+    let mut k = K::new(if batched { &[true] } else { &fields }, 64);
+    let loop_hdr = k.id();
+    let loop_chk = k.id();
+    let loop_body = k.id();
+    let loop_cont = k.id();
+    let loop_exit = k.id();
+    k.begin();
+
+    let p_fn_u32 = k.p_fn_u32;
+    let at_var = k.op(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION]);
+    let best: [u32; 6] = std::array::from_fn(|_| k.op(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION]));
+    let [src_vb, dst, count, stride] = k.decode_args(batched, fields);
+    let zero32 = k.u32c(0);
+    let start = k.invocation();
+    k.b.inst(OP_STORE, &[at_var, start]);
+    for v in best {
+        k.b.inst(OP_STORE, &[v, zero32]);
+    }
+    k.branch(loop_hdr);
+
+    k.label(loop_hdr);
+    k.b.inst(OP_LOOP_MERGE, &[loop_exit, loop_cont, 0]);
+    k.branch(loop_chk);
+
+    k.label(loop_chk);
+    let at = k.op(OP_LOAD, k.t_u32, &[at_var]);
+    let more = k.op(OP_ULESS_THAN, k.t_bool, &[at, count]);
+    k.b.inst(OP_BRANCH_CONDITIONAL, &[more, loop_body, loop_exit]);
+
+    k.label(loop_body);
+    let at64 = k.widen(at);
+    let stride64 = k.widen(stride);
+    let off = k.op(OP_IMUL, k.t_u64, &[at64, stride64]);
+    let vertex = k.add64(src_vb, off);
+    let sign = k.u32c(0x8000_0000);
+    let ones = k.u32c(u32::MAX);
+    let c31 = k.u32c(31);
+    let ordered = |k: &mut K, bits: u32| {
+        let top = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[bits, c31]);
+        let negative = k.op(OP_INOT_EQUAL, k.t_bool, &[top, zero32]);
+        let flip = k.op(OP_SELECT, k.t_u32, &[negative, ones, sign]);
+        k.op(OP_BITWISE_XOR, k.t_u32, &[bits, flip])
+    };
+    for axis in 0..3u64 {
+        let addr = if axis == 0 {
+            vertex
+        } else {
+            let o = k.u64c(axis * 4);
+            k.add64(vertex, o)
+        };
+        let bits = k.load32(addr);
+        let mirrored = k.op(OP_BITWISE_XOR, k.t_u32, &[bits, sign]);
+        for (slot, value) in [(axis as usize, bits), (axis as usize + 3, mirrored)] {
+            let key = ordered(&mut k, value);
+            let held = k.op(OP_LOAD, k.t_u32, &[best[slot]]);
+            let above = k.op(OP_UGREATER_THAN, k.t_bool, &[key, held]);
+            let kept = k.op(OP_SELECT, k.t_u32, &[above, key, held]);
+            k.b.inst(OP_STORE, &[best[slot], kept]);
+        }
+    }
+    k.branch(loop_cont);
+
+    k.label(loop_cont);
+    let threads = k.u32c(EXTREMES_THREADS);
+    let next = k.op(OP_IADD, k.t_u32, &[at, threads]);
+    k.b.inst(OP_STORE, &[at_var, next]);
+    k.branch(loop_hdr);
+
+    k.label(loop_exit);
+    for (i, v) in best.into_iter().enumerate() {
+        let value = k.op(OP_LOAD, k.t_u32, &[v]);
+        let o = k.u64c(i as u64 * 4);
+        let addr = k.add64(dst, o);
+        k.atomic_umax32(addr, value);
+    }
     k.end()
 }
 
@@ -1302,9 +1487,12 @@ pub enum PrepKernel {
     Quant24Batch = 6,
     MeshletBatch = 7,
     MeshletBatch16 = 8,
+    CopyDwordsBatch = 9,
+    VertexExtremes = 10,
+    VertexExtremesBatch = 11,
 }
 
-const KERNEL_COUNT: usize = PrepKernel::MeshletBatch16 as usize + 1;
+const KERNEL_COUNT: usize = PrepKernel::VertexExtremesBatch as usize + 1;
 
 pub struct HostRtPipelines {
     ctx: &'static VkContext,
@@ -1358,6 +1546,9 @@ impl HostRtPipelines {
             PrepKernel::RemapInstances => (remap_instances_spirv(), "ray tracing: instances remapped"),
             PrepKernel::RemapForTlas => (remap_instances(false), "ray tracing: instances remapped"),
             PrepKernel::CopyDwords => (copy_dwords_spirv(), "ray tracing: words copied"),
+            PrepKernel::CopyDwordsBatch => (copy_dwords(true), "ray tracing: words copied in batches"),
+            PrepKernel::VertexExtremes => (vertex_extremes_spirv(), "ray tracing: vertex extremes found"),
+            PrepKernel::VertexExtremesBatch => (vertex_extremes(true), "ray tracing: vertex extremes found in batches"),
         };
         let sm_info = VkShaderModuleCreateInfo {
             sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,

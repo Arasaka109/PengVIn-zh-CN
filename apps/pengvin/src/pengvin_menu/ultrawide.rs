@@ -425,6 +425,9 @@ fn sync_upscaler_scale() {
     }
     pengvin_gpu::d3d12x::discard_zero::upscaling([0, 0], [0, 0]);
     remember(picked, quality);
+    if config::taa_mode() == 0 {
+        super::engine::mark_engine_dirty(config::TAA);
+    }
     LAST_SWITCH_MS.store(now_ms, Ordering::Release);
     // SAFETY: a byte of the image's data; the title's own setter (`+0x2473670`) stores the same.
     unsafe { std::ptr::write_volatile((base + DEVICE_RESET_RVA) as *mut u8, 1) };

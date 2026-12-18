@@ -21,9 +21,9 @@ pub(crate) fn rdna4(gpu: &Gpu) -> bool {
         .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
 }
 
-pub(crate) fn rdna2_or_3(gpu: &Gpu) -> bool {
+pub(crate) fn rdna3(gpu: &Gpu) -> bool {
     gpu.device_id()
-        .is_some_and(|id| matches!(MenuFacts::resolve(gpu.vendor, id, "").rdna, Rdna::Rdna2 | Rdna::Rdna3))
+        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
 }
 
 pub(crate) fn nvidia_version_text() -> Option<String> {

@@ -1,6 +1,7 @@
 //! A mod's own README on the Mods page: where it is, and its Markdown as blocks the page lays out.
 //! It is written by whoever made the mod, so nothing in it is fetched, its pictures are read only
-//! from its own folder, and what can't be shown is left as text.
+//! from its own folder, and what can't be shown is left as text. The pictures in `images/` beside
+//! it are shown with it.
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
@@ -29,6 +30,9 @@ const MAX_COLUMNS: usize = 12;
 /// Characters of one HTML tag; a longer one is text.
 const MAX_TAG: usize = 2_000;
 const MAX_PICTURES: usize = 16;
+/// The folder beside a README with the mod's own pictures, and how many of its files are tried.
+const IMAGES: &str = "images";
+const MAX_GALLERY: usize = 6;
 const MAX_PICTURE: u64 = 8 << 20;
 const MAX_SIDE: u32 = 8192;
 const MAX_DECODED: u64 = 128 << 20;
@@ -39,7 +43,7 @@ const PLACEHOLDER: char = '\u{e541}';
 
 const PAD: char = '\u{a0}';
 
-type Picture = SharedPixelBuffer<Rgba8Pixel>;
+pub(super) type Picture = SharedPixelBuffer<Rgba8Pixel>;
 
 /// What tells one version of a README from the next.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -174,8 +178,9 @@ pub(super) fn parse_inline(text: &str, pictures: &[(&str, &[u8])]) -> Vec<Block>
     })
 }
 
-/// The README at `path`, or `None` when it can't be read or is the one in `known`.
-pub(super) fn read(path: &Path, known: Option<&Stamp>) -> Option<(Stamp, Vec<Block>)> {
+/// The README at `path` and, when `gallery`, the pictures in `images/` beside it; `None` when it
+/// can't be read or is the one in `known`.
+pub(super) fn read(path: &Path, known: Option<&Stamp>, gallery: bool) -> Option<(Stamp, Vec<Block>, Vec<Picture>)> {
     let folder = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -198,7 +203,24 @@ pub(super) fn read(path: &Path, known: Option<&Stamp>) -> Option<(Stamp, Vec<Blo
         left = left.checked_sub(1)?;
         picture(&folder, dest)
     });
-    Some((stamp, blocks))
+    let pictures = if gallery { self::gallery(&folder, path.parent()?) } else { Vec::new() };
+    Some((stamp, blocks, pictures))
+}
+
+/// The PNG and JPEG files in `images/` in `dir`, open as `folder`, by name. Only the first
+/// [`MAX_GALLERY`] are tried; one that can't be read is left out.
+fn gallery(folder: &File, dir: &Path) -> Vec<Picture> {
+    let Ok(listed) = fs::read_dir(dir.join(IMAGES)) else { return Vec::new() };
+    let mut names: Vec<String> = listed
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| {
+            let extension = Path::new(name).extension().and_then(OsStr::to_str).unwrap_or_default();
+            ["png", "jpg", "jpeg"].iter().any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
+        .collect();
+    names.sort();
+    names.truncate(MAX_GALLERY);
+    names.iter().filter_map(|name| picture_at(folder, &Path::new(IMAGES).join(name))).collect()
 }
 
 /// Opens a regular file inside `folder`. The kernel refuses a path that leaves it: an absolute one,
@@ -243,7 +265,12 @@ fn decode_picture(bytes: &[u8]) -> Option<Picture> {
 /// web is only ever looked up as a path there.
 fn picture(folder: &File, dest: &str) -> Option<Picture> {
     let path = decoded(dest.split(['?', '#']).next()?)?;
-    let file = beneath(folder, Path::new(&path))
+    picture_at(folder, Path::new(&path))
+}
+
+/// The picture at `path` inside `folder`.
+fn picture_at(folder: &File, path: &Path) -> Option<Picture> {
+    let file = beneath(folder, path)
         .ok()
         .filter(|file| file.metadata().is_ok_and(|info| info.len() <= MAX_PICTURE))?;
     let mut bytes = Vec::new();

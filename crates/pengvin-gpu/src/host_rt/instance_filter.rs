@@ -1,7 +1,7 @@
 //! The title emits placeholder TLAS instances with all-zero `3×4` transforms; invalid ones become inactive (identity, `mask = 0`,
 //! reference 0) to satisfy `VUID-VkTransformMatrixKHR-matrix-03799`, matching the guest software traversal on RDNA4.
 
-use crate::host_rt::kernels::REMAP_ROW_LEFT;
+use crate::host_rt::kernels::{REMAP_ROW_FLAGS, REMAP_ROW_LEFT};
 use crate::host_rt::types::hash_u64;
 use crate::vk::ffi::VkAccelerationStructureInstanceKHR;
 
@@ -194,7 +194,7 @@ pub fn cpu_resolve_instances(
         }
 
         if let Some(row) = mapped {
-            let host_bda = row & !REMAP_ROW_LEFT;
+            let host_bda = row & !REMAP_ROW_FLAGS;
             dst[56..64].copy_from_slice(&host_bda.to_le_bytes());
             stats.resolved += 1;
             if row & REMAP_ROW_LEFT != 0 && d12 >> 24 != 0 {

@@ -4,6 +4,7 @@ use super::ffi::*;
 use super::image::NativeImage;
 use pengvin_probe::Mutex;
 
+pub mod floating;
 pub mod grade;
 mod hdr;
 mod layers;

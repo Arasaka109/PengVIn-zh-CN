@@ -426,13 +426,13 @@ fn a_readme_that_is_no_ordinary_file_shows_nothing_and_a_long_one_its_start() {
     for (case, (make, want)) in cases.iter().enumerate() {
         let _ = fs::remove_file(&path);
         make();
-        let read = super::read(&path, None);
+        let read = super::read(&path, None, false);
         assert_eq!(
-            read.as_ref().map(|(_, blocks)| blocks.len()),
+            read.as_ref().map(|(_, blocks, _)| blocks.len()),
             *want,
             "case {case}"
         );
-        let Some((stamp, blocks)) = read else {
+        let Some((stamp, blocks, _)) = read else {
             continue;
         };
         assert!(
@@ -444,11 +444,79 @@ fn a_readme_that_is_no_ordinary_file_shows_nothing_and_a_long_one_its_start() {
             "case {case}"
         );
         assert!(
-            super::read(&path, Some(&stamp)).is_none(),
+            super::read(&path, Some(&stamp), false).is_none(),
             "case {case}: read twice"
         );
     }
     fs::remove_dir(&path).unwrap();
     write(&path, "x".repeat(MAX_BLOCK + 1));
-    assert_eq!(super::read(&path, None).unwrap().1[0].text.len(), MAX_BLOCK);
+    assert_eq!(super::read(&path, None, false).unwrap().1[0].text.len(), MAX_BLOCK);
+}
+
+#[test]
+fn the_pictures_beside_a_readme_are_its_own_png_and_jpeg_files_by_name() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = home.path().join("outside");
+    write(&outside.join("a.png"), png(9, 9));
+    let own = home.path().join("own");
+    let images = own.join(IMAGES);
+    let jpeg = |width, height| {
+        let mut bytes = Cursor::new(Vec::new());
+        image::GrayImage::new(width, height).write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        bytes.into_inner()
+    };
+    // (what is in `images/`, whether the page asks for them, the pictures' sizes)
+    let cases: [(&str, &dyn Fn(), bool, Vec<(u32, u32)>); 6] = [
+        (
+            "by name, pictures only",
+            &|| {
+                write(&images.join("b.png"), png(2, 1));
+                write(&images.join("a.jpeg"), jpeg(1, 1));
+                write(&images.join("C.PNG"), png(3, 1));
+                write(&images.join("d.gif"), png(4, 1));
+                write(&images.join("e.txt"), png(5, 1));
+            },
+            true,
+            vec![(3, 1), (1, 1), (2, 1)],
+        ),
+        (
+            "one that can't be read or leads out is left out",
+            &|| {
+                write(&images.join("a.png"), "not a picture");
+                symlink(outside.join("a.png"), images.join("b.png")).unwrap();
+                write(&images.join("c.jpg"), jpeg(1, 2));
+            },
+            true,
+            vec![(1, 2)],
+        ),
+        (
+            "only the first are tried",
+            &|| {
+                for n in 0..=MAX_GALLERY {
+                    write(&images.join(format!("{n}.png")), png(n as u32 + 1, 1));
+                }
+            },
+            true,
+            (1..=MAX_GALLERY as u32).map(|width| (width, 1)).collect(),
+        ),
+        (
+            "a folder that leads out",
+            &|| {
+                fs::create_dir_all(&own).unwrap();
+                symlink(&outside, &images).unwrap();
+            },
+            true,
+            vec![],
+        ),
+        ("no folder", &|| fs::create_dir_all(&own).unwrap(), true, vec![]),
+        ("not asked for", &|| write(&images.join("a.png"), png(1, 1)), false, vec![]),
+    ];
+    for (name, make, gallery, want) in cases {
+        let _ = fs::remove_dir_all(&own);
+        make();
+        write(&own.join("README.md"), "text");
+        let (_, _, pictures) = super::read(&own.join("README.md"), None, gallery).unwrap();
+        let sizes: Vec<_> = pictures.iter().map(|picture| (picture.width(), picture.height())).collect();
+        assert_eq!(sizes, want, "{name}");
+    }
 }

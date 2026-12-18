@@ -1098,6 +1098,14 @@ impl Gather<'_> {
         Some(self.images.len() - 1)
     }
 
+    /// A reset discard's `UNDEFINED -> GENERAL` barrier, in the title's own scopes and never pruned: RADV resets the
+    /// image's DCC keys in the transition, which must happen whatever is dirty.
+    fn reset(&mut self, (ss, sa, ds, da): Masks, image: u64, range: VkImageSubresourceRange) {
+        self.buffer_scope = None;
+        self.img_ss |= ss;
+        self.images.push(VkImageMemoryBarrier2 { old_layout: VK_IMAGE_LAYOUT_UNDEFINED, ..image_barrier(ss, sa, ds, da, image, range) });
+    }
+
     fn emit(self, dirty: &mut DirtyStages) {
         let mem = self.mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da)).map(|(ss, sa, ds, da)| VkMemoryBarrier2 {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1177,6 +1185,8 @@ fn barrier_subresources(words: [u32; 6], mips: u32, layers: u32) -> Option<(u32,
 }
 
 struct Discard {
+    /// The title's `D3D12_TEXTURE_BARRIER` it came from.
+    entry: usize,
     image: u64,
     range: VkImageSubresourceRange,
     native: std::sync::Arc<crate::vk::NativeImage>,
@@ -1195,13 +1205,14 @@ impl Discard {
     }
 }
 
-fn effective_discard_mode() -> DiscardZero {
+/// The mode discards are zeroed in, and whether the ones it skips still reset their DCC keys (`Act::Reset`).
+fn effective_discard_mode() -> (DiscardZero, bool) {
     let discard = &crate::settings::settings().discard;
     let amd = backend::get().and_then(|vk| vk.ctx.host().generation());
-    super::discard_zero::effective_mode(discard.zero, amd, &discard.poison)
+    (super::discard_zero::effective_mode(discard.zero, amd, &discard.poison), super::discard_zero::resets_skipped(amd))
 }
 
-fn discard_target(entry: *const u8, discard_mode: DiscardZero) -> Option<Discard> {
+fn discard_target(entry: *const u8, discard_mode: DiscardZero, reset: bool) -> Option<Discard> {
     let res = unsafe { entry.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
     let made = crate::resource::made(res)?;
     if made.desc.dimension < 2 {
@@ -1230,7 +1241,9 @@ fn discard_target(entry: *const u8, discard_mode: DiscardZero) -> Option<Discard
         barrier_subresources(words, mips, layers)?;
     let layout_after = unsafe { entry.add(TEXTURE_BARRIER_LAYOUT_AFTER).cast::<u32>().read_unaligned() };
     let (act, row) = super::discard_zero::act(&image, layout_after, discard_mode);
+    let act = if reset && act == super::discard_zero::Act::Skip { super::discard_zero::Act::Reset } else { act };
     Some(Discard {
+        entry: entry as usize,
         image: handle.image,
         range: VkImageSubresourceRange {
             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1248,7 +1261,7 @@ fn discard_target(entry: *const u8, discard_mode: DiscardZero) -> Option<Discard
 }
 
 /// The discards the call zeroes (or poisons), and under `dev.discard_tally` those `need` leaves alone too.
-fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind, discard_mode: DiscardZero) -> (Vec<Discard>, Vec<Discard>) {
+fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind, discard_mode: DiscardZero, reset: bool) -> (Vec<Discard>, Vec<Discard>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     for g in groups {
@@ -1262,7 +1275,7 @@ fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind, discard_mode: Discar
                 continue;
             }
             if queue != QueueKind::Transfer
-                && let Some(d) = discard_target(entry, discard_mode)
+                && let Some(d) = discard_target(entry, discard_mode, reset)
             {
                 if d.act != super::discard_zero::Act::Skip {
                     out.push(d);
@@ -1329,12 +1342,13 @@ pub(crate) fn record_barrier_groups(
     if !groups.iter().any(|g| g.count != 0 && !g.ptr.is_null()) {
         return;
     }
-    let discard_mode = effective_discard_mode();
-    let (discards, skipped) = if cmd != 0 { discards(groups, queue, discard_mode) } else { (Vec::new(), Vec::new()) };
+    let (discard_mode, reset) = effective_discard_mode();
+    let (discards, skipped) = if cmd != 0 { discards(groups, queue, discard_mode, reset) } else { (Vec::new(), Vec::new()) };
     if discards.is_empty() && !skipped.is_empty() {
         tally(&[], &skipped, &[], (0, 0));
     }
-    if discards.is_empty() {
+    // A call whose discards only reset keeps its precise barriers: each reset texture's goes from UNDEFINED.
+    if discards.iter().all(|d| d.act == super::discard_zero::Act::Reset) {
         let mask_queue = |stages: VkPipelineStageFlags2, access: VkAccessFlags2| match queue {
             QueueKind::Graphics => (stages, access),
             QueueKind::Compute => (stages & !GRAPHICS_ONLY_STAGES, access & !GRAPHICS_ONLY_ACCESS),
@@ -1388,7 +1402,11 @@ pub(crate) fn record_barrier_groups(
                         ba = VK_ACCESS_2_NONE;
                         da &= !THROUGH_L2_ACCESS;
                     }
-                    if g.ty == 1 {
+                    if g.ty == 1
+                        && let Some(d) = discards.iter().find(|d| d.entry == entry_ptr as usize)
+                    {
+                        gathered.reset((bs, ba, ds, da), d.image, d.range);
+                    } else if g.ty == 1 {
                         let res = unsafe { entry_ptr.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
                         gathered.texture(res, (bs, ba, ds, da));
                     } else if g.ty == 2 && gathered.buffer_scope.is_some()
@@ -1429,6 +1447,9 @@ pub(crate) fn record_barrier_groups(
             true
         });
         if precise {
+            if super::discard_zero::tally_on() && !discards.is_empty() {
+                tally(&discards, &skipped, &[], (0, 0));
+            }
             return;
         }
     }
@@ -1460,7 +1481,8 @@ fn tally(discards: &[Discard], skipped: &[Discard], spans: &[Option<(u64, u64)>]
         .chain(skipped.iter().map(|d| (d, false)))
         .map(|(d, filled)| super::discard_zero::Seen { image: &d.native, range: d.mips_layers(), act: d.act, row: d.row, filled, layout_after: d.layout_after })
         .collect();
-    let clears = discards.len() as u64 - spans.iter().filter(|s| s.is_some()).count() as u64;
+    let reset = discards.iter().filter(|d| d.act == super::discard_zero::Act::Reset).count() as u64;
+    let clears = discards.len() as u64 - reset - spans.iter().filter(|s| s.is_some()).count() as u64;
     super::discard_zero::seen(&seen, fills, fill_bytes, clears);
 }
 
@@ -1554,7 +1576,8 @@ fn zero_discards_filled(cmd: VkCommandBuffer, discards: &[Discard], spans: &[Opt
                 rest[run.clone()].iter().map(|d| to_general(d, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)).collect();
             emit_dependency(cmd, Some(after), &images);
         }
-        for d in &rest[run] {
+        // A reset range is done by its barrier above: the title writes every texel before it reads one.
+        for d in rest[run].iter().filter(|d| d.act != super::discard_zero::Act::Reset) {
             let value = if d.act == super::discard_zero::Act::Poison { &poison } else { &zero };
             // SAFETY: `cmd` is open outside a render pass; the image is live and in GENERAL after the barrier above.
             unsafe { (vk.fns.cmd_clear_color_image)(cmd, d.image, VK_IMAGE_LAYOUT_GENERAL, value, 1, &d.range) };

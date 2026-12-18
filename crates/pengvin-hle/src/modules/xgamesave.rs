@@ -604,6 +604,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let names = names.unwrap_or_else(|| version.blobs.clone());
     if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
         tracing::info!(slot = %c.name, "game save: reading story data");
+        pengvin_loader::script_hook::story_save_loaded();
     }
     names
         .into_iter()
@@ -996,10 +997,10 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
-    if story_save(&update.name) && pengvin_loader::script_hook::benchmark_controls_player() {
+    if story_save(&update.name) && pengvin_loader::script_hook::story_saves_held() {
         tracing::info!(
             container = %update.name,
-            "game save: a story save made while the benchmark has the player is not written"
+            "game save: a story save made before the benchmark put the player back is not written"
         );
         return xasync::finished(block, identity, S_OK);
     }

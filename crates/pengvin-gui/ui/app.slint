@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Theme, Locale, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
-export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
+import { ModsPage, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "std-widgets.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
@@ -65,7 +65,23 @@ export global App {
     out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
-    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy;
+    out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
+    // What earlier builds and old run logs take on disk, as "18.1 GB"; "" when there is nothing to remove.
+    in property <string> space-builds;
+    in property <string> space-logs;
+    in property <string> space-error;
+    in property <bool> space-measuring;
+    // A cleanup waiting for the player: what it removes, and the exact commands it runs on Remove.
+    in property <bool> cleanup-open;
+    in property <string> cleanup-title;
+    in property <string> cleanup-detail;
+    in property <string> cleanup-commands;
+    in property <string> cleanup-error;
+    in property <bool> cleaning;
+    // 0: earlier builds, 1: old run logs.
+    callback review-cleanup(int);
+    callback confirm-cleanup();
+    callback cancel-cleanup();
     in property <[ProfileItem]> profiles;
     in property <string> profile;
     in property <bool> default-profile: true;
@@ -81,6 +97,9 @@ export global App {
     in property <bool> ready;
     in property <Mark> checks-mark;
     in property <string> headline;
+    /// What is wrong with the graphics card and how to fix it, shown above every page; empty when nothing is.
+    in property <string> card-warning;
+    in property <string> card-fix;
     in property <string> caption;
     in property <[CheckItem]> checks;
     in-out property <bool> checks-open;
@@ -92,6 +111,7 @@ export global App {
     callback open-fluxer();
     callback join-fluxer();
     callback dismiss-fluxer-forever();
+    callback dismiss-card-warning();
     in property <string> last-title;
     in property <string> last-detail;
     in property <bool> last-bad;
@@ -2063,6 +2083,22 @@ component Banner inherits Rectangle {
     }
 }
 
+// A graphics card the title runs badly on: a solid bar above every page until it is fixed.
+component CardWarning inherits Rectangle {
+    background: Ink.accent;
+    min-height: Ink.row-height;
+    HorizontalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
+        VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.on-accent; } }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: App.card-warning; color: Ink.on-accent; font-size: Ink.body-size; font-weight: Ink.semibold; }
+            Text { text: App.card-fix; color: Ink.on-accent; font-size: Ink.label-size; wrap: word-wrap; }
+        }
+        VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; colour: Ink.on-accent; accessible-label: "Dismiss"; activate => { App.dismiss-card-warning(); } } }
+    }
+}
+
 component ProgressStep inherits Rectangle {
     in property <string> label;
     in property <bool> active;
@@ -2349,6 +2385,21 @@ component UpdatesPage inherits Rectangle {
                 }
                 if App.has-install: Row { title: "Update notifications"; control-width: 44px; divider: false;
                     Toggle { label: "Update notifications"; checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
+            }
+        }
+        if !App.restart-offered && !root.busy && !root.show-log: Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding-left: Ink.space-5; padding-right: Ink.space-5;
+                if App.has-install: Row { title: "Earlier builds"; control-width: 120px;
+                    help: App.space-measuring ? "Measuring…" : App.space-builds != "" ? App.space-builds + ". The next update builds PengVIn again." : "Nothing to remove";
+                    Action { label: "Remove…"; enabled: App.free && !App.space-measuring && App.space-builds != ""; activate => { App.review-cleanup(0); } }
+                }
+                Row { title: "Old run logs"; control-width: 120px; divider: App.space-error != "";
+                    help: App.space-measuring ? "Measuring…" : App.space-logs != "" ? App.space-logs + ". The newest run’s logs stay." : "Nothing to remove";
+                    Action { label: "Remove…"; enabled: App.free && !App.space-measuring && App.space-logs != ""; activate => { App.review-cleanup(1); } }
+                }
+                if App.space-error != "": Caption { text: App.space-error; color: Ink.warn-text; wrap: word-wrap; }
             }
         }
         if root.history && App.previous-builds.length > 0: PreviousBuilds { vertical-stretch: 1; selected <=> root.selected; }
@@ -3081,6 +3132,70 @@ component PickModal inherits Rectangle {
     }
 }
 
+// Asks before anything is removed: what goes, and the exact commands Remove runs.
+component CleanupModal inherits Rectangle {
+    property <int> cancel: Nav.cancel;
+    changed cancel => { if !App.cleaning { App.cancel-cleanup(); } }
+    background: #00000099;
+    FocusScope {
+        width: parent.width; height: parent.height;
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape && !App.cleaning {
+                App.cancel-cleanup();
+                return accept;
+            }
+            reject
+        }
+        TouchArea { clicked => { if !App.cleaning { App.cancel-cleanup(); } } }
+        Rectangle {
+            width: round(min(parent.width - 72px, 780px) / 1px) * 1px;
+            height: round(min(parent.height - 96px, cleanup-body.preferred-height) / 1px) * 1px;
+            x: round((parent.width - self.width) / 2 / 1px) * 1px;
+            y: round((parent.height - self.height) / 2 / 1px) * 1px;
+            background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+            border-radius: Ink.card-radius + 2px;
+            border-width: 1px;
+            border-color: Ink.line;
+            drop-shadow-blur: 40px;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-color: #000000b0;
+            TouchArea {}
+            cleanup-body := VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-4;
+                Text { text: Locale.t(App.cleanup-title); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; wrap: word-wrap; }
+                BodyText { text: App.cleanup-detail; }
+                Caption { text: "Remove runs these commands:"; }
+                Rectangle {
+                    border-radius: Ink.control-radius;
+                    background: Ink.well;
+                    border-width: 1px;
+                    border-color: Ink.line-soft;
+                    commands := ScrollView {
+                        x: Ink.space-3; y: Ink.space-2;
+                        width: parent.width - Ink.space-3 * 2; height: parent.height - Ink.space-2 * 2;
+                        content-width: self.visible-width;
+                        content-height: command-text.preferred-height;
+                        command-text := MonoText {
+                            x: 0; y: 0; width: commands.visible-width;
+                            text: App.cleanup-commands; wrap: char-wrap; color: Ink.text;
+                        }
+                    }
+                    height: min(command-text.preferred-height + Ink.space-2 * 2, 220px);
+                }
+                if App.cleanup-error != "": Caption { text: App.cleanup-error; color: Ink.warn-text; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Ink.space-2; alignment: end;
+                    Action { label: "Cancel"; kind: ActionKind.secondary; enabled: !App.cleaning; activate => { App.cancel-cleanup(); } }
+                    Action { label: App.cleaning ? "Removing…" : "Remove"; kind: ActionKind.danger; enabled: !App.cleaning; activate => { App.confirm-cleanup(); } }
+                }
+            }
+        }
+    }
+}
+
 component FluxerModal inherits Rectangle {
     property <int> cancel: Nav.cancel;
     changed cancel => { App.fluxer-open = false; }
@@ -3234,6 +3349,7 @@ export component AppWindow inherits Window {
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; }
+        if App.card-warning != "": CardWarning { opacity: root.shell; }
         if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings: Banner {
             icon: "download"; tone: Ink.accent; title: App.unstable-updates ? "Nightly update available" : "Update available"; detail: "Build " + App.update-offer;
             if App.update-notes != "": VerticalLayout { alignment: center;
@@ -3315,6 +3431,9 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
     }
     if App.fluxer-open: FluxerModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.cleanup-open: CleanupModal {
         width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

@@ -2276,7 +2276,7 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
             SID_FG_MODE => draft::multiplier(),
             SID_FG_BACKEND => fg_backend_compact_idx(draft::generation()),
             SID_FRAME_START => draft::frame_start(),
-            SID_TAA => draft::taa_mode(),
+            SID_TAA => config::title_taa(draft::taa_mode(), draft::upscaler_backend()),
             SID_TEX_DETAIL => draft::texture_detail(),
             SID_HDR_MODE => draft::hdr_mode(),
             SID_PERF_HUD => draft::perf_hud(),
@@ -3966,7 +3966,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     push_item_to_section(base, s1, new_int_item(H_OPT_DLSS_PRESET, H_DESC_DLSS_PRESET, SID_DLSS_PRESET,
                         draft::dlss_preset(), 0, config::dlss_last(), 1, active_ups != UpscalerBackend::Dlss as i32, H_DIS_NEED_DLSS_ACTIVE));
                 }
-                push_item_to_section(base, s1, new_int_item(H_OPT_TAA, H_DESC_TAA, SID_TAA, draft::taa_mode(), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
+                push_item_to_section(base, s1, new_int_item(H_OPT_TAA, H_DESC_TAA, SID_TAA, config::title_taa(draft::taa_mode(), active_ups), 0, 2, 1, !ups_is_off, H_DIS_UPS_ACTIVE_AA));
 
                 let frame_generation = get_sec(items, &SectionKey { hash: H_SEC_FRAMEGEN, sort_order: 95 });
                 let fg = draft::generation();

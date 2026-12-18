@@ -2454,7 +2454,7 @@ impl Generator {
         g: Generation,
         real: VkImage,
         generated: &[VkImage],
-        compose: Option<&dyn Fn(usize, VkImageView)>,
+        compose: Option<&dyn Fn(usize, VkImageView, f32)>,
     ) -> usize {
         let ctx = self.ctx;
         let (Some(back), Some(out)) = (self.backbuffer.as_mut(), self.output.as_ref()) else {
@@ -2479,7 +2479,14 @@ impl Generator {
         let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
             barrier(ctx, cmd, &[]);
             if let Some(compose) = compose {
-                compose(k, source.view);
+                // The HUD is from the current real frame. Copies substituted
+                // for missing generated frames must keep that endpoint too.
+                let remaining = if source.image == back.image || g.reset {
+                    0.0
+                } else {
+                    (generated.len() - k) as f32 / (generated.len() + 1) as f32
+                };
+                compose(k, source.view, remaining);
             } else {
                 blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
             }
@@ -2535,7 +2542,7 @@ impl Generator {
             return 0;
         };
         if let Some(compose) = compose {
-            compose(generated.len(), back.view);
+            compose(generated.len(), back.view, 0.0);
         } else {
             let mut last = vec![image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)];
             for &image in generated {

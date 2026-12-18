@@ -276,7 +276,7 @@ pengvin_core::section! {
         pub colour_filter: bool = false,
         #[title = "Fast shaders"]
         #[help = "Use native re-written shaders."]
-        pub fast_shaders: bool = true,
+        pub fast_shaders: bool = false,
         #[title = "MangoHud"]
         #[help = "Linux's own performance overlay. Needs MangoHud installed."]
         pub hud: bool = false,
@@ -357,7 +357,7 @@ pengvin_core::section! {
         #[help = "Lower values show more of the map. The default is 5."]
         pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
         #[title = "Anti-aliasing"]
-        #[help = "With upscaling off. Unset, the title's own."]
+        #[help = "Unset, the title's own."]
         pub anti_aliasing: Option<AntiAliasing> = None,
     }
 }
@@ -384,6 +384,8 @@ macro_rules! picked {
         pengvin_core::choices!($name { $($name($value) => $label),+ });
     };
 }
+
+picked!(RecordingThreads [5 => "5", 6 => "6", 7 => "7", 8 => "8"]);
 
 // The values the shim has shader variants for.
 picked!(
@@ -562,12 +564,13 @@ impl Display {
     }
 }
 
-/// The `host_rt::parts` switched off: only Custom leaves any out; `on` is in `Part::ALL`'s order.
+/// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Off leaves out shadows; `on` is in `Part::ALL`'s order.
 pub fn parts_off(mode: RayTracing, on: [bool; 3]) -> u32 {
     use pengvin_gpu::host_rt::parts::Part;
     match mode {
         RayTracing::Custom => Part::ALL.iter().zip(on).filter(|(_, on)| !on).map(|(part, _)| part.bit()).sum(),
-        RayTracing::On | RayTracing::Off => 0,
+        RayTracing::Off => Part::Shadows.bit(),
+        RayTracing::On => 0,
     }
 }
 
@@ -911,7 +914,8 @@ pengvin_core::choices!(RayTracing {
     RayTracing::Custom => "Custom",
 });
 
-/// `display.ray_tracing`: every part, none (the structures wait in system memory), or the parts picked one by one.
+/// `display.ray_tracing`: every part; lighting and reflections over what stands near the camera, the rest of the structures
+/// waiting in system memory; or the parts picked one by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayTracing {
@@ -1895,6 +1899,10 @@ impl Settings {
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
         }
+        if matches!(origins.of("dev.compute_lanes"), Source::Default) {
+            let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
+            self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;
+        }
         if matches!(origins.of("experiments.kept_mb"), Source::Default) {
             self.experiments.kept_mb = if card == Some(Card { vendor: AMD, device: 0x744c })
                 && selected.is_some_and(|gpu| gpu.memory >= 19 << 30)
@@ -2019,7 +2027,7 @@ impl Settings {
     }
 }
 
-fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
+fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Settings {
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         shader_cache_bytes: s.run.shader_cache.mib().saturating_mul(1 << 20),
@@ -2038,6 +2046,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         },
         present_limit: s.dev.present_limit,
         kept_mb: s.experiments.kept_mb,
+        linear_readback: decided.linear_readback.is_on(),
         portable: s.dev.portable,
         compute_lanes: s.dev.compute_lanes,
         affinity: s.title.affinity,
@@ -2127,7 +2136,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
-    pengvin_gpu::settings::install(gpu_settings(&s));
+    pengvin_gpu::settings::install(gpu_settings(&s, decided));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
@@ -2739,7 +2748,7 @@ mod tests {
     fn dev_marks_defaults_off_and_parses_via_set_flag() {
         let defaults = Settings::default();
         assert!(!defaults.dev.marks);
-        assert!(!gpu_settings(&defaults).marks);
+        assert!(!gpu_settings(&defaults, &Decided::outside_a_run(&defaults.experiments)).marks);
 
         let flag = Flag::set("dev.marks=true").expect("dev.marks flag parses");
         let mut settings = Settings::default();
@@ -2750,7 +2759,7 @@ mod tests {
         let child: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(child.dev.marks);
-        assert!(gpu_settings(&child).marks);
+        assert!(gpu_settings(&child, &Decided::outside_a_run(&child.experiments)).marks);
     }
 
     #[test]

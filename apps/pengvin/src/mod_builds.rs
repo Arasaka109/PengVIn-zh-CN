@@ -35,6 +35,9 @@ pub struct Spec {
     pub name: &'static str,
     pub author: &'static str,
     pub description: &'static str,
+    /// Its icon on the Mods page before it is built (the `icon.svg` a package carries); Kerosene's
+    /// banner, which the page cuts to its first letter.
+    pub icon: &'static [u8],
     /// Cargo's name for it.
     package: &'static str,
     /// The library in the installed package and kept-build store.
@@ -63,6 +66,7 @@ pub static SPECS: [Spec; 6] = [
         name: "Cheat Menu",
         author: "PengVIn",
         description: "F11, or Down and Y on a controller, opens player, vehicle, teleport, weather and world options in the title.",
+        icon: include_bytes!("../../../mods/cheat-menu/icon.svg"),
         package: "cheat-menu",
         library: "libcheat_menu.so",
         artifact: "libcheat_menu.so",
@@ -71,13 +75,14 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        form: Form::Package { extras: &["mod.toml"] },
+        form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
         id: "villain-wear",
         name: "Villain Wear",
         author: "Villain",
         description: "Change outfits, hair, face and body, or switch characters.",
+        icon: include_bytes!("../../../mods/villain-wear/icon.svg"),
         package: "villain-wear",
         library: "libvillain_wear.so",
         artifact: "libvillain_wear.so",
@@ -86,13 +91,14 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        form: Form::Package { extras: &["mod.toml", "release-render.txt"] },
+        form: Form::Package { extras: &["mod.toml", "icon.svg", "release-render.txt"] },
     },
     Spec {
         id: "spotify-radio",
         name: "Spotify Radio",
         author: "Dot",
         description: "Play Spotify through the title's radio.",
+        icon: include_bytes!("../../../mods/spotify-radio/icon.svg"),
         package: "spotify-radio",
         library: "spotify-radio.so",
         artifact: "libspotify_radio.so",
@@ -101,13 +107,14 @@ pub static SPECS: [Spec; 6] = [
         cxx: true,
         build_check: Some(spotify::build_problem),
         legacy_package: Some(spotify::legacy_package),
-        form: Form::Package { extras: &["mod.toml"] },
+        form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
         id: "wasted-extender",
         name: "Wasted Extender",
         author: "Wasted Extender contributors",
         description: "Holds the title's Wasted death camera/ragdoll, keeps a smoothed rubber-band orbit camera locked to the ragdoll through the title's camera transitions, hides the WASTED title throughout, ramps slow motion from 0.3× to 0.5× and holds it for the 30 s hold, and skips silently with A/Space.",
+        icon: include_bytes!("../../../mods/wasted-extender/icon.svg"),
         package: "wasted-extender",
         library: "libwasted_extender.so",
         artifact: "libwasted_extender.so",
@@ -116,13 +123,14 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        form: Form::Package { extras: &["mod.toml"] },
+        form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
         id: "radio-volume",
         name: "Radio volume",
         author: "PengVIn",
         description: "G, or Y on a controller, in the radio wheel sets the volume of the car radio and the headphones.",
+        icon: include_bytes!("../../../mods/radio-volume/icon.svg"),
         package: "radio-volume",
         library: "libradio_volume.so",
         artifact: "libradio_volume.so",
@@ -131,13 +139,14 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        form: Form::Package { extras: &["mod.toml"] },
+        form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
         id: KEROSENE,
         name: "Kerosene",
         author: "ACDevkit",
         description: "A trainer and sandbox menu that F4 opens.",
+        icon: include_bytes!("../../../mods/kerosene/upstream/data/banner.png"),
         package: "kerosene",
         library: "libkerosene.so",
         artifact: "libkerosene.so",
@@ -190,6 +199,13 @@ impl Spec {
             Form::Package { .. } => format!("{}/{}", self.id, self.library),
             Form::Kerosene => crate::install::kerosene::SWITCHED_OFF.to_owned(),
         }
+    }
+
+    /// Whether `file`, as the mods folder `mods` lists it, is PengVIn's build of it there, which
+    /// building it again replaces.
+    pub fn built(&self, mods: &Path, file: &str) -> bool {
+        let bare = |name: &str| name.strip_suffix(".disabled").unwrap_or(name).to_owned();
+        bare(file) == bare(&self.listed()) && self.ours(mods)
     }
 
     /// Whether its package folder in `mods` is PengVIn's build, so PengVIn may replace or remove
@@ -314,15 +330,21 @@ impl Source {
     pub fn refuses(&self, spec: &Spec, mods: &Path) -> Option<String> {
         let installed = crate::install::installed().is_some().then(paths::mods);
         self.refuses_beside(spec, mods, installed.as_deref())
-            .or_else(|| {
-                let check = spec.build_check?;
-                if let Some(store) = &self.store
-                    && self.key(spec).ok().and_then(|key| kept(store, spec, &key)).is_some()
-                {
-                    return None;
-                }
-                check()
-            })
+            .or_else(|| self.lacks(spec, &compiler(), &search_path()))
+    }
+
+    /// What building `spec` here lacks: what its build check names, else the C++ compiler `cxx`
+    /// on `path` that it needs. Nothing when a kept build of it needs no building.
+    fn lacks(&self, spec: &Spec, cxx: &str, path: &OsString) -> Option<String> {
+        if spec.build_check.is_none() && !spec.cxx {
+            return None;
+        }
+        if let Some(store) = &self.store
+            && self.key(spec).ok().and_then(|key| kept(store, spec, &key)).is_some()
+        {
+            return None;
+        }
+        spec.build_check.and_then(|check| check()).or_else(|| missing_compiler(spec, cxx, path))
     }
 
     /// [`Self::refuses`], with `installed` the mods folder an installed PengVIn loads, if there is
@@ -354,14 +376,8 @@ impl Source {
             if let Some(log) = log { fs::write(log, &why)?; }
             bail!("{why}");
         }
-        if spec.cxx {
-            let cxx = std::env::var("CXX").ok();
-            let cxx = cxx.as_deref().and_then(|cxx| cxx.split_whitespace().next()).unwrap_or("c++");
-            ensure!(
-                on_path(cxx, &path),
-                "{} needs a C++ compiler: install GCC's (g++), then try again.",
-                spec.name
-            );
+        if let Some(why) = missing_compiler(spec, &compiler(), &path) {
+            bail!(why);
         }
         ensure!(on_path("cargo", &path), "Building {} needs Rust: install Rustup (https://rustup.rs), then try again.", spec.name);
         // Cargo names the dev profile's folder `debug`.
@@ -461,6 +477,56 @@ impl Source {
             }
         }
         Ok(())
+    }
+}
+
+/// The version the source of `spec` in the checkout `root` declares, which its build carries: its
+/// `mod.toml`'s, or Kerosene's own (`upstream/src/version.h`).
+pub fn declared(root: &Path, spec: &Spec) -> Option<String> {
+    let folder = root.join(spec.folder);
+    let version = match spec.form {
+        Form::Package { .. } => {
+            let manifest = fs::read_to_string(folder.join("mod.toml")).ok()?;
+            manifest.parse::<toml::Table>().ok()?.get("version")?.as_str()?.to_owned()
+        }
+        Form::Kerosene => {
+            let header = fs::read_to_string(folder.join("upstream/src/version.h")).ok()?;
+            header.lines().find_map(|line| {
+                let value = line.trim().strip_prefix("#define")?.trim_start().strip_prefix("KEROSENE_VERSION_STRING")?;
+                value.trim().strip_prefix('"')?.split('"').next().map(str::to_owned)
+            })?
+        }
+    };
+    (!version.is_empty()).then_some(version)
+}
+
+/// Whether `latest` is a later version than `installed`: their numbers part by part (`1.10.0`
+/// after `1.9.0`), then a release after its pre-releases (`0.13.1` after `0.13.1-alpha`). Neither
+/// is later when one doesn't read that way, so nothing offers to update to something older.
+pub fn newer(latest: &str, installed: &str) -> bool {
+    fn read(version: &str) -> Option<(Vec<u64>, Option<&str>)> {
+        let version = version.trim();
+        let version = version.strip_prefix('v').unwrap_or(version);
+        let version = version.split('+').next()?;
+        let (numbers, pre) = match version.split_once('-') {
+            Some((numbers, pre)) => (numbers, Some(pre)),
+            None => (version, None),
+        };
+        let numbers = numbers.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u64>>>()?;
+        Some((numbers, pre))
+    }
+    let (Some((latest, latest_pre)), Some((installed, installed_pre))) = (read(latest), read(installed)) else {
+        return false;
+    };
+    let parts = latest.len().max(installed.len());
+    let part = |numbers: &[u64], at: usize| numbers.get(at).copied().unwrap_or(0);
+    match (0..parts).map(|at| part(&latest, at).cmp(&part(&installed, at))).find(|order| order.is_ne()) {
+        Some(order) => order.is_gt(),
+        None => match (latest_pre, installed_pre) {
+            (None, Some(_)) => true,
+            (Some(latest), Some(installed)) => latest > installed,
+            _ => false,
+        },
     }
 }
 
@@ -565,8 +631,8 @@ pub fn build_for_running(spec: &Spec, mods: &Path) -> Result<()> {
 }
 
 /// Takes the installer's lock, held while the file is open: neither builds into the shared target
-/// folder while the other does.
-fn lock() -> Result<File> {
+/// folder while the other does, and nothing removes from it meanwhile.
+pub(crate) fn lock() -> Result<File> {
     let home = paths::data_home();
     fs::create_dir_all(&home).with_context(|| home.display().to_string())?;
     let path = home.join("update.lock");
@@ -595,6 +661,16 @@ pub(crate) fn search_path() -> OsString {
         folders.extend(std::env::split_paths(&path));
     }
     std::env::join_paths(folders).unwrap_or_default()
+}
+
+/// The C++ compiler a build runs: `CXX`'s program, else `c++`.
+fn compiler() -> String {
+    std::env::var("CXX").ok().and_then(|cxx| cxx.split_whitespace().next().map(str::to_owned)).unwrap_or_else(|| "c++".to_owned())
+}
+
+/// Why `spec` can't be built without the C++ compiler `cxx`, when it needs one and `path` lacks it.
+fn missing_compiler(spec: &Spec, cxx: &str, path: &OsString) -> Option<String> {
+    (spec.cxx && !on_path(cxx, path)).then(|| format!("{} needs a C++ compiler: install GCC's (g++), then try again.", spec.name))
 }
 
 fn on_path(program: &str, path: &OsString) -> bool {
@@ -978,6 +1054,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_with_cpp_cannot_be_built_without_a_compiler_on_the_path_unless_a_kept_build_needs_none() {
+        let checkout = Checkout::new(&["cheat-menu"]);
+        let cpp = Spec { id: "external-mod", cxx: true, build_check: None, form: Form::Package { extras: &[] }, ..SPECS[0] };
+        let rust = Spec { cxx: false, form: Form::Package { extras: &[] }, ..SPECS[0] };
+        let bin = checkout.home.path().join("bin");
+        write(&bin.join("g++"), "");
+        let compiler = bin.join("g++").display().to_string();
+        let with = std::env::join_paths([&bin]).unwrap();
+        let without = std::env::join_paths([checkout.home.path().join("empty")]).unwrap();
+        let cases = [
+            ("C++ with its compiler there", &cpp, "g++", &with, true),
+            ("C++ with another compiler there", &cpp, "c++", &with, false),
+            ("C++ with nothing there", &cpp, "g++", &without, false),
+            ("C++ with its compiler named by its path", &cpp, compiler.as_str(), &without, true),
+            ("Rust alone", &rust, "c++", &without, true),
+        ];
+        for (name, spec, cxx, path, builds) in cases {
+            assert_eq!(checkout.source.lacks(spec, cxx, path).is_none(), builds, "{name}");
+        }
+
+        let library = checkout.home.path().join("built.so");
+        write(&library, "kept build");
+        let key = checkout.source.key(&cpp).unwrap();
+        checkout.source.keep(&checkout.store, &cpp, &key, &library).unwrap();
+        assert!(checkout.source.lacks(&cpp, "g++", &without).is_none(), "a kept build needs no compiler");
+    }
+
+    #[test]
     fn spec_legacy_checks_allow_only_recognized_package_directories_to_be_replaced() {
         let checkout = Checkout::new(&["cheat-menu"]);
         let legacy = Spec {
@@ -1038,6 +1142,97 @@ mod tests {
         write(&checkout.source.root.join("crates/pengvin-vk/src/hud/font.bin"), "another font\n");
         checkout.commit();
         assert_eq!(keys(), api, "PengVIn's own code");
+    }
+
+    #[test]
+    fn a_later_version_has_higher_numbers_or_is_the_release_of_a_pre_release() {
+        let cases = [
+            // Kerosene 0.12.0 installed, 0.13.1 in the source.
+            ("0.13.1-alpha", "0.12.0-alpha", true),
+            ("0.12.0-alpha", "0.12.0-alpha", false),
+            ("0.12.0-alpha", "0.13.1-alpha", false),
+            ("1.10.0", "1.9.0", true),
+            ("0.2.0", "0.1.9", true),
+            ("v0.2.0", "0.1.0", true),
+            ("0.13.1", "0.13.1-alpha", true),
+            ("0.13.1-alpha", "0.13.1", false),
+            ("0.13.1-beta", "0.13.1-alpha", true),
+            ("1.0", "1.0.0", false),
+            ("1.0.1", "1.0", true),
+            ("0.2.0+build.2", "0.2.0+build.1", false),
+            // What doesn't read as a version is never later, nor earlier.
+            ("0.2.0", "", false),
+            ("0.2.0", "custom", false),
+            ("nightly", "0.1.0", false),
+        ];
+        for (latest, installed, want) in cases {
+            assert_eq!(newer(latest, installed), want, "{latest} after {installed}");
+        }
+    }
+
+    #[test]
+    fn a_mod_s_version_is_the_one_its_source_declares() {
+        let kerosene = spec(KEROSENE).unwrap();
+        let menu = spec("cheat-menu").unwrap();
+        let header = |version: &str| format!("#pragma once\n#define KEROSENE_VERSION_TAG    \"alpha\"\n#define KEROSENE_VERSION_STRING {version} // shown\n");
+        let cases: [(&Spec, &str, String, Option<&str>); 6] = [
+            (kerosene, "upstream/src/version.h", header("\"0.13.1-alpha\""), Some("0.13.1-alpha")),
+            (kerosene, "upstream/src/version.h", header("\"\""), None),
+            (kerosene, "upstream/src/version.h", "#define KEROSENE_VERSION_STRINGS \"9.9.9\"\n".to_owned(), None),
+            (menu, "mod.toml", "name = 'Cheat Menu'\nversion = '0.2.0'\nlibrary = 'libcheat_menu.so'\n".to_owned(), Some("0.2.0")),
+            (menu, "mod.toml", "name = 'Cheat Menu'\nlibrary = 'libcheat_menu.so'\n".to_owned(), None),
+            (menu, "mod.toml", "version = \n".to_owned(), None),
+        ];
+        for (spec, file, text, want) in cases {
+            let root = tempfile::tempdir().unwrap();
+            write(&root.path().join(spec.folder).join(file), &text);
+            assert_eq!(declared(root.path(), spec).as_deref(), want, "{text:?}");
+        }
+        assert_eq!(declared(tempfile::tempdir().unwrap().path(), kerosene), None, "no source");
+    }
+
+    #[test]
+    fn building_a_mod_again_replaces_its_build_and_keeps_its_switch_and_data_unless_it_fails() {
+        // (mod, switched on, the library a build replaces, a file of the player's in its data)
+        let cases = [
+            (KEROSENE, true, "Kerosene.so", ".pengvin/data/Kerosene/settings.ini"),
+            (KEROSENE, false, "Kerosene.so.disabled", ".pengvin/data/Kerosene/settings.ini"),
+            ("cheat-menu", true, "cheat-menu/libcheat_menu.so", ".pengvin/data/cheat-menu/config.toml"),
+            ("cheat-menu", false, "cheat-menu/libcheat_menu.so", ".pengvin/data/cheat-menu/config.toml"),
+        ];
+        for (id, on, library, data) in cases {
+            let checkout = Checkout::new(&[id]);
+            let spec = spec(id).unwrap();
+            let folder = checkout.source.folder(spec);
+            write(&folder.join("upstream/data/locations.txt"), "shipped\n");
+            write(&folder.join("data/README.md"), "shipped\n");
+            checkout.commit();
+            let mods = &checkout.mods;
+            write(&mods.join(library), "0.12.0");
+            if let Form::Package { .. } = spec.form {
+                write(&mods.join(id).join(MARK), "");
+                save_enabled_override(mods, id, on).unwrap();
+            }
+            write(&mods.join(data), "mine\n");
+            assert!(spec.built(mods, library), "{id} on {on}: PengVIn's build");
+            let state = || (read(&mods.join(library)), spec.switched_on(mods), read(&mods.join(data)));
+
+            // It does not build: the one there stays as it was.
+            let broken = Spec { build_check: Some(|| Some("no compiler".to_owned())), form: Form::Package { extras: &[] }, ..SPECS[0] };
+            let broken = Spec { id: spec.id, folder: spec.folder, ..broken };
+            let before = state();
+            assert!(checkout.source.build(&broken, None).is_err(), "{id} on {on}");
+            assert_eq!(state(), before, "{id} on {on}");
+
+            let library_built = checkout.home.path().join("built.so");
+            write(&library_built, "0.13.1");
+            let key = checkout.source.key(spec).unwrap();
+            checkout.source.keep(&checkout.store, spec, &key, &library_built).unwrap();
+            let built = checkout.source.build(spec, None).unwrap();
+            checkout.source.place(spec, &built, mods).unwrap();
+
+            assert_eq!(state(), (Some("0.13.1".to_owned()), on, Some("mine\n".to_owned())), "{id} on {on}");
+        }
     }
 
     #[test]

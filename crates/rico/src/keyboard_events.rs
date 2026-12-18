@@ -2,6 +2,7 @@
 
 mod exclusive;
 mod listen;
+mod partial;
 mod screen;
 mod typing;
 
@@ -11,6 +12,10 @@ pub(crate) use typing::{left as typing_left, on as typing_on, screen as typing_s
 pub(crate) fn note_trigger_prompt() {
     typing::note_prompt(rotate_ms());
 }
+pub use partial::{
+    BINDING as PARTIAL_PRESS, Row as PartialPressRow, View as PartialPressView, scroll as partial_press_scroll,
+    view as partial_press_view,
+};
 pub use typing::{View as TypingView, view as typing_view};
 
 use pengvin_linux::title;
@@ -133,6 +138,31 @@ fn movement_keys(text: &str) -> [u32; 4] {
     keys
 }
 
+fn partial_key(text: &str) -> u32 {
+    let mut key = partial::KEY;
+    for line in text.lines().map(|line| line.split('#').next().unwrap_or("")) {
+        let Some((name, named)) = line.split_once('=') else { continue };
+        if name.trim() != PARTIAL_PRESS.0 {
+            continue;
+        }
+        match key_code(named) {
+            Some(vk) => key = vk,
+            None => tracing::warn!(target: "keyboard_events", key = named.trim(), name = name.trim(), "key binds: unknown key name"),
+        }
+    }
+    key
+}
+
+fn swapped(vk: u32, a: u32, b: u32) -> u32 {
+    if vk == a {
+        b
+    } else if vk == b {
+        a
+    } else {
+        vk
+    }
+}
+
 fn rekeyed(vk: u32, keys: [u32; 4]) -> u32 {
     if let Some(direction) = MOVE_DEFAULTS.iter().position(|&default| default == vk) {
         keys[direction]
@@ -214,6 +244,7 @@ fn is_radio(id: u32) -> bool {
 const WALK_TOGGLE: u32 = joaat("VERTEX_WALK_TOGGLE");
 const WALK_HOLD: u32 = joaat("VERTEX_WALK_HOLD");
 const WALK_SCALE: f32 = 0.42;
+const PARTIAL_TOGGLE: u32 = joaat("VERTEX_PARTIAL_PRESS");
 
 pub static IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1409,6 +1440,12 @@ struct HeldKey {
     value: f32,
 }
 
+impl HeldKey {
+    fn part(&self) -> usize {
+        if self.key & PARTIAL_MARK != 0 { partial::part(self.source) } else { partial::MOVE }
+    }
+}
+
 static HELD: pengvin_probe::Mutex<Vec<HeldKey>> = pengvin_probe::Mutex::new(Vec::new());
 
 fn is_trigger(source: u32) -> bool {
@@ -1416,10 +1453,11 @@ fn is_trigger(source: u32) -> bool {
 }
 
 fn axis_value(held: &[HeldKey], source: u32) -> f32 {
+    let in_menu = IN_MENU.load(Ordering::Relaxed);
     let sum: f32 = held
         .iter()
         .filter(|h| h.source == source)
-        .map(|h| h.value)
+        .map(|h| if in_menu { h.value } else { h.value * partial::scale(h.part()) })
         .sum();
     if is_trigger(source) {
         sum.clamp(0.0, 1.0)
@@ -2858,26 +2896,32 @@ fn deep_codes(vk: u32) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) type DeepKeys = (Vec<(u32, Vec<u32>)>, [u32; 4]);
+pub(crate) type DeepKeys = (Vec<(u32, Vec<u32>)>, [u32; 4], u32);
 
 pub(crate) fn parse_deep_binds(spec: &str) -> Result<DeepKeys, String> {
     let mut keys: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut moves = MOVE_DEFAULTS;
+    let mut partial = partial::KEY;
     for bind in spec.split(';').filter(|bind| !bind.trim().is_empty()) {
         let (key, actions) = bind
             .split_once('=')
             .ok_or_else(|| format!("`{bind}` is not KEY=ACTION,ACTION"))?;
         let vk = key_code(key.trim()).ok_or_else(|| format!("`{}` is not a key", key.trim()))?;
-        let mut moving = false;
+        let mut placed = false;
         let ids = actions
             .split(',')
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .filter(|a| {
+                if *a == PARTIAL_PRESS.0 {
+                    partial = vk;
+                    placed = true;
+                    return false;
+                }
                 let direction = movement(a);
                 if let Some(direction) = direction {
                     moves[direction] = vk;
-                    moving = true;
+                    placed = true;
                 }
                 direction.is_none()
             })
@@ -2888,7 +2932,7 @@ pub(crate) fn parse_deep_binds(spec: &str) -> Result<DeepKeys, String> {
             })
             .collect::<Result<Vec<u32>, String>>()?;
         if ids.is_empty() {
-            if moving {
+            if placed {
                 continue;
             }
             return Err(format!("`{bind}` names no action"));
@@ -2899,7 +2943,7 @@ pub(crate) fn parse_deep_binds(spec: &str) -> Result<DeepKeys, String> {
             keys.push((vk, ids));
         }
     }
-    Ok((keys, moves))
+    Ok((keys, moves, partial))
 }
 
 /// A key's conditions: "K unless A + B" (blocked while any is active), "K if A + B" (only while all
@@ -2962,7 +3006,7 @@ pub fn bindings(text: &str) -> Result<Vec<Binding<'_>>, String> {
         let invalid = || format!("Invalid key binding on line {}.", index + 1);
         let (action, keys) = line.split_once('=').ok_or_else(invalid)?;
         let action = action.trim();
-        let single = pad_button(action).is_some() || movement(action).is_some();
+        let single = pad_button(action).is_some() || movement(action).is_some() || action == PARTIAL_PRESS.0;
         if action.is_empty() || (action.starts_with("PAD_") && !single)
             || action.strip_prefix("0x").is_some_and(|hex| u32::from_str_radix(hex, 16).unwrap_or(0) == 0)
         {
@@ -3002,7 +3046,7 @@ fn parse_key_binds_file(text: &str) -> Vec<(u32, Vec<u32>)> {
             continue;
         };
         let action = action.trim();
-        if movement(action).is_some() {
+        if movement(action).is_some() || action == PARTIAL_PRESS.0 {
             continue;
         }
         if let Some(source) = pad_button(action) {
@@ -4306,6 +4350,53 @@ fn hold_stick(me: &Relay, base: usize, vk: u32, press: bool) {
     }
 }
 
+const PARTIAL_MARK: u32 = 0x1000_0000;
+
+fn partial_trigger(me: &Relay, key: u32, kind: u32) -> bool {
+    let marked = PARTIAL_MARK | key;
+    let send = |source: u32, kind: u32, value: f32| {
+        send_pad_event_now(me.object as usize, me.handler, source, kind, value);
+    };
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    let pressed = held.iter().find(|h| h.key == marked).map(|h| h.source);
+    match (kind, pressed) {
+        (11, Some(trigger)) => {
+            apply_release(&mut held, marked, send);
+            partial::select(partial::part(trigger));
+            true
+        }
+        (7, Some(_)) => true,
+        (7, None) => {
+            let base = IMAGE.load(Ordering::Relaxed);
+            if !partial::on()
+                || base == 0
+                || IN_VEHICLE.load(Ordering::Relaxed)
+                || IN_WHEEL.load(Ordering::Relaxed)
+                || in_menu_now(base)
+            {
+                return false;
+            }
+            let Some(trigger) = HOME_KEYS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|&&(button, vk)| vk == key && is_trigger(button))
+                .map(|&(button, _)| button)
+            else {
+                return false;
+            };
+            if !source_actions(base, trigger).iter().any(|&(_, action)| action_active(action)) {
+                return false;
+            }
+            apply_press_many(&mut held, marked, &[(trigger, true, 1.0)], send);
+            partial::select(partial::part(trigger));
+            tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), source = format_args!("{trigger:#x}"), percent = partial::percent(partial::part(trigger)), "partial press: the key holds its trigger part way");
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Keys pressed in a menu list that went their native line's menu half instead of their deep binds
 /// ([`menu_native_key`]), so their release goes the same way.
 static MENU_NATIVE: pengvin_probe::Mutex<Vec<u32>> = pengvin_probe::Mutex::new(Vec::new());
@@ -4474,6 +4565,12 @@ unsafe fn translate(me: &Relay, e: &Event) {
     // through the slot's items; the scroll wheel does that). Releases still go through.
     if e.kind == 7 && matches!(key, 0x7c | 0x7d) && IN_WHEEL.load(Ordering::Relaxed) {
         return;
+    }
+    if partial_trigger(me, key, e.kind) {
+        return;
+    }
+    if matches!(e.kind, 7 | 11) && move_direction(key).is_some() {
+        partial::select(partial::MOVE);
     }
     if e.kind == 7 && IN_MAP.load(Ordering::Relaxed) {
         match key {
@@ -4727,6 +4824,17 @@ unsafe fn translate(me: &Relay, e: &Event) {
         unsafe { (me.handler)(me.object, &ev) };
     };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if !in_menu && actions.first().copied() == Some(PARTIAL_TOGGLE) {
+        if e.kind == 7 {
+            partial::toggle();
+            for src in [0x3009u32, 0x300c, 0x3010, 0x3011, 0x3012, 0x3013] {
+                if held.iter().any(|h| h.axis && h.source == src) {
+                    send(src, 3, axis_value(&held, src));
+                }
+            }
+        }
+        return;
+    }
     if !in_menu && !in_veh {
         if actions.first().copied() == Some(WALK_TOGGLE) {
             if e.kind == 7 {
@@ -5633,8 +5741,21 @@ pub fn start(base: usize) {
     for (slot, key) in MOVE_KEYS.iter().zip(moves) {
         slot.store(key, Ordering::Relaxed);
     }
-    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) = moved(parse_native_keys(NATIVE_KEYS), moves);
-    let _ = NEGATED.set(negated_axes(NATIVE_KEYS).into_iter().map(|(vk, id)| (rekeyed(vk, moves), id)).collect());
+    let mut partial = match &crate::settings::settings().key_binds {
+        crate::settings::KeyBinds::Keys(binds) if crate::enabled() => binds.partial,
+        _ => text.as_deref().map_or(partial::KEY, partial_key),
+    };
+    let map = moved(parse_native_keys(NATIVE_KEYS), moves);
+    let toggle = map.iter().find(|(_, play, _)| play.first() == Some(&PARTIAL_TOGGLE)).map_or(partial, |(vk, _, _)| *vk);
+    if moves.contains(&partial) {
+        tracing::warn!(target: "keyboard_events", key = format_args!("{partial:#x}"), kept = format_args!("{toggle:#x}"), "key binds: the partial press key is a movement key, partial press keeps the key it had");
+        partial = toggle;
+    }
+    *KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()) =
+        map.into_iter().map(|(vk, play, menu)| (swapped(vk, toggle, partial), play, menu)).collect();
+    let _ = NEGATED.set(
+        negated_axes(NATIVE_KEYS).into_iter().map(|(vk, id)| (swapped(rekeyed(vk, moves), toggle, partial), id)).collect(),
+    );
     let _ = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Io,
         "menu watch",
@@ -5649,6 +5770,9 @@ pub fn start(base: usize) {
     if let Some(deep) = deep_spec {
         for key in moves.into_iter().filter(|key| deep.iter().any(|(bound, _)| bound == key)) {
             tracing::warn!(target: "keyboard_events", key = format_args!("{key:#x}"), "key binds: a movement key has actions of its own and does not move");
+        }
+        if deep.iter().any(|(bound, _)| *bound == partial) {
+            tracing::warn!(target: "keyboard_events", key = format_args!("{partial:#x}"), "key binds: the partial press key has actions of its own and does not turn partial press on or off");
         }
         let spec = format!("{} keys", deep.len());
         binds.extend(binding_records(&deep));

@@ -114,6 +114,7 @@ use crate::frame_rate::Patched;
 mod body;
 mod camera_fade;
 mod eye;
+mod look_lift;
 mod phone_blend;
 mod pool;
 
@@ -244,7 +245,7 @@ const FIRST_PERSON: i32 = 2;
 const PAST_THREE: i32 = 3;
 
 /// FNV-1a, 64 bits.
-fn fnv(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -802,12 +803,21 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
     }
     // SAFETY: the caller's promise.
     let eye = unsafe { eye::apply(base, size) };
-    report(
+    if report(
         "the eye in front of the head where a context gives it no offset (dancing at a radio)",
         eye::SITE,
         eye,
         "dancing at a radio puts the eye inside the neck",
-    )?;
+    )? {
+        // SAFETY: the caller's promise; the eye's push is patched.
+        let lift = unsafe { look_lift::apply(base, size) };
+        report(
+            "on a two-wheeler the eye rises only for a look far to the side, by what clears the shoulder",
+            look_lift::SITE,
+            lift,
+            "on a two-wheeler the eye rises and falls by half a metre as the look turns",
+        )?;
+    }
     // SAFETY: the caller's promise.
     let body = unsafe { body::apply(base, size) };
     report(

@@ -105,6 +105,9 @@ export global Ink {
     out property <length> icon-size: 16px;
     out property <length> icon-size-large: 20px;
     out property <length> control-radius: 8px;
+    // Tiles that have no picture of their own, such as a mod without an icon: mid tones that read
+    // in every theme. Rust picks one by index (gui/mods/icon.rs, TINTS).
+    out property <[color]> tints: [#e8577a, #e0953a, #4fb07f, #36a7bf, #6b8cf0, #a07ae6];
     out property <length> card-radius: 12px;
     // Off for offscreen captures, so every frame shows a settled state.
     in-out property <bool> motion: true;

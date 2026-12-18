@@ -12,13 +12,16 @@ This writes `mods/example-mod/target/release/libexample_mod.so`. The crate is st
 
 ## Install
 
-1. Create `<mods-folder>/example-mod/` and copy both files into it:
+1. Create `<mods-folder>/example-mod/` and copy the manifest, the library and the icon into it:
 
    ```sh
    mkdir -p /path/to/mods/example-mod
-   cp mods/example-mod/mod.toml /path/to/mods/example-mod/
+   cp mods/example-mod/mod.toml mods/example-mod/icon.svg /path/to/mods/example-mod/
    cp mods/example-mod/target/release/libexample_mod.so /path/to/mods/example-mod/
    ```
+
+   `icon.svg` is the mod's tile on the Mods page. A `README.md` and an `images/` folder beside them
+   would show there too: see [Icon, README and pictures](../mods.md#icon-readme-and-pictures).
 
 2. Point PengVIn at `/path/to/mods` in the **PengVIn Launcher → Mods** tab, in `~/.config/PengVIn/config.toml`:
 

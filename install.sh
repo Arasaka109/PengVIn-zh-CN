@@ -3,8 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=9c429fc9749d17b821b8e0e235018af358363dd5
-unstable_base=88e84cb921bb026c88a59251e70803e1250c11ee
+stable_base=9293224623de3e6800214d2cdaad20cc475cdb5d
+unstable_base=c7c490ece22b22776f49bfceca81fe93369e2142
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -130,19 +130,31 @@ require_build_tools() {
   fi
 }
 
+start_node() {
+  [[ $sources == false && $started == false ]] || return 1
+  started=true
+  setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1 9>&-
+}
+
 sync_release() {
   progress sync
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
-  local asked limit=120 give_up=$((SECONDS + 180)) peers=()
+  local asked started=false limit=120 give_up=$((SECONDS + 180)) peers=()
   if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
   until asked=$SECONDS; "$rad" node status --only nid >/dev/null 2>&1; do
-    ((SECONDS - asked >= 5)) || stop "Start Radicle with '$rad_shown node start'."
+    if ((SECONDS - asked < 5)); then
+      start_node || stop "Start Radicle with '$rad_shown node start'."
+      continue
+    fi
     ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
   done
   if [[ ! -d $store ]]; then
     [[ $sources == false ]] || return 0
-    "$rad" seed --no-fetch --scope followed "rad:$rid" >&2 || stop "Could not add PengVIn to Radicle." 20
+    until asked=$SECONDS; "$rad" seed --no-fetch --scope followed "rad:$rid" >&2; do
+      ((SECONDS - asked >= 5)) || stop "Could not add PengVIn to Radicle." 20
+      ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
+    done
   fi
   if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
@@ -259,6 +271,7 @@ build_release() {
   require_build_tools
   save_revision
   progress build
+  [[ $clean == false ]] || clean_builds
   step "Building PengVIn"
   (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
   "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
@@ -270,6 +283,16 @@ build_release() {
   else
     install_older
   fi
+}
+
+# Cargo keeps every earlier build of PengVIn's own crates in the target folder, and each update adds
+# another. With --clean-builds cargo removes them first; the crates PengVIn uses from crates.io stay.
+# A failed clean leaves at most part of them, which the build makes again, so the update goes on.
+clean_builds() {
+  [[ -d $data/target && ! -L $data/target && ! -L $build ]] || return 0
+  local command=(cargo clean --release --workspace --locked --offline --manifest-path "$build/Cargo.toml" --target-dir "$data/target")
+  step "Removing earlier builds: ${command[*]}"
+  (cd "$build" && "${command[@]}") >&2 || printf 'Earlier builds were not removed.\n' >&2
 }
 
 # Builds before on-demand mod builds take no --source: build their mods here, as they expect.
@@ -329,7 +352,7 @@ main() {
   data=$data/PengVIn
   local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
   local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
-  local rad rad_shown typed
+  local rad rad_shown typed clean=false
   local args=("$@")
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -338,6 +361,7 @@ main() {
     case $option in
       --unstable) branch=unstable ;;
       --progress) report=--progress ;;
+      --clean-builds) [[ $mode != --check ]] || stop "Cleaning builds requires an update."; clean=true ;;
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;

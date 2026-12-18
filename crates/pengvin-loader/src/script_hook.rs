@@ -1627,7 +1627,7 @@ pub use crate::route::flight::{
     install_benchmark_present_id_reader, install_benchmark_results_hooks,
     install_benchmark_session_hooks, poll_benchmark_results_keys, request_benchmark,
     request_benchmark_from, restore_after_benchmark, set_benchmark_results_silent,
-    show_benchmark_results, update_benchmark_results_export,
+    show_benchmark_results, story_save_loaded, story_saves_held, update_benchmark_results_export,
 };
 
 #[derive(Debug, Clone)]
