@@ -627,3 +627,9 @@ are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility
 `include/vise.hpp`, `include/vise_game.hpp`, `include/vise_natives.hpp`, `include/vise_story.hpp`)
 and clean-room compatibility headers (`compat/shvi/*`, `compat/vicehook/*`, `compat/vise_compat.hpp`)
 from VISE (<https://github.com/letilav0/VISE>, MIT license).
+
+## Fluxer
+
+`crates/pengvin-gui/assets/fluxer-logo.svg` is the Fluxer color logo from Fluxer
+(<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
+CC-BY-SA-4.0, copyright Fluxer Platform AB).

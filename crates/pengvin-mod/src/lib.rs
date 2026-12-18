@@ -36,6 +36,11 @@ use overlay::Overlay;
 /// Frozen major ABI version checked by both host and mod during [`EntryFn`].
 pub const ABI_VERSION: u32 = 1;
 
+/// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
+/// names the interface it needs as `abi = "1.4"` in `mod.toml`; a host refuses one newer than this.
+/// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
+pub const ABI_MINOR: u32 = 4;
+
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
 
@@ -715,6 +720,8 @@ mod tests {
     #[test]
     fn abi_v1_struct_sizes_and_key_offsets() {
         assert_eq!(ABI_VERSION, 1);
+        // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
+        assert_eq!((ABI_MINOR, size_of::<HostApi>()), (4, 1216));
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let host_offsets = [
@@ -1834,6 +1841,7 @@ mod tests {
 #include "pengvin_mod.h"
 
 _Static_assert(PENGVIN_MOD_ABI_VERSION == {abi_version}, "abi version");
+_Static_assert(PENGVIN_MOD_ABI_MINOR == {abi_minor}, "abi minor");
 _Static_assert(sizeof(pengvin_host_api_t) == {host_size}, "HostApi size");
 _Static_assert(sizeof(pengvin_mod_callbacks_t) == {cb_size}, "ModCallbacks size");
 _Static_assert(sizeof(pengvin_overlay_t) == {overlay_size}, "Overlay size");
@@ -1907,6 +1915,7 @@ _Static_assert(offsetof(pengvin_regs_t, ret) == {off_ret}, "Regs.ret");
 int pengvin_header_check_anchor(void) {{ return 0; }}
 "#,
             abi_version = ABI_VERSION,
+            abi_minor = ABI_MINOR,
             host_size = size_of::<HostApi>(),
             cb_size = size_of::<ModCallbacks>(),
             overlay_size = size_of::<Overlay>(),

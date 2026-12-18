@@ -10,7 +10,8 @@ pub(super) struct FxHasher(u64);
 impl Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // Page addresses share 12 low zero bits. Mix the high bits into the bucket index.
+        self.0 ^ (self.0 >> 32)
     }
 
     #[inline]
@@ -786,6 +787,23 @@ mod tests {
 
     fn copy(k: u64) -> Vec<u8> {
         page((k % 255 + 1) as u8)
+    }
+
+    #[test]
+    fn page_addresses_hash_to_many_buckets() {
+        use std::hash::BuildHasher;
+
+        let shadows = Shadows::default();
+        let hasher = shadows.shows.hasher();
+        let mut buckets = BTreeSet::new();
+        let mut tags = BTreeSet::new();
+        for i in 0..64 {
+            let h = hasher.hash_one(A + i * PAGE);
+            buckets.insert(h & 0xfff);
+            tags.insert(h >> 57);
+        }
+        assert!(buckets.len() > 32, "64 pages hashed to buckets {buckets:?}");
+        assert!(tags.len() > 32, "64 pages hashed to tags {tags:?}");
     }
 
     #[test]

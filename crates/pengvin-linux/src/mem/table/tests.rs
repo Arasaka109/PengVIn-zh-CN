@@ -597,8 +597,9 @@ fn a_commit_failing_partway_puts_the_runs_before_it_back() {
 fn placed_reservations_respect_the_range_and_each_other() {
     let _serial = serial();
     const WINDOW: usize = 8 << 20;
-    let window = anywhere(WINDOW);
-    released(window);
+    // Other test threads can reuse a kernel-chosen hole before either reserve
+    // or the final re-place. Use a distinct range away from ordinary mappings.
+    let window = quiet_range(7, WINDOW);
     let within = Place::Within {
         lowest: window + 3 * PAGE,
         highest: window + WINDOW,

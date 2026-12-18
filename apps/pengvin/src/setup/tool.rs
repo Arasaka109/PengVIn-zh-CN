@@ -26,6 +26,7 @@ pub struct Need {
 enum Kind {
     Tool,
     Module,
+    Library,
     Header,
 }
 
@@ -35,6 +36,13 @@ pub const fn tool(what: &'static str, arch: &'static str, fedora: &'static str, 
 
 pub const fn module(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Module, arch, fedora, debian }
+}
+
+/// A shared library the linker must find (`lib<what>.so`), checked via `pkg-config` or `cc -print-file-name`:
+/// Fedora splits `vulkan-loader-devel` from `vulkan-headers` and `vulkan-loader`, and a host without `pkg-config`
+/// still has `cc` to probe the unversioned `.so` symlink.
+pub const fn library(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
+    Need { what, kind: Kind::Library, arch, fedora, debian }
 }
 
 /// A C header the system compiler must find, for builds that include it without asking pkg-config:
@@ -48,9 +56,38 @@ impl Need {
         match self.kind {
             Kind::Tool => on_path(self.what),
             Kind::Module => !on_path("pkg-config") || quiet(Command::new("pkg-config").args(["--exists", self.what])),
+            Kind::Library => has_library(self.what),
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
         }
     }
+}
+
+fn resolved_library(soname: &str, output: &str) -> bool {
+    let path = output.trim();
+    !path.is_empty() && path != soname && Path::new(path).is_file()
+}
+
+fn cc_finds_library(name: &str) -> bool {
+    let soname = format!("lib{name}.so");
+    Command::new("cc")
+        .arg(format!("-print-file-name={soname}"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && resolved_library(&soname, &String::from_utf8_lossy(&out.stdout))
+        })
+}
+
+fn has_library(name: &str) -> bool {
+    let pkg = on_path("pkg-config");
+    let cc = on_path("cc");
+    if !pkg && !cc {
+        return true;
+    }
+    (pkg && quiet(Command::new("pkg-config").args(["--exists", name])))
+        || (cc && cc_finds_library(name))
 }
 
 fn quiet(command: &mut Command) -> bool {
@@ -76,7 +113,8 @@ fn compiles(source: &str) -> bool {
     child.wait().is_ok_and(|status| status.success()) && written
 }
 
-enum Distro {
+#[cfg_attr(test, derive(Clone, Copy))]
+pub(super) enum Distro {
     Arch,
     Fedora,
     Debian,
@@ -105,16 +143,15 @@ fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     names.join(" ")
 }
 
-fn check(needs: &[Need]) -> Option<MissingPackages> {
-    let lacking: Vec<&Need> = needs.iter().filter(|need| !need.there()).collect();
+pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
     if lacking.is_empty() {
         return None;
     }
     let what: Vec<&str> = lacking.iter().map(|need| need.what).collect();
-    let arch = packages(&lacking, |need| need.arch);
-    let fedora = packages(&lacking, |need| need.fedora);
-    let debian = packages(&lacking, |need| need.debian);
-    let command = match distro() {
+    let arch = packages(lacking, |need| need.arch);
+    let fedora = packages(lacking, |need| need.fedora);
+    let debian = packages(lacking, |need| need.debian);
+    let command = match distro {
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
         Some(Distro::Debian) => Some(format!("sudo apt install {debian}")),
@@ -130,6 +167,11 @@ fn check(needs: &[Need]) -> Option<MissingPackages> {
         names,
         command,
     })
+}
+
+fn check(needs: &[Need]) -> Option<MissingPackages> {
+    let lacking: Vec<&Need> = needs.iter().filter(|need| !need.there()).collect();
+    missing_for(&lacking, distro())
 }
 
 pub fn missing(needs: &[Need]) -> Option<String> {
@@ -269,4 +311,30 @@ pub fn sha1(parts: &[&[u8]]) -> String {
         hasher.update(part);
     }
     hex(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::resolved_library;
+
+    #[test]
+    fn resolved_library_requires_an_existing_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("libvulkan.so");
+        fs::write(&lib, b"").unwrap();
+        let existing = format!("{}\n", lib.display());
+        let missing = format!("{}\n", dir.path().join("missing.so").display());
+
+        let cases = [
+            ("empty output", "", false),
+            ("echoed soname when not found", "libvulkan.so\n", false),
+            ("nonexistent path", missing.as_str(), false),
+            ("existing library path", existing.as_str(), true),
+        ];
+        for (name, output, want) in cases {
+            assert_eq!(resolved_library("libvulkan.so", output), want, "{name}");
+        }
+    }
 }

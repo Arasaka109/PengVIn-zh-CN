@@ -176,3 +176,63 @@ fn a_click_on_a_link_in_a_readme_opens_it() {
 
     assert_eq!(*opened.borrow(), ["https://example.com", "https://example.com"]);
 }
+
+#[test]
+fn clicking_fluxer_on_home_invokes_open_fluxer() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    let opened = Rc::new(RefCell::new(0));
+    let seen = opened.clone();
+    ui.global::<App>().on_open_fluxer(move || *seen.borrow_mut() += 1);
+    ui.show().expect("show");
+    surface.frame();
+
+    let (fx, fy) = common::button_center(&ui, "Fluxer");
+    click(&ui, fx, fy);
+
+    assert_eq!(*opened.borrow(), 1);
+}
+
+#[test]
+fn fluxer_modal_distinguishes_temporary_and_permanent_dismissal() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    let joined = Rc::new(RefCell::new(0));
+    let dismissed = Rc::new(RefCell::new(0));
+    let j = joined.clone();
+    let d = dismissed.clone();
+    let app = ui.global::<App>();
+    app.on_join_fluxer(move || *j.borrow_mut() += 1);
+    app.on_dismiss_fluxer_forever(move || *d.borrow_mut() += 1);
+    ui.show().expect("show");
+
+    // Clicking "Later" closes for the session without permanent callbacks.
+    app.set_fluxer_open(true);
+    surface.frame();
+    let (lx, ly) = common::button_center(&ui, "Later");
+    click(&ui, lx, ly);
+    assert!(!app.get_fluxer_open());
+    assert_eq!((*joined.borrow(), *dismissed.borrow()), (0, 0));
+
+    // Pressing Escape also closes for the session only.
+    app.set_fluxer_open(true);
+    surface.frame();
+    let esc: pengvin_gui::slint::SharedString = Key::Escape.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: esc });
+    assert!(!app.get_fluxer_open());
+    assert_eq!((*joined.borrow(), *dismissed.borrow()), (0, 0));
+
+    // "Never show again" and "Join Fluxer" fire their respective callbacks.
+    app.set_fluxer_open(true);
+    surface.frame();
+    let (nx, ny) = common::button_center(&ui, "Never show again");
+    click(&ui, nx, ny);
+    let (jx, jy) = common::button_center(&ui, "Join Fluxer");
+    click(&ui, jx, jy);
+    assert_eq!((*joined.borrow(), *dismissed.borrow()), (1, 1));
+}

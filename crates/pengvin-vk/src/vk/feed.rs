@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use super::ffi::*;
 
 mod card;
+mod census;
 mod parallel;
 mod shadows;
 pub(crate) mod watch;
@@ -370,6 +371,7 @@ struct Pages {
     interval_watch_flushes: u64,
     interval_watch_asks: u64,
     interval_watch: Duration,
+    census: census::Census,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -523,6 +525,15 @@ pub fn written_unseen(store: pengvin_linux::mem::Store, offset: u64, len: u64) {
     if let Some(provider) = provider {
         provider.wrote_unseen(store, offset, len);
     }
+}
+
+/// The title's owner ranges for the feed's census (`feed/census.rs`), as `tell` reads them.
+fn owners() -> census::Owners {
+    census::Owners::new(
+        &crate::um::asked_heap(),
+        &crate::console_side::source_memory(),
+        &crate::um::asked_combined(),
+    )
 }
 
 pub(crate) fn tell(when: &str) {
@@ -1601,6 +1612,17 @@ impl Pages {
         for &(at, end) in &self.claimed.0 {
             work_extra.extend(self.shadows.over(at, end).map(|page| (page, Kind::Handoff)));
         }
+        if pengvin_probe::ON {
+            self.census.owners(false, owners);
+            for &(page, kind) in work_extra.iter() {
+                let row = self.census.row(page);
+                census::Census::bump(if matches!(kind, Kind::Whole) {
+                    &row.whole
+                } else {
+                    &row.handoff
+                });
+            }
+        }
         let card_generation = title.card_generation();
         let card_views = self
             .take_card_views(card_generation)
@@ -1625,6 +1647,9 @@ impl Pages {
                     for page in pages(at, end) {
                         if self.shadows.shows(page) == Some((view.pool, view.offset(page))) {
                             work_extra.push((page, Kind::Announced));
+                            if pengvin_probe::ON {
+                                census::Census::bump(&self.census.row(page).announced);
+                            }
                         }
                     }
                 }
@@ -1665,6 +1690,9 @@ impl Pages {
                     continue;
                 }
                 if view_has_whole && self.whole.contains(page) {
+                    if pengvin_probe::ON {
+                        census::Census::bump(&self.census.row(page).covered_by_whole);
+                    }
                     continue;
                 }
                 if view_has_claimed {
@@ -1676,6 +1704,9 @@ impl Pages {
                     if local_claimed < self.claimed.0.len()
                         && self.claimed.0[local_claimed].0 <= page
                     {
+                        if pengvin_probe::ON {
+                            census::Census::bump(&self.census.row(page).covered_by_claim);
+                        }
                         continue;
                     }
                 }
@@ -1684,6 +1715,13 @@ impl Pages {
                         work_sorted = false;
                     } else {
                         prev_work_page = Some(page);
+                    }
+                }
+                if pengvin_probe::ON {
+                    let row = self.census.row(page);
+                    census::Census::bump(&row.changed);
+                    if unwatched {
+                        census::Census::bump(&row.changed_unwatched);
                     }
                 }
                 work_raw.push((
@@ -1820,6 +1858,9 @@ impl Pages {
             .expect("a compared page has a shadow");
         let max_runs = matches!(kind, Kind::Changed { .. }).then_some(MAX_PAGE_RUNS);
         changed_capped(was, now, max_runs, &mut runs.0);
+        if pengvin_probe::ON && max_runs.is_some() && runs.0.is_empty() {
+            census::Census::bump(&self.census.row(page).compared_unchanged);
+        }
         if !self.announced.0.is_empty() || !self.owed.0.is_empty() {
             for (at, end) in self.named(page) {
                 runs.insert(at - page, end - page);
@@ -2302,6 +2343,7 @@ impl Pages {
                             // from one borrow of `self.shadows.chunks` with pairwise-disjoint
                             // exclusive slots for `in_place` jobs; `par_jobs.len() <= max_direct`
                             // guarantees worker writes into `batch.direct_ptr` stay inside `direct_cap`.
+                            let census_ref = &self.census;
                             unsafe {
                                 parallel::run_diff_batch(
                                     par_jobs,
@@ -2312,6 +2354,14 @@ impl Pages {
                                         batch.compared += entries.len() as u64;
                                         for (meta_idx, entry) in entries.iter().enumerate() {
                                             if entry.runs_len == 0 {
+                                                let meta = &par_meta[meta_idx];
+                                                if pengvin_probe::ON
+                                                    && matches!(meta.kind, Kind::Changed { .. })
+                                                {
+                                                    census::Census::bump(
+                                                        &census_ref.row(meta.page).compared_unchanged,
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             let meta = &par_meta[meta_idx];
@@ -2380,6 +2430,7 @@ impl Pages {
                         let mut budget_full = false;
                         // SAFETY: AVX2 verified; `src` pointers stay valid under `Shown` lock and
                         // `was` pointers stay valid & immutable in `&self.shadows` across dispatch.
+                        let census_ref = &self.census;
                         unsafe {
                             parallel::run_diff_batch(par_jobs, None, |entries, outs, pool, _| {
                                 stage_copies.clear();
@@ -2440,6 +2491,12 @@ impl Pages {
                                     let meta = &par_meta[meta_idx];
                                     let shows = (meta.view.pool, meta.view.offset(meta.page));
                                     let direct_eligible = meta.direct_eligible;
+                                    if entry.runs_len == 0
+                                        && pengvin_probe::ON
+                                        && matches!(meta.kind, Kind::Changed { .. })
+                                    {
+                                        census::Census::bump(&census_ref.row(meta.page).compared_unchanged);
+                                    }
                                     if entry.runs_len == 0 {
                                         if direct_eligible {
                                             batch.compared += 1;
@@ -3178,6 +3235,33 @@ impl Pages {
             watch_ms_10s = watch_elapsed.as_secs_f64() * 1000.0,
             "title memory: the feed"
         );
+        if pengvin_probe::ON {
+            for (class, counts) in census::CLASSES.iter().zip(self.census.take()) {
+                let [
+                    whole,
+                    handoff,
+                    announced,
+                    changed,
+                    changed_unwatched,
+                    covered_by_whole,
+                    covered_by_claim,
+                    compared_unchanged,
+                ] = counts;
+                tracing::info!(
+                    class,
+                    whole,
+                    handoff,
+                    announced,
+                    changed,
+                    changed_unwatched,
+                    covered_by_whole,
+                    covered_by_claim,
+                    compared_unchanged,
+                    "title memory: the feed's owner census (10 s)"
+                );
+            }
+            self.census.owners(true, owners);
+        }
     }
 
     fn unsent(&mut self, work: &[Work]) {

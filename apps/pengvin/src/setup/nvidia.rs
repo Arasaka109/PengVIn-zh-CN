@@ -29,7 +29,7 @@ const BUILD: &[tool::Need] = &[
     tool("g++", "gcc", "gcc-c++", "g++"),
     tool("python3", "python", "python3", "python3"),
     tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
-    tool::module("vulkan", "vulkan-icd-loader", "vulkan-loader-devel", "libvulkan-dev"),
+    tool::library("vulkan", "vulkan-icd-loader", "vulkan-loader-devel", "libvulkan-dev"),
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
 

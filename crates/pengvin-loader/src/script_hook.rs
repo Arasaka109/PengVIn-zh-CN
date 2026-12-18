@@ -582,7 +582,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + WORLD_NATIVES.len()
     + CANDIDATES.len();
 
-fn native_name(index: usize) -> &'static str {
+fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
     NATIVES
         .iter()
         .chain(&DOWNTOWN_NATIVES)
@@ -594,8 +594,13 @@ fn native_name(index: usize) -> &'static str {
         .chain(&WORLD_NATIVES)
         .chain(&DRIVING_NATIVES)
         .chain(&CANDIDATES)
-        .nth(index)
-        .map_or("?", |e| e.1)
+        .map(|&(native, name, _, _)| (native, name))
+}
+
+fn native_name(index: usize) -> &'static str {
+    native_labels()
+        .find_map(|(native, name)| (native as usize == index).then_some(name))
+        .unwrap_or("?")
 }
 
 /// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts, in order, with the id inside `code`.
@@ -2255,6 +2260,14 @@ pub(crate) unsafe fn mod_call(address: usize, arguments: &[u64]) -> [u64; 4] {
 mod tests {
     use super::*;
     use std::arch::x86_64::{__m128i, _mm_set_epi64x, _mm_storeu_si128};
+
+    #[test]
+    fn diagnostic_names_match_the_handler_slots() {
+        for (native, name) in native_labels() {
+            assert_eq!(native_name(native as usize), name, "{native:?}");
+        }
+        assert_eq!(native_name(TOTAL_NATIVES), "?");
+    }
 
     /// A camera's axes are orthonormal and right-handed (right × forward = up), and level at heading 0 it looks
     /// along +y with up +z.

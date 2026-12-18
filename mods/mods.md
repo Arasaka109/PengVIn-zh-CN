@@ -76,9 +76,10 @@ description = "One-line summary."# optional
 library = "libexample_mod.so"    # required: plain filename ending in .so in this folder
 requires = ["other-mod"]         # optional: dependency mod-ids loaded first
 enabled = false                  # optional; default false (overridden by .pengvin/state.toml)
+abi = "1.4"                      # optional: the mod interface it needs (ABI_MINOR in pengvin-mod)
 ```
 
-Unknown fields are rejected. `library` must be a plain filename inside the package folder with no path separators.
+Unknown fields are rejected, except that a mod whose `abi` is newer than PengVIn's mod interface fails as needing a newer PengVIn. `library` must be a plain filename inside the package folder with no path separators.
 
 ### Rust Quickstart (`pengvin-mod`)
 

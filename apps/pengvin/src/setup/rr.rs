@@ -15,6 +15,12 @@ const BUILD: &[tool::Need] = &[
     tool("ninja", "ninja", "ninja-build", "ninja-build"),
     tool("c++", "gcc", "gcc-c++", "g++"),
     tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
+    tool::library(
+        "vulkan",
+        "vulkan-icd-loader",
+        "vulkan-loader-devel",
+        "libvulkan-dev",
+    ),
     tool::header(
         "vulkan/vulkan.h",
         "vulkan-headers",
@@ -165,4 +171,29 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     }
     fs::rename(work.join("build").join(LIB), dir.join(LIB)).at(LIB)?;
     fs::write(dir.join(STAMP), source()).at(STAMP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BUILD;
+    use crate::setup::tool::{Distro, missing_for};
+
+    #[test]
+    fn build_requirements_include_vulkan_loader_and_headers_per_distro() {
+        let all: Vec<_> = BUILD.iter().collect();
+        let cases: [(&str, Distro, &[&str]); 3] = [
+            ("fedora", Distro::Fedora, &["vulkan-loader-devel", "vulkan-headers"]),
+            ("arch", Distro::Arch, &["vulkan-icd-loader", "vulkan-headers"]),
+            ("debian", Distro::Debian, &["libvulkan-dev"]),
+        ];
+        for (name, distro, expected) in cases {
+            let missing = missing_for(&all, Some(distro)).expect("non-empty BUILD");
+            let command = missing.command.as_deref().expect("known distro command");
+            let words: Vec<&str> = command.split_whitespace().collect();
+            for pkg in expected {
+                let count = words.iter().filter(|w| *w == pkg).count();
+                assert_eq!(count, 1, "{name}: expected `{pkg}` once in `{command}`");
+            }
+        }
+    }
 }

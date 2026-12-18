@@ -85,8 +85,13 @@ export global App {
     in property <[CheckItem]> checks;
     in-out property <bool> checks-open;
     in-out property <bool> setup-open;
+    in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
+    in-out property <bool> fluxer-open;
     callback open-checks();
     callback open-setup();
+    callback open-fluxer();
+    callback join-fluxer();
+    callback dismiss-fluxer-forever();
     in property <string> last-title;
     in property <string> last-detail;
     in property <bool> last-bad;
@@ -931,6 +936,41 @@ component ChecksStatusButton inherits Pressable {
     Tooltip { text: @markdown("Requirements · \{App.headline}"); }
 }
 
+// Bottom-left Home pill for the PengVIn Fluxer community.
+component FluxerButton inherits Pressable {
+    width: self.preferred-width;
+    height: 40px;
+    preferred-width: label-row.preferred-width + 2px;
+    feedback: false;
+    focus-ring: false;
+    accessible-role: button; accessible-label: "Fluxer";
+    activate => { App.open-fluxer(); }
+    Rectangle {
+        border-radius: 20px;
+        background: parent.hovered ? Ink.control-hover : @linear-gradient(180deg, Ink.control.transparentize(22%) 0%, Ink.raised.transparentize(30%) 100%);
+        border-width: Ink.focus-visible && parent.has-focus ? 2px : 0px;
+        border-color: Ink.focus;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000050;
+        transform-scale: parent.pressed ? Motion.press-scale : 1;
+        animate transform-scale { duration: Motion.press; easing: Motion.ease-out; enabled: Ink.motion; }
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        label-row := HorizontalLayout {
+            padding-left: Ink.space-2 + 2px; padding-right: Ink.space-3 + 2px; spacing: Ink.space-2;
+            VerticalLayout { alignment: center;
+                Image {
+                    width: 20px; height: 20px;
+                    source: @image-url("../assets/fluxer-logo.svg");
+                    image-fit: contain;
+                    accessible-role: AccessibleRole.none;
+                }
+            }
+            Text { text: "Fluxer"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Glyph { name: "arrow-up-right"; colour: root.hovered ? Ink.text : Ink.muted; width: 14px; height: 14px; } }
+        }
+    }
+    Tooltip { text: @markdown("Join the PengVIn Fluxer community"); }
+}
+
 // A part of Home in the opening: it fades up from a little below its place as t goes from 0 to 1.
 component Rise inherits Rectangle {
     in property <float> t: 1;
@@ -1222,10 +1262,15 @@ component HomePage inherits Rectangle {
                     }
                 }
             }
-            if App.headline != "" && App.activity != Activity.playing: ChecksStatusButton {
+            HorizontalLayout {
                 x: Ink.page-padding;
-                y: parent.height - self.height - Ink.space-5;
+                y: parent.height - 40px - Ink.space-5;
+                width: self.preferred-width;
+                height: 40px;
+                spacing: Ink.space-2;
                 opacity: root.card;
+                if App.headline != "" && App.activity != Activity.playing: ChecksStatusButton {}
+                FluxerButton {}
             }
             FoldersButton {
                 x: parent.width - self.width - Ink.page-padding;
@@ -3009,6 +3054,116 @@ component PickModal inherits Rectangle {
     }
 }
 
+component FluxerModal inherits Rectangle {
+    property <int> cancel: Nav.cancel;
+    changed cancel => { App.fluxer-open = false; }
+    property <bool> copied;
+    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
+    background: #00000099;
+    FocusScope {
+        width: parent.width; height: parent.height;
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                App.fluxer-open = false;
+                return accept;
+            }
+            reject
+        }
+        TouchArea { clicked => { App.fluxer-open = false; } }
+        Rectangle {
+            width: round(min(parent.width - 72px, 500px) / 1px) * 1px;
+            height: round(min(parent.height - 96px, fluxer-body.preferred-height) / 1px) * 1px;
+            x: round((parent.width - self.width) / 2 / 1px) * 1px;
+            y: round((parent.height - self.height) / 2 / 1px) * 1px;
+            background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+            border-radius: Ink.card-radius + 2px;
+            border-width: 1px;
+            border-color: Ink.line;
+            drop-shadow-blur: 40px;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-color: #000000b0;
+            TouchArea {}
+            fluxer-body := VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-4;
+                HorizontalLayout {
+                    spacing: Ink.space-3; alignment: space-between;
+                    HorizontalLayout {
+                        spacing: Ink.space-3; alignment: start;
+                        VerticalLayout { alignment: center;
+                            Image {
+                                width: 36px; height: 36px;
+                                source: @image-url("../assets/fluxer-logo.svg");
+                                image-fit: contain;
+                                accessible-role: AccessibleRole.none;
+                            }
+                        }
+                        Text { text: "Join PengVIn on Fluxer"; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; }
+                    }
+                    VerticalLayout { alignment: center;
+                        IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { App.fluxer-open = false; } }
+                    }
+                }
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                BodyText { text: "Get news, test builds, and help in the PengVIn Fluxer community."; }
+                Rectangle {
+                    height: Ink.control-height;
+                    border-radius: Ink.control-radius;
+                    background: Ink.well;
+                    border-width: 1px;
+                    border-color: Ink.line-soft;
+                    HorizontalLayout {
+                        padding-left: Ink.space-3 + 2px; padding-right: Ink.space-2; spacing: Ink.space-2;
+                        Rectangle { horizontal-stretch: 1; clip: true;
+                            invite-url := TextInput {
+                                x: 0; width: max(parent.width, self.preferred-width); height: parent.height;
+                                text: App.fluxer-url; read-only: true; single-line: true; vertical-alignment: center;
+                                color: Ink.muted; font-size: Ink.mono-size; font-family: Ink.mono-family;
+                                selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+                                text-cursor-width: 0px;
+                            }
+                        }
+                        VerticalLayout { alignment: center;
+                            Action {
+                                label: root.copied ? "Copied" : "Copy";
+                                icon: root.copied ? "check" : "copy";
+                                kind: ActionKind.quiet;
+                                target-height: 32px;
+                                activate => {
+                                    invite-url.select-all(); invite-url.copy(); invite-url.clear-selection();
+                                    root.copied = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-2;
+                    Action {
+                        label: "Never show again";
+                        kind: ActionKind.quiet;
+                        activate => { App.dismiss-fluxer-forever(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Action {
+                        label: "Later";
+                        activate => { App.fluxer-open = false; }
+                    }
+                    Action {
+                        label: "Join Fluxer";
+                        kind: ActionKind.primary;
+                        icon: "external";
+                        icon-after: true;
+                        activate => { App.join-fluxer(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "PengVIn Launcher";
     icon: @image-url("../assets/icon-256.png");
@@ -3130,6 +3285,9 @@ export component AppWindow inherits Window {
         width: parent.width; height: parent.height;
     }
     if App.transfer-open: PickModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.fluxer-open: FluxerModal {
         width: parent.width; height: parent.height;
     }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

@@ -46,6 +46,8 @@ use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
 use view::{Snapshot, s, short, strings};
 
+const FLUXER_URL: &str = "https://fluxer.gg/eP3RLDyP";
+
 #[derive(clap::Args)]
 pub struct Args {
     /// Open on this [profile.NAME] of the config file.
@@ -1836,6 +1838,7 @@ impl App {
             me.app().set_checks_open(false);
             me.app().set_setup_open(false);
             me.app().set_achievements_open(false);
+            me.app().set_fluxer_open(false);
             if me.app().get_page() == Page::Experiments {
                 me.dismiss_experiment_detail();
             }
@@ -1925,6 +1928,27 @@ impl App {
             me.app().set_checks_open(false);
             me.app().set_setup_open(true);
             me.show_output();
+        });
+        let me = self.clone();
+        app.on_open_fluxer(move || {
+            open(FLUXER_URL);
+            if !me.state.borrow().preferences.fluxer_dismissed() {
+                let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
+                me.preference_saved(saved);
+            }
+        });
+        let me = self.clone();
+        app.on_join_fluxer(move || {
+            me.app().set_fluxer_open(false);
+            open(FLUXER_URL);
+            let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_dismiss_fluxer_forever(move || {
+            me.app().set_fluxer_open(false);
+            let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
+            me.preference_saved(saved);
         });
         let me = self.clone();
         app.on_benchmark(move || me.start(Activity::Benchmarking));
@@ -2317,6 +2341,11 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&checks_path)?;
     println!("{}", checks_path.display());
     app.app().set_checks_open(false);
+    app.app().set_fluxer_open(true);
+    let fluxer_path = folder.join("fluxer.png");
+    surface.save(&fluxer_path)?;
+    println!("{}", fluxer_path.display());
+    app.app().set_fluxer_open(false);
     // Home on a build from the unstable channel, with the moon.
     app.app().set_page(Page::Home);
     let was = app.app().get_on_unstable();
@@ -2463,6 +2492,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     app.wire();
     let shown = app.app();
+    shown.set_fluxer_url(s(FLUXER_URL));
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
     app.fill_dev();
@@ -2511,24 +2541,31 @@ fn opened(args: Args) -> Result<(), String> {
     }
     app.refresh();
     app.check_updates(false);
-    // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
-    let window = app.ui.as_weak();
-    let mut waiting = true;
-    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
-        if waiting && matches!(state, slint::RenderingState::AfterRendering) {
-            waiting = false;
-            let window = window.clone();
-            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                if let Some(ui) = window.upgrade() {
-                    ui.invoke_play_intro();
-                }
-            });
+    let show_fluxer = !app.state.borrow().preferences.fluxer_dismissed();
+    if show_fluxer {
+        app.ui.invoke_skip_intro();
+        app.app().set_fluxer_open(true);
+        app.ui.show().map_err(failed)?;
+    } else {
+        // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
+        let window = app.ui.as_weak();
+        let mut waiting = true;
+        let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+            if waiting && matches!(state, slint::RenderingState::AfterRendering) {
+                waiting = false;
+                let window = window.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(ui) = window.upgrade() {
+                        ui.invoke_play_intro();
+                    }
+                });
+            }
+        });
+        app.ui.show().map_err(failed)?;
+        // A renderer without frame notifications plays it straight away.
+        if notified.is_err() {
+            app.ui.invoke_play_intro();
         }
-    });
-    app.ui.show().map_err(failed)?;
-    // A renderer without frame notifications plays it straight away.
-    if notified.is_err() {
-        app.ui.invoke_play_intro();
     }
     let controllers = Rc::new(RefCell::new(None));
     let running = controllers.clone();

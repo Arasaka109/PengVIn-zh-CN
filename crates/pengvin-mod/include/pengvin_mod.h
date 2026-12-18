@@ -24,6 +24,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
+/* Newest minor ABI version this header describes (1.4); a mod names the one it needs as
+ * `abi = "1.4"` in mod.toml, and a host refuses one newer than its own. */
+#define PENGVIN_MOD_ABI_MINOR 4u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */

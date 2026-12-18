@@ -638,6 +638,9 @@ impl Controllers {
                 true
             }
             None => {
+                // A replacement can already have the same event path. The scan
+                // above skipped it while the old descriptor was still seated.
+                self.scanned = None;
                 tracing::info!(path = %pad.path().display(), "evdev pad disconnected");
                 false
             }

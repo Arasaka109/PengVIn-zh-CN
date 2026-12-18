@@ -83,21 +83,43 @@ impl Weapon {
     }
 
     pub(super) fn remember(&mut self, n: &Natives<'_>, ped: Ped) {
-        if self.id.is_some() || current(n, ped) != self.hash {
-            return;
+        let found = self.id.is_none() && self.identify(n, ped);
+        let read = self.hash == PISTOL && self.clip.is_none() && {
+            self.clip = self.clip_ammo(n, ped);
+            self.clip.is_some()
+        };
+        if found || read {
+            tracing::info!(weapon=self.hash,temporary=self.added,clip=?self.clip,"Rush hour: equipment");
+        }
+    }
+
+    fn identify(&mut self, n: &Natives<'_>, ped: Ped) -> bool {
+        if current(n, ped) != self.hash {
+            return false;
         }
         let [a, b] = ped;
         let mut id = cells(&[]);
         let ptr = id.0.as_mut_ptr() as u64;
         if !flag(n, Native::CurrentWeaponId, &[a, b, ptr]) || id.0[..2] == [0, 0] {
-            return;
-        }
-        let mut clip = 0u32;
-        if self.hash == PISTOL && flag(n, Native::ClipAmmo, &[a, b, (&raw mut clip) as u64, ptr]) {
-            self.clip = Some(clip);
+            return false;
         }
         self.id = Some(id);
-        tracing::info!(weapon=self.hash,temporary=self.added,clip=?self.clip,"Rush hour: equipment");
+        true
+    }
+
+    fn clip_ammo(&mut self, n: &Natives<'_>, [a, b]: Ped) -> Option<u32> {
+        let ptr = self.id.as_mut()?.0.as_mut_ptr() as u64;
+        let mut clip = 0u32;
+        flag(n, Native::ClipAmmo, &[a, b, (&raw mut clip) as u64, ptr]).then_some(clip)
+    }
+
+    pub(super) fn load(&mut self, n: &Natives<'_>, ped: Ped, rounds: u32) -> Option<u32> {
+        self.remember(n, ped);
+        self.clip?;
+        let [a, b] = ped;
+        let ptr = self.id.as_mut()?.0.as_mut_ptr() as u64;
+        call(n, Native::SetClipAmmo, &[a, b, ptr, rounds.into()], 1);
+        self.clip_ammo(n, ped)
     }
 
     pub(super) fn reserve(&self) -> u64 {

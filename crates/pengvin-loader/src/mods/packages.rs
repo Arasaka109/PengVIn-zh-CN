@@ -77,6 +77,39 @@ struct Manifest {
     network: bool,
     #[serde(default)]
     enabled: bool,
+    /// The mod interface the mod needs, as `"1.4"`: see [`abi_refusal`].
+    #[serde(default)]
+    abi: Option<String>,
+}
+
+/// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
+/// can: the major must match and the minor be at most the host's.
+fn abi_refusal(abi: &str) -> Option<String> {
+    let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    let Some((major, minor)) = abi
+        .split_once('.')
+        .and_then(|(major, minor)| Some((number(major)?, number(minor)?)))
+    else {
+        return Some(format!(
+            "invalid mod.toml: abi must be a mod interface version such as \"{host_major}.{host_minor}\""
+        ));
+    };
+    if (major, minor) > (host_major, host_minor) {
+        Some(format!(
+            "needs a newer PengVIn (mod interface {major}.{minor}; this one has {host_major}.{host_minor})"
+        ))
+    } else if major < host_major {
+        Some(format!(
+            "uses mod interface {major}.{minor}, which this PengVIn no longer runs"
+        ))
+    } else {
+        None
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -376,7 +409,12 @@ fn explicit_manifest_name(dir: &Path) -> Option<String> {
     }
     let mut raw = String::new();
     file.read_to_string(&mut raw).ok()?;
-    toml::from_str::<Manifest>(&raw).ok()?.name.filter(|name| !name.trim().is_empty())
+    manifest_table_name(&toml::from_str::<toml::Table>(&raw).ok()?)
+}
+
+/// The non-blank `name` of a parsed `mod.toml`, whether or not the rest of it is valid.
+fn manifest_table_name(table: &toml::Table) -> Option<String> {
+    Some(table.get("name")?.as_str()?.to_owned()).filter(|name| !name.trim().is_empty())
 }
 
 /// Scans `root` for the launcher's Mods page: packaged native mods (`<id>/mod.toml`), loose `.so`
@@ -707,13 +745,20 @@ fn discover_package_dir(dir: &Path, id: &str, state: &StateFile) -> Option<Disco
     let manifest: Manifest = match toml::from_str(&raw) {
         Ok(m) => m,
         Err(why) => {
-            tracing::warn!(path = %manifest_path.display(), %why, "mods: invalid mod.toml");
-            return Some(failed_package(
-                id,
-                dir,
-                state,
-                format!("invalid mod.toml: {why}"),
-            ));
+            // A mod.toml written for a newer PengVIn may have fields this one does not know: when
+            // its `abi` says so, it needs a newer PengVIn rather than being invalid.
+            let table = toml::from_str::<toml::Table>(&raw).ok();
+            let reason = table
+                .as_ref()
+                .and_then(|table| table.get("abi")?.as_str())
+                .and_then(abi_refusal)
+                .unwrap_or_else(|| format!("invalid mod.toml: {why}"));
+            tracing::warn!(path = %manifest_path.display(), %reason, "mods: invalid mod.toml");
+            let mut failed = failed_package(id, dir, state, reason);
+            if let Some(name) = table.as_ref().and_then(manifest_table_name) {
+                failed.name = name;
+            }
+            return Some(failed);
         }
     };
 
@@ -724,7 +769,11 @@ fn discover_package_dir(dir: &Path, id: &str, state: &StateFile) -> Option<Disco
     let default_enabled = manifest.enabled;
     let enabled = state.enabled.get(id).copied().unwrap_or(default_enabled);
 
-    match validate_package_library(dir, &manifest.library) {
+    let checked = match manifest.abi.as_deref().and_then(abi_refusal) {
+        Some(refusal) => Err(refusal),
+        None => validate_package_library(dir, &manifest.library),
+    };
+    match checked {
         Ok(library_path) => {
             let status = if enabled {
                 ModStatus::Active
@@ -751,7 +800,7 @@ fn discover_package_dir(dir: &Path, id: &str, state: &StateFile) -> Option<Disco
                 path = %manifest_path.display(),
                 library = %manifest.library,
                 %reason,
-                "mods: invalid package library"
+                "mods: package cannot load"
             );
             Some(DiscoveredMod {
                 id: id.to_owned(),
@@ -1105,6 +1154,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_mod_needing_a_newer_mod_interface_is_refused_with_its_name_kept() {
+        let (major, minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+        let cases = [
+            ("unstated", String::new(), true),
+            ("first_minor", format!("abi = '{major}.0'\n"), true),
+            ("this_host", format!("abi = '{major}.{minor}'\n"), true),
+            (
+                "next_minor",
+                format!("abi = '{major}.{}'\n", minor + 1),
+                false,
+            ),
+            ("next_major", format!("abi = '{}.0'\n", major + 1), false),
+            (
+                "older_major",
+                format!("abi = '{}.{minor}'\n", major - 1),
+                false,
+            ),
+            ("no_minor", format!("abi = '{major}'\n"), false),
+            ("three_parts", format!("abi = '{major}.{minor}.0'\n"), false),
+            ("signed", format!("abi = '+{major}.{minor}'\n"), false),
+            (
+                "newer_with_its_own_fields",
+                format!("abi = '{major}.{}'\nfuture_field = 1\n", minor + 1),
+                false,
+            ),
+        ];
+        let mut statuses = Vec::new();
+        for (id, line, runs) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let manifest = format!("name = 'Abi Mod'\nlibrary = 'lib.so'\nenabled = true\n{line}");
+            write_package(tmp.path(), id, &manifest, Some("lib.so"));
+            let plan = discover(tmp.path());
+            let entry = find_mod(&plan, id);
+            assert_eq!(entry.name, "Abi Mod", "{id}");
+            if runs {
+                assert_eq!(entry.status, ModStatus::Active, "{id}");
+                assert_eq!(load_ids(&plan), vec![id], "{id}");
+            } else {
+                assert!(
+                    matches!(entry.status, ModStatus::Failed(_)),
+                    "{id}: {:?}",
+                    entry.status
+                );
+                assert!(plan.load_order.is_empty(), "{id}");
+                assert!(entry.library.is_none(), "{id}");
+            }
+            statuses.push((id, entry.status.clone()));
+        }
+        let status = |id: &str| statuses.iter().find(|(case, _)| *case == id).map(|(_, s)| s);
+        assert_eq!(
+            status("newer_with_its_own_fields"),
+            status("next_minor"),
+            "fields only a newer PengVIn knows must not hide that the mod needs one"
+        );
     }
 
     #[test]

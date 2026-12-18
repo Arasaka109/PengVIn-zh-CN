@@ -22,6 +22,8 @@ struct Stored {
     gpu: Option<String>,
     #[serde(default)]
     experiments_seen: bool,
+    #[serde(default)]
+    fluxer_dismissed: bool,
 }
 
 impl Default for Stored {
@@ -33,6 +35,7 @@ impl Default for Stored {
             profile: None,
             gpu: None,
             experiments_seen: false,
+            fluxer_dismissed: false,
         }
     }
 }
@@ -91,6 +94,14 @@ impl Preferences {
 
     pub fn mark_experiments_seen(&mut self) -> Result<(), Failure> {
         self.update(|stored| stored.experiments_seen = true)
+    }
+
+    pub fn fluxer_dismissed(&self) -> bool {
+        self.stored.fluxer_dismissed
+    }
+
+    pub fn dismiss_fluxer(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.fluxer_dismissed = true)
     }
 
     pub fn notify_updates(&self) -> bool {
@@ -223,5 +234,23 @@ mod tests {
         assert!(!reloaded.notify_updates(), "the second window kept the first one's change");
         assert_eq!(reloaded.theme(), Theme::Dark);
         assert!(!second.notify_updates(), "the second window took what the file held");
+    }
+
+    #[test]
+    fn fluxer_dismissal_defaults_false_for_legacy_file_and_persists() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("gui.json");
+        std::fs::write(&file, r#"{"notify_updates": false, "theme": "dark"}"#).unwrap();
+
+        let mut preferences = Preferences::load_from(file.clone()).unwrap();
+        assert!(!preferences.fluxer_dismissed(), "absent field defaults to false");
+
+        preferences.dismiss_fluxer().unwrap();
+        assert!(preferences.fluxer_dismissed());
+
+        let reloaded = Preferences::load_from(file).unwrap();
+        assert!(reloaded.fluxer_dismissed());
+        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing Fluxer keeps other preferences");
+        assert!(!reloaded.notify_updates());
     }
 }

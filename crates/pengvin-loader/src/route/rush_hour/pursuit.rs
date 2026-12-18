@@ -14,6 +14,7 @@ const DROPS: [f32; 4] = [PLANT, 54.5, 56.2, 57.9];
 const TOSS: f32 = 60.5;
 const DRAW: f32 = COMBAT as f32 + 1.0;
 const VOLLEY: f32 = 63.55;
+const CLIP: u32 = 15;
 const DETONATE: f32 = 70.55;
 const FLEE: f32 = ESCAPE as f32;
 const CROSSING: [f32; 3] = [78.08, 79.72, 81.36];
@@ -273,6 +274,10 @@ impl Pursuit {
         }
         if (DRAW..VOLLEY).contains(&t) {
             self.pistol.remember(n, self.ped);
+        }
+        if crossed(VOLLEY) {
+            let clip = self.pistol.load(n, self.ped, CLIP);
+            tracing::info!(t, ?clip, "Rush hour: pistol loaded");
         }
         if (SECOND..SECOND + 2.).contains(&t) && !self.crossing_fire {
             let [a, b] = vector([-449., -188., 2.4]);

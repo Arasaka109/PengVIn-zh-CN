@@ -171,8 +171,13 @@ struct PipeWireAudio::Impl {
         const auto *params=spa_pod_find_prop(param,nullptr,SPA_PROP_params);
         if (!params || !spa_pod_is_struct(&params->value)) return;
         VolumeLimits limits; bool haveMin=false,haveMax=false;
-        const spa_pod *item; const char *key=nullptr; bool value=false;
-        SPA_POD_STRUCT_FOREACH(&params->value,item) {
+        const char *key=nullptr; bool value=false;
+        // SPA_POD_STRUCT_FOREACH, spelled out: in PipeWire 1.0's headers (Ubuntu 24.04) the macro
+        // assigns a void* to the iterator, which C++ refuses.
+        const void *body=SPA_POD_BODY_CONST(&params->value);
+        const uint32_t size=SPA_POD_BODY_SIZE(&params->value);
+        for (auto *item=static_cast<const spa_pod*>(body); spa_pod_is_inside(body,size,item);
+             item=static_cast<const spa_pod*>(spa_pod_next(item))) {
             if (!value) { key=nullptr; spa_pod_get_string(item,&key); }
             else if (key && !std::strcmp(key,"channelmix.min-volume")) haveMin=spa_pod_get_float(item,&limits.min)==0;
             else if (key && !std::strcmp(key,"channelmix.max-volume")) haveMax=spa_pod_get_float(item,&limits.max)==0;

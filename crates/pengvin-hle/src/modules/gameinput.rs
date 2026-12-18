@@ -3840,6 +3840,35 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_host_pad_releases_its_inputs_and_preserves_other_sources() {
+        for held in [
+            PadState { buttons: A, ..Default::default() },
+            PadState { right_trigger: 0.8, ..Default::default() },
+            PadState { left_x: -0.75, ..Default::default() },
+        ] {
+            let (hub, host) = fake();
+            let other = PadState { buttons: B, ..Default::default() };
+            host.lock().unwrap().pads[1] = Some(other);
+            let sample = |input| {
+                host.lock().unwrap().pads[0] = input;
+                hub.poll();
+                let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                let result = pad(reading);
+                release(reading);
+                result
+            };
+            let both = PadState { buttons: held.buttons | B, ..held };
+            assert_eq!(sample(Some(held)), both);
+            assert_eq!(sample(None), other);
+            assert_eq!(sample(Some(PadState::default())), other);
+            assert_eq!(sample(Some(held)), both);
+            assert_eq!(sample(Some(PadState::default())), other);
+            host.lock().unwrap().pads[1] = None;
+            assert_eq!(sample(None), PadState::default());
+        }
+    }
+
+    #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake();
         let log = Log::default();
