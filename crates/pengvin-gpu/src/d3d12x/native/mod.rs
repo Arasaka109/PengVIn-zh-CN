@@ -21,6 +21,7 @@ impl Architecture {
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
             (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
+                HostGfx::Gfx10_1 => return None,
                 HostGfx::Gfx10_3 => Self::Rdna2,
                 HostGfx::Gfx11 => Self::Rdna3,
                 HostGfx::Gfx12 => Self::Rdna4,

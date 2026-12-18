@@ -131,7 +131,7 @@ pub fn start_marks() -> impl Drop {
     d3d12x::marks::start()
 }
 
-pub use d3d12x::accounts::{device_memory_percent, device_pci_pdev, device_vendor_id};
+pub use d3d12x::accounts::{device_generation, device_memory_percent, device_pci_pdev, device_vendor_id};
 
 /// Memory for the pixels mods paint on screens, which the card copies from directly
 /// (`pengvin_loader::screens::set_memory`).

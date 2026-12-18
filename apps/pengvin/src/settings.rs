@@ -728,6 +728,22 @@ pengvin_core::section! {
         #[title = "Load cached shader objects at startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
         pub warm_objects: bool = true,
+        #[help = "On RDNA1, spread adjacent descriptor writes across more locks."]
+        pub rdna1_spread_slots: bool = true,
+        #[help = "Start with fewer spare streaming pools on RDNA1 and grow the reserve during bursts."]
+        pub rdna1_adaptive_stock: bool = true,
+        #[help = "On RDNA1, calculate mesh alignment and capacity in parallel across draws."]
+        pub rdna1_parallel_regions: bool = true,
+        #[help = "On RDNA1, test the four child boxes of a ray node without a loop."]
+        pub rdna1_box_unroll: bool = true,
+        #[help = "On RDNA1, sort ray hits using unsigned distance keys."]
+        pub rdna1_box_keys: bool = true,
+        #[help = "On RDNA1, reuse mesh draw storage while recording a command list."]
+        pub rdna1_reuse_batches: bool = true,
+        #[help = "On RDNA1, send only changed mesh constants after the first dispatch in a batch."]
+        pub rdna1_stream_pushes: bool = true,
+        #[help = "On RDNA1, store only the mesh attributes read by the pixel shader."]
+        pub rdna1_compact_streams: bool = true,
         #[title = "Keep performance history"]
         #[help = "Save the last 60 seconds on exit. Shift+F3 captures another 30 seconds during play."]
         pub performance_history: bool = false,
@@ -992,6 +1008,8 @@ pengvin_core::section! {
         pub decoded_store_gib: Option<StoreGib> = None,
         #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always."]
         pub portable: Portable = Portable::Off,
+        #[help = "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."]
+        pub compute_lanes: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
         #[help = "Limit streaming workers during simulation to reduce stutter at the cost of slower texture loading."]
@@ -1888,6 +1906,7 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         present_limit: s.dev.present_limit,
         kept_mb: s.experiments.kept_mb,
         portable: s.dev.portable,
+        compute_lanes: s.dev.compute_lanes,
         affinity: s.title.affinity,
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
@@ -1939,6 +1958,13 @@ fn gpu_settings(s: &Settings) -> pengvin_gpu::settings::Settings {
         },
         marks: s.dev.marks,
         fast_shaders: s.display.fast_shaders,
+        rdna1_spread_slots: s.run.rdna1_spread_slots,
+        rdna1_parallel_regions: s.run.rdna1_parallel_regions,
+        rdna1_box_unroll: s.run.rdna1_box_unroll,
+        rdna1_box_keys: s.run.rdna1_box_keys,
+        rdna1_reuse_batches: s.run.rdna1_reuse_batches,
+        rdna1_stream_pushes: s.run.rdna1_stream_pushes,
+        rdna1_compact_streams: s.run.rdna1_compact_streams,
         card: s.driver.gpu,
     }
 }

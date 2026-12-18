@@ -1103,7 +1103,7 @@ impl<'a> LoweringCtx<'a> {
         match self.opts.target.gfx {
             HostGfx::Gfx12 => true,
             HostGfx::Gfx11 => self.opts.target.gfx11_native_buffers,
-            HostGfx::Gfx10_3 => false,
+            HostGfx::Gfx10_1 | HostGfx::Gfx10_3 => false,
         }
     }
 
@@ -1928,7 +1928,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep1])
         };
         // RESOURCE_LEVEL (bit 24) on GFX10.3, as the driver sets it in every buffer V# of its own.
-        let level = if self.opts.target.gfx == HostGfx::Gfx10_3 { 1 << 24 } else { 0 };
+        let level = if self.opts.target.gfx.gfx10() { 1 << 24 } else { 0 };
         let raw_bits = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12 | level;
         let host_w3 = match (known.oob_select, card_tid, known.add_tid) {
             (Some(oob), false, _) => self.b.const_u32((oob << 28) | raw_bits),
@@ -2161,7 +2161,7 @@ impl<'a> LoweringCtx<'a> {
         let zero = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
         let c4 = self.b.const_u32(4);
-        let is_gfx10_3 = self.opts.target.gfx == HostGfx::Gfx10_3;
+        let is_gfx10 = self.opts.target.gfx.gfx10();
         let selector_table = matches!(self.opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
             && self.opts.stage == ShaderStage::Compute;
         let bytes_of = |f: u32| {
@@ -2170,7 +2170,7 @@ impl<'a> LoweringCtx<'a> {
         };
         let host_of = |f: u32| {
             let entry = gfx10_format_entry(f);
-            if is_gfx10_3 {
+            if is_gfx10 {
                 if entry != 0 { f } else { 0 }
             } else {
                 gfx11_buffer_format(f)
@@ -2261,7 +2261,7 @@ impl<'a> LoweringCtx<'a> {
             } else {
                 entry
             };
-            let fmt_mask = self.b.const_u32(if is_gfx10_3 { 0x0007_F000 } else { 0x0003_F000 });
+            let fmt_mask = self.b.const_u32(if is_gfx10 { 0x0007_F000 } else { 0x0003_F000 });
             let host_fmt = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, fmt_mask]);
             self.b.emit_res(OP_BITWISE_OR, u32_ty, &[host_w3, host_fmt])
         } else {
@@ -2334,11 +2334,11 @@ impl<'a> LoweringCtx<'a> {
 
     /// The width of a buffer `V#`'s FORMAT field on the host: 7 bits on GFX10.3, 6 after.
     fn host_format_bits(&mut self) -> u32 {
-        self.b.const_u32(if self.opts.target.gfx == HostGfx::Gfx10_3 { 7 } else { 6 })
+        self.b.const_u32(if self.opts.target.gfx.gfx10() { 7 } else { 6 })
     }
 
     fn raw_oob_level(&self) -> u32 {
-        if self.opts.target.gfx == HostGfx::Gfx10_3 { 0x3100_0000 } else { 0x3000_0000 }
+        if self.opts.target.gfx.gfx10() { 0x3100_0000 } else { 0x3000_0000 }
     }
 
     fn unaligned_split_info(f: u32) -> (u32, u32, u32) {
@@ -5196,7 +5196,7 @@ impl LoweringCtx<'_> {
 /// only path that adds a lane for ADD_TID_ENABLE (`with_lane_known`, or the card's own lane);
 /// the software path (`buffer_bounds`) adds none.
 pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
-    (matches!(opts.target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx12)
+    (matches!(opts.target.gfx, HostGfx::Gfx10_1 | HostGfx::Gfx10_3 | HostGfx::Gfx12)
         || (opts.target.gfx == HostGfx::Gfx11 && (opts.target.gfx11_native_buffers || opts.gfx1151_buffers)))
         && !opts.full_buffers
         && !opts.strip_custom_ext_for_validation

@@ -16,6 +16,7 @@ const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
+const MESON: &str = "mesonbuild.mesonmain";
 const UNSET: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -351,13 +352,19 @@ impl Mesa {
         })
     }
 
-    fn tool(&self, name: &str) -> Command {
-        let mut command = Command::new(self.venv.join("bin").join(name));
+    fn interpreter(&self) -> Command {
+        let bin = self.venv.join("bin");
+        let mut command = Command::new(bin.join("python3"));
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let with_ours = std::env::join_paths(std::iter::once(self.venv.join("bin")).chain(std::env::split_paths(&path)));
-        if let Ok(path) = with_ours {
+        if let Ok(path) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))) {
             command.env("PATH", path);
         }
+        command
+    }
+
+    fn module(&self, name: &str) -> Command {
+        let mut command = self.interpreter();
+        command.args(["-m", name]);
         command
     }
 
@@ -366,20 +373,20 @@ impl Mesa {
     }
 
     fn python(&self, log: &mut File, reporter: &Reporter) -> Result<(), Failure> {
-        let mut probe = self.tool("python3");
+        let mut probe = self.interpreter();
         probe
             .args(["-c", "import mesonbuild, mako, yaml, packaging"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if probe.status().is_ok_and(|status| status.success()) && self.venv.join("bin/meson").is_file() {
+        if probe.status().is_ok_and(|status| status.success()) {
             return Ok(());
         }
         reporter.note(&format!("mesa: getting meson into {}", self.venv.display()));
         let mut venv = Command::new("python3");
         venv.args(["-m", "venv"]).arg(&self.venv);
         tool::logged(venv, log, "mesa", reporter).map_err(|why| Failure::Requirement(self.failed(why)))?;
-        let mut pip = self.tool("pip");
+        let mut pip = self.module("pip");
         pip.args(["install", "-q", "--disable-pip-version-check"]).args(PYTHON_MODULES);
         tool::logged(pip, log, "mesa", reporter).map_err(|why| Failure::Fetch(self.failed(why)))
     }
@@ -390,7 +397,7 @@ impl Mesa {
             same(&configured.source, &self.source) && same(&configured.build, &self.build) && same(&configured.prefix, &self.install)
         });
         let failed = |why: String| Failure::Build(self.failed(why));
-        let mut meson = self.tool("meson");
+        let mut meson = self.module(MESON);
         if ours {
             meson.arg("configure").arg(&self.build);
         } else {
@@ -403,7 +410,7 @@ impl Mesa {
         meson.args(OPTIONS).arg(format!("-Dradv-build-id={id}"));
         tool::logged(meson, log, "mesa", reporter).map_err(failed)?;
         reporter.note(&format!("mesa: building, log in {}", self.log.display()));
-        let mut install = self.tool("meson");
+        let mut install = self.module(MESON);
         install.arg("install").arg("-C").arg(&self.build);
         tool::logged(install, log, "mesa", reporter).map_err(failed)?;
         if !self.icd.is_file() {

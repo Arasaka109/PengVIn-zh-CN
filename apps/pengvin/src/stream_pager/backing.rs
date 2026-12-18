@@ -60,7 +60,7 @@ pub(crate) trait Views {
 
 pub(crate) struct UnifiedMemory;
 
-/// Pools made ahead by a thread of ours (`refill_stock`), 64 KiB and block-sized, so that a commit
+/// Pools made ahead by a thread of ours (`StockPlan::refill`), 64 KiB and block-sized, so that a commit
 /// on a title thread takes one and only maps it: making a pool asks the driver for its pages and
 /// maps its store for the CPU, which on the title's thread under its pager lock held the other
 /// title threads (bench 20261209-235023: 81 ms of each 100 ms of hitch frames).
@@ -77,7 +77,7 @@ fn stock_slot(len: usize) -> Option<usize> {
     }
 }
 
-/// How many pools of each size the stock keeps ready: 64 KiB pools for the sparse pages of
+/// Upper targets for the steady reserve: 64 KiB pools for the sparse pages of
 /// reserved ranges (about two seconds of the first stop's), and 128 blocks for the blocks title
 /// threads make past what is grown at load.
 pub(crate) const STOCK_TARGET: [usize; 2] = [2048, 128];
@@ -89,20 +89,52 @@ pub(crate) const STOCK_TARGET: [usize; 2] = [2048, 128];
 /// for about 670 MiB.
 const DENSE: usize = 8;
 
-/// Tops the stock up to [`STOCK_TARGET`]; called by a thread of ours. Returns how many it made.
-pub(crate) fn refill_stock(extra_blocks: usize) -> usize {
-    let mut made = 0;
-    for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
-        let have = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].len();
-        for _ in have..STOCK_TARGET[slot] + extra {
-            let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
-                break;
-            };
-            STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
-            made += 1;
-        }
+/// Only the pool maker changes the target. An empty stock before its first fill is
+/// expected. After that, a burst consuming half of either reserve within a poll
+/// doubles that reserve for the rest of the run. No live pools are taken back.
+pub(super) struct StockPlan {
+    target: [usize; 2],
+    started: bool,
+}
+
+impl StockPlan {
+    pub(super) fn new(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Self {
+        let target = if enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1) {
+            // 32 MiB of sparse pages plus 128 MiB of blocks on small-GTT cards.
+            [512, 64]
+        } else {
+            STOCK_TARGET
+        };
+        Self { target, started: false }
     }
-    made
+
+    fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
+        if self.started {
+            for ((target, left), max) in self.target.iter_mut().zip(have).zip(STOCK_TARGET) {
+                if left <= *target / 2 {
+                    *target = (*target * 2).min(max);
+                }
+            }
+        }
+        self.started = true;
+        self.target
+    }
+
+    pub(super) fn refill(&mut self, extra_blocks: usize) -> usize {
+        let mut made = 0;
+        let have = stock_levels();
+        let target = self.refill_target(have);
+        for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
+            for _ in have[slot]..target[slot] + extra {
+                let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+                    break;
+                };
+                STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
+                made += 1;
+            }
+        }
+        made
+    }
 }
 
 /// What a page of a recorded mapping cost: backed through blocks shown already (no call), a
@@ -146,15 +178,14 @@ fn push_run(runs: &mut Vec<(usize, usize, usize)>, start: usize, page: usize) {
     }
 }
 
+fn stock_levels() -> [usize; 2] {
+    STOCK.lock().unwrap_or_else(|e| e.into_inner()).each_ref().map(Vec::len)
+}
+
 /// Pools in the stock now, and the totals taken from it and made on the spot.
 pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
-    let have = STOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .each_ref()
-        .map(Vec::len);
     (
-        have,
+        stock_levels(),
         STOCK_TAKEN
             .each_ref()
             .map(|n| n.load(std::sync::atomic::Ordering::Relaxed)),
@@ -2670,3 +2701,6 @@ mod tests {
         assert_eq!(host.counts().stuck, 0);
     }
 }
+
+#[cfg(test)]
+mod stock_tests;

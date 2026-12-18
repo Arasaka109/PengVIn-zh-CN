@@ -1,7 +1,5 @@
 # Classes of discarded textures (dev.discard_zero = "need", dev.discard_poison): tallied on the 7-stop tour at output 3840x2160,
-# FSR 4 balanced (render 2258x1270). need 1: a poisoned discard of the class showed in the picture (night lagoon, #1578: the
-# half-resolution reflection radiance); need 0: poisoned on the tour and at the night lagoon with a clean picture. A class not
-# listed is zeroed.
+# FSR 4 balanced (render 2258x1270). need 1: zero on discard. need 0: skip the clear. A class not listed is zeroed.
 #
 # width and height are relative to the title's render size (r), to the output size (o), or absolute, by this rule applied
 # to the tallied extent (discard_zero::describe): the first of r, then o, for which both sides are that size divided by one
@@ -35,7 +33,7 @@
 22	0	61	r	r	1	1	1	0x3	2258x1270x1	2.134	5.836
 23	0	10	r/2	r/2	1	4	1	0x3	1129x635x1	3.156	5.729
 24	0	2	512	512	1	1	1	0x3	512x512x1	1.236	4.946
-25	0	49	r	r	1	1	1	0x2	2258x1270x1	0.865	4.733
+25	1	49	r	r	1	1	1	0x2	2258x1270x1	0.865	4.733
 26	0	26	ceil(r/16)	ceil(r/16)	68	1	1	0x3	142x80x68	1.578	4.652
 27	0	86	r	r	1	1	1	0x3	2258x1270x1	0.789	4.317
 28	0	10	r/2	r/2	1	1	1	0x2	1129x635x1	0.789	4.317

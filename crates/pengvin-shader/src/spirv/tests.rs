@@ -1920,8 +1920,8 @@ fn a_gfx11_host_flushes_mixed_fma_denormals_in_software_unless_told_its_hardware
     for (opsel_hi, f32_operands) in [(0u8, 3), (0b101, 1), (0b111, 0)] {
         let told = selects(HostGfx::Gfx11, true, opsel_hi);
         assert_eq!(selects(HostGfx::Gfx11, false, opsel_hi), told + f32_operands, "GFX11.5 and GFX11.7: opsel_hi={opsel_hi:#b}");
-        // The option is a GFX11 host's alone: the other two never flush in software.
-        for host in [HostGfx::Gfx10_3, HostGfx::Gfx12] {
+        // The option is a GFX11 host's alone: the others never flush in software.
+        for host in [HostGfx::Gfx10_1, HostGfx::Gfx10_3, HostGfx::Gfx12] {
             assert_eq!(selects(host, false, opsel_hi), told, "{host:?}: opsel_hi={opsel_hi:#b}");
             assert_eq!(selects(host, true, opsel_hi), told, "{host:?}: opsel_hi={opsel_hi:#b}");
         }
@@ -4019,6 +4019,7 @@ mod denormals;
 mod memory_forms;
 mod merged_flow;
 mod merged_seeded;
+mod mesh_stream;
 mod nan_conversions;
 #[cfg(feature = "op-tally")]
 mod op_tally;
@@ -6967,4 +6968,301 @@ fn indexed_packed_b5g5r5a1_uav_load_and_store_are_exact() {
         run(&pack_d16, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits)),
         [0xfe00, 0, 0, 0]
     );
+}
+
+const SLOT_BASE: u64 = 0x4200_0000;
+const SLOT_OFF: u32 = 0x40;
+
+/// Runs `s_load_dwordx8` or `x16` (`dwords`) into s[16:], an optional `between` code, then an image
+/// sample on the T# at s[16 + 8 * half:]. Returns what the sample received and the stored copy of s19.
+fn computed_slot_run(gfx: HostGfx, dwords: u32, sgpr_soffset: bool, half: u32, r128: bool, between: &[u32], loaded: &[u32]) -> ([u32; 8], u32) {
+    const OUT: u64 = 0x4300_0000;
+    let (op, sdata) = if dwords == 8 { (3u32, 16u32) } else { (4, 16) };
+    let soffset = if sgpr_soffset { 2u32 } else { 125 };
+    let imm = if sgpr_soffset { 0 } else { SLOT_OFF };
+    let rsrc = (16 + 8 * half) / 4;
+    let mut words = vec![
+        0xF400_0000 | (op << 18) | (sdata << 6), (soffset << 25) | imm, // s_load_dwordx8/x16 s[16:], s[0:1], s2 / imm
+        0xBF8C_0000, // s_waitcnt 0
+    ];
+    words.extend_from_slice(between);
+    words.extend([
+        0xF080_0F08 | if r128 { 1 << 15 } else { 0 }, (rsrc << 16) | (2 << 21) | 4, // image_sample v[0:3], v[4:5], rsrc, s[8:11]
+        0x7E08_0213, // v_mov_b32 v4, s19
+    ]);
+    words.extend([
+        0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
+        S_ENDPGM,
+    ]);
+    let mut sgprs = [0u32; 16];
+    sgprs[2] = if sgpr_soffset { SLOT_OFF } else { 0 };
+    let mut mem = HashMap::new();
+    for (k, &w) in loaded.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
+    }
+    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
+    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
+}
+
+/// Translates `words` (a compute shader with 16 user SGPRs) and runs it on lane 0; returns what the sample received.
+fn computed_slot_eval(gfx: HostGfx, words: &[u32], user_sgprs: &[u32; 16], mem: &mut HashMap<u64, u32>) -> [u32; 8] {
+    let opts = ShaderOptions {
+        stage: ShaderStage::Compute,
+        user_sgpr_count: 16,
+        target: Target { gfx, ..Target::default() },
+        ..ShaderOptions::default()
+    };
+    let shader = translate_gfx10_to_spirv(&words_to_bytes(words), &opts).unwrap();
+    let mut sgprs = *user_sgprs;
+    sgprs[0] = SLOT_BASE as u32;
+    sgprs[1] = (SLOT_BASE >> 32) as u32;
+    eval_spirv_lane0_traced_with_push(&shader.words, &sgprs, mem);
+    std::array::from_fn(|k| mem[&(SAMPLE_TAP + 4 * k as u64)])
+}
+
+/// Eight words whose word3 has the given type in its top nibble.
+fn computed_slot_words(seed: u32, ty: u32) -> [u32; 8] {
+    let mut w: [u32; 8] = std::array::from_fn(|k| seed.wrapping_mul(0x9E37_79B1).wrapping_add(0x1234_5 * (k as u32 + 1)) | 1);
+    w[3] = (ty << 28) | (w[3] & 0x0FFF_FFFF);
+    w
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_x8_give_a_null_t_sharp() {
+    for (seed, ty) in [(1, 0), (2, 3), (3, 7), (4, 0), (5, 7)] {
+        let w = computed_slot_words(seed, ty);
+        let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w);
+        assert_eq!(got, [0; 8], "type {ty} seed {seed}: words {w:#x?}");
+        assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
+    }
+    let buffer = [0x9a3c_5000, 0x0000_0009, 0x0001_2c40, 0x3101_4fac, 0, 0, 0, 0];
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &buffer).0, [0; 8]);
+    let free = [0x0001_18b9, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &free).0, [0; 8]);
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_in_either_half_of_x16_give_a_null_t_sharp() {
+    for half in [0, 1] {
+        for (seed, ty) in [(11, 0), (12, 5), (13, 7)] {
+            let t = computed_slot_words(seed, ty);
+            let other = computed_slot_words(seed + 50, 12);
+            let mut w = [0; 16];
+            w[8 * half as usize..8 * half as usize + 8].copy_from_slice(&t);
+            w[8 * (1 - half) as usize..8 * (1 - half) as usize + 8].copy_from_slice(&other);
+            let (got, s19) = computed_slot_run(HostGfx::Gfx10_1, 16, true, half, false, &[], &w);
+            assert_eq!(got, [0; 8], "half {half} type {ty}");
+            assert_eq!(s19, w[3], "the SGPRs keep the loaded words");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_image_words_arrive_unchanged() {
+    for (seed, ty) in [(21, 8), (22, 9), (23, 15), (24, 12)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).0, w, "x8 type {ty}");
+        let other = computed_slot_words(seed + 50, 2);
+        for half in [0usize, 1] {
+            let mut all = [0; 16];
+            all[8 * half..8 * half + 8].copy_from_slice(&w);
+            all[8 * (1 - half)..8 * (1 - half) + 8].copy_from_slice(&other);
+            assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 16, true, half as u32, false, &[], &all).0, w, "x16 half {half} type {ty}");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_other_generations_keep_non_image_words() {
+    let w = computed_slot_words(31, 3);
+    for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11] {
+        assert_eq!(computed_slot_run(gfx, 8, true, 0, false, &[], &w).0, w, "{gfx:?}");
+    }
+    // GFX12 lays words 1 and 3 out differently; the others are the same in both layouts.
+    let got = computed_slot_run(HostGfx::Gfx12, 8, true, 0, false, &[], &w).0;
+    for k in [0, 2, 4, 5, 6, 7] {
+        assert_eq!(got[k], w[k], "word {k} on GFX12");
+    }
+}
+
+#[test]
+fn guard_computed_slot_constant_offset_keeps_non_image_words() {
+    for (seed, ty) in [(41, 0), (42, 5), (43, 7)] {
+        let w = computed_slot_words(seed, ty);
+        assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, false, 0, false, &[], &w).0, w);
+    }
+}
+
+#[test]
+fn guard_computed_slot_rewritten_word_arrives_as_it_is_in_the_sgprs() {
+    let w = computed_slot_words(51, 2);
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &[], &w).1, w[3], "s19 reaches the store");
+    let mut expected = w;
+    expected[0] = 0x0BAD_F00D;
+    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
+    assert_eq!(computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, false, &mov, &w).0, expected);
+}
+
+#[test]
+fn guard_computed_slot_r128_image_keeps_non_image_words() {
+    let w = computed_slot_words(61, 1);
+    let got = computed_slot_run(HostGfx::Gfx10_1, 8, true, 0, true, &[], &w).0;
+    assert_eq!(got[..4], w[..4]);
+}
+
+const SLOT_OFF_B: u32 = 0x200;
+const SLOT_WAIT: u32 = 0xBF8C_0000; // s_waitcnt 0
+const SLOT_CMP: u32 = 0xBF06_8004; // s_cmp_eq_u32 s4, 0 (scc set when the condition word is 0)
+
+/// `s_load_dwordx8/x16 s[16:], s[0:1], soffset` with an immediate offset.
+fn slot_load(dwords: u32, soffset: u32, imm: u32) -> Vec<u32> {
+    vec![0xF400_0000 | ((if dwords == 8 { 3 } else { 4 }) << 18) | (16 << 6), (soffset << 25) | imm]
+}
+
+/// `image_sample v[0:3], v[4:5], s[rsrc:rsrc+7], s[8:11]`.
+fn slot_image(rsrc: u32) -> Vec<u32> {
+    vec![0xF080_0F08, ((rsrc / 4) << 16) | (2 << 21) | 4]
+}
+
+/// `s_mov_b32 s5, k`: marks which arm ran.
+fn slot_mark(k: u32) -> u32 {
+    0xBE85_0380 + k
+}
+
+/// `s_mov_b32 s[16..24], words` (an image T# put there by plain moves).
+fn slot_preset(w: &[u32; 8]) -> Vec<u32> {
+    (0..8).flat_map(|k| [0xBE80_03FF | ((16 + k as u32) << 16), w[k]]).collect()
+}
+
+/// Runs `code` then stores s5 (the marker, or the loop count). Slot A (16 words) is loaded by s2, slot B by s3,
+/// s4 is the branch condition. Returns what the sample received and the marker.
+fn computed_slot_flow(gfx: HostGfx, code: &[u32], cond: u32, a: &[u32], b: &[u32]) -> ([u32; 8], u32) {
+    const OUT: u64 = 0x4300_0000;
+    let mut words = code.to_vec();
+    words.extend([
+        0x7E08_0205, // v_mov_b32 v4, s5
+        0x7E04_02FF, OUT as u32, // v_mov_b32 v2, OUT
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xDC70_8000, 0x007D_0402, // global_store_dword v[2:3], v4, off
+        S_ENDPGM,
+    ]);
+    let mut sgprs = [0u32; 16];
+    (sgprs[2], sgprs[3], sgprs[4]) = (SLOT_OFF, SLOT_OFF_B, cond);
+    let mut mem = HashMap::new();
+    for (k, &w) in a.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF) + 4 * k as u64, w);
+    }
+    for (k, &w) in b.iter().enumerate() {
+        mem.insert(SLOT_BASE + u64::from(SLOT_OFF_B) + 4 * k as u64, w);
+    }
+    let tapped = computed_slot_eval(gfx, &words, &sgprs, &mut mem);
+    (tapped, mem.get(&OUT).copied().unwrap_or(0xDEAD_DEAD))
+}
+
+/// Control-flow shapes: (name, code, condition, marker the evaluator must end with, run-time slot (0 = A, 1 = B)
+/// and word offset in it that the image at the end reads). In the loop the tap is the second iteration's sample.
+fn computed_slot_shapes() -> Vec<(&'static str, Vec<u32>, u32, u32, usize, usize)> {
+    let cat = |parts: &[&[u32]]| parts.concat();
+    let (a, b) = (slot_load(8, 2, 0), slot_load(8, 3, 0));
+    let img = slot_image(16);
+    let wait = [SLOT_WAIT];
+    let image_arms = |taken: u32| {
+        // load; cmp; branch; F: mark 1, image, jump over T; T: mark 2, image
+        let code = cat(&[&a, &wait, &[SLOT_CMP, 0xBF85_0004, slot_mark(1)], &img, &[0xBF82_0003, slot_mark(2)], &img]);
+        ("image in the arm that runs", code, taken, 2 - taken, 0, 0)
+    };
+    let after_if = |cond: u32| {
+        // load; cmp; branch over an arm that only marks; image after the merge
+        let code = cat(&[&a, &wait, &[SLOT_CMP, 0xBF85_0001, slot_mark(1)], &img]);
+        ("after an if whose arm leaves the T# alone", code, cond, cond, 0, 0)
+    };
+    let per_arm = |cond: u32| {
+        // cmp; branch; F: load A, mark 1, jump; T: load B, mark 2; merge: image
+        let code = cat(&[&[SLOT_CMP, 0xBF85_0005], &a, &wait, &[slot_mark(1), 0xBF82_0004], &b, &wait, &[slot_mark(2)], &img]);
+        ("a different load in each arm", code, cond, 2 - cond, (1 - cond) as usize, 0)
+    };
+    let preset = slot_preset(&computed_slot_words(77, 9));
+    let one_arm = {
+        // image words moved in; cmp; the fall-through arm loads; image after the merge
+        let code = cat(&[&preset, &[SLOT_CMP, 0xBF85_0004], &a, &wait, &[slot_mark(1)], &img]);
+        ("load in one arm, other words left by the other", code, 1, 1, 0, 0)
+    };
+    let looped = {
+        // preset words; L: image, load, wait, s_add_u32 s5, s5, 1; s_cmp_lg_u32 s5, s4; s_cbranch_scc1 L
+        let code = cat(&[&preset, &img, &a, &wait, &[0x8005_8105, 0xBF07_0405, 0xBF85_FFF8]]);
+        ("load after the image inside a loop", code, 2, 2, 0, 0)
+    };
+    let x16 = |half: u32| {
+        let code = cat(&[&slot_load(16, 2, 0), &wait, &[0xBF82_0000], &slot_image(16 + 8 * half)]);
+        ("x16 upper or lower half in a later block", code, 0, 0, 0, 8 * half as usize)
+    };
+    vec![image_arms(0), image_arms(1), after_if(0), after_if(1), per_arm(0), per_arm(1), one_arm, looped, x16(0), x16(1)]
+}
+
+/// The slot contents for a run: A holds two T#s of type `ty` (x16), B one more.
+fn computed_slot_slots(ty: u32) -> (Vec<u32>, Vec<u32>) {
+    ([computed_slot_words(91, ty), computed_slot_words(92, ty)].concat(), computed_slot_words(93, ty).to_vec())
+}
+
+#[test]
+fn regression_computed_slot_non_image_words_loaded_in_an_earlier_block_give_a_null_t_sharp() {
+    let mut not_null = vec![];
+    for ty in [0, 3, 7] {
+        let (a, b) = computed_slot_slots(ty);
+        for (name, code, cond, marker, _, off) in computed_slot_shapes() {
+            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
+            assert_eq!(ran, marker, "{name} cond {cond}: the evaluator took another path");
+            if got != [0; 8] {
+                not_null.push(format!("{name} cond {cond} offset {off} type {ty}: {got:#x?}"));
+            }
+        }
+    }
+    assert!(not_null.is_empty(), "{} rows kept the loaded words: {not_null:#?}", not_null.len());
+}
+
+#[test]
+fn guard_computed_slot_image_words_loaded_in_an_earlier_block_arrive_unchanged() {
+    for ty in [8, 9, 12, 15] {
+        let (a, b) = computed_slot_slots(ty);
+        for (name, code, cond, marker, slot, off) in computed_slot_shapes() {
+            let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, cond, &a, &b);
+            let supplied = if slot == 0 { &a } else { &b };
+            assert_eq!((got, ran), (supplied[off..off + 8].try_into().unwrap(), marker), "{name} cond {cond} type {ty}");
+        }
+    }
+}
+
+#[test]
+fn guard_computed_slot_first_loop_iteration_samples_the_words_already_in_the_sgprs() {
+    let (a, b) = computed_slot_slots(3);
+    let (_, code, _, _, _, _) = computed_slot_shapes().remove(7);
+    // One pass: the sample runs before the load and sees the moved-in image words.
+    let (got, ran) = computed_slot_flow(HostGfx::Gfx10_1, &code, 1, &a, &b);
+    assert_eq!((got, ran), (computed_slot_words(77, 9), 1));
+}
+
+#[test]
+fn guard_computed_slot_word_rewritten_in_an_intermediate_block_arrives_as_it_is() {
+    let w = computed_slot_words(51, 2);
+    let mov = [0xBE90_03FF, 0x0BAD_F00D]; // s_mov_b32 s16, 0x0bad_f00d
+    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], mov.to_vec(), vec![0xBF82_0000], slot_image(16)].concat();
+    let mut expected = w;
+    expected[0] = 0x0BAD_F00D;
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, expected);
+}
+
+#[test]
+fn guard_computed_slot_constant_offset_load_keeps_non_image_words_across_a_block() {
+    let w = computed_slot_words(52, 4);
+    let code = [slot_load(8, 125, SLOT_OFF), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_1, &code, 0, &w, &[]).0, w);
+}
+
+#[test]
+fn guard_computed_slot_other_generations_keep_non_image_words_across_a_block() {
+    let w = computed_slot_words(53, 4);
+    let code = [slot_load(8, 2, 0), vec![SLOT_WAIT, 0xBF82_0000], slot_image(16)].concat();
+    assert_eq!(computed_slot_flow(HostGfx::Gfx10_3, &code, 0, &w, &[]).0, w);
 }

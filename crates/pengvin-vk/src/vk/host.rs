@@ -13,6 +13,7 @@ use super::ffi::{
     VkPhysicalDeviceProperties, VkResult,
 };
 
+pub(super) const GFX10_1: u32 = 0x0a01;
 const GFX11_0: u32 = 0x0b00;
 
 static GFX11_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -232,12 +233,12 @@ pub struct QueueFacts {
 }
 
 impl QueueFacts {
-    pub(super) fn of(driver: u32, arena: bool) -> Self {
+    pub(super) fn of(driver: u32, arena: bool, compute_lanes: bool) -> Self {
         // Named for what the host does, never for who made it. Extra channel groups were
         // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made); the
         // arena's sparse binds need a queue wherever the arena is the provider.
         Self {
-            extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+            extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || !compute_lanes,
             provider_takes_a_queue: arena,
         }
     }
@@ -406,6 +407,8 @@ impl TitleMemory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderFacts {
     pub memory_waits_on_card: bool,
+    /// The card also waits on 64-bit values.
+    pub wide_memory_waits_on_card: bool,
     pub rect_lists_on_card: bool,
     /// A draw sets the console's per-pixel sample mask on the card (`vkCmdSetQuadMaskPENGVIN`); elsewhere every
     /// pixel stage reads it as a push word.
@@ -430,6 +433,10 @@ impl ProviderFacts {
         };
         Self {
             memory_waits_on_card: memory_wait,
+            wide_memory_waits_on_card: match unified {
+                Some(f) => memory_wait && f.gfx_version != GFX10_1,
+                None => false,
+            },
             rect_lists_on_card: rect_lists,
             quad_mask_on_card: quad_mask,
             shows_device_memory: driver_identity,
@@ -1199,6 +1206,8 @@ pub struct Host {
     pub native_mix_f16: bool,
     pub shader_facts: ShaderFacts,
     pub target_caps: TargetCaps,
+    native_bvh64: bool,
+    mesh_via_compute: bool,
     pub formats: FormatSupport,
     pub compile: CompilePolicy,
     pub acceleration_structure: bool,
@@ -1299,6 +1308,8 @@ impl Host {
             native_mix_f16: caps.native_mix_f16,
             shader_facts,
             target_caps,
+            native_bvh64: caps.bvh64,
+            mesh_via_compute: unified.is_some() && !ctx.extensions.mesh_shader,
             formats: ctx.format_support,
             compile: CompilePolicy::for_driver(ctx.driver_id),
             acceleration_structure: ctx.extensions.acceleration_structure,
@@ -1393,7 +1404,9 @@ impl Host {
     }
 
     pub fn host_rt_refusal(&self) -> Option<&'static str> {
-        if !self.acceleration_structure {
+        if self.generation() == Some(HostGfx::Gfx10_1) {
+            Some("RDNA 1 uses the title's BVH even when RADV emulates ray queries")
+        } else if !self.acceleration_structure {
             Some("the device has no VK_KHR_acceleration_structure")
         } else if !self.ray_query {
             Some("the device has no VK_KHR_ray_query")
@@ -1415,10 +1428,12 @@ impl Host {
     pub fn base_target(&self) -> pengvin_shader::Target {
         let mut target = pengvin_shader::Target {
             gfx: self.generation().unwrap_or(HostGfx::Gfx10_3),
+            mesh_via_compute: self.mesh_via_compute,
             compute_derivative_groups: self.target_caps.compute_derivative_groups,
             native_mix_f16: self.native_mix_f16,
             turns: self.unified.is_some(),
             f2i_sat: self.native_mix_f16,
+            rtz_f32: self.native_mix_f16,
             quad_mask_word: !self.provider.quad_mask_on_card,
             fragment_barycentric: self.target_caps.fragment_barycentric,
             gfx11_native_buffers: self.gfx11_0(),
@@ -1434,7 +1449,7 @@ impl Host {
             Descriptors::Native => pengvin_shader::spirv::Descriptors::Raw,
             Descriptors::Indexed => pengvin_shader::spirv::Descriptors::Indexed,
         };
-        self.supported_targets(self.unified.is_some())
+        self.supported_targets(self.native_bvh64)
             .into_iter()
             .find(|target| target.descriptors == descriptors)
     }
@@ -1647,6 +1662,8 @@ mod tests {
             pci_pdev: None,
             amdgpu_info: None,
             native_mix_f16: false,
+            native_bvh64: facts.unified.is_some(),
+            mesh_via_compute: false,
             shader_facts: ShaderFacts::resolve(facts.driver, true, true, if facts.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY { NVIDIA_F32_DENORMALS } else { RADV_F32_DENORMALS }, 0, 0, 0),
             target_caps: TargetCaps::resolve(
                 facts.unified.is_some(),
@@ -1751,6 +1768,17 @@ mod tests {
             none += usize::from(executes_none);
         }
         assert!(none > 0);
+    }
+
+    #[test]
+    fn rdna1_waits_on_the_card_for_32_bit_values_only() {
+        for (gfx_version, memory_wait, narrow, wide) in
+            [(0x0a01, true, true, false), (0x0a03, true, true, true), (0x0a01, false, false, false), (0x0a03, false, false, false)]
+        {
+            let unified = UmFeatures { rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, memory_wait, gfx_version, quad_mask: true };
+            let facts = ProviderFacts::resolve(Some(unified), TitleMemory::Identity);
+            assert_eq!((facts.memory_waits_on_card, facts.wide_memory_waits_on_card), (narrow, wide), "{gfx_version:#06x}");
+        }
     }
 
     #[test]

@@ -327,6 +327,7 @@ pub(crate) struct LoweringCtx<'a> {
     vs_clip_out: Option<u32>,
     vs_cull_out: Option<u32>,
     vs_param_outputs: BTreeMap<u8, u32>,
+    mesh_stream: Option<(super::MeshStream, u32)>,
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
@@ -367,6 +368,7 @@ pub(crate) struct LoweringCtx<'a> {
     vgpr_obs_out: Vec<[u64; 4]>,
     sgpr_live_out: Vec<[bool; 128]>,
     pub(super) scalar_triples: HashSet<(usize, usize)>,
+    pub(super) checked_images: HashSet<usize>,
     scc_live_out: Vec<bool>,
     unmasked_vgprs: Option<[u64; 4]>,
     pub(crate) exec_all: bool,
@@ -696,8 +698,12 @@ pub(crate) fn lower_program<'a>(
         Some(mode) => Some(super::harness::State::new(&plan.program, opts.wave64, vgpr_count, mode)?),
         None => None,
     };
+    let stream = opts.target.mesh_via_compute && opts.stage == ShaderStage::Mesh && harness.is_none();
+    if opts.target.mesh_via_compute && opts.stage == ShaderStage::Amplification && harness.is_none() {
+        return Err(SpirvError::Lowering("mesh streams do not support amplification programs".into()));
+    }
     let exec_model = match opts.stage {
-        _ if harness.is_some() => EXEC_MODEL_GL_COMPUTE,
+        _ if harness.is_some() || stream => EXEC_MODEL_GL_COMPUTE,
         ShaderStage::Compute => EXEC_MODEL_GL_COMPUTE,
         ShaderStage::Vertex => EXEC_MODEL_VERTEX,
         ShaderStage::Pixel => EXEC_MODEL_FRAGMENT,
@@ -747,7 +753,7 @@ pub(crate) fn lower_program<'a>(
     };
     let quad_derivatives = super::quad_derivatives(cfg, opts, wg);
     match opts.stage {
-        _ if harness.is_some() => {
+        _ if harness.is_some() || stream => {
             b.add_execution_mode(EXEC_MODE_LOCAL_SIZE, &wg);
         }
         ShaderStage::Compute => {
@@ -859,7 +865,7 @@ pub(crate) fn lower_program<'a>(
 
     let lds_limits = opts.target.lds_limits;
     let max_lds_bytes: u32 = match opts.stage {
-        ShaderStage::Mesh => lds_limits.mesh,
+        ShaderStage::Mesh if !stream => lds_limits.mesh,
         ShaderStage::Amplification => lds_limits
             .task
             .saturating_sub(4 * (opts.payload_bytes.div_ceil(4) + 1) + super::task::LAUNCH_BYTES)
@@ -973,6 +979,7 @@ pub(crate) fn lower_program<'a>(
         vs_clip_out: None,
         vs_cull_out: None,
         vs_param_outputs: BTreeMap::new(),
+        mesh_stream: None,
         mesh_pos_out: None,
         mesh_prim_indices_out: None,
         mesh_cull_prim_out: None,
@@ -1016,6 +1023,7 @@ pub(crate) fn lower_program<'a>(
         vgpr_obs_out: Vec::new(),
         sgpr_live_out: Vec::new(),
         scalar_triples: HashSet::new(),
+        checked_images: HashSet::new(),
         scc_live_out: Vec::new(),
         unmasked_vgprs: None,
         in_region: false,
@@ -1053,7 +1061,7 @@ pub(crate) fn lower_program<'a>(
         region_coop_pred_vars: Vec::new(),
         region_unmapped: None,
         literal_samplers: if opts.target.descriptors == super::Descriptors::Indexed
-            || opts.target.gfx == super::HostGfx::Gfx10_3
+            || opts.target.gfx.gfx10()
         {
             std::collections::HashSet::new()
         } else {
@@ -1190,6 +1198,7 @@ pub(crate) fn lower_program<'a>(
         && opts.stage == ShaderStage::Compute
         && !ctx.w64.active()
         && !ctx.rq.is_active();
+    let stream_layout = stream.then(|| super::MeshStream::new(&plan.program, opts)).transpose()?;
     let plan = (trace.is_none() && !ctx.w64.plan.coop_barrier).then(|| {
         if (native_lanes && opts.stage == ShaderStage::Compute)
             || nvidia_compute_returns
@@ -1202,7 +1211,7 @@ pub(crate) fn lower_program<'a>(
     });
     let mesh = match &plan {
         Some(CfgPlan::Structured(Region::Seq(items)))
-            if native_lanes && ctx.ngg() && ctx.wave64 && !ctx.nvidia_shapes =>
+            if !stream && native_lanes && ctx.ngg() && ctx.wave64 && !ctx.nvidia_shapes =>
         {
             super::task::mesh_plan(cfg, items, opts)
         }
@@ -1226,6 +1235,15 @@ pub(crate) fn lower_program<'a>(
     if ctx.harness.is_some() {
         ctx.harness_init();
     } else {
+        if let Some(layout) = stream_layout {
+            let word = ctx.b.ty_u32();
+            let id = ctx.load_workgroup_id();
+            let group = ctx.b.composite_extract(word, id, 0);
+            let base = super::mesh_stream::base(&mut ctx.b);
+            let group = ctx.b.emit_res(OP_I_ADD, word, &[base, group]);
+            let address = layout.group(&mut ctx.b, super::STREAM_ADDRESS, group);
+            ctx.mesh_stream = Some((layout, address));
+        }
         ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
         if ctx.ngg() && !exact_mesh {
             ctx.init_ngg_outputs();
@@ -1311,6 +1329,10 @@ pub(crate) fn lower_program<'a>(
         && ctx.native_buffers()
     {
         ctx.plan_scalar_triples();
+    }
+
+    if opts.target.gfx == super::HostGfx::Gfx10_1 && opts.target.descriptors == super::Descriptors::Raw {
+        ctx.plan_checked_images();
     }
 
     if opts.target.uniform_mesh_outputs {
@@ -4732,9 +4754,15 @@ impl<'a> LoweringCtx<'a> {
             self.write_sgpr(3, info);
         }
         if self.cfg.read_vgprs[5] {
-            let group = match &self.mesh_grid {
-                Some(grid) => grid.group,
-                None => self.linear_group(),
+            let group = if self.mesh_stream.is_some() {
+                let id = self.load_workgroup_id();
+                let x = self.b.composite_extract(u32_ty, id, 0);
+                let first = super::mesh_stream::push(&mut self.b, super::STREAM_FIRST_GROUP);
+                self.b.emit_res(OP_I_ADD, u32_ty, &[x, first])
+            } else if let Some(grid) = &self.mesh_grid {
+                grid.group
+            } else {
+                self.linear_group()
             };
             let step = self.b.const_u32(self.opts.ngg_es_verts);
             let vertex = self.b.emit_res(OP_I_MUL, u32_ty, &[group, step]);
@@ -4758,6 +4786,21 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let prims = self.opts.mesh_max_primitives.clamp(1, 256);
+        if let Some((layout, group)) = self.mesh_stream {
+            self.mesh_outputs_set = true;
+            let lane = self.load_local_invocation_index();
+            let lanes = self.opts.workgroup_size.iter().map(|&n| n.max(1)).product::<u32>();
+            let culled = self.b.const_u32(1 << 31);
+            for start in (0..prims).step_by(lanes as usize) {
+                let offset = self.b.const_u32(start);
+                let index = self.b.emit_res(OP_I_ADD, u32_ty, &[lane, offset]);
+                self.stream_lane(index, prims, |ctx| {
+                    let ptr = layout.pointer(&mut ctx.b, group, index, 20).unwrap();
+                    ctx.b.store_aligned(ptr, culled, 4);
+                });
+            }
+            return;
+        }
         let max_p = self.b.const_u32(prims);
         if !self.mesh_outputs_set {
             self.set_ngg_limits(None);
@@ -6234,6 +6277,104 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
+    // Images read through a run-time slot load need a type check: that slot may not hold an image.
+    fn plan_checked_images(&mut self) {
+        enum Op {
+            Image(usize, usize),
+            Write(usize),
+            Load(usize, usize),
+        }
+        // Decode every instruction once; the data flow below replays these.
+        let mut loads = 0;
+        let mut ops: Vec<Vec<Op>> = Vec::with_capacity(self.cfg.blocks.len());
+        for block in &self.cfg.blocks {
+            let mut block_ops = Vec::new();
+            for inst in &block.insts {
+                let fields = inst.fields(self.wave64);
+                let name = inst.name().unwrap_or("");
+                if let Fields::Image { rsrc: Operand::Scalar { code, dwords: 8 }, r128: false, .. } = fields
+                    && usize::from(code) + 8 <= 128
+                {
+                    block_ops.push(Op::Image(inst.offset, usize::from(code)));
+                }
+                let mut read = [false; 128];
+                let mut written = [false; 128];
+                super::cfg::collect_sgpr_rw(&fields, name, &mut read, &mut written);
+                block_ops.extend((0..128).filter(|&r| written[r]).map(Op::Write));
+                if let Fields::Smem {
+                    data: Some(Operand::Scalar { code, dwords: dwords @ (8 | 16) }),
+                    soffset: Operand::Scalar { code: soffset, .. },
+                    ..
+                } = fields
+                    && name.starts_with("s_load_")
+                    && soffset != NULL
+                {
+                    // Only the aligned halves of the load are tagged, so a T# must start at one.
+                    for half in (0..usize::from(dwords)).step_by(8) {
+                        block_ops.push(Op::Load(usize::from(code) + half, loads));
+                        loads += 1;
+                    }
+                }
+            }
+            ops.push(block_ops);
+        }
+        if loads == 0 {
+            return;
+        }
+        // Per SGPR, the set of load halves that can be in it; sets only grow at merges.
+        let words = loads.div_ceil(64);
+        let replay = |state: &mut [u64], block_ops: &[Op], found: &mut Vec<usize>| {
+            for op in block_ops {
+                match *op {
+                    Op::Image(offset, first) => {
+                        let shared = (0..words).any(|w| {
+                            (first..first + 8).fold(!0u64, |acc, r| acc & state[r * words + w]) != 0
+                        });
+                        if shared {
+                            found.push(offset);
+                        }
+                    }
+                    Op::Write(r) => state[r * words..(r + 1) * words].fill(0),
+                    Op::Load(at, id) => {
+                        for r in at..(at + 8).min(128) {
+                            state[r * words..(r + 1) * words].fill(0);
+                            state[r * words + id / 64] = 1 << (id % 64);
+                        }
+                    }
+                }
+            }
+        };
+        let count = self.cfg.blocks.len();
+        let mut entry = vec![0u64; count * 128 * words];
+        let mut queued = vec![true; count];
+        let mut work: Vec<usize> = (0..count).rev().collect();
+        let mut scratch = Vec::new();
+        while let Some(b) = work.pop() {
+            queued[b] = false;
+            let mut state = entry[b * 128 * words..(b + 1) * 128 * words].to_vec();
+            scratch.clear();
+            replay(&mut state, &ops[b], &mut scratch);
+            for s in self.cfg.successors(b) {
+                let target = &mut entry[s * 128 * words..(s + 1) * 128 * words];
+                let mut grew = false;
+                for (t, v) in target.iter_mut().zip(&state) {
+                    grew |= *v & !*t != 0;
+                    *t |= v;
+                }
+                if grew && !queued[s] {
+                    queued[s] = true;
+                    work.push(s);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for (b, block_ops) in ops.iter().enumerate() {
+            let mut state = entry[b * 128 * words..(b + 1) * 128 * words].to_vec();
+            replay(&mut state, block_ops, &mut found);
+        }
+        self.checked_images.extend(found);
+    }
+
     fn plan_scalar_triples(&mut self) {
         use super::cfg::Terminator;
         let candidate = |i: &Instruction| {
@@ -7405,27 +7546,6 @@ impl<'a> LoweringCtx<'a> {
         self.mesh_outputs_set = true;
     }
 
-    fn unpack_halves(&mut self, val: u32) -> (u32, u32) {
-        self.b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
-        let f32_ty = self.b.ty_f32();
-        let u32_ty = self.b.ty_u32();
-        let f16_ty = self.b.ty_f16();
-        let pair_ty = self.b.ty_vec(f16_ty, 2);
-        let vec4_ty = self.b.ty_vec(f16_ty, 4);
-        let mut lows = [0u32; 4];
-        let mut highs = [0u32; 4];
-        for c in 0..4 {
-            let f = self.b.composite_extract(f32_ty, val, c as u32);
-            let bits = self.b.bitcast(u32_ty, f);
-            let pair = self.b.bitcast(pair_ty, bits);
-            lows[c] = self.b.composite_extract(f16_ty, pair, 0);
-            highs[c] = self.b.composite_extract(f16_ty, pair, 1);
-        }
-        (
-            self.b.composite_construct(vec4_ty, &lows),
-            self.b.composite_construct(vec4_ty, &highs),
-        )
-    }
     fn vs_store_output(&mut self, loc: u32, half: bool, val: u32) {
         let key = loc as u8;
         let var = if let Some(&v) = self.vs_param_outputs.get(&key) {
@@ -7604,6 +7724,20 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
+    fn stream_lane(&mut self, lane: u32, limit: u32, write: impl FnOnce(&mut Self)) {
+        let ty = self.b.ty_bool();
+        let end = self.b.const_u32(limit);
+        let valid = self.b.emit_res(OP_U_LESS_THAN, ty, &[lane, end]);
+        let then = self.b.alloc_id();
+        let merge = self.b.alloc_id();
+        self.b.selection_merge(merge);
+        self.b.branch_cond(valid, then, merge);
+        self.b.label(then);
+        write(self);
+        self.b.branch(merge);
+        self.b.label(merge);
+    }
+
     fn lower_exp(
         &mut self,
         _inst: &Instruction,
@@ -7612,6 +7746,41 @@ impl<'a> LoweringCtx<'a> {
         compr: bool,
         done: bool,
     ) -> Result<(), SpirvError> {
+        if let Some((layout, group)) = self.mesh_stream {
+            if target >= 32 && layout.slot(target).is_none() {
+                return Ok(());
+            }
+            let lane = self.load_local_invocation_index();
+            let limit = if target == 20 { layout.primitives } else { layout.lanes() };
+            let value = match target {
+                20 => match src[0] {
+                    Some(op) => self.read_op_u32(&op),
+                    None => return Ok(()),
+                },
+                12..=14 | 32..=63 => self.extract_exp_vec4(src, compr && !matches!(target, 13 | 14)),
+                _ => return Ok(()),
+            };
+            self.emit_guarded(|ctx| {
+                ctx.stream_lane(lane, limit, |ctx| {
+                    let Some(ptr) = layout.pointer(&mut ctx.b, group, lane, target) else { return };
+                    if matches!(target, 13 | 14) && src.iter().any(Option::is_none) {
+                        let float = ctx.b.ty_f32();
+                        let ty = ctx.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, float);
+                        for (c, op) in src.iter().enumerate() {
+                            if op.is_some() {
+                                let index = ctx.b.const_u32(c as u32);
+                                let at = ctx.b.access_chain(ty, ptr, &[index]);
+                                let component = ctx.b.composite_extract(float, value, c as u32);
+                                ctx.b.store_aligned(at, component, 4);
+                            }
+                        }
+                    } else {
+                        ctx.b.store_aligned(ptr, value, if target == 20 { 4 } else { 16 });
+                    }
+                });
+            });
+            return Ok(());
+        }
         if self.opts.stage == ShaderStage::Pixel
             && done
             && self.cfg.modifies_exec
@@ -7702,6 +7871,7 @@ impl<'a> LoweringCtx<'a> {
                     } else {
                         self.b.add_capability(CAP_STENCIL_EXPORT_EXT);
                         self.b.add_extension("SPV_EXT_shader_stencil_export");
+                        self.b.add_execution_mode(EXEC_MODE_STENCIL_REF_REPLACING_EXT, &[]);
                         let ptr_ty = self.b.ty_ptr(SC_OUTPUT, i32_ty);
                         let v = self.b.global_var(ptr_ty, SC_OUTPUT);
                         self.b
@@ -7813,7 +7983,7 @@ impl<'a> LoweringCtx<'a> {
                         let stored = match place.half {
                             None => val,
                             Some(high) => {
-                                let (lows, highs) = *halves.get_or_insert_with(|| self.unpack_halves(val));
+                                let (lows, highs) = *halves.get_or_insert_with(|| unpack_halves(&mut self.b, val));
                                 if high { highs } else { lows }
                             }
                         };
@@ -7914,11 +8084,11 @@ impl<'a> LoweringCtx<'a> {
     }
 }
 
-struct ParamPlace {
-    location: u32,
-    per_primitive: bool,
-    half: Option<bool>,
-    read: bool,
+pub(super) struct ParamPlace {
+    pub(super) location: u32,
+    pub(super) per_primitive: bool,
+    pub(super) half: Option<bool>,
+    pub(super) read: bool,
 }
 
 fn pixel_link(opts: &ShaderOptions) -> Option<super::psin::Linked> {
@@ -7930,7 +8100,7 @@ fn pixel_link(opts: &ShaderOptions) -> Option<super::psin::Linked> {
         .then(|| super::psin::linked(&opts.ps_input_cntl, opts.ps_in_control, &opts.ps_input_splits))
 }
 
-fn param_places(opts: &ShaderOptions, param: u8) -> Vec<ParamPlace> {
+pub(super) fn param_places(opts: &ShaderOptions, param: u8) -> Vec<ParamPlace> {
     let link = pixel_link(opts);
     let whole = match &link {
         Some(l) if opts.stage == ShaderStage::Mesh => {
@@ -7984,4 +8154,26 @@ pub(crate) fn written_locations(code: &[u8], opts: &ShaderOptions) -> Option<[u6
         }
     }
     Some([mask; 4])
+}
+
+pub(super) fn unpack_halves(b: &mut SpirvBuilder, val: u32) -> (u32, u32) {
+    b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
+    let f32_ty = b.ty_f32();
+    let u32_ty = b.ty_u32();
+    let f16_ty = b.ty_f16();
+    let pair_ty = b.ty_vec(f16_ty, 2);
+    let vec4_ty = b.ty_vec(f16_ty, 4);
+    let mut lows = [0u32; 4];
+    let mut highs = [0u32; 4];
+    for c in 0..4 {
+        let f = b.composite_extract(f32_ty, val, c as u32);
+        let bits = b.bitcast(u32_ty, f);
+        let pair = b.bitcast(pair_ty, bits);
+        lows[c] = b.composite_extract(f16_ty, pair, 0);
+        highs[c] = b.composite_extract(f16_ty, pair, 1);
+    }
+    (
+        b.composite_construct(vec4_ty, &lows),
+        b.composite_construct(vec4_ty, &highs),
+    )
 }

@@ -85,6 +85,7 @@ pub(super) struct Module<'a> {
     builtins: HashMap<u32, u32>,
     globals: Vec<(u32, u32, Option<u32>)>,
     glsl: Option<u32>,
+    alu: Option<u32>,
     params: HashMap<u32, Vec<u32>>,
     labels: HashMap<u32, usize>,
     starts: HashMap<u32, usize>,
@@ -108,6 +109,38 @@ fn width(types: &Ids<Ty>, ty: u32) -> u32 {
     }
 }
 
+/// The single nearest zero of those around `x + rest`, `rest` being less than half a step of `x`.
+fn toward_zero(x: f64, rest: f64) -> f32 {
+    let near = x as f32;
+    if near.is_infinite() && x.is_finite() {
+        return f32::MAX.copysign(near);
+    }
+    let past = f64::from(near).abs() > x.abs() || f64::from(near) == x && rest * x < 0.0;
+    if past { f32::from_bits(near.to_bits() - 1) } else { near }
+}
+
+fn add_toward_zero(x: f32, y: f32) -> f32 {
+    if !x.is_finite() || !y.is_finite() {
+        return x + y;
+    }
+    let (x, y) = (f64::from(x), f64::from(y));
+    let sum = x + y;
+    let part = sum - x;
+    toward_zero(sum, (x - (sum - part)) + (y - part))
+}
+
+#[test]
+fn the_model_of_the_cards_toward_zero_arithmetic_never_rounds_away() {
+    let step = f32::EPSILON;
+    assert_eq!(add_toward_zero(1.0, -1e-30), 1.0 - step / 2.0);
+    assert_eq!(add_toward_zero(-1.0, 1e-30), -(1.0 - step / 2.0));
+    assert_eq!(add_toward_zero(1.0, step * 0.75), 1.0);
+    assert_eq!(add_toward_zero(f32::MAX, f32::MAX), f32::MAX);
+    assert_eq!(add_toward_zero(f32::INFINITY, -1.0), f32::INFINITY);
+    let (a, b) = (f32::from_bits(0x3f80_0001), f32::from_bits(0x3fc0_0000));
+    assert_eq!(toward_zero(f64::from(a) * f64::from(b), 0.0).to_bits(), 0x3fc0_0001);
+}
+
 pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let mut insts = spirv_insts(words);
     let mut types = Ids::new(words[3]);
@@ -116,6 +149,7 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let mut builtins: HashMap<u32, u32> = HashMap::new();
     let mut globals: Vec<(u32, u32, Option<u32>)> = Vec::new();
     let mut glsl = None;
+    let mut alu = None;
     let mut body_at = None;
     let mut body_end = None;
     let mut entry = None;
@@ -131,6 +165,8 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
                     .collect();
                 if name == b"GLSL.std.450" {
                     glsl = Some(a[0]);
+                } else if name == RADV_ALU_EXT_NAME.as_bytes() {
+                    alu = Some(a[0]);
                 }
             }
             OP_DECORATE if a.len() >= 3 && a[1] == DEC_BUILTIN => {
@@ -220,7 +256,7 @@ pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let entry_pc = starts[&entry.expect("an entry point")];
 
     Module {
-        body, types, consts, ty_of, builtins, globals, glsl,
+        body, types, consts, ty_of, builtins, globals, glsl, alu,
         params, labels, starts, entry_pc,
     }
 }
@@ -232,7 +268,7 @@ pub(super) fn execute(
     mem: &mut HashMap<u64, u32>,
 ) -> HashMap<u64, usize> {
     let Module {
-        body, types, consts, ty_of, builtins, globals, glsl, params, labels, starts, entry_pc,
+        body, types, consts, ty_of, builtins, globals, glsl, alu, params, labels, starts, entry_pc,
     } = module;
     let mut ty_of = ty_of.clone();
     let mask = |w: u32| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -789,6 +825,14 @@ pub(super) fn execute(
                                     .map(|((&t, &f), &c)| if c != 0 { t } else { f })
                                     .collect(),
                             )
+                        }
+                        OP_EXT_INST if Some(a[2]) == *alu => {
+                            let (x, y) = (float(s(&a[4])), float(s(&a[5])));
+                            Some(vec![bits(match a[3] {
+                                RADV_ALU_FADD_RTZ => add_toward_zero(x, y),
+                                RADV_ALU_FMUL_RTZ => toward_zero(f64::from(x) * f64::from(y), 0.0),
+                                other => panic!("RADV.alu {other}"),
+                            })])
                         }
                         OP_EXT_INST => {
                             assert_eq!(

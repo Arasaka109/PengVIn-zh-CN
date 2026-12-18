@@ -1382,6 +1382,7 @@ impl LoweringCtx<'_> {
         match mode {
             AttrMode::Flat => self.b.decorate(var, DEC_FLAT, &[]),
             AttrMode::PerVertex => self.b.decorate(var, DEC_PER_VERTEX_KHR, &[]),
+            AttrMode::PerPrimitive if self.opts.target.mesh_via_compute => self.b.decorate(var, DEC_FLAT, &[]),
             AttrMode::PerPrimitive => {
                 self.b.add_capability(CAP_MESH_SHADING_EXT);
                 self.b.add_extension("SPV_EXT_mesh_shader");

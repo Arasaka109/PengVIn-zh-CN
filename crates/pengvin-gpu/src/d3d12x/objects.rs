@@ -659,6 +659,7 @@ pub(crate) struct Bound {
     pub(super) timed_pixel: Option<u32>,
     programs: [u32; 4],
     _objects: Box<[Arc<StageObject>]>,
+    stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>,
 }
 
 impl Bound {
@@ -704,7 +705,16 @@ impl Bound {
             timed_pixel: None,
             programs: [0; 4],
             _objects: objects.into(),
+            stream: None,
         })
+    }
+
+    pub(crate) fn with_stream(self, stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>) -> Self {
+        Self { stream, ..self }
+    }
+
+    pub(crate) fn mesh_stream(&self) -> Option<(pengvin_shader::spirv::MeshStream, VkShaderEXT)> {
+        self.stream.as_ref().map(|(layout, stage)| (*layout, stage.shader()))
     }
 
     pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {

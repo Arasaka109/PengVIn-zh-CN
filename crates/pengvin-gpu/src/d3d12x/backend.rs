@@ -212,6 +212,7 @@ pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub(crate) const VK_PIPELINE_STAGE_2_NONE: VkPipelineStageFlags2 = 0;
 pub(crate) const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkPipelineStageFlags2 = 1 << 0;
 pub(crate) const VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT: VkPipelineStageFlags2 = 1 << 1;
+pub(crate) const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: VkPipelineStageFlags2 = 1 << 3;
 pub(crate) const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: VkPipelineStageFlags2 = 1 << 7;
 pub(crate) const VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT: VkPipelineStageFlags2 = 1 << 8;
 pub(crate) const VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT: VkPipelineStageFlags2 = 1 << 9;
@@ -743,7 +744,7 @@ type PfnCmdPipelineBarrier2 = unsafe extern "system" fn(VkCommandBuffer, *const 
 type PfnCmdSetViewportWithCount =
     unsafe extern "system" fn(VkCommandBuffer, u32, *const VkViewport);
 type PfnCmdSetScissorWithCount = unsafe extern "system" fn(VkCommandBuffer, u32, *const VkRect2D);
-type PfnCmdSetPrimitiveTopology = unsafe extern "system" fn(VkCommandBuffer, u32);
+pub(crate) type PfnCmdSetPrimitiveTopology = unsafe extern "system" fn(VkCommandBuffer, u32);
 pub(crate) type PfnCmdSetU32 = unsafe extern "system" fn(VkCommandBuffer, u32);
 type PfnCmdSetPrimitiveRestartEnable = unsafe extern "system" fn(VkCommandBuffer, u32);
 type PfnCmdSetBlendConstants = unsafe extern "system" fn(VkCommandBuffer, *const [f32; 4]);
@@ -1441,6 +1442,7 @@ pub(crate) struct VkBackend {
     families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
     retiler: OnceLock<Option<crate::vk::GpuRetiler>>,
+    mesh_scratch: OnceLock<Option<crate::vk::VkBufferAlloc>>,
     presenter: Mutex<Option<crate::vk::SwapchainPresenter>>,
 }
 
@@ -1788,6 +1790,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         lanes = ctx.lanes().len(),
         descriptor_buffer = ctx.descriptors().is_supported(),
         mesh_shader = fns.cmd_draw_mesh_tasks_ext.is_some(),
+        mesh_via_compute = shader_target.mesh_via_compute,
         module_identifiers = fns.get_shader_module_create_info_identifier.is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
@@ -1874,6 +1877,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             ctx.extensions.mesh_shader,
         ),
         retiler: OnceLock::new(),
+        mesh_scratch: OnceLock::new(),
         presenter: Mutex::new(None),
     })
 }
@@ -2623,6 +2627,32 @@ impl VkBackend {
         if res == VK_SUCCESS { Ok(()) } else { Err(res) }
     }
 
+    pub(crate) fn rdna1(&self) -> bool {
+        self.shader_target.gfx == pengvin_shader::HostGfx::Gfx10_1
+    }
+
+    pub(crate) fn mesh_via_compute(&self) -> bool {
+        self.shader_target.mesh_via_compute
+    }
+
+    pub(crate) fn mesh_scratch(&self) -> Option<&crate::vk::VkBufferAlloc> {
+        use crate::vk::ffi::{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+        self.mesh_scratch.get_or_init(|| {
+            for &mib in mesh_stream_mib(self.ctx.local_vram_mib()) {
+                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
+                    return Some(alloc);
+                }
+            }
+            tracing::error!("could not allocate the mesh stream on the graphics queue");
+            None
+        }).as_ref()
+    }
+
+    /// The mesh stream's size, once a draw has needed it.
+    pub(crate) fn mesh_stream_bytes(&self) -> Option<u64> {
+        self.mesh_scratch.get()?.as_ref().map(|buffer| buffer.size)
+    }
+
     fn subgroup_size_for_stage(&self, stage_bit: u32, wave64: bool) -> Option<u32> {
         required_subgroup_size(
             self.ctx.subgroup_size_control,
@@ -3358,6 +3388,9 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
         fast_shaders: crate::settings::settings().fast_shaders,
+        rdna1_box_unroll: crate::settings::settings().rdna1_box_unroll,
+        rdna1_box_keys: crate::settings::settings().rdna1_box_keys,
+        rdna1_compact_streams: crate::settings::settings().rdna1_compact_streams,
         ..target
     };
     pengvin_shader::Target {
@@ -3871,6 +3904,33 @@ pub(crate) fn d3d12_swizzle_to_vk(mapping: u32) -> VkComponentMapping {
 pub(crate) use crate::d3d12x::descriptors::native::patch_native_ssharp as patch_radv_ssharp;
 #[cfg(test)]
 pub(crate) use crate::d3d12x::descriptors::to_vk_sampler_desc as vk_sampler_desc;
+
+/// The sizes to try for the mesh stream, the largest first. A card of 8 GiB has room for a whole batch of a dense
+/// scene: demand can double from one frame to the next, and what does not fit is not drawn.
+fn mesh_stream_mib(local_mib: u64) -> &'static [u64] {
+    // Such a card reports a little less than 8 GiB.
+    if local_mib > 7 << 10 { &[256, 128, 64, 32, 16] } else { &[128, 64, 32, 16] }
+}
+
+#[cfg(test)]
+mod mesh_stream_tests {
+    use super::mesh_stream_mib;
+
+    /// In play one batch asked for 221 MiB the frame a scene changed, before any limit could follow.
+    #[test]
+    fn a_card_of_8_gib_holds_the_most_a_batch_asked_for_in_play() {
+        assert!(mesh_stream_mib(8176)[0] > 221);
+    }
+
+    #[test]
+    fn a_smaller_card_keeps_its_memory_and_every_card_has_smaller_sizes_to_fall_back_on() {
+        for (local_mib, first) in [(0, 128), (4080, 128), (6128, 128), (8176, 256), (16368, 256)] {
+            let sizes = mesh_stream_mib(local_mib);
+            assert_eq!(sizes[0], first, "{local_mib} MiB");
+            assert!(sizes.is_sorted_by(|a, b| a > b) && sizes.ends_with(&[128, 64, 32, 16]), "{local_mib} MiB: {sizes:?}");
+        }
+    }
+}
 
 fn console_linear_readback_target(
     provider: crate::vk::host::ProviderFacts,

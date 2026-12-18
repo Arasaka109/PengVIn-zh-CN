@@ -1,3 +1,4 @@
+use super::deferred::{self, DrawCall};
 use super::{AllocatorPool, CommandList, allocator, list};
 use crate::d3d12x::backend::{
     self, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -112,6 +113,89 @@ pub(super) struct MeshGrid {
     out: u64,
 }
 
+impl Streams {
+    fn record(&self, row: u32) -> u64 {
+        self.records + kernels::STREAM_RECORD * u64::from(row)
+    }
+
+    fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        let table = to_gpu_va(self.table);
+        let push = [table as u32, (table >> 32) as u32, self.rows, self.size];
+        if bind_kernel(cmd, Kernel::MeshRegions, bytes_of(&push)) {
+            let mark = marks::begin_internal(cmd, InternalSite::BatchRecords);
+            unsafe { (vk.fns.cmd_dispatch)(cmd, 1, 1, 1) };
+            marks::end(cmd, mark);
+        }
+    }
+
+    /// Runs every draw's mesh program, each into its own part of the stream, so nothing orders one after another.
+    fn run(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        let push = |first: u32, words: &[u32]| unsafe {
+            (vk.fns.cmd_push_constants)(cmd, vk.pipeline_layout, VK_SHADER_STAGE_ALL, 4 * first, 4 * words.len() as u32, words.as_ptr().cast());
+        };
+        self.encode(
+            vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
+            to_gpu_va,
+            |shader| vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]),
+            push,
+            |va| {
+                deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
+            },
+        );
+        barriers::emit(
+            cmd,
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        );
+    }
+
+    // All dispatches here use the same pipeline layout. Start with a full push on
+    // every batch, including when a command buffer or a draw allocation is reused.
+    fn encode(
+        &mut self,
+        compact: bool,
+        to_gpu_va: impl Fn(u64) -> u64,
+        mut bind: impl FnMut(crate::vk::ffi::VkShaderEXT),
+        mut push: impl FnMut(u32, &[u32]),
+        mut dispatch: impl FnMut(u64),
+    ) {
+        use pengvin_shader::spirv::STREAM_BASE;
+        let mut bound = None;
+        let mut previous = None;
+        for draw in &mut self.draws {
+            if bound.replace(draw.shader) != Some(draw.shader) {
+                bind(draw.shader);
+            }
+            if !compact {
+                push(0, &draw.words);
+            }
+            for row in draw.rows.clone() {
+                let va = self.records + kernels::STREAM_RECORD * u64::from(row);
+                let base = to_gpu_va(va + kernels::STREAM_RECORD - 4);
+                let pair = [base as u32, (base >> 32) as u32];
+                if compact {
+                    // Keep the last dispatched address, including carries into its high word.
+                    draw.words[STREAM_BASE as usize..][..2].copy_from_slice(&pair);
+                }
+                if !compact || row != draw.rows.start {
+                    push(STREAM_BASE, &pair);
+                } else if let Some(prev) = previous {
+                    if let Some((first, last)) = super::push_diff_range(prev, 256, &draw.words, 256) {
+                        push(first, &draw.words[first as usize..=last as usize]);
+                    }
+                } else {
+                    push(0, &draw.words);
+                }
+                dispatch(va);
+            }
+            previous = Some(&draw.words);
+        }
+    }
+}
+
 impl Recorded {
     fn mesh_args(&self) -> kernels::MeshArgs {
         unsafe { self.args.as_ptr().cast::<kernels::MeshArgs>().read_unaligned() }
@@ -132,7 +216,132 @@ pub(super) struct Batch {
     records: Vec<Recorded>,
     grids: bool,
     dirty: barriers::DirtyStages,
+    streams: Option<Streams>,
 }
+
+/// The batch's mesh draws: a row of `table` places each in the mesh stream and writes its record.
+struct Streams {
+    table: u64,
+    records: u64,
+    rows: u32,
+    size: u32,
+    reserved: u64,
+    draws: Vec<StreamDraw>,
+}
+
+struct StreamDraw {
+    shader: crate::vk::ffi::VkShaderEXT,
+    words: [u32; 64],
+    rows: std::ops::Range<u32>,
+}
+
+/// The rows batches of one list take for their mesh draws, and the records written for them.
+#[derive(Default)]
+pub(super) struct StreamRows {
+    table: u64,
+    records: u64,
+    used: u32,
+    spare: Vec<StreamDraw>,
+}
+
+impl StreamRows {
+    fn recycle(&mut self, mut draws: Vec<StreamDraw>, reuse: bool) {
+        if reuse && draws.capacity() <= kernels::REGION_ROWS as usize {
+            draws.clear();
+            self.spare = draws;
+        }
+    }
+
+    fn take_draws(&mut self) -> Vec<StreamDraw> {
+        std::mem::take(&mut self.spare)
+    }
+
+    const fn left(&self) -> u32 {
+        if self.table == 0 { 0 } else { kernels::REGION_ROWS - self.used }
+    }
+
+    const fn holds(&self, n: u32) -> bool {
+        n <= self.left()
+    }
+
+    /// `n` rows next to each other and their records; `fresh` gives memory for [`kernels::REGION_ROWS`] of both.
+    fn take(&mut self, n: u32, fresh: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
+        if !self.holds(n) {
+            let (table, records) = fresh()?;
+            self.table = table;
+            self.records = records;
+            self.used = 0;
+        }
+        let row = u64::from(self.used);
+        self.used += n;
+        Some((self.table + size_of::<kernels::RegionArgs>() as u64 * row, self.records + kernels::STREAM_RECORD * row))
+    }
+}
+
+/// How many mesh draws one batch may place in the stream, from the room the batches of past frames asked for.
+/// Over three quarters of the stream cuts it to five eighths, before rising demand loses a draw. Too much cuts it to
+/// what would have fit, down to none, where every draw goes through the stream in windows and nothing is lost. It
+/// grows again only when twice the draws would still leave room.
+struct BatchLimit {
+    draws: u32,
+    fitted: u32,
+    settling: u32,
+    wait: u32,
+}
+
+impl BatchLimit {
+    /// Frames already recorded when the limit changes: what they report is about the old one.
+    const SETTLE: u32 = 4;
+    const GROW_WAIT: u32 = 32;
+    const FIRST_WAIT: u32 = 256;
+    const LAST_WAIT: u32 = 1 << 14;
+    /// Fewer draws than this are only for batches that lost some: one large draw asks for the same room in any batch.
+    const EASED: u32 = 32;
+
+    const fn new() -> Self {
+        Self { draws: kernels::REGION_ROWS, fitted: 0, settling: 0, wait: Self::FIRST_WAIT }
+    }
+
+    fn set(&mut self, draws: u32) {
+        self.draws = draws;
+        self.fitted = 0;
+        self.settling = Self::SETTLE;
+    }
+
+    /// `wanted`: the most any batch of the frame asked for, of `room`.
+    fn frame(&mut self, wanted: u32, room: u32, dropped: bool) {
+        if self.settling != 0 {
+            self.settling -= 1;
+        } else if dropped && self.draws != 0 {
+            let fit = (u64::from(self.draws) * u64::from(room) / u64::from(wanted.max(1))) as u32;
+            if self.draws == 1 {
+                self.wait = (2 * self.wait).min(Self::LAST_WAIT);
+            }
+            self.set(fit.max(1).min(self.draws / 2));
+        } else if self.draws > Self::EASED && u64::from(wanted) * 4 > u64::from(room) * 3 {
+            let eased = (u64::from(self.draws) * u64::from(room) * 5 / (u64::from(wanted) * 8)) as u32;
+            self.set(eased.max(Self::EASED));
+        } else if self.draws < kernels::REGION_ROWS && u64::from(wanted) * 3 <= u64::from(room) {
+            self.fitted += 1;
+            if self.fitted >= if self.draws == 0 { self.wait } else { Self::GROW_WAIT } {
+                self.set((2 * self.draws).clamp(1, kernels::REGION_ROWS));
+            }
+        } else {
+            self.fitted = 0;
+        }
+    }
+}
+
+/// The groups a mesh draw is known to have when it is recorded. An indirect draw's are the card's to read, and the
+/// most it could have never fits the stream: [`BatchLimit`] keeps those draws within it.
+fn known_groups(call: &DrawCall) -> u64 {
+    match call {
+        DrawCall::Mesh([n, ..]) => u64::from(*n),
+        _ => 0,
+    }
+}
+
+static BATCH_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(kernels::REGION_ROWS);
 
 pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
     let Some(vk) = backend::get() else {
@@ -789,7 +998,7 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
-        if !can_wait_memory_on_card(vk.ctx.host().provider) {
+        if !can_wait_memory_on_card(vk.ctx.host().provider, wide) {
             static SKIPPED: std::sync::Once = std::sync::Once::new();
             SKIPPED.call_once(|| tracing::error!(at, func, reference, wide, kind = self.kind, "a memory wait the CPU cannot take is skipped: this host cannot wait on memory on the card"));
             return;
@@ -838,7 +1047,7 @@ impl CommandList {
         self.seg_work = true;
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
-        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages });
+        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None });
         self.go_on(next);
         true
     }
@@ -849,20 +1058,41 @@ impl CommandList {
             return;
         };
         let (cmd, vk) = (batch.cmd, batch.vk);
-        barriers::before_records(cmd, &mut batch.dirty);
+        let streams = batch.streams.take();
+        if streams.is_some() {
+            // The draws before this one may still read the stream, in this list or in one submitted before it.
+            barriers::emit(
+                cmd,
+                backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+            );
+        } else {
+            barriers::before_records(cmd, &mut batch.dirty);
+        }
         for run in batch.records.chunk_by(|a, b| a.kernel as usize == b.kernel as usize) {
             let grids = batch.grids && matches!(run[0].kernel, Kernel::MeshRecords);
             if !self.run_tabled(cmd, vk, run, grids) {
                 run_each(cmd, vk, run, grids);
             }
         }
+        if let Some(streams) = &streams {
+            streams.place(cmd, vk);
+        }
+        let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
+            | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
         barriers::emit(
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | if batch.grids { STAGE_MESH_SHADER } else { 0 },
-            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if batch.grids { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
+            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
         );
+        if let Some(mut streams) = streams {
+            streams.run(cmd, vk);
+            self.stream_rows.recycle(streams.draws, vk.rdna1() && crate::settings::settings().rdna1_reuse_batches);
+        }
         vk.end_command_buffer(cmd);
         crate::d3d12x::sync::closed(cmd);
         batch.records.clear();
@@ -975,6 +1205,107 @@ impl CommandList {
             .then_some(out)
     }
 
+    pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, vertices: u32) -> Option<u64> {
+        let stats = stats_block(Records::Mesh);
+        let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
+        let out = self.gpu_output(records as usize * kernels::STREAM_RECORD as usize);
+        if out == 0 || stats == 0 {
+            return None;
+        }
+        let args = kernels::RecordArgs {
+            source: to_gpu_va(va),
+            destination: to_gpu_va(out),
+            count: to_gpu_va(count_va),
+            stats: to_gpu_va(stats),
+            stride,
+            max,
+            words: capacity | (vertices << 16),
+            pad: 0,
+        };
+        self.run_records(Kernel::MeshStreams, bytes_of(&args), max).then_some(out)
+    }
+
+    /// Adds a mesh draw to the batch, its program run ahead of the pass with the batch's other work: where its draw
+    /// records will be and how many. `words` are the program's push words. `None` where it has to run in its place.
+    pub(super) fn batch_stream(
+        &mut self,
+        (layout, shader): (pengvin_shader::spirv::MeshStream, crate::vk::ffi::VkShaderEXT),
+        size: u64,
+        words: &[u32; 64],
+        call: DrawCall,
+    ) -> Option<(u64, u32)> {
+        if layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
+            return None;
+        }
+        let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
+        let (source, stride, count, max) = match call {
+            DrawCall::Mesh([n, ..]) if n <= kernels::MESH_GROUPS && limit != 0 => {
+                let at = self.transient(12);
+                if at == 0 {
+                    return None;
+                }
+                // SAFETY: `at` is 12 bytes of the list's upload memory.
+                unsafe { (at as *mut [u32; 3]).write([n, 1, 1]) };
+                (at, 12, 0, 1)
+            }
+            DrawCall::Indirect { range, count, max, .. } if (1..=limit).contains(&max) => {
+                (range.address, range.stride, count.address, max)
+            }
+            _ => return None,
+        };
+        let bytes = u64::from(layout.group_bytes());
+        let needed = known_groups(&call) * bytes;
+        if bytes == 0 || needed > size {
+            return None;
+        }
+        let mut reserved = needed;
+        if let Some(stream) = self.batch.as_ref().and_then(|b| b.streams.as_ref()) {
+            let end = stream.reserved.next_multiple_of(bytes) + needed;
+            if end > size || stream.rows + max > limit || !self.stream_rows.holds(max) {
+                self.run_batch();
+            } else {
+                reserved = end;
+            }
+        }
+        let stats = stats_block(Records::Mesh);
+        if stats == 0 || kernels::bound(Kernel::MeshRegions).is_none() || !self.open_batch() {
+            return None;
+        }
+        let mut rows = std::mem::take(&mut self.stream_rows);
+        let taken = rows.take(max, || {
+            const ROWS: usize = kernels::REGION_ROWS as usize;
+            let table = self.alloc_list_upload(super::Writer::Cpu, ROWS * size_of::<kernels::RegionArgs>(), 16);
+            let records = self.gpu_output(ROWS * kernels::STREAM_RECORD as usize);
+            (table != 0 && records != 0).then_some((table, records))
+        });
+        self.stream_rows = rows;
+        let (table, records) = taken?;
+        // A batch's later draws take the rows right after its first, or it would have run above.
+        let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
+            table, records, rows: 0, size: size as u32, reserved: 0, draws: self.stream_rows.take_draws(),
+        });
+        streams.reserved = reserved;
+        let first = streams.rows;
+        streams.rows += max;
+        for index in 0..max {
+            let row = first + index;
+            let args = kernels::RegionArgs {
+                source: to_gpu_va(source + stride * u64::from(index)),
+                destination: to_gpu_va(streams.record(row)),
+                count: to_gpu_va(count),
+                stats: to_gpu_va(stats),
+                index,
+                vertices: layout.draw_vertices(),
+                group_bytes: layout.group_bytes(),
+                pad: 0,
+            };
+            // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
+            unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
+        }
+        streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+        Some((streams.record(first), max))
+    }
+
     pub(super) fn mesh_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64) -> Option<u64> {
         let stats = stats_block(Records::Mesh);
         let out = self.alloc_list_upload(super::Writer::Gpu, 12 * max as usize, 16);
@@ -1069,6 +1400,21 @@ pub(crate) fn report_refused() {
     let before = told.unwrap_or([[0; stat::WORDS]; 5]);
     *told = Some(blocks);
     drop(told);
+    let mesh = Records::Mesh as usize;
+    let dropped = blocks[mesh][stat::DROPPED].wrapping_sub(before[mesh][stat::DROPPED]);
+    let wanted = blocks[mesh][stat::WANTED];
+    // SAFETY: `read_stats` read this word. A batch that writes it in between is told a frame late or not at all.
+    unsafe { std::ptr::write_volatile((stats_block(Records::Mesh) as *mut u32).add(stat::WANTED), 0) };
+    static LIMIT: Mutex<BatchLimit> = Mutex::new(BatchLimit::new());
+    let mut limit = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let room = backend::initialized().and_then(|vk| vk.mesh_stream_bytes()).map_or(0, |bytes| (bytes / kernels::WANTED_UNIT) as u32);
+    limit.frame(wanted, room, dropped != 0);
+    BATCH_DRAWS.store(limit.draws, std::sync::atomic::Ordering::Relaxed);
+    if dropped != 0 {
+        let mib = |units: u32| (u64::from(units) * kernels::WANTED_UNIT) >> 20;
+        tracing::warn!("{dropped} mesh groups did not fit the mesh stream and were not drawn: a batch asked for {} MiB of {}, and now holds {} draws", mib(wanted), mib(room), limit.draws);
+    }
+    drop(limit);
     for (k, (block, was)) in blocks.iter().zip(&before).enumerate() {
         let refused = block[stat::REFUSED].wrapping_sub(was[stat::REFUSED]);
         let capped = if k >= Records::Draw as usize { block[stat::WIDE].wrapping_sub(was[stat::WIDE]) } else { 0 };
@@ -1124,8 +1470,8 @@ pub(super) extern "win64" fn wait64(this: This, at: u64, func: u32, reference: u
     list(this).wait_memory(at, func, reference, u64::MAX, true);
 }
 
-const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts) -> bool {
-    provider.memory_waits_on_card
+const fn can_wait_memory_on_card(provider: crate::vk::host::ProviderFacts, wide: bool) -> bool {
+    if wide { provider.wide_memory_waits_on_card } else { provider.memory_waits_on_card }
 }
 
 fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {
@@ -1939,3 +2285,114 @@ mod clock_query_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod batch_limit_tests {
+    use super::{BatchLimit, DrawCall, StreamRows, kernels::REGION_ROWS, known_groups};
+    use crate::d3d12x::backend::{VkDeviceAddressRange, VkStridedDeviceAddressRange};
+    use crate::d3d12x::indirect;
+
+    const ROOM: u32 = 1 << 15;
+
+    /// Plays frames of full batches of draws of `each` units, whose reports come `late` frames after recording:
+    /// how many lost draws, and the lowest limit on the way.
+    fn play(limit: &mut BatchLimit, frames: u32, each: u32, late: usize) -> (u32, u32) {
+        let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
+        let (mut lost, mut lowest) = (0, limit.draws);
+        for _ in 0..frames {
+            let wanted = limit.draws * each;
+            under_way.push_back((wanted, wanted > ROOM));
+            let (wanted, dropped) = under_way.pop_front().unwrap();
+            lost += u32::from(dropped);
+            limit.frame(wanted, ROOM, dropped);
+            lowest = lowest.min(limit.draws);
+        }
+        (lost, lowest)
+    }
+
+    /// The reports of frames recorded before a cut must not cut again: that took a scene from 256 draws a batch
+    /// to one, and from 25 fps to 5.
+    #[test]
+    fn a_heavy_scene_settles_at_what_fits_and_a_light_one_gets_full_batches_back() {
+        for late in 0..=3 {
+            let mut limit = BatchLimit::new();
+            let (lost, lowest) = play(&mut limit, 2000, ROOM / 100, late);
+            assert!(lowest >= 50 && limit.draws <= 100, "late {late}: {lowest} to {} draws", limit.draws);
+            assert!(lost <= 1 + late as u32, "late {late}: {lost} frames lost draws");
+            play(&mut limit, 400, 1, late);
+            assert_eq!(limit.draws, REGION_ROWS, "late {late}");
+        }
+    }
+
+    /// Reserving the most an indirect draw can have left every one of them out of the batches, as no stream holds
+    /// 65,535 groups of any size the title uses: 4 fps instead of 26.
+    #[test]
+    fn only_a_draw_whose_groups_are_known_reserves_room() {
+        let args = VkStridedDeviceAddressRange { address: 0, size: 0, stride: 12 };
+        let count = VkDeviceAddressRange { address: 0, size: 0 };
+        let indirect = DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range: args, count, max: 1 };
+        assert_eq!(known_groups(&indirect), 0);
+        assert_eq!(known_groups(&DrawCall::Mesh([300, 1, 1])), 300);
+    }
+
+    #[test]
+    fn demand_that_rises_over_some_frames_loses_no_draws() {
+        for late in 0..=3 {
+            let mut limit = BatchLimit::new();
+            let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
+            for step in 0..400 {
+                // Of full batches: from a third of the room to three times all of it.
+                let wanted = limit.draws * (ROOM / 3 + step * ROOM / 150) / REGION_ROWS;
+                under_way.push_back((wanted, wanted > ROOM));
+                let (wanted, dropped) = under_way.pop_front().unwrap();
+                assert!(!dropped, "late {late}: step {step} lost draws at {} a batch", limit.draws);
+                limit.frame(wanted, ROOM, dropped);
+            }
+            assert!(limit.draws >= 32, "late {late}: {} draws", limit.draws);
+        }
+    }
+
+    /// Cutting a batch does not make its largest draw smaller, and that one fits.
+    #[test]
+    fn one_large_draw_that_fits_does_not_end_batching() {
+        let mut limit = BatchLimit::new();
+        for _ in 0..2000 {
+            limit.frame(ROOM * 9 / 10, ROOM, false);
+            assert!(limit.draws >= 32, "{} draws", limit.draws);
+        }
+    }
+
+    /// A draw that does not fit alone must end at "no batches", which loses nothing, and be tried ever more rarely.
+    #[test]
+    fn a_draw_too_big_for_the_stream_stops_batching() {
+        let mut limit = BatchLimit::new();
+        assert!(play(&mut limit, 20_000, 2 * ROOM, 3).0 < 60);
+        assert_eq!(limit.draws, 0);
+    }
+
+    /// A list that closes a batch at every draw took a whole table for each, until the memory below 4 GiB ran out.
+    #[test]
+    fn batches_of_one_draw_share_a_table() {
+        let mut rows = StreamRows::default();
+        let mut tables = 0;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 * REGION_ROWS {
+            let (table, records) = rows.take(1, || { tables += 1; Some((tables << 32, (tables << 32) + (1 << 31))) }).unwrap();
+            assert!(seen.insert(table) && seen.insert(records), "two draws share a row");
+        }
+        assert_eq!(tables, 4);
+    }
+
+    #[test]
+    fn rows_of_one_draw_never_cross_into_another_table() {
+        let mut rows = StreamRows::default();
+        let first = rows.take(200, || Some((1 << 32, 1 << 33))).unwrap();
+        assert!(!rows.holds(57) && rows.holds(56));
+        assert_eq!(first, (1 << 32, 1 << 33));
+        assert_eq!(rows.take(57, || Some((2 << 32, 2 << 33))), Some((2 << 32, 2 << 33)));
+        assert_eq!(rows.take(REGION_ROWS, || None), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests;

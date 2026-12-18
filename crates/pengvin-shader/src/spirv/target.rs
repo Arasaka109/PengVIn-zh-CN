@@ -66,6 +66,10 @@ impl Default for LdsLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub gfx: HostGfx,
+    pub mesh_via_compute: bool,
+    pub rdna1_compact_streams: bool,
+    pub rdna1_box_unroll: bool,
+    pub rdna1_box_keys: bool,
     pub descriptors: Descriptors,
     pub addresses: Addresses,
     pub wave64: Wave64,
@@ -115,6 +119,9 @@ pub struct Target {
     pub split_utof: bool,
     /// RADV's saturating f32 to integer conversions (`RADV.alu`), defined for every source so no NIR pass folds them to poison.
     pub f2i_sat: bool,
+    /// RADV's single-precision add and multiply rounded toward zero (`RADV.alu`), which the console's ray nodes use;
+    /// without them [`RayNodes::Lowered`] works the rounding out. Hashed only with lowered nodes.
+    pub rtz_f32: bool,
     /// Integer absolute values as `x < 0 ? -x : x` instead of GLSL `SAbs`: on Ada with driver 620.85.02, NVIDIA's
     /// compiler leaves an all-zero instruction in the place of one `SAbs` of `TAA2`'s resolve (`7b1e86f0`), and the
     /// card stops on it with Xid 13 "Illegal Instruction Encoding". Hashed only when set.
@@ -129,6 +136,10 @@ impl Default for Target {
     fn default() -> Self {
         Self {
             gfx: HostGfx::Gfx10_3,
+            mesh_via_compute: false,
+            rdna1_compact_streams: true,
+            rdna1_box_unroll: true,
+            rdna1_box_keys: true,
             descriptors: Descriptors::Raw,
             addresses: Addresses::Identity,
             wave64: Wave64::Native,
@@ -155,6 +166,7 @@ impl Default for Target {
             keeps_nan_payloads: true,
             split_utof: false,
             f2i_sat: false,
+            rtz_f32: false,
             abs_as_select: false,
             quad_mask_word: false,
             fast_shaders: true,
@@ -163,6 +175,14 @@ impl Default for Target {
 }
 
 impl Target {
+    pub(super) fn rdna1_boxes(&self) -> bool {
+        self.gfx == HostGfx::Gfx10_1 && self.ray_nodes == RayNodes::Lowered && self.rtz_f32
+    }
+
+    pub(super) fn compact_mesh_streams(&self) -> bool {
+        self.gfx == HostGfx::Gfx10_1 && self.mesh_via_compute && self.rdna1_compact_streams
+    }
+
     pub fn native(&self) -> bool {
         self.native_lanes() && self.ray_nodes == RayNodes::Native
     }
@@ -206,6 +226,12 @@ impl Target {
     pub(super) fn hash_f2i_sat<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.f2i_sat {
             state.write(b"pengvin-target-f2i-sat-v1");
+        }
+    }
+
+    pub(super) fn hash_rtz_f32<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.rtz_f32 && self.ray_nodes == RayNodes::Lowered {
+            state.write(b"pengvin-target-rtz-f32-v1");
         }
     }
 
@@ -556,6 +582,19 @@ mod tests {
                     }
                 }
                 assert_eq!(keys.len(), 2 * 2 * 2 * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cards_toward_zero_arithmetic_keys_only_targets_that_lower_ray_nodes() {
+        let marker = b"pengvin-target-rtz-f32-v1".to_vec();
+        for program in [ShaderOptions::default(), every_field_set()] {
+            for ray_nodes in [RayNodes::Native, RayNodes::Lowered, RayNodes::Structures] {
+                let off = ShaderOptions { target: Target { ray_nodes, ..program.target }, ..program.clone() };
+                let on = ShaderOptions { target: Target { rtz_f32: true, ..off.target }, ..off.clone() };
+                let added = if ray_nodes == RayNodes::Lowered { marker.clone() } else { Vec::new() };
+                assert_eq!(bytes(&on), [bytes(&off), added].concat(), "{ray_nodes:?}");
             }
         }
     }

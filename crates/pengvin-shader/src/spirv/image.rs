@@ -128,6 +128,15 @@ impl<'a> LoweringCtx<'a> {
             _ if self.tsharps.native.contains(&inst.offset) => t8,
             _ => self.title_tsharp_to_host(t8),
         };
+        // A computed heap slot may hold no image; hand the sampler a null T# then.
+        let host8 = if self.checked_images.contains(&inst.offset) {
+            let (shift, eight, bool_ty) = (self.b.const_u32(28), self.b.const_u32(8), self.b.ty_bool());
+            let top = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[host8[3], shift]);
+            let is_image = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[top, eight]);
+            host8.map(|w| self.b.select(u32_ty, is_image, w, zero_u))
+        } else {
+            host8
+        };
 
         let (s_words, samp_is_vgpr) = match sampler {
             Some(s_op) => self.read_desc_words(&s_op, 4),
@@ -235,7 +244,7 @@ impl<'a> LoweringCtx<'a> {
                 zero_f
             };
 
-            let offset_native = !has_offset || self.opts.target.gfx == HostGfx::Gfx10_3;
+            let offset_native = !has_offset || self.opts.target.gfx.gfx10();
             let fold_offset = is_gather
                 && has_lod
                 && !offset_native
@@ -633,7 +642,7 @@ impl<'a> LoweringCtx<'a> {
         let (d_words, _) = self.read_desc_words(&rsrc, 4);
         let word = |k: usize| d_words.get(k).copied().unwrap_or(zero_u);
         let (mut w1, mut w3) = (word(1), word(3));
-        if self.opts.target.gfx == HostGfx::Gfx10_3 {
+        if self.opts.target.gfx.gfx10() {
             let mask = self.b.const_u32(!(1 << 27));
             w3 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w3, mask]);
         } else if self.opts.target.gfx == HostGfx::Gfx12 {
@@ -861,7 +870,7 @@ impl<'a> LoweringCtx<'a> {
         };
         let or = |ctx: &mut Self, a: u32, b: u32| ctx.b.emit_res(OP_BITWISE_OR, u32_ty, &[a, b]);
 
-        if self.opts.target.gfx == HostGfx::Gfx10_3 {
+        if self.opts.target.gfx.gfx10() {
             return s;
         }
         let border_ptr = mask(self, s[3], 0x0000_0FFF);

@@ -4986,6 +4986,11 @@ pub fn holds(at: usize, len: usize) -> bool {
     inside(at, len) && shown_pages(at, len).all(|shown| shown)
 }
 
+pub fn has_shown_pages(at: usize, len: usize) -> bool {
+    let span = pages(at, len.max(1));
+    !span.is_empty() && pengvin_linux::mem::shown_any(span.start * K64, span.len() * K64)
+}
+
 pub fn shown_page_counts(at: usize, len: usize) -> (usize, usize) {
     let first = at >> 16;
     let last = at.saturating_add(len.max(1)).saturating_add(K64 - 1) >> 16;

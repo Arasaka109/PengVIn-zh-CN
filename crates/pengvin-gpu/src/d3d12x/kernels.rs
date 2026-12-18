@@ -5,6 +5,7 @@ use crate::d3d12x::objects::{self, Bound};
 use crate::vk::retile::spv::*;
 
 const CAP_INT64: u32 = 11;
+const SC_WORKGROUP: u32 = 4;
 const SC_FUNCTION: u32 = 7;
 const SC_PUSH_CONSTANT: u32 = 9;
 const OP_STORE: u16 = 62;
@@ -13,8 +14,12 @@ const OP_LOGICAL_NOT: u16 = 168;
 const OP_UDIV: u16 = 134;
 const OP_UGREATER_THAN: u16 = 172;
 const OP_BITWISE_OR: u16 = 197;
+const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_UMAX: u16 = 239;
 const SCOPE_DEVICE: u32 = 1;
+const SCOPE_WORKGROUP: u32 = 2;
+const WORKGROUP_ACQUIRE_RELEASE: u32 = 0x108;
 pub(crate) use pengvin_shader::spirv::MESH_GROUPS;
 /// The most vertices or indices one draw record runs over all its instances.
 pub(crate) const DRAW_WORK: u32 = 1 << 26;
@@ -33,21 +38,24 @@ pub(crate) enum Kernel {
     DrawRecords,
     Pack4,
     Unpack4,
+    MeshStreams,
+    MeshRegions,
 }
 
 pub(crate) fn bound(kernel: Kernel) -> Option<&'static Arc<Bound>> {
-    static BOUND: [OnceLock<Option<Arc<Bound>>>; 7] = [const { OnceLock::new() }; 7];
+    static BOUND: [OnceLock<Option<Arc<Bound>>>; 9] = [const { OnceLock::new() }; 9];
     BOUND[kernel as usize].get_or_init(|| make(kernel, false)).as_ref()
 }
 
 /// The records kernel that reads its [`RecordArgs`] from a table of them, the workgroup's y picking the row:
 /// one dispatch runs a whole batch of records, where [`bound`]'s takes its arguments as push constants.
 pub(crate) fn bound_tabled(kernel: Kernel) -> Option<&'static Arc<Bound>> {
-    static BOUND: [OnceLock<Option<Arc<Bound>>>; 3] = [const { OnceLock::new() }; 3];
+    static BOUND: [OnceLock<Option<Arc<Bound>>>; 4] = [const { OnceLock::new() }; 4];
     let at = match kernel {
         Kernel::DispatchRecords => 0,
         Kernel::DrawRecords => 1,
         Kernel::MeshRecords => 2,
+        Kernel::MeshStreams => 3,
         _ => return None,
     };
     BOUND[at].get_or_init(|| make(kernel, true)).as_ref()
@@ -60,6 +68,11 @@ fn make(kernel: Kernel, tabled: bool) -> Option<Arc<Bound>> {
         Kernel::GatherQueries => (gather_queries(), "query results gathered"),
         Kernel::Predicate => (predicate(), "a predicate read"),
         Kernel::MeshRecords => (mesh_records(tabled), "an indirect mesh draw's records read"),
+        Kernel::MeshStreams => (mesh_streams(tabled), "mesh stream dispatches and draws"),
+        Kernel::MeshRegions => (
+            mesh_regions(vk.rdna1() && crate::settings::settings().rdna1_parallel_regions),
+            "batched mesh draws placed in the stream",
+        ),
         Kernel::DrawRecords => (draw_records(tabled), "an indirect draw's records read"),
         Kernel::Pack4 => (pack4(), "texels packed to 4 bits"),
         Kernel::Unpack4 => (unpack4(), "texels unpacked from 4 bits"),
@@ -118,6 +131,10 @@ const _: () = assert!(size_of::<RecordArgs>() == size_of::<MeshArgs>());
 pub(crate) mod stat {
     pub(crate) const WIDE: usize = 2;
     pub(crate) const REFUSED: usize = 3;
+    /// Groups of batched mesh draws the stream had no room for.
+    pub(crate) const DROPPED: usize = 4;
+    /// The most stream one batch asked for since the CPU last cleared it, in [`super::WANTED_UNIT`]s.
+    pub(crate) const WANTED: usize = 5;
     pub(crate) const ODD_AT: usize = 14;
     pub(crate) const ODD: usize = 16;
     pub(crate) const WORDS: usize = 32;
@@ -204,6 +221,11 @@ struct K {
 
 impl K {
     fn new(fields: &[bool], local: u32) -> Self {
+        Self::sharing(fields, local, 0).0
+    }
+
+    /// [`K::new`], and an array of `shared` words the workgroup shares.
+    fn sharing(fields: &[bool], local: u32, shared: u32) -> (Self, u32) {
         let mut b = Builder::new();
         b.cap(CAP_SHADER);
         b.cap(CAP_INT64);
@@ -240,9 +262,17 @@ impl K {
             .map(|(k, &wide)| (b.const_u32(t_u32, k as u32), wide))
             .collect();
         let main = b.id();
-        b.entry_point_main(EXEC_GL_COMPUTE, main, &[args, gid]);
+        let mut interface = vec![args, gid];
+        if shared != 0 {
+            let len = b.const_u32(t_u32, shared);
+            let words = b.ty_array(t_u32, len);
+            let ptr = b.ty_ptr(SC_WORKGROUP, words);
+            interface.push(b.global_var(ptr, SC_WORKGROUP));
+        }
+        b.entry_point_main(EXEC_GL_COMPUTE, main, &interface);
         b.local_size(main, local, 1, 1);
-        Self {
+        let shared = interface.get(2).copied().unwrap_or(0);
+        let k = Self {
             b,
             t_void,
             t_bool,
@@ -262,7 +292,8 @@ impl K {
             packed: None,
             gid,
             main,
-        }
+        };
+        (k, shared)
     }
 
     /// A kernel taking `fields` from a row of a table whose address is the one push constant, the row
@@ -791,6 +822,296 @@ fn mesh_variant(tabled: bool, packed: bool, grids: bool) -> Vec<u32> {
     end_batch(k, exit)
 }
 
+pub(crate) const STREAM_RECORD: u64 = 28;
+
+fn mesh_streams(tabled: bool) -> Vec<u32> {
+    let mut k = K::records(&RECORD_FIELDS, 64, tabled);
+    k.begin();
+    let groups_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let window_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let source = k.arg(0);
+    let destination = k.arg(1);
+    let count_at = k.arg(2);
+    let stats = k.arg(3);
+    let stride = k.arg(4);
+    let max = k.arg(5);
+    let config = k.arg(6);
+    let zero = k.u32c(0);
+    let one = k.u32c(1);
+    let bits = k.u32c(16);
+    let most = k.u32c(MESH_GROUPS);
+    let capacity = k.op(OP_BITWISE_AND, k.t_u32, &[config, most]);
+    let vertices = k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[config, bits]);
+    let last = k.u32c(MESH_GROUPS - 1);
+    let last_window = k.op(OP_UDIV, k.t_u32, &[last, capacity]);
+    let windows = k.op(OP_IADD, k.t_u32, &[last_window, one]);
+    let i = k.invocation();
+    let row = k.op(OP_IMUL, k.t_u32, &[i, windows]);
+    let r = records(&mut k, source, destination, count_at, stride, max, 0);
+    k.label(r.copy);
+    let groups = load_words(&mut k, r.record, 3);
+    let over = k.op(OP_ULESS_THAN, k.t_bool, &[most, groups[0]]);
+    let wide = not_flat(&mut k, groups[1], groups[2]);
+    measure(&mut k, stats, r.record, [groups[0], groups[1], groups[2], zero, zero], wide, Some(over));
+    let run = k.op(OP_SELECT, k.t_u32, &[over, zero, groups[0]]);
+    k.b.inst(OP_STORE, &[groups_var, run]);
+    k.branch(r.inner);
+    k.label(r.clear);
+    k.b.inst(OP_STORE, &[groups_var, zero]);
+    k.branch(r.inner);
+    k.label(r.inner);
+    let header = k.id();
+    let step = k.id();
+    let next = k.id();
+    let exit = k.id();
+    k.b.inst(OP_STORE, &[window_var, zero]);
+    k.branch(header);
+    k.label(header);
+    let window = k.op(OP_LOAD, k.t_u32, &[window_var]);
+    let more = k.op(OP_ULESS_THAN, k.t_bool, &[window, windows]);
+    k.b.inst(OP_LOOP_MERGE, &[exit, next, 0]);
+    k.b.inst(OP_BRANCH_CONDITIONAL, &[more, step, exit]);
+    k.label(step);
+    let groups = k.op(OP_LOAD, k.t_u32, &[groups_var]);
+    let full = k.op(OP_ULESS_THAN, k.t_bool, &[capacity, groups]);
+    let n = k.op(OP_SELECT, k.t_u32, &[full, capacity, groups]);
+    let index = k.op(OP_IADD, k.t_u32, &[row, window]);
+    let out = k.offset(r.out, index, STREAM_RECORD);
+    for (i, value) in [n, one, one, vertices, n, zero, zero].into_iter().enumerate() {
+        let offset = k.u64c(4 * i as u64);
+        let at = k.add64(out, offset);
+        k.store32(at, value);
+    }
+    let remaining = k.op(OP_ISUB, k.t_u32, &[groups, n]);
+    k.b.inst(OP_STORE, &[groups_var, remaining]);
+    k.branch(next);
+    k.label(next);
+    let window = k.op(OP_IADD, k.t_u32, &[window, one]);
+    k.b.inst(OP_STORE, &[window_var, window]);
+    k.branch(header);
+    k.label(exit);
+    k.branch(r.done);
+    k.label(r.done);
+    k.end()
+}
+
+/// What [`stat::WANTED`] counts in: 256 draws of the most groups stay far below 32 bits.
+pub(crate) const WANTED_UNIT: u64 = 4096;
+
+/// The most draws one batch places.
+pub(crate) const REGION_ROWS: u32 = 256;
+
+/// One draw of a batch: its record as [`RecordArgs`] has it, the `index`th under the count, and the
+/// [`STREAM_RECORD`] written for it.
+#[repr(C)]
+pub(crate) struct RegionArgs {
+    pub source: u64,
+    pub destination: u64,
+    pub count: u64,
+    pub stats: u64,
+    pub index: u32,
+    pub vertices: u32,
+    pub group_bytes: u32,
+    pub pad: u32,
+}
+
+const _: () = assert!(size_of::<RegionArgs>() as u64 == RECORD_ROW);
+
+/// Gives each draw of a batch its own part of the mesh stream. One workgroup: every invocation reads its
+/// row's groups, the first lays them out one after the other, each from a whole multiple of its own group
+/// size so that the draw's first instance names its first group, and every invocation writes its record. A
+/// draw past the end of the stream runs nothing and is counted in [`stat::DROPPED`]; [`stat::WANTED`] keeps the room all of them asked for.
+///
+/// Push: the table of [`RegionArgs`] (64 bits), its rows, the stream's bytes.
+fn mesh_regions(parallel: bool) -> Vec<u32> {
+    let columns = if parallel { 4 } else { 2 };
+    let (mut k, shared) = K::sharing(&[true, false, false], REGION_ROWS, columns * REGION_ROWS);
+    let p_shared = k.b.ty_ptr(SC_WORKGROUP, k.t_u32);
+    k.begin();
+    let row_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let used_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let dropped_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let wanted_var = k.op(OP_VARIABLE, k.p_fn_u32, &[SC_FUNCTION]);
+    let zero = k.u32c(0);
+    let one = k.u32c(1);
+    let rows = k.arg(1);
+    let size = k.arg(2);
+    let i = k.invocation();
+    k.set_table(&RECORD_FIELDS);
+    k.packed = Some((i, i));
+    let half = k.u32c(REGION_ROWS);
+    // A row's groups, and at `half` further its group size, which its first group then replaces.
+    let cell = |k: &mut K, row: u32| {
+        let far = k.op(OP_IADD, k.t_u32, &[row, half]);
+        [row, far].map(|at| k.op(OP_ACCESS_CHAIN, p_shared, &[shared, at]))
+    };
+    let wait = |k: &mut K| {
+        let scope = k.u32c(SCOPE_WORKGROUP);
+        let order = k.u32c(WORKGROUP_ACQUIRE_RELEASE);
+        k.b.inst(OP_CONTROL_BARRIER, &[scope, scope, order]);
+    };
+
+    let factors = |k: &mut K, row: u32| {
+        let start = k.u32c(2 * REGION_ROWS);
+        let at = k.op(OP_IADD, k.t_u32, &[row, start]);
+        cell(k, at)
+    };
+    let [groups_at, place_at] = cell(&mut k, i);
+    k.b.inst(OP_STORE, &[groups_at, zero]);
+    let live = k.op(OP_ULESS_THAN, k.t_bool, &[i, rows]);
+    let [row, counted, given, run, read] = [(); 5].map(|()| k.id());
+    k.select_if(live, row, read);
+    k.label(row);
+    let source = k.arg(0);
+    let count_at = k.arg(2);
+    let stats = k.arg(3);
+    let index = k.arg(4);
+    let group_bytes = k.arg(6);
+    k.b.inst(OP_STORE, &[place_at, group_bytes]);
+    if parallel {
+        // Each live row computes ceil(2^32 / bytes) and its capacity before
+        // the barrier. A group always contains at least one vec4.
+        let [factor_at, room_at] = factors(&mut k, i);
+        let max = k.u32c(u32::MAX);
+        let floor = k.op(OP_UDIV, k.t_u32, &[max, group_bytes]);
+        let factor = k.op(OP_IADD, k.t_u32, &[floor, one]);
+        let room = k.op(OP_UDIV, k.t_u32, &[size, group_bytes]);
+        k.b.inst(OP_STORE, &[factor_at, factor]);
+        k.b.inst(OP_STORE, &[room_at, room]);
+    }
+    let nowhere = k.u64c(0);
+    let has_count = k.op(OP_INOT_EQUAL, k.t_bool, &[count_at, nowhere]);
+    k.select_if(has_count, counted, given);
+    k.label(counted);
+    let count = k.load32(count_at);
+    k.branch(given);
+    k.label(given);
+    let all = k.u32c(u32::MAX);
+    let count = k.op(OP_PHI, k.t_u32, &[count, counted, all, row]);
+    let under = k.op(OP_ULESS_THAN, k.t_bool, &[index, count]);
+    let end = k.id();
+    k.select_if(under, run, end);
+    k.label(run);
+    let most = k.u32c(MESH_GROUPS);
+    let (groups, _) = mesh_groups(&mut k, source, stats, most, zero);
+    k.b.inst(OP_STORE, &[groups_at, groups]);
+    k.branch(end);
+    k.label(end);
+    k.branch(read);
+    k.label(read);
+    wait(&mut k);
+
+    let [place, placed] = [(); 2].map(|()| k.id());
+    let others = k.op(OP_INOT_EQUAL, k.t_bool, &[i, zero]);
+    let first = k.op(OP_LOGICAL_NOT, k.t_bool, &[others]);
+    k.select_if(first, place, placed);
+    k.label(place);
+    for var in [row_var, used_var, dropped_var, wanted_var] {
+        k.b.inst(OP_STORE, &[var, zero]);
+    }
+    let [header, step, next, exit] = [(); 4].map(|()| k.id());
+    k.branch(header);
+    k.label(header);
+    let row = k.op(OP_LOAD, k.t_u32, &[row_var]);
+    let more = k.op(OP_ULESS_THAN, k.t_bool, &[row, rows]);
+    k.b.inst(OP_LOOP_MERGE, &[exit, next, 0]);
+    k.b.inst(OP_BRANCH_CONDITIONAL, &[more, step, exit]);
+    k.label(step);
+    let [groups_at, place_at] = cell(&mut k, row);
+    let groups = k.op(OP_LOAD, k.t_u32, &[groups_at]);
+    let bytes = k.op(OP_LOAD, k.t_u32, &[place_at]);
+    let used = k.op(OP_LOAD, k.t_u32, &[used_var]);
+    let (start, room) = if parallel {
+        const OP_UMUL_EXTENDED: u16 = 151;
+        let [factor_at, room_at] = factors(&mut k, row);
+        let factor = k.op(OP_LOAD, k.t_u32, &[factor_at]);
+        let room = k.op(OP_LOAD, k.t_u32, &[room_at]);
+        // The reciprocal rounds up by less than one unit. Since used < 2^32,
+        // the high word is the floor or ceiling of used / bytes. Correct a
+        // floor only when it falls short. Even the ceiling times bytes fits
+        // in u32 (the 256 MiB stream plus at most one group of padding).
+        let pair = k.b.ty_struct(&[k.t_u32, k.t_u32]);
+        let product = k.op(OP_UMUL_EXTENDED, pair, &[used, factor]);
+        let estimate = k.op(OP_COMPOSITE_EXTRACT, k.t_u32, &[product, 1]);
+        let extent = k.op(OP_IMUL, k.t_u32, &[estimate, bytes]);
+        let short = k.op(OP_ULESS_THAN, k.t_bool, &[extent, used]);
+        let correction = k.op(OP_SELECT, k.t_u32, &[short, one, zero]);
+        (k.op(OP_IADD, k.t_u32, &[estimate, correction]), room)
+    } else {
+        let last = k.op(OP_ISUB, k.t_u32, &[bytes, one]);
+        let up = k.op(OP_IADD, k.t_u32, &[used, last]);
+        let start = k.op(OP_UDIV, k.t_u32, &[up, bytes]);
+        let room = k.op(OP_UDIV, k.t_u32, &[size, bytes]);
+        (start, room)
+    };
+    let end = k.op(OP_IADD, k.t_u32, &[start, groups]);
+    let over = k.op(OP_ULESS_THAN, k.t_bool, &[room, end]);
+    let kept = k.op(OP_SELECT, k.t_u32, &[over, zero, groups]);
+    k.b.inst(OP_STORE, &[groups_at, kept]);
+    k.b.inst(OP_STORE, &[place_at, start]);
+    let end = k.op(OP_IMUL, k.t_u32, &[end, bytes]);
+    let ran = k.op(OP_INOT_EQUAL, k.t_bool, &[kept, zero]);
+    let used = k.op(OP_SELECT, k.t_u32, &[ran, end, used]);
+    k.b.inst(OP_STORE, &[used_var, used]);
+    let lost = k.op(OP_ISUB, k.t_u32, &[groups, kept]);
+    let dropped = k.op(OP_LOAD, k.t_u32, &[dropped_var]);
+    let dropped = k.op(OP_IADD, k.t_u32, &[dropped, lost]);
+    k.b.inst(OP_STORE, &[dropped_var, dropped]);
+    // In two steps, so that the most groups of the biggest size stay below 32 bits.
+    let up = |k: &mut K, value: u32, bits: u32| {
+        let (most, bits) = (k.u32c((1 << bits) - 1), k.u32c(bits));
+        let value = k.op(OP_IADD, k.t_u32, &[value, most]);
+        k.op(OP_SHIFT_RIGHT_LOGICAL, k.t_u32, &[value, bits])
+    };
+    let pieces = up(&mut k, bytes, 8);
+    let pieces = k.op(OP_IMUL, k.t_u32, &[pieces, groups]);
+    let units = up(&mut k, pieces, WANTED_UNIT.ilog2() - 8);
+    let wanted = k.op(OP_LOAD, k.t_u32, &[wanted_var]);
+    let wanted = k.op(OP_IADD, k.t_u32, &[wanted, units]);
+    k.b.inst(OP_STORE, &[wanted_var, wanted]);
+    k.branch(next);
+    k.label(next);
+    let row = k.op(OP_IADD, k.t_u32, &[row, one]);
+    k.b.inst(OP_STORE, &[row_var, row]);
+    k.branch(header);
+    k.label(exit);
+    let stats = k.arg(3);
+    let scope = k.u32c(SCOPE_DEVICE);
+    for (var, word, op) in [(dropped_var, stat::DROPPED, OP_ATOMIC_IADD), (wanted_var, stat::WANTED, OP_ATOMIC_UMAX)] {
+        let [tell, told] = [(); 2].map(|()| k.id());
+        let value = k.op(OP_LOAD, k.t_u32, &[var]);
+        let any = k.op(OP_INOT_EQUAL, k.t_bool, &[value, zero]);
+        k.select_if(any, tell, told);
+        k.label(tell);
+        let delta = k.u64c(4 * word as u64);
+        let at = k.add64(stats, delta);
+        let at = k.op(OP_CONVERT_UTOPTR, k.p_mem_u32, &[at]);
+        k.op(op, k.t_u32, &[at, scope, zero, value]);
+        k.branch(told);
+        k.label(told);
+    }
+    k.branch(placed);
+    k.label(placed);
+    wait(&mut k);
+
+    let [write, done] = [(); 2].map(|()| k.id());
+    k.select_if(live, write, done);
+    k.label(write);
+    let destination = k.arg(1);
+    let vertices = k.arg(5);
+    let [groups_at, place_at] = cell(&mut k, i);
+    let groups = k.op(OP_LOAD, k.t_u32, &[groups_at]);
+    let start = k.op(OP_LOAD, k.t_u32, &[place_at]);
+    for (n, value) in [groups, one, one, vertices, groups, zero, start].into_iter().enumerate() {
+        let offset = k.u64c(4 * n as u64);
+        let at = k.add64(destination, offset);
+        k.store32(at, value);
+    }
+    k.branch(done);
+    k.label(done);
+    k.end()
+}
+
 fn gather_queries() -> Vec<u32> {
     let mut k = K::new(&[true, true, false, false], 64);
     let body = k.id();
@@ -989,7 +1310,7 @@ mod tests {
     #[test]
     fn kernels_are_valid_spirv() {
         type Kernel = (&'static str, fn() -> Vec<u32>);
-        let kernels: [Kernel; 11] = [
+        let kernels: [Kernel; 15] = [
             ("dispatch_records", || super::dispatch_records(false)),
             ("dispatch_records tabled", || super::dispatch_records(true)),
             ("gather_queries", super::gather_queries),
@@ -1001,6 +1322,10 @@ mod tests {
             ("draw_records tabled", || super::draw_records(true)),
             ("pack4", super::pack4),
             ("unpack4", super::unpack4),
+            ("mesh_streams", || super::mesh_streams(false)),
+            ("mesh_streams tabled", || super::mesh_streams(true)),
+            ("mesh_regions", || super::mesh_regions(false)),
+            ("mesh_regions parallel", || super::mesh_regions(true)),
         ];
         let validators = kernels.map(|(name, make)| {
             let words = make();
@@ -1127,4 +1452,83 @@ mod tests {
             runner.destroy(tabled);
         }
     }
+
+    /// Batched mesh draws of different group sizes share the stream without overlapping, in order, and one
+    /// that does not fit runs nothing and is counted instead of writing past the end.
+    #[test]
+    #[ignore = "hardware: Vulkan compute with buffer device addresses"]
+    fn batched_mesh_draws_take_their_own_part_of_the_stream() {
+        use super::{MESH_GROUPS, REGION_ROWS, RegionArgs, STREAM_RECORD, stat};
+        use crate::vk::VkContext;
+        use crate::vk::harness::Runner;
+
+        /// Groups asked for, a count and the draw's index under it, bytes of a group, groups run, first group.
+        type Draw = (u32, Option<(u32, u32)>, u32, u32, u32);
+        let draws: [Draw; 9] = [
+            (3, None, 100, 3, 0),
+            (2, None, 256, 2, 2),
+            (0, None, 64, 0, 16),
+            (5, Some((2, 1)), 64, 5, 16),
+            (5, Some((2, 2)), 64, 0, 21),
+            (MESH_GROUPS + 1, None, 64, 0, 21),
+            (MESH_GROUPS, None, 1 << 17, 0, 1),
+            (4, None, 1000, 4, 2),
+            (30, None, 1000, 0, 6),
+        ];
+        let size = 10_000;
+
+        let runner = Runner::new(VkContext::global().expect("Vulkan")).expect("harness runner");
+        let memory = runner.buffer(1 << 20).expect("memory");
+        // SAFETY: the buffer is host-visible and `1 << 20` bytes.
+        let words = unsafe { std::slice::from_raw_parts_mut(memory.mapped.cast::<u32>(), (1 << 20) / 4) };
+        words.fill(0);
+        let at = |word: usize| memory.device_address + 4 * word as u64;
+        let (records, counts, stats, out, table) = (0x1000, 0x2000, 0x3000, 0x4000, 0x8000);
+        // Every row past the last draw is given groups: only as many rows as the batch has may be placed.
+        for k in 0..REGION_ROWS as usize {
+            let (groups, count, group_bytes, ..) = draws.get(k).copied().unwrap_or((1, None, 64, 0, 0));
+            words[records + 3 * k..][..3].copy_from_slice(&[groups, 1, 1]);
+            words[counts + k] = count.map_or(0, |(n, _)| n);
+            let args = RegionArgs {
+                source: at(records + 3 * k),
+                destination: at(out) + STREAM_RECORD * k as u64,
+                count: count.map_or(0, |_| at(counts + k)),
+                stats: at(stats),
+                index: count.map_or(0, |(_, index)| index),
+                vertices: 3 * k as u32 + 3,
+                group_bytes,
+                pad: 0,
+            };
+            // SAFETY: the table lies inside the buffer, which holds `REGION_ROWS` rows past it.
+            unsafe { words.as_mut_ptr().add(table).cast::<RegionArgs>().add(k).write_unaligned(args) };
+        }
+        let mut push = [0; 64];
+        push[..4].copy_from_slice(&[at(table) as u32, (at(table) >> 32) as u32, draws.len() as u32, size]);
+        let pipeline = runner.pipeline(&super::mesh_regions(false), true).expect("pipeline");
+        runner.dispatch_title(pipeline, &push, [1, 1, 1]).expect("placed");
+        runner.destroy(pipeline);
+
+        // SAFETY: the dispatch is done and its writes are visible to the host.
+        let words = unsafe { std::slice::from_raw_parts(memory.mapped.cast::<u32>(), (1 << 20) / 4) };
+        let record = |k: usize| &words[out + STREAM_RECORD as usize / 4 * k..][..STREAM_RECORD as usize / 4];
+        for (k, &(.., groups, first)) in draws.iter().enumerate() {
+            let placed = record(k);
+            assert_eq!(placed[..6], [groups, 1, 1, 3 * k as u32 + 3, groups, 0], "draw {k}");
+            if groups != 0 {
+                assert_eq!(placed[6], first, "draw {k}: its first group");
+            }
+        }
+        assert_eq!(record(draws.len()), [0; 7], "a row past the batch was placed");
+        assert_eq!(words[stats + stat::DROPPED], MESH_GROUPS + 30);
+        // Draws that did not fit count too, and the biggest must not wrap around.
+        let wanted = draws.iter().zip([3, 2, 0, 5, 0, 0, MESH_GROUPS, 4, 30]).map(|(&(.., bytes, _, _), groups)| {
+            let units = u64::from(groups) * u64::from(bytes.div_ceil(256)) * 256;
+            units.div_ceil(super::WANTED_UNIT) as u32
+        });
+        assert_eq!(words[stats + stat::WANTED], wanted.sum::<u32>());
+        assert_eq!(words[stats + stat::REFUSED], 1);
+    }
 }
+
+#[cfg(test)]
+mod region_tests;

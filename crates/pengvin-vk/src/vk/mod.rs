@@ -34,6 +34,8 @@ mod merged;
 #[cfg(test)]
 mod ngx;
 #[cfg(test)]
+mod native_mix_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;

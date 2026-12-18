@@ -573,9 +573,6 @@ impl VkContext {
         };
         crate::footprint::memory_types(&memory_properties);
 
-        let format_support = super::image::FormatSupport::probe(&inst, physical_device);
-        super::image::set_format_support(format_support);
-
         let avail_dev_exts = enumerate_device_extensions(physical_device, &inst)?;
 
         let want_as = avail_dev_exts.contains("VK_KHR_acceleration_structure")
@@ -1546,12 +1543,13 @@ impl VkContext {
             features: en_features,
         };
 
+        let compute_lanes = crate::settings::settings().compute_lanes;
         let mut queue_plan = plan_queues(
             physical_device,
             &inst,
-            QueueFacts::of(driver_props.driverID, arena_wanted),
+            QueueFacts::of(driver_props.driverID, arena_wanted, compute_lanes),
         )?;
-        let framegen_acquire_family = super::framegen::wanted().then_some(queue_plan.spare).flatten();
+        let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
         if let Some(family) = framegen_acquire_family {
             queue_plan.family_counts.push((family, 1));
         }
@@ -1655,6 +1653,9 @@ impl VkContext {
         let sparse_images = sparse_images_missing.is_none();
 
         let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
+        let rdna1 = um_caps.features.is_some_and(|f| f.gfx_version == super::host::GFX10_1);
+        let format_support = super::image::FormatSupport::probe(&inst, physical_device, rdna1);
+        super::image::set_format_support(format_support);
         if let Some(features) = &mut um_caps.features {
             features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
         }
@@ -1779,6 +1780,7 @@ impl VkContext {
             address_commands = exts.device_address_commands,
             unified_layouts = exts.unified_image_layouts,
             d16_s8 = format_support.d16_unorm_s8_uint,
+            e5b9g9r9_color = format_support.e5b9g9r9_color,
             sparse_images,
             sparse_images_missing,
             memory_priority = exts.memory_priority,

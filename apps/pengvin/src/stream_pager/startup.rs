@@ -299,7 +299,11 @@ fn start_pool_maker() {
                 }
             }
             let extra = load_stock(runtime);
-            super::backing::refill_stock(extra);
+            let mut stock = super::backing::StockPlan::new(
+                pengvin_gpu::device_generation(),
+                crate::settings::get().run.rdna1_adaptive_stock,
+            );
+            stock.refill(extra);
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(
                 cpu_mib = grown[0] >> 20,
@@ -309,7 +313,7 @@ fn start_pool_maker() {
                 "NV05: the backing is grown ahead of the hand-outs"
             );
             loop {
-                if super::backing::refill_stock(0) == 0 {
+                if stock.refill(0) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }

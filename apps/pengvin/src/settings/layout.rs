@@ -65,6 +65,14 @@ rows! {
             "run.precompile" Launcher NextLaunch,
             "run.shader_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
+            "run.rdna1_spread_slots" Hidden NextLaunch,
+            "run.rdna1_adaptive_stock" Hidden NextLaunch,
+            "run.rdna1_parallel_regions" Hidden NextLaunch,
+            "run.rdna1_box_unroll" Hidden NextLaunch,
+            "run.rdna1_box_keys" Hidden NextLaunch,
+            "run.rdna1_reuse_batches" Hidden NextLaunch,
+            "run.rdna1_stream_pushes" Hidden NextLaunch,
+            "run.rdna1_compact_streams" Hidden NextLaunch,
             "display.fast_shaders" Both NextLaunch,
         ],
     }
@@ -189,6 +197,7 @@ rows! {
             "driver.vulkan" Hidden NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
+            "dev.compute_lanes" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,

@@ -126,6 +126,7 @@ macro_rules! warn_once {
 
 pub(crate) mod a8_copy;
 mod commands;
+mod mesh_stream;
 pub(crate) mod deferred;
 mod stock;
 
@@ -1290,6 +1291,7 @@ pub(crate) struct CommandList {
     gates: Vec<(usize, Hold)>,
     batch: Option<commands::Batch>,
     spare_records: Vec<commands::Recorded>,
+    stream_rows: commands::StreamRows,
     seg_work: bool,
     opened: Vec<(VkCommandBuffer, u64)>,
     barriers: u64,
@@ -1474,6 +1476,7 @@ impl CommandList {
         self.readback.clear();
         self.batch = None;
         self.spare_records.clear();
+        self.stream_rows = commands::StreamRows::default();
         self.allocator = alloc;
         self.upload_cur = [(0, 0); 2];
         self.used_pages = [0; USED_PAGE_SLOTS];
@@ -2708,27 +2711,11 @@ impl CommandList {
         {
             return;
         }
-        if super::c2::enabled() {
-            self.c2_select_pass();
+        if mesh && vk.mesh_via_compute() {
+            self.draw_stream(vk, pso, call, quad_mask);
+            return;
         }
-        if !self.rendering {
-            self.ensure_rendering();
-        }
-        if self.twin_same.is_some() {
-            let on_target = pso.tests_depth_or_stencil()
-                && self.dsv.and_then(|d| TwinSame::of(self.cmd, &d)) == self.twin_same;
-            let writes_stencil = self.dsv.is_some_and(|d| d.stencil_twin.is_some()) && pso.writes_stencil();
-            if pso.writes_depth() || writes_stencil || !on_target {
-                self.twin_same = None;
-            }
-        }
-        if let Some(set) = quad_on_card
-            && self.quad_on_card != quad_mask
-        {
-            // SAFETY: `self.cmd` is recording, and the call only stores the mask in its state.
-            unsafe { set(self.cmd, quad_mask) };
-            self.quad_on_card = quad_mask;
-        }
+        self.prepare_draw(vk, pso, quad_mask);
         let programs = if packed.is_none() {
             self.bind_resolved_graphics(vk, self.graphics.resolved)
         } else {
@@ -2781,6 +2768,30 @@ impl CommandList {
         } else { None };
         deferred::emit(vk, self.cmd, call, programs, None);
         if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
+    }
+
+    fn prepare_draw(&mut self, vk: &backend::VkBackend, pso: &pipeline::PipelineState, quad_mask: u64) {
+        if super::c2::enabled() {
+            self.c2_select_pass();
+        }
+        if !self.rendering {
+            self.ensure_rendering();
+        }
+        if self.twin_same.is_some() {
+            let on_target = pso.tests_depth_or_stencil()
+                && self.dsv.and_then(|d| TwinSame::of(self.cmd, &d)) == self.twin_same;
+            let writes_stencil = self.dsv.is_some_and(|d| d.stencil_twin.is_some()) && pso.writes_stencil();
+            if pso.writes_depth() || writes_stencil || !on_target {
+                self.twin_same = None;
+            }
+        }
+        if let Some(set) = vk.quad_mask_on_card()
+            && self.quad_on_card != quad_mask
+        {
+            // SAFETY: `self.cmd` is recording, and the call only stores the mask in its state.
+            unsafe { set(self.cmd, quad_mask) };
+            self.quad_on_card = quad_mask;
+        }
     }
 
     fn bound_work(&mut self, stage: bound::Stage, pso: &pipeline::PipelineState, indexed: bool) {
@@ -3099,6 +3110,15 @@ impl CommandList {
             }
             indirect::ARG_DISPATCH_MESH => {
                 if self.cmd == 0 || pipeline::inspect(self.graphics.pso as This).is_none_or(|p| p.compute || !p.mesh) {
+                    return;
+                }
+                if backend::get().is_some_and(|vk| vk.mesh_via_compute()) {
+                    self.draw(true, DrawCall::Indirect {
+                        kind,
+                        range: VkStridedDeviceAddressRange { address: va, size: stride * u64::from(max), stride },
+                        count: VkDeviceAddressRange { address: count_va, size: 4 },
+                        max,
+                    });
                     return;
                 }
                 let Some(records) = self.mesh_records(va, stride as u32, max, count_va) else {
@@ -3656,6 +3676,7 @@ impl CommandList {
             gates: Vec::new(),
             batch: None,
             spare_records: Vec::new(),
+            stream_rows: commands::StreamRows::default(),
             seg_work: false,
             opened: Vec::new(),
             barriers: 0,
@@ -3741,6 +3762,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     }
     l.closed = true;
     l.upload_cur = [(0, 0); 2];
+    l.stream_rows = commands::StreamRows::default();
     let mut kept = std::mem::take(&mut l.kept);
     kept.reserve((l.compute_resolved.occupied.count_ones() + l.graphics_resolved.occupied.count_ones()) as usize);
     l.compute_resolved.empty_into(&mut kept);
@@ -4811,7 +4833,7 @@ mod placed_copy_tests {
             (true, DEPTH, 136, [(0, 8), (128, 8)]),
             (false, STENCIL, 68, [(0, 4), (64, 4)]),
         ] {
-            let info = dxgi_format_info_for(118, FormatSupport { d16_unorm_s8_uint }).unwrap();
+            let info = dxgi_format_info_for(118, FormatSupport { d16_unorm_s8_uint, ..FormatSupport::default() }).unwrap();
             let elem = PlacedCopy::element_bytes(info.vk_format as u32, aspect, info.element_bytes);
             let copy = PlacedCopy::new(64, 2, extent, elem, info.block_dim).unwrap();
             assert_eq!(copy.spans(0).collect::<Vec<_>>(), spans);

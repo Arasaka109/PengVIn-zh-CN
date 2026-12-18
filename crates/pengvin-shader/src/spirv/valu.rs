@@ -2833,10 +2833,10 @@ impl<'a> LoweringCtx<'a> {
                 self.b.emit_res(OP_F_CONVERT, f32_ty, &[h])
             } else {
                 let u = self.read_op_u32(&v.src[i]);
-                // GFX10.3, GFX11.0 and GFX12 flush f32 denormal inputs on v_fma_mix* natively; GFX11.5/11.7 stay on software flushing until verified (`gfx11_mix_flushes_denormals`).
+                // GFX10, GFX11.0 and GFX12 flush f32 denormal inputs on v_fma_mix* natively; GFX11.5/11.7 stay on software flushing until verified (`gfx11_mix_flushes_denormals`).
                 // Without RADV's mixed FMA a half result is worked out in doubles, which need not flush.
                 let hardware_flushes = match self.opts.target.gfx {
-                    crate::HostGfx::Gfx10_3 | crate::HostGfx::Gfx12 => true,
+                    crate::HostGfx::Gfx10_1 | crate::HostGfx::Gfx10_3 | crate::HostGfx::Gfx12 => true,
                     crate::HostGfx::Gfx11 => self.opts.target.gfx11_mix_flushes_denormals,
                 } && (name == "v_fma_mix_f32" || self.opts.target.native_mix_f16);
                 let u = if (hardware_flushes

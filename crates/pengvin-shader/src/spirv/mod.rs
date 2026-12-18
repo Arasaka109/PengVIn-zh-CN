@@ -53,6 +53,8 @@ mod target;
 pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, RayNodes, Target, Wave64};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
+mod mesh_stream;
+pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP};
 mod task;
 #[cfg(test)]
 mod tests;
@@ -106,11 +108,17 @@ pub enum HostGfx {
     Gfx10_3,
     Gfx11,
     Gfx12,
+    Gfx10_1,
 }
 
 impl HostGfx {
+    pub fn gfx10(self) -> bool {
+        matches!(self, Self::Gfx10_1 | Self::Gfx10_3)
+    }
+
     pub fn from_version(version: u32) -> Option<Self> {
         match version {
+            0x0a01 => Some(Self::Gfx10_1),
             0x0a03 => Some(Self::Gfx10_3),
             0x0b00 | 0x0b05 | 0x0b07 => Some(Self::Gfx11),
             0x0c00 => Some(Self::Gfx12),
@@ -586,6 +594,10 @@ impl std::hash::Hash for ShaderOptions {
             gfx11_mix_flushes_denormals,
             stencil_export: _,
             lds_limits: _,
+            mesh_via_compute,
+            rdna1_compact_streams: _,
+            rdna1_box_unroll: _,
+            rdna1_box_keys: _,
             uniform_mesh_outputs: _,
             guarded_lane_shuffle: _,
             widen_rcp_f16: _,
@@ -599,10 +611,17 @@ impl std::hash::Hash for ShaderOptions {
             keeps_nan_payloads: _,
             split_utof: _,
             f2i_sat: _,
+            rtz_f32: _,
             abs_as_select: _,
             quad_mask_word,
             fast_shaders,
         } = target;
+        if *mesh_via_compute && matches!(stage, ShaderStage::Mesh | ShaderStage::Pixel) {
+            state.write(b"mesh-stream-v1");
+        }
+        if *stage == ShaderStage::Mesh && pixel_reads.0.is_some() && target.compact_mesh_streams() {
+            state.write(b"pengvin-compact-mesh-stream-v1");
+        }
         std::hash::Hash::hash(stage, state);
         std::hash::Hash::hash(compute_derivative_groups, state);
         std::hash::Hash::hash(wave64, state);
@@ -676,6 +695,15 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_partial_hw_f32_flush(state);
         target.hash_f2i_sat(state);
         target.hash_abs_as_select(state);
+        target.hash_rtz_f32(state);
+        if target.rdna1_boxes() {
+            if target.rdna1_box_keys {
+                state.write(b"pengvin-rdna1-box-keys-v1");
+            }
+            if target.rdna1_box_unroll {
+                state.write(b"pengvin-rdna1-box-unroll-v1");
+            }
+        }
         if *quad_mask_word && *stage == ShaderStage::Pixel {
             state.write(b"pengvin-quad-mask-word-v1");
         }
@@ -785,6 +813,7 @@ impl ShaderOptions {
 
     fn supports_mesh_grid(&self, plan: &task::MeshPlan<'_>) -> bool {
         match self.target.gfx {
+            HostGfx::Gfx10_1 => false,
             HostGfx::Gfx10_3 | HostGfx::Gfx12 => matches!(plan.counts, Some(exact::Counts::Exact(_))),
             HostGfx::Gfx11 => self.native_rdna3(),
         }

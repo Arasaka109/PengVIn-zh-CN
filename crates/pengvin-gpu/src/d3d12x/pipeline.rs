@@ -1138,7 +1138,8 @@ fn declared_targets(state: &FixedState, mesh: bool) -> Option<Targets> {
     }
     for k in 0..usize::from(t.count) {
         if state.rtv_formats[k] != 0 {
-            t.colors[k] = backend::dxgi_to_vk_format(state.rtv_formats[k]);
+            t.colors[k] = crate::vk::image::rtv_vk_format_for(state.rtv_formats[k], crate::vk::image::format_support())
+                .map_or(0, |format| format as u32);
             if t.colors[k] == 0 {
                 return None;
             }
@@ -2523,7 +2524,7 @@ fn graphics_objects(
                     .then(|| planned.input.spirv_key(&compiled.words));
                 Some(StageSize::with_spirv_key(&compiled.words, spirv_key))
             }
-            Source::Rect { .. } => {
+            Source::Rect { .. } | Source::MeshVertex(_) => {
                 let spirv = planned_spirv_with(&staged, planned.source, &|at| {
                     let compiled = translated(at);
                     Arc::new(
@@ -3131,6 +3132,7 @@ fn leave_unread_outputs<C: AsRef<[u8]>>(staged: &mut [(HwStage, C, SpirvTranslat
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Title(usize),
+    MeshVertex(usize),
     Rect { vertex: Option<usize>, pixel: Option<usize> },
 }
 
@@ -3168,6 +3170,12 @@ fn stage_plan(
         .enumerate()
         .map(|(at, ((stage, _, opts), key))| (hw_stage_to_vk(*stage), opts.wave64, *key, Source::Title(at)))
         .collect();
+    if let Some(at) = stages.iter().position(|s| s.0 == VK_SHADER_STAGE_MESH_BIT_EXT)
+        && backend::shader_target().mesh_via_compute
+    {
+        stages[at].0 = VK_SHADER_STAGE_COMPUTE_BIT;
+        stages.push((VK_SHADER_STAGE_VERTEX_BIT, false, keys[at], Source::MeshVertex(at)));
+    }
     if rects == (Rects::Ours { bound: true }) {
         let at = |bit: u32| stages.iter().position(|(stage, ..)| *stage == bit);
         let (vertex, pixel) = (at(VK_SHADER_STAGE_VERTEX_BIT), at(VK_SHADER_STAGE_FRAGMENT_BIT));
@@ -3208,6 +3216,12 @@ fn planned_spirv_with(
                 return Err(refused(at, why));
             }
             Ok(spirv)
+        }
+        Source::MeshVertex(at) => {
+            let opts = backend::shader_options(&staged[at].1, &staged[at].2, false);
+            let stream = pengvin_shader::spirv::MeshStream::new(&staged[at].1, &opts)
+                .map_err(|e| refused(at, &e.to_string()))?;
+            Ok(Arc::new(Ok(stream.vertex(&opts))))
         }
         Source::Rect { vertex, pixel } => {
             let mut partners = Vec::with_capacity(2);
@@ -3384,7 +3398,7 @@ fn graphics_stages<R>(
             }
         };
         let program = match planned.source {
-            Source::Title(at) | Source::Rect { vertex: Some(at), .. } => programs[at].1.program_id(),
+            Source::Title(at) | Source::MeshVertex(at) | Source::Rect { vertex: Some(at), .. } => programs[at].1.program_id(),
             Source::Rect { vertex: None, .. } => 0,
         };
         Ok(MadeStage { object, made: how, took, program })
@@ -3400,10 +3414,19 @@ fn use_graphics(
     key: [u8; 32],
 ) -> Option<(Bound, GraphicsVariant)> {
     let vk = backend::get()?;
-    let (stages, variant) = make_graphics(vk, programs, targets, staged, keys, || key).ok()?;
+    let (mut stages, variant) = make_graphics(vk, programs, targets, staged, keys, || key).ok()?;
+    let stream = if let Some(at) = stages.iter().position(|s| s.object.stage() == VK_SHADER_STAGE_COMPUTE_BIT) {
+        let (_, code, opts) = staged.iter().find(|p| p.0 == HwStage::Ms)?;
+        let layout = pengvin_shader::spirv::MeshStream::new(code, &backend::shader_options(code, opts, false)).ok()?;
+        Some((at, layout))
+    } else {
+        None
+    };
     let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
     used_in_title(&stages, &ids.join("/"), "graphics", || key);
+    let stream = stream.map(|(at, layout)| (layout, stages.remove(at).object));
     Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
+        .map(|bound| bound.with_stream(stream))
         .inspect_err(|why| {
             static REFUSED: std::sync::Once = std::sync::Once::new();
             REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));
@@ -3504,11 +3527,12 @@ fn mesh_batch_supported(stages: &Stages, shared: bool) -> bool {
     let Some(vk) = backend::get() else { return false };
     let card = vk.ctx.host().card;
     let supported = match vk.host_gfx {
+        pengvin_shader::HostGfx::Gfx10_1 => false,
         Gfx10_3 => MenuFacts::discrete_rdna2(card.device),
         Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
         Gfx12 => true,
     };
-    if !supported || vk.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
+    if !supported || vk.mesh_via_compute() || vk.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
         || vk.fns.cmd_draw_mesh_tasks_indirect2.is_none()
         || !vk.ctx.mesh_grid_limits
     {
@@ -5417,8 +5441,29 @@ fn compile_dump_graphics(
     let mut infos = Vec::with_capacity(stages.len());
     for (stage, code, opts) in stages {
         let (words, info) = translate_dump_stage(stage, &code, &opts, validate)?;
-        infos.push(info);
-        vk_stages.push((hw_stage_to_vk(stage), opts.wave64, words));
+        if stage == HwStage::Ms && backend::shader_target().mesh_via_compute {
+            let options = backend::shader_options(&code, &opts, false);
+            let layout = pengvin_shader::spirv::MeshStream::new(&code, &options).map_err(|e| e.to_string())?;
+            let vertex = layout.vertex(&options);
+            infos.push(DumpStage { stage: HwStage::Cs, ..info });
+            vk_stages.push((VK_SHADER_STAGE_COMPUTE_BIT, opts.wave64, words));
+            infos.push(DumpStage {
+                stage: HwStage::Vs,
+                native_code_bytes: 0,
+                words: vertex.len(),
+                validation: validate.then(|| vertex.clone()),
+                translate: std::time::Duration::ZERO,
+                translate_cpu: std::time::Duration::ZERO,
+                program: pengvin_shader::spirv::program_id(&code),
+                code_array_bytes: 0,
+                shape: None,
+                isa: None,
+            });
+            vk_stages.push((VK_SHADER_STAGE_VERTEX_BIT, false, vertex));
+        } else {
+            infos.push(info);
+            vk_stages.push((hw_stage_to_vk(stage), opts.wave64, words));
+        }
     }
     let t = std::time::Instant::now();
     let cpu = thread_cpu();

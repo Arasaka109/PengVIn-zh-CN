@@ -31,7 +31,7 @@ const USAGE: &str = "intersect [--every] [--lowered] [GROUP...]
   PERFORM_UPDATE refit, ALLOW_COMPACTION -> COMPACT + CLONE copy, REHYDRATE, and multi-instance
   TLAS remap) against the CPU GFX10 interpreter and RADV bvh64 on identical geometry and rays.
 
-intersect --walk [--triangles N] [--rays N] [--diff-rays N] [--iters N] [--warmup N] [--every] [--only-cpu] [--no-ray-query]
+intersect --walk [--triangles N] [--rays N] [--diff-rays N] [--iters N] [--warmup N] [--every] [--only-cpu] [--no-ray-query] [--lowered] [--loop-boxes] [--float-order]
   build one deterministic triangle scene and compare full closest-hit traversal across:
     (a) the CPU GFX10 interpreter walking console BVH4 nodes,
     (b) the same GFX10 walk translated to RADV bvh64 on the card, and
@@ -473,8 +473,9 @@ fn main() -> ExitCode {
         assert!(program.insts.iter().any(|i| i.name() == Some(expected)) && program.insts.iter().any(|i| i.name() == Some("global_store_dwordx4")));
         // GFX11 passes the BVH descriptor through for the native raw control.
         let options = shader_options(RAY_IO, Target {
-            gfx: if rebased || group.masked { target.gfx } else { HostGfx::Gfx11 },
+            gfx: if lowered || group.masked { target.gfx } else { HostGfx::Gfx11 },
             ray_nodes: if lowered { RayNodes::Lowered } else { RayNodes::Native },
+            rtz_f32: ctx.host().base_target().rtz_f32,
             ..target
         });
         let compiled = translate_gfx10_to_spirv(&code, &options).expect("the test program translates");
@@ -569,6 +570,9 @@ mod walk {
         pub every: bool,
         pub only_cpu: bool,
         pub no_ray_query: bool,
+        pub lowered: bool,
+        pub loop_boxes: bool,
+        pub float_order: bool,
     }
 
     pub fn parse_args(args: &[String]) -> Config {
@@ -580,6 +584,9 @@ mod walk {
         let mut every = false;
         let mut only_cpu = false;
         let mut no_ray_query = false;
+        let mut lowered = false;
+        let mut loop_boxes = false;
+        let mut float_order = false;
         let mut i = 0;
         let take_usize = |args: &[String], i: &mut usize, flag: &str| -> usize {
             *i += 1;
@@ -594,6 +601,9 @@ mod walk {
                 "--every" => every = true,
                 "--only-cpu" => only_cpu = true,
                 "--no-ray-query" => no_ray_query = true,
+                "--lowered" => lowered = true,
+                "--loop-boxes" => loop_boxes = true,
+                "--float-order" => float_order = true,
                 "--triangles" => triangles = take_usize(args, &mut i, "--triangles").max(1),
                 "--rays" => rays = take_usize(args, &mut i, "--rays").max(1),
                 "--diff-rays" => diff_rays = Some(take_usize(args, &mut i, "--diff-rays").max(1)),
@@ -607,7 +617,7 @@ mod walk {
             i += 1;
         }
         let diff_rays = diff_rays.unwrap_or_else(|| rays.min(4096)).min(rays);
-        Config { triangles, rays, diff_rays, iters, warmup, every, only_cpu, no_ray_query }
+        Config { triangles, rays, diff_rays, iters, warmup, every, only_cpu, no_ray_query, lowered, loop_boxes, float_order }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1776,9 +1786,19 @@ mod walk {
             lds_bytes: WALK_IO.lds_bytes(),
             user_sgpr_count: 14,
             compute_rsrc2: WALK_IO.rsrc2,
-            target: ctx.host().shader_facts.target(host),
+            target: Target {
+                ray_nodes: if cfg.lowered { RayNodes::Lowered } else { RayNodes::Native },
+                rdna1_box_unroll: !cfg.loop_boxes,
+                rdna1_box_keys: !cfg.float_order,
+                rtz_f32: ctx.host().base_target().rtz_f32,
+                ..ctx.host().shader_facts.target(host)
+            },
             ..ShaderOptions::default()
         };
+        if cfg.lowered && host == HostGfx::Gfx10_1 {
+            println!("RDNA1: RTZ {}, unrolled {}, integer keys {}", options.target.rtz_f32,
+                options.target.rdna1_box_unroll, options.target.rdna1_box_keys);
+        }
         let compiled = translate_gfx10_to_spirv(&code, &options).expect("walk program translates");
         let bvh_pipe = runner.pipeline(&compiled.words, true).expect("bvh64 walk pipeline");
         let push = walk_push(&bvh, rays.len() as u32);

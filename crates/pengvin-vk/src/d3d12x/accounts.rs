@@ -510,6 +510,11 @@ pub(crate) fn device_budget() -> Option<(u64, u64)> {
     (budget > 0).then_some((used, budget))
 }
 
+/// The generation of the active device, without creating a context.
+pub fn device_generation() -> Option<pengvin_shader::HostGfx> {
+    crate::console_side::context()?.host().generation()
+}
+
 /// The PCI vendor ID of the selected physical device, for host probes that need it without a
 /// vendor-specific sysfs tree (a proprietary NVIDIA driver publishes no `drm-pdev` fdinfo).
 pub fn device_vendor_id() -> Option<u32> {

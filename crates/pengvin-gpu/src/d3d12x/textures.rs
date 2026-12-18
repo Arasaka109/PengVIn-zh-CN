@@ -1147,6 +1147,7 @@ pub(crate) struct RetileJob {
 
 #[derive(Default)]
 struct Store {
+    sweep: OnceLock<BTreeMap<u64, u64>>,
     next: u64,
     entries: crate::d3d12x::slot_map::FastMap<u64, TrackedTexture>,
     at: BTreeMap<u64, Vec<u64>>,
@@ -1218,6 +1219,11 @@ fn relation(dead: &TrackedTexture, witness: &TrackedTexture) -> u8 {
 }
 
 const BUCKET: u32 = 21;
+const SWEEP_PARTITION_BITS: u32 = 6;
+
+fn sweep_key(id: u64) -> u64 {
+    id.rotate_right(SWEEP_PARTITION_BITS)
+}
 
 fn buckets(at: u64, size: u64) -> std::ops::RangeInclusive<u64> {
     (at >> BUCKET)..=(at.saturating_add(size.max(1) - 1) >> BUCKET)
@@ -1474,7 +1480,7 @@ impl Store {
 
     fn collect_unmapped_sweep_candidates(
         &self,
-        cursor: &std::sync::atomic::AtomicUsize,
+        cursor: &std::sync::atomic::AtomicU64,
         budget: usize,
         now: u64,
         idle_frames: u64,
@@ -1484,23 +1490,23 @@ impl Store {
         if budget == 0 {
             return Vec::new();
         }
-        let len = self.entries.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        let start = cursor.load(Ordering::Relaxed) % len;
-        let next = if start.saturating_add(budget) >= len {
-            0
-        } else {
-            start + budget
-        };
-        cursor.store(next, Ordering::Relaxed);
+        let index = self.sweep.get_or_init(|| {
+            self.entries.iter().map(|(&id, e)| (sweep_key(id), e.va)).collect()
+        });
+        let start = cursor.load(Ordering::Relaxed);
+        let mut range = index.range(start..);
         let mut evict = Vec::new();
-        for (&id, e) in self.entries.iter().skip(start).take(budget) {
+        for (&key, &va) in range.by_ref().take(budget) {
+            if has_shown_pages(va, 1) {
+                continue;
+            }
+            let id = key.rotate_left(SWEEP_PARTITION_BITS);
+            let e = &self.entries[&id];
             if is_unmapped_sweep_candidate(e, now, idle_frames, &has_shown_pages) {
                 evict.push(id);
             }
         }
+        cursor.store(range.next().map_or(0, |(&key, _)| key), Ordering::Relaxed);
         evict
     }
 
@@ -1658,6 +1664,9 @@ impl Store {
                 self.buckets.entry(b).or_default().push(id);
             }
         }
+        if let Some(index) = self.sweep.get_mut() {
+            index.insert(sweep_key(id), entry.va);
+        }
         self.entries.insert(id, entry);
         id
     }
@@ -1715,6 +1724,9 @@ impl Store {
         let Some(e) = self.entries.remove(&id) else {
             return;
         };
+        if let Some(index) = self.sweep.get_mut() {
+            index.remove(&sweep_key(id));
+        }
         e.set_returning(true);
         if e.released {
             RELEASED
@@ -2849,15 +2861,15 @@ pub(crate) fn target_memory(va: u64, image: VkImage) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn sweep_unmapped(budget: usize, idle_frames: u64) -> usize {
-    use std::sync::atomic::AtomicUsize;
-    static CURSOR: AtomicUsize = AtomicUsize::new(0);
+    use std::sync::atomic::AtomicU64;
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
 
     if budget == 0 {
         return 0;
     }
     let now = crate::frame::current();
     let has_shown = |va: u64, len: u64| {
-        crate::um::shown_page_counts(va as usize, len as usize).0 != 0
+        crate::um::has_shown_pages(va as usize, len as usize)
     };
     let candidates = {
         let store = read_store();
@@ -7026,8 +7038,8 @@ mod retile_ownership_tests {
         assert!(stencil_twin_desc(&make_desc(40, 0x6)).is_none());
         assert!(stencil_twin_desc(&make_desc(55, 0x6)).is_none());
 
-        let native = FormatSupport { d16_unorm_s8_uint: true };
-        let fallback = FormatSupport { d16_unorm_s8_uint: false };
+        let native = FormatSupport::default();
+        let fallback = FormatSupport { d16_unorm_s8_uint: false, ..native };
         for (support, ds_format) in
             [(native, VK_FORMAT_D16_UNORM_S8_UINT), (fallback, VK_FORMAT_D32_SFLOAT_S8_UINT)]
         {

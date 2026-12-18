@@ -564,7 +564,6 @@ mod tests {
             let want = Class { format: row.format, extent: (tallied[0], tallied[1], tallied[2]), mips: row.mips, layers: row.layers, layout_after: row.layout_after };
             assert!(back.contains_key(&want), "row {} resolves to its tallied extent", row.id);
         }
-        assert_eq!(rows.iter().filter(|r| r.need).count(), 1, "one class needs zeroing");
     }
 
     #[test]
@@ -598,6 +597,7 @@ mod tests {
             ("balanced radiance", BALANCED, radiance(BALANCED.0), Some((13, true))),
             ("quality radiance", QUALITY, radiance(QUALITY.0), Some((13, true))),
             ("performance radiance", PERFORMANCE, radiance(PERFORMANCE.0), Some((13, true))),
+            ("water edges", ((1280, 720), (1920, 1080)), class(49, (1280, 720), 1, 0x2), Some((25, true))),
             ("balanced full-size R11G11B10", BALANCED, class(26, (2258, 1270), 1, 0x3), Some((2, false))),
             ("quality full-size R11G11B10", QUALITY, class(26, (2560, 1440), 1, 0x3), Some((2, false))),
             ("performance full-size R11G11B10", PERFORMANCE, class(26, (1920, 1080), 1, 0x3), Some((2, false))),

@@ -4,11 +4,11 @@ use crate::gfx10::exec::{EXEC, Host, Machine, Program, Wave};
 use crate::harness::Mode;
 use crate::harness::asm::{Arg, Mods, assemble};
 
-use super::super::ops::OP_FUNCTION;
+use super::super::ops::{OP_FUNCTION, RADV_ALU_EXT_NAME, RADV_ALU_FADD_RTZ, RADV_ALU_FMUL_RTZ};
 use super::super::{
     Addresses, Descriptors, RayNodes, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv,
 };
-use super::{S_ENDPGM, assert_spirv_valid, simt, spirv_insts, words_to_bytes};
+use super::{S_ENDPGM, assert_spirv_valid, find_ext_inst_word_counts, simt, spirv_insts, words_to_bytes};
 
 pub(super) const LANES: usize = 32;
 const RAYS: u32 = 0x1_0000;
@@ -159,6 +159,11 @@ pub(super) fn options() -> ShaderOptions {
     }
 }
 
+fn rounding(rtz_f32: bool) -> ShaderOptions {
+    let options = options();
+    ShaderOptions { target: Target { rtz_f32, ..options.target }, ..options }
+}
+
 /// One round of rays and nodes, a pair a lane, for a test that runs `program` under another configuration.
 pub(super) fn memory() -> HashMap<u64, u32> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -286,8 +291,14 @@ fn lane(rng: &mut Rng, mem: &mut HashMap<u64, u32>, lane: usize) -> u32 {
 #[test]
 fn lowered_ray_nodes_write_the_interpreters_words() {
     let code = program();
-    let words = translate_gfx10_to_spirv(&code, &options()).unwrap().words;
-    let program = Program::new(&code, false).unwrap();
+    for rtz_f32 in [false, true] {
+        check_against_the_interpreter(&code, &rounding(rtz_f32));
+    }
+}
+
+fn check_against_the_interpreter(code: &[u8], options: &ShaderOptions) {
+    let words = translate_gfx10_to_spirv(code, options).unwrap().words;
+    let program = Program::new(code, false).unwrap();
     let module = simt::prepare(&words);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut hits = HashMap::<u32, usize>::new();
@@ -317,7 +328,6 @@ fn lowered_box32_hits_where_a_slab_product_rounds_down_to_tmax() {
         (0x3f80_0800, 0x3f80_0c00, 0x3f80_1400),
     ];
     let code = program();
-    let words = translate_gfx10_to_spirv(&code, &options()).unwrap().words;
     let mut mem = HashMap::new();
     let mut hit = Vec::new();
     for lane in 0..LANES {
@@ -347,12 +357,36 @@ fn lowered_box32_hits_where_a_slab_product_rounds_down_to_tmax() {
         }
     }
     let want = on_the_console(&Program::new(&code, false).unwrap(), &mem);
-    let got = lowered(&simt::prepare(&words), mem);
-    for (l, hit) in hit.into_iter().enumerate() {
-        let first = if hit { CHILD } else { MISS };
-        assert_eq!(want[l], [first, MISS, MISS, MISS], "lane {l}");
-        assert_eq!(got[l], want[l], "lane {l}");
+    for rtz_f32 in [false, true] {
+        let words = translate_gfx10_to_spirv(&code, &rounding(rtz_f32)).unwrap().words;
+        let got = lowered(&simt::prepare(&words), mem.clone());
+        for (l, &hit) in hit.iter().enumerate() {
+            let first = if hit { CHILD } else { MISS };
+            assert_eq!(want[l], [first, MISS, MISS, MISS], "lane {l}");
+            assert_eq!(got[l], want[l], "rtz_f32 {rtz_f32}, lane {l}");
+        }
     }
+}
+
+/// Six slab distances a child, each one add and one multiply of the card's where it rounds toward zero itself.
+#[test]
+fn lowered_boxes_use_the_cards_rounding_only_where_the_driver_has_it() {
+    let code = program();
+    let custom = |options: &ShaderOptions| {
+        let module = translate_gfx10_to_spirv(&code, options).unwrap();
+        let mut found = find_ext_inst_word_counts(&module.words, RADV_ALU_EXT_NAME);
+        found.sort_unstable();
+        (found, module)
+    };
+    let (found, native) = custom(&rounding(true));
+    assert_eq!(found, [[(RADV_ALU_FADD_RTZ, 7); 6], [(RADV_ALU_FMUL_RTZ, 7); 6]].concat());
+    let (found, portable) = custom(&rounding(false));
+    assert!(found.is_empty(), "{found:?}");
+    assert!(native.words.len() < portable.words.len());
+
+    let (found, stripped) = custom(&ShaderOptions { strip_custom_ext_for_validation: true, ..rounding(true) });
+    assert!(found.is_empty(), "{found:?}");
+    assert_spirv_valid(&stripped.as_bytes());
 }
 
 /// The harness has no function to call: the intersection, its loop over a box's children
@@ -469,4 +503,504 @@ fn lowered_ray_nodes_vectorizes_node_loads_into_aligned_uvec4() {
         stores, 0,
         "expected zero OpStores inside ray_nodes_intersect"
     );
+}
+
+#[test]
+fn rdna1_boxes_preserve_traversal_order_with_static_children_and_unsigned_keys() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use super::super::ops::{OP_LOGICAL_EQUAL, OP_VECTOR_EXTRACT_DYNAMIC};
+    use super::super::HostGfx;
+    use super::count_op;
+
+    let code = program();
+    let mut opts = rounding(true);
+    opts.target.gfx = HostGfx::Gfx10_1;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut shapes = Vec::new();
+    let mem = memory();
+    let want = on_the_console(&Program::new(&code, false).unwrap(), &mem);
+    for unroll in [false, true] {
+        for sort in [false, true] {
+            opts.target.rdna1_box_unroll = unroll;
+            opts.target.rdna1_box_keys = sort;
+            let words = translate_gfx10_to_spirv(&code, &opts).unwrap().words;
+            let mut h = DefaultHasher::new();
+            opts.hash(&mut h);
+            keys.insert(h.finish());
+            shapes.push((count_op(&words, OP_VECTOR_EXTRACT_DYNAMIC) == 0, count_op(&words, OP_LOGICAL_EQUAL) == 0));
+            assert_eq!(lowered(&simt::prepare(&words), mem.clone()), want, "unroll={unroll} sort={sort}");
+            let stripped = ShaderOptions { strip_custom_ext_for_validation: true, ..opts.clone() };
+            assert_spirv_valid(&translate_gfx10_to_spirv(&code, &stripped).unwrap().as_bytes());
+        }
+    }
+    assert_eq!(shapes, [(false, false), (false, true), (true, false), (true, true)]);
+    assert_eq!(keys.len(), 4, "different box programs must not share a translation key");
+}
+
+#[test]
+fn rdna1_boxes_infinite_hits_sort_before_misses_and_zeroes_stay_tied() {
+    use super::super::HostGfx;
+
+    let mut opts = rounding(true);
+    opts.target.gfx = HostGfx::Gfx10_1;
+    let mut mem = HashMap::new();
+    for lane in 0..LANES {
+        let node = NODES + 128 * lane as u32;
+        let inf = f32::INFINITY;
+        let ray = [inf, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let index = lane % 4;
+        let mut children = [MISS, 0x105, 0x205, 0x305];
+        let mut lows = [0.0, inf, -0.0, 0.0];
+        children.rotate_left(index);
+        lows.rotate_left(index);
+        for (k, w) in [node >> 6 << 3 | 5].into_iter().chain(ray.map(f32::to_bits)).enumerate() {
+            mem.insert(u64::from(RAYS) + 128 * lane as u64 + 4 * k as u64, w);
+        }
+        let bounds = lows.into_iter().flat_map(|x| [x, -1.0, -1.0, inf, inf, inf].map(f32::to_bits));
+        for (k, w) in children.into_iter().chain(bounds).enumerate() {
+            mem.insert(u64::from(node) + 4 * k as u64, w);
+        }
+    }
+    let code = program();
+    let want = on_the_console(&Program::new(&code, false).unwrap(), &mem);
+    assert!(want.iter().all(|w| w[2..] == [0x105, MISS]));
+    let words = translate_gfx10_to_spirv(&code, &opts).unwrap().words;
+    assert_eq!(lowered(&simt::prepare(&words), mem), want);
+}
+
+/// Lowered ray-triangle tests for the gfx10.1 card: the shape tests fail until its triangle path is
+/// cheaper, the bit-equality tests (guards) hold before and after.
+mod rdna1_triangles {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+    use super::super::super::ops::*;
+    use super::super::super::HostGfx;
+
+    const IDS: u32 = 0xB14E_27D8;
+    const INF: f32 = f32::INFINITY;
+    // Dominant x, y and z, each with both signs; every z is non-zero so the ray crosses the z = 0 plane.
+    const DIRS: [[f32; 3]; 8] = [
+        [3.0, 1.0, 2.0],
+        [-3.0, 2.0, -1.0],
+        [1.0, 3.0, -2.0],
+        [-2.0, -3.0, 1.0],
+        [1.0, -2.0, 3.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 2.0, -3.0],
+        [0.0, 0.0, -1.0],
+    ];
+    const V: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [0.0, 4.0, 0.0],
+        [4.0, 4.0, 0.0],
+        [-4.0, 6.0, 0.0],
+    ];
+
+    #[derive(Clone)]
+    struct Row {
+        name: String,
+        kind: u32,
+        verts: [[f32; 3]; 5],
+        origin: [f32; 3],
+        dir: [f32; 3],
+        /// Where the ray meets the triangle's plane, when that is the point of the row.
+        aim: [f32; 3],
+        /// Whether the interpreter must hit or miss it, when the row is not a tie.
+        expect: Option<bool>,
+    }
+
+    fn sum(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
+        std::array::from_fn(|c| a[c] + s * b[c])
+    }
+
+    fn through(name: String, kind: u32, verts: [[f32; 3]; 5], aim: [f32; 3], dir: [f32; 3]) -> Row {
+        Row { name, kind, verts, origin: sum(aim, dir, -2.0), dir, aim, expect: None }
+    }
+
+    fn centroid(row: &Row) -> [f32; 3] {
+        let [a, b, c] = CORNERS[row.kind as usize].map(|v| row.verts[v]);
+        std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0)
+    }
+
+    /// For every kind: its three corners and three edge midpoints, with all eight directions.
+    fn on_edge_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for kind in 0..4u32 {
+            let [a, b, c] = CORNERS[kind as usize].map(|v| V[v]);
+            let mut points = vec![("corner", a), ("corner", b), ("corner", c)];
+            points.extend([("edge", sum(a, sum(b, a, -1.0), 0.5)), ("edge", sum(b, sum(c, b, -1.0), 0.5)), ("edge", sum(c, sum(a, c, -1.0), 0.5))]);
+            for (n, (what, at)) in points.into_iter().enumerate() {
+                for (d, dir) in DIRS.into_iter().enumerate() {
+                    rows.push(through(format!("kind {kind} {what} {n} dir {d}"), kind, V, at, dir));
+                }
+            }
+        }
+        rows
+    }
+
+    /// The two triangles of a pair, back to back, for rays through three points of their shared edge.
+    fn pair_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (first, (p, q)) in [(0u32, (V[1], V[2])), (2, (V[2], V[4]))] {
+            for t in [0.25, 0.5, 0.75] {
+                let at = sum(p, sum(q, p, -1.0), t);
+                for (d, dir) in DIRS.into_iter().enumerate() {
+                    for kind in [first, first + 1] {
+                        rows.push(through(format!("pair {first} t {t} dir {d} kind {kind}"), kind, V, at, dir));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn degenerate_and_odd_rows() -> Vec<Row> {
+        let nan = f32::NAN;
+        let mut rows = Vec::new();
+        for (d, dir) in DIRS.into_iter().enumerate() {
+            for (what, at, expect) in [
+                ("inside", [1.0, 1.0, 0.0], Some(true)),
+                ("inside near", [0.25, 0.5, 0.0], Some(true)),
+                ("outside", [3.0, 3.0, 0.0], Some(false)),
+                ("outside left", [-1.0, 1.0, 0.0], Some(false)),
+                ("outside below", [1.0, -1.0, 0.0], Some(false)),
+            ] {
+                let mut row = through(format!("{what} dir {d}"), 0, V, at, dir);
+                row.expect = expect;
+                rows.push(row);
+            }
+        }
+        let flat = [[0.0, 0.0, 0.0]; 5];
+        let line = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]];
+        let twin = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]];
+        for (what, verts) in [("point", flat), ("line", line), ("twin", twin)] {
+            for kind in [0, 1, 2, 3] {
+                for at in [[2.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 0.0]] {
+                    rows.push(through(format!("{what} kind {kind} at {at:?}"), kind, verts, at, DIRS[0]));
+                }
+            }
+        }
+        let on = |name: &str, origin: [f32; 3], dir: [f32; 3]| Row { name: name.into(), kind: 0, verts: V, origin, dir, aim: origin, expect: None };
+        rows.extend([
+            on("origin nan x", [nan, 1.0, -2.0], [0.0, 0.0, 1.0]),
+            on("origin nan z", [1.0, 1.0, nan], [1.0, 2.0, 3.0]),
+            on("origin inf", [INF, 1.0, -2.0], [0.0, 0.0, 1.0]),
+            on("origin -inf", [1.0, -INF, -2.0], [1.0, 2.0, 3.0]),
+            on("dir nan", [1.0, 1.0, -2.0], [nan, 0.0, 1.0]),
+            on("dir nan z", [1.0, 1.0, -2.0], [0.0, 1.0, nan]),
+            on("dir inf", [1.0, 1.0, -2.0], [INF, 0.0, 1.0]),
+            on("dir -inf z", [1.0, 1.0, -2.0], [0.0, 1.0, -INF]),
+            on("dir zero", [1.0, 1.0, -2.0], [0.0, 0.0, 0.0]),
+            on("in plane", [-2.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            on("in plane diagonal", [-2.0, -2.0, 0.0], [1.0, 1.0, 0.0]),
+            on("away", [1.0, 1.0, 2.0], [0.0, 0.0, 1.0]),
+        ]);
+        rows
+    }
+
+    fn memory_of(rows: &[Row]) -> HashMap<u64, u32> {
+        let mut mem = HashMap::new();
+        for lane in 0..LANES {
+            let row = rows.get(lane).unwrap_or(&rows[0]);
+            let node = NODES + 128 * lane as u32;
+            let inv = row.dir.map(|d| 1.0 / d);
+            let ray = [INF].into_iter().chain(row.origin).chain(row.dir).chain(inv).map(f32::to_bits);
+            for (k, w) in [node >> 6 << 3 | row.kind].into_iter().chain(ray).enumerate() {
+                mem.insert(u64::from(RAYS) + 128 * lane as u64 + 4 * k as u64, w);
+            }
+            let words = row.verts.iter().flatten().map(|x| x.to_bits()).chain([IDS]).chain([0; 16]);
+            for (k, w) in words.enumerate() {
+                mem.insert(u64::from(node) + 4 * k as u64, w);
+            }
+        }
+        mem
+    }
+
+    fn console(rows: &[Row]) -> Vec<[u32; 4]> {
+        let program = Program::new(&super::program(), false).unwrap();
+        rows.chunks(LANES)
+            .flat_map(|chunk| on_the_console(&program, &memory_of(chunk))[..chunk.len()].to_vec())
+            .collect()
+    }
+
+    fn on_the_card(rows: &[Row], options: &ShaderOptions) -> Vec<[u32; 4]> {
+        let words = translate_gfx10_to_spirv(&super::program(), options).unwrap().words;
+        let module = simt::prepare(&words);
+        rows.chunks(LANES)
+            .flat_map(|chunk| lowered(&module, memory_of(chunk))[..chunk.len()].to_vec())
+            .collect()
+    }
+
+    fn hit(word: [u32; 4]) -> bool {
+        word[0] >> 23 & 0xFF != 0xFF
+    }
+
+    fn card(rtz_f32: bool, gfx: HostGfx) -> ShaderOptions {
+        let mut options = rounding(rtz_f32);
+        options.target.gfx = gfx;
+        options
+    }
+
+    /// Every row's words from the lowering against the interpreter's, every mismatch reported.
+    fn assert_the_same_words(rows: &[Row], rtz_f32: bool) {
+        let want = console(rows);
+        let got = on_the_card(rows, &card(rtz_f32, HostGfx::Gfx10_1));
+        let bad: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(l, _)| got[l] != want[l])
+            .map(|(l, r)| format!("{}: got {:x?}, want {:x?}", r.name, got[l], want[l]))
+            .collect();
+        assert!(bad.is_empty(), "rtz_f32 {rtz_f32}: {} of {} rows differ:\n{}", bad.len(), rows.len(), bad.join("\n"));
+    }
+
+    #[test]
+    fn rdna1_rays_on_edges_and_corners_equal_the_interpreter_bit_for_bit() {
+        let rows: Vec<Row> = on_edge_rows().into_iter().chain(pair_rows()).collect();
+        // Moved a quarter of the way to the centroid the ray hits, a quarter away it misses: the row is on the edge.
+        let nudged = |s: f32| -> Vec<Row> {
+            rows.iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    r.origin = sum(r.origin, sum(centroid(&r), r.aim, -1.0), s);
+                    r
+                })
+                .collect()
+        };
+        let (inward, outward) = (console(&nudged(0.25)), console(&nudged(-0.25)));
+        let loose: Vec<&str> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(l, _)| !hit(inward[l]) || hit(outward[l]))
+            .map(|(_, r)| r.name.as_str())
+            .collect();
+        assert!(loose.is_empty(), "not on an edge: {loose:?}");
+        let tied = console(&rows);
+        let hits = tied.iter().filter(|&&w| hit(w)).count();
+        assert!(hits > rows.len() / 4 && hits < rows.len() * 3 / 4, "{hits} of {} rows hit", rows.len());
+        let (start, pairs) = (on_edge_rows().len(), pair_rows().len());
+        for k in (start..start + pairs).step_by(2) {
+            assert!(hit(tied[k]) != hit(tied[k + 1]), "{}: exactly one triangle of the pair owns the edge", rows[k].name);
+        }
+        for rtz_f32 in [true, false] {
+            assert_the_same_words(&rows, rtz_f32);
+        }
+    }
+
+    #[test]
+    fn rdna1_inside_outside_degenerate_and_non_finite_rays_equal_the_interpreter() {
+        let rows = degenerate_and_odd_rows();
+        let want = console(&rows);
+        for (l, r) in rows.iter().enumerate() {
+            if let Some(expect) = r.expect {
+                assert_eq!(hit(want[l]), expect, "{}", r.name);
+            }
+        }
+        for rtz_f32 in [true, false] {
+            assert_the_same_words(&rows, rtz_f32);
+        }
+    }
+
+    #[test]
+    fn rdna1_all_four_triangle_kinds_with_distinct_vertices_equal_the_interpreter() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut rows = Vec::new();
+        for n in 0..96 {
+            let kind = n % 4;
+            let verts: [[f32; 3]; 5] = std::array::from_fn(|_| std::array::from_fn(|_| rng.float(-4, 3)));
+            let mut row = through(format!("random {n} kind {kind}"), kind, verts, [0.0; 3], [0.0; 3]);
+            let at = centroid(&row);
+            row.origin = std::array::from_fn(|_| rng.float(-4, 3));
+            row.dir = sum(at, row.origin, -1.0);
+            row.aim = at;
+            rows.push(row);
+        }
+        let want = console(&rows);
+        for kind in 0..4 {
+            let hits = rows.iter().zip(&want).filter(|(r, w)| r.kind == kind && hit(**w)).count();
+            assert!(hits >= 20, "kind {kind}: {hits} hits");
+        }
+        for rtz_f32 in [true, false] {
+            assert_the_same_words(&rows, rtz_f32);
+        }
+    }
+
+    fn name_of(id: u32, insts: &[(u32, &[u32])]) -> Option<Vec<u8>> {
+        insts.iter().find_map(|&(op, a)| {
+            (op == OP_NAME && a.len() >= 2 && a[0] == id)
+                .then(|| a[1..].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect())
+        })
+    }
+
+    /// The instructions of the helper function ray_nodes_intersect.
+    fn helper<'a>(insts: &[(u32, &'a [u32])]) -> Vec<(u32, &'a [u32])> {
+        let id = insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_NAME && name_of(a[0], insts).as_deref() == Some(b"ray_nodes_intersect")).then_some(a[0]))
+            .expect("ray_nodes_intersect helper present");
+        let start = insts.iter().position(|&(op, a)| op == OP_FUNCTION && a[1] == id).expect("helper body");
+        let len = insts[start..].iter().position(|&(op, _)| op == OP_FUNCTION_END).unwrap();
+        insts[start..start + len].to_vec()
+    }
+
+    fn vector_of(insts: &[(u32, &[u32])], n: u32) -> Option<u32> {
+        let u32_ty = insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]))?;
+        insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_TYPE_VECTOR && a.len() == 3 && a[1] == u32_ty && a[2] == n).then_some(a[0]))
+    }
+
+    /// (uvec4 Aligned 16 loads, uvec3 loads, uvec3 loads not Aligned 4, u32 Aligned loads) in the helper.
+    fn loads(gfx: HostGfx, rtz_f32: bool) -> (usize, usize, usize, usize) {
+        let compiled = translate_gfx10_to_spirv(&super::program(), &card(rtz_f32, gfx)).unwrap();
+        let insts = spirv_insts(&compiled.words);
+        let (uvec4, uvec3) = (vector_of(&insts, 4), vector_of(&insts, 3));
+        let u32_ty = insts
+            .iter()
+            .find_map(|&(op, a)| (op == OP_TYPE_INT && a.len() == 3 && a[1] == 32 && a[2] == 0).then_some(a[0]));
+        let mut out = (0, 0, 0, 0);
+        for (op, a) in helper(&insts) {
+            if op != OP_LOAD {
+                continue;
+            }
+            let aligned = |n| a.get(3) == Some(&MEM_ACCESS_ALIGNED) && a.get(4) == Some(&n);
+            if Some(a[0]) == uvec4 && aligned(16) {
+                out.0 += 1;
+            } else if Some(a[0]) == uvec3 {
+                out.1 += 1;
+                out.2 += usize::from(!aligned(4));
+            } else if Some(a[0]) == u32_ty && a.get(3) == Some(&MEM_ACCESS_ALIGNED) {
+                out.3 += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rdna1_triangle_nodes_load_three_corners_and_the_id_word() {
+        for rtz_f32 in [true, false] {
+            let old = loads(HostGfx::Gfx10_3, rtz_f32);
+            let new = loads(HostGfx::Gfx10_1, rtz_f32);
+            assert_eq!(old.0, 11, "the gfx10.3 loads are the reference");
+            assert_eq!(new.0, old.0 - 4, "rtz_f32 {rtz_f32}: the four uvec4 triangle loads are gone: {new:?}");
+            assert_eq!(new.1, old.1 + 3, "rtz_f32 {rtz_f32}: three uvec3 corner loads: {new:?}");
+            assert_eq!(new.2, 0, "rtz_f32 {rtz_f32}: every corner load is Aligned 4: {new:?}");
+            assert_eq!(new.3, old.3 + 1, "rtz_f32 {rtz_f32}: one u32 load for the ids: {new:?}");
+        }
+    }
+
+    #[test]
+    fn other_hardware_and_the_harness_keep_the_four_uvec4_triangle_loads() {
+        for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
+            assert_eq!(loads(gfx, true), (11, 0, 0, 0), "{gfx:?}");
+        }
+        let code = words_to_bytes(&[0xF19C_8F01, 0x0002_0004, S_ENDPGM]);
+        let inline = |gfx| {
+            let mut options = ShaderOptions {
+                stage: ShaderStage::Compute,
+                harness: Some(Mode::default()),
+                target: Target { ray_nodes: RayNodes::Lowered, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            options.target.gfx = gfx;
+            translate_gfx10_to_spirv(&code, &options).unwrap().words
+        };
+        assert_eq!(inline(HostGfx::Gfx10_1), inline(HostGfx::Gfx10_3));
+    }
+
+    fn is_zero(id: u32, constants: &HashMap<u32, Vec<u32>>, ops: &HashMap<u32, u32>) -> bool {
+        match (ops.get(&id), constants.get(&id)) {
+            (Some(&OP_CONSTANT), Some(v)) => v[0] == 0,
+            (Some(&OP_CONSTANT_COMPOSITE), Some(v)) => v.iter().all(|&c| is_zero(c, constants, ops)),
+            _ => false,
+        }
+    }
+
+    /// (float operations every triangle node executes, conditions of the branches it takes on the way).
+    fn unconditional_float_ops(gfx: HostGfx, rtz_f32: bool) -> (usize, Vec<bool>) {
+        let compiled = translate_gfx10_to_spirv(&super::program(), &card(rtz_f32, gfx)).unwrap();
+        let insts = spirv_insts(&compiled.words);
+        let mut constants = HashMap::new();
+        let mut const_ops = HashMap::new();
+        for &(op, a) in &insts {
+            if op == OP_CONSTANT || op == OP_CONSTANT_COMPOSITE {
+                constants.insert(a[1], a[2..].to_vec());
+                const_ops.insert(a[1], op);
+            }
+        }
+        let body = helper(&insts);
+        let mut defs: HashMap<u32, (u32, &[u32])> = HashMap::new();
+        let mut blocks: HashMap<u32, (usize, Option<u32>, u32, Vec<u32>)> = HashMap::new();
+        let (mut label, mut floats, mut merge, mut order) = (0, 0, None, Vec::new());
+        const FLOAT_OPS: [u32; 5] = [OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL];
+        for &(op, a) in &body {
+            match op {
+                OP_LABEL => (label, floats, merge) = (a[0], 0, None),
+                OP_SELECTION_MERGE | OP_LOOP_MERGE => merge = Some(a[0]),
+                OP_BRANCH | OP_BRANCH_CONDITIONAL => {
+                    order.push(label);
+                    blocks.insert(label, (floats, merge, op, a.to_vec()));
+                }
+                _ => {
+                    if (FLOAT_OPS.contains(&op) || (OP_F_ORD_EQUAL..=OP_F_UNORD_GREATER_THAN_EQUAL).contains(&op)) && a.len() >= 3 {
+                        floats += 1;
+                    }
+                    if op != OP_STORE && a.len() >= 2 {
+                        defs.insert(a[1], (op, a));
+                    }
+                }
+            }
+        }
+        let outer = order
+            .iter()
+            .map(|l| &blocks[l])
+            .find(|b| b.2 == OP_BRANCH_CONDITIONAL && defs.get(&b.3[0]).is_some_and(|d| d.0 == OP_U_LESS_THAN))
+            .expect("the branch on kind < 4");
+        let (stop, mut cur) = (outer.1.expect("merge of the kind branch"), outer.3[1]);
+        let (mut total, mut tied) = (0, Vec::new());
+        for _ in 0..blocks.len() + 1 {
+            if cur == stop {
+                break;
+            }
+            let (n, merge, op, a) = &blocks[&cur];
+            total += n;
+            if *op == OP_BRANCH {
+                cur = a[0];
+                continue;
+            }
+            // Whether the condition is built from a float comparison of something against zero.
+            let (mut seen, mut stack, mut found) = (HashSet::new(), vec![a[0]], false);
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(&(op, d)) = defs.get(&id) else { continue };
+                if (OP_F_ORD_EQUAL..=OP_F_UNORD_GREATER_THAN_EQUAL).contains(&op) && d.len() >= 4 {
+                    found |= is_zero(d[2], &constants, &const_ops) || is_zero(d[3], &constants, &const_ops);
+                }
+                stack.extend(d[2..].iter().copied());
+            }
+            tied.push(found);
+            cur = merge.expect("a selection merge");
+        }
+        (total, tied)
+    }
+
+    #[test]
+    fn rdna1_tie_break_arithmetic_sits_behind_a_test_of_u_v_w_against_zero() {
+        for rtz_f32 in [true, false] {
+            let (old, old_branches) = unconditional_float_ops(HostGfx::Gfx10_3, rtz_f32);
+            let (new, branches) = unconditional_float_ops(HostGfx::Gfx10_1, rtz_f32);
+            let mut stripped = card(rtz_f32, HostGfx::Gfx10_1);
+            stripped.strip_custom_ext_for_validation = true;
+            assert_spirv_valid(&translate_gfx10_to_spirv(&super::program(), &stripped).unwrap().as_bytes());
+            assert!(old > 40 && old_branches.iter().all(|&b| !b), "the gfx10.3 path is the reference: {old} ops, {old_branches:?}");
+            assert!(new + 10 <= old, "rtz_f32 {rtz_f32}: {new} unconditional float ops on gfx10.1, {old} on gfx10.3");
+            assert!(branches.contains(&true), "rtz_f32 {rtz_f32}: no branch on a comparison with zero: {branches:?}");
+        }
+    }
 }

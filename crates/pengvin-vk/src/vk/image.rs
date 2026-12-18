@@ -60,11 +60,13 @@ pub const D16_S8_REQUIRED_FEATURES: VkFlags =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatSupport {
     pub d16_unorm_s8_uint: bool,
+    /// The card renders to the shared-exponent format; GFX10.1 only samples it.
+    pub e5b9g9r9_color: bool,
 }
 
 impl Default for FormatSupport {
     fn default() -> Self {
-        Self { d16_unorm_s8_uint: true }
+        Self { d16_unorm_s8_uint: true, e5b9g9r9_color: true }
     }
 }
 
@@ -73,32 +75,39 @@ impl FormatSupport {
         Self {
             d16_unorm_s8_uint: (d16_s8_optimal_features & D16_S8_REQUIRED_FEATURES)
                 == D16_S8_REQUIRED_FEATURES,
+            e5b9g9r9_color: true,
         }
     }
 
-    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice) -> Self {
-        let mut d16_s8_props = VkFormatProperties::default();
-        unsafe {
-            (inst.get_physical_device_format_properties)(
-                physical_device,
-                VK_FORMAT_D16_UNORM_S8_UINT,
-                &mut d16_s8_props,
-            );
-        }
-        Self::from_features(d16_s8_props.optimalTilingFeatures)
+    pub const fn with_e5b9g9r9(self, optimal_features: VkFlags) -> Self {
+        const NEEDED: VkFlags = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        Self { e5b9g9r9_color: optimal_features & NEEDED == NEEDED, ..self }
+    }
+
+    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice, rdna1: bool) -> Self {
+        let optimal = |format| {
+            let mut props = VkFormatProperties::default();
+            unsafe { (inst.get_physical_device_format_properties)(physical_device, format, &mut props) };
+            props.optimalTilingFeatures
+        };
+        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT));
+        if rdna1 { support.with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) } else { support }
     }
 }
 
 static D16_S8_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static E5B9G9R9_COLOR_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 pub fn format_support() -> FormatSupport {
     FormatSupport {
         d16_unorm_s8_uint: D16_S8_SUPPORTED.load(Ordering::Relaxed),
+        e5b9g9r9_color: E5B9G9R9_COLOR_SUPPORTED.load(Ordering::Relaxed),
     }
 }
 
 pub fn set_format_support(support: FormatSupport) {
     D16_S8_SUPPORTED.store(support.d16_unorm_s8_uint, Ordering::Relaxed);
+    E5B9G9R9_COLOR_SUPPORTED.store(support.e5b9g9r9_color, Ordering::Relaxed);
 }
 
 pub fn dxgi_format_info(dxgi: u32) -> Option<FormatInfo> {
@@ -273,11 +282,21 @@ pub fn depth_family(dxgi: u32) -> Option<u32> {
 }
 
 pub fn resource_format(dxgi: u32, flags: u32) -> u32 {
+    resource_format_for(dxgi, flags, format_support())
+}
+
+pub fn resource_format_for(dxgi: u32, flags: u32, support: FormatSupport) -> u32 {
     match (dxgi, depth_family(dxgi)) {
+        (67, _) if flags & 0x5 != 0 && !support.e5b9g9r9_color => 26,
         (_, Some(depth)) if flags & 0x2 != 0 => depth,
         (65, _) if flags & 0x1 == 0 => 61,
         _ => dxgi,
     }
+}
+
+pub fn rtv_vk_format_for(dxgi: u32, support: FormatSupport) -> Option<VkFormat> {
+    let written = if dxgi == 67 && !support.e5b9g9r9_color { 26 } else { dxgi };
+    dxgi_to_vk_format_for(written, support)
 }
 
 pub fn alpha_in_red(image: &FormatInfo, view_dxgi: u32) -> bool {
@@ -308,6 +327,8 @@ pub fn view_format(image: &FormatInfo, view_dxgi: u32, attachment: bool, stencil
                 && v.element_bytes == image.element_bytes
                 && v.block_dim == image.block_dim
                 && v.is_compressed == image.is_compressed
+                // An R11G11B10 image may stand in for an E5B9G9R9 one: see `resource_format_for`.
+                && (image.vk_format, v.vk_format) != (VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
         })
         .map_or(image.vk_format, |v| v.vk_format);
     (format, VK_IMAGE_ASPECT_COLOR_BIT)
@@ -3147,9 +3168,41 @@ mod create_params_tests {
     }
 
     #[test]
+    fn e5b9g9r9_targets_become_r11g11b10_only_where_the_card_cannot_render_to_them() {
+        let sampled = FormatSupport::default().with_e5b9g9r9(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+        let rendered = FormatSupport::default()
+            .with_e5b9g9r9(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+        for (support, flags, resource) in [
+            (sampled, 0x1, 26),
+            (sampled, 0x4, 26),
+            (sampled, 0x5, 26),
+            (sampled, 0x0, 67),
+            (sampled, 0x10, 67),
+            (rendered, 0x1, 67),
+            (rendered, 0x5, 67),
+            (rendered, 0x0, 67),
+        ] {
+            assert_eq!(resource_format_for(67, flags, support), resource, "{support:?}, flags {flags:#x}");
+        }
+        assert_eq!(rtv_vk_format_for(67, sampled), Some(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
+        assert_eq!(rtv_vk_format_for(67, rendered), Some(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32));
+        assert_eq!(rtv_vk_format_for(28, sampled), Some(VK_FORMAT_R8G8B8A8_UNORM));
+    }
+
+    #[test]
+    fn e5b9g9r9_views_read_the_format_the_image_really_has() {
+        for (image, read) in [(26, VK_FORMAT_B10G11R11_UFLOAT_PACK32), (67, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)] {
+            let image = dxgi_format_info(image).unwrap();
+            for attachment in [false, true] {
+                assert_eq!(view_format(&image, 67, attachment, false), (read, VK_IMAGE_ASPECT_COLOR_BIT));
+            }
+        }
+    }
+
+    #[test]
     fn d16_s8_uses_native_format_when_supported_and_falls_back_to_d32_s8_when_unsupported() {
-        let native = FormatSupport { d16_unorm_s8_uint: true };
-        let fallback = FormatSupport { d16_unorm_s8_uint: false };
+        let native = FormatSupport::default();
+        let fallback = FormatSupport { d16_unorm_s8_uint: false, ..native };
         let both_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 
         for dxgi in [118u32, 119, 120] {

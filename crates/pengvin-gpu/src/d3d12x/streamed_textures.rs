@@ -276,12 +276,17 @@ impl Premises {
     }
 }
 
+enum Batch<T, U> {
+    Ready(Vec<Op<T, U>>),
+    Show { handle: u64, first: u32, texture: Arc<T>, upload: Option<U> },
+}
+
 pub struct Streamed<T, U> {
     handles: Handles<T>,
     kept_enabled: AtomicBool,
     kept: Mutex<Option<Store<T>>>,
     shelf: Arc<Shelf>,
-    ops: Mutex<Vec<Op<T, U>>>,
+    ops: Mutex<VecDeque<Batch<T, U>>>,
     partial_shows: AtomicU64,
 }
 
@@ -313,7 +318,7 @@ impl<T, U> Streamed<T, U> {
             kept_enabled: AtomicBool::new(false),
             kept: Mutex::new(None),
             shelf: Arc::new(Shelf::new()),
-            ops: Mutex::new(Vec::new()),
+            ops: Mutex::new(VecDeque::new()),
             partial_shows: AtomicU64::new(0),
         }
     }
@@ -327,7 +332,7 @@ impl<T, U> Streamed<T, U> {
 
     fn flush_ops(&self, pending: Vec<Op<T, U>>) {
         if !pending.is_empty() {
-            locked(&self.ops).extend(pending);
+            locked(&self.ops).push_back(Batch::Ready(pending));
         }
     }
 
@@ -555,18 +560,8 @@ impl<T, U> Streamed<T, U> {
         let mut upload = upload;
         let handle = match self.insert_with(record, |handle, _| {
             if let Some(texture) = texture.take() {
-                let mut ops = locked(&self.ops);
-                if let Some(upload) = upload.take() {
-                    ops.push(Op::Upload {
-                        into: texture.clone(),
-                        upload,
-                    });
-                }
-                ops.push(Op::Shows {
-                    handle,
-                    first: range.first,
-                    texture,
-                });
+                let batch = Batch::Show { handle, first: range.first, texture, upload: upload.take() };
+                locked(&self.ops).push_back(batch);
             }
             handle
         }) {
@@ -719,18 +714,8 @@ impl<T, U> Streamed<T, U> {
             let (Some(texture), Some(upload)) = (texture.take(), upload.take()) else {
                 return false;
             };
-            {
-                let mut ops = locked(&self.ops);
-                ops.push(Op::Upload {
-                    into: texture.clone(),
-                    upload,
-                });
-                ops.push(Op::Shows {
-                    handle,
-                    first,
-                    texture: texture.clone(),
-                });
-            }
+            let batch = Batch::Show { handle, first, texture: texture.clone(), upload: Some(upload) };
+            locked(&self.ops).push_back(batch);
             self.show(r, first, texture, true, &mut h.gone_textures);
             true
         });
@@ -1106,7 +1091,21 @@ impl<T, U> Streamed<T, U> {
     }
 
     pub fn take(&self) -> Vec<Op<T, U>> {
-        std::mem::take(&mut *locked(&self.ops))
+        let batches = std::mem::take(&mut *locked(&self.ops));
+        let mut ops = Vec::new();
+        for batch in batches {
+            match batch {
+                Batch::Ready(pending) if ops.is_empty() => ops = pending,
+                Batch::Ready(pending) => ops.extend(pending),
+                Batch::Show { handle, first, texture, upload } => {
+                    if let Some(upload) = upload {
+                        ops.push(Op::Upload { into: texture.clone(), upload });
+                    }
+                    ops.push(Op::Shows { handle, first, texture });
+                }
+            }
+        }
+        ops
     }
 
     pub fn queued(&self) -> bool {
@@ -1119,8 +1118,7 @@ impl<T, U> Streamed<T, U> {
         if ops.is_empty() {
             return;
         }
-        let mut queue = locked(&self.ops);
-        queue.splice(0..0, ops);
+        locked(&self.ops).push_front(Batch::Ready(ops));
     }
 
     fn advance(

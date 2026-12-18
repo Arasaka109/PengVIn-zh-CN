@@ -14,31 +14,22 @@ const S_IN_OWNER: usize = 0x1250;
 const AGG_IN_S: usize = 0xa70;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static COMPONENT_SLOT: AtomicUsize = AtomicUsize::new(0);
-
+static PLAYER_OWNER: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_AGG: AtomicUsize = AtomicUsize::new(0);
 
 static LAST_OTHER: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
 
 pub(crate) fn watch_targets() -> Option<(&'static str, [usize; 2])> {
-    let recent = |at: std::time::Instant, ms| at.elapsed() < std::time::Duration::from_millis(ms);
-    let this = LOOK_AT_THIS.load(Ordering::Relaxed);
-    let look_at = LOOK_AT_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|at| recent(at, 200));
-    if look_at && this != 0 {
-        // SAFETY: the look-at's object, alive while it runs every frame (it ran just now).
-        let object = unsafe { std::ptr::read_volatile((this + 0x28) as *const usize) };
-        if object != 0 {
-            return Some((
-                "the Alt view's camera forward",
-                [object + 0x20, object + 0x24],
-            ));
-        }
+    if let Some(view) = recent_view()
+        && view.camera != 0
+    {
+        return Some((
+            "the Alt view's camera forward",
+            [view.camera + 0x20, view.camera + 0x24],
+        ));
     }
     if let Some((agg, at)) = *LAST_OTHER.lock().unwrap_or_else(|e| e.into_inner())
-        && recent(at, 100)
+        && at.elapsed() < std::time::Duration::from_millis(100)
     {
         let s = agg - AGG_IN_S;
         return Some(("another look state's yaw / pitch", [s + 0x10, s + 0x14]));
@@ -143,26 +134,8 @@ fn aiming(base: usize) -> bool {
 /// `agg` = S + 0xa70 (the delta: yaw at +0, pitch at +4).
 extern "win64" fn after_aggregate(agg: usize) {
     let base = BASE.load(Ordering::Relaxed);
-    let comp = COMPONENT_SLOT.load(Ordering::Relaxed);
-    // SAFETY: our own slot, written by the capture stub; then the component's owner pointer
-    // (the component is alive while its update runs, which is what filled the slot).
-    let player_agg = unsafe {
-        let obj = if comp != 0 {
-            std::ptr::read_volatile(comp as *const usize)
-        } else {
-            0
-        };
-        let owner = if obj != 0 {
-            std::ptr::read_volatile((obj + 0x58) as *const usize)
-        } else {
-            0
-        };
-        if owner != 0 {
-            owner + S_IN_OWNER + AGG_IN_S
-        } else {
-            0
-        }
-    };
+    let owner = PLAYER_OWNER.load(Ordering::Relaxed);
+    let player_agg = if owner != 0 { owner + S_IN_OWNER + AGG_IN_S } else { 0 };
     if agg == player_agg {
         PLAYER_AGG.store(agg, Ordering::Relaxed);
     }
@@ -445,7 +418,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
 /// # Safety
 /// `base` is the title's image; nothing of the title runs yet.
 pub unsafe fn install(base: usize) {
-    use crate::hooks::{STUB_DATA, patch, rel32, seal_stubs, stub_pages};
+    use crate::hooks::{patch, rel32, seal_stubs, stub_pages};
     if !active() {
         return;
     }
@@ -454,12 +427,14 @@ pub unsafe fn install(base: usize) {
         tracing::warn!(target: "turn", "mouse turn: no page near the image; not installed");
         return;
     }
-    let slot = page + STUB_DATA;
     let cap = page;
-    let mut code = vec![0x48, 0x89, 0x0d];
-    code.extend_from_slice(&rel32(cap + 7, slot).unwrap_or([0; 4]));
-    code.push(0xe9);
-    code.extend_from_slice(&rel32(cap + 12, base + LOOK_UPDATE).unwrap_or([0; 4]));
+    let mut capture_owner = vec![0x48, 0x8b, 0x41, 0x58, 0x48, 0xa3];
+    capture_owner.extend_from_slice(&(PLAYER_OWNER.as_ptr() as usize).to_le_bytes());
+    capture_owner.push(0xe9);
+    let Some(jump) = rel32(cap + capture_owner.len() + 4, base + LOOK_UPDATE) else {
+        return;
+    };
+    capture_owner.extend_from_slice(&jump);
     // 2. Aggregator call stub:
     //   push rbx; mov rbx, rcx; sub rsp, 0x20; mov rax, AGG; call rax;
     //   mov rcx, rbx; mov rax, after_aggregate; call rax; add rsp, 0x20; pop rbx; ret
@@ -488,7 +463,7 @@ pub unsafe fn install(base: usize) {
     // SAFETY: our own page, still writable: the stubs go in before it is sealed.
     unsafe {
         std::ptr::copy_nonoverlapping(e.as_ptr(), eval as *mut u8, e.len());
-        std::ptr::copy_nonoverlapping(code.as_ptr(), cap as *mut u8, code.len());
+        std::ptr::copy_nonoverlapping(capture_owner.as_ptr(), cap as *mut u8, capture_owner.len());
         std::ptr::copy_nonoverlapping(s.as_ptr(), agg as *mut u8, s.len());
         for (i, j) in thunks.iter().enumerate() {
             std::ptr::copy_nonoverlapping(j.as_ptr(), thunk(i) as *mut u8, j.len());
@@ -524,7 +499,6 @@ pub unsafe fn install(base: usize) {
             }
         }
     }
-    COMPONENT_SLOT.store(slot, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
     let sets: Vec<String> = SET_CALLS
         .iter()
@@ -576,17 +550,7 @@ pub unsafe fn install(base: usize) {
 
 /// The binoculars' look state is [look-at + 0x20]; `0x140ed5040` builds the camera's matrix from it ([camera + 0x58]).
 fn view_look_state() -> Option<usize> {
-    let this = LOOK_AT_THIS.load(Ordering::Relaxed);
-    let recent = LOOK_AT_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200));
-    if !recent || this == 0 {
-        return None;
-    }
-    // SAFETY: the look-at's object, alive while it runs every frame (it ran just now).
-    let s = unsafe { std::ptr::read_volatile((this + 0x20) as *const usize) };
-    (s != 0).then_some(s)
+    recent_view().map(|view| view.state).filter(|&state| state != 0)
 }
 
 pub(crate) fn in_alt_view() -> bool {
@@ -791,8 +755,21 @@ fn alt_feeding() -> bool {
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150))
 }
 
-static LOOK_AT_THIS: AtomicUsize = AtomicUsize::new(0);
-static LOOK_AT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct LookAt {
+    state: usize,
+    camera: usize,
+    at: std::time::Instant,
+}
+
+static LOOK_AT: Mutex<Option<LookAt>> = Mutex::new(None);
+
+fn recent_view() -> Option<LookAt> {
+    LOOK_AT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|view| view.at.elapsed() < std::time::Duration::from_millis(200))
+}
+
 static LOOK_AT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// The look-at's update and its first 19 bytes (three pushes, `sub rsp, 0x50`, two `vmovaps` to
 /// the stack: position independent).
@@ -804,10 +781,14 @@ const LOOK_AT_UPDATE_HEAD: [u8; 19] = [
 type LookAtUpdate = unsafe extern "win64" fn(usize);
 
 unsafe extern "win64" fn look_at_update(this: usize) {
-    LOOK_AT_THIS.store(this, Ordering::Relaxed);
-    *LOOK_AT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // SAFETY: the trampoline runs the displaced head and goes on in the title's update.
     unsafe {
+        let view = LookAt {
+            state: std::ptr::read_volatile((this + 0x20) as *const usize),
+            camera: std::ptr::read_volatile((this + 0x28) as *const usize),
+            at: std::time::Instant::now(),
+        };
+        *LOOK_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
     };
 }
