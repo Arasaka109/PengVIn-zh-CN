@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::input::{
-    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_ALL_BUTTONS, VK_BACK, VK_ESCAPE,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_ALL_BUTTONS, VK_BACK, VK_DELETE, VK_ESCAPE,
 };
 use pengvin_mod::overlay::Overlay;
 
@@ -393,7 +393,7 @@ impl HotkeyCapture {
                 self.finish_locked(&mut inner, pad);
                 return (true, false);
             }
-            if vk == VK_BACK {
+            if vk == VK_BACK || vk == VK_DELETE {
                 actions.rebind(capture.action_id, KeyChord::UNBOUND, PadChord::UNBOUND);
                 let pad = inner.prev_pad_buttons;
                 self.finish_locked(&mut inner, pad);
@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(cap.handle_key(VK_RETURN, false, 0, &actions), (true, true));
         assert!(cap.is_active());
 
-        // Esc cancels capture, sets dirty once, and stays suppressed until release.
+        // Esc cancels capture without changing bindings, sets dirty once, and stays suppressed until release.
         assert_eq!(cap.handle_key(VK_ESCAPE, true, 0, &actions), (true, false));
         assert!(!cap.is_active());
         assert!(cap.take_dirty());
@@ -965,16 +965,19 @@ mod tests {
         assert!(!cap.captures_key(VK_G));
         assert!(!cap.captures_key(VK_CONTROL));
 
-        // Backspace clears both key and pad chords to Unbound and suppresses Backspace until release.
-        cap.start(id);
-        assert_eq!(cap.handle_key(VK_BACK, true, 0, &actions), (true, false));
-        assert!(!cap.is_active());
-        assert!(cap.take_dirty());
-        assert!(cap.captures_key(VK_BACK));
-        assert_eq!(actions.snapshot()[0].key, KeyChord::UNBOUND);
-        assert_eq!(actions.snapshot()[0].pad, PadChord::UNBOUND);
-        assert_eq!(cap.handle_key(VK_BACK, false, 0, &actions), (true, false));
-        assert!(!cap.captures_key(VK_BACK));
+        // Backspace and Delete both clear key and pad chords to Unbound and stay suppressed until release.
+        for clear_vk in [VK_BACK, VK_DELETE] {
+            actions.rebind(id, KeyChord::key(VK_F7), PadChord::new(PAD_X));
+            cap.start(id);
+            assert_eq!(cap.handle_key(clear_vk, true, 0, &actions), (true, false));
+            assert!(!cap.is_active());
+            assert!(cap.take_dirty());
+            assert!(cap.captures_key(clear_vk));
+            assert_eq!(actions.snapshot()[0].key, KeyChord::UNBOUND);
+            assert_eq!(actions.snapshot()[0].pad, PadChord::UNBOUND);
+            assert_eq!(cap.handle_key(clear_vk, false, 0, &actions), (true, false));
+            assert!(!cap.captures_key(clear_vk));
+        }
     }
 
     #[test]

@@ -186,6 +186,7 @@ impl Settings {
                 );
             let inherited = inherited
                 && !(entry.key == "display.frame_generation_guard" && !settings.display.frame_generation_guard)
+                && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
                 && !(legacy
                     && (entry.diagnostic
                         || key.contains('.')

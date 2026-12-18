@@ -271,6 +271,9 @@ pengvin_core::section! {
         #[title = "Heat haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
+        #[title = "Colour filter"]
+        #[help = "Removes the warm yellow-green tint in SDR."]
+        pub colour_filter: bool = false,
         #[title = "Fast shaders"]
         #[help = "Use native re-written shaders."]
         pub fast_shaders: bool = true,
@@ -2525,6 +2528,46 @@ mod tests {
         let top = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(top.upscaler, Upscaler::Title);
         assert!(!top.vsync);
+    }
+
+    #[cfg(feature = "launcher")]
+    #[test]
+    fn experiments_omit_the_inactive_colour_filter_unless_explicitly_requested() {
+        use pengvin_experiments::{Config, Scalar};
+
+        let key = crate::pengvin_menu::shared::COLOUR_FILTER;
+        let mut settings = Settings::default();
+        for (inherited, requested, expected) in [
+            (false, None, None),
+            (true, None, Some(true)),
+            (false, Some(true), Some(true)),
+            (true, Some(false), Some(false)),
+        ] {
+            settings.display.colour_filter = inherited;
+            let mut variant = Config::default();
+            if let Some(value) = requested {
+                variant.set.insert(key.into(), Scalar::Bool(value));
+            }
+            for legacy in [true, false] {
+                let text = settings.measurement(None, &variant, legacy).unwrap();
+                let layer = layer_of(&text).unwrap();
+                assert_eq!(
+                    layer.display.colour_filter, expected,
+                    "inherited={inherited}, requested={requested:?}, legacy={legacy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_the_profile_colour_filter_restores_the_inherited_value() {
+        let key = crate::pengvin_menu::shared::COLOUR_FILTER;
+        let text = "[display]\ncolour_filter = true\n[profile.p.display]\nvsync = true\n";
+        let profile = edited(text, Some("p"), &[(key, Some(&toml::Value::Boolean(false)))]).unwrap();
+        let reset = edited(&profile, Some("p"), &[(key, None)]).unwrap();
+
+        assert!(!resolve_text(&profile, Some("p")).colour_filter);
+        assert!(resolve_text(&reset, Some("p")).colour_filter);
     }
 
     #[test]

@@ -13,6 +13,15 @@ pub(crate) const MODES: [(u32, u32); 5] = [
 
 static LISTED_WIDE: OnceLock<(u32, u32)> = OnceLock::new();
 
+/// The render size over the output size FidelityFX was last patched to, as f32 bits; 0 while it is not.
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The render size over the output size the upscaler renders at, once one is patched in.
+pub fn render_scale() -> Option<f32> {
+    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
 /// The wide output listed in place of the title's 4K mode, once it is.
 pub fn listed_wide() -> Option<(u32, u32)> {
     LISTED_WIDE.get().copied()
@@ -655,6 +664,7 @@ pub unsafe fn apply_upscaler(base: usize, size: usize, preset: Fsr4Preset, upsca
             return false;
         }
     }
+    RENDER_SCALE.store(preset.scale().to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("upscaler: {upscaler:?}, {} ({:.3} of the output)", preset.name(), preset.scale());
     true
 }
@@ -704,6 +714,7 @@ pub fn apply_live_upscaler(base: usize, fsr: Option<Fsr4Preset>) -> bool {
             }
         }
     }
+    RENDER_SCALE.store(fsr.map_or(0, |p| p.scale().to_bits()), std::sync::atomic::Ordering::Relaxed);
     tracing::info!(fsr = fsr.map(Fsr4Preset::name), "upscaler: live switch written");
     true
 }

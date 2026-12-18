@@ -1,7 +1,7 @@
 //! The mip functions run on the stream tick's thread under `g_tex_mip_lock`; the address getter and view writers on any thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -64,12 +64,31 @@ impl Layer {
     };
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     small: Mutex<HashMap<u64, u32>>,
     cpu_read: Mutex<HashSet<u64>>,
     view_images: Mutex<Vec<Box<[u8]>>>,
     ramp: Mutex<HashMap<u64, Arc<[u8]>>>,
+    slot_drop: Box<[AtomicU8]>,
+    texinfo_drop: Mutex<HashMap<usize, u8>>,
+    texinfo_drop_len: AtomicUsize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            small: Mutex::default(),
+            cpu_read: Mutex::default(),
+            view_images: Mutex::default(),
+            ramp: Mutex::default(),
+            slot_drop: (0..=usize::from(u16::MAX))
+                .map(|_| AtomicU8::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            texinfo_drop: Mutex::default(),
+            texinfo_drop_len: AtomicUsize::new(0),
+        }
+    }
 }
 
 pub(crate) struct At {

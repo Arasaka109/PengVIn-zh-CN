@@ -448,6 +448,11 @@ pub(super) const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x48, 0x83, 0xEC, 0x28, 0xB8, 0x0F, 0x08, 0x00, 0x00],
             rip_relative: &[],
         },
+        mip_ready: Function {
+            rva: 0x55C_C120,
+            entry: &[0x48, 0x8B, 0x05, 0xE1, 0x1F, 0x67, 0x04],
+            rip_relative: &[3],
+        },
         ramp_address: CallSite {
             rva: 0x77_A75D,
             bytes: &[0xE8, 0xDE, 0x81, 0x85, 0x04],

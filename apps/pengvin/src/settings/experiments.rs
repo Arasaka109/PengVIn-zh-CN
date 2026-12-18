@@ -13,6 +13,9 @@ pengvin_core::section! {
         pub slot2_demand: Switch = Switch::Auto,
         #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
         pub kept_mb: KeptMb = KeptMb::default(),
+        #[title = "VRAM for streamed data"]
+        #[help = "Uses spare video memory for streamed data even when little system memory is available to the GPU."]
+        pub pager_card: Switch = Switch::Auto,
     }
 }
 
@@ -67,6 +70,7 @@ impl Decision {
 pub struct Decided {
     pub shadow_batch: Decision,
     pub slot2_demand: Decision,
+    pub pager_card: Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard_zero: Option<DiscardZero>,
 }
@@ -96,6 +100,7 @@ impl Decided {
         Self {
             shadow_batch: decide(asked.shadow_batch, shadow_batch),
             slot2_demand: decide(asked.slot2_demand, |_| Decision::later("decided as the title starts, from the card's video memory")),
+            pager_card: decide(asked.pager_card, |_| Decision::on("uses spare VRAM on demand with at least 512 MiB of GTT free")),
             discard_zero: launch.and_then(effective_discard_zero),
         }
     }

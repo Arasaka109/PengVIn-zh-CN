@@ -262,6 +262,8 @@ export global App {
     callback refresh();
     callback open(string);
     callback choose-game();
+    callback add-to-steam(bool);
+    in property <bool> adding-to-steam;
     callback set-switch(string, bool);
     callback set-text(string, string);
     callback set-number(string, float);
@@ -1668,6 +1670,15 @@ component SettingsPage inherits Rectangle {
                                 changed picked => { self.bring-into-view(); }
                                 function bring-into-view() {
                                     if self.picked { scroll.content-y = max(scroll.visible-height - scroll.content-height, min(0px, Ink.space-5 - self.at)); }
+                                }
+                            }
+                            if s.key == "game" && !App.settings-searching: Row {
+                                title: "Add to Steam";
+                                HorizontalLayout { spacing: Ink.space-2;
+                                    Action { label: "Launcher"; enabled: App.free && !App.adding-to-steam;
+                                        activate => { App.add-to-steam(false); } }
+                                    Action { label: "Game"; enabled: App.free && !App.adding-to-steam && s.text != "";
+                                        activate => { App.add-to-steam(true); } }
                                 }
                             }
                         }

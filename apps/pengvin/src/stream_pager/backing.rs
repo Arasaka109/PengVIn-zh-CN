@@ -644,7 +644,7 @@ impl<V: Views> ProviderBacking<V> {
             .filter(|(_, b)| {
                 b.vram && b.live == 0 && !b.stuck && match pressure {
                     Pressure::Drain => true,
-                    Pressure::Tight if !b.used => true,
+                    Pressure::Tight | Pressure::OnDemand if !b.used => true,
                     _ => b.used && b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE),
                 }
             })

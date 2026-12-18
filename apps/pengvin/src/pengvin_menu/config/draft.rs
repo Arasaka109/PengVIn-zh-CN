@@ -171,6 +171,7 @@ rows! {
     SID_VIGNETTE = 48: vignette, set_vignette, bool, display().vignette => super::reset_vignette();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, display().depth_of_field => super::reset_depth_of_field();
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, display().heat_haze => super::reset_heat_haze();
+    SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, display().colour_filter => super::reset_colour_filter();
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, display().tree_lod_distance.get() as f32 => super::reset_tree_lod_distance();
     SID_SHOW_ADVANCED = 77: advanced_graphics, set_advanced_graphics, bool, display().advanced_graphics => super::reset_advanced_graphics();
 }

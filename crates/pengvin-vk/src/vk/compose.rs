@@ -4,8 +4,10 @@ use super::ffi::*;
 use super::image::NativeImage;
 use pengvin_probe::Mutex;
 
+pub mod grade;
 mod hdr;
 mod layers;
+pub(crate) use grade::Grade;
 pub(crate) use layers::Over;
 
 /// What a plane's values are.
@@ -515,6 +517,9 @@ pub(crate) fn copy_shown(
 /// usize`), whether its view is sRGB, and the filter.
 type Pipelines = [[[[[VkPipeline; FILTER_SLOTS]; 2]; 2]; 2]; 2];
 
+/// SDR scene pipelines for the output and intermediate grid, indexed by space, sRGB view and filter.
+type Graded = [[[VkPipeline; FILTER_SLOTS]; 2]; 2];
+
 pub struct Composer {
     ctx: &'static VkContext,
     format: VkFormat,
@@ -524,6 +529,8 @@ pub struct Composer {
     set_layout: VkDescriptorSetLayout,
     layout: VkPipelineLayout,
     pipelines: Pipelines,
+    graded: [Graded; 2],
+    colour_filter: &'static std::sync::atomic::AtomicBool,
     unchanged: VkPipeline,
     combine: VkPipeline,
     staging: Mutex<Grids>,
@@ -576,6 +583,8 @@ impl Composer {
             set_layout: VK_NULL_HANDLE,
             layout: VK_NULL_HANDLE,
             pipelines: [[[[[VK_NULL_HANDLE; FILTER_SLOTS]; 2]; 2]; 2]; 2],
+            graded: [[[[VK_NULL_HANDLE; FILTER_SLOTS]; 2]; 2]; 2],
+            colour_filter: &grade::ENABLED,
             unchanged: VK_NULL_HANDLE,
             combine: VK_NULL_HANDLE,
             staging: Mutex::new(Grids::default()),
@@ -677,9 +686,10 @@ impl Composer {
         vertex: VkShaderModule,
         (space, over, srgb, filter): (Space, bool, bool, Filter),
         format: VkFormat,
+        grade: Option<Grade>,
     ) -> Result<VkPipeline, VkError> {
         let transfer = Transfer::of(space, self.output);
-        let fragment = self.module(&fragment_spirv(srgb, over, filter, transfer))?;
+        let fragment = self.module(&fragment_spirv(srgb, over, filter, transfer, grade))?;
         let pipeline = self.pipeline(vertex, fragment, over, format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         pipeline
@@ -687,6 +697,7 @@ impl Composer {
 
     /// The planes' pipelines onto the grid (`onto` 1), and for SDR onto the target too.
     fn build_planes(&mut self, vertex: VkShaderModule, onto: &[(usize, VkFormat)]) -> Result<(), VkError> {
+        let grade = (self.output == Output::Sdr).then(Grade::asked).flatten();
         for &(at, format) in onto {
             for over in [false, true] {
                 for space in [Space::Srgb, Space::Pq] {
@@ -695,7 +706,11 @@ impl Composer {
                     for &srgb in views {
                         for (i, filter) in plane_filters(self.output == Output::Hdr10).enumerate() {
                             self.pipelines[at][usize::from(over)][space as usize][usize::from(srgb)][i] =
-                                self.plane_pipeline(vertex, (space, over, srgb, filter), format)?;
+                                self.plane_pipeline(vertex, (space, over, srgb, filter), format, None)?;
+                            if !over && grade.is_some() {
+                                self.graded[at][space as usize][usize::from(srgb)][i] =
+                                    self.plane_pipeline(vertex, (space, over, srgb, filter), format, grade)?;
+                            }
                         }
                     }
                 }
@@ -711,7 +726,7 @@ impl Composer {
     /// The planes are drawn onto the linear grid before it is encoded onto the target.
     fn build_hdr10(&mut self, vertex: VkShaderModule) -> Result<(), VkError> {
         self.build_planes(vertex, &[(1, self.grid_format)])?;
-        let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq))?;
+        let fragment = self.module(&fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq, None))?;
         let encode = self.pipeline(vertex, fragment, false, self.format);
         unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, fragment, std::ptr::null()) };
         self.pipelines[0][0][0][0][0] = encode?;
@@ -1079,9 +1094,16 @@ impl Composer {
     fn draw_plane(&self, cmd: VkCommandBuffer, onto: usize, over: bool, plane: &Plane, placed: &Placed) {
         let srgb = plane.space == Space::Srgb && plane.image.format_info.is_srgb;
         let sampling = plane_filter(self.output == Output::Hdr10, plane.image, placed);
+        // Grade the scene before blending the HUD, including when both planes share a scaling grid.
+        let graded = self.graded[onto][plane.space as usize][usize::from(srgb)][sampling];
+        let pipeline = if !over && graded != VK_NULL_HANDLE && self.colour_filter.load(std::sync::atomic::Ordering::Relaxed) {
+            graded
+        } else {
+            self.pipelines[onto][usize::from(over)][plane.space as usize][usize::from(srgb)][sampling]
+        };
         self.draw(
             cmd,
-            self.pipelines[onto][usize::from(over)][plane.space as usize][usize::from(srgb)][sampling],
+            pipeline,
             plane.image.default_view,
             VK_IMAGE_LAYOUT_GENERAL,
             (plane.image.desc.width, plane.image.desc.height),
@@ -1462,7 +1484,8 @@ impl Drop for Composer {
         let (dev, device) = (&self.ctx.dev, self.ctx.device);
         unsafe {
             let pipelines = self.pipelines.into_iter().flatten().flatten().flatten().flatten();
-            for p in pipelines.chain([self.unchanged, self.combine]) {
+            let graded = self.graded.into_iter().flatten().flatten().flatten();
+            for p in pipelines.chain(graded).chain([self.unchanged, self.combine]) {
                 if p != VK_NULL_HANDLE {
                     (dev.destroy_pipeline)(device, p, std::ptr::null());
                 }
@@ -1976,7 +1999,10 @@ pub(crate) fn fragment_spirv(
     over: bool,
     filter: Filter,
     transfer: Transfer,
+    grade: Option<Grade>,
 ) -> Vec<u32> {
+    // The correction is for the bottom plane on an SDR output only: never the HUD drawn over it, never HDR.
+    let grade = grade.filter(|_| !over && transfer.writes_srgb());
     let straight_pq = over && matches!(transfer, Transfer::PqToSdr | Transfer::DecodePq);
     let premultiplied = over && !straight_pq;
     let (mut s, glsl, main, vars) = Spirv::new(spv::FRAGMENT, 4);
@@ -2029,6 +2055,7 @@ pub(crate) fn fragment_spirv(
         decode_knee: splat(&mut s, 0.040_45),
     };
     let hdr = (transfer != Transfer::Sdr).then(|| hdr::HdrTransfer::new(&mut s, glsl, float, vec3));
+    let graded = grade.map(|grade| grade.declare(&mut s, glsl, float, vec3));
     let f0 = s.float(float, 0.0);
     let f1 = s.float(float, 1.0);
     let half = s.float(float, 0.5);
@@ -2072,14 +2099,15 @@ pub(crate) fn fragment_spirv(
     let key_at = s.val(op::ACCESS_CHAIN, vec4_push, &[push, steps[3]]);
     let key = s.val(op::LOAD, vec4, &[key_at]);
     // The key is an sRGB colour: a plane in linear light is keyed by what it shows as SDR.
-    let keyed = |s: &mut Spirv, out: u32| {
+    // `original`: the colour before any correction, so a correction never changes what is keyed.
+    let keyed = |s: &mut Spirv, out: u32, original: u32| {
         let shown = s.val(op::VECTOR_SHUFFLE, vec3, &[out, out, 0, 1, 2]);
         let rgb = match &hdr {
             Some(hdr) if !transfer.writes_srgb() => {
                 let sdr = hdr.linear_to_sdr(s, shown);
                 srgb.encode(s, sdr)
             }
-            _ => shown,
+            _ => original,
         };
         let key_rgb = s.val(op::VECTOR_SHUFFLE, vec3, &[key, key, 0, 1, 2]);
         let tolerance = s.val(op::COMPOSITE_EXTRACT, float, &[key, 3]);
@@ -2131,8 +2159,15 @@ pub(crate) fn fragment_spirv(
             };
             (shown, alpha)
         };
-        let out = s.val(op::COMPOSITE_CONSTRUCT, vec4, &[shown, alpha]);
-        let out = keyed(&mut s, out);
+        let corrected = graded.as_ref().map_or(shown, |graded| {
+            let encoded = s.val(op::EXT_INST, vec3, &[glsl, spv::FCLAMP, shown, zero3, one3]);
+            let linear = srgb.decode(&mut s, encoded);
+            let linear = graded.linear(&mut s, linear);
+            let encoded = srgb.encode(&mut s, linear);
+            graded.encoded(&mut s, encoded)
+        });
+        let out = s.val(op::COMPOSITE_CONSTRUCT, vec4, &[corrected, alpha]);
+        let out = keyed(&mut s, out, shown);
         s.op(op::STORE, &[color, out]);
         s.op(op::RETURN, &[]);
         s.op(op::FUNCTION_END, &[]);
@@ -2457,6 +2492,11 @@ pub(crate) fn fragment_spirv(
     } else {
         mean_linear
     };
+    let corrected = graded.as_ref().map(|graded| {
+        let linear = graded.linear(&mut s, mean_linear);
+        let encoded = srgb.encode(&mut s, linear);
+        graded.encoded(&mut s, encoded)
+    });
     let shown = match totals.excess {
         Some(excess) => {
             let mean_excess = s.val(op::VECTOR_TIMES_SCALAR, vec3, &[excess, per_weight]);
@@ -2465,8 +2505,8 @@ pub(crate) fn fragment_spirv(
         }
         None => mean,
     };
-    let out = s.val(op::COMPOSITE_CONSTRUCT, vec4, &[shown, mean_alpha]);
-    let out = keyed(&mut s, out);
+    let out = s.val(op::COMPOSITE_CONSTRUCT, vec4, &[corrected.unwrap_or(shown), mean_alpha]);
+    let out = keyed(&mut s, out, shown);
     s.op(op::STORE, &[color, out]);
     s.op(op::RETURN, &[]);
     s.op(op::FUNCTION_END, &[]);

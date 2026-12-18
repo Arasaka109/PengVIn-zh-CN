@@ -1290,7 +1290,8 @@ fn literal_sampler_desc(
     if !desc.unnormalized_coordinates {
         // A NaN limit is taken as 15 (clamp would keep the NaN, and the clamp below would panic).
         let most = if max_bias.is_nan() { 15.0 } else { max_bias.clamp(0.0, 15.0) };
-        if guest.bias.abs() > most {
+        let bias = super::lod_bias(&guest);
+        if bias.abs() > most {
             late("LOD bias is clamped");
         }
         let min_lod = f32::from_bits(desc.min_lod_bits);
@@ -1298,7 +1299,7 @@ fn literal_sampler_desc(
             late("maximum LOD is raised to the minimum LOD");
             desc.max_lod_bits = desc.min_lod_bits;
         }
-        desc.mip_lod_bias_bits = canonical_f32_bits(guest.bias.clamp(-most, most));
+        desc.mip_lod_bias_bits = canonical_f32_bits(bias.clamp(-most, most));
         return desc;
     }
     let clamp = |mode| {

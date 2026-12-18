@@ -283,6 +283,7 @@ pub(super) fn mips(memory: &mut Memory) -> Mips {
         wind_levels: function(0x97_82F0),
         rows_from_memory: function(0x404_D770),
         top_detail: function(0x4DE_7DA0),
+        mip_ready: function(0x55C_C120),
         ramp_address: CallSite {
             rva: 0x77_A75D,
             bytes: &[0xE8, 1, 2, 3, 4],

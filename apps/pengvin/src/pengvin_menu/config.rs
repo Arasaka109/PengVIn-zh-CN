@@ -302,6 +302,7 @@ pub(super) fn seed() {
         HDR_MODE.store(shared::hdr_mode_of(display.hdr), Ordering::SeqCst);
         FRAME_START.store(shared::frame_start_index(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(display.vignette);
+        apply_colour_filter(display.colour_filter);
         DEPTH_OF_FIELD.store(display.depth_of_field, Ordering::SeqCst);
         ADVANCED_GRAPHICS.store(display.advanced_graphics, Ordering::SeqCst);
         let boot = Applied {
@@ -988,6 +989,17 @@ pub fn vignette() -> bool { crate::vignette::enabled() }
 pub fn set_vignette(v: bool) {
     crate::vignette::set(v);
     queue(shared::VIGNETTE, Some(v));
+}
+
+/// The Colour Filter takes the title's warm yellow-green tint out of the scene (SDR output only).
+pub fn colour_filter() -> bool { pengvin_gpu::vk::compose::grade::enabled() }
+pub fn set_colour_filter(v: bool) {
+    apply_colour_filter(v);
+    queue(shared::COLOUR_FILTER, Some(v));
+}
+
+pub(crate) fn apply_colour_filter(on: bool) {
+    pengvin_gpu::vk::compose::grade::set(on);
 }
 
 /// The Refresh-Slot Pacing row, `display.refresh_slots`: live, the pacer reads it at its next frame.
@@ -1702,6 +1714,11 @@ fn reset_advanced_graphics() {
 fn reset_depth_of_field() {
     DEPTH_OF_FIELD.store(inherited_settings().display.depth_of_field, Ordering::SeqCst);
     queue::<bool>(shared::DEPTH_OF_FIELD, None);
+}
+
+fn reset_colour_filter() {
+    apply_colour_filter(inherited_settings().display.colour_filter);
+    queue::<bool>(shared::COLOUR_FILTER, None);
 }
 
 fn reset_heat_haze() {

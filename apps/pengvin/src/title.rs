@@ -866,6 +866,10 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     let display = &crate::settings::get().display;
     crate::vignette::set(display.vignette);
+    crate::pengvin_menu::config::apply_colour_filter(display.colour_filter);
+    if display.colour_filter {
+        println!("colour filter  on (SDR only)");
+    }
     match vignette.map(|hook| unsafe { crate::vignette::place(base, hook) }) {
         Some(Ok(())) if !display.vignette => println!("vignette       off"),
         Some(Ok(())) => {}

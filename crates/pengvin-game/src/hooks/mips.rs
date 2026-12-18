@@ -24,6 +24,10 @@ pub struct Mips {
     /// detail a texture's request may ask for, `min(entries - 1, 3)` of the
     /// class its request row names; a code asks for code + 1 levels.
     pub top_detail: Function,
+    /// `tex_mip_slot_is_ready_q(key, slot, code) -> ready` 0x55CC120: whether
+    /// `min(entries, code + 1)` levels are both requested and resident in the
+    /// slot.
+    pub mip_ready: Function,
     /// The two calls inside `tex_colour_ramp_sample_cpu_q` that name texture
     /// memory, made to call ours (the function itself stands): of
     /// `tex_cpu_address_of_q(memory, resource)` and of
@@ -231,6 +235,7 @@ impl Checks for Mips {
             wind_levels,
             rows_from_memory,
             top_detail,
+            mip_ready,
             ramp_address,
             ramp_layout,
             calls: _,
@@ -261,6 +266,7 @@ impl Checks for Mips {
         wind_levels.push(group, "wind_levels", out);
         rows_from_memory.push(group, "rows_from_memory", out);
         top_detail.push(group, "top_detail", out);
+        mip_ready.push(group, "mip_ready", out);
         ramp_address.push(group, "ramp_address", out);
         ramp_layout.push(group, "ramp_layout", out);
     }

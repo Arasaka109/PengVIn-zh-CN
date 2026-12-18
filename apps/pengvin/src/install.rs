@@ -9,6 +9,7 @@ use crate::run::failure::{At, Failure};
 use crate::setup::tool;
 
 pub mod kerosene;
+pub mod steam;
 
 const EXE: &str = "pengvin";
 const ENTRY: &str = "applications/pengvin.desktop";

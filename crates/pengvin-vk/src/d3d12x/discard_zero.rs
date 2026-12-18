@@ -542,7 +542,7 @@ mod tests {
         Class { format, extent: (w, h, 1), mips, layers: 1, layout_after }
     }
 
-    /// The class that needs zeroing: R11G11B10_FLOAT at half the render size, one mip, unordered access after.
+    /// The reflection radiance class that needs zeroing: R11G11B10_FLOAT at half the render size, one mip, unordered access after.
     fn radiance(render: (u32, u32)) -> Class {
         class(26, (render.0 / 2, render.1 / 2), 1, 0x3)
     }
@@ -698,6 +698,39 @@ mod tests {
             assert_eq!(act(full(QUALITY.0)), Act::Skip, "{name}: known before");
             extents.publish(render, output);
             assert!(extents.resolved().is_empty(), "{name} names no class");
+        }
+    }
+
+    #[test]
+    fn the_half_size_pyramid_is_zeroed_at_every_render_size() {
+        let sizes = [
+            BALANCED,
+            // FidelityFX also rounds both render dimensions down to full 16x16 tiles.
+            ((2256, 1264), (3840, 2160)),
+            ((1920, 1072), (3840, 2160)),
+            QUALITY,
+            PERFORMANCE,
+            ((3840, 2160), (3840, 2160)),
+            ((1280, 720), (3840, 2160)),
+            ((1920, 1080), (1920, 1080)),
+            ((3440, 1440), (3440, 1440)),
+            ((2288, 960), (3440, 1440)),
+            ((5120, 1440), (5120, 1440)),
+        ];
+        let mut reversed = built_in().to_vec();
+        reversed.reverse();
+        for rows in [built_in().to_vec(), reversed] {
+            for ((w, h), output) in sizes {
+                let map = resolve(&rows, (w, h), output);
+                for side in [(w / 2, h / 2), ((w / 2).next_multiple_of(16), (h / 2).next_multiple_of(16))] {
+                    let at = map.get(&class(10, side, 4, 0x3)).copied();
+                    assert_eq!(
+                        decide(DiscardZero::Need, at, &DiscardPoison::None),
+                        Act::Zero,
+                        "{side:?} at render {w}x{h} output {output:?}"
+                    );
+                }
+            }
         }
     }
 

@@ -267,8 +267,9 @@ fn start_pool_maker() {
             let started = std::time::Instant::now();
             let vram = super::ledger::on();
             if vram {
-                pager_vram::refresh_budget();
-                start_vram_reclaimer(runtime);
+                let pager_card = crate::settings::decided().pager_card.is_on();
+                pager_vram::refresh_budget(pager_card);
+                start_vram_reclaimer(runtime, pager_card);
             }
             let mut grown = [0usize; 2];
             let mut stopped = [false; 2];
@@ -328,7 +329,7 @@ const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 
-fn start_vram_reclaimer(runtime: &'static Runtime) {
+fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-reclaim".into())
         .spawn(move || {
@@ -341,7 +342,7 @@ fn start_vram_reclaimer(runtime: &'static Runtime) {
                 if prev_pressure != Pressure::Open {
                     pager_vram::release_free_slabs(0, usize::MAX);
                 }
-                let pressure = pager_vram::refresh_budget();
+                let pressure = pager_vram::refresh_budget(pager_card);
                 prev_pressure = pressure;
                 let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;

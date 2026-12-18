@@ -43,6 +43,7 @@ pub const BLOCK: usize = 2 << 20;
 pub const SLAB: usize = 64 << 20;
 const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
+const GTT_BIND_FLOOR: u64 = 512 << 20;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
 /// Minimum evicted VRAM before `Pressure::Drain` evicts slabs (matches `slot_map`'s threshold).
@@ -54,30 +55,60 @@ const STAGING_MIN: u64 = 4 << 20;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pressure {
     Open,
+    OnDemand,
     #[default]
     Tight,
     Drain,
 }
 
 #[derive(Default)]
+struct Growth {
+    paused: bool,
+    recovering: Option<Instant>,
+}
+
+impl Growth {
+    fn limit(&mut self, now: Instant, room: u64) -> u64 {
+        if room < BLOCK as u64 || (self.paused && room / GROWTH <= 2) {
+            self.paused = true;
+            self.recovering = None;
+            return 0;
+        }
+        if self.paused {
+            let since = *self.recovering.get_or_insert(now);
+            if now.duration_since(since) < Duration::from_secs(1) {
+                return 0;
+            }
+            self.paused = false;
+        }
+        if self.recovering.is_some_and(|t| now.duration_since(t) < Duration::from_secs(3)) {
+            return room.min(GROWTH);
+        }
+        self.recovering = None;
+        room
+    }
+}
+
+#[derive(Default)]
 struct Budget {
     pressure: Pressure,
     sampled: Option<Instant>,
-    recovering: Option<Instant>,
+    preallocation: Growth,
+    placement: Growth,
     above_floor: bool,
     ceiling: u64,
     retain: u64,
 }
 
 impl Budget {
-    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64) {
+    fn update(&mut self, now: Instant, sample: BudgetSample, heap: Option<PagerHeap>, issued: u64, pager_card: bool) {
         let previous = self.sampled.replace(now);
-        let cold = previous.is_none();
         let recently_above = std::mem::take(&mut self.above_floor)
             && previous.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200));
         self.ceiling = issued;
         self.retain = 0;
         let gtt_tight = sample.gtt_deficit() != 0;
+        let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.evicted_vram >= EVICTED_DRAIN), |heap| {
             let free = if sample.vram_total == 0 {
                 heap.free
@@ -97,14 +128,9 @@ impl Budget {
                 && free.saturating_sub(sample.evicted_vram) < floor;
             (if free < floor { 0 } else { room }, urgent, evicting)
         });
-        if urgent || evicting {
-            self.pressure = Pressure::Drain;
-            self.recovering = None;
-            return;
-        }
         if gtt_tight
             && sample.gtt_total <= 16 << 30
-            && sample.gtt_total.saturating_sub(sample.gtt_used) >= REUSE_HEADROOM
+            && gtt_free >= REUSE_HEADROOM
             && sample.vram_total >= 11 << 30
             && sample.evicted_vram == 0
             && room >= REUSE_HEADROOM + GROWTH
@@ -112,28 +138,21 @@ impl Budget {
         {
             self.retain = issued.min(REUSE_LIMIT.saturating_sub(issued)) / GROWTH * GROWTH;
         }
-        let restart = !cold && self.pressure != Pressure::Open;
-        if room < BLOCK as u64
-            || sample.evicted_vram != 0
-            || gtt_tight
-            || (restart && room / GROWTH <= 2)
-        {
-            self.pressure = Pressure::Tight;
-            self.recovering = None;
-            return;
-        }
-        if restart {
-            self.pressure = Pressure::Tight;
-            let since = *self.recovering.get_or_insert(now);
-            if now.duration_since(since) < Duration::from_secs(1) {
-                return;
-            }
-        }
-        self.pressure = Pressure::Open;
-        if self.recovering.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3)) {
-            self.recovering = None;
-        }
-        self.ceiling += if self.recovering.is_some() { room.min(GROWTH) } else { room };
+        let room = if sample.evicted_vram == 0 { room } else { 0 };
+        let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
+        let can_bind = pager_card && (!gtt_tight || gtt_free >= GTT_BIND_FLOOR);
+        let place = self.placement.limit(now, if can_bind { room } else { 0 });
+        self.pressure = if urgent || evicting {
+            Pressure::Drain
+        } else if preallocate != 0 {
+            self.ceiling += preallocate;
+            Pressure::Open
+        } else if place != 0 {
+            self.ceiling += place;
+            Pressure::OnDemand
+        } else {
+            Pressure::Tight
+        };
     }
 
     fn admits(&self, after: u64) -> bool {
@@ -676,12 +695,12 @@ pub enum Bind {
     Refused,
 }
 
-pub fn refresh_budget() -> Pressure {
+pub fn refresh_budget(pager_card: bool) -> Pressure {
     let issued = store(|s| s.issued);
     let sample = crate::d3d12x::slot_map::refresh_budget();
     let heap = crate::um::pager_heap();
     store(|s| {
-        s.budget.update(Instant::now(), sample, heap, issued);
+        s.budget.update(Instant::now(), sample, heap, issued, pager_card);
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
@@ -1624,15 +1643,15 @@ mod tests {
         ];
         for (name, free_mib, evicted_mib, want) in cases {
             let mut b = Budget::default();
-            b.update(now, sample(evicted_mib), heap(free_mib), 0);
+            b.update(now, sample(evicted_mib), heap(free_mib), 0, false);
             assert_eq!(b.pressure, want, "case: {name}");
         }
 
         // A slab came back, but the kernel still reports the same 128 MiB evicted.
         let mut b = Budget::default();
-        b.update(now, sample(128), heap(640), 0);
+        b.update(now, sample(128), heap(640), 0, false);
         assert_eq!(b.pressure, Pressure::Drain);
-        b.update(now, sample(128), heap(704), 0);
+        b.update(now, sample(128), heap(704), 0, false);
         assert_eq!(b.pressure, Pressure::Tight);
         assert!(!b.admits(BLOCK as u64));
     }

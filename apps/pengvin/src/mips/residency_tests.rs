@@ -756,8 +756,140 @@ fn the_top_detail_is_the_titles_less_the_levels_texture_detail_drops() {
             put::<u32>(class, key);
             put::<u32>(class + 4, 0x0300_0000 | entries);
         }
-        set_texture_detail(drop);
-        assert_eq!(top_detail_with(&t, request), want, "entries {entries} big {big} group {group} drop {drop}");
+        assert_eq!(
+            top_detail_with(&t, request, drop),
+            want,
+            "entries {entries} big {big} group {group} drop {drop}",
+        );
     }
-    set_texture_detail(0);
+}
+
+#[test]
+fn mip_ready_clamps_only_slots_lowered_by_top_detail() {
+    let mut memory = Memory::new();
+    let t = fake::at_over(fake::mips(&mut memory));
+    let slots = memory.alloc(16 * 8);
+    let (row, index) = (0x12u32, 0x34u32);
+    let texinfos = memory.alloc(8 * (index as usize + 1));
+    let slot_index = 3u16;
+    let slot_addr = slots + 16 * usize::from(slot_index);
+    // (class index, entries in d1, big key adds one, request group, req, res, code, drop, ready)
+    let cases: [(usize, u32, bool, u32, u8, u8, u8, u8, u8); 23] = [
+        // Full detail (drop = 0): exact title behavior.
+        (5, 4, false, 5, 4, 4, 3, 0, 1),
+        (5, 4, false, 5, 3, 3, 3, 0, 0),
+        (5, 4, false, 5, 4, 3, 3, 0, 0),
+        (5, 4, false, 5, 3, 4, 3, 0, 0),
+        (5, 4, false, 5, 3, 3, 2, 0, 1),
+        (5, 3, true, 5, 3, 3, 3, 0, 0),
+        (5, 3, true, 5, 4, 4, 3, 0, 1),
+        // Half detail (drop = 1) on lowered group (5): caps at 3 levels, never stalls on 4.
+        (5, 4, false, 5, 3, 3, 3, 1, 1),
+        (5, 4, false, 5, 2, 2, 3, 1, 0),
+        (5, 4, false, 5, 3, 2, 3, 1, 0),
+        (5, 3, true, 5, 3, 3, 3, 1, 1),
+        (5, 6, false, 5, 3, 3, 3, 1, 1),
+        (5, 2, false, 5, 1, 1, 1, 1, 1),
+        (5, 2, false, 5, 0, 0, 1, 1, 0),
+        // Quarter detail (drop = 2) on lowered group (5): caps at 2 levels; 1-entry still needs 1.
+        (5, 4, false, 5, 2, 2, 3, 2, 1),
+        (5, 4, false, 5, 1, 1, 3, 2, 0),
+        (5, 1, false, 5, 1, 1, 3, 2, 1),
+        // Zero entries: always ready regardless of drop.
+        (5, 0, false, 5, 0, 0, 3, 1, 1),
+        // Non-lowered groups (0, 1, 4, 7) keep full detail and must NOT report early-ready.
+        (2, 4, false, 0, 4, 3, 3, 1, 0),
+        (2, 4, false, 0, 4, 4, 3, 1, 1),
+        (3, 4, false, 1, 3, 3, 3, 2, 0),
+        (4, 4, false, 4, 3, 3, 3, 1, 0),
+        (6, 4, false, 7, 2, 2, 3, 2, 0),
+    ];
+    // SAFETY: the tests' title memory: slot table pointer, request row, texinfo, slot, class.
+    unsafe {
+        put::<usize>(t.m.globals.slots, slots);
+        put::<usize>(t.m.globals.request_rows + 8 * row as usize, texinfos);
+    }
+    for (class_idx, entries, big, group, req, res, code, drop, want) in cases {
+        let key = if big { 0x1000_0000 } else { 0 } | (class_idx as u32);
+        let request = group << 29 | row << 15 | index;
+        // SAFETY: as above.
+        unsafe {
+            let texinfo = texinfos + 8 * index as usize;
+            put::<u32>(texinfo, key);
+            put::<u16>(texinfo + 6, slot_index);
+            let class = t.m.globals.classes + 56 * class_idx;
+            put::<u32>(class, key);
+            put::<u32>(class + 4, 0x0300_0000 | entries);
+            put::<u8>(slot_addr + 12, req);
+            put::<u8>(slot_addr + 14, res);
+        }
+        top_detail_with(&t, request, drop);
+        assert_eq!(
+            mip_ready_with(&t, key, slot_index, code),
+            want,
+            "class {class_idx} entries {entries} big {big} group {group} req {req} res {res} code {code} drop {drop}",
+        );
+    }
+}
+
+#[test]
+fn mip_ready_preserves_settled_drop_across_detail_rise_and_clears_on_re_eval_or_free() {
+    let mut s = scene(ClassImage::default());
+    let (row, index) = (0x04u32, 0x00u32);
+    let key = 3u32;
+    let slot_index = 1u16;
+    let request = LOWERED_GROUP << 29 | row << 15 | index;
+
+    // SAFETY: the tests' title memory: request row pointing to scene's texinfo, initially unassigned (slot 0).
+    unsafe {
+        put::<usize>(s.t.m.globals.request_rows + 8 * row as usize, s.texinfo);
+        put::<u16>(s.texinfo + 6, 0);
+    }
+
+    // 1. Lowered while slot is unassigned (texinfo + 6 == 0): drop is queued by texinfo.
+    assert_eq!(top_detail_with(&s.t, request, 1), 2);
+    assert_eq!(s.t.slot_drop(slot_index), 0, "not yet bound to slot 1");
+
+    // 2. Slot 1 is acquired and residency_update runs: drop carries onto slot 1.
+    // SAFETY: texinfo + 6 within scene's texinfo.
+    unsafe {
+        put::<u16>(s.texinfo + 6, slot_index);
+    }
+    let _placed = creating();
+    let (j, _) = job(&mut s, &[(3u64 << 61, 0)], 0);
+    update(&s.t, j).unwrap();
+    s.slot.set_requested(3);
+    s.slot.set_resident(3);
+
+    // 3. Even when global detail is full (0), settled slot still reports ready at 3 levels.
+    assert_eq!(
+        mip_ready_with(&s.t, key, slot_index, 3),
+        1,
+        "settled slot lowered under half stays ready after detail rises to full",
+    );
+
+    // 4. Once top_detail re-evaluates the request under full (drop = 0), slot demands all 4 levels.
+    assert_eq!(top_detail_with(&s.t, request, 0), 3);
+    assert_eq!(
+        mip_ready_with(&s.t, key, slot_index, 3),
+        0,
+        "re-evaluated slot under full waits for level 4",
+    );
+    s.slot.set_requested(4);
+    s.slot.set_resident(4);
+    assert_eq!(mip_ready_with(&s.t, key, slot_index, 3), 1);
+
+    // 5. Re-lower to quarter (drop = 2), then free the slot: slot reuse must not inherit drop = 2.
+    assert_eq!(top_detail_with(&s.t, request, 2), 1);
+    s.slot.set_requested(2);
+    s.slot.set_resident(2);
+    assert_eq!(mip_ready_with(&s.t, key, slot_index, 3), 1);
+    let tex = texture(0);
+    s.slot.set_texture(tex);
+    slot_free_memory_with(&s.t, s.texinfo, s.slot.0);
+    assert_eq!(
+        mip_ready_with(&s.t, key, slot_index, 3),
+        0,
+        "freed slot clears recorded drop before reuse",
+    );
 }

@@ -61,6 +61,7 @@ pub const VIGNETTE: &str = "display.vignette";
 pub const ADVANCED_GRAPHICS: &str = "display.advanced_graphics";
 pub const DEPTH_OF_FIELD: &str = "display.depth_of_field";
 pub const HEAT_HAZE: &str = "display.heat_haze";
+pub const COLOUR_FILTER: &str = "display.colour_filter";
 pub const TREE_LOD: &str = "display.tree_lod_distance";
 pub const REFRESH_SLOTS: &str = "display.refresh_slots";
 pub const PERF_HUD: &str = "display.perf_hud";
@@ -108,6 +109,7 @@ pub const KEYS: &[&str] = &[
     RAY_TRACED[2],
     SMALL_OBJECTS,
     HEAT_HAZE,
+    COLOUR_FILTER,
     LOD_SCALE,
     GRASS_LOD,
     MOTION_BLUR,

@@ -218,6 +218,17 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, reset) == 228);
 };
 
+/// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
+/// on its own thread, while the pass is recorded later on another: one pass can read the count before it moves and
+/// the next after it has moved twice. Asking for exactly one apart threw the history away many times a second, and
+/// the indirect light jumped brighter with each reset and settled again over seconds.
+const FRAME_JITTER: u64 = 2;
+
+/// Whether a pass at frame count `next` can take on the history of the pass at `last`.
+fn follows(last: u64, next: u64) -> bool {
+    next.checked_sub(last).is_some_and(|gap| gap <= FRAME_JITTER)
+}
+
 struct Camera {
     number: u64,
     basis: [[f32; 3]; 4],
@@ -391,7 +402,7 @@ impl Inputs {
         }
         let last = last.filter(|p| {
             let delta = std::array::from_fn(|i| p.basis[0][i] - position[i]);
-            p.number.checked_add(1) == Some(curr.number)
+            follows(p.number, curr.number)
                 && (curr.near / p.near - 1.0).abs() < 0.01
                 && (curr.far / p.far - 1.0).abs() < 0.01
                 && dot(delta, delta) < 25.0
@@ -553,6 +564,25 @@ pub(crate) fn record(
             effect.previous = None;
             *measurement = None;
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follows;
+
+    #[test]
+    fn history_tolerates_frame_counter_jitter_but_rejects_gaps_and_rewinds() {
+        for (last, next, keep) in [
+            (1725, 1725, true),
+            (1725, 1726, true),
+            (1725, 1727, true),
+            (1725, 1728, false),
+            (1725, 1724, false),
+            (u64::MAX, 0, false),
+        ] {
+            assert_eq!(follows(last, next), keep, "{last} to {next}");
         }
     }
 }

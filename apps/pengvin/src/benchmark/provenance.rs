@@ -46,6 +46,8 @@ pub(crate) enum MenuGraphics {
         vignette: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heat_haze: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colour_filter: Option<bool>,
         depth_of_field: bool,
         /// The live graphics rows (Texture Detail, Ray Tracing with its parts off, the geometry rows); exports from
         /// before them have none.
@@ -87,6 +89,7 @@ impl MenuGraphics {
                 .then(config::tree_lod_distance),
             vignette: config::vignette(),
             heat_haze: crate::heat_haze::available().then(crate::heat_haze::enabled),
+            colour_filter: Some(config::colour_filter()),
             depth_of_field: crate::title::depth_of_field_active(),
             texture_detail: Some(config::texture_detail()),
             ray_tracing: Some(config::ray_tracing()),
@@ -448,6 +451,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_regeneration"
         | "display.vignette"
         | "display.heat_haze"
+        | "display.colour_filter"
         | "display.depth_of_field"
         | "display.fast_shaders"
         | "display.hud"

@@ -966,13 +966,21 @@ fn compose_shaders_valid() {
                 for filter in plane_filters(grid) {
                     all.push((
                         format!("fragment {transfer:?} srgb={srgb_view} over={over} filter={filter:?}"),
-                        fragment_spirv(srgb_view, over, filter, transfer),
+                        fragment_spirv(srgb_view, over, filter, transfer, None),
                     ));
+                    // The corrected bottom planes of an SDR target.
+                    if !over && !grid {
+                        let grade = super::compose::grade::Grade::new(super::compose::grade::Asked::DEFAULT);
+                        all.push((
+                            format!("fragment {transfer:?} srgb={srgb_view} corrected filter={filter:?}"),
+                            fragment_spirv(srgb_view, over, filter, transfer, grade),
+                        ));
+                    }
                 }
             }
         }
     }
-    all.push(("fragment EncodePq".to_string(), fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq)));
+    all.push(("fragment EncodePq".to_string(), fragment_spirv(false, false, Filter::Bilinear, Transfer::EncodePq, None)));
     for (name, words) in &all {
         assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
     }

@@ -8,7 +8,7 @@ use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64, rva_if_image}
 use super::shared;
 use super::sys;
 use pengvin_hle::{SettingsAcceptPress, SettingsAcceptTarget};
-use pengvin_loader::mods::{ConfigKind, ModHotkeyRow};
+use pengvin_loader::mods::{ConfigKind, ModConfigRow, ModHotkeyRow, ModSettingsSection};
 use pengvin_loader::script_hook::{BenchmarkAvailability, benchmark_availability};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
@@ -137,6 +137,10 @@ const H_MOD_TEXT_BASE: u32 = 0x505c_0000;
 const SID_MOD_CONFIG_BASE: u32 = 0x4000_0000;
 const ACT_MOD_BUTTON_BASE: u32 = 0x505d_0000;
 const ACT_MOD_HOTKEY_BASE: u32 = 0x505e_0000;
+const ACT_MOD_NAV_BACK: u32 = 0x505f_0001;
+const ACT_MOD_NAV_CONFLICTS: u32 = 0x505f_0002;
+const ACT_MOD_NAV_OPEN_BASE: u32 = 0x505f_1000;
+const H_MOD_HOTKEY_TITLE_BASE: u32 = 0x5060_0000;
 
 const H_TAB_GENERAL: u32 = 0x5056_0002;
 const H_TAB_DISPLAY: u32 = 0x5056_0001;
@@ -266,6 +270,8 @@ const H_OPT_AIM_SENS: u32 = 0x5056_0469;
 const H_DESC_AIM_SENS: u32 = 0x5056_046a;
 const H_OPT_REFRESH_SLOTS: u32 = 0x5056_046b;
 const H_DESC_REFRESH_SLOTS: u32 = 0x5056_046c;
+const H_OPT_COLOUR_FILTER: u32 = 0x5056_046d;
+const H_DESC_COLOUR_FILTER: u32 = 0x5056_046e;
 const H_OPT_TRIGGER_STRENGTH: u32 = 0x5056_0471;
 const H_DESC_TRIGGER_STRENGTH: u32 = 0x5056_0472;
 const H_OPT_RUMBLE_STRENGTH: u32 = 0x5056_0473;
@@ -442,6 +448,8 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_DESC_DOF, b"Blurs objects outside the camera's focus.\0"),
     (H_OPT_HEAT_HAZE, b"Heat Haze\0"),
     (H_DESC_HEAT_HAZE, b"Controls the atmospheric distortion caused by hot air.\0"),
+    (H_OPT_COLOUR_FILTER, b"Colour Filter\0"),
+    (H_DESC_COLOUR_FILTER, b"Removes the warm yellow-green tint in SDR.\0"),
     (H_OPT_TEX_DETAIL, b"Texture Detail\0"),
     (H_DESC_TEX_DETAIL, b"Lower settings use less video memory.\0"),
     (H_OPT_RAY_TRACING, b"Ray Tracing\0"),
@@ -607,6 +615,60 @@ fn mod_hotkey_action_id(action_hash: u32) -> Option<u32> {
     ((action_hash & 0xffff_0000) == ACT_MOD_HOTKEY_BASE).then_some(action_hash & 0xffff)
 }
 
+fn mod_hotkey_title_hash(action_id: u32) -> u32 {
+    H_MOD_HOTKEY_TITLE_BASE | (action_id & 0xffff)
+}
+
+fn mod_hotkey_title_action_id(hash: u32) -> Option<u32> {
+    ((hash & 0xffff_0000) == H_MOD_HOTKEY_TITLE_BASE).then_some(hash & 0xffff)
+}
+
+/// Allocates a distinct C-string per `(action_id, text)` pair so two hotkey rows sharing identical
+/// formatted text still have distinct pointers and never leak across repeated menu opens.
+fn mod_hotkey_cstr(action_id: u32, text: &str) -> &'static [u8] {
+    let clean = if text.as_bytes().contains(&0) {
+        text.replace('\0', "")
+    } else {
+        text.to_owned()
+    };
+    let mut cache = MOD_HOTKEY_CSTRS.lock().unwrap_or_else(|e| e.into_inner());
+    *cache
+        .entry((action_id, clean.clone()))
+        .or_insert_with(|| leak_cstr(clean))
+}
+
+fn mod_hotkey_title_bytes(hash: u32) -> Option<&'static [u8]> {
+    let action_id = mod_hotkey_title_action_id(hash)?;
+    let titles = MOD_HOTKEY_TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    titles.get(&action_id).copied()
+}
+
+fn mod_nav_open_hash(idx: usize) -> u32 {
+    ACT_MOD_NAV_OPEN_BASE | ((idx as u32) & 0x0fff)
+}
+
+fn mod_nav_open_index(action_hash: u32) -> Option<usize> {
+    ((action_hash & 0xffff_f000) == ACT_MOD_NAV_OPEN_BASE).then_some((action_hash & 0x0fff) as usize)
+}
+
+fn current_mods_view() -> ModsView {
+    MODS_VIEW
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default()
+}
+
+fn set_mods_view(view: ModsView) {
+    if let Ok(mut guard) = MODS_VIEW.lock() {
+        *guard = view;
+    }
+}
+
+fn in_mods_subview() -> bool {
+    ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
+        && !matches!(current_mods_view(), ModsView::Root)
+}
+
 fn clamp_i64_to_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
@@ -651,19 +713,23 @@ fn mod_config_kind(sid: u32) -> Option<ConfigKind> {
         .map(|cfg| cfg.kind)
 }
 
-fn format_mod_hotkey_title(hk: &ModHotkeyRow) -> String {
+fn format_mod_hotkey_title_with_prefix(mod_prefix: Option<&str>, hk: &ModHotkeyRow) -> String {
+    let name = match mod_prefix {
+        Some(prefix) => format!("{prefix}: {}", hk.label),
+        None => hk.label.clone(),
+    };
     if hk.capturing {
-        format!("{}  —  Press a key...", hk.label)
+        format!("{name}  —  Press a key...")
     } else if !hk.conflicts.is_empty() {
-        format!("{}  —  {} [Conflict]", hk.label, hk.combined_display)
+        format!("{name}  —  {} [Conflict]", hk.combined_display)
     } else {
-        format!("{}  —  {}", hk.label, hk.combined_display)
+        format!("{name}  —  {}", hk.combined_display)
     }
 }
 
 fn format_mod_hotkey_desc(hk: &ModHotkeyRow) -> String {
     if hk.capturing {
-        return "Press a key combo or gamepad buttons. Esc cancels, Backspace clears.".to_owned();
+        return "Press a key combo or gamepad buttons. Esc cancels, Backspace or Delete unbinds.".to_owned();
     }
     let mut parts = Vec::new();
     let desc = hk.description.trim();
@@ -674,12 +740,423 @@ fn format_mod_hotkey_desc(hk: &ModHotkeyRow) -> String {
     if !hk.conflicts.is_empty() {
         parts.push(format!("Conflicts with: {}", hk.conflicts.join(", ")));
     }
-    parts.push("Select to rebind.".to_owned());
+    parts.push("Select to rebind. While capturing, Backspace or Delete unbinds.".to_owned());
     parts.join("\n")
+}
+
+fn peek_cstr_bytes(addr: usize, max_len: usize) -> Option<Vec<u8>> {
+    if addr < 0x10000 || max_len == 0 {
+        return None;
+    }
+    let first_page_rem = 4096 - (addr & 0xfff);
+    let first_chunk = max_len.min(first_page_rem);
+    let mut buf = sys::peek(addr, first_chunk)?;
+    if buf.contains(&0) || first_chunk >= max_len {
+        return Some(buf);
+    }
+    if let Some(rest) = sys::peek(addr + first_chunk, max_len - first_chunk) {
+        buf.extend_from_slice(&rest);
+    }
+    Some(buf)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModConfigKindShape {
+    Bool,
+    Int { min: i64, max: i64, step: i64 },
+    Float { min_bits: u64, max_bits: u64, step_bits: u64 },
+    Choice { options: Vec<String> },
+    Button,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModConfigShape {
+    id: u32,
+    label: String,
+    description: String,
+    kind: ModConfigKindShape,
+}
+
+impl ModConfigShape {
+    fn from_row(cfg: &ModConfigRow) -> Self {
+        let kind = match &cfg.kind {
+            ConfigKind::Bool { .. } => ModConfigKindShape::Bool,
+            ConfigKind::Int { min, max, step, .. } => ModConfigKindShape::Int {
+                min: *min,
+                max: *max,
+                step: *step,
+            },
+            ConfigKind::Float { min, max, step, .. } => ModConfigKindShape::Float {
+                min_bits: min.to_bits(),
+                max_bits: max.to_bits(),
+                step_bits: step.to_bits(),
+            },
+            ConfigKind::Choice { options, .. } => ModConfigKindShape::Choice {
+                options: options.clone(),
+            },
+            ConfigKind::Button => ModConfigKindShape::Button,
+        };
+        Self {
+            id: cfg.id,
+            label: cfg.label.clone(),
+            description: cfg.description.clone(),
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ModsSubviewSnapshot {
+    #[default]
+    Root,
+    Conflicts {
+        hotkey_ids: Vec<u32>,
+    },
+    Mod {
+        mod_id: String,
+        mod_name: String,
+        hotkey_ids: Vec<u32>,
+        configs: Vec<ModConfigShape>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModsDirtyAction {
+    FullRefresh,
+    SyncInPlace,
+}
+
+fn decide_mods_dirty_action(
+    snapshot: &ModsSubviewSnapshot,
+    sections: &[ModSettingsSection],
+) -> ModsDirtyAction {
+    match snapshot {
+        ModsSubviewSnapshot::Root => ModsDirtyAction::FullRefresh,
+        ModsSubviewSnapshot::Conflicts { hotkey_ids } => {
+            if sections.is_empty() {
+                return ModsDirtyAction::FullRefresh;
+            }
+            let mut existing_ids: BTreeSet<u32> = BTreeSet::new();
+            let mut conflicting_ids: BTreeSet<u32> = BTreeSet::new();
+            for section in sections {
+                for hk in &section.hotkeys {
+                    existing_ids.insert(hk.id);
+                    if !hk.conflicts.is_empty() {
+                        conflicting_ids.insert(hk.id);
+                    }
+                }
+            }
+            let displayed: BTreeSet<u32> = hotkey_ids.iter().copied().collect();
+            if hotkey_ids.iter().any(|id| !existing_ids.contains(id))
+                || conflicting_ids.iter().any(|id| !displayed.contains(id))
+            {
+                ModsDirtyAction::FullRefresh
+            } else {
+                ModsDirtyAction::SyncInPlace
+            }
+        }
+        ModsSubviewSnapshot::Mod {
+            mod_id,
+            mod_name,
+            hotkey_ids,
+            configs,
+        } => {
+            let Some(section) = sections.iter().find(|s| s.mod_id == *mod_id) else {
+                return ModsDirtyAction::FullRefresh;
+            };
+            if section.mod_name != *mod_name {
+                return ModsDirtyAction::FullRefresh;
+            }
+            let current_hotkeys: Vec<u32> = section.hotkeys.iter().map(|hk| hk.id).collect();
+            if current_hotkeys != *hotkey_ids {
+                return ModsDirtyAction::FullRefresh;
+            }
+            let current_configs: Vec<ModConfigShape> =
+                section.configs.iter().map(ModConfigShape::from_row).collect();
+            if current_configs != *configs {
+                return ModsDirtyAction::FullRefresh;
+            }
+            ModsDirtyAction::SyncInPlace
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotkeyTitleNode {
+    node: usize,
+    row_container: Option<usize>,
+    action_id: u32,
+}
+
+fn note_hotkey_node(
+    nodes: &mut Vec<HotkeyTitleNode>,
+    node: usize,
+    row_container: Option<usize>,
+    action_id: Option<u32>,
+) {
+    match (nodes.iter().position(|entry| entry.node == node), action_id) {
+        (Some(at), Some(action_id)) => {
+            nodes[at].action_id = action_id;
+            if row_container.is_some() {
+                nodes[at].row_container = row_container;
+            }
+        }
+        (Some(at), None) => {
+            nodes.remove(at);
+        }
+        (None, Some(action_id)) => {
+            if nodes.len() >= 128 {
+                nodes.drain(0..32);
+            }
+            nodes.push(HotkeyTitleNode {
+                node,
+                row_container,
+                action_id,
+            });
+        }
+        (None, None) => {}
+    }
+}
+
+fn row_matches_text(row: &ModHotkeyRowState, text: &str) -> bool {
+    row.known_cstrs
+        .iter()
+        .any(|c| c.strip_suffix(b"\0") == Some(text.as_bytes()))
+}
+
+fn resolve_mod_hotkey_node(
+    rows: &[ModHotkeyRowState],
+    nodes: &mut Vec<HotkeyTitleNode>,
+    node: usize,
+    row_container: Option<usize>,
+    text_addr: usize,
+    text: &str,
+) -> Option<(u32, Option<&'static [u8]>)> {
+    // 1. Exact pointer identity from per-action `mod_hotkey_cstr` (immune to duplicate labels).
+    let ptr_match = rows.iter().find(|r| {
+        r.known_cstrs
+            .iter()
+            .any(|c| c.as_ptr() as usize == text_addr)
+    });
+
+    let matched_row = if let Some(row) = ptr_match {
+        Some(row)
+    } else {
+        // 2. Existing binding on this node (or another text node inside the same row container)
+        //    as long as the incoming text still belongs to that row.
+        let existing_action = nodes
+            .iter()
+            .find(|entry| {
+                entry.node == node
+                    || (row_container.is_some() && entry.row_container == row_container)
+            })
+            .map(|entry| entry.action_id);
+        let kept = existing_action.and_then(|aid| {
+            rows.iter()
+                .find(|r| r.action_id == aid && row_matches_text(r, text))
+        });
+        if let Some(row) = kept {
+            Some(row)
+        } else {
+            let matching: Vec<&ModHotkeyRowState> = rows
+                .iter()
+                .filter(|r| row_matches_text(r, text))
+                .collect();
+            if matching.is_empty() {
+                // Node is showing a non-hotkey label (recycled widget): release any stale claim.
+                note_hotkey_node(nodes, node, None, None);
+                return None;
+            }
+            if matching.len() == 1 {
+                Some(matching[0])
+            } else {
+                // Duplicate-label rows: claim the first matching row not already owned by another
+                // node/row container. If every duplicate is already owned elsewhere, refuse to
+                // guess so another row's capture text is never mirrored here.
+                let is_claimed_elsewhere = |action_id: u32| {
+                    nodes.iter().any(|entry| {
+                        entry.action_id == action_id
+                            && entry.node != node
+                            && (row_container.is_none() || entry.row_container != row_container)
+                    })
+                };
+                matching
+                    .into_iter()
+                    .find(|r| !is_claimed_elsewhere(r.action_id))
+            }
+        }
+    }?;
+
+    note_hotkey_node(nodes, node, row_container, Some(matched_row.action_id));
+    let override_cstr = (matched_row.current_cstr.strip_suffix(b"\0") != Some(text.as_bytes()))
+        .then_some(matched_row.current_cstr);
+    Some((matched_row.action_id, override_cstr))
+}
+
+fn sync_mod_hotkeys_in_place() {
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) != TAB_MODS_ID {
+        return;
+    }
+    let sections = pengvin_loader::mods::settings_sections();
+    sync_mod_hotkeys_in_place_with_sections(&sections);
+}
+
+fn sync_mod_hotkeys_in_place_with_sections(sections: &[ModSettingsSection]) {
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) != TAB_MODS_ID {
+        return;
+    }
+    let mut by_id: BTreeMap<u32, &ModHotkeyRow> = BTreeMap::new();
+    for section in sections {
+        for hk in &section.hotkeys {
+            by_id.insert(hk.id, hk);
+        }
+    }
+
+    let mut dirty_actions: BTreeSet<u32> = BTreeSet::new();
+    let mut updated_titles: Vec<(u32, &'static [u8])> = Vec::new();
+    if let Ok(mut rows) = ACTIVE_MOD_HOTKEY_ROWS.lock() {
+        for row in rows.iter_mut() {
+            if let Some(hk) = by_id.get(&row.action_id) {
+                let new_title = format_mod_hotkey_title_with_prefix(row.mod_prefix.as_deref(), hk);
+                let new_cstr = mod_hotkey_cstr(row.action_id, &new_title);
+                updated_titles.push((row.action_id, new_cstr));
+                if row.current_cstr != new_cstr {
+                    row.current_cstr = new_cstr;
+                    if !row.known_cstrs.contains(&new_cstr) {
+                        row.known_cstrs.push(new_cstr);
+                    }
+                    dirty_actions.insert(row.action_id);
+                }
+            }
+        }
+    }
+    if !updated_titles.is_empty()
+        && let Ok(mut titles) = MOD_HOTKEY_TITLE_TEXTS.lock()
+    {
+        for (action_id, cstr) in updated_titles {
+            titles.insert(action_id, cstr);
+        }
+    }
+
+    if let Ok(items) = ACTIVE_TAB_ITEMS.lock() {
+        for &(_, ptr, kind) in items.iter() {
+            if kind != ItemKind::Action || ptr < 0x10000 {
+                continue;
+            }
+            let Some(action_hash) = read32(ptr + std::mem::offset_of!(PengItemHeader, action_hash)) else {
+                continue;
+            };
+            let Some(action_id) = mod_hotkey_action_id(action_hash) else {
+                continue;
+            };
+            let Some(hk) = by_id.get(&action_id) else {
+                continue;
+            };
+            let new_title_hash = mod_hotkey_title_hash(action_id);
+            let new_desc_hash = mod_text_hash(&format_mod_hotkey_desc(hk));
+            unsafe {
+                let hdr = &mut *(ptr as *mut PengItemHeader);
+                if hdr.title_hash != new_title_hash {
+                    hdr.title_hash = new_title_hash;
+                    dirty_actions.insert(action_id);
+                }
+                hdr.desc_hash = new_desc_hash;
+            }
+        }
+    }
+
+    if !dirty_actions.is_empty()
+        && let Ok(nodes) = HOTKEY_TITLE_NODES.lock()
+    {
+        for entry in nodes.iter() {
+            if !dirty_actions.contains(&entry.action_id) || entry.node < 0x10000 {
+                continue;
+            }
+            if read64(entry.node).and_then(rva_if_image) != Some(VT_FWUI_TEXT_RVA) {
+                continue;
+            }
+            if let Some(flags) = sys::peek(entry.node + 0x14d, 1) {
+                // fwuiText::Draw (vtable[38], RVA +0x7bed20) checks `(+0x14d & 0x02)` to re-run
+                // ApplyText in place and then clears bit 1.
+                unsafe {
+                    std::ptr::write_volatile((entry.node + 0x14d) as *mut u8, flags[0] | 0x02);
+                }
+            }
+        }
+    }
+
+    PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+}
+
+fn sync_mod_configs_in_place(configs: &[ModConfigRow]) {
+    let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    let by_id: BTreeMap<u32, &ModConfigRow> = configs.iter().map(|cfg| (cfg.id, cfg)).collect();
+    for (sid, ptr, kind) in snapshot {
+        if !is_mod_config_sid(sid) || ptr < 0x10000 {
+            continue;
+        }
+        let Some(cfg) = by_id.get(&mod_config_id(sid)) else {
+            continue;
+        };
+        let value_changed = unsafe {
+            match (kind, &cfg.kind) {
+                (ItemKind::Bool, ConfigKind::Bool { value, .. }) => {
+                    ((*(ptr as *const PengBoolItem)).value != 0) != *value
+                }
+                (ItemKind::Int, ConfigKind::Int { value, .. }) => {
+                    let it = &*(ptr as *const PengIntItem);
+                    it.value != clamp_i64_to_i32(*value).clamp(it.min, it.max)
+                }
+                (ItemKind::Int, ConfigKind::Choice { value, .. }) => {
+                    let it = &*(ptr as *const PengIntItem);
+                    it.value != (*value as i32).clamp(it.min, it.max)
+                }
+                (ItemKind::Float, ConfigKind::Float { value, .. }) => {
+                    let it = &*(ptr as *const PengFloatItem);
+                    it.value.to_bits() != (*value as f32).clamp(it.min, it.max).to_bits()
+                }
+                _ => false,
+            }
+        };
+        if value_changed {
+            unsafe { push_item_in_place(ptr, kind) };
+        }
+    }
+}
+
+fn sync_or_refresh_mods_tab() {
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) != TAB_MODS_ID {
+        return;
+    }
+    let sections = pengvin_loader::mods::settings_sections();
+    let snapshot = MODS_SUBVIEW_SNAPSHOT
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    match decide_mods_dirty_action(&snapshot, &sections) {
+        ModsDirtyAction::FullRefresh => {
+            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+        }
+        ModsDirtyAction::SyncInPlace => {
+            sync_mod_hotkeys_in_place_with_sections(&sections);
+            if let ModsSubviewSnapshot::Mod { mod_id, .. } = snapshot
+                && let Some(section) = sections.iter().find(|s| s.mod_id == mod_id)
+            {
+                sync_mod_configs_in_place(&section.configs);
+            }
+        }
+    }
 }
 
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
+    if hash & 0xffff_0000 == H_MOD_HOTKEY_TITLE_BASE {
+        return mod_hotkey_title_bytes(hash);
+    }
     if hash & 0xffff_0000 == H_MOD_TEXT_BASE {
         return mod_text_bytes(hash);
     }
@@ -913,6 +1390,29 @@ static COUNTERS: Mutex<Vec<(usize, Option<[usize; 2]>)>> = Mutex::new(Vec::new()
 /// The rows of the tab on screen, as `title_row` reads them.
 static TAB_TITLES: Mutex<Vec<(&[u8], Option<u32>)>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ModsView {
+    #[default]
+    Root,
+    Conflicts,
+    Mod(String),
+}
+
+struct ModHotkeyRowState {
+    action_id: u32,
+    mod_prefix: Option<String>,
+    current_cstr: &'static [u8],
+    known_cstrs: Vec<&'static [u8]>,
+}
+
+static MODS_VIEW: Mutex<ModsView> = Mutex::new(ModsView::Root);
+static MODS_SUBVIEW_SNAPSHOT: Mutex<ModsSubviewSnapshot> = Mutex::new(ModsSubviewSnapshot::Root);
+static MODS_ROOT_ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MOD_HOTKEY_CSTRS: Mutex<BTreeMap<(u32, String), &'static [u8]>> = Mutex::new(BTreeMap::new());
+static MOD_HOTKEY_TITLE_TEXTS: Mutex<BTreeMap<u32, &'static [u8]>> = Mutex::new(BTreeMap::new());
+static ACTIVE_MOD_HOTKEY_ROWS: Mutex<Vec<ModHotkeyRowState>> = Mutex::new(Vec::new());
+static HOTKEY_TITLE_NODES: Mutex<Vec<HotkeyTitleNode>> = Mutex::new(Vec::new());
+
 static mut VT_BASE_08: [usize; 5] = [0; 5];
 static mut VT_BASE_10: [usize; 8] = [0; 8];
 static mut VT_BOOL_MAIN: [usize; 10] = [0; 10];
@@ -1076,7 +1576,14 @@ pub fn is_active() -> bool {
 /// Back on the page asks before it leaves while a picked resolution waits for its confirm, and not while the
 /// question is up (its own Back cancels it).
 fn back_asks_first() -> bool {
-    is_active() && config::output_unconfirmed() && !super::menu::resolution_confirm_open()
+    if !is_active()
+        || pengvin_loader::mods::hotkey_capture_active()
+        || pengvin_loader::mods::captures(0x1b)
+    {
+        return false;
+    }
+    in_mods_subview()
+        || (config::output_unconfirmed() && !super::menu::resolution_confirm_open())
 }
 
 pub fn enter_pengvin_page() {
@@ -1389,11 +1896,29 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     if !PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) || node < 0x10000 || text_addr < 0x10000 {
         return None;
     }
-    let b = sys::peek(text_addr, 48)?;
+    let b = peek_cstr_bytes(text_addr, 256)?;
     let len = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let s = std::str::from_utf8(&b[..len]).ok()?.trim();
     if s.is_empty() {
         return None;
+    }
+
+    if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID {
+        let row_container = find_exact_row_node(node);
+        let resolved = ACTIVE_MOD_HOTKEY_ROWS.lock().ok().and_then(|rows| {
+            HOTKEY_TITLE_NODES
+                .lock()
+                .ok()
+                .and_then(|mut hk_nodes| {
+                    resolve_mod_hotkey_node(&rows, &mut hk_nodes, node, row_container, text_addr, s)
+                })
+        });
+        if let Some((_, override_cstr)) = resolved {
+            if let Ok(mut titles) = ROW_TITLE_NODES.lock() {
+                note_row(&mut titles, node, None);
+            }
+            return override_cstr;
+        }
     }
 
     if s == "Run benchmark"
@@ -1407,6 +1932,9 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
 
     let titled = TAB_TITLES.lock().ok().and_then(|rows| title_row(&rows, s));
     if let Some(sid) = titled {
+        if let Ok(mut hk_nodes) = HOTKEY_TITLE_NODES.lock() {
+            note_hotkey_node(&mut hk_nodes, node, None, None);
+        }
         if let Ok(mut titles) = ROW_TITLE_NODES.lock() {
             note_row(&mut titles, node, sid);
         }
@@ -1502,11 +2030,35 @@ fn handle_action_hash(h: u32) -> bool {
             super::log(&format!("[PengVIn] Mod button triggered: id={id}"));
             true
         }
+        ACT_MOD_NAV_BACK => {
+            pengvin_loader::mods::cancel_hotkey_capture();
+            set_mods_view(ModsView::Root);
+            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            true
+        }
+        ACT_MOD_NAV_CONFLICTS => {
+            pengvin_loader::mods::cancel_hotkey_capture();
+            set_mods_view(ModsView::Conflicts);
+            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            true
+        }
+        _ if mod_nav_open_index(h).is_some() => {
+            let idx = mod_nav_open_index(h).unwrap();
+            let target = MODS_ROOT_ORDER.lock().ok().and_then(|v| v.get(idx).cloned());
+            if let Some(mod_id) = target {
+                pengvin_loader::mods::cancel_hotkey_capture();
+                set_mods_view(ModsView::Mod(mod_id));
+                PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            }
+            true
+        }
         _ if mod_hotkey_action_id(h).is_some() => {
             let action_id = mod_hotkey_action_id(h).unwrap();
             if pengvin_loader::mods::start_hotkey_capture(action_id) {
-                PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
-                PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+                sync_mod_hotkeys_in_place();
                 super::log(&format!("[PengVIn] Started hotkey capture for mod action id={action_id}"));
             }
             true
@@ -1633,6 +2185,7 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
             SID_REFRESH_SLOTS => u8::from(draft::refresh_slots()),
             SID_DOF => u8::from(draft::depth_of_field()),
             SID_HEAT_HAZE => u8::from(draft::heat_haze()),
+            SID_COLOUR_FILTER => u8::from(draft::colour_filter()),
             SID_SHOW_ADVANCED => u8::from(draft::advanced_graphics()),
             SID_ADAPTIVE_TRIGGERS => u8::from(draft::adaptive_triggers()),
             SID_CONTROLLER_SPEAKER => u8::from(draft::controller_speaker()),
@@ -1782,6 +2335,7 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         SID_REFRESH_SLOTS => { draft::set_refresh_slots(v); "Refresh-Slot Pacing" }
         SID_DOF => { draft::set_depth_of_field(v); "Depth of Field" }
         SID_HEAT_HAZE => { draft::set_heat_haze(v); "Heat Haze" }
+        SID_COLOUR_FILTER => { draft::set_colour_filter(v); "Colour Filter" }
         SID_SHOW_ADVANCED => {
             draft::set_advanced_graphics(v);
             // The Graphics tab lists the advanced sections, or drops them, at once.
@@ -2282,6 +2836,22 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
     if was_pengvin {
         pengvin_loader::mods::cancel_hotkey_capture();
+        set_mods_view(ModsView::Root);
+        if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+            *snap = ModsSubviewSnapshot::Root;
+        }
+        if let Ok(mut order) = MODS_ROOT_ORDER.lock() {
+            order.clear();
+        }
+        if let Ok(mut titles) = MOD_HOTKEY_TITLE_TEXTS.lock() {
+            titles.clear();
+        }
+        if let Ok(mut hk_rows) = ACTIVE_MOD_HOTKEY_ROWS.lock() {
+            hk_rows.clear();
+        }
+        if let Ok(mut hk_nodes) = HOTKEY_TITLE_NODES.lock() {
+            hk_nodes.clear();
+        }
         if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
             choices.clear();
         }
@@ -2644,7 +3214,14 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
     }
     if PENGVIN_PAGE_ACTIVE.load(Ordering::Acquire) {
         if pengvin_hle::take_settings_back_press() {
-            super::menu::push_resolution_confirm_modal();
+            if in_mods_subview() {
+                pengvin_loader::mods::cancel_hotkey_capture();
+                set_mods_view(ModsView::Root);
+                PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            } else {
+                super::menu::push_resolution_confirm_modal();
+            }
         }
         if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
             probe_focused_row(app);
@@ -2662,8 +3239,7 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
             && pengvin_loader::mods::take_settings_dirty()
         {
-            PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
-            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            sync_or_refresh_mods_tab();
         }
         let reread = PENDING_INFO_REFRESH.swap(false, Ordering::SeqCst);
         if PENDING_UI_REFRESH.swap(false, Ordering::SeqCst) {
@@ -2712,9 +3288,10 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 pub(super) fn queue_native_action(hash: u32) -> bool {
     let is_known = matches!(
         hash,
-        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE
+        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MOD_NAV_BACK | ACT_MOD_NAV_CONFLICTS
     ) || mod_button_config_id(hash).is_some()
-        || mod_hotkey_action_id(hash).is_some();
+        || mod_hotkey_action_id(hash).is_some()
+        || mod_nav_open_index(hash).is_some();
     if !is_known {
         return false;
     }
@@ -2862,7 +3439,7 @@ fn restore_focused_item(vm: usize, tag: &str) {
                 let id = mod_config_id(sid);
                 if pengvin_loader::mods::reset_config_item(id) {
                     unsafe { push_item_in_place(ptr, kind) };
-                    PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+                    PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
                     super::log(&format!("[PengVIn] {tag} -> reset focused mod setting id={id}"));
                 }
                 return;
@@ -2872,8 +3449,7 @@ fn restore_focused_item(vm: usize, tag: &str) {
                 && let Some(action_id) = mod_hotkey_action_id(action_hash)
             {
                 if pengvin_loader::mods::reset_action_hotkey(action_id) {
-                    PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
-                    PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+                    sync_mod_hotkeys_in_place();
                     super::log(&format!("[PengVIn] {tag} -> reset focused mod hotkey id={action_id}"));
                 }
                 return;
@@ -3103,6 +3679,7 @@ fn shared_key(hash: u32) -> Option<&'static str> {
         H_DESC_REFRESH_SLOTS => Some(shared::REFRESH_SLOTS),
         H_DESC_DOF => Some(shared::DEPTH_OF_FIELD),
         H_DESC_HEAT_HAZE => Some(shared::HEAT_HAZE),
+        H_DESC_COLOUR_FILTER => Some(shared::COLOUR_FILTER),
         H_DESC_TEX_DETAIL => Some(shared::TEXTURE_DETAIL),
         H_DESC_RAY_TRACING => Some(shared::RAY_TRACING),
         H_DESC_RT_REFLECTIONS => Some(shared::RAY_TRACED[0]),
@@ -3293,6 +3870,19 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
     BENCHMARK_ACCEPT_ROW_TRACED.store(false, Ordering::Relaxed);
     if prev_tab == TAB_MODS_ID && tab_id != TAB_MODS_ID {
         pengvin_loader::mods::cancel_hotkey_capture();
+        set_mods_view(ModsView::Root);
+        if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+            *snap = ModsSubviewSnapshot::Root;
+        }
+    }
+    if let Ok(mut titles) = MOD_HOTKEY_TITLE_TEXTS.lock() {
+        titles.clear();
+    }
+    if let Ok(mut hk_rows) = ACTIVE_MOD_HOTKEY_ROWS.lock() {
+        hk_rows.clear();
+    }
+    if let Ok(mut hk_nodes) = HOTKEY_TITLE_NODES.lock() {
+        hk_nodes.clear();
     }
     if prev_tab != tab_id {
         if let Ok(mut map) = ROW_SID_MAP.lock() {
@@ -3417,6 +4007,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 if crate::heat_haze::available() {
                     push_item_to_section(base, effects, new_bool_item(H_OPT_HEAT_HAZE, H_DESC_HEAT_HAZE, SID_HEAT_HAZE, draft::heat_haze(), false, 0));
                 }
+                push_item_to_section(base, effects, new_bool_item(H_OPT_COLOUR_FILTER, H_DESC_COLOUR_FILTER, SID_COLOUR_FILTER, draft::colour_filter(), false, 0));
 
                 let advanced = get_sec(items, &SectionKey { hash: H_SEC_ADVANCED, sort_order: 75 });
                 push_item_to_section(base, advanced, new_bool_item(H_OPT_SHOW_ADVANCED, H_DESC_SHOW_ADVANCED, SID_SHOW_ADVANCED, draft::advanced_graphics(), false, 0));
@@ -3467,6 +4058,10 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 }
                 let sections = pengvin_loader::mods::settings_sections();
                 if sections.is_empty() {
+                    set_mods_view(ModsView::Root);
+                    if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+                        *snap = ModsSubviewSnapshot::Root;
+                    }
                     let sec = get_sec(items, &SectionKey { hash: H_SEC_MODS_EMPTY, sort_order: 100 });
                     push_item_to_section(
                         base,
@@ -3474,61 +4069,253 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                         new_action_item(H_OPT_MODS_EMPTY, H_DESC_MODS_EMPTY, 0, Some(H_DESC_MODS_EMPTY)),
                     );
                 } else {
-                    for (idx, section) in sections.into_iter().enumerate() {
-                        let sec = get_sec(
-                            items,
-                            &SectionKey {
-                                hash: mod_text_hash(&section.mod_name),
-                                sort_order: 1000u32.saturating_sub(idx as u32),
-                            },
+                    let push_hotkey_row = |sec: *mut SectionVec, mod_prefix: Option<&str>, hk: &ModHotkeyRow| {
+                        let title_str = format_mod_hotkey_title_with_prefix(mod_prefix, hk);
+                        let cstr = mod_hotkey_cstr(hk.id, &title_str);
+                        let title = mod_hotkey_title_hash(hk.id);
+                        let desc = mod_text_hash(&format_mod_hotkey_desc(hk));
+                        if let Ok(mut titles) = MOD_HOTKEY_TITLE_TEXTS.lock() {
+                            titles.insert(hk.id, cstr);
+                        }
+                        if let Ok(mut tracked) = ACTIVE_MOD_HOTKEY_ROWS.lock() {
+                            tracked.push(ModHotkeyRowState {
+                                action_id: hk.id,
+                                mod_prefix: mod_prefix.map(str::to_owned),
+                                current_cstr: cstr,
+                                known_cstrs: vec![cstr],
+                            });
+                        }
+                        push_item_to_section(
+                            base,
+                            sec,
+                            new_action_item(title, desc, mod_hotkey_action_hash(hk.id), None),
                         );
-                        for hk in &section.hotkeys {
-                            let title = mod_text_hash(&format_mod_hotkey_title(hk));
-                            let desc = mod_text_hash(&format_mod_hotkey_desc(hk));
+                    };
+
+                    let mut view = current_mods_view();
+                    if let ModsView::Mod(ref target_id) = view
+                        && !sections.iter().any(|s| s.mod_id == *target_id)
+                    {
+                        view = ModsView::Root;
+                        set_mods_view(ModsView::Root);
+                    }
+
+                    match view {
+                        ModsView::Root => {
+                            if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+                                *snap = ModsSubviewSnapshot::Root;
+                            }
+                            let conflict_count: usize = sections
+                                .iter()
+                                .flat_map(|s| s.hotkeys.iter())
+                                .filter(|hk| !hk.conflicts.is_empty())
+                                .count();
+                            let sec_conflicts = get_sec(
+                                items,
+                                &SectionKey {
+                                    hash: mod_text_hash("Conflicts"),
+                                    sort_order: 1000,
+                                },
+                            );
+                            if conflict_count > 0 {
+                                let title = mod_text_hash(&format!("Conflicts ({conflict_count})"));
+                                let desc = mod_text_hash(&format!(
+                                    "{conflict_count} conflicting hotkey(s) detected.\nSelect to view and fix only conflicting hotkeys."
+                                ));
+                                push_item_to_section(
+                                    base,
+                                    sec_conflicts,
+                                    new_action_item(title, desc, ACT_MOD_NAV_CONFLICTS, None),
+                                );
+                            } else {
+                                let title = mod_text_hash("Conflicts  —  None");
+                                let desc = mod_text_hash("No hotkey conflicts detected.");
+                                push_item_to_section(
+                                    base,
+                                    sec_conflicts,
+                                    new_action_item(title, desc, 0, Some(desc)),
+                                );
+                            }
+
+                            let sec_mods = get_sec(
+                                items,
+                                &SectionKey {
+                                    hash: mod_text_hash("Mods"),
+                                    sort_order: 900,
+                                },
+                            );
+                            if let Ok(mut order) = MODS_ROOT_ORDER.lock() {
+                                order.clear();
+                                for section in &sections {
+                                    order.push(section.mod_id.clone());
+                                }
+                            }
+                            for (idx, section) in sections.iter().enumerate() {
+                                let title = mod_text_hash(&section.mod_name);
+                                let mod_conflicts = section
+                                    .hotkeys
+                                    .iter()
+                                    .filter(|hk| !hk.conflicts.is_empty())
+                                    .count();
+                                let mut desc_parts = Vec::new();
+                                desc_parts.push(format!(
+                                    "{} hotkey(s), {} setting(s).",
+                                    section.hotkeys.len(),
+                                    section.configs.len()
+                                ));
+                                if mod_conflicts > 0 {
+                                    desc_parts.push(format!("{mod_conflicts} hotkey conflict(s)."));
+                                }
+                                desc_parts.push("Select to configure this mod.".to_owned());
+                                let desc = mod_text_hash(&desc_parts.join("\n"));
+                                push_item_to_section(
+                                    base,
+                                    sec_mods,
+                                    new_action_item(title, desc, mod_nav_open_hash(idx), None),
+                                );
+                            }
+                        }
+                        ModsView::Conflicts => {
+                            let sec = get_sec(
+                                items,
+                                &SectionKey {
+                                    hash: mod_text_hash("Hotkey Conflicts"),
+                                    sort_order: 1000,
+                                },
+                            );
+                            let back_title = mod_text_hash("Back to Mods");
+                            let back_desc = mod_text_hash("Return to the Mods list (or press Esc / B).");
                             push_item_to_section(
                                 base,
                                 sec,
-                                new_action_item(title, desc, mod_hotkey_action_hash(hk.id), None),
+                                new_action_item(back_title, back_desc, ACT_MOD_NAV_BACK, None),
                             );
+
+                            let mut conflicting: Vec<(String, &ModHotkeyRow)> = sections
+                                .iter()
+                                .flat_map(|s| {
+                                    s.hotkeys
+                                        .iter()
+                                        .filter(|hk| !hk.conflicts.is_empty())
+                                        .map(|hk| (s.mod_name.clone(), hk))
+                                })
+                                .collect();
+                            conflicting.sort_by(|(mod_a, a), (mod_b, b)| {
+                                a.combined_display
+                                    .cmp(&b.combined_display)
+                                    .then_with(|| mod_a.cmp(mod_b))
+                                    .then_with(|| a.label.cmp(&b.label))
+                            });
+                            if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+                                *snap = ModsSubviewSnapshot::Conflicts {
+                                    hotkey_ids: conflicting.iter().map(|(_, hk)| hk.id).collect(),
+                                };
+                            }
+                            if conflicting.is_empty() {
+                                let empty_title = mod_text_hash("No hotkey conflicts");
+                                let empty_desc = mod_text_hash("All mod hotkeys are conflict-free.");
+                                push_item_to_section(
+                                    base,
+                                    sec,
+                                    new_action_item(empty_title, empty_desc, 0, Some(empty_desc)),
+                                );
+                            } else {
+                                for (mod_name, hk) in conflicting {
+                                    push_hotkey_row(sec, Some(&mod_name), hk);
+                                }
+                            }
                         }
-                        for cfg in section.configs {
-                            let title = mod_text_hash(&cfg.label);
-                            let desc = mod_text_hash(&cfg.description);
-                            let sid = SID_MOD_CONFIG_BASE + cfg.id;
-                            let item = match cfg.kind {
-                                ConfigKind::Bool { value, .. } => {
-                                    new_bool_item(title, desc, sid, value, false, 0)
+                        ModsView::Mod(target_id) => {
+                            if let Some(section) = sections.into_iter().find(|s| s.mod_id == target_id) {
+                                if let Ok(mut snap) = MODS_SUBVIEW_SNAPSHOT.lock() {
+                                    *snap = ModsSubviewSnapshot::Mod {
+                                        mod_id: section.mod_id.clone(),
+                                        mod_name: section.mod_name.clone(),
+                                        hotkey_ids: section.hotkeys.iter().map(|hk| hk.id).collect(),
+                                        configs: section
+                                            .configs
+                                            .iter()
+                                            .map(ModConfigShape::from_row)
+                                            .collect(),
+                                    };
                                 }
-                                ConfigKind::Int { value, min, max, step, .. } => {
-                                    let min = clamp_i64_to_i32(min);
-                                    let max = clamp_i64_to_i32(max).max(min);
-                                    let val = clamp_i64_to_i32(value).clamp(min, max);
-                                    let step = clamp_i64_to_i32(step).max(1);
-                                    new_int_item(title, desc, sid, val, min, max, step, false, 0)
-                                }
-                                ConfigKind::Float { value, min, max, step, .. } => {
-                                    let min = min as f32;
-                                    let max = (max as f32).max(min);
-                                    let val = (value as f32).clamp(min, max);
-                                    let step = (step as f32).max(1e-4);
-                                    new_float_item(title, desc, sid, val, min, max, step, false, 0)
-                                }
-                                ConfigKind::Choice { value, options, .. } => {
-                                    let last = options.len().saturating_sub(1) as i32;
-                                    let val = (value as i32).clamp(0, last);
-                                    if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
-                                        choices.insert(
-                                            sid,
-                                            options.iter().map(|opt| intern(opt)).collect(),
-                                        );
+                                let sec_head = get_sec(
+                                    items,
+                                    &SectionKey {
+                                        hash: mod_text_hash(&section.mod_name),
+                                        sort_order: 1000,
+                                    },
+                                );
+                                let back_title = mod_text_hash("Back to Mods");
+                                let back_desc = mod_text_hash("Return to the Mods list (or press Esc / B).");
+                                push_item_to_section(
+                                    base,
+                                    sec_head,
+                                    new_action_item(back_title, back_desc, ACT_MOD_NAV_BACK, None),
+                                );
+
+                                if !section.hotkeys.is_empty() {
+                                    let sec_hk = get_sec(
+                                        items,
+                                        &SectionKey {
+                                            hash: mod_text_hash("Hotkeys"),
+                                            sort_order: 950,
+                                        },
+                                    );
+                                    for hk in &section.hotkeys {
+                                        push_hotkey_row(sec_hk, None, hk);
                                     }
-                                    new_int_item(title, desc, sid, val, 0, last, 1, false, 0)
                                 }
-                                ConfigKind::Button => {
-                                    new_action_item(title, desc, mod_button_action_hash(cfg.id), None)
+
+                                if !section.configs.is_empty() {
+                                    let sec_cfg = get_sec(
+                                        items,
+                                        &SectionKey {
+                                            hash: mod_text_hash("Settings"),
+                                            sort_order: 900,
+                                        },
+                                    );
+                                    for cfg in section.configs {
+                                        let title = mod_text_hash(&cfg.label);
+                                        let desc = mod_text_hash(&cfg.description);
+                                        let sid = SID_MOD_CONFIG_BASE + cfg.id;
+                                        let item = match cfg.kind {
+                                            ConfigKind::Bool { value, .. } => {
+                                                new_bool_item(title, desc, sid, value, false, 0)
+                                            }
+                                            ConfigKind::Int { value, min, max, step, .. } => {
+                                                let min = clamp_i64_to_i32(min);
+                                                let max = clamp_i64_to_i32(max).max(min);
+                                                let val = clamp_i64_to_i32(value).clamp(min, max);
+                                                let step = clamp_i64_to_i32(step).max(1);
+                                                new_int_item(title, desc, sid, val, min, max, step, false, 0)
+                                            }
+                                            ConfigKind::Float { value, min, max, step, .. } => {
+                                                let min = min as f32;
+                                                let max = (max as f32).max(min);
+                                                let val = (value as f32).clamp(min, max);
+                                                let step = (step as f32).max(1e-4);
+                                                new_float_item(title, desc, sid, val, min, max, step, false, 0)
+                                            }
+                                            ConfigKind::Choice { value, options, .. } => {
+                                                let last = options.len().saturating_sub(1) as i32;
+                                                let val = (value as i32).clamp(0, last);
+                                                if let Ok(mut choices) = MOD_CHOICE_OPTIONS.lock() {
+                                                    choices.insert(
+                                                        sid,
+                                                        options.iter().map(|opt| intern(opt)).collect(),
+                                                    );
+                                                }
+                                                new_int_item(title, desc, sid, val, 0, last, 1, false, 0)
+                                            }
+                                            ConfigKind::Button => {
+                                                new_action_item(title, desc, mod_button_action_hash(cfg.id), None)
+                                            }
+                                        };
+                                        push_item_to_section(base, sec_cfg, item);
+                                    }
                                 }
-                            };
-                            push_item_to_section(base, sec, item);
+                            }
                         }
                     }
                 }
@@ -3928,7 +4715,7 @@ mod tests {
                 "normal",
                 base.clone(),
                 "Toggle HUD badge  —  Ctrl+F7",
-                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nSelect to rebind.",
+                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nSelect to rebind. While capturing, Backspace or Delete unbinds.",
             ),
             (
                 "unbound",
@@ -3940,7 +4727,7 @@ mod tests {
                     ..base.clone()
                 },
                 "Toggle HUD badge  —  Unbound",
-                "Keyboard: Unbound | Gamepad: Unbound\nSelect to rebind.",
+                "Keyboard: Unbound | Gamepad: Unbound\nSelect to rebind. While capturing, Backspace or Delete unbinds.",
             ),
             (
                 "conflict",
@@ -3949,7 +4736,7 @@ mod tests {
                     ..base.clone()
                 },
                 "Toggle HUD badge  —  Ctrl+F7 [Conflict]",
-                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nConflicts with: other-mod: Other action\nSelect to rebind.",
+                "Show or hide the example HUD badge.\nKeyboard: Ctrl+F7 | Gamepad: Unbound\nConflicts with: other-mod: Other action\nSelect to rebind. While capturing, Backspace or Delete unbinds.",
             ),
             (
                 "capturing",
@@ -3958,13 +4745,210 @@ mod tests {
                     ..base.clone()
                 },
                 "Toggle HUD badge  —  Press a key...",
-                "Press a key combo or gamepad buttons. Esc cancels, Backspace clears.",
+                "Press a key combo or gamepad buttons. Esc cancels, Backspace or Delete unbinds.",
             ),
         ];
 
         for (name, row, want_title, want_desc) in cases {
-            assert_eq!(format_mod_hotkey_title(&row), want_title, "{name} title");
+            assert_eq!(format_mod_hotkey_title_with_prefix(None, &row), want_title, "{name} title");
             assert_eq!(format_mod_hotkey_desc(&row), want_desc, "{name} desc");
+        }
+        assert_eq!(
+            format_mod_hotkey_title_with_prefix(Some("Example"), &base),
+            "Example: Toggle HUD badge  —  Ctrl+F7"
+        );
+    }
+
+    #[test]
+    fn duplicate_label_hotkey_rows_disambiguate_nodes_and_do_not_mirror_capture() {
+        let title_a = mod_hotkey_cstr(101, "Toggle  —  Unbound");
+        let title_b = mod_hotkey_cstr(102, "Toggle  —  Unbound");
+        let capturing_a = mod_hotkey_cstr(101, "Toggle  —  Press a key...");
+        let capturing_b = mod_hotkey_cstr(102, "Toggle  —  Press a key...");
+        assert_ne!(
+            title_a.as_ptr(),
+            title_b.as_ptr(),
+            "distinct actions with identical labels must have distinct C-string addresses"
+        );
+
+        let mut rows = vec![
+            ModHotkeyRowState {
+                action_id: 101,
+                mod_prefix: None,
+                current_cstr: title_a,
+                known_cstrs: vec![title_a],
+            },
+            ModHotkeyRowState {
+                action_id: 102,
+                mod_prefix: None,
+                current_cstr: title_b,
+                known_cstrs: vec![title_b],
+            },
+        ];
+        let mut nodes = Vec::new();
+
+        // Copied text buffers (unknown text_addr) claim unclaimed duplicate rows in order.
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1000, Some(0x2000), 0xdead, "Toggle  —  Unbound"),
+            Some((101, None))
+        );
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1001, Some(0x2001), 0xdead, "Toggle  —  Unbound"),
+            Some((102, None))
+        );
+
+        // Starting capture on action 101 must override only node 0x1000, never node 0x1001.
+        rows[0].current_cstr = capturing_a;
+        rows[0].known_cstrs.push(capturing_a);
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1000, Some(0x2000), 0xdead, "Toggle  —  Unbound"),
+            Some((101, Some(capturing_a)))
+        );
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1001, Some(0x2001), 0xdead, "Toggle  —  Unbound"),
+            Some((102, None))
+        );
+
+        // An unrelated third node with copied duplicate text must not mirror action 101's capture.
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1009, Some(0x2009), 0xdead, "Toggle  —  Unbound"),
+            None
+        );
+
+        // A second fwuiText inside the same row container as 0x1001 stays bound to action 102.
+        rows[1].current_cstr = capturing_b;
+        rows[1].known_cstrs.push(capturing_b);
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1002, Some(0x2001), 0xdead, "Toggle  —  Unbound"),
+            Some((102, Some(capturing_b)))
+        );
+
+        // Exact pointer identity from `mod_hotkey_cstr` resolves action 102 even on an unseen node.
+        assert_eq!(
+            resolve_mod_hotkey_node(
+                &rows,
+                &mut nodes,
+                0x1003,
+                None,
+                title_b.as_ptr() as usize,
+                "Toggle  —  Unbound",
+            ),
+            Some((102, Some(capturing_b)))
+        );
+
+        // Recycling node 0x1000 onto a non-hotkey label releases its claim on action 101.
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x1000, Some(0x2000), 0xdead, "Back to Mods"),
+            None
+        );
+        assert_eq!(
+            resolve_mod_hotkey_node(&rows, &mut nodes, 0x100a, Some(0x200a), 0xdead, "Toggle  —  Unbound"),
+            Some((101, Some(capturing_a)))
+        );
+    }
+
+    #[test]
+    fn mods_dirty_action_refreshes_on_structural_changes_and_syncs_in_place_for_hotkey_edits() {
+        let mk_hk = |id: u32, key: &str, conflicts: Vec<&str>| ModHotkeyRow {
+            id,
+            action_id: format!("act_{id}"),
+            label: format!("Action {id}"),
+            description: String::new(),
+            key_display: key.into(),
+            pad_display: "Unbound".into(),
+            combined_display: key.into(),
+            conflicts: conflicts.into_iter().map(str::to_owned).collect(),
+            capturing: false,
+        };
+        let mk_bool = |id: u32, label: &str, value: bool| ModConfigRow {
+            id,
+            key: format!("cfg_{id}"),
+            label: label.into(),
+            description: "Desc".into(),
+            kind: ConfigKind::Bool { value, default: false },
+        };
+        let base_section = ModSettingsSection {
+            mod_id: "alpha".into(),
+            mod_name: "Alpha".into(),
+            configs: vec![mk_bool(1, "Enabled", false)],
+            hotkeys: vec![mk_hk(10, "F7", vec!["beta: Clash"]), mk_hk(11, "F8", vec![])],
+        };
+        let mod_snap = ModsSubviewSnapshot::Mod {
+            mod_id: "alpha".into(),
+            mod_name: "Alpha".into(),
+            hotkey_ids: vec![10, 11],
+            configs: base_section.configs.iter().map(ModConfigShape::from_row).collect(),
+        };
+        let conflicts_snap = ModsSubviewSnapshot::Conflicts {
+            hotkey_ids: vec![10],
+        };
+
+        let cases: [(&str, ModsSubviewSnapshot, Vec<ModSettingsSection>, ModsDirtyAction); 8] = [
+            ("root always refreshes", ModsSubviewSnapshot::Root, vec![base_section.clone()], ModsDirtyAction::FullRefresh),
+            (
+                "mod subview hotkey rebind syncs in place",
+                mod_snap.clone(),
+                vec![ModSettingsSection {
+                    hotkeys: vec![mk_hk(10, "F9", vec![]), mk_hk(11, "F8", vec![])],
+                    ..base_section.clone()
+                }],
+                ModsDirtyAction::SyncInPlace,
+            ),
+            (
+                "mod subview config value change keeps shape and syncs in place",
+                mod_snap.clone(),
+                vec![ModSettingsSection {
+                    configs: vec![mk_bool(1, "Enabled", true)],
+                    ..base_section.clone()
+                }],
+                ModsDirtyAction::SyncInPlace,
+            ),
+            (
+                "mod subview added config forces full refresh",
+                mod_snap.clone(),
+                vec![ModSettingsSection {
+                    configs: vec![mk_bool(1, "Enabled", false), mk_bool(2, "Extra", true)],
+                    ..base_section.clone()
+                }],
+                ModsDirtyAction::FullRefresh,
+            ),
+            (
+                "mod subview renamed config forces full refresh",
+                mod_snap.clone(),
+                vec![ModSettingsSection {
+                    configs: vec![mk_bool(1, "Renamed", false)],
+                    ..base_section.clone()
+                }],
+                ModsDirtyAction::FullRefresh,
+            ),
+            (
+                "mod subview removed mod forces full refresh",
+                mod_snap,
+                vec![],
+                ModsDirtyAction::FullRefresh,
+            ),
+            (
+                "conflicts view resolved conflict syncs in place",
+                conflicts_snap.clone(),
+                vec![ModSettingsSection {
+                    hotkeys: vec![mk_hk(10, "F9", vec![]), mk_hk(11, "F8", vec![])],
+                    ..base_section.clone()
+                }],
+                ModsDirtyAction::SyncInPlace,
+            ),
+            (
+                "conflicts view newly introduced conflict forces full refresh",
+                conflicts_snap,
+                vec![ModSettingsSection {
+                    hotkeys: vec![mk_hk(10, "F7", vec!["beta: Clash"]), mk_hk(11, "F8", vec!["gamma: Clash"])],
+                    ..base_section
+                }],
+                ModsDirtyAction::FullRefresh,
+            ),
+        ];
+
+        for (name, snap, sections, want) in cases {
+            assert_eq!(decide_mods_dirty_action(&snap, &sections), want, "{name}");
         }
     }
 

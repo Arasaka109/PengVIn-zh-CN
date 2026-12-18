@@ -170,6 +170,42 @@ fn hud() -> Vec<u8> {
 }
 
 #[test]
+fn the_colour_filter_corrects_only_the_scene_on_direct_and_scaled_outputs() {
+    use std::sync::atomic::AtomicBool;
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let mut composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    composer.colour_filter = &ENABLED;
+    let grade = Grade::new(grade::Asked::DEFAULT).unwrap();
+    let swatch = |width, height, rgba: [u8; 4]| {
+        upload(ctx, &runner, NativeImageDesc::tex2d(28, width, height, 1), &rgba.repeat((width * height) as usize))
+    };
+    let hud = swatch(W, H, [112, 88, 52, 255]);
+    for rgb in [[132u8, 112, 88], [236, 226, 206], [190, 200, 214], [0; 3], [255; 3]] {
+        let scene = swatch(W * 2, H * 2, [rgb[0], rgb[1], rgb[2], 255]);
+        let planes = [
+            Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
+            Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.5, 0.0, 1.0, 1.0]), key: None },
+        ];
+        let want = grade.apply(rgb.map(|c| f32::from(c) / 255.0)).map(|v| (v * 255.0).round() as u8);
+        for (enabled, expected) in [(true, want), (false, rgb)] {
+            ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+            for mode in [Composition::Direct, Composition::Legacy] {
+                let frame = render(ctx, &composer, &planes, mode, 28);
+                let scene = pixel(&frame, W / 4, H / 2);
+                assert!(
+                    scene[..3].iter().zip(expected).all(|(&seen, want)| seen.abs_diff(want) <= 1),
+                    "filter={enabled}, scene {rgb:?} became {scene:?}, expected {expected:?}"
+                );
+                assert_eq!(pixel(&frame, 3 * W / 4, H / 2), [112, 88, 52, 255]);
+            }
+        }
+    }
+}
+
+#[test]
 fn present_direct_keeps_native_sdr_pixels_with_a_visible_hud() {
     let ctx = VkContext::global().unwrap();
     eprintln!("adapter {}", ctx.device_name);
@@ -435,7 +471,7 @@ fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
     for (placed, reads) in [(aligned, 1), (shifted, 4), (lower, 4), (scaled, 4)] {
         let index = plane_filter(true, &image, &placed);
         let filter = plane_filters(true).nth(index).unwrap();
-        let shader = fragment_spirv(false, false, filter, Transfer::DecodePq);
+        let shader = fragment_spirv(false, false, filter, Transfer::DecodePq, None);
         assert_eq!(image_fetches(&shader), reads, "{placed:?}");
     }
 }
@@ -446,7 +482,9 @@ fn hdr_grid_reads_one_texel_only_for_pixel_aligned_planes() {
 fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour() {
     let ctx = VkContext::global().unwrap();
     let runner = Runner::new(ctx).unwrap();
-    let composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    static FILTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    composer.colour_filter = &FILTER;
     let fill = |rgba: [u8; 4]| upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &rgba.repeat((W * H) as usize));
     let compose = |planes: &[Plane]| {
         render_with(ctx, &composer, 24, |cmd, output, view, extent| {
@@ -466,6 +504,11 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
 
     let white = fill([255, 255, 255, 255]);
     let sdr = Plane { image: &white, space: Space::Srgb, source: None, placement: None, key: None };
+    let warm = fill([132, 112, 88, 255]);
+    let planes = [Plane { image: &warm, ..sdr }];
+    let original = compose(&planes);
+    FILTER.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(original == compose(&planes), "the SDR colour filter changed HDR10 pixels");
     let got = rgb10(&compose(&[sdr]), W / 2);
     assert!(near(got, 594), "SDR white alone is 203 nits (PQ 594): {got:?}");
 
@@ -804,7 +847,7 @@ fn aligned_reductions_fetch_only_texels_with_coverage() {
     ] {
         let placed = place(&[shape], VkExtent2D { width, height })[0].unwrap();
         let index = reduction([shape.width, shape.height], &placed);
-        let shader = fragment_spirv(false, true, FILTERS[index], Transfer::Sdr);
+        let shader = fragment_spirv(false, true, FILTERS[index], Transfer::Sdr, None);
         assert_eq!(image_fetches(&shader), reads, "{width}x{height}");
     }
 }

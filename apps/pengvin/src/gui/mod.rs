@@ -2076,6 +2076,31 @@ impl App {
         let me = self.clone();
         app.on_choose_game(move || me.pick("game", "Choose title folder"));
         let me = self.clone();
+        app.on_add_to_steam(move |title| {
+            if !me.app().get_free() || me.app().get_adding_to_steam() {
+                return;
+            }
+            let (config, profile, game) = {
+                let state = me.state.borrow();
+                let game = state.snapshot.as_ref().and_then(|snap| snap.loaded.as_ref().ok())
+                    .and_then(|loaded| loaded.resolved.settings.game.as_deref()).map(Path::to_path_buf);
+                (state.config.clone().unwrap_or_else(pengvin_core::paths::config_file), state.profile.clone(), game)
+            };
+            me.app().set_adding_to_steam(true);
+            std::thread::spawn(move || {
+                use install::steam::{Shortcut, Target};
+                let target = if title { Target::Title } else { Target::Launcher };
+                let result = Shortcut::new(target, &config, profile.as_deref(), game.as_deref()).and_then(|shortcut| shortcut.add());
+                post(move |app| {
+                    app.app().set_adding_to_steam(false);
+                    app.app().set_message(s(match result {
+                        Ok(()) => "Added to Steam; open Steam to see it in your library.".to_owned(),
+                        Err(error) => format!("Could not add to Steam: {error:#}"),
+                    }));
+                });
+            });
+        });
+        let me = self.clone();
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
         app.on_set_switch(move |key, on| me.write(&key, Some(&toml::Value::Boolean(on))));
@@ -2760,6 +2785,26 @@ mod tests {
         app.ui.show().unwrap();
         app.app().set_page(Page::Settings);
         (surface, folder, file, app)
+    }
+
+    #[test]
+    fn steam_buttons_select_separate_targets_and_wait_for_pending_writes() {
+        let (surface, _folder, _file, app) = settings_window("game = '/title'", None, "General");
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let seen = selected.clone();
+        app.app().on_add_to_steam(move |title| seen.borrow_mut().push(title));
+        settled(&surface);
+
+        pengvin_gui::navigation::activate(&app.ui, "Launcher").unwrap();
+        pengvin_gui::navigation::activate(&app.ui, "Game").unwrap();
+
+        assert_eq!(*selected.borrow(), [false, true]);
+        app.app().set_adding_to_steam(true);
+        settled(&surface);
+        // Disabled actions leave the controller's navigation scope too.
+        assert!(pengvin_gui::navigation::activate(&app.ui, "Launcher").is_err());
+        assert!(pengvin_gui::navigation::activate(&app.ui, "Game").is_err());
+        assert_eq!(*selected.borrow(), [false, true]);
     }
 
     /// The refresh a write or a profile switch started, as far as Settings goes: the file read again on the

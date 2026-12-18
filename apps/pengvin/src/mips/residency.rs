@@ -197,6 +197,7 @@ fn update(t: &At, job: usize) -> Done<u64> {
         }
         each_entry(job, |entry| {
             let texinfo = entry.texinfo();
+            t.sync_slot_drop(texinfo);
             let class = t.class(texinfo);
             let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
             if cur >= w {
@@ -654,12 +655,10 @@ pub(super) extern "win64" fn slot_free_memory(texinfo: u64, at_texture: u64) -> 
 }
 
 fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
-    // SAFETY: the title's slot field.
-    let texture = unsafe { get::<u64>(at_texture) };
+    // SAFETY: the title's slot field and texinfo.
+    let (texture, index) = unsafe { (get::<u64>(at_texture), get::<u16>(texinfo + 6)) };
     if memory(texture) != 0 {
         let class = t.class(texinfo);
-        // SAFETY: the title's texinfo.
-        let index = unsafe { get::<u16>(texinfo + 6) };
         let slot = t.slot(texinfo);
         let requested = u32::from(slot.requested());
         let in_place = if requested != 0 {
@@ -693,6 +692,7 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
             }
         }
     }
+    t.clear_slot_drop(texinfo, index);
     // SAFETY: as above; `tex_mip_slot_push_free_q(texinfo)`.
     unsafe {
         put::<u64>(at_texture, 0);
@@ -701,21 +701,91 @@ fn slot_free_memory_with(t: &At, texinfo: usize, at_texture: usize) -> u64 {
     texture
 }
 
+impl At {
+    fn set_slot_drop(&self, slot_index: u16, drop: u8) {
+        if slot_index == 0 {
+            return;
+        }
+        let cell = &self.state.slot_drop[usize::from(slot_index)];
+        if cell.load(Ordering::Relaxed) != drop {
+            cell.store(drop, Ordering::Release);
+        }
+    }
+
+    fn slot_drop(&self, slot_index: u16) -> u8 {
+        self.state.slot_drop[usize::from(slot_index)].load(Ordering::Acquire)
+    }
+
+    fn record_detail_drop(&self, texinfo: usize, slot_index: u16, drop: u8) {
+        if drop != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            map.insert(texinfo, drop);
+            self.state
+                .texinfo_drop_len
+                .store(map.len(), Ordering::Release);
+        } else if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            if map.remove(&texinfo).is_some() {
+                self.state
+                    .texinfo_drop_len
+                    .store(map.len(), Ordering::Release);
+            }
+        }
+        self.set_slot_drop(slot_index, drop);
+    }
+
+    fn sync_slot_drop(&self, texinfo: usize) {
+        // SAFETY: the title's texinfo has its u16 slot index at +6.
+        let slot_index = unsafe { get::<u16>(texinfo + 6) };
+        if slot_index == 0 {
+            return;
+        }
+        let drop = if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            locked(&self.state.texinfo_drop)
+                .get(&texinfo)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.set_slot_drop(slot_index, drop);
+    }
+
+    fn clear_slot_drop(&self, texinfo: usize, slot_index: u16) {
+        self.set_slot_drop(slot_index, 0);
+        if self.state.texinfo_drop_len.load(Ordering::Acquire) != 0 {
+            let mut map = locked(&self.state.texinfo_drop);
+            if map.remove(&texinfo).is_some() {
+                self.state
+                    .texinfo_drop_len
+                    .store(map.len(), Ordering::Release);
+            }
+        }
+    }
+}
+
 /// In place of `tex_request_top_detail_q(request) -> code` 0x4DE7DA0: the title's code, `min(entries - 1, 3)`,
 /// less the levels [`set_texture_detail`] drops from a request of [`LOWERED_GROUP`]. Every request's code is clamped to
 /// it, so a texture asks for, holds and counts that many fewer top levels; one that has no levels to spare keeps its smallest.
 pub(super) extern "win64" fn top_detail(request: u32) -> u32 {
-    top_detail_with(at(), request)
+    top_detail_with(at(), request, DETAIL_DROP.load(Ordering::Relaxed))
 }
 
-fn top_detail_with(t: &At, request: u32) -> u32 {
-    // SAFETY: the title's request rows, and the texinfo a live request names.
-    let key = unsafe {
-        let row = get::<usize>(t.g(t.m.globals.request_rows) + 8 * ((request >> 15) & 0xFF) as usize);
-        get::<u32>(row + 8 * (request & 0x7FFF) as usize)
+fn top_detail_with(t: &At, request: u32, detail_drop: u8) -> u32 {
+    // SAFETY: the title's request rows, and the 8-byte texinfo (+0 key, +6 slot) a live request names.
+    let (texinfo, key, slot_index) = unsafe {
+        let row =
+            get::<usize>(t.g(t.m.globals.request_rows) + 8 * ((request >> 15) & 0xFF) as usize);
+        let texinfo = row + 8 * (request & 0x7FFF) as usize;
+        (texinfo, get::<u32>(texinfo), get::<u16>(texinfo + 6))
     };
     let top = (t.class_of(key).entries().wrapping_sub(1) as u8).min(3);
-    let drop = if request >> 29 == LOWERED_GROUP { DETAIL_DROP.load(Ordering::Relaxed) } else { 0 };
+    let drop = if request >> 29 == LOWERED_GROUP {
+        detail_drop
+    } else {
+        0
+    };
+    t.record_detail_drop(texinfo, slot_index, drop);
     u32::from(top.saturating_sub(drop))
 }
 
@@ -723,7 +793,33 @@ fn top_detail_with(t: &At, request: u32) -> u32 {
 /// (the player's among them) wait for their full top level: lowered, the title shows a placeholder model in their place.
 const LOWERED_GROUP: u32 = 5;
 
-pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 7] {
+/// In place of `tex_mip_slot_is_ready_q(key, slot, code) -> ready` 0x55CC120: the title checks
+/// `min(entries, code + 1) <= min(requested, resident)`. When [`top_detail`] lowered this slot's
+/// texture by `drop`, the slot caps at `min(entries - 1, 3) - drop + 1` levels and can never
+/// satisfy an unclamped `code`, stalling callers that wait on it (such as the pause map's outfit
+/// preview). Clamp only by the drop actually applied to that slot so unlowered requests still wait
+/// for their full top level and settled slots do not stall after a runtime `texture_detail` rise.
+pub(super) extern "win64" fn mip_ready(key: u32, slot_index: u16, code: u8) -> u8 {
+    mip_ready_with(at(), key, slot_index, code)
+}
+
+fn mip_ready_with(t: &At, key: u32, slot_index: u16, code: u8) -> u8 {
+    // SAFETY: the title's slot table pointer and a live slot index from the caller's texinfo.
+    let slot = unsafe { Slot(get::<usize>(t.g(t.m.globals.slots)) + 16 * usize::from(slot_index)) };
+    let shown = slot.requested().min(slot.resident());
+    let entries = t.class_of(key).entries();
+    let want = entries.min(u32::from(code) + 1);
+    let drop = t.slot_drop(slot_index);
+    let need = if drop == 0 || entries == 0 {
+        want
+    } else {
+        let top = (entries.wrapping_sub(1) as u8).min(3);
+        want.min(u32::from(top.saturating_sub(drop)) + 1)
+    };
+    u8::from(need <= u32::from(shown))
+}
+
+pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 8] {
     [
         (
             "mips.residency_update",
@@ -752,6 +848,7 @@ pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 7] {
             slot_free_memory as *const () as usize,
         ),
         ("mips.top_detail", &m.top_detail, top_detail as *const () as usize),
+        ("mips.mip_ready", &m.mip_ready, mip_ready as *const () as usize),
     ]
 }
 
