@@ -1554,7 +1554,7 @@ struct Stats {
     generated: u64,
     /// Real frames of a title frame that generated nothing (warming up after a reset, or no inputs).
     plain: u64,
-    /// Frames that got no refresh of their own: the title's frame interval holds fewer refreshes than frames.
+    /// Frames that got no refresh of their own: the screen has fewer refreshes than frames.
     squeezed: u64,
     /// Frames presented ahead of their time, complete and a refresh after the one before, while the title's thread
     /// waited for a swapchain image.
@@ -1669,6 +1669,7 @@ struct PacerState {
     unread: u32,
     /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
     last_slot: Option<(VkSwapchainKHR, Duration, Instant)>,
+    late: Duration,
     stats: Stats,
 }
 
@@ -1683,6 +1684,7 @@ impl PacerState {
             refresh: None,
             unread: 0,
             last_slot: None,
+            late: Duration::ZERO,
             stats: Stats::default(),
         }
     }
@@ -1700,21 +1702,32 @@ impl PacerState {
     }
 
     /// The least time between two presents on `swapchain` that each get a refresh of their own.
-    /// With refresh slots ([`on_refresh`]) each present gets an interval of its own, so frames that exactly fill the
-    /// refresh all keep one: a refresh, less 2% for the smoothed frame interval's noise against it.
+    /// With refresh slots ([`on_refresh`]) each present gets an interval of its own: a refresh.
     fn min_gap(&self, swapchain: VkSwapchainKHR) -> Duration {
         let slots = self.slot_clock(swapchain).is_some();
-        self.refresh(swapchain).map_or(Duration::ZERO, |r| if slots { r.mul_f64(0.98) } else { r + REFRESH_MARGIN })
+        self.refresh(swapchain).map_or(Duration::ZERO, |r| if slots { r } else { r + REFRESH_MARGIN })
     }
 }
 
-/// How many of a title frame's `shown` frames get a refresh of their own when the title's frame takes `interval` and
-/// two presents must be `min_gap` apart: all of them, or as many as fit, at least the real frame.
-fn kept_frames(interval: Duration, min_gap: Duration, shown: usize) -> usize {
+struct Kept {
+    frames: usize,
+    step: Duration,
+    late: Duration,
+}
+
+/// How many of a title frame's `shown` frames get a refresh of their own when the title's frame takes `interval`, two
+/// presents must be `min_gap` apart and the title frame starts `late`: as many as leave the real frame less than a
+/// refresh late, at least the real frame.
+fn kept_frames(interval: Duration, min_gap: Duration, shown: usize, late: Duration) -> Kept {
     if min_gap.is_zero() {
-        return shown;
+        return Kept { frames: shown, step: interval / shown as u32, late: Duration::ZERO };
     }
-    ((interval.as_secs_f64() / min_gap.as_secs_f64()).floor() as usize).clamp(1, shown)
+    if interval <= min_gap {
+        return Kept { frames: 1, step: interval, late: late.min(min_gap) };
+    }
+    let frames = (1..=shown).rev().find(|&k| late + min_gap * (k as u32) < interval + min_gap).unwrap_or(1);
+    let span = (min_gap * frames as u32).max(interval.saturating_sub(late));
+    Kept { frames, step: span / frames as u32, late: (late + span).saturating_sub(interval).min(min_gap) }
 }
 
 /// Which of `kept` evenly spread refreshes frame `k` of `shown` goes out on (from 0). The last frame of each group, a
@@ -1832,11 +1845,13 @@ impl Pacer {
                     state.next_due = None;
                     state.apart = None;
                     state.last_slot = None;
+                    state.late = Duration::ZERO;
                     break;
                 };
                 state = self.gone.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
             }
             state.room = None;
+            state.late += began.elapsed();
             state.stats.held.add(began.elapsed(), None);
         }
         self.stale.swap(false, Ordering::AcqRel)
@@ -1850,7 +1865,7 @@ impl Pacer {
 
     /// Hands a title frame's frames to the pacing thread: its `generated` frames, then the `real` one, `step` apart
     /// from when the GPU batch `batch_done` completes (at once without one). Two presents are never closer than a
-    /// refresh: when the title's frame interval holds fewer refreshes than frames, the later frame of each group that
+    /// refresh: when the screen has fewer refreshes than frames ([`kept_frames`]), the later frame of each group that
     /// does not fit is the one shown and the ones before it go out just before it, so the real frame is never the one
     /// replaced. A title frame that generated nothing is queued like the others, never presented ahead of them.
     fn enqueue(
@@ -1867,8 +1882,8 @@ impl Pacer {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let r = if self.stale.swap(false, Ordering::AcqRel) { VK_SUBOPTIMAL_KHR } else { VK_SUCCESS };
         let shown = generated.len() + 1;
-        let kept = kept_frames(step * shown as u32, state.min_gap(swapchain), shown);
-        let kept_step = step * shown as u32 / kept as u32;
+        let Kept { frames: kept, step: kept_step, late } = kept_frames(step * shown as u32, state.min_gap(swapchain), shown, state.late);
+        state.late = late;
         state.stats.step = step;
         state.stats.squeezed += (shown - kept) as u64;
         if generated.is_empty() {
@@ -1951,6 +1966,7 @@ impl Pacer {
                 } else if let Some((slot, _)) = slot {
                     slot.next_due
                 } else {
+                    state.late += apart.saturating_duration_since(due + p.step);
                     (due + p.step).max(apart)
                 });
                 self.gone.notify_all();
@@ -2148,6 +2164,7 @@ impl Pacer {
         state.next_due = None;
         state.apart = None;
         state.last_slot = None;
+        state.late = Duration::ZERO;
         self.gone.notify_all();
     }
 }
@@ -2977,21 +2994,21 @@ mod tests {
     fn frames_that_do_not_fit_the_refresh_go_out_just_before_the_frame_after_them() {
         let gap = Duration::from_nanos(6_060_606) + REFRESH_MARGIN;
         let ms = |n: f64| Duration::from_secs_f64(n / 1e3);
-        let cases: [(&str, Duration, usize, &[usize]); 6] = [
-            ("2x at 30 fps", ms(33.3), 2, &[0, 1]),
-            ("2x at 75 fps", ms(13.3), 2, &[0, 1]),
-            ("2x at 100 fps", ms(10.0), 2, &[0, 0]),
-            ("3x at 60 fps", ms(16.7), 3, &[0, 1, 1]),
-            ("4x at 60 fps", ms(16.7), 4, &[0, 0, 1, 1]),
-            ("4x at 30 fps", ms(33.3), 4, &[0, 1, 2, 3]),
+        let cases: [(&str, Duration, usize, Duration, &[usize]); 6] = [
+            ("2x at 30 fps", ms(33.3), 2, ms(0.0), &[0, 1]),
+            ("2x at 75 fps", ms(13.3), 2, ms(0.0), &[0, 1]),
+            ("2x at 100 fps, 5 ms late", ms(10.0), 2, ms(5.0), &[0, 0]),
+            ("3x at 60 fps, 5 ms late", ms(16.7), 3, ms(5.0), &[0, 1, 1]),
+            ("4x at 60 fps, 5 ms late", ms(16.7), 4, ms(5.0), &[0, 0, 1, 1]),
+            ("4x at 30 fps", ms(33.3), 4, ms(0.0), &[0, 1, 2, 3]),
         ];
-        for (name, interval, shown, slots) in cases {
-            let kept = kept_frames(interval, gap, shown);
+        for (name, interval, shown, late, slots) in cases {
+            let kept = kept_frames(interval, gap, shown, late).frames;
             let got: Vec<usize> = (0..shown).map(|k| kept_slot(k, shown, kept)).collect();
             assert_eq!(got, slots, "{name}");
             assert_eq!(got.last(), Some(&(kept - 1)), "{name}: the real frame goes out on the last refresh");
         }
-        assert_eq!(kept_frames(ms(16.7), Duration::ZERO, 4), 4, "an unknown refresh keeps every frame");
+        assert_eq!(kept_frames(ms(16.7), Duration::ZERO, 4, Duration::ZERO).frames, 4, "an unknown refresh keeps every frame");
     }
 
     #[test]
@@ -3014,11 +3031,11 @@ mod tests {
     #[test]
     fn refresh_slots_keep_every_frame_of_caps_that_fill_the_refresh() {
         // 144.05 Hz, as min_gap gives it with refresh slots.
-        let gap = Duration::from_nanos(6_942_000).mul_f64(0.98);
+        let gap = Duration::from_nanos(6_942_000);
         for (fps, shown) in [(36.0, 4), (48.0, 3), (72.0, 2), (30.0, 4), (40.0, 3)] {
-            assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / fps), gap, shown), shown, "{fps} fps x{shown}");
+            assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / fps), gap, shown, Duration::ZERO).frames, shown, "{fps} fps x{shown}");
         }
-        assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / 60.0), gap, 4), 2, "60 fps x4 still squeezes to the screen");
+        assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / 60.0), gap, 4, gap / 2).frames, 2, "60 fps x4 still squeezes to the screen");
     }
 
     /// With the refresh known, no two frames that each count as shown are queued closer than a refresh apart.
