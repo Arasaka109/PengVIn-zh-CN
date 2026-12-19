@@ -12,7 +12,7 @@
 //!   `g_CShadowMask_TraceResolveFormat3ETarget`, `round(((b & 63) / 63)^2 * 255)`. The stub then runs the title's
 //!   epilogue.
 //! - Composite: with the secondary (hair / non-BVH) pass on (the Pro preset turns it on with RT local shadows) the
-//!   pass instead composites `min(primary, secondary)` per tile (graphics.rt-local-shadows-resolve):
+//!   pass instead composites both layers per tile (graphics.rt-local-shadows-resolve):
 //!   the secondary tile map `g_CShadowMask_DenoiseFormat2ATarget` is overwritten with the composite tile map and the
 //!   tiles that need texels are resolved from Banked[idx] and `g_CShadowMask_RtResolveTarget` into TraceResolve.
 //!   Without it the lighting reads the primary tile map alone: no hair and non-BVH shadows, and the primary
@@ -109,6 +109,16 @@ const OPEN_LIST: Site = Site {
     ],
 };
 
+const SCENE_READY: Site = Site {
+    at: 0x049_be10,
+    what: "RtLocalShadows_SceneReady",
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x0d, 0x3d, 0x2c, 0x03, 0x08, 0x48, 0x85, 0xc9, 0x74, 0x14, 0x31, 0xd2,
+        0xe8, 0x49, 0xc7, 0xb3, 0x04, 0x84, 0xc0, 0x74, 0x09, 0x48, 0x83, 0xc4, 0x28, 0xe9, 0x8c, 0xfb, 0xa0, 0x04,
+        0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ],
+};
+
 const RT_SHADOWS_ENABLED: usize = 0x8d5_9c29;
 const TRACE_PAIRING: usize = 0x6b5_3208;
 const TARGET_INDEX: usize = 0x8d4_2238;
@@ -126,6 +136,7 @@ const RT_RESOLVE: usize = 0x8d4_2080;
 /// atlas `RtResolveTarget` (R8_UINT 8-bit linear).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Secondary {
+    pub product: bool,
     pub primary_map: usize,
     pub secondary_map: usize,
     pub secondary_atlas: usize,
@@ -152,7 +163,7 @@ pub enum Recorded {
 
 pub type Record = fn(&Ask) -> Recorded;
 
-static RECORD: OnceLock<Record> = OnceLock::new();
+static RECORD: OnceLock<(Record, bool)> = OnceLock::new();
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// 1 while the last pass recorded: only then does the bind stub hand out the unpacked target.
 static UNPACKED: AtomicU8 = AtomicU8::new(0);
@@ -180,18 +191,24 @@ unsafe fn resource(target: usize) -> usize {
 /// shadows on; `context` is the gfx context.
 extern "win64" fn denoised(context: usize) {
     let base = BASE.load(Ordering::Acquire);
-    let Some(record) = RECORD.get() else { return };
+    let Some(&(record, product)) = RECORD.get() else { return };
     // SAFETY: the title's globals and its gfx context, as Hufflez's build reads them.
     let recorded = unsafe {
         let list = *((context + CONTEXT_LIST) as *const usize);
         let index = *((base + TARGET_INDEX) as *const u32) as usize;
-        if list == 0 || index >= 2 {
+        let layer = *((base + SECONDARY_PASS) as *const u8);
+        let ready = || {
+            let scene_ready = std::mem::transmute::<usize, extern "win64" fn() -> u8>(base + SCENE_READY.at);
+            layer == 1 && scene_ready() != 0
+        };
+        if list == 0 || index >= 2 || (product && !ready()) {
             Recorded::Nothing
         } else {
             let packed = resource(*((base + BANKED + index * 8) as *const usize));
             let target = resource(*((base + TRACE_RESOLVE) as *const usize));
-            let secondary = (*((base + SECONDARY_PASS) as *const u8) & 1 != 0)
+            let secondary = (layer & 1 != 0)
                 .then(|| Secondary {
+                    product,
                     primary_map: resource(*((base + BANKED_FORMAT2A + index * 8) as *const usize)),
                     secondary_map: resource(*((base + DENOISE_FORMAT2A) as *const usize)),
                     secondary_atlas: resource(*((base + RT_RESOLVE) as *const usize)),
@@ -329,19 +346,19 @@ pub(crate) fn epilogue_stub(secondary: u64, enabled: u64, pairing: u64, hook: u6
 ///
 /// # Safety
 /// `base..base + size` is the title's mapped image and no thread runs its code yet.
-pub unsafe fn apply(base: usize, size: usize, record: Record) {
+pub unsafe fn apply(base: usize, size: usize, record: Record, product: bool) {
     let say = |text: String| {
         tracing::warn!("{text}");
         println!("{text}");
     };
-    for site in [&DENOISE_END, &BIND, &BIND_SECONDARY, &ENABLED_WRITE, &PAIRING_READ, &OPEN_LIST] {
+    for site in [&DENOISE_END, &BIND, &BIND_SECONDARY, &ENABLED_WRITE, &PAIRING_READ, &OPEN_LIST, &SCENE_READY] {
         // SAFETY: the caller's promise.
         let found = unsafe { matches(base, size, site) };
         if found != Patched::Done {
             return say(format!("RT local shadow unpack: NOT installed, {} at +{:#x}: {found:?}", site.what, site.at));
         }
     }
-    if RECORD.set(record).is_err() {
+    if RECORD.set((record, product)).is_err() {
         return;
     }
     BASE.store(base, Ordering::Release);
@@ -458,7 +475,7 @@ mod tests {
     #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
     fn every_site_checks_out_on_the_title() {
         let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
-        for site in [&DENOISE_END, &BIND, &BIND_SECONDARY, &ENABLED_WRITE, &PAIRING_READ, &OPEN_LIST] {
+        for site in [&DENOISE_END, &BIND, &BIND_SECONDARY, &ENABLED_WRITE, &PAIRING_READ, &OPEN_LIST, &SCENE_READY] {
             // SAFETY: a buffer holding the image.
             assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
         }
@@ -468,7 +485,7 @@ mod tests {
     fn a_mismatching_image_installs_nothing() {
         let image = vec![0u8; 0x600_0000];
         // SAFETY: a plain buffer; every check fails on its zeros.
-        unsafe { apply(image.as_ptr() as usize, image.len(), |_| Recorded::Unpacked) };
+        unsafe { apply(image.as_ptr() as usize, image.len(), |_| Recorded::Unpacked, true) };
         assert!(RECORD.get().is_none());
     }
 }

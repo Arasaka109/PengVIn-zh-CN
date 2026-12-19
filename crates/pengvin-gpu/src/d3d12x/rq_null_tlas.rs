@@ -16,6 +16,7 @@ pub(crate) fn counter(target: &pengvin_shader::Target) -> Option<u64> {
 /// The switch a ray-query program reads: the parts word and its part's bit.
 pub(crate) fn part_switch(target: &pengvin_shader::Target, program: u32) -> Option<(u64, u32)> {
     counter(target)?;
+    let program = super::pro_shadows::shipped_id(program);
     crate::host_rt::parts::part_of(program).map(|part| (PARTS_OFF, part.bit()))
 }
 

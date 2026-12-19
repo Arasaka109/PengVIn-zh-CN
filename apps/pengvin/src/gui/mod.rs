@@ -865,6 +865,7 @@ impl App {
         let dir = benchmark::folder();
         let runs = rows.into_iter().map(|row| BenchmarkRunItem {
             id: s(row.id),
+            name: s(row.name),
             when: s(row.when),
             output: s(row.output),
             preset: s(row.preset),
@@ -885,6 +886,7 @@ impl App {
         app.set_page(Page::Details);
         app.set_benchmark_detail_id(s(run_id));
         app.set_benchmark_detail_error(s(""));
+        app.set_benchmark_detail_name(s(benchmark::names(&benchmark::folder()).remove(run_id).unwrap_or_default()));
         let path = benchmark::export_path(&benchmark::folder(), run_id);
         let meta = std::fs::metadata(&path).and_then(|data| data.modified()).map(benchmark::when).unwrap_or_default();
         app.set_benchmark_detail_meta(s(meta));
@@ -997,6 +999,31 @@ impl App {
         match benchmark::copy_export(&source, &destination) {
             Ok(()) => self.success(format!("Report saved to {}", short(&destination))),
             Err(error) => self.app().set_message(s(format!("Couldn't export report: {error}"))),
+        }
+    }
+
+    /// Names the run the details page shows. The field takes back what was kept, so it shows the name as it reads in
+    /// the list, or the one it had before when the name could not be saved.
+    fn rename_benchmark(&self, run_id: &str, text: &str) {
+        let app = self.app();
+        match benchmark::name_run(&benchmark::folder(), run_id, text) {
+            Ok(name) => {
+                if app.get_benchmark_detail_id() == run_id {
+                    app.set_benchmark_detail_name(s(name.unwrap_or_default()));
+                }
+                // The row changes where it is, so a draft open on another row survives.
+                let runs = app.get_benchmark_runs();
+                for at in 0..runs.row_count() {
+                    if let Some(mut row) = runs.row_data(at).filter(|row| row.id == run_id) {
+                        row.name = s(benchmark::names(&benchmark::folder()).remove(run_id).unwrap_or_default());
+                        runs.set_row_data(at, row);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, run_id, "the run name was not saved");
+                app.set_message(s("Couldn't save the name"));
+            }
         }
     }
 
@@ -2023,6 +2050,8 @@ impl App {
         app.on_export_benchmark(move |id| me.export_benchmark(&id));
         let me = self.clone();
         app.on_open_benchmark(move |id| me.show_details(&id));
+        let me = self.clone();
+        app.on_rename_benchmark(move |id, name| me.rename_benchmark(&id, &name));
         let me = self.clone();
         app.on_back_to_benchmark(move || me.back_to_benchmark());
         let me = self.clone();

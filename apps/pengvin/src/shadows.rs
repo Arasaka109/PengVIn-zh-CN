@@ -368,6 +368,27 @@ pub(crate) unsafe fn place(base: usize, sites: Shadows, preset: Preset) -> Resul
     Ok(())
 }
 
+pub(crate) unsafe fn small_light_occlusion(base: usize, size: usize) -> anyhow::Result<()> {
+    const MESH: usize = 0x022_7afd;
+    const BOX: usize = 0x022_90b3;
+    const MESH_TEST: [u8; 13] = [0xc4, 0xe2, 0x79, 0x17, 0xc0, 0x0f, 0x95, 0xc0, 0xe9, 0x67, 0xfd, 0xff, 0xff];
+    const BOX_TEST: [u8; 13] = [0xc4, 0xe2, 0x79, 0x17, 0xc0, 0x0f, 0x95, 0xc0, 0xe9, 0x79, 0xfd, 0xff, 0xff];
+    for (at, expected) in [(MESH, MESH_TEST), (BOX, BOX_TEST)] {
+        if at + expected.len() > size || unsafe { ((base + at) as *const [u8; 13]).read() } != expected {
+            anyhow::bail!("Small light visibility: unexpected code at +{at:#x}");
+        }
+    }
+    const SET_ZERO: u8 = 0x94;
+    unsafe {
+        pengvin_linux::mem::patch_reporting(base + MESH + 6, BOX - MESH + 1, |code| {
+            code[0] = SET_ZERO;
+            code[BOX - MESH] = SET_ZERO;
+        })?;
+    }
+    tracing::info!("Small light visibility: mesh and box tests enabled");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

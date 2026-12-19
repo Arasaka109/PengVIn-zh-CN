@@ -284,6 +284,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     };
     field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
+    field(&settings.rt_shadow_passes().shader_key());
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
     }

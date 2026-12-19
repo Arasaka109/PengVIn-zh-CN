@@ -440,6 +440,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu_dir" | "title.villain_wear_dir"
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" => Rule::Path,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
+        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "all"]),
         "title.splash"
         | "title.menu"
         | "title.mod_menu"
@@ -482,6 +483,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.pager_vram"
         | "dev.slot2_demand"
         | "dev.recording_async_compute"
+        | "dev.small_light_occlusion"
         | "dev.hold_watchdog"
         | "dev.dump_shared" => Rule::Bool,
         "profiling.sample_hz"

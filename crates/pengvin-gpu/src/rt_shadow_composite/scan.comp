@@ -22,7 +22,12 @@ layout(push_constant) uniform Push {
     uint max_slots;
     uint prim_slots;
     uint sec_slots;
+    uint product;
 } pc;
+
+uint combine(uint p, uint s) {
+    return pc.product != 0u ? (p * s + 127u) / 255u : min(p, s);
+}
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
@@ -37,20 +42,20 @@ void main() {
     }
     uint s = imageLoad(u_sec_map, at).r;
     if (s >= 256u + pc.sec_slots)
-        s = 255u;
+        s = pc.product != 0u ? 0u : 255u;
 
     uint out_value;
     if (p == 0u || s == 0u) {
         out_value = 0u;
     } else if (p < 256u && s < 256u) {
-        out_value = min(p, s);
+        out_value = combine(p, s);
     } else {
         uint wi = atomicAdd(counters.count, 1u);
         if (wi < pc.max_slots) {
             out_value = 256u + wi;
             work.items[wi] = uvec2(p, s);
         } else {
-            out_value = min(min(p, s), 255u);
+            out_value = combine(min(p, 255u), min(s, 255u));
         }
     }
     imageStore(u_sec_map, at, uvec4(out_value, 0u, 0u, 0u));

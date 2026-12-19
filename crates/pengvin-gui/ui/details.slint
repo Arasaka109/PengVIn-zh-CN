@@ -1,5 +1,5 @@
 // One benchmark export: the in-game figures, the measured frame times as a graph, system and settings.
-import { Ink, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink } from "kit.slint";
+import { Ink, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink, TextField } from "kit.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct RunStat { label: string, value: string, hero: bool }
@@ -136,6 +136,7 @@ component SceneTable inherits VerticalLayout {
 export component BenchmarkDetailsPage inherits Rectangle {
     in property <string> id;
     in property <string> meta;
+    in property <string> name;
     in property <string> error;
     in property <[RunStat]> fps;
     in property <[RunScene]> scenes;
@@ -148,7 +149,9 @@ export component BenchmarkDetailsPage inherits Rectangle {
     in property <[RunFact]> settings;
     callback back();
     callback export();
+    callback rename(string);
     callback open-folder();
+    changed name => { if !name-field.dirty { name-field.text = root.name; } }
 
     ScrollView {
         content-width: self.visible-width;
@@ -172,7 +175,20 @@ export component BenchmarkDetailsPage inherits Rectangle {
                     VerticalLayout { alignment: center; Action { label: "Export JSON"; icon: "download"; enabled: root.id != ""; activate => { root.export(); } } }
                     VerticalLayout { alignment: center; Action { label: "Open folder"; icon: "folder"; activate => { root.open-folder(); } } }
                 }
-                if root.meta != "": Caption { text: root.meta; color: Ink.disabled; overflow: elide; wrap: no-wrap; }
+                HorizontalLayout {
+                    spacing: Ink.space-4; alignment: start;
+                    name-field := TextField {
+                        width: 360px; label: "Run name"; placeholder: "Name this run"; enabled: root.id != "";
+                        text: root.name;
+                        // What was kept comes back into the field: the name as the list shows it, or the old one.
+                        committed(text) => { root.rename(text); self.text = root.name; }
+                    }
+                    VerticalLayout { alignment: center;
+                        Action { label: "Save"; icon: "check"; enabled: root.id != "" && name-field.text != root.name; accessible-enabled: self.enabled;
+                            activate => { if name-field.text != root.name { name-field.submit(); } } }
+                    }
+                    if root.meta != "": VerticalLayout { alignment: center; Caption { text: root.meta; color: Ink.disabled; overflow: elide; wrap: no-wrap; } }
+                }
             }
 
             if root.error != "": Card { VerticalLayout {

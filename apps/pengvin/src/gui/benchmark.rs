@@ -1,6 +1,7 @@
 //! The benchmark tab: the exports the checkout wrote, the export the details page reads, and the one a
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -71,6 +72,89 @@ pub(super) fn export_path(dir: &Path, run_id: &str) -> PathBuf {
     dir.join(format!("{run_id}.json"))
 }
 
+/// The names the player gave runs, by run ID.
+pub(super) type Names = std::collections::BTreeMap<String, String>;
+
+/// The longest name a run is given, in characters: a label for the list, not a description.
+const NAME_LIMIT: usize = 60;
+
+/// Where the names are kept: beside the exports and never inside them, so a shared export says only what was measured.
+fn names_file(dir: &Path) -> PathBuf {
+    dir.join("run-names.json")
+}
+
+/// `text` as a name: one line, the spaces around it gone, at most `NAME_LIMIT` characters. `None` when nothing is
+/// left of it, which takes a run's name away.
+fn clean_name(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name: String = line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(NAME_LIMIT)
+        .collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn read_names(file: &Path) -> Result<Names, String> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("run-names.json: {error}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Names::new()),
+        Err(error) => Err(format!("run-names.json: {error}")),
+    }
+}
+
+/// The names in `dir`. A file that cannot be read gives none, and every run is still listed.
+pub(super) fn names(dir: &Path) -> Names {
+    read_names(&names_file(dir)).unwrap_or_default()
+}
+
+/// Gives `run_id` the name `text` stands for, or takes its name away when nothing is left of `text`, and returns the
+/// name it has now. The change is made to what the file holds now, so a name set in another launcher window is kept;
+/// a file that cannot be read is left as it is.
+pub(super) fn name_run(dir: &Path, run_id: &str, text: &str) -> Result<Option<String>, String> {
+    if !run_id_shaped(run_id) {
+        return Err("not a benchmark run".to_owned());
+    }
+    let file = names_file(dir);
+    // Launcher windows take turns through a lock beside the file, from the read to the replace.
+    let failed = |error: &dyn std::fmt::Display| format!("run-names.json: {error}");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".run-names.lock"))
+        .map_err(|error| failed(&error))?;
+    lock.lock().map_err(|error| failed(&error))?;
+    let mut names = read_names(&file)?;
+    let name = clean_name(text);
+    if names.get(run_id) == name.as_ref() {
+        return Ok(name);
+    }
+    match &name {
+        Some(name) => {
+            names.insert(run_id.to_owned(), name.clone());
+        }
+        None => {
+            names.remove(run_id);
+        }
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|error| failed(&error))?;
+    let json = serde_json::to_string_pretty(&names).map_err(|error| failed(&error))?;
+    writeln!(temporary, "{json}").map_err(|error| failed(&error))?;
+    temporary
+        .persist(&file)
+        .map_err(|error| failed(&error.error))?;
+    Ok(name)
+}
+
 /// Saves the export exactly as the checkout wrote it, so a run that does not count is still exportable.
 /// The bytes are checked as a shareable export of `run_id` first, and refused onto its own file.
 pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), String> {
@@ -96,6 +180,7 @@ pub(super) fn when(modified: SystemTime) -> String {
 #[derive(Default)]
 pub(super) struct Row {
     pub id: String,
+    pub name: String,
     pub when: String,
     pub preset: String,
     pub output: String,
@@ -189,11 +274,13 @@ struct Display {
 }
 
 pub(super) fn history(dir: &Path) -> Vec<Row> {
+    let names = names(dir);
     let mut previous = std::collections::HashMap::new();
     let mut rows = Vec::new();
     for export in exports(dir).into_iter().rev() {
         let path = export_path(dir, &export.run_id);
-        let mut row = Row { id: export.run_id, when: when(export.modified), ..Row::default() };
+        let name = names.get(&export.run_id).cloned().unwrap_or_default();
+        let mut row = Row { id: export.run_id, name, when: when(export.modified), ..Row::default() };
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
             let p = header.evidence.provenance;
@@ -227,7 +314,9 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use super::{copy_export, export_path, exports};
+    use super::{
+        NAME_LIMIT, Names, clean_name, copy_export, export_path, exports, history, name_run, names,
+    };
 
     const CLI_RUN: &str = "0123456789abcdef0123456789abcdef";
     const GAME_RUN: &str = "0123456789abcdef0123456789abcdef-2";
@@ -258,6 +347,7 @@ mod tests {
         for name in [
             "dev.script.benchmark_session.json",
             "notes.json",
+            "run-names.json",
             "0123456789ABCDEF0123456789abcdef.json",
             "0123456789abcdef0123456789abcdef-0.json",
             "0123456789abcdef0123456789abcdef-02.json",
@@ -361,5 +451,137 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn a_name_is_one_short_line() {
+        let cases = [
+            ("spaces around", "  fsr 4  ", Some("fsr 4")),
+            (
+                "breaks and control characters",
+                "a\n\tb\u{0}c   d",
+                Some("a b c d"),
+            ),
+            ("nothing", "", None),
+            ("only space, which takes the name away", " \n\t ", None),
+        ];
+        for (case, text, want) in cases {
+            assert_eq!(clean_name(text).as_deref(), want, "case {case}");
+        }
+        let wide = "é".repeat(NAME_LIMIT + 10);
+        assert_eq!(
+            clean_name(&wide).unwrap().chars().count(),
+            NAME_LIMIT,
+            "the limit counts characters, not bytes"
+        );
+        let cut_at_a_space = format!("{} tail", "x".repeat(NAME_LIMIT - 1));
+        assert_eq!(
+            clean_name(&cut_at_a_space),
+            Some("x".repeat(NAME_LIMIT - 1)),
+            "a cut leaves no space at the end"
+        );
+    }
+
+    #[test]
+    fn a_run_keeps_its_name_and_the_list_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in [CLI_RUN, GAME_RUN] {
+            std::fs::write(export_path(dir.path(), id), export_body(id)).unwrap();
+        }
+        assert_eq!(
+            name_run(dir.path(), GAME_RUN, "  FSR 4\tnative \n RT off ")
+                .unwrap()
+                .as_deref(),
+            Some("FSR 4 native RT off")
+        );
+        let rows = history(dir.path());
+        let name_of = |id: &str| rows.iter().find(|row| row.id == id).unwrap().name.clone();
+        assert_eq!(name_of(GAME_RUN), "FSR 4 native RT off");
+        assert_eq!(name_of(CLI_RUN), "", "a run nobody named has no name");
+
+        // Naming another run leaves the first alone, naming again replaces, and nothing left takes the name away.
+        name_run(dir.path(), CLI_RUN, "baseline").unwrap();
+        name_run(dir.path(), GAME_RUN, "after the driver update").unwrap();
+        let both = Names::from([
+            (CLI_RUN.into(), "baseline".into()),
+            (GAME_RUN.into(), "after the driver update".into()),
+        ]);
+        assert_eq!(names(dir.path()), both);
+        assert_eq!(name_run(dir.path(), CLI_RUN, "  \n ").unwrap(), None);
+        assert_eq!(
+            names(dir.path()),
+            Names::from([(GAME_RUN.into(), "after the driver update".into())])
+        );
+        assert!(
+            history(dir.path())
+                .iter()
+                .all(|row| row.id == GAME_RUN || row.name.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_name_nobody_changed_writes_nothing_and_only_a_run_can_be_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(name_run(dir.path(), CLI_RUN, "  ").unwrap(), None);
+        assert!(
+            !dir.path().join("run-names.json").exists(),
+            "no change, no file"
+        );
+        for not_a_run in ["../escape", "notes", "0123456789ABCDEF0123456789abcdef", ""] {
+            assert!(
+                name_run(dir.path(), not_a_run, "x").is_err(),
+                "{not_a_run:?}"
+            );
+        }
+        assert!(!dir.path().join("run-names.json").exists());
+    }
+
+    #[test]
+    fn a_names_file_that_cannot_be_read_hides_no_run_and_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(export_path(dir.path(), CLI_RUN), export_body(CLI_RUN)).unwrap();
+        let file = dir.path().join("run-names.json");
+        std::fs::write(&file, "not json").unwrap();
+        assert!(names(dir.path()).is_empty());
+        assert_eq!(history(dir.path()).len(), 1, "the run is still listed");
+        assert!(name_run(dir.path(), CLI_RUN, "x").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "not json",
+            "the file the player may have edited is left as it is"
+        );
+    }
+
+    #[test]
+    fn naming_a_run_leaves_its_export_untouched_and_out_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = export_path(dir.path(), CLI_RUN);
+        std::fs::write(&source, export_body(CLI_RUN)).unwrap();
+        name_run(dir.path(), CLI_RUN, "my home PC").unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), export_body(CLI_RUN));
+        let saved = dir.path().join("saved.json");
+        copy_export(&source, &saved).unwrap();
+        assert_eq!(
+            std::fs::read(&saved).unwrap(),
+            export_body(CLI_RUN),
+            "what is shared carries no name"
+        );
+        assert_eq!(
+            exports(dir.path()).len(),
+            1,
+            "the names file is not an export"
+        );
+    }
+
+    #[test]
+    fn two_launchers_naming_different_runs_keep_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (1..=8).map(|n| format!("{CLI_RUN}-{n}")).collect();
+        std::thread::scope(|scope| {
+            for id in &ids {
+                scope.spawn(|| name_run(dir.path(), id, id).unwrap());
+            }
+        });
+        assert_eq!(names(dir.path()).len(), ids.len());
     }
 }

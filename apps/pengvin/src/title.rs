@@ -634,7 +634,6 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         .map(|state| (state.rx, state.ry))
         .or_else(pengvin_loader::resolution::asked_output);
     let graphics = &crate::settings::get().graphics;
-    let ps5_pro = graphics.preset == pengvin_loader::graphics_settings::Preset::Ps5Pro;
     let heavy_graphics = graphics.needs_larger_pools();
     let ultrawide_pool_min = heavy_graphics.then(pengvin_loader::pool_sizes::high_graphics_minimum);
     unsafe { pengvin_loader::transient_pages::install(base, size) };
@@ -701,13 +700,14 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     println!("{text}");
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { pengvin_loader::graphics_settings::apply(base, size, fields) };
-    // The title turns RT local shadows on only from these two; without them the hooks stay out of the boot.
-    let rt_local_shadows = ps5_pro
-        || graphics.rt_local_shadows.is_some_and(|quality| quality != pengvin_loader::graphics_settings::Quality::Low);
-    if rt_local_shadows {
-        pengvin_gpu::d3d12x::rt_shadow_denoise::enable();
+    if crate::settings::get().dev.small_light_occlusion {
+        unsafe { crate::shadows::small_light_occlusion(base, size)? };
+    }
+    let shadows = crate::settings::get().rt_shadow_passes();
+    shadows.configure();
+    if shadows.local {
         // SAFETY: as above.
-        unsafe { pengvin_loader::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook) };
+        unsafe { pengvin_loader::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook, shadows.hair()) };
     }
     // SAFETY: the image stays mapped for the process.
     unsafe {

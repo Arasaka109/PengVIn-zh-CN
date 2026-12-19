@@ -79,6 +79,56 @@ pub fn button_center(ui: &AppWindow, label: &str) -> (f32, f32) {
     hit.unwrap_or_else(|| panic!("missing button {label}"))
 }
 
+/// The text field with this label, as its centre in window coordinates.
+pub fn field_center(ui: &AppWindow, label: &str) -> (f32, f32) {
+    let mut hit = None;
+    walk(&root_item(ui), &mut |item| {
+        if item.accessible_role() == AccessibleRole::TextInput
+            && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        {
+            let g = item.geometry();
+            if g.size.width > 0.0 && g.size.height > 0.0 {
+                let o = item.map_to_window(g.origin);
+                hit = Some((o.x + g.size.width / 2.0, o.y + g.size.height / 2.0));
+                return false;
+            }
+        }
+        true
+    });
+    hit.unwrap_or_else(|| panic!("missing field {label}"))
+}
+
+/// How many text fields with this label are shown.
+pub fn field_count(ui: &AppWindow, label: &str) -> usize {
+    let mut count = 0;
+    walk(&root_item(ui), &mut |item| {
+        if item.accessible_role() == AccessibleRole::TextInput
+            && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+            && item.geometry().size.width > 0.0
+        {
+            count += 1;
+        }
+        true
+    });
+    count
+}
+
+/// Whether the button with this label takes clicks.
+pub fn button_enabled(ui: &AppWindow, label: &str) -> bool {
+    let mut enabled = None;
+    walk(&root_item(ui), &mut |item| {
+        if item.accessible_role() == AccessibleRole::Button
+            && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+            && item.geometry().size.width > 0.0
+        {
+            enabled = Some(item.accessible_string_property(AccessibleStringProperty::Enabled).as_deref() != Some("false"));
+            return false;
+        }
+        true
+    });
+    enabled.unwrap_or_else(|| panic!("missing button {label}"))
+}
+
 pub fn log_body_rect(ui: &AppWindow) -> (f32, f32, f32, f32) {
     let mut best: Option<(f32, f32, f32, f32)> = None;
     walk(&root_item(ui), &mut |item| {

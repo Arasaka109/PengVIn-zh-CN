@@ -2827,8 +2827,7 @@ fn build_compute_code_seen(
 }
 
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
-    // With RT local shadows on, the RT local shadow denoiser's 3x3 sum divided by 9 (off: nothing).
-    super::rt_shadow_denoise::apply(&mut cs.code);
+    super::pro_shadows::apply(&mut cs);
     super::c2::classify(&mut cs.code);
     let opts = options_for_native(&cs);
     let wave32 = !cs.wave64;

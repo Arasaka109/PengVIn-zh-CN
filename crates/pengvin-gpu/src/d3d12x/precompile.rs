@@ -2941,7 +2941,7 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
         Job::ComputeGuess(k, g) => {
             let e = programs.db.compute(k).ok().ok_or(Skip::Refused)?;
             let flags = GUESSED_ROOTS.get(usize::from(g)).copied();
-            pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
+            prepare_compute(&e, flags)
                 .map(|cs| Ready::Compute(Box::new(cs), false))
                 .ok().ok_or(Skip::WrongGuess)
         }
@@ -2964,10 +2964,16 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
     }
 }
 
+fn prepare_compute(e: &super::shipped::Compute<'_>, flags: Option<u32>) -> Result<NativeProgram, pengvin_shader::ShaderError> {
+    let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
+    super::pro_shadows::apply(&mut cs);
+    Ok(cs)
+}
+
 fn shipped_compute(programs: &Programs, k: usize) -> Option<NativeProgram> {
     let e = programs.db.compute(k).ok()?;
     let flags = programs.roots.get(&e.source()).copied().flatten();
-    pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags).ok()
+    prepare_compute(&e, flags).ok()
 }
 
 fn group_resolves(programs: &mut Programs, jobs: &[Job], first: usize) {
@@ -5242,7 +5248,7 @@ fn alone_measured(game: &Path, which: Alone, spirv: Option<&Path>, mut note: imp
             }
         },
     };
-    let cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
+    let cs = prepare_compute(&e, flags)
         .map_err(|why| format!("compute pipeline {} of shaders.rpf is refused before translation: {why}", which.index))?;
     let job = match which.guess {
         Some(g) => Job::ComputeGuess(which.index, g),
@@ -5811,7 +5817,7 @@ pub fn merges(game: &Path, target: &str, mut note: impl FnMut(&str)) -> Result<V
 fn rank_translate(db: &Shipped, k: usize, flags: Option<u32>) -> RankSpirv {
     let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let e = db.compute(k)?;
-        let cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
+        let cs = prepare_compute(&e, flags)
             .map_err(|why| format!("refused before translation: {why}"))?;
         let started = Instant::now();
         let words = pipeline::translate_shipped_compute(&cs, false)?.len();

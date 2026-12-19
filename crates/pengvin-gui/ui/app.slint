@@ -46,7 +46,7 @@ export struct Place { label: string, icon: string, shown: string, path: string }
 export struct TransferItem { group: string, key: string, title: string, detail: string, heading: bool, on: bool, some: bool, open: bool }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
-export struct BenchmarkRunItem { id: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
+export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
 
 // A pull request on the Dev builds page: picked ones in merge order, or one of the open ones a search found.
 export struct PullItem { number: int, title: string, meta: string, draft: bool, picked: bool }
@@ -213,6 +213,7 @@ export global App {
     out property <bool> benchmarking: root.activity == Activity.benchmarking;
     in property <string> benchmark-detail-id;
     in property <string> benchmark-detail-meta;
+    in property <string> benchmark-detail-name;
     in property <string> benchmark-detail-error;
     in property <[RunStat]> benchmark-detail-fps;
     in property <[RunScene]> benchmark-detail-scenes;
@@ -269,6 +270,7 @@ export global App {
     callback benchmark();
     callback export-benchmark(string);
     callback open-benchmark(string);
+    callback rename-benchmark(string, string);
     callback back-to-benchmark();
     callback stop();
     callback force-stop();
@@ -2557,9 +2559,17 @@ component HistoryCells inherits Rectangle {
     in property <bool> heading;
     property <color> tone: root.heading ? Ink.muted : Ink.text;
     property <length> size: root.heading ? Ink.caption-size : Ink.label-size;
+    // A named run leads with its name and keeps its time underneath.
+    property <bool> named: !root.heading && root.item.name != "";
     HorizontalLayout {
         padding-left: Ink.space-5; padding-right: Ink.space-5; spacing: Ink.space-4;
-        Text { text: root.heading ? "Run" : root.item.when; width: 178px; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
+        VerticalLayout {
+            width: 240px; alignment: center;
+            Text { text: root.heading ? "Run" : root.named ? root.item.name : root.item.when; color: root.tone; font-size: root.size; font-weight: root.named ? Ink.semibold : Ink.regular; overflow: elide;
+                if root.named: Tooltip { text: @markdown("\{root.item.name}"); }
+            }
+            if root.named: Text { text: root.item.when; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
         Text { text: root.heading ? "Output" : root.item.output; width: 120px; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
         HorizontalLayout {
             spacing: Ink.space-2; horizontal-stretch: 1;
@@ -2579,9 +2589,24 @@ component BenchmarkRow inherits Pressable {
     in property <BenchmarkRunItem> item;
     in property <bool> divider: true;
     height: Ink.row-height;
-    accessible-role: AccessibleRole.list-item; accessible-label: root.item.when + " " + root.item.problem + " " + root.item.fps + " FPS";
+    accessible-role: AccessibleRole.list-item; accessible-label: (root.item.name != "" ? root.item.name + " " : "") + root.item.when + " " + root.item.problem + " " + root.item.fps + " FPS";
     activate => { App.open-benchmark(root.item.id); }
     HistoryCells { item: root.item; }
+    // The first cell renames the run in place; the rest of the row still opens it.
+    property <bool> editing;
+    if !root.editing: TouchArea {
+        x: Ink.space-5; width: 240px; mouse-cursor: text;
+        clicked => { root.editing = true; }
+    }
+    // The editor closes when the typing area loses the focus; a typed name is committed before that.
+    if root.editing: TextField {
+        x: Ink.space-5 - 2px; width: 244px; y: (parent.height - Ink.control-height) / 2;
+        label: "Run name"; placeholder: "Name this run"; text: root.item.name;
+        init => { self.focus-all(); }
+        accepted => { root.editing = false; }
+        committed(text) => { App.rename-benchmark(root.item.id, text); }
+        changed editing => { if !self.editing { root.editing = false; } }
+    }
     if root.divider: Rectangle { x: Ink.space-5; width: parent.width - Ink.space-5 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
 }
 
@@ -3465,6 +3490,7 @@ export component AppWindow inherits Window {
             if App.page == Page.details: PageIn { BenchmarkDetailsPage {
                 id: App.benchmark-detail-id;
                 meta: App.benchmark-detail-meta;
+                name: App.benchmark-detail-name;
                 error: App.benchmark-detail-error;
                 fps: App.benchmark-detail-fps;
                 scenes: App.benchmark-detail-scenes;
@@ -3477,6 +3503,7 @@ export component AppWindow inherits Window {
                 settings: App.benchmark-detail-settings;
                 back => { App.back-to-benchmark(); }
                 export => { App.export-benchmark(App.benchmark-detail-id); }
+                rename(name) => { App.rename-benchmark(App.benchmark-detail-id, name); }
                 open-folder => { App.open(App.benchmark-folder); }
             } }
         }

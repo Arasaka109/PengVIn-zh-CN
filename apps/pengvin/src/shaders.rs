@@ -56,6 +56,7 @@ fn progress(p: &precompile::Progress) -> Progress {
 
 pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     let game = handoff.game.path();
+    handoff.settings.rt_shadow_passes().configure();
     if handoff.decided.shadow_batch.is_on() {
         pengvin_gpu::d3d12x::enable_shadow_batch();
     }

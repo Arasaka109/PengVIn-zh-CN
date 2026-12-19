@@ -506,6 +506,10 @@ export component TextField inherits Rectangle {
     // than on every keystroke.
     callback committed(string);
     out property <bool> dirty;
+    // Whether the typing area itself holds the focus, which `focused` above is not: that one is for a page to ask for.
+    out property <bool> editing: field.has-focus;
+    // Commits the text as it stands, once: the commit on leaving the field then has nothing left to send.
+    public function submit() { root.dirty = false; root.committed(field.text); }
     property <bool> active: root.focused || field.has-focus;
     // Focus with the text selected, so typing replaces it.
     public function focus-all() { field.focus(); field.select-all(); }

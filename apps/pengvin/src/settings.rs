@@ -7,6 +7,7 @@ use pengvin_core::config::{Entry, Installed, Origins, Section, Source};
 use pengvin_core::hud::{Corner, Level};
 use pengvin_core::paths::{self, Place};
 use pengvin_gpu::console::Console;
+use pengvin_gpu::d3d12x::pro_shadows::{Passes, Skip as SkipLighting};
 use pengvin_gpu::external::dlss::{self, Dlss};
 use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
@@ -1156,6 +1157,12 @@ pengvin_core::section! {
         pub compute_lanes: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
+        #[title = "Small light visibility"]
+        #[help = "Keeps tiny lights visible when they are not blocked."]
+        pub small_light_occlusion: bool = false,
+        #[title = "Disable PS5 Pro lighting fixes"]
+        #[help = "Restores the previous rendering for the selected lighting pass."]
+        pub parity_off: SkipLighting = SkipLighting::None,
         #[help = "Limit streaming workers during simulation to reduce stutter at the cost of slower texture loading."]
         pub streaming_budget: Option<StreamingBudget> = None,
         #[help = "Uses fast-bcpack to unpack textures with less CPU work."]
@@ -1899,6 +1906,19 @@ pub fn console_preset(console: Console) -> pengvin_loader::graphics_settings::Pr
 }
 
 impl Settings {
+    pub(crate) fn rt_shadow_passes(&self) -> Passes {
+        use pengvin_loader::graphics_settings::Quality;
+        let g = &self.graphics;
+        let preset = Graphics::preset_values(g.preset);
+        let enabled = |quality: Option<Quality>| quality.is_some_and(|q| q != Quality::Low);
+        Passes {
+            local: enabled(g.rt_local_shadows.or(preset.rt_local_shadows)),
+            sun: enabled(g.rt_directional_shadows.or(preset.rt_directional_shadows)),
+            distant: g.rt_lod_light_shadows.or(preset.rt_lod_light_shadows) == Some(true),
+            skip: self.dev.parity_off,
+        }
+    }
+
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
         use pengvin_gpu::vk::host::MenuFacts;

@@ -10,7 +10,7 @@
 //!
 //! With the secondary (hair / non-BVH) shadow pass on (the Pro preset turns it on with RT local shadows), the pass is
 //! Hufflez's composite instead (rt_local_shadow_tile_scan.comp + rt_local_shadow_resolve.comp, here
-//! `rt_shadow_composite/`): the scan overwrites the secondary tile map with `min(primary, secondary)` per tile and
+//! `rt_shadow_composite/`): the scan overwrites the secondary tile map with the composite and
 //! lists the tiles that need texels, the resolve writes those into the target; t231 then reads the composite tile
 //! map.
 
@@ -326,8 +326,8 @@ fn words(bytes: &[u8]) -> Vec<u32> {
 fn make_composite() -> Result<Composite, String> {
     use VK_DESCRIPTOR_TYPE_STORAGE_BUFFER as BUF;
     use VK_DESCRIPTOR_TYPE_STORAGE_IMAGE as IMG;
-    let scan = build(&words(SCAN_SPV), &[IMG, IMG, BUF, BUF], 20, "the RT local shadow composite: tile scan")?;
-    let resolve = build(&words(RESOLVE_SPV), &[IMG, IMG, IMG, BUF, BUF], 24, "the RT local shadow composite: resolve")?;
+    let scan = build(&words(SCAN_SPV), &[IMG, IMG, BUF, BUF], 24, "the RT local shadow composite: tile scan")?;
+    let resolve = build(&words(RESOLVE_SPV), &[IMG, IMG, IMG, BUF, BUF], 28, "the RT local shadow composite: resolve")?;
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
     let buffer = |size: u64| {
         ctx.create_buffer(
@@ -341,7 +341,7 @@ fn make_composite() -> Result<Composite, String> {
     Ok(Composite { scan, resolve, counters: buffer(16)?, work: buffer(WORK_ITEMS * 8)? })
 }
 
-/// Records the composite in the title's `list`: the secondary tile map becomes `min(primary, secondary)` per tile,
+/// Records the composite in the title's `list`: the secondary tile map holds the composite,
 /// and the tiles that need texels are resolved from `packed` (primary, 6-bit sqrt) and the secondary atlas into
 /// `target`.
 pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: &Secondary) -> Result<(), String> {
@@ -406,20 +406,20 @@ pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: 
             write(3, None, Some(&b_work)),
             write(4, None, Some(&b_counters)),
         ];
-        let scan_push = [tw, th, max_slots, prim_pitch * (ph / TILE), sec_pitch * (ah / TILE)];
-        let resolve_push = [prim_pitch, sec_pitch, dst_pitch, dw, dh, max_slots];
+        let scan_push = [tw, th, max_slots, prim_pitch * (ph / TILE), sec_pitch * (ah / TILE), u32::from(sec.product)];
+        let resolve_push = [prim_pitch, sec_pitch, dst_pitch, dw, dh, max_slots, u32::from(sec.product)];
         // SAFETY: the title's recording command buffer; our pipelines, buffers and views, held until it retires.
         unsafe {
             (ctx.dev.cmd_fill_buffer)(cmd, c.counters.buffer, 0, 16, 0);
             sync::memory_barrier(cmd);
             (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.scan.pipeline);
             push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.scan.layout, 0, 4, scan_writes.as_ptr());
-            (ctx.dev.cmd_push_constants)(cmd, c.scan.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 20, scan_push.as_ptr().cast());
+            (ctx.dev.cmd_push_constants)(cmd, c.scan.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, scan_push.as_ptr().cast());
             (ctx.dev.cmd_dispatch)(cmd, tw.div_ceil(SCAN_GROUP), th.div_ceil(SCAN_GROUP), 1);
             sync::memory_barrier(cmd);
             (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.resolve.pipeline);
             push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.resolve.layout, 0, 5, resolve_writes.as_ptr());
-            (ctx.dev.cmd_push_constants)(cmd, c.resolve.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, resolve_push.as_ptr().cast());
+            (ctx.dev.cmd_push_constants)(cmd, c.resolve.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 28, resolve_push.as_ptr().cast());
             (ctx.dev.cmd_dispatch)(cmd, RESOLVE_GROUPS.min(max_slots), 1, 1);
         }
         sync::hold(cmd, (prim_at.clone(), dst.clone(), prim_map.clone(), sec_map.clone(), sec_at.clone()));
@@ -500,10 +500,9 @@ mod tests {
 
     #[test]
     fn the_resolve_unpack_matches_the_plain_one() {
-        // resolve.comp: (raw * raw * 510 + 3969) / 7938 with raw = texel & 63.
         for raw in 0..=255u32 {
             let r = raw & 63;
-            assert_eq!((r * r * 510 + 3969) / 7938, unpacked(raw));
+            assert_eq!((r * r * 255 + 1984) / 3969, unpacked(raw));
         }
     }
 

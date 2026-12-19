@@ -17,8 +17,6 @@
 //! that differs in any of them is left as it is. A patched program's pipeline key is that of its patched code, so
 //! with the setting on exactly these two programs re-key (and compile once, at first use).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 /// 1/9 as f32 bits.
 const NINTH: u32 = 0x3DE3_8E39;
 /// `s_code_end`: the padding behind `s_endpgm`.
@@ -69,13 +67,6 @@ pub(crate) const FIXES: &[Fix] = &[
     },
 ];
 
-static ON: AtomicBool = AtomicBool::new(false);
-
-/// With RT local shadows on: set before the title makes its pipelines.
-pub fn enable() {
-    ON.store(true, Ordering::Release);
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     Length(usize),
@@ -108,9 +99,6 @@ pub(crate) fn fix(code: &[u8]) -> Option<(&'static Fix, Result<Vec<u8>, Refused>
 
 /// At compute pipeline creation: patches `code` in place when the setting is on and it is one of [`FIXES`].
 pub(crate) fn apply(code: &mut Vec<u8>) {
-    if !ON.load(Ordering::Acquire) {
-        return;
-    }
     match fix(code) {
         None => {}
         Some((f, Ok(patched))) => {
